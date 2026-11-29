@@ -978,3 +978,15 @@ All 8 red tests pass, V5, V6 and V8 stay green, and no test was edited this roun
 4. Check the committed fixtures.
 
 The live rows close DR-007.
+
+### Owner review, step C (run by the manager in the owner's Terminal at the owner's request, 2026-11-30)
+
+These used the branch's `agentic`, built from `51ef409`, against the owner's Ollama 0.40.19.
+- **Loaded:** `local-ollama  Ollama  127.0.0.1:11434  On this Mac · healthy`, then `qwen3.5:4b  loaded · context 32768` and `qwen3.8:27b  not loaded`. Exit 0.
+- **`accounts test local-ollama --model qwen3.5:4b`:** "answered from http://127.0.0.1:11434/v1 (model qwen3.5:4b, 27 input and 64 output tokens); it is a local Account, so no credential was sent". Exit 0. The reply text was empty because the model is a thinking model (DR-221, for 2.6).
+- **No model loaded:** both models `not loaded`, then "no chat model is loaded now: Ollama loads one on its first call". Exit 0.
+- **Ollama stopped:** the app's quit did not stop its server within 15 s, so the manager stopped its processes. Then `local-ollama … unhealthy: not answering (error sending request)`, with "start Ollama on this Mac …". Exit 0. `agentic validate templates/samples/company-a` exited 0.
+- **Fixtures:** only names, context length and capabilities; nothing personal.
+- **Afterwards:** Ollama was restarted and answers again.
+- **Register:** DR-007 closed. A refused connection reads "error sending request", not "connection refused" (DR-222, for 2.8).
+
