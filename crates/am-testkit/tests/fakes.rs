@@ -297,7 +297,7 @@ fn secrets_set_get_and_delete_under_one_account() {
         .set("acct-test", SecretString::new(CANARY.to_string()))
         .unwrap();
     let got = store.get("acct-test").unwrap().expect("stored");
-    assert_eq!(got.expose(), CANARY);
+    assert_eq!(got.expose_secret(), CANARY);
     store.delete("acct-test").unwrap();
     assert!(store.get("acct-test").unwrap().is_none());
 }

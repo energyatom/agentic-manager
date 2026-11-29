@@ -135,7 +135,23 @@ fn cli_may_resolve(_item: &InboxItemRow) -> bool {
 /// exit codes. Everything about an item and every prompt goes to the
 /// terminal; `run <id> <status>` of a continued run to `out`; refusals to
 /// `err`.
+///
+/// Story 2.5, review round 1, I4 (AD-17): `out`, `err` and the terminal
+/// pass through the redaction layer, as `agentic accounts`'s do, so an
+/// item's payload or a step output is shown only redacted.
 pub async fn gate(
+    args: &[String],
+    mut ctx: GateContext,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let mut out = crate::logging::Redacting::new(out);
+    let mut err = crate::logging::Redacting::new(err);
+    ctx.terminal = Box::new(crate::logging::RedactingTerminal::new(ctx.terminal));
+    gate_redacted(args, ctx, &mut out, &mut err).await
+}
+
+async fn gate_redacted(
     args: &[String],
     mut ctx: GateContext,
     out: &mut dyn Write,
@@ -343,9 +359,10 @@ fn segmented(text: &str) -> (String, usize) {
 
 /// Model text as the terminal shows it ([`segmented`]), then the end of
 /// the output and, when any character was escaped, one line saying how
-/// many.
+/// many. Story 2.5, review round 1, I4 (AD-17): the text is redacted before
+/// it is cut into segments, so no secret is split across two of them.
 fn payload_block(text: &str) -> String {
-    let (mut out, hidden) = segmented(text);
+    let (mut out, hidden) = segmented(&am_domain::redaction::redact(text));
     out.push_str("  --- end of the output ---\n");
     if hidden > 0 {
         out.push_str(&format!(

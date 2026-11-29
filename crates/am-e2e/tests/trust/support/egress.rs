@@ -350,7 +350,7 @@ impl Transport for ScriptedTransport {
         if let Some(credential) = &hop.credential {
             headers.push((
                 credential.header_name().to_string(),
-                credential.header_value().expose().to_string(),
+                credential.header_value().expose_secret().to_string(),
             ));
         }
         let seen = SeenHop {
@@ -440,6 +440,10 @@ impl CountingKeychain {
 }
 
 impl SecretStore for CountingKeychain {
+    /// Story 2.5: presence is not a read, so it is not counted.
+    fn exists(&self, account: &str) -> Result<bool, SecretError> {
+        self.inner.exists(account)
+    }
     fn get(&self, account: &str) -> Result<Option<SecretString>, SecretError> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         self.inner.get(account)

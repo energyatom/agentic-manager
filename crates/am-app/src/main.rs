@@ -20,7 +20,8 @@
 //!   refused, 2 usage) and `agentic status [--project <folder>]` (the runs,
 //!   newest first, with their steps; reads only)
 //! - `agentic spike c3 --db PATH [--cron EXPR] [--tz ZONE]` (sleep/wake demo)
-//! - `agentic spike c7` (Keychain store, read, delete with a canary)
+//! - `agentic spike c7` (Keychain store, read, refused overwrite and delete
+//!   of a fresh canary, inside am-secrets: `am_secrets::self_test`)
 //! - `agentic spike local-context` (LM Studio's loaded context length)
 //!
 //! The spike's `c1` and `c4`, which read the Keychain entry
@@ -35,7 +36,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use am_app::spike;
-use am_domain::{Caller, HttpRequest, SecretString};
+use am_domain::{Caller, HttpRequest};
 
 struct Args(Vec<String>);
 
@@ -52,13 +53,30 @@ impl Args {
     }
 }
 
+/// Story 2.5, review round 1, I4 (AD-17): every line `main` prints itself
+/// passes through the redaction layer, as the `am_app::cli` commands' lines
+/// do: stdout.
+fn say(line: &str) {
+    println!("{}", am_domain::redaction::redact(line));
+}
+
+/// The same, to stderr.
+fn warn(line: &str) {
+    eprintln!("{}", am_domain::redaction::redact(line));
+}
+
 fn fail(msg: &str) -> ! {
-    eprintln!("agentic: {msg}");
+    warn(&format!("agentic: {msg}"));
     std::process::exit(1);
 }
 
 #[tokio::main]
 async fn main() {
+    // Story 2.5 (AD-17, owner Q3(a)): first, the redacting logger on stderr
+    // (its file opens once a project is open) and the panic hook, so no
+    // log line or panic message holds a registered secret or a key shape.
+    am_app::logging::install_stderr();
+    am_app::logging::install_panic_hook();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let args = Args(argv.clone());
     match argv.first().map(String::as_str) {
@@ -109,14 +127,14 @@ async fn main() {
             Some("c7") => c7(),
             Some("local-context") => local_context().await,
             _ => {
-                eprintln!("usage: agentic spike c3|c7|local-context");
+                warn("usage: agentic spike c3|c7|local-context");
                 std::process::exit(2);
             }
         },
-        Some("--version") => println!("agentic {}", env!("CARGO_PKG_VERSION")),
+        Some("--version") => say(&format!("agentic {}", env!("CARGO_PKG_VERSION"))),
         _ => {
-            eprintln!(
-                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic status | agentic gate [<item id>] | agentic spike c3|c7|local-context"
+            warn(
+                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic status | agentic gate [<item id>] | agentic spike c3|c7|local-context",
             );
             std::process::exit(2);
         }
@@ -133,7 +151,7 @@ fn owner_side() -> Result<am_app::cli::OwnerSide, i32> {
     let places = match am_app::runtime::Places::from_env() {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("agentic: {e}");
+            warn(&format!("agentic: {e}"));
             return Err(1);
         }
     };
@@ -231,7 +249,7 @@ fn status(args: &[String]) -> i32 {
             &mut std::io::stderr(),
         ),
         Err(e) => {
-            eprintln!("agentic: {e}");
+            warn(&format!("agentic: {e}"));
             1
         }
     }
@@ -251,13 +269,13 @@ const SERVE_USAGE: &str = "usage: agentic serve [--project <path> [--confirm-mov
 async fn serve(args: &Args) -> i32 {
     let project = args.value("--project");
     if args.flag("--project") && project.as_deref().is_none_or(|p| p.starts_with("--")) {
-        eprintln!("{SERVE_USAGE}");
-        eprintln!("agentic: --project needs the project folder");
+        warn(SERVE_USAGE);
+        warn("agentic: --project needs the project folder");
         return 2;
     }
     if project.is_none() && (args.flag("--confirm-move") || args.flag("--take-over")) {
-        eprintln!("{SERVE_USAGE}");
-        eprintln!("agentic: --confirm-move and --take-over need --project");
+        warn(SERVE_USAGE);
+        warn("agentic: --confirm-move and --take-over need --project");
         return 2;
     }
     // Installed before the project opens (see `stop_signal`).
@@ -267,14 +285,14 @@ async fn serve(args: &Args) -> i32 {
         Some(p) => match open(p, args) {
             Ok(o) => Some(o),
             Err(e) => {
-                eprintln!("agentic: cannot open the project {p}: {e}");
+                warn(&format!("agentic: cannot open the project {p}: {e}"));
                 return 1;
             }
         },
     };
     if let (Some(o), Some(p)) = (&opened, &project) {
         for line in &o.lines {
-            println!("agentic: project {p}: {line}");
+            say(&format!("agentic: project {p}: {line}"));
         }
     }
     // Owner-only at start (story 3.2, AD-13): the app data dir, its
@@ -283,14 +301,14 @@ async fn serve(args: &Args) -> i32 {
     let places = match am_app::runtime::Places::from_env() {
         Ok(places) => places,
         Err(e) => {
-            eprintln!("agentic: {e}");
+            warn(&format!("agentic: {e}"));
             return 1;
         }
     };
     if let Err(e) =
         am_app::serving::owner_only_at_start(&places, opened.as_ref().map(|o| &o.layout))
     {
-        eprintln!("agentic: {e}");
+        warn(&format!("agentic: {e}"));
         return 1;
     }
     let app_data = places.app_data.clone();
@@ -304,7 +322,7 @@ async fn serve(args: &Args) -> i32 {
     let (listener, port) = match am_server::bind(port).await {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("agentic: cannot bind 127.0.0.1: {e}");
+            warn(&format!("agentic: cannot bind 127.0.0.1: {e}"));
             return 1;
         }
     };
@@ -314,13 +332,13 @@ async fn serve(args: &Args) -> i32 {
     // `agentic accounts test`'s included, refuses every recorded port to
     // Accounts and MCP servers (AD-12).
     if let Err(e) = am_app::runtime::record_serving(&app_data, port) {
-        eprintln!("agentic: {e}");
+        warn(&format!("agentic: {e}"));
         return 1;
     }
     if let Some(o) = &opened
         && let Err(e) = am_app::runtime::record_serve_port(&o.layout, port)
     {
-        eprintln!("agentic: {e}");
+        warn(&format!("agentic: {e}"));
         am_app::runtime::clear_serving(&app_data);
         return 1;
     }
@@ -333,7 +351,9 @@ async fn serve(args: &Args) -> i32 {
                 Some(egress)
             }
             Err(e) => {
-                eprintln!("agentic: cannot read the project's network allow-lists: {e}");
+                warn(&format!(
+                    "agentic: cannot read the project's network allow-lists: {e}"
+                ));
                 am_app::runtime::clear_serve_port(&o.layout);
                 am_app::runtime::clear_serving(&app_data);
                 return 1;
@@ -362,7 +382,7 @@ async fn serve(args: &Args) -> i32 {
     let token_file = match am_app::serving::write_cli_token(&places, pid, &state.cli_token()) {
         Ok(path) => path,
         Err(e) => {
-            eprintln!("agentic: {e}");
+            warn(&format!("agentic: {e}"));
             if let Some(o) = &opened {
                 am_app::runtime::clear_serve_port(&o.layout);
             }
@@ -372,13 +392,16 @@ async fn serve(args: &Args) -> i32 {
     };
     // The URL without any code: the launch code goes only to the browser,
     // in the fragment, never to stdout (AD-13).
-    println!("agentic: serving on http://127.0.0.1:{port}");
-    println!(
+    say(&format!("agentic: serving on http://127.0.0.1:{port}"));
+    say(&format!(
         "agentic: the CLI token for this launch is in {} (owner-only; removed at exit)",
         token_file.display()
-    );
+    ));
     // The pairing code, on this terminal only.
-    let _ = am_server::print_pairing_code(&state, &mut std::io::stdout());
+    let _ = am_server::print_pairing_code(
+        &state,
+        &mut am_app::logging::Redacting::new(std::io::stdout()),
+    );
     // Enter prints a new one, read only when stdin is a terminal (review
     // P9): with stdin redirected (a service, `< /dev/null`, a test) nothing
     // reads it. The Enter key works with serve in the foreground. Off macOS
@@ -386,8 +409,8 @@ async fn serve(args: &Args) -> i32 {
     // and no Enter line there (story 3.19, review P2).
     let enter_for_codes = cfg!(target_os = "macos") && am_app::serving::stdin_reads_the_owner();
     if enter_for_codes {
-        println!(
-            "agentic: press Enter here for a new pairing code (with agentic serve in the foreground)"
+        say(
+            "agentic: press Enter here for a new pairing code (with agentic serve in the foreground)",
         );
     }
     if !args.flag("--no-browser") {
@@ -397,7 +420,7 @@ async fn serve(args: &Args) -> i32 {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = url;
-            eprintln!("agentic: opening a browser is not supported on this platform yet");
+            warn("agentic: opening a browser is not supported on this platform yet");
         }
     }
     if enter_for_codes {
@@ -417,7 +440,8 @@ async fn serve(args: &Args) -> i32 {
                 Box::new(am_app::serving::stdin_reads_the_owner),
                 Box::new(std::thread::sleep),
             );
-            let _ = am_server::pairing_terminal(&state, &mut input, &mut std::io::stdout());
+            let mut out = am_app::logging::Redacting::new(std::io::stdout());
+            let _ = am_server::pairing_terminal(&state, &mut input, &mut out);
         });
     }
     // Run status changes (also from `agentic run` in another process)
@@ -430,7 +454,7 @@ async fn serve(args: &Args) -> i32 {
     let code = match am_server::serve(listener, state, stop).await {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("agentic: {e}");
+            warn(&format!("agentic: {e}"));
             1
         }
     };
@@ -523,7 +547,7 @@ async fn spike_run(args: &Args) {
             .unwrap_or(500),
     );
     match spike::spike_run(&db, steps, delay, args.flag("--resume")).await {
-        Ok((run, status)) => println!("run {run} {status}"),
+        Ok((run, status)) => say(&format!("run {run} {status}")),
         Err(e) => fail(&e),
     }
 }
@@ -551,10 +575,10 @@ async fn c3(args: &Args) {
     let mut s = Scheduler::new(Arc::new(SystemClock), store.writer(), db.clone());
     s.add_trigger("lid-demo", &cron, &tz, CatchUp::Once)
         .unwrap_or_else(|e| fail(&e.to_string()));
-    println!(
+    say(&format!(
         "{} scheduler started: cron `{cron}` in {tz}; close the lid across a fire time, then open it.",
         jiff::Timestamp::now()
-    );
+    ));
     let token = tokio_util::sync::CancellationToken::new();
     let t2 = token.clone();
     tokio::spawn(async move {
@@ -563,7 +587,7 @@ async fn c3(args: &Args) {
     });
     let r = s
         .run(token, |fire, jump| {
-            println!(
+            say(&format!(
                 "{} FIRE trigger={} scheduled_for={} kind={}{}",
                 jiff::Timestamp::now(),
                 fire.trigger_id,
@@ -571,7 +595,7 @@ async fn c3(args: &Args) {
                 fire.kind.as_str(),
                 jump.map(|j| format!(" (wall clock jumped {}s: sleep/wake)", j.as_secs()))
                     .unwrap_or_default()
-            );
+            ));
         })
         .await;
     if let Err(e) = r {
@@ -583,35 +607,22 @@ async fn c3(args: &Args) {
 struct PrintAudit;
 impl am_domain::AuditSink for PrintAudit {
     fn record(&self, e: am_domain::AuditEvent) {
-        eprintln!("audit {} {} {} {:?}", e.action, e.target, e.outcome, e.args);
+        warn(&format!(
+            "audit {} {} {} {:?}",
+            e.action, e.target, e.outcome, e.args
+        ));
     }
 }
 
+/// The spike's criterion 7 through `am_secrets::self_test` (story 2.5,
+/// row 25): the round trip runs inside am-secrets, so this binary opens no
+/// Keychain value.
 fn c7() {
-    let store = am_secrets::KeychainStore::new();
-    use am_domain::SecretStore;
-    let account = format!("spike-canary-{}", std::process::id());
-    let canary = "am-canary-7f3c9a";
-    let steps = (|| -> Result<(), am_domain::SecretError> {
-        store.set(&account, SecretString::new(canary.into()))?;
-        let got = store.get(&account)?;
-        if got.as_ref().map(|s| s.expose()) != Some(canary) {
-            return Err(am_domain::SecretError::Store(
-                "read back a different value".into(),
-            ));
-        }
-        store.delete(&account)?;
-        if store.get(&account)?.is_some() {
-            return Err(am_domain::SecretError::Store(
-                "still present after delete".into(),
-            ));
-        }
-        Ok(())
-    })();
-    match steps {
-        Ok(()) => {
-            println!("C7: PASS (stored, read and deleted {account} under service agentic-manager)")
-        }
+    match am_secrets::self_test() {
+        Ok(()) => say(&format!(
+            "C7: PASS (stored, read, refused an overwrite of and deleted a fresh canary under service {})",
+            am_secrets::SERVICE
+        )),
         Err(e) => fail(&format!("C7: FAIL: {e}")),
     }
 }
@@ -640,5 +651,5 @@ async fn local_context() {
     let body = am_net::read_all(resp.body.as_ref())
         .await
         .unwrap_or_else(|e| fail(&e.to_string()));
-    println!("{}", String::from_utf8_lossy(&body));
+    say(&format!("{}", String::from_utf8_lossy(&body)));
 }

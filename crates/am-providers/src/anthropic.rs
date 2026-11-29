@@ -323,12 +323,13 @@ fn on_event(
             }
         }
         "message_stop" => return Ok(true),
+        // A stream's error event is provider error text: redacted where
+        // it enters (story 2.5, owner Q2(a)).
         "error" => {
             return Err(ProviderError::Protocol(
                 v["error"]["message"]
                     .as_str()
-                    .unwrap_or("provider error")
-                    .to_string(),
+                    .map_or("provider error".to_string(), am_domain::redaction::redact),
             ));
         }
         _ => {}

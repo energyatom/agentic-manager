@@ -108,6 +108,17 @@ supply-chain:
 install-hooks:
     git config core.hooksPath .githooks
 
+# Story 2.5 (owner Q5, AD-17): the canary leak scan over real folders, never
+# run by `check`. The value comes only through stdin, for example
+# `security find-generic-password -s agentic-manager -a anthropic -w | just
+# leak-scan --needle-stdin <folders...>`, or `just leak-scan --patterns-only
+# <folders...>` for key shapes alone. It only reads, and prints paths
+# (relative to ~), offsets and forms, never a value. Exit 0 clean, 1 on a
+# finding, 2 on bad usage.
+[positional-arguments]
+leak-scan *ARGS:
+    cargo run -q -p am-testkit --bin leak-scan -- "$@"
+
 # The spike's offline criteria tests (C1-C7).
 spike:
     cargo nextest run -p am-e2e spike

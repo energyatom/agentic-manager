@@ -184,11 +184,14 @@ impl Credential {
     }
 
     /// The header's value, built now: for a transport building its request.
+    /// Not registered apart from the key, which is (story 2.5, review round
+    /// 2, R1).
     pub fn header_value(&self) -> SecretString {
-        SecretString::new(match self.scheme {
-            AuthScheme::XApiKey => self.secret.expose().to_string(),
-            AuthScheme::Bearer => format!("Bearer {}", self.secret.expose()),
-        })
+        let prefix = match self.scheme {
+            AuthScheme::XApiKey => "",
+            AuthScheme::Bearer => "Bearer ",
+        };
+        SecretString::derived(prefix, &self.secret)
     }
 }
 
@@ -820,10 +823,13 @@ impl Inner {
                 }
                 let goes_to = current.endpoint();
                 if let Some(before) = before.filter(|s| Some(&s.endpoint) == goes_to.as_ref()) {
+                    // A Keychain refusal (Deny, a locked Keychain, a store
+                    // failure) is its own worded error, never a network one:
+                    // nothing was sent (story 2.5, matrix row 9).
                     let secret = self
                         .secrets
                         .get(&auth.account_id)
-                        .map_err(|e| EgressError::Network(e.to_string()))?
+                        .map_err(|e| EgressError::keychain(&auth.account_id, &e.to_string()))?
                         .ok_or_else(|| EgressError::MissingSecret(auth.account_id.clone()))?;
                     if self.directory.account_stamp(&auth.account_id).as_ref() == Some(&before) {
                         credential = Some(Credential {
@@ -1106,11 +1112,10 @@ impl Transport for ReqwestTransport {
             if let Some(credential) = &hop.credential {
                 // Built here, from the `SecretString`, and marked sensitive
                 // (hidden from Debug, kept out of HPACK tables).
-                let mut value =
-                    reqwest::header::HeaderValue::from_str(credential.header_value().expose())
-                        .map_err(|_| {
-                            EgressError::Network("the key is not a valid header value".into())
-                        })?;
+                let mut value = reqwest::header::HeaderValue::from_str(
+                    credential.header_value().expose_secret(),
+                )
+                .map_err(|_| EgressError::Network("the key is not a valid header value".into()))?;
                 value.set_sensitive(true);
                 builder = builder.header(credential.header_name(), value);
             }
@@ -1256,6 +1261,9 @@ mod tests {
 
     struct NoSecrets;
     impl SecretStore for NoSecrets {
+        fn exists(&self, _: &str) -> Result<bool, am_domain::SecretError> {
+            Ok(false)
+        }
         fn get(&self, _: &str) -> Result<Option<am_domain::SecretString>, am_domain::SecretError> {
             Ok(None)
         }

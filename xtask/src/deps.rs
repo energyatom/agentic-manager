@@ -233,6 +233,322 @@ const FENCE_EXITS: [&str; 2] = ["content", "into_content"];
 const SQLITE: &str = "rusqlite";
 const SQLITE_HOME: &str = "am-store";
 
+/// Story 2.5 (AD-17, matrix row 23): the shipped files that may open a
+/// `SecretString` by name, AD-17's components as built today: am-net's
+/// request building, the am-secrets stores, and the Account commands (the
+/// typed key's trim, *Add*'s stored-key check, the masked last four).
+/// Later stories add theirs when they build AD-17's other components (the
+/// am-store key module, 9.10; am-services, AD-45; am-server's two
+/// handlers, 5.5). Tests (`crates/*/tests/`) are not shipped.
+pub const EXPOSE_SITES: [&str; 4] = [
+    "crates/am-net/src/lib.rs",
+    "crates/am-secrets/src/lib.rs",
+    "crates/am-app/src/accounts.rs",
+    "crates/am-app/src/accounts/change.rs",
+];
+
+/// am-testkit's sources (its fakes, the leak scanner and its command): test
+/// tooling, in no `agentic` binary.
+const EXPOSE_TOOLING: &str = "crates/am-testkit/src/";
+
+/// The one file that defines the accessor, where its `fn` is not a call.
+const EXPOSE_HOME: &str = "crates/am-domain/src/secrets.rs";
+
+/// `SecretString`'s accessor (renamed from `expose` so a text scan tells it
+/// from AD-13's `CliToken::expose` and `PairingCode::expose`).
+const EXPOSE: &str = "expose_secret";
+
+/// Story 2.5 (AD-17): `expose_secret` named in shipped code outside
+/// [`EXPOSE_SITES`] and am-testkit, in any form (a call, a function value,
+/// a call split over lines), but its definition.
+fn expose_findings(name: &str, code: &str) -> Vec<String> {
+    if EXPOSE_SITES.contains(&name) || name.starts_with(EXPOSE_TOOLING) {
+        return Vec::new();
+    }
+    token_offsets(code, EXPOSE)
+        .into_iter()
+        .filter(|at| {
+            let before = code[..*at].trim_end();
+            let defines = before.ends_with("fn")
+                && !before[..before.len() - 2]
+                    .chars()
+                    .next_back()
+                    .is_some_and(is_word);
+            !(name == EXPOSE_HOME && defines)
+        })
+        .map(|at| {
+            format!(
+                "{name}:{}: names {EXPOSE}, which opens a SecretString's value; AD-17 opens an Account key only in am-net request building, the am-secrets stores and the Account commands, so shipped code names it only in {} and am-testkit (story 2.5)",
+                line_at(code, at),
+                EXPOSE_SITES.join(", ")
+            )
+        })
+        .collect()
+}
+
+/// Story 2.5, review round 1, I3 (AD-17): the redaction layer's helpers
+/// stay inside am-domain. `settled` and `secret_spans` would tell how much
+/// of a registered value a text matches (a prefix oracle); `key_spans`
+/// matches key shapes only (manager decision, 2026-11-26: it stays public
+/// for am-testkit's leak scanner, and nowhere else).
+const REDACTION_HOME: &str = "crates/am-domain/src/";
+
+/// `settled` (a common word) is the helper only as the redaction module's
+/// item: after `redaction::`, or named in a `use` of that module.
+fn redaction_findings(name: &str, code: &str) -> Vec<String> {
+    if name.starts_with(REDACTION_HOME) {
+        return Vec::new();
+    }
+    let mut found: Vec<(usize, &str)> = Vec::new();
+    for helper in ["secret_spans", "key_spans"] {
+        if helper == "key_spans" && name.starts_with(EXPOSE_TOOLING) {
+            continue;
+        }
+        found.extend(
+            token_offsets(code, helper)
+                .into_iter()
+                .map(|at| (at, helper)),
+        );
+    }
+    for at in token_offsets(code, "settled") {
+        let before = code[..at].trim_end();
+        let by_path = before
+            .strip_suffix("::")
+            .is_some_and(|b| b.trim_end().ends_with("redaction"));
+        let statement = &code[code[..at].rfind(';').map_or(0, |n| n + 1)..at];
+        let in_use = token_offsets(statement, "use")
+            .first()
+            .is_some_and(|u| !token_offsets(&statement[*u..], "redaction").is_empty());
+        if by_path || in_use {
+            found.push((at, "settled"));
+        }
+    }
+    found.sort_unstable();
+    found
+        .into_iter()
+        .map(|(at, helper)| {
+            format!(
+                "{name}:{}: names {helper}, the redaction layer's own helper; it stays inside am-domain (key_spans also in am-testkit's leak scanner), and other crates use redact, holds_secret and StreamRedactor (story 2.5, review round 1, I3; AD-17)",
+                line_at(code, at)
+            )
+        })
+        .collect()
+}
+
+/// Story 2.5, review round 2, R1 (AD-17): the redaction layer's public
+/// checks answer whether a text holds a piece of a registered secret, so,
+/// like `expose_secret`, they are named only where a sink or a check calls
+/// them today (the tester's grep of 2026-11-26, recorded in the plan), and
+/// in their definitions. A site is allowed by its file.
+pub const REDACTION_CHECK_SITES: [&str; 12] = [
+    "crates/am-domain/src/redaction.rs",
+    "crates/am-config/src/lib.rs",
+    "crates/am-config/src/checks.rs",
+    "crates/am-app/src/logging.rs",
+    "crates/am-app/src/main.rs",
+    "crates/am-app/src/gate.rs",
+    "crates/am-app/src/key_use.rs",
+    "crates/am-app/src/accounts/change.rs",
+    "crates/am-providers/src/common.rs",
+    "crates/am-providers/src/anthropic.rs",
+    "crates/am-providers/src/openai_compat.rs",
+    "crates/am-store/src/audit.rs",
+];
+
+/// The redaction layer's public checks: `am_domain::redaction`'s `redact`,
+/// `holds_secret` and `StreamRedactor`, and `am_config::looks_like_a_secret`.
+const REDACTION_CHECKS: [&str; 5] = [
+    "redact",
+    "holds_secret",
+    "holds_secret_whole",
+    "StreamRedactor",
+    "looks_like_a_secret",
+];
+
+/// Review round 3, S1: the CLI's redacting writer and terminal read back
+/// their own redacted output, so each is named only in the files that use
+/// it today (the tester's grep of 2026-11-26, recorded in the plan).
+const WRITER_SITES: [(&str, &[&str]); 2] = [
+    (
+        "Redacting",
+        &[
+            "crates/am-app/src/logging.rs",
+            "crates/am-app/src/accounts.rs",
+            "crates/am-app/src/cli.rs",
+            "crates/am-app/src/gate.rs",
+            "crates/am-app/src/run.rs",
+            "crates/am-app/src/main.rs",
+        ],
+    ),
+    (
+        "RedactingTerminal",
+        &[
+            "crates/am-app/src/logging.rs",
+            "crates/am-app/src/accounts.rs",
+            "crates/am-app/src/gate.rs",
+        ],
+    ),
+];
+
+/// am-domain's crate root, where a plain `pub use` of the module's items
+/// (under their own names, so every caller still names them) is part of
+/// the definition's path.
+const DOMAIN_ROOT: &str = "crates/am-domain/src/lib.rs";
+
+/// Review rounds 2 and 3 (R1, S1): a check, or the CLI's redacting writer
+/// or terminal, named in shipped code outside its files, in any form (a
+/// call, an import, a call through the module, a function value); and, in
+/// every file, the allowed ones included, an `as` alias or a `pub use`
+/// re-export of one, which would let other code call it under a name the
+/// rule does not see (as 3.4's `resolve_findings` treats the Inbox
+/// resolve). am-domain's own plain re-export keeps the name and is not one.
+fn redaction_check_findings(name: &str, code: &str) -> Vec<String> {
+    let mut found: std::collections::BTreeMap<usize, String> = std::collections::BTreeMap::new();
+    let line = |at: usize| line_at(code, at);
+    let reexports = pub_use_spans(code);
+    let own_reexport =
+        |at: usize| name == DOMAIN_ROOT && reexports.iter().any(|(s, e)| *s <= at && at < *e);
+    if !REDACTION_CHECK_SITES.contains(&name) {
+        for check in REDACTION_CHECKS {
+            for at in token_offsets(code, check)
+                .into_iter()
+                .filter(|at| !own_reexport(*at))
+            {
+                found.insert(at, format!(
+                    "{name}:{}: names {check}, one of the redaction layer's checks; each answers whether a text holds a piece of a registered secret, so shipped code names them only in the sink and check files that xtask/src/deps.rs lists as REDACTION_CHECK_SITES, and in their definitions (story 2.5, review round 2, R1; AD-17)",
+                    line(at)
+                ));
+            }
+        }
+    }
+    for (writer, files) in WRITER_SITES {
+        if files.contains(&name) {
+            continue;
+        }
+        for at in token_offsets(code, writer) {
+            found.insert(at, format!(
+                "{name}:{}: names {writer}, the CLI's redacting writer or terminal; a caller could read its own redacted output back and test guesses, so shipped code names it only in the files that xtask/src/deps.rs lists as WRITER_SITES (story 2.5, review round 3, S1; AD-17)",
+                line(at)
+            ));
+        }
+    }
+    let names = REDACTION_CHECKS
+        .iter()
+        .copied()
+        .chain(WRITER_SITES.iter().map(|(writer, _)| *writer));
+    for checked in names {
+        for at in token_offsets(code, checked) {
+            let after = code[at + checked.len()..].trim_start();
+            let aliased = after
+                .strip_prefix("as")
+                .is_some_and(|rest| !rest.chars().next().is_some_and(is_word));
+            let in_pub_use = reexports.iter().any(|(s, e)| *s <= at && at < *e);
+            let own_root = name == DOMAIN_ROOT && !aliased;
+            if aliased || (in_pub_use && !own_root) {
+                found.insert(at, format!(
+                    "{name}:{}: {} {checked}, so other code could call it under a name the call-site rule does not see; no file, an allowed one included, aliases or re-exports the redaction layer's checks, writer or terminal (story 2.5, review round 3, S1; AD-17)",
+                    line(at),
+                    if aliased { "aliases" } else { "re-exports" }
+                ));
+            }
+        }
+    }
+    // Review round 4, T2: a `type`, `const` or `static` item that names a
+    // checked item renames it as well (`type Sink<W> = Redacting<W>;`,
+    // `const SCRUB: fn(&str) -> String = redact;`), in every file.
+    for keyword in ["type", "const", "static"] {
+        for at in token_offsets(code, keyword) {
+            if !renames(code, at, keyword) {
+                continue;
+            }
+            let item = &code[at..item_end(code, at)];
+            let named = REDACTION_CHECKS
+                .iter()
+                .copied()
+                .chain(WRITER_SITES.iter().map(|(writer, _)| *writer))
+                .find(|checked| !token_offsets(item, checked).is_empty());
+            if let Some(checked) = named {
+                let at_name = at + token_offsets(item, checked)[0];
+                found.insert(at_name, format!(
+                    "{name}:{}: a `{keyword}` item names {checked}, so other code could call it under another name the call-site rule does not see; no file, an allowed one included, renames the redaction layer's checks, writer or terminal (story 2.5, review round 4, T2; AD-17)",
+                    line(at_name)
+                ));
+            }
+        }
+    }
+    found.into_values().collect()
+}
+
+/// Whether the `keyword` token at `at` starts an item that can rename (a
+/// `type`, `const` or `static` item): not the `'static` lifetime, not a
+/// `const fn` (the whole token `fn` after it), not a const generic
+/// parameter (`<const N` or `, const N`) and not a `*const` pointer (review
+/// round 5, U2).
+fn renames(code: &str, at: usize, keyword: &str) -> bool {
+    let before = code[..at].trim_end();
+    if code[..at].ends_with('\'') {
+        return false;
+    }
+    if keyword != "const" {
+        return true;
+    }
+    let after = code[at + keyword.len()..].trim_start();
+    let fn_follows = after
+        .strip_prefix("fn")
+        .is_some_and(|rest| !rest.chars().next().is_some_and(is_word));
+    !(fn_follows || before.ends_with('<') || before.ends_with(',') || before.ends_with('*'))
+}
+
+/// Where the item that starts at `at` ends: its first `;` outside all
+/// brackets (review round 5, U2), or the end of `code`.
+fn item_end(code: &str, at: usize) -> usize {
+    let mut depth = 0usize;
+    for (i, c) in code[at..].char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ';' if depth == 0 => return at + i,
+            _ => {}
+        }
+    }
+    code.len()
+}
+
+/// The one shipped file that builds a `SecretString` with `derived`:
+/// am-net's request building (`Credential::header_value`).
+const DERIVED_SITE: &str = "crates/am-net/src/lib.rs";
+
+/// Review round 3, S2 (AD-17): `SecretString::derived` (a value not
+/// registered apart from its key) named by path (`::derived`, through an
+/// alias of `SecretString` or as a function value) anywhere but am-net's
+/// request building; its definition is not a path, and another item named
+/// `derived` (a local) is not `SecretString`'s.
+///
+/// Review round 4, T3: a bare `derived` token too (a macro argument such as
+/// `mk!(derived)`), outside the definition's file and the files whose own
+/// locals are named `derived` (am-config's migrations).
+const DERIVED_LOCALS: [&str; 2] = [
+    "crates/am-domain/src/secrets.rs",
+    "crates/am-config/src/migrate.rs",
+];
+
+fn derived_findings(name: &str, code: &str) -> Vec<String> {
+    if name == DERIVED_SITE {
+        return Vec::new();
+    }
+    let locals_allowed = DERIVED_LOCALS.contains(&name);
+    token_offsets(code, "derived")
+        .into_iter()
+        .filter(|at| !locals_allowed || code[..*at].trim_end().ends_with("::"))
+        .map(|at| {
+            format!(
+                "{name}:{}: names SecretString::derived, which wraps a value the redaction layer does not register apart from its key; only am-net's request building builds one (story 2.5, review round 3, S2; AD-17)",
+                line_at(code, at)
+            )
+        })
+        .collect()
+}
+
 /// Every finding of the call-site rules on the shipped source under
 /// `root`.
 fn call_site_findings(root: &Path) -> Vec<String> {
@@ -294,6 +610,10 @@ fn call_site_findings(root: &Path) -> Vec<String> {
         findings.extend(port_findings(&source.name, &code));
         findings.extend(record_findings(&source.name, &code));
         findings.extend(read_path_findings(&source.name, &code, &source.text));
+        findings.extend(expose_findings(&source.name, &code));
+        findings.extend(redaction_findings(&source.name, &code));
+        findings.extend(redaction_check_findings(&source.name, &code));
+        findings.extend(derived_findings(&source.name, &code));
     }
     findings
 }
@@ -982,7 +1302,7 @@ pub fn run(metadata: Option<&Path>, root: &Path) -> Result<String, Failure> {
     let calls = call_site_findings(root);
     match check(&doc) {
         Ok(summary) if calls.is_empty() => Ok(format!(
-            "{summary}; only am-engine builds a TrustedInput, and Instruction::authored is called only at its listed sites (AD-10); only the two command handlers name the Inbox resolve and HumanActor outside am-domain and am-store (AD-15); only ToolGate calls the row-writer port and builds an engine result, only the engine's port implementation names the store's row command, and outside am-store only the engine's row_inputs module reads a row, through one row_snapshot call in read_rows, for the engine's driver's inputs_of alone (AD-10, AD-21, AD-43)"
+            "{summary}; only am-engine builds a TrustedInput, and Instruction::authored is called only at its listed sites (AD-10); only the two command handlers name the Inbox resolve and HumanActor outside am-domain and am-store (AD-15); only ToolGate calls the row-writer port and builds an engine result, only the engine's port implementation names the store's row command, and outside am-store only the engine's row_inputs module reads a row, through one row_snapshot call in read_rows, for the engine's driver's inputs_of alone (AD-10, AD-21, AD-43); SecretString::expose_secret is named only in AD-17's files, the redaction layer's helpers only in am-domain, its checks only in their sink and check files, its writer and terminal only where they are used, with no alias or re-export, and SecretString::derived only in am-net (AD-17)"
         )),
         Ok(_) => Err(Failure::Findings(calls)),
         Err(Failure::Findings(mut findings)) => {

@@ -1176,3 +1176,197 @@ fn an_undo_or_restore_that_adds_or_removes_a_secret_ref_is_refused() {
         assert_eq!(restored.kind, HistoryKind::Restore, "{id}");
     }
 }
+
+/// Story 2.5, matrix row 18 (owner Q1, AD-17): the config writer's secret
+/// check refuses a value the redaction registry holds (here `KEY_C`, a key
+/// with no known shape, registered as an Account key read in this process
+/// would be), as it refuses a key-shaped one: a seat edit and a user
+/// Accounts file write (the key also given as `--name`) whose new bytes
+/// hold it are refused as a secret-looking value, without naming it, and
+/// nothing is written or recorded. The same value before it is registered,
+/// and a registered value under 8 characters, are written: the refusal is
+/// the registration's. Canary values only. Written first (tester,
+/// 2026-11-25): red because `am_domain::redaction::register` does not
+/// exist, and the writer writes the value today.
+#[test]
+fn the_writer_refuses_bytes_holding_a_registered_secret() {
+    const KEY_C: &str = "c25plainC-7f3a9e1b2c4d5e6f708192a3b4c5d6e7";
+    const LATER: &str = "c25plainL-0d1c2b3a49586776a5b4c3d2e1f00f1e";
+    const SHORT: &str = "c25shrt";
+
+    // A seat file.
+    let dir = copy_of("valid");
+    let root = dir.path();
+    let (w, history) = writer(root);
+    w.apply(
+        reviewer(),
+        edit(SEAT, vec![set(&["description"], json!(LATER))]),
+    )
+    .expect("an unregistered value with no known shape is written");
+    am_domain::redaction::register(SHORT);
+    w.apply(
+        reviewer(),
+        edit(SEAT, vec![set(&["description"], json!(SHORT))]),
+    )
+    .expect("a value under 8 characters is never registered");
+
+    am_domain::redaction::register(KEY_C);
+    let before = read(root, SEAT);
+    let entries = history.entries(None).unwrap().len();
+    let err = w
+        .apply(
+            reviewer(),
+            edit(
+                SEAT,
+                vec![set(&["description"], json!(format!("Uses {KEY_C} here.")))],
+            ),
+        )
+        .unwrap_err();
+    let words = err.to_string();
+    assert!(words.contains("secret-looking"), "{words}");
+    assert!(!words.contains(KEY_C), "{words}");
+    assert_eq!(read(root, SEAT), before, "nothing written");
+    assert_eq!(history.entries(None).unwrap().len(), entries);
+    assert!(history.pending_intents().unwrap().is_empty());
+
+    // The user Accounts file: the key also given as the Account's name.
+    let app_data = tempfile::tempdir().unwrap();
+    let history = Arc::new(InMemoryConfigHistory::default());
+    let w = ConfigWriter::for_user_accounts(app_data.path(), history.clone()).unwrap();
+    let file = am_config::USER_ACCOUNTS_FILE;
+    let err = w
+        .create(
+            reviewer(),
+            am_config::ConfigCreate {
+                file: file.into(),
+                bytes: format!(
+                    "schema_version: 2\naccounts:\n  - id: compat-canary\n    provider: openai-compatible\n    name: {KEY_C}\n    base_url: https://models.example/v1\n    secret_ref: compat-canary\n"
+                )
+                .into_bytes(),
+                audit: Vec::new(),
+            },
+        )
+        .unwrap_err();
+    let words = err.to_string();
+    assert!(words.contains("secret-looking"), "{words}");
+    assert!(!words.contains(KEY_C), "{words}");
+    assert!(!app_data.path().join(file).exists(), "nothing written");
+    assert!(history.entries(None).unwrap().is_empty());
+    assert!(history.pending_intents().unwrap().is_empty());
+}
+
+/// Story 2.5, review round 1, N4 (manager's triage, 2026-11-26): a value
+/// under 16 characters is never registered, so a dummy key such as
+/// `lm-studio` (a local server's placeholder), made into a `SecretString`
+/// or registered, is not refused by the writer's secret check when a seat
+/// file holds it (round 1 registered from 8 characters, and the check then
+/// refused any text holding one). A 16-character value still is. Written
+/// first (tester, 2026-11-26).
+#[test]
+fn a_short_registered_value_is_not_refused_by_the_secret_check() {
+    const SIXTEEN: &str = "c25sixteen-01234";
+    let _dummy = am_domain::SecretString::new("lm-studio".to_string());
+    am_domain::redaction::register("lm-studio");
+    am_domain::redaction::register(SIXTEEN);
+
+    let dir = copy_of("valid");
+    let root = dir.path();
+    let (w, _history) = writer(root);
+    w.apply(
+        reviewer(),
+        edit(
+            SEAT,
+            vec![set(
+                &["description"],
+                json!("Runs on the lm-studio server."),
+            )],
+        ),
+    )
+    .expect("a value under 16 characters is never registered, so never refused");
+    let text = String::from_utf8(read(root, SEAT)).unwrap();
+    assert!(text.contains("Runs on the lm-studio server."), "{text}");
+
+    let err = w
+        .apply(
+            reviewer(),
+            edit(
+                SEAT,
+                vec![set(&["description"], json!(format!("Uses {SIXTEEN}.")))],
+            ),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("secret-looking"), "{err}");
+}
+
+/// Story 2.5, review round 3, S1 (manager's triage, 2026-11-26; matrix row
+/// 18): the config check matches a whole registered value only, never a
+/// 16-byte piece of one, so loading or writing config is no piece oracle.
+/// Through `am_config::load_with` (the writer's own pre-write load) and
+/// through the writer: a seat whose description holds the whole registered
+/// value is a secret-looking error and is refused; one that holds a 16- or
+/// 30-byte piece of it is neither. Written first (tester, 2026-11-26): red
+/// because the check finds 16-byte pieces.
+#[test]
+fn the_config_check_flags_a_whole_registered_value_never_a_piece() {
+    const KEY: &str = "c25pieceK-7f3a9e1b2c4d5e6f708192a3b4c5d6e7";
+    am_domain::redaction::register(KEY);
+    let dir = copy_of("valid");
+    let root = dir.path();
+    let seat = String::from_utf8(read(root, SEAT)).unwrap();
+    let with = |description: &str| -> String {
+        let at = seat
+            .find("description: ")
+            .expect("the seat has a description");
+        let end = at + seat[at..].find('\n').unwrap();
+        format!("{}description: {description}{}", &seat[..at], &seat[end..])
+    };
+    let secret_findings = |description: &str| -> Vec<String> {
+        let overrides = [(SEAT.to_string(), with(description).into_bytes())]
+            .into_iter()
+            .collect();
+        am_config::load_with(root, overrides)
+            .unwrap()
+            .findings
+            .iter()
+            .filter(|f| f.file == SEAT && f.message.contains("secret-looking"))
+            .map(|f| f.message.clone())
+            .collect()
+    };
+
+    assert!(
+        !secret_findings(&format!("Uses {KEY} here.")).is_empty(),
+        "the whole registered value is a secret-looking value"
+    );
+    for piece in [&KEY[..16], &KEY[3..19], &KEY[KEY.len() - 30..]] {
+        assert_eq!(
+            secret_findings(&format!("Mentions {piece} only.")),
+            Vec::<String>::new(),
+            "a {}-byte piece is not a finding",
+            piece.len()
+        );
+    }
+
+    let (w, _history) = writer(root);
+    w.apply(
+        reviewer(),
+        edit(
+            SEAT,
+            vec![set(
+                &["description"],
+                json!(format!("Mentions {} only.", &KEY[..20])),
+            )],
+        ),
+    )
+    .expect("a piece of a registered value is written");
+    let err = w
+        .apply(
+            reviewer(),
+            edit(
+                SEAT,
+                vec![set(&["description"], json!(format!("Uses {KEY} here.")))],
+            ),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("secret-looking"), "{err}");
+    assert!(!err.to_string().contains(KEY), "{err}");
+}

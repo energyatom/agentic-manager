@@ -16,7 +16,8 @@
 //! and its per-launch CLI token file. Story 3.4 adds `agentic gate`
 //! ([`gate`]): the owner decides open Inbox items on a terminal. Story 3.7
 //! prices a run's steps from its pinned snapshot (`prices`) and adds spend
-//! to `agentic status` (`spend`).
+//! to `agentic status` (`spend`). Story 2.5 adds [`logging`]: the
+//! redacting log sink, the panic hook and the CLI's redacting writers.
 #![forbid(unsafe_code)]
 
 // The composition root depends on every adapter (Design Paradigm table); the
@@ -34,6 +35,7 @@ pub mod egress;
 pub mod gate;
 pub mod identity;
 pub mod key_use;
+pub mod logging;
 mod prices;
 pub mod run;
 pub mod runtime;

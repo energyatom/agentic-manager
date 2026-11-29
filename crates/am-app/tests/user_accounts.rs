@@ -181,13 +181,19 @@ impl Ran {
     }
 }
 
-/// A secret store that counts its reads.
+/// A secret store that counts its reads (and, story 2.5, its presence
+/// checks apart: `exists` never reads a value).
 struct CountingStore {
     inner: Arc<FakeSecretStore>,
     gets: AtomicUsize,
+    presence: AtomicUsize,
 }
 
 impl SecretStore for CountingStore {
+    fn exists(&self, account: &str) -> Result<bool, am_domain::SecretError> {
+        self.presence.fetch_add(1, Ordering::SeqCst);
+        self.inner.exists(account)
+    }
     fn get(
         &self,
         account: &str,
@@ -236,7 +242,7 @@ impl Kit {
         self.secrets
             .get(account)
             .unwrap()
-            .map(|s| s.expose().to_string())
+            .map(|s| s.expose_secret().to_string())
     }
 
     async fn run(&self, env: &Env, args: &[&str]) -> Ran {
@@ -290,8 +296,14 @@ async fn add(
 }
 
 /// A `test` with a counting Keychain holding `key` for `id`; returns what
-/// was printed and how many Keychain reads it made.
-async fn test_counting(env: &Env, id: &str, key: &str, args: &[&str]) -> (Ran, usize, usize) {
+/// was printed, how many Keychain reads it made, how many requests it sent
+/// and (story 2.5) how many presence checks (`exists`) it made.
+async fn test_counting(
+    env: &Env,
+    id: &str,
+    key: &str,
+    args: &[&str],
+) -> (Ran, usize, usize, usize) {
     let kit = Kit::new(FakeTerminal::piped());
     kit.secrets
         .set(id, am_domain::SecretString::new(key.to_string()))
@@ -303,12 +315,14 @@ async fn test_counting(env: &Env, id: &str, key: &str, args: &[&str]) -> (Ran, u
     let counting = Arc::new(CountingStore {
         inner: kit.secrets.clone(),
         gets: AtomicUsize::new(0),
+        presence: AtomicUsize::new(0),
     });
     let mut argv = vec!["test", id];
     argv.extend(args);
     let ran = kit.run_with(env, &argv, counting.clone()).await;
     let gets = counting.gets.load(Ordering::SeqCst);
-    (ran, gets, kit.egress.requests().len())
+    let presence = counting.presence.load(Ordering::SeqCst);
+    (ran, gets, kit.egress.requests().len(), presence)
 }
 
 fn audit_lines(audit: &str, kind: &str) -> Vec<String> {
@@ -394,7 +408,7 @@ async fn one_account_serves_every_project_on_this_mac() {
         keychain
             .get("anthropic")
             .unwrap()
-            .map(|s| s.expose().to_string()),
+            .map(|s| s.expose_secret().to_string()),
         Some(CANARY.to_string()),
         "one entry, unchanged"
     );
@@ -491,7 +505,7 @@ async fn loose_permissions_are_refused_naming_the_path_and_the_chmod() {
         set_mode(&path, loose);
         let history = env.history().len();
 
-        let (ran, gets, sent) = test_counting(&env, "cloud", CANARY, &[]).await;
+        let (ran, gets, sent, _) = test_counting(&env, "cloud", CANARY, &[]).await;
         assert_ne!(ran.code, 0, "{}: {}", path.display(), ran.all());
         assert!(ran.all().contains(&fix), "{fix}: {}", ran.all());
         assert_eq!((gets, sent), (0, 0), "no key read, nothing sent");
@@ -510,7 +524,7 @@ async fn loose_permissions_are_refused_naming_the_path_and_the_chmod() {
         set_mode(&path, if path == dir { 0o700 } else { 0o600 });
         assert_eq!(env.history().len(), history, "nothing written");
     }
-    let (ran, _, sent) = test_counting(&env, "cloud", CANARY, &[]).await;
+    let (ran, _, sent, _) = test_counting(&env, "cloud", CANARY, &[]).await;
     assert_eq!(ran.code, 0, "owner-only again: {}", ran.all());
     assert_eq!(sent, 1);
 }
@@ -527,7 +541,7 @@ async fn a_project_store_at_user_db_is_refused() {
     set_mode(&env.places.user.user_db(), 0o600);
     let before = std::fs::read(env.places.user.user_db()).unwrap();
 
-    let (ran, gets, sent) = test_counting(&env, "cloud", CANARY, &[]).await;
+    let (ran, gets, sent, _) = test_counting(&env, "cloud", CANARY, &[]).await;
     assert_ne!(ran.code, 0, "{}", ran.all());
     assert!(
         ran.all().contains("project"),
@@ -565,7 +579,7 @@ async fn any_hand_edit_of_the_user_file_refuses_every_key_path() {
     let edited = format!("{written}\n");
     std::fs::write(env.accounts_path(), &edited).unwrap();
 
-    let (ran, gets, sent) = test_counting(&env, "cloud", CANARY, &[]).await;
+    let (ran, gets, sent, _) = test_counting(&env, "cloud", CANARY, &[]).await;
     assert_ne!(ran.code, 0, "{}", ran.all());
     assert!(
         ran.all().contains(USER_FILE),
@@ -591,7 +605,7 @@ async fn any_hand_edit_of_the_user_file_refuses_every_key_path() {
     }
 
     std::fs::write(env.accounts_path(), &written).unwrap();
-    let (ran, _, sent) = test_counting(&env, "cloud", CANARY, &[]).await;
+    let (ran, _, sent, _) = test_counting(&env, "cloud", CANARY, &[]).await;
     assert_eq!(ran.code, 0, "the bytes are back: {}", ran.all());
     assert_eq!(sent, 1);
     let directory = am_app::egress::ProjectDirectory::open(&project, &env.places).unwrap();
@@ -642,7 +656,8 @@ async fn a_file_that_disagrees_with_the_confirmation_record_is_refused() {
     }
     assert_eq!(env.history().len(), 2);
 
-    let (ran, gets, sent) = test_counting(&env, "router", ROUTER_CANARY, &["--model", "m"]).await;
+    let (ran, gets, sent, _) =
+        test_counting(&env, "router", ROUTER_CANARY, &["--model", "m"]).await;
     assert_ne!(ran.code, 0, "{}", ran.all());
     assert!(
         ran.all().contains("openrouter.example"),
@@ -691,7 +706,7 @@ async fn a_removed_account_is_recorded_and_then_refused() {
     );
     assert!(!env.audit().contains(OA_CANARY));
 
-    let (ran, gets, sent) = test_counting(&env, "openai", OA_CANARY, &["--model", "m"]).await;
+    let (ran, gets, sent, _) = test_counting(&env, "openai", OA_CANARY, &["--model", "m"]).await;
     assert_ne!(ran.code, 0, "{}", ran.all());
     assert!(ran.all().contains("openai"), "{}", ran.all());
     assert_eq!((gets, sent), (0, 0));
@@ -780,7 +795,7 @@ async fn a_project_with_an_owner_child_refuses_add_and_remove_but_not_test() {
     }
     assert_eq!(env.history().len(), 1);
 
-    let (ran, _, sent) = test_counting(&env, "cloud", CANARY, &[]).await;
+    let (ran, _, sent, _) = test_counting(&env, "cloud", CANARY, &[]).await;
     assert_eq!(ran.code, 0, "test still runs: {}", ran.all());
     assert_eq!(sent, 1);
 }
@@ -996,11 +1011,14 @@ async fn a_test_during_a_write_waits_for_it_and_passes() {
     });
     renamed_rx.recv().unwrap();
 
-    let (ran, gets, sent) = test_counting(&env, "cloud", CANARY, &[]).await;
+    let (ran, gets, sent, presence) = test_counting(&env, "cloud", CANARY, &[]).await;
     writing.join().unwrap();
     assert_eq!(ran.code, 0, "waits, then passes: {}", ran.all());
     assert_eq!(sent, 1);
-    assert!(gets >= 1);
+    // Story 2.5 (AD-17, DR-087): the command asks presence with `exists`;
+    // the fake egress here reads no key, so nothing reads one.
+    assert!(presence >= 1);
+    assert_eq!(gets, 0);
     let history = env.history();
     assert_eq!(history.len(), 2, "the write's entry committed");
     assert_eq!(
@@ -1264,38 +1282,73 @@ fn the_app_data_dir_is_not_inside_the_runtime_base() {
 
 // ------------------------------------------- re-check after the key read
 
-/// A Keychain whose first read commits a change of the Account (another
-/// process re-pointing it, as story 14's `change` will) before it answers.
+/// Which Keychain call of [`ChangingStore`] commits the change (story 2.5,
+/// review round 1, B1): each test names the call it exercises.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Trigger {
+    /// `exists`: `accounts test`'s presence check, which stands where its
+    /// read stood before story 2.5 (AD-17, DR-087).
+    Exists,
+    /// `get`: the egress client's own key read (AD-15 *Key use*: the
+    /// re-check after the read).
+    Get,
+}
+
+/// A Keychain whose first call of the kind `trigger` names commits a change
+/// of the Account (another process re-pointing it, as story 14's `change`
+/// will) before it answers. Every other call is the inner store's.
 struct ChangingStore {
     inner: Arc<FakeSecretStore>,
     places: Places,
-    gets: AtomicUsize,
+    trigger: Trigger,
+    calls: AtomicUsize,
+}
+
+impl ChangingStore {
+    fn new(inner: &Arc<FakeSecretStore>, places: &Places, trigger: Trigger) -> ChangingStore {
+        ChangingStore {
+            inner: inner.clone(),
+            places: places.clone(),
+            trigger,
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    /// Commits the change on the first call of the trigger's kind.
+    fn on(&self, call: Trigger) {
+        if call != self.trigger || self.calls.fetch_add(1, Ordering::SeqCst) != 0 {
+            return;
+        }
+        let guard = UserStore::locked(&self.places.user, Duration::from_secs(10)).unwrap();
+        let writer =
+            am_config::ConfigWriter::for_user_accounts(self.places.user.dir(), Arc::new(guard))
+                .unwrap();
+        writer
+            .apply(
+                owner(),
+                am_config::ConfigEdit {
+                    file: USER_FILE.into(),
+                    ops: vec![am_config::EditOp::Set {
+                        path: vec!["accounts".into(), "0".into(), "base_url".into()],
+                        value: "https://elsewhere.example/v1".into(),
+                    }],
+                    body: None,
+                },
+            )
+            .unwrap();
+    }
 }
 
 impl SecretStore for ChangingStore {
+    fn exists(&self, account: &str) -> Result<bool, am_domain::SecretError> {
+        self.on(Trigger::Exists);
+        self.inner.exists(account)
+    }
     fn get(
         &self,
         account: &str,
     ) -> Result<Option<am_domain::SecretString>, am_domain::SecretError> {
-        if self.gets.fetch_add(1, Ordering::SeqCst) == 0 {
-            let guard = UserStore::locked(&self.places.user, Duration::from_secs(10)).unwrap();
-            let writer =
-                am_config::ConfigWriter::for_user_accounts(self.places.user.dir(), Arc::new(guard))
-                    .unwrap();
-            writer
-                .apply(
-                    owner(),
-                    am_config::ConfigEdit {
-                        file: USER_FILE.into(),
-                        ops: vec![am_config::EditOp::Set {
-                            path: vec!["accounts".into(), "0".into(), "base_url".into()],
-                            value: "https://elsewhere.example/v1".into(),
-                        }],
-                        body: None,
-                    },
-                )
-                .unwrap();
-        }
+        self.on(Trigger::Get);
         self.inner.get(account)
     }
     fn set(
@@ -1334,11 +1387,8 @@ async fn a_record_that_moves_while_the_key_is_read_drops_the_key_unsent() {
         .replay("openrouter.example", "openai_compat/reasoning.sse");
     kit.egress
         .replay("elsewhere.example", "openai_compat/reasoning.sse");
-    let changing = Arc::new(ChangingStore {
-        inner: keychain.clone(),
-        places: env.places.clone(),
-        gets: AtomicUsize::new(0),
-    });
+    // The command's presence check (`exists`) is where the record moves.
+    let changing = Arc::new(ChangingStore::new(&keychain, &env.places, Trigger::Exists));
     let ran = kit
         .run_with(&env, &["test", "router", "--model", "m"], changing.clone())
         .await;
@@ -1404,6 +1454,7 @@ fn counting(secrets: &Arc<FakeSecretStore>) -> Arc<CountingStore> {
     Arc::new(CountingStore {
         inner: secrets.clone(),
         gets: AtomicUsize::new(0),
+        presence: AtomicUsize::new(0),
     })
 }
 
@@ -1565,11 +1616,8 @@ async fn a_change_committed_while_the_client_reads_the_key_is_never_sent() {
     assert_eq!(ran.code, 0, "{}", ran.all());
 
     let directory = am_app::egress::ProjectDirectory::open(&project, &env.places).unwrap();
-    let changing = Arc::new(ChangingStore {
-        inner: keychain.clone(),
-        places: env.places.clone(),
-        gets: AtomicUsize::new(0),
-    });
+    // The egress client's own key read (`get`) is where the record moves.
+    let changing = Arc::new(ChangingStore::new(&keychain, &env.places, Trigger::Get));
     let wire = wire(
         Arc::new(directory),
         changing.clone(),
@@ -1599,6 +1647,10 @@ async fn a_change_committed_while_the_client_reads_the_key_is_never_sent() {
 /// transport). The command keeps one earlier read, which only checks that a
 /// key is present and is never sent (coordinator decision after the review,
 /// logged in the plan): two reads in all, never more.
+///
+/// Story 2.5 (matrix row 6, AD-17; closes DR-087): that presence check is
+/// `SecretStore::exists`, which reads no value, so the client's own read is
+/// the only one: one `exists`, one `get`.
 #[tokio::test]
 async fn accounts_test_reads_the_key_once_inside_the_egress_client() {
     let env = env();
@@ -1654,8 +1706,13 @@ async fn accounts_test_reads_the_key_once_inside_the_egress_client() {
     assert_eq!(transport.hops().len(), 1, "one call: {all}");
     assert_eq!(
         secrets.gets.load(Ordering::SeqCst),
-        2,
-        "the command's presence check and the client's own guarded read: {all}"
+        1,
+        "the client's own guarded read only: {all}"
+    );
+    assert_eq!(
+        secrets.presence.load(Ordering::SeqCst),
+        1,
+        "the command's presence check is `exists`: {all}"
     );
     assert!(!all.contains(CANARY));
 }
@@ -1769,7 +1826,7 @@ async fn an_interrupted_write_is_named_as_one_and_not_as_an_outside_edit() {
         "no lock holder"
     );
 
-    let (ran, gets, sent) = test_counting(&env, "cloud", CANARY, &[]).await;
+    let (ran, gets, sent, _) = test_counting(&env, "cloud", CANARY, &[]).await;
     assert_ne!(ran.code, 0, "{}", ran.all());
     assert_eq!((gets, sent), (0, 0));
     let words = ran.all();
@@ -1801,7 +1858,7 @@ async fn accounts_test_never_prints_a_key_pasted_as_secret_ref() {
     let env = env();
     env.write_user_file(&pasted_file());
 
-    let (ran, gets, sent) = test_counting(&env, "cloud", CANARY, &[]).await;
+    let (ran, gets, sent, _) = test_counting(&env, "cloud", CANARY, &[]).await;
     assert_ne!(ran.code, 0, "{}", ran.all());
     assert_eq!((gets, sent), (0, 0));
     assert!(
@@ -2361,7 +2418,7 @@ async fn accounts_test_never_prints_a_key_in_the_user_file_however_placed() {
         }
         let env = env();
         env.write_user_file(&text);
-        let (ran, gets, sent) = test_counting(&env, "cloud", CANARY, &["--model", "m"]).await;
+        let (ran, gets, sent, _) = test_counting(&env, "cloud", CANARY, &["--model", "m"]).await;
         assert_ne!(ran.code, 0, "{what}: {}", ran.all());
         assert_eq!((gets, sent), (0, 0), "{what}");
         if holds(&ran.all(), &canary) {
@@ -2593,7 +2650,7 @@ async fn fu6_accounts_test_never_prints_a_key_in_the_user_file() {
     for p in fu6_placements().into_iter().filter(|p| p.names_cloud) {
         let env = env();
         env.write_user_file(&p.text);
-        let (ran, gets, sent) = test_counting(&env, "cloud", CANARY, &["--model", "m"]).await;
+        let (ran, gets, sent, _) = test_counting(&env, "cloud", CANARY, &["--model", "m"]).await;
         assert_ne!(ran.code, 0, "{}: {}", p.what, ran.all());
         assert_eq!((gets, sent), (0, 0), "{}", p.what);
         if holds(&ran.all(), p.canary) {

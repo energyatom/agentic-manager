@@ -294,13 +294,13 @@ fn on_data(
         Ok(v) => v,
         Err(_) => return Ok(false),
     };
+    // A stream's error event is provider error text: redacted where it
+    // enters (story 2.5, owner Q2(a)).
     if let Some(err) = v.get("error") {
-        return Err(ProviderError::Protocol(
-            err["message"]
-                .as_str()
-                .unwrap_or("provider error")
-                .to_string(),
-        ));
+        return Err(ProviderError::Protocol(err["message"].as_str().map_or(
+            "provider error".to_string(),
+            am_domain::redaction::redact,
+        )));
     }
     // Story 3.7, M1 (AD-9): usage only when both counts are valid
     // non-negative integers; an empty, partial or malformed usage is no

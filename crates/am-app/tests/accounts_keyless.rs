@@ -299,6 +299,11 @@ impl Recording {
 }
 
 impl SecretStore for Recording {
+    /// Story 2.5: recorded like every call; a keyless path makes none.
+    fn exists(&self, account: &str) -> Result<bool, SecretError> {
+        self.calls.lock().unwrap().push(format!("exists:{account}"));
+        self.inner.exists(account)
+    }
     fn get(&self, account: &str) -> Result<Option<SecretString>, SecretError> {
         self.calls.lock().unwrap().push(format!("get:{account}"));
         self.inner.get(account)
@@ -355,7 +360,7 @@ impl Kit {
         self.keychain
             .get(account)
             .unwrap()
-            .map(|s| s.expose().to_string())
+            .map(|s| s.expose_secret().to_string())
     }
 
     async fn run(&self, env: &Env, args: &[&str]) -> Ran {
@@ -1225,9 +1230,11 @@ async fn an_empty_key_never_makes_an_account_keyless() {
             ran.all()
         );
         assert_eq!(kit.term.echo_reads(), vec![true, false], "{empty:?}");
+        // Story 2.5 (matrix row 1): presence is asked with `exists`, never
+        // a `get`; nothing stored or deleted.
         assert!(
-            kit.calls().iter().all(|c| c.starts_with("get:")),
-            "{empty:?}: nothing stored or deleted: {:?}",
+            kit.calls().iter().all(|c| c.starts_with("exists:")),
+            "{empty:?}: presence by exists only, nothing stored or deleted: {:?}",
             kit.calls()
         );
         assert!(env.user_text().is_none(), "{empty:?}: no Account");
@@ -1946,7 +1953,7 @@ async fn a_first_confirmation_with_no_key_confirms_a_loopback_account_keyless() 
             keychain
                 .get(id)
                 .unwrap()
-                .map(|k| k.expose().to_string())
+                .map(|k| k.expose_secret().to_string())
                 .as_deref(),
             Some(left),
             "{id}: the key under the id is not read, deleted or replaced"

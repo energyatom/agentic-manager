@@ -10,6 +10,12 @@ publish.workspace = true
 [lints]
 workspace = true
 
+# Story 2.5 (owner Q5): the canary leak scan over the owner's folders, run
+# as `just leak-scan`; test tooling, in no `agentic` binary.
+[[bin]]
+name = "leak-scan"
+path = "src/bin/leak_scan.rs"
+
 [dependencies]
 am-domain.workspace = true
 am-net.workspace = true

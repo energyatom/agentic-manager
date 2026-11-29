@@ -3233,3 +3233,853 @@ fn inputs_of_names_no_way_out_of_the_fence() {
         assert!(!names_token(inputs, token), "fn inputs_of names no {token}");
     }
 }
+
+// ---------------------------------------------------------------- story 2.5
+//
+// AD-17 (matrix row 23): an Account key is opened, by name, only in the
+// components AD-17 lists as built today: am-net's request building, the
+// am-secrets stores, and the Account commands (am-app's `accounts.rs` and
+// `accounts/change.rs`), plus am-testkit's fakes and scanner (test
+// tooling). `SecretString::expose_secret` (renamed from `expose` so a text
+// scan tells it from AD-13's `CliToken::expose` and `PairingCode::expose`)
+// is named nowhere else in shipped code; its definition in am-domain is
+// not a call; tests (`crates/*/tests/`), comments and literals are exempt.
+// Later stories add their own files when they build AD-17's other
+// components (9.10, AD-45, 5.5). Written first (tester, 2026-11-25): red
+// because the rule does not exist.
+
+/// am-domain's `SecretString` with its one accessor.
+const SECRET_STRING: &str = "pub struct SecretString(String);\nimpl SecretString {\n    pub fn new(value: String) -> Self {\n        SecretString(value)\n    }\n    /// Call sites: the files `cargo xtask check-deps` allows (AD-17).\n    pub fn expose_secret(&self) -> &str {\n        &self.0\n    }\n}\n";
+
+/// A shipped read of a key, on line 2.
+const EXPOSE_CALL: &str =
+    "pub fn header(key: &SecretString) -> String {\n    key.expose_secret().to_string()\n}\n";
+
+/// A tree holding am-domain's `SecretString` and `files`.
+fn expose_tree(files: &[(&str, &str)]) -> tempfile::TempDir {
+    use common::write;
+    let tmp = tempfile::tempdir().unwrap();
+    write(tmp.path(), "crates/am-domain/src/secrets.rs", SECRET_STRING);
+    for (file, text) in files {
+        write(tmp.path(), file, text);
+    }
+    tmp
+}
+
+#[test]
+fn expose_secret_outside_the_allowed_files_fails_check_deps() {
+    // Allowed: AD-17's files as built today, am-testkit's sources, tests,
+    // comments and literals, and AD-13's own `expose` anywhere.
+    let tmp = expose_tree(&[
+        ("crates/am-net/src/lib.rs", EXPOSE_CALL),
+        ("crates/am-secrets/src/lib.rs", EXPOSE_CALL),
+        ("crates/am-app/src/accounts.rs", EXPOSE_CALL),
+        ("crates/am-app/src/accounts/change.rs", EXPOSE_CALL),
+        ("crates/am-testkit/src/lib.rs", EXPOSE_CALL),
+        ("crates/am-testkit/src/leak_scan.rs", EXPOSE_CALL),
+        ("crates/am-testkit/src/bin/leak_scan.rs", EXPOSE_CALL),
+        ("crates/am-e2e/tests/trust/rule_12_cli.rs", EXPOSE_CALL),
+        ("crates/am-app/tests/accounts_cli.rs", EXPOSE_CALL),
+        (
+            "crates/am-engine/src/run.rs",
+            "// The engine never calls expose_secret (AD-17).\nconst WHY: &str = \"expose_secret is am-net's\";\npub fn token(t: &CliToken) -> String {\n    t.expose().to_string()\n}\n",
+        ),
+    ]);
+    let out = deps_at(tmp.path());
+    assert!(
+        out.status.success(),
+        "AD-17's files, am-testkit, tests, comments, literals and AD-13's expose pass: {}",
+        stderr(&out)
+    );
+
+    // Refused: every other shipped file, the binary's main and am-domain
+    // beside the definition included, whatever the call's form.
+    for (what, file, source, line) in [
+        (
+            "the binary's main (spike c7)",
+            "crates/am-app/src/main.rs",
+            EXPOSE_CALL,
+            2,
+        ),
+        (
+            "another file of am-app",
+            "crates/am-app/src/run.rs",
+            EXPOSE_CALL,
+            2,
+        ),
+        ("an adapter", "crates/am-tools/src/lib.rs", EXPOSE_CALL, 2),
+        ("the store", "crates/am-store/src/lib.rs", EXPOSE_CALL, 2),
+        ("the server", "crates/am-server/src/lib.rs", EXPOSE_CALL, 2),
+        (
+            "a provider",
+            "crates/am-providers/src/common.rs",
+            EXPOSE_CALL,
+            2,
+        ),
+        (
+            "am-domain beside the definition",
+            "crates/am-domain/src/llm.rs",
+            EXPOSE_CALL,
+            2,
+        ),
+        (
+            "a function value",
+            "crates/am-engine/src/run.rs",
+            "use am_domain::SecretString;\nconst READ: fn(&SecretString) -> &str = SecretString::expose_secret;\n",
+            2,
+        ),
+        (
+            "a renamed import",
+            "crates/am-mcp/src/lib.rs",
+            "use am_domain::SecretString as Key;\npub fn env(k: &Key) -> String {\n    k.\n        expose_secret()\n        .to_string()\n}\n",
+            4,
+        ),
+        (
+            "a build script",
+            "crates/am-services/build.rs",
+            EXPOSE_CALL,
+            2,
+        ),
+    ] {
+        let tmp = expose_tree(&[(file, source)]);
+        let out = deps_at(tmp.path());
+        let err = stderr(&out);
+        assert!(!out.status.success(), "{what}: must fail: {err}");
+        assert!(
+            err.contains(&format!("{file}:{line}")),
+            "{what}: names the file and line: {err}"
+        );
+        assert!(
+            err.contains("expose_secret"),
+            "{what}: names the call: {err}"
+        );
+        assert!(err.contains("AD-17"), "{what}: states the rule: {err}");
+        assert!(
+            !err.contains("crates/am-domain/src/secrets.rs"),
+            "{what}: the definition is not a finding: {err}"
+        );
+    }
+}
+
+// ------------------------------------------------- story 2.5, review round 1
+//
+// I3 (manager's triage, 2026-11-26): `am_domain::redaction::settled` was a
+// public prefix oracle (how much of a registered value a text's tail
+// matches), and `secret_spans` and `key_spans` sit beside it. They are
+// am-domain's own, behind the public `StreamRedactor`; `cargo xtask
+// check-deps` refuses them named in shipped code outside am-domain, in any
+// form (a path call, an import, a renamed import, a `redaction::` call),
+// naming the file and line. Another item called `settled` (a method or a
+// field elsewhere) is not theirs; tests, comments and literals are not
+// shipped. Written first (tester, 2026-11-26): red because the rule does
+// not exist.
+
+/// am-domain's redaction module, defining and using the three helpers.
+const REDACTION_HOME: &str = "pub fn redact(text: &str) -> String {\n    let spans = secret_spans(text);\n    let _ = key_spans(text);\n    let _ = settled(text);\n    text.to_string()\n}\npub(crate) fn secret_spans(text: &str) -> Vec<std::ops::Range<usize>> { key_spans(text) }\npub(crate) fn key_spans(_: &str) -> Vec<std::ops::Range<usize>> { Vec::new() }\npub(crate) fn settled(text: &str) -> usize { text.len() }\npub struct StreamRedactor;\n";
+
+fn redaction_tree(files: &[(&str, &str)]) -> tempfile::TempDir {
+    use common::write;
+    let tmp = tempfile::tempdir().unwrap();
+    write(
+        tmp.path(),
+        "crates/am-domain/src/redaction.rs",
+        REDACTION_HOME,
+    );
+    write(
+        tmp.path(),
+        "crates/am-domain/src/lib.rs",
+        "pub mod redaction;\npub use redaction::StreamRedactor;\n",
+    );
+    for (file, text) in files {
+        write(tmp.path(), file, text);
+    }
+    tmp
+}
+
+#[test]
+fn the_redaction_helpers_are_named_only_in_am_domain() {
+    // Allowed: am-domain itself, other items named `settled`, the public
+    // API, tests, comments and literals.
+    let tmp = redaction_tree(&[
+        (
+            "crates/am-app/src/spend.rs",
+            "struct Sum;\nimpl Sum {\n    fn settled(&mut self, row: &Row) {}\n}\nfn add(sum: &mut Sum, row: &Row) {\n    sum.settled(row);\n}\n",
+        ),
+        (
+            "crates/am-engine/src/run.rs",
+            "fn open(call: &CallRow) -> bool {\n    !call.settled\n}\n",
+        ),
+        (
+            "crates/am-app/src/logging.rs",
+            "use am_domain::redaction::{StreamRedactor, redact};\n// Round 1's redaction::settled is am-domain's own now.\nconst WHY: &str = \"redaction::settled and key_spans are am-domain's\";\npub fn line(t: &str) -> String {\n    redact(t)\n}\n",
+        ),
+        (
+            "crates/am-e2e/tests/trust/rule_12_redaction.rs",
+            "fn probe(t: &str) -> usize {\n    am_domain::redaction::settled(t) + am_domain::redaction::key_spans(t).len()\n}\n",
+        ),
+        // Manager decision, 2026-11-26: key_spans stays public (shape-only),
+        // for am-testkit's leak scanner alone.
+        (
+            "crates/am-testkit/src/leak_scan.rs",
+            "pub fn shapes(t: &str) -> usize {\n    am_domain::redaction::key_spans(t).len()\n}\n",
+        ),
+    ]);
+    let out = deps_at(tmp.path());
+    assert!(
+        out.status.success(),
+        "am-domain, other `settled` items, the public API, tests, comments and literals pass: {}",
+        stderr(&out)
+    );
+
+    for (what, file, source, name, line) in [
+        (
+            "a path call of settled",
+            "crates/am-app/src/logging.rs",
+            "fn cut(t: &str) -> usize {\n    am_domain::redaction::settled(t)\n}\n",
+            "settled",
+            Some(2),
+        ),
+        (
+            "an import of settled",
+            "crates/am-app/src/cli.rs",
+            "use am_domain::redaction::{redact, settled};\n",
+            "settled",
+            Some(1),
+        ),
+        (
+            "a renamed import of settled",
+            "crates/am-server/src/lib.rs",
+            "use am_domain::redaction::settled as cut;\n",
+            "settled",
+            Some(1),
+        ),
+        (
+            "a call through the module",
+            "crates/am-providers/src/common.rs",
+            "use am_domain::redaction;\nfn tail(t: &str) -> usize { redaction::settled(t) }\n",
+            "settled",
+            Some(2),
+        ),
+        (
+            "secret_spans in a config check",
+            "crates/am-config/src/checks.rs",
+            "pub fn spans(t: &str) -> usize {\n    am_domain::redaction::secret_spans(t).len()\n}\n",
+            "secret_spans",
+            Some(2),
+        ),
+        (
+            "key_spans imported in a tool",
+            "crates/am-tools/src/lib.rs",
+            "use am_domain::redaction::key_spans;\npub fn n(t: &str) -> usize {\n    key_spans(t).len()\n}\n",
+            "key_spans",
+            None,
+        ),
+    ] {
+        let tmp = redaction_tree(&[(file, source)]);
+        let out = deps_at(tmp.path());
+        let err = stderr(&out);
+        assert!(!out.status.success(), "{what}: must fail: {err}");
+        match line {
+            Some(n) => assert!(
+                err.contains(&format!("{file}:{n}")),
+                "{what}: names the file and line: {err}"
+            ),
+            None => assert!(err.contains(file), "{what}: names the file: {err}"),
+        }
+        assert!(err.contains(name), "{what}: names {name}: {err}");
+        assert!(
+            !err.contains("crates/am-domain/src/redaction.rs"),
+            "{what}: am-domain is not a finding: {err}"
+        );
+    }
+}
+
+// ------------------------------------------------- story 2.5, review round 2
+//
+// R1 (manager's triage, 2026-11-26): `redact` and `holds_secret` keep I2's
+// 16-byte pieces (no piece of a key that long may survive, matrix row 7),
+// so each is an oracle to code that can call it in process. Like
+// `expose_secret`, they get a call-site allow-list: `redact`,
+// `holds_secret`, `StreamRedactor` and `am_config::looks_like_a_secret`
+// are named in shipped code only in the sink and check files that call
+// them today (found with grep on 2026-11-26, recorded in the plan) and in
+// their definitions. Any other shipped site, in any form (a path call, an
+// import, a renamed import, a call through the module, a function value,
+// `build.rs`, am-domain beside the definition), is a finding naming the
+// file, the line and the name. Tests, comments and literals are not
+// shipped. Written first (tester, 2026-11-26): red because the rule does
+// not exist.
+
+/// The files that call the redaction layer's checks today, each with a
+/// call of the kind it makes (and the two definitions' homes).
+fn sink_files() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "crates/am-domain/src/redaction.rs",
+            "pub fn redact(text: &str) -> String {\n    text.to_string()\n}\npub fn holds_secret(text: &str) -> bool {\n    redact(text) != text\n}\n#[derive(Default)]\npub struct StreamRedactor;\nimpl StreamRedactor {\n    pub fn new() -> StreamRedactor {\n        StreamRedactor\n    }\n}\n",
+        ),
+        (
+            "crates/am-app/src/logging.rs",
+            "use am_domain::redaction::{StreamRedactor, redact};\nfn line(t: &str) -> String {\n    redact(t)\n}\nfn stream() -> StreamRedactor {\n    StreamRedactor::new()\n}\n",
+        ),
+        (
+            "crates/am-app/src/main.rs",
+            "fn say(line: &str) {\n    println!(\"{}\", am_domain::redaction::redact(line));\n}\n",
+        ),
+        (
+            "crates/am-app/src/gate.rs",
+            "fn shown(t: &str) -> String {\n    am_domain::redaction::redact(t)\n}\n",
+        ),
+        (
+            "crates/am-app/src/key_use.rs",
+            "fn odd(url: Option<&str>) -> bool {\n    url.is_some_and(am_config::looks_like_a_secret)\n}\n",
+        ),
+        (
+            "crates/am-app/src/accounts/change.rs",
+            "fn odd(url: &str) -> bool {\n    am_config::looks_like_a_secret(url)\n}\n",
+        ),
+        (
+            "crates/am-config/src/checks.rs",
+            "pub(crate) fn has_secret_prefix(text: &str) -> bool {\n    am_domain::redaction::holds_secret(text)\n}\n",
+        ),
+        (
+            "crates/am-config/src/lib.rs",
+            "mod checks;\npub fn looks_like_a_secret(text: &str) -> bool {\n    checks::has_secret_prefix(text)\n}\n",
+        ),
+        (
+            "crates/am-providers/src/common.rs",
+            "fn body(text: &str) -> String {\n    am_domain::redaction::redact(text)\n}\n",
+        ),
+        (
+            "crates/am-providers/src/anthropic.rs",
+            "fn message(m: Option<&str>) -> String {\n    m.map_or(String::new(), am_domain::redaction::redact)\n}\n",
+        ),
+        (
+            "crates/am-providers/src/openai_compat.rs",
+            "fn message(m: Option<&str>) -> Option<String> {\n    m.map(am_domain::redaction::redact)\n}\n",
+        ),
+        (
+            "crates/am-store/src/audit.rs",
+            "use am_domain::redaction::redact;\nfn target(t: &str) -> String {\n    redact(t)\n}\n",
+        ),
+    ]
+}
+
+/// A tree holding every sink file and `files`.
+fn sink_tree(files: &[(&str, &str)]) -> tempfile::TempDir {
+    use common::write;
+    let tmp = tempfile::tempdir().unwrap();
+    for (file, text) in sink_files() {
+        write(tmp.path(), file, text);
+    }
+    for (file, text) in files {
+        write(tmp.path(), file, text);
+    }
+    tmp
+}
+
+#[test]
+fn the_redaction_checks_are_called_only_from_their_sink_and_check_files() {
+    // Allowed: every sink and check file as it calls them today, tests,
+    // comments and literals, and the CLI writers' own wrapper.
+    let tmp = sink_tree(&[
+        (
+            "crates/am-e2e/tests/trust/rule_12_redaction.rs",
+            "fn probe(t: &str) -> bool {\n    am_domain::redaction::holds_secret(t) || am_config::looks_like_a_secret(t)\n}\n",
+        ),
+        (
+            "crates/am-engine/src/run.rs",
+            "// The sinks call redact and holds_secret; the engine never does.\nconst WHY: &str = \"redaction::redact, StreamRedactor and looks_like_a_secret are the sinks'\";\n",
+        ),
+        (
+            "crates/am-app/src/cli.rs",
+            "pub fn validate(out: &mut dyn std::io::Write) {\n    let _out = crate::logging::Redacting::new(out);\n}\n",
+        ),
+    ]);
+    let out = deps_at(tmp.path());
+    assert!(
+        out.status.success(),
+        "the sink and check files, tests, comments and literals pass: {}",
+        stderr(&out)
+    );
+
+    for (what, file, source, name, line) in [
+        (
+            "a tool",
+            "crates/am-tools/src/lib.rs",
+            "pub fn probe(t: &str) -> bool {\n    am_domain::redaction::holds_secret(t)\n}\n",
+            "holds_secret",
+            2,
+        ),
+        (
+            "another file of am-app",
+            "crates/am-app/src/run.rs",
+            "fn shown(t: &str) -> String {\n    am_domain::redaction::redact(t)\n}\n",
+            "redact",
+            2,
+        ),
+        (
+            "the Account commands",
+            "crates/am-app/src/accounts.rs",
+            "fn odd(t: &str) -> bool {\n    am_config::looks_like_a_secret(t)\n}\n",
+            "looks_like_a_secret",
+            2,
+        ),
+        (
+            "an import of the stream",
+            "crates/am-mcp/src/lib.rs",
+            "use am_domain::redaction::StreamRedactor;\n",
+            "StreamRedactor",
+            1,
+        ),
+        (
+            "the server",
+            "crates/am-server/src/lib.rs",
+            "pub fn odd(t: &str) -> bool {\n    am_config::looks_like_a_secret(t)\n}\n",
+            "looks_like_a_secret",
+            2,
+        ),
+        (
+            "a renamed import",
+            "crates/am-engine/src/run.rs",
+            "use am_domain::redaction::holds_secret as probe;\n",
+            "holds_secret",
+            1,
+        ),
+        (
+            "a call through the module",
+            "crates/am-connectors/src/lib.rs",
+            "use am_domain::redaction;\npub fn n(t: &str) -> bool { redaction::holds_secret(t) }\n",
+            "holds_secret",
+            2,
+        ),
+        (
+            "a function value",
+            "crates/am-render/src/lib.rs",
+            "pub const F: fn(&str) -> bool = am_domain::redaction::holds_secret;\n",
+            "holds_secret",
+            1,
+        ),
+        (
+            "am-domain beside the definition",
+            "crates/am-domain/src/llm.rs",
+            "fn f(t: &str) -> bool {\n    crate::redaction::holds_secret(t)\n}\n",
+            "holds_secret",
+            2,
+        ),
+        (
+            "a build script",
+            "crates/am-services/build.rs",
+            "fn main() {\n    let _ = am_domain::redaction::redact(\"x\");\n}\n",
+            "redact",
+            2,
+        ),
+    ] {
+        let tmp = sink_tree(&[(file, source)]);
+        let out = deps_at(tmp.path());
+        let err = stderr(&out);
+        assert!(!out.status.success(), "{what}: must fail: {err}");
+        assert!(
+            err.contains(&format!("{file}:{line}")),
+            "{what}: names the file and line: {err}"
+        );
+        assert!(err.contains(name), "{what}: names {name}: {err}");
+        for (allowed, _) in sink_files() {
+            assert!(
+                !err.contains(&format!("{allowed}:")),
+                "{what}: an allowed site is not a finding ({allowed}): {err}"
+            );
+        }
+    }
+}
+
+// ------------------------------------------------- story 2.5, review round 3
+//
+// S1 (manager's triage, 2026-11-26): the call-site rule is the only control
+// on the redaction layer's checks, and wrappers dodged it (the reviewer's
+// tree): a `pub use` or an `as` alias of a check, even in an allowed file
+// or am-domain's crate root, re-exports it under a name the rule does not
+// see; and the CLI's `Redacting` writer and `RedactingTerminal` read back
+// their own redacted output. So any `pub use` or `as` alias of the four
+// checks is a finding in every file, allowed ones included (as 3.4's
+// `resolve_findings` does for the Inbox resolve), and `Redacting` and
+// `RedactingTerminal` are named only in the files that use them today
+// (grep of 2026-11-26, recorded in the plan). A trait impl or a
+// `macro_rules!` wrapper inside an allowed file is not caught by a text
+// rule; review catches those (the plan's log says so). S2: a
+// `SecretString::derived` call outside am-net's request building is a
+// finding. Written first (tester, 2026-11-26): red because neither rule
+// exists.
+
+/// The files that name `Redacting` today, each as it does.
+const REDACTING_FILES: [(&str, &str); 6] = [
+    (
+        "crates/am-app/src/logging.rs",
+        "pub struct Redacting<W> {\n    inner: W,\n}\nimpl<W> Redacting<W> {\n    pub fn new(inner: W) -> Redacting<W> {\n        Redacting { inner }\n    }\n}\npub struct RedactingTerminal;\nimpl RedactingTerminal {\n    pub fn new() -> RedactingTerminal {\n        RedactingTerminal\n    }\n}\n",
+    ),
+    (
+        "crates/am-app/src/accounts.rs",
+        "fn wrap(out: &mut dyn Write, ctx: &mut Ctx) {\n    let _out = crate::logging::Redacting::new(out);\n    ctx.terminal = Box::new(crate::logging::RedactingTerminal::new(ctx.terminal));\n}\n",
+    ),
+    (
+        "crates/am-app/src/gate.rs",
+        "fn wrap(out: &mut dyn Write, ctx: &mut Ctx) {\n    let _out = crate::logging::Redacting::new(out);\n    ctx.terminal = Box::new(crate::logging::RedactingTerminal::new(ctx.terminal));\n}\n",
+    ),
+    (
+        "crates/am-app/src/cli.rs",
+        "fn wrap(out: &mut dyn Write) {\n    let _out = crate::logging::Redacting::new(out);\n}\n",
+    ),
+    (
+        "crates/am-app/src/run.rs",
+        "fn wrap(out: &mut dyn Write) {\n    let _out = crate::logging::Redacting::new(out);\n}\n",
+    ),
+    (
+        "crates/am-app/src/main.rs",
+        "fn wrap() {\n    let _out = am_app::logging::Redacting::new(std::io::stdout());\n}\n",
+    ),
+];
+
+/// A tree holding today's sink files, the `Redacting` files and `files`
+/// (a later entry replaces an earlier one at the same path).
+fn wrapper_tree(files: &[(&str, &str)]) -> tempfile::TempDir {
+    use common::write;
+    let tmp = tempfile::tempdir().unwrap();
+    for (file, text) in sink_files() {
+        write(tmp.path(), file, text);
+    }
+    for (file, text) in REDACTING_FILES {
+        write(tmp.path(), file, text);
+    }
+    write(
+        tmp.path(),
+        "crates/am-domain/src/lib.rs",
+        "pub mod redaction;\n",
+    );
+    for (file, text) in files {
+        write(tmp.path(), file, text);
+    }
+    tmp
+}
+
+#[test]
+fn a_re_export_alias_or_writer_of_the_checks_is_a_finding_even_in_an_allowed_file() {
+    // Allowed: today's sites as they are (plain `use` imports included),
+    // tests, comments and literals.
+    let tmp = wrapper_tree(&[(
+        "crates/am-e2e/tests/trust/rule_12_redaction.rs",
+        "pub use am_domain::redaction::redact as scrub;\nfn f() {\n    let _w = am_app::logging::Redacting::new(Vec::new());\n}\n",
+    )]);
+    let out = deps_at(tmp.path());
+    assert!(
+        out.status.success(),
+        "today's sites, tests, comments and literals pass: {}",
+        stderr(&out)
+    );
+
+    for (what, file, source, name, line) in [
+        (
+            "a re-export under another name in an allowed file",
+            "crates/am-config/src/lib.rs",
+            "mod checks;\npub fn looks_like_a_secret(text: &str) -> bool {\n    checks::has_secret_prefix(text)\n}\npub use am_domain::redaction::holds_secret as is_clean;\n",
+            "holds_secret",
+            5,
+        ),
+        (
+            "a re-export in am-domain's crate root",
+            "crates/am-domain/src/lib.rs",
+            "pub mod redaction;\npub use redaction::redact as scrub;\n",
+            "redact",
+            2,
+        ),
+        (
+            "a plain re-export in an allowed file",
+            "crates/am-store/src/audit.rs",
+            "pub use am_domain::redaction::redact;\nfn target(t: &str) -> String {\n    redact(t)\n}\n",
+            "redact",
+            1,
+        ),
+        (
+            "a private alias in an allowed file",
+            "crates/am-config/src/checks.rs",
+            "use am_domain::redaction::holds_secret as probe;\npub(crate) fn has_secret_prefix(text: &str) -> bool {\n    probe(text)\n}\n",
+            "holds_secret",
+            1,
+        ),
+        (
+            "an alias of the stream in an allowed file",
+            "crates/am-app/src/logging.rs",
+            "use am_domain::redaction::StreamRedactor as Lines;\nfn stream() -> Lines {\n    Lines::new()\n}\n",
+            "StreamRedactor",
+            1,
+        ),
+        (
+            "a Redacting writer over a buffer outside its files",
+            "crates/am-app/src/egress.rs",
+            "pub fn e(t: &str) -> Vec<u8> {\n    let mut w = crate::logging::Redacting::new(Vec::new());\n    let _ = std::io::Write::write_all(&mut w, t.as_bytes());\n    w.into_inner()\n}\n",
+            "Redacting",
+            2,
+        ),
+        (
+            "a RedactingTerminal outside its files",
+            "crates/am-app/src/run.rs",
+            "fn wrap(ctx: &mut Ctx) {\n    ctx.terminal = Box::new(crate::logging::RedactingTerminal::new(ctx.terminal));\n}\n",
+            "RedactingTerminal",
+            2,
+        ),
+        (
+            "an import of the writer outside its files",
+            "crates/am-app/src/spike.rs",
+            "use crate::logging::Redacting;\n",
+            "Redacting",
+            1,
+        ),
+    ] {
+        let tmp = wrapper_tree(&[(file, source)]);
+        let out = deps_at(tmp.path());
+        let err = stderr(&out);
+        assert!(!out.status.success(), "{what}: must fail: {err}");
+        assert!(
+            err.contains(&format!("{file}:{line}")),
+            "{what}: names the file and line: {err}"
+        );
+        assert!(err.contains(name), "{what}: names {name}: {err}");
+    }
+}
+
+/// am-domain's `SecretString` with `derived` in its new shape.
+const DERIVED_HOME: &str = "pub struct SecretString(String);\nimpl SecretString {\n    pub fn new(value: String) -> Self {\n        SecretString(value)\n    }\n    pub fn derived(prefix: &'static str, key: &SecretString) -> Self {\n        SecretString(format!(\"{prefix}{}\", key.0))\n    }\n}\n";
+
+/// am-net's request building, the one caller.
+const DERIVED_CALLER: &str = "impl Credential {\n    pub fn header_value(&self) -> SecretString {\n        SecretString::derived(\"Bearer \", &self.secret)\n    }\n}\n";
+
+fn derived_tree(files: &[(&str, &str)]) -> tempfile::TempDir {
+    use common::write;
+    let tmp = tempfile::tempdir().unwrap();
+    write(tmp.path(), "crates/am-domain/src/secrets.rs", DERIVED_HOME);
+    write(tmp.path(), "crates/am-net/src/lib.rs", DERIVED_CALLER);
+    for (file, text) in files {
+        write(tmp.path(), file, text);
+    }
+    tmp
+}
+
+#[test]
+fn secret_string_derived_is_called_only_in_am_net() {
+    // Allowed: the definition, am-net, another item named `derived` (a
+    // local in am-config's migrations), tests, comments and literals.
+    let tmp = derived_tree(&[
+        (
+            "crates/am-config/src/migrate.rs",
+            "fn fixes(root: &Path, files: &Files) {\n    let derived = derive(root, files);\n    let _ = derived.get(\"x\");\n}\n",
+        ),
+        (
+            "crates/am-e2e/tests/trust/rule_12_redaction.rs",
+            "fn f(k: &am_domain::SecretString) {\n    let _ = am_domain::SecretString::derived(\"Bearer \", k);\n}\n",
+        ),
+        (
+            "crates/am-engine/src/run.rs",
+            "// Only am-net calls SecretString::derived.\nconst WHY: &str = \"SecretString::derived is am-net's\";\n",
+        ),
+    ]);
+    let out = deps_at(tmp.path());
+    assert!(
+        out.status.success(),
+        "the definition, am-net, other `derived` items, tests, comments and literals pass: {}",
+        stderr(&out)
+    );
+
+    for (what, file, source, line) in [
+        (
+            "another file of am-app",
+            "crates/am-app/src/run.rs",
+            "pub fn f(k: &am_domain::SecretString) -> am_domain::SecretString {\n    am_domain::SecretString::derived(\"x\", k)\n}\n",
+            2,
+        ),
+        (
+            "the server",
+            "crates/am-server/src/lib.rs",
+            "use am_domain::SecretString;\nfn f(k: &SecretString) -> SecretString { SecretString::derived(\"Bearer \", k) }\n",
+            2,
+        ),
+        (
+            "an alias of SecretString",
+            "crates/am-tools/src/lib.rs",
+            "use am_domain::SecretString as Key;\npub fn f(k: &Key) -> Key {\n    Key::derived(\"p\", k)\n}\n",
+            3,
+        ),
+        (
+            "a function value",
+            "crates/am-render/src/lib.rs",
+            "use am_domain::SecretString;\npub const D: fn(&'static str, &SecretString) -> SecretString = SecretString::derived;\n",
+            2,
+        ),
+        (
+            "the stores",
+            "crates/am-secrets/src/lib.rs",
+            "fn f(k: &SecretString) -> SecretString {\n    SecretString::derived(\"\", k)\n}\n",
+            2,
+        ),
+        (
+            "am-domain beside the definition",
+            "crates/am-domain/src/llm.rs",
+            "fn f(k: &crate::SecretString) -> crate::SecretString {\n    crate::SecretString::derived(\"x\", k)\n}\n",
+            2,
+        ),
+    ] {
+        let tmp = derived_tree(&[(file, source)]);
+        let out = deps_at(tmp.path());
+        let err = stderr(&out);
+        assert!(!out.status.success(), "{what}: must fail: {err}");
+        assert!(
+            err.contains(&format!("{file}:{line}")),
+            "{what}: names the file and line: {err}"
+        );
+        assert!(err.contains("derived"), "{what}: names derived: {err}");
+        assert!(
+            !err.contains("crates/am-net/src/lib.rs:")
+                && !err.contains("crates/am-domain/src/secrets.rs:"),
+            "{what}: am-net and the definition are not findings: {err}"
+        );
+    }
+}
+
+// ------------------------------------------------- story 2.5, review round 4
+//
+// T2 and T3 (manager's triage, 2026-11-26; the reviewer's r4 trees): S1
+// missed renames other than `as` (a `type` alias of `Redacting` or
+// `StreamRedactor`, a `const` or `static` function value of `redact` or
+// `holds_secret`), and S2 missed `derived` handed to a macro as a bare
+// token (`mk!(derived)`). Each, in a file allowed to name the item, is a
+// finding naming the file and line; am-config's `migrate.rs` local named
+// `derived` stays allowed. Written first (tester, 2026-11-26).
+
+#[test]
+fn a_type_const_or_static_rename_of_a_check_is_a_finding_in_an_allowed_file() {
+    let logging = REDACTING_FILES[0].1;
+    for (what, file, source, name) in [
+        (
+            "a type alias of the writer",
+            "crates/am-app/src/logging.rs",
+            format!("{logging}pub type Sink<W> = Redacting<W>;\n"),
+            "Redacting",
+        ),
+        (
+            "a type alias of the stream",
+            "crates/am-app/src/logging.rs",
+            format!("{logging}use am_domain::redaction::StreamRedactor;\npub type Lines = StreamRedactor;\n"),
+            "StreamRedactor",
+        ),
+        (
+            "a const function value of redact",
+            "crates/am-store/src/audit.rs",
+            "use am_domain::redaction::redact;\nfn target(t: &str) -> String {\n    redact(t)\n}\npub const SCRUB: fn(&str) -> String = redact;\n".to_string(),
+            "redact",
+        ),
+        (
+            "a static function value of holds_secret",
+            "crates/am-config/src/checks.rs",
+            "use am_domain::redaction::holds_secret;\npub(crate) fn has_secret_prefix(text: &str) -> bool {\n    holds_secret(text)\n}\npub static PROBE: fn(&str) -> bool = holds_secret;\n".to_string(),
+            "holds_secret",
+        ),
+    ] {
+        let line = source.lines().count();
+        let tmp = wrapper_tree(&[(file, source.as_str())]);
+        let out = deps_at(tmp.path());
+        let err = stderr(&out);
+        assert!(!out.status.success(), "{what}: must fail: {err}");
+        assert!(
+            err.contains(&format!("{file}:{line}")),
+            "{what}: names the file and line {line}: {err}"
+        );
+        assert!(err.contains(name), "{what}: names {name}: {err}");
+    }
+}
+
+#[test]
+fn derived_handed_to_a_macro_is_a_finding() {
+    let tmp = derived_tree(&[
+        (
+            "crates/am-config/src/migrate.rs",
+            "fn fixes(root: &Path, files: &Files) {\n    let derived = derive(root, files);\n    let _ = derived.get(\"x\");\n}\n",
+        ),
+        (
+            "crates/am-server/src/m.rs",
+            "macro_rules! mk {\n    ($f:ident) => {\n        am_domain::SecretString::$f(\"Bearer \", &k)\n    };\n}\nfn d(k: &am_domain::SecretString) {\n    let _h = mk!(derived);\n}\n",
+        ),
+    ]);
+    let out = deps_at(tmp.path());
+    let err = stderr(&out);
+    assert!(!out.status.success(), "the macro form must fail: {err}");
+    assert!(
+        err.contains("crates/am-server/src/m.rs:7"),
+        "names the file and line: {err}"
+    );
+    assert!(err.contains("derived"), "{err}");
+    assert!(
+        !err.contains("crates/am-config/src/migrate.rs"),
+        "am-config's migrate.rs local stays allowed: {err}"
+    );
+}
+
+// ------------------------------------------------- story 2.5, review round 5
+//
+// U2 (manager's triage, 2026-11-26; the reviewer's r5 tree): the T2 item
+// scan ended an item at the first `;` at any depth, and skipped `const`
+// too loosely. An item ends at the first `;` outside every bracket, and
+// `const` is passed over only before the token `fn`, as a generic
+// parameter or in `*const`. Written first (tester, 2026-11-26).
+
+#[test]
+fn an_item_naming_a_check_after_a_nested_semicolon_or_a_fn_prefixed_name_is_a_finding() {
+    let logging = format!(
+        "{}use am_domain::redaction::{{redact, StreamRedactor}};\n",
+        REDACTING_FILES[0].1
+    );
+    for (what, item, name) in [
+        (
+            "an array of function values",
+            "static S: [fn(&str) -> String; 1] = [redact];",
+            "redact",
+        ),
+        (
+            "a tuple type with an array in it",
+            "type T = ([u8; 2], StreamRedactor);",
+            "StreamRedactor",
+        ),
+        (
+            "a const whose value is a block",
+            "const C: fn(&str) -> String = { let _a = 1; redact };",
+            "redact",
+        ),
+        (
+            "a const whose name starts with fn",
+            "const fnscrub: fn(&str) -> String = redact;",
+            "redact",
+        ),
+    ] {
+        let source = format!("{logging}{item}\n");
+        let line = source.lines().count();
+        let file = "crates/am-app/src/logging.rs";
+        let tmp = wrapper_tree(&[(file, source.as_str())]);
+        let out = deps_at(tmp.path());
+        let err = stderr(&out);
+        assert!(!out.status.success(), "{what}: must fail: {err}");
+        assert!(
+            err.contains(&format!("{file}:{line}")),
+            "{what}: names the file and line {line}: {err}"
+        );
+        assert!(err.contains(name), "{what}: names {name}: {err}");
+    }
+
+    // A const generic parameter and a `*const` pointer are not items.
+    let source = format!(
+        "{logging}pub fn g<const N: usize>(s: &str) -> String {{\n    redact(s)\n}}\npub fn h(_p: *const u8) -> String {{\n    redact(\"x\")\n}}\n"
+    );
+    let tmp = wrapper_tree(&[("crates/am-app/src/logging.rs", source.as_str())]);
+    let out = deps_at(tmp.path());
+    assert!(
+        out.status.success(),
+        "a const generic and a *const parameter in an allowed file pass: {}",
+        stderr(&out)
+    );
+}

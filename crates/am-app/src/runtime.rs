@@ -1058,6 +1058,16 @@ pub fn open_project(
     };
     std::fs::write(&marker_path, own.to_text())
         .map_err(|e| Refusal(format!("cannot write {}: {e}", marker_path.display())))?;
+    // Story 2.5 (owner Q3(a)): the process's log file opens on the runtime
+    // folder once a project is open (`serve`, `run` and `gate` open here);
+    // nothing when no logger is installed. A log that cannot be opened
+    // leaves warnings on stderr only, and says so.
+    if let Err(e) = crate::logging::open_file(&layout) {
+        lines.push(format!(
+            "the log file in {} could not be opened ({e}); warnings go to stderr only",
+            layout.logs().display()
+        ));
+    }
     Ok(Opened {
         marker: MarkerGuard {
             path: marker_path,

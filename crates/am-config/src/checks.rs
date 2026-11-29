@@ -180,63 +180,17 @@ pub(crate) fn is_secret_key(name: &str) -> bool {
         || SUFFIX_SECRET_KEYS.iter().any(|s| lower.ends_with(s))
 }
 
-fn token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_' || c == '-'
-}
-
-/// How many token characters follow position `from` in `chars`.
-fn run_len(chars: &[char], from: usize, allowed: fn(char) -> bool) -> usize {
-    chars[from..].iter().take_while(|c| allowed(**c)).count()
-}
-
 /// True when `text` holds a value shaped like a known provider key or a PEM
-/// private key. Open-ended prefixes need at least 8 more key characters so
-/// that a bare word such as `hf_` or `sk-short` is not flagged.
+/// private key (open-ended prefixes need at least 8 more key characters, so
+/// a bare word such as `hf_` or `sk-short` is not flagged; DR-012), or, since
+/// story 2.5 (owner Q1, matrix row 18), a whole secret value registered
+/// with the redaction layer in this process (an Account key read or typed
+/// here; a value under 16 characters, such as a dummy `lm-studio` key, is
+/// never registered). Never a piece of one (review round 3, S1: loading or
+/// writing config is no piece oracle). The shapes are the redaction
+/// layer's own: one rule for both.
 pub(crate) fn has_secret_prefix(text: &str) -> bool {
-    if text.contains("-----BEGIN") && text.contains("PRIVATE KEY-----") {
-        return true;
-    }
-    let chars: Vec<char> = text.chars().collect();
-    for start in 0..chars.len() {
-        if start > 0 && chars[start - 1].is_ascii_alphanumeric() {
-            continue; // not at a token boundary
-        }
-        let rest: String = chars[start..].iter().take(12).collect();
-        let after = |prefix: &str| start + prefix.chars().count();
-        let open = |prefix: &str, min: usize| {
-            rest.starts_with(prefix)
-                && after(prefix) <= chars.len()
-                && run_len(&chars, after(prefix), token_char) >= min
-        };
-        if open("sk-ant-", 8)
-            || open("sk-", 20)
-            || open("ghp_", 8)
-            || open("github_pat_", 8)
-            || open("hf_", 8)
-        {
-            return true;
-        }
-        // xox[abprs]-
-        if chars.len() >= start + 5
-            && rest.starts_with("xox")
-            && "abprs".contains(chars[start + 3])
-            && chars[start + 4] == '-'
-            && run_len(&chars, start + 5, token_char) >= 8
-        {
-            return true;
-        }
-        if rest.starts_with("AKIA")
-            && run_len(&chars, start + 4, |c| {
-                c.is_ascii_uppercase() || c.is_ascii_digit()
-            }) >= 16
-        {
-            return true;
-        }
-        if rest.starts_with("AIza") && run_len(&chars, start + 4, token_char) >= 35 {
-            return true;
-        }
-    }
-    false
+    am_domain::redaction::holds_secret_whole(text)
 }
 
 /// Reports every secret-looking value in the tree, at most once per line;

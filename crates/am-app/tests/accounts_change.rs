@@ -256,6 +256,11 @@ impl Recording {
 }
 
 impl SecretStore for Recording {
+    /// Story 2.5: recorded like every call (`exists:<id>`).
+    fn exists(&self, account: &str) -> Result<bool, SecretError> {
+        self.calls.lock().unwrap().push(format!("exists:{account}"));
+        self.inner.exists(account)
+    }
     fn get(&self, account: &str) -> Result<Option<SecretString>, SecretError> {
         self.calls.lock().unwrap().push(format!("get:{account}"));
         self.inner.get(account)
@@ -309,7 +314,7 @@ impl Kit {
         self.keychain
             .get(account)
             .unwrap()
-            .map(|s| s.expose().to_string())
+            .map(|s| s.expose_secret().to_string())
     }
 
     async fn run(&self, env: &Env, args: &[&str]) -> Ran {

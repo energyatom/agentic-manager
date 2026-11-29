@@ -10,7 +10,8 @@
 //! - [`FixtureTool`]: the one `ToolRunner` (story 3.3), a read-class tool
 //!   with a fixed `UntrustedData` result, for the engine's loop tests.
 //! - [`FakeClock`]: a `Clock` that moves only when told (`set`, `advance`).
-//! - [`FakeSecretStore`]: an in-memory `SecretStore` for canary values.
+//! - [`FakeSecretStore`]: an in-memory `SecretStore` for canary values,
+//!   keeping the port's contract (story 2.5).
 //! - [`CollectEvents`] (an `EventSink`) and [`CollectAudit`] (an `AuditSink`).
 //! - [`InMemoryConfigHistory`]: a `ConfigHistory` without SQLite, for am-config's tests.
 //! - [`recorded`] and [`fixture`]: paths and bytes under `fixtures/`.
@@ -22,7 +23,11 @@
 //!   AD-15): scripted typed lines, an interrupt, a timeout, and a record of
 //!   the echo state at each read. It lives here, in a dev-dependency, so
 //!   the `agentic` binary can never be given one (`xtask/tests/release_deps.rs`).
+//! - [`leak_scan`]: the canary leak scan (story 2.5), also the `leak-scan`
+//!   command `just leak-scan` runs over the owner's folders.
 #![forbid(unsafe_code)]
+
+pub mod leak_scan;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -623,6 +628,10 @@ impl Clock for FakeClock {
 
 // ---------------------------------------------------------------- secrets
 
+/// An in-memory `SecretStore` that keeps the port's contract
+/// (`am_domain::secrets`; story 2.5, matrix row 24) as the Keychain does:
+/// `exists` reads no value, `set` is create-only (`SecretError::Exists`),
+/// and an empty or padded id or an empty value is refused.
 #[derive(Default)]
 pub struct FakeSecretStore {
     items: Mutex<HashMap<String, String>>,
@@ -643,7 +652,12 @@ impl FakeSecretStore {
 }
 
 impl SecretStore for FakeSecretStore {
+    fn exists(&self, account: &str) -> Result<bool, SecretError> {
+        am_domain::check_account(account)?;
+        Ok(self.items.lock().unwrap().contains_key(account))
+    }
     fn get(&self, account: &str) -> Result<Option<SecretString>, SecretError> {
+        am_domain::check_account(account)?;
         Ok(self
             .items
             .lock()
@@ -652,13 +666,17 @@ impl SecretStore for FakeSecretStore {
             .map(|v| SecretString::new(v.clone())))
     }
     fn set(&self, account: &str, secret: SecretString) -> Result<(), SecretError> {
-        self.items
-            .lock()
-            .unwrap()
-            .insert(account.to_string(), secret.expose().to_string());
+        am_domain::check_account(account)?;
+        am_domain::check_value(&secret)?;
+        let mut items = self.items.lock().unwrap();
+        if items.contains_key(account) {
+            return Err(SecretError::Exists);
+        }
+        items.insert(account.to_string(), secret.expose_secret().to_string());
         Ok(())
     }
     fn delete(&self, account: &str) -> Result<(), SecretError> {
+        am_domain::check_account(account)?;
         self.items.lock().unwrap().remove(account);
         Ok(())
     }
