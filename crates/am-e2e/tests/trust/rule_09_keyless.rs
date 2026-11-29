@@ -108,6 +108,11 @@ impl Recording {
 }
 
 impl SecretStore for Recording {
+    /// Story 2.5: recorded like every call; a keyless path makes none.
+    fn exists(&self, account: &str) -> Result<bool, SecretError> {
+        self.record(format!("exists:{account}"));
+        self.inner.exists(account)
+    }
     fn get(&self, account: &str) -> Result<Option<SecretString>, SecretError> {
         self.record(format!("get:{account}"));
         self.inner.get(account)

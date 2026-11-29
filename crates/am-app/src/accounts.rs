@@ -277,7 +277,23 @@ fn refuse<T>(words: impl Into<String>) -> Result<T, Stop> {
 /// exit code: 0 done, 2 bad usage (with `usage: agentic accounts` on
 /// `err`), 130 after Ctrl-C at a prompt, 1 for every other refusal or
 /// failure, each in words on `err`.
+///
+/// Story 2.5 (AD-17, matrix row 17): `out`, `err` and the terminal pass
+/// through the redaction layer, so no text the command prints holds a
+/// registered secret or a key shape.
 pub async fn accounts(
+    args: &[String],
+    mut ctx: AccountsContext,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let mut out = crate::logging::Redacting::new(out);
+    let mut err = crate::logging::Redacting::new(err);
+    ctx.terminal = Box::new(crate::logging::RedactingTerminal::new(ctx.terminal));
+    run_accounts(args, ctx, &mut out, &mut err).await
+}
+
+async fn run_accounts(
     args: &[String],
     ctx: AccountsContext,
     out: &mut dyn Write,
@@ -775,45 +791,67 @@ fn add(
             .is_some_and(|d| d.names(provider, &endpoint) && d.key_state() == KeyState::Stored))
     };
     let confirmed = key_confirmed(NOT_ADDED)?;
+    // The sentence, as it reads when the Keychain holds a key for this id
+    // (`held`) or not.
+    let sentence = |held: bool| -> Result<String, Stop> {
+        let reused = if held {
+            // Where that key was last confirmed, also when a removal followed.
+            let last = match key_use::last_confirmed(&places, id) {
+                Ok(Some(d)) => format!(" It was last confirmed for {}.", d.words()),
+                Ok(None) => " No confirmation of it is recorded on this Mac.".to_string(),
+                Err(why) => return refuse(format!("{why}. {NOT_ADDED}")),
+            };
+            let typed = if confirmed {
+                String::new()
+            } else {
+                " This Mac has no confirmation of that key for this provider and endpoint, so you will type it once more, hidden, to show it is yours.".to_string()
+            };
+            format!(
+                " This Mac's Keychain already holds a key for '{id}': that key is reused, and it will be sent to {}.{last}{typed}",
+                endpoint.base_url
+            )
+        } else {
+            String::new()
+        };
+        let carries = if no_key {
+            " with no key: no key is read or stored, and its calls carry no credential.".to_string()
+        } else {
+            format!(", with a key kept only in this Mac's Keychain.{reused}")
+        };
+        Ok(format!(
+            "Adding the Account '{id}' (provider {provider}) on this Mac, for every project: its calls go to {}{carries} {named}{}\nTo confirm, type the Account's id ({id}) within 2 minutes: ",
+            endpoint.goes_to(),
+            not_checked(&scan)
+        ))
+    };
+    // Owner answer (a), 2026-11-29 (AD-15): the owner confirms only what
+    // they can read whole. Before any Keychain call, read or prompt, every
+    // sentence this add could show must be one the redaction layer leaves
+    // as it is; otherwise the add is refused in words, never shown masked.
+    let plain = sentence(false)?;
+    let with_key = if no_key { None } else { sentence(true).ok() };
+    if std::iter::once(&plain)
+        .chain(with_key.as_ref())
+        .any(|s| !change::shown_whole(s))
+    {
+        return refuse(change::not_shown_whole(NOT_ADDED));
+    }
     // Whether the Keychain already holds a key for this id (an earlier add,
-    // the per-project stage): only that it is there, never its value. A
-    // keyless add makes no Keychain call of any kind (story 2.10).
+    // the per-project stage): only that it is there, never its value
+    // (`exists` reads none; story 2.5, AD-17). A keyless add makes no
+    // Keychain call of any kind (story 2.10).
     let held = !no_key
-        && match ctx.secrets.get(id) {
-            Ok(key) => key.is_some(),
+        && match ctx.secrets.exists(id) {
+            Ok(there) => there,
             Err(e) => {
                 return refuse(format!("the Keychain cannot be read ({e}). {NOT_ADDED}"));
             }
         };
-    let reused = if held {
-        // Where that key was last confirmed, also when a removal followed.
-        let last = match key_use::last_confirmed(&places, id) {
-            Ok(Some(d)) => format!(" It was last confirmed for {}.", d.words()),
-            Ok(None) => " No confirmation of it is recorded on this Mac.".to_string(),
-            Err(why) => return refuse(format!("{why}. {NOT_ADDED}")),
-        };
-        let typed = if confirmed {
-            String::new()
-        } else {
-            " This Mac has no confirmation of that key for this provider and endpoint, so you will type it once more, hidden, to show it is yours.".to_string()
-        };
-        format!(
-            " This Mac's Keychain already holds a key for '{id}': that key is reused, and it will be sent to {}.{last}{typed}",
-            endpoint.base_url
-        )
-    } else {
-        String::new()
-    };
-    let carries = if no_key {
-        " with no key: no key is read or stored, and its calls carry no credential.".to_string()
-    } else {
-        format!(", with a key kept only in this Mac's Keychain.{reused}")
-    };
-    ctx.terminal.show(&format!(
-        "Adding the Account '{id}' (provider {provider}) on this Mac, for every project: its calls go to {}{carries} {named}{}\nTo confirm, type the Account's id ({id}) within 2 minutes: ",
-        endpoint.goes_to(),
-        not_checked(&scan)
-    ));
+    let shown = if held { sentence(true)? } else { plain };
+    if !change::shown_whole(&shown) {
+        return refuse(change::not_shown_whole(NOT_ADDED));
+    }
+    ctx.terminal.show(&shown);
     let typed = match ctx.terminal.read_line(Some(CONFIRM_WITHIN)) {
         Ok(line) => line,
         Err(TerminalError::TimedOut) => {
@@ -836,23 +874,24 @@ fn add(
         ));
     }
     // The key: an entry the Keychain already holds is reused and never
-    // overwritten; otherwise it is read with echo off. The Keychain is read
-    // again now that the id is typed: an entry that appeared or went away
-    // while the prompt waited refuses the add. A keyless add reads none.
+    // overwritten; otherwise it is read with echo off. The Keychain is asked
+    // again now that the id is typed (presence only, story 2.5): an entry
+    // that appeared or went away while the prompt waited refuses the add.
+    // A keyless add asks nothing.
     let held_now = if no_key {
-        Ok(None)
+        Ok(false)
     } else {
-        ctx.secrets.get(id)
+        ctx.secrets.exists(id)
     };
     let new_key = match held_now {
         _ if no_key => None,
         Err(e) => {
             return refuse(format!("the Keychain cannot be read ({e}). {NOT_ADDED}"));
         }
-        Ok(now) if now.is_some() != held => {
+        Ok(now) if now != held => {
             return refuse(format!("{}. {NOT_ADDED}", entry_changed(id)));
         }
-        Ok(Some(_)) => {
+        Ok(true) => {
             ctx.terminal.show(&format!(
                 "The Keychain already holds a key for '{id}': reusing it (it is never overwritten).\n"
             ));
@@ -874,7 +913,7 @@ fn add(
                     Ok(None) => {
                         return refuse(format!("{}. {NOT_ADDED}", entry_changed(id)));
                     }
-                    Ok(Some(stored)) => stored.expose() == typed.expose().trim(),
+                    Ok(Some(stored)) => stored.expose_secret() == typed.expose_secret().trim(),
                 };
                 drop(typed);
                 if !same {
@@ -885,7 +924,7 @@ fn add(
             }
             None
         }
-        Ok(None) => {
+        Ok(false) => {
             ctx.terminal.show(&format!(
                 "Key for '{id}' (not shown as you type or paste it): "
             ));
@@ -896,11 +935,11 @@ fn add(
                     return refuse(format!("no key was read ({e}). {NOT_ADDED_NOR_STORED}"));
                 }
             };
-            if key.expose().trim().is_empty() {
+            if key.expose_secret().trim().is_empty() {
                 return refuse(format!("no key was typed. {NOT_ADDED_NOR_STORED}"));
             }
             Some(am_domain::SecretString::new(
-                key.expose().trim().to_string(),
+                key.expose_secret().trim().to_string(),
             ))
         }
     };
@@ -945,29 +984,22 @@ fn add(
     }
     let stored_here = match new_key {
         None => false,
-        // The key prompt has no time limit, so the Keychain is read again
-        // right before the store: an entry another process stored
-        // meanwhile is never overwritten, deleted or used.
-        Some(key) => match ctx.secrets.get(id) {
-            Err(e) => {
-                return refuse(format!(
-                    "the Keychain cannot be read ({e}). {NOT_ADDED_NOR_STORED}"
-                ));
-            }
-            Ok(Some(_)) => {
-                drop(key);
+        // The key prompt has no time limit, so an entry another process
+        // stored meanwhile is possible: the store's `set` is create-only
+        // (story 2.5, AD-17), so that entry is never overwritten, deleted or
+        // used, and the typed key is discarded.
+        Some(key) => match ctx.secrets.set(id, key) {
+            Ok(()) => true,
+            Err(am_domain::SecretError::Exists) => {
                 return refuse(format!(
                     "{}; the key you typed was discarded. {NOT_ADDED_NOR_STORED}",
                     entry_changed(id)
                 ));
             }
-            Ok(None) => {
-                if let Err(e) = ctx.secrets.set(id, key) {
-                    return refuse(format!(
-                        "the key could not be stored in the Keychain ({e}). No Account was added"
-                    ));
-                }
-                true
+            Err(e) => {
+                return refuse(format!(
+                    "the key could not be stored in the Keychain ({e}). No Account was added"
+                ));
             }
         },
     };
@@ -1376,7 +1408,7 @@ fn list(ctx: &AccountsContext, out: &mut dyn Write) -> Result<(), Stop> {
             "no key is read (confirmed with no key)".to_string()
         } else {
             match ctx.secrets.get(&account.id) {
-                Ok(Some(key)) => masked(key.expose()),
+                Ok(Some(key)) => masked(key.expose_secret()),
                 Ok(None) => "no key in Keychain".to_string(),
                 Err(e) => format!("the Keychain cannot be read: {e}"),
             }
@@ -1568,9 +1600,11 @@ async fn test(
         if confirmed.key == KeyState::None {
             break;
         }
-        match ctx.secrets.get(id) {
-            Ok(Some(key)) => drop(key),
-            Ok(None) => {
+        // Presence only (story 2.5, AD-17; closes DR-087): the key itself
+        // is read once, by the egress client, for the request.
+        match ctx.secrets.exists(id) {
+            Ok(true) => {}
+            Ok(false) => {
                 return refuse(format!(
                     "the Account '{id}' has no key in Keychain on this Mac, so nothing was sent. From the command line a key is stored only when an Account is added, and adding '{id}' again needs it removed first, which needs it unreferenced (no seat, fallback, capability or Source naming it); the app's Account card will set a key when it ships"
                 ));
@@ -1680,6 +1714,12 @@ async fn test(
                 "the local model server of the Account '{id}' at {}:{} is not answering: it refused the connection, timed out or sent nothing ({cause}). Start the server on this Mac, or check its port, then run `agentic accounts test {id}` again",
                 endpoint.host, endpoint.port
             ))
+        }
+        // Story 2.5 (matrix row 9): the Keychain did not give the key (a
+        // Deny, a locked Keychain, a store failure), so nothing was sent;
+        // named as itself, never as a network failure.
+        Err(ProviderError::Egress(e)) if e.starts_with(am_domain::net::KEYCHAIN_REFUSED) => {
+            refuse(printable(&format!("{e}{}", blocks.words())))
         }
         Err(e) => refuse(format!(
             "the test call of the Account '{id}' (model {model}) failed: {}",

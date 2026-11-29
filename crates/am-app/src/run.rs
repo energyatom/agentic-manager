@@ -821,7 +821,21 @@ fn report(done: Result<RunOutcome, Stop>, out: &mut dyn Write, err: &mut dyn Wri
 /// usage (with `usage: agentic run` on `err`), 1 for a failed run and for
 /// every refusal, each in words on `err`. A run that was created prints
 /// `run <id> <status>` on `out`.
+///
+/// Story 2.5 (AD-17, matrix row 17): `out` and `err` pass through the
+/// redaction layer.
 pub async fn run(
+    args: &[String],
+    ctx: RunContext,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let mut out = crate::logging::Redacting::new(out);
+    let mut err = crate::logging::Redacting::new(err);
+    run_redacted(args, ctx, &mut out, &mut err).await
+}
+
+async fn run_redacted(
     args: &[String],
     ctx: RunContext,
     out: &mut dyn Write,
@@ -990,7 +1004,21 @@ fn read_runs(
 /// any stdin. Returns 0 (also with no runs), 2 for bad usage, 1 when the
 /// project has no runtime folder or database on this Mac, or one this
 /// version has not migrated yet, each in words on `err`.
+///
+/// Story 2.5 (AD-17, matrix row 17): `out` and `err` pass through the
+/// redaction layer.
 pub fn status(args: &[String], places: &Places, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let mut out = crate::logging::Redacting::new(out);
+    let mut err = crate::logging::Redacting::new(err);
+    status_redacted(args, places, &mut out, &mut err)
+}
+
+fn status_redacted(
+    args: &[String],
+    places: &Places,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
     let project = match parse(args) {
         Ok((positional, project)) if positional.is_empty() => project,
         Ok(_) => return usage(err, STATUS_USAGE, "status takes no argument but --project"),

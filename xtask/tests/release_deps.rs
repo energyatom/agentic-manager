@@ -283,6 +283,26 @@ const REAL_CONSTRUCTION: &str = "OwnerTerminal::new()";
 /// How `main.rs` binds it: the only value a `terminal` may be given there.
 const REAL_BOXED: &str = "Box::new(am_app::terminal::OwnerTerminal::new())";
 
+/// Story 2.5, owner answer (a), 2026-11-29 (the tightened exception): the
+/// one other `Terminal` implementation outside am-testkit is
+/// `RedactingTerminal`, in `crates/am-app/src/logging.rs`, and only while
+/// its one field is `inner: Box<dyn Terminal>` and each input method's body
+/// is the matching `self.inner.<same>(..)` call (only `show` may redact
+/// before it delegates), so it adds no input source.
+const WRAPPER_FILE: &str = "crates/am-app/src/logging.rs";
+const WRAPPER_TYPE: &str = "RedactingTerminal";
+/// The wrapper's one field, whitespace removed.
+const WRAPPER_FIELD: &str = "inner:Box<dynTerminal>";
+/// The `Terminal` methods that read the owner's input or state: each must
+/// only delegate.
+const INPUT_METHODS: [&str; 5] = [
+    "interactive",
+    "read_line",
+    "read_secret",
+    "discard_typed_ahead",
+    "interrupted",
+];
+
 /// The code of a Rust file as one string: whole-line comments dropped
 /// (they may name the rule), all whitespace removed.
 fn code_of(text: &str) -> String {
@@ -397,6 +417,139 @@ fn construction_offences(root: &Path) -> Vec<String> {
     why
 }
 
+/// `text` with every `//` comment removed (to the line's end), whitespace
+/// kept.
+fn without_comments(text: &str) -> String {
+    text.lines()
+        .map(|l| l.split_once("//").map_or(l, |(code, _)| code))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The text between the bracket at `open` (`{` or `(`) and its match.
+fn bracketed(code: &str, open: usize) -> Option<&str> {
+    let (o, c) = match code[open..].chars().next()? {
+        '{' => ('{', '}'),
+        '(' => ('(', ')'),
+        _ => return None,
+    };
+    let mut depth = 0usize;
+    for (i, ch) in code[open..].char_indices() {
+        if ch == o {
+            depth += 1;
+        } else if ch == c {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&code[open + 1..open + i]);
+            }
+        }
+    }
+    None
+}
+
+/// `text` with all whitespace removed.
+fn squeezed(text: &str) -> String {
+    text.split_whitespace().collect()
+}
+
+/// The parts of `list` split at the commas outside every bracket.
+fn top_level_parts(list: &str) -> Vec<String> {
+    let (mut parts, mut part, mut depth) = (Vec::new(), String::new(), 0i32);
+    for ch in list.chars() {
+        match ch {
+            '(' | '[' | '{' | '<' => depth += 1,
+            ')' | ']' | '}' | '>' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(std::mem::take(&mut part));
+                continue;
+            }
+            _ => {}
+        }
+        part.push(ch);
+    }
+    parts.push(part);
+    parts
+        .into_iter()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// Why `logging.rs`'s `RedactingTerminal` is not the tightened exception
+/// (owner answer (a), 2026-11-29); empty when it is: its one field is
+/// `inner: Box<dyn Terminal>`, and each of [`INPUT_METHODS`] has a body
+/// that is exactly `self.inner.<same>(<its own arguments>)`.
+fn wrapper_offences(text: &str) -> Vec<String> {
+    let code = without_comments(text);
+    let mut why = Vec::new();
+    let field_words =
+        format!("{WRAPPER_FILE}: {WRAPPER_TYPE}'s only field must be `inner: Box<dyn Terminal>`");
+    match code.find(&format!("struct {WRAPPER_TYPE}")) {
+        None => why.push(format!("{WRAPPER_FILE} defines no {WRAPPER_TYPE}")),
+        Some(at) => {
+            let after = at + "struct ".len() + WRAPPER_TYPE.len();
+            let open = code[after..]
+                .find(|c: char| !c.is_whitespace())
+                .map(|n| after + n);
+            match open.filter(|o| code[*o..].starts_with('{')) {
+                Some(open) => {
+                    let fields: Vec<String> = bracketed(&code, open)
+                        .map(top_level_parts)
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|f| squeezed(f))
+                        .collect();
+                    if fields != [WRAPPER_FIELD] {
+                        why.push(format!("{field_words} (found {fields:?})"));
+                    }
+                }
+                None => why.push(format!(
+                    "{field_words} (it is not a struct with named fields)"
+                )),
+            }
+        }
+    }
+    let header = code
+        .find(&format!("Terminal for {WRAPPER_TYPE}"))
+        .and_then(|at| code[at..].find('{').map(|n| at + n));
+    let Some(body) = header.and_then(|open| bracketed(&code, open)) else {
+        why.push(format!(
+            "{WRAPPER_FILE} has no `impl Terminal for {WRAPPER_TYPE}` block"
+        ));
+        return why;
+    };
+    for method in INPUT_METHODS {
+        let sign = format!("fn {method}(");
+        let Some(at) = body.find(&sign) else {
+            why.push(format!(
+                "{WRAPPER_FILE}: {WRAPPER_TYPE}::{method} is missing; each input method only calls `self.inner.{method}(..)`"
+            ));
+            continue;
+        };
+        let params_open = at + sign.len() - 1;
+        let params = bracketed(body, params_open).unwrap_or_default();
+        let args: Vec<String> = top_level_parts(params)
+            .into_iter()
+            .filter(|p| !p.contains("self"))
+            .map(|p| p.split(':').next().unwrap_or_default().trim().to_string())
+            .collect();
+        let after_params = params_open + params.len() + 2;
+        let fn_body = body[after_params..]
+            .find('{')
+            .map(|n| after_params + n)
+            .and_then(|open| bracketed(body, open))
+            .map(squeezed)
+            .unwrap_or_default();
+        let call = format!("self.inner.{method}({})", args.join(","));
+        if fn_body != call && fn_body != format!("{call};") {
+            why.push(format!(
+                "{WRAPPER_FILE}: {WRAPPER_TYPE}::{method}'s body must be exactly `{call}` (found `{fn_body}`): the wrapper adds no input source"
+            ));
+        }
+    }
+    why
+}
+
 /// Why the repo at `root` could hand the `agentic` binary a terminal that
 /// is not the owner's real one; empty when it cannot:
 ///
@@ -420,12 +573,21 @@ fn terminal_offences(root: &Path) -> Vec<String> {
         ));
     }
     for i in &impls {
-        if i.file != REAL_TERMINAL_FILE || i.ty != REAL_TERMINAL_TYPE {
+        let real = i.file == REAL_TERMINAL_FILE && i.ty == REAL_TERMINAL_TYPE;
+        let wrapper = i.file == WRAPPER_FILE && i.ty == WRAPPER_TYPE;
+        if !real && !wrapper {
             why.push(format!(
-                "{} implements Terminal for {}: the only one outside am-testkit is {REAL_TERMINAL_TYPE} in {REAL_TERMINAL_FILE}",
+                "{} implements Terminal for {}: the only ones outside am-testkit are {REAL_TERMINAL_TYPE} in {REAL_TERMINAL_FILE} and its redacting wrapper {WRAPPER_TYPE} in {WRAPPER_FILE}",
                 i.file, i.ty
             ));
         }
+    }
+    if impls
+        .iter()
+        .any(|i| i.file == WRAPPER_FILE && i.ty == WRAPPER_TYPE)
+    {
+        let text = std::fs::read_to_string(root.join(WRAPPER_FILE)).unwrap_or_default();
+        why.extend(wrapper_offences(&text));
     }
     let feature_gate = |text: &str| text.contains("cfg(feature") || text.contains("feature =");
     let real = std::fs::read_to_string(root.join(REAL_TERMINAL_FILE)).unwrap_or_default();
@@ -474,17 +636,30 @@ fn terminal_offences(root: &Path) -> Vec<String> {
 /// implementations are `OwnerTerminal`'s, in am-app's `terminal.rs`, under
 /// no cargo feature, and am-app builds it exactly once, in `main.rs`, as
 /// the only terminal any command is given (review of story 3.1).
+///
+/// Story 2.5, owner answer (a), 2026-11-29: the one other implementation is
+/// the redacting wrapper `RedactingTerminal` in `logging.rs`, the
+/// tightened exception ([`wrapper_offences`]).
 #[test]
 fn the_only_terminal_outside_the_test_kit_is_the_owners_real_one() {
     let root = repo_root();
     assert_eq!(terminal_offences(&root), Vec::<String>::new());
-    let impls = terminal_impls(&root);
-    assert!(!impls.is_empty(), "the scan found the real terminal");
-    assert!(
-        impls
-            .iter()
-            .all(|i| i.file == REAL_TERMINAL_FILE && i.ty == REAL_TERMINAL_TYPE),
-        "{impls:?}"
+    // `terminal.rs` implements the real terminal once per platform.
+    let mut impls = terminal_impls(&root);
+    impls.dedup();
+    assert_eq!(
+        impls,
+        vec![
+            TerminalImpl {
+                file: WRAPPER_FILE.into(),
+                ty: WRAPPER_TYPE.into(),
+            },
+            TerminalImpl {
+                file: REAL_TERMINAL_FILE.into(),
+                ty: REAL_TERMINAL_TYPE.into(),
+            },
+        ],
+        "the real terminal and its one redacting wrapper, nothing else"
     );
     // The scan sees the fake where it may live: it is not blind to it.
     let kit = std::fs::read_to_string(root.join("crates/am-testkit/src/lib.rs")).unwrap();
@@ -637,5 +812,170 @@ fn the_terminal_guard_finds_a_fake_a_feature_gate_and_another_main() {
     assert_eq!(
         terminal_impl_type("    impl Terminal for OwnerTerminal {").as_deref(),
         Some("OwnerTerminal")
+    );
+}
+
+/// The shipped wrapper's shape (story 2.5): one field, each input method
+/// delegating, `show` redacting before it delegates.
+const WRAPPER: &str = "pub struct RedactingTerminal {\n    inner: Box<dyn Terminal>,\n}\n\nimpl RedactingTerminal {\n    pub fn new(inner: Box<dyn Terminal>) -> RedactingTerminal {\n        RedactingTerminal { inner }\n    }\n}\n\nimpl Terminal for RedactingTerminal {\n    fn interactive(&self) -> bool {\n        self.inner.interactive()\n    }\n    fn show(&mut self, text: &str) {\n        self.inner.show(&redact(text));\n    }\n    fn read_line(&mut self, timeout: Option<Duration>) -> Result<String, TerminalError> {\n        self.inner.read_line(timeout)\n    }\n    fn discard_typed_ahead(&mut self) {\n        self.inner.discard_typed_ahead();\n    }\n    fn read_secret(&mut self) -> Result<SecretString, TerminalError> {\n        self.inner.read_secret()\n    }\n    fn interrupted(&mut self) -> bool {\n        self.inner.interrupted()\n    }\n}\n";
+
+/// Story 2.5, owner answer (a), 2026-11-29: the tightened exception, on
+/// synthetic trees. The wrapper as shipped passes (its `new` stays `pub`:
+/// an am-e2e trust test builds one directly, so its shipped callers are
+/// limited by check-deps' `WRITER_SITES` instead). Each of these is found:
+/// a second field; a field other than `inner: Box<dyn Terminal>`; an input
+/// method whose body does anything but call the same method on
+/// `self.inner` with its own arguments; another `impl Terminal` in
+/// `logging.rs`; a `RedactingTerminal` in another file. Written first
+/// (tester, 2026-11-29).
+#[test]
+fn the_redacting_terminal_is_the_one_wrapper_and_only_delegates() {
+    const REAL: &str = "pub struct OwnerTerminal;\nimpl Terminal for OwnerTerminal {\n}\n";
+    const LIB: &str = "pub mod accounts;\npub mod logging;\npub mod terminal;\n";
+    const MAIN: &str = "fn main() {\n    let ctx = AccountsContext {\n        terminal: Box::new(am_app::terminal::OwnerTerminal::new()),\n    };\n}\n";
+    let offences = |files: &[(&str, &str)]| {
+        let dir = tempfile::tempdir().unwrap();
+        for (rel, text) in [
+            (REAL_TERMINAL_FILE, REAL),
+            ("crates/am-app/src/lib.rs", LIB),
+            ("crates/am-app/src/main.rs", MAIN),
+            (
+                "crates/am-testkit/src/lib.rs",
+                "impl Terminal for FakeTerminal {}\n",
+            ),
+        ]
+        .iter()
+        .chain(files)
+        {
+            common::write(dir.path(), rel, text);
+        }
+        terminal_offences(dir.path())
+    };
+
+    assert_eq!(
+        offences(&[(WRAPPER_FILE, WRAPPER)]),
+        Vec::<String>::new(),
+        "the wrapper as shipped is the exception"
+    );
+    let commented = WRAPPER.replace(
+        "        self.inner.read_line(timeout)\n",
+        "        // Delegates only.\n        self.inner.read_line(timeout)\n",
+    );
+    assert_eq!(
+        offences(&[(WRAPPER_FILE, &commented)]),
+        Vec::<String>::new(),
+        "a comment in a body is not code"
+    );
+
+    let variants: Vec<(&str, String, &str)> = vec![
+        (
+            "a second field",
+            WRAPPER.replace(
+                "    inner: Box<dyn Terminal>,\n",
+                "    inner: Box<dyn Terminal>,\n    script: Vec<String>,\n",
+            ),
+            "only field",
+        ),
+        (
+            "another field name",
+            WRAPPER.replace(
+                "    inner: Box<dyn Terminal>,\n",
+                "    term: Box<dyn Terminal>,\n",
+            ),
+            "only field",
+        ),
+        (
+            "another field type",
+            WRAPPER.replace(
+                "    inner: Box<dyn Terminal>,\n",
+                "    inner: Box<dyn Terminal + Sync>,\n",
+            ),
+            "only field",
+        ),
+        (
+            "a tuple struct",
+            WRAPPER.replace(
+                "pub struct RedactingTerminal {\n    inner: Box<dyn Terminal>,\n}\n",
+                "pub struct RedactingTerminal(Box<dyn Terminal>);\n",
+            ),
+            "only field",
+        ),
+        (
+            "interactive answers by itself",
+            WRAPPER.replace("        self.inner.interactive()\n", "        true\n"),
+            "interactive",
+        ),
+        (
+            "read_line with other arguments",
+            WRAPPER.replace(
+                "        self.inner.read_line(timeout)\n",
+                "        self.inner.read_line(None)\n",
+            ),
+            "read_line",
+        ),
+        (
+            "read_line with a scripted answer",
+            WRAPPER.replace(
+                "        self.inner.read_line(timeout)\n",
+                "        Ok(\"yes\".to_string())\n",
+            ),
+            "read_line",
+        ),
+        (
+            "read_secret from elsewhere",
+            WRAPPER.replace(
+                "        self.inner.read_secret()\n",
+                "        Ok(SecretString::new(std::env::var(\"K\").unwrap_or_default()))\n",
+            ),
+            "read_secret",
+        ),
+        (
+            "read_secret that changes the answer",
+            WRAPPER.replace(
+                "        self.inner.read_secret()\n",
+                "        self.inner.read_secret().or_else(|_| self.inner.read_secret())\n",
+            ),
+            "read_secret",
+        ),
+        (
+            "discard_typed_ahead that does nothing",
+            WRAPPER.replace("        self.inner.discard_typed_ahead();\n", ""),
+            "discard_typed_ahead",
+        ),
+        (
+            "interrupted that answers by itself",
+            WRAPPER.replace("        self.inner.interrupted()\n", "        false\n"),
+            "interrupted",
+        ),
+        (
+            "another impl Terminal in logging.rs",
+            format!("{WRAPPER}pub struct EchoTerminal;\nimpl Terminal for EchoTerminal {{}}\n"),
+            "EchoTerminal",
+        ),
+    ];
+    for (what, text, words) in &variants {
+        assert_ne!(text.as_str(), WRAPPER, "{what}: the variant differs");
+        let why = offences(&[(WRAPPER_FILE, text)]);
+        assert!(
+            why.iter()
+                .any(|w| w.contains(words) && w.contains(WRAPPER_FILE)),
+            "{what}: found, naming {words}: {why:?}"
+        );
+    }
+
+    // The wrapper's name in another file is another terminal.
+    let why = offences(&[
+        (WRAPPER_FILE, WRAPPER),
+        ("crates/am-app/src/gate.rs", WRAPPER),
+    ]);
+    assert!(
+        why.iter()
+            .any(|w| w.contains("crates/am-app/src/gate.rs") && w.contains(WRAPPER_TYPE)),
+        "a RedactingTerminal outside logging.rs: {why:?}"
+    );
+    let why = offences(&[("crates/am-net/src/lib.rs", WRAPPER)]);
+    assert!(
+        why.iter().any(|w| w.contains("crates/am-net/src/lib.rs")),
+        "{why:?}"
     );
 }

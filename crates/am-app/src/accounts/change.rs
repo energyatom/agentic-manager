@@ -147,6 +147,22 @@ fn holds(
     })
 }
 
+/// Owner answer (a), 2026-11-29 (the AD-15 terminal guard's tightened
+/// exception): whether a confirmation sentence reads the same after the
+/// redaction layer. The owner must see exactly what they confirm, so `add`
+/// and `change` refuse a sentence this would change, never show it masked.
+pub(super) fn shown_whole(sentence: &str) -> bool {
+    am_domain::redaction::redact(sentence) == sentence
+}
+
+/// The refusal of a sentence [`shown_whole`] would not show whole: never
+/// the value, and what to do.
+pub(super) fn not_shown_whole(did_not: &str) -> String {
+    format!(
+        "the sentence you would confirm cannot be shown in full: part of it is text the redaction layer hides (a key shape, or a secret value this process holds, in the Account's id, its address or a project folder that names it), and you confirm only what you can read whole. Use an id, address or folder name that is not a secret, then run the command again. {did_not}"
+    )
+}
+
 pub(super) fn change(
     mut ctx: AccountsContext,
     id: &str,
@@ -341,12 +357,19 @@ pub(super) fn change(
     } else {
         format!("Named by, and moved by this change: {}.", scan.uses_words())
     };
-    ctx.terminal.show(&format!(
+    let sentence = format!(
         "Changing the Account '{id_shown}' on this Mac, for every project.\n  from: {} ({from})\n  to:   {}\n{how} {named}{}\nTo confirm, type the Account's id ({id_shown}) within 2 minutes: ",
         old.words(),
         new_words(&new_provider, &endpoint),
         not_checked(&scan)
-    ));
+    );
+    // Owner answer (a), 2026-11-29 (AD-15): before any read, prompt or
+    // Keychain call, a sentence the redaction layer would change is refused
+    // in words, never shown masked.
+    if !shown_whole(&sentence) {
+        return refuse(not_shown_whole(NOT_CHANGED));
+    }
+    ctx.terminal.show(&sentence);
     let typed = read_answer(&mut ctx, "the Account's id")?;
     if typed.trim() != id {
         return refuse(format!(
@@ -374,10 +397,10 @@ pub(super) fn change(
                 return refuse(format!("no key was read ({e}). {NOT_CHANGED_NOR_STORED}"));
             }
         };
-        if key.expose().trim().is_empty() {
+        if key.expose_secret().trim().is_empty() {
             return refuse(format!("no key was typed. {NOT_CHANGED_NOR_STORED}"));
         }
-        Some(SecretString::new(key.expose().trim().to_string()))
+        Some(SecretString::new(key.expose_secret().trim().to_string()))
     };
 
     // Under `user.lock`: the file, the Account's records and the scan again.

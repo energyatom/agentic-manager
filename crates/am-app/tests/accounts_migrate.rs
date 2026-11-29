@@ -423,6 +423,11 @@ struct Recording {
 }
 
 impl SecretStore for Recording {
+    /// Story 2.5: a Keychain call like any other (not a read).
+    fn exists(&self, account: &str) -> Result<bool, am_domain::SecretError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.exists(account)
+    }
     fn get(
         &self,
         account: &str,
@@ -891,7 +896,9 @@ async fn migrate_carries_over_a_matching_confirmation() {
 
     let (ran, gets, sent) = test_account(env, "cloud", &[]).await;
     assert_eq!(ran.code, 0, "{}", ran.all());
-    assert_eq!(gets, 1);
+    // Story 2.5 (AD-17, DR-087): the command asks presence with `exists`,
+    // and the fake egress here reads no key, so nothing reads one.
+    assert_eq!(gets, 0);
     assert_eq!(sent, 1, "sent to its endpoint");
     assert_no_key_leaked(env, &[]);
 }
@@ -2031,7 +2038,10 @@ async fn no_key_is_read_stored_or_shown_by_migrate() {
 
     for id in ["cloud", "same", "clash"] {
         assert_eq!(
-            s.keychain.get(id).unwrap().map(|k| k.expose().to_string()),
+            s.keychain
+                .get(id)
+                .unwrap()
+                .map(|k| k.expose_secret().to_string()),
             Some(CANARY.to_string()),
             "{id}: the entry is as it was"
         );
@@ -2994,7 +3004,7 @@ async fn an_account_migrate_left_unconfirmed_is_confirmed_by_change() {
         s.keychain
             .get("spare")
             .unwrap()
-            .map(|k| k.expose().to_string())
+            .map(|k| k.expose_secret().to_string())
             .as_deref(),
         Some(new_key)
     );

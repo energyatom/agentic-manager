@@ -285,6 +285,39 @@ path = "tests/trust/taint_rows_no_read_path.rs"
 name = "golden_so_far"
 path = "tests/golden/golden_so_far.rs"
 
+# Story 2.5: RULE-12, keys never leave the keychain (AD-17). A
+# `SecretString` cannot be printed, serialised or cloned; the
+# `SecretStore` contract on every store; one redaction layer on logs,
+# audit, error bodies, CLI text and panics; the Account commands read a
+# key only where AD-17 allows; the canary leak scan and its positive
+# control. Shared rig: tests/trust/support/rule_12.rs (a folder, so not a
+# target).
+[[test]]
+name = "rule_12_secret_string"
+path = "tests/trust/rule_12_secret_string.rs"
+
+[[test]]
+name = "rule_12_secret_store"
+path = "tests/trust/rule_12_secret_store.rs"
+
+[[test]]
+name = "rule_12_redaction"
+path = "tests/trust/rule_12_redaction.rs"
+
+[[test]]
+name = "rule_12_cli"
+path = "tests/trust/rule_12_cli.rs"
+
+[[test]]
+name = "rule_12_leak_scan"
+path = "tests/trust/rule_12_leak_scan.rs"
+
+# Story 2.5, review round 1, I3: the streaming redactor's hold-back does
+# not depend on a registered value's content.
+[[test]]
+name = "rule_12_stream"
+path = "tests/trust/rule_12_stream.rs"
+
 [dev-dependencies]
 am-app.workspace = true
 # Story 3.2: the error envelope and the run and event DTOs (AD-14).

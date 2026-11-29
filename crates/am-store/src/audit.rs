@@ -20,6 +20,7 @@ use std::fmt;
 use std::io::{BufRead, Write};
 
 use am_domain::Actor;
+use am_domain::redaction::redact;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -97,9 +98,53 @@ fn args_text(args: &Value) -> String {
     sorted(args.clone()).to_string()
 }
 
+/// `args` with every string, object keys included (review round 1, N5),
+/// passed through the redaction layer. Keys that become equal keep every
+/// value: the second is `[redacted]#2`, and so on (review round 2, R3).
+fn redacted(args: &Value) -> Value {
+    match args {
+        Value::String(text) => Value::String(redact(text)),
+        Value::Array(items) => Value::Array(items.iter().map(redacted).collect()),
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, v) in map {
+                let key = redact(k);
+                let mut unique = key.clone();
+                let mut n = 1;
+                while out.contains_key(&unique) {
+                    n += 1;
+                    unique = format!("{key}#{n}");
+                }
+                out.insert(unique, redacted(v));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+/// `actor` with an import's free-text source redacted (review round 1, N5);
+/// every other actor names ids only.
+fn redacted_actor(actor: &Actor) -> Actor {
+    match actor {
+        Actor::Import { source } => Actor::Import {
+            source: redact(source),
+        },
+        other => other.clone(),
+    }
+}
+
 /// Append one entry in the caller's transaction. With `args` None the
 /// column is not named, so a migration entry can be written at any schema
 /// version (the column exists from version 3).
+///
+/// Story 2.5 (matrix row 12, AD-17; closes DR-025): `target`, `outcome`,
+/// every string of `args` (its keys too) and an import actor's source pass
+/// through the redaction layer
+/// (`am_domain::redaction`: registered secrets and key shapes become
+/// `[redacted]`) before they are hashed and stored, so the chain verifies
+/// from the stored text. This is the one function both chains (a project's
+/// store and the user store) append through.
 pub(crate) fn append(
     tx: &rusqlite::Transaction,
     actor: &Actor,
@@ -109,6 +154,10 @@ pub(crate) fn append(
     args: Option<&Value>,
     at: &str,
 ) -> Result<(), StoreError> {
+    let target = &redact(target);
+    let outcome = &redact(outcome);
+    let args = args.map(redacted);
+    let args = args.as_ref();
     let prev: String = tx
         .query_row(
             "SELECT entry_hash FROM audit_log ORDER BY seq DESC LIMIT 1",
@@ -117,8 +166,8 @@ pub(crate) fn append(
         )
         .optional()?
         .unwrap_or_else(|| GENESIS.to_string());
-    let actor_json =
-        serde_json::to_string(actor).map_err(|e| StoreError::Invalid(e.to_string()))?;
+    let actor_json = serde_json::to_string(&redacted_actor(actor))
+        .map_err(|e| StoreError::Invalid(e.to_string()))?;
     let args = args.map(args_text);
     nul_free(&[
         ("at", at),

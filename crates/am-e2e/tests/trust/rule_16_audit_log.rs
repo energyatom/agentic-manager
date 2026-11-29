@@ -136,7 +136,7 @@ fn populated(root: &Path) -> Store {
         WriteCommand::FinishStep {
             step_run_id: b,
             status: "succeeded".into(),
-            output: Some(secret.expose().to_string()),
+            output: Some(secret.expose_secret().to_string()),
         },
     )
     .unwrap();

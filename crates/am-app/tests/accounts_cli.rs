@@ -325,7 +325,7 @@ impl Kit {
         self.secrets
             .get(account)
             .unwrap()
-            .map(|s| s.expose().to_string())
+            .map(|s| s.expose_secret().to_string())
     }
 
     fn directories(&self) -> Vec<Arc<dyn EgressDirectory>> {
@@ -1481,6 +1481,10 @@ struct CountingStore {
 }
 
 impl SecretStore for CountingStore {
+    /// Story 2.5: presence is not a read, so it is not counted.
+    fn exists(&self, account: &str) -> Result<bool, am_domain::SecretError> {
+        self.inner.exists(account)
+    }
     fn get(
         &self,
         account: &str,
@@ -1716,6 +1720,9 @@ struct BeforeSet {
 }
 
 impl SecretStore for BeforeSet {
+    fn exists(&self, account: &str) -> Result<bool, am_domain::SecretError> {
+        self.inner.exists(account)
+    }
     fn get(
         &self,
         account: &str,

@@ -86,7 +86,16 @@ pub(crate) fn project_load_options(
 /// `agentic validate [<project>]`: `args` are the words after `validate`.
 /// Returns the exit code: 0 with no errors (warnings allowed), 1 with any
 /// error, 2 for bad usage or a missing project folder.
+///
+/// Story 2.5 (AD-17, matrix row 17): `out` and `err` pass through the
+/// redaction layer.
 pub fn validate(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let mut out = crate::logging::Redacting::new(out);
+    let mut err = crate::logging::Redacting::new(err);
+    validate_redacted(args, &mut out, &mut err)
+}
+
+fn validate_redacted(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         let _ = writeln!(out, "{USAGE}");
         return EXIT_OK;
@@ -177,7 +186,16 @@ fn entries(n: u64) -> String {
 /// `agentic audit export|verify …`: `args` are the words after `audit`.
 /// Returns the exit code: 0 done (export written, or the chain is OK), 1 a
 /// failure or a broken chain (named by line and entry), 2 bad usage.
+///
+/// Story 2.5 (AD-17, matrix row 17): `out` and `err` pass through the
+/// redaction layer (the audit log itself is stored redacted, row 12).
 pub fn audit(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let mut out = crate::logging::Redacting::new(out);
+    let mut err = crate::logging::Redacting::new(err);
+    audit_redacted(args, &mut out, &mut err)
+}
+
+fn audit_redacted(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     match args.first().map(String::as_str) {
         Some("export") => audit_export(&args[1..], out, err),
         Some("verify") => audit_verify(&args[1..], out, err),

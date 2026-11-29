@@ -47,6 +47,7 @@ pub mod llm;
 pub mod mcp;
 pub mod money;
 pub mod net;
+pub mod redaction;
 pub mod rows;
 pub mod runtime;
 pub mod secrets;
@@ -97,7 +98,7 @@ pub use runtime::{
     IdentityError, MacId, ProjectId, ProjectIdentity, RootIdentity, RuntimeBase, RuntimeLayout,
     VolumeState,
 };
-pub use secrets::{SecretError, SecretStore, SecretString};
+pub use secrets::{SecretError, SecretStore, SecretString, check_account, check_value};
 pub use terminal::{Terminal, TerminalError};
 pub use tool_manifest::ToolRunner;
 pub use workspace::{Access, GrantRoot, PathError, WorkspacePath};

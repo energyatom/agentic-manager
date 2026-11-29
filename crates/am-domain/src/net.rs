@@ -203,6 +203,24 @@ pub enum EgressError {
     Network(String),
     #[error("response body exceeded {0} bytes")]
     TooLarge(u64),
+    /// The Keychain did not give an Account's key (a Deny in the macOS
+    /// dialog, a locked Keychain or a store failure), so the call stopped
+    /// before any hop (story 2.5, matrix row 9). Its words name the Account
+    /// and the store's words, never a value; build it with
+    /// [`EgressError::keychain`].
+    #[error("{refused} {0}, so nothing was sent", refused = KEYCHAIN_REFUSED)]
+    Keychain(String),
+}
+
+/// How an [`EgressError::Keychain`] begins, as a provider adapter passes it
+/// on: `agentic accounts test` names it as itself, never as a network error.
+pub const KEYCHAIN_REFUSED: &str = "the Keychain did not give the key";
+
+impl EgressError {
+    /// The refusal of a key read for `account`, with the store's words.
+    pub fn keychain(account: &str, store_words: &str) -> EgressError {
+        EgressError::Keychain(format!("for the Account '{account}' ({store_words})"))
+    }
 }
 
 pub trait EgressClient: Send + Sync {

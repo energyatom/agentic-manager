@@ -159,9 +159,16 @@ pub async fn send_cancellable(
         let body = am_net::read_all(resp.body.as_ref())
             .await
             .unwrap_or_default();
-        let mut text = String::from_utf8_lossy(&body).to_string();
-        // At most 2,000 bytes, cut on a character boundary (story 2.10,
-        // review K2: a cut inside a character panicked).
+        // Cut to 2,000 bytes and a 4 KiB margin, so a hostile body costs
+        // little (story 2.5, review round 1, I1); redacted (matrix rows 7
+        // and 8: a server that echoes a key is answered `[redacted]`, and
+        // the margin keeps any key that starts in the first 2,000 bytes
+        // whole for the matcher); then at most 2,000 bytes, cut on a
+        // character boundary (story 2.10, review K2: a cut inside a
+        // character panicked).
+        let mut text = String::from_utf8_lossy(&body).into_owned();
+        text.truncate(text.floor_char_boundary(2000 + 4096));
+        let mut text = am_domain::redaction::redact(&text);
         text.truncate(text.floor_char_boundary(2000));
         return Err(ProviderError::Http {
             status: resp.status,

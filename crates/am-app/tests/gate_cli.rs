@@ -2607,3 +2607,49 @@ async fn a_draft_takes_no_approve() {
         env.assert_closed(&root);
     }
 }
+
+/// Story 2.5, review round 1, I4 (AD-17, manager's triage 2026-11-26):
+/// `agentic gate` shows a step output only redacted. `draft`'s output
+/// holds a key-shaped canary and a registered one (a `SecretString` this
+/// process made); the Review's payload on the terminal shows
+/// `[redacted]` for each, and nothing on stdout, stderr or the terminal
+/// holds either, whole or as a 16-character fragment. Canaries only.
+/// Written first (tester, 2026-11-26): red because gate's out, err and
+/// terminal are not wrapped.
+#[tokio::test]
+async fn gate_shows_a_step_output_holding_a_key_only_redacted() {
+    const SHAPED: &str = "sk-ant-api03-c25gateA-0123456789abcdefABCDEF";
+    const PLAIN: &str = "c25plainG-7f3a9e1b2c4d5e6f708192a3b4c5d6e7";
+    let _registered = am_domain::SecretString::new(PLAIN.to_string());
+    let env = env();
+    let root = env.copy_of("hand-offs");
+    let output = format!("the draft names {SHAPED} and {PLAIN} here");
+    let llm = texts(&[output.as_str()]);
+    let (_run, item) = waiting(&env, &root, "gated", &llm).await;
+    let t = FakeTerminal::new();
+    t.line("s");
+
+    let ran = env.gate(&root, &[], &t, llm.clone()).await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let shown = t.shown();
+    assert!(shown.contains(&item), "{shown}");
+    assert!(
+        shown.contains("the draft names [redacted] and [redacted] here"),
+        "the payload is shown redacted:\n{shown}"
+    );
+    let all = format!("{}\n{shown}", ran.all());
+    for key in [SHAPED, PLAIN] {
+        let chars: Vec<char> = key.chars().collect();
+        for piece in chars
+            .windows(16)
+            .map(|w| w.iter().collect::<String>())
+            .chain(std::iter::once(key.to_string()))
+        {
+            assert!(
+                !all.contains(&piece),
+                "a piece of a canary is on gate's out, err or terminal"
+            );
+        }
+    }
+}
