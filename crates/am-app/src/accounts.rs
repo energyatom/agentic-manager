@@ -56,7 +56,8 @@
 //! History entry and leaves the Keychain entry in place.
 //!
 //! `list` and `test` make no config edit, take no lock and run with any
-//! stdin. `test` calls only an Account [`crate::key_use`] passes, reads its
+//! stdin. `test` calls only an Account [`crate::key_use`] passes (or a
+//! reserved local Account, story 2.4), reads its
 //! key, compares the user store's stamp again before anything is sent (a
 //! record that moved drops the key unsent and the check runs again), and
 //! streams one short reply through an egress client over a directory that
@@ -70,6 +71,23 @@
 //! any kind, and `test` sends no credential. `add` also refuses, before any
 //! prompt, an endpoint on this Mac at a reserved local Account's port or at
 //! one of the app's own ports.
+//!
+//! Story 2.4 (R2, AD-31; owner answers Q1-Q5, 2026-11-25): `list` shows the
+//! reserved local Accounts `local-lmstudio` (LM Studio, 127.0.0.1:1234) and
+//! `local-ollama` (Ollama, 127.0.0.1:11434) first, badged On this Mac:
+//! `healthy` with their models and each loaded context window, or
+//! `unhealthy` with the reason. It asks both servers at once, only
+//! `am_providers::local`'s fixed GETs, through one client whose directory
+//! answers those two Accounts only (with the app's own ports), and exits 0
+//! whatever they answer; the user's Accounts follow, as before. What a port
+//! sends is escaped and never kept, and a block is printed, not audited
+//! (`list` opens no store). `test` takes them too: one streamed call through
+//! the compatible adapter at the reserved endpoint, with no credential, no
+//! key-use check and no Keychain call; without `--model`, that server's
+//! discovery picks its one loaded model. `test`'s error words write a
+//! newline as `\u{000A}`, so a server cannot add a line to them (DR-194).
+//! Discovery runs on these two commands only: never in the background, nor
+//! in `serve`, `run`, `validate` or `status`.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -77,13 +95,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use am_config::{ConfigCreate, KeyState, USER_ACCOUNTS_FILE};
+use am_domain::net::{LOCAL_LMSTUDIO, LOCAL_OLLAMA, reserved_local_account};
 use am_domain::{
-    AuditEvent, AuditNote, AuditSink, AuthRef, AuthScheme, ChatRequest, ConfigHistory,
-    EgressClient, EgressDirectory, EgressError, EventSink, Instruction, LlmProvider, Message, Part,
-    ProjectIdentity, ProviderError, Role, SecretStore, StreamEvent, Terminal, TerminalError,
+    AuditEvent, AuditNote, AuditSink, AuthRef, AuthScheme, ChatOutcome, ChatRequest, ConfigHistory,
+    EgressClient, EgressDirectory, EgressError, Endpoint, EventSink, Instruction, LlmProvider,
+    LocalHealth, LocalModel, LocalModelKind, Message, Part, ProjectIdentity, ProviderError, Role,
+    SecretStore, StreamEvent, Terminal, TerminalError,
 };
 use am_engine::TokenSignal;
 use am_providers::anthropic::ANTHROPIC_HOST;
+use am_providers::local;
 use am_providers::openai_compat::{OPENAI_BASE_URL, OPENAI_HOST};
 use am_providers::{AnthropicProvider, OpenAiCompatProvider};
 use tokio_util::sync::CancellationToken;
@@ -112,7 +133,7 @@ const OPENAI_COMPATIBLE: &str = "openai-compatible";
 const PROVIDERS: &str =
     "`--provider anthropic`, `--provider openai` or `--provider openai-compatible`";
 
-const USAGE: &str = "usage: agentic accounts add <id> --provider anthropic|openai|openai-compatible [--base-url <url>] [--name <text>] [--no-key]\n       agentic accounts change <id> [--provider anthropic|openai|openai-compatible] [--base-url <url>] [--no-key]\n       agentic accounts remove <id> [--force]\n       agentic accounts list\n       agentic accounts test <id> [--model <model>]\n       agentic accounts migrate --project <path> [--as <old>=<new>]... [--dry-run | --rollback]\n       (Accounts belong to this Mac: no command but migrate takes a project;\n        migrate moves a project's old models/accounts.yaml to this Mac's Accounts, --as names a clashing id anew, --dry-run only shows what it would do, --rollback puts the file back from its backup;\n        --base-url is for openai-compatible only: https://<host>[/path], or http://127.0.0.1:<port>[/path] for a server on this Mac;\n        change confirms an Account again: a new address of the same provider keeps its key, a new provider (or an Account with no confirmation) asks for a new key and deletes the old one;\n        --no-key adds or confirms an openai-compatible Account at http://127.0.0.1:<port> with no key: its calls stay on this Mac and carry no credential;\n        --model is required for an openai or openai-compatible Account;\n        --force removes even while a project this Mac knows cannot be reached, never while a reference names the Account)";
+const USAGE: &str = "usage: agentic accounts add <id> --provider anthropic|openai|openai-compatible [--base-url <url>] [--name <text>] [--no-key]\n       agentic accounts change <id> [--provider anthropic|openai|openai-compatible] [--base-url <url>] [--no-key]\n       agentic accounts remove <id> [--force]\n       agentic accounts list\n       agentic accounts test <id> [--model <model>]\n       agentic accounts migrate --project <path> [--as <old>=<new>]... [--dry-run | --rollback]\n       (Accounts belong to this Mac: no command but migrate takes a project;\n        migrate moves a project's old models/accounts.yaml to this Mac's Accounts, --as names a clashing id anew, --dry-run only shows what it would do, --rollback puts the file back from its backup;\n        --base-url is for openai-compatible only: https://<host>[/path], or http://127.0.0.1:<port>[/path] for a server on this Mac;\n        change confirms an Account again: a new address of the same provider keeps its key, a new provider (or an Account with no confirmation) asks for a new key and deletes the old one;\n        --no-key adds or confirms an openai-compatible Account at http://127.0.0.1:<port> with no key: its calls stay on this Mac and carry no credential;\n        list shows the local Accounts local-lmstudio (LM Studio, 127.0.0.1:1234) and local-ollama (Ollama, 127.0.0.1:11434) first, with their health, models and loaded context windows, asking only those two servers;\n        test calls them too, with no key, and without --model uses the one model the server has loaded;\n        --model is required for an openai or openai-compatible Account;\n        --force removes even while a project this Mac knows cannot be reached, never while a reference names the Account)";
 
 /// Builds the egress client over a directory, reporting blocks to a sink.
 pub type EgressFactory = Arc<
@@ -337,7 +358,7 @@ async fn run_accounts(
             no_key,
             out,
         ),
-        Command::List => list(&ctx, out),
+        Command::List => list(&ctx, out).await,
         Command::Test { id, model } => test(&ctx, &id, model, out).await,
         Command::Migrate(m) => migrate::run(ctx, m, out),
     };
@@ -1340,7 +1361,10 @@ fn host_of(account: &am_config::Account) -> String {
         .unwrap_or_else(|| "(its provider's host)".to_string())
 }
 
-fn list(ctx: &AccountsContext, out: &mut dyn Write) -> Result<(), Stop> {
+async fn list(ctx: &AccountsContext, out: &mut dyn Write) -> Result<(), Stop> {
+    // Story 2.4: the local rows first, so they show even when the user
+    // file's part refuses.
+    local_rows(ctx, out).await;
     let places = &ctx.places;
     let standing = Standing::read(places).map_err(|why| Stop(EXIT_ERRORS, why))?;
     let file = &standing.file;
@@ -1353,7 +1377,7 @@ fn list(ctx: &AccountsContext, out: &mut dyn Write) -> Result<(), Stop> {
     if file.ids.is_empty() {
         let _ = writeln!(
             out,
-            "agentic: no Accounts on this Mac yet; add one with `agentic accounts add <id>` and {PROVIDERS} (the local Accounts local-lmstudio and local-ollama are always available)"
+            "agentic: no Accounts on this Mac yet; add one with `agentic accounts add <id>` and {PROVIDERS}"
         );
         return Ok(());
     }
@@ -1564,10 +1588,10 @@ async fn test(
     out: &mut dyn Write,
 ) -> Result<(), Stop> {
     let places = &ctx.places;
-    if reserved(id) {
-        return refuse(format!(
-            "'{id}' is a local Account with no key; `agentic accounts test` calls the cloud Accounts on this Mac"
-        ));
+    // Story 2.4 (owner Q3): a reserved local Account is called with no key,
+    // no key-use check (AD-15) and no Keychain call.
+    if let Some(endpoint) = reserved_local_account(id) {
+        return test_local(ctx, id, &endpoint, model, out).await;
     }
     // AD-15 Key use: before any Keychain read or request.
     let mut confirmed = checked(places, id)?;
@@ -1649,8 +1673,53 @@ async fn test(
     } else {
         Box::new(OpenAiCompatProvider::new(egress, id, endpoint.call_base()))
     };
+    match test_call(provider.as_ref(), &model, out).await {
+        Ok(reply) => {
+            let tokens = tokens_words(&reply);
+            let keyless = if keyed {
+                ""
+            } else {
+                "; it is keyless, so no credential was sent"
+            };
+            let _ = writeln!(
+                out,
+                "agentic: the Account '{id}' answered from {} (model {model}, {tokens}){keyless}",
+                endpoint.base_url
+            );
+            Ok(())
+        }
+        // Owner Q1 (2026-11-25): a keyless Account's server that refuses
+        // the connection, times out or sends nothing is named as such,
+        // never as a key or a cloud problem.
+        Err(ProviderError::Egress(e)) if !keyed && e.starts_with(&network_error()) => {
+            let cause = one_line(e.strip_prefix(network_error().as_str()).unwrap_or(&e));
+            refuse(format!(
+                "the local model server of the Account '{id}' at {}:{} is not answering: it refused the connection, timed out or sent nothing ({cause}). Start the server on this Mac, or check its port, then run `agentic accounts test {id}` again",
+                endpoint.host, endpoint.port
+            ))
+        }
+        // Story 2.5 (matrix row 9): the Keychain did not give the key (a
+        // Deny, a locked Keychain, a store failure), so nothing was sent;
+        // named as itself, never as a network failure.
+        Err(ProviderError::Egress(e)) if e.starts_with(am_domain::net::KEYCHAIN_REFUSED) => {
+            refuse(one_line(&format!("{e}{}", blocks.words())))
+        }
+        Err(e) => refuse(format!(
+            "the test call of the Account '{id}' (model {model}) failed: {}",
+            one_line(&format!("{e}{}", blocks.words()))
+        )),
+    }
+}
+
+/// `test`'s one call: the fixed prompt to `model`, each piece of the reply
+/// printed as it arrives ([`printable`]: newlines kept).
+async fn test_call(
+    provider: &dyn LlmProvider,
+    model: &str,
+    out: &mut dyn Write,
+) -> Result<ChatOutcome, ProviderError> {
     let request = ChatRequest {
-        model: model.clone(),
+        model: model.to_string(),
         system: Vec::new(),
         messages: vec![Message {
             role: Role::User,
@@ -1684,48 +1753,341 @@ async fn test(
     if !streamed.is_empty() && !streamed.ends_with('\n') {
         let _ = writeln!(out);
     }
-    match outcome {
-        Ok(reply) => {
-            let tokens = match reply.usage {
-                Some(u) => format!(
-                    "{} input and {} output tokens",
-                    u.input_tokens, u.output_tokens
-                ),
-                None => "no usage reported".to_string(),
-            };
-            let keyless = if keyed {
-                ""
+    outcome
+}
+
+/// The tokens a reply reports, in words.
+fn tokens_words(reply: &ChatOutcome) -> String {
+    match &reply.usage {
+        Some(u) => format!(
+            "{} input and {} output tokens",
+            u.input_tokens, u.output_tokens
+        ),
+        None => "no usage reported".to_string(),
+    }
+}
+
+// ------------------------------------------------ the local Accounts
+
+/// A reserved local Account's server, as the words name it.
+struct LocalServer {
+    /// `LM Studio` or `Ollama`: the provider column of its row.
+    name: &'static str,
+    /// What to start when it is not answering.
+    start: String,
+}
+
+fn local_server(id: &str, endpoint: &Endpoint) -> LocalServer {
+    if id == LOCAL_LMSTUDIO {
+        LocalServer {
+            name: "LM Studio",
+            start: format!("LM Studio's server on port {}", endpoint.port),
+        }
+    } else {
+        LocalServer {
+            name: "Ollama",
+            start: "Ollama".to_string(),
+        }
+    }
+}
+
+/// EXPERIENCE.md *Local server: no model loaded*, with Check again read as
+/// the command.
+const LM_STUDIO_NO_MODEL: &str = "LM Studio is running, but no model is loaded. Load one in LM Studio, then run `agentic accounts list` again";
+/// Review round 2, V3: what LM Studio says when its only loaded models are
+/// not for chat (an embedding model, say).
+const LM_STUDIO_NO_CHAT_MODEL: &str = "LM Studio is running, but no chat model is loaded. Load one in LM Studio, then run `agentic accounts list` again";
+const OLLAMA_NO_MODEL: &str = "Ollama is running, but no model is pulled. Run `ollama pull <model>`, then run `agentic accounts list` again";
+
+/// Story 2.4 (R2, AD-31; owner Q1, Q2, Q4): the two reserved local
+/// Accounts' rows, first in `list`. Both servers are asked at once, each
+/// only its fixed GETs ([`local::discover`]), through one client whose
+/// directory answers those two Accounts only, with the app's own ports.
+/// Every value a port sent is escaped, and nothing is kept. A block is
+/// printed under its row: `list` opens no store to audit it in.
+///
+/// Reading the app's own ports (`ProjectDirectory::for_accounts`, through
+/// `runtime::serving_ports`) removes a serving record whose process is no
+/// longer running, as `test` already did (review round 2, C7/S4). It is
+/// the only file `list` may change, and it fails safe: a record that is
+/// left in place only keeps its port refused to every Account.
+async fn local_rows(ctx: &AccountsContext, out: &mut dyn Write) {
+    let blocks = Arc::new(Blocks::default());
+    let directory = crate::egress::LocalAccountsOnly::for_this_mac(&ctx.places);
+    let egress = (ctx.egress)(Arc::new(directory), blocks.clone());
+    let limits = local::Limits::default();
+    let (lm_studio, ollama) = tokio::join!(
+        local::discover(egress.clone(), LOCAL_LMSTUDIO, limits),
+        local::discover(egress, LOCAL_OLLAMA, limits),
+    );
+    for (id, health) in [(LOCAL_LMSTUDIO, lm_studio), (LOCAL_OLLAMA, ollama)] {
+        let Some(endpoint) = reserved_local_account(id) else {
+            continue;
+        };
+        for line in local_row(id, &endpoint, &health, limits) {
+            let _ = writeln!(out, "{line}");
+        }
+        for block in blocks.lines(id) {
+            let _ = writeln!(out, "  {block}");
+        }
+    }
+}
+
+/// One local Account's row: its line, then the lines indented under it.
+fn local_row(
+    id: &str,
+    endpoint: &Endpoint,
+    health: &LocalHealth,
+    limits: local::Limits,
+) -> Vec<String> {
+    let server = local_server(id, endpoint);
+    let head = format!(
+        "{id}  {}  {}:{}  On this Mac",
+        server.name, endpoint.host, endpoint.port
+    );
+    let (models, more, dropped) = match health {
+        LocalHealth::Unhealthy { why } => {
+            let mut lines = vec![format!("{head} · unhealthy: {}", one_line(why))];
+            // Review round 2, V7: "start" only when the first request found
+            // nothing; Ollama that listed its models is running.
+            if why.starts_with(local::NOT_ANSWERING) {
+                lines.push(format!(
+                    "  start {} on this Mac, then run `agentic accounts list` again",
+                    server.start
+                ));
+            } else if why.starts_with(local::LOADED_NOT_READ) {
+                lines.push(format!(
+                    "  check {} on this Mac: it answered its model list, then not its list of loaded models; run `agentic accounts list` again",
+                    server.name
+                ));
+            }
+            return lines;
+        }
+        LocalHealth::Healthy {
+            models,
+            more,
+            dropped,
+        } => (models, *more, *dropped),
+    };
+    let mut lines = vec![format!("{head} · healthy")];
+    let chat: Vec<&LocalModel> = models
+        .iter()
+        .filter(|m| m.kind == LocalModelKind::Chat)
+        .collect();
+    for model in &chat {
+        lines.push(format!("  {}  {}", one_line(&model.id), model_state(model)));
+    }
+    for (kind, what) in [
+        (LocalModelKind::Embedding, "embedding"),
+        (LocalModelKind::Other, "other"),
+    ] {
+        let n = models.iter().filter(|m| m.kind == kind).count();
+        if n > 0 {
+            let s = if n == 1 { "" } else { "s" };
+            lines.push(format!("  and {n} {what} model{s}, not used for chat"));
+        }
+    }
+    if more > 0 {
+        lines.push(format!(
+            "  and {more} more, not listed: at most {} are",
+            limits.max_models
+        ));
+    }
+    if dropped > 0 {
+        lines.push(format!(
+            "  {dropped} not shown: an id that is not text, is empty, is over {} characters, or holds a character other than an ASCII letter, a digit or one of {}",
+            limits.max_id,
+            local::ID_PUNCTUATION
+        ));
+    }
+    let loaded = chat.iter().any(|m| m.is_loaded());
+    if id == LOCAL_LMSTUDIO {
+        if !loaded && more == 0 {
+            // V3: a loaded model that is not for chat is still loaded.
+            let sentence = if models.iter().any(LocalModel::is_loaded) {
+                LM_STUDIO_NO_CHAT_MODEL
             } else {
-                "; it is keyless, so no credential was sent"
+                LM_STUDIO_NO_MODEL
+            };
+            lines.push(format!("  {sentence}"));
+        }
+    } else if models.is_empty() && more == 0 && dropped == 0 {
+        lines.push(format!("  {OLLAMA_NO_MODEL}"));
+    } else if !loaded && !chat.is_empty() {
+        lines.push("  no chat model is loaded now: Ollama loads one on its first call".to_string());
+    }
+    lines
+}
+
+/// A model's state as its line says it: each loaded window, or not loaded;
+/// with the model's ceiling when the server gives one.
+fn model_state(model: &LocalModel) -> String {
+    let window = |w: &Option<u32>| w.map_or_else(|| "not reported".to_string(), |w| w.to_string());
+    let ceiling = model
+        .max_context
+        .map(|c| format!(" (at most {c})"))
+        .unwrap_or_default();
+    let windows: Vec<String> = model.loaded_contexts.iter().take(4).map(window).collect();
+    match model.loaded_contexts.len() {
+        0 => match model.max_context {
+            Some(c) => format!("not loaded (context at most {c})"),
+            None => "not loaded".to_string(),
+        },
+        1 => format!("loaded · context {}{ceiling}", windows[0]),
+        2 => format!(
+            "loaded twice · contexts {} and {}{ceiling}",
+            windows[0], windows[1]
+        ),
+        n => format!(
+            "loaded {n} times · contexts {}{ceiling}",
+            and_list(&windows, n - windows.len())
+        ),
+    }
+}
+
+/// `a, b and c`, or `a, b, c and 2 more`.
+fn and_list(items: &[String], more: usize) -> String {
+    match (items, more) {
+        ([], _) => String::new(),
+        (items, 0) if items.len() > 1 => format!(
+            "{} and {}",
+            items[..items.len() - 1].join(", "),
+            items[items.len() - 1]
+        ),
+        (items, 0) => items[0].clone(),
+        (items, more) => format!("{} and {more} more", items.join(", ")),
+    }
+}
+
+/// Story 2.4 (R2, AD-31; owner Q2, Q3): `test` of a reserved local
+/// Account: one streamed call through the compatible adapter at its
+/// endpoint, with no credential, no key-use check and no Keychain call,
+/// over a client that reaches the two reserved endpoints only. Without
+/// `--model`, that server's discovery runs first, and its one loaded chat
+/// model is used and named; with none or several, nothing more is sent.
+async fn test_local(
+    ctx: &AccountsContext,
+    id: &str,
+    endpoint: &Endpoint,
+    model: Option<String>,
+    out: &mut dyn Write,
+) -> Result<(), Stop> {
+    let server = local_server(id, endpoint);
+    let directory = crate::egress::LocalAccountsOnly::for_this_mac(&ctx.places);
+    if directory.own_ports().contains(&endpoint.port) {
+        return refuse(format!(
+            "the Account '{id}' is not called: {}, and an Account never reaches the app itself. Nothing was sent",
+            crate::egress::own_server_words(endpoint.port)
+        ));
+    }
+    let blocks = Arc::new(Blocks::default());
+    let egress = (ctx.egress)(Arc::new(directory), blocks.clone());
+    let model = match model {
+        Some(model) => model,
+        None => {
+            let health = local::discover(egress.clone(), id, local::Limits::default()).await;
+            let (shown, call) = one_loaded(id, endpoint, &server, health, &blocks)?;
+            // Review round 2, V4: the call names the loaded instance.
+            let instance = if call == shown {
+                String::new()
+            } else {
+                format!(" (its loaded instance {call})")
             };
             let _ = writeln!(
                 out,
-                "agentic: the Account '{id}' answered from {} (model {model}, {tokens}){keyless}",
-                endpoint.base_url
+                "agentic: no `--model` was given, so the one chat model {} has loaded is used: {shown}{instance}",
+                server.name
+            );
+            call
+        }
+    };
+    let provider = if id == LOCAL_LMSTUDIO {
+        OpenAiCompatProvider::lm_studio(egress)
+    } else {
+        OpenAiCompatProvider::ollama(egress)
+    };
+    match test_call(&provider, &model, out).await {
+        Ok(reply) => {
+            let _ = writeln!(
+                out,
+                "agentic: the Account '{id}' answered from {endpoint}/v1 (model {model}, {}); it is a local Account, so no credential was sent",
+                tokens_words(&reply)
             );
             Ok(())
         }
-        // Owner Q1 (2026-11-25): a keyless Account's server that refuses
-        // the connection, times out or sends nothing is named as such,
-        // never as a key or a cloud problem.
-        Err(ProviderError::Egress(e)) if !keyed && e.starts_with(&network_error()) => {
-            let cause = printable(e.strip_prefix(network_error().as_str()).unwrap_or(&e));
-            refuse(format!(
-                "the local model server of the Account '{id}' at {}:{} is not answering: it refused the connection, timed out or sent nothing ({cause}). Start the server on this Mac, or check its port, then run `agentic accounts test {id}` again",
-                endpoint.host, endpoint.port
+        // 2.10's owner Q1 words: never a key or a cloud problem.
+        Err(ProviderError::Egress(e)) if e.starts_with(&network_error()) => {
+            let cause = one_line(e.strip_prefix(network_error().as_str()).unwrap_or(&e));
+            refuse(local_not_answering(
+                id,
+                endpoint,
+                &server,
+                &format!(": it refused the connection, timed out or sent nothing ({cause})"),
             ))
-        }
-        // Story 2.5 (matrix row 9): the Keychain did not give the key (a
-        // Deny, a locked Keychain, a store failure), so nothing was sent;
-        // named as itself, never as a network failure.
-        Err(ProviderError::Egress(e)) if e.starts_with(am_domain::net::KEYCHAIN_REFUSED) => {
-            refuse(printable(&format!("{e}{}", blocks.words())))
         }
         Err(e) => refuse(format!(
             "the test call of the Account '{id}' (model {model}) failed: {}",
-            printable(&format!("{e}{}", blocks.words()))
+            one_line(&format!("{e}{}", blocks.words()))
         )),
     }
+}
+
+/// The one chat model a reserved Account's server has loaded, read from
+/// its discovery: its id as shown, and the id a call names (its loaded
+/// instance's, review round 2, V4). Otherwise the refusal naming what it
+/// found. A model that is not for chat is never picked (V1).
+fn one_loaded(
+    id: &str,
+    endpoint: &Endpoint,
+    server: &LocalServer,
+    health: LocalHealth,
+    blocks: &Blocks,
+) -> Result<(String, String), Stop> {
+    let models = match health {
+        LocalHealth::Healthy { models, .. } => models,
+        LocalHealth::Unhealthy { why } => {
+            if let Some(how) = why.strip_prefix(local::NOT_ANSWERING) {
+                return refuse(local_not_answering(id, endpoint, server, &one_line(how)));
+            }
+            return refuse(format!(
+                "`agentic accounts test {id}` with no `--model` asks {} which model is loaded, and its answer could not be read: {}{}. Name one with `--model <model>`; no chat call was sent",
+                server.name,
+                one_line(&why),
+                one_line(&blocks.words())
+            ));
+        }
+    };
+    let chat: Vec<&LocalModel> = models
+        .iter()
+        .filter(|m| m.kind == LocalModelKind::Chat)
+        .collect();
+    let loaded: Vec<&LocalModel> = chat.iter().copied().filter(|m| m.is_loaded()).collect();
+    if let [one] = loaded.as_slice() {
+        return Ok((one.id.clone(), one.call_id().to_string()));
+    }
+    let named = if loaded.is_empty() { &chat } else { &loaded };
+    let names: Vec<String> = named.iter().take(10).map(|m| one_line(&m.id)).collect();
+    let names = and_list(&names, named.len() - names.len());
+    let found = match (loaded.len(), names.is_empty()) {
+        (0, true) => format!("{} lists no chat model", server.name),
+        (0, false) => format!(
+            "{} has no chat model loaded; the chat models it lists are {names}",
+            server.name
+        ),
+        (n, _) => format!("{} has {n} chat models loaded: {names}", server.name),
+    };
+    refuse(format!(
+        "`agentic accounts test {id}` needs `--model <model>` here: {found}. Name one with `--model`; no chat call was sent"
+    ))
+}
+
+/// A reserved Account's server that does not answer, in 2.10's owner Q1
+/// words, with what to start: never a key or a cloud problem.
+fn local_not_answering(id: &str, endpoint: &Endpoint, server: &LocalServer, how: &str) -> String {
+    format!(
+        "the local model server of the Account '{id}' at {}:{} is not answering{how}. Start {} on this Mac, then run `agentic accounts test {id}` again",
+        endpoint.host, endpoint.port, server.start
+    )
 }
 
 /// Text from the server (a streamed reply, an error body or event) as
@@ -1739,14 +2101,23 @@ fn printable(text: &str) -> String {
         .replace('\t', "\\u{0009}")
 }
 
+/// Text from a server in an error path (an error body or event, a
+/// connection's cause, a block's words) as one line (story 2.4, DR-194):
+/// [`printable`], and a newline written as `\u{000A}`, so a server cannot
+/// add a forged `agentic:` line to a refusal.
+fn one_line(text: &str) -> String {
+    printable(text).replace('\n', "\\u{000A}")
+}
+
 /// How the egress client's network failures begin (a refused connection, a
 /// timeout, a reply cut short), as a provider adapter passes them on.
 fn network_error() -> String {
     EgressError::Network(String::new()).to_string()
 }
 
-/// The blocks the egress client reported during `test`: printed, because
-/// the command opens no store to audit them in.
+/// The blocks the egress client reported during `test` or `list`'s
+/// discovery: printed, because neither command opens a store to audit them
+/// in.
 #[derive(Default)]
 struct Blocks(std::sync::Mutex<Vec<AuditEvent>>);
 
@@ -1759,12 +2130,34 @@ impl AuditSink for Blocks {
 }
 
 impl Blocks {
+    fn blocked(&self) -> Vec<AuditEvent> {
+        let all = self.0.lock().map(|a| a.clone()).unwrap_or_default();
+        all.into_iter()
+            .filter(|e| e.action == "egress.blocked")
+            .collect()
+    }
+
+    /// `list`'s line for each block of the Account `account` (story 2.4):
+    /// its destination, and that it is not in the audit log.
+    fn lines(&self, account: &str) -> Vec<String> {
+        self.blocked()
+            .iter()
+            .filter(|e| e.args.get("account").map(String::as_str) == Some(account))
+            .map(|event| {
+                let arg = |k: &str| event.args.get(k).map(String::as_str).unwrap_or("?");
+                format!(
+                    "the app's network check blocked {}; this block is not in the audit log, because `agentic accounts list` opens no store, so that it works while `agentic serve` holds the project",
+                    one_line(&format!("{}://{}:{}", arg("scheme"), arg("host"), arg("port")))
+                )
+            })
+            .collect()
+    }
+
     /// Each block's destination and reason, and that it is not in the
     /// audit log; empty when there was none.
     fn words(&self) -> String {
-        let all = self.0.lock().map(|a| a.clone()).unwrap_or_default();
         let mut words = String::new();
-        for event in all.iter().filter(|e| e.action == "egress.blocked") {
+        for event in &self.blocked() {
             let arg = |k: &str| event.args.get(k).map(String::as_str).unwrap_or("?");
             words.push_str(&format!(
                 ". The app's network check blocked {}://{}:{} ({}); this block is not in the audit log, because `agentic accounts test` opens no store, so that it works while `agentic serve` holds the project",
