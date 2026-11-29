@@ -1349,3 +1349,5 @@ On arrival every round-1 to round-6 test was green, except the guard test this r
 - The manager approved one test fix (B1) that missed a shared double. It was caught in review and fixed in round 2.
 - The tester ran a temporary file copy in the scratchpad to see per-test red reasons.
 - The implementer ran the real-Keychain contract test once outside `just check`, with service `agentic-manager-test`.
+
+**Owner, 2026-11-29:** "I'm deferring 2.5's real-key review steps. Record them in the register as a must-close item, due before the v0.1 gate (4.13): real-key accounts add, list, test and just leak-scan on my Mac. Merge #53 on green on every run." Recorded as DR-215 (target 4.13, must close). The merge waits only on CI.
