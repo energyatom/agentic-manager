@@ -73,7 +73,31 @@ const POLL: Duration = Duration::from_millis(25);
 /// Refuses a database at `path` that is not this Mac's user store, or one a
 /// newer app wrote. `0` with version 0 is a new database.
 fn check(path: &Path, conn: &Connection) -> Result<(), StoreError> {
+    check_with(path, conn, &|| {})
+}
+
+/// [`check`], calling `after_first_read` once the first read is made: the
+/// test-only seam that lets a test commit a first migration from another
+/// connection between the reads. `check` passes a no-op.
+fn check_with(
+    path: &Path,
+    conn: &Connection,
+    after_first_read: &dyn Fn(),
+) -> Result<(), StoreError> {
+    // One read transaction: the three reads below see one snapshot, so a
+    // first migration another process commits between them (it stamps the id
+    // and creates the tables together) is seen whole or not at all. A caller
+    // already inside a transaction has its one snapshot.
+    let snapshot = if conn.is_autocommit() {
+        Some(rusqlite::Transaction::new_unchecked(
+            conn,
+            TransactionBehavior::Deferred,
+        )?)
+    } else {
+        None
+    };
     let id = migrations::application_id(conn)?;
+    after_first_read();
     let version = migrations::user_version(conn)?;
     // A new database is empty: one at version 0 that holds tables of its own
     // is a foreign file, never migrated into.
@@ -84,9 +108,15 @@ fn check(path: &Path, conn: &Connection) -> Result<(), StoreError> {
             |r| r.get(0),
         )?)
     };
+    let is_empty = if id == 0 && version == 0 {
+        Some(empty()?)
+    } else {
+        None
+    };
+    drop(snapshot);
     let what = match id {
         USER_APPLICATION_ID => None,
-        0 if version == 0 && empty()? => None,
+        0 if is_empty == Some(true) => None,
         crate::APPLICATION_ID => Some("a project's database (state.db)"),
         _ => Some("not a database this app made"),
     };
@@ -675,5 +705,53 @@ impl UserReader {
             Some(db) => recovered(&db.conn),
             None => Ok(false),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Story 2.12 follow-up: `check`'s reads see one snapshot, so a first
+    //! migration committed between them is never mistaken for a foreign file.
+    use super::*;
+
+    fn layout() -> (tempfile::TempDir, AppDataLayout) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("agentic-manager");
+        std::fs::create_dir(&dir).unwrap();
+        (tmp, AppDataLayout::new(dir))
+    }
+
+    /// A reader that has read id 0 (a new file) when another process commits
+    /// the first migration still reads a new store; one that starts after it
+    /// reads the migrated one.
+    #[test]
+    fn a_first_migration_between_the_reads_is_not_a_foreign_file() {
+        let (_tmp, layout) = layout();
+        let path = layout.user_db();
+        // A new, empty, never-migrated file.
+        // In WAL mode, as the writer sets it before it migrates, so the
+        // reader's open read does not block the migration.
+        let new = Connection::open(&path).unwrap();
+        new.pragma_update(None, "journal_mode", "WAL").unwrap();
+        drop(new);
+        let reader = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        let first_migration = || {
+            let mut other = Connection::open(&path).unwrap();
+            other.pragma_update(None, "journal_mode", "WAL").unwrap();
+            migrations::migrate_set(&mut other, &layout.dir().join("backups"), &USER, None)
+                .unwrap();
+        };
+        let r = check_with(&path, &reader, &first_migration);
+        assert!(r.is_ok(), "mid-check migration read as foreign: {r:?}");
+        // After it, a fresh check sees the fully migrated store.
+        check(&path, &reader).unwrap();
+        assert_eq!(
+            migrations::user_version(&reader).unwrap(),
+            USER_SCHEMA_VERSION
+        );
     }
 }
