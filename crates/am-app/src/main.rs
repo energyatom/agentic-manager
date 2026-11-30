@@ -22,7 +22,8 @@
 //! - `agentic spike c3 --db PATH [--cron EXPR] [--tz ZONE]` (sleep/wake demo)
 //! - `agentic spike c7` (Keychain store, read, refused overwrite and delete
 //!   of a fresh canary, inside am-secrets: `am_secrets::self_test`)
-//! - `agentic spike local-context` (LM Studio's loaded context length)
+//! - `agentic spike local-context` (LM Studio's loaded context length;
+//!   `agentic accounts list` shows it parsed since story 2.4)
 //!
 //! The spike's `c1` and `c4`, which read the Keychain entry
 //! `spike-anthropic` and called a provider with no configured Account, left
@@ -632,9 +633,11 @@ async fn local_context() {
     let lmstudio = am_domain::net::reserved_local_account(am_domain::net::LOCAL_LMSTUDIO)
         .map(|e| e.to_string())
         .unwrap_or_default();
-    // The reserved local Account `local-lmstudio` only (AD-12, AD-31).
+    // The reserved local Account `local-lmstudio` only (AD-12, AD-31),
+    // never on one of the app's own ports (story 2.4).
+    let places = am_app::runtime::Places::from_env().unwrap_or_else(|e| fail(&e.to_string()));
     let egress = am_net::NetEgress::new(
-        Arc::new(am_app::egress::LocalAccountsOnly),
+        Arc::new(am_app::egress::LocalAccountsOnly::for_this_mac(&places)),
         am_app::keychain(),
         Arc::new(PrintAudit),
     );
@@ -651,5 +654,7 @@ async fn local_context() {
     let body = am_net::read_all(resp.body.as_ref())
         .await
         .unwrap_or_else(|e| fail(&e.to_string()));
-    say(&format!("{}", String::from_utf8_lossy(&body)));
+    // Story 2.4, review round 2 (V9): whatever answers on the port is
+    // untrusted, so every hidden character is escaped before the terminal.
+    say(&am_domain::text::escape_hidden(&String::from_utf8_lossy(&body)).0);
 }

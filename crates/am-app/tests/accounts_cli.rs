@@ -1620,6 +1620,8 @@ async fn a_secret_ref_that_names_another_entry_is_never_read_or_sent() {
     );
     assert!(!ran.all().contains('•'), "no key is shown: {}", ran.all());
     assert_eq!(counting.gets.load(Ordering::SeqCst), 0, "no key is read");
+    // Story 2.4: `list` sent only the local discovery GETs.
+    let listed = kit.egress.requests().len();
 
     let ran = kit
         .run_with(&env, &root, &["test", "cloud"], counting.clone())
@@ -1631,7 +1633,7 @@ async fn a_secret_ref_that_names_another_entry_is_never_read_or_sent() {
         0,
         "refused before any Keychain read"
     );
-    assert!(kit.egress.requests().is_empty(), "nothing sent");
+    assert_eq!(kit.egress.requests().len(), listed, "nothing sent");
     assert!(!ran.all().contains("QRST"));
 }
 
@@ -2614,6 +2616,42 @@ async fn usage_names_the_three_providers_and_the_base_url() {
     assert_eq!(kit.term.reads(), 0);
 }
 
+/// Story 2.4 (supersedes story 2.3's "list calls nothing"): `list` sends
+/// only the local discovery GETs, each as its reserved Account, with no
+/// credential reference or body. The fake answers neither port here, so
+/// Ollama's `/api/ps` (sent only after `/api/tags` answered) is not sent.
+fn assert_list_sends_only_local_discovery(requests: &[HttpRequest]) {
+    let mut sent: Vec<String> = requests.iter().map(|r| r.url.clone()).collect();
+    sent.sort();
+    assert_eq!(
+        sent,
+        [
+            "http://127.0.0.1:11434/api/tags",
+            "http://127.0.0.1:1234/api/v1/models"
+        ],
+        "list sends only the local discovery GETs"
+    );
+    for r in requests {
+        let id = if r.url.contains(":1234/") {
+            "local-lmstudio"
+        } else {
+            "local-ollama"
+        };
+        assert_eq!(r.method, am_domain::HttpMethod::Get, "{}", r.url);
+        assert_eq!(
+            r.caller,
+            Some(Caller::Account {
+                account: id.into(),
+                seat: None
+            }),
+            "{}",
+            r.url
+        );
+        assert_eq!(r.auth, None, "{}: no credential", r.url);
+        assert!(r.body.is_empty(), "{}: no body", r.url);
+    }
+}
+
 /// The line of `accounts list` for the Account `id`, as whitespace-separated
 /// columns.
 fn list_columns(out: &str, id: &str) -> Vec<String> {
@@ -2680,7 +2718,7 @@ async fn list_shows_the_endpoint_host_of_each_kind_of_account() {
     assert_eq!(kit.term.reads(), 0);
     assert_eq!(env.user_text(), before);
     assert!(env.history().is_empty());
-    assert!(kit.egress.requests().is_empty(), "list calls nothing");
+    assert_list_sends_only_local_discovery(&kit.egress.requests());
 }
 
 /// Test OpenAI: with `--model`, one short reply is streamed from the
@@ -3397,7 +3435,7 @@ async fn test_and_list_of_an_entry_with_an_error_point_at_validate() {
     let cloud = line_of("cloud");
     assert!(cloud.contains("api.anthropic.com"), "{cloud}");
     assert!(!cloud.contains("error"), "{cloud}");
-    assert!(kit.egress.requests().is_empty(), "list calls nothing");
+    assert_list_sends_only_local_discovery(&kit.egress.requests());
 }
 
 // ------------------------------- second review of story 2.3: no lock taken

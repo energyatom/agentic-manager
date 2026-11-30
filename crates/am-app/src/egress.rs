@@ -16,7 +16,12 @@
 //!   Account on them (the client refuses them to every Account and MCP
 //!   server).
 //! - [`LocalAccountsOnly`]: a directory answering the reserved local
-//!   Accounts only (the spike's `local-context` command).
+//!   Accounts only, with the app's own ports (story 2.4): the one client
+//!   of local discovery (`agentic accounts list`) and of a reserved
+//!   Account's `agentic accounts test`, and of the spike's `local-context`
+//!   command. Its client reaches nothing but `127.0.0.1:1234` and
+//!   `127.0.0.1:11434`, and refuses either one while the app's own server
+//!   listens there, before any hop.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -231,8 +236,22 @@ impl AuditSink for StoreAuditSink {
 }
 
 /// A directory that answers the reserved local Accounts only: no seat, no
-/// other Account, no MCP server.
-pub struct LocalAccountsOnly;
+/// other Account, no MCP server. It holds the app's own ports, so the
+/// client refuses a reserved Account on one of them before any hop (AD-12).
+pub struct LocalAccountsOnly {
+    own_ports: Vec<u16>,
+}
+
+impl LocalAccountsOnly {
+    /// With this Mac's own ports: every running `agentic serve`'s and every
+    /// runtime folder's recorded port, as [`ProjectDirectory::for_accounts`]
+    /// reads them.
+    pub fn for_this_mac(places: &Places) -> LocalAccountsOnly {
+        LocalAccountsOnly {
+            own_ports: ProjectDirectory::for_accounts(places).own_ports,
+        }
+    }
+}
 
 impl EgressDirectory for LocalAccountsOnly {
     fn seat_hosts(&self, _seat: &str) -> Option<Vec<HostPattern>> {
@@ -243,5 +262,8 @@ impl EgressDirectory for LocalAccountsOnly {
     }
     fn mcp_endpoint(&self, _server: &str) -> Option<Endpoint> {
         None
+    }
+    fn own_ports(&self) -> Vec<u16> {
+        self.own_ports.clone()
     }
 }

@@ -1,0 +1,1 @@
+{"models":[{"name":"qwen3.5:4b","model":"qwen3.5:4b","capabilities":["completion","vision","thinking","tools"]},{"name":"qwen3.8:27b","model":"qwen3.8:27b","capabilities":["completion","vision","tools","thinking"]},{"name":"nomic-embed-text:latest","model":"nomic-embed-text:latest","capabilities":["embedding"]}]}

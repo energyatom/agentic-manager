@@ -44,6 +44,7 @@ pub mod content;
 pub mod host;
 pub mod inbox;
 pub mod llm;
+pub mod local;
 pub mod mcp;
 pub mod money;
 pub mod net;
@@ -89,6 +90,7 @@ pub use llm::{
     ChatOutcome, ChatRequest, EventSink, LlmProvider, Message, ModelCapabilities, Part,
     ProviderError, Role, StopReason, StreamEvent, ToolCall, ToolSpec, Usage,
 };
+pub use local::{LocalHealth, LocalModel, LocalModelKind};
 pub use mcp::{McpClient, McpError, McpToolInfo};
 pub use net::{
     AuthRef, AuthScheme, BodyChunks, Caller, EgressClient, EgressDirectory, EgressError, Endpoint,
