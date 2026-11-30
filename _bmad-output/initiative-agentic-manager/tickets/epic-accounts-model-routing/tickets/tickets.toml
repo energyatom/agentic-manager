@@ -5,6 +5,7 @@
 # 2026-11-22 owner answers 2: entries 14 (unreachable projects listed, never refusing), 13 (--as rule decided in its plan) and 6 (Key-use check off the async worker) restated in place.
 # 2026-11-22 owner (2.13 plan approved; MCP servers warn, don't refuse): entries 13 (--as rule now in arch AD-15) and 14 (loopback-HTTP MCP servers refuse Account commands like stdio ones) restated in place.
 # 2026-11-19 owner folder-access direction: entry 9 (native file parts, file chips and their probes) added after 7, before the sweep (8).
+# 2026-11-30 owner (2.6 plan approved): entry 11 now builds after 6 (moved after it in table order; `after` gains 6) and is restated in place: story 6 owns thinking models, DR-221 and `accounts test`'s local limit; 11 keeps only the OpenAI output-limit field.
 
 [[entry]]
 id = 1
@@ -106,17 +107,6 @@ hitl = true
 risk = "high"
 
 [[entry]]
-id = 11
-type = "story"
-title = "OpenAI calls send the output limit the model expects"
-description = "Owner decision 2026-11-22: story 3's OpenAI-chat-compatible adapter sends the spike's `max_tokens`, which newer OpenAI cloud models may refuse in favour of `max_completion_tokens`. For an `openai` Account the adapter sends the output-limit field the model accepts, chosen from the shipped capabilities file (or a refusal answer naming the field, retried once with the other field), and `accounts test` asks for enough output tokens that a reasoning model can answer; compatible endpoints keep `max_tokens` unless their capabilities say otherwise. Proven with a real key once story 5's redaction layer and leak scan exist."
-verify = "Written first, failing: on recorded fixtures, an `openai` request for a model the capabilities file marks as using `max_completion_tokens` carries that field and not `max_tokens`; a recorded refusal naming the field is retried once with the other field and succeeds; a compatible endpoint keeps `max_tokens`; `accounts test` on a reasoning model's recording prints its answer text. The owner runs `accounts test` once against a real OpenAI Account after story 5 and records the result."
-covers = ["R1", "R4"]
-after = [3, 5, 12, 14]
-hitl = false
-risk = "low"
-
-[[entry]]
 id = 6
 type = "story"
 title = "Seat model, fallback and Recommended model"
@@ -126,6 +116,17 @@ covers = ["R3"]
 after = [4, "1.5", 12, 14]
 hitl = false
 risk = "medium"
+
+[[entry]]
+id = 11
+type = "story"
+title = "OpenAI calls send the output limit the model expects"
+description = "Owner decision 2026-11-22: story 3's OpenAI-chat-compatible adapter sends the spike's `max_tokens`, which newer OpenAI cloud models may refuse in favour of `max_completion_tokens`. For an `openai` Account the adapter sends the output-limit field the model accepts, chosen from the shipped capabilities file (or a refusal answer naming the field, retried once with the other field); compatible endpoints keep `max_tokens` unless their capabilities say otherwise. (Replanned 2026-11-30, owner: story 6 builds first. Story 6 already makes thinking (reasoning) models usable and closes DR-221: reasoning text read apart from the answer, a step that gets no answer failing in words, and `accounts test` asking for 2,048 output tokens on a reserved local or keyless loopback Account and keeping 64 for every other Account. This story no longer redoes that, and only adds the OpenAI cloud output-limit field, including what `accounts test` sends on an `openai` Account for a model that uses `max_completion_tokens`.) Proven with a real key once story 5's redaction layer and leak scan exist."
+verify = "Written first, failing: on recorded fixtures, an `openai` request for a model the capabilities file marks as using `max_completion_tokens` carries that field and not `max_tokens`; a recorded refusal naming the field is retried once with the other field and succeeds; a compatible endpoint keeps `max_tokens`; `accounts test` on an `openai` Account for such a model sends `max_completion_tokens`, not `max_tokens`. Story 6's tests own reasoning read apart, the empty-answer failure and `accounts test`'s token limit; this story repeats none of them. The owner runs `accounts test` once against a real OpenAI Account after story 5 and records the result."
+covers = ["R1", "R4"]
+after = [3, 5, 6, 12, 14]
+hitl = false
+risk = "low"
 
 [[entry]]
 id = 7
