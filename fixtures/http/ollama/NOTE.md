@@ -74,3 +74,12 @@ id: `id` (renamed `chatcmpl-fixture-ollama-thinking…`), `object`,
 as captured: synthetic model output on a fixed prompt. Each event is
 re-serialised as compact JSON on one `data:` line, events separated by
 a blank line, ending with `data: [DONE]`, as captured.
+
+`chat_thinking_tag_leak.sse` (story 2.6 review, 2026-12-01): the owner's
+live capture of the same prompt at `max_tokens` 4096 with
+`stream_options.include_usage`, the one of five raw curl requests in which
+Ollama leaked: 788 characters of `reasoning`, then `content`
+`one\ntwo\nthree\n`, a literal `</think>`, a blank line and the answer
+`one\ntwo\nthree`, `finish_reason: stop`, usage 27 prompt and 235
+completion tokens. Trimmed as the files above (id renamed
+`chatcmpl-fixture-ollama-thinking-tag-leak`).

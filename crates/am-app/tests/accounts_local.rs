@@ -1808,3 +1808,70 @@ data: [DONE]\n\n";
         );
     }
 }
+
+/// Story 2.6 review (owner, 2026-12-01): on the owner's capture of a leaked
+/// `</think>` (`ollama/chat_thinking_tag_leak.sse`), `test` prints the
+/// answer only, with no tag and no repeated lines; the thought-first note
+/// counts the leaked text as thinking (788 + 14 characters).
+#[tokio::test]
+async fn test_of_a_leaked_think_tag_shows_only_the_answer() {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    let wire = LocalWire::new();
+    wire.on(OLL_CHAT, Answer::sse("ollama/chat_thinking_tag_leak.sse"));
+    let ran = on_wire(
+        &home,
+        &keychain,
+        &wire,
+        &["test", "local-ollama", "--model", "qwen3.5:4b"],
+    )
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert_eq!(
+        reply_lines(&ran.out),
+        ["one", "two", "three"],
+        "{}",
+        ran.out
+    );
+    assert!(!ran.all().contains("think>"), "{}", ran.all());
+    assert!(
+        ran.out
+            .contains("agentic: the model thought first (802 characters)"),
+        "{}",
+        ran.out
+    );
+}
+
+/// Story 2.6 review: a reply whose content is all thinking (nothing after
+/// the tag) fails `test` in words, exit non-zero, nothing printed as reply.
+#[tokio::test]
+async fn test_of_a_think_tag_with_nothing_after_it_fails_in_words() {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    let wire = LocalWire::new();
+    let body = concat!(
+        "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1795000000,\"model\":\"qwen3.5:4b\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning\":\"plan\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1795000000,\"model\":\"qwen3.5:4b\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"draft</think>\\n\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    wire.on(
+        OLL_CHAT,
+        Answer::body(200, "text/event-stream", body.as_bytes()),
+    );
+    let ran = on_wire(
+        &home,
+        &keychain,
+        &wire,
+        &["test", "local-ollama", "--model", "qwen3.5:4b"],
+    )
+    .await;
+    assert_ne!(ran.code, 0, "{}", ran.all());
+    assert!(reply_lines(&ran.out).is_empty(), "{}", ran.out);
+    assert!(
+        ran.all()
+            .contains("the model `qwen3.5:4b` thought (9 characters) and gave no answer"),
+        "{}",
+        ran.all()
+    );
+    assert!(!ran.all().contains("draft"), "{}", ran.all());
+}

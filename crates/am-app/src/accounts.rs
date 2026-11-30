@@ -1581,6 +1581,19 @@ fn after_reply(
             reply.reasoning_chars
         ));
     }
+    // Story 2.6 live review (owner, 2026-12-01): a reply that was all
+    // thinking (a leaked `</think>` with nothing after it) has no answer.
+    if no_answer && reply.reasoning_chars > 0 {
+        let kept = if shown {
+            "kept apart from the reply and shown on stderr"
+        } else {
+            "kept apart and not shown"
+        };
+        return refuse(format!(
+            "the model `{model}` thought ({} characters) and gave no answer; its thinking is {kept}. Test it again, or test a model that does not think first",
+            reply.reasoning_chars
+        ));
+    }
     if reply.reasoning_chars > 0 {
         let tail = if shown {
             "; it is shown on stderr"

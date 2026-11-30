@@ -255,3 +255,94 @@ async fn a_reply_cut_while_thinking_fails_the_run_in_words() {
     assert_eq!(steps[0].status, "failed");
     assert_eq!(steps[0].output, None);
 }
+
+/// The owner's live capture of a leaked `</think>` (2026-12-01,
+/// `ollama/chat_thinking_tag_leak.sse`): Ollama sent the end of the
+/// model's thinking and a literal `</think>` as `content`, then the answer.
+const LEAK: &str = "ollama/chat_thinking_tag_leak.sse";
+
+/// Story 2.6 review (owner, 2026-12-01): on the leak capture, `hello`
+/// succeeds with the answer only as the step's output; the tag is nowhere
+/// at rest or in the command's output; the call's 235 output tokens
+/// (thinking and the leaked text included) settle as output. A two-step
+/// workflow's second request (whose input is the first step's output)
+/// carries no tag: the leaked text never reaches a later prompt.
+#[tokio::test]
+async fn a_leaked_think_tag_is_kept_out_of_the_output_and_later_prompts() {
+    let env = env();
+    let root = env.project("leak");
+    let fake = FakeEgress::new();
+    fake.replay(OLLAMA_CHAT, LEAK);
+    let ran = env.run(&root, "hello", fake.clone()).await;
+    assert_eq!(ran.code, 0, "out: {}\nerr: {}", ran.out, ran.err);
+    let reader = Reader::open(&env.layout(&root).state_db()).unwrap();
+    let runs = reader.runs().unwrap();
+    assert_eq!(runs[0].status, "succeeded");
+    let steps = reader.steps(&runs[0].id).unwrap();
+    assert_eq!(steps[0].output.as_deref(), Some("one\ntwo\nthree"));
+    let calls = reader.calls_for_run(&runs[0].id).unwrap();
+    assert_eq!(
+        (calls[0].input_tokens, calls[0].output_tokens),
+        (Some(27), Some(235)),
+        "the leaked thinking's tokens are output tokens"
+    );
+    drop(reader);
+    assert!(
+        holding(env.dir.path(), "</think>").is_empty(),
+        "the tag is at rest: {:?}",
+        holding(env.dir.path(), "</think>")
+    );
+    assert!(!ran.out.contains("</think>") && !ran.err.contains("</think>"));
+
+    // Two steps: the second step's request holds the first's output only.
+    std::fs::write(
+        root.join("workflows/twice.yaml"),
+        "schema_version: 2\nname: Twice\nteam: core\ndescription: Two steps on the local thinking model.\nsteps:\n  - id: first\n    seat: alpha\n    instruction: Count from one to three in words, one word per line, and nothing else.\n  - id: second\n    seat: alpha\n    instruction: Count from one to three in words, one word per line, and nothing else.\n",
+    )
+    .unwrap();
+    let fake = FakeEgress::new();
+    fake.replay(OLLAMA_CHAT, LEAK);
+    let ran = env.run(&root, "twice", fake.clone()).await;
+    assert_eq!(ran.code, 0, "out: {}\nerr: {}", ran.out, ran.err);
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    let second = String::from_utf8_lossy(&requests[1].body).into_owned();
+    assert!(
+        second.contains("one\\ntwo\\nthree"),
+        "the first step's output: {second}"
+    );
+    assert!(
+        !second.contains("think>"),
+        "the tag reached a later prompt: {second}"
+    );
+}
+
+/// Story 2.6 review: when nothing is left after the tag, the run fails in
+/// words; never an empty success.
+#[tokio::test]
+async fn a_think_tag_with_nothing_after_it_fails_the_run_in_words() {
+    let env = env();
+    let root = env.project("empty");
+    let fake = FakeEgress::new();
+    fake.respond(
+        OLLAMA_CHAT,
+        am_testkit::FakeResponse::sse(
+            concat!(
+                "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1795000000,\"model\":\"qwen3.5:4b\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning\":\"plan\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1795000000,\"model\":\"qwen3.5:4b\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"draft</think>\\n\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1795000000,\"model\":\"qwen3.5:4b\",\"choices\":[],\"usage\":{\"prompt_tokens\":27,\"completion_tokens\":9,\"total_tokens\":36}}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .as_bytes()
+            .to_vec(),
+        ),
+    );
+    let ran = env.run(&root, "hello", fake.clone()).await;
+    assert_eq!(ran.code, 1, "out: {}\nerr: {}", ran.out, ran.err);
+    let said = format!("{}{}", ran.out, ran.err);
+    assert!(
+        said.contains("the model thought (9 characters) and gave no answer"),
+        "{said}"
+    );
+    assert!(!said.contains("</think>"), "{said}");
+}

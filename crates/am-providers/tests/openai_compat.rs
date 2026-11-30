@@ -708,3 +708,136 @@ async fn a_delta_with_both_reasoning_fields_is_read_once() {
         "counted once"
     );
 }
+
+// ------------------------- story 2.6 review: a leaked `</think>` (owner, 2026-12-01)
+
+/// One compatible-stream event with `delta` and `finish_reason`.
+fn chunk(delta: &str, finish: &str) -> String {
+    format!(
+        "data: {{\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1795000000,\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{delta},\"finish_reason\":{finish}}}]}}\n\n"
+    )
+}
+
+/// Streams the events `deltas` (each a JSON `delta`), the last one ending
+/// the turn with `stop`, then usage 5 in / 9 out.
+async fn play_deltas(deltas: &[&str]) -> (ChatOutcome, Vec<StreamEvent>) {
+    let mut body = String::new();
+    for (n, delta) in deltas.iter().enumerate() {
+        let finish = if n + 1 == deltas.len() {
+            "\"stop\""
+        } else {
+            "null"
+        };
+        body.push_str(&chunk(delta, finish));
+    }
+    body.push_str("data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1795000000,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":9,\"total_tokens\":14}}\n\n");
+    body.push_str("data: [DONE]\n\n");
+    let egress = FakeEgress::new();
+    egress.respond("/chat/completions", FakeResponse::sse(body.into_bytes()));
+    let sink = Arc::new(CollectEvents::default());
+    let outcome = adapter(&egress, "acct", LOOPBACK)
+        .stream(request("m", "Count."), Cancel::new(), sink.clone())
+        .await
+        .expect("the stream is read");
+    (outcome, sink.events())
+}
+
+/// The owner's live capture (2026-12-01, `ollama/chat_thinking_tag_leak.sse`):
+/// after 788 characters of `reasoning`, Ollama sent `one\ntwo\nthree\n`, a
+/// literal `</think>`, then the answer, all as `content`. Thinking was on,
+/// so the text before the first tag is thinking: a `ReasoningDelta`, counted
+/// in `reasoning_chars` (788 + 14), never a text delta or the answer; the
+/// tag is in no event; the answer is what follows it, its leading blank
+/// lines dropped. The usage is the server's (235 output tokens, thinking
+/// included).
+#[tokio::test]
+async fn a_leaked_think_tag_splits_thinking_from_the_answer() {
+    let (outcome, events, _) = play(LOOPBACK, "ollama/chat_thinking_tag_leak.sse").await;
+    assert_eq!(outcome.text, "one\ntwo\nthree");
+    assert_eq!(text_deltas(&events).concat(), "one\ntwo\nthree");
+    assert!(
+        !format!("{events:?}").contains("</think>"),
+        "the tag reached an event: {events:?}"
+    );
+    let thinking = reasoning_deltas(&events).concat();
+    assert_eq!(thinking.chars().count(), 802);
+    assert!(thinking.ends_with("one\ntwo\nthree\n"), "{thinking}");
+    assert_eq!(outcome.reasoning_chars, 802);
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert!(outcome.tool_calls.is_empty());
+    assert_eq!(
+        outcome.usage,
+        Some(Usage {
+            input_tokens: 27,
+            output_tokens: 235
+        })
+    );
+}
+
+/// The tag split across two deltas is still found; only the first tag
+/// splits, so a later one stays in the answer.
+#[tokio::test]
+async fn a_think_tag_split_across_deltas_is_found_and_only_the_first_splits() {
+    let (outcome, events) = play_deltas(&[
+        r#"{"role":"assistant","reasoning":"plan"}"#,
+        r#"{"content":"draft</thi"}"#,
+        r#"{"content":"nk>\nfinal "}"#,
+        r#"{"content":"a</think>b"}"#,
+    ])
+    .await;
+    assert_eq!(outcome.text, "final a</think>b");
+    assert_eq!(text_deltas(&events).concat(), "final a</think>b");
+    assert_eq!(reasoning_deltas(&events).concat(), "plandraft");
+    assert_eq!(outcome.reasoning_chars, 9);
+}
+
+/// Thinking off (no reasoning in the stream): a `</think>` in the content
+/// is the model's answer and is left as it is.
+#[tokio::test]
+async fn without_thinking_a_think_tag_is_left_in_the_answer() {
+    let (outcome, events) = play_deltas(&[
+        r#"{"role":"assistant","content":"a "}"#,
+        r#"{"content":"</think> b"}"#,
+    ])
+    .await;
+    assert_eq!(outcome.text, "a </think> b");
+    assert_eq!(text_deltas(&events).concat(), "a </think> b");
+    assert_eq!(outcome.reasoning_chars, 0);
+    assert!(reasoning_deltas(&events).is_empty());
+}
+
+/// Nothing after the tag: the answer is empty (the engine and `accounts
+/// test` then fail in words), and all of the content was thinking.
+#[tokio::test]
+async fn a_think_tag_with_nothing_after_it_leaves_no_answer() {
+    let (outcome, events) = play_deltas(&[
+        r#"{"role":"assistant","reasoning":"plan"}"#,
+        r#"{"content":"draft</think>\n\n"}"#,
+    ])
+    .await;
+    assert_eq!(outcome.text, "");
+    assert!(text_deltas(&events).concat().is_empty(), "{events:?}");
+    assert_eq!(outcome.reasoning_chars, 9);
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(
+        outcome.usage,
+        Some(Usage {
+            input_tokens: 5,
+            output_tokens: 9
+        })
+    );
+}
+
+/// Thinking on, no tag: the content is the answer, unchanged.
+#[tokio::test]
+async fn thinking_without_a_tag_keeps_the_whole_answer() {
+    let (outcome, events) = play_deltas(&[
+        r#"{"role":"assistant","reasoning":"plan"}"#,
+        r#"{"content":"one\n"}"#,
+        r#"{"content":"two"}"#,
+    ])
+    .await;
+    assert_eq!(outcome.text, "one\ntwo");
+    assert_eq!(text_deltas(&events).concat(), "one\ntwo");
+    assert_eq!(outcome.reasoning_chars, 4);
+}

@@ -933,3 +933,14 @@ The run is on the built tree (`story/2-6`, uncommitted). Only test files changed
 **Review (Opus):**
 - Round 1, correctness and adversarial security/money: no blocker. W1–W6 fixed.
 - No round 3: round 2's fixes are targeted and tested, and the security review found nothing important open today.
+
+### Live review and the leaked `</think>` fix (manager, 2026-12-01)
+
+Step C on the owner's Ollama (qwen3.5:4b): steps 3–6 matched (step 5 gave the "not one of this Mac's Accounts" alternative; the 4.18 wording is added to DR-215 for a live check). Steps 1–2 did not: the reply was `one two three`, a literal `</think>`, then `one two three`. Raw curl showed Ollama itself leaks this in about 1 of 5 replies; the capture is `fixtures/http/ollama/chat_thinking_tag_leak.sse`.
+
+Owner decision (2026-12-01): fix in 2.6 before the merge, tests first. Only when thinking is on (the stream carried reasoning) and the content holds `</think>`: the text before the first tag is thinking (kept out of the answer, the journal output and later prompts, still counted as output tokens); fail in words if nothing is left. OpenAI-compatible (and so Ollama) adapter only.
+
+- Red run: 8 new tests (5 in `am-providers` `openai_compat`, 2 in `am-app` `run_thinking`, 2 in `accounts_local`; one is the thinking-off guard): 7 failed, the guard passed, before any src change.
+- Fix: `openai_compat.rs` holds content after reasoning until the first `</think>` or the end of the stream; `accounts.rs` `after_reply` refuses an all-thinking reply in words (the engine's existing "thought … and gave no answer" covers runs). All 22 thinking tests pass. A side effect: a thinking model's answer reaches the event sink when the tag arrives or at the end of the stream, not word by word.
+- Review (Opus, one pass): no blocker. Accepted as is: a thinking model's answer no longer streams word by word (the owner's "kept out of the answer" needs the hold); held text at a `length` stop or a cancel becomes text, but those turns already fail the run; content before any reasoning streams before a later tag (rare). Fixed: a doubled `//!` in the module docs.
+- `just check`: 1,963 passed, 8 skipped.
