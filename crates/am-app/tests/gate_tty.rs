@@ -12,8 +12,9 @@
 //! - On a pseudo-terminal (`/usr/bin/script -q /dev/null /bin/sh -c …`, as
 //!   3.19's harness; macOS only, AD-47, with a compiling skip elsewhere):
 //!   a typed `j` and `reject` end the run, audited "You (Reviewer)"; a typed
-//!   `a` is refused before anything is written because no model provider
-//!   is wired (and reject still works); an enabled stdio MCP server refuses
+//!   `a` on a run whose next step is on a cloud Account is refused before
+//!   anything is written, in story 2.6's words naming epic 4 story 18
+//!   (and reject still works); an enabled stdio MCP server refuses
 //!   the command, naming it and the app's Inbox. The shell prints the
 //!   command's exit code after it (`EXIT=<n>`), since `script` may not pass
 //!   it on.
@@ -120,8 +121,10 @@ impl Env {
     /// item's.
     fn waiting(&self) -> (String, String) {
         let llm = Arc::new(FakeLlm::new(vec![ScriptedTurn::text(DRAFT_1)]));
+        // Story 2.6: `anthropic` too, for the copy whose `publish` step is
+        // on it (row 48); the fake is never called for it.
         let providers: am_app::cli::Providers = Arc::new(move |model: &ModelRef| {
-            if model.account == "local-lmstudio" {
+            if model.account == "local-lmstudio" || model.account == "anthropic" {
                 Ok(llm.clone() as Arc<dyn LlmProvider>)
             } else {
                 Err(format!("no provider for {}", model.account))
@@ -131,7 +134,7 @@ impl Env {
             places: self.places.clone(),
             identity: am_app::identity::system(),
             terminal: Box::new(FakeTerminal::new()),
-            providers,
+            providers: am_app::cli::fixed(providers),
             clock: am_testkit::FakeClock::at("2026-11-25T09:00:00Z"),
         };
         let argv = vec![
@@ -428,30 +431,83 @@ fn on_a_terminal_a_typed_reject_ends_the_run() {
     e.assert_closed();
 }
 
-/// Row 32: the binary wires no model provider, so a typed `a` is refused
-/// before anything is written, in the words "no model provider is wired";
-/// the item stays open. Reject still works.
+/// Story 2.6, row 48 (supersedes 3.4's row 32, "no model provider is
+/// wired"): the binary now wires its providers, so this copy's continuation
+/// step `publish` is moved to the cloud Account `anthropic` (on this Mac,
+/// priced in the copy's `models/prices.yaml`). A typed `a` is refused
+/// before anything is written, in row 19's words naming epic 4 story 18:
+/// no Keychain read and nothing sent; nothing on this Mac is called, so no
+/// socket is opened. The item stays open, and reject still works.
 #[cfg(target_os = "macos")]
 #[test]
-fn on_a_terminal_approve_is_refused_while_no_provider_is_wired() {
+fn on_a_terminal_approve_on_a_cloud_seat_is_refused_before_anything_is_written() {
     let e = env();
+    e.with_cloud_continuation();
     let (run, item) = e.waiting();
+    let db = e.layout().state_db();
+    let steps_before = e.reader().steps(&run).unwrap();
 
     let ran = terminal::on_a_terminal(&e, &item, &["a"]);
 
     assert_eq!(ran.code, 1, "{}", ran.all());
     assert!(
-        ran.out.contains("no model provider is wired"),
+        ran.out.contains(
+            "step `publish` runs on the cloud Account `anthropic` (model claude-haiku-5-5): `agentic run` does not call cloud Accounts until epic 4 story 18"
+        ),
+        "row 19's words: {}",
+        ran.all()
+    );
+    assert!(
+        !ran.out.contains("no model provider is wired"),
         "{}",
         ran.all()
     );
     e.assert_unresolved(&run, &item);
+    assert_eq!(
+        e.reader().steps(&run).unwrap(),
+        steps_before,
+        "no step row changed"
+    );
+    assert!(db.is_file());
     e.assert_closed();
 
     let ran = terminal::on_a_terminal(&e, &item, &["j", "reject"]);
     assert_eq!(ran.code, 0, "{}", ran.all());
     e.assert_rejected(&run, &item);
     assert_eq!(e.reader().run(&run).unwrap().unwrap().status, "failed");
+}
+
+impl Env {
+    /// Story 2.6 (row 48): `publish`'s seat `second` on `anthropic ›
+    /// claude-haiku-5-5`, priced (fake terms) with the company's EUR rate,
+    /// and `anthropic` in this Mac's Accounts file (written by hand: no
+    /// key, and none is ever read).
+    fn with_cloud_continuation(&self) {
+        let seat = self.root.join("seats/second.md");
+        let text = std::fs::read_to_string(&seat).unwrap();
+        let moved = text
+            .replace("account: local-lmstudio", "account: anthropic")
+            .replace("model: example-local", "model: claude-haiku-5-5");
+        assert_ne!(text, moved, "setup: the seat moves");
+        std::fs::write(&seat, moved).unwrap();
+        std::fs::create_dir_all(self.root.join("models")).unwrap();
+        std::fs::write(
+            self.root.join("models/prices.yaml"),
+            "schema_version: 2\nupdated: 2026-11-01\nmodels:\n  - provider: anthropic\n    model: claude-haiku-5-5\n    input_usd_per_mtok: 0.1\n    output_usd_per_mtok: 0.5\nrates:\n  - currency: EUR\n    per_usd: 0.92\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let dir = self.places.user.dir().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = self.places.user.accounts_file();
+        std::fs::write(
+            &path,
+            "schema_version: 2\naccounts:\n  - id: anthropic\n    provider: anthropic\n    name: Anthropic\n    secret_ref: anthropic\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 }
 
 /// Row 17 on the real binary: with a stdio MCP server enabled in the
@@ -519,6 +575,8 @@ fn item_by_system(e: &Env, kind: am_domain::InboxKind) -> String {
             origin: "manual".into(),
             steps: vec!["draft".into(), "approve".into(), "publish".into()],
             config_hash: None,
+            accounts_sha256: None,
+            destinations: Vec::new(),
         },
     )
     .unwrap();

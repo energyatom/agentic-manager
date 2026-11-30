@@ -3,8 +3,8 @@ title: 'Seat model, fallback and Recommended model'
 type: feature
 ticket: 6
 created: '2026-11-30'
-status: approved
-baseline_revision: 'f19cbdc'
+status: built
+baseline_revision: '16dbc74'
 after: [4, '1.5', 12, 14]
 route: full
 route_source: auto
@@ -479,6 +479,114 @@ Each test is written before any `src/` change and run; its failure is logged in 
 
 New `[[test]]` targets in `crates/am-e2e/Cargo.toml` for the three trust files (`trust_targets_listed` checks them).
 
+### API the tests fix
+
+The Code Map's shape, as the tests call it. A choice the Code Map leaves open, or a narrow change to it, is marked *(tester, 2026-11-30)* with its reason. Words are pinned as the matrix gives them; a fragment is pinned where the matrix ends in "…".
+
+**am-domain: `am_domain::llm`**
+- `StreamEvent::ReasoningDelta(String)`: a reasoning delta, as it arrived. It is never a `TextDelta`, never part of a `ToolCall`'s arguments, and never in `ChatOutcome.text`.
+- `ChatOutcome.reasoning_chars: u64`: the reasoning's length in characters (`chars().count()` of every `ReasoningDelta` together) *(tester, 2026-11-30: characters, not bytes, so the words "thought (N characters)" count what a person reads; the captures are ASCII, so both agree on them: 1,369, 229 and 266)*. 0 when the model sent none, and on the synthetic cancelled outcome.
+- `StopReason::Refusal`: Anthropic `stop_reason: refusal`; compatible `finish_reason: content_filter`.
+- Usage is what the provider reports: a thinking model's `completion_tokens` (Ollama) or `output_tokens` (Anthropic) includes its thinking, and the adapters subtract nothing, so thinking settles as output tokens in 3.7's ledger (owner, 2026-11-30).
+
+**am-domain: `am_domain::local`**
+- `LocalModel` gains `tools: Option<bool>`, `thinks: Option<bool>`, `vision: Option<bool>`. `None`: the server said nothing about it.
+  - Ollama: from `models[].capabilities` (`tools`, `thinking`, `vision`). With a `capabilities` list, a capability not in it reads `Some(false)`; with no list, every one reads `None` *(tester, 2026-11-30)*.
+  - LM Studio: `capabilities.trained_for_tool_use` → `tools`, `capabilities.reasoning` → `thinks`, `capabilities.vision` → `vision`, each `Some(value)` only when it is a JSON boolean *(tester, 2026-11-30)*.
+
+**am-domain: `am_domain::routing`** (new, pure) *(tester, 2026-11-30: the Code Map names the functions; the fields below are the tests' choice)*
+- `ModelChoice { account: String, model: String }` (Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash), `ModelChoice::new(account: &str, model: &str)`.
+- `Source { Seat, CompanyDefault }`.
+- `AccountFact { id: String, provider: String, name: Option<String> }`: one of this Mac's Accounts (the reserved two are implied and never listed).
+- `ModelFact { tools: Option<bool>, thinks: Option<bool>, context: Option<u32> }` (Default, Copy).
+- `PriceFact { provider: String, model: String, input_micro_usd_per_mtok: i64, output_micro_usd_per_mtok: i64 }`.
+- `RouteFacts` (Default): `accounts: Vec<AccountFact>`; `local: BTreeMap<String, LocalHealth>` (discovery's answer by reserved Account id; empty: no facts, as in `agentic run`, Q6); `models: BTreeMap<ModelChoice, ModelFact>` (`models/capabilities.yaml`; it wins over discovery); `roles: BTreeMap<String, Vec<ModelChoice>>` (role → preferences, in order); `default_model: Option<ModelChoice>`; `prices: Vec<PriceFact>`.
+- `SeatInput { id: String, name: String, role: String, human: bool, model: Option<ModelChoice>, fallback: Vec<ModelChoice>, uses: Vec<String> }`. `uses` holds the shown names of the capabilities its tool grants use, in order (`Web search`, `Browse & read pages`); am-app fills it.
+- `resolve_seat(seat: &SeatInput, facts: &RouteFacts) -> SeatRoute`. Never fails.
+- `SeatRoute { model: Option<ModelChoice>, source: Option<Source>, fallback: Vec<ModelChoice>, recommended: Option<Recommended>, warnings: Vec<String>, notes: Vec<String> }`. A Human seat (`human: true`) resolves to `model: None`, `source: None`, no Recommended, no warning and no note.
+- `Recommended { role: String, choice: ModelChoice, on_this_mac: bool }` and `Recommended::words(&self, facts: &RouteFacts) -> String`: `Recommended for Researcher: LM Studio › gpt-oss-20b`, with ` (not on this Mac yet)` appended when `on_this_mac` is false.
+- `display(choice: &ModelChoice, facts: &RouteFacts) -> String`: `LM Studio › gpt-oss-20b`, `Ollama › qwen3.5:4b`; any other Account by its `name`, else its id (`Anthropic › claude-haiku-5-5`, `openai › gpt-5-mini`).
+- `model_list(seats: &[SeatInput], facts: &RouteFacts) -> Vec<AccountGroup>`; `AccountGroup { account: String, label: String, local: bool, models: Vec<ModelRow> }`; `ModelRow { model: String, fact: ModelFact, cost: Cost, recommended_for: Vec<String> }`; `Cost { Local, Priced { input_micro_usd_per_mtok: i64, output_micro_usd_per_mtok: i64 }, Unpriced }`. `Cost::words(&self)` gives `Free (local)` for `Local`.
+- **Words** (each a whole warning or note; `<Name>` is the seat's `name`):
+  - not listed (row 1): `LM Studio does not list gpt-oss-20b. Load it in LM Studio, or choose another model for <Name>.`; Ollama: `Ollama does not list <model>.` (prefix pinned).
+  - company default (row 2, a note): `<Name> has no model of its own, so it uses the company default model, Ollama › qwen3.5:4b.`
+  - no model, no default (row 3, a warning): `<Name> has no model and the company has no default model; choose one for it.`
+  - Account not on this Mac (row 4, a warning): `<Name>'s fallback names the Account openai, which is not on this Mac. Add that Account on this Mac: `agentic accounts add openai`.`; for the seat's own model, `<Name>'s model names the Account …` with the same tail *(tester, 2026-11-30)*.
+  - tools (row 6, a warning): `May struggle with tool calls — <Name> uses Web search and Browse & read pages.` Three or more read `A, B and C`.
+  - thinking (row 7, a note): `qwen3.5:4b thinks before it answers; its thinking is kept apart from the answer and counts toward each step's output limit (max_tokens).`
+  - server stopped (row 8, a warning): `LM Studio is not running. <Name> will use its fallback, Ollama › qwen2.5:7b-instruct.`; with no fallback: `LM Studio is not running. Start it, or choose another model for <Name>.`
+  - Warnings and notes never refuse: `resolve_seat` has no error type.
+
+**am-config**
+- `Company.default_model: Option<ModelRef>`, from `company.yaml` `default_model: {account, model}`. `agentic validate` warns, on its line, `the Account '<id>' is not on this Mac` with the fix `add that Account on this Mac: `agentic accounts add <id>``, as for a seat (`refs.rs` `missing_account`).
+- `am_config::role_templates::preferences() -> BTreeMap<String, Vec<ModelRef>>`: role (the template seat's `role:`, e.g. `Researcher`) → its `model` then its `fallback`, in order. The Human seat's role maps to an empty list *(tester, 2026-11-30)*.
+
+**am-providers**
+- `OpenAiCompatProvider::with_seat(self, seat: &str) -> Self` and `AnthropicProvider::with_seat(self, seat: &str) -> Self`: every request then carries `Caller::Account { account, seat: Some(seat) }`. Without it, `seat: None`, as today.
+- `am_providers::fallback` (new):
+  - `FallbackLink { account: String, model: String, provider: Arc<dyn LlmProvider> }`.
+  - `FallbackProvider::new(links: Vec<FallbackLink>, audit: Arc<dyn AuditSink>, actor: Actor, seat: &str) -> FallbackProvider`, `.with_per_call_limit(limit: Duration) -> FallbackProvider`; it is an `LlmProvider` whose `account_id()` is the first link's Account.
+  - Each link is called with the request as given, its `model` set to the link's `model`.
+  - `FALLBACK_USED: &str = "model.fallback_used"`. Each switch records one `AuditEvent`: `actor` the one given, `action` `model.fallback_used`, `target` the seat, `outcome` `switched` *(tester, 2026-11-30)*, `hash: None`, `args` exactly `from_account`, `from_model`, `to_account`, `to_model`, `reason` (`error`, `timeout` or `refusal`) and `words` (redacted with `am_domain::redaction::redact`, one line, at most 300 characters).
+
+**am-net**: no API change; `NetEgress::send` answers exactly as today, off the async worker.
+
+**am-store**
+- User migration `0003_audit_indexes.sql`: `USER_SCHEMA_VERSION` becomes 3; indexes `audit_log_by_target_action (target, action, seq)` and `audit_log_by_action (action, seq)`.
+- `#[doc(hidden)] pub const am_store::user::CONFIG_NOTES_SQL: &str`: the one statement the confirmation-record read prepares on a v3 store; its parameters are `?1` the action and `?2` the target *(tester, 2026-11-30)*.
+- `#[doc(hidden)] UserReader::config_note_args_by_scan(&self, action: &str, target: &str) -> Result<Vec<ConfigNote>, StoreError>`: story 12's scan, kept for a v2 store and for the differential test *(tester, 2026-11-30)*. `UserReader::config_note_args` keeps its signature and answers.
+- The v2 → v3 step runs at the next `UserStore::locked` (a reader never migrates), with the pre-migration copy `user-<UTC timestamp>-v2.db` in `AppDataLayout::backups_pre_migration()` (the existing `MigrationSet` naming) and a `store.migrated` audit entry in the user store.
+- `RunDestination { account_id: String, provider: String, scheme: String, host: String, port: u16, key_state: String }` (Debug, Clone, PartialEq, Eq); `key_state` is `none` or `stored`.
+- `WriteCommand::CreateRun` gains `accounts_sha256: Option<String>` and `destinations: Vec<RunDestination>`, written in the creating transaction; the `run.created` audit entry's args gain `accounts_sha256` when it is set.
+- `RunRow.accounts_sha256: Option<String>`; `Reader::run_destinations(&self, run_id: &str) -> Result<Vec<RunDestination>, StoreError>`, ordered by `account_id`.
+- `run_accounts` refuses `UPDATE` and `DELETE` (triggers).
+
+**am-engine**
+- `RunPlan` gains `accounts_sha256: Option<String>` and `destinations: Vec<am_store::RunDestination>`, passed to `CreateRun`.
+- Failure words (the run's reason and the Failure item):
+  - cut while thinking (row 31): `the reply was cut off at the step's output limit of 64 tokens (max_tokens) while the model was still thinking; nothing of its answer arrived. Raise `max_tokens` on this step, or choose a model that does not think first.` Read when the stop is `MaxTokens`, the text is empty, no tool call came and `reasoning_chars` > 0; otherwise today's `MaxTokens` words.
+  - empty answer (row 32): `the model thought (<N> characters) and gave no answer` with reasoning; `the model ended its turn with no answer` without.
+
+**am-app**
+- `am_app::run` (re-exported by `am_app::cli`) *(tester, 2026-11-30: the Code Map's shape, with the egress maker's signature fixed and an adapter for the tests' fixed providers)*:
+  - `Providers` keeps today's type, `Arc<dyn Fn(&ModelRef) -> Result<Arc<dyn LlmProvider>, String> + Send + Sync>`.
+  - `ProvidersFactory = Arc<dyn Fn(&RunWiring) -> …>` (the per-run map and `RunWiring` are not pinned); `RunContext.providers` and `GateContext.providers` are `ProvidersFactory`.
+  - `fixed(providers: Providers) -> ProvidersFactory`: the tests' fakes, by Account › Model, whatever the seat and endpoint. A run on it is planned as today (no Q2 refusal, no pin, no destinations): it is a test seam, and only the binary's factory is the production path.
+  - `RunEgress = Arc<dyn Fn(Arc<dyn EgressDirectory>, Arc<dyn SecretStore>, Arc<dyn AuditSink>) -> Arc<dyn EgressClient> + Send + Sync>`; `wired_providers(egress: RunEgress) -> ProvidersFactory`. The binary passes `NetEgress::new`; the tests pass a FakeEgress or a `NetEgress::with_seams` on a fake transport. The `SecretStore` it is handed is `NoKeyInRuns`.
+  - `unwired_providers` is removed.
+  - `NoKeyInRuns`: every `SecretStore` method answers `Err(SecretError::Store(…))` whose words hold `a run reads no key before epic 4 story 18`.
+  - The Q2 refusal (row 19), exactly, before `. No run was started`: ``step `only` runs on the cloud Account `anthropic` (model claude-haiku-5-5): `agentic run` does not call cloud Accounts until epic 4 story 18 ("Outside edits and startup that widen wait for the two-step confirmation") ships, so no key was read and nothing was sent. Choose a local model for the seat (local-lmstudio, local-ollama or a keyless Account on this Mac) to run it now``.
+  - Notes: one stdout line per note or warning before the run starts, `agentic: seat <seat id>: <words>`. Row 24's note: ``Alpha's fallbacks (LM Studio › gpt-oss-20b, Anthropic › claude-haiku-5-5) are not used by `agentic run` until epic 3 story 8``.
+  - A stopped local server (row 25): the step's reason holds `the local model server of the Account 'local-ollama' at 127.0.0.1:11434 is not answering`.
+  - The pin's refusal when the file changed while planning: `this Mac's Accounts file changed while the run was planned; run it again`.
+  - Gate (row 28): a moved destination refuses before any request with words holding `moved since the run started; nothing was sent`.
+- `am_app::routing::resolve(snapshot: &ConfigSnapshot, accounts: &LoadedAccounts, discovery: Option<&BTreeMap<String, LocalHealth>>) -> BTreeMap<String, SeatRoute>`, by seat id *(tester, 2026-11-30)*.
+- `am_app::egress::FallbackAuditSink::new(writer: am_store::Writer)`: an `AuditSink` that writes `model.fallback_used` events to the project's audit log and drops (with a log warning) every other action.
+- `agentic accounts test`:
+  - the limit: `max_tokens` 2048 for a reserved local or keyless loopback Account, 64 for any other;
+  - after a reply with reasoning: `agentic: the model thought first (<N> characters), kept apart from its reply and not shown; add `--show-thinking` to see it` (stdout);
+  - `--show-thinking`: stderr gets `thinking (kept apart, not part of the reply):` and then the reasoning, each hidden or control character but `\n` written `\u{XXXX}` (uppercase hex, at least four digits); stdout is unchanged;
+  - cut while thinking (row 37): ``the model `qwen3.5:4b` used its whole output limit of 2048 tokens thinking, so no answer arrived`` (fragment), exit 1.
+
+**Pinned while writing the tests** *(tester, 2026-11-30)*:
+- `AccountFact` also has `local: bool`, true for a keyless loopback Account: its models cost `Cost::Local` and its group has `local: true`. Row 9 needs it, since `AccountFact` carries no endpoint.
+- Derives: `SeatInput` (Debug, Clone); `SeatRoute`, `Recommended`, `AccountGroup`, `ModelRow` (Debug, Clone, PartialEq); `Cost` (Debug, Clone, PartialEq, Eq).
+- `Recommended::words` needs no facts for a reserved Account (`words(&RouteFacts::default())` gives `LM Studio › …`).
+- `model_list`:
+  - a reserved group lists discovery's models only, each with its `ModelFact` from discovery (Ollama's loaded `qwen3.5:4b`: tools and thinks `Some(true)`, context `Some(32768)`);
+  - another Account's group lists the models that seats and the company default name on it, plus the price file's models of its provider; one with no price is `Cost::Unpriced`; an Account with neither has an empty list;
+  - `recommended_for` holds each role whose Recommended choice is that row; the order inside a group is not pinned.
+- Row 8: with LM Studio stopped, no "does not list" warning is given. With no discovery facts, nothing about health or listing is said.
+- `am_app::routing::resolve` returns an entry for every seat, the Human seat included.
+- The fallback entry's `words` name the failure without the provider's response body: for an HTTP error, its status (`HTTP 401`), never the body's text (AD-25: never a body). Row 16's "no prompt, reply or reasoning text" cannot hold if a server echoes the prompt in its body.
+- A run on the binary's factory pins `accounts_sha256` whenever this Mac's Accounts file exists, a reserved-local run included; the reserved Account's destination is asserted as `http 127.0.0.1 11434 none` (its `provider` value is not pinned), a keyless one's `provider` as `openai-compatible`.
+- Order in `plan_of`: this Mac's Accounts (3.7's "not one of this Mac's Accounts", row 20) and `endpoint_of` (row 23) refuse before the Q2 cloud refusal.
+- Row 22's `egress.blocked` names `seat: alpha`, `account` and `port: 8080`; row 28's refusal names the Account id; row 24's note comes before the `run <id>` line.
+- Row 21's words are `am_app::key_use::check(..).unwrap_err().words(id)`, computed by the test.
+- `store.migrated` (row 45): target `schema version 3`, outcome holding `from version 2 to 3` and the backup's `-v2.db` name (the existing migration report words).
+
+**Mechanical edits the build makes to existing tests (no assertion changes)** *(tester, 2026-11-30)*: the struct literals of `ChatOutcome` (`reasoning_chars: 0`), `RunPlan` (`accounts_sha256: None, destinations: Vec::new()`), `WriteCommand::CreateRun` (the same two) and `Company`, and every `RunContext`/`GateContext` `providers: x` that becomes `providers: fixed(x)`, in test files this red run does not touch: `gate_cli.rs`, `run_prompt.rs`, `run_rows.rs`, `status_spend.rs`, `crates/am-e2e/tests/{golden,engine}/support/mod.rs`, `taint_documents_untrusted_markdown.rs` and the literal sites `cargo check --tests` names. Exhaustive `match`es on `StreamEvent`/`StopReason` in those files take the new variants by name. Left to the build so that those suites stay compiled and green in this red run.
+
 ## What the owner must do (hitl)
 
 **When, in short:** about 15 minutes before the tests, nothing during the build, about 25 minutes at review, nothing after the merge.
@@ -583,9 +691,117 @@ Note under Q5(a): the review does not run `accounts add`, `change`, `remove` or 
 - **The denylist:** `include_str!` paths name `templates/roles/<role>/…`; role names are generic product nouns, not department vocabulary. Run the denylist scan before the first commit.
 - **Exhaustive matches** on `StreamEvent` and `StopReason` in other crates (the engine, am-testkit's FakeLlm, am-app's `Forward` sink) take the new variants by name; no wildcard arm is added.
 
-### Red run
+### Red run (tester, 2026-11-30)
 
-(tester: command and each test's failure, before any `src/` change)
+On `story/2-6` at `5136dcb` (main `16dbc74` plus the approved plan), shared `CARGO_TARGET_DIR`. Only tests, fixtures, `crates/am-e2e/Cargo.toml` (three `[[test]]` targets) and this plan changed; no `src/` file was touched.
+
+**Fixtures:**
+- `fixtures/http/ollama/chat_thinking.sse`, `chat_thinking_cut.sse` and `chat_thinking_tool.sse`: the owner's three captures (Ollama 0.40.19, `qwen3.5:4b`), trimmed as `NOTE.md` records. Their reasoning is 1,369, 229 and 266 characters. Usage is 27/412, 27/64 and 277/95.
+- **Derived:** `anthropic/thinking_text.sse` (thinking block with `signature_delta`, input 120 then 90, output 57, 74 characters of thinking) and `openai_compat/reasoning_canary.sse` (`REASONING-CANARY-7f3a` under both `reasoning_content` and `reasoning`, 120 characters; answer "The answer is 4.").
+- `fixtures/projects/thinking-local/`: as the matrix describes. It fails `agentic validate` today only on `unknown key 'default_model' in company.yaml`; without that key it validates with 0 errors and 0 warnings.
+
+**`cargo build --tests --keep-going` (default members): 19 test targets do not compile.** Every error names the missing 2.6 API. No error is a typo or a type error of the tests:
+
+| Target | First error |
+|---|---|
+| `am-domain --test routing` | `E0432 unresolved import am_domain::routing`; `LocalModel` has no field `tools`/`thinks`/`vision` |
+| `am-providers --test fallback` | `E0432 unresolved import am_providers::fallback` |
+| `am-providers --test openai_compat` | `E0599` no variant `StreamEvent::ReasoningDelta`, `StopReason::Refusal`, method `with_seat`; `E0609` no field `reasoning_chars` |
+| `am-providers --test usage` | `E0599` no variant `ReasoningDelta`; no field `reasoning_chars` |
+| `am-providers --test local_discovery` | `E0609` no field `tools` on `&LocalModel` |
+| `am-store --test user_store` | `E0425` cannot find `am_store::user::CONFIG_NOTES_SQL`; no method `config_note_args_by_scan` |
+| `am-store --test run_journal` | `E0432 unresolved import am_store::RunDestination`; `CreateRun` has no field `accounts_sha256`/`destinations`; no `RunRow.accounts_sha256`, no `Reader::run_destinations` |
+| `am-engine --test run` | `E0560` `RunPlan` has no field `accounts_sha256`; `ChatOutcome` has no field `reasoning_chars`; no variant `ReasoningDelta` |
+| `am-config --test templates` | `E0433` cannot find `role_templates` in `am_config` |
+| `am-config --test validate` | `E0609` no field `default_model` on `&Company` |
+| `am-app --test routing_sample` | `E0432 unresolved import am_domain::routing`; `E0433` cannot find `routing` in `am_app` |
+| `am-app --test fallback_audit` | `E0432 unresolved import am_app::egress::FallbackAuditSink` |
+| `am-app --test run_providers` | `E0432 unresolved import am_app::cli::RunEgress` (and `wired_providers`, `run_destinations`, `accounts_sha256`) |
+| `am-app --test run_thinking` | `E0432 unresolved import am_app::cli::wired_providers` |
+| `am-app --test run_cli` | `E0432 unresolved imports am_app::cli::RunEgress, fixed, wired_providers`; no field `reasoning_chars` |
+| `am-app --test gate_tty` | `E0425` cannot find function `fixed` in `am_app::cli` |
+| `am-e2e --test rule_09_run_egress` | `E0432 unresolved import am_app::cli::RunEgress` |
+| `am-e2e --test rule_12_cli` | `E0425` cannot find function `wired_providers` in `am_app::cli` |
+| `am-e2e --test taint_reasoning_kept_apart` | `E0432 unresolved import am_app::cli::wired_providers` |
+
+The tests these targets hold, with their rows:
+- `routing`: `a_seat_resolves_to_its_model_fallback_and_recommended_model` (1, 5), `a_seat_with_no_model_gets_the_company_default` (2, 3), `warnings_name_the_gap_and_never_refuse` (4, 6, 8), `a_thinking_model_is_noted` (7), `the_model_list_groups_by_account_with_local_first` (9).
+- `fallback`: rows 10–16, the five tests of the Tests-first list.
+- `openai_compat`: `reasoning_deltas_are_their_own_events_never_the_answer` (30, 34; supersedes 2.3's `reasoning_deltas_stay_out_of_the_answer_text`), `a_reply_cut_while_thinking_has_no_answer_text` (31), `content_filter_is_a_refusal` (12), `a_run_request_carries_its_seat` (29).
+- `usage`: `anthropic_keeps_the_larger_input_count` (40), `anthropic_thinking_is_read_apart` (38), and the owner's `a_thinking_models_usage_counts_its_thinking_as_output` (Ollama 27/412 and 27/64: nothing subtracted).
+- `local_discovery`: `discovery_reads_tools_thinking_and_vision` (6, 7).
+- `user_store`: `confirmation_records_are_read_through_an_index` (42), `the_indexed_read_matches_the_scan` (43), `a_v2_store_is_read_by_the_scan` (44, guard), `the_next_write_migrates_to_v3_with_a_backup` (45), and the owner's Q5 `the_pre_migration_backup_opens_with_every_account`.
+  - A temporary stand-in for the two missing names, since removed, showed the runtime red: rows 42 and 45 and Q5 fail by behaviour (`user_version` 2, no backup taken), and rows 43 and 44 pass.
+- `run_journal`: `a_run_pins_the_accounts_hash_and_its_destinations` (18).
+- `run` (am-engine): `a_reply_cut_while_thinking_fails_in_words` (31), `an_empty_answer_fails_the_step` (32), and the owner's `a_thinking_models_usage_settles_as_output_tokens` (a priced step at 1 and 10 USD per million tokens with usage 27/412 settles 4,147 micro-USD; the call row holds output 412).
+- `templates`: `the_embedded_role_preferences_match_the_template_folder` (5). `validate`: `company_default_model_is_read_and_warns_when_not_on_this_mac` (2, 4).
+- `routing_sample`: `each_company_a_seat_resolves_with_its_warnings` (1, and 4 with an Anthropic-only Accounts file). It reads every id and name from the sample, so it names none.
+- `fallback_audit`: `a_switch_is_in_the_projects_audit_log` (10, 16).
+- `run_providers`, rows 17–28 and 47:
+  - `a_reserved_local_account_runs_through_am_net`, `a_keyless_account_runs_pinned_and_journaled`;
+  - `a_cloud_account_is_refused_before_any_keychain_read` (Q2's words naming epic 4 story 18; `openai`, https and keyed-loopback variants; row 20);
+  - `a_keyless_account_not_confirmed_is_refused`, `a_call_goes_only_to_the_endpoint_it_was_priced_on`, `locality_is_decided_by_the_endpoint`, `runs_call_only_the_seats_own_model`;
+  - `a_stopped_local_server_fails_the_step_in_words`, `a_seat_with_no_model_runs_on_the_company_default` (26, 27), `a_gate_continuation_refuses_a_moved_destination`.
+- `run_thinking`: `a_thinking_model_answers_and_its_reasoning_is_nowhere` (30, 33, and the owner's thinking as output: the call holds 27/412, settled 0 locally), `a_reply_cut_while_thinking_fails_the_run_in_words` (31).
+- `run_cli`: `the_binarys_own_factory_calls_a_local_account_through_am_net` (47) supersedes `the_binarys_own_provider_factory_wires_no_provider`; the file's providers are wrapped in `fixed(..)`.
+- `gate_tty`: `on_a_terminal_approve_on_a_cloud_seat_is_refused_before_anything_is_written` (48, macOS) supersedes `on_a_terminal_approve_is_refused_while_no_provider_is_wired`. Its seat moves to `anthropic`, so the real binary is refused before any call.
+- `rule_12_cli`: `unwired_providers()` becomes `wired_providers(..)` over a FakeEgress maker; the intent is unchanged.
+- `rule_09_run_egress`: `a_run_reaches_only_its_pinned_loopback_endpoint` (17, 18, 22), `a_run_never_calls_the_keychain` (19), `reserved_stamps_say_keyless_and_credentials_stay_refused` (46).
+- `taint_reasoning_kept_apart`: `reasoning_is_nowhere_at_rest_or_in_a_later_prompt` (33).
+
+No superseded test can open a socket: every factory in a test is built over a FakeEgress, or over `NetEgress::with_seams` on a fake transport. `gate_tty`'s real binary stops at the cloud refusal before it calls anything.
+
+**`cargo nextest run` on every other target of the default members (148 test targets, `--lib --bins`): 1,755 run, 1,749 passed, 6 failed, 8 skipped.** The 6 failures are exactly the new red tests that compile today:
+
+| Test | Row | Failure today |
+|---|---|---|
+| `accounts_local::test_of_a_thinking_model_shows_only_its_answer` | 35, 39 | the request body has `"max_tokens":64`; 2048 expected |
+| `accounts_local::show_thinking_prints_the_thinking_apart_on_stderr` | 36 | exit 2 and the usage: `--show-thinking` is an unknown option |
+| `accounts_local::test_cut_while_thinking_says_so` | 37 | exit 0, with "answered from … (model qwen3.5:4b, 27 input and 64 output tokens)" as a success |
+| `accounts_cli::a_cloud_test_keeps_64_tokens` | 38 | `"max_tokens":64` and the text-block-only reply are green; only the thought-first note (74 characters) is missing |
+| `rule_09_key_use_off_worker::key_use_does_not_block_the_runtime_while_the_lock_is_held` | 41 | "the ticker advanced 0 times in the 330.18ms send waited" |
+| `rule_09_key_use_off_worker::the_pre_migration_backup_opens_with_every_account_on_this_mac` | Q5 (owner) | "the next accounts write migrates the user store to v3", left 2, right 3 |
+
+**Guards, green today:** `rule_09_key_use_off_worker::key_use_answers_are_unchanged` (row 43: `send` passes exactly when `key_use::check` passes, with its words, on the current store, a v2 store, after an outside edit and after a restore); `trust_targets` (sees the three new targets).
+
+**Also green:**
+- doctests (`cargo test --doc`, default members; am-domain 12 and the rest);
+- `cargo xtask` `check-deps`, `denylist` (338 files clean), `fixed-hosts`, `seam-guard`, `register`, `check-forbid` and `runtime-paths`;
+- `cargo fmt --all -- --check`;
+- `cargo clippy -D warnings` on the compiling touched targets (`am-app --test accounts_local --test accounts_cli`, `am-e2e --test rule_09_key_use_off_worker`).
+
+**Left to the build (mechanical, no assertion change):** see "Mechanical edits the build makes to existing tests" under "API the tests fix". Those suites stay compiled and green in this run.
+
+**Test lines** (after rustfmt):
+
+| File | Lines |
+|---|---|
+| `crates/am-domain/tests/routing.rs` | 724 |
+| `crates/am-providers/tests/fallback.rs` | 521 |
+| `crates/am-providers/tests/openai_compat.rs` | +185 / −8 |
+| `crates/am-providers/tests/usage.rs` | +102 / −1 |
+| `crates/am-providers/tests/local_discovery.rs` | +84 |
+| `crates/am-store/tests/user_store.rs` | +532 |
+| `crates/am-store/tests/run_journal.rs` | +112 / −1 |
+| `crates/am-engine/tests/run.rs` | +278 / −1 |
+| `crates/am-config/tests/templates.rs` | +49 |
+| `crates/am-config/tests/validate.rs` | +71 |
+| `crates/am-app/tests/routing_sample.rs` | 326 |
+| `crates/am-app/tests/fallback_audit.rs` | 171 |
+| `crates/am-app/tests/run_providers.rs` | 1,106 |
+| `crates/am-app/tests/run_thinking.rs` | 257 |
+| `crates/am-app/tests/accounts_local.rs` | +216 |
+| `crates/am-app/tests/accounts_cli.rs` | +49 |
+| `crates/am-app/tests/run_cli.rs` | +121 / −18 |
+| `crates/am-app/tests/gate_tty.rs` | +65 / −9 |
+| `crates/am-e2e/tests/trust/rule_09_key_use_off_worker.rs` | 492 |
+| `crates/am-e2e/tests/trust/rule_09_run_egress.rs` | 539 |
+| `crates/am-e2e/tests/trust/taint_reasoning_kept_apart.rs` | 175 |
+| `crates/am-e2e/tests/trust/rule_12_cli.rs` | +9 / −1 |
+| `crates/am-e2e/Cargo.toml` | +20 |
+| **Total** | **about 6,190 added, 39 removed** |
+
+That is above the plan's 2,400–3,600 estimate. The causes are the owner's three additions, rustfmt spreading the word tables, and the self-contained run harnesses in `run_providers.rs` and the trust files. The code estimate is unchanged. Fixtures are about 1,000 lines of data, mostly the 628-line capture.
 
 ### Build
 
@@ -598,3 +814,122 @@ Note under Q5(a): the review does not run `accounts add`, `change`, `remove` or 
 ## Auto Run Result
 
 (manager)
+
+### Review triage, round 1 (manager, 2026-11-30)
+
+Two Opus reviews ran on the built diff: correctness (C) and adversarial security and money (S). Neither found a blocker. The reviewers checked these and found them holding:
+- No run reads a key or calls a cloud Account before 4.18, through `plan_of`, gate continuation, `default_model`, edited keyless Accounts or reserved Accounts.
+- Thinking tokens settle as output.
+- Reasoning reaches only `ReasoningDelta`.
+- The migrations, with the backup taken first.
+- `CONFIG_NOTES_SQL` returns the same rows as the scan.
+- The run pin and the gate's moved check.
+- `spawn_blocking`.
+- 2.4, 2.5, 2.10, 3.4, 3.6, 3.7 and the golden run.
+
+Fixes for round 2, tests first, on Opus:
+- **W1 (C1, important):** the empty-answer failure also fires on the last turn of a tool loop. A table step whose model goes quiet after `table_write` would fail. Exempt a turn that follows a tool call in the same step, as document steps already are. Test: an empty final turn after `table_write` succeeds.
+- **W2 (C2 and S3, important):** a `ProviderError::Protocol` message is server text, and it reaches the `model.fallback_used` audit words. Fix: write only "the provider's stream reported an error". Test: a canary in a stream error never reaches the audit.
+- **W3 (C3, C4 and S5):** three fixes in how thinking is shown.
+  - With `--show-thinking`, the cut-while-thinking refusal says the thinking was shown.
+  - Read the first reasoning field present, so text is not counted twice when a server sends it under two field names.
+  - Indent shown thinking lines (`  | `) so they can't pass as the app's own `agentic:` lines.
+  - Tests for each.
+- **W4 (S4 and C5):** `key_use::check` in `plan_of` runs through `spawn_blocking`. Test, if the existing off-worker test pattern can reach it.
+- **W5 (C7):** widen DR-223. An older build refuses to open the v3 user store at all (`UserTooNew`), not only keyed calls.
+- **W6 (C8 and C9), tests:**
+  - a whitespace-only answer fails;
+  - the document-step exemption;
+  - upgrading a v13 project store with an existing run to 0014 leaves `accounts_sha256` NULL and the destinations empty, and a gate continuation on that run skips the moved check;
+  - row 47 asserts the step output is "The answer is 4." and that the reasoning text is absent.
+
+Deferred to the register (target 3.8, must close):
+- **S1:** a fallback switch re-sends the request, file parts and tainted parts included, to the next link with no per-link folder-access or cloud check. 3.8 adds a per-link check, or refuses to switch when the request holds a `File` part.
+- **S2:** the wrapper returns only the final link's usage, so a failed or refused link's usage is lost. 3.8 returns per-attempt outcomes or drives the links itself, so each attempt is its own reservation (DR-179).
+
+Accepted:
+- **C6:** a human seat is matched by the literal role name, and every seat's defaults include Folder access, so its tools warning is defensible.
+
+### Red run of review round 2 (tester, 2026-11-30)
+
+The run is on the built tree (`story/2-6`, uncommitted). Only test files changed in this round; no `src/` file was touched. W5 is docs only, so it has no test.
+
+**`cargo nextest run` (default members): 1,954 run, 1,948 passed, 6 failed, 8 skipped.** Round 1 ended at 1,944; this round adds 10 tests. The 6 failures are exactly the new red tests:
+
+| Item | Test | Failure today |
+|---|---|---|
+| W1 | `am-app::run_rows::an_empty_turn_after_table_write_succeeds_with_its_row` | exit 1: "step `collect` failed: the model ended its turn with no answer" (the turn after `table_write` is empty) |
+| W2 | `am-providers::fallback::a_stream_error_message_never_reaches_the_audit_words` | `words` is "unexpected provider stream: model crashed while reading … server-text-canary-4f2a"; expected exactly "the provider's stream reported an error". The test checks FakeLlm `Protocol` and also the compatible adapter reading an `error` event from a FakeEgress stream. |
+| W3 | `am-app::accounts_local::show_thinking_cut_refusal_does_not_say_not_shown` | with `--show-thinking`, the refusal says "(it thought 229 characters, kept apart and not shown)" |
+| W3 | `am-providers::openai_compat::a_delta_with_both_reasoning_fields_is_read_once` | left `["Two plus two.", "Two plus two."]`, right one event (counted twice) |
+| W3 | `am-app::accounts_local::shown_thinking_is_indented_so_no_line_passes_as_the_apps` | a stderr line starts `agentic: forged line` (thinking is written raw, with no `  | ` indent) |
+| W4 | `am-e2e::rule_09_key_use_off_worker::plan_of_key_use_does_not_block_the_runtime_while_the_lock_is_held` | "the ticker advanced 0 times in the 505ms the lock was held while `agentic run` planned" |
+
+**W4 reaches `plan_of`.** The test drives `am_app::cli::run` on a current-thread runtime with a ticker. A writer thread holds `user.lock` for 600 ms with a write in flight. The project has a step on the keyless `lab`.
+- The only `key_use::check` the run makes outside am-net is `providers.rs`'s `wired_step`, called from `plan_of`. The run ends "this Mac's Accounts file changed while the run was planned", which shows that it waited in that check.
+- The test accepts either ending: exit 0, or that refusal. Ticks are counted only while the lock is held, from 100 ms after it was taken.
+
+**Green on arrival** (guards on what the build already does):
+- **W6, whitespace:** `am-engine::run::a_whitespace_only_answer_fails_with_the_no_answer_words`. `"  \n"` fails with "the model ended its turn with no answer", and there is no output.
+- **W6, document:** `am-app::run_rows::an_empty_document_answer_gets_the_document_failure_item`. An empty final message on `summarise` fails with 3.21's "its final message is empty or only whitespace, so it is no document". The run gets one Failure item and no version, and never 2.6's words.
+- **W6, v13 store:** `am-store::run_journal::a_v13_store_with_a_run_upgrades_with_no_pin`. A `database_at_version(13)` store holding a running run migrates to 14 after a backup. The run reads `accounts_sha256` NULL and has no destinations; `store.migrated` "from version 13 to 14" is written, and the chain verifies.
+- **W6, gate on an old run:** `am-app::run_providers::a_gate_continuation_on_a_run_from_before_the_pin_skips_the_moved_check`.
+  - The waiting run is made on `fixed(..)`, which pins and journals nothing. That is the same shape a migrated pre-0014 run reads as.
+  - am-app has no SQLite handle of its own, so it cannot rewrite a store to version 13. The am-store test above covers the upgrade itself.
+  - After the keyless Account moves to 8081, approving does not say "moved since the run started". It calls `127.0.0.1:8081`, and the run succeeds.
+- **W6, row 47:** `run_cli::the_binarys_own_factory_calls_a_local_account_through_am_net` now also asserts that the step output is "The answer is 4.", and that none of `reasoning.sse`'s four reasoning pieces is in the output or in what the command printed.
+
+**Also green:** `cargo fmt --all -- --check`; `cargo xtask` `denylist`, `seam-guard` and `fixed-hosts`; and `cargo clippy -D warnings` on every touched target.
+
+**Test lines added in this round:** about 700.
+
+| File | Lines |
+|---|---|
+| `rule_09_key_use_off_worker.rs` | about 190 |
+| `run_providers.rs` | about 105 |
+| `accounts_local.rs` | +94 |
+| `fallback.rs` | about 80 |
+| `run_rows.rs` | +70 |
+| `run_journal.rs` | +51 |
+| `openai_compat.rs` | +46 |
+| `run.rs` (am-engine) | +35 |
+| `run_cli.rs` | +18 |
+
+## Auto Run Result
+
+**Status:** built, 2026-11-30. Security and money story; planned, tested, built and reviewed on Opus. The owner approved the plan: Q1–Q6 as recommended, thinking tokens count as output, Q2's words name 4.18, Q4's AD change landed first (#56), Q5 gets a backup test and the DR-223 row, and 2.6 builds before 2.11. Next comes the owner's live review (step C) on `qwen3.5:4b`, before the merge.
+
+**Summary.**
+- **Seat resolution** (`am_domain::routing`):
+  - each seat resolves to Account › Model, or else the company `default_model`;
+  - fallback chains, Recommended and EXPERIENCE's warnings;
+  - role templates embedded.
+- **Fallback:** `FallbackProvider` switches on an error, a timeout or a refusal, never on `Unsupported`, a cancel or `MaxTokens`. Its audit entry is `model.fallback_used`, in fixed words with no server text. `agentic run` calls only the seat's own model until 3.8.
+- **Wiring:** `agentic run` and the gate are wired through `wired_providers` over am-net. A run's client holds `NoKeyInRuns`. Any step on an Account that needs a key is refused when the run is planned, in words naming epic 4 story 18. Each step's provider is built on the endpoint it was priced on, with the Accounts file's hash pinned and destinations journaled. The gate refuses a moved destination.
+- **Thinking models (DR-221):**
+  - reasoning deltas go into `ReasoningDelta`, never into the answer, journal, logs, audit or later prompts;
+  - thinking tokens settle as output;
+  - local `accounts test` gets 2,048 tokens and `--show-thinking` (on stderr, indented and escaped);
+  - an empty answer fails in words. That doesn't apply after a tool call, or on document steps, which keep 3.21's Failure item.
+- **Anthropic** keeps the larger of its two input counts.
+- **Key use:** the Key-use check runs off the async worker, both in am-net and at plan time.
+- **Migrations:**
+  - user store v2→v3 adds audit indexes, with AD-7's backup first. This is one-way (DR-223).
+  - project 0014 adds the run's Accounts pin and an append-only `run_accounts` table.
+- **Reserved local Accounts** are stamped `keyed: false` (DR-193).
+
+**Register:**
+- Closed: DR-086, DR-092, DR-107, DR-185, DR-193 and DR-221.
+- DR-205 moves to 4.18.
+- Added: DR-224 to DR-230, plus DR-231 and DR-232 for 3.8 (must close): the per-link folder check, and per-attempt usage.
+
+**Size:**
+- Production code: about 2,440 lines added, 263 removed.
+- Tests: about 6,900 lines.
+- Fixtures: the owner's three thinking captures, trimmed.
+
+**Tests:** written first, with red runs logged for the build and for round 2. `just check` is green: 1,954 passed, 8 skipped. No test opens a socket to 1234 or 11434.
+
+**Review (Opus):**
+- Round 1, correctness and adversarial security/money: no blocker. W1–W6 fixed.
+- No round 3: round 2's fixes are targeted and tested, and the security review found nothing important open today.

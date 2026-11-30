@@ -12,7 +12,9 @@
 //!   call, and two whole calls numbered the same `index` stay two;
 //! - a cancel on a hanging stream returns `Cancelled` within 1 s with no
 //!   tool call;
-//! - `reasoning_content` deltas stay out of the answer text (spike finding 8).
+//! - `reasoning_content` deltas stay out of the answer text (spike finding 8);
+//!   since story 2.6 they are `ReasoningDelta` events of their own (both
+//!   field names), never the answer, a text delta or a tool call.
 //!
 //! Written before the adapter was changed.
 #![forbid(unsafe_code)]
@@ -459,19 +461,51 @@ async fn cancel_on_a_hanging_stream_returns_within_1s_with_no_tool_call() {
 
 // ------------------------------------------------------------- reasoning
 
-/// A reasoning model streams its thinking as `reasoning_content` deltas
-/// before any `content` (spike finding 8): the answer text, and every text
-/// delta, hold only the content.
-#[tokio::test]
-async fn reasoning_deltas_stay_out_of_the_answer_text() {
-    let (outcome, events, egress) = play(LOOPBACK, "openai_compat/reasoning.sse").await;
+/// The reasoning text of every `ReasoningDelta` event, in order.
+fn reasoning_deltas(events: &[StreamEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::ReasoningDelta(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect()
+}
 
+/// Every event but the reasoning ones, as text: what may never hold it.
+fn not_reasoning(events: &[StreamEvent]) -> String {
+    events
+        .iter()
+        .filter(|e| !matches!(e, StreamEvent::ReasoningDelta(_)))
+        .map(|e| format!("{e:?}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Story 2.6 (rows 30, 34; Q3, DR-221; supersedes 2.3's
+/// `reasoning_deltas_stay_out_of_the_answer_text`, which asserted the
+/// thinking reached no event at all): a reasoning model's thinking arrives
+/// only as `ReasoningDelta` events, in both field names a compatible server
+/// uses (`reasoning_content`, and Ollama's `reasoning`, as the owner's
+/// capture holds it). It is never a text delta, never the outcome's text and
+/// never in a tool call's arguments; the outcome carries only its length in
+/// characters.
+#[tokio::test]
+async fn reasoning_deltas_are_their_own_events_never_the_answer() {
+    // 2.3's hand-written recording (`reasoning_content`).
+    let (outcome, events, egress) = play(LOOPBACK, "openai_compat/reasoning.sse").await;
     assert_eq!(outcome.text, "The answer is 4.");
     assert_eq!(text_deltas(&events).concat(), "The answer is 4.");
+    let thinking = reasoning_deltas(&events).concat();
+    assert_eq!(
+        thinking,
+        "The question asks for two plus two. Two plus two is four, so I will say 4."
+    );
+    assert_eq!(outcome.reasoning_chars, thinking.chars().count() as u64);
     for thought in ["The question asks", "two plus two", "so I will say"] {
         assert!(
-            !format!("{events:?}{outcome:?}").contains(thought),
-            "the thinking reached the answer: {events:?}"
+            !not_reasoning(&events).contains(thought) && !outcome.text.contains(thought),
+            "the thinking reached another event or the answer: {events:?}"
         );
     }
     assert_eq!(outcome.stop, StopReason::EndTurn);
@@ -484,4 +518,193 @@ async fn reasoning_deltas_stay_out_of_the_answer_text() {
         })
     );
     assert_one_request(&egress, LOOPBACK);
+
+    // The owner's Ollama capture (`reasoning`): the answer only.
+    let (outcome, events, _) = play(LOOPBACK, "ollama/chat_thinking.sse").await;
+    assert_eq!(outcome.text, "one\ntwo\nthree");
+    assert_eq!(text_deltas(&events).concat(), "one\ntwo\nthree");
+    let thinking = reasoning_deltas(&events).concat();
+    assert_eq!(thinking.chars().count(), 1369);
+    assert_eq!(outcome.reasoning_chars, 1369);
+    assert!(thinking.starts_with("Thinking Process:"), "{thinking:.80}");
+    assert!(
+        !not_reasoning(&events).contains("Thinking Process"),
+        "the thinking reached another event"
+    );
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert!(outcome.tool_calls.is_empty());
+
+    // The derived canary recording: both field names, the canary never in
+    // the answer or another event.
+    let (outcome, events, _) = play(LOOPBACK, "openai_compat/reasoning_canary.sse").await;
+    let canary = "REASONING-CANARY-7f3a";
+    assert_eq!(outcome.text, "The answer is 4.");
+    let thinking = reasoning_deltas(&events).concat();
+    assert_eq!(
+        thinking.matches(canary).count(),
+        2,
+        "both field names are read as reasoning: {thinking}"
+    );
+    assert_eq!(outcome.reasoning_chars, 120);
+    assert!(!outcome.text.contains(canary));
+    assert!(!not_reasoning(&events).contains(canary), "{events:?}");
+    assert!(!format!("{:?}", outcome.tool_calls).contains(canary));
+
+    // Thinking, then one tool call (row 34): the call is assembled as
+    // before, and the thinking reaches neither its arguments nor the text.
+    let (outcome, events, _) = play(LOOPBACK, "ollama/chat_thinking_tool.sse").await;
+    assert_eq!(
+        outcome.tool_calls,
+        vec![call("call_4uttu4j7", "lookup_word", r#"{"word":"otter"}"#)]
+    );
+    assert_eq!(tool_call_events(&events), outcome.tool_calls);
+    assert_eq!(outcome.text, "");
+    assert!(text_deltas(&events).concat().is_empty());
+    assert_eq!(outcome.reasoning_chars, 266);
+    let thinking = reasoning_deltas(&events).concat();
+    assert_eq!(thinking.chars().count(), 266);
+    assert!(
+        !outcome.tool_calls[0]
+            .arguments_json
+            .contains(&thinking[..20])
+    );
+    assert_eq!(outcome.stop, StopReason::ToolUse);
+}
+
+/// Story 2.6 (row 31's input; DR-221): at 64 output tokens the owner's
+/// thinking model spent the whole limit thinking: no answer text, the stop
+/// is `MaxTokens`, and the outcome says how much it thought.
+#[tokio::test]
+async fn a_reply_cut_while_thinking_has_no_answer_text() {
+    let (outcome, events, _) = play(LOOPBACK, "ollama/chat_thinking_cut.sse").await;
+    assert_eq!(outcome.text, "");
+    assert!(text_deltas(&events).concat().is_empty(), "{events:?}");
+    assert_eq!(outcome.stop, StopReason::MaxTokens);
+    assert_eq!(outcome.reasoning_chars, 229);
+    assert_eq!(reasoning_deltas(&events).concat().chars().count(), 229);
+    assert!(outcome.tool_calls.is_empty());
+    assert_eq!(
+        outcome.usage,
+        Some(Usage {
+            input_tokens: 27,
+            output_tokens: 64
+        })
+    );
+}
+
+/// Story 2.6 (row 12, Q1's switch rules): a compatible server's
+/// `finish_reason: content_filter` is a model refusal, never an end of turn.
+#[tokio::test]
+async fn content_filter_is_a_refusal() {
+    let egress = FakeEgress::new();
+    egress.respond(
+        "/chat/completions",
+        FakeResponse::sse(
+            concat!(
+                "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1795000000,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"I \"},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1795000000,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .as_bytes()
+            .to_vec(),
+        ),
+    );
+    let outcome = adapter(&egress, "acct", LOOPBACK)
+        .stream(
+            request("m", "Say something."),
+            Cancel::new(),
+            Arc::new(CollectEvents::default()),
+        )
+        .await
+        .expect("the stream is read");
+    assert_eq!(outcome.stop, StopReason::Refusal);
+    assert!(outcome.tool_calls.is_empty());
+    assert_eq!(outcome.reasoning_chars, 0);
+}
+
+/// Story 2.6 (row 29; AD-12 "each request carries its seat and Account"):
+/// a run's provider is built `with_seat`, and every request then names the
+/// seat beside the Account; `accounts test` builds none, so `seat: None`.
+#[tokio::test]
+async fn a_run_request_carries_its_seat() {
+    for (seat, want) in [(Some("alpha"), Some("alpha".to_string())), (None, None)] {
+        let egress = FakeEgress::new();
+        egress.replay("/chat/completions", "ollama/chat_thinking.sse");
+        let mut provider = OpenAiCompatProvider::ollama(egress.clone());
+        if let Some(seat) = seat {
+            provider = provider.with_seat(seat);
+        }
+        provider
+            .stream(
+                request("qwen3.5:4b", "Count to three."),
+                Cancel::new(),
+                Arc::new(CollectEvents::default()),
+            )
+            .await
+            .expect("the stream is read");
+        let requests = egress.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].url,
+            "http://127.0.0.1:11434/v1/chat/completions"
+        );
+        assert_eq!(
+            requests[0].caller,
+            Some(am_domain::net::Caller::Account {
+                account: "local-ollama".into(),
+                seat: want.clone()
+            }),
+            "seat {seat:?}"
+        );
+        assert_eq!(
+            requests[0].auth, None,
+            "a reserved Account sends no credential"
+        );
+    }
+}
+
+/// Review round 1, W3 (C4): a server that sends the same thinking under
+/// both field names in one delta (`reasoning_content` and `reasoning`) has
+/// it read once: the first field present is the delta's reasoning, so it is
+/// one `ReasoningDelta` and counted once.
+#[tokio::test]
+async fn a_delta_with_both_reasoning_fields_is_read_once() {
+    let egress = FakeEgress::new();
+    egress.respond(
+        "/chat/completions",
+        FakeResponse::sse(
+            concat!(
+                "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1795000000,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"Two plus two.\",\"reasoning\":\"Two plus two.\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1795000000,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"4\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1795000000,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .as_bytes()
+            .to_vec(),
+        ),
+    );
+    let events = Arc::new(CollectEvents::default());
+    let outcome = adapter(&egress, "acct", LOOPBACK)
+        .stream(request("m", "Two plus two?"), Cancel::new(), events.clone())
+        .await
+        .expect("the stream is read");
+    assert_eq!(outcome.text, "4");
+    let reasoning: Vec<String> = events
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            StreamEvent::ReasoningDelta(r) => Some(r),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reasoning,
+        vec!["Two plus two.".to_string()],
+        "one reasoning event for the one delta"
+    );
+    assert_eq!(
+        outcome.reasoning_chars,
+        "Two plus two.".chars().count() as u64,
+        "counted once"
+    );
 }

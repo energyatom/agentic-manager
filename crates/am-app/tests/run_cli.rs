@@ -17,15 +17,16 @@
 //!     places: Places,
 //!     identity: Arc<dyn ProjectIdentity>,
 //!     terminal: Box<dyn Terminal>,
-//!     providers: Arc<dyn Fn(&am_config::ModelRef)
-//!                    -> Result<Arc<dyn LlmProvider>, String> + Send + Sync>,
+//!     providers: ProvidersFactory,        // story 2.6: `fixed(..)` in tests
 //!     clock: Arc<dyn am_domain::Clock>,   // story 3.24: the run's clock
 //! }
 //! am_app::cli::system_clock() -> Arc<dyn am_domain::Clock>
 //!     the clock `main` gives the binary (story 3.24); tests pass FakeClock
-//! am_app::cli::unwired_providers() -> that factory type
-//!     the factory `main` gives the binary: it wires no provider and
-//!     refuses every model in words
+//! am_app::cli::fixed(providers) -> ProvidersFactory
+//!     story 2.6: the tests' fakes, by Account › Model
+//! am_app::cli::wired_providers(egress: RunEgress) -> ProvidersFactory
+//!     story 2.6: the factory `main` gives the binary (over am-net's
+//!     client); tested here over a FakeEgress maker
 //! am_app::cli::run(args: &[String], ctx: RunContext, out, err).await -> i32
 //!     args: <workflow> [--project <folder>]
 //! am_app::cli::status(args: &[String], places: &Places, out, err) -> i32
@@ -53,7 +54,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use am_app::cli::{RunContext, run, status, unwired_providers};
+use am_app::cli::{RunContext, RunEgress, fixed, run, status, wired_providers};
 use am_app::runtime::{OpenRequest, Places, Prompt, open_project};
 use am_config::ModelRef;
 use am_domain::runtime::open_marker;
@@ -401,7 +402,7 @@ async fn run_argv(env: &Env, argv: &[String], providers: Providers, term: FakeTe
         places: env.places.clone(),
         identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
         terminal: Box::new(term),
-        providers,
+        providers: fixed(providers),
         clock: am_testkit::FakeClock::at(CLOCK),
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -705,6 +706,7 @@ impl LlmProvider for Spy {
                     output_tokens: 2,
                 }),
                 stop: StopReason::EndTurn,
+                reasoning_chars: 0,
             })
         })
     }
@@ -1250,31 +1252,150 @@ async fn a_refusing_provider_factory_starts_no_run() {
     env.assert_closed(&root);
 }
 
-/// Binary's providers: the factory `main` gives the binary wires no
-/// provider in this story. Run in process with an interactive terminal, it
-/// stops the command saying so before any run is created. (The fake
-/// provider lives in am-testkit and never reaches the binary:
-/// `xtask/tests/release_deps.rs`.)
+/// Row 47 of story 2.6 (supersedes 3.1's "the binary's own provider
+/// factory wires no provider"; DR-107): the factory `main` gives the
+/// binary, `wired_providers`, here over a FakeEgress maker, calls the
+/// seat's reserved local Account through the egress client: one request to
+/// 127.0.0.1:1234 for `local-lmstudio`, carrying the seat, no credential,
+/// and no call on the store the maker was handed. A copy whose seat is on a
+/// cloud Account is refused in row 19's words (they name epic 4 story 18)
+/// before any run row or request. No socket is opened.
 #[tokio::test]
-async fn the_binarys_own_provider_factory_wires_no_provider() {
+async fn the_binarys_own_factory_calls_a_local_account_through_am_net() {
     let env = env();
     let root = env.copy_of("one-step");
+    let fake = am_testkit::FakeEgress::new();
+    fake.replay(
+        "http://127.0.0.1:1234/v1/chat/completions",
+        "openai_compat/reasoning.sse",
+    );
+    let stores: Arc<Mutex<Vec<Arc<dyn am_domain::SecretStore>>>> = Arc::default();
+    let egress = |fake: Arc<am_testkit::FakeEgress>| -> RunEgress {
+        let stores = stores.clone();
+        Arc::new(
+            move |_directory: Arc<dyn am_domain::EgressDirectory>,
+                  secrets: Arc<dyn am_domain::SecretStore>,
+                  _audit: Arc<dyn am_domain::AuditSink>| {
+                stores.lock().unwrap().push(secrets);
+                fake.clone() as Arc<dyn am_domain::EgressClient>
+            },
+        )
+    };
 
-    let ran = run_with(&env, &root, &["hello"], unwired_providers()).await;
+    let ctx = RunContext {
+        places: env.places.clone(),
+        identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+        terminal: Box::new(FakeTerminal::new()),
+        providers: wired_providers(egress(fake.clone())),
+        clock: am_testkit::FakeClock::at(CLOCK),
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(&with_project(&["hello"], &root), ctx, &mut out, &mut err).await;
+    let ran = Ran {
+        code,
+        out: String::from_utf8(out).unwrap(),
+        err: String::from_utf8(err).unwrap(),
+    };
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let (run_id, status) = ran.run_line();
+    assert_eq!(status, "succeeded", "{}", ran.all());
+    // Review round 1, W6: the step's output is the answer only; the
+    // fixture's reasoning ("The question asks for two plus two. …") is in
+    // neither the output nor what the command printed.
+    let steps = env.steps(&root, &run_id);
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    assert_eq!(steps[0].output.as_deref(), Some("The answer is 4."));
+    for thought in [
+        "The question asks",
+        "for two plus two.",
+        "Two plus two is four,",
+        "so I will say 4.",
+    ] {
+        assert!(
+            !steps[0].output.as_deref().unwrap_or("").contains(thought),
+            "the output holds reasoning: {steps:?}"
+        );
+        assert!(!ran.all().contains(thought), "printed: {}", ran.all());
+    }
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 1, "one request: {requests:?}");
+    assert_eq!(requests[0].url, "http://127.0.0.1:1234/v1/chat/completions");
+    assert_eq!(requests[0].auth, None);
+    assert_eq!(
+        requests[0].caller,
+        Some(am_domain::Caller::Account {
+            account: "local-lmstudio".into(),
+            seat: Some("alpha".into()),
+        })
+    );
+    for store in stores.lock().unwrap().iter() {
+        let Err(words) = store.get("local-lmstudio") else {
+            panic!("a run reads no key");
+        };
+        assert!(
+            words
+                .to_string()
+                .contains("a run reads no key before epic 4 story 18"),
+            "{words}"
+        );
+    }
+    env.assert_closed(&root);
+
+    // A cloud seat: refused before any row or request.
+    let root = env.copy_as("one-step", "cloud");
+    let seat = std::fs::read_to_string(root.join("seats/alpha.md")).unwrap();
+    std::fs::write(
+        root.join("seats/alpha.md"),
+        seat.replace("account: local-lmstudio", "account: anthropic")
+            .replace("model: example-local", "model: claude-haiku-5-5"),
+    )
+    .unwrap();
+    let dir = env.places.user.dir().to_path_buf();
+    std::fs::create_dir_all(&dir).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = env.places.user.accounts_file();
+        std::fs::write(
+            &path,
+            "schema_version: 2\naccounts:\n  - id: anthropic\n    provider: anthropic\n    name: Anthropic\n    secret_ref: anthropic\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let cloud = am_testkit::FakeEgress::new();
+    let ctx = RunContext {
+        places: env.places.clone(),
+        identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+        terminal: Box::new(FakeTerminal::new()),
+        providers: wired_providers(egress(cloud.clone())),
+        clock: am_testkit::FakeClock::at(CLOCK),
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(&with_project(&["hello"], &root), ctx, &mut out, &mut err).await;
+    let ran = Ran {
+        code,
+        out: String::from_utf8(out).unwrap(),
+        err: String::from_utf8(err).unwrap(),
+    };
 
     assert_eq!(ran.code, 1, "{}", ran.all());
-    let said = ran.err.to_lowercase();
     assert!(
-        said.contains("no model provider is wired") && said.contains("agentic run"),
-        "{}",
+        ran.err.contains(
+            "step `greet` runs on the cloud Account `anthropic` (model claude-haiku-5-5): `agentic run` does not call cloud Accounts until epic 4 story 18"
+        ),
+        "row 19's words: {}",
         ran.all()
     );
+    assert!(!ran.all().contains("no model provider is wired"));
     assert!(
         !ran.out.lines().any(|l| l.starts_with("run ")),
         "{}",
         ran.out
     );
     assert!(env.runs(&root).is_empty(), "no run row");
+    assert!(cloud.requests().is_empty(), "zero requests");
     env.assert_closed(&root);
 }
 
@@ -1507,7 +1628,7 @@ async fn a_server_the_pinned_snapshot_enables_refuses_the_run() {
             done: std::sync::atomic::AtomicBool::new(false),
         }),
         terminal: Box::new(FakeTerminal::new()),
-        providers: kit.providers(),
+        providers: fixed(kit.providers()),
         clock: am_testkit::FakeClock::at(CLOCK),
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());

@@ -1,0 +1,8 @@
+schema_version: 2
+name: No model
+team: core
+description: One step on the seat with no model of its own.
+steps:
+  - id: only
+    seat: gamma
+    instruction: Count from one to three in words, one word per line, and nothing else.

@@ -193,6 +193,8 @@ pub fn plan(steps: Vec<StepPlan>) -> RunPlan {
         clock: am_testkit::FakeClock::at(CLOCK),
         row_tool: Some(Arc::new(TableWrite::new())),
         money: money(),
+        accounts_sha256: None,
+        destinations: Vec::new(),
     }
 }
 
@@ -613,7 +615,7 @@ impl Cli {
             places: self.places.clone(),
             identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
             terminal: Box::new(FakeTerminal::new()),
-            providers,
+            providers: am_app::cli::fixed(providers),
             clock: am_testkit::FakeClock::at(CLOCK),
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -991,6 +993,7 @@ pub fn say(text: &str) -> Turn {
         tool_calls: vec![],
         usage: None,
         stop: StopReason::EndTurn,
+        reasoning_chars: 0,
     })
 }
 
@@ -1039,6 +1042,7 @@ fn asking(calls: &[(String, String)]) -> ChatOutcome {
             .collect(),
         usage: None,
         stop: StopReason::ToolUse,
+        reasoning_chars: 0,
     }
 }
 

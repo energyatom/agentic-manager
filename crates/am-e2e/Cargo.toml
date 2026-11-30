@@ -78,6 +78,26 @@ path = "tests/trust/rule_09_keyless.rs"
 name = "rule_09_local_discovery"
 path = "tests/trust/rule_09_local_discovery.rs"
 
+# Story 2.6 (DR-086, ticket verify): the Key-use check in NetEgress::send
+# runs off the async worker and reads the confirmation records through an
+# index, its answers unchanged.
+[[test]]
+name = "rule_09_key_use_off_worker"
+path = "tests/trust/rule_09_key_use_off_worker.rs"
+
+# Story 2.6 (Q2, DR-092, DR-185, DR-193): `agentic run` reaches only its
+# pinned loopback endpoint, never calls the Keychain, and a reserved
+# Account's stamp says keyless.
+[[test]]
+name = "rule_09_run_egress"
+path = "tests/trust/rule_09_run_egress.rs"
+
+# Story 2.6 (Q3, DR-221, AD-10): a thinking model's reasoning is kept apart:
+# nowhere at rest and in no later prompt.
+[[test]]
+name = "taint_reasoning_kept_apart"
+path = "tests/trust/taint_reasoning_kept_apart.rs"
+
 # Story 3.2: RULE-15, the loopback server's Host, Origin, launch code,
 # pairing code, CSRF, CLI token, route classes, envelope, run status and
 # event stream (AD-13, AD-14, AD-15). The shared rig lives in

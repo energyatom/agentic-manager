@@ -49,6 +49,7 @@ pub mod mcp;
 pub mod money;
 pub mod net;
 pub mod redaction;
+pub mod routing;
 pub mod rows;
 pub mod runtime;
 pub mod secrets;

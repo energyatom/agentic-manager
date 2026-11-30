@@ -545,6 +545,8 @@ async fn an_inbox_event_carries_only_the_id_and_status() {
             origin: "manual".into(),
             steps: vec!["draft".into(), "approve".into(), "publish".into()],
             config_hash: Some(PINNED.into()),
+            accounts_sha256: None,
+            destinations: Vec::new(),
         },
     )
     .unwrap();
@@ -788,6 +790,8 @@ fn failed_run(rig: &Rig) -> String {
             origin: "manual".into(),
             steps: vec!["draft".into(), "approve".into()],
             config_hash: Some(PINNED.into()),
+            accounts_sha256: None,
+            destinations: Vec::new(),
         },
     )
     .unwrap();
@@ -931,6 +935,8 @@ fn stuck(rig: &Rig, how: Stuck) -> String {
             origin: "manual".into(),
             steps: vec!["draft".into(), "approve".into(), "publish".into()],
             config_hash: Some(PINNED.into()),
+            accounts_sha256: None,
+            destinations: Vec::new(),
         },
     )
     .unwrap();

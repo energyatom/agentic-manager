@@ -152,6 +152,14 @@ pub struct Stamp {
     record: i64,
 }
 
+impl Stamp {
+    /// The sha256 of the user Accounts file the check read (its latest
+    /// History entry's after-hash): what a run pins (story 2.6, DR-092).
+    pub fn file(&self) -> &str {
+        &self.file
+    }
+}
+
 impl std::fmt::Display for Stamp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}:{}", self.file, self.record)
@@ -208,39 +216,44 @@ fn wait_for_lock(places: &Places) {
 /// The owner's confirmation records of `id` on the user file, oldest first:
 /// `account_added`, `account_changed` and `account_removed`.
 fn records(reader: &am_store::user::UserReader, id: &str) -> Result<Vec<ConfigNote>, String> {
-    let mut all = Vec::new();
-    for action in ["config.widened", "config.narrowed"] {
-        all.extend(
-            reader
-                .config_note_args(action, id)
-                .map_err(|e| e.to_string())?,
-        );
-    }
-    all.retain(|n| {
-        matches!(n.actor, Actor::Human { .. })
-            && n.file == USER_ACCOUNTS_FILE
-            && matches!(
-                n.args.get("kind").map(String::as_str),
-                Some("account_added" | "account_changed" | "account_removed")
-            )
-    });
-    all.sort_by_key(|n| n.seq);
-    Ok(all)
+    Ok(records_and_listed(reader, id)?.0)
 }
 
-/// True when the owner's `account_listed` record of `id` on the user file
-/// (story 2.13) comes after the record at `seq`.
-fn listed_after(reader: &am_store::user::UserReader, id: &str, seq: i64) -> Result<bool, String> {
-    Ok(reader
+/// The owner's notes of `id` on the user file (story 2.6, DR-086): one
+/// indexed read per action, on one reader. Gives the confirmation records
+/// ([`records`]) and whether an `account_listed` record (story 2.13) comes
+/// after the latest of them.
+fn records_and_listed(
+    reader: &am_store::user::UserReader,
+    id: &str,
+) -> Result<(Vec<ConfigNote>, bool), String> {
+    let owners =
+        |n: &ConfigNote| matches!(n.actor, Actor::Human { .. }) && n.file == USER_ACCOUNTS_FILE;
+    let kind = |n: &ConfigNote| n.args.get("kind").cloned().unwrap_or_default();
+    let widened = reader
         .config_note_args("config.widened", id)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let narrowed = reader
+        .config_note_args("config.narrowed", id)
+        .map_err(|e| e.to_string())?;
+    let mut all: Vec<ConfigNote> = widened
         .iter()
-        .any(|n| {
-            matches!(n.actor, Actor::Human { .. })
-                && n.file == USER_ACCOUNTS_FILE
-                && n.args.get("kind").map(String::as_str) == Some("account_listed")
-                && n.seq > seq
-        }))
+        .chain(narrowed.iter())
+        .filter(|n| {
+            owners(n)
+                && matches!(
+                    kind(n).as_str(),
+                    "account_added" | "account_changed" | "account_removed"
+                )
+        })
+        .cloned()
+        .collect();
+    all.sort_by_key(|n| n.seq);
+    let latest = all.last().map_or(0, |n| n.seq);
+    let listed = widened
+        .iter()
+        .any(|n| owners(n) && kind(n) == "account_listed" && n.seq > latest);
+    Ok((all, listed))
 }
 
 /// What the latest record of an Account confirms: provider, scheme, host,
@@ -506,7 +519,7 @@ fn once(places: &Places, id: &str) -> Once {
         Ok(r) => r,
         Err(why) => return done(Err(Refused::Store(why))),
     };
-    let standing = match Standing::read(places) {
+    let standing = match Standing::read_with(places, &reader) {
         Ok(s) => s,
         Err(why) => return done(Err(Refused::Store(why))),
     };
@@ -553,13 +566,9 @@ fn once(places: &Places, id: &str) -> Once {
         }
         return done(Err(Refused::NotConfirmed(why)));
     }
-    let records = match records(&reader, id) {
-        Ok(r) => r,
-        Err(why) => return done(Err(Refused::Store(why))),
-    };
     // Listed unconfirmed by `accounts migrate`, with no confirmation since.
-    let listed = match listed_after(&reader, id, records.last().map_or(0, |n| n.seq)) {
-        Ok(l) => l,
+    let (records, listed) = match records_and_listed(&reader, id) {
+        Ok(r) => r,
         Err(why) => return done(Err(Refused::Store(why))),
     };
     if listed {
@@ -620,7 +629,7 @@ fn once(places: &Places, id: &str) -> Once {
 /// it cannot be read (which the caller treats as moved).
 pub fn stamp(places: &Places, id: &str) -> Option<Stamp> {
     let reader = crate::user::reader(places).ok()?;
-    let standing = Standing::read(places).ok()?;
+    let standing = Standing::read_with(places, &reader).ok()?;
     // The file itself must still hold what its latest entry wrote.
     let file = standing.last.as_ref()?.after_sha256.clone();
     if Some(file.as_str()) != standing.file.sha256.as_deref() {

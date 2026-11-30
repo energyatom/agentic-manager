@@ -449,6 +449,7 @@ fn raw_write(text: &str) -> Turn {
         }],
         usage: None,
         stop: am_domain::StopReason::ToolUse,
+        reasoning_chars: 0,
     })
 }
 

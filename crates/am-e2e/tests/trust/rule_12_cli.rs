@@ -466,7 +466,15 @@ async fn cli_text_never_echoes_a_pasted_key() {
         places: env.places.clone(),
         identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
         terminal: Box::new(FakeTerminal::piped()),
-        providers: am_app::cli::unwired_providers(),
+        // Story 2.6: the binary's own factory, over a FakeEgress maker (no
+        // socket); the piped terminal refuses the run before it is asked.
+        providers: am_app::cli::wired_providers(Arc::new(
+            |_directory: Arc<dyn am_domain::EgressDirectory>,
+             _secrets: Arc<dyn SecretStore>,
+             _audit: Arc<dyn am_domain::AuditSink>| {
+                am_testkit::FakeEgress::new() as Arc<dyn am_domain::EgressClient>
+            },
+        )),
         clock: am_app::cli::system_clock(),
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());

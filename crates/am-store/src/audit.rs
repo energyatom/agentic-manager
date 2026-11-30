@@ -361,37 +361,13 @@ impl Reader {
         target: &str,
     ) -> Result<Vec<ConfigNote>, StoreError> {
         migrations::refuse_newer(migrations::user_version(&self.conn)?)?;
-        // `config.recorded` (story 2.14): notes committed with no History
-        // entry, naming the file's latest one.
-        const ENTRIES: [&str; 8] = [
-            "config.edited",
-            "config.undone",
-            "config.restored",
-            "config.outside_edit",
-            "config.migrated",
-            "config.created",
-            "config.reconciled",
-            "config.recorded",
-        ];
-        let text_args = |row: &Row| -> Result<BTreeMap<String, String>, StoreError> {
-            let mut args = BTreeMap::new();
-            if let Some(text) = &row.args
-                && let Value::Object(map) = stored_json("args", row.seq, text)?
-            {
-                for (key, value) in map {
-                    if let Value::String(value) = value {
-                        args.insert(key, value);
-                    }
-                }
-            }
-            Ok(args)
-        };
+        let text_args = |row: &Row| text_args_of(row.seq, row.args.as_deref());
         let mut found = Vec::new();
         // The `at`, file and entry id of the History entry whose notes may
         // follow, and whether the head is a `config.recorded` one.
         let mut open: Option<(String, String, String, bool)> = None;
         each_row(&self.conn, |row| {
-            if ENTRIES.contains(&row.action.as_str()) {
+            if NOTE_HEADS.contains(&row.action.as_str()) {
                 let mut args = text_args(&row)?;
                 let file = args.remove("file").unwrap_or_default();
                 let entry = args.remove("entry_id").unwrap_or_default();
@@ -433,6 +409,57 @@ impl Reader {
             });
             Ok(())
         })?;
+        Ok(found)
+    }
+
+    /// [`Reader::config_note_args`] as one statement over the user store's
+    /// indexes (story 2.6, DR-086; user migration 0003): the same answers,
+    /// read through `audit_log_by_target_action` with each note's head
+    /// found by primary key, never a scan of the log. Only for a store that
+    /// has the indexes (user schema version 3 or later).
+    pub(crate) fn config_note_args_indexed(
+        &self,
+        action: &str,
+        target: &str,
+    ) -> Result<Vec<ConfigNote>, StoreError> {
+        migrations::refuse_newer(migrations::user_version(&self.conn)?)?;
+        // A head is never a note.
+        if NOTE_HEADS.contains(&action) {
+            return Ok(Vec::new());
+        }
+        let mut st = self.conn.prepare_cached(CONFIG_NOTES_SQL)?;
+        let mut rows = st.query(rusqlite::params![action, target])?;
+        let mut found = Vec::new();
+        while let Some(r) = rows.next()? {
+            let seq: i64 = r.get(0)?;
+            let actor_text: String = r.get(1)?;
+            let args: Option<String> = r.get(2)?;
+            let entry_hash: String = r.get(3)?;
+            let head_seq: i64 = r.get(4)?;
+            let head_action: String = r.get(5)?;
+            let head_args: Option<String> = r.get(6)?;
+            let mut head = text_args_of(head_seq, head_args.as_deref())?;
+            let file = head.remove("file").unwrap_or_default();
+            let entry_id = head.remove("entry_id").unwrap_or_default();
+            let note_args = text_args_of(seq, args.as_deref())?;
+            if head_action == "config.recorded" {
+                let kind = note_args.get("kind").map_or("", String::as_str);
+                if !RECORDED_KINDS.contains(&kind) {
+                    continue;
+                }
+            }
+            let actor: Actor = serde_json::from_str(&actor_text).map_err(|e| {
+                StoreError::Invalid(format!("audit entry {seq}: its actor cannot be read: {e}"))
+            })?;
+            found.push(ConfigNote {
+                seq,
+                entry_hash,
+                entry_id,
+                actor,
+                file,
+                args: note_args,
+            });
+        }
         Ok(found)
     }
 
@@ -654,6 +681,62 @@ mod tests {
 /// fix G-record): records that grant nothing. A confirmation
 /// (`account_added`, `account_changed`) commits only with a History entry.
 pub const RECORDED_KINDS: [&str; 2] = ["account_removed", "account_key_set"];
+
+/// The History entries whose notes may follow them in the same commit (the
+/// same `at`). `config.recorded` (story 2.14): notes committed with no
+/// History entry, naming the file's latest one.
+const NOTE_HEADS: [&str; 8] = [
+    "config.edited",
+    "config.undone",
+    "config.restored",
+    "config.outside_edit",
+    "config.migrated",
+    "config.created",
+    "config.reconciled",
+    "config.recorded",
+];
+
+/// The confirmation-record read on a user store with the 0003 indexes
+/// (story 2.6, DR-086): `?1` the action, `?2` the target. A note `n` counts
+/// when the last head before it is in its own commit: `b` is the last row
+/// before `n` with another `at` (found walking back by primary key, so
+/// only `n`'s commit is read), and the head `h` is the last head row
+/// between `b` and `n`. The notes come through `audit_log_by_target_action`
+/// in `seq` order; `h` by primary key. Exactly story 12's scan, whose head
+/// closes at the first row with another `at` and is replaced by the next
+/// head.
+#[doc(hidden)]
+pub const CONFIG_NOTES_SQL: &str = "SELECT n.seq, n.actor, n.args, n.entry_hash, h.seq, h.action, h.args \
+FROM audit_log AS n INDEXED BY audit_log_by_target_action \
+JOIN audit_log AS h ON h.seq = ( \
+    SELECT p.seq FROM audit_log AS p \
+    WHERE p.seq < n.seq \
+      AND p.seq > coalesce(( \
+          SELECT b.seq FROM audit_log AS b \
+          WHERE b.seq < n.seq AND b.at <> n.at \
+          ORDER BY b.seq DESC LIMIT 1), 0) \
+      AND p.action IN ('config.edited', 'config.undone', 'config.restored', \
+          'config.outside_edit', 'config.migrated', 'config.created', \
+          'config.reconciled', 'config.recorded') \
+    ORDER BY p.seq DESC LIMIT 1) \
+WHERE n.target = ?2 AND n.action = ?1 \
+ORDER BY n.seq";
+
+/// A row's `args` as its text values by key; an entry without `args` gives
+/// an empty map, and a value that is not text is left out.
+fn text_args_of(seq: i64, args: Option<&str>) -> Result<BTreeMap<String, String>, StoreError> {
+    let mut out = BTreeMap::new();
+    if let Some(text) = args
+        && let Value::Object(map) = stored_json("args", seq, text)?
+    {
+        for (key, value) in map {
+            if let Value::String(value) = value {
+                out.insert(key, value);
+            }
+        }
+    }
+    Ok(out)
+}
 
 /// A note a committed config intent wrote ([`Reader::config_note_args`]).
 #[derive(Debug, Clone, PartialEq, Eq)]

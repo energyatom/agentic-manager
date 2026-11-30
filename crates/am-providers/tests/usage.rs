@@ -7,7 +7,9 @@
 //! negative or a string. A well-formed usage is reported as given (the
 //! control). Streams written by hand in each provider's format on
 //! am-testkit's `FakeEgress`; no network, no key. Written before the fix
-//! (tester, 2026-11-25).
+//! (tester, 2026-11-25). Story 2.6 adds Anthropic's larger input count
+//! (DR-185), its thinking read apart, and thinking counted as output tokens
+//! (owner, 2026-11-30).
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
@@ -253,4 +255,103 @@ async fn openai_compat_reports_no_usage_unless_both_counts_are_valid() {
             assert_eq!(out.usage, None, "{base_url}, {case}: never a made-up 0");
         }
     }
+}
+
+// ------------------------------------------------------------------ story 2.6
+
+/// Streams the recorded `fixture` (byte-exact) through `provider`'s Account
+/// and returns the outcome with every event the sink saw.
+async fn replayed(
+    url_part: &str,
+    fixture: &str,
+    build: impl FnOnce(Arc<FakeEgress>) -> Box<dyn LlmProvider>,
+) -> (ChatOutcome, Vec<am_domain::StreamEvent>) {
+    let egress = FakeEgress::new();
+    egress.replay(url_part, fixture);
+    let provider = build(egress);
+    let sink = Arc::new(CollectEvents::default());
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        provider.stream(request(), Arc::new(NeverCancel), sink.clone()),
+    )
+    .await
+    .expect("the stream ends within 10 s")
+    .expect("the stream is read");
+    (outcome, sink.events())
+}
+
+fn anthropic(egress: Arc<FakeEgress>) -> Box<dyn LlmProvider> {
+    Box::new(AnthropicProvider::new(egress, "test-anthropic"))
+}
+
+/// Story 2.6 (row 40; DR-185): `message_delta`'s input count (90) is smaller
+/// than `message_start`'s (120): the larger is kept, never overwritten by
+/// the smaller. The output count is the final one, thinking included.
+#[tokio::test]
+async fn anthropic_keeps_the_larger_input_count() {
+    let (out, _) = replayed("/v1/messages", "anthropic/thinking_text.sse", anthropic).await;
+    assert_eq!(out.usage, usage(120, 57));
+}
+
+/// Story 2.6 (row 38; Q3, DR-221): a thinking block's `thinking_delta`s are
+/// `ReasoningDelta` events, its `signature_delta` is ignored, and the reply
+/// is the text block only; the outcome carries the thinking's length only.
+#[tokio::test]
+async fn anthropic_thinking_is_read_apart() {
+    use am_domain::StreamEvent;
+    let (out, events) = replayed("/v1/messages", "anthropic/thinking_text.sse", anthropic).await;
+    assert_eq!(out.text, "one\ntwo\nthree");
+    assert_eq!(out.stop, StopReason::EndTurn);
+    assert!(out.tool_calls.is_empty());
+    let thinking: String = events
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::ReasoningDelta(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        thinking,
+        "The owner asks for three words, one per line. THINKING-MARK-ANTHROPIC-2b9c"
+    );
+    assert_eq!(out.reasoning_chars, 74);
+    let text: String = events
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::TextDelta(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "one\ntwo\nthree");
+    let elsewhere = format!(
+        "{:?}{}",
+        events
+            .iter()
+            .filter(|e| !matches!(e, StreamEvent::ReasoningDelta(_)))
+            .collect::<Vec<_>>(),
+        out.text
+    );
+    assert!(!elsewhere.contains("THINKING-MARK"), "{elsewhere}");
+    // The signature is neither reasoning nor text.
+    assert!(
+        !format!("{events:?}").contains("c2lnbmF0dXJl"),
+        "the signature reached an event: {events:?}"
+    );
+}
+
+/// Story 2.6 (owner, 2026-11-30: thinking tokens count as output for
+/// cost): the owner's Ollama captures report the thinking inside
+/// `completion_tokens`, and the adapter reports it as output tokens as
+/// given, nothing subtracted, so 3.7's ledger settles thinking as output.
+#[tokio::test]
+async fn a_thinking_models_usage_counts_its_thinking_as_output() {
+    let ollama = |egress: Arc<FakeEgress>| -> Box<dyn LlmProvider> {
+        Box::new(OpenAiCompatProvider::ollama(egress))
+    };
+    let (out, _) = replayed("/chat/completions", "ollama/chat_thinking.sse", ollama).await;
+    assert!(out.reasoning_chars > 0);
+    assert_eq!(out.usage, usage(27, 412), "the thinking is output tokens");
+    let (out, _) = replayed("/chat/completions", "ollama/chat_thinking_cut.sse", ollama).await;
+    assert_eq!(out.usage, usage(27, 64), "the whole limit, spent thinking");
+    assert_eq!(out.stop, StopReason::MaxTokens);
 }

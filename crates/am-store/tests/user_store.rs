@@ -635,3 +635,535 @@ fn a_foreign_database_whose_only_table_is_sqlitex_is_refused() {
     assert_eq!((application_id, user_version), (0, 0), "not stamped");
     assert_eq!(tables, ["sqliteX"], "not migrated into");
 }
+
+// ======================================================================
+// Story 2.6 (DR-086, owner Q5(a); plan matrix rows 42-45 and the owner's
+// backup test), written first: user migration 0003 indexes the audit log,
+// the confirmation records are read by one indexed statement with the same
+// answers as story 12's scan, a v2 store is read by that scan and migrated
+// only by the next write, with AD-7's pre-migration copy, and that copy
+// opens with every Account.
+//
+// The API pinned here (plan "API the tests fix"):
+// - `am_store::user::CONFIG_NOTES_SQL` (doc(hidden)): the statement the
+//   read prepares on a v3 store, `?1` the action and `?2` the target;
+// - `UserReader::config_note_args_by_scan` (doc(hidden)): story 12's scan.
+// ======================================================================
+
+/// The user schema version migration 0003 makes.
+const V3: i64 = 3;
+
+/// The two indexes 0003 adds.
+const INDEXES: [&str; 2] = ["audit_log_by_target_action", "audit_log_by_action"];
+
+/// The Accounts file holding `ids`, one Anthropic entry each.
+fn accounts_file(ids: &[&str]) -> Vec<u8> {
+    let mut text = String::from("schema_version: 2\naccounts:\n");
+    for id in ids {
+        text.push_str(&format!(
+            "  - id: {id}\n    provider: anthropic\n    secret_ref: {id}\n"
+        ));
+    }
+    text.into_bytes()
+}
+
+/// An edit of the Accounts file from holding `before` to holding `after`,
+/// with `notes`.
+fn edit(before: &[&str], after: &[&str], notes: Vec<AuditNote>) -> NewIntent {
+    let (before, after) = (accounts_file(before), accounts_file(after));
+    NewIntent {
+        file: "accounts.yaml".into(),
+        kind: HistoryKind::Edit,
+        ref_entry: None,
+        before_sha256: sha(&before),
+        after_sha256: sha(&after),
+        before,
+        diff: "+  - id: …\n".into(),
+        after,
+        audit: notes,
+    }
+}
+
+/// A user store whose Accounts file was created with `ids[0]` and then
+/// gained each other id, each add committed with its `account_added`
+/// confirmation record, as `agentic accounts add` writes them.
+fn seed(layout: &AppDataLayout, ids: &[&str]) {
+    let guard = UserStore::locked(layout, WAIT).unwrap();
+    commit(
+        &guard,
+        create(ids[0], vec![added(ids[0], "api.anthropic.com")]),
+    );
+    for n in 1..ids.len() {
+        commit(
+            &guard,
+            edit(
+                &ids[..n],
+                &ids[..=n],
+                vec![added(ids[n], &format!("{}.example.test", ids[n]))],
+            ),
+        );
+    }
+}
+
+/// `user.db` stepped back to version 2, as a store this binary's
+/// predecessor made: 0003 only adds the two indexes, so dropping them and
+/// the version is exactly a v2 store (and a no-op today, when neither
+/// exists).
+fn downgrade_to_v2(layout: &AppDataLayout) {
+    let conn = Connection::open(layout.user_db()).unwrap();
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS audit_log_by_target_action;
+         DROP INDEX IF EXISTS audit_log_by_action;
+         PRAGMA user_version = 2;",
+    )
+    .unwrap();
+}
+
+fn pragma(path: &Path, name: &str) -> i64 {
+    let conn =
+        Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))
+        .unwrap()
+}
+
+fn index_names(path: &Path) -> Vec<String> {
+    let conn =
+        Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    conn.prepare("SELECT name FROM sqlite_master WHERE type = 'index' ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Every Account's confirmation records, as the reader gives them.
+fn records(reader: &UserReader, ids: &[&str]) -> BTreeMap<String, Vec<am_store::ConfigNote>> {
+    ids.iter()
+        .map(|id| {
+            (
+                id.to_string(),
+                reader.config_note_args("config.widened", id).unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// Row 42: after 0003, the confirmation-record statement is planned
+/// through `audit_log_by_target_action`, and SQLite scans no part of
+/// `audit_log` for it, whatever the log's length (500 rows here).
+#[test]
+fn confirmation_records_are_read_through_an_index() {
+    let (_tmp, layout) = app_data();
+    seed(&layout, &["cloud", "other"]);
+    {
+        let guard = UserStore::locked(&layout, WAIT).unwrap();
+        for n in 0..500 {
+            guard
+                .append_audit(AuditEvent {
+                    actor: owner(),
+                    action: "accounts.tested".into(),
+                    target: if n % 2 == 0 { "cloud" } else { "other" }.into(),
+                    outcome: "ok".into(),
+                    hash: None,
+                    args: BTreeMap::from([("kind".to_string(), "account_tested".to_string())]),
+                })
+                .unwrap();
+        }
+    }
+    let path = layout.user_db();
+    assert_eq!(pragma(&path, "user_version"), V3, "user migration 0003");
+    assert_eq!(USER_SCHEMA_VERSION, V3);
+    let indexes = index_names(&path);
+    for index in INDEXES {
+        assert!(indexes.contains(&index.to_string()), "{index}: {indexes:?}");
+    }
+
+    let conn =
+        Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let plan: Vec<String> = conn
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            am_store::user::CONFIG_NOTES_SQL
+        ))
+        .unwrap()
+        .query_map(rusqlite::params!["config.widened", "cloud"], |r| {
+            r.get::<_, String>(3)
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(
+        plan.iter()
+            .any(|l| l.contains("audit_log_by_target_action")),
+        "the plan names the index: {plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|l| l.starts_with("SCAN audit_log")),
+        "no line scans audit_log: {plan:?}"
+    );
+    // And the read through it finds the one confirmation.
+    let reader = UserReader::open(&layout).unwrap();
+    assert_eq!(
+        reader
+            .config_note_args("config.widened", "cloud")
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// One raw audit row (the edge cases no command writes): the chain is not
+/// kept, which `config_note_args` does not read.
+#[allow(clippy::too_many_arguments)]
+fn raw(conn: &Connection, actor: &str, at: &str, action: &str, target: &str, args: Value) {
+    conn.execute(
+        "INSERT INTO audit_log (at, actor, action, target, outcome, prev_hash, entry_hash, args) VALUES (?1, ?2, ?3, ?4, 'ok', 'x', 'x', ?5)",
+        rusqlite::params![at, actor, action, target, args.to_string()],
+    )
+    .unwrap();
+}
+
+/// Row 43 (DR-086: same answers): over a log that holds the cases story
+/// 12's scan decides, the one indexed statement gives exactly the scan's
+/// notes for every action and target in the log:
+/// - committed intents with their confirmations (`seed`), and a
+///   `config.recorded` record of a kind it carries (`account_removed`);
+/// - a note with no head before it;
+/// - a note whose head is followed by a row with another `at`;
+/// - a `config.recorded` head followed by a kind it does not carry
+///   (`account_added`);
+/// - an `account_listed` note after a confirmation, in the same commit;
+/// - records of another id, and a head for another file.
+#[test]
+fn the_indexed_read_matches_the_scan() {
+    let (_tmp, layout) = app_data();
+    seed(&layout, &["cloud", "other", "third"]);
+    {
+        let guard = UserStore::locked(&layout, WAIT).unwrap();
+        let latest = guard
+            .entries(Some("accounts.yaml".into()))
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut removed = BTreeMap::new();
+        for (k, v) in [("kind", "account_removed"), ("account", "third")] {
+            removed.insert(k.to_string(), v.to_string());
+        }
+        guard
+            .record_config_notes(
+                &owner(),
+                "accounts.yaml",
+                &latest.after_sha256,
+                &[AuditNote {
+                    action: "config.narrowed".into(),
+                    target: "third".into(),
+                    args: removed,
+                }],
+            )
+            .unwrap();
+    }
+    let actor: String = {
+        let conn = Connection::open(layout.user_db()).unwrap();
+        conn.query_row("SELECT actor FROM audit_log LIMIT 1", [], |r| r.get(0))
+            .unwrap()
+    };
+    {
+        let conn = Connection::open(layout.user_db()).unwrap();
+        let head = |at: &str, action: &str, file: &str, entry: &str| {
+            raw(
+                &conn,
+                &actor,
+                at,
+                action,
+                entry,
+                json_args(&[("file", file), ("entry_id", entry), ("kind", "record")]),
+            )
+        };
+        let note = |at: &str, action: &str, target: &str, kind: &str| {
+            raw(
+                &conn,
+                &actor,
+                at,
+                action,
+                target,
+                json_args(&[("kind", kind), ("account", target)]),
+            )
+        };
+        // A note with no head.
+        note(
+            "2026-01-01T00:00:00.000Z",
+            "config.widened",
+            "cloud",
+            "account_added",
+        );
+        // A head, a row with another `at`, then a note with the head's `at`.
+        head(
+            "2026-01-02T00:00:00.000Z",
+            "config.edited",
+            "accounts.yaml",
+            "e-2",
+        );
+        note(
+            "2026-01-02T00:00:01.000Z",
+            "accounts.tested",
+            "cloud",
+            "account_tested",
+        );
+        note(
+            "2026-01-02T00:00:00.000Z",
+            "config.widened",
+            "cloud",
+            "account_added",
+        );
+        // A record-only head, then a kind it carries and one it does not.
+        head(
+            "2026-01-03T00:00:00.000Z",
+            "config.recorded",
+            "accounts.yaml",
+            "e-3",
+        );
+        note(
+            "2026-01-03T00:00:00.000Z",
+            "config.narrowed",
+            "other",
+            "account_removed",
+        );
+        note(
+            "2026-01-03T00:00:00.000Z",
+            "config.widened",
+            "other",
+            "account_added",
+        );
+        // A confirmation then an `account_listed` note in the same commit.
+        head(
+            "2026-01-04T00:00:00.000Z",
+            "config.edited",
+            "accounts.yaml",
+            "e-4",
+        );
+        note(
+            "2026-01-04T00:00:00.000Z",
+            "config.widened",
+            "fourth",
+            "account_added",
+        );
+        note(
+            "2026-01-04T00:00:00.000Z",
+            "config.widened",
+            "fourth",
+            "account_listed",
+        );
+        // Records of another id, and a head of another file.
+        note(
+            "2026-01-04T00:00:00.000Z",
+            "config.widened",
+            "someone-else",
+            "account_added",
+        );
+        head(
+            "2026-01-05T00:00:00.000Z",
+            "config.edited",
+            "company.yaml",
+            "e-5",
+        );
+        note(
+            "2026-01-05T00:00:00.000Z",
+            "config.widened",
+            "cloud",
+            "account_changed",
+        );
+    }
+
+    let reader = UserReader::open(&layout).unwrap();
+    let pairs: Vec<(String, String)> = {
+        let conn = Connection::open_with_flags(
+            layout.user_db(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        conn.prepare("SELECT DISTINCT action, target FROM audit_log ORDER BY action, target")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let mut found = 0;
+    for (action, target) in &pairs {
+        let indexed = reader.config_note_args(action, target).unwrap();
+        let scanned = reader.config_note_args_by_scan(action, target).unwrap();
+        assert_eq!(indexed, scanned, "{action} on {target}");
+        found += scanned.len();
+    }
+    // The log is not trivial: the scan finds notes, and leaves some out.
+    assert!(found >= 6, "the scan found {found} notes");
+    let fourth = reader
+        .config_note_args_by_scan("config.widened", "fourth")
+        .unwrap();
+    assert_eq!(
+        fourth.len(),
+        2,
+        "a confirmation and its account_listed note"
+    );
+    let other = reader
+        .config_note_args_by_scan("config.widened", "other")
+        .unwrap();
+    assert_eq!(other.len(), 1, "only the committed confirmation: {other:?}");
+}
+
+fn json_args(pairs: &[(&str, &str)]) -> Value {
+    Value::Object(
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), Value::String(v.to_string())))
+            .collect(),
+    )
+}
+
+/// Row 44 (a guard): a v2 store, which has no index, is read by story
+/// 12's scan with the same answers, and a reader never migrates it.
+#[test]
+fn a_v2_store_is_read_by_the_scan() {
+    let (_tmp, layout) = app_data();
+    let ids = ["cloud", "other", "third"];
+    seed(&layout, &ids);
+    let before = records(&UserReader::open(&layout).unwrap(), &ids);
+    downgrade_to_v2(&layout);
+
+    let reader = UserReader::open(&layout).unwrap();
+    assert_eq!(records(&reader, &ids), before, "the scan's answers");
+    for id in ids {
+        assert_eq!(before[id].len(), 1, "{id}'s confirmation");
+    }
+    drop(reader);
+    assert_eq!(
+        pragma(&layout.user_db(), "user_version"),
+        2,
+        "no reader migrates"
+    );
+    let indexes = index_names(&layout.user_db());
+    for index in INDEXES {
+        assert!(
+            !indexes.contains(&index.to_string()),
+            "{index}: {indexes:?}"
+        );
+    }
+    assert!(
+        !layout.backups_pre_migration().exists()
+            || std::fs::read_dir(layout.backups_pre_migration())
+                .unwrap()
+                .next()
+                .is_none(),
+        "a reader takes no backup"
+    );
+}
+
+/// The pre-migration copies of the user store in the app data dir.
+fn user_backups(layout: &AppDataLayout) -> Vec<std::path::PathBuf> {
+    let dir = layout.backups_pre_migration();
+    if !dir.exists() {
+        return Vec::new();
+    }
+    let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            name.starts_with("user-") && name.ends_with("-v2.db")
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// Row 45 (owner Q5(a)): the next write on a v2 store (the guard every
+/// `accounts add|change|remove|migrate` takes) migrates it to v3 under
+/// `user.lock`, after AD-7's pre-migration copy, and audits it
+/// `store.migrated` in the user store's own chain.
+#[test]
+fn the_next_write_migrates_to_v3_with_a_backup() {
+    let (_tmp, layout) = app_data();
+    seed(&layout, &["cloud", "other"]);
+    downgrade_to_v2(&layout);
+
+    drop(UserStore::locked(&layout, WAIT).unwrap());
+
+    assert_eq!(pragma(&layout.user_db(), "user_version"), V3);
+    let indexes = index_names(&layout.user_db());
+    for index in INDEXES {
+        assert!(indexes.contains(&index.to_string()), "{index}: {indexes:?}");
+    }
+    let backups = user_backups(&layout);
+    assert_eq!(
+        backups.len(),
+        1,
+        "one copy named user-<UTC>-v2.db: {backups:?}"
+    );
+    assert_eq!(mode(&backups[0]), 0o600, "the copy is owner-only");
+    let entries = audit(&layout); // the chain verifies
+    let migrated: Vec<&Value> = entries
+        .iter()
+        .filter(|e| e["action"] == "store.migrated")
+        .collect();
+    assert!(
+        migrated.iter().any(|e| e["target"] == "schema version 3"
+            && e["outcome"]
+                .as_str()
+                .unwrap_or("")
+                .contains("from version 2 to 3")
+            && e["outcome"].as_str().unwrap_or("").contains("-v2.db")),
+        "{migrated:?}"
+    );
+}
+
+/// The owner's Q5 condition (2026-11-30): the copy taken before the v2 →
+/// v3 migration is the one way back, so it must open with every Account.
+/// Copied into a fresh app data dir as `user.db`, it is a whole user store
+/// at version 2 (integrity ok, the user store's application_id) and gives
+/// each Account's confirmation records exactly as the store gave them
+/// before the migration.
+#[test]
+fn the_pre_migration_backup_opens_with_every_account() {
+    let (_tmp, layout) = app_data();
+    let ids = ["cloud", "other", "third", "fourth"];
+    seed(&layout, &ids);
+    let before = records(&UserReader::open(&layout).unwrap(), &ids);
+    let history_before = UserReader::open(&layout)
+        .unwrap()
+        .config_history(None)
+        .unwrap();
+    downgrade_to_v2(&layout);
+    drop(UserStore::locked(&layout, WAIT).unwrap());
+
+    let backups = user_backups(&layout);
+    assert_eq!(backups.len(), 1, "the pre-migration copy: {backups:?}");
+
+    let (_fresh_tmp, fresh) = app_data();
+    // A stream copy (story 1.13: never `std::fs::copy`).
+    am_store::stream_copy(&backups[0], &fresh.user_db()).unwrap();
+    let path = fresh.user_db();
+    assert_eq!(pragma(&path, "user_version"), 2);
+    assert_eq!(
+        pragma(&path, "application_id"),
+        i64::from(USER_APPLICATION_ID)
+    );
+    {
+        let conn =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let ok: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ok, "ok");
+    }
+    let reader = UserReader::open(&fresh).unwrap();
+    assert!(reader.is_created());
+    assert_eq!(records(&reader, &ids), before, "every Account's records");
+    for id in ids {
+        assert_eq!(before[id].len(), 1, "{id} was confirmed");
+    }
+    assert_eq!(reader.config_history(None).unwrap(), history_before);
+    assert_eq!(reader.verify_audit_chain().unwrap(), None);
+    drop(reader);
+    assert_eq!(pragma(&path, "user_version"), 2, "opened, not migrated");
+}

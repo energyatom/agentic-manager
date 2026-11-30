@@ -30,7 +30,8 @@ use am_domain::{
     Actor, Decision, HumanActor, InboxKind, REVIEWER_HAT, RuntimeLayout, Taint, Usage,
 };
 use am_store::{
-    OpenReport, Reader, SCHEMA_VERSION, StepInput, Store, StoreError, WriteCommand, new_id,
+    OpenReport, Reader, RunDestination, SCHEMA_VERSION, StepInput, Store, StoreError, WriteCommand,
+    new_id,
 };
 use rusqlite::types::Value as Cell;
 use rusqlite::{Connection, OpenFlags, params};
@@ -91,6 +92,8 @@ fn create_run(store: &Store, actor: Actor, run_id: &str, hash: Option<&str>, ste
                 origin: "manual".into(),
                 steps: steps.iter().map(|s| s.to_string()).collect(),
                 config_hash: hash.map(str::to_string),
+                accounts_sha256: None,
+                destinations: Vec::new(),
             },
         )
         .unwrap();
@@ -1655,4 +1658,163 @@ fn migration_0008_loses_no_item_and_keeps_the_pre_migration_copy() {
         before
     );
     drop(store);
+}
+
+// ======================================================================
+// Story 2.6 (DR-092; plan matrix row 18), written first: a run pins this
+// Mac's Accounts file and journals each Account's destination in the
+// transaction that creates it (AD-15 *Key use*, AD-16).
+// ======================================================================
+
+/// The user Accounts file's sha256, as a run pins it.
+const ACCOUNTS_SHA: &str = "1f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c5b6a7988";
+
+fn destination(account: &str, provider: &str, port: u16) -> RunDestination {
+    RunDestination {
+        account_id: account.into(),
+        provider: provider.into(),
+        scheme: "http".into(),
+        host: "127.0.0.1".into(),
+        port,
+        key_state: "none".into(),
+    }
+}
+
+/// Row 18: `CreateRun` writes the Accounts file's hash on the run row and
+/// one `run_accounts` row per destination, in its own transaction; the
+/// reader gives them back ordered by Account id; `run.created` names the
+/// hash; the rows can be neither changed nor deleted. A run made with no
+/// pin (the tests' fixed providers, the spike) writes none.
+#[test]
+fn a_run_pins_the_accounts_hash_and_its_destinations() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = open_project(dir.path()).unwrap();
+    let keyless = destination("keyless-lab", "openai-compatible", 8080);
+    let ollama = destination("local-ollama", "openai-compatible", 11434);
+    store
+        .writer()
+        .exec(
+            owner(),
+            WriteCommand::CreateRun {
+                run_id: "run-pinned".into(),
+                workflow: "wf-1".into(),
+                origin: "manual".into(),
+                steps: vec!["a".into()],
+                config_hash: Some(HASH_A.into()),
+                accounts_sha256: Some(ACCOUNTS_SHA.into()),
+                // Given out of order: the reader orders by Account id.
+                destinations: vec![ollama.clone(), keyless.clone()],
+            },
+        )
+        .unwrap();
+    create_run(&store, owner(), "run-plain", Some(HASH_B), &["a"]);
+
+    let reader = store.reader().unwrap();
+    let run = reader.run("run-pinned").unwrap().expect("the run row");
+    assert_eq!(run.accounts_sha256.as_deref(), Some(ACCOUNTS_SHA));
+    assert_eq!(
+        run.config_hash.as_deref(),
+        Some(HASH_A),
+        "the config pin stays"
+    );
+    assert_eq!(
+        reader.run_destinations("run-pinned").unwrap(),
+        vec![keyless, ollama],
+        "every destination, ordered by Account id"
+    );
+
+    let plain = reader.run("run-plain").unwrap().expect("the plain run row");
+    assert_eq!(plain.accounts_sha256, None);
+    assert_eq!(reader.run_destinations("run-plain").unwrap(), Vec::new());
+    assert_eq!(reader.run_destinations("no-such-run").unwrap(), Vec::new());
+
+    let all = audit_entries(&reader);
+    let created = entry(&all, "run.created", "run-pinned");
+    assert_eq!(created["args"]["accounts_sha256"], ACCOUNTS_SHA);
+    assert_eq!(created["args"]["config_hash"], HASH_A);
+    assert_eq!(
+        entry(&all, "run.created", "run-plain")["args"],
+        json!({"config_hash": HASH_B, "origin": "manual", "steps": 1, "workflow": "wf-1"}),
+        "a run with no pin is audited as before"
+    );
+    assert_eq!(reader.verify_audit_chain().unwrap(), None);
+    drop(reader);
+    drop(store);
+
+    // The journal is append-only: no row of run_accounts changes or goes.
+    let conn = Connection::open(db(dir.path())).unwrap();
+    let rows: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM run_accounts WHERE run_id = 'run-pinned'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 2);
+    let update = conn.execute(
+        "UPDATE run_accounts SET port = 9999 WHERE run_id = 'run-pinned'",
+        [],
+    );
+    assert!(update.is_err(), "an update of run_accounts is refused");
+    let delete = conn.execute("DELETE FROM run_accounts WHERE run_id = 'run-pinned'", []);
+    assert!(delete.is_err(), "a delete from run_accounts is refused");
+    let ports: Vec<i64> = conn
+        .prepare("SELECT port FROM run_accounts WHERE run_id = 'run-pinned' ORDER BY account_id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(ports, vec![8080, 11434], "the rows are as written");
+}
+
+/// Review round 1, W6 (C9; DR-092): a version-13 store holding a run is
+/// upgraded to 0014 after a backup; the old run keeps every value, reads
+/// `accounts_sha256` NULL and has no destinations (nothing is made up),
+/// and the step is audited.
+#[test]
+fn a_v13_store_with_a_run_upgrades_with_no_pin() {
+    const BEFORE_ACCOUNTS_PIN: i64 = 13;
+    let dir = tempfile::tempdir().unwrap();
+    existing_runtime(dir.path());
+    let path = db(dir.path());
+    am_store::testing::database_at_version(&path, BEFORE_ACCOUNTS_PIN).unwrap();
+    assert!(!columns(&path, "runs").contains(&"accounts_sha256".to_string()));
+    {
+        let c = Connection::open(&path).unwrap();
+        c.execute(
+            "INSERT INTO runs (id, workflow, origin, status, created_at, updated_at, config_hash) VALUES ('old-run', 'wf-0', 'manual', 'running', ?1, ?2, ?3)",
+            params!["2026-11-01T10:00:00.000Z", "2026-11-01T10:00:04.000Z", HASH_A],
+        )
+        .unwrap();
+    }
+
+    let (store, report) = open_project(dir.path()).unwrap();
+
+    assert_eq!(report.version, SCHEMA_VERSION);
+    let step = report
+        .applied
+        .iter()
+        .find(|m| m.from == BEFORE_ACCOUNTS_PIN)
+        .expect("the 13 to 14 step is reported");
+    assert_eq!(step.to, BEFORE_ACCOUNTS_PIN + 1);
+    assert!(
+        step.backup.as_ref().is_some_and(|b| b.is_file()),
+        "a backup was taken first: {step:?}"
+    );
+    let reader = store.reader().unwrap();
+    let old = reader.run("old-run").unwrap().expect("the old run");
+    assert_eq!(old.config_hash.as_deref(), Some(HASH_A));
+    assert_eq!(old.status, "running");
+    assert_eq!(old.accounts_sha256, None, "nothing made up");
+    assert!(reader.run_destinations("old-run").unwrap().is_empty());
+    let all = audit_entries(&reader);
+    assert!(
+        all.iter().any(|e| e["action"] == "store.migrated"
+            && e["outcome"]
+                .as_str()
+                .is_some_and(|o| o.starts_with("from version 13 to 14"))),
+        "{all:#?}"
+    );
+    assert_eq!(reader.verify_audit_chain().unwrap(), None);
 }

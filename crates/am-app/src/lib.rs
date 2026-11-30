@@ -37,6 +37,8 @@ pub mod identity;
 pub mod key_use;
 pub mod logging;
 mod prices;
+pub mod providers;
+pub mod routing;
 pub mod run;
 pub mod runtime;
 pub mod serving;

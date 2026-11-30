@@ -379,6 +379,8 @@ impl Rig {
                     origin: "manual".into(),
                     steps: steps.iter().map(|s| s.to_string()).collect(),
                     config_hash: None,
+                    accounts_sha256: None,
+                    destinations: Vec::new(),
                 },
             )
             .unwrap();

@@ -273,12 +273,20 @@ pub enum WriteCommand {
     /// of the `ConfigSnapshot` the run was built from (AD-16: sha256 hex),
     /// pinned here and audited as an argument; `None` only for a run with
     /// no snapshot (the spike's hard-coded workflow).
+    ///
+    /// Story 2.6 (DR-092; AD-15 *Key use*): `accounts_sha256` pins this
+    /// Mac's user Accounts file the run was planned from (sha256 hex,
+    /// audited), and `destinations` journals each Account the run may call,
+    /// both in this transaction; `None` and empty for a run with no pin (the
+    /// tests' fixed providers, the spike).
     CreateRun {
         run_id: String,
         workflow: String,
         origin: String,
         steps: Vec<String>,
         config_hash: Option<String>,
+        accounts_sha256: Option<String>,
+        destinations: Vec<RunDestination>,
     },
     /// A `queued` step is `running`; stamps its `started_at` (kept if
     /// already set). Any other state is refused in words (AD-8); an unknown
@@ -584,16 +592,20 @@ impl WriteCommand {
                 origin,
                 steps,
                 config_hash,
-            } => (
-                "run.created".into(),
-                run_id.clone(),
-                Some(json!({
+                accounts_sha256,
+                ..
+            } => {
+                let mut args = json!({
                     "config_hash": config_hash,
                     "origin": origin,
                     "steps": steps.len(),
                     "workflow": workflow,
-                })),
-            ),
+                });
+                if let Some(h) = accounts_sha256 {
+                    args["accounts_sha256"] = json!(h);
+                }
+                ("run.created".into(), run_id.clone(), Some(args))
+            }
             WriteCommand::StartStep { .. }
             | WriteCommand::StartAttempt { .. }
             | WriteCommand::SettleAndLoopBack { .. }
@@ -1194,6 +1206,16 @@ pub(crate) fn execute(
             "refused run: `config_hash` must be 64 lowercase hex characters (sha256)".into(),
         ));
     }
+    if let WriteCommand::CreateRun {
+        accounts_sha256: Some(h),
+        ..
+    } = cmd
+        && !is_sha256_hex(h)
+    {
+        return Err(StoreError::Invalid(
+            "refused run: `accounts_sha256` must be 64 lowercase hex characters (sha256)".into(),
+        ));
+    }
     // AD-28: only the app itself creates an Inbox item, before anything.
     if matches!(
         cmd,
@@ -1245,11 +1267,19 @@ pub(crate) fn execute(
             origin,
             steps,
             config_hash,
+            accounts_sha256,
+            destinations,
         } => {
             tx.execute(
-                "INSERT INTO runs (id, workflow, origin, status, created_at, updated_at, config_hash) VALUES (?1, ?2, ?3, 'running', ?4, ?4, ?5)",
-                params![run_id, workflow, origin, now, config_hash],
+                "INSERT INTO runs (id, workflow, origin, status, created_at, updated_at, config_hash, accounts_sha256) VALUES (?1, ?2, ?3, 'running', ?4, ?4, ?5, ?6)",
+                params![run_id, workflow, origin, now, config_hash, accounts_sha256],
             )?;
+            for d in destinations {
+                tx.execute(
+                    "INSERT INTO run_accounts (run_id, account_id, provider, scheme, host, port, key_state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![run_id, d.account_id, d.provider, d.scheme, d.host, i64::from(d.port), d.key_state],
+                )?;
+            }
             for (i, s) in steps.iter().enumerate() {
                 tx.execute(
                     "INSERT INTO step_runs (id, run_id, step_key, seq, status, updated_at) VALUES (?1, ?2, ?3, ?4, 'queued', ?5)",
@@ -3103,6 +3133,9 @@ pub struct RunRow {
     /// The hash of the config snapshot the run was built from (AD-16);
     /// `None` for a run with no snapshot and for rows from before the pin.
     pub config_hash: Option<String>,
+    /// The sha256 of this Mac's Accounts file the run was planned from
+    /// (story 2.6, DR-092); `None` for a run with no pin.
+    pub accounts_sha256: Option<String>,
     pub created_at: String,
     /// When the run finished; `None` while it runs and for rows from
     /// before the column.
@@ -3110,7 +3143,8 @@ pub struct RunRow {
 }
 
 /// The columns of a [`RunRow`], in [`run_row`]'s order.
-const RUN_COLUMNS: &str = "id, workflow, status, config_hash, created_at, finished_at";
+const RUN_COLUMNS: &str =
+    "id, workflow, status, config_hash, created_at, finished_at, accounts_sha256";
 
 fn run_row(r: &rusqlite::Row) -> rusqlite::Result<RunRow> {
     Ok(RunRow {
@@ -3120,7 +3154,21 @@ fn run_row(r: &rusqlite::Row) -> rusqlite::Result<RunRow> {
         config_hash: r.get(3)?,
         created_at: r.get(4)?,
         finished_at: r.get(5)?,
+        accounts_sha256: r.get(6)?,
     })
+}
+
+/// One Account a run may call, as the run journaled it when it was created
+/// (story 2.6, DR-092; AD-15 *Key use*): never a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunDestination {
+    pub account_id: String,
+    pub provider: String,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    /// `none` (keyless or a reserved local Account) or `stored`.
+    pub key_state: String,
 }
 
 /// One step attempt (story 3.3: a step's attempts are rows of their own).
@@ -3459,6 +3507,27 @@ impl Reader {
                 run_row,
             )
             .optional()?)
+    }
+
+    /// The Accounts the run journaled when it was created, ordered by
+    /// Account id (story 2.6, DR-092); empty for a run with no pin or an
+    /// unknown run.
+    pub fn run_destinations(&self, run_id: &str) -> Result<Vec<RunDestination>, StoreError> {
+        let mut st = self.conn.prepare(
+            "SELECT account_id, provider, scheme, host, port, key_state FROM run_accounts WHERE run_id = ?1 ORDER BY account_id",
+        )?;
+        let rows = st.query_map(params![run_id], |r| {
+            let port: i64 = r.get(4)?;
+            Ok(RunDestination {
+                account_id: r.get(0)?,
+                provider: r.get(1)?,
+                scheme: r.get(2)?,
+                host: r.get(3)?,
+                port: u16::try_from(port).unwrap_or_default(),
+                key_state: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Every step attempt of the run, in workflow order, each step's
@@ -3802,6 +3871,8 @@ mod tests {
                 origin: "manual".into(),
                 steps: vec!["a".into()],
                 config_hash: None,
+                accounts_sha256: None,
+                destinations: Vec::new(),
             },
         )
         .unwrap();
@@ -3873,6 +3944,8 @@ mod tests {
                     origin: "manual".into(),
                     steps: vec!["a".into()],
                     config_hash: Some(bad.to_string()),
+                    accounts_sha256: None,
+                    destinations: Vec::new(),
                 },
             );
             assert!(matches!(refused, Err(StoreError::Invalid(_))), "{bad:?}");
@@ -3893,6 +3966,8 @@ mod tests {
                 origin: "manual".into(),
                 steps: vec!["a".into()],
                 config_hash: None,
+                accounts_sha256: None,
+                destinations: Vec::new(),
             },
         )
         .unwrap();
@@ -3943,6 +4018,8 @@ mod tests {
                 origin: "manual".into(),
                 steps: vec!["a".into()],
                 config_hash: None,
+                accounts_sha256: None,
+                destinations: Vec::new(),
             },
         )
         .unwrap();
@@ -4026,6 +4103,8 @@ mod tests {
                 origin: "manual".into(),
                 steps: vec!["draft".into(), "approve".into()],
                 config_hash: None,
+                accounts_sha256: None,
+                destinations: Vec::new(),
             },
         )
         .unwrap();
@@ -4121,6 +4200,8 @@ mod tests {
                 origin: "manual".into(),
                 steps: vec!["summarise".into()],
                 config_hash: None,
+                accounts_sha256: None,
+                destinations: Vec::new(),
             },
         )
         .unwrap();

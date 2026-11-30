@@ -4,8 +4,15 @@
 //!
 //! The stream (story 2.3):
 //! - text is `delta.content` only; a reasoning model's thinking
-//!   (`delta.reasoning_content`, `delta.reasoning`) is never read, so it
-//!   reaches neither a text delta nor the answer (spike finding 8);
+//!   (`delta.reasoning_content`, `delta.reasoning`) is read apart (story
+//!   2.6, DR-221): it reaches only `StreamEvent::ReasoningDelta`, never a
+//!   text delta, a tool call or the answer, and the outcome carries only its
+//!   length (`reasoning_chars`);
+//! - `finish_reason: content_filter` is a model refusal
+//!   (`StopReason::Refusal`);
+//! - usage is the server's own count: a thinking model's
+//!   `completion_tokens` include its thinking, and nothing is subtracted
+//!   (thinking counts as output, owner 2026-11-30);
 //! - tool calls are assembled by `index`, or by `id` when a server omits the
 //!   index, and two calls are never merged into one (a function name on a
 //!   call that already has one starts another call);
@@ -47,6 +54,8 @@ pub struct OpenAiCompatProvider {
     base_url: String,
     auth: Option<AuthRef>,
     vision: bool,
+    /// The seat a run's requests serve (AD-12); `None` for `accounts test`.
+    seat: Option<String>,
 }
 
 impl OpenAiCompatProvider {
@@ -61,6 +70,7 @@ impl OpenAiCompatProvider {
             base_url: base_url.into(),
             auth: None,
             vision: false,
+            seat: None,
         }
     }
 
@@ -85,6 +95,13 @@ impl OpenAiCompatProvider {
 
     pub fn with_auth(mut self, auth: AuthRef) -> Self {
         self.auth = Some(auth);
+        self
+    }
+
+    /// Name the seat every request serves: `Caller::Account { seat }`
+    /// (AD-12), so a blocked call's audit entry names it.
+    pub fn with_seat(mut self, seat: &str) -> Self {
+        self.seat = Some(seat.to_string());
         self
     }
 
@@ -236,6 +253,8 @@ struct StreamState {
     calls: Vec<PendingCall>,
     usage: Option<Usage>,
     finish: Option<String>,
+    /// The reasoning's length in characters; the text itself is never kept.
+    reasoning_chars: u64,
 }
 
 impl StreamState {
@@ -322,7 +341,17 @@ fn on_data(
     }
     if let Some(choice) = v["choices"].get(0) {
         let delta = &choice["delta"];
-        // Only `content` is the answer; `reasoning_content` is never read.
+        // Only `content` is the answer. Reasoning goes to its own event, and
+        // only its length is kept. Review round 1, W3: the first field name
+        // present in the delta is read, so a server that sends the same text
+        // under both is never counted or shown twice.
+        if let Some(r) = ["reasoning_content", "reasoning"]
+            .iter()
+            .find_map(|field| delta[*field].as_str().filter(|r| !r.is_empty()))
+        {
+            st.reasoning_chars += r.chars().count() as u64;
+            sink.on_event(StreamEvent::ReasoningDelta(r.to_string()));
+        }
         if let Some(t) = delta["content"].as_str()
             && !t.is_empty()
         {
@@ -399,6 +428,7 @@ impl LlmProvider for OpenAiCompatProvider {
         let url = format!("{}/chat/completions", self.base_url);
         let auth = self.auth.clone();
         let account_id = self.account_id.clone();
+        let seat = self.seat.clone();
         Box::pin(async move {
             let body = checked?;
             let req = HttpRequest {
@@ -409,7 +439,7 @@ impl LlmProvider for OpenAiCompatProvider {
                 auth,
                 caller: Some(Caller::Account {
                     account: account_id,
-                    seat: None,
+                    seat,
                 }),
                 ..HttpRequest::post_json(url, body.to_string().into_bytes())
             };
@@ -467,6 +497,7 @@ fn finish(st: StreamState, sink: &Arc<dyn EventSink>, cancelled: bool) -> ChatOu
             Some("stop") => StopReason::EndTurn,
             Some("tool_calls") => StopReason::ToolUse,
             Some("length") => StopReason::MaxTokens,
+            Some("content_filter") => StopReason::Refusal,
             _ if !tool_calls.is_empty() => StopReason::ToolUse,
             _ => StopReason::Other,
         }
@@ -476,6 +507,7 @@ fn finish(st: StreamState, sink: &Arc<dyn EventSink>, cancelled: bool) -> ChatOu
         tool_calls,
         usage: st.usage,
         stop,
+        reasoning_chars: st.reasoning_chars,
     }
 }
 

@@ -711,3 +711,74 @@ fn an_http_mcp_server_on_this_mac_is_named_by_127_0_0_1_only() {
         assert!(!f.message.contains("localhost"), "{f:?}");
     }
 }
+
+/// Story 2.6 (matrix rows 2 and 4; owner Q4(a)): `company.yaml`'s
+/// `default_model: {account, model}` is read into `Company.default_model`;
+/// an Account the default names that this Mac lacks is a warning on its
+/// `account:` line in AD-17's words (as a seat's model is), and a reserved
+/// local Account is never one. Red today: `default_model` is an unknown key.
+#[test]
+fn company_default_model_is_read_and_warns_when_not_on_this_mac() {
+    let root = fixture("thinking-local");
+    let loaded = load(&root).expect("the project folder exists");
+    assert!(
+        errors(&loaded.findings).is_empty(),
+        "{:#?}",
+        loaded.findings
+    );
+    let snapshot = loaded.snapshot.expect("no errors gives a snapshot");
+    assert_eq!(
+        snapshot.company().default_model,
+        Some(am_config::ModelRef {
+            account: "local-ollama".into(),
+            model: "qwen3.5:4b".into(),
+        })
+    );
+
+    // A reserved local Account: no finding on company.yaml with this Mac's
+    // list passed.
+    let found = findings_with_valid_accounts(&root);
+    assert!(errors(&found).is_empty(), "{found:#?}");
+    assert!(
+        !found.iter().any(|f| f.file == "company.yaml"),
+        "a reserved local Account is never a company.yaml finding: {found:#?}"
+    );
+
+    // An Account this Mac lacks: the warning on the `account:` line (7).
+    let dir = tempfile::tempdir().unwrap();
+    copy_dir(&root, dir.path());
+    let company = std::fs::read_to_string(dir.path().join("company.yaml")).unwrap();
+    let edited = company.replace(
+        "default_model:\n  account: local-ollama\n  model: qwen3.5:4b\n",
+        "default_model:\n  account: openai\n  model: gpt-5-mini\n",
+    );
+    assert_ne!(edited, company, "the fixture's default_model lines moved");
+    write(dir.path(), "company.yaml", &edited);
+    let found = findings_with_valid_accounts(dir.path());
+    assert!(errors(&found).is_empty(), "{found:#?}");
+    let f = at(
+        &found,
+        "company.yaml",
+        7,
+        "the Account 'openai' is not on this Mac",
+    );
+    assert_eq!(f.severity, Severity::Warning, "{f:?}");
+    assert_eq!(
+        f.fix, "add that Account on this Mac: `agentic accounts add openai`",
+        "{f:?}"
+    );
+    // Without this Mac's list (validate --template), no Account is judged.
+    let loaded = load(dir.path()).expect("the project folder exists");
+    assert!(
+        !loaded.findings.iter().any(|f| f.file == "company.yaml"),
+        "{:#?}",
+        loaded.findings
+    );
+    assert_eq!(
+        loaded.snapshot.expect("a snapshot").company().default_model,
+        Some(am_config::ModelRef {
+            account: "openai".into(),
+            model: "gpt-5-mini".into(),
+        })
+    );
+}

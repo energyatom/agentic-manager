@@ -686,6 +686,34 @@ impl Inner {
         EgressError::Blocked(returned)
     }
 
+    /// Story 2.6 (DR-086): every directory call runs on tokio's blocking
+    /// pool, never on the async worker. A directory may read the user store
+    /// and wait for its lock (the Key-use check), which would otherwise
+    /// stall every other task on the runtime. The answers are unchanged.
+    async fn off_worker<T, F>(&self, ask: F) -> Result<T, EgressError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&dyn EgressDirectory) -> T + Send + 'static,
+    {
+        let directory = self.directory.clone();
+        match tokio::task::spawn_blocking(move || ask(directory.as_ref())).await {
+            Ok(answer) => Ok(answer),
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(_) => Err(EgressError::Network(
+                "the directory check was stopped: the runtime is shutting down".into(),
+            )),
+        }
+    }
+
+    /// An Account's stamp, asked off the worker.
+    async fn stamp_of(
+        &self,
+        account: &str,
+    ) -> Result<Option<am_domain::net::AccountStamp>, EgressError> {
+        let account = account.to_string();
+        self.off_worker(move |d| d.account_stamp(&account)).await
+    }
+
     /// The caller's rule, then the address check: the one address to
     /// connect to for `target`.
     async fn checked_addr(
@@ -694,7 +722,11 @@ impl Inner {
         target: &Target,
     ) -> Result<Result<SocketAddr, Refused>, EgressError> {
         let own = self.own_port.load(Ordering::SeqCst);
-        let reach = match check_caller(self.directory.as_ref(), caller, target, own) {
+        let (asked_caller, asked_target) = (caller.clone(), target.clone());
+        let checked = self
+            .off_worker(move |d| check_caller(d, &asked_caller, &asked_target, own))
+            .await?;
+        let reach = match checked {
             Ok(r) => r,
             Err(reason) => {
                 return Ok(Err(Refused {
@@ -776,10 +808,10 @@ impl Inner {
         let mut current = target.take().unwrap_or_else(|| target_of(&url));
         // AD-15 *Key use*: a keyed Account's stamp is taken before its host
         // is resolved, and again right after the key read.
-        let mut stamp = req
-            .auth
-            .as_ref()
-            .map(|auth| self.directory.account_stamp(&auth.account_id));
+        let mut stamp = match &req.auth {
+            Some(auth) => Some(self.stamp_of(&auth.account_id).await?),
+            None => None,
+        };
         // Story 2.10: a keyless Account's request never carries a
         // credential, refused before anything is resolved or read.
         if let (Some(auth), Some(Some(s))) = (&req.auth, &stamp)
@@ -831,7 +863,7 @@ impl Inner {
                         .get(&auth.account_id)
                         .map_err(|e| EgressError::keychain(&auth.account_id, &e.to_string()))?
                         .ok_or_else(|| EgressError::MissingSecret(auth.account_id.clone()))?;
-                    if self.directory.account_stamp(&auth.account_id).as_ref() == Some(&before) {
+                    if self.stamp_of(&auth.account_id).await?.as_ref() == Some(&before) {
                         credential = Some(Credential {
                             scheme: auth.scheme,
                             secret: Arc::new(secret),
@@ -851,7 +883,7 @@ impl Inner {
                         },
                     ));
                 }
-                stamp = Some(self.directory.account_stamp(&auth.account_id));
+                stamp = Some(self.stamp_of(&auth.account_id).await?);
                 addr = match self.checked_addr(&caller, &current).await? {
                     Ok(a) => a,
                     Err(refused) => return Err(self.refuse(Some(&caller), refused)),
@@ -932,7 +964,7 @@ impl Inner {
             {
                 // A same-origin hop reuses the key only while the Account's
                 // confirmation still stands where it stood at the key read.
-                let now = self.directory.account_stamp(&auth.account_id);
+                let now = self.stamp_of(&auth.account_id).await?;
                 if now.is_none() || now != pinned_stamp {
                     drop(credential.take());
                     return Err(self.refuse(

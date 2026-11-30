@@ -80,7 +80,7 @@ use am_store::{InboxItemRow, Reader, RunRow};
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::{EXIT_ERRORS, EXIT_OK};
-use crate::run::{NoQuestion, Providers, parse, plan_of, usage};
+use crate::run::{NoQuestion, PinnedAccounts, ProvidersFactory, RunWiring, parse, plan_of, usage};
 use crate::runtime::{OpenRequest, Opened, Places};
 
 const GATE_USAGE: &str = "usage: agentic gate [<item id>] [--project <folder>]  (--project defaults to the current folder; you type every decision on this terminal, and no option decides one)";
@@ -107,9 +107,9 @@ const PAYLOAD_PREFIX: &str = "  | ";
 const INTERRUPT_POLL: Duration = Duration::from_millis(100);
 
 /// What `agentic gate` runs with. `main` builds it with the owner's real
-/// terminal, the OS identity adapter, the binary's provider factory, which
-/// wires no provider yet, and the system clock; tests pass am-testkit's
-/// fakes.
+/// terminal, the OS identity adapter, the binary's provider factory
+/// (story 2.6, [`crate::providers::wired_providers`]) and the system clock;
+/// tests pass am-testkit's fakes.
 pub struct GateContext {
     pub places: Places,
     /// Supplies the open's identity checks and the host recorded in the
@@ -117,7 +117,7 @@ pub struct GateContext {
     pub identity: Arc<dyn ProjectIdentity>,
     /// The owner's terminal: every decision is read from it.
     pub terminal: Box<dyn Terminal>,
-    pub providers: Providers,
+    pub providers: ProvidersFactory,
     /// The continued run's clock (story 3.24), as [`crate::run::RunContext`]'s.
     pub clock: Arc<dyn Clock>,
 }
@@ -684,7 +684,7 @@ impl Gate<'_> {
     /// every step still to run; and the run could go on (review R2: what
     /// `continue_run` would refuse is refused here, before anything is
     /// written).
-    fn plan_for(&self, run: &RunRow) -> Result<RunPlan, String> {
+    async fn plan_for(&self, run: &RunRow) -> Result<RunPlan, String> {
         let history = am_store::StoreConfigHistory::new(&self.opened.store)
             .map_err(|e| format!("{e}. {KEPT}"))?;
         let snapshot = crate::serving::current_snapshot(
@@ -709,16 +709,39 @@ impl Gate<'_> {
                 run.config_hash.as_deref().unwrap_or("no snapshot")
             ));
         }
-        let accounts = crate::prices::this_macs_accounts(&self.ctx.places);
+        // Story 2.6: the same factory and plan as `agentic run`.
+        let accounts = PinnedAccounts::read(&self.ctx.places);
+        let wiring = RunWiring {
+            places: self.ctx.places.clone(),
+            root: self.root.to_path_buf(),
+            writer: self.opened.store.writer(),
+        };
+        let providers = (self.ctx.providers)(&wiring).map_err(|e| format!("{e}. {KEPT}"))?;
         let plan = plan_of(
             &snapshot,
             &accounts,
+            &self.ctx.places,
             &run.workflow,
-            &self.ctx.providers,
+            &providers,
             self.ctx.clock.clone(),
             KEPT,
-        )?;
+        )
+        .await?
+        .plan;
         let reader = self.reader()?;
+        // DR-092 (row 28): the run goes on only to the destinations it
+        // journaled when it started; a run with no journal (made before
+        // story 2.6, or on the tests' fixed providers) has none to compare.
+        let journaled = reader
+            .run_destinations(&run.id)
+            .map_err(|e| format!("{e}. {KEPT}"))?;
+        if (run.accounts_sha256.is_some() || !journaled.is_empty())
+            && let Some(moved) = moved_destination(&journaled, &plan.destinations)
+        {
+            return Err(format!(
+                "the Account `{moved}` moved since the run started; nothing was sent. The run goes on only to the destinations it started with (AD-15 *Key use*). {KEPT}; reject the item, or start the workflow again"
+            ));
+        }
         match am_engine::run::ready_to_go_on(&reader, &run.id) {
             Ok(_) => Ok(plan),
             Err(e) => Err(format!("{e}. {KEPT}")),
@@ -752,7 +775,7 @@ impl Gate<'_> {
         run: &RunRow,
         queue: &mut VecDeque<String>,
     ) -> Result<Next, String> {
-        let plan = self.plan_for(run)?;
+        let plan = self.plan_for(run).await?;
         if item.taint.is_tainted() {
             // Owner condition 2: only the exact id (spaces around it
             // trimmed) approves output from untrusted content.
@@ -785,7 +808,7 @@ impl Gate<'_> {
         key: &str,
         queue: &mut VecDeque<String>,
     ) -> Result<Next, String> {
-        let plan = self.plan_for(run)?;
+        let plan = self.plan_for(run).await?;
         let max = item.max_returns.unwrap_or(0);
         let returns = reader
             .returns_at(&item.run_id, key)
@@ -986,6 +1009,17 @@ impl Gate<'_> {
         }
         Ok(Next::Go)
     }
+}
+
+/// The first Account the continuation would call whose destination is not
+/// the one the run journaled (story 2.6, DR-092): moved, or not journaled.
+fn moved_destination(
+    journaled: &[am_store::RunDestination],
+    now: &[am_store::RunDestination],
+) -> Option<String> {
+    now.iter()
+        .find(|d| !journaled.contains(d))
+        .map(|d| d.account_id.clone())
 }
 
 #[cfg(test)]

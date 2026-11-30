@@ -39,7 +39,8 @@ use std::sync::{Arc, Mutex};
 
 use am_domain::{
     Actor, BoxFuture, CancelSignal, ChatOutcome, ChatRequest, EventSink, Instruction, LlmProvider,
-    Message, ModelCapabilities, Part, ProviderError, Role, StopReason, Taint, TrustedInput, Usage,
+    Message, ModelCapabilities, Part, ProviderError, Role, StopReason, StreamEvent, Taint,
+    TrustedInput, Usage,
 };
 use am_engine::run::{HandOff, Limits, RunError, RunPlan, StepPlan, run_plan};
 use am_store::{CallRow, LedgerRow, Reader, RunRow, StepRow, Store, WriteCommand, Writer};
@@ -122,6 +123,9 @@ fn plan(steps: Vec<StepPlan>) -> RunPlan {
             timezone: jiff::tz::TimeZone::UTC,
             week_start: jiff::civil::Weekday::Monday,
         },
+        // Story 2.6 (DR-092): no Accounts pin here (the engine's own tests).
+        accounts_sha256: None,
+        destinations: Vec::new(),
     }
 }
 
@@ -208,6 +212,7 @@ fn text_reply(text: &str, usage: Option<Usage>) -> ChatOutcome {
         tool_calls: vec![],
         usage,
         stop: StopReason::EndTurn,
+        reasoning_chars: 0,
     }
 }
 
@@ -698,6 +703,7 @@ async fn a_cut_off_or_cancelled_turn_fails_the_step() {
                 tool_calls: vec![],
                 usage: None,
                 stop,
+                reasoning_chars: 0,
             },
         );
         let plan = plan(vec![step("only", "example-local", 16, spy.clone())]);
@@ -862,4 +868,310 @@ async fn a_store_error_after_the_run_was_created_fails_the_run_and_names_it() {
         p.store.reader().unwrap().verify_audit_chain().unwrap(),
         None
     );
+}
+
+// ------------------------------------------------- story 2.6: thinking models
+
+/// Story 2.6 (DR-221, Q3): a provider that streams reasoning, then its
+/// answer text and its usage, as an adapter does, and returns its fixed
+/// outcome. The reasoning reaches only `ReasoningDelta` events.
+struct Thinker {
+    reasoning: Vec<String>,
+    reply: ChatOutcome,
+    requests: Mutex<Vec<ChatRequest>>,
+}
+
+impl Thinker {
+    fn new(reasoning: &[&str], reply: ChatOutcome) -> Arc<Thinker> {
+        Arc::new(Thinker {
+            reasoning: reasoning.iter().map(|r| r.to_string()).collect(),
+            reply,
+            requests: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+}
+
+impl LlmProvider for Thinker {
+    fn account_id(&self) -> String {
+        "thinker".into()
+    }
+    fn capabilities(&self, _model: &str) -> ModelCapabilities {
+        ModelCapabilities::default()
+    }
+    fn check_file_parts(&self, _request: &ChatRequest) -> Result<(), ProviderError> {
+        Ok(())
+    }
+    fn stream(
+        &self,
+        request: ChatRequest,
+        _cancel: Arc<dyn CancelSignal>,
+        sink: Arc<dyn EventSink>,
+    ) -> BoxFuture<Result<ChatOutcome, ProviderError>> {
+        self.requests.lock().unwrap().push(request);
+        for r in &self.reasoning {
+            sink.on_event(StreamEvent::ReasoningDelta(r.clone()));
+        }
+        if !self.reply.text.is_empty() {
+            sink.on_event(StreamEvent::TextDelta(self.reply.text.clone()));
+        }
+        if let Some(u) = self.reply.usage {
+            sink.on_event(StreamEvent::Usage(u));
+        }
+        let reply = self.reply.clone();
+        Box::pin(async move { Ok(reply) })
+    }
+}
+
+/// Reasoning of `chars` characters, as one delta (the captures hold
+/// 229 and 1,369).
+fn reasoning_of(chars: usize) -> Vec<String> {
+    let text: String = "Thinking about the count. "
+        .chars()
+        .cycle()
+        .take(chars)
+        .collect();
+    vec![text]
+}
+
+/// Row 31 (DR-221, Q3): a reply cut at the output limit while the model
+/// was still thinking (no answer text, no tool call, reasoning streamed)
+/// fails the step in words that say so and what to do; never an empty
+/// success. A cut reply that has answer text keeps today's words.
+#[tokio::test]
+async fn a_reply_cut_while_thinking_fails_in_words() {
+    let p = project();
+    let reasoning = reasoning_of(229);
+    let thinker = Thinker::new(
+        &reasoning.iter().map(String::as_str).collect::<Vec<_>>(),
+        ChatOutcome {
+            text: String::new(),
+            tool_calls: vec![],
+            usage: Some(Usage {
+                input_tokens: 27,
+                output_tokens: 64,
+            }),
+            stop: StopReason::MaxTokens,
+            reasoning_chars: 229,
+        },
+    );
+    let plan = plan(vec![step("only", "qwen3.5:4b", 64, thinker.clone())]);
+
+    let outcome = run_plan(&p.store, owner(), "manual", &plan, CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.status, "failed");
+    let reason = outcome.reason.clone().expect("the reason, in words");
+    assert!(
+        reason.contains(
+            "the reply was cut off at the step's output limit of 64 tokens (max_tokens) while the model was still thinking; nothing of its answer arrived. Raise `max_tokens` on this step, or choose a model that does not think first."
+        ),
+        "{reason}"
+    );
+    assert_eq!(thinker.calls(), 1, "no retry");
+    let after = journal(&p.db);
+    assert_eq!(after.steps[0].status, "failed");
+    assert_eq!(after.steps[0].output, None, "never an empty success");
+    assert_eq!(after.runs[0].status, "failed");
+    // The reasoning is nowhere in the journal or the audit log.
+    let reader = Reader::open(&p.db).unwrap();
+    let mut export = Vec::new();
+    reader.export_audit_jsonl(&mut export).unwrap();
+    let export = String::from_utf8(export).unwrap();
+    assert!(!export.contains("Thinking about the count"), "{export}");
+    assert!(!reason.contains("Thinking about the count"), "{reason}");
+
+    // A cut reply with answer text: today's words, without "thinking".
+    let p = project();
+    let thinker = Thinker::new(
+        &["Some thought."],
+        ChatOutcome {
+            text: "one\ntw".into(),
+            tool_calls: vec![],
+            usage: None,
+            stop: StopReason::MaxTokens,
+            reasoning_chars: 13,
+        },
+    );
+    let plan = super_plan(thinker.clone(), 64);
+    let outcome = run_plan(&p.store, owner(), "manual", &plan, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.status, "failed");
+    let reason = outcome.reason.clone().expect("the reason, in words");
+    assert!(
+        reason
+            .contains("the reply was cut off at the step's output limit of 64 tokens (max_tokens)"),
+        "{reason}"
+    );
+    assert!(!reason.contains("still thinking"), "{reason}");
+}
+
+/// One step on `provider` with the output limit `max`.
+fn super_plan(provider: Arc<dyn LlmProvider>, max: u32) -> RunPlan {
+    plan(vec![step("only", "qwen3.5:4b", max, provider)])
+}
+
+/// Row 32 (DR-221, Q3): a turn that ends with no answer text and no tool
+/// call fails the step in words, with or without reasoning; it never
+/// succeeds with an empty output.
+#[tokio::test]
+async fn an_empty_answer_fails_the_step() {
+    for (reasoning_chars, words) in [
+        (
+            1369_u64,
+            "the model thought (1369 characters) and gave no answer",
+        ),
+        (0, "the model ended its turn with no answer"),
+    ] {
+        let p = project();
+        let reasoning = reasoning_of(reasoning_chars as usize);
+        let streamed: Vec<&str> = if reasoning_chars == 0 {
+            Vec::new()
+        } else {
+            reasoning.iter().map(String::as_str).collect()
+        };
+        let thinker = Thinker::new(
+            &streamed,
+            ChatOutcome {
+                text: String::new(),
+                tool_calls: vec![],
+                usage: Some(Usage {
+                    input_tokens: 27,
+                    output_tokens: 412,
+                }),
+                stop: StopReason::EndTurn,
+                reasoning_chars,
+            },
+        );
+        let plan = super_plan(thinker.clone(), 2048);
+
+        let outcome = run_plan(&p.store, owner(), "manual", &plan, CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            outcome.status, "failed",
+            "{reasoning_chars}: never a success"
+        );
+        let reason = outcome.reason.clone().expect("the reason, in words");
+        assert!(reason.contains(words), "{reasoning_chars}: {reason}");
+        let after = journal(&p.db);
+        assert_eq!(after.steps[0].status, "failed", "{reasoning_chars}");
+        assert_eq!(after.steps[0].output, None, "{reasoning_chars}");
+        assert_eq!(after.runs[0].status, "failed", "{reasoning_chars}");
+        // The call is still settled from its usage (the tokens were spent).
+        assert!(after.calls[0].settled, "{reasoning_chars}");
+        assert_eq!(
+            (after.calls[0].input_tokens, after.calls[0].output_tokens),
+            (Some(27), Some(412)),
+            "{reasoning_chars}"
+        );
+    }
+}
+
+/// The owner's addition (2026-11-30; AD-9 as amended by #56): a thinking
+/// model's tokens count as output for cost. Its usage, reasoning included
+/// (Ollama's 412 completion tokens of `chat_thinking.sse` hold its 1,369
+/// characters of thinking and its three-word answer), settles in 3.7's
+/// ledger as output tokens at the output price; nothing is taken off for
+/// the thinking, and nothing is settled at the input price instead.
+#[tokio::test]
+async fn a_thinking_models_usage_settles_as_output_tokens() {
+    let p = project();
+    let reasoning = reasoning_of(1369);
+    let thinker = Thinker::new(
+        &reasoning.iter().map(String::as_str).collect::<Vec<_>>(),
+        ChatOutcome {
+            text: "one\ntwo\nthree".into(),
+            tool_calls: vec![],
+            usage: Some(Usage {
+                input_tokens: 27,
+                output_tokens: 412,
+            }),
+            stop: StopReason::EndTurn,
+            reasoning_chars: 1369,
+        },
+    );
+    // A priced (not local) step: 1.00 USD in and 10.00 USD out per million
+    // tokens (fake terms), in a USD company.
+    let price = am_domain::money::CallPrice {
+        input_micro_usd_per_mtok: 1_000_000,
+        output_micro_usd_per_mtok: 10_000_000,
+        local: false,
+    };
+    let mut run = plan(vec![StepPlan {
+        price: Some(price.clone()),
+        ..step("only", "qwen3.5:4b", 2048, thinker.clone())
+    }]);
+    let rate = am_domain::money::Rate {
+        currency: "USD".into(),
+        company_micro_per_usd: Some(1_000_000),
+        snapshot: "none".into(),
+        prices_updated: None,
+    };
+    run.money.rate = rate.clone();
+
+    let outcome = run_plan(&p.store, owner(), "manual", &run, CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.status, "succeeded", "{:?}", outcome.reason);
+    let after = journal(&p.db);
+    assert_eq!(after.steps[0].output.as_deref(), Some("one\ntwo\nthree"));
+    assert_eq!(after.calls.len(), 1);
+    assert_eq!(
+        (after.calls[0].input_tokens, after.calls[0].output_tokens),
+        (Some(27), Some(412)),
+        "the reasoning's tokens are output tokens"
+    );
+    // 27 × 1,000,000 + 412 × 10,000,000 = 4,147,000,000 micro-USD per
+    // million tokens: 4,147 micro-USD, by the one pricing function.
+    let expected = am_domain::money::cost(&price, &rate, 27, 412).unwrap();
+    assert_eq!(expected.usd_micro, 4_147);
+    assert_eq!(after.ledger.len(), 1);
+    let row = &after.ledger[0];
+    assert_eq!(row.state, "settled");
+    assert_eq!(row.settled_micro_usd, Some(expected.usd_micro));
+    assert_eq!(row.settled_micro_company, Some(expected.company_micro));
+    assert_eq!(row.local, Some(false));
+}
+
+/// Review round 1, W6 (C8): an answer of only whitespace (`"  \n"`) is no
+/// answer: the step fails with row 32's words and keeps no output.
+#[tokio::test]
+async fn a_whitespace_only_answer_fails_with_the_no_answer_words() {
+    let p = project();
+    let thinker = Thinker::new(
+        &[],
+        ChatOutcome {
+            text: "  \n".into(),
+            tool_calls: vec![],
+            usage: Some(Usage {
+                input_tokens: 5,
+                output_tokens: 2,
+            }),
+            stop: StopReason::EndTurn,
+            reasoning_chars: 0,
+        },
+    );
+    let plan = super_plan(thinker.clone(), 2048);
+
+    let outcome = run_plan(&p.store, owner(), "manual", &plan, CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.status, "failed", "never a success");
+    let reason = outcome.reason.clone().expect("the reason, in words");
+    assert!(
+        reason.contains("the model ended its turn with no answer"),
+        "{reason}"
+    );
+    let after = journal(&p.db);
+    assert_eq!(after.steps[0].status, "failed");
+    assert_eq!(after.steps[0].output, None);
 }

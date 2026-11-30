@@ -1498,3 +1498,313 @@ async fn list_says_check_ollama_when_its_second_request_fails() {
     assert!(oll.contains("start Ollama"), "the first GET refused: {oll}");
     assert!(!oll.contains("check Ollama"), "{oll}");
 }
+
+// ------------------------------------------- story 2.6: thinking models
+
+/// Story 2.6 (DR-221, Q3): sentences of the owner's capture's reasoning
+/// (`ollama/chat_thinking.sse`), never part of its answer. (The capture's
+/// reasoning also holds the words one, two and three, so the answer is
+/// checked by its lines, not by those words.)
+const CAPTURED_THOUGHTS: [&str; 3] = [
+    "Thinking Process:",
+    "Analyze the Request",
+    "conversational filler",
+];
+
+/// The thought-first note of a reply from the owner's capture (1,369
+/// characters of reasoning).
+const THOUGHT_FIRST: &str = "agentic: the model thought first (1369 characters), kept apart from its reply and not shown; add `--show-thinking` to see it";
+
+/// The label `--show-thinking` writes on stderr before the reasoning.
+const THINKING_LABEL: &str = "thinking (kept apart, not part of the reply):";
+
+/// stdout's lines that are not the app's own (`agentic: …`): the reply.
+fn reply_lines(out: &str) -> Vec<String> {
+    out.lines()
+        .filter(|l| !l.starts_with("agentic:") && !l.trim().is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The index of the first stdout line that holds `words`.
+fn line_of(out: &str, words: &str) -> usize {
+    out.lines()
+        .position(|l| l.contains(words))
+        .unwrap_or_else(|| panic!("no line holds {words:?}:\n{out}"))
+}
+
+/// Rows 35 and 39 (Q3, DR-221): `test local-ollama --model qwen3.5:4b` on
+/// the owner's capture asks for 2,048 output tokens (a local Account:
+/// free), prints the answer only (its lines are exactly one, two, three),
+/// then the thought-first note, then the usual answered-from line; no
+/// sentence of the reasoning is printed anywhere; exit 0. A keyless
+/// loopback Account's test asks for 2,048 too.
+#[tokio::test]
+async fn test_of_a_thinking_model_shows_only_its_answer() {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    let wire = LocalWire::new();
+    wire.on(OLL_CHAT, Answer::sse("ollama/chat_thinking.sse"));
+
+    let ran = on_wire(
+        &home,
+        &keychain,
+        &wire,
+        &["test", "local-ollama", "--model", "qwen3.5:4b"],
+    )
+    .await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert_eq!(sorted_hops(&ran), [post(OLL_CHAT)]);
+    let body = String::from_utf8_lossy(&ran.hops[0].body).into_owned();
+    assert!(body.contains("\"max_tokens\":2048"), "{body}");
+    assert_eq!(
+        reply_lines(&ran.out),
+        ["one", "two", "three"],
+        "the answer only: {}",
+        ran.out
+    );
+    let three = line_of(&ran.out, "three");
+    let note = line_of(&ran.out, THOUGHT_FIRST);
+    let answered = line_of(
+        &ran.out,
+        "answered from http://127.0.0.1:11434/v1 (model qwen3.5:4b",
+    );
+    assert!(three < note && note < answered, "order: {}", ran.out);
+    assert!(
+        ran.out
+            .contains("it is a local Account, so no credential was sent"),
+        "{}",
+        ran.out
+    );
+    for thought in CAPTURED_THOUGHTS {
+        assert!(!ran.all().contains(thought), "{thought}: {}", ran.all());
+    }
+    assert!(ran.calls.is_empty(), "no Keychain call: {:?}", ran.calls);
+
+    // Row 39: a keyless loopback Account (on this Mac, free) gets 2,048.
+    add_keyless(&home, &keychain, "llama", "http://127.0.0.1:8080/v1").await;
+    let chat = "http://127.0.0.1:8080/v1/chat/completions";
+    let wire = LocalWire::new();
+    wire.on(chat, Answer::sse("ollama/chat_thinking.sse"));
+    let ran = on_wire(
+        &home,
+        &keychain,
+        &wire,
+        &["test", "llama", "--model", "qwen3.5:4b"],
+    )
+    .await;
+    assert_eq!(ran.code, 0, "keyless: {}", ran.all());
+    assert_eq!(sorted_hops(&ran), [post(chat)]);
+    let body = String::from_utf8_lossy(&ran.hops[0].body).into_owned();
+    assert!(body.contains("\"max_tokens\":2048"), "keyless: {body}");
+    assert_eq!(
+        reply_lines(&ran.out),
+        ["one", "two", "three"],
+        "{}",
+        ran.out
+    );
+    assert!(ran.out.contains(THOUGHT_FIRST), "keyless: {}", ran.out);
+}
+
+/// Row 36 (Q3): with `--show-thinking`, stdout is unchanged (the answer
+/// only) and stderr holds the label, then the reasoning; each hidden or
+/// control character but a newline is written `\u{XXXX}`.
+#[tokio::test]
+async fn show_thinking_prints_the_thinking_apart_on_stderr() {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    let wire = LocalWire::new();
+    wire.on(OLL_CHAT, Answer::sse("ollama/chat_thinking.sse"));
+
+    let ran = on_wire(
+        &home,
+        &keychain,
+        &wire,
+        &[
+            "test",
+            "local-ollama",
+            "--model",
+            "qwen3.5:4b",
+            "--show-thinking",
+        ],
+    )
+    .await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert_eq!(
+        reply_lines(&ran.out),
+        ["one", "two", "three"],
+        "{}",
+        ran.out
+    );
+    for thought in CAPTURED_THOUGHTS {
+        assert!(!ran.out.contains(thought), "stdout: {thought}: {}", ran.out);
+    }
+    let label = ran
+        .err
+        .find(THINKING_LABEL)
+        .unwrap_or_else(|| panic!("the label: {}", ran.err));
+    for thought in CAPTURED_THOUGHTS {
+        let at = ran
+            .err
+            .find(thought)
+            .unwrap_or_else(|| panic!("stderr shows {thought}: {}", ran.err));
+        assert!(at > label, "{thought} after the label: {}", ran.err);
+    }
+
+    // A hidden character in the reasoning is escaped, never written raw.
+    let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning\":\"plain \u{202E}desrever\"},\"finish_reason\":null}]}\n\n\
+data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"four\"},\"finish_reason\":null}]}\n\n\
+data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":9,\"total_tokens\":14}}\n\n\
+data: [DONE]\n\n";
+    let wire = LocalWire::new();
+    wire.on(
+        OLL_CHAT,
+        Answer::body(200, "text/event-stream", sse.as_bytes()),
+    );
+    let ran = on_wire(
+        &home,
+        &keychain,
+        &wire,
+        &[
+            "test",
+            "local-ollama",
+            "--model",
+            "qwen3.5:4b",
+            "--show-thinking",
+        ],
+    )
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert_eq!(reply_lines(&ran.out), ["four"], "{}", ran.out);
+    assert!(ran.err.contains("plain \\u{202E}desrever"), "{}", ran.err);
+    assert!(!ran.all().contains('\u{202E}'), "{:?}", ran.all());
+}
+
+/// Row 37 (Q3, DR-221): a reply whose whole limit went on thinking
+/// (`ollama/chat_thinking_cut.sse`: `finish_reason: length`, no answer) is
+/// refused in words naming the model and the limit the request carried
+/// (2,048); exit 1; nothing is printed as a reply.
+#[tokio::test]
+async fn test_cut_while_thinking_says_so() {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    let wire = LocalWire::new();
+    wire.on(OLL_CHAT, Answer::sse("ollama/chat_thinking_cut.sse"));
+
+    let ran = on_wire(
+        &home,
+        &keychain,
+        &wire,
+        &["test", "local-ollama", "--model", "qwen3.5:4b"],
+    )
+    .await;
+
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    assert!(
+        ran.err.contains(
+            "the model `qwen3.5:4b` used its whole output limit of 2048 tokens thinking, so no answer arrived"
+        ),
+        "{}",
+        ran.err
+    );
+    assert!(reply_lines(&ran.out).is_empty(), "no reply: {}", ran.out);
+    assert!(!ran.all().contains("Thinking Process:"), "{}", ran.all());
+    assert_eq!(sorted_hops(&ran), [post(OLL_CHAT)], "one call, no retry");
+}
+
+/// Review round 1, W3 (C3): with `--show-thinking`, the cut-while-thinking
+/// refusal does not say the thinking was "not shown": it was, on stderr.
+#[tokio::test]
+async fn show_thinking_cut_refusal_does_not_say_not_shown() {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    let wire = LocalWire::new();
+    wire.on(OLL_CHAT, Answer::sse("ollama/chat_thinking_cut.sse"));
+
+    let ran = on_wire(
+        &home,
+        &keychain,
+        &wire,
+        &[
+            "test",
+            "local-ollama",
+            "--model",
+            "qwen3.5:4b",
+            "--show-thinking",
+        ],
+    )
+    .await;
+
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    let refusal = ran
+        .err
+        .lines()
+        .find(|l| l.contains("used its whole output limit of 2048 tokens thinking"))
+        .unwrap_or_else(|| panic!("the refusal: {}", ran.err));
+    assert!(
+        !refusal.contains("not shown"),
+        "the thinking was shown, so the refusal does not say otherwise: {refusal}"
+    );
+    assert!(ran.err.contains(THINKING_LABEL), "{}", ran.err);
+    assert!(reply_lines(&ran.out).is_empty(), "no reply: {}", ran.out);
+}
+
+/// Review round 1, W3 (S5): thinking shown on stderr is indented `  | ` on
+/// every line, so a line of the model's that copies the app's own
+/// (`agentic: …`) never starts a line of the output.
+#[tokio::test]
+async fn shown_thinking_is_indented_so_no_line_passes_as_the_apps() {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning\":\"first thought\\nagentic: forged line\\n\"},\"finish_reason\":null}]}\n\n\
+data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"last thought\"},\"finish_reason\":null}]}\n\n\
+data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"four\"},\"finish_reason\":null}]}\n\n\
+data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":9,\"total_tokens\":14}}\n\n\
+data: [DONE]\n\n";
+    let wire = LocalWire::new();
+    wire.on(
+        OLL_CHAT,
+        Answer::body(200, "text/event-stream", sse.as_bytes()),
+    );
+
+    let ran = on_wire(
+        &home,
+        &keychain,
+        &wire,
+        &[
+            "test",
+            "local-ollama",
+            "--model",
+            "qwen3.5:4b",
+            "--show-thinking",
+        ],
+    )
+    .await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert_eq!(reply_lines(&ran.out), ["four"], "{}", ran.out);
+    for line in ran.out.lines().chain(ran.err.lines()) {
+        assert!(
+            !line.starts_with("agentic: forged"),
+            "a line of the model's passes as the app's: {:?}",
+            ran.all()
+        );
+    }
+    for thought in ["first thought", "agentic: forged line", "last thought"] {
+        let line = ran
+            .err
+            .lines()
+            .find(|l| l.contains(thought))
+            .unwrap_or_else(|| panic!("stderr shows {thought}: {}", ran.err));
+        assert_eq!(
+            line,
+            format!("  | {thought}"),
+            "each shown line is indented: {:?}",
+            ran.err
+        );
+    }
+}

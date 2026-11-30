@@ -51,6 +51,7 @@ pub(crate) const COMPANY_KEYS: &[&str] = &[
     "currency",
     "week_start",
     "max_chain_depth",
+    "default_model",
     "teams",
     "hats",
 ];
@@ -399,6 +400,16 @@ pub(crate) fn company(
     let week_start =
         value(f.choice(rep, "week_start", WEEKDAYS)).unwrap_or_else(|| "monday".into());
     let max_chain_depth = f.int(rep, "max_chain_depth", 1, 5).unwrap_or(3) as u8;
+    // Story 2.6 (owner Q4(a)): the company default model.
+    let default_model = f.get("default_model").and_then(|n| {
+        model_ref_for(
+            rep,
+            refs,
+            n,
+            "default model",
+            "the company default model".into(),
+        )
+    });
 
     let mut teams = Vec::new();
     let mut team_ids = Vec::new();
@@ -476,6 +487,7 @@ pub(crate) fn company(
         max_chain_depth,
         teams,
         hats,
+        default_model,
     })
 }
 
@@ -1045,6 +1057,18 @@ fn model_ref(
     node: &Node,
     what: &'static str,
 ) -> Option<ModelRef> {
+    model_ref_for(rep, refs, node, what, format!("a seat's {what}"))
+}
+
+/// An `{account, model}` pair; `user` names what refers to the Account in
+/// a finding about its kind.
+fn model_ref_for(
+    rep: &mut Report,
+    refs: &mut Refs,
+    node: &Node,
+    what: &'static str,
+    user: String,
+) -> Option<ModelRef> {
     let m = fields(rep, node, what)?;
     m.allow(rep, &["account", "model"]);
     let account = m.req_id(rep, "account");
@@ -1054,7 +1078,7 @@ fn model_ref(
             a.line,
             RefKind::AccountOfKind {
                 want: AccountKind::Model,
-                user: format!("a seat's {what}"),
+                user,
                 alternative: None,
             },
             &a.value,

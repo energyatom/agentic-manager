@@ -3862,3 +3862,52 @@ async fn every_running_servers_port_is_refused_and_a_stale_record_removed() {
         Some(endpoint("https", "openrouter.example", 443))
     );
 }
+
+/// Story 2.6, row 38 (Q3; a guard on the limit): a cloud Account's test
+/// keeps its 64 output tokens (paid; 2.11 owns a cloud reasoning model's
+/// limit). The derived `anthropic/thinking_text.sse` streams a thinking
+/// block before its text: the reply printed is the text block only, the
+/// thinking is read apart (the thought-first note, 74 characters) and never
+/// printed, and the key never is.
+#[tokio::test]
+async fn a_cloud_test_keeps_64_tokens() {
+    let env = env();
+    let root = plain(&env);
+    add_account(&env, &root, "cloud", "anthropic", None, CANARY).await;
+    let kit = Kit::new(FakeTerminal::piped()).with_key("cloud", CANARY);
+    kit.egress
+        .replay("api.anthropic.com", "anthropic/thinking_text.sse");
+
+    let ran = kit.run(&env, &root, &["test", "cloud"]).await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let requests = kit.egress.requests();
+    assert_eq!(requests.len(), 1);
+    let body = String::from_utf8_lossy(&requests[0].body).into_owned();
+    assert!(body.contains("\"max_tokens\":64"), "{body}");
+    let reply: Vec<&str> = ran
+        .out
+        .lines()
+        .filter(|l| !l.starts_with("agentic:") && !l.trim().is_empty())
+        .collect();
+    assert_eq!(
+        reply,
+        ["one", "two", "three"],
+        "the text block only: {}",
+        ran.out
+    );
+    for thought in [
+        "THINKING-MARK-ANTHROPIC-2b9c",
+        "The owner asks for three words",
+    ] {
+        assert!(!ran.all().contains(thought), "{thought}: {}", ran.all());
+    }
+    assert!(
+        ran.out.contains(
+            "agentic: the model thought first (74 characters), kept apart from its reply and not shown; add `--show-thinking` to see it"
+        ),
+        "{}",
+        ran.out
+    );
+    assert!(!ran.all().contains(CANARY));
+}

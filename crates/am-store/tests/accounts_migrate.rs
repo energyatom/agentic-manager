@@ -85,17 +85,18 @@ fn version_one_store(layout: &AppDataLayout) {
 
 // ---------------------------------------------------------- the marks table
 
-/// The marks table is user migration 0002.
+/// The marks table is user migration 0002. Story 2.6 adds user migration
+/// 0003 (the audit indexes), so a new store is now at version three.
 #[test]
 fn the_user_store_is_at_version_two() {
-    assert_eq!(USER_SCHEMA_VERSION, 2);
+    assert_eq!(USER_SCHEMA_VERSION, 3);
     let (_tmp, layout) = app_data();
     drop(UserStore::locked(&layout, WAIT).unwrap());
     let conn = Connection::open(layout.user_db()).unwrap();
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
 }
 
 /// A store created normally is not marked; a missing `user.db` reads as not

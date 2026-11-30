@@ -157,6 +157,8 @@ async fn no_instruction_row_is_ever_tainted_and_no_untrusted_row_is_clean() {
                 origin: "manual".into(),
                 steps: vec!["a".into()],
                 config_hash: Some(HASH.into()),
+                accounts_sha256: None,
+                destinations: Vec::new(),
             },
         )
         .unwrap();

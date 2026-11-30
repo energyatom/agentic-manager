@@ -67,6 +67,8 @@ fn populated(root: &Path) -> Store {
             steps: vec!["a".into(), "b".into()],
             // Story 3.1: the run pins its config snapshot's hash.
             config_hash: Some(sha256_hex("the config files")),
+            accounts_sha256: None,
+            destinations: Vec::new(),
         },
     )
     .unwrap();
@@ -359,6 +361,8 @@ fn a_resolution_is_audited_as_you_reviewer_without_the_note() {
             origin: "manual".into(),
             steps: vec!["draft".into(), "approve".into(), "publish".into()],
             config_hash: Some(sha256_hex("the config files")),
+            accounts_sha256: None,
+            destinations: Vec::new(),
         },
     )
     .unwrap();

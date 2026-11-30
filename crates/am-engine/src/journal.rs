@@ -86,6 +86,8 @@ pub fn create_run(
             steps: wf.steps.clone(),
             // The spike's hard-coded workflow comes from no config snapshot.
             config_hash: None,
+            accounts_sha256: None,
+            destinations: Vec::new(),
         },
     )?;
     Ok(run_id)

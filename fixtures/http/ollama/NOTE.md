@@ -39,3 +39,38 @@ sends `GET /api/version` (plan Q1).
 `qwen3.5:4b`'s captured `capabilities` hold `thinking`, so it is a reasoning
 model. A live `agentic accounts test local-ollama` answer may come back
 empty (spike finding 8).
+
+## Thinking captures (story 2.6)
+
+The owner captured these on 2026-11-30 from the same Ollama 0.40.19
+(`ollama --version`: "ollama version is 0.40.19") with `qwen3.5:4b`,
+through `POST http://127.0.0.1:11434/v1/chat/completions` with
+`"stream":true` and `"stream_options":{"include_usage":true}` (plan step
+A). No key was sent. The prompt of the first two was "Count from one to
+three in words, one word per line, and nothing else." Ollama streams the
+model's thinking in each delta's `reasoning` field.
+
+- `chat_thinking.sse`: `max_tokens` 2048. 1,369 characters of
+  reasoning, then the answer `one\ntwo\nthree`, `finish_reason: stop`,
+  usage 27 prompt and 412 completion tokens (the completion count
+  includes the thinking).
+- `chat_thinking_cut.sse`: the same prompt at `max_tokens` 64. 229
+  characters of reasoning and no answer (every `content` is empty),
+  `finish_reason: length`, usage 27 prompt and 64 completion tokens.
+- `chat_thinking_tool.sse`: "Look up the word otter with the lookup_word
+  tool." with one `lookup_word` tool, `max_tokens` 2048. 266 characters
+  of reasoning, then one tool call `lookup_word {"word":"otter"}` (id
+  `call_4uttu4j7`, as captured), `finish_reason: tool_calls`, usage 277
+  prompt and 95 completion tokens.
+
+The tester trimmed each event to what the parser reads, plus the model
+id: `id` (renamed `chatcmpl-fixture-ollama-thinking…`), `object`,
+`created` (set to 1795000000), `model`, `choices` as captured (each
+`delta` with its `role`, `content`, `reasoning` and `tool_calls`, and
+`finish_reason`), and `usage`'s `prompt_tokens`, `completion_tokens` and
+`total_tokens`. Dropped from every event: `system_fingerprint`
+(`fp_ollama`); from the usage event: `prompt_tokens_details` and
+`timings` (prompt and generation timings). The reasoning text is kept
+as captured: synthetic model output on a fixed prompt. Each event is
+re-serialised as compact JSON on one `data:` line, events separated by
+a blank line, ending with `data: [DONE]`, as captured.

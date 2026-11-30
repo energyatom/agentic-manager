@@ -202,6 +202,8 @@ impl Mover {
                     origin: "manual".into(),
                     steps: vec![MOVER_STEP.into()],
                     config_hash: None,
+                    accounts_sha256: None,
+                    destinations: Vec::new(),
                 },
             )
             .unwrap();

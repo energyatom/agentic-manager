@@ -139,6 +139,12 @@ pub enum StreamEvent {
     ToolCall(ToolCall),
     /// Usage so far (cumulative), as reported by the provider.
     Usage(Usage),
+    /// A reasoning ("thinking") delta, as it arrived (story 2.6, DR-221).
+    /// Kept apart: never a `TextDelta`, never part of a tool call's
+    /// arguments, never in `ChatOutcome.text`, and never written anywhere
+    /// (journal, prompt, output, audit, log). Only its length leaves the
+    /// adapter, as `ChatOutcome.reasoning_chars`.
+    ReasoningDelta(String),
 }
 
 /// Receives stream events as they arrive, so usage up to a cancel is known.
@@ -153,6 +159,8 @@ pub enum StopReason {
     ToolUse,
     MaxTokens,
     Cancelled,
+    /// The model refused (Anthropic `refusal`, compatible `content_filter`).
+    Refusal,
     Other,
 }
 
@@ -164,6 +172,10 @@ pub struct ChatOutcome {
     /// the reservation, AD-9).
     pub usage: Option<Usage>,
     pub stop: StopReason,
+    /// The reasoning's length in characters (every `ReasoningDelta`
+    /// together); 0 when the model sent none. The only trace of reasoning
+    /// that leaves an adapter (story 2.6, DR-221).
+    pub reasoning_chars: u64,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

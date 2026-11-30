@@ -26,6 +26,10 @@ pub struct Company {
     pub max_chain_depth: u8,
     pub teams: Vec<Team>,
     pub hats: Vec<Hat>,
+    /// The company default model (story 2.6, owner Q4(a)): a seat with no
+    /// `model:` resolves to it and runs on it. An Account this Mac lacks is
+    /// a warning, as for a seat's model.
+    pub default_model: Option<ModelRef>,
 }
 
 /// A team (department) in `company.yaml`.

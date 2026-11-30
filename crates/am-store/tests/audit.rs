@@ -57,6 +57,8 @@ fn populated(root: &Path) -> Store {
             origin: "manual".into(),
             steps: vec!["a".into(), "b".into()],
             config_hash: Some(config_hash()),
+            accounts_sha256: None,
+            destinations: Vec::new(),
         },
     )
     .unwrap();

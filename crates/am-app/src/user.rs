@@ -102,7 +102,15 @@ pub struct Standing {
 impl Standing {
     /// Reads it without the lock (read-only).
     pub fn read(places: &Places) -> Result<Standing, String> {
-        let reader = reader(places)?;
+        Standing::read_with(places, &reader(places)?)
+    }
+
+    /// [`Standing::read`] on a reader the caller holds (story 2.6, DR-086:
+    /// the Key-use check reads on one reader).
+    pub fn read_with(
+        places: &Places,
+        reader: &am_store::user::UserReader,
+    ) -> Result<Standing, String> {
         let file = am_config::accounts_file(places.user.dir());
         let last = reader
             .latest_config_entry(USER_ACCOUNTS_FILE)

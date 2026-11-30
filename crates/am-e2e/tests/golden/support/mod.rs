@@ -668,7 +668,7 @@ pub async fn run_flow(
         places: cli.places.clone(),
         identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
         terminal: Box::new(FakeTerminal::new()),
-        providers,
+        providers: am_app::cli::fixed(providers),
         clock: FakeClock::at(clock),
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());

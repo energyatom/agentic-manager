@@ -350,6 +350,29 @@ fn ollama_kind(entry: &Value) -> LocalModelKind {
     }
 }
 
+/// An Ollama model's `(tools, thinks, vision)` from its `capabilities`
+/// (story 2.6): with a list, a capability not in it is `Some(false)`; with
+/// no list (or not a list), each is `None`.
+fn ollama_facts(entry: &Value) -> (Option<bool>, Option<bool>, Option<bool>) {
+    let Some(capabilities) = entry.get("capabilities").and_then(Value::as_array) else {
+        return (None, None, None);
+    };
+    let holds = |what: &str| Some(capabilities.iter().any(|c| c.as_str() == Some(what)));
+    (holds("tools"), holds("thinking"), holds("vision"))
+}
+
+/// An LM Studio model's `(tools, thinks, vision)` from its `capabilities`
+/// object (story 2.6): each `Some` only when it is a JSON boolean.
+fn lm_studio_facts(entry: &Value) -> (Option<bool>, Option<bool>, Option<bool>) {
+    let caps = entry.get("capabilities");
+    let flag = |what: &str| caps.and_then(|c| c.get(what)).and_then(Value::as_bool);
+    (
+        flag("trained_for_tool_use"),
+        flag("reasoning"),
+        flag("vision"),
+    )
+}
+
 /// LM Studio: one GET of its model list.
 async fn lm_studio(ask: &Ask) -> Result<Found, String> {
     let body = ask.get(LM_STUDIO_MODELS, List::LmStudio).await?;
@@ -377,12 +400,16 @@ async fn lm_studio(ask: &Ask) -> Result<Found, String> {
         let instance_id = instances
             .first()
             .and_then(|i| id_of(i, "id", ask.limits.max_id));
+        let (tools, thinks, vision) = lm_studio_facts(entry);
         found.keep(LocalModel {
             id,
             kind,
             loaded_contexts,
             max_context: window(entry.get("max_context_length")),
             instance_id,
+            tools,
+            thinks,
+            vision,
         });
     }
     Ok(found)
@@ -395,13 +422,19 @@ async fn ollama(ask: &Ask) -> Result<Found, String> {
     let mut found = ask.found();
     for entry in &entries {
         match id_of(entry, "name", ask.limits.max_id) {
-            Some(id) => found.keep(LocalModel {
-                id,
-                kind: ollama_kind(entry),
-                loaded_contexts: Vec::new(),
-                max_context: None,
-                instance_id: None,
-            }),
+            Some(id) => {
+                let (tools, thinks, vision) = ollama_facts(entry);
+                found.keep(LocalModel {
+                    id,
+                    kind: ollama_kind(entry),
+                    loaded_contexts: Vec::new(),
+                    max_context: None,
+                    instance_id: None,
+                    tools,
+                    thinks,
+                    vision,
+                })
+            }
             None => found.dropped += 1,
         }
     }

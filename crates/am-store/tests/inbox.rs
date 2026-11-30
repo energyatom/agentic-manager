@@ -80,6 +80,8 @@ fn rig() -> Rig {
             origin: "manual".into(),
             steps: vec!["draft".into(), "approve".into(), "publish".into()],
             config_hash: None,
+            accounts_sha256: None,
+            destinations: Vec::new(),
         },
     )
     .unwrap();

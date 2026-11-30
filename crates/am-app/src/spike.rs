@@ -46,7 +46,7 @@ impl LlmProvider for DelayProvider {
         let delay = self.delay;
         Box::pin(async move {
             tokio::select! {
-                _ = cancel.cancelled() => return Ok(ChatOutcome { text: String::new(), tool_calls: vec![], usage: None, stop: StopReason::Cancelled }),
+                _ = cancel.cancelled() => return Ok(ChatOutcome { text: String::new(), tool_calls: vec![], usage: None, stop: StopReason::Cancelled, reasoning_chars: 0 }),
                 _ = tokio::time::sleep(delay) => {}
             }
             let usage = Usage {
@@ -61,6 +61,7 @@ impl LlmProvider for DelayProvider {
                 tool_calls: vec![],
                 usage: Some(usage),
                 stop: StopReason::EndTurn,
+                reasoning_chars: 0,
             })
         })
     }

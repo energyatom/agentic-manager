@@ -133,7 +133,7 @@ pub fn load(path: &Path) -> LoadedAccounts {
 }
 
 /// [`load`] on the file's bytes; `label` names the file in the findings.
-pub(crate) fn load_bytes(label: &str, bytes: &[u8]) -> LoadedAccounts {
+pub fn load_bytes(label: &str, bytes: &[u8]) -> LoadedAccounts {
     let mut rep = Report::new(label);
     let mut accounts = Vec::new();
     match std::str::from_utf8(bytes) {

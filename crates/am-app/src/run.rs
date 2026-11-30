@@ -57,9 +57,18 @@
 //! binary's one tool runs through the engine's shipped ToolGate; every
 //! other tool request is refused by ToolGate in its words.
 //!
-//! The binary's factory ([`unwired_providers`]) wires no provider yet and
-//! refuses every model in words; tests pass am-testkit's `FakeLlm` through
-//! [`RunContext`]. No env var, flag or feature swaps a provider in here.
+//! Story 2.6 (R3; owner Q1, Q2, Q4; DR-092, DR-107, DR-185): each step's
+//! seat resolves to its model or the company default (`company.yaml`
+//! `default_model`), and its notes and warnings are printed as `agentic:
+//! seat <id>: …` lines before the run starts. The binary's factory
+//! ([`crate::providers::wired_providers`]) calls only a reserved local
+//! Account or a keyless loopback Account through am-net, refuses every
+//! other Account in words naming epic 4 story 18 before anything is
+//! written or read, pins the Accounts file's sha256 and journals each
+//! Account's destination; a run calls only the seat's own model (its
+//! fallbacks wait for epic 3 story 8). Tests pass am-testkit's `FakeLlm`
+//! through [`crate::providers::fixed`]. No env var, flag or feature swaps
+//! a provider in here.
 //! Story 3.24: the run's clock is [`RunContext`]'s `clock` port, shared with
 //! the plan (never a copy); the binary gives [`system_clock`], tests pass
 //! am-testkit's `FakeClock`.
@@ -111,11 +120,13 @@ const ORIGIN_MANUAL: &str = "manual";
 /// What a refused `run` did not do.
 const NOT_STARTED: &str = "No run was started";
 
-/// A seat's model to the provider that serves it, or a refusal in words.
-pub type Providers = Arc<dyn Fn(&ModelRef) -> Result<Arc<dyn LlmProvider>, String> + Send + Sync>;
+pub use crate::providers::{
+    NoKeyInRuns, Providers, ProvidersFactory, RunEgress, RunProviders, RunWiring, fixed,
+    wired_providers,
+};
 
 /// What `agentic run` runs with. `main` builds it with the owner's real
-/// terminal, the OS identity adapter, [`unwired_providers`] and
+/// terminal, the OS identity adapter, [`wired_providers`] and
 /// [`system_clock`]; tests pass am-testkit's fakes.
 pub struct RunContext {
     pub places: Places,
@@ -124,22 +135,10 @@ pub struct RunContext {
     pub identity: Arc<dyn ProjectIdentity>,
     /// Asked only whether it is interactive (AD-15); nothing is read.
     pub terminal: Box<dyn Terminal>,
-    pub providers: Providers,
+    pub providers: ProvidersFactory,
     /// The run's clock (story 3.24): the plan holds this one, shared, so
     /// the engine reads the time the context gives.
     pub clock: Arc<dyn Clock>,
-}
-
-/// The provider factory of the `agentic` binary: it wires no provider yet
-/// and refuses every model in words, so the command stops before any run is
-/// created.
-pub fn unwired_providers() -> Providers {
-    Arc::new(|model: &ModelRef| {
-        Err(format!(
-            "no model provider is wired into `agentic run` yet, so it cannot call the model `{}` on the Account `{}`; running a workflow from the command line arrives in a later version",
-            model.model, model.account
-        ))
-    })
 }
 
 /// A gate step's provider (story 3.3): a gate makes no model call, so the
@@ -415,14 +414,23 @@ fn schema_of(
 /// its Account's provider in this Mac's `accounts`), and the run's rate,
 /// timezone and week start come from it too; an unpriced cloud model or a
 /// missing rate gives no plan ([`crate::prices`]).
-pub(crate) fn plan_of(
+///
+/// Story 2.6: each step's seat resolves to its own model or the company
+/// default (Q4); with the binary's providers, a cloud Account is refused
+/// naming 4.18 (Q2) after this Mac's Accounts and `endpoint_of` (rows 20,
+/// 23) and before any price or provider; each provider is built on the
+/// endpoint the step was priced on (DR-185); the run pins `accounts`'
+/// sha256 and journals each Account's destination (DR-092). The seats'
+/// notes and warnings come back with the plan, to print before the run.
+pub(crate) async fn plan_of(
     snapshot: &ConfigSnapshot,
-    accounts: &am_config::user_accounts::LoadedAccounts,
+    accounts: &PinnedAccounts,
+    places: &Places,
     workflow: &str,
-    providers: &Providers,
+    providers: &RunProviders,
     clock: Arc<dyn Clock>,
     not_done: &str,
-) -> Result<RunPlan, String> {
+) -> Result<Planned, String> {
     let Some(wf) = snapshot.workflows().get(workflow) else {
         let known: Vec<&str> = snapshot.workflows().keys().map(String::as_str).collect();
         let known = if known.is_empty() {
@@ -459,6 +467,12 @@ pub(crate) fn plan_of(
     let mut steps = Vec::new();
     // Story 3.7: a seat whose calls cost money, for the rate's check.
     let mut cloud_seat = None;
+    // Story 2.6: resolution's facts, with no discovery (Q6(a)).
+    let facts = crate::routing::facts(snapshot, &accounts.loaded, None);
+    let mut notes: Vec<(String, String)> = Vec::new();
+    let mut noted = std::collections::BTreeSet::new();
+    let mut destinations: std::collections::BTreeMap<String, am_store::RunDestination> =
+        std::collections::BTreeMap::new();
     for step in &wf.steps {
         let Some(seat_id) = step.seat.as_deref() else {
             return Err(format!(
@@ -520,17 +534,59 @@ pub(crate) fn plan_of(
             });
             continue;
         }
-        let Some(model) = &seat.model else {
+        // Story 2.6: the seat's own model, or the company default (Q4).
+        let route = am_domain::routing::resolve_seat(&crate::routing::seat_input(seat), &facts);
+        let Some(model) = route.model.as_ref().map(|m| ModelRef {
+            account: m.account.clone(),
+            model: m.model.clone(),
+        }) else {
             return Err(format!(
                 "step `{}` of the workflow `{workflow}` runs on the seat `{seat_id}`, which has no model; set `model:` (its `account` and `model`) in seats/{seat_id}.md. {not_done}",
                 step.id
             ));
         };
-        let price = crate::prices::step_price(snapshot, accounts, seat_id, model, not_done)?;
+        // The seat's notes: the binary's runs only (the tests' fixed
+        // providers are planned as before).
+        if matches!(providers, RunProviders::Wired(_)) && noted.insert(seat_id.to_string()) {
+            for words in route.notes.iter().chain(route.warnings.iter()) {
+                notes.push((seat_id.to_string(), words.clone()));
+            }
+            if let Some(words) = fallback_note(&seat.name, &route.fallback, &facts) {
+                notes.push((seat_id.to_string(), words));
+            }
+        }
+        // Rows 20 and 23 first: this Mac's Accounts and `endpoint_of`.
+        let place = crate::prices::locality(&accounts.loaded, seat_id, &model, not_done)?;
+        // Q2: no cloud Account before 4.18, before any price, provider,
+        // Keychain read or request.
+        if matches!(providers, RunProviders::Wired(_))
+            && !crate::providers::callable_before_4_18(&place)
+        {
+            return Err(crate::providers::cloud_refusal(&step.id, &model, not_done));
+        }
+        let price = crate::prices::price_at(snapshot, &place, seat_id, &model, not_done)?;
         if !price.local && cloud_seat.is_none() {
             cloud_seat = Some(seat_id.to_string());
         }
-        let provider = providers(model).map_err(|why| format!("{why}. {not_done}"))?;
+        let provider = match providers {
+            RunProviders::Fixed(providers) => {
+                providers(&model).map_err(|why| format!("{why}. {not_done}"))?
+            }
+            RunProviders::Wired(client) => {
+                let (provider, destination) = crate::providers::wired_step(
+                    client,
+                    places,
+                    seat_id,
+                    &model,
+                    &place,
+                    accounts.sha256.as_deref(),
+                    not_done,
+                )
+                .await?;
+                destinations.insert(destination.account_id.clone(), destination);
+                provider
+            }
+        };
         let output_schema = schema_of(snapshot, step, workflow, not_done)?;
         let hand_off = match &step.loop_back {
             Some(l) => HandOff::LoopBack {
@@ -568,14 +624,74 @@ pub(crate) fn plan_of(
     // Owner Q1: am-tools' `table_write`; only a step whose seat is granted
     // it and that declares a table is offered it (the engine's ToolGate).
     let row_tool: Arc<dyn RowTool> = Arc::new(TableWrite::new());
-    Ok(RunPlan {
-        workflow: workflow.to_string(),
-        config_hash: snapshot.hash().to_string(),
-        steps,
-        clock,
-        row_tool: Some(row_tool),
-        money,
+    // DR-092: the binary's run pins this Mac's Accounts file and journals
+    // each Account it may call; the tests' fixed providers pin nothing.
+    let (accounts_sha256, destinations) = match providers {
+        RunProviders::Wired(_) => (
+            accounts.sha256.clone(),
+            destinations.into_values().collect(),
+        ),
+        RunProviders::Fixed(_) => (None, Vec::new()),
+    };
+    Ok(Planned {
+        plan: RunPlan {
+            workflow: workflow.to_string(),
+            config_hash: snapshot.hash().to_string(),
+            steps,
+            clock,
+            row_tool: Some(row_tool),
+            money,
+            accounts_sha256,
+            destinations,
+        },
+        notes,
     })
+}
+
+/// This Mac's Accounts as a run read them, and the sha256 of the bytes
+/// (story 2.6, DR-092: the run's pin; `None` with no file).
+pub(crate) struct PinnedAccounts {
+    pub(crate) loaded: am_config::user_accounts::LoadedAccounts,
+    pub(crate) sha256: Option<String>,
+}
+
+impl PinnedAccounts {
+    /// Reads this Mac's Accounts file once.
+    pub(crate) fn read(places: &Places) -> PinnedAccounts {
+        let (loaded, sha256) = crate::prices::this_macs_accounts(places);
+        PinnedAccounts { loaded, sha256 }
+    }
+}
+
+/// A plan with the notes its seats give (story 2.6): `(seat id, words)`.
+pub(crate) struct Planned {
+    pub(crate) plan: RunPlan,
+    pub(crate) notes: Vec<(String, String)>,
+}
+
+/// Owner Q1(a): a run calls only the seat's own model until epic 3 story 8
+/// wires the fallback chain into the engine.
+fn fallback_note(
+    name: &str,
+    fallback: &[am_domain::routing::ModelChoice],
+    facts: &am_domain::routing::RouteFacts,
+) -> Option<String> {
+    if fallback.is_empty() {
+        return None;
+    }
+    let shown: Vec<String> = fallback
+        .iter()
+        .map(|c| am_domain::routing::display(c, facts))
+        .collect();
+    let (noun, verb) = if shown.len() == 1 {
+        ("fallback", "is")
+    } else {
+        ("fallbacks", "are")
+    };
+    Some(format!(
+        "{name}'s {noun} ({}) {verb} not used by `agentic run` until epic 3 story 8; only its own model is called",
+        shown.join(", ")
+    ))
 }
 
 /// The table `step` declares (story 3.6, AD-21): its id, its owning team and
@@ -724,15 +840,26 @@ async fn start(
     // The owner's files may have changed since check 3 (the open can wait
     // on a migration): what the pinned snapshot holds decides.
     no_pinned_owner_child(&snapshot)?;
-    let accounts = crate::prices::this_macs_accounts(&ctx.places);
-    let plan = plan_of(
+    let accounts = PinnedAccounts::read(&ctx.places);
+    let wiring = RunWiring {
+        places: ctx.places.clone(),
+        root: root.clone(),
+        writer: opened.store.writer(),
+    };
+    let providers = (ctx.providers)(&wiring).map_err(|e| format!("{e}. {NOT_STARTED}"))?;
+    let Planned { plan, notes } = plan_of(
         &snapshot,
         &accounts,
+        &ctx.places,
         workflow,
-        &ctx.providers,
+        &providers,
         ctx.clock.clone(),
         NOT_STARTED,
-    )?;
+    )
+    .await?;
+    for (seat, words) in &notes {
+        let _ = writeln!(out, "agentic: seat {seat}: {words}");
+    }
     run_plan(
         &opened.store,
         owner(),
@@ -1167,8 +1294,8 @@ mod tests {
     /// `plan_of`'s own; `agentic run` and `agentic gate`'s continue both
     /// build their plan here. The binary's clock
     /// ([`crate::cli::system_clock`]) reads the system time.
-    #[test]
-    fn plan_of_runs_on_the_contexts_clock() {
+    #[tokio::test]
+    async fn plan_of_runs_on_the_contexts_clock() {
         // am-app/src never names the test kit (xtask's release guard), so
         // the fixture path and a settable clock are spelled out here.
         struct SetClock(std::sync::Mutex<jiff::Timestamp>);
@@ -1194,16 +1321,24 @@ mod tests {
 
         // Story 3.7: the fixture's seat is on a reserved local Account, so
         // no Account of this Mac is read.
-        let accounts = am_config::user_accounts::LoadedAccounts::default();
+        let accounts = PinnedAccounts {
+            loaded: am_config::user_accounts::LoadedAccounts::default(),
+            sha256: None,
+        };
+        let home = Path::new("/nonexistent-home");
+        let places = Places::under(&home.join("Library/Application Support"), home);
         let plan = plan_of(
             &snapshot,
             &accounts,
+            &places,
             "hello",
-            &providers,
+            &RunProviders::Fixed(providers),
             clock.clone(),
             NOT_STARTED,
         )
-        .unwrap();
+        .await
+        .unwrap()
+        .plan;
 
         let at = |t: &str| t.parse::<jiff::Timestamp>().unwrap();
         assert_eq!(plan.clock.now(), at("2026-11-25T09:00:00Z"));

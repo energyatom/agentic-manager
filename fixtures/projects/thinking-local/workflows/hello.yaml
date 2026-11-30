@@ -1,0 +1,8 @@
+schema_version: 2
+name: Hello
+team: core
+description: One step on the local thinking model.
+steps:
+  - id: only
+    seat: alpha
+    instruction: Count from one to three in words, one word per line, and nothing else.

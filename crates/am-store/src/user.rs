@@ -31,6 +31,13 @@
 //!   cleared. [`UserReader::is_recovered`] reads it; a store created
 //!   normally, a store made before 0002 and a missing store read as not
 //!   marked. Setting it is audited `store.marked_recovered`.
+//! - **The audit indexes** (story 2.6, user migration 0003; DR-086, owner
+//!   Q5(a)): `audit_log (target, action, seq)` and `audit_log (action,
+//!   seq)`. On a v3 store an Account's confirmation records are one indexed
+//!   statement ([`CONFIG_NOTES_SQL`]); a reader of a v2 store keeps story
+//!   12's scan with the same answers. The step runs at the next
+//!   [`UserStore::locked`], after AD-7's pre-migration copy, and is
+//!   one-way: an older binary refuses a v3 store.
 
 use std::collections::BTreeMap;
 use std::fs::{File, TryLockError};
@@ -53,7 +60,26 @@ use crate::{Reader, StoreError, WriteCommand, fsx, new_id, now_ts};
 const USER_MIGRATIONS: &[&str] = &[
     include_str!("../migrations/user/0001_user.sql"),
     include_str!("../migrations/user/0002_user_marks.sql"),
+    include_str!("../migrations/user/0003_audit_indexes.sql"),
 ];
+
+/// The confirmation-record statement on a v3 store (story 2.6, DR-086).
+#[doc(hidden)]
+pub use crate::audit::CONFIG_NOTES_SQL;
+
+/// The first user schema version with the audit indexes (user 0003).
+const INDEXED_FROM: i64 = 3;
+
+/// [`Reader::config_note_args`] on a user store: one indexed statement on a
+/// store with the 0003 indexes, story 12's scan on an older one (a reader
+/// never migrates).
+fn config_notes(db: &Reader, action: &str, target: &str) -> Result<Vec<ConfigNote>, StoreError> {
+    if migrations::user_version(&db.conn)? >= INDEXED_FROM {
+        db.config_note_args_indexed(action, target)
+    } else {
+        db.config_note_args(action, target)
+    }
+}
 
 /// The user store's `application_id`: never a project store's.
 pub const USER_APPLICATION_ID: i32 = 0x414D_5553;
@@ -456,7 +482,7 @@ impl UserStore {
         action: &str,
         target: &str,
     ) -> Result<Vec<ConfigNote>, StoreError> {
-        self.with(|db| db.config_note_args(action, target))
+        self.with(|db| config_notes(db, action, target))
     }
 }
 
@@ -650,6 +676,20 @@ impl UserReader {
     /// The notes of `action` on `target` that committed config intents
     /// wrote, oldest first (see [`Reader::config_note_args`]).
     pub fn config_note_args(
+        &self,
+        action: &str,
+        target: &str,
+    ) -> Result<Vec<ConfigNote>, StoreError> {
+        match &self.db {
+            Some(db) => config_notes(db, action, target),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Story 12's scan, kept for a v2 store and for the differential test
+    /// against the indexed read (story 2.6).
+    #[doc(hidden)]
+    pub fn config_note_args_by_scan(
         &self,
         action: &str,
         target: &str,
