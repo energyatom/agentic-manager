@@ -127,6 +127,12 @@ pub struct ModelCapability {
     pub reads_images: Option<bool>,
     pub reads_office: Option<bool>,
     pub reads_audio: Option<bool>,
+    /// The request key that carries the output limit for this model
+    /// (ticket 11). Not privilege-widening (AD-15; for story 4.17's
+    /// exhaustive match): it names a request key for a model the config
+    /// already lets the seat call, adding no host, tool, spend ceiling or
+    /// file access.
+    pub output_limit_field: Option<am_domain::OutputLimitField>,
 }
 
 /// `tools.yaml`: built-in tool settings, search and MCP servers. (Its

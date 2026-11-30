@@ -65,6 +65,16 @@ accounts:
 A seat's `model` and `fallback` name model Accounts; `tools.yaml`
 `search.provider` is `builtin` or a search Account.
 
+## Model facts: `models/capabilities.yaml` (ticket 11)
+
+One entry per `provider` and `model`; every field but those two is optional.
+`templates/capabilities.yaml` ships the defaults; a project entry overrides
+the shipped one field by field.
+
+| Field | Meaning |
+|---|---|
+| `output_limit_field` | `max_tokens` (default) or `max_completion_tokens`: the request key that carries the output limit. An `openai` Account's adapter retries once with the other key on an HTTP 400 naming the key it sent. Not privilege-widening (AD-15) |
+
 ## Prices and rates: `models/prices.yaml` (story 3.7)
 
 ```yaml

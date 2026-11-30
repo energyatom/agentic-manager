@@ -133,6 +133,40 @@ impl ModelCapabilities {
     }
 }
 
+/// The request-body key that carries a call's output limit. Newer OpenAI
+/// models refuse `max_tokens` and want `max_completion_tokens` (ticket 11).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OutputLimitField {
+    #[default]
+    MaxTokens,
+    MaxCompletionTokens,
+}
+
+impl OutputLimitField {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OutputLimitField::MaxTokens => "max_tokens",
+            OutputLimitField::MaxCompletionTokens => "max_completion_tokens",
+        }
+    }
+
+    /// The other key.
+    pub fn other(self) -> Self {
+        match self {
+            OutputLimitField::MaxTokens => OutputLimitField::MaxCompletionTokens,
+            OutputLimitField::MaxCompletionTokens => OutputLimitField::MaxTokens,
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "max_tokens" => Some(OutputLimitField::MaxTokens),
+            "max_completion_tokens" => Some(OutputLimitField::MaxCompletionTokens),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEvent {
     TextDelta(String),

@@ -580,6 +580,7 @@ pub(crate) async fn plan_of(
                     &model,
                     &place,
                     accounts.sha256.as_deref(),
+                    snapshot.capabilities(),
                     not_done,
                 )
                 .await?;

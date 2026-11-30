@@ -210,6 +210,23 @@ pub fn parse_prices(text: &str) -> (Prices, Vec<Finding>) {
     (prices, rep.findings)
 }
 
+/// Reads one `models/capabilities.yaml` text on its own (ticket 11): the
+/// capabilities and the findings, named `models/capabilities.yaml`.
+pub fn parse_capabilities(text: &str) -> (Capabilities, Vec<Finding>) {
+    let mut rep = Report::new("models/capabilities.yaml");
+    let caps = match kinds::yaml(&mut rep, text, 0) {
+        Some(node) => kinds::capabilities(&mut rep, &node),
+        None => Capabilities::default(),
+    };
+    (caps, rep.findings)
+}
+
+/// The shipped `templates/capabilities.yaml` (output-limit facts), compiled
+/// in; a project's `models/capabilities.yaml` overrides it field by field.
+pub fn shipped_capabilities() -> Capabilities {
+    parse_capabilities(include_str!("../../../templates/capabilities.yaml")).0
+}
+
 /// Reads and checks the project at `root` (no reference-file check).
 pub fn load(root: &Path) -> Result<Loaded, LoadError> {
     load_in(root, LoadOptions::default())
