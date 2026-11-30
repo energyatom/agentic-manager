@@ -346,3 +346,28 @@ async fn a_think_tag_with_nothing_after_it_fails_the_run_in_words() {
     );
     assert!(!said.contains("</think>"), "{said}");
 }
+
+/// Run 6 of the owner's live reruns (a second, stray `</think>` after the
+/// answer): the step's output is the answer only, no tag at rest, the
+/// call's 223 output tokens settle as output.
+#[tokio::test]
+async fn a_second_stray_think_tag_is_kept_out_of_the_step_output() {
+    let env = env();
+    let root = env.project("twice");
+    let fake = FakeEgress::new();
+    fake.replay(OLLAMA_CHAT, "ollama/chat_thinking_tag_leak_twice.sse");
+    let ran = env.run(&root, "hello", fake.clone()).await;
+    assert_eq!(ran.code, 0, "out: {}\nerr: {}", ran.out, ran.err);
+    let reader = Reader::open(&env.layout(&root).state_db()).unwrap();
+    let runs = reader.runs().unwrap();
+    let steps = reader.steps(&runs[0].id).unwrap();
+    assert_eq!(steps[0].output.as_deref(), Some("One\nTwo\nThree"));
+    let calls = reader.calls_for_run(&runs[0].id).unwrap();
+    assert_eq!(
+        (calls[0].input_tokens, calls[0].output_tokens),
+        (Some(27), Some(223))
+    );
+    drop(reader);
+    assert!(holding(env.dir.path(), "think>").is_empty());
+    assert!(!ran.out.contains("think>") && !ran.err.contains("think>"));
+}

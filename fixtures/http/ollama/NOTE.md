@@ -83,3 +83,13 @@ Ollama leaked: 788 characters of `reasoning`, then `content`
 `one\ntwo\nthree`, `finish_reason: stop`, usage 27 prompt and 235
 completion tokens. Trimmed as the files above (id renamed
 `chatcmpl-fixture-ollama-thinking-tag-leak`).
+
+`chat_thinking_tag_leak_twice.sse` (story 2.6 review, 2026-12-01): run 6
+of the owner's ten live `accounts test --show-thinking` reruns, in which
+qwen3.5:4b sent a second, stray `</think>` after its answer. The raw
+stream was not kept, so the file is rebuilt from that run's printed
+output: the `reasoning` is its stderr thinking (692 characters; the run counted 706 with the
+leaked 13, one whitespace character is lost in the printout; split into
+words), then `content` `One\nTwo\nThree`, `</think>`, a blank line, the
+answer `One\nTwo\nThree\n` and a second `</think>`; `finish_reason: stop`,
+usage 27 prompt and 223 completion tokens as printed.

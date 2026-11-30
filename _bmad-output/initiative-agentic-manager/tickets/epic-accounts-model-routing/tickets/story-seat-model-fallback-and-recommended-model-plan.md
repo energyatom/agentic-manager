@@ -944,3 +944,12 @@ Owner decision (2026-12-01): fix in 2.6 before the merge, tests first. Only when
 - Fix: `openai_compat.rs` holds content after reasoning until the first `</think>` or the end of the stream; `accounts.rs` `after_reply` refuses an all-thinking reply in words (the engine's existing "thought … and gave no answer" covers runs). All 22 thinking tests pass. A side effect: a thinking model's answer reaches the event sink when the tag arrives or at the end of the stream, not word by word.
 - Review (Opus, one pass): no blocker. Accepted as is: a thinking model's answer no longer streams word by word (the owner's "kept out of the answer" needs the hold); held text at a `length` stop or a cancel becomes text, but those turns already fail the run; content before any reasoning streams before a later tag (rare). Fixed: a doubled `//!` in the module docs.
 - `just check`: 1,963 passed, 8 skipped.
+
+### Ten live reruns and later-tag cleanup (manager, 2026-12-01)
+
+Ten live reruns each of steps 1 and 2 on the first fix: 19 of 20 clean; step 2 run 6 ended its answer with a second, stray `</think>`, which the first-tag-only rule left in. Owner decision (2026-12-01): for thinking-enabled replies in the OpenAI-compatible (and so Ollama) adapter, also remove any further stray `</think>` and treat any `<think>…</think>` block in the answer as thinking; removed text still counts as output tokens; an empty answer after cleaning fails in words.
+
+- Fixture: `fixtures/http/ollama/chat_thinking_tag_leak_twice.sse`, rebuilt from run 6's printed output (its raw stream was not kept; see the fixture note).
+- Red run: 5 new or changed tests failed before the src change (run 6 in the adapter, `accounts test` and a run; the `<think>` block case; the split-tag test, now expecting later tags removed).
+- Fix: once reasoning is seen, content is held to the end of the stream and cleaned (`split_thinking`). All 28 thinking tests pass.
+- Review (Opus): no blocker. Fixed tests first (`think_tags_are_read_in_order`, red before the change): the tags are read left to right, so only a `</think>` before any `<think>` marks leaked thinking (a stray tag after a block no longer swallows the answer), thinking keeps its order, and an unclosed `<think>` runs to the end as thinking; the start is trimmed only when the held text starts the reply. Accepted: the run-6 fixture is rebuilt from printed output (its count is the adapter's own, 705 against the live 706).

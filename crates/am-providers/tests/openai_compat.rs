@@ -774,10 +774,10 @@ async fn a_leaked_think_tag_splits_thinking_from_the_answer() {
     );
 }
 
-/// The tag split across two deltas is still found; only the first tag
-/// splits, so a later one stays in the answer.
+/// The tag split across two deltas is still found; a later stray
+/// `</think>` is removed from the answer too (owner, 2026-12-01).
 #[tokio::test]
-async fn a_think_tag_split_across_deltas_is_found_and_only_the_first_splits() {
+async fn a_think_tag_split_across_deltas_is_found_and_later_tags_are_removed() {
     let (outcome, events) = play_deltas(&[
         r#"{"role":"assistant","reasoning":"plan"}"#,
         r#"{"content":"draft</thi"}"#,
@@ -785,8 +785,8 @@ async fn a_think_tag_split_across_deltas_is_found_and_only_the_first_splits() {
         r#"{"content":"a</think>b"}"#,
     ])
     .await;
-    assert_eq!(outcome.text, "final a</think>b");
-    assert_eq!(text_deltas(&events).concat(), "final a</think>b");
+    assert_eq!(outcome.text, "final ab");
+    assert_eq!(text_deltas(&events).concat(), "final ab");
     assert_eq!(reasoning_deltas(&events).concat(), "plandraft");
     assert_eq!(outcome.reasoning_chars, 9);
 }
@@ -840,4 +840,115 @@ async fn thinking_without_a_tag_keeps_the_whole_answer() {
     assert_eq!(outcome.text, "one\ntwo");
     assert_eq!(text_deltas(&events).concat(), "one\ntwo");
     assert_eq!(outcome.reasoning_chars, 4);
+}
+
+/// Run 6 of the owner's live reruns (2026-12-01,
+/// `ollama/chat_thinking_tag_leak_twice.sse`): leaked thinking, `</think>`,
+/// the answer, then a second, stray `</think>`. The answer is the three
+/// words only; no tag reaches an event; the leaked 13 characters are
+/// thinking (692 + 13); the usage is the server's.
+#[tokio::test]
+async fn a_second_stray_think_tag_is_removed_from_the_answer() {
+    let (outcome, events, _) = play(LOOPBACK, "ollama/chat_thinking_tag_leak_twice.sse").await;
+    assert_eq!(outcome.text, "One\nTwo\nThree");
+    assert_eq!(text_deltas(&events).concat(), "One\nTwo\nThree");
+    assert!(!format!("{events:?}").contains("think>"), "{events:?}");
+    assert_eq!(outcome.reasoning_chars, 705);
+    assert_eq!(
+        outcome.usage,
+        Some(Usage {
+            input_tokens: 27,
+            output_tokens: 223
+        })
+    );
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+}
+
+/// A `<think>…</think>` block inside a thinking-enabled answer is thinking,
+/// whether or not a leaked `</think>` came first.
+#[tokio::test]
+async fn a_think_block_inside_the_answer_is_thinking() {
+    let (outcome, events) = play_deltas(&[
+        r#"{"role":"assistant","reasoning":"plan"}"#,
+        r#"{"content":"a <thi"}"#,
+        r#"{"content":"nk>hidden</think>b"}"#,
+    ])
+    .await;
+    assert_eq!(outcome.text, "a b");
+    assert_eq!(text_deltas(&events).concat(), "a b");
+    assert_eq!(reasoning_deltas(&events).concat(), "planhidden");
+    assert_eq!(outcome.reasoning_chars, 10);
+
+    let (outcome, events) = play_deltas(&[
+        r#"{"role":"assistant","reasoning":"plan"}"#,
+        r#"{"content":"lead</think>ans<think>y</think>end</think>"}"#,
+    ])
+    .await;
+    assert_eq!(outcome.text, "ansend");
+    assert_eq!(reasoning_deltas(&events).concat(), "planleady");
+    assert_eq!(outcome.reasoning_chars, 9);
+    assert!(!format!("{events:?}").contains("think>"), "{events:?}");
+}
+
+/// Thinking off: `<think>` blocks and tags are the model's text, unchanged.
+#[tokio::test]
+async fn without_thinking_think_blocks_are_left_in_the_answer() {
+    let (outcome, _) =
+        play_deltas(&[r#"{"role":"assistant","content":"a<think>b</think>c</think>"}"#]).await;
+    assert_eq!(outcome.text, "a<think>b</think>c</think>");
+    assert_eq!(outcome.reasoning_chars, 0);
+}
+
+/// Nothing left once blocks and tags are cleaned: no answer text (the
+/// engine and `accounts test` then fail in words); usage untouched.
+#[tokio::test]
+async fn an_answer_that_is_only_think_blocks_and_tags_is_empty() {
+    let (outcome, events) = play_deltas(&[
+        r#"{"role":"assistant","reasoning":"plan"}"#,
+        r#"{"content":"<think>x</think>\n</think>\n"}"#,
+    ])
+    .await;
+    assert_eq!(outcome.text, "");
+    assert!(text_deltas(&events).concat().is_empty(), "{events:?}");
+    assert_eq!(outcome.reasoning_chars, 5);
+    assert_eq!(
+        outcome.usage,
+        Some(Usage {
+            input_tokens: 5,
+            output_tokens: 9
+        })
+    );
+}
+
+/// Review of the cleanup (2026-12-01): tags are read left to right. Only a
+/// `</think>` before any `<think>` marks leaked thinking, so a stray tag
+/// after a block never swallows the answer; thinking keeps its order; an
+/// unclosed `<think>` runs to the end of the reply as thinking.
+#[tokio::test]
+async fn think_tags_are_read_in_order() {
+    let (outcome, events) = play_deltas(&[
+        r#"{"role":"assistant","reasoning":"plan"}"#,
+        r#"{"content":"Answer <think>n</think> more</think>"}"#,
+    ])
+    .await;
+    assert_eq!(outcome.text, "Answer  more");
+    assert_eq!(reasoning_deltas(&events).concat(), "plann");
+
+    let (outcome, events) = play_deltas(&[
+        r#"{"role":"assistant","reasoning":"plan"}"#,
+        r#"{"content":"lead</think>x<think>y</think>z"}"#,
+    ])
+    .await;
+    assert_eq!(outcome.text, "xz");
+    assert_eq!(reasoning_deltas(&events).concat(), "planleady");
+
+    let (outcome, events) = play_deltas(&[
+        r#"{"role":"assistant","reasoning":"plan"}"#,
+        r#"{"content":"ok <think>half"}"#,
+    ])
+    .await;
+    assert_eq!(outcome.text, "ok");
+    assert_eq!(reasoning_deltas(&events).concat(), "planhalf");
+    assert_eq!(outcome.reasoning_chars, 8);
+    assert!(!format!("{events:?}").contains("think>"), "{events:?}");
 }

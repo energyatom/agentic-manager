@@ -1875,3 +1875,43 @@ async fn test_of_a_think_tag_with_nothing_after_it_fails_in_words() {
     );
     assert!(!ran.all().contains("draft"), "{}", ran.all());
 }
+
+/// Run 6 of the owner's live reruns: `test --show-thinking` prints the
+/// answer only, with no tag; the leaked text is on stderr as thinking.
+#[tokio::test]
+async fn test_of_a_second_stray_think_tag_shows_only_the_answer() {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    let wire = LocalWire::new();
+    wire.on(
+        OLL_CHAT,
+        Answer::sse("ollama/chat_thinking_tag_leak_twice.sse"),
+    );
+    let ran = on_wire(
+        &home,
+        &keychain,
+        &wire,
+        &[
+            "test",
+            "local-ollama",
+            "--model",
+            "qwen3.5:4b",
+            "--show-thinking",
+        ],
+    )
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert_eq!(
+        reply_lines(&ran.out),
+        ["One", "Two", "Three"],
+        "{}",
+        ran.out
+    );
+    assert!(!ran.all().contains("think>"), "{}", ran.all());
+    assert!(
+        ran.out
+            .contains("agentic: the model thought first (705 characters)"),
+        "{}",
+        ran.out
+    );
+}

@@ -8,16 +8,20 @@
 //!   2.6, DR-221): it reaches only `StreamEvent::ReasoningDelta`, never a
 //!   text delta, a tool call or the answer, and the outcome carries only its
 //!   length (`reasoning_chars`);
-//! - a leaked `</think>` (story 2.6 live review, owner 2026-12-01): Ollama
-//!   sometimes sends the end of a model's thinking, a literal `</think>`
-//!   and then the answer, all as `content`. Once the stream has carried
-//!   reasoning (thinking is on), its content is held back until the first
-//!   `</think>` arrives or the stream ends: the text before that first tag
-//!   is thinking (a `ReasoningDelta`, counted in `reasoning_chars`), the
-//!   tag is dropped, and the answer is what follows, its leading blank
-//!   lines dropped. With no tag the held content is the answer, unchanged;
-//!   without reasoning, a `</think>` is the model's text and is left as it
-//!   is. The usage is untouched, so the leaked text counts as output;
+//! - leaked thinking tags (story 2.6 live review, owner 2026-12-01):
+//!   Ollama sometimes sends the end of a model's thinking, a literal
+//!   `</think>`, the answer and even a second `</think>`, all as
+//!   `content`. Once the stream has carried reasoning (thinking is on), its
+//!   content is held back to the end of the stream and its tags read left
+//!   to right: a `</think>` before any `<think>` ends leaked thinking (the
+//!   text before it is thinking); each `<think>…</think>` block is
+//!   thinking (an unclosed `<think>` runs to the end); every other
+//!   `</think>` is dropped; a cleaned answer loses its blank space at the
+//!   ends. The
+//!   thinking found is a `ReasoningDelta`, counted in `reasoning_chars`.
+//!   With no tag the held content is the answer, unchanged; without
+//!   reasoning, tags are the model's text and are left as they are. The
+//!   usage is untouched, so the removed text counts as output;
 //! - `finish_reason: content_filter` is a model refusal
 //!   (`StopReason::Refusal`);
 //! - usage is the server's own count: a thinking model's
@@ -265,46 +269,80 @@ struct StreamState {
     finish: Option<String>,
     /// The reasoning's length in characters; the text itself is never kept.
     reasoning_chars: u64,
-    /// Content held back after reasoning, until the first `</think>` or
-    /// the end of the stream.
+    /// Content held back after reasoning, to the end of the stream.
     held: String,
-    /// The first `</think>` after reasoning has been seen.
-    past_tag: bool,
 }
 
-/// The tag that ends a thinking model's thinking, when a server leaks it
-/// into the content.
+/// The tags that open and close a thinking model's thinking, when a
+/// server leaks them into the content.
+const THINK_START: &str = "<think>";
 const THINK_END: &str = "</think>";
 
-/// One piece of `content`: the answer, or, once reasoning was seen and
-/// until the first `</think>`, held back (module docs).
+/// One piece of `content`: the answer, or, once reasoning was seen, held
+/// back to the end of the stream (module docs).
 fn on_content(st: &mut StreamState, sink: &Arc<dyn EventSink>, t: &str) {
-    let answer = if st.past_tag || st.reasoning_chars == 0 {
-        t.to_string()
+    if st.reasoning_chars == 0 && st.held.is_empty() {
+        st.text.push_str(t);
+        sink.on_event(StreamEvent::TextDelta(t.to_string()));
     } else {
         st.held.push_str(t);
-        let Some(at) = st.held.find(THINK_END) else {
-            return;
-        };
-        let held = std::mem::take(&mut st.held);
-        st.past_tag = true;
-        let thought = &held[..at];
-        if !thought.is_empty() {
-            st.reasoning_chars += thought.chars().count() as u64;
-            sink.on_event(StreamEvent::ReasoningDelta(thought.to_string()));
+    }
+}
+
+/// Held content after reasoning, as (thinking, answer), its tags read
+/// left to right: a `</think>` before any `<think>` ends leaked thinking
+/// (the text before it is thinking); a `<think>…</think>` block is
+/// thinking, an unclosed `<think>` to the end; every other `</think>` is
+/// dropped. A cleaned answer is trimmed at the end, and at the start when
+/// it starts the reply (`at_start`). With no tag, the content unchanged.
+fn split_thinking(held: &str, at_start: bool) -> (String, String) {
+    let mut thought = String::new();
+    let mut answer = String::new();
+    let mut s = held;
+    let mut first_tag = true;
+    loop {
+        let open = s.find(THINK_START);
+        let close = s.find(THINK_END);
+        match (open, close) {
+            (Some(o), c) if c.is_none_or(|c| o < c) => {
+                answer.push_str(&s[..o]);
+                let inner = &s[o + THINK_START.len()..];
+                match inner.find(THINK_END) {
+                    Some(e) => {
+                        thought.push_str(&inner[..e]);
+                        s = &inner[e + THINK_END.len()..];
+                    }
+                    None => {
+                        thought.push_str(inner);
+                        s = "";
+                    }
+                }
+            }
+            (_, Some(c)) => {
+                if first_tag {
+                    thought.push_str(&s[..c]);
+                } else {
+                    answer.push_str(&s[..c]);
+                }
+                s = &s[c + THINK_END.len()..];
+            }
+            _ => {
+                answer.push_str(s);
+                break;
+            }
         }
-        held[at + THINK_END.len()..].to_string()
-    };
-    // After the tag, the answer starts at its first visible character.
-    let answer = if st.past_tag && st.text.is_empty() {
+        first_tag = false;
+    }
+    if answer == held {
+        return (thought, answer);
+    }
+    let answer = answer.trim_end();
+    let answer = if at_start {
         answer.trim_start()
     } else {
-        answer.as_str()
+        answer
     };
-    if !answer.is_empty() {
-        st.text.push_str(answer);
-        sink.on_event(StreamEvent::TextDelta(answer.to_string()));
-    }
+    (thought, answer.to_string())
 }
 
 impl StreamState {
@@ -516,11 +554,18 @@ impl LlmProvider for OpenAiCompatProvider {
 }
 
 fn finish(mut st: StreamState, sink: &Arc<dyn EventSink>, cancelled: bool) -> ChatOutcome {
-    // Content held back after reasoning with no `</think>`: the answer.
+    // Content held back after reasoning: its thinking apart, then the
+    // answer.
     if !st.held.is_empty() {
-        let held = std::mem::take(&mut st.held);
-        st.text.push_str(&held);
-        sink.on_event(StreamEvent::TextDelta(held));
+        let (thought, answer) = split_thinking(&std::mem::take(&mut st.held), st.text.is_empty());
+        if !thought.is_empty() {
+            st.reasoning_chars += thought.chars().count() as u64;
+            sink.on_event(StreamEvent::ReasoningDelta(thought));
+        }
+        if !answer.is_empty() {
+            st.text.push_str(&answer);
+            sink.on_event(StreamEvent::TextDelta(answer));
+        }
     }
     // A cancelled stream gives no tool call, to the sink or in the outcome:
     // the server had not finished them.
