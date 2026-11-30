@@ -521,6 +521,8 @@ fn rig() -> Rig {
                 origin: "manual".into(),
                 steps: vec!["a".into(), "b".into(), "c".into()],
                 config_hash: Some(HASH.into()),
+                accounts_sha256: None,
+                destinations: Vec::new(),
             },
         )
         .unwrap();

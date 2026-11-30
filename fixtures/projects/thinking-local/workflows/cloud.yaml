@@ -1,0 +1,8 @@
+schema_version: 2
+name: Cloud
+team: core
+description: One step on a cloud Account, which agentic run refuses until epic 4 story 18.
+steps:
+  - id: only
+    seat: beta
+    instruction: Count from one to three in words, one word per line, and nothing else.

@@ -335,7 +335,7 @@ impl Env {
             places: self.places.clone(),
             identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
             terminal: Box::new(FakeTerminal::new()),
-            providers: local(llm),
+            providers: am_app::cli::fixed(local(llm)),
             clock: am_testkit::FakeClock::at("2026-11-25T09:00:00Z"),
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -366,7 +366,7 @@ impl Env {
             places: self.places.clone(),
             identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
             terminal: Box::new(term.clone()),
-            providers,
+            providers: am_app::cli::fixed(providers),
             clock: am_testkit::FakeClock::at("2026-11-25T09:00:00Z"),
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -430,6 +430,8 @@ fn tainted_waiting(env: &Env, root: &Path, output: &str) -> (String, String) {
             origin: "manual".into(),
             steps: vec!["draft".into(), "approve".into(), "publish".into()],
             config_hash: Some(snapshot_hash(root)),
+            accounts_sha256: None,
+            destinations: Vec::new(),
         },
     )
     .unwrap();
@@ -532,6 +534,8 @@ fn question_waiting(env: &Env, root: &Path) -> (String, String) {
             origin: "manual".into(),
             steps: vec!["draft".into(), "approve".into(), "publish".into()],
             config_hash: Some(snapshot_hash(root)),
+            accounts_sha256: None,
+            destinations: Vec::new(),
         },
     )
     .unwrap();
@@ -576,6 +580,8 @@ fn failed_run(env: &Env, root: &Path) -> (String, String) {
             origin: "manual".into(),
             steps: vec!["draft".into(), "approve".into(), "publish".into()],
             config_hash: Some(snapshot_hash(root)),
+            accounts_sha256: None,
+            destinations: Vec::new(),
         },
     )
     .unwrap();
@@ -1723,6 +1729,8 @@ fn stuck_run(env: &Env, root: &Path, how: Stuck) -> (String, String) {
             origin: "manual".into(),
             steps: vec!["draft".into(), "approve".into(), "publish".into()],
             config_hash: Some(snapshot_hash(root)),
+            accounts_sha256: None,
+            destinations: Vec::new(),
         },
     )
     .unwrap();
@@ -2093,6 +2101,7 @@ impl LlmProvider for CtrlCWhenCalled {
                 tool_calls: vec![],
                 usage: None,
                 stop: am_domain::StopReason::Cancelled,
+                reasoning_chars: 0,
             })
         })
     }
@@ -2415,6 +2424,8 @@ async fn titles_and_bodies_are_shown_escaped() {
             origin: "manual".into(),
             steps: vec!["draft".into(), "approve".into(), "publish".into()],
             config_hash: Some(snapshot_hash(&root)),
+            accounts_sha256: None,
+            destinations: Vec::new(),
         },
     )
     .unwrap();

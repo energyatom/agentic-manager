@@ -1,0 +1,654 @@
+//! RULE-9 trust test (story 2.6; DR-086, owner 2026-11-22: "The blocking
+//! database work in the async send path: deferral to 2.6 accepted"; owner
+//! Q5(a), 2026-11-30; AD-7, AD-12, AD-15 *Key use*): the Key-use check in
+//! `NetEgress::send`.
+//!
+//! - **Off the worker (row 41).** While another writer holds `user.lock`
+//!   and the user Accounts file differs from its latest History entry (a
+//!   write in flight), the check waits for the lock, up to `LOCK_WAIT`
+//!   (10 s). That wait never blocks the async runtime: on a current-thread
+//!   runtime, a ticker task keeps advancing while `send` waits, and when
+//!   the lock is released `send` checks again and answers as before.
+//! - **Same answers (row 43).** Over the real directory
+//!   (`am_app::egress::ProjectDirectory`) and a real user store, every
+//!   request `send` lets through is one whose Account passes
+//!   `am_app::key_use::check`, to its confirmed endpoint, and every refusal
+//!   carries the check's own words: for a keyless Account, a keyed one, an
+//!   Account not in the file and a file changed outside the app; on the
+//!   indexed store (v3) and on a v2 store read by story 12's scan alike.
+//! - **The way back (owner Q5).** The user store's pre-migration copy,
+//!   taken at the next `agentic accounts` write that migrates v2 → v3,
+//!   opens with every Account: restored beside the Accounts file as it was
+//!   before that write, each Account gets the Key-use answer it had.
+//!
+//! The commands run in process through `am_app::cli::accounts` (FakeTerminal,
+//! FakeSecretStore with canary values, FakeProjectIdentity) in a temporary
+//! HOME; requests go through `am_net::NetEgress::with_seams` on am-e2e's
+//! scripted resolver and transport. No network, no Keychain, no socket.
+//! Written before the change.
+#![forbid(unsafe_code)]
+#![cfg(unix)]
+
+#[path = "support/egress.rs"]
+mod support;
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Barrier, Mutex};
+use std::time::{Duration, Instant};
+
+use am_app::cli::{AccountsContext, accounts};
+use am_app::egress::ProjectDirectory;
+use am_app::runtime::Places;
+use am_domain::net::EgressDirectory;
+use am_domain::{AuditSink, AuthScheme, EgressClient, EgressError, HttpResponse, SecretStore};
+use am_net::{NetEgress, Seams};
+use am_store::user::UserStore;
+use am_testkit::{CollectAudit, FakeProjectIdentity, FakeSecretStore, FakeTerminal};
+use rusqlite::Connection;
+use support::{ScriptedResolver, ScriptedTransport, account, keyed, post, roomy};
+
+/// The keyed Account's key: a canary, never a key.
+const CLOUD_CANARY: &str = "canary-key-use-cloud-6e1d-CLDK";
+const LAB_URL: &str = "http://127.0.0.1:8080/v1";
+const LAB_COMPLETIONS: &str = "http://127.0.0.1:8080/v1/chat/completions";
+const CLOUD_MESSAGES: &str = "https://api.anthropic.com/v1/messages";
+
+fn places_in(dir: &Path) -> Places {
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    Places::under(&home.join("Library/Application Support"), &home)
+}
+
+/// `agentic accounts <args>` with `typed` ready at the terminal; asserts
+/// exit 0.
+async fn ok(places: &Places, keychain: &Arc<FakeSecretStore>, typed: &[&str], args: &[&str]) {
+    let term = FakeTerminal::new();
+    for line in typed {
+        term.line(line);
+    }
+    let ctx = AccountsContext {
+        places: places.clone(),
+        identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+        terminal: Box::new(term.clone()),
+        secrets: keychain.clone(),
+        egress: Arc::new(
+            |_directory: Arc<dyn EgressDirectory>, _audit: Arc<dyn AuditSink>| {
+                am_testkit::FakeEgress::new() as Arc<dyn EgressClient>
+            },
+        ),
+    };
+    let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = accounts(&argv, ctx, &mut out, &mut err).await;
+    assert_eq!(
+        code,
+        0,
+        "setup: accounts {args:?}: {}\n{}\n{}",
+        String::from_utf8_lossy(&out),
+        String::from_utf8_lossy(&err),
+        term.shown()
+    );
+}
+
+async fn add_keyless(places: &Places, keychain: &Arc<FakeSecretStore>, id: &str, url: &str) {
+    ok(
+        places,
+        keychain,
+        &[id],
+        &[
+            "add",
+            id,
+            "--provider",
+            "openai-compatible",
+            "--base-url",
+            url,
+            "--no-key",
+        ],
+    )
+    .await;
+}
+
+/// This Mac with `lab` (keyless, 127.0.0.1:8080) and `cloud` (Anthropic,
+/// its key a canary in the fake Keychain), both confirmed by the owner.
+async fn this_mac(dir: &Path) -> (Places, Arc<FakeSecretStore>) {
+    let places = places_in(dir);
+    let keychain = FakeSecretStore::new();
+    add_keyless(&places, &keychain, "lab", LAB_URL).await;
+    ok(
+        &places,
+        &keychain,
+        &["cloud", CLOUD_CANARY],
+        &["add", "cloud", "--provider", "anthropic"],
+    )
+    .await;
+    (places, keychain)
+}
+
+/// The client under test: the real directory of this Mac's Accounts, the
+/// fake Keychain, the scripted resolver and transport.
+fn client(
+    places: &Places,
+    keychain: &Arc<FakeSecretStore>,
+) -> (NetEgress, Arc<ScriptedTransport>, Arc<CollectAudit>) {
+    let resolver = ScriptedResolver::standard();
+    let transport = ScriptedTransport::new();
+    let audit = CollectAudit::new();
+    let egress = NetEgress::with_seams(
+        Arc::new(ProjectDirectory::for_accounts(places)),
+        keychain.clone() as Arc<dyn SecretStore>,
+        audit.clone(),
+        Seams {
+            resolver,
+            transport: transport.clone(),
+            limits: roomy(),
+        },
+    );
+    (egress, transport, audit)
+}
+
+/// `user.db` stepped back to version 2: 0003 only adds two indexes, so
+/// dropping them and the version is exactly a v2 store (a no-op on the
+/// indexes before the build, when neither exists).
+fn downgrade_to_v2(places: &Places) {
+    let conn = Connection::open(places.user.user_db()).unwrap();
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS audit_log_by_target_action;
+         DROP INDEX IF EXISTS audit_log_by_action;
+         PRAGMA user_version = 2;",
+    )
+    .unwrap();
+}
+
+fn user_version(path: &Path) -> i64 {
+    let conn =
+        Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap()
+}
+
+// ------------------------------------------------------------- row 41
+
+/// Row 41 (DR-086, ticket verify): a writer holds `user.lock` and the
+/// Accounts file holds bytes its History does not (a write in flight), so
+/// the check for the keyless `lab` waits for the lock. On a current-thread
+/// runtime, a ticker task on the same runtime keeps ticking (at least ten
+/// 10 ms ticks, never a gap of 100 ms) while `send` waits; when the writer
+/// puts the file back and releases the lock after 300 ms, `send` checks
+/// again and lets the request through to 127.0.0.1:8080 with no
+/// credential, as today. Today the wait `thread::sleep`s on the worker, so
+/// the ticker stalls for the whole wait.
+#[test]
+fn key_use_does_not_block_the_runtime_while_the_lock_is_held() {
+    let tmp = tempfile::tempdir().unwrap();
+    let setup = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (places, keychain) = setup.block_on(this_mac(tmp.path()));
+    drop(setup);
+    let file = places.user.accounts_file();
+    let original = std::fs::read(&file).unwrap();
+
+    // The writer: takes the lock, writes the file, waits, puts it back and
+    // releases the lock.
+    let barrier = Arc::new(Barrier::new(2));
+    let writer = {
+        let (barrier, layout, file, original) = (
+            barrier.clone(),
+            places.user.clone(),
+            file.clone(),
+            original.clone(),
+        );
+        std::thread::spawn(move || {
+            let guard = UserStore::locked(&layout, Duration::from_secs(10)).unwrap();
+            let mut in_flight = original.clone();
+            in_flight.extend_from_slice(b"# a write in flight\n");
+            std::fs::write(&file, &in_flight).unwrap();
+            barrier.wait();
+            std::thread::sleep(Duration::from_millis(300));
+            std::fs::write(&file, &original).unwrap();
+            drop(guard);
+        })
+    };
+    barrier.wait();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (egress, transport, audit) = client(&places, &keychain);
+    let (result, ticks, started, ended) = rt.block_on(async {
+        let ticks = Arc::new(Mutex::new(Vec::<Instant>::new()));
+        let ticker = {
+            let ticks = ticks.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    ticks.lock().unwrap().push(Instant::now());
+                }
+            })
+        };
+        // Let the ticker start before the send.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            egress.send(post(account("lab"), LAB_COMPLETIONS)),
+        )
+        .await
+        .expect("send answers once the lock is released");
+        let ended = Instant::now();
+        ticker.abort();
+        let ticks = ticks.lock().unwrap().clone();
+        (result, ticks, started, ended)
+    });
+    writer.join().unwrap();
+
+    let waited = ended - started;
+    assert!(
+        waited >= Duration::from_millis(200),
+        "send waited for the lock ({waited:?})"
+    );
+    let during: Vec<Instant> = ticks
+        .iter()
+        .copied()
+        .filter(|t| *t >= started && *t <= ended)
+        .collect();
+    let mut gaps = vec![during.first().map_or(waited, |t| *t - started)];
+    gaps.extend(during.windows(2).map(|w| w[1] - w[0]));
+    gaps.push(during.last().map_or(waited, |t| ended - *t));
+    let longest = gaps.iter().max().copied().unwrap();
+    assert!(
+        during.len() >= 10,
+        "the ticker advanced {} times in the {waited:?} send waited",
+        during.len()
+    );
+    assert!(
+        longest < Duration::from_millis(100),
+        "the runtime stalled for {longest:?} while send waited"
+    );
+
+    // And the answer is today's.
+    let resp: HttpResponse = support::allowed(result, "lab after the lock is released");
+    assert_eq!(resp.status, 200);
+    let hops = transport.hops();
+    assert_eq!(hops.len(), 1, "one hop");
+    assert_eq!(hops[0].url, LAB_COMPLETIONS);
+    assert_eq!(hops[0].addr.to_string(), "127.0.0.1:8080");
+    assert!(!hops[0].carries_a_credential(), "a keyless call");
+    assert!(audit.events().is_empty(), "nothing blocked");
+}
+
+// ------------------------------------------------------------- row 43
+
+/// One request's outcome in words: `allowed <host:port>` or `blocked`.
+async fn outcome(
+    egress: &NetEgress,
+    transport: &ScriptedTransport,
+    id: &str,
+    url: &str,
+    scheme: Option<AuthScheme>,
+) -> Result<String, String> {
+    let before = transport.hops().len();
+    let mut request = post(account(id), url);
+    if let Some(scheme) = scheme {
+        request = keyed(request, scheme, id);
+    }
+    let result: Result<HttpResponse, EgressError> = egress.send(request).await;
+    match result {
+        Ok(resp) => {
+            let hops = transport.hops();
+            assert_eq!(hops.len(), before + 1, "{id}: one hop");
+            Ok(format!(
+                "{} {} {}",
+                resp.status,
+                hops[before].addr,
+                hops[before].carries_a_credential()
+            ))
+        }
+        Err(EgressError::Blocked(words)) => {
+            assert_eq!(transport.hops().len(), before, "{id}: no hop");
+            Err(words)
+        }
+        Err(other) => panic!("{id}: expected an answer or a block, got {other:?}"),
+    }
+}
+
+/// Each Account's answer from `send`, checked against the Key-use check's
+/// own answer: let through exactly when the check passes, and a refusal
+/// carrying the check's words.
+async fn answers(places: &Places, keychain: &Arc<FakeSecretStore>) -> Vec<String> {
+    let (egress, transport, _audit) = client(places, keychain);
+    let cases: [(&str, &str, Option<AuthScheme>); 3] = [
+        ("lab", LAB_COMPLETIONS, None),
+        ("cloud", CLOUD_MESSAGES, Some(AuthScheme::XApiKey)),
+        ("ghost", LAB_COMPLETIONS, None),
+    ];
+    let mut out = Vec::new();
+    for (id, url, scheme) in cases {
+        let check = am_app::key_use::check(places, id);
+        let sent = outcome(&egress, &transport, id, url, scheme).await;
+        match (&check, &sent) {
+            (Ok(_), Ok(line)) => out.push(format!("{id}: {line}")),
+            (Err(refused), Err(words)) => {
+                let expected = refused.words(id);
+                assert!(
+                    words.contains(&expected),
+                    "{id}: the refusal carries the check's words\n  sent: {words}\n  check: {expected}"
+                );
+                out.push(format!("{id}: refused: {expected}"));
+            }
+            (Ok(_), Err(words)) => panic!("{id}: the check passes, send refused: {words}"),
+            (Err(refused), Ok(line)) => panic!(
+                "{id}: the check refuses ({}), send let it through: {line}",
+                refused.words(id)
+            ),
+        }
+    }
+    out
+}
+
+/// Row 43 (DR-086: "its answers unchanged"): over the real directory and
+/// user store, `send`'s answer for each Account is the Key-use check's
+/// answer: `lab` (keyless) through with no credential, `cloud` (keyed)
+/// through with its key, `ghost` (not in the file) refused in the check's
+/// words, and every Account refused in the check's words while the file
+/// holds bytes the app did not write. The answers on the indexed (v3)
+/// store and on the same store at v2, read by story 12's scan, are the
+/// same.
+#[tokio::test(flavor = "multi_thread")]
+async fn key_use_answers_are_unchanged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (places, keychain) = this_mac(tmp.path()).await;
+
+    let current = answers(&places, &keychain).await;
+    assert!(
+        current[0].starts_with("lab: 200 127.0.0.1:8080 false"),
+        "{current:?}"
+    );
+    assert!(current[1].starts_with("cloud: 200 "), "{current:?}");
+    assert!(
+        current[1].ends_with(" true"),
+        "the key is sent: {current:?}"
+    );
+    assert!(current[2].starts_with("ghost: refused: "), "{current:?}");
+
+    downgrade_to_v2(&places);
+    assert_eq!(
+        answers(&places, &keychain).await,
+        current,
+        "a v2 store, read by the scan, answers alike"
+    );
+
+    // A file changed outside the app (no write in flight): every Account
+    // is refused, in the check's words, on either store.
+    let file = places.user.accounts_file();
+    let original = std::fs::read(&file).unwrap();
+    let mut edited = original.clone();
+    edited.extend_from_slice(b"# edited by hand\n");
+    std::fs::write(&file, &edited).unwrap();
+    let outside = answers(&places, &keychain).await;
+    assert!(
+        outside[..2].iter().all(|a| a.contains("refused")),
+        "{outside:?}"
+    );
+    std::fs::write(&file, &original).unwrap();
+    assert_eq!(answers(&places, &keychain).await, current);
+}
+
+// ------------------------------------------------------------- owner Q5
+
+/// The user store's pre-migration copies (`user-<UTC>-v2.db`).
+fn backups(places: &Places) -> Vec<PathBuf> {
+    let dir = places.user.backups_pre_migration();
+    if !dir.exists() {
+        return Vec::new();
+    }
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            name.starts_with("user-") && name.ends_with("-v2.db")
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// Each Account's Key-use answer: its endpoint and key state, or the
+/// refusal's words.
+fn checks(places: &Places, ids: &[&str]) -> Vec<Result<String, String>> {
+    ids.iter()
+        .map(|id| {
+            am_app::key_use::check(places, id)
+                .map(|c| format!("{:?} {:?}", c.endpoint(), c.key))
+                .map_err(|r| r.words(id))
+        })
+        .collect()
+}
+
+/// Owner Q5 (2026-11-30: "a test proves the backup opens with every
+/// Account"): `lab` (keyless) and `cloud` (keyed) are confirmed on a v2
+/// user store. The next write, `agentic accounts add` of a third Account,
+/// migrates the store to v3 after AD-7's copy, and both still pass the
+/// check. The copy, put back as `user.db` in a fresh app data dir beside
+/// the Accounts file as it was before that write, opens at version 2, and
+/// the check gives each Account the very answer it gave before; the
+/// Account added after the copy is not in it. Today nothing migrates, so
+/// no copy is taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pre_migration_backup_opens_with_every_account_on_this_mac() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (places, keychain) = this_mac(&tmp.path().join("mac")).await;
+    let ids = ["lab", "cloud"];
+    let before = checks(&places, &ids);
+    assert!(
+        before.iter().all(Result::is_ok),
+        "setup: both confirmed: {before:?}"
+    );
+    let file_before = std::fs::read(places.user.accounts_file()).unwrap();
+    downgrade_to_v2(&places);
+
+    add_keyless(&places, &keychain, "lab2", "http://127.0.0.1:9090/v1").await;
+    assert_eq!(
+        user_version(&places.user.user_db()),
+        3,
+        "the next accounts write migrates the user store to v3"
+    );
+    assert_eq!(
+        checks(&places, &ids),
+        before,
+        "the migrated store answers alike"
+    );
+    let copies = backups(&places);
+    assert_eq!(copies.len(), 1, "AD-7's pre-migration copy: {copies:?}");
+
+    let fresh = places_in(&tmp.path().join("restored"));
+    std::fs::create_dir_all(fresh.user.dir()).unwrap();
+    std::fs::set_permissions(fresh.user.dir(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    // A stream copy (story 1.13: never `std::fs::copy`).
+    am_testkit::stream_copy_file(&copies[0], &fresh.user.user_db());
+    std::fs::write(fresh.user.accounts_file(), &file_before).unwrap();
+    for path in [fresh.user.user_db(), fresh.user.accounts_file()] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert_eq!(user_version(&fresh.user.user_db()), 2);
+    assert_eq!(
+        checks(&fresh, &ids),
+        before,
+        "the copy opens with every Account"
+    );
+    assert!(
+        am_app::key_use::check(&fresh, "lab2").is_err(),
+        "the Account added after the copy is not in it"
+    );
+    assert_eq!(
+        user_version(&fresh.user.user_db()),
+        2,
+        "the check reads the copy and never migrates it"
+    );
+}
+
+// ------------------------------------------------- review round 1, W4
+
+/// Review round 1, W4 (S4, C5; DR-086): the Key-use check `agentic run`
+/// makes while it plans (`plan_of`, for each keyless Account a step runs
+/// on) waits for a held `user.lock` off the async worker too. A writer
+/// holds the lock with a write in flight for 600 ms; `agentic run` on a
+/// step on the keyless `lab` runs on a current-thread runtime beside a
+/// ticker task, which keeps ticking (at least ten 10 ms ticks) while the
+/// lock is held. Today `plan_of` calls the check on the worker, which
+/// `thread::sleep`s, so the ticker stalls until the lock is released.
+///
+/// How the run ends is not this test's point: when the writer puts the
+/// file back, the run either succeeds or is refused because the Accounts
+/// file changed while it was planned; either is accepted.
+#[test]
+fn plan_of_key_use_does_not_block_the_runtime_while_the_lock_is_held() {
+    let tmp = tempfile::tempdir().unwrap();
+    let setup = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (places, _keychain) = setup.block_on(this_mac(tmp.path()));
+    drop(setup);
+
+    // A project with one step on the keyless `lab`.
+    let root = tmp.path().join("project");
+    for (rel, text) in [
+        (
+            "company.yaml",
+            "schema_version: 2\nname: Lab\ntimezone: UTC\ncurrency: EUR\nteams:\n  - id: core\n    name: Core team\n",
+        ),
+        (
+            "seats/alpha.md",
+            "---\nschema_version: 2\nname: Alpha\nrole: Writer\nteam: core\nmodel:\n  account: lab\n  model: qwen3.5:4b\n---\nAnswer briefly.\n",
+        ),
+        (
+            "workflows/hello.yaml",
+            "schema_version: 2\nname: Hello\nteam: core\nsteps:\n  - id: only\n    seat: alpha\n    instruction: Count to three.\n",
+        ),
+    ] {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let fake = am_testkit::FakeEgress::new();
+    fake.replay(LAB_COMPLETIONS, "ollama/chat_thinking.sse");
+    let run_once = |places: &Places, fake: &Arc<am_testkit::FakeEgress>| {
+        let fake = fake.clone();
+        let egress: am_app::cli::RunEgress = Arc::new(
+            move |_d: Arc<dyn EgressDirectory>,
+                  _s: Arc<dyn SecretStore>,
+                  _a: Arc<dyn AuditSink>| { fake.clone() as Arc<dyn EgressClient> },
+        );
+        let ctx = am_app::cli::RunContext {
+            places: places.clone(),
+            identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+            terminal: Box::new(FakeTerminal::new()),
+            providers: am_app::cli::wired_providers(egress),
+            clock: am_testkit::FakeClock::at("2026-11-30T09:00:00Z"),
+        };
+        let argv = vec![
+            "hello".to_string(),
+            "--project".to_string(),
+            root.to_string_lossy().into_owned(),
+        ];
+        async move {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = am_app::cli::run(&argv, ctx, &mut out, &mut err).await;
+            (
+                code,
+                format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out),
+                    String::from_utf8_lossy(&err)
+                ),
+            )
+        }
+    };
+
+    // Setup: one run first, so the project's store exists and the run
+    // under test opens it quickly.
+    let setup = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (code, said) = setup.block_on(run_once(&places, &fake));
+    assert_eq!(code, 0, "setup: the first run: {said}");
+    drop(setup);
+
+    let file = places.user.accounts_file();
+    let original = std::fs::read(&file).unwrap();
+    let held: Arc<Mutex<Option<(Instant, Instant)>>> = Arc::default();
+    let barrier = Arc::new(Barrier::new(2));
+    let writer = {
+        let (barrier, layout, file, original, held) = (
+            barrier.clone(),
+            places.user.clone(),
+            file.clone(),
+            original.clone(),
+            held.clone(),
+        );
+        std::thread::spawn(move || {
+            let guard = UserStore::locked(&layout, Duration::from_secs(10)).unwrap();
+            let mut in_flight = original.clone();
+            in_flight.extend_from_slice(b"# a write in flight\n");
+            std::fs::write(&file, &in_flight).unwrap();
+            let from = Instant::now();
+            barrier.wait();
+            std::thread::sleep(Duration::from_millis(600));
+            std::fs::write(&file, &original).unwrap();
+            let until = Instant::now();
+            drop(guard);
+            *held.lock().unwrap() = Some((from, until));
+        })
+    };
+    barrier.wait();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (code, said, ticks) = rt.block_on(async {
+        let ticks = Arc::new(Mutex::new(Vec::<Instant>::new()));
+        let ticker = {
+            let ticks = ticks.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    ticks.lock().unwrap().push(Instant::now());
+                }
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let (code, said) = tokio::time::timeout(Duration::from_secs(15), run_once(&places, &fake))
+            .await
+            .expect("the run ends once the lock is released");
+        ticker.abort();
+        let ticks = ticks.lock().unwrap().clone();
+        (code, said, ticks)
+    });
+    writer.join().unwrap();
+    let (from, until) = held.lock().unwrap().expect("the writer held the lock");
+
+    // The run's planning waited for the lock (it did not finish first).
+    assert!(
+        code == 0 || said.contains("this Mac's Accounts file changed while the run was planned"),
+        "the run ends as today: exit {code}: {said}"
+    );
+    // While the lock was held (after the run had 100 ms to reach the
+    // check), the runtime kept ticking.
+    let window_start = from + Duration::from_millis(100);
+    let during = ticks
+        .iter()
+        .filter(|t| **t >= window_start && **t <= until)
+        .count();
+    assert!(
+        during >= 10,
+        "the ticker advanced {during} times in the {:?} the lock was held while `agentic run` planned: {said}",
+        until - window_start
+    );
+}

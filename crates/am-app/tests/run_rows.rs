@@ -106,7 +106,7 @@ impl Env {
             places: self.places.clone(),
             identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
             terminal: Box::new(FakeTerminal::new()),
-            providers,
+            providers: am_app::cli::fixed(providers),
             clock: am_testkit::FakeClock::at("2026-11-25T09:00:00Z"),
         };
         let argv = vec![
@@ -533,4 +533,74 @@ async fn an_empty_over_folder_gets_one_decision_from_validate_and_run() {
             "validate gave no fan-out warning, so agentic run gives no fan-out refusal:\n{out}\n{said}"
         ),
     }
+}
+
+/// Review round 1, W1 (C1): a table step whose model writes its row with
+/// `table_write` and then ends its next turn with no text (it has nothing
+/// to add) succeeds, and its row is written: the empty-answer failure
+/// (story 2.6, row 32) is for a step that answered nothing, not for the
+/// last turn of a tool loop.
+#[tokio::test]
+async fn an_empty_turn_after_table_write_succeeds_with_its_row() {
+    let env = env();
+    let root = env.fixture();
+    let llm = Arc::new(FakeLlm::new(vec![
+        ScriptedTurn::text("").tool_call("table_write", INSERT),
+        ScriptedTurn::text(""),
+        ScriptedTurn::text("One entry was recorded."),
+        ScriptedTurn::text(MARKDOWN),
+    ]));
+
+    let ran = env.run(&root, &llm).await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let reader = env.reader(&root).expect("the run's journal");
+    let run_row = reader.runs().unwrap().remove(0);
+    assert_eq!(run_row.status, "succeeded", "{}", ran.all());
+    let steps = reader.steps(&run_row.id).unwrap();
+    let collect = steps.iter().find(|s| s.step_key == "collect").unwrap();
+    assert_eq!(collect.status, "succeeded", "{collect:?}");
+    let rows = reader.table_rows_of("entries").unwrap();
+    assert_eq!(rows.len(), 1, "the row is written: {rows:#?}");
+    assert!(rows[0].data.contains("from the command line"));
+}
+
+/// Review round 1, W6 (C9): a document step whose model ends with an empty
+/// answer keeps story 3.21's handling: the step fails with a Failure item
+/// in 3.21's words ("empty or only whitespace, so it is no document"), and
+/// no document version; never story 2.6's empty-answer words.
+#[tokio::test]
+async fn an_empty_document_answer_gets_the_document_failure_item() {
+    let env = env();
+    let root = env.fixture();
+    let llm = Arc::new(FakeLlm::new(vec![
+        ScriptedTurn::text("nothing to record"),
+        ScriptedTurn::text("Nothing was recorded."),
+        ScriptedTurn::text(""),
+    ]));
+
+    let ran = env.run(&root, &llm).await;
+
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    assert!(
+        ran.all()
+            .contains("its final message is empty or only whitespace, so it is no document"),
+        "3.21's words: {}",
+        ran.all()
+    );
+    assert!(
+        !ran.all().contains("ended its turn with no answer"),
+        "not 2.6's words: {}",
+        ran.all()
+    );
+    let reader = env.reader(&root).expect("the run's journal");
+    let run_row = reader.runs().unwrap().remove(0);
+    assert_eq!(run_row.status, "failed");
+    assert!(
+        reader.document_versions("summary-note").unwrap().is_empty(),
+        "no version"
+    );
+    let items = reader.inbox_items(&run_row.id).unwrap();
+    assert_eq!(items.len(), 1, "{items:#?}");
+    assert_eq!(items[0].kind, InboxKind::Failure);
 }

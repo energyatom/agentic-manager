@@ -116,6 +116,8 @@ fn plan(steps: Vec<StepPlan>) -> RunPlan {
             timezone: jiff::tz::TimeZone::UTC,
             week_start: jiff::civil::Weekday::Monday,
         },
+        accounts_sha256: None,
+        destinations: Vec::new(),
     }
 }
 
@@ -684,6 +686,7 @@ impl LlmProvider for BackdatesNext {
             tool_calls: vec![],
             usage: None,
             stop: am_domain::StopReason::EndTurn,
+            reasoning_chars: 0,
         };
         Box::pin(async move { Ok(reply) })
     }
@@ -1378,6 +1381,7 @@ impl LlmProvider for Deaf {
                 tool_calls: vec![],
                 usage: None,
                 stop: am_domain::StopReason::EndTurn,
+                reasoning_chars: 0,
             })
         })
     }
@@ -1542,6 +1546,7 @@ impl LlmProvider for DeafAfterFirst {
                 tool_calls: vec![],
                 usage: None,
                 stop: am_domain::StopReason::EndTurn,
+                reasoning_chars: 0,
             })
         })
     }

@@ -192,8 +192,9 @@ async fn accounts(args: &[String]) -> i32 {
 }
 
 /// `agentic run <workflow>` (epic 3 story 1, AD-15): the command with the
-/// owner's side ([`owner_side`]) and the factory that wires no provider
-/// yet. Nothing here can swap in a fake provider.
+/// owner's side ([`owner_side`]) and the binary's provider factory over
+/// am-net's client (story 2.6, [`run_egress`]). Nothing here can swap in a
+/// fake provider.
 async fn run(args: &[String]) -> i32 {
     use am_app::cli::{OwnerSide, RunContext};
     let OwnerSide {
@@ -208,7 +209,7 @@ async fn run(args: &[String]) -> i32 {
         places,
         identity,
         terminal,
-        providers: am_app::cli::unwired_providers(),
+        providers: am_app::cli::wired_providers(run_egress()),
         clock: am_app::cli::system_clock(),
     };
     am_app::cli::run(args, ctx, &mut std::io::stdout(), &mut std::io::stderr()).await
@@ -216,8 +217,7 @@ async fn run(args: &[String]) -> i32 {
 
 /// `agentic gate [<item id>]` (epic 3 story 4, AD-15): the command with the
 /// owner's side ([`owner_side`]), from which it reads every decision, and
-/// the factory that wires no provider yet (so approve and return are
-/// refused before anything is written; reject and dismiss work). Nothing
+/// the binary's provider factory (story 2.6), as `run` has it. Nothing
 /// here can swap in a fake terminal or provider, and no option decides.
 async fn gate(args: &[String]) -> i32 {
     use am_app::cli::{GateContext, OwnerSide};
@@ -233,10 +233,19 @@ async fn gate(args: &[String]) -> i32 {
         places,
         identity,
         terminal,
-        providers: am_app::cli::unwired_providers(),
+        providers: am_app::cli::wired_providers(run_egress()),
         clock: am_app::cli::system_clock(),
     };
     am_app::cli::gate(args, ctx, &mut std::io::stdout(), &mut std::io::stderr()).await
+}
+
+/// The egress client of a run (story 2.6): am-net's one client over the
+/// run's directory, its `NoKeyInRuns` store and the project's audit sink.
+fn run_egress() -> am_app::cli::RunEgress {
+    std::sync::Arc::new(|directory, secrets, audit| {
+        std::sync::Arc::new(am_net::NetEgress::new(directory, secrets, audit))
+            as std::sync::Arc<dyn am_domain::EgressClient>
+    })
 }
 
 /// `agentic status` (epic 3 story 1): reads the project's runs without its

@@ -348,6 +348,7 @@ impl LlmProvider for CutOff {
                     output_tokens: 4_096,
                 }),
                 stop: StopReason::MaxTokens,
+                reasoning_chars: 0,
             })
         })
     }
@@ -809,6 +810,7 @@ impl LlmProvider for FinishesItsOwnStep {
                     output_tokens: 90,
                 }),
                 stop: StopReason::EndTurn,
+                reasoning_chars: 0,
             })
         })
     }
@@ -941,6 +943,8 @@ fn written_run(db: &std::path::Path, rate: Rate, usage: Usage) -> String {
             origin: "manual".into(),
             steps: vec!["draft".into(), "check".into()],
             config_hash: None,
+            accounts_sha256: None,
+            destinations: Vec::new(),
         },
     )
     .unwrap();

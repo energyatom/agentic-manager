@@ -132,6 +132,7 @@ impl LlmProvider for TaintsTheJournal {
                 output_tokens: 1,
             }),
             stop: StopReason::EndTurn,
+            reasoning_chars: 0,
         };
         Box::pin(async move { Ok(reply) })
     }

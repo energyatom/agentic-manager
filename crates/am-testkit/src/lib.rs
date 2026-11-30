@@ -447,6 +447,7 @@ fn cancelled_outcome() -> ChatOutcome {
         tool_calls: vec![],
         usage: None,
         stop: StopReason::Cancelled,
+        reasoning_chars: 0,
     }
 }
 
@@ -519,6 +520,7 @@ impl LlmProvider for FakeLlm {
                 tool_calls: turn.tool_calls,
                 usage: turn.usage,
                 stop,
+                reasoning_chars: 0,
             })
         })
     }

@@ -274,6 +274,12 @@ pub struct RunPlan {
     /// Story 3.7: the rate, timezone and week start every reservation of
     /// the run is priced and dated with.
     pub money: RunMoney,
+    /// Story 2.6 (DR-092; AD-15 *Key use*): the sha256 of this Mac's
+    /// Accounts file the plan was built from, pinned on the run row; `None`
+    /// for a plan with no pin (the tests' fixed providers).
+    pub accounts_sha256: Option<String>,
+    /// Each Account the run may call, journaled when the run is created.
+    pub destinations: Vec<am_store::RunDestination>,
 }
 
 /// How a run ended, or where it waits. A failed run is an outcome, not an
@@ -365,22 +371,44 @@ impl EventSink for NullSink {
 
 /// Why a turn did not finish its step, in words; `None` for a turn that
 /// ended its turn or asked for tools.
-fn failure_of(step: &StepPlan, turn: &Result<ChatOutcome, ProviderError>) -> Option<String> {
+fn failure_of(
+    step: &StepPlan,
+    turn: &Result<ChatOutcome, ProviderError>,
+    after_tools: bool,
+) -> Option<String> {
     let out = match turn {
         Ok(out) => out,
         Err(e) => return Some(format!("the model call failed: {e}")),
     };
+    // Story 2.6 (DR-221, Q3): a thinking model's reasoning is never the
+    // answer, so a turn with no answer text and no tool call is never an
+    // empty success. A document step keeps story 3.21's own check of an
+    // empty document (a Failure item, AD-29). Review round 1, W1: a turn
+    // that ends a tool loop (a tool call came earlier in this attempt) may
+    // say nothing more; its work is in what the tools wrote.
+    let no_answer = out.text.trim().is_empty() && out.tool_calls.is_empty();
+    let empty_turn = no_answer && step.document.is_none() && !after_tools;
     match out.stop {
         StopReason::Cancelled => Some("the model call was cancelled before it finished".into()),
+        StopReason::MaxTokens if no_answer && out.reasoning_chars > 0 => Some(format!(
+            "the reply was cut off at the step's output limit of {} tokens (max_tokens) while the model was still thinking; nothing of its answer arrived. Raise `max_tokens` on this step, or choose a model that does not think first.",
+            step.max_output_tokens
+        )),
         StopReason::MaxTokens => Some(format!(
             "the reply was cut off at the step's output limit of {} tokens (max_tokens)",
             step.max_output_tokens
         )),
+        StopReason::Refusal => Some("the model refused to answer".into()),
         StopReason::ToolUse if out.tool_calls.is_empty() => {
             Some("the model stopped to use a tool but named none".into())
         }
         StopReason::ToolUse => None,
         _ if !out.tool_calls.is_empty() => None,
+        StopReason::EndTurn if empty_turn && out.reasoning_chars > 0 => Some(format!(
+            "the model thought ({} characters) and gave no answer",
+            out.reasoning_chars
+        )),
+        StopReason::EndTurn if empty_turn => Some("the model ended its turn with no answer".into()),
         StopReason::EndTurn => None,
         StopReason::Other => Some("the model stopped before it finished its turn".into()),
     }
@@ -525,6 +553,8 @@ async fn run_on(
             origin: origin.into(),
             steps: plan.steps.iter().map(|s| s.key.clone()).collect(),
             config_hash: Some(plan.config_hash.clone()),
+            accounts_sha256: plan.accounts_sha256.clone(),
+            destinations: plan.destinations.clone(),
         },
     )?;
     let run = Run {
@@ -1467,6 +1497,8 @@ impl Run<'_> {
         // once that call is reserved (at most one per attempt).
         let mut pending_repair: Option<Vec<NewPromptPart>> = None;
         let mut repaired = false;
+        // Story 2.6, W1: whether a turn of this attempt asked for a tool.
+        let mut after_tools = false;
         loop {
             // Nothing starts once the deadline has passed (review P7).
             if tokio::time::Instant::now() >= deadline {
@@ -1555,13 +1587,16 @@ impl Run<'_> {
                     progress,
                 );
             }
-            if let Some(why) = failure_of(step, &turn) {
+            if let Some(why) = failure_of(step, &turn, after_tools) {
                 let usage = turn.as_ref().ok().and_then(|out| out.usage);
                 return self.fail(step, row, Some((call_id, usage)), why, progress);
             }
             let Ok(out) = turn else {
                 unreachable!("failure_of names every provider error");
             };
+            if !out.tool_calls.is_empty() {
+                after_tools = true;
+            }
             // Story 3.5 (review R9): a repair call offers no tool, so a tool
             // call in its reply is an invalid final message; the step fails.
             if purpose == CallPurpose::Repair
@@ -1802,6 +1837,7 @@ impl Run<'_> {
                             tool_calls: vec![],
                             usage: None,
                             stop: StopReason::Cancelled,
+                            reasoning_chars: 0,
                         }),
                         true,
                     ),
@@ -2518,6 +2554,8 @@ mod tests {
             clock: am_testkit::FakeClock::at("2026-11-24T10:00:00Z"),
             row_tool: None,
             money: money(),
+            accounts_sha256: None,
+            destinations: Vec::new(),
         };
         let refused = run_plan(
             &store,
@@ -2578,6 +2616,8 @@ mod tests {
             clock: am_testkit::FakeClock::at("2026-11-24T10:00:00Z"),
             row_tool: None,
             money: money(),
+            accounts_sha256: None,
+            destinations: Vec::new(),
         }
     }
 
@@ -2708,6 +2748,8 @@ mod tests {
                 origin: "manual".into(),
                 steps: vec!["other".into()],
                 config_hash: None,
+                accounts_sha256: None,
+                destinations: Vec::new(),
             },
         )
         .unwrap();

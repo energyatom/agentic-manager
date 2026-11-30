@@ -10,7 +10,10 @@
 //!   Accounts are always answered (AD-31). [`ProjectDirectory::for_accounts`]
 //!   is the same directory with no project (`agentic accounts test`).
 //! - [`StoreAuditSink`]: writes each `egress.blocked` entry (and nothing
-//!   else) through the store's writer.
+//!   else) through the store's writer; [`FallbackAuditSink`] (story 2.6)
+//!   each `model.fallback_used` entry (and nothing else).
+//! - Story 2.6 (DR-193): both directories stamp the reserved local Accounts
+//!   `keyed: false`.
 //! - The directory also reads the ports every running `agentic serve`
 //!   records (and the ones the runtime folders record), and answers no
 //!   Account on them (the client refuses them to every Account and MCP
@@ -150,13 +153,11 @@ impl EgressDirectory for ProjectDirectory {
 
     fn account_stamp(&self, account: &str) -> Option<AccountStamp> {
         if let Some(endpoint) = reserved_local_account(account) {
-            // Unchanged by story 2.10 (owner Q8): the reserved local
-            // Accounts are answered as before.
-            return Some(AccountStamp {
-                endpoint,
-                version: String::new(),
-                keyed: true,
-            });
+            // Story 2.6 (DR-193): a reserved local Account has no key, and
+            // its stamp says so. A request for one that carries a
+            // credential is still refused first, by am-net's
+            // `credential_is_callers`, before any Keychain read.
+            return Some(reserved_stamp(endpoint));
         }
         self.answer(account)
             .ok()
@@ -180,6 +181,16 @@ impl EgressDirectory for ProjectDirectory {
             return None;
         }
         self.answer(account).err()
+    }
+}
+
+/// A reserved local Account's stamp (story 2.6, DR-193): its endpoint, no
+/// version, and no key.
+fn reserved_stamp(endpoint: Endpoint) -> AccountStamp {
+    AccountStamp {
+        endpoint,
+        version: String::new(),
+        keyed: false,
     }
 }
 
@@ -212,26 +223,60 @@ impl AuditSink for StoreAuditSink {
             );
             return;
         }
-        let AuditEvent {
-            actor,
-            action,
+        write_audit(&self.writer, event);
+    }
+}
+
+/// Writes each fallback switch (`model.fallback_used`, story 2.6, AD-19)
+/// to the project's audit log through the store's writer, and nothing else:
+/// the sink of `am_providers::fallback::FallbackProvider`. Its entry holds
+/// ids, the reason and redacted one-line words; never a prompt, a reply or
+/// reasoning (AD-25).
+pub struct FallbackAuditSink {
+    writer: Writer,
+}
+
+impl FallbackAuditSink {
+    pub fn new(writer: Writer) -> FallbackAuditSink {
+        FallbackAuditSink { writer }
+    }
+}
+
+impl AuditSink for FallbackAuditSink {
+    fn record(&self, event: AuditEvent) {
+        if event.action != am_providers::fallback::FALLBACK_USED {
+            tracing::warn!(
+                "the fallback audit sink writes only {}, not {}",
+                am_providers::fallback::FALLBACK_USED,
+                event.action
+            );
+            return;
+        }
+        write_audit(&self.writer, event);
+    }
+}
+
+/// One audit event through the writer; a failure is logged, never raised.
+fn write_audit(writer: &Writer, event: AuditEvent) {
+    let AuditEvent {
+        actor,
+        action,
+        target,
+        outcome,
+        hash,
+        args,
+    } = event;
+    if let Err(e) = writer.exec(
+        actor,
+        WriteCommand::Audit {
+            action: action.clone(),
             target,
             outcome,
             hash,
             args,
-        } = event;
-        if let Err(e) = self.writer.exec(
-            actor,
-            WriteCommand::Audit {
-                action: action.clone(),
-                target,
-                outcome,
-                hash,
-                args,
-            },
-        ) {
-            tracing::warn!("the audit entry {action} could not be written: {e}");
-        }
+        },
+    ) {
+        tracing::warn!("the audit entry {action} could not be written: {e}");
     }
 }
 
@@ -259,6 +304,11 @@ impl EgressDirectory for LocalAccountsOnly {
     }
     fn account_endpoint(&self, account: &str) -> Option<Endpoint> {
         reserved_local_account(account)
+    }
+    /// Story 2.6 (DR-193): the reserved Accounts are keyless, as
+    /// [`ProjectDirectory`] says too.
+    fn account_stamp(&self, account: &str) -> Option<AccountStamp> {
+        reserved_local_account(account).map(reserved_stamp)
     }
     fn mcp_endpoint(&self, _server: &str) -> Option<Endpoint> {
         None

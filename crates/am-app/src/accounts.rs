@@ -100,7 +100,7 @@ use am_domain::{
     AuditEvent, AuditNote, AuditSink, AuthRef, AuthScheme, ChatOutcome, ChatRequest, ConfigHistory,
     EgressClient, EgressDirectory, EgressError, Endpoint, EventSink, Instruction, LlmProvider,
     LocalHealth, LocalModel, LocalModelKind, Message, Part, ProjectIdentity, ProviderError, Role,
-    SecretStore, StreamEvent, Terminal, TerminalError,
+    SecretStore, StopReason, StreamEvent, Terminal, TerminalError,
 };
 use am_engine::TokenSignal;
 use am_providers::anthropic::ANTHROPIC_HOST;
@@ -128,12 +128,14 @@ pub const CONFIRM_WITHIN: Duration = Duration::from_secs(120);
 const ANTHROPIC: &str = "anthropic";
 const OPENAI: &str = "openai";
 const OPENAI_COMPATIBLE: &str = "openai-compatible";
+/// The `openai-compatible` provider, as `agentic run` names it (story 2.6).
+pub(crate) const OPENAI_COMPATIBLE_PROVIDER: &str = OPENAI_COMPATIBLE;
 
 /// The three providers as a refusal or a hint names them.
 const PROVIDERS: &str =
     "`--provider anthropic`, `--provider openai` or `--provider openai-compatible`";
 
-const USAGE: &str = "usage: agentic accounts add <id> --provider anthropic|openai|openai-compatible [--base-url <url>] [--name <text>] [--no-key]\n       agentic accounts change <id> [--provider anthropic|openai|openai-compatible] [--base-url <url>] [--no-key]\n       agentic accounts remove <id> [--force]\n       agentic accounts list\n       agentic accounts test <id> [--model <model>]\n       agentic accounts migrate --project <path> [--as <old>=<new>]... [--dry-run | --rollback]\n       (Accounts belong to this Mac: no command but migrate takes a project;\n        migrate moves a project's old models/accounts.yaml to this Mac's Accounts, --as names a clashing id anew, --dry-run only shows what it would do, --rollback puts the file back from its backup;\n        --base-url is for openai-compatible only: https://<host>[/path], or http://127.0.0.1:<port>[/path] for a server on this Mac;\n        change confirms an Account again: a new address of the same provider keeps its key, a new provider (or an Account with no confirmation) asks for a new key and deletes the old one;\n        --no-key adds or confirms an openai-compatible Account at http://127.0.0.1:<port> with no key: its calls stay on this Mac and carry no credential;\n        list shows the local Accounts local-lmstudio (LM Studio, 127.0.0.1:1234) and local-ollama (Ollama, 127.0.0.1:11434) first, with their health, models and loaded context windows, asking only those two servers;\n        test calls them too, with no key, and without --model uses the one model the server has loaded;\n        --model is required for an openai or openai-compatible Account;\n        --force removes even while a project this Mac knows cannot be reached, never while a reference names the Account)";
+const USAGE: &str = "usage: agentic accounts add <id> --provider anthropic|openai|openai-compatible [--base-url <url>] [--name <text>] [--no-key]\n       agentic accounts change <id> [--provider anthropic|openai|openai-compatible] [--base-url <url>] [--no-key]\n       agentic accounts remove <id> [--force]\n       agentic accounts list\n       agentic accounts test <id> [--model <model>] [--show-thinking]\n       agentic accounts migrate --project <path> [--as <old>=<new>]... [--dry-run | --rollback]\n       (Accounts belong to this Mac: no command but migrate takes a project;\n        migrate moves a project's old models/accounts.yaml to this Mac's Accounts, --as names a clashing id anew, --dry-run only shows what it would do, --rollback puts the file back from its backup;\n        --base-url is for openai-compatible only: https://<host>[/path], or http://127.0.0.1:<port>[/path] for a server on this Mac;\n        change confirms an Account again: a new address of the same provider keeps its key, a new provider (or an Account with no confirmation) asks for a new key and deletes the old one;\n        --no-key adds or confirms an openai-compatible Account at http://127.0.0.1:<port> with no key: its calls stay on this Mac and carry no credential;\n        list shows the local Accounts local-lmstudio (LM Studio, 127.0.0.1:1234) and local-ollama (Ollama, 127.0.0.1:11434) first, with their health, models and loaded context windows, asking only those two servers;\n        test calls them too, with no key, and without --model uses the one model the server has loaded;\n        --model is required for an openai or openai-compatible Account;\n        a local Account (local-lmstudio, local-ollama, or a keyless one at http://127.0.0.1:<port>) gets 2048 output tokens, any other 64; a model's thinking is kept apart from its reply, and --show-thinking prints it on stderr;\n        --force removes even while a project this Mac knows cannot be reached, never while a reference names the Account)";
 
 /// Builds the egress client over a directory, reporting blocks to a sink.
 pub type EgressFactory = Arc<
@@ -181,6 +183,8 @@ enum Command {
     Test {
         id: String,
         model: Option<String>,
+        /// Story 2.6: print the model's thinking on stderr, apart.
+        show_thinking: bool,
     },
     /// Story 2.13: `migrate --project <path> …`.
     Migrate(migrate::Migrate),
@@ -200,6 +204,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
     let mut flags: BTreeMap<&str, String> = BTreeMap::new();
     let mut force = false;
     let mut no_key = false;
+    let mut show_thinking = false;
     let mut words = args[1..].iter();
     while let Some(word) = words.next() {
         let flag = match (word.as_str(), verb) {
@@ -208,6 +213,13 @@ fn parse(args: &[String]) -> Result<Command, String> {
                     return Err("--force is given twice".into());
                 }
                 force = true;
+                continue;
+            }
+            ("--show-thinking", "test") => {
+                if show_thinking {
+                    return Err("--show-thinking is given twice".into());
+                }
+                show_thinking = true;
                 continue;
             }
             ("--no-key", "add" | "change") => {
@@ -277,6 +289,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
         "test" => Command::Test {
             id: one_id("the Account's id")?,
             model: flags.remove("--model"),
+            show_thinking,
         },
         _ => {
             if !positional.is_empty() {
@@ -359,7 +372,17 @@ async fn run_accounts(
             out,
         ),
         Command::List => list(&ctx, out).await,
-        Command::Test { id, model } => test(&ctx, &id, model, out).await,
+        Command::Test {
+            id,
+            model,
+            show_thinking,
+        } => {
+            let shown = ThinkingShown {
+                thinking: show_thinking,
+                err: &mut *err,
+            };
+            test(&ctx, &id, model, shown, out).await
+        }
         Command::Migrate(m) => migrate::run(ctx, m, out),
     };
     match done {
@@ -437,7 +460,7 @@ impl AccountEndpoint {
     }
 
     /// The base URL the adapter appends its path to.
-    fn call_base(&self) -> &str {
+    pub(crate) fn call_base(&self) -> &str {
         self.base_url.trim_end_matches('/')
     }
 
@@ -1496,15 +1519,94 @@ async fn list(ctx: &AccountsContext, out: &mut dyn Write) -> Result<(), Stop> {
     Ok(())
 }
 
-/// Sends each piece of streamed text to the command as it arrives.
-struct Forward(tokio::sync::mpsc::UnboundedSender<String>);
+/// One streamed piece of a reply: answer text, or the model's thinking
+/// (story 2.6), kept apart.
+enum Piece {
+    Text(String),
+    Thinking(String),
+}
+
+/// Sends each piece of streamed text and thinking to the command as it
+/// arrives.
+struct Forward(tokio::sync::mpsc::UnboundedSender<Piece>);
 
 impl EventSink for Forward {
     fn on_event(&self, event: StreamEvent) {
-        if let StreamEvent::TextDelta(text) = event {
-            let _ = self.0.send(text);
+        match event {
+            StreamEvent::TextDelta(text) => {
+                let _ = self.0.send(Piece::Text(text));
+            }
+            StreamEvent::ReasoningDelta(thinking) => {
+                let _ = self.0.send(Piece::Thinking(thinking));
+            }
+            StreamEvent::ToolCall(_) | StreamEvent::Usage(_) => {}
         }
     }
+}
+
+/// Where `test` shows a model's thinking (story 2.6, Q3): only with
+/// `--show-thinking`, on stderr, under its own label.
+struct ThinkingShown<'a> {
+    thinking: bool,
+    err: &'a mut dyn Write,
+}
+
+/// The output limit of `test`'s one call (story 2.6, Q3; DR-221): 2,048
+/// tokens on this Mac (free), so a thinking model can finish thinking and
+/// answer; 64 on any other Account (paid; 2.11 owns a cloud reasoning
+/// model's limit).
+const LOCAL_TEST_TOKENS: u32 = 2048;
+const CLOUD_TEST_TOKENS: u32 = 64;
+
+/// After a reply (story 2.6, Q3): a reply cut at the limit while the model
+/// was still thinking is refused in words; a reply after thinking prints
+/// the thought-first note. The thinking itself is never printed here.
+fn after_reply(
+    reply: &ChatOutcome,
+    model: &str,
+    limit: u32,
+    shown: bool,
+    out: &mut dyn Write,
+) -> Result<(), Stop> {
+    let no_answer = reply.text.trim().is_empty() && reply.tool_calls.is_empty();
+    if reply.stop == StopReason::MaxTokens && no_answer && reply.reasoning_chars > 0 {
+        // Review round 1, W3: with `--show-thinking` the thinking was shown.
+        let kept = if shown {
+            "kept apart from the reply and shown on stderr"
+        } else {
+            "kept apart and not shown"
+        };
+        return refuse(format!(
+            "the model `{model}` used its whole output limit of {limit} tokens thinking, so no answer arrived (it thought {} characters, {kept}). Test a model that does not think first, or one that thinks less",
+            reply.reasoning_chars
+        ));
+    }
+    // Story 2.6 live review (owner, 2026-12-01): a reply that was all
+    // thinking (a leaked `</think>` with nothing after it) has no answer.
+    if no_answer && reply.reasoning_chars > 0 {
+        let kept = if shown {
+            "kept apart from the reply and shown on stderr"
+        } else {
+            "kept apart and not shown"
+        };
+        return refuse(format!(
+            "the model `{model}` thought ({} characters) and gave no answer; its thinking is {kept}. Test it again, or test a model that does not think first",
+            reply.reasoning_chars
+        ));
+    }
+    if reply.reasoning_chars > 0 {
+        let tail = if shown {
+            "; it is shown on stderr"
+        } else {
+            " and not shown; add `--show-thinking` to see it"
+        };
+        let _ = writeln!(
+            out,
+            "agentic: the model thought first ({} characters), kept apart from its reply{tail}",
+            reply.reasoning_chars
+        );
+    }
+    Ok(())
 }
 
 const TEST_PROMPT: &str = "Count from one to three in words, one word per line, and nothing else.";
@@ -1585,13 +1687,14 @@ async fn test(
     ctx: &AccountsContext,
     id: &str,
     model: Option<String>,
+    shown: ThinkingShown<'_>,
     out: &mut dyn Write,
 ) -> Result<(), Stop> {
     let places = &ctx.places;
     // Story 2.4 (owner Q3): a reserved local Account is called with no key,
     // no key-use check (AD-15) and no Keychain call.
     if let Some(endpoint) = reserved_local_account(id) {
-        return test_local(ctx, id, &endpoint, model, out).await;
+        return test_local(ctx, id, &endpoint, model, shown, out).await;
     }
     // AD-15 Key use: before any Keychain read or request.
     let mut confirmed = checked(places, id)?;
@@ -1673,8 +1776,16 @@ async fn test(
     } else {
         Box::new(OpenAiCompatProvider::new(egress, id, endpoint.call_base()))
     };
-    match test_call(provider.as_ref(), &model, out).await {
+    // Story 2.6: a keyless Account on this Mac is free.
+    let limit = if !keyed && endpoint.loopback {
+        LOCAL_TEST_TOKENS
+    } else {
+        CLOUD_TEST_TOKENS
+    };
+    let show = shown.thinking;
+    match test_call(provider.as_ref(), &model, limit, shown, out).await {
         Ok(reply) => {
+            after_reply(&reply, &model, limit, show, out)?;
             let tokens = tokens_words(&reply);
             let keyless = if keyed {
                 ""
@@ -1716,6 +1827,8 @@ async fn test(
 async fn test_call(
     provider: &dyn LlmProvider,
     model: &str,
+    limit: u32,
+    shown: ThinkingShown<'_>,
     out: &mut dyn Write,
 ) -> Result<ChatOutcome, ProviderError> {
     let request = ChatRequest {
@@ -1726,7 +1839,7 @@ async fn test_call(
             parts: vec![Part::Instruction(Instruction::authored(TEST_PROMPT))],
         }],
         tools: Vec::new(),
-        max_output_tokens: 64,
+        max_output_tokens: limit,
     };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut call = provider.stream(
@@ -1735,23 +1848,55 @@ async fn test_call(
         Arc::new(Forward(tx)),
     );
     let mut streamed = String::new();
-    let mut show = |text: String, out: &mut dyn Write| {
-        let _ = out.write_all(printable(&text).as_bytes());
-        let _ = out.flush();
-        streamed.push_str(&text);
+    // Story 2.6: the thinking goes to stderr only with `--show-thinking`,
+    // under its label, each hidden character escaped; otherwise nowhere.
+    let ThinkingShown { thinking, err } = shown;
+    let mut thought = String::new();
+    // Review round 1, W3: every shown line of thinking starts `  | `, so no
+    // line of the model's passes as the app's own (`agentic: …`).
+    let mut line_start = true;
+    let mut show = |piece: Piece, out: &mut dyn Write| match piece {
+        Piece::Text(text) => {
+            let _ = out.write_all(printable(&text).as_bytes());
+            let _ = out.flush();
+            streamed.push_str(&text);
+        }
+        Piece::Thinking(text) if thinking => {
+            if thought.is_empty() {
+                let _ = writeln!(err, "thinking (kept apart, not part of the reply):");
+            }
+            let mut shown = String::new();
+            for c in printable(&text).chars() {
+                if line_start {
+                    shown.push_str("  | ");
+                    line_start = false;
+                }
+                shown.push(c);
+                if c == '\n' {
+                    line_start = true;
+                }
+            }
+            let _ = err.write_all(shown.as_bytes());
+            let _ = err.flush();
+            thought.push_str(&text);
+        }
+        Piece::Thinking(_) => {}
     };
     let outcome = loop {
         tokio::select! {
             biased;
-            Some(text) = rx.recv() => show(text, out),
+            Some(piece) = rx.recv() => show(piece, out),
             outcome = &mut call => break outcome,
         }
     };
-    while let Ok(text) = rx.try_recv() {
-        show(text, out);
+    while let Ok(piece) = rx.try_recv() {
+        show(piece, out);
     }
     if !streamed.is_empty() && !streamed.ends_with('\n') {
         let _ = writeln!(out);
+    }
+    if !thought.is_empty() && !thought.ends_with('\n') {
+        let _ = writeln!(err);
     }
     outcome
 }
@@ -1970,6 +2115,7 @@ async fn test_local(
     id: &str,
     endpoint: &Endpoint,
     model: Option<String>,
+    shown: ThinkingShown<'_>,
     out: &mut dyn Write,
 ) -> Result<(), Stop> {
     let server = local_server(id, endpoint);
@@ -2006,8 +2152,10 @@ async fn test_local(
     } else {
         OpenAiCompatProvider::ollama(egress)
     };
-    match test_call(&provider, &model, out).await {
+    let show = shown.thinking;
+    match test_call(&provider, &model, LOCAL_TEST_TOKENS, shown, out).await {
         Ok(reply) => {
+            after_reply(&reply, &model, LOCAL_TEST_TOKENS, show, out)?;
             let _ = writeln!(
                 out,
                 "agentic: the Account '{id}' answered from {endpoint}/v1 (model {model}, {}); it is a local Account, so no credential was sent",

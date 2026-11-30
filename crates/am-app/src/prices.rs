@@ -3,13 +3,16 @@
 //! `agentic run` (and `agentic gate`'s continue) prices each step of the
 //! plan once, when the plan is built from the snapshot the run pins:
 //!
-//! - **Local or cloud (Q8; review M5, decided by endpoint):** a call on
-//!   this Mac costs 0 in both currencies whatever the price file says: a
-//!   reserved local Account (`local-lmstudio`, `local-ollama`), or an
-//!   Account of this Mac's Accounts file whose `base_url` is a server on
-//!   this Mac (`http://127.0.0.1:<port>`, the one loopback form
-//!   [`am_config::compatible_base_url`] accepts). Where the server is
-//!   decides, never the provider's name. Every other call is priced by the
+//! - **Local or cloud (Q8; review M5, decided by endpoint; story 2.6,
+//!   DR-185):** a call on this Mac costs 0 in both currencies whatever the
+//!   price file says: a reserved local Account (`local-lmstudio`,
+//!   `local-ollama`), or an Account of this Mac's Accounts file whose
+//!   endpoint, as [`crate::accounts::endpoint_of`] gives it for its
+//!   provider and `base_url`, is a server on this Mac
+//!   (`http://127.0.0.1:<port>`). An entry `endpoint_of` refuses (a
+//!   `base_url` on an `anthropic` Account, say) is refused in its words.
+//!   Where the server is decides, never the provider's name, and the run
+//!   calls the endpoint it priced. Every other call is priced by the
 //!   snapshot's `models/prices.yaml` under (the Account's provider, the
 //!   model); one it does not price refuses the run before any row (row 13).
 //!   An Accounts file with an error (an id listed twice, say) decides
@@ -25,11 +28,12 @@
 //! No currency, timezone or price is written here: each comes from config.
 
 use am_config::user_accounts::LoadedAccounts;
-use am_config::{ConfigSnapshot, ModelRef, Severity, UserAccounts};
+use am_config::{ConfigSnapshot, ModelRef, Severity};
 use am_domain::money::{CallPrice, NO_SNAPSHOT, Rate};
 use am_engine::run::RunMoney;
 use jiff::civil::Weekday;
 
+use crate::accounts::AccountEndpoint;
 use crate::runtime::Places;
 
 /// The base currency of every price (`models/prices.yaml` is in USD).
@@ -41,68 +45,110 @@ const ONE_USD: i64 = 1_000_000;
 const PRICES_FILE: &str = "models/prices.yaml";
 
 /// This Mac's Accounts (AD-17) with their findings, as the run reads them
-/// for each seat's provider and endpoint; an absent file gives none, so a
-/// seat on an Account it does not hold is refused by [`step_price`] in
-/// words.
-pub(crate) fn this_macs_accounts(places: &Places) -> LoadedAccounts {
-    am_config::user_accounts::load(&places.user.accounts_file())
-}
-
-/// Whether calls on `account` stay on this Mac (owner Q8; review M5): a
-/// reserved local Account, or one whose `base_url` is a server on this Mac;
-/// never by the provider's name. `None` when the Account is neither
-/// reserved nor one of this Mac's.
-fn on_this_mac(account: &str, accounts: &UserAccounts) -> Option<bool> {
-    if am_domain::reserved_local_account(account).is_some() {
-        return Some(true);
+/// for each seat's provider and endpoint, and the sha256 of the bytes they
+/// were read from (story 2.6, DR-092: the run's pin); an absent file gives
+/// none and no hash, so a seat on an Account it does not hold is refused by
+/// [`locality`] in words.
+pub(crate) fn this_macs_accounts(places: &Places) -> (LoadedAccounts, Option<String>) {
+    let path = places.user.accounts_file();
+    match std::fs::read(&path) {
+        Ok(bytes) => (
+            am_config::user_accounts::load_bytes(&path.display().to_string(), &bytes),
+            Some(am_config::sha256_hex(&bytes)),
+        ),
+        // Not found, or not readable: the loader says which, in words.
+        Err(_) => (am_config::user_accounts::load(&path), None),
     }
-    let a = accounts.get(account)?;
-    Some(
-        a.base_url
-            .as_deref()
-            .and_then(|url| am_config::compatible_base_url(url).ok())
-            .is_some_and(|url| url.loopback),
-    )
 }
 
-/// The price terms of `model`, the model of the seat `seat` (owner Q8): 0
-/// on this Mac, else the snapshot's price for (its Account's provider, the
-/// model), or a refusal naming the seat, the Account, the model and the fix.
-pub(crate) fn step_price(
-    snapshot: &ConfigSnapshot,
+/// Where calls on an Account go, as a run plans them (story 2.6): the
+/// reserved local Accounts, or one of this Mac's with its endpoint.
+pub(crate) enum Place {
+    /// `local-lmstudio` or `local-ollama`.
+    Reserved,
+    /// One of this Mac's Accounts, with the endpoint `endpoint_of` gives
+    /// for the bytes the run read (DR-185).
+    Listed {
+        account: am_config::Account,
+        endpoint: AccountEndpoint,
+    },
+}
+
+impl Place {
+    /// Whether its calls stay on this Mac (owner Q8; DR-185): a reserved
+    /// Account, or an endpoint at `http://127.0.0.1:<port>`; decided by
+    /// [`crate::accounts::endpoint_of`], never by the provider's name.
+    pub(crate) fn local(&self) -> bool {
+        match self {
+            Place::Reserved => true,
+            Place::Listed { endpoint, .. } => endpoint.loopback,
+        }
+    }
+}
+
+/// Where `model`'s Account is (owner Q8; DR-185): a reserved local
+/// Account, or one of this Mac's Accounts with the endpoint
+/// `endpoint_of` gives. A file with an error, an Account it does not
+/// hold, or an endpoint `endpoint_of` refuses is refused in words naming
+/// the seat, the Account and the fix.
+pub(crate) fn locality(
     loaded: &LoadedAccounts,
     seat: &str,
     model: &ModelRef,
     not_done: &str,
-) -> Result<CallPrice, String> {
+) -> Result<Place, String> {
     let account = &model.account;
-    let accounts = &loaded.accounts;
+    if am_domain::reserved_local_account(account).is_some() {
+        return Ok(Place::Reserved);
+    }
     // Review M5: a file with an error decides nothing for an Account that
     // is not reserved (an id listed twice is never decided by first match).
-    if am_domain::reserved_local_account(account).is_none()
-        && let Some(first) = loaded
-            .findings
-            .iter()
-            .find(|f| f.severity == Severity::Error)
+    if let Some(first) = loaded
+        .findings
+        .iter()
+        .find(|f| f.severity == Severity::Error)
     {
         return Err(format!(
             "the seat `{seat}` runs on the Account `{account}`, and this Mac's Accounts file has an error ({}:{}: {}), so whether its calls cost money cannot be decided (AD-9); fix the file (`agentic accounts list` shows its problems). {not_done}",
             first.file, first.line, first.message
         ));
     }
-    match on_this_mac(account, accounts) {
-        Some(true) => return Ok(CallPrice::local()),
-        Some(false) => {}
-        None => {
-            return Err(format!(
-                "the seat `{seat}` runs on the Account `{account}`, which is not one of this Mac's Accounts, so whether its calls cost money cannot be known and they cannot be reserved (AD-9); add the Account with `agentic accounts add`, or choose another Account in seats/{seat}.md. {not_done}"
-            ));
-        }
+    let Some(a) = loaded.accounts.get(account) else {
+        return Err(format!(
+            "the seat `{seat}` runs on the Account `{account}`, which is not one of this Mac's Accounts, so whether its calls cost money cannot be known and they cannot be reserved (AD-9); add the Account with `agentic accounts add`, or choose another Account in seats/{seat}.md. {not_done}"
+        ));
+    };
+    let endpoint = crate::accounts::endpoint_of(&a.provider, a.base_url.as_deref(), "base_url")
+        .map_err(|why| {
+            format!(
+                "the seat `{seat}` runs on the Account `{account}`, whose entry in this Mac's Accounts file cannot be called: {why}. {not_done}"
+            )
+        })?;
+    Ok(Place::Listed {
+        account: a.clone(),
+        endpoint,
+    })
+}
+
+/// The price terms of `model` at `place`, the model of the seat `seat`
+/// (owner Q8): 0 on this Mac, else the snapshot's price for (its Account's
+/// provider, the model), or a refusal naming the seat, the Account, the
+/// model and the fix.
+pub(crate) fn price_at(
+    snapshot: &ConfigSnapshot,
+    place: &Place,
+    seat: &str,
+    model: &ModelRef,
+    not_done: &str,
+) -> Result<CallPrice, String> {
+    if place.local() {
+        return Ok(CallPrice::local());
     }
-    let provider = accounts
-        .get(account)
-        .map(|a| a.provider.as_str())
-        .unwrap_or_default();
+    let account = &model.account;
+    let provider = match place {
+        Place::Listed { account, .. } => account.provider.as_str(),
+        Place::Reserved => "",
+    };
     snapshot
         .prices()
         .models
@@ -205,11 +251,27 @@ mod tests {
         }
     }
 
+    fn loaded(accounts: Vec<Account>) -> LoadedAccounts {
+        LoadedAccounts {
+            findings: Vec::new(),
+            accounts: am_config::UserAccounts::new(accounts),
+        }
+    }
+
+    fn model(account: &str) -> ModelRef {
+        ModelRef {
+            account: account.into(),
+            model: "m".into(),
+        }
+    }
+
     /// Review M5 (owner Q8): where the server is decides, never the
-    /// provider's name.
+    /// provider's name. Story 2.6 (DR-185): the endpoint is
+    /// `endpoint_of`'s, so an entry it refuses is refused in its words
+    /// (before 2.6 it was priced as a cloud call).
     #[test]
     fn a_call_is_local_only_on_a_reserved_account_or_a_loopback_endpoint() {
-        let accounts = UserAccounts::new(vec![
+        let accounts = loaded(vec![
             account("box", "openai-compatible", Some("http://127.0.0.1:8080/v1")),
             account(
                 "hosted",
@@ -224,14 +286,28 @@ mod tests {
                 "openai-compatible",
                 Some("http://localhost.example:8080"),
             ),
+            account("pinned", "anthropic", Some("http://127.0.0.1:9000")),
         ]);
+        let local = |id: &str| locality(&accounts, "s", &model(id), "x").map(|p| p.local());
         for reserved in am_domain::net::RESERVED_LOCAL_ACCOUNTS {
-            assert_eq!(on_this_mac(reserved, &accounts), Some(true), "{reserved}");
+            assert_eq!(local(reserved), Ok(true), "{reserved}");
         }
-        assert_eq!(on_this_mac("box", &accounts), Some(true));
-        for cloud in ["hosted", "named-local", "bare", "cloud", "spoof"] {
-            assert_eq!(on_this_mac(cloud, &accounts), Some(false), "{cloud}");
+        assert_eq!(local("box"), Ok(true));
+        for cloud in ["hosted", "cloud"] {
+            assert_eq!(local(cloud), Ok(false), "{cloud}");
         }
-        assert_eq!(on_this_mac("unknown", &accounts), None);
+        for refused in ["named-local", "bare", "spoof", "pinned"] {
+            assert!(local(refused).is_err(), "{refused}");
+        }
+        assert!(
+            local("pinned")
+                .unwrap_err()
+                .contains("is not accepted for an anthropic Account")
+        );
+        assert!(
+            local("unknown")
+                .unwrap_err()
+                .contains("not one of this Mac's Accounts")
+        );
     }
 }

@@ -1,0 +1,1199 @@
+//! Story 2.6 (R3; AD-9, AD-12, AD-15 *Key use*, AD-16, AD-19; owner Q1,
+//! Q2, Q4, Q6; DR-092, DR-107, DR-185): the `agentic` binary's own provider
+//! factory, `am_app::cli::wired_providers`, in `agentic run` and `agentic
+//! gate`. Rows 17-29 of the plan's I/O & Edge-Case Matrix, on stream copies
+//! of `fixtures/projects/thinking-local`: seat `alpha` on `local-ollama ›
+//! qwen3.5:4b` with the fallbacks `local-lmstudio › gpt-oss-20b` and
+//! `anthropic › claude-haiku-5-5`, seat `beta` on `anthropic ›
+//! claude-haiku-5-5`, seat `gamma` with no model and the company default
+//! `local-ollama › qwen3.5:4b`.
+//!
+//! The commands run in process through `am_app::cli::{run, gate,
+//! accounts}` on am-testkit's fakes. The factory gets a test `RunEgress`
+//! maker: it returns am-testkit's `FakeEgress` replaying the owner's
+//! recorded Ollama stream, or a real `am_net::NetEgress` on am-e2e's
+//! scripted resolver and transport (row 22), so no test opens a socket to
+//! 127.0.0.1:1234 or :11434, or anywhere. Every `SecretStore` the factory
+//! hands the maker is wrapped in a store that records each call: a run
+//! reads no key (Q2), and the store it is handed refuses in the words of
+//! `NoKeyInRuns`. Canary values only; no network, no real model, no
+//! Keychain.
+//!
+//! What these tests pin (plan, "API the tests fix"):
+//!
+//! ```text
+//! am_app::cli::RunEgress = Arc<dyn Fn(Arc<dyn EgressDirectory>,
+//!     Arc<dyn SecretStore>, Arc<dyn AuditSink>) -> Arc<dyn EgressClient>>
+//! am_app::cli::wired_providers(egress: RunEgress) -> ProvidersFactory
+//! RunContext.providers / GateContext.providers: ProvidersFactory
+//! RunRow.accounts_sha256: Option<String>
+//! Reader::run_destinations(run_id) -> Vec<RunDestination>
+//! ```
+//!
+//! Written before the factory exists (tester, 2026-11-30).
+#![forbid(unsafe_code)]
+#![cfg(unix)]
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use am_app::cli::{AccountsContext, GateContext, RunContext, RunEgress, accounts, gate, run};
+use am_app::runtime::Places;
+use am_domain::net::EgressDirectory;
+use am_domain::{
+    AuditSink, BoxFuture, Caller, EgressClient, EgressError, HttpMethod, HttpRequest, HttpResponse,
+    RuntimeLayout, SecretError, SecretStore, SecretString,
+};
+use am_store::{Reader, RunRow};
+use am_testkit::{FakeEgress, FakeProjectIdentity, FakeSecretStore, FakeTerminal};
+use sha2::{Digest, Sha256};
+
+/// am-e2e's RULE-9 fakes: a scripted resolver and a scripted per-hop
+/// transport for a real `am_net::NetEgress` (no network).
+#[path = "../../am-e2e/tests/trust/support/egress.rs"]
+mod net_rig;
+
+const OLLAMA_CHAT: &str = "http://127.0.0.1:11434/v1/chat/completions";
+const LMSTUDIO_CHAT: &str = "http://127.0.0.1:1234/v1/chat/completions";
+const KEYLESS: &str = "llama";
+const KEYLESS_URL: &str = "http://127.0.0.1:8080/v1";
+const KEYLESS_CHAT: &str = "http://127.0.0.1:8080/v1/chat/completions";
+const MOVED_URL: &str = "http://127.0.0.1:8081/v1";
+const MOVED_CHAT: &str = "http://127.0.0.1:8081/v1/chat/completions";
+/// The answer of `ollama/chat_thinking.sse` (the owner's capture).
+const ANSWER: &str = "one\ntwo\nthree";
+/// Keys typed at the keyed adds (canaries; FakeSecretStore only).
+const ANTHROPIC_CANARY: &str = "sk-ant-run-providers-canary-41c7";
+const OPENAI_CANARY: &str = "sk-run-providers-openai-canary-55aa";
+const ROUTER_CANARY: &str = "sk-run-providers-router-canary-7e02";
+const LAB_CANARY: &str = "sk-run-providers-lab-canary-3d9b";
+const YES: &str = "yes";
+const CLOCK: &str = "2026-11-30T09:00:00Z";
+/// What every refusal of `agentic run` ends with.
+const NOT_STARTED: &str = "No run was started";
+/// The words of the store a run is handed (Q2(a)).
+const NO_KEY_IN_RUNS: &str = "a run reads no key before epic 4 story 18";
+
+/// Row 19's words (Q2), exactly, before `. No run was started`; they name
+/// epic 4 story 18 (owner, 2026-11-30).
+fn cloud_refusal(step: &str, account: &str, model: &str) -> String {
+    format!(
+        "step `{step}` runs on the cloud Account `{account}` (model {model}): `agentic run` does not call cloud Accounts until epic 4 story 18 (\"Outside edits and startup that widen wait for the two-step confirmation\") ships, so no key was read and nothing was sent. Choose a local model for the seat (local-lmstudio, local-ollama or a keyless Account on this Mac) to run it now"
+    )
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+// ------------------------------------------------------------------- env
+
+/// A temporary HOME with its places and this Mac's (fake) Keychain, which
+/// only `agentic accounts` ever sees.
+struct Env {
+    dir: tempfile::TempDir,
+    places: Places,
+    keychain: Arc<FakeSecretStore>,
+}
+
+fn env() -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let places = Places::under(&home.join("Library/Application Support"), &home);
+    Env {
+        dir,
+        places,
+        keychain: FakeSecretStore::new(),
+    }
+}
+
+fn write(root: &Path, rel: &str, text: &str) {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+/// A seat file of the fixture's shape on `account › model`, with no
+/// fallback.
+fn seat_on(name: &str, account: &str, model: &str) -> String {
+    format!(
+        "---\nschema_version: 2\nname: {name}\nrole: Writer\nteam: core\nmodel:\n  account: {account}\n  model: {model}\n---\nAnswer in as few words as the question needs.\n"
+    )
+}
+
+/// What one command printed.
+#[derive(Debug, Clone)]
+struct Ran {
+    code: i32,
+    out: String,
+    err: String,
+    shown: String,
+}
+
+impl Ran {
+    fn all(&self) -> String {
+        format!("{}\n{}\n{}", self.out, self.err, self.shown)
+    }
+
+    /// The id and status of the `run <id> <status>` line on stdout.
+    fn run_line(&self) -> (String, String) {
+        let line = self
+            .out
+            .lines()
+            .find(|l| l.starts_with("run "))
+            .unwrap_or_else(|| panic!("no `run <id> <status>` line: {}", self.all()));
+        let words: Vec<&str> = line.split_whitespace().collect();
+        assert_eq!(words.len(), 3, "`run <id> <status>`: {line}");
+        (words[1].to_string(), words[2].to_string())
+    }
+
+    fn no_run_line(&self) {
+        assert!(
+            !self.out.lines().any(|l| l.starts_with("run ")),
+            "no run line: {}",
+            self.all()
+        );
+    }
+}
+
+/// `agentic accounts <args>` as the owner runs it, `typed` ready at the
+/// terminal's prompts, on this Mac's fake Keychain. Its egress client is a
+/// FakeEgress with no route: no account command here sends anything.
+async fn accounts_cmd(
+    places: &Places,
+    keychain: &Arc<FakeSecretStore>,
+    args: &[&str],
+    typed: &[&str],
+) -> Ran {
+    let term = FakeTerminal::new();
+    for line in typed {
+        term.line(line);
+    }
+    let factory: am_app::accounts::EgressFactory = Arc::new(
+        |_directory: Arc<dyn EgressDirectory>, _audit: Arc<dyn AuditSink>| {
+            FakeEgress::new() as Arc<dyn EgressClient>
+        },
+    );
+    let ctx = AccountsContext {
+        places: places.clone(),
+        identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+        terminal: Box::new(term.clone()),
+        secrets: keychain.clone(),
+        egress: factory,
+    };
+    let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = accounts(&argv, ctx, &mut out, &mut err).await;
+    Ran {
+        code,
+        out: String::from_utf8(out).unwrap(),
+        err: String::from_utf8(err).unwrap(),
+        shown: term.shown(),
+    }
+}
+
+/// `agentic accounts change <id> --base-url <url>` of a keyless Account,
+/// confirmed with the typed id and `yes`.
+async fn move_keyless(places: &Places, keychain: &Arc<FakeSecretStore>, id: &str, url: &str) {
+    let ran = accounts_cmd(
+        places,
+        keychain,
+        &["change", id, "--base-url", url],
+        &[id, YES],
+    )
+    .await;
+    assert_eq!(ran.code, 0, "setup: keyless change of {id}: {}", ran.all());
+}
+
+impl Env {
+    /// A stream copy of `fixtures/projects/thinking-local` in the folder
+    /// `name`, never opened on this Mac.
+    fn project(&self, name: &str) -> PathBuf {
+        let root = self.dir.path().join("projects").join(name);
+        am_testkit::copy_tree(&am_testkit::fixture("projects/thinking-local"), &root);
+        root.canonicalize().unwrap()
+    }
+
+    async fn accounts(&self, args: &[&str], typed: &[&str]) -> Ran {
+        accounts_cmd(&self.places, &self.keychain, args, typed).await
+    }
+
+    /// `agentic accounts add <id> --provider openai-compatible --base-url
+    /// <url> --no-key`: only the id is typed.
+    async fn add_keyless(&self, id: &str, url: &str) {
+        let ran = self
+            .accounts(
+                &[
+                    "add",
+                    id,
+                    "--provider",
+                    "openai-compatible",
+                    "--base-url",
+                    url,
+                    "--no-key",
+                ],
+                &[id],
+            )
+            .await;
+        assert_eq!(ran.code, 0, "setup: keyless add of {id}: {}", ran.all());
+    }
+
+    /// A keyed `agentic accounts add` (the typed id, then the key).
+    async fn add_keyed(&self, id: &str, provider: &str, extra: &[&str], key: &str) {
+        let mut args = vec!["add", id, "--provider", provider];
+        args.extend_from_slice(extra);
+        let ran = self.accounts(&args, &[id, key]).await;
+        assert_eq!(ran.code, 0, "setup: keyed add of {id}: {}", ran.all());
+    }
+
+    /// `anthropic` on this Mac, named `Anthropic` (the display name of
+    /// row 24's note).
+    async fn add_anthropic(&self) {
+        self.add_keyed(
+            "anthropic",
+            "anthropic",
+            &["--name", "Anthropic"],
+            ANTHROPIC_CANARY,
+        )
+        .await;
+    }
+
+    async fn move_keyless(&self, id: &str, url: &str) {
+        move_keyless(&self.places, &self.keychain, id, url).await;
+    }
+
+    /// The sha256 of this Mac's Accounts file as it is now.
+    fn accounts_sha256(&self) -> String {
+        sha256_hex(&std::fs::read(self.places.user.accounts_file()).unwrap())
+    }
+
+    fn layout(&self, root: &Path) -> Option<RuntimeLayout> {
+        let id = am_config::read_company(root).ok()?.project_id?;
+        Some(self.places.base.project(&id))
+    }
+
+    fn reader(&self, root: &Path) -> Reader {
+        Reader::open(&self.layout(root).expect("opened").state_db()).unwrap()
+    }
+
+    /// Every run row, newest first; none before the store exists.
+    fn runs(&self, root: &Path) -> Vec<RunRow> {
+        match self.layout(root).map(|l| l.state_db()) {
+            Some(db) if db.is_file() => Reader::open(&db).unwrap().runs().unwrap(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The project store's audit export, one line per entry.
+    fn audit(&self, root: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        self.reader(root).export_audit_jsonl(&mut out).unwrap();
+        String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// `agentic run <workflow> --project <root>` on an interactive
+    /// terminal, with the binary's factory over `egress`.
+    async fn run(&self, root: &Path, workflow: &str, egress: RunEgress) -> Ran {
+        let ctx = RunContext {
+            places: self.places.clone(),
+            identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+            terminal: Box::new(FakeTerminal::new()),
+            providers: am_app::cli::wired_providers(egress),
+            clock: am_testkit::FakeClock::at(CLOCK),
+        };
+        let argv = vec![
+            workflow.to_string(),
+            "--project".to_string(),
+            root.to_string_lossy().into_owned(),
+        ];
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(&argv, ctx, &mut out, &mut err).await;
+        Ran {
+            code,
+            out: String::from_utf8(out).unwrap(),
+            err: String::from_utf8(err).unwrap(),
+            shown: String::new(),
+        }
+    }
+
+    /// `agentic gate --project <root>` on `term`, with the binary's factory
+    /// over `egress`.
+    async fn gate(&self, root: &Path, term: &FakeTerminal, egress: RunEgress) -> Ran {
+        let ctx = GateContext {
+            places: self.places.clone(),
+            identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+            terminal: Box::new(term.clone()),
+            providers: am_app::cli::wired_providers(egress),
+            clock: am_testkit::FakeClock::at(CLOCK),
+        };
+        let argv = vec!["--project".to_string(), root.to_string_lossy().into_owned()];
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = gate(&argv, ctx, &mut out, &mut err).await;
+        Ran {
+            code,
+            out: String::from_utf8(out).unwrap(),
+            err: String::from_utf8(err).unwrap(),
+            shown: term.shown(),
+        }
+    }
+}
+
+// ------------------------------------------------------------------ wire
+
+/// A store wrapper that records every call (`exists:<id>`, `get:<id>`,
+/// `set:<id>`, `delete:<id>`) and passes it to the store the factory
+/// handed the maker.
+struct Recording {
+    inner: Arc<dyn SecretStore>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl SecretStore for Recording {
+    fn exists(&self, account: &str) -> Result<bool, SecretError> {
+        self.calls.lock().unwrap().push(format!("exists:{account}"));
+        self.inner.exists(account)
+    }
+    fn get(&self, account: &str) -> Result<Option<SecretString>, SecretError> {
+        self.calls.lock().unwrap().push(format!("get:{account}"));
+        self.inner.get(account)
+    }
+    fn set(&self, account: &str, secret: SecretString) -> Result<(), SecretError> {
+        self.calls.lock().unwrap().push(format!("set:{account}"));
+        self.inner.set(account, secret)
+    }
+    fn delete(&self, account: &str) -> Result<(), SecretError> {
+        self.calls.lock().unwrap().push(format!("delete:{account}"));
+        self.inner.delete(account)
+    }
+}
+
+/// What the factory handed the maker: each store (wrapped) and each audit
+/// sink, in order.
+#[derive(Default)]
+struct Handed {
+    stores: Mutex<Vec<Arc<Recording>>>,
+}
+
+impl Handed {
+    fn take(&self, secrets: Arc<dyn SecretStore>) -> Arc<Recording> {
+        let recording = Arc::new(Recording {
+            inner: secrets,
+            calls: Mutex::new(Vec::new()),
+        });
+        self.stores.lock().unwrap().push(recording.clone());
+        recording
+    }
+
+    /// Every call any handed store saw.
+    fn calls(&self) -> Vec<String> {
+        self.stores
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|s| s.calls.lock().unwrap().clone())
+            .collect()
+    }
+
+    /// Q2(a): every store a run is handed refuses every call in the words
+    /// of `NoKeyInRuns` (asked here, on the inner store, after the run).
+    fn assert_refusing(&self) {
+        let stores = self.stores.lock().unwrap();
+        assert!(!stores.is_empty(), "the factory built an egress client");
+        for store in stores.iter() {
+            let words = match store.inner.get("local-ollama") {
+                Err(e) => e.to_string(),
+                Ok(_) => panic!("the store a run is handed answers no read"),
+            };
+            assert!(words.contains(NO_KEY_IN_RUNS), "{words}");
+            for result in [
+                store.inner.exists("anthropic").map(|_| ()),
+                store
+                    .inner
+                    .set("anthropic", SecretString::new(ANTHROPIC_CANARY.into())),
+                store.inner.delete("anthropic"),
+            ] {
+                let e = result.expect_err("every call refuses");
+                assert!(e.to_string().contains(NO_KEY_IN_RUNS), "{e}");
+            }
+        }
+    }
+}
+
+/// A `RunEgress` maker that hands back `client`, keeping what it was
+/// handed.
+fn maker(client: Arc<dyn EgressClient>, handed: &Arc<Handed>) -> RunEgress {
+    let handed = handed.clone();
+    Arc::new(
+        move |_directory: Arc<dyn EgressDirectory>,
+              secrets: Arc<dyn SecretStore>,
+              _audit: Arc<dyn AuditSink>| {
+            handed.take(secrets);
+            client.clone()
+        },
+    )
+}
+
+/// A FakeEgress that replays the owner's Ollama capture for `url`.
+fn replaying(url: &str) -> Arc<FakeEgress> {
+    let fake = FakeEgress::new();
+    fake.replay(url, "ollama/chat_thinking.sse");
+    fake
+}
+
+fn urls(fake: &FakeEgress) -> Vec<String> {
+    fake.requests().into_iter().map(|r| r.url).collect()
+}
+
+/// An egress client whose every request fails as a local server that is
+/// not answering (connection refused), recording each request.
+#[derive(Default)]
+struct Refusing {
+    requests: Mutex<Vec<HttpRequest>>,
+}
+
+impl EgressClient for Refusing {
+    fn send(&self, request: HttpRequest) -> BoxFuture<Result<HttpResponse, EgressError>> {
+        self.requests.lock().unwrap().push(request);
+        Box::pin(async { Err(EgressError::Network("connection refused".into())) })
+    }
+}
+
+// ------------------------------------------------------------------ rows
+
+/// Rows 17 and 47 (3.26's hand-off): a step whose seat is on the reserved
+/// Account `local-ollama` runs through the binary's own factory: exactly one
+/// `POST http://127.0.0.1:11434/v1/chat/completions` for the Account and
+/// the seat, with no credential; the run succeeds with the answer only as
+/// the step's output; the run pins this Mac's Accounts file and journals
+/// the Account's destination; the store the maker was handed refuses every
+/// call (`NoKeyInRuns`) and was never asked.
+#[tokio::test]
+async fn a_reserved_local_account_runs_through_am_net() {
+    let env = env();
+    env.add_anthropic().await;
+    let root = env.project("local");
+    let fake = replaying(OLLAMA_CHAT);
+    let handed = Arc::new(Handed::default());
+
+    let ran = env.run(&root, "hello", maker(fake.clone(), &handed)).await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let (run_id, status) = ran.run_line();
+    assert_eq!(status, "succeeded", "{}", ran.all());
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 1, "{:?}", urls(&fake));
+    let request = &requests[0];
+    assert_eq!(request.method, HttpMethod::Post);
+    assert_eq!(request.url, OLLAMA_CHAT);
+    assert_eq!(
+        request.caller,
+        Some(Caller::Account {
+            account: "local-ollama".into(),
+            seat: Some("alpha".into()),
+        }),
+        "AD-12: the request carries its seat and Account"
+    );
+    assert_eq!(request.auth, None, "no credential on a reserved Account");
+    let body = String::from_utf8_lossy(&request.body);
+    assert!(body.contains("\"model\":\"qwen3.5:4b\""), "{body}");
+
+    let reader = env.reader(&root);
+    let steps = reader.steps(&run_id).unwrap();
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].status, "succeeded");
+    assert_eq!(steps[0].output.as_deref(), Some(ANSWER), "the answer only");
+    let row = reader.run(&run_id).unwrap().unwrap();
+    assert_eq!(
+        row.accounts_sha256,
+        Some(env.accounts_sha256()),
+        "DR-092: the run pins this Mac's Accounts file"
+    );
+    let destinations = reader.run_destinations(&run_id).unwrap();
+    assert_eq!(destinations.len(), 1, "{destinations:?}");
+    let d = &destinations[0];
+    assert_eq!(
+        (
+            d.account_id.as_str(),
+            d.scheme.as_str(),
+            d.host.as_str(),
+            d.port,
+            d.key_state.as_str()
+        ),
+        ("local-ollama", "http", "127.0.0.1", 11434, "none")
+    );
+
+    assert!(handed.calls().is_empty(), "{:?}", handed.calls());
+    handed.assert_refusing();
+}
+
+/// Row 18 (DR-092, AD-15 *Key use*): a seat on a keyless loopback Account
+/// (`openai-compatible` at `http://127.0.0.1:8080/v1`, confirmed `--no-key`)
+/// runs: the request goes to its endpoint with no credential, the run row
+/// pins the sha256 of this Mac's Accounts file's bytes and journals
+/// `openai-compatible http 127.0.0.1 8080 none`; no store call.
+#[tokio::test]
+async fn a_keyless_account_runs_pinned_and_journaled() {
+    let env = env();
+    env.add_keyless(KEYLESS, KEYLESS_URL).await;
+    let root = env.project("keyless");
+    write(
+        &root,
+        "seats/alpha.md",
+        &seat_on("Alpha", KEYLESS, "qwen3.5:4b"),
+    );
+    let fake = replaying(KEYLESS_CHAT);
+    let handed = Arc::new(Handed::default());
+
+    let ran = env.run(&root, "hello", maker(fake.clone(), &handed)).await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let (run_id, status) = ran.run_line();
+    assert_eq!(status, "succeeded", "{}", ran.all());
+    assert_eq!(urls(&fake), vec![KEYLESS_CHAT.to_string()]);
+    let request = &fake.requests()[0];
+    assert_eq!(request.auth, None, "a keyless Account's call carries none");
+    assert_eq!(
+        request.caller,
+        Some(Caller::Account {
+            account: KEYLESS.into(),
+            seat: Some("alpha".into()),
+        })
+    );
+    let reader = env.reader(&root);
+    let row = reader.run(&run_id).unwrap().unwrap();
+    assert_eq!(row.accounts_sha256, Some(env.accounts_sha256()));
+    let destinations = reader.run_destinations(&run_id).unwrap();
+    assert_eq!(destinations.len(), 1, "{destinations:?}");
+    let d = &destinations[0];
+    assert_eq!(
+        (
+            d.account_id.as_str(),
+            d.provider.as_str(),
+            d.scheme.as_str(),
+            d.host.as_str(),
+            d.port,
+            d.key_state.as_str()
+        ),
+        (
+            KEYLESS,
+            "openai-compatible",
+            "http",
+            "127.0.0.1",
+            8080,
+            "none"
+        )
+    );
+    // The `run.created` entry names the pin (plan, API: its args gain
+    // `accounts_sha256`).
+    let created: Vec<String> = env
+        .audit(&root)
+        .into_iter()
+        .filter(|l| l.contains("\"action\":\"run.created\""))
+        .collect();
+    assert_eq!(created.len(), 1, "{created:?}");
+    assert!(
+        created[0].contains(&env.accounts_sha256()),
+        "{}",
+        created[0]
+    );
+    assert!(handed.calls().is_empty(), "{:?}", handed.calls());
+}
+
+/// Rows 19 and 20 (Q2; owner, 2026-11-30: the words name epic 4 story 18):
+/// a step on a cloud Account is refused before any run row, provider,
+/// Keychain read or request: `anthropic`, `openai`, an `https`
+/// openai-compatible Account and a keyed loopback Account (cloud by the
+/// ticket's words). With `anthropic` not on this Mac, 3.7's words. Exit 1,
+/// zero requests, no store call.
+#[tokio::test]
+async fn a_cloud_account_is_refused_before_any_keychain_read() {
+    let env = env();
+
+    // Row 20 first: `anthropic` is not on this Mac yet.
+    let root = env.project("absent");
+    let fake = FakeEgress::new();
+    let handed = Arc::new(Handed::default());
+    let ran = env.run(&root, "cloud", maker(fake.clone(), &handed)).await;
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    assert!(
+        ran.err.contains("not one of this Mac's Accounts"),
+        "3.7's words: {}",
+        ran.all()
+    );
+    assert!(ran.err.contains(NOT_STARTED), "{}", ran.all());
+    ran.no_run_line();
+    assert!(env.runs(&root).is_empty(), "no run row");
+    assert!(fake.requests().is_empty());
+    assert!(handed.calls().is_empty(), "{:?}", handed.calls());
+
+    env.add_anthropic().await;
+    env.add_keyed("openai", "openai", &[], OPENAI_CANARY).await;
+    env.add_keyed(
+        "router",
+        "openai-compatible",
+        &["--base-url", "https://models.example/v1"],
+        ROUTER_CANARY,
+    )
+    .await;
+    env.add_keyed(
+        "lab",
+        "openai-compatible",
+        &["--base-url", "http://127.0.0.1:9090/v1"],
+        LAB_CANARY,
+    )
+    .await;
+
+    for (account, model) in [
+        ("anthropic", "claude-haiku-5-5"),
+        ("openai", "gpt-5-mini"),
+        ("router", "example-remote"),
+        ("lab", "example-local"),
+    ] {
+        let root = env.project(&format!("cloud-{account}"));
+        if account != "anthropic" {
+            write(&root, "seats/beta.md", &seat_on("Beta", account, model));
+        }
+        let fake = FakeEgress::new();
+        let handed = Arc::new(Handed::default());
+
+        let ran = env.run(&root, "cloud", maker(fake.clone(), &handed)).await;
+
+        assert_eq!(ran.code, 1, "{account}: {}", ran.all());
+        let words = cloud_refusal("only", account, model);
+        assert!(
+            ran.err.contains(&words),
+            "{account}: row 19's words:\n{words}\n---\n{}",
+            ran.all()
+        );
+        assert!(ran.err.contains("epic 4 story 18"), "{}", ran.all());
+        assert!(ran.err.contains(NOT_STARTED), "{account}: {}", ran.all());
+        ran.no_run_line();
+        assert!(env.runs(&root).is_empty(), "{account}: no run row");
+        assert!(fake.requests().is_empty(), "{account}: zero requests");
+        assert!(
+            handed.calls().is_empty(),
+            "{account}: no Keychain call: {:?}",
+            handed.calls()
+        );
+        for canary in [ANTHROPIC_CANARY, OPENAI_CANARY, ROUTER_CANARY, LAB_CANARY] {
+            assert!(!ran.all().contains(canary), "{account}: {}", ran.all());
+        }
+    }
+}
+
+/// Row 21 (AD-15 *Key use*): a keyless Account whose entry was edited by
+/// hand (its address moved outside the app) is refused at plan time in Key
+/// use's words, before any run row or request.
+#[tokio::test]
+async fn a_keyless_account_not_confirmed_is_refused() {
+    let env = env();
+    env.add_keyless(KEYLESS, KEYLESS_URL).await;
+    let path = env.places.user.accounts_file();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("127.0.0.1:8080"), "{text}");
+    std::fs::write(&path, text.replace("127.0.0.1:8080", "127.0.0.1:8082")).unwrap();
+    let root = env.project("unconfirmed");
+    write(
+        &root,
+        "seats/alpha.md",
+        &seat_on("Alpha", KEYLESS, "qwen3.5:4b"),
+    );
+    let fake = FakeEgress::new();
+    let handed = Arc::new(Handed::default());
+    let words = am_app::key_use::check(&env.places, KEYLESS)
+        .expect_err("the hand edit is not confirmed")
+        .words(KEYLESS);
+
+    let ran = env.run(&root, "hello", maker(fake.clone(), &handed)).await;
+
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    assert!(
+        ran.err.contains(&words),
+        "Key use's words:\n{words}\n---\n{}",
+        ran.all()
+    );
+    assert!(ran.err.contains(NOT_STARTED), "{}", ran.all());
+    ran.no_run_line();
+    assert!(env.runs(&root).is_empty(), "no run row");
+    assert!(fake.requests().is_empty());
+    assert!(handed.calls().is_empty(), "{:?}", handed.calls());
+}
+
+/// The run's egress client, wrapped: before its first request is passed on,
+/// the keyless Account is moved to 8081 and confirmed (`accounts change`),
+/// so the move lands between the plan and the call.
+struct MovesBeforeFirstSend {
+    inner: Arc<dyn EgressClient>,
+    places: Places,
+    keychain: Arc<FakeSecretStore>,
+    moved: Arc<Mutex<bool>>,
+}
+
+impl EgressClient for MovesBeforeFirstSend {
+    fn send(&self, request: HttpRequest) -> BoxFuture<Result<HttpResponse, EgressError>> {
+        let first = !std::mem::replace(&mut *self.moved.lock().unwrap(), true);
+        let (inner, places, keychain) = (
+            self.inner.clone(),
+            self.places.clone(),
+            self.keychain.clone(),
+        );
+        Box::pin(async move {
+            if first {
+                // `accounts` holds its writers across awaits, so it runs on
+                // a thread of its own; the call waits for it.
+                tokio::task::spawn_blocking(move || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(move_keyless(&places, &keychain, KEYLESS, MOVED_URL))
+                })
+                .await
+                .unwrap();
+            }
+            inner.send(request).await
+        })
+    }
+}
+
+/// Rows 22 and 29 (DR-185, AD-12): the step's provider is built at plan
+/// time on the endpoint that was priced; when the keyless Account moves to
+/// 8081 (confirmed) between the plan and the call, the call still names
+/// 8080, the real egress client refuses it (the confirmed endpoint is
+/// 8081) with zero hops to either port, the step fails in words, and the
+/// `egress.blocked` entry names the seat and the Account.
+#[tokio::test]
+async fn a_call_goes_only_to_the_endpoint_it_was_priced_on() {
+    let env = env();
+    env.add_keyless(KEYLESS, KEYLESS_URL).await;
+    let root = env.project("moved");
+    write(
+        &root,
+        "seats/alpha.md",
+        &seat_on("Alpha", KEYLESS, "qwen3.5:4b"),
+    );
+    let transport = net_rig::ScriptedTransport::new();
+    let resolver = net_rig::ScriptedResolver::standard();
+    let handed = Arc::new(Handed::default());
+    let egress: RunEgress = {
+        let (transport, resolver, handed) = (transport.clone(), resolver.clone(), handed.clone());
+        let (places, keychain) = (env.places.clone(), env.keychain.clone());
+        Arc::new(
+            move |directory: Arc<dyn EgressDirectory>,
+                  secrets: Arc<dyn SecretStore>,
+                  audit: Arc<dyn AuditSink>| {
+                let store = handed.take(secrets);
+                let net = Arc::new(am_net::NetEgress::with_seams(
+                    directory,
+                    store,
+                    audit,
+                    am_net::Seams {
+                        resolver: resolver.clone(),
+                        transport: transport.clone(),
+                        limits: net_rig::roomy(),
+                    },
+                ));
+                Arc::new(MovesBeforeFirstSend {
+                    inner: net,
+                    places: places.clone(),
+                    keychain: keychain.clone(),
+                    moved: Arc::new(Mutex::new(false)),
+                }) as Arc<dyn EgressClient>
+            },
+        )
+    };
+
+    let ran = env.run(&root, "hello", egress).await;
+
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    let (run_id, status) = ran.run_line();
+    assert_eq!(status, "failed", "{}", ran.all());
+    assert!(
+        env.entry_is_on(MOVED_URL),
+        "setup: the Account was moved to 8081 before the call"
+    );
+    let hops: Vec<String> = transport.hops().into_iter().map(|h| h.url).collect();
+    assert!(hops.is_empty(), "zero hops to 8080 or 8081: {hops:?}");
+    assert!(!hops.iter().any(|u| u == MOVED_CHAT || u == KEYLESS_CHAT));
+    let step = &env.reader(&root).steps(&run_id).unwrap()[0];
+    assert_eq!(step.status, "failed");
+    assert!(!ran.err.trim().is_empty(), "the step fails in words");
+    let blocked: Vec<String> = env
+        .audit(&root)
+        .into_iter()
+        .filter(|l| l.contains("\"action\":\"egress.blocked\""))
+        .collect();
+    assert_eq!(blocked.len(), 1, "{blocked:#?}");
+    assert!(blocked[0].contains("\"seat\":\"alpha\""), "{}", blocked[0]);
+    assert!(
+        blocked[0].contains(&format!("\"account\":\"{KEYLESS}\"")),
+        "{}",
+        blocked[0]
+    );
+    assert!(blocked[0].contains("\"port\":\"8080\""), "{}", blocked[0]);
+    assert!(handed.calls().is_empty(), "{:?}", handed.calls());
+}
+
+impl Env {
+    /// Whether this Mac's Accounts file now names `url` for the keyless
+    /// Account.
+    fn entry_is_on(&self, url: &str) -> bool {
+        am_config::accounts_file(self.places.user.dir())
+            .accounts
+            .into_iter()
+            .find(|a| a.id == KEYLESS)
+            .and_then(|a| a.base_url)
+            .as_deref()
+            == Some(url)
+    }
+}
+
+/// Row 23 (DR-185): an `anthropic` Account whose `base_url` was written by
+/// hand as `http://127.0.0.1:9000` is not priced as local (today it is
+/// priced 0 by its loopback `base_url`): the run is refused in
+/// `endpoint_of`'s words before any row or request.
+#[tokio::test]
+async fn locality_is_decided_by_the_endpoint() {
+    let env = env();
+    let dir = env.places.user.dir().to_path_buf();
+    std::fs::create_dir_all(&dir).unwrap();
+    set_mode(&dir, 0o700);
+    let path = env.places.user.accounts_file();
+    std::fs::write(
+        &path,
+        "schema_version: 2\naccounts:\n  - id: anthropic\n    provider: anthropic\n    name: Anthropic\n    base_url: http://127.0.0.1:9000\n    secret_ref: anthropic\n",
+    )
+    .unwrap();
+    set_mode(&path, 0o600);
+    let root = env.project("endpoint");
+    write(
+        &root,
+        "seats/alpha.md",
+        &seat_on("Alpha", "anthropic", "claude-haiku-5-5"),
+    );
+    let fake = FakeEgress::new();
+    let handed = Arc::new(Handed::default());
+
+    let ran = env.run(&root, "hello", maker(fake.clone(), &handed)).await;
+
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    assert!(
+        ran.err.contains("is not accepted for an anthropic Account"),
+        "endpoint_of's words: {}",
+        ran.all()
+    );
+    assert!(ran.err.contains(NOT_STARTED), "{}", ran.all());
+    ran.no_run_line();
+    assert!(env.runs(&root).is_empty(), "no run row");
+    assert!(fake.requests().is_empty());
+    assert!(handed.calls().is_empty(), "{:?}", handed.calls());
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Row 24 (Q1(a)): `agentic run` calls only the seat's own model; one note
+/// says its fallbacks are not used by runs until epic 3 story 8; no request
+/// goes to any fallback.
+#[tokio::test]
+async fn runs_call_only_the_seats_own_model() {
+    let env = env();
+    env.add_anthropic().await;
+    let root = env.project("fallbacks");
+    let fake = replaying(OLLAMA_CHAT);
+    let handed = Arc::new(Handed::default());
+
+    let ran = env.run(&root, "hello", maker(fake.clone(), &handed)).await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let note = "agentic: seat alpha: Alpha's fallbacks (LM Studio › gpt-oss-20b, Anthropic › claude-haiku-5-5) are not used by `agentic run` until epic 3 story 8";
+    assert!(
+        ran.out.lines().any(|l| l.starts_with(note)),
+        "row 24's note on stdout:\n{note}\n---\n{}",
+        ran.all()
+    );
+    let note_at = ran.out.find(note).unwrap();
+    let run_at = ran.out.find("\nrun ").expect("a run line");
+    assert!(note_at < run_at, "the note comes before the run line");
+    assert_eq!(urls(&fake), vec![OLLAMA_CHAT.to_string()]);
+    assert!(!urls(&fake).iter().any(|u| u == LMSTUDIO_CHAT));
+    assert!(handed.calls().is_empty(), "{:?}", handed.calls());
+}
+
+/// Row 25 (Q6(a), owner Q1 of 2.10): a stopped local server fails the step
+/// in 2.10's words, naming the Account and its address; no switch to a
+/// fallback, so one request only.
+#[tokio::test]
+async fn a_stopped_local_server_fails_the_step_in_words() {
+    let env = env();
+    env.add_anthropic().await;
+    let root = env.project("stopped");
+    let client = Arc::new(Refusing::default());
+    let handed = Arc::new(Handed::default());
+
+    let ran = env
+        .run(&root, "hello", maker(client.clone(), &handed))
+        .await;
+
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    let (run_id, status) = ran.run_line();
+    assert_eq!(status, "failed", "{}", ran.all());
+    assert!(
+        ran.err.contains(
+            "the local model server of the Account 'local-ollama' at 127.0.0.1:11434 is not answering"
+        ),
+        "{}",
+        ran.all()
+    );
+    let requests = client.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "no switch: {requests:?}");
+    assert_eq!(requests[0].url, OLLAMA_CHAT);
+    assert_eq!(
+        env.reader(&root).steps(&run_id).unwrap()[0].status,
+        "failed"
+    );
+    assert!(handed.calls().is_empty(), "{:?}", handed.calls());
+}
+
+/// Rows 26 and 27 (Q4(a)): a seat with no model runs on the company
+/// default model, with row 2's note on stdout; without `default_model` the
+/// run is refused as today ("has no model").
+#[tokio::test]
+async fn a_seat_with_no_model_runs_on_the_company_default() {
+    let env = env();
+    let root = env.project("default");
+    let fake = replaying(OLLAMA_CHAT);
+    let handed = Arc::new(Handed::default());
+
+    let ran = env
+        .run(&root, "nomodel", maker(fake.clone(), &handed))
+        .await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let (run_id, status) = ran.run_line();
+    assert_eq!(status, "succeeded", "{}", ran.all());
+    let note = "agentic: seat gamma: Gamma has no model of its own, so it uses the company default model, Ollama › qwen3.5:4b.";
+    assert!(
+        ran.out.lines().any(|l| l == note),
+        "row 2's note:\n{note}\n---\n{}",
+        ran.all()
+    );
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 1, "{:?}", urls(&fake));
+    assert_eq!(requests[0].url, OLLAMA_CHAT);
+    assert!(
+        String::from_utf8_lossy(&requests[0].body).contains("\"model\":\"qwen3.5:4b\""),
+        "the default's model"
+    );
+    assert_eq!(
+        requests[0].caller,
+        Some(Caller::Account {
+            account: "local-ollama".into(),
+            seat: Some("gamma".into()),
+        })
+    );
+    assert_eq!(
+        env.reader(&root).steps(&run_id).unwrap()[0]
+            .output
+            .as_deref(),
+        Some(ANSWER)
+    );
+
+    // Row 27: no default.
+    let root = env.project("no-default");
+    let company = std::fs::read_to_string(root.join("company.yaml")).unwrap();
+    let without = company.replace(
+        "default_model:\n  account: local-ollama\n  model: qwen3.5:4b\n",
+        "",
+    );
+    assert_ne!(company, without, "setup: the default is removed");
+    std::fs::write(root.join("company.yaml"), without).unwrap();
+    let fake = FakeEgress::new();
+
+    let ran = env
+        .run(&root, "nomodel", maker(fake.clone(), &handed))
+        .await;
+
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    assert!(
+        ran.err.contains("which has no model") && ran.err.contains("seats/gamma.md"),
+        "today's refusal: {}",
+        ran.all()
+    );
+    assert!(ran.err.contains(NOT_STARTED), "{}", ran.all());
+    assert!(env.runs(&root).is_empty(), "no run row");
+    assert!(fake.requests().is_empty());
+}
+
+/// Row 28 (DR-092): `agentic gate`'s continuation uses the binary's factory
+/// too, and compares the destinations it would call with the ones the run
+/// journaled: after the keyless Account moved to 8081 (confirmed), approve
+/// is refused before any request and before anything is written; the item
+/// stays open.
+#[tokio::test]
+async fn a_gate_continuation_refuses_a_moved_destination() {
+    let env = env();
+    env.add_keyless(KEYLESS, KEYLESS_URL).await;
+    let root = env.project("gated");
+    write(
+        &root,
+        "seats/alpha.md",
+        &seat_on("Alpha", KEYLESS, "qwen3.5:4b"),
+    );
+    write(
+        &root,
+        "seats/owner.md",
+        "---\nschema_version: 2\nname: Owner\nrole: Human seat\nteam: core\ndescription: The person who approves the work.\n---\nA person fills this seat.\n",
+    );
+    write(
+        &root,
+        "workflows/gated.yaml",
+        "schema_version: 2\nname: Gated\nteam: core\nsteps:\n  - id: draft\n    seat: alpha\n    instruction: Write the first version.\n  - id: approve\n    seat: owner\n    instruction: Approve or return the version.\n    gate: review\n  - id: publish\n    seat: alpha\n    instruction: Prepare the approved version.\n",
+    );
+    let fake = replaying(KEYLESS_CHAT);
+    fake.replay(MOVED_CHAT, "ollama/chat_thinking.sse");
+    let handed = Arc::new(Handed::default());
+
+    let ran = env.run(&root, "gated", maker(fake.clone(), &handed)).await;
+    assert_eq!(ran.code, 0, "setup: the run waits: {}", ran.all());
+    let (run_id, status) = ran.run_line();
+    assert_eq!(status, "waiting_human", "{}", ran.all());
+    assert_eq!(urls(&fake), vec![KEYLESS_CHAT.to_string()]);
+    let reader = env.reader(&root);
+    let journaled = reader.run_destinations(&run_id).unwrap();
+    assert_eq!(journaled.len(), 1, "{journaled:?}");
+    assert_eq!(journaled[0].port, 8080);
+    let item = reader.inbox_items(&run_id).unwrap()[0].id.clone();
+
+    env.move_keyless(KEYLESS, MOVED_URL).await;
+    let term = FakeTerminal::new();
+    term.line("a");
+    let ran = env.gate(&root, &term, maker(fake.clone(), &handed)).await;
+
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    assert!(
+        ran.all()
+            .contains("moved since the run started; nothing was sent"),
+        "{}",
+        ran.all()
+    );
+    assert!(
+        ran.all().contains(KEYLESS),
+        "names the Account: {}",
+        ran.all()
+    );
+    assert_eq!(
+        urls(&fake),
+        vec![KEYLESS_CHAT.to_string()],
+        "no request after the move"
+    );
+    let row = env.reader(&root).inbox_item(&item).unwrap().unwrap();
+    assert_eq!(row.status, "open", "the item stays open");
+    assert!(
+        !env.audit(&root)
+            .iter()
+            .any(|l| l.contains("\"action\":\"inbox.resolved\"")),
+        "no decision is written"
+    );
+    assert!(handed.calls().is_empty(), "{:?}", handed.calls());
+}
+
+/// Review round 1, W6 (C9; DR-092): a run with no Accounts pin and no
+/// journaled destinations, as every run from before migration 0014 reads
+/// once the store is upgraded (`accounts_sha256` NULL, no `run_accounts`
+/// rows; am-store's `a_v13_store_with_a_run_upgrades_with_no_pin` shows the
+/// upgrade), has nothing to compare: a gate continuation on it skips the
+/// moved check and goes on to where the Account is confirmed now. The
+/// waiting run is made here on the tests' `fixed` providers, which pin and
+/// journal nothing, so it has exactly that shape (am-app has no SQLite
+/// handle of its own to rewrite a store to version 13).
+#[tokio::test]
+async fn a_gate_continuation_on_a_run_from_before_the_pin_skips_the_moved_check() {
+    let env = env();
+    env.add_keyless(KEYLESS, KEYLESS_URL).await;
+    let root = env.project("gated");
+    write(
+        &root,
+        "seats/alpha.md",
+        &seat_on("Alpha", KEYLESS, "qwen3.5:4b"),
+    );
+    write(
+        &root,
+        "seats/owner.md",
+        "---\nschema_version: 2\nname: Owner\nrole: Human seat\nteam: core\ndescription: The person who approves the work.\n---\nA person fills this seat.\n",
+    );
+    write(
+        &root,
+        "workflows/gated.yaml",
+        "schema_version: 2\nname: Gated\nteam: core\nsteps:\n  - id: draft\n    seat: alpha\n    instruction: Write the first version.\n  - id: approve\n    seat: owner\n    instruction: Approve or return the version.\n    gate: review\n  - id: publish\n    seat: alpha\n    instruction: Prepare the approved version.\n",
+    );
+
+    // The run waits at the gate with no pin and no destinations.
+    let llm = Arc::new(am_testkit::FakeLlm::new(vec![
+        am_testkit::ScriptedTurn::text("The first version."),
+    ]));
+    let served = llm.clone();
+    let providers: am_app::cli::Providers = Arc::new(move |_m: &am_config::ModelRef| {
+        Ok(served.clone() as Arc<dyn am_domain::LlmProvider>)
+    });
+    let ctx = RunContext {
+        places: env.places.clone(),
+        identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+        terminal: Box::new(FakeTerminal::new()),
+        providers: am_app::cli::fixed(providers),
+        clock: am_testkit::FakeClock::at(CLOCK),
+    };
+    let argv = vec![
+        "gated".to_string(),
+        "--project".to_string(),
+        root.to_string_lossy().into_owned(),
+    ];
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(&argv, ctx, &mut out, &mut err).await;
+    let ran = Ran {
+        code,
+        out: String::from_utf8(out).unwrap(),
+        err: String::from_utf8(err).unwrap(),
+        shown: String::new(),
+    };
+    assert_eq!(ran.code, 0, "setup: the run waits: {}", ran.all());
+    let (run_id, status) = ran.run_line();
+    assert_eq!(status, "waiting_human", "{}", ran.all());
+    let reader = env.reader(&root);
+    let row: RunRow = reader.run(&run_id).unwrap().expect("the run");
+    assert_eq!(row.accounts_sha256, None, "setup: no pin");
+    assert!(
+        reader.run_destinations(&run_id).unwrap().is_empty(),
+        "setup: no destinations"
+    );
+
+    // The Account moves; approving goes on to its confirmed endpoint.
+    env.move_keyless(KEYLESS, MOVED_URL).await;
+    let fake = FakeEgress::new();
+    fake.replay(MOVED_CHAT, "ollama/chat_thinking.sse");
+    let handed = Arc::new(Handed::default());
+    let term = FakeTerminal::new();
+    term.line("a");
+    let ran = env.gate(&root, &term, maker(fake.clone(), &handed)).await;
+
+    assert!(
+        !ran.all().contains("moved since the run started"),
+        "no moved check on a run with nothing journaled: {}",
+        ran.all()
+    );
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert_eq!(
+        urls(&fake),
+        vec![MOVED_CHAT.to_string()],
+        "the continuation calls the Account where it is confirmed now"
+    );
+    let row = env.reader(&root).run(&run_id).unwrap().expect("the run");
+    assert_eq!(row.status, "succeeded", "{}", ran.all());
+}

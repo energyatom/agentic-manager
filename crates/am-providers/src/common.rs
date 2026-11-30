@@ -129,6 +129,17 @@ fn closing_tag_at(rest: &str) -> Option<usize> {
     })
 }
 
+/// Story 2.6 (AD-25): provider failure words as an audit entry may hold
+/// them (the fallback wrapper's `model.fallback_used`): redacted here, at
+/// this listed redaction site, then one line of at most `max` characters.
+pub(crate) fn audit_words(text: &str, max: usize) -> String {
+    am_domain::redaction::redact(text)
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(max)
+        .collect()
+}
+
 /// The fence label that precedes a native file part (AD-27).
 pub fn file_label(label: &str, file: &FilePart) -> String {
     format!(

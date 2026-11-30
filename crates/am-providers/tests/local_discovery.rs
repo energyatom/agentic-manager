@@ -1073,3 +1073,87 @@ async fn ollama_tags_with_only_invalid_ids_sends_no_second_request() {
     );
     assert_eq!(urls(&egress.requests()), [OLL_TAGS], "no /api/ps");
 }
+
+// ---------------------------------------------------------------- story 2.6
+
+/// A model's capability facts as discovery read them: tools, thinks, vision.
+fn facts(models: &[LocalModel], id: &str) -> (Option<bool>, Option<bool>, Option<bool>) {
+    let m = models
+        .iter()
+        .find(|m| m.id == id)
+        .unwrap_or_else(|| panic!("no model {id} in {models:?}"));
+    (m.tools, m.thinks, m.vision)
+}
+
+/// Story 2.6 (rows 6, 7; Code Map `local.rs`): discovery reads what a model
+/// can do, for the tools warning and the thinking note. Ollama: from
+/// `models[].capabilities` (`tools`, `thinking`, `vision`); with a list, a
+/// capability not in it is `Some(false)`; with no list (or not a list),
+/// each is `None`. LM Studio: `capabilities.trained_for_tool_use`,
+/// `.reasoning` and `.vision`, each `Some` only when it is a JSON boolean.
+#[tokio::test]
+async fn discovery_reads_tools_thinking_and_vision() {
+    // The owner's capture: both models think, use tools and see.
+    let egress = FakeEgress::new();
+    egress.replay("127.0.0.1:11434/api/tags", OLL_TAGS_FIXTURE);
+    egress.replay("127.0.0.1:11434/api/ps", OLL_PS_LOADED);
+    let (models, _, _) = parts(&ollama(&egress).await, "the owner's tags");
+    for id in ["qwen3.5:4b", "qwen3.8:27b"] {
+        assert_eq!(
+            facts(&models, id),
+            (Some(true), Some(true), Some(true)),
+            "{id}"
+        );
+    }
+
+    let tags = json!({"models": [
+        {"name": "no-tools:1", "capabilities": ["completion", "thinking"]},
+        {"name": "plain:1", "capabilities": ["completion"]},
+        {"name": "none-listed:1"},
+        {"name": "not-a-list:1", "capabilities": "tools"}
+    ]});
+    let egress = FakeEgress::new();
+    egress.respond(
+        "127.0.0.1:11434/api/tags",
+        FakeResponse::json(200, &tags.to_string()),
+    );
+    egress.respond(
+        "127.0.0.1:11434/api/ps",
+        FakeResponse::json(200, r#"{"models":[]}"#),
+    );
+    let (models, _, _) = parts(&ollama(&egress).await, "inline tags");
+    assert_eq!(
+        facts(&models, "no-tools:1"),
+        (Some(false), Some(true), Some(false))
+    );
+    assert_eq!(
+        facts(&models, "plain:1"),
+        (Some(false), Some(false), Some(false))
+    );
+    assert_eq!(facts(&models, "none-listed:1"), (None, None, None));
+    assert_eq!(facts(&models, "not-a-list:1"), (None, None, None));
+
+    // LM Studio's `capabilities` object (docs-built, DR-216).
+    let mut thinker = lm_entry(json!("thinker"), &[json!(8192)], json!(32768));
+    thinker["capabilities"] =
+        json!({"trained_for_tool_use": false, "reasoning": true, "vision": false});
+    let mut odd = lm_entry(json!("odd"), &[], json!(4096));
+    odd["capabilities"] = json!({"trained_for_tool_use": "yes", "reasoning": 1, "vision": null});
+    let mut bare = lm_entry(json!("bare"), &[], json!(4096));
+    bare.as_object_mut().unwrap().remove("capabilities");
+    let tooled = lm_entry(json!("tooled"), &[], json!(4096));
+    let egress = FakeEgress::new();
+    egress.respond(
+        "127.0.0.1:1234/api/v1/models",
+        FakeResponse::json(200, &models_body(vec![thinker, odd, bare, tooled])),
+    );
+    let (models, _, _) = parts(&lm(&egress).await, "LM Studio");
+    assert_eq!(
+        facts(&models, "thinker"),
+        (Some(false), Some(true), Some(false))
+    );
+    assert_eq!(facts(&models, "odd"), (None, None, None), "not booleans");
+    assert_eq!(facts(&models, "bare"), (None, None, None), "no object");
+    // `lm_entry`'s default: vision false, tools true, no `reasoning` key.
+    assert_eq!(facts(&models, "tooled"), (Some(true), None, Some(false)));
+}

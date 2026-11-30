@@ -322,6 +322,8 @@ async fn duplicate_manifest_ids_are_refused() {
             timezone: jiff::tz::TimeZone::UTC,
             week_start: jiff::civil::Weekday::Monday,
         },
+        accounts_sha256: None,
+        destinations: Vec::new(),
     };
     let owner = Actor::Human {
         person: "owner".into(),
@@ -866,6 +868,8 @@ impl Journaled {
                 origin: "manual".into(),
                 steps: vec!["work".into()],
                 config_hash: None,
+                accounts_sha256: None,
+                destinations: Vec::new(),
             },
         )
         .unwrap();

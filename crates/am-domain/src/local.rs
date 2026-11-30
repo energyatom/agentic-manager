@@ -35,6 +35,16 @@ pub struct LocalModel {
     /// is a valid id (LM Studio's `loaded_instances[0].id`; Ollama gives
     /// none): what a call to the loaded model names. `id` is what is shown.
     pub instance_id: Option<String>,
+    /// Whether the model calls tools, when the server says (Ollama's
+    /// `capabilities` holding `tools`; LM Studio's
+    /// `capabilities.trained_for_tool_use`). `None`: the server said nothing.
+    pub tools: Option<bool>,
+    /// Whether the model thinks before it answers (Ollama's `thinking`; LM
+    /// Studio's `capabilities.reasoning`).
+    pub thinks: Option<bool>,
+    /// Whether the model reads images (Ollama's `vision`; LM Studio's
+    /// `capabilities.vision`).
+    pub vision: Option<bool>,
 }
 
 impl LocalModel {

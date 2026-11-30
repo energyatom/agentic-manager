@@ -1,0 +1,18 @@
+: Story 2.6, derived from reasoning.sse (no live capture; no key, no real host): the reasoning carries the canary REASONING-CANARY-7f3a, in both field names a compatible server uses (reasoning_content and reasoning), and the answer never does.
+
+data: {"id":"chatcmpl-fixture-compat-reasoning-canary","object":"chat.completion.chunk","created":1795000000,"model":"local-reasoning-model","choices":[{"index":0,"delta":{"role":"assistant","content":null,"reasoning_content":""},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-compat-reasoning-canary","object":"chat.completion.chunk","created":1795000000,"model":"local-reasoning-model","choices":[{"index":0,"delta":{"content":null,"reasoning_content":"The question asks for two plus two. REASONING-CANARY-7f3a"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-compat-reasoning-canary","object":"chat.completion.chunk","created":1795000000,"model":"local-reasoning-model","choices":[{"index":0,"delta":{"content":"","reasoning":" Two plus two is four (REASONING-CANARY-7f3a), so I will say 4."},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-compat-reasoning-canary","object":"chat.completion.chunk","created":1795000000,"model":"local-reasoning-model","choices":[{"index":0,"delta":{"content":"The answer","reasoning_content":null},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-compat-reasoning-canary","object":"chat.completion.chunk","created":1795000000,"model":"local-reasoning-model","choices":[{"index":0,"delta":{"content":" is 4.","reasoning":null},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-compat-reasoning-canary","object":"chat.completion.chunk","created":1795000000,"model":"local-reasoning-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: {"id":"chatcmpl-fixture-compat-reasoning-canary","object":"chat.completion.chunk","created":1795000000,"model":"local-reasoning-model","choices":[],"usage":{"prompt_tokens":18,"completion_tokens":40,"total_tokens":58}}
+
+data: [DONE]
+

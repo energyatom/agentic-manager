@@ -81,6 +81,8 @@ fn populated(dir: &Path, root: &Path) -> Store {
             steps: vec!["a".into()],
             // Story 3.1: a run made with no config snapshot has no hash.
             config_hash: None,
+            accounts_sha256: None,
+            destinations: Vec::new(),
         },
     )
     .unwrap();

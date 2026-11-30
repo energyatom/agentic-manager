@@ -149,7 +149,7 @@ impl Env {
             places: self.places.clone(),
             identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
             terminal: Box::new(FakeTerminal::new()),
-            providers,
+            providers: am_app::cli::fixed(providers),
             clock: am_testkit::FakeClock::at(at),
         };
         let argv = vec![
@@ -420,6 +420,8 @@ fn written_run(db: &Path, rate: Rate, usage: Option<Option<Usage>>) -> String {
             origin: "manual".into(),
             steps: vec!["draft".into(), "check".into()],
             config_hash: None,
+            accounts_sha256: None,
+            destinations: Vec::new(),
         },
     )
     .unwrap();
@@ -730,7 +732,7 @@ impl Env {
             places: self.places.clone(),
             identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
             terminal: Box::new(FakeTerminal::new()),
-            providers,
+            providers: am_app::cli::fixed(providers),
             clock: am_testkit::FakeClock::at(at),
         };
         let argv = vec![
@@ -756,7 +758,7 @@ impl Env {
             places: self.places.clone(),
             identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
             terminal: Box::new(term),
-            providers,
+            providers: am_app::cli::fixed(providers),
             clock: am_testkit::FakeClock::at(IN_W48),
         };
         let argv = vec![

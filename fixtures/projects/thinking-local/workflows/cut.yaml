@@ -1,0 +1,9 @@
+schema_version: 2
+name: Cut
+team: core
+description: The same step with an output limit too small for the model to finish thinking.
+steps:
+  - id: only
+    seat: alpha
+    instruction: Count from one to three in words, one word per line, and nothing else.
+    max_tokens: 64

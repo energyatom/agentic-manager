@@ -1,4 +1,12 @@
 //! Anthropic Messages adapter (streaming SSE, tool use, PDF and image file parts).
+//!
+//! Story 2.6: a thinking block's `thinking_delta`s reach only
+//! `StreamEvent::ReasoningDelta` (never the answer or a tool call; the
+//! outcome carries only their length), `signature_delta` and
+//! `redacted_thinking` are ignored, `stop_reason: refusal` is
+//! `StopReason::Refusal`, and of `message_start`'s and `message_delta`'s
+//! input counts the larger is kept (DR-185). The output count is the
+//! provider's own, thinking included.
 
 use std::sync::{Arc, Mutex};
 
@@ -24,6 +32,8 @@ pub struct AnthropicProvider {
     egress: Arc<dyn EgressClient>,
     account_id: String,
     base_url: String,
+    /// The seat a run's requests serve (AD-12); `None` for `accounts test`.
+    seat: Option<String>,
 }
 
 impl AnthropicProvider {
@@ -32,7 +42,14 @@ impl AnthropicProvider {
             egress,
             account_id: account_id.into(),
             base_url: format!("https://{ANTHROPIC_HOST}"),
+            seat: None,
         }
+    }
+
+    /// Name the seat every request serves: `Caller::Account { seat }` (AD-12).
+    pub fn with_seat(mut self, seat: &str) -> Self {
+        self.seat = Some(seat.to_string());
+        self
     }
 
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
@@ -189,6 +206,8 @@ struct StreamState {
     /// integer, so no usage is reported.
     bad_usage: bool,
     stop: Option<StopReason>,
+    /// The thinking's length in characters; the text itself is never kept.
+    reasoning_chars: u64,
 }
 
 impl StreamState {
@@ -277,7 +296,16 @@ fn on_event(
                         json.push_str(delta["partial_json"].as_str().unwrap_or(""));
                     }
                 }
-                // thinking_delta, signature_delta and future kinds are ignored.
+                // Kept apart: its own event, only its length kept.
+                "thinking_delta" => {
+                    if let Some(t) = delta["thinking"].as_str()
+                        && !t.is_empty()
+                    {
+                        st.reasoning_chars += t.chars().count() as u64;
+                        sink.on_event(StreamEvent::ReasoningDelta(t.to_string()));
+                    }
+                }
+                // signature_delta and future kinds are ignored.
                 _ => {}
             }
         }
@@ -304,8 +332,10 @@ fn on_event(
         }
         "message_delta" => {
             let u = &v["usage"];
+            // DR-185: the larger of the two input counts is kept; a smaller
+            // later count never overwrites the earlier one.
             if let Some(input) = count(u, "input_tokens", &mut st.bad_usage) {
-                st.input_tokens = Some(input);
+                st.input_tokens = Some(st.input_tokens.map_or(input, |was| was.max(input)));
             }
             if let Some(output) = count(u, "output_tokens", &mut st.bad_usage) {
                 st.output_tokens = Some(output);
@@ -318,6 +348,7 @@ fn on_event(
                     "end_turn" | "stop_sequence" => StopReason::EndTurn,
                     "tool_use" => StopReason::ToolUse,
                     "max_tokens" => StopReason::MaxTokens,
+                    "refusal" => StopReason::Refusal,
                     _ => StopReason::Other,
                 });
             }
@@ -381,6 +412,7 @@ impl LlmProvider for AnthropicProvider {
         let egress = self.egress.clone();
         let url = format!("{}/v1/messages", self.base_url);
         let account_id = self.account_id.clone();
+        let seat = self.seat.clone();
         Box::pin(async move {
             let body = checked?;
             let req = HttpRequest {
@@ -395,7 +427,7 @@ impl LlmProvider for AnthropicProvider {
                 }),
                 caller: Some(Caller::Account {
                     account: account_id,
-                    seat: None,
+                    seat,
                 }),
                 ..HttpRequest::post_json(url, body.to_string().into_bytes())
             };
@@ -430,6 +462,7 @@ impl LlmProvider for AnthropicProvider {
                 tool_calls: st.tool_calls,
                 usage,
                 stop,
+                reasoning_chars: st.reasoning_chars,
             })
         })
     }
@@ -445,5 +478,6 @@ fn cancelled_outcome(st: StreamState) -> ChatOutcome {
         tool_calls: st.tool_calls,
         usage,
         stop: StopReason::Cancelled,
+        reasoning_chars: st.reasoning_chars,
     }
 }

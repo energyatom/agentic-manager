@@ -694,3 +694,52 @@ fn sample_skills_sources_and_knowledge() {
         .count();
     assert!(files > 0, "the team Knowledge notes ship");
 }
+
+/// Story 2.6 (matrix row 5; Design decisions, "Role templates reach the
+/// binary by `include_str!`"): the preference lists the binary embeds are
+/// exactly what the loader reads from `templates/roles/<role>/` (as
+/// `agentic validate --template` reads them): per role, the template seat's
+/// `model` then its `fallback`, in order. The Human seat's role has an
+/// empty list. Red today: `am_config::role_templates` does not exist.
+#[test]
+fn the_embedded_role_preferences_match_the_template_folder() {
+    let embedded = am_config::role_templates::preferences();
+    let mut read: std::collections::BTreeMap<String, Vec<am_config::ModelRef>> =
+        std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(templates().join("roles")).expect("templates/roles exists") {
+        let dir = entry.unwrap().path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let snap = clean_snapshot(&dir);
+        assert_eq!(
+            snap.seats().len(),
+            1,
+            "{}: one seat per role template",
+            dir.display()
+        );
+        let seat = snap.seats().values().next().unwrap();
+        let mut prefs: Vec<am_config::ModelRef> = seat.model.iter().cloned().collect();
+        prefs.extend(seat.fallback.iter().cloned());
+        assert!(
+            read.insert(seat.role.clone(), prefs).is_none(),
+            "two templates declare the role {}",
+            seat.role
+        );
+    }
+    assert_eq!(read.len(), 8, "eight role templates: {read:?}");
+    assert_eq!(
+        read.get("Human seat"),
+        Some(&Vec::new()),
+        "the Human seat's role has no model"
+    );
+    for (role, prefs) in &read {
+        if role != "Human seat" {
+            assert!(
+                prefs.len() >= 2,
+                "{role}: a model and a fallback: {prefs:?}"
+            );
+        }
+    }
+    assert_eq!(embedded, read);
+}

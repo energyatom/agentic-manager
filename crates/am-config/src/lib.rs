@@ -71,6 +71,7 @@ mod linediff;
 mod migrate;
 mod node;
 mod refs;
+pub mod role_templates;
 mod schema_check;
 mod session;
 mod skills;

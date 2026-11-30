@@ -1,0 +1,280 @@
+//! The providers of `agentic run` and `agentic gate`'s continuation (story
+//! 2.6, R3; AD-9, AD-12, AD-15 *Key use*, AD-16; owner Q1, Q2; DR-092,
+//! DR-107, DR-185).
+//!
+//! - [`wired_providers`] is the binary's factory. It builds one egress
+//!   client per run over the project's [`ProjectDirectory`], the store's
+//!   [`StoreAuditSink`] and [`NoKeyInRuns`], a `SecretStore` that refuses
+//!   every call: no run reads a key before epic 4 story 18 (Q2(a)). Each
+//!   step's provider is the existing OpenAI-compatible adapter on that
+//!   client, built once at plan time on the endpoint the step was priced on
+//!   (DR-185), its requests naming the seat (AD-12).
+//! - Only a reserved local Account (`local-lmstudio`, `local-ollama`) or a
+//!   keyless `openai-compatible` Account at `http://127.0.0.1:<port>` is
+//!   called. Every other Account, a keyed loopback one included, is refused
+//!   in words naming 4.18 before any run row, provider, Keychain read or
+//!   request ([`cloud_refusal`]).
+//! - A keyless Account passes AD-15's Key-use check at plan time, against
+//!   the Accounts file bytes the run pinned.
+//! - A run calls only the seat's own model (or the company default): its
+//!   fallbacks wait for epic 3 story 8 (Q1(a)).
+//! - [`fixed`] is the tests' seam: fakes by Account › Model, planned with no
+//!   refusal, pin or destination.
+
+use std::sync::Arc;
+
+use am_config::{KeyState, ModelRef};
+use am_domain::net::{EgressDirectory, LOCAL_LMSTUDIO, LOCAL_OLLAMA, reserved_local_account};
+use am_domain::{
+    AuditSink, BoxFuture, CancelSignal, ChatOutcome, ChatRequest, EgressClient, EgressError,
+    EventSink, LlmProvider, ModelCapabilities, ProviderError, SecretError, SecretStore,
+    SecretString,
+};
+use am_providers::OpenAiCompatProvider;
+use am_store::RunDestination;
+
+use crate::egress::{ProjectDirectory, StoreAuditSink};
+use crate::prices::Place;
+use crate::runtime::Places;
+
+/// A seat's model to the provider that serves it, or a refusal in words
+/// (the tests' fakes, through [`fixed`]).
+pub type Providers = Arc<dyn Fn(&ModelRef) -> Result<Arc<dyn LlmProvider>, String> + Send + Sync>;
+
+/// How the binary's factory makes a run's egress client from the run's
+/// directory, the store it is handed ([`NoKeyInRuns`]) and the project's
+/// audit sink. The binary passes `am_net::NetEgress::new`; tests pass a
+/// fake.
+pub type RunEgress = Arc<
+    dyn Fn(
+            Arc<dyn EgressDirectory>,
+            Arc<dyn SecretStore>,
+            Arc<dyn AuditSink>,
+        ) -> Arc<dyn EgressClient>
+        + Send
+        + Sync,
+>;
+
+/// What a run's providers are built from, once the project is open.
+pub struct RunWiring {
+    pub(crate) places: Places,
+    /// The project folder (canonical).
+    pub(crate) root: std::path::PathBuf,
+    /// The project store's writer: the egress client's audit sink.
+    pub(crate) writer: am_store::Writer,
+}
+
+/// One run's providers.
+pub enum RunProviders {
+    /// The tests' fakes by Account › Model.
+    Fixed(Providers),
+    /// The binary's: the adapters on this egress client.
+    Wired(Arc<dyn EgressClient>),
+}
+
+/// Builds a run's providers once the project is open.
+pub type ProvidersFactory = Arc<dyn Fn(&RunWiring) -> Result<RunProviders, String> + Send + Sync>;
+
+/// The tests' providers, by Account › Model, whatever the seat and
+/// endpoint. A run on them is planned as before story 2.6: no cloud
+/// refusal, no pin and no destination. Only [`wired_providers`] is the
+/// production path.
+pub fn fixed(providers: Providers) -> ProvidersFactory {
+    Arc::new(move |_wiring: &RunWiring| Ok(RunProviders::Fixed(providers.clone())))
+}
+
+/// The binary's factory (story 2.6; replaces 3.1's unwired factory,
+/// DR-107): one egress client per run, made by `egress` over the project's
+/// directory, [`NoKeyInRuns`] and the project's audit sink.
+pub fn wired_providers(egress: RunEgress) -> ProvidersFactory {
+    Arc::new(move |wiring: &RunWiring| {
+        let directory = ProjectDirectory::open(&wiring.root, &wiring.places)?;
+        let client = egress(
+            Arc::new(directory),
+            Arc::new(NoKeyInRuns),
+            Arc::new(StoreAuditSink::new(wiring.writer.clone())),
+        );
+        Ok(RunProviders::Wired(client))
+    })
+}
+
+/// The `SecretStore` a run's egress client holds (owner Q2(a)): every call
+/// refuses, so no run path can reach the Keychain before epic 4 story 18,
+/// which replaces it with the Keychain when it lifts the cloud refusal.
+pub struct NoKeyInRuns;
+
+fn no_key() -> SecretError {
+    SecretError::Store(
+        "a run reads no key before epic 4 story 18 (\"Outside edits and startup that widen wait for the two-step confirmation\"); nothing was read".into(),
+    )
+}
+
+impl SecretStore for NoKeyInRuns {
+    fn exists(&self, _account: &str) -> Result<bool, SecretError> {
+        Err(no_key())
+    }
+    fn get(&self, _account: &str) -> Result<Option<SecretString>, SecretError> {
+        Err(no_key())
+    }
+    fn set(&self, _account: &str, _secret: SecretString) -> Result<(), SecretError> {
+        Err(no_key())
+    }
+    fn delete(&self, _account: &str) -> Result<(), SecretError> {
+        Err(no_key())
+    }
+}
+
+/// Owner Q2 (2026-11-30: the words name epic 4 story 18): a step on any
+/// Account but a reserved local one or a keyless loopback one.
+pub(crate) fn cloud_refusal(step: &str, model: &ModelRef, not_done: &str) -> String {
+    format!(
+        "step `{step}` runs on the cloud Account `{}` (model {}): `agentic run` does not call cloud Accounts until epic 4 story 18 (\"Outside edits and startup that widen wait for the two-step confirmation\") ships, so no key was read and nothing was sent. Choose a local model for the seat (local-lmstudio, local-ollama or a keyless Account on this Mac) to run it now. {not_done}",
+        model.account, model.model
+    )
+}
+
+/// Whether a run may call `place` before 4.18: a reserved local Account, or
+/// a keyless `openai-compatible` Account at `http://127.0.0.1:<port>`.
+pub(crate) fn callable_before_4_18(place: &Place) -> bool {
+    match place {
+        Place::Reserved => true,
+        Place::Listed { account, endpoint } => {
+            account.provider == crate::accounts::OPENAI_COMPATIBLE_PROVIDER
+                && endpoint.loopback
+                && am_config::key_state(account) == KeyState::None
+        }
+    }
+}
+
+/// One step's provider on the run's client, and the destination the run
+/// journals for it. A keyless Account passes Key use now, on the Accounts
+/// file the run pinned (`pinned`), or the step is refused in words.
+pub(crate) async fn wired_step(
+    client: &Arc<dyn EgressClient>,
+    places: &Places,
+    seat: &str,
+    model: &ModelRef,
+    place: &Place,
+    pinned: Option<&str>,
+    not_done: &str,
+) -> Result<(Arc<dyn LlmProvider>, RunDestination), String> {
+    let id = model.account.as_str();
+    let (provider, destination) = match place {
+        Place::Reserved => {
+            let (adapter, server) = match id {
+                LOCAL_LMSTUDIO => (OpenAiCompatProvider::lm_studio(client.clone()), "lmstudio"),
+                LOCAL_OLLAMA => (OpenAiCompatProvider::ollama(client.clone()), "ollama"),
+                other => {
+                    return Err(format!(
+                        "'{other}' is not a reserved local Account. {not_done}"
+                    ));
+                }
+            };
+            let Some(endpoint) = reserved_local_account(id) else {
+                return Err(format!(
+                    "'{id}' is not a reserved local Account. {not_done}"
+                ));
+            };
+            (
+                adapter.with_seat(seat),
+                RunDestination {
+                    account_id: id.to_string(),
+                    provider: server.to_string(),
+                    scheme: endpoint.scheme,
+                    host: endpoint.host,
+                    port: endpoint.port,
+                    key_state: KeyState::None.recorded().to_string(),
+                },
+            )
+        }
+        Place::Listed { account, endpoint } => {
+            // AD-15 *Key use*: confirmed for what the pinned file holds.
+            // Review round 1, W4: the check reads the user store and may wait
+            // for its lock, so it runs on the blocking pool, never on the
+            // async worker.
+            let (asked_places, asked_id) = (places.clone(), id.to_string());
+            let checked = tokio::task::spawn_blocking(move || {
+                crate::key_use::check(&asked_places, &asked_id)
+            })
+            .await
+            .map_err(|e| format!("the Key-use check of '{id}' stopped: {e}. {not_done}"))?;
+            let confirmed = checked.map_err(|refused| {
+                format!(
+                    "the seat `{seat}` runs on the Account `{id}`, which cannot be called: {}. {not_done}",
+                    refused.words(id)
+                )
+            })?;
+            if Some(confirmed.stamp.file()) != pinned {
+                return Err(format!(
+                    "this Mac's Accounts file changed while the run was planned; run it again. {not_done}"
+                ));
+            }
+            (
+                OpenAiCompatProvider::new(client.clone(), id, endpoint.call_base()).with_seat(seat),
+                RunDestination {
+                    account_id: id.to_string(),
+                    provider: account.provider.clone(),
+                    scheme: endpoint.scheme.to_string(),
+                    host: endpoint.host.clone(),
+                    port: endpoint.port,
+                    key_state: KeyState::None.recorded().to_string(),
+                },
+            )
+        }
+    };
+    let words = LocalWords {
+        inner: Arc::new(provider),
+        account: id.to_string(),
+        host: destination.host.clone(),
+        port: destination.port,
+    };
+    Ok((Arc::new(words), destination))
+}
+
+/// A local Account's provider whose network failures are named as a local
+/// server that is not answering (story 2.10's owner Q1 words), never as a
+/// key or a cloud problem.
+struct LocalWords {
+    inner: Arc<dyn LlmProvider>,
+    account: String,
+    host: String,
+    port: u16,
+}
+
+impl LlmProvider for LocalWords {
+    fn account_id(&self) -> String {
+        self.inner.account_id()
+    }
+    fn capabilities(&self, model: &str) -> ModelCapabilities {
+        self.inner.capabilities(model)
+    }
+    fn check_file_parts(&self, request: &ChatRequest) -> Result<(), ProviderError> {
+        self.inner.check_file_parts(request)
+    }
+    fn stream(
+        &self,
+        request: ChatRequest,
+        cancel: Arc<dyn CancelSignal>,
+        sink: Arc<dyn EventSink>,
+    ) -> BoxFuture<Result<ChatOutcome, ProviderError>> {
+        let call = self.inner.stream(request, cancel, sink);
+        let (account, host, port) = (self.account.clone(), self.host.clone(), self.port);
+        Box::pin(async move {
+            let prefix = EgressError::Network(String::new()).to_string();
+            match call.await {
+                Err(ProviderError::Egress(e)) if e.starts_with(&prefix) => {
+                    let cause = e.strip_prefix(prefix.as_str()).unwrap_or(&e);
+                    let cause: String = cause
+                        .chars()
+                        .map(|c| if c.is_control() { ' ' } else { c })
+                        .take(300)
+                        .collect();
+                    Err(ProviderError::Egress(format!(
+                        "the local model server of the Account '{account}' at {host}:{port} is not answering: it refused the connection, timed out or sent nothing ({cause}). Start the server on this Mac, or check its port, then run the workflow again"
+                    )))
+                }
+                other => other,
+            }
+        })
+    }
+}

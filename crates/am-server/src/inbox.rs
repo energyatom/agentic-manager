@@ -534,6 +534,8 @@ mod tests {
                 origin: "manual".into(),
                 steps: vec!["make".into(), "check".into(), "next".into()],
                 config_hash: Some(PINNED.into()),
+                accounts_sha256: None,
+                destinations: Vec::new(),
             },
         )
         .unwrap();

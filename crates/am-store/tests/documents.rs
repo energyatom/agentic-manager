@@ -183,6 +183,8 @@ impl Rig {
             origin: "manual".into(),
             steps: steps.iter().map(|s| s.to_string()).collect(),
             config_hash: Some(HASH.into()),
+            accounts_sha256: None,
+            destinations: Vec::new(),
         })
         .unwrap();
         Run { id, uuid }

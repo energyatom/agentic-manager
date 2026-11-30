@@ -1,0 +1,11 @@
+schema_version: 2
+name: Thinking Local
+description: A synthetic project for story 2.6. One seat runs on a local thinking model with two fallbacks, one runs on a cloud Account, one has no model of its own and takes the company default.
+timezone: UTC
+currency: EUR
+default_model:
+  account: local-ollama
+  model: qwen3.5:4b
+teams:
+  - id: core
+    name: Core team
