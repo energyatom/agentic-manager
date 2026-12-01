@@ -701,14 +701,18 @@ fn a_chain_written_by_1_6_binaries_verifies_after_migrating_and_writing() {
     verify_jsonl(text.as_bytes()).unwrap();
 
     let (store, _) = open_project(dir.path()).unwrap();
-    // run-0 has no row: FinishRun updates nothing and still audits.
+    // A free entry stands in for a row-less command (story 3.18: FinishRun
+    // on an unknown run is refused now).
     store
         .writer()
         .exec(
             sys(),
-            WriteCommand::FinishRun {
-                run_id: "run-0".into(),
-                status: "succeeded".into(),
+            WriteCommand::Audit {
+                action: "run.finished".into(),
+                target: "run-0".into(),
+                outcome: "ok".into(),
+                hash: None,
+                args: Default::default(),
             },
         )
         .unwrap();

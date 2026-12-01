@@ -371,6 +371,12 @@ path = "tests/trust/rule_12_stream.rs"
 name = "rule_smoke_local"
 path = "tests/trust/rule_smoke_local.rs"
 
+# Story 3.18 (DR-127): `WriteCommand::StartStep` is named by no production
+# source outside am-store.
+[[test]]
+name = "start_step_test_only"
+path = "tests/engine/start_step_test_only.rs"
+
 [dev-dependencies]
 am-app.workspace = true
 # Story 3.2: the error envelope and the run and event DTOs (AD-14).
