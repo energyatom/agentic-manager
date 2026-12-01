@@ -671,6 +671,7 @@ pub async fn run_flow(
         providers: am_app::cli::fixed(providers),
         clock: FakeClock::at(clock),
         limits: am_engine::limits::ExecLimits::new(),
+        raw_stream: None,
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = am_app::cli::run(&argv, ctx, &mut out, &mut err).await;

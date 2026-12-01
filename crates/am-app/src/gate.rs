@@ -123,6 +123,9 @@ pub struct GateContext {
     /// Story 3.8 (AD-19): the process's one registry of Account limiters
     /// and breakers, as [`crate::run::RunContext`]'s.
     pub limits: Arc<am_engine::limits::ExecLimits>,
+    /// Story 3.26: as [`crate::run::RunContext`]'s; given only by `agentic
+    /// smoke-local`, and used for the smoke project alone.
+    pub raw_stream: Option<Arc<dyn am_domain::RawStreamSink>>,
 }
 
 /// Whether the CLI resolves an item that carries untrusted content (AD-15,
@@ -718,6 +721,11 @@ impl Gate<'_> {
             places: self.ctx.places.clone(),
             root: self.root.to_path_buf(),
             writer: self.opened.store.writer(),
+            raw_stream: crate::providers::raw_stream_for(
+                &self.ctx.raw_stream,
+                &self.opened.project_id,
+                &self.opened.layout,
+            ),
         };
         let providers = (self.ctx.providers)(&wiring).map_err(|e| format!("{e}. {KEPT}"))?;
         let plan = plan_of(
@@ -911,6 +919,8 @@ impl Gate<'_> {
         let ctx = &mut *self.ctx;
         let mut lines = Vec::new();
         let mut interrupted = false;
+        let raw_stream =
+            crate::providers::raw_stream_for(&ctx.raw_stream, &opened.project_id, &opened.layout);
         let started = {
             let starting = crate::run::start_queued_after(
                 &opened.store,
@@ -920,6 +930,7 @@ impl Gate<'_> {
                 &ctx.providers,
                 &ctx.clock,
                 &ctx.limits,
+                &raw_stream,
                 &workflow,
                 &cancel,
                 &mut lines,

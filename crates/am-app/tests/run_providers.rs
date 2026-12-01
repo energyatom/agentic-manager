@@ -320,6 +320,7 @@ impl Env {
             providers: am_app::cli::wired_providers(egress),
             clock: am_testkit::FakeClock::at(CLOCK),
             limits: no_waits(),
+            raw_stream: None,
         };
         let argv = vec![
             workflow.to_string(),
@@ -346,6 +347,7 @@ impl Env {
             providers: am_app::cli::wired_providers(egress),
             clock: am_testkit::FakeClock::at(CLOCK),
             limits: no_waits(),
+            raw_stream: None,
         };
         let argv = vec!["--project".to_string(), root.to_string_lossy().into_owned()];
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -1222,6 +1224,7 @@ async fn a_gate_continuation_on_a_run_from_before_the_pin_skips_the_moved_check(
         providers: am_app::cli::fixed(providers),
         clock: am_testkit::FakeClock::at(CLOCK),
         limits: no_waits(),
+        raw_stream: None,
     };
     let argv = vec![
         "gated".to_string(),

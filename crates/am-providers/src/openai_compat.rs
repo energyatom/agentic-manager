@@ -44,14 +44,14 @@ use std::sync::{Arc, Mutex};
 use am_domain::{
     AuthRef, BoxFuture, Caller, CancelSignal, ChatOutcome, ChatRequest, EgressClient, EventSink,
     FileKind, HttpRequest, LlmProvider, ModelCapabilities, OutputLimitField, Part, ProviderError,
-    Role, StopReason, StreamEvent, ToolCall, UntrustedContent, Usage,
+    RawStreamSink, Role, StopReason, StreamEvent, ToolCall, UntrustedContent, Usage,
 };
 use base64::Engine as _;
 use serde_json::{Value, json};
 
 use crate::common::{
-    drive_sse, file_label, render_engine_result, render_trusted_input, render_untrusted_text,
-    send_cancellable,
+    drive_sse_tapped, file_label, render_engine_result, render_trusted_input,
+    render_untrusted_text, send_cancellable,
 };
 
 const IMAGE_TYPES: [&str; 3] = ["image/jpeg", "image/png", "image/webp"];
@@ -76,7 +76,13 @@ pub struct OpenAiCompatProvider {
     /// Retry once with the other key on a 400 naming the key sent (an
     /// `openai` Account only).
     retry_output_limit: bool,
+    /// Story 3.26 (DR-234): where the raw bytes of an odd reply go; `None`
+    /// unless the caller installs one.
+    raw_stream: Option<Arc<dyn RawStreamSink>>,
 }
+
+/// The most of a response the raw-stream option keeps.
+const RAW_STREAM_CAP: usize = 1_048_576;
 
 impl OpenAiCompatProvider {
     pub fn new(
@@ -93,6 +99,7 @@ impl OpenAiCompatProvider {
             seat: None,
             output_limit: BTreeMap::new(),
             retry_output_limit: false,
+            raw_stream: None,
         }
     }
 
@@ -142,6 +149,14 @@ impl OpenAiCompatProvider {
     ) -> Self {
         self.output_limit = fields;
         self.retry_output_limit = retry;
+        self
+    }
+
+    /// Hand `sink` the response bytes of every odd reply (a stray thinking
+    /// tag, the answer repeated, or an empty answer). Parsing and events are
+    /// unchanged; the caller decides where a sink may be installed.
+    pub fn with_raw_stream(mut self, sink: Arc<dyn RawStreamSink>) -> Self {
+        self.raw_stream = Some(sink);
         self
     }
 
@@ -304,6 +319,12 @@ struct StreamState {
     reasoning_chars: u64,
     /// Content held back after reasoning, to the end of the stream.
     held: String,
+    /// A thinking tag was seen in the content or the reasoning (story
+    /// 3.26): detection only, nothing is parsed differently.
+    tagged: bool,
+    /// The last characters of the content and of the reasoning, so a tag
+    /// split across two deltas is still seen.
+    tail: [String; 2],
 }
 
 /// The tags that open and close a thinking model's thinking, when a
@@ -422,6 +443,23 @@ impl StreamState {
     }
 }
 
+/// Whether a thinking tag lies in `tail` followed by `piece` (the end of
+/// what came before, then the new delta); `tail` is then set to the last
+/// characters, enough to hold the start of a tag.
+fn saw_tag(tail: &mut String, piece: &str) -> bool {
+    let joined = format!("{tail}{piece}");
+    let found = joined.contains(THINK_START) || joined.contains(THINK_END);
+    let keep = THINK_END.len() - 1;
+    let from = joined
+        .char_indices()
+        .rev()
+        .map(|(i, _)| i)
+        .find(|i| joined.len() - i >= keep)
+        .unwrap_or(0);
+    *tail = joined[from..].to_string();
+    found
+}
+
 fn on_data(
     st: &mut StreamState,
     sink: &Arc<dyn EventSink>,
@@ -471,11 +509,13 @@ fn on_data(
             .find_map(|field| delta[*field].as_str().filter(|r| !r.is_empty()))
         {
             st.reasoning_chars += r.chars().count() as u64;
+            st.tagged |= saw_tag(&mut st.tail[1], r);
             sink.on_event(StreamEvent::ReasoningDelta(r.to_string()));
         }
         if let Some(t) = delta["content"].as_str()
             && !t.is_empty()
         {
+            st.tagged |= saw_tag(&mut st.tail[0], t);
             on_content(st, sink, t);
         }
         if let Some(calls) = delta["tool_calls"].as_array() {
@@ -559,6 +599,7 @@ impl LlmProvider for OpenAiCompatProvider {
         let auth = self.auth.clone();
         let account_id = self.account_id.clone();
         let seat = self.seat.clone();
+        let raw_stream = self.raw_stream.clone();
         Box::pin(async move {
             let body = checked?;
             let make = |body: &Value| HttpRequest {
@@ -597,21 +638,65 @@ impl LlmProvider for OpenAiCompatProvider {
             let state = Arc::new(Mutex::new(StreamState::default()));
             let st2 = state.clone();
             let sink2 = sink.clone();
-            let cancelled = drive_sse(resp, &cancel, move |ev| {
-                let mut st = st2
-                    .lock()
-                    .map_err(|_| ProviderError::Protocol("lock".into()))?;
-                on_data(&mut st, &sink2, &ev.data)
-            })
+            let mut raw: Vec<u8> = Vec::new();
+            let keep = raw_stream.is_some();
+            let cancelled = drive_sse_tapped(
+                resp,
+                &cancel,
+                |chunk| {
+                    if keep && raw.len() < RAW_STREAM_CAP {
+                        let room = RAW_STREAM_CAP - raw.len();
+                        raw.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                    }
+                },
+                move |ev| {
+                    let mut st = st2
+                        .lock()
+                        .map_err(|_| ProviderError::Protocol("lock".into()))?;
+                    on_data(&mut st, &sink2, &ev.data)
+                },
+            )
             .await?;
             let st = std::mem::take(
                 &mut *state
                     .lock()
                     .map_err(|_| ProviderError::Protocol("lock".into()))?,
             );
-            Ok(finish(st, &sink, cancelled))
+            let tagged = st.tagged;
+            let outcome = finish(st, &sink, cancelled);
+            if let Some(raw_stream) = &raw_stream
+                && !cancelled
+                && is_odd(tagged, &outcome)
+            {
+                raw_stream.odd(&account_id, "", "", &raw);
+            }
+            Ok(outcome)
         })
     }
+}
+
+/// An odd reply (DR-234): a stray thinking tag in the content or the
+/// reasoning, the answer said two or more times, or no answer and no tool
+/// call.
+fn is_odd(tagged: bool, outcome: &ChatOutcome) -> bool {
+    tagged
+        || (outcome.text.trim().is_empty() && outcome.tool_calls.is_empty())
+        || repeats(&outcome.text)
+}
+
+/// `text` begins with some unit (three characters or more) that follows
+/// itself, blank space apart.
+fn repeats(text: &str) -> bool {
+    let t = text.trim();
+    if t.len() > 65_536 {
+        return false;
+    }
+    (3..=t.len() / 2)
+        .filter(|k| t.is_char_boundary(*k))
+        .any(|k| {
+            let unit = t[..k].trim_end();
+            unit.chars().count() >= 3 && t[k..].trim_start().starts_with(unit)
+        })
 }
 
 fn finish(mut st: StreamState, sink: &Arc<dyn EventSink>, cancelled: bool) -> ChatOutcome {

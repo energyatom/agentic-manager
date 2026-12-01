@@ -249,9 +249,24 @@ fn http_date_secs(value: &str) -> Option<u64> {
 pub async fn drive_sse<F>(
     resp: HttpResponse,
     cancel: &Arc<dyn CancelSignal>,
+    on_event: F,
+) -> Result<bool, ProviderError>
+where
+    F: FnMut(SseEvent) -> Result<bool, ProviderError>,
+{
+    drive_sse_tapped(resp, cancel, |_| {}, on_event).await
+}
+
+/// [`drive_sse`], with `tap` given every body chunk as it arrives, before it
+/// is decoded (story 3.26: the developer-only raw-stream option).
+pub async fn drive_sse_tapped<T, F>(
+    resp: HttpResponse,
+    cancel: &Arc<dyn CancelSignal>,
+    mut tap: T,
     mut on_event: F,
 ) -> Result<bool, ProviderError>
 where
+    T: FnMut(&[u8]),
     F: FnMut(SseEvent) -> Result<bool, ProviderError>,
 {
     let mut decoder = SseDecoder::new();
@@ -266,6 +281,7 @@ where
             // Story 3.8: a body cut mid-stream is a network failure.
             Some(Err(e)) => return Err(egress_error(e)),
             Some(Ok(bytes)) => {
+                tap(&bytes);
                 for ev in decoder.push(&bytes) {
                     if on_event(ev)? {
                         return Ok(false);

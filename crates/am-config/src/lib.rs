@@ -104,7 +104,8 @@ pub use user_accounts::{
 pub use writer::FailPoint;
 pub use writer::{
     ConfigCreate, ConfigEdit, ConfigIdentityAssign, ConfigWriter, EditOp, ReconcileReport,
-    WriteError, canonical_bytes, config_files, sha256_hex,
+    WriteError, canonical_bytes, config_files, create_project_from_template, seed_project_id,
+    sha256_hex,
 };
 pub use writes::{fan_out_table_refusal, fan_out_table_words};
 

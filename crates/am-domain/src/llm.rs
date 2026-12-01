@@ -277,6 +277,14 @@ impl ProviderError {
     }
 }
 
+/// Where an adapter hands the raw response bytes of an odd reply (story
+/// 3.26, DR-234). The adapter does not know the run or step; the caller that
+/// installs the sink resolves them (an empty id means unknown). The bytes
+/// are `UntrustedData`: a sink only stores them and nothing reads them back.
+pub trait RawStreamSink: Send + Sync {
+    fn odd(&self, account: &str, run_id: &str, step_id: &str, bytes: &[u8]);
+}
+
 pub trait LlmProvider: Send + Sync {
     /// The Account id this adapter serves (e.g. `local-lmstudio`).
     fn account_id(&self) -> String;

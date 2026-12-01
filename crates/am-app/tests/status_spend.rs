@@ -152,6 +152,7 @@ impl Env {
             providers: am_app::cli::fixed(providers),
             clock: am_testkit::FakeClock::at(at),
             limits: am_engine::limits::ExecLimits::new(),
+            raw_stream: None,
         };
         let argv = vec![
             "pair".to_string(),
@@ -741,6 +742,7 @@ impl Env {
             providers: am_app::cli::fixed(providers),
             clock: am_testkit::FakeClock::at(at),
             limits: am_engine::limits::ExecLimits::new(),
+            raw_stream: None,
         };
         let argv = vec![
             workflow.to_string(),
@@ -768,6 +770,7 @@ impl Env {
             providers: am_app::cli::fixed(providers),
             clock: am_testkit::FakeClock::at(IN_W48),
             limits: am_engine::limits::ExecLimits::new(),
+            raw_stream: None,
         };
         let argv = vec![
             item.to_string(),

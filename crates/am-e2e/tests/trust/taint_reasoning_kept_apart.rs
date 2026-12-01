@@ -101,6 +101,7 @@ async fn reasoning_is_nowhere_at_rest_or_in_a_later_prompt() {
         providers: wired_providers(maker),
         clock: am_testkit::FakeClock::at("2026-11-30T09:00:00Z"),
         limits: am_engine::limits::ExecLimits::new(),
+        raw_stream: None,
     };
     let argv = vec![
         "twice".to_string(),

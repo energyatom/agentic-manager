@@ -159,6 +159,11 @@ pub struct RunContext {
     /// Story 3.8 (AD-19): the process's one registry of Account limiters
     /// and breakers.
     pub limits: Arc<ExecLimits>,
+    /// Story 3.26 (DR-234): where the raw bytes of an odd reply go. `None`
+    /// everywhere but `agentic smoke-local`, whose option fills it; a run
+    /// hands it to a call only for the smoke project and a reserved local
+    /// Account ([`crate::providers`]).
+    pub raw_stream: Option<Arc<dyn am_domain::RawStreamSink>>,
 }
 
 /// What `agentic stop` runs with (story 3.8, owner Q6).
@@ -625,7 +630,7 @@ pub(crate) async fn plan_of(
         };
         // The seat's notes: the binary's runs only (the tests' fixed
         // providers are planned as before).
-        if matches!(providers, RunProviders::Wired(_)) && noted.insert(seat_id.to_string()) {
+        if matches!(providers, RunProviders::Wired(..)) && noted.insert(seat_id.to_string()) {
             for words in route.notes.iter().chain(route.warnings.iter()) {
                 notes.push((seat_id.to_string(), words.clone()));
             }
@@ -634,7 +639,7 @@ pub(crate) async fn plan_of(
         let place = crate::prices::locality(&accounts.loaded, seat_id, &model, not_done)?;
         // Q2: no cloud Account before 4.18, before any price, provider,
         // Keychain read or request.
-        if matches!(providers, RunProviders::Wired(_))
+        if matches!(providers, RunProviders::Wired(..))
             && !crate::providers::callable_before_4_18(&place)
         {
             return Err(crate::providers::cloud_refusal(&step.id, &model, not_done));
@@ -647,7 +652,7 @@ pub(crate) async fn plan_of(
             RunProviders::Fixed(providers) => {
                 providers(&model).map_err(|why| format!("{why}. {not_done}"))?
             }
-            RunProviders::Wired(client) => {
+            RunProviders::Wired(client, raw) => {
                 let (provider, destination) = crate::providers::wired_step(
                     client,
                     places,
@@ -656,6 +661,7 @@ pub(crate) async fn plan_of(
                     &place,
                     accounts.sha256.as_deref(),
                     snapshot.capabilities(),
+                    raw,
                     not_done,
                 )
                 .await?;
@@ -747,7 +753,7 @@ pub(crate) async fn plan_of(
     // DR-092: the binary's run pins this Mac's Accounts file and journals
     // each Account it may call; the tests' fixed providers pin nothing.
     let (accounts_sha256, destinations) = match providers {
-        RunProviders::Wired(_) => (
+        RunProviders::Wired(..) => (
             accounts.sha256.clone(),
             destinations.into_values().collect(),
         ),
@@ -818,7 +824,7 @@ async fn fallback_link(
             model: link.clone(),
             got: std::sync::OnceLock::new(),
         }),
-        RunProviders::Wired(client) => {
+        RunProviders::Wired(client, raw) => {
             let (provider, destination) = crate::providers::wired_step(
                 client,
                 places,
@@ -827,6 +833,7 @@ async fn fallback_link(
                 &place,
                 accounts.sha256.as_deref(),
                 snapshot.capabilities(),
+                raw,
                 "",
             )
             .await
@@ -965,6 +972,7 @@ pub(crate) async fn start_queued_after(
     factory: &ProvidersFactory,
     clock: &Arc<dyn Clock>,
     limits: &Arc<ExecLimits>,
+    raw_stream: &Option<Arc<dyn am_domain::RawStreamSink>>,
     workflow: &str,
     cancel: &CancellationToken,
     out: &mut dyn Write,
@@ -972,7 +980,7 @@ pub(crate) async fn start_queued_after(
     let mut started = Vec::new();
     while !cancel.is_cancelled() {
         let next = next_queued(
-            store, places, root, project, factory, clock, limits, workflow, cancel, out,
+            store, places, root, project, factory, clock, limits, raw_stream, workflow, cancel, out,
         )
         .await;
         match next {
@@ -1002,6 +1010,7 @@ async fn next_queued(
     factory: &ProvidersFactory,
     clock: &Arc<dyn Clock>,
     limits: &Arc<ExecLimits>,
+    raw_stream: &Option<Arc<dyn am_domain::RawStreamSink>>,
     workflow: &str,
     cancel: &CancellationToken,
     out: &mut dyn Write,
@@ -1028,6 +1037,7 @@ async fn next_queued(
         places: places.clone(),
         root: root.to_path_buf(),
         writer: store.writer(),
+        raw_stream: raw_stream.clone(),
     };
     let providers = factory(&wiring).map_err(|e| format!("{e}. {QUEUED_KEPT}"))?;
     let Planned { plan, notes } = plan_of(
@@ -1094,10 +1104,14 @@ async fn start(
     // on a migration): what the pinned snapshot holds decides.
     no_pinned_owner_child(&snapshot)?;
     let accounts = PinnedAccounts::read(&ctx.places);
+    // Story 3.26: only the smoke project may save a raw stream.
+    let raw_stream =
+        crate::providers::raw_stream_for(&ctx.raw_stream, &opened.project_id, &opened.layout);
     let wiring = RunWiring {
         places: ctx.places.clone(),
         root: root.clone(),
         writer: opened.store.writer(),
+        raw_stream: raw_stream.clone(),
     };
     let providers = (ctx.providers)(&wiring).map_err(|e| format!("{e}. {NOT_STARTED}"))?;
     let Planned { plan, notes } = plan_of(
@@ -1152,6 +1166,7 @@ async fn start(
             &ctx.providers,
             &ctx.clock,
             &ctx.limits,
+            &raw_stream,
             workflow,
             &CancellationToken::new(),
             out,
@@ -1290,6 +1305,17 @@ pub async fn run(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
+    run_by_ref(args, &ctx, out, err).await
+}
+
+/// [`run`] on a context the caller keeps (story 3.26: `agentic smoke-local`
+/// hands the same terminal to `agentic gate` afterwards).
+pub(crate) async fn run_by_ref(
+    args: &[String],
+    ctx: &RunContext,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
     let mut out = crate::logging::Redacting::new(out);
     let mut err = crate::logging::Redacting::new(err);
     run_redacted(args, ctx, &mut out, &mut err).await
@@ -1297,7 +1323,7 @@ pub async fn run(
 
 async fn run_redacted(
     args: &[String],
-    ctx: RunContext,
+    ctx: &RunContext,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
@@ -1309,7 +1335,7 @@ async fn run_redacted(
         },
         Err(why) => return usage(err, RUN_USAGE, &why),
     };
-    let done = start(&workflow, &project, &ctx, out).await;
+    let done = start(&workflow, &project, ctx, out).await;
     report(done, out, err)
 }
 

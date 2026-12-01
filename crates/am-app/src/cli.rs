@@ -27,6 +27,9 @@ pub use crate::run::{
     StopContext, fixed, run, status, stop, system_clock, wired_providers,
 };
 
+/// `agentic smoke-local` (epic 3 story 26); see [`crate::smoke`].
+pub use crate::smoke::{SmokeContext, discovery_egress, smoke_local};
+
 /// What the `agentic` binary gives every CLI-class command (AD-15): this
 /// platform's places, the OS identity adapter and the owner's real
 /// terminal. `main` builds it in one place, so the binary builds one
