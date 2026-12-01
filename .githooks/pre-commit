@@ -14,6 +14,16 @@ if ! command -v just >/dev/null 2>&1; then
     echo "pre-commit: 'just' is not installed, so 'just check' cannot run; commit refused." >&2
     exit 1
 fi
+# Shared build cache (owner rule 2026-11-23, structural 2026-12-01): a linked
+# worktree runs the gate against its own <worktree>/target, never the shared
+# CARGO_TARGET_DIR; the main checkout keeps the inherited value. If git cannot
+# answer, behave as before.
+gd=$(cd "$(git rev-parse --git-dir 2>/dev/null)" 2>/dev/null && pwd -P)
+cd_=$(cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P)
+if [ -n "$gd" ] && [ -n "$cd_" ] && [ "$gd" != "$cd_" ]; then
+    CARGO_TARGET_DIR="$(pwd -P)/target"
+    export CARGO_TARGET_DIR
+fi
 if ! just check; then
     echo "pre-commit: 'just check' is red; commit refused. Fix it and commit again." >&2
     exit 1
