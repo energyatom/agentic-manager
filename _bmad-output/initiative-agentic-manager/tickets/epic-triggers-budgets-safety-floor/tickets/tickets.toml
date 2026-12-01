@@ -9,6 +9,7 @@
 # 2026-11-25 (owner decision on epic 3 story 7's plan, Q6): 17 restated in place: an edit to models/prices.yaml that lowers a price or a rates: per_usd value is widening (new rates: field classified); removing a price is not. 13's due wording aligned with the register check (owed from 3.25).
 # 2026-11-25 (owner decision on epic 2 story 10's plan, Q6): 17 restated in place: a change of an Account's key state, keyed to keyless or keyless to keyed, is widening; id, after, covers, hitl, risk and order unchanged.
 # 2026-11-30 (owner decision on epic 2 story 6's plan, Q4): 17 restated in place: changing the company `default_model` to another Account is widening (new default_model field classified); id, after, covers, hitl, risk and order unchanged.
+# 2026-12-02 owner decision (epic 3 story 11's plan, the gate question): 4 restated in place: Stop everything cancels runs waiting on a human and closes the Inbox item each waits on 'run cancelled', with no decision, instead of leaving them as they are (arch AD-8, AD-28); id, after, covers, hitl, risk and order unchanged.
 
 [[entry]]
 id = 1
@@ -47,8 +48,8 @@ risk = "high"
 id = 4
 type = "story"
 title = "Stop everything holds across restarts"
-description = "`agentic stop` and an API stop command cancel every running step at its next safe point through epic 3's cancellation tree, pause every schedule with reason stop and persist a global stop flag (set through the store when no server runs), report what they stopped in words, delete nothing and leave runs waiting on a human as they are; on restart nothing fires; the flag clears on the owner's first resume or manual start while each schedule still resumes on its own. The kill-switch tests join the RULE-11 suite."
-verify = "During a FakeLlm stream `agentic stop` ends the step within 1 s with its call settled, every schedule shows paused (stop) and the output reads 'Stopped 1 running workflow and paused 1 schedule'; `agentic stop` with no server sets the flag and a later `agentic serve` with FakeClock past a fire time starts nothing; resuming one schedule leaves the others paused; journal, rows and Inbox items remain."
+description = "`agentic stop` and an API stop command cancel every running step at its next safe point through epic 3's cancellation tree, pause every schedule with reason stop and persist a global stop flag (set through the store when no server runs), report what they stopped in words, delete nothing, and cancel runs waiting on a human, closing the Inbox item each waits on 'run cancelled' with no decision so it can never be approved, answered or applied (owner, 2026-12-02; arch AD-8, AD-28); on restart nothing fires; the flag clears on the owner's first resume or manual start while each schedule still resumes on its own. The kill-switch tests join the RULE-11 suite."
+verify = "During a FakeLlm stream `agentic stop` ends the step within 1 s with its call settled, every schedule shows paused (stop) and the output reads 'Stopped 1 running workflow and paused 1 schedule'; `agentic stop` with no server sets the flag and a later `agentic serve` with FakeClock past a fire time starts nothing; resuming one schedule leaves the others paused; a run waiting at a gate ends cancelled and its item shows 'run cancelled' and refuses a resolve; journal, rows and Inbox items remain."
 covers = ["R6"]
 after = [3, "3.11"]
 hitl = false

@@ -3,7 +3,7 @@ title: 'Writer commands that change nothing say so'
 type: bugfix
 ticket: 18
 created: '2026-12-01'
-status: approved
+status: built
 baseline_revision: '0cbc412'
 route: full
 route_source: auto
