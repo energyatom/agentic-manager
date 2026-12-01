@@ -79,10 +79,42 @@ for s in strings:
 
 if not os.path.isdir(target):
     block("cannot enter " + target + " to run 'just check'.")
+
+# Shared build cache (owner rule, 2026-11-23; made structural 2026-12-01): a
+# linked git worktree must never build a copy of the workspace against the
+# shared CARGO_TARGET_DIR (on 2026-12-01 a `git -C <worktree> commit` did, and
+# left stale xtask artifacts). Manager's call: still run the gate there, but
+# with that worktree's own <worktree>/target, overriding any inherited value.
+# The main checkout keeps the inherited environment. If git cannot answer,
+# behave as before.
+env = dict(os.environ)
+
+
+def git_path(flag):
+    r = subprocess.run(
+        ["git", "-C", target, "rev-parse", flag],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        universal_newlines=True,
+    )
+    if r.returncode != 0 or not r.stdout.strip():
+        return None
+    return os.path.realpath(os.path.join(target, r.stdout.strip()))
+
+
+try:
+    git_dir = git_path("--git-dir")
+    common_dir = git_path("--git-common-dir")
+    if git_dir and common_dir and git_dir != common_dir:
+        env["CARGO_TARGET_DIR"] = os.path.join(os.path.realpath(target), "target")
+except OSError:
+    pass
+
 try:
     r = subprocess.run(
         ["just", "check"],
         cwd=target,
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         universal_newlines=True,
