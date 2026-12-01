@@ -7,8 +7,8 @@
 //!   (UI class, Question 4): a person's decision, recorded as You
 //!   (Reviewer) through the store's one Human-only command, then applied by
 //!   the server as `System(engine)` (`am_engine::gate::apply_resolution`).
-//!   It runs no model step: a run it leaves ready goes on with story 3.9's
-//!   resume. A tainted Review's approve needs `confirmItemId` equal to the
+//!   It runs no model step: a run it leaves ready goes on with `agentic
+//!   resume` (story 3.9). A tainted Review's approve needs `confirmItemId` equal to the
 //!   item's id (owner condition 2), as `agentic gate` needs it typed.
 //!
 //! Review round 1: an approve or a return is refused before anything is
@@ -347,7 +347,7 @@ pub(crate) async fn resolve(
             // The engine applies the decision as System(engine); the server
             // runs no model step (Question 1). The decision is recorded
             // whatever the apply does: a failed apply is `applied: false`
-            // (R2), and the run waits for story 3.9's resume.
+            // (R2), and the run waits for `agentic resume` (story 3.9).
             let mut applied = true;
             if item.kind == InboxKind::Review
                 && let Err(e) = am_engine::gate::apply_resolution(&writer, &reader, &id)

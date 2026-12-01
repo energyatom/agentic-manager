@@ -1,0 +1,12 @@
+schema_version: 2
+name: Two step
+team: core
+description: A step that writes one row with table_write and then answers, and a single-turn step after it.
+steps:
+  - id: draft
+    seat: writer
+    instruction: Record the entry r-1 titled one with table_write, then say what you recorded.
+    table: entries
+  - id: check
+    seat: checker
+    instruction: Check what was recorded.

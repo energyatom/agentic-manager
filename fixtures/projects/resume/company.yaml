@@ -1,0 +1,8 @@
+schema_version: 2
+name: Resume
+description: A synthetic project for crash resume after kill -9 (epic 3 story 9).
+timezone: UTC
+currency: EUR
+teams:
+  - id: core
+    name: Core team

@@ -84,6 +84,7 @@ dependencies = [
  "hex",
  "jiff 1.0.0",
  "nix",
+ "rusqlite",
  "sha2 0.11.1",
  "tempfile",
  "tokio",

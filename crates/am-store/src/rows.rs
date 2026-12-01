@@ -780,29 +780,40 @@ impl Reader {
     /// `row_id` in `table_id`, which the row holds now; `None` when the
     /// table holds no such row (an unknown id, or a row of another table).
     /// The one content reader am-engine's `row_inputs` module names.
+    ///
+    /// Story 3.9, review round 2, R5: with `at`, the after-image whose
+    /// `row_history.seq` is `at` (the one a resumed attempt journaled when
+    /// it started), whatever the row holds now.
     pub fn row_snapshot(
         &self,
         table_id: &str,
         row_id: &str,
+        at: Option<i64>,
     ) -> Result<Option<RowSnapshot>, StoreError> {
-        Ok(self
-            .conn
-            .query_row(
+        let sql = match at {
+            None => {
                 "SELECT h.seq, h.version, h.data, h.taint
                  FROM table_rows t
                  JOIN row_history h
                    ON h.table_id = t.table_id AND h.row_id = t.row_id AND h.version = t.version
-                 WHERE t.table_id = ?1 AND t.row_id = ?2",
-                params![table_id, row_id],
-                |r| {
-                    Ok(RowSnapshot {
-                        seq: r.get(0)?,
-                        version: r.get(1)?,
-                        data: r.get(2)?,
-                        taint: taint_of(r.get(3)?),
-                    })
-                },
-            )
+                 WHERE t.table_id = ?1 AND t.row_id = ?2 AND ?3 IS NULL"
+            }
+            Some(_) => {
+                "SELECT h.seq, h.version, h.data, h.taint
+                 FROM row_history h
+                 WHERE h.table_id = ?1 AND h.row_id = ?2 AND h.seq = ?3"
+            }
+        };
+        Ok(self
+            .conn
+            .query_row(sql, params![table_id, row_id, at], |r| {
+                Ok(RowSnapshot {
+                    seq: r.get(0)?,
+                    version: r.get(1)?,
+                    data: r.get(2)?,
+                    taint: taint_of(r.get(3)?),
+                })
+            })
             .optional()?)
     }
 

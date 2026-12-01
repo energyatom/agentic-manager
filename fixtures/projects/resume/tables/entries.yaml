@@ -1,0 +1,11 @@
+schema_version: 2
+name: Entries
+team: core
+description: One row per recorded entry.
+key: ref
+columns:
+  - id: ref
+    type: text
+    required: true
+  - id: title
+    type: text

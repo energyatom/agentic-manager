@@ -50,7 +50,8 @@
 //!   a continued run that failed otherwise (past `max_returns` included).
 //! - `agentic status` prints every item with its status and, when resolved,
 //!   its decision and "You (Reviewer)", never a note; a run an API resolve
-//!   left ready says "ready to continue". `agentic run` at a gate adds one
+//!   left ready says "interrupted" and names `agentic resume` and `agentic
+//!   stop` (story 3.9). `agentic run` at a gate adds one
 //!   line naming `agentic gate`.
 #![forbid(unsafe_code)]
 #![cfg(unix)]
@@ -1587,7 +1588,8 @@ fn item_line<'a>(block: &'a [String], item: &str) -> &'a str {
 /// Review after it), never a note; a run whose approve was recorded and
 /// applied as an API resolve does it (the store's resolve, then the
 /// engine's apply) is shown `running`, its gate `succeeded`, `publish`
-/// queued, and "ready to continue".
+/// queued, and (story 3.9) "interrupted", naming `agentic resume` and
+/// `agentic stop`.
 #[tokio::test]
 async fn status_shows_each_items_decision_and_who() {
     const SECRET_NOTE: &str = "status-note-canary-2f61";
@@ -1682,14 +1684,18 @@ async fn status_shows_each_items_decision_and_who() {
             .any(|l| l.contains("publish") && l.contains("queued")),
         "{block:#?}"
     );
+    // Story 3.9: a decision recorded and applied with `publish` left
+    // queued is an interrupted run, and the line names both ways out.
     assert!(
-        block.iter().any(|l| l.contains("ready to continue")),
+        block.iter().any(|l| l.contains("interrupted")
+            && l.contains("agentic resume")
+            && l.contains("agentic stop")),
         "{block:#?}"
     );
     let block = status_block(&ran.out, &rejected_run, &ids);
     assert!(block[0].contains("failed"), "{block:#?}");
     assert!(
-        !block.iter().any(|l| l.contains("ready to continue")),
+        !block.iter().any(|l| l.contains("interrupted")),
         "{block:#?}"
     );
 }

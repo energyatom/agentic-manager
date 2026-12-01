@@ -611,3 +611,206 @@ async fn no_network_or_keychain_is_wired_on_the_runs_path() {
     );
     assert!(requests[0].auth.is_none(), "with no credential");
 }
+
+// ------------------------------------------------------------------ story 3.9
+
+/// Story 3.9 (the owner's quality plan duty; AD-8): a provider that hangs
+/// on the `at`-th model call of the whole run (0-based), after one delta,
+/// and otherwise passes each call to the golden router.
+struct HangAt {
+    inner: Arc<dyn LlmProvider>,
+    count: Arc<std::sync::atomic::AtomicUsize>,
+    hung: Arc<std::sync::atomic::AtomicBool>,
+    at: usize,
+}
+
+impl LlmProvider for HangAt {
+    fn account_id(&self) -> String {
+        self.inner.account_id()
+    }
+    fn capabilities(&self, model: &str) -> am_domain::ModelCapabilities {
+        self.inner.capabilities(model)
+    }
+    fn check_file_parts(&self, request: &ChatRequest) -> Result<(), am_domain::ProviderError> {
+        self.inner.check_file_parts(request)
+    }
+    fn stream(
+        &self,
+        request: ChatRequest,
+        cancel: Arc<dyn am_domain::CancelSignal>,
+        sink: Arc<dyn am_domain::EventSink>,
+    ) -> am_domain::BoxFuture<Result<am_domain::ChatOutcome, am_domain::ProviderError>> {
+        use std::sync::atomic::Ordering;
+        let n = self.count.fetch_add(1, Ordering::SeqCst);
+        if n != self.at {
+            return self.inner.stream(request, cancel, sink);
+        }
+        let hung = self.hung.clone();
+        Box::pin(async move {
+            sink.on_event(am_domain::StreamEvent::TextDelta("partial ".into()));
+            hung.store(true, Ordering::SeqCst);
+            cancel.cancelled().await;
+            Ok(am_domain::ChatOutcome {
+                text: String::new(),
+                tool_calls: vec![],
+                usage: None,
+                stop: am_domain::StopReason::Cancelled,
+                reasoning_chars: 0,
+            })
+        })
+    }
+}
+
+/// The cut-down copy's rendered journal with ids and instants normalised
+/// to `<id>` and `<time>`: run clean, or killed at model call `kill_at`
+/// (its future dropped while the call hangs, which leaves the journal as a
+/// kill -9 does) and then resumed with `agentic resume`. Also gives the
+/// step keys whose calls were lost.
+async fn copy_journal(g: &Golden, kill_at: Option<usize>) -> (Vec<String>, Vec<String>) {
+    let real_snapshot = load(g, None);
+    let real = flow_of(g, &real_snapshot);
+    let primaries: BTreeSet<(String, String)> = seats_with_models(&real_snapshot, &real)
+        .into_values()
+        .collect();
+    let copy_snapshot = load(g, Some(&g.copy));
+    let tables: Vec<String> = copy_snapshot.tables().keys().cloned().collect();
+    let cli = support::cli();
+    let root = cli.copy_from(&g.sample_dir());
+    std::fs::write(root.join(g.flow_file()), &g.copy).unwrap();
+    let router = Router::recording(&copy_snapshot, &g.scripts, false);
+    let factory = Factory::new(router.clone(), primaries);
+    let argv = [
+        g.workflow.clone(),
+        "--project".to_string(),
+        root.to_string_lossy().into_owned(),
+    ];
+    match kill_at {
+        None => {
+            let ran = run_flow(&cli, &root, &g.workflow, factory.providers(), &g.list.clock).await;
+            assert_eq!(ran.code, 0, "{}", ran.all());
+        }
+        Some(at) => {
+            let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hung = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let inner = factory.providers();
+            let (c, h) = (count.clone(), hung.clone());
+            let hanging: support::Providers = Arc::new(move |model: &ModelRef| {
+                let provider = inner(model)?;
+                Ok(Arc::new(HangAt {
+                    inner: provider,
+                    count: c.clone(),
+                    hung: h.clone(),
+                    at,
+                }) as Arc<dyn LlmProvider>)
+            });
+            let running = run_flow(&cli, &root, &g.workflow, hanging, &g.list.clock);
+            tokio::select! {
+                ran = running => panic!("the copy ended before call {at} hung: {}", ran.all()),
+                _ = async {
+                    while !hung.load(std::sync::atomic::Ordering::SeqCst) {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                } => {}
+            }
+            let ctx = am_app::cli::RunContext {
+                places: cli.places.clone(),
+                identity: Arc::new(am_testkit::FakeProjectIdentity::new("Test Mac")),
+                terminal: Box::new(am_testkit::FakeTerminal::new()),
+                providers: am_app::cli::fixed(factory.providers()),
+                clock: am_testkit::FakeClock::at(&g.list.clock),
+                limits: am_engine::limits::ExecLimits::new(),
+                raw_stream: None,
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = am_app::cli::resume(&argv[1..], ctx, &mut out, &mut err).await;
+            assert_eq!(
+                code,
+                0,
+                "{}\n{}",
+                String::from_utf8_lossy(&out),
+                String::from_utf8_lossy(&err)
+            );
+            assert!(
+                String::from_utf8_lossy(&out)
+                    .contains("Resumed after restart · lost 1 in-flight call ("),
+                "{}",
+                String::from_utf8_lossy(&out)
+            );
+        }
+    }
+    let db = cli.db(&root);
+    let journal = support::journal(&db);
+    let lost_keys: Vec<String> = journal
+        .calls
+        .iter()
+        .filter(|c| c.status == "lost")
+        .filter_map(|c| journal.steps.iter().find(|s| s.id == c.step_run_id))
+        .map(|s| s.step_key.clone())
+        .collect();
+    let text = render_journal(&journal, &db, &tables, &router).join("\n");
+    let normal = normalise(&text, &[root]);
+    let mut lines = Vec::new();
+    for line in normal.lines() {
+        let mut out = String::new();
+        let mut rest = line;
+        while let Some(i) = rest.find("<id-") {
+            out.push_str(&rest[..i]);
+            let end = rest[i..].find('>').map(|e| i + e + 1).unwrap_or(rest.len());
+            out.push_str("<id>");
+            rest = &rest[end..];
+        }
+        out.push_str(rest);
+        lines.push(out);
+    }
+    (lines, lost_keys)
+}
+
+/// Story 3.9's golden variant (the plan's Code Map, "Golden"; AD-8): the
+/// cut-down copy killed during its second model call and resumed with
+/// `agentic resume` ends as the clean copy does; its journal differs only
+/// by the lost call, its re-issue on the same step and the resume's record
+/// (`fixtures/golden/so-far/snapshot.txt` is unchanged; `golden_so_far`
+/// still compares it).
+#[tokio::test]
+async fn the_copy_resumed_after_a_kill_differs_only_by_the_lost_call_and_the_record() {
+    let g = golden();
+
+    let (clean, none) = copy_journal(&g, None).await;
+    let (resumed, lost) = copy_journal(&g, Some(1)).await;
+
+    assert!(none.is_empty());
+    assert_eq!(lost.len(), 1, "one call lost: {lost:?}");
+    let tag = format!("step {}: ", lost[0]);
+    let differs = |line: &str| {
+        line.starts_with(&tag)
+            || line.to_lowercase().contains("lost")
+            || line.to_lowercase().contains("resum")
+    };
+    let clean_set: BTreeSet<&String> = clean.iter().collect();
+    let resumed_set: BTreeSet<&String> = resumed.iter().collect();
+    for line in resumed_set.difference(&clean_set) {
+        assert!(
+            differs(line),
+            "a resumed line that is not the lost call's: {line}"
+        );
+    }
+    for line in clean_set.difference(&resumed_set) {
+        assert!(differs(line), "a clean line the resumed run lacks: {line}");
+    }
+    assert!(
+        resumed.iter().any(|l| l.to_lowercase().contains("lost")),
+        "the lost call is rendered: {resumed:#?}"
+    );
+    assert!(
+        resumed
+            .iter()
+            .any(|l| l.to_lowercase().contains("resumed after restart")),
+        "the record is rendered: {resumed:#?}"
+    );
+    let run_line = |lines: &[String]| lines.iter().find(|l| l.starts_with("run ")).cloned();
+    assert_eq!(
+        run_line(&resumed),
+        run_line(&clean),
+        "the run ends as the clean one"
+    );
+}

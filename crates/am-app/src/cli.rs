@@ -42,6 +42,20 @@ pub struct OwnerSide {
     pub terminal: Box<dyn am_domain::Terminal>,
 }
 
+/// `agentic resume [--project <folder>]` (epic 3 story 9; see
+/// [`crate::resume`]): `out` and `err` pass through the redaction layer
+/// (AD-17), as every CLI command's do.
+pub async fn resume(
+    args: &[String],
+    ctx: crate::run::RunContext,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let mut out = crate::logging::Redacting::new(out);
+    let mut err = crate::logging::Redacting::new(err);
+    crate::resume::resume_redacted(args, ctx, &mut out, &mut err).await
+}
+
 /// Exit codes of `agentic validate`.
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_ERRORS: i32 = 1;

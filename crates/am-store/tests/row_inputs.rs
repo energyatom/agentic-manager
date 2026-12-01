@@ -532,7 +532,7 @@ fn row_snapshot_is_the_rows_current_after_image() {
     r.finish(&a);
     let first = r
         .reader()
-        .row_snapshot(TABLE, &id)
+        .row_snapshot(TABLE, &id, None)
         .unwrap()
         .expect("the row");
     let images = r.history(&id);
@@ -553,7 +553,7 @@ fn row_snapshot_is_the_rows_current_after_image() {
 
     let now = r
         .reader()
-        .row_snapshot(TABLE, &id)
+        .row_snapshot(TABLE, &id, None)
         .unwrap()
         .expect("the row");
 
@@ -574,13 +574,13 @@ fn row_snapshot_is_the_rows_current_after_image() {
     assert_eq!(now.data, r.row(&id).data, "the row's data as stored");
     assert_eq!(
         r.reader()
-            .row_snapshot(TABLE, &Uuid::now_v7().to_string())
+            .row_snapshot(TABLE, &Uuid::now_v7().to_string(), None)
             .unwrap(),
         None,
         "a row the table does not hold"
     );
     assert_eq!(
-        r.reader().row_snapshot(OTHER_TABLE, &id).unwrap(),
+        r.reader().row_snapshot(OTHER_TABLE, &id, None).unwrap(),
         None,
         "a row of another table"
     );
@@ -1258,7 +1258,7 @@ fn migration_0011_adds_a_null_from_row() {
     let images = reader.row_history_of(TABLE, ROW_1).unwrap();
     assert_eq!(images.len(), 2);
     assert_eq!(
-        reader.row_snapshot(TABLE, ROW_1).unwrap(),
+        reader.row_snapshot(TABLE, ROW_1, None).unwrap(),
         Some(RowSnapshot {
             seq: images[1].seq,
             version: 2,
@@ -1268,7 +1268,7 @@ fn migration_0011_adds_a_null_from_row() {
     );
     assert_eq!(
         reader
-            .row_snapshot(OTHER_TABLE, ROW_2)
+            .row_snapshot(OTHER_TABLE, ROW_2, None)
             .unwrap()
             .map(|s| (s.version, s.taint)),
         Some((1, Taint::Clean))

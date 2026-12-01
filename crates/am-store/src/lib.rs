@@ -103,6 +103,7 @@ pub mod legacy;
 mod migrations;
 pub mod project;
 mod prompt;
+mod resume;
 mod rows;
 mod tries;
 pub mod user;
@@ -115,6 +116,7 @@ pub use migrations::{AppliedMigration, OpenReport, PRE_MIGRATION_KEPT, SCHEMA_VE
 use project::ProjectLock;
 pub use project::{LockHolder, lock_holder, lock_is_held, open_runtime, open_runtime_unchanged};
 pub use prompt::{CallPurpose, NewPromptPart, PromptKind, PromptPartRow, PromptSlot};
+pub use resume::{JOURNAL_ENTRY_LIMIT, ResumeRow, TurnReply, TurnReplyRow, UntrustedText};
 pub use rows::{
     ROW_MAX_BYTES, ROW_MAX_COLUMNS, RowHistoryRecord, RowReceipt, RowRecord, RowSnapshot,
 };
@@ -387,10 +389,16 @@ pub enum WriteCommand {
     /// Story 3.8: `left` says why the try was left (a retry, a switch or the
     /// end of the chain) in the engine's run-log words, written once with
     /// the settlement and audited as `left_reason`.
+    ///
+    /// Story 3.9 (Q5): `reply` is a tool turn's assistant message, journaled
+    /// with the settlement (`turn_replies`) with at least the attempt's
+    /// committed taint; one over [`JOURNAL_ENTRY_LIMIT`] or clean on a
+    /// tainted attempt is refused in words, with nothing written.
     SettleCall {
         call_id: String,
         usage: Option<Usage>,
         left: Option<Left>,
+        reply: Option<TurnReply>,
     },
     /// Story 3.8, review R9: the run-log line of a try settled with its
     /// left reason and no words (its retry was not decided yet), written
@@ -509,9 +517,14 @@ pub enum WriteCommand {
     /// Audited `tool_call.finished`. Story 3.6 (AD-8, AD-10 as amended):
     /// its result's kind is `untrusted`, labelled `tool:<tool>`, on its
     /// journal row; only the row command finishes a call with `engine`.
+    ///
+    /// Story 3.9 (Q5): `result` is the untrusted result's text, journaled on
+    /// the row with the finish, always tainted (AD-10); a clean one or one
+    /// over [`JOURNAL_ENTRY_LIMIT`] is refused in words, with nothing written.
     FinishToolCall {
         tool_call_id: String,
         status: String,
+        result: Option<UntrustedText>,
     },
     /// Story 3.4, review R5 (AD-10 (b), AD-28): a `queued` step attempt that
     /// must not start (its gate note's item was not resolved by a person)
@@ -572,6 +585,24 @@ pub enum WriteCommand {
     /// and finished; it never starts. Any other run is refused. Audited
     /// `run.cancelled`.
     CancelQueuedRun {
+        run_id: String,
+    },
+    /// Story 3.9 (AD-8, AD-25; owner Q1): one resume's record, naming each
+    /// call it marked lost (each `lost`, of this run, named by no other
+    /// record), with their ledger settlements summed in USD and the company
+    /// currency. Only `System(resume)` records one. Audited `run.resumed`
+    /// with ids, counts and amounts.
+    RecordResume {
+        run_id: String,
+        lost: Vec<String>,
+    },
+    /// Story 3.9 (Q6, `agentic stop`): a person stops an interrupted run:
+    /// its open calls lost at their reservation, its issued tool calls
+    /// failed, its running steps and the run `cancelled`, in one
+    /// transaction; nothing is sent. Refused unless the actor is a person
+    /// and the run is interrupted. Audited `model_call.lost` per call and
+    /// `run.cancelled`.
+    CancelInterruptedRun {
         run_id: String,
     },
     /// The run's final status; stamps its `finished_at`. Refused while a
@@ -667,7 +698,9 @@ impl WriteCommand {
             | WriteCommand::QueueRun { .. }
             | WriteCommand::LeftWords { .. }
             | WriteCommand::StartQueuedRun { .. }
-            | WriteCommand::CancelQueuedRun { .. } => return None,
+            | WriteCommand::CancelQueuedRun { .. }
+            | WriteCommand::RecordResume { .. }
+            | WriteCommand::CancelInterruptedRun { .. } => return None,
             WriteCommand::RecordToolCall {
                 tool_call_id,
                 step_run_id,
@@ -687,11 +720,19 @@ impl WriteCommand {
             WriteCommand::FinishToolCall {
                 tool_call_id,
                 status,
-            } => (
-                "tool_call.finished".into(),
-                tool_call_id.clone(),
-                Some(json!({"status": status})),
-            ),
+                result,
+            } => {
+                let mut args = json!({"status": status});
+                if let Some(r) = result {
+                    args["result_bytes"] = json!(r.text.len());
+                    args["result_taint"] = json!(flag(r.taint));
+                }
+                (
+                    "tool_call.finished".into(),
+                    tool_call_id.clone(),
+                    Some(args),
+                )
+            }
             // Built in `execute`: with the taint the call goes out with,
             // and with the amounts the writer computed (story 3.7).
             WriteCommand::ReserveCall { .. }
@@ -1455,12 +1496,21 @@ pub(crate) fn execute(
             call_id,
             usage,
             left,
+            reply,
         } => {
             let mut why = serde_json::Map::new();
             tries::set_left(tx, call_id, left.as_ref(), &mut why)?;
             let settled = settle(tx, call_id, *usage, &now)?;
             let mut args = settled.args();
             args.extend(why);
+            if let Some(reply) = reply {
+                resume::journal_reply(tx, call_id, reply, &now)?;
+                args.insert(
+                    "reply_bytes".into(),
+                    json!(reply.text.len() + reply.tool_calls_json.len()),
+                );
+                args.insert("reply_taint".into(), json!(flag(reply.taint)));
+            }
             built = Some(vec![(
                 "model_call.settled".into(),
                 call_id.clone(),
@@ -1690,16 +1740,26 @@ pub(crate) fn execute(
         WriteCommand::FinishToolCall {
             tool_call_id,
             status,
+            result,
         } => {
             if !matches!(status.as_str(), "succeeded" | "failed") {
                 return Err(StoreError::Invalid(format!(
                     "refused: a tool call ends `succeeded` or `failed`, not `{status}`"
                 )));
             }
-            let n = tx.execute(
-                "UPDATE tool_calls SET status = ?2, finished_at = ?3, result_kind = 'untrusted', result_label = 'tool:' || tool WHERE id = ?1 AND status = 'issued'",
-                params![tool_call_id, status, now],
-            )?;
+            if let Some(r) = result {
+                resume::check_result(r)?;
+            }
+            let n = match result {
+                None => tx.execute(
+                    "UPDATE tool_calls SET status = ?2, finished_at = ?3, result_kind = 'untrusted', result_label = 'tool:' || tool WHERE id = ?1 AND status = 'issued'",
+                    params![tool_call_id, status, now],
+                )?,
+                Some(r) => tx.execute(
+                    "UPDATE tool_calls SET status = ?2, finished_at = ?3, result_kind = 'untrusted', result_label = COALESCE(?6, 'tool:' || tool), result_text = ?4, result_taint = ?5 WHERE id = ?1 AND status = 'issued'",
+                    params![tool_call_id, status, now, r.text, flag(r.taint), r.label],
+                )?,
+            };
             if n != 1 {
                 return Err(StoreError::Invalid(format!(
                     "refused: tool call {tool_call_id} is not an issued call"
@@ -1766,6 +1826,12 @@ pub(crate) fn execute(
         }
         WriteCommand::FinishRun { run_id, status } => {
             finish_run(tx, run_id, status, &now)?;
+        }
+        WriteCommand::RecordResume { run_id, lost } => {
+            built = Some(resume::record(tx, actor, run_id, lost, &now)?);
+        }
+        WriteCommand::CancelInterruptedRun { run_id } => {
+            built = Some(resume::cancel_interrupted(tx, actor, run_id, &now)?);
         }
         WriteCommand::UpsertTrigger { trigger: t } => {
             tx.execute(
@@ -3519,6 +3585,10 @@ pub struct ToolCallRow {
     pub result_kind: Option<String>,
     /// The result's label (`tool:<tool>`), set with its kind.
     pub result_label: Option<String>,
+    /// Story 3.9 (Q5): an untrusted result's text and its taint (always
+    /// tainted), journaled with the finish; `None` otherwise and before 0016.
+    pub result_text: Option<String>,
+    pub result_taint: Option<Taint>,
 }
 
 /// One ledger entry. Story 3.7 (migration 0013): the company currency and
@@ -3841,7 +3911,7 @@ impl Reader {
     /// The tool calls of one step attempt, in call order (story 3.3).
     pub fn tool_calls(&self, step_run_id: &str) -> Result<Vec<ToolCallRow>, StoreError> {
         let mut st = self.conn.prepare(
-            "SELECT id, step_run_id, call_seq, tool, status, result_kind, result_label FROM tool_calls WHERE step_run_id = ?1 ORDER BY call_seq",
+            "SELECT id, step_run_id, call_seq, tool, status, result_kind, result_label, result_text, result_taint FROM tool_calls WHERE step_run_id = ?1 ORDER BY call_seq",
         )?;
         let rows = st.query_map(params![step_run_id], |r| {
             Ok(ToolCallRow {
@@ -3852,6 +3922,8 @@ impl Reader {
                 status: r.get(4)?,
                 result_kind: r.get(5)?,
                 result_label: r.get(6)?,
+                result_text: r.get(7)?,
+                result_taint: r.get::<_, Option<i64>>(8)?.map(taint_of),
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -4088,6 +4160,7 @@ mod tests {
                 call_id: "c1".into(),
                 usage: usage_40(),
                 left: None,
+                reply: None,
             },
         )
         .unwrap();
@@ -4097,6 +4170,7 @@ mod tests {
                 call_id: "c2".into(),
                 usage: None,
                 left: None,
+                reply: None,
             },
         )
         .unwrap();
@@ -4121,6 +4195,7 @@ mod tests {
                     call_id: "c1".into(),
                     usage: None,
                     left: None,
+                    reply: None,
                 }
             )
             .is_err()
@@ -4185,6 +4260,7 @@ mod tests {
                 call_id: "c1".into(),
                 usage: usage_40(),
                 left: None,
+                reply: None,
             },
         )
         .unwrap();

@@ -615,7 +615,8 @@ async fn continue_refuses_another_snapshot() {
 
 /// The boundary with story 3.9: `continue_run` takes only a clean stop. A
 /// run with a step left `running` (an unsettled call) is refused with
-/// `RunError::NotContinuable`, in words naming story 3.9, and nothing
+/// `RunError::NotContinuable`, in words naming `agentic resume` (story
+/// 3.9 shipped it), and nothing
 /// changes; so is a finished run, and an unknown run id is an error.
 #[tokio::test]
 async fn continue_refuses_a_step_left_running() {
@@ -681,7 +682,11 @@ async fn continue_refuses_a_step_left_running() {
 
     match go_on(&p.store, &run, &plan).await {
         Err(RunError::NotContinuable(words)) => {
-            assert!(words.contains("3.9"), "names story 3.9: {words}");
+            // Story 3.9: the words name the command that goes on with it.
+            assert!(
+                words.contains("agentic resume"),
+                "names `agentic resume`: {words}"
+            );
         }
         other => panic!("a step left running is not continued: {other:?}"),
     }

@@ -1992,6 +1992,19 @@ pub fn render_journal(
             run.status,
             opt(&run.config_hash)
         ));
+        // Story 3.9: each resume's record (a clean run has none, so the
+        // golden snapshot is unchanged).
+        let reader = am_store::Reader::open(db).unwrap();
+        for r in reader.resumes(&run.id).unwrap() {
+            out.push(format!(
+                "resume of run {}: Resumed after restart, lost {} call(s), {} {} USD {}",
+                run.id,
+                r.lost.len(),
+                r.currency,
+                r.lost_company,
+                r.lost_usd
+            ));
+        }
     }
     let mut history = Vec::new();
     let mut rows = Vec::new();

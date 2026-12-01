@@ -27,6 +27,7 @@
 //!   command `just leak-scan` runs over the owner's folders.
 #![forbid(unsafe_code)]
 
+pub mod crash;
 pub mod leak_scan;
 
 use std::collections::HashMap;
@@ -289,6 +290,9 @@ enum Ending {
     Fail(ProviderError),
     /// Never answer; only cancel ends it.
     Hang,
+    /// Story 3.9: stream this many deltas of the text, write the marker
+    /// file, then wait until cancelled.
+    HangAfter(usize, PathBuf),
 }
 
 /// One scripted model turn, built with [`ScriptedTurn::text`],
@@ -361,12 +365,20 @@ impl ScriptedTurn {
         let ending = match self.ending {
             Ending::Reply => return,
             Ending::Fail(_) => "fail",
-            Ending::Hang => "hang",
+            Ending::Hang | Ending::HangAfter(..) => "hang",
         };
         panic!(
             "ScriptedTurn::{ending}() streams nothing, so .{setting}() would be ignored; \
              script it on a ScriptedTurn::text(..) turn instead"
         );
+    }
+    /// Story 3.9: stream `deltas` words of the text, write `marker` (a
+    /// child process's hold point), then wait until cancelled: a call in
+    /// flight for a kill.
+    pub fn hang_after(mut self, deltas: usize, marker: &std::path::Path) -> Self {
+        self.refuse_on_no_reply("hang_after");
+        self.ending = Ending::HangAfter(deltas, marker.to_path_buf());
+        self
     }
     /// Wait this long before answering (cancel still ends the wait).
     pub fn delay(mut self, delay: Duration) -> Self {
@@ -386,6 +398,7 @@ impl Clone for ScriptedTurn {
                 Ending::Reply => Ending::Reply,
                 Ending::Fail(e) => Ending::Fail(copy_error(e)),
                 Ending::Hang => Ending::Hang,
+                Ending::HangAfter(n, m) => Ending::HangAfter(*n, m.clone()),
             },
         }
     }
@@ -502,6 +515,14 @@ impl LlmProvider for FakeLlm {
             match turn.ending {
                 Ending::Fail(e) => return Err(e),
                 Ending::Hang => {
+                    cancel.cancelled().await;
+                    return Ok(cancelled_outcome());
+                }
+                Ending::HangAfter(deltas, marker) => {
+                    for w in turn.text.split_inclusive(' ').take(deltas) {
+                        sink.on_event(StreamEvent::TextDelta(w.to_string()));
+                    }
+                    let _ = std::fs::write(&marker, b"hung");
                     cancel.cancelled().await;
                     return Ok(cancelled_outcome());
                 }

@@ -13,7 +13,7 @@
 //!
 //! ```text
 //! WriteCommand::ReserveCall { .., account: String, model: String, turn: i64, try_kind: TryKind }
-//! WriteCommand::SettleCall { call_id, usage, left: Option<Left> }
+//! WriteCommand::SettleCall { call_id, usage, left: Option<Left>, .. }   // story 3.9 adds `reply`
 //! WriteCommand::MarkLost { call_id, left: Option<Left> }
 //! WriteCommand::QueueRun { run_id, workflow, origin }                      // audited run.queued
 //! WriteCommand::StartQueuedRun { run_id, steps, config_hash, accounts_sha256,
@@ -24,7 +24,7 @@
 //! CallRow { .., account, model: Option<String>, turn: Option<i64>, try_kind: Option<TryKind>,
 //!     left_reason: Option<LeftReason>, left_words: Option<String> }        // None before 0015
 //! Reader::queued_runs(workflow) -> Vec<RunRow>                             // oldest first
-//! SCHEMA_VERSION == 15
+//! SCHEMA_VERSION >= 15 (16 since story 3.9's migration 0016)
 //! ```
 //!
 //! Written before the migration exists (tests first, 2026-12-01).
@@ -246,6 +246,7 @@ fn left_is_set_once_at_settlement() {
         call_id: failed.clone(),
         usage: None,
         left: left(LeftReason::Transient, RETRY_WORDS),
+        reply: None,
     })
     .unwrap();
     let served = r.reserve(&step, "local-ollama", "m", 1, TryKind::Retry);
@@ -256,6 +257,7 @@ fn left_is_set_once_at_settlement() {
             output_tokens: 2,
         }),
         left: None,
+        reply: None,
     })
     .unwrap();
 
@@ -313,6 +315,7 @@ fn mark_lost_records_why_the_try_was_left() {
             call_id: id.clone(),
             usage: None,
             left: left(reason.clone(), "words"),
+            reply: None,
         })
         .unwrap();
         assert_eq!(r.call(&run, &id).left_reason, Some(reason));
@@ -335,7 +338,9 @@ fn user_version(conn: &Connection) -> i64 {
 /// otherwise as they were.
 #[test]
 fn version_14_migrates_to_15_with_old_rows_null() {
-    assert_eq!(SCHEMA_VERSION, 15);
+    // Story 3.9 adds migration 0016: a version-14 database migrates
+    // through 15 to the latest.
+    const { assert!(SCHEMA_VERSION >= 15) };
     let dir = tempfile::tempdir().unwrap();
     let rt = layout(dir.path()).dir().to_path_buf();
     std::fs::create_dir(&rt).unwrap();
@@ -371,7 +376,10 @@ fn version_14_migrates_to_15_with_old_rows_null() {
             .any(|m| (m.from, m.to) == (BEFORE_TRIES, BEFORE_TRIES + 1)),
         "{report:?}"
     );
-    assert_eq!(user_version(&Connection::open(&path).unwrap()), 15);
+    assert_eq!(
+        user_version(&Connection::open(&path).unwrap()),
+        SCHEMA_VERSION
+    );
     let call = store
         .reader()
         .unwrap()
