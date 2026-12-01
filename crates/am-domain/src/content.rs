@@ -340,6 +340,9 @@ impl Taint {
 pub struct TrustedInput {
     label: String,
     text: String,
+    /// Story 3.10, review round 1, S4: built by `from_owner_note` (rendered
+    /// under its own heading, never as a step's output).
+    owner: bool,
 }
 
 impl TrustedInput {
@@ -355,7 +358,11 @@ impl TrustedInput {
     ) -> Part {
         let (label, text) = (label.into(), text.into());
         match producer {
-            Taint::Clean => Part::Trusted(TrustedInput { label, text }),
+            Taint::Clean => Part::Trusted(TrustedInput {
+                label,
+                text,
+                owner: false,
+            }),
             Taint::Tainted => Part::Untrusted(UntrustedData::text(label, text)),
         }
     }
@@ -372,6 +379,7 @@ impl TrustedInput {
             Actor::Human { .. } => Some(TrustedInput {
                 label: label.into(),
                 text: text.into(),
+                owner: true,
             }),
             _ => None,
         }
@@ -385,6 +393,12 @@ impl TrustedInput {
 
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Whether it is an owner's note (`from_owner_note`), not a step's
+    /// output (story 3.10, review round 1, S4).
+    pub fn is_owner_note(&self) -> bool {
+        self.owner
     }
 }
 

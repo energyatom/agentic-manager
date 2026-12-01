@@ -93,3 +93,37 @@ leaked 13, one whitespace character is lost in the printout; split into
 words), then `content` `One\nTwo\nThree`, `</think>`, a blank line, the
 answer `One\nTwo\nThree\n` and a second `</think>`; `finish_reason: stop`,
 usage 27 prompt and 223 completion tokens as printed.
+
+## Model info (story 3.10)
+
+**Derived, not captured** (tester, 2026-12-01), from Ollama's documented
+"Show model information" response (`POST /api/show` with `{"model": …}`;
+`parameters` text and `model_info` keyed by `general.architecture`), for
+the context-window chain's second source. The owner's Ollama 0.40.19 was
+not asked; a real capture is owed with DR-216's. The architecture word
+`qwen35` and the values are the tester's own.
+
+- `show_model_info.json`: `model_info["qwen35.context_length"]` 262144, and
+  a `parameters` text with no `num_ctx`.
+- `show_num_ctx.json`: the same, with `num_ctx 8192` in `parameters` (the
+  size Ollama loads the model at; it wins over `model_info`).
+- `show_no_context.json`: no `<arch>.context_length` and no `num_ctx`.
+- `show_num_ctx_32k.json`, `show_num_ctx_128k.json` (review round 2, owner
+  2026-12-02; derived by the implementer): `show_num_ctx.json` with
+  `num_ctx` 32768 and 131072, the window Ollama would reload a loaded model
+  at, so a reported window of that size is checked as it is.
+
+## Load on demand (story 3.10, owner second round)
+
+**Derived, not captured** (tester, 2026-12-01), from Ollama's api.md
+"Generate a completion" → "Load a model" (`POST /api/generate` with only
+`{"model": …}`: "If an empty prompt is provided, the model will be loaded
+into memory").
+
+- `generate_load.json`: the documented answer (`response` empty, `done`
+  true), plus `done_reason: "load"` as the chat variant documents.
+- `generate_not_found.json`: an error body for a model that is not pulled
+  (status 404 in the tests); the docs give no body here, so its shape is
+  the tester's guess.
+- `ps_loaded_large.json`: `ps_loaded.json` with `context_length` 131072
+  (the CLI test's fallback, loaded already).

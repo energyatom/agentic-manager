@@ -87,13 +87,16 @@ pub use content::{
     UntrustedData,
 };
 pub use host::{HostPattern, HostPatternError};
-pub use inbox::{Decision, InboxKind, StepStatus};
+pub use inbox::{Decision, InboxKind, QuestionChoice, StepStatus};
 pub use llm::{
     ChatOutcome, ChatRequest, ErrorClass, EventSink, LlmProvider, Message, ModelCapabilities,
     OutputLimitField, Part, ProviderError, RawStreamSink, Role, StopReason, StreamEvent, ToolCall,
     ToolSpec, Usage,
 };
-pub use local::{LocalHealth, LocalModel, LocalModelKind};
+pub use local::{
+    ContextWindows, DEFAULT_CONTEXT_WINDOW, KnownWindow, LocalHealth, LocalModel, LocalModelKind,
+    WindowRead, WindowSource,
+};
 pub use mcp::{McpClient, McpError, McpToolInfo};
 pub use net::{
     AuthRef, AuthScheme, BodyChunks, Caller, EgressClient, EgressDirectory, EgressError, Endpoint,

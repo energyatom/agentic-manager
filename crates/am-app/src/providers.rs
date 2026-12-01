@@ -21,11 +21,19 @@
 //!   a destination; a cloud fallback is left out until 4.18 (Q4).
 //! - [`fixed`] is the tests' seam: fakes by Account › Model, planned with no
 //!   refusal, pin or destination.
+//! - Story 3.10 (AD-27, AD-31; plan D12): a wired run reads each reserved
+//!   local link's context window before each try ([`LocalWindows`], over
+//!   `am_providers::local::context_window` on the run's egress client, with
+//!   the pinned snapshot's `models/capabilities.yaml` `context_window` as
+//!   its declared fallback); [`fixed_with_discovery`] is the tests' seam for
+//!   it (fake calls, a fake egress for the window read). [`fixed`] checks
+//!   no window.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use am_config::{Capabilities, KeyState, ModelRef};
+use am_domain::local::{ContextWindows, WindowRead};
 use am_domain::net::{EgressDirectory, LOCAL_LMSTUDIO, LOCAL_OLLAMA, reserved_local_account};
 use am_domain::{
     AuditSink, BoxFuture, CancelSignal, ChatOutcome, ChatRequest, EgressClient, EgressError,
@@ -73,6 +81,9 @@ pub struct RunWiring {
 pub enum RunProviders {
     /// The tests' fakes by Account › Model.
     Fixed(Providers),
+    /// Story 3.10: the tests' fakes, with the reserved local links' windows
+    /// read on this egress client (a fake replaying the recorded servers).
+    FixedChecked(Providers, Arc<dyn EgressClient>),
     /// The binary's: the adapters on this egress client, and the raw-stream
     /// sink a reserved local Account's adapter may be given (story 3.26).
     Wired(Arc<dyn EgressClient>, Option<Arc<dyn RawStreamSink>>),
@@ -87,6 +98,82 @@ pub type ProvidersFactory = Arc<dyn Fn(&RunWiring) -> Result<RunProviders, Strin
 /// production path.
 pub fn fixed(providers: Providers) -> ProvidersFactory {
     Arc::new(move |_wiring: &RunWiring| Ok(RunProviders::Fixed(providers.clone())))
+}
+
+/// Story 3.10: [`fixed`], with each reserved local link's context window
+/// read on `egress` before each try, as a wired run reads it (the tests'
+/// seam: the calls go to the fakes, the window reads to `egress`).
+pub fn fixed_with_discovery(
+    providers: Providers,
+    egress: Arc<dyn EgressClient>,
+) -> ProvidersFactory {
+    Arc::new(move |_wiring: &RunWiring| {
+        Ok(RunProviders::FixedChecked(
+            providers.clone(),
+            egress.clone(),
+        ))
+    })
+}
+
+impl RunProviders {
+    /// Story 3.10: the window reader of a run on these providers and the
+    /// pinned snapshot's capabilities; `None` for [`fixed`]'s.
+    pub(crate) fn windows(&self, capabilities: &Capabilities) -> Option<Arc<dyn ContextWindows>> {
+        let egress = match self {
+            RunProviders::Fixed(_) => return None,
+            RunProviders::FixedChecked(_, egress) | RunProviders::Wired(egress, _) => egress,
+        };
+        Some(Arc::new(LocalWindows::new(egress.clone(), capabilities)))
+    }
+}
+
+/// Story 3.10 (AD-31; plan D12 to D16): the engine's context-window port
+/// for a run: `am_providers::local::context_window` on the run's egress
+/// client for the two reserved local Accounts (every other Account is
+/// `NotChecked`, nothing requested), with the pinned snapshot's
+/// `models/capabilities.yaml` `context_window` of the model as the declared
+/// window the chain caps at 4,096.
+pub struct LocalWindows {
+    egress: Arc<dyn EgressClient>,
+    declared: BTreeMap<(String, String), u32>,
+}
+
+impl LocalWindows {
+    pub fn new(egress: Arc<dyn EgressClient>, capabilities: &Capabilities) -> LocalWindows {
+        let mut declared = BTreeMap::new();
+        for (account, provider) in [(LOCAL_LMSTUDIO, "lmstudio"), (LOCAL_OLLAMA, "ollama")] {
+            for m in capabilities
+                .models
+                .iter()
+                .filter(|m| m.provider == provider)
+            {
+                if let Some(w) = m.context_window.and_then(|w| u32::try_from(w).ok()) {
+                    declared.insert((account.to_string(), m.model.clone()), w);
+                }
+            }
+        }
+        LocalWindows { egress, declared }
+    }
+}
+
+impl ContextWindows for LocalWindows {
+    fn window(&self, account: String, model: String) -> BoxFuture<WindowRead> {
+        let egress = self.egress.clone();
+        let declared = self
+            .declared
+            .get(&(account.clone(), model.clone()))
+            .copied();
+        Box::pin(async move {
+            am_providers::local::context_window(
+                egress,
+                &account,
+                &model,
+                declared,
+                am_providers::local::Limits::default(),
+            )
+            .await
+        })
+    }
 }
 
 /// The binary's factory (story 2.6; replaces 3.1's unwired factory,

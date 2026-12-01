@@ -103,6 +103,7 @@ fn populated(root: &Path) -> Store {
                 model: "test-model".into(),
                 turn: seq,
                 try_kind: am_store::TryKind::First,
+                window: None,
             },
         )
         .unwrap();

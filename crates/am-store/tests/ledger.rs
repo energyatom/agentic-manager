@@ -226,6 +226,7 @@ impl Rig {
             model: "test-model".into(),
             turn: seq,
             try_kind: am_store::TryKind::First,
+            window: None,
         }
     }
 
@@ -1195,6 +1196,7 @@ fn the_ledger_refuses_bad_terms_and_the_writer_bad_words() {
             model: "test-model".into(),
             turn: seq,
             try_kind: am_store::TryKind::First,
+            window: None,
         }
     };
     for (what, cmd) in [

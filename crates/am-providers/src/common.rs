@@ -47,6 +47,24 @@ pub(crate) fn render_trusted_input(label: &str, text: &str) -> String {
     )
 }
 
+/// A `Part::Trusted` as every adapter renders it: an owner's note under its
+/// own heading (story 3.10, review round 1, S4), never as an earlier step's
+/// output; a step's output through [`render_trusted_input`].
+pub(crate) fn render_trusted(t: &am_domain::TrustedInput) -> String {
+    if t.is_owner_note() {
+        render_owner_note(t.text())
+    } else {
+        render_trusted_input(t.label(), t.text())
+    }
+}
+
+/// An owner's note (AD-10 (b)): `Note from the owner:` then the text, in the
+/// user role outside any fence, its fence markers neutralised as in any
+/// trusted block.
+pub(crate) fn render_owner_note(text: &str) -> String {
+    format!("Note from the owner:\n{}", neutralise_markers(text))
+}
+
 /// The engine's result of a successful `table_write` (AD-10 as amended
 /// 2026-11-24; story 3.6): its call's tool result, the engine's fixed words
 /// (the row id, the version and the status), outside any fence, since

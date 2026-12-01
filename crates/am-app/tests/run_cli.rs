@@ -1312,7 +1312,8 @@ async fn the_binarys_own_factory_calls_a_local_account_through_am_net() {
                   secrets: Arc<dyn am_domain::SecretStore>,
                   _audit: Arc<dyn am_domain::AuditSink>| {
                 stores.lock().unwrap().push(secrets);
-                fake.clone() as Arc<dyn am_domain::EgressClient>
+                am_testkit::Discovering::lm_studio_loaded(fake.clone(), "example-local", 32_768)
+                    as Arc<dyn am_domain::EgressClient>
             },
         )
     };
@@ -1321,6 +1322,9 @@ async fn the_binarys_own_factory_calls_a_local_account_through_am_net() {
         places: env.places.clone(),
         identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
         terminal: Box::new(FakeTerminal::new()),
+        // Story 3.10 (manager-approved, fixture only): the window read goes
+        // to a recorded LM Studio with `example-local` loaded; `fake` sees
+        // the call.
         providers: wired_providers(egress(fake.clone())),
         clock: am_testkit::FakeClock::at(CLOCK),
         limits: am_engine::limits::ExecLimits::new(),

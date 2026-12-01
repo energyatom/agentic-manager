@@ -196,6 +196,36 @@ pub(crate) fn decision_not_allowed(message: &str) -> Response {
     )
 }
 
+/// Story 3.10 (D11): a Question that offers choices was answered with none.
+pub(crate) fn choice_required(offered: &str) -> Response {
+    error(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "choice-required",
+        &format!("This Question is answered with one of its choices: {offered}."),
+        Some("Send `choice` with the answer."),
+    )
+}
+
+/// Story 3.10 (D11): a choice the Question does not offer.
+pub(crate) fn choice_not_offered(message: &str) -> Response {
+    error(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "choice-not-offered",
+        message,
+        Some("Send one of the choices the item lists in `choices`."),
+    )
+}
+
+/// Story 3.10: an answer's note against ticket 4's rules.
+pub(crate) fn note_invalid(message: &str) -> Response {
+    error(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "note-invalid",
+        message,
+        Some("A note is one line of 1 to 2000 characters, with nothing hidden."),
+    )
+}
+
 pub(crate) fn note_required() -> Response {
     error(
         StatusCode::UNPROCESSABLE_ENTITY,

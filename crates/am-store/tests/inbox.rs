@@ -127,6 +127,7 @@ fn rig() -> Rig {
             model: "test-model".into(),
             turn: 1,
             try_kind: am_store::TryKind::First,
+            window: None,
         },
     )
     .unwrap();
@@ -248,6 +249,7 @@ impl Rig {
                 model: "test-model".into(),
                 turn: 1,
                 try_kind: am_store::TryKind::First,
+                window: None,
             },
         )
         .unwrap();
@@ -541,6 +543,7 @@ fn nothing_leaves_waiting_human() {
             model: "test-model".into(),
             turn: 1,
             try_kind: am_store::TryKind::First,
+            window: None,
         },
     )
     .unwrap();
@@ -938,6 +941,7 @@ fn a_loop_back_never_crosses_a_waiting_step() {
             model: "test-model".into(),
             turn: 1,
             try_kind: am_store::TryKind::First,
+            window: None,
         },
     )
     .unwrap();
@@ -1008,6 +1012,7 @@ fn the_reservation_audit_carries_the_taint() {
                 model: "test-model".into(),
                 turn: seq,
                 try_kind: am_store::TryKind::First,
+                window: None,
             },
         )
         .unwrap();
@@ -1085,6 +1090,7 @@ fn a_failure_never_finishes_a_run_while_another_step_waits() {
                 model: "test-model".into(),
                 turn: 1,
                 try_kind: am_store::TryKind::First,
+                window: None,
             },
         )
         .unwrap();

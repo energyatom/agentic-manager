@@ -91,7 +91,9 @@ use std::thread;
 use am_domain::documents::DocumentWrite;
 use am_domain::money::{CallPrice, Rate};
 use am_domain::rows::RowWrite;
-use am_domain::{Actor, Decision, HumanActor, InboxKind, NewIntent, StepStatus, Taint, Usage};
+use am_domain::{
+    Actor, Decision, HumanActor, InboxKind, NewIntent, QuestionChoice, StepStatus, Taint, Usage,
+};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -102,6 +104,7 @@ mod fsx;
 mod ledger;
 pub mod legacy;
 mod migrations;
+mod overflow;
 pub mod project;
 mod prompt;
 mod resume;
@@ -116,6 +119,7 @@ pub use documents::{
 };
 pub use fsx::stream_copy;
 pub use migrations::{AppliedMigration, OpenReport, PRE_MIGRATION_KEPT, SCHEMA_VERSION};
+pub use overflow::{CallWindow, NewOverflow, OverflowRow};
 use project::ProjectLock;
 pub use project::{LockHolder, lock_holder, lock_is_held, open_runtime, open_runtime_unchanged};
 pub use prompt::{CallPurpose, NewPromptPart, PromptKind, PromptPartRow, PromptSlot};
@@ -386,6 +390,12 @@ pub enum WriteCommand {
         model: String,
         turn: i64,
         try_kind: TryKind,
+        /// Story 3.10 (plan D7, D13): the window a local link's call was
+        /// checked against, its source and the read's warning, journaled on
+        /// the call and never changed; `None` for a link that is not checked.
+        /// Audited as `context_window`, `context_source` and
+        /// `context_warned` (never the words).
+        window: Option<CallWindow>,
     },
     /// Settle from provider usage at the terms the reservation journaled,
     /// in both currencies; missing usage settles at the reservation. Stamps
@@ -571,6 +581,35 @@ pub enum WriteCommand {
         item_id: String,
         past_max: Option<NewInboxItem>,
     },
+    /// Story 3.10 (AD-8, AD-27, AD-28; plan decision 1, D7): a `running` attempt
+    /// whose next request does not fit its local link's window waits
+    /// (`waiting_human`) with one Question offering `choices` (fixed ids,
+    /// non-empty, no repeat) and one `context_overflows` record, in one
+    /// transaction; the item's taint is at least the attempt's. Only an
+    /// `Actor::System` sends it; a second overflow of the attempt is
+    /// refused. Audited `step.waiting`, `inbox.created` and
+    /// `context.overflowed` (numbers and ids only).
+    PauseForOverflow {
+        step_run_id: String,
+        overflow: NewOverflow,
+        choices: Vec<QuestionChoice>,
+        item: NewInboxItem,
+    },
+    /// Story 3.10 (AD-8, AD-10 (b), AD-15; plan decision 2, D7): the engine's apply
+    /// of the answer a person committed on an overflow's Question, decided
+    /// from committed rows and refused unless the committed resolver is
+    /// `Actor::Human`; only an `Actor::System` sends it. Use fallback (no
+    /// `words`): one `question_answer` step input from the item, labelled
+    /// `answer:<step>@<attempt>`, clean (the note stays on the item). Split
+    /// input (`words` required): the attempt and the run end `failed` with
+    /// `words` as the attempt's output. The record's `choice` and
+    /// `applied_at` are filled in the same transaction, so a second apply is
+    /// refused ("applied already") with nothing changed. Audited
+    /// `question.applied` (and `step.finished`, `run.finished`).
+    ApplyAnswer {
+        item_id: String,
+        words: Option<String>,
+    },
     /// Story 3.8 (AD-19, owner Q6): a manual start while the workflow has
     /// an active run: the run `queued`, with no steps and no snapshot pinned
     /// (they are written when it starts). Audited `run.queued` as the person
@@ -707,6 +746,8 @@ impl WriteCommand {
             | WriteCommand::FailWithItem { .. }
             | WriteCommand::FailBeforeStart { .. }
             | WriteCommand::ApplyResolution { .. }
+            | WriteCommand::PauseForOverflow { .. }
+            | WriteCommand::ApplyAnswer { .. }
             | WriteCommand::QueueRun { .. }
             | WriteCommand::LeftWords { .. }
             | WriteCommand::StartQueuedRun { .. }
@@ -909,7 +950,7 @@ type Reply = mpsc::Sender<Result<(), StoreError>>;
 /// Inbox item, which only [`Writer::resolve_inbox_item`] sends (story 3.4:
 /// no `WriteCommand` resolves).
 pub(crate) enum Command {
-    Write(WriteCommand),
+    Write(Box<WriteCommand>),
     Resolve(Resolve),
     /// A seat's row write, which only [`Writer::apply_row_write`] sends
     /// (story 3.6: no `WriteCommand` writes a row).
@@ -917,6 +958,9 @@ pub(crate) enum Command {
     /// A seat's document write, which only [`Writer::apply_document_write`]
     /// sends (story 3.20).
     Document(DocumentWrite),
+    /// A person's answer to a choice Question, which only
+    /// [`Writer::answer_question`] sends (story 3.10).
+    Answer(overflow::Answer),
 }
 
 /// A person's decision on an Inbox item, as [`Writer::resolve_inbox_item`]
@@ -984,7 +1028,7 @@ impl Writer {
     /// # }
     /// ```
     pub fn exec(&self, actor: Actor, cmd: WriteCommand) -> Result<(), StoreError> {
-        self.send(actor, Command::Write(cmd))
+        self.send(actor, Command::Write(Box::new(cmd)))
     }
 
     /// Story 3.4 (AD-8, AD-15, AD-24, AD-25, AD-28): a person's decision on
@@ -1085,6 +1129,44 @@ impl Writer {
     ///
     /// Until the ToolGate slice, no shipped code outside am-store calls it
     /// (`cargo xtask check-deps`, the owner's condition).
+    /// Story 3.10 (AD-8, AD-10 (b), AD-15, AD-25, AD-28; plan decision 1): a
+    /// person's answer to a Question that offers choices (an overflow's),
+    /// the one way such a Question is answered. `choice` must be one the
+    /// item offers; `note` is optional and, when given, under ticket 4's
+    /// rules (one line of 1 to 2000 characters, nothing hidden). In one
+    /// transaction: the item `resolved` with `answer`, the choice, the note,
+    /// the resolver and the time; AD-8's Human edge `waiting_human →
+    /// running`; one `inbox.resolved` entry with the kind, the decision, the
+    /// choice, the step run, the taint and the note's sha256, never its
+    /// text. Refused with nothing written: an item resolved already (naming
+    /// who and when), an item that offers no choice, a choice not offered,
+    /// a note against its rules. The engine applies the answer afterwards
+    /// ([`WriteCommand::ApplyAnswer`]).
+    ///
+    /// Its actor is a person by type:
+    ///
+    /// ```compile_fail
+    /// # fn f(w: am_store::Writer) -> Result<(), am_store::StoreError> {
+    /// w.answer_question(am_domain::Actor::System { component: "engine".into() }, "i", am_domain::QuestionChoice::UseFallback, None)
+    /// # }
+    /// ```
+    pub fn answer_question(
+        &self,
+        by: HumanActor,
+        item_id: &str,
+        choice: QuestionChoice,
+        note: Option<String>,
+    ) -> Result<(), StoreError> {
+        self.send(
+            Actor::from(by),
+            Command::Answer(overflow::Answer {
+                item_id: item_id.to_string(),
+                choice,
+                note,
+            }),
+        )
+    }
+
     pub fn apply_row_write(&self, actor: Actor, write: RowWrite) -> Result<(), StoreError> {
         self.send(actor, Command::Row(write))
     }
@@ -1182,6 +1264,9 @@ impl Store {
                         Command::Row(write) => rows::apply_row_write(&mut conn, &actor, write),
                         Command::Document(write) => {
                             documents::apply_document_write(&mut conn, &actor, write)
+                        }
+                        Command::Answer(answer) => {
+                            overflow::apply_answer(&mut conn, &actor, answer)
                         }
                     };
                     let _ = reply.send(r);
@@ -1376,6 +1461,7 @@ pub(crate) fn execute(
             | WriteCommand::FailWithItem { .. }
             | WriteCommand::FailBeforeStart { .. }
             | WriteCommand::SettleAndFinishDocumentStep { .. }
+            | WriteCommand::PauseForOverflow { .. }
     ) && !matches!(actor, Actor::System { .. })
     {
         return Err(StoreError::Invalid(format!(
@@ -1385,7 +1471,10 @@ pub(crate) fn execute(
     }
     // Story 3.4 (AD-15): only the app itself applies a decision a person
     // committed; nobody else moves a resolved gate on.
-    if matches!(cmd, WriteCommand::ApplyResolution { .. }) && !matches!(actor, Actor::System { .. })
+    if matches!(
+        cmd,
+        WriteCommand::ApplyResolution { .. } | WriteCommand::ApplyAnswer { .. }
+    ) && !matches!(actor, Actor::System { .. })
     {
         return Err(StoreError::Invalid(format!(
             "refused: only the app's engine applies a decision a person made on an Inbox item (AD-15); {} cannot, and nothing was written",
@@ -1498,9 +1587,18 @@ pub(crate) fn execute(
             model,
             turn,
             try_kind,
+            window,
         } => {
             let step = step_of(tx, step_run_id)?;
             require(&step, &[StepStatus::Running], "reserves a model call")?;
+            if let Some(w) = window
+                && !(1..=16_777_216).contains(&w.tokens)
+            {
+                return Err(StoreError::Invalid(format!(
+                    "refused: a call's window is 1 to 16,777,216 tokens, not {}; nothing was written",
+                    w.tokens
+                )));
+            }
             raise_taint(tx, step_run_id, *taint, &now)?;
             // The taint the call goes out with: the attempt's, after the
             // raise (story 3.3, review P16).
@@ -1508,8 +1606,21 @@ pub(crate) fn execute(
             check_repair(tx, step_run_id, *purpose, prompt, carried, *turn, try_kind)?;
             let run_id = step.run_id;
             tx.execute(
-                "INSERT INTO model_calls (id, step_run_id, call_seq, status, settled, purpose, created_at, account, model, turn, try_kind) VALUES (?1, ?2, ?3, 'issued', 0, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![call_id, step_run_id, call_seq, purpose.as_str(), now, account, model, turn, try_kind.as_str()],
+                "INSERT INTO model_calls (id, step_run_id, call_seq, status, settled, purpose, created_at, account, model, turn, try_kind, context_window, context_source, context_warning) VALUES (?1, ?2, ?3, 'issued', 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    call_id,
+                    step_run_id,
+                    call_seq,
+                    purpose.as_str(),
+                    now,
+                    account,
+                    model,
+                    turn,
+                    try_kind.as_str(),
+                    window.as_ref().map(|w| i64::from(w.tokens)),
+                    window.as_ref().map(|w| w.source.as_str()),
+                    window.as_ref().and_then(|w| w.warning.clone())
+                ],
             )?;
             insert_parts(tx, step_run_id, *call_seq, prompt, &now)?;
             let mut args = ledger::reserve(
@@ -1534,6 +1645,11 @@ pub(crate) fn execute(
             args.insert("model".into(), json!(model));
             args.insert("turn".into(), json!(turn));
             args.insert("try_kind".into(), json!(try_kind.as_str()));
+            if let Some(w) = window {
+                args.insert("context_window".into(), json!(w.tokens));
+                args.insert("context_source".into(), json!(w.source.as_str()));
+                args.insert("context_warned".into(), json!(w.warning.is_some()));
+            }
             built = Some(vec![(
                 "model_call.reserved".into(),
                 call_id.clone(),
@@ -1823,6 +1939,24 @@ pub(crate) fn execute(
         }
         WriteCommand::ApplyResolution { item_id, past_max } => {
             built = Some(apply_resolution(tx, item_id, past_max.as_ref(), &now)?);
+        }
+        WriteCommand::PauseForOverflow {
+            step_run_id,
+            overflow: record,
+            choices,
+            item,
+        } => {
+            built = Some(overflow::pause(
+                tx,
+                step_run_id,
+                record,
+                choices,
+                item,
+                &now,
+            )?);
+        }
+        WriteCommand::ApplyAnswer { item_id, words } => {
+            built = Some(overflow::apply(tx, item_id, words.as_deref(), &now)?);
         }
         WriteCommand::FailBeforeStart { step_run_id, item } => {
             let step = step_of(tx, step_run_id)?;
@@ -2424,10 +2558,16 @@ fn unapplied_decision(
     run_id: &str,
     except: Option<&str>,
 ) -> Result<Option<(String, String)>, StoreError> {
+    // Story 3.10 (D9): and an answered overflow Question the engine has not
+    // applied (its record has no `applied_at`).
     Ok(tx
         .query_row(
             "SELECT s.step_key, i.id FROM inbox_items i JOIN step_runs s ON s.id = i.step_run_id
-             WHERE i.run_id = ?1 AND i.kind = 'review' AND i.status = 'resolved' AND s.status = 'running' AND s.id IS NOT ?2 LIMIT 1",
+             WHERE i.run_id = ?1 AND i.status = 'resolved' AND s.status = 'running' AND s.id IS NOT ?2
+               AND (i.kind = 'review'
+                    OR (i.kind = 'question' AND EXISTS (
+                        SELECT 1 FROM context_overflows o WHERE o.item_id = i.id AND o.applied_at IS NULL)))
+             LIMIT 1",
             params![run_id, except],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -2713,11 +2853,36 @@ fn check_repair(
 ) -> Result<(), StoreError> {
     match purpose {
         CallPurpose::Turn => {
-            if let Some(part) = prompt.first() {
-                return Err(StoreError::Invalid(format!(
-                    "refused: the prompt part `{}` is on a plain turn; only a repair call carries parts of its own; nothing was changed",
-                    part.label
-                )));
+            // Story 3.10, review round 1, S5: a plain turn carries only the
+            // record of an owner's answer the attempt holds (its
+            // `question_answer` input's label, trusted, clean, no text: the
+            // note stays on its item), once.
+            for part in prompt {
+                let refuse = |why: &str| {
+                    Err(StoreError::Invalid(format!(
+                        "refused: the prompt part `{}` is on a plain turn, {why}; only a repair call carries parts of its own, and a turn only an owner's answer's record; nothing was changed",
+                        part.label
+                    )))
+                };
+                if part.slot != PromptSlot::Trusted
+                    || part.kind != PromptKind::Trusted
+                    || part.taint.is_tainted()
+                    || part.text.is_some()
+                {
+                    return refuse("and it is not a clean trusted record with no text");
+                }
+                let (answers, journaled): (bool, bool) = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM step_inputs WHERE step_run_id = ?1 AND kind = 'question_answer' AND label = ?2),
+                            EXISTS (SELECT 1 FROM prompt_parts WHERE step_run_id = ?1 AND label = ?2)",
+                    params![step_run_id, part.label],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                if !answers {
+                    return refuse("and it names no owner's answer of this attempt");
+                }
+                if journaled {
+                    return refuse("and it is journaled already");
+                }
             }
             Ok(())
         }
@@ -2940,6 +3105,18 @@ fn create_item(
     item: &NewInboxItem,
     now: &str,
 ) -> Result<Entry, StoreError> {
+    create_item_with(tx, step, item, None, now)
+}
+
+/// [`create_item`] with the choices a Question offers (story 3.10; the
+/// JSON of fixed ids, written with the row and never changed).
+pub(crate) fn create_item_with(
+    tx: &rusqlite::Transaction,
+    step: &StepState,
+    item: &NewInboxItem,
+    choices: Option<&str>,
+    now: &str,
+) -> Result<Entry, StoreError> {
     // Review round 2 (AD-28, AD-29): a Draft is raised only with the
     // version its attempt wrote.
     if item.kind == InboxKind::Draft {
@@ -2987,7 +3164,7 @@ fn create_item(
         (_, None) => {}
     }
     tx.execute(
-        "INSERT INTO inbox_items (id, kind, status, run_id, step_run_id, payload, taint, title, body, created_at, max_returns) VALUES (?1, ?2, 'open', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT INTO inbox_items (id, kind, status, run_id, step_run_id, payload, taint, title, body, created_at, max_returns, choices) VALUES (?1, ?2, 'open', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             item.id,
             item.kind.as_str(),
@@ -2998,7 +3175,8 @@ fn create_item(
             item.title,
             item.body,
             now,
-            item.max_returns
+            item.max_returns,
+            choices
         ],
     )?;
     Ok((
@@ -3133,6 +3311,20 @@ fn resolve_item(
             "refused: a {} item takes {}, not `{}`; nothing was written",
             item.kind.title(),
             names.join(", "),
+            r.decision.as_str()
+        )));
+    }
+    // Story 3.10 (decision 1): a Question that offers choices is answered only
+    // with one, through `Writer::answer_question`.
+    if !item.choices.is_empty() {
+        return Err(StoreError::Invalid(format!(
+            "refused: Inbox item {} is a Question that offers choices ({}), and it is answered with one of them, not with a plain `{}`; it stays open and nothing was written",
+            item.id,
+            item.choices
+                .iter()
+                .map(|c| c.label())
+                .collect::<Vec<_>>()
+                .join(", "),
             r.decision.as_str()
         )));
     }
@@ -3519,6 +3711,12 @@ pub struct CallRow {
     /// served (or is open).
     pub left_reason: Option<LeftReason>,
     pub left_words: Option<String>,
+    /// Story 3.10 (D7, D13): the window the call was checked against, its
+    /// source and the read's warning; `None` for a link not checked and on
+    /// a call from before 0018.
+    pub context_window: Option<i64>,
+    pub context_source: Option<am_domain::local::WindowSource>,
+    pub context_warning: Option<String>,
 }
 
 /// One Inbox item (AD-28; stories 3.3 and 3.4).
@@ -3544,6 +3742,10 @@ pub struct InboxItemRow {
     pub note: Option<String>,
     /// A Review's: how many returns its gate takes (story 3.4).
     pub max_returns: Option<u32>,
+    /// Story 3.10 (decision 1): the choices a Question offers (empty: none), and
+    /// the one a person chose once answered.
+    pub choices: Vec<QuestionChoice>,
+    pub choice: Option<QuestionChoice>,
 }
 
 impl InboxItemRow {
@@ -3557,13 +3759,15 @@ impl InboxItemRow {
 }
 
 /// The columns of an [`InboxItemRow`], in [`raw_item`]'s order.
-const ITEM_COLUMNS: &str = "id, kind, status, run_id, step_run_id, payload, taint, title, body, created_at, resolved_at, resolved_by, decision, note, max_returns";
+const ITEM_COLUMNS: &str = "id, kind, status, run_id, step_run_id, payload, taint, title, body, created_at, resolved_at, resolved_by, decision, note, max_returns, choices, choice";
 
 /// An item row as SQLite holds it, before its kind and decision are read.
 struct RawItem {
     row: InboxItemRow,
     kind: String,
     decision: Option<String>,
+    choices: Option<String>,
+    choice: Option<String>,
 }
 
 fn raw_item(r: &rusqlite::Row) -> rusqlite::Result<RawItem> {
@@ -3585,9 +3789,13 @@ fn raw_item(r: &rusqlite::Row) -> rusqlite::Result<RawItem> {
             decision: None,
             note: r.get(13)?,
             max_returns: max_returns.and_then(|m| u32::try_from(m).ok()),
+            choices: Vec::new(),
+            choice: None,
         },
         kind: r.get(1)?,
         decision: r.get(12)?,
+        choices: r.get(15)?,
+        choice: r.get(16)?,
     })
 }
 
@@ -3597,7 +3805,20 @@ impl RawItem {
             mut row,
             kind,
             decision,
+            choices,
+            choice,
         } = self;
+        row.choices = overflow::parse_choices(choices.as_deref())
+            .map_err(|why| StoreError::Invalid(format!("Inbox item {}: {why}", row.id)))?;
+        row.choice = match choice {
+            None => None,
+            Some(c) => Some(QuestionChoice::parse(&c).ok_or_else(|| {
+                StoreError::Invalid(format!(
+                    "Inbox item {} has the unknown choice `{c}`",
+                    row.id
+                ))
+            })?),
+        };
         row.kind = InboxKind::parse(&kind).ok_or_else(|| {
             StoreError::Invalid(format!(
                 "Inbox item {} has the unknown kind `{kind}`",
@@ -3906,7 +4127,8 @@ impl Reader {
     fn calls_where(&self, filter: &str, id: &str) -> Result<Vec<CallRow>, StoreError> {
         let mut st = self.conn.prepare(&format!(
             "SELECT c.id, c.step_run_id, c.call_seq, c.status, c.settled, c.input_tokens, c.output_tokens, c.purpose,
-                    c.created_at, c.settled_at, c.account, c.model, c.turn, c.try_kind, c.left_reason, c.left_words
+                    c.created_at, c.settled_at, c.account, c.model, c.turn, c.try_kind, c.left_reason, c.left_words,
+                    c.context_window, c.context_source, c.context_warning
              FROM model_calls c JOIN step_runs s ON s.id = c.step_run_id WHERE {filter} ORDER BY s.seq, s.attempt, c.call_seq"
         ))?;
         let rows = st.query_map(params![id], |r| {
@@ -3933,6 +4155,12 @@ impl Reader {
                     .as_deref()
                     .and_then(LeftReason::parse),
                 left_words: r.get(15)?,
+                context_window: r.get(16)?,
+                context_source: r
+                    .get::<_, Option<String>>(17)?
+                    .as_deref()
+                    .and_then(am_domain::local::WindowSource::parse),
+                context_warning: r.get(18)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -4030,6 +4258,16 @@ impl Reader {
     /// One Inbox item by id (story 3.4); `None` when there is none.
     pub fn inbox_item(&self, id: &str) -> Result<Option<InboxItemRow>, StoreError> {
         item_of(&self.conn, id)
+    }
+
+    /// Story 3.10: the overflow record of one step attempt, if it paused.
+    pub fn overflow_of(&self, step_run_id: &str) -> Result<Option<OverflowRow>, StoreError> {
+        overflow::overflow_where(&self.conn, "step_run_id = ?1", step_run_id)
+    }
+
+    /// Story 3.10: the overflow record that raised the Question `item_id`.
+    pub fn overflow_for_item(&self, item_id: &str) -> Result<Option<OverflowRow>, StoreError> {
+        overflow::overflow_where(&self.conn, "item_id = ?1", item_id)
     }
 
     /// Every open Inbox item of every run, oldest first (story 3.4).
@@ -4206,6 +4444,7 @@ mod tests {
             model: "test-model".into(),
             turn: seq,
             try_kind: TryKind::First,
+            window: None,
         }
     }
 

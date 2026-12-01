@@ -443,8 +443,15 @@ impl Handed {
 }
 
 /// A `RunEgress` maker that hands back `client`, keeping what it was
-/// handed.
+/// handed. Story 3.10 (manager-approved, fixture only): the window read
+/// goes to recorded local servers with the seats' models loaded
+/// (`am_testkit::Discovering::loaded`); `client` sees the model calls.
 fn maker(client: Arc<dyn EgressClient>, handed: &Arc<Handed>) -> RunEgress {
+    maker_on(am_testkit::Discovering::loaded(client), handed)
+}
+
+/// [`maker`] over `client` as it is (its window reads included).
+fn maker_on(client: Arc<dyn EgressClient>, handed: &Arc<Handed>) -> RunEgress {
     let handed = handed.clone();
     Arc::new(
         move |_directory: Arc<dyn EgressDirectory>,
@@ -1007,11 +1014,31 @@ async fn a_stopped_local_server_retries_then_switches_then_fails() {
     let env = env();
     env.add_anthropic().await;
     let root = env.project("stopped");
+    // Story 3.10 (manager-approved): the stopped servers answer no window
+    // read either; the models' `context_window` is declared, so each call
+    // is checked against it capped at 4,096 and still meets the stopped
+    // server (plan row 30), which is what this row is about.
+    write(
+        &root,
+        "models/capabilities.yaml",
+        "schema_version: 2\nmodels:\n  - provider: ollama\n    model: qwen3.5:4b\n    context_window: 32768\n  - provider: lmstudio\n    model: gpt-oss-20b\n    context_window: 32768\n",
+    );
+    // A capped window (4,096) holds no answer of the default 4,096 tokens,
+    // so the step asks for 1,000 here.
+    write(
+        &root,
+        "workflows/hello.yaml",
+        "schema_version: 2\nname: Hello\nteam: core\ndescription: One step on the local thinking model.\nsteps:\n  - id: only\n    seat: alpha\n    instruction: Count from one to three in words, one word per line, and nothing else.\n    max_tokens: 1000\n",
+    );
     let client = Arc::new(Refusing::default());
     let handed = Arc::new(Handed::default());
 
     let ran = env
-        .run(&root, "hello", maker(client.clone(), &handed))
+        .run(
+            &root,
+            "hello",
+            maker_on(am_testkit::Discovering::silent(client.clone()), &handed),
+        )
         .await;
 
     assert_eq!(ran.code, 1, "{}", ran.all());

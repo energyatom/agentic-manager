@@ -498,6 +498,7 @@ fn tainted_waiting(env: &Env, root: &Path, output: &str) -> (String, String) {
             model: "test-model".into(),
             turn: 1,
             try_kind: am_store::TryKind::First,
+            window: None,
         },
     )
     .unwrap();
@@ -1881,6 +1882,7 @@ fn stuck_run(env: &Env, root: &Path, how: Stuck) -> (String, String) {
                     model: "test-model".into(),
                     turn: 1,
                     try_kind: am_store::TryKind::First,
+                    window: None,
                 },
             )
             .unwrap();
@@ -2844,4 +2846,510 @@ async fn a_write_document_draft_shows_the_calls_markdown_and_is_dismissed_by_a_p
     assert_eq!(row.status, "resolved");
     assert_eq!(row.decision, Some(Decision::Dismiss));
     assert!(by_reviewer(row.resolved_by.as_deref().unwrap()));
+}
+
+// ------------------------------------------------------------ story 3.10
+
+/// Story 3.10 (R1, R10; AD-27, AD-31; owner answers Q1 to Q3, 2026-12-01):
+/// a project written here: seat `alpha` on `local-lmstudio ›
+/// google/gemma-4-e4b` (loaded at 32,768 in the recorded LM Studio
+/// fixture) with the fallback `local-ollama › qwen3.5:4b` (loaded at
+/// 131,072 in `ps_loaded_large.json`); the workflow `big` asks for 31,000 output
+/// tokens on a seat whose instructions count about 2,700 tokens, so link 0
+/// overflows. The window read goes through
+/// `am_app::cli::fixed_with_discovery(providers, egress)` on a `FakeEgress`
+/// replaying the fixtures; the calls go to FakeLlm.
+mod overflow {
+    use super::*;
+    use am_domain::EgressClient;
+    use am_domain::QuestionChoice;
+    use am_testkit::FakeEgress;
+
+    pub const DONE: &str = "done on the fallback";
+
+    pub fn project(env: &Env) -> PathBuf {
+        let root = env.dir.path().join("projects").join("overflow");
+        let mut body = String::from("Answer briefly.\n");
+        while body.len() < 8_100 {
+            body.push_str("Keep every answer short and plain, one idea a line.\n");
+        }
+        for (rel, text) in [
+            (
+                "company.yaml".to_string(),
+                "schema_version: 2\nname: Overflow\ntimezone: UTC\ncurrency: EUR\nteams:\n  - id: core\n    name: Core team\n".to_string(),
+            ),
+            (
+                "seats/alpha.md".to_string(),
+                format!("---\nschema_version: 2\nname: Alpha\nrole: Writer\nteam: core\nmodel:\n  account: local-lmstudio\n  model: google/gemma-4-e4b\nfallback:\n  - account: local-ollama\n    model: qwen3.5:4b\n---\n{body}"),
+            ),
+            (
+                "seats/beta.md".to_string(),
+                "---\nschema_version: 2\nname: Beta\nrole: Writer\nteam: core\nmodel:\n  account: local-lmstudio\n  model: qwen/qwen3.5-9b\n---\nAnswer briefly.\n".to_string(),
+            ),
+            (
+                "workflows/big.yaml".to_string(),
+                "schema_version: 2\nname: Big\nteam: core\nsteps:\n  - id: only\n    seat: alpha\n    instruction: Count from one to three.\n    max_tokens: 31000\n".to_string(),
+            ),
+            (
+                "workflows/small.yaml".to_string(),
+                "schema_version: 2\nname: Small\nteam: core\nsteps:\n  - id: only\n    seat: beta\n    instruction: Count from one to three.\n    max_tokens: 100\n".to_string(),
+            ),
+        ] {
+            write(&root, &rel, &text);
+        }
+        root.canonicalize().unwrap()
+    }
+
+    /// The recorded servers: LM Studio `lms` (whose load fails: no model is
+    /// loaded on demand here), Ollama with `qwen3.5:4b` loaded at 131072.
+    pub fn servers(lms: &str) -> Arc<FakeEgress> {
+        let egress = FakeEgress::new();
+        egress.respond(
+            "http://127.0.0.1:1234/api/v1/models/load",
+            am_testkit::FakeResponse::json(500, "{}"),
+        );
+        egress.replay("http://127.0.0.1:1234/api/v1/models", lms);
+        egress.replay("http://127.0.0.1:11434/api/tags", "ollama/tags.json");
+        egress.replay(
+            "http://127.0.0.1:11434/api/ps",
+            "ollama/ps_loaded_large.json",
+        );
+        // Review round 2 (owner, 2026-12-02): the model's own num_ctx, the
+        // window Ollama would reload it at (as large as the loaded one).
+        egress.replay(
+            "http://127.0.0.1:11434/api/show",
+            "ollama/show_num_ctx_128k.json",
+        );
+        egress
+    }
+
+    pub fn providers(lms: Arc<FakeLlm>, oll: Arc<FakeLlm>) -> Providers {
+        Arc::new(move |m: &ModelRef| match m.account.as_str() {
+            "local-lmstudio" => Ok(lms.clone() as Arc<dyn LlmProvider>),
+            "local-ollama" => Ok(oll.clone() as Arc<dyn LlmProvider>),
+            other => Err(format!("no provider for {other}")),
+        })
+    }
+
+    pub async fn run(
+        env: &Env,
+        root: &Path,
+        workflow: &str,
+        p: Providers,
+        egress: &Arc<FakeEgress>,
+    ) -> Ran {
+        let argv = vec![
+            workflow.to_string(),
+            "--project".to_string(),
+            root.to_string_lossy().into_owned(),
+        ];
+        let ctx = RunContext {
+            places: env.places.clone(),
+            identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+            terminal: Box::new(FakeTerminal::new()),
+            providers: am_app::cli::fixed_with_discovery(
+                p,
+                egress.clone() as Arc<dyn EgressClient>,
+            ),
+            clock: am_testkit::FakeClock::at("2026-12-01T09:00:00Z"),
+            limits: am_engine::limits::ExecLimits::new(),
+            raw_stream: None,
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = super::run(&argv, ctx, &mut out, &mut err).await;
+        Ran {
+            code,
+            out: String::from_utf8(out).unwrap(),
+            err: String::from_utf8(err).unwrap(),
+        }
+    }
+
+    pub async fn gate(
+        env: &Env,
+        root: &Path,
+        term: &FakeTerminal,
+        p: Providers,
+        egress: &Arc<FakeEgress>,
+    ) -> Ran {
+        let ctx = GateContext {
+            places: env.places.clone(),
+            identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+            terminal: Box::new(term.clone()),
+            providers: am_app::cli::fixed_with_discovery(
+                p,
+                egress.clone() as Arc<dyn EgressClient>,
+            ),
+            clock: am_testkit::FakeClock::at("2026-12-01T09:05:00Z"),
+            limits: am_engine::limits::ExecLimits::new(),
+            raw_stream: None,
+        };
+        let argv = vec!["--project".to_string(), root.to_string_lossy().into_owned()];
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = super::gate(&argv, ctx, &mut out, &mut err).await;
+        Ran {
+            code,
+            out: String::from_utf8(out).unwrap(),
+            err: String::from_utf8(err).unwrap(),
+        }
+    }
+
+    pub fn run_id(ran: &Ran) -> String {
+        let line = ran
+            .out
+            .lines()
+            .find(|l| l.starts_with("run "))
+            .unwrap_or_else(|| panic!("no run line: {}", ran.all()));
+        line.split_whitespace().nth(1).unwrap().to_string()
+    }
+
+    pub fn choice() -> QuestionChoice {
+        QuestionChoice::UseFallback
+    }
+}
+
+/// Story 3.10, the ticket's verify: `agentic run` on the recorded LM Studio
+/// fixture sends no call and waits with one Question naming both sizes and
+/// "nothing was cut" (exit 0, the item named); `agentic gate` shows it,
+/// takes `answer`, `f` (Use fallback) and an empty note, and continues the
+/// same attempt on the fallback in the foreground: `run <id> succeeded`,
+/// link 0 never called, one call on `local-ollama`.
+#[tokio::test]
+async fn an_overflow_waits_and_use_fallback_through_gate_goes_on() {
+    let env = env();
+    let root = overflow::project(&env);
+    let egress = overflow::servers("lmstudio/models_loaded.json");
+    let (lms, oll) = (
+        texts(&["link 0 must never be called"]),
+        texts(&[overflow::DONE]),
+    );
+
+    let ran = overflow::run(
+        &env,
+        &root,
+        "big",
+        overflow::providers(lms.clone(), oll.clone()),
+        &egress,
+    )
+    .await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let run = overflow::run_id(&ran);
+    assert!(ran.out.contains("waiting_human"), "{}", ran.all());
+    assert_eq!(lms.calls(), 0, "nothing sent");
+    let items = env.items(&root);
+    let q: Vec<&InboxItemRow> = items
+        .iter()
+        .filter(|i| i.kind == InboxKind::Question)
+        .collect();
+    assert_eq!(q.len(), 1, "{items:#?}");
+    assert!(q[0].body.contains("32,768"), "{}", q[0].body);
+    assert!(q[0].body.contains("31,000"), "{}", q[0].body);
+    assert!(
+        q[0].body.contains("Nothing was sent and nothing was cut"),
+        "{}",
+        q[0].body
+    );
+    assert!(
+        ran.all().contains(&q[0].id),
+        "the run names the item: {}",
+        ran.all()
+    );
+    assert!(env.reader(&root).calls_for_run(&run).unwrap().is_empty());
+
+    let t = FakeTerminal::new();
+    t.line("answer");
+    t.line("f");
+    t.line("");
+    let ran = overflow::gate(
+        &env,
+        &root,
+        &t,
+        overflow::providers(lms.clone(), oll.clone()),
+        &egress,
+    )
+    .await;
+
+    assert_eq!(ran.code, 0, "{}\n{}", ran.all(), t.shown());
+    assert!(
+        ran.out.lines().any(|l| l == format!("run {run} succeeded")),
+        "{}",
+        ran.all()
+    );
+    let shown = t.shown();
+    assert!(
+        shown.contains("Use fallback") && shown.contains("Split input"),
+        "{shown}"
+    );
+    assert_eq!((lms.calls(), oll.calls()), (0, 1));
+    let row = env.item(&root, &q[0].id);
+    assert_eq!(row.decision, Some(Decision::Answer));
+    assert_eq!(row.choice, Some(overflow::choice()));
+    assert_eq!(row.note, None, "an empty line is no note");
+    assert!(by_reviewer(row.resolved_by.as_deref().unwrap()), "{row:?}");
+    let calls = env.reader(&root).calls_for_run(&run).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].account.as_deref(), Some("local-ollama"));
+    assert_eq!(calls[0].context_window, Some(131_072));
+    let steps = env.steps(&root, &run);
+    assert_eq!(steps.len(), 1, "the same attempt");
+    assert_eq!(steps[0].status, "succeeded");
+    // Only the recorded servers' fixed requests went out.
+    for r in egress.requests() {
+        assert!(
+            [
+                "http://127.0.0.1:1234/api/v1/models",
+                "http://127.0.0.1:11434/api/tags",
+                "http://127.0.0.1:11434/api/ps",
+                // Review round 2 (owner, 2026-12-02): the num_ctx read.
+                "http://127.0.0.1:11434/api/show",
+            ]
+            .contains(&r.url.as_str()),
+            "{}",
+            r.url
+        );
+        assert!(r.auth.is_none());
+    }
+}
+
+/// Story 3.10, row 28b: a model that is not loaded, whose load fails and
+/// whose maximum nothing reports is checked against 4,096; the warning is
+/// printed once under its attempt by `agentic run` and `agentic status`,
+/// and kept on the call row.
+#[tokio::test]
+async fn the_default_window_warns_in_the_run_log() {
+    let env = env();
+    let root = overflow::project(&env);
+    let egress = overflow::servers("lmstudio/models_no_max.json");
+    let lms = texts(&["one two three"]);
+
+    let ran = overflow::run(
+        &env,
+        &root,
+        "small",
+        overflow::providers(lms.clone(), texts(&["never"])),
+        &egress,
+    )
+    .await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let run = overflow::run_id(&ran);
+    assert_eq!(lms.calls(), 1);
+    let warned = |text: &str| {
+        text.lines()
+            .filter(|l| l.contains("4,096") && l.contains("not known"))
+            .count()
+    };
+    assert_eq!(warned(&ran.all()), 1, "once: {}", ran.all());
+    let st = env.status(&root);
+    assert_eq!(warned(&st.out), 1, "{}", st.all());
+    let calls = env.reader(&root).calls_for_run(&run).unwrap();
+    assert_eq!(calls[0].context_window, Some(4096));
+    assert!(
+        calls[0]
+            .context_warning
+            .as_deref()
+            .unwrap()
+            .contains("qwen/qwen3.5-9b")
+    );
+}
+
+/// Review round 1, C2: an overflow on a capped or default read (no call
+/// row) keeps its warning: printed once by `agentic run` and by `agentic
+/// status`, and said in the Question.
+#[tokio::test]
+async fn an_overflow_on_a_default_window_keeps_its_warning() {
+    let env = env();
+    let root = overflow::project(&env);
+    let egress = overflow::servers("lmstudio/models_no_max.json");
+    let lms = texts(&["never"]);
+    let ran = overflow::run(
+        &env,
+        &root,
+        "big",
+        overflow::providers(lms.clone(), texts(&["never"])),
+        &egress,
+    )
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert!(ran.out.contains("waiting_human"), "{}", ran.all());
+    assert_eq!(lms.calls(), 0);
+    let warned = |text: &str| {
+        text.lines()
+            .filter(|l| l.contains("google/gemma-4-e4b") && l.contains("not known"))
+            .count()
+    };
+    assert_eq!(warned(&ran.all()), 1, "once: {}", ran.all());
+    let st = env.status(&root);
+    assert_eq!(warned(&st.out), 1, "{}", st.all());
+    let q: Vec<InboxItemRow> = env
+        .items(&root)
+        .into_iter()
+        .filter(|i| i.kind == InboxKind::Question)
+        .collect();
+    assert!(q[0].body.contains("not known"), "{}", q[0].body);
+}
+
+use am_domain::QuestionChoice;
+
+/// Review round 1, C4: the project with a seat with no fallback (its
+/// Question offers only Split input), and a run of `bigsolo` waiting on it.
+async fn waiting_solo(env: &Env) -> (PathBuf, Arc<am_testkit::FakeEgress>, String, String) {
+    let root = overflow::project(env);
+    let seat = std::fs::read_to_string(root.join("seats/alpha.md")).unwrap();
+    let solo = seat.replace("name: Alpha", "name: Solo").replace(
+        "fallback:\n  - account: local-ollama\n    model: qwen3.5:4b\n",
+        "",
+    );
+    write(&root, "seats/solo.md", &solo);
+    write(
+        &root,
+        "workflows/bigsolo.yaml",
+        "schema_version: 2\nname: Big solo\nteam: core\nsteps:\n  - id: only\n    seat: solo\n    instruction: Count from one to three.\n    max_tokens: 31000\n",
+    );
+    let egress = overflow::servers("lmstudio/models_loaded.json");
+    let ran = overflow::run(
+        env,
+        &root,
+        "bigsolo",
+        overflow::providers(texts(&["never"]), texts(&["never"])),
+        &egress,
+    )
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let run = overflow::run_id(&ran);
+    let item = env
+        .items(&root)
+        .into_iter()
+        .find(|i| i.kind == InboxKind::Question)
+        .expect("a Question")
+        .id;
+    (root, egress, run, item)
+}
+
+/// Review round 1, C4: `answer`, then `p` (Split input) and an empty note:
+/// recorded as You (Reviewer), applied: the step and the run fail in the
+/// engine's words; no model is called.
+#[tokio::test]
+async fn split_input_through_gate_ends_the_run() {
+    let env = env();
+    let root = overflow::project(&env);
+    let egress = overflow::servers("lmstudio/models_loaded.json");
+    let (lms, oll) = (texts(&["never"]), texts(&["never"]));
+    let ran = overflow::run(
+        &env,
+        &root,
+        "big",
+        overflow::providers(lms.clone(), oll.clone()),
+        &egress,
+    )
+    .await;
+    let run = overflow::run_id(&ran);
+    let t = FakeTerminal::new();
+    t.line("answer");
+    t.line("p");
+    t.line("");
+    let ran = overflow::gate(
+        &env,
+        &root,
+        &t,
+        overflow::providers(lms.clone(), oll.clone()),
+        &egress,
+    )
+    .await;
+    assert_eq!(ran.code, 0, "{}\n{}", ran.all(), t.shown());
+    assert!(
+        ran.out.lines().any(|l| l == format!("run {run} failed")),
+        "{}",
+        ran.all()
+    );
+    assert!(ran.all().contains("Split input"), "{}", ran.all());
+    assert_eq!((lms.calls(), oll.calls()), (0, 0));
+    assert_eq!(env.run_status(&root, &run), "failed");
+    let q = env
+        .items(&root)
+        .into_iter()
+        .find(|i| i.kind == InboxKind::Question)
+        .unwrap();
+    assert_eq!(q.choice, Some(QuestionChoice::SplitInput));
+    assert!(by_reviewer(q.resolved_by.as_deref().unwrap()));
+}
+
+/// Review round 1, C4: `f` on a Question that offers only Split input, and
+/// a key that is no choice, are refused in words; nothing is written and
+/// the item stays open.
+#[tokio::test]
+async fn a_choice_not_offered_or_unknown_is_refused_in_words() {
+    for (key, words) in [("f", "not offered"), ("x", "not one of the choices")] {
+        let env = env();
+        let (root, egress, run, item) = waiting_solo(&env).await;
+        let t = FakeTerminal::new();
+        t.line("answer");
+        t.line(key);
+        let ran = overflow::gate(
+            &env,
+            &root,
+            &t,
+            overflow::providers(texts(&["never"]), texts(&["never"])),
+            &egress,
+        )
+        .await;
+        let shown = format!("{}{}", t.shown(), ran.all());
+        assert!(shown.contains(words), "{key}: {shown}");
+        let row = env.item(&root, &item);
+        assert_eq!(row.status, "open", "{key}");
+        assert_eq!(row.choice, None, "{key}");
+        assert_eq!(env.run_status(&root, &run), "running", "{key}");
+    }
+}
+
+/// Review round 2 (owner, 2026-12-02): an Ollama model loaded at 32,768
+/// (`/api/ps`) whose own `num_ctx` is not set (here `/api/show` gives none)
+/// would reload at 4,096, so a prompt between 4,096 and 32,768 is never sent:
+/// the step waits with a Question naming 4,096.
+#[tokio::test]
+async fn an_ollama_prompt_past_its_reload_window_is_never_sent() {
+    let env = env();
+    let root = overflow::project(&env);
+    let mut body = String::from("Answer briefly.\n");
+    while body.len() < 20_000 {
+        body.push_str("Keep every answer short and plain, one idea a line.\n");
+    }
+    write(
+        &root,
+        "seats/oll.md",
+        &format!(
+            "---\nschema_version: 2\nname: Oll\nrole: Writer\nteam: core\nmodel:\n  account: local-ollama\n  model: qwen3.5:4b\n---\n{body}"
+        ),
+    );
+    write(
+        &root,
+        "workflows/oll.yaml",
+        "schema_version: 2\nname: Oll\nteam: core\nsteps:\n  - id: only\n    seat: oll\n    instruction: Count from one to three.\n    max_tokens: 100\n",
+    );
+    // Ollama with the model loaded at 131,072 and no `/api/show` answer:
+    // its reload window is not known, so 4,096.
+    let egress = am_testkit::FakeEgress::new();
+    egress.replay("http://127.0.0.1:11434/api/tags", "ollama/tags.json");
+    egress.replay(
+        "http://127.0.0.1:11434/api/ps",
+        "ollama/ps_loaded_large.json",
+    );
+    let oll = texts(&["never"]);
+    let ran = overflow::run(
+        &env,
+        &root,
+        "oll",
+        overflow::providers(texts(&["never"]), oll.clone()),
+        &egress,
+    )
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert!(ran.out.contains("waiting_human"), "{}", ran.all());
+    assert_eq!(oll.calls(), 0, "never sent unchecked");
+    let q = env
+        .items(&root)
+        .into_iter()
+        .find(|i| i.kind == InboxKind::Question)
+        .expect("a Question");
+    assert!(q.body.contains("4,096"), "{}", q.body);
 }

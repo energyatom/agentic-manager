@@ -186,6 +186,7 @@ impl Rig {
             model: "test-model".into(),
             turn,
             try_kind: TryKind::First,
+            window: None,
         })
         .unwrap();
         call
@@ -320,6 +321,7 @@ fn a_tainted_attempts_reply_keeps_its_taint() {
             model: "m".into(),
             turn: 1,
             try_kind: TryKind::First,
+            window: None,
         })
         .unwrap();
         id

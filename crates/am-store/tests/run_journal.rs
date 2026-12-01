@@ -243,6 +243,7 @@ fn the_writer_stamps_step_and_run_times() {
             model: "test-model".into(),
             turn: 1,
             try_kind: am_store::TryKind::First,
+            window: None,
         },
     )
     .unwrap();
@@ -711,6 +712,7 @@ fn run_step(store: &Store, id: &str, call: &str, output: &str) {
             model: "test-model".into(),
             turn: 1,
             try_kind: am_store::TryKind::First,
+            window: None,
         },
     )
     .unwrap();
@@ -789,6 +791,7 @@ fn a_loop_back_keeps_the_old_attempt_and_queues_new_ones() {
             model: "test-model".into(),
             turn: 1,
             try_kind: am_store::TryKind::First,
+            window: None,
         },
     )
     .unwrap();
@@ -955,6 +958,7 @@ fn the_loop_back_input_is_journaled_by_the_loop_back() {
             model: "test-model".into(),
             turn: 1,
             try_kind: am_store::TryKind::First,
+            window: None,
         },
     )
     .unwrap();

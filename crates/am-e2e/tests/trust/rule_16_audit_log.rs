@@ -113,6 +113,7 @@ fn populated(root: &Path) -> Store {
             model: "test-model".into(),
             turn: 1,
             try_kind: am_store::TryKind::First,
+            window: None,
         },
     )
     .unwrap();
@@ -406,6 +407,7 @@ fn a_resolution_is_audited_as_you_reviewer_without_the_note() {
             model: "test-model".into(),
             turn: 1,
             try_kind: am_store::TryKind::First,
+            window: None,
         },
     )
     .unwrap();

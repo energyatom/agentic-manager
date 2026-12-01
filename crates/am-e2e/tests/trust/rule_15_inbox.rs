@@ -598,6 +598,7 @@ async fn an_inbox_event_carries_only_the_id_and_status() {
             model: "test-model".into(),
             turn: 1,
             try_kind: am_store::TryKind::First,
+            window: None,
         },
     )
     .unwrap();
@@ -704,6 +705,7 @@ async fn a_tainted_approve_over_the_api_needs_the_item_id() {
             decision: "approve".into(),
             note: None,
             confirm_item_id: id,
+            choice: None,
         })
         .unwrap()
     };
@@ -999,6 +1001,7 @@ fn stuck(rig: &Rig, how: Stuck) -> String {
                     model: "test-model".into(),
                     turn: 1,
                     try_kind: am_store::TryKind::First,
+                    window: None,
                 },
             )
             .unwrap();

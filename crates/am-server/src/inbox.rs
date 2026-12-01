@@ -18,13 +18,21 @@
 //! An apply that fails after the person's decision committed answers 200
 //! with `applied: false`, never 500.
 //!
+//! Story 3.10 (D11): a Question that offers choices (a context overflow's)
+//! is answered with `choice`, one it offers (`choice-required`,
+//! `choice-not-offered`), and an optional note under ticket 4's rules
+//! (`note-invalid`), through the store's one Human-only answer command; the
+//! server applies it as `System(engine)` (Split input finishes the run;
+//! Use fallback leaves it ready for `agentic resume`). Use fallback is
+//! checked as an approve is (R1, R2) before anything is written.
+//!
 //! Every refusal is AD-14's envelope and changes nothing: `not-found`,
 //! `no-project`, `item-resolved`, `not-waiting`, `decision-not-allowed`,
 //! `note-required`, `confirm-required` (Decision 6), `config-changed` and
 //! `not-continuable` (review round 1).
 
 use am_api::{InboxItemDetailDto, InboxItemDto, ResolutionDto, ResolveBody};
-use am_domain::{Decision, HumanActor, InboxKind, REVIEWER_HAT, StepStatus};
+use am_domain::{Decision, HumanActor, InboxKind, QuestionChoice, REVIEWER_HAT, StepStatus};
 use am_store::{InboxItemRow, Reader, StoreError};
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -66,6 +74,12 @@ pub(crate) fn item_dto(item: InboxItemRow) -> InboxItemDto {
         decision: item.decision.map(|d| d.as_str().to_string()),
         resolved_by,
         resolved_at: item.resolved_at,
+        choices: item
+            .choices
+            .iter()
+            .map(|c| c.as_str().to_string())
+            .collect(),
+        choice: item.choice.map(|c| c.as_str().to_string()),
     }
 }
 
@@ -125,6 +139,9 @@ enum Refusal {
     ConfigChanged(String),
     NotContinuable(String),
     Bad(String),
+    ChoiceRequired(String),
+    ChoiceNotOffered(String),
+    NoteInvalid(String),
 }
 
 impl Refusal {
@@ -139,6 +156,9 @@ impl Refusal {
             Refusal::ConfigChanged(words) => envelope::config_changed(&words),
             Refusal::NotContinuable(words) => envelope::not_continuable(&words),
             Refusal::Bad(words) => envelope::bad_request(&words),
+            Refusal::ChoiceRequired(offered) => envelope::choice_required(&offered),
+            Refusal::ChoiceNotOffered(words) => envelope::choice_not_offered(&words),
+            Refusal::NoteInvalid(words) => envelope::note_invalid(&words),
         }
     }
 }
@@ -159,9 +179,24 @@ fn later_story(kind: InboxKind) -> Option<&'static str> {
 /// caller's read transaction, with the item it read there): the item
 /// exists and is open, the decision fits its kind, a return or answer has
 /// its text, a tainted approve has the id typed back, and the step waits.
-fn check(reader: &Reader, item: &InboxItemRow, body: &ResolveBody) -> Result<Decision, Refusal> {
+fn check(
+    reader: &Reader,
+    item: &InboxItemRow,
+    body: &ResolveBody,
+) -> Result<(Decision, Option<QuestionChoice>), Refusal> {
     if item.status == "resolved" {
         return Err(Refusal::Resolved);
+    }
+    // Story 3.10 (decision 1, D11): a Question that offers choices is answered with
+    // one of them; its note is optional.
+    if !item.choices.is_empty() {
+        return check_choice(reader, item, body);
+    }
+    if body.choice.is_some() {
+        return Err(Refusal::Bad(format!(
+            "A {} item offers no choice, so `choice` is not sent.",
+            item.kind.title()
+        )));
     }
     let Some(decision) = Decision::parse(&body.decision) else {
         return Err(Refusal::Bad(
@@ -215,7 +250,42 @@ fn check(reader: &Reader, item: &InboxItemRow, body: &ResolveBody) -> Result<Dec
             return Err(Refusal::NotWaiting);
         }
     }
-    Ok(decision)
+    Ok((decision, None))
+}
+
+/// Story 3.10 (decision 1, D11): the checks on an answer to a Question that offers
+/// choices: `answer`, a `choice` it offers, and the step waits. The note is
+/// checked by the store's command (ticket 4's rules).
+fn check_choice(
+    reader: &Reader,
+    item: &InboxItemRow,
+    body: &ResolveBody,
+) -> Result<(Decision, Option<QuestionChoice>), Refusal> {
+    let offered: Vec<&str> = item.choices.iter().map(|c| c.as_str()).collect();
+    if Decision::parse(&body.decision) != Some(Decision::Answer) {
+        return Err(Refusal::NotAllowed(format!(
+            "A Question takes answer, not `{}`.",
+            body.decision
+        )));
+    }
+    let Some(choice) = body.choice.as_deref() else {
+        return Err(Refusal::ChoiceRequired(offered.join(", ")));
+    };
+    let Some(choice) = QuestionChoice::parse(choice).filter(|c| item.choices.contains(c)) else {
+        return Err(Refusal::ChoiceNotOffered(format!(
+            "This Question offers {}, so that choice is not one of them.",
+            offered.join(", ")
+        )));
+    };
+    let waiting = reader
+        .steps(&item.run_id)
+        .map_err(|_| Refusal::NotWaiting)?
+        .into_iter()
+        .any(|s| s.id == item.step_run_id && s.status == StepStatus::WaitingHuman.as_str());
+    if !waiting {
+        return Err(Refusal::NotWaiting);
+    }
+    Ok((Decision::Answer, Some(choice)))
 }
 
 /// R1 and R2, for an approve or a return of a Review, before anything is
@@ -298,36 +368,50 @@ pub(crate) async fn resolve(
                 let Some(run_before) = reader.run(&item.run_id)? else {
                     return Ok(Err(Refusal::NotFound));
                 };
-                let decision = match check(reader, &item, &body) {
-                    Ok(decision) => decision,
+                let (decision, choice) = match check(reader, &item, &body) {
+                    Ok(checked) => checked,
                     Err(refusal) => return Ok(Err(refusal)),
                 };
-                if item.kind == InboxKind::Review
-                    && matches!(decision, Decision::Approve | Decision::Return)
-                    && let Err(refusal) = ready_to_go_on(reader, &item, pin.as_deref())?
-                {
+                // Story 3.10: Use fallback goes on with the run, so it is
+                // checked as an approve is.
+                let goes_on = (item.kind == InboxKind::Review
+                    && matches!(decision, Decision::Approve | Decision::Return))
+                    || choice == Some(QuestionChoice::UseFallback);
+                if goes_on && let Err(refusal) = ready_to_go_on(reader, &item, pin.as_deref())? {
                     return Ok(Err(refusal));
                 }
-                Ok(Ok((item, run_before, decision)))
+                Ok(Ok((item, run_before, decision, choice)))
             })?;
-            let (item, run_before, decision) = match prechecked {
+            let (item, run_before, decision, choice) = match prechecked {
                 Ok(prechecked) => prechecked,
                 Err(refusal) => return Ok(Err(refusal)),
             };
             // The one Human-only command (AD-15): the person is the owner as
             // Reviewer, whatever the request says.
-            let recorded = writer.resolve_inbox_item(
-                HumanActor::new("owner", REVIEWER_HAT),
-                &id,
-                decision,
-                body.note.clone(),
-            );
+            let recorded = match choice {
+                // Story 3.10: the one Human-only answer command.
+                Some(choice) => writer.answer_question(
+                    HumanActor::new("owner", REVIEWER_HAT),
+                    &id,
+                    choice,
+                    body.note.clone(),
+                ),
+                None => writer.resolve_inbox_item(
+                    HumanActor::new("owner", REVIEWER_HAT),
+                    &id,
+                    decision,
+                    body.note.clone(),
+                ),
+            };
             if let Err(e) = recorded {
                 // Decided from what committed: another resolve won, or the
                 // store refused the note in its own words.
                 let now = reader.inbox_item(&id)?;
                 return match (now, e) {
                     (Some(now), _) if now.status == "resolved" => Ok(Err(Refusal::Resolved)),
+                    (_, StoreError::Invalid(words)) if choice.is_some() => {
+                        Ok(Err(Refusal::NoteInvalid(words)))
+                    }
                     (_, StoreError::Invalid(words)) => Ok(Err(Refusal::Bad(words))),
                     (_, e) => Err(e),
                 };
@@ -336,6 +420,7 @@ pub(crate) async fn resolve(
             let mut fallback = item_dto(item.clone());
             fallback.status = "resolved".into();
             fallback.decision = Some(decision.as_str().to_string());
+            fallback.choice = choice.map(|c| c.as_str().to_string());
             fallback.resolved_by = Some("You (Reviewer)".into());
             *after_commit
                 .lock()
@@ -349,7 +434,7 @@ pub(crate) async fn resolve(
             // whatever the apply does: a failed apply is `applied: false`
             // (R2), and the run waits for `agentic resume` (story 3.9).
             let mut applied = true;
-            if item.kind == InboxKind::Review
+            if (item.kind == InboxKind::Review || choice.is_some())
                 && let Err(e) = am_engine::gate::apply_resolution(&writer, &reader, &id)
             {
                 tracing::warn!(error = %e, "a recorded decision could not be applied");
@@ -576,6 +661,7 @@ mod tests {
                 model: "test-model".into(),
                 turn: 1,
                 try_kind: am_store::TryKind::First,
+                window: None,
             },
         )
         .unwrap();
