@@ -77,6 +77,17 @@ fn gated(draft: Arc<dyn LlmProvider>) -> RunPlan {
     ])
 }
 
+/// `plan` as workflow `workflow`. Story 3.8 (Q6): a second manual start of
+/// a workflow that has an active run (one waiting at its gate counts)
+/// queues behind it, so a test that needs several runs waiting at once
+/// gives each its own workflow.
+fn named(workflow: &str, plan: RunPlan) -> RunPlan {
+    RunPlan {
+        workflow: workflow.into(),
+        ..plan
+    }
+}
+
 /// A run of the fixture's shape on the rig's store, waiting at its gate.
 async fn waiting(rig: &Rig, plan: &RunPlan) -> RunOutcome {
     let outcome = run_plan(
@@ -118,7 +129,7 @@ async fn the_inbox_reads_with_the_cli_token_or_a_session() {
     let rig = with_project_writer().await;
     let open = waiting(&rig, &gated(texts(&[DRAFT_1]))).await;
     let item = open.item.clone().unwrap();
-    let done = waiting(&rig, &gated(texts(&["another version"]))).await;
+    let done = waiting(&rig, &named("wf-2", gated(texts(&["another version"])))).await;
     let resolved = done.item.clone().unwrap();
     rig.store
         .as_ref()
@@ -583,6 +594,10 @@ async fn an_inbox_event_carries_only_the_id_and_status() {
             taint: Taint::Clean,
             purpose: am_store::CallPurpose::Turn,
             prompt: vec![],
+            account: "test-account".into(),
+            model: "test-model".into(),
+            turn: 1,
+            try_kind: am_store::TryKind::First,
         },
     )
     .unwrap();
@@ -711,7 +726,7 @@ async fn a_tainted_approve_over_the_api_needs_the_item_id() {
     assert_eq!(done.item.decision.as_deref(), Some("approve"));
     assert!(done.item.taint, "resolving keeps the taint");
 
-    let other = waiting(&rig, &tainted()).await;
+    let other = waiting(&rig, &named("wf-2", tainted())).await;
     let other_item = other.item.clone().unwrap();
     let r = resolve(&rig, &s, &other_item, &return_with(NOTE)).await;
     assert_eq!(r.status, 200, "a tainted return needs no id: {}", r.text());
@@ -980,6 +995,10 @@ fn stuck(rig: &Rig, how: Stuck) -> String {
                     taint: Taint::Clean,
                     purpose: am_store::CallPurpose::Turn,
                     prompt: vec![],
+                    account: "test-account".into(),
+                    model: "test-model".into(),
+                    turn: 1,
+                    try_kind: am_store::TryKind::First,
                 },
             )
             .unwrap();
@@ -1420,7 +1439,7 @@ async fn concurrent_resolves_over_http_record_one_decision_every_round() {
     let mut rounds = Vec::new();
     for n in 0..ROUNDS {
         let (a, b) = pairs[n % pairs.len()];
-        let run = waiting(&rig, &gated(texts(&[DRAFT_1]))).await;
+        let run = waiting(&rig, &named(&format!("wf-{n}"), gated(texts(&[DRAFT_1])))).await;
         let item = run.item.clone().unwrap();
         let (body_a, body_b) = (body_of(a), body_of(b));
         let (x, y) = tokio::join!(

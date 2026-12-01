@@ -239,7 +239,8 @@ async fn a_since_past_the_last_seq_gets_one_resync() {
 async fn a_store_unreadable_for_a_while_does_not_republish_unchanged_rows() {
     let rig = Rig::with_project().await;
     rig.create_run(&["a", "b"]);
-    rig.create_run(&["c"]);
+    // Story 3.8 (owner Q6): one active run per workflow.
+    rig.create_run_of("wf-other", &["c"]);
     let _watch = am_server::watch_runs(&rig.state, Duration::from_millis(50));
     let s = rig.sign_in().await;
     // Let the watcher take its first looks.

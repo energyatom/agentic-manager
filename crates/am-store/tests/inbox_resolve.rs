@@ -409,6 +409,10 @@ impl Rig {
             taint: Taint::Clean,
             purpose: am_store::CallPurpose::Turn,
             prompt: vec![],
+            account: "test-account".into(),
+            model: "test-model".into(),
+            turn: 1,
+            try_kind: am_store::TryKind::First,
         })
         .unwrap();
         self.exec(WriteCommand::SettleAndFinishStep {
@@ -956,6 +960,10 @@ fn apply_follows_the_decision_and_nothing_else() {
         taint: Taint::Clean,
         purpose: am_store::CallPurpose::Turn,
         prompt: vec![],
+        account: "test-account".into(),
+        model: "test-model".into(),
+        turn: 1,
+        try_kind: am_store::TryKind::First,
     });
     let before = r.state();
     let back = WriteCommand::SettleAndLoopBack {
@@ -1101,11 +1109,12 @@ fn a_gate_note_input_needs_a_human_return() {
         Some(&you_reviewer()),
     );
     let open = forge(&r.db, &r.run, &gate2, "open", None, None);
-    // Another run of the same store.
+    // Another run of the same store (story 3.8, owner Q6: of its own
+    // workflow, as `wf` has its active run).
     let other = new_id();
     r.exec(WriteCommand::CreateRun {
         run_id: other.clone(),
-        workflow: "wf".into(),
+        workflow: "wf-other".into(),
         origin: "manual".into(),
         steps: vec!["draft".into(), "approve".into()],
         config_hash: None,

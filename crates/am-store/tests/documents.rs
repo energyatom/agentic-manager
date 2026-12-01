@@ -177,9 +177,15 @@ impl Rig {
     fn new_run(&self, steps: &[&str]) -> Run {
         let uuid = Uuid::now_v7();
         let id = uuid.to_string();
+        // Story 3.8 (owner Q6, AD-19): one active run per workflow, so a
+        // run made while another is active is a run of its own workflow.
+        let workflow = match self.store.reader().unwrap().active_run("wf").unwrap() {
+            None => "wf".to_string(),
+            Some(_) => format!("wf-{id}"),
+        };
         self.exec(WriteCommand::CreateRun {
             run_id: id.clone(),
-            workflow: "wf".into(),
+            workflow,
             origin: "manual".into(),
             steps: steps.iter().map(|s| s.to_string()).collect(),
             config_hash: Some(HASH.into()),
@@ -270,6 +276,10 @@ impl Rig {
             taint: Taint::Clean,
             purpose: CallPurpose::Turn,
             prompt: vec![],
+            account: "test-account".into(),
+            model: "test-model".into(),
+            turn: seq,
+            try_kind: am_store::TryKind::First,
         })
         .unwrap();
         call

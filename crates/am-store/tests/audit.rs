@@ -99,6 +99,10 @@ fn populated(root: &Path) -> Store {
                 taint: Taint::Clean,
                 purpose: am_store::CallPurpose::Turn,
                 prompt: vec![],
+                account: "test-account".into(),
+                model: "test-model".into(),
+                turn: seq,
+                try_kind: am_store::TryKind::First,
             },
         )
         .unwrap();
@@ -111,6 +115,7 @@ fn populated(root: &Path) -> Store {
                 input_tokens: 11,
                 output_tokens: 7,
             }),
+            left: None,
         },
     )
     .unwrap();
@@ -118,6 +123,7 @@ fn populated(root: &Path) -> Store {
         sys(),
         WriteCommand::MarkLost {
             call_id: "call-2".into(),
+            left: None,
         },
     )
     .unwrap();

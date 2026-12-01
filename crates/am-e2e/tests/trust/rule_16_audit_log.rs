@@ -109,6 +109,10 @@ fn populated(root: &Path) -> Store {
             taint: Taint::Clean,
             purpose: am_store::CallPurpose::Turn,
             prompt: vec![],
+            account: "test-account".into(),
+            model: "test-model".into(),
+            turn: 1,
+            try_kind: am_store::TryKind::First,
         },
     )
     .unwrap();
@@ -398,6 +402,10 @@ fn a_resolution_is_audited_as_you_reviewer_without_the_note() {
             taint: Taint::Clean,
             purpose: am_store::CallPurpose::Turn,
             prompt: vec![],
+            account: "test-account".into(),
+            model: "test-model".into(),
+            turn: 1,
+            try_kind: am_store::TryKind::First,
         },
     )
     .unwrap();

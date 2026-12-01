@@ -171,6 +171,7 @@ async fn a_fault_returns_the_scripted_error_and_no_text() {
     let overloaded = || ProviderError::Http {
         status: 529,
         body: "overloaded".into(),
+        retry_after_ms: None,
     };
     let llm = FakeLlm::new(vec![ScriptedTurn::fail(overloaded())]);
     let (out, events) = run(&llm, "m").await;

@@ -404,6 +404,7 @@ async fn run_argv(env: &Env, argv: &[String], providers: Providers, term: FakeTe
         terminal: Box::new(term),
         providers: fixed(providers),
         clock: am_testkit::FakeClock::at(CLOCK),
+        limits: am_engine::limits::ExecLimits::new(),
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = run(argv, ctx, &mut out, &mut err).await;
@@ -929,6 +930,7 @@ async fn status_lists_runs_newest_first_with_steps_hash_and_duration() {
             fake(ScriptedTurn::fail(ProviderError::Http {
                 status: 500,
                 body: "upstream is down".into(),
+                retry_after_ms: None,
             })),
         )
         .with("local-ollama", fake(ScriptedTurn::text("never")));
@@ -1067,13 +1069,17 @@ fn status_without_a_runtime_folder_says_so() {
 /// Provider fails: the step and the run are `failed`; the command prints
 /// `run <id> failed` and the reason, and exits 1; the call is settled as
 /// the store settles a call with no usage; the project is closed again.
+/// Story 3.8 retries a transient 500, so this uses a non-transient 400: one
+/// try, no fallback, then the Failure item (DR-110) in the engine's words,
+/// never the provider's body (DR-131).
 #[tokio::test]
 async fn a_provider_failure_fails_the_run_and_prints_the_reason() {
     let env = env();
     let root = env.copy_of("one-step");
     let llm = fake(ScriptedTurn::fail(ProviderError::Http {
-        status: 500,
+        status: 400,
         body: "upstream is down".into(),
+        retry_after_ms: None,
     }));
 
     let ran = Kit::local(llm.clone()).run(&env, &root, &["hello"]).await;
@@ -1081,8 +1087,13 @@ async fn a_provider_failure_fails_the_run_and_prints_the_reason() {
     assert_eq!(ran.code, 1, "{}", ran.all());
     let (id, status) = ran.run_line();
     assert_eq!(status, "failed");
-    assert!(ran.all().contains("500"), "the reason: {}", ran.all());
-    assert_eq!(llm.calls(), 1, "no retry in this story");
+    assert!(ran.all().contains("400"), "the reason: {}", ran.all());
+    assert!(
+        !ran.all().contains("upstream is down"),
+        "DR-131: {}",
+        ran.all()
+    );
+    assert_eq!(llm.calls(), 1, "a non-transient error is not retried");
 
     let runs = env.runs(&root);
     assert_eq!(runs.len(), 1);
@@ -1101,7 +1112,30 @@ async fn a_provider_failure_fails_the_run_and_prints_the_reason() {
         (calls[0].input_tokens, calls[0].output_tokens),
         (None, None)
     );
-    assert_eq!(actions(&env.run_audit(&root)), RUN_ACTIONS);
+    // Story 3.8: the failed try settles in its own command, then the step
+    // fails with a Failure item (DR-110).
+    let mut out = Vec::new();
+    env.reader(&root).export_audit_jsonl(&mut out).unwrap();
+    let all = String::from_utf8(out).unwrap();
+    let wanted = [
+        "run.created",
+        "step.started",
+        "model_call.reserved",
+        "model_call.settled",
+        "step.finished",
+        "inbox.created",
+        "run.finished",
+    ];
+    let lines: Vec<String> = all
+        .lines()
+        .filter(|l| field(l, "action").is_some_and(|a| wanted.contains(&a.as_str())))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(actions(&lines), wanted);
+    assert!(
+        !all.contains("upstream is down"),
+        "DR-131: no body in the audit"
+    );
     assert_eq!(env.reader(&root).verify_audit_chain().unwrap(), None);
     env.assert_closed(&root);
 }
@@ -1288,6 +1322,7 @@ async fn the_binarys_own_factory_calls_a_local_account_through_am_net() {
         terminal: Box::new(FakeTerminal::new()),
         providers: wired_providers(egress(fake.clone())),
         clock: am_testkit::FakeClock::at(CLOCK),
+        limits: am_engine::limits::ExecLimits::new(),
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = run(&with_project(&["hello"], &root), ctx, &mut out, &mut err).await;
@@ -1371,6 +1406,7 @@ async fn the_binarys_own_factory_calls_a_local_account_through_am_net() {
         terminal: Box::new(FakeTerminal::new()),
         providers: wired_providers(egress(cloud.clone())),
         clock: am_testkit::FakeClock::at(CLOCK),
+        limits: am_engine::limits::ExecLimits::new(),
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = run(&with_project(&["hello"], &root), ctx, &mut out, &mut err).await;
@@ -1630,6 +1666,7 @@ async fn a_server_the_pinned_snapshot_enables_refuses_the_run() {
         terminal: Box::new(FakeTerminal::new()),
         providers: fixed(kit.providers()),
         clock: am_testkit::FakeClock::at(CLOCK),
+        limits: am_engine::limits::ExecLimits::new(),
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
 

@@ -572,6 +572,10 @@ mod tests {
                 taint: Taint::Clean,
                 purpose: CallPurpose::Turn,
                 prompt: vec![],
+                account: "test-account".into(),
+                model: "test-model".into(),
+                turn: 1,
+                try_kind: am_store::TryKind::First,
             },
         )
         .unwrap();

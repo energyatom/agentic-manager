@@ -578,12 +578,14 @@ impl LlmProvider for OpenAiCompatProvider {
                 Err(ProviderError::Http {
                     status: 400,
                     body: text,
+                    retry_after_ms,
                 }) if text.contains(first_field.as_str()) => match &retry_body {
                     Some(retry) => send_cancellable(&egress, make(retry), &cancel).await?,
                     None => {
                         return Err(ProviderError::Http {
                             status: 400,
                             body: text,
+                            retry_after_ms,
                         });
                     }
                 },

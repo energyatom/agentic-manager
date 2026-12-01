@@ -622,6 +622,10 @@ impl Rig {
             taint: Taint::Clean,
             purpose,
             prompt,
+            account: "test-account".into(),
+            model: "test-model".into(),
+            turn: seq,
+            try_kind: am_store::TryKind::First,
         })
     }
 
@@ -629,6 +633,7 @@ impl Rig {
         self.exec(WriteCommand::SettleCall {
             call_id: call.into(),
             usage: None,
+            left: None,
         })
         .unwrap();
     }
@@ -1667,4 +1672,59 @@ fn an_input_with_no_prompt_part_is_refused() {
         prompt,
     );
     assert_eq!(r.b_row().status, "running");
+}
+
+// ------------------------------------------------------- review round 2
+//
+// Story 3.8 review round 2 (the manager's triage, 2026-12-01): R10.
+// Written before the fix (tester, 2026-12-01).
+
+/// Review round 2, R10 (AD-36: one repair): a retry or a fallback of the
+/// repair turn is another try of the same turn, so the store takes it; a
+/// second repair reservation that reuses the first repair's turn with the
+/// try kind `first` is a second repair, and is refused in words.
+#[test]
+fn a_second_repair_on_the_repair_turn_is_refused_unless_a_retry_or_fallback() {
+    let r = rig();
+    r.start_b(vec![], Taint::Clean, minimal());
+    r.reserve(&r.b, "call-1", 1, CallPurpose::Turn, vec![])
+        .unwrap();
+    r.settle("call-1");
+    let repair_try = |call: &str, seq: i64, kind: am_store::TryKind| {
+        r.exec(WriteCommand::ReserveCall {
+            step_run_id: r.b.clone(),
+            call_id: call.into(),
+            call_seq: seq,
+            price: am_domain::money::CallPrice::local(),
+            rate: am_domain::money::Rate::none("EUR"),
+            counted_input_tokens: 0,
+            max_output_tokens: 0,
+            week: "2026-11-23".into(),
+            team: "core".into(),
+            taint: Taint::Clean,
+            purpose: CallPurpose::Repair,
+            prompt: repair_parts(Taint::Clean),
+            account: "test-account".into(),
+            model: "test-model".into(),
+            turn: 2,
+            try_kind: kind,
+        })
+    };
+    repair_try("call-2", 2, am_store::TryKind::First).unwrap();
+    r.settle("call-2");
+    repair_try("call-3", 3, am_store::TryKind::Retry).expect("a retry of the repair turn");
+    r.settle("call-3");
+    repair_try("call-4", 4, am_store::TryKind::Fallback).expect("a fallback of the repair turn");
+    r.settle("call-4");
+    let before = r.state();
+
+    let refused = repair_try("call-5", 5, am_store::TryKind::First)
+        .expect_err("a second repair on the repair turn")
+        .to_string();
+
+    assert!(
+        refused.contains("refused") && refused.contains("repair"),
+        "{refused}"
+    );
+    assert_eq!(r.state(), before, "nothing was written");
 }

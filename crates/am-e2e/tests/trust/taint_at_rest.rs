@@ -120,6 +120,10 @@ fn no_command_clears_a_step_or_item_taint() {
             taint: Taint::Clean,
             purpose: am_store::CallPurpose::Turn,
             prompt: vec![],
+            account: "test-account".into(),
+            model: "test-model".into(),
+            turn: 1,
+            try_kind: am_store::TryKind::First,
         },
     )
     .unwrap();

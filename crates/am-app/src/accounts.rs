@@ -1808,7 +1808,7 @@ async fn test(
         // Owner Q1 (2026-11-25): a keyless Account's server that refuses
         // the connection, times out or sends nothing is named as such,
         // never as a key or a cloud problem.
-        Err(ProviderError::Egress(e)) if !keyed && e.starts_with(&network_error()) => {
+        Err(ProviderError::Network(e)) if !keyed && e.starts_with(&network_error()) => {
             let cause = one_line(e.strip_prefix(network_error().as_str()).unwrap_or(&e));
             refuse(format!(
                 "the local model server of the Account '{id}' at {}:{} is not answering: it refused the connection, timed out or sent nothing ({cause}). Start the server on this Mac, or check its port, then run `agentic accounts test {id}` again",
@@ -2170,7 +2170,7 @@ async fn test_local(
             Ok(())
         }
         // 2.10's owner Q1 words: never a key or a cloud problem.
-        Err(ProviderError::Egress(e)) if e.starts_with(&network_error()) => {
+        Err(ProviderError::Network(e)) if e.starts_with(&network_error()) => {
             let cause = one_line(e.strip_prefix(network_error().as_str()).unwrap_or(&e));
             refuse(local_not_answering(
                 id,

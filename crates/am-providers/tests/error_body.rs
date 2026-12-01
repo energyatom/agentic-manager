@@ -101,7 +101,9 @@ async fn an_error_body_cut_inside_a_character_never_panics_and_stays_within_the_
             Err(e) => panic!("{which}: the call did not finish: {e}"),
         };
         match outcome {
-            Err(ProviderError::Http { status, body: kept }) => {
+            Err(ProviderError::Http {
+                status, body: kept, ..
+            }) => {
                 assert_eq!(status, 500, "{which}");
                 assert!(
                     kept.len() <= LIMIT,

@@ -179,6 +179,7 @@ async fn the_cli_prints_a_draft_neutralised() {
         terminal: Box::new(t.clone()),
         providers: am_app::cli::fixed(local(llm.clone() as Arc<dyn LlmProvider>)),
         clock: am_testkit::FakeClock::at(CLOCK),
+        limits: am_engine::limits::ExecLimits::new(),
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = gate(&argv, ctx, &mut out, &mut err).await;
@@ -260,6 +261,7 @@ async fn a_tainted_draft_is_shown_as_untrusted() {
         terminal: Box::new(t.clone()),
         providers: am_app::cli::fixed(local(never() as Arc<dyn LlmProvider>)),
         clock: am_testkit::FakeClock::at(CLOCK),
+        limits: am_engine::limits::ExecLimits::new(),
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = gate(&argv, ctx, &mut out, &mut err).await;

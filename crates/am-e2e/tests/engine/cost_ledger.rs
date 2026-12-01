@@ -359,15 +359,18 @@ impl LlmProvider for CutOff {
 /// fails as today: a provider error (no usage: at the reservation), a
 /// reply cut off at `max_tokens` with usage 2,000/4,096 (67,440 micro-USD,
 /// 62,045 micro-EUR) and a call cancelled at the wall-clock cap (at the
-/// reservation).
+/// reservation). Story 3.8 (Q1, Q2): a non-transient error (400) is one
+/// try and one entry; a transient 500 is three tries, each its own entry
+/// settled at its own reservation, none settled twice.
 #[tokio::test]
 async fn a_failed_call_settles_at_its_reservation() {
-    // A provider error.
+    // A provider error that is not retried.
     let p = project();
     let failing = Arc::new(FakeLlm::new(vec![ScriptedTurn::fail(
         ProviderError::Http {
-            status: 500,
+            status: 400,
             body: "the provider is down".into(),
+            retry_after_ms: None,
         },
     )]));
     let outcome = run(&p, &priced_plan(vec![priced("draft", failing)])).await;
@@ -379,6 +382,40 @@ async fn a_failed_call_settles_at_its_reservation() {
     assert_eq!(l.settled_micro_usd, Some(l.reserved_micro_usd));
     assert_eq!(l.settled_micro_company, l.reserved_micro_company);
     assert_eq!(j.calls[0].input_tokens, None);
+
+    // A transient provider error: three tries, three entries, each settled
+    // once at its own reservation.
+    let p = project();
+    let down = || {
+        ScriptedTurn::fail(ProviderError::Http {
+            status: 500,
+            body: "the provider is down".into(),
+            retry_after_ms: None,
+        })
+    };
+    let failing = Arc::new(FakeLlm::new(vec![down(), down(), down()]));
+    let outcome = run(&p, &priced_plan(vec![priced("draft", failing.clone())])).await;
+    assert_eq!(outcome.status, "failed", "{outcome:?}");
+    assert_eq!(failing.calls(), 3, "three tries (Q2)");
+    let j = journal(&p.db);
+    assert_eq!(j.steps[0].status, "failed");
+    assert_eq!(j.calls.len(), 3, "{:#?}", j.calls);
+    assert_eq!(j.ledger.len(), 3, "{:#?}", j.ledger);
+    for l in &j.ledger {
+        assert_eq!(l.state, "settled");
+        assert_eq!(l.settled_micro_usd, Some(l.reserved_micro_usd));
+        assert_eq!(l.settled_micro_company, l.reserved_micro_company);
+    }
+    assert!(
+        j.calls
+            .iter()
+            .all(|c| c.settled && c.input_tokens.is_none())
+    );
+    assert_eq!(
+        j.entries("model_call.settled").len(),
+        3,
+        "none settles twice"
+    );
 
     // Cut off at the output limit, with usage.
     let p = project();
@@ -987,6 +1024,10 @@ fn written_run(db: &std::path::Path, rate: Rate, usage: Usage) -> String {
             taint: am_domain::Taint::Clean,
             purpose: am_store::CallPurpose::Turn,
             prompt: vec![],
+            account: "test-account".into(),
+            model: "test-model".into(),
+            turn: 1,
+            try_kind: am_store::TryKind::First,
         },
     )
     .unwrap();
@@ -995,6 +1036,7 @@ fn written_run(db: &std::path::Path, rate: Rate, usage: Usage) -> String {
         WriteCommand::SettleCall {
             call_id: call,
             usage: Some(usage),
+            left: None,
         },
     )
     .unwrap();

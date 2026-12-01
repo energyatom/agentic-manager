@@ -17,7 +17,9 @@ use support::*;
 #[tokio::test]
 async fn runs_lists_the_run_and_run_by_id_holds_its_steps() {
     let rig = Rig::with_project().await;
-    let older = rig.create_run(&["x"]);
+    // Story 3.8 (owner Q6): one active run per workflow, so the older
+    // running run is another workflow's.
+    let older = rig.create_run_of("wf-older", &["x"]);
     let run = rig.create_run(&["a", "b"]);
     let s = rig.sign_in().await;
 

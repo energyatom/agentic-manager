@@ -19,6 +19,8 @@
 //!   a configured workflow, only in a terminal; exit 0 succeeded, 1 failed or
 //!   refused, 2 usage) and `agentic status [--project <folder>]` (the runs,
 //!   newest first, with their steps; reads only)
+//! - `agentic stop [--project <folder>]` (story 3.8: cancels the project's
+//!   queued runs; exit 0, 1 refused, 2 usage)
 //! - `agentic spike c3 --db PATH [--cron EXPR] [--tz ZONE]` (sleep/wake demo)
 //! - `agentic spike c7` (Keychain store, read, refused overwrite and delete
 //!   of a fresh canary, inside am-secrets: `am_secrets::self_test`)
@@ -122,6 +124,10 @@ async fn main() {
             let code = gate(&argv[1..]).await;
             std::process::exit(code);
         }
+        Some("stop") => {
+            let code = stop(&argv[1..]);
+            std::process::exit(code);
+        }
         Some("__spike-run") => spike_run(&args).await,
         Some("spike") => match argv.get(1).map(String::as_str) {
             Some("c3") => c3(&args).await,
@@ -135,7 +141,7 @@ async fn main() {
         Some("--version") => say(&format!("agentic {}", env!("CARGO_PKG_VERSION"))),
         _ => {
             warn(
-                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic status | agentic gate [<item id>] | agentic spike c3|c7|local-context",
+                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic status | agentic gate [<item id>] | agentic stop | agentic spike c3|c7|local-context",
             );
             std::process::exit(2);
         }
@@ -211,6 +217,8 @@ async fn run(args: &[String]) -> i32 {
         terminal,
         providers: am_app::cli::wired_providers(run_egress()),
         clock: am_app::cli::system_clock(),
+        // Story 3.8 (AD-19): the process's one registry.
+        limits: am_engine::limits::ExecLimits::new(),
     };
     am_app::cli::run(args, ctx, &mut std::io::stdout(), &mut std::io::stderr()).await
 }
@@ -235,8 +243,24 @@ async fn gate(args: &[String]) -> i32 {
         terminal,
         providers: am_app::cli::wired_providers(run_egress()),
         clock: am_app::cli::system_clock(),
+        // Story 3.8 (AD-19): the process's one registry.
+        limits: am_engine::limits::ExecLimits::new(),
     };
     am_app::cli::gate(args, ctx, &mut std::io::stdout(), &mut std::io::stderr()).await
+}
+
+/// `agentic stop [--project <folder>]` (story 3.8, owner Q6): cancels the
+/// project's queued runs; a run that waits on a person stays as it is.
+fn stop(args: &[String]) -> i32 {
+    use am_app::cli::{OwnerSide, StopContext};
+    let OwnerSide {
+        places, identity, ..
+    } = match owner_side() {
+        Ok(owner) => owner,
+        Err(code) => return code,
+    };
+    let ctx = StopContext { places, identity };
+    am_app::cli::stop(args, ctx, &mut std::io::stdout(), &mut std::io::stderr())
 }
 
 /// The egress client of a run (story 2.6): am-net's one client over the

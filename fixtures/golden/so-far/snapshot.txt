@@ -32,6 +32,8 @@ copy: removed step branches until 3.14
 copy: removed step approve until 3.13
 copy: exit 0
 copy: asked local-lmstudio gpt-oss-20b 3
+copy: out agentic: seat d2-head: D2-Head's fallback openai › gpt-5-mini is left out of this run: the seat `d2-head` runs on the Account `openai`, which is not one of this Mac's Accounts, so whether its calls cost money cannot be known and they cannot be reserved (AD-9); add the Account with `agentic accounts add`, or choose another Account in seats/d2-head.md
+copy: out agentic: seat d1-head: D1-Head's fallback anthropic › claude-sonnet-5-5 is left out of this run: the seat `d1-head` runs on the Account `anthropic`, which is not one of this Mac's Accounts, so whether its calls cost money cannot be known and they cannot be reserved (AD-9); add the Account with `agentic accounts add`, or choose another Account in seats/d1-head.md
 copy: out run <id-1> succeeded
 
 run <id-1>: workflow f1, status succeeded, config <config>

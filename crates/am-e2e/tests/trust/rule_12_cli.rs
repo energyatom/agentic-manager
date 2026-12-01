@@ -476,6 +476,7 @@ async fn cli_text_never_echoes_a_pasted_key() {
             },
         )),
         clock: am_app::cli::system_clock(),
+        limits: am_engine::limits::ExecLimits::new(),
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
     am_app::cli::run(

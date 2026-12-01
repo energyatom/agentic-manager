@@ -670,6 +670,10 @@ async fn continue_refuses_a_step_left_running() {
             taint: Taint::Clean,
             purpose: am_store::CallPurpose::Turn,
             prompt: vec![],
+            account: "test-account".into(),
+            model: "test-model".into(),
+            turn: 1,
+            try_kind: am_store::TryKind::First,
         },
     )
     .unwrap();
@@ -686,8 +690,12 @@ async fn continue_refuses_a_step_left_running() {
     assert_eq!(now.calls, before.calls);
     assert_eq!(model.calls(), 0);
 
-    // A finished run.
-    let one = plan_of_one();
+    // A finished run. Story 3.8 (Q6): the run above is still active, so a
+    // second start of its workflow would queue; this one is its own.
+    let one = RunPlan {
+        workflow: "wf-one".into(),
+        ..plan_of_one()
+    };
     let done = run_plan(&p.store, owner(), "manual", &one, CancellationToken::new())
         .await
         .unwrap();

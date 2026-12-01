@@ -104,6 +104,7 @@ mod migrations;
 pub mod project;
 mod prompt;
 mod rows;
+mod tries;
 pub mod user;
 
 pub use audit::{ChainBreak, ChainOk, ConfigNote, verify_jsonl};
@@ -117,6 +118,7 @@ pub use prompt::{CallPurpose, NewPromptPart, PromptKind, PromptPartRow, PromptSl
 pub use rows::{
     ROW_MAX_BYTES, ROW_MAX_COLUMNS, RowHistoryRecord, RowReceipt, RowRecord, RowSnapshot,
 };
+pub use tries::{Left, LeftReason, TryKind};
 
 /// The project store's `application_id` (story 2.12, AD-7): stamped on
 /// every project database, so this Mac's user store
@@ -367,6 +369,13 @@ pub enum WriteCommand {
         taint: Taint,
         purpose: CallPurpose,
         prompt: Vec<NewPromptPart>,
+        /// Story 3.8 (owner Q1): the Account and model that serve this try,
+        /// its turn in the attempt (from 1) and its kind; journaled and
+        /// audited with the reservation, never changed.
+        account: String,
+        model: String,
+        turn: i64,
+        try_kind: TryKind,
     },
     /// Settle from provider usage at the terms the reservation journaled,
     /// in both currencies; missing usage settles at the reservation. Stamps
@@ -374,14 +383,29 @@ pub enum WriteCommand {
     /// refused. Audited `model_call.settled` with the amounts, the
     /// currency, the tokens and the `at_reservation` and
     /// `over_reservation` flags.
+    ///
+    /// Story 3.8: `left` says why the try was left (a retry, a switch or the
+    /// end of the chain) in the engine's run-log words, written once with
+    /// the settlement and audited as `left_reason`.
     SettleCall {
         call_id: String,
         usage: Option<Usage>,
+        left: Option<Left>,
+    },
+    /// Story 3.8, review R9: the run-log line of a try settled with its
+    /// left reason and no words (its retry was not decided yet), written
+    /// once. Refused on a try that has its words, or was not left. Audited
+    /// `model_call.left_words` (the engine's words, never a body).
+    LeftWords {
+        call_id: String,
+        words: String,
     },
     /// A call that never settled (crash): marked lost, settled at the
-    /// reservation in both currencies, `settled_at` stamped.
+    /// reservation in both currencies, `settled_at` stamped. Story 3.8:
+    /// `left` as for [`WriteCommand::SettleCall`].
     MarkLost {
         call_id: String,
+        left: Option<Left>,
     },
     /// The step's final status and output; stamps its `finished_at`.
     FinishStep {
@@ -524,6 +548,32 @@ pub enum WriteCommand {
         item_id: String,
         past_max: Option<NewInboxItem>,
     },
+    /// Story 3.8 (AD-19, owner Q6): a manual start while the workflow has
+    /// an active run: the run `queued`, with no steps and no snapshot pinned
+    /// (they are written when it starts). Audited `run.queued` as the person
+    /// who started it.
+    QueueRun {
+        run_id: String,
+        workflow: String,
+        origin: String,
+    },
+    /// Story 3.8 (owner Q6): a `queued` run starts: `running`, its snapshot
+    /// and Accounts pinned, its destinations journaled and its steps queued,
+    /// in one transaction, from the plan built when it starts. Any other run
+    /// is refused. Audited `run.started`.
+    StartQueuedRun {
+        run_id: String,
+        steps: Vec<String>,
+        config_hash: Option<String>,
+        accounts_sha256: Option<String>,
+        destinations: Vec<RunDestination>,
+    },
+    /// Story 3.8 (owner Q6, `agentic stop`): a `queued` run is `cancelled`
+    /// and finished; it never starts. Any other run is refused. Audited
+    /// `run.cancelled`.
+    CancelQueuedRun {
+        run_id: String,
+    },
     /// The run's final status; stamps its `finished_at`. Refused while a
     /// step of the run waits for a person (story 3.3).
     FinishRun {
@@ -613,7 +663,11 @@ impl WriteCommand {
             | WriteCommand::PauseStep { .. }
             | WriteCommand::FailWithItem { .. }
             | WriteCommand::FailBeforeStart { .. }
-            | WriteCommand::ApplyResolution { .. } => return None,
+            | WriteCommand::ApplyResolution { .. }
+            | WriteCommand::QueueRun { .. }
+            | WriteCommand::LeftWords { .. }
+            | WriteCommand::StartQueuedRun { .. }
+            | WriteCommand::CancelQueuedRun { .. } => return None,
             WriteCommand::RecordToolCall {
                 tool_call_id,
                 step_run_id,
@@ -1216,6 +1270,20 @@ pub(crate) fn execute(
             "refused run: `accounts_sha256` must be 64 lowercase hex characters (sha256)".into(),
         ));
     }
+    if let WriteCommand::StartQueuedRun {
+        config_hash,
+        accounts_sha256,
+        ..
+    } = cmd
+        && [config_hash, accounts_sha256]
+            .into_iter()
+            .flatten()
+            .any(|h| !is_sha256_hex(h))
+    {
+        return Err(StoreError::Invalid(
+            "refused run: a pinned hash must be 64 lowercase hex characters (sha256)".into(),
+        ));
+    }
     // AD-28: only the app itself creates an Inbox item, before anything.
     if matches!(
         cmd,
@@ -1270,6 +1338,8 @@ pub(crate) fn execute(
             accounts_sha256,
             destinations,
         } => {
+            // Story 3.8, review R1 (AD-19): one active run per workflow.
+            tries::no_active_run(tx, workflow)?;
             tx.execute(
                 "INSERT INTO runs (id, workflow, origin, status, created_at, updated_at, config_hash, accounts_sha256) VALUES (?1, ?2, ?3, 'running', ?4, ?4, ?5, ?6)",
                 params![run_id, workflow, origin, now, config_hash, accounts_sha256],
@@ -1335,6 +1405,10 @@ pub(crate) fn execute(
             taint,
             purpose,
             prompt,
+            account,
+            model,
+            turn,
+            try_kind,
         } => {
             let step = step_of(tx, step_run_id)?;
             require(&step, &[StepStatus::Running], "reserves a model call")?;
@@ -1342,11 +1416,11 @@ pub(crate) fn execute(
             // The taint the call goes out with: the attempt's, after the
             // raise (story 3.3, review P16).
             let carried = step.taint.raise(*taint);
-            check_repair(tx, step_run_id, *purpose, prompt, carried)?;
+            check_repair(tx, step_run_id, *purpose, prompt, carried, *turn, try_kind)?;
             let run_id = step.run_id;
             tx.execute(
-                "INSERT INTO model_calls (id, step_run_id, call_seq, status, settled, purpose, created_at) VALUES (?1, ?2, ?3, 'issued', 0, ?4, ?5)",
-                params![call_id, step_run_id, call_seq, purpose.as_str(), now],
+                "INSERT INTO model_calls (id, step_run_id, call_seq, status, settled, purpose, created_at, account, model, turn, try_kind) VALUES (?1, ?2, ?3, 'issued', 0, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![call_id, step_run_id, call_seq, purpose.as_str(), now, account, model, turn, try_kind.as_str()],
             )?;
             insert_parts(tx, step_run_id, *call_seq, prompt, &now)?;
             let mut args = ledger::reserve(
@@ -1367,23 +1441,48 @@ pub(crate) fn execute(
             args.insert("purpose".into(), json!(purpose.as_str()));
             args.insert("step_run_id".into(), json!(step_run_id));
             args.insert("taint".into(), json!(flag(carried)));
+            args.insert("account".into(), json!(account));
+            args.insert("model".into(), json!(model));
+            args.insert("turn".into(), json!(turn));
+            args.insert("try_kind".into(), json!(try_kind.as_str()));
             built = Some(vec![(
                 "model_call.reserved".into(),
                 call_id.clone(),
                 Some(Value::Object(args)),
             )]);
         }
-        WriteCommand::SettleCall { call_id, usage } => {
+        WriteCommand::SettleCall {
+            call_id,
+            usage,
+            left,
+        } => {
+            let mut why = serde_json::Map::new();
+            tries::set_left(tx, call_id, left.as_ref(), &mut why)?;
             let settled = settle(tx, call_id, *usage, &now)?;
+            let mut args = settled.args();
+            args.extend(why);
             built = Some(vec![(
                 "model_call.settled".into(),
                 call_id.clone(),
-                Some(Value::Object(settled.args())),
+                Some(Value::Object(args)),
             )]);
         }
-        WriteCommand::MarkLost { call_id } => {
+        WriteCommand::LeftWords { call_id, words } => {
+            built = Some(vec![tries::left_words(tx, call_id, words)?]);
+        }
+        WriteCommand::MarkLost { call_id, left } => {
             // Only an open call is marked lost; a settled call keeps its cost.
-            let args = ledger::mark_lost(tx, call_id, &now)?;
+            let mut why = serde_json::Map::new();
+            let open: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM model_calls WHERE id = ?1 AND settled = 0)",
+                params![call_id],
+                |r| r.get(0),
+            )?;
+            if open {
+                tries::set_left(tx, call_id, left.as_ref(), &mut why)?;
+            }
+            let mut args = ledger::mark_lost(tx, call_id, &now)?;
+            args.extend(why);
             built = Some(vec![(
                 "model_call.lost".into(),
                 call_id.clone(),
@@ -1631,6 +1730,40 @@ pub(crate) fn execute(
                 ),
             ]);
         }
+        WriteCommand::QueueRun {
+            run_id,
+            workflow,
+            origin,
+        } => {
+            built = Some(vec![tries::queue_run(tx, run_id, workflow, origin, &now)?]);
+        }
+        WriteCommand::StartQueuedRun {
+            run_id,
+            steps,
+            config_hash,
+            accounts_sha256,
+            destinations,
+        } => {
+            built = Some(vec![tries::start_queued(
+                tx,
+                run_id,
+                steps,
+                config_hash,
+                accounts_sha256,
+                destinations,
+                &now,
+            )?]);
+        }
+        WriteCommand::CancelQueuedRun { run_id } => {
+            // Review R1: only a person cancels a queued run.
+            if !matches!(actor, Actor::Human { .. }) {
+                return Err(StoreError::Invalid(format!(
+                    "refused: only a person cancels a queued run; {} cannot, and nothing was changed",
+                    actor.describe()
+                )));
+            }
+            built = Some(vec![tries::cancel_queued(tx, run_id, &now)?]);
+        }
         WriteCommand::FinishRun { run_id, status } => {
             finish_run(tx, run_id, status, &now)?;
         }
@@ -1721,7 +1854,7 @@ fn settled_and_finished(
 }
 
 /// One audit entry: action, target and redacted `args`.
-type Entry = (String, String, Option<Value>);
+pub(crate) type Entry = (String, String, Option<Value>);
 
 /// A taint as its journal column holds it.
 fn flag(taint: Taint) -> i64 {
@@ -2416,6 +2549,8 @@ fn check_repair(
     purpose: CallPurpose,
     prompt: &[NewPromptPart],
     attempt: Taint,
+    turn: i64,
+    try_kind: &TryKind,
 ) -> Result<(), StoreError> {
     match purpose {
         CallPurpose::Turn => {
@@ -2469,12 +2604,21 @@ fn check_repair(
                     prompt[0].label
                 )));
             }
+            // Story 3.8: a retry or fallback of the repair turn is another
+            // try of the same turn, not a second repair.
             let (total, open, repairs): (i64, i64, i64) = tx.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(settled = 0), 0), COALESCE(SUM(purpose = 'repair'), 0) FROM model_calls WHERE step_run_id = ?1",
-                params![step_run_id],
+                "SELECT COUNT(*), COALESCE(SUM(settled = 0), 0), COALESCE(SUM(purpose = 'repair' AND turn IS NOT ?2), 0) FROM model_calls WHERE step_run_id = ?1",
+                params![step_run_id, turn],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
-            if repairs > 0 {
+            // Review R10: on the repair's own turn only a retry or a
+            // fallback is another try of it; a first try is a second repair.
+            let on_turn: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM model_calls WHERE step_run_id = ?1 AND purpose = 'repair' AND turn IS ?2",
+                params![step_run_id, turn],
+                |r| r.get(0),
+            )?;
+            if repairs > 0 || (on_turn > 0 && *try_kind == TryKind::First) {
                 return refuse("is the attempt's second; a step gets one repair (AD-36)");
             }
             if total == 0 {
@@ -3206,6 +3350,16 @@ pub struct CallRow {
     /// marked lost; `None` while open and on a call from before 0013).
     pub created_at: String,
     pub settled_at: Option<String>,
+    /// Story 3.8: the Account and model that served the try, its turn in
+    /// the attempt and its kind; `None` on a call from before 0015.
+    pub account: Option<String>,
+    pub model: Option<String>,
+    pub turn: Option<i64>,
+    pub try_kind: Option<TryKind>,
+    /// Why the try was left and its run-log line; `None` for a try that
+    /// served (or is open).
+    pub left_reason: Option<LeftReason>,
+    pub left_words: Option<String>,
 }
 
 /// One Inbox item (AD-28; stories 3.3 and 3.4).
@@ -3481,6 +3635,30 @@ impl Reader {
         migrations::user_version(&self.conn)
     }
 
+    /// Story 3.8 (owner Q6): the workflow's `queued` runs, oldest first.
+    pub fn queued_runs(&self, workflow: &str) -> Result<Vec<RunRow>, StoreError> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {RUN_COLUMNS} FROM runs WHERE workflow = ?1 AND status = 'queued' ORDER BY created_at, rowid"
+        ))?;
+        let rows = st.query_map(params![workflow], run_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Story 3.8 (AD-19): the workflow's active run (not finished and not
+    /// queued), the oldest if there are several.
+    pub fn active_run(&self, workflow: &str) -> Result<Option<RunRow>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {RUN_COLUMNS} FROM runs WHERE workflow = ?1 AND status NOT IN ('succeeded', 'failed', 'cancelled', 'queued') ORDER BY created_at, rowid LIMIT 1"
+                ),
+                params![workflow],
+                run_row,
+            )
+            .optional()?)
+    }
+
     pub fn unfinished_runs(&self) -> Result<Vec<RunRow>, StoreError> {
         let mut st = self.conn.prepare(&format!(
             "SELECT {RUN_COLUMNS} FROM runs WHERE status NOT IN ('succeeded', 'failed', 'cancelled') ORDER BY created_at"
@@ -3565,7 +3743,7 @@ impl Reader {
     fn calls_where(&self, filter: &str, id: &str) -> Result<Vec<CallRow>, StoreError> {
         let mut st = self.conn.prepare(&format!(
             "SELECT c.id, c.step_run_id, c.call_seq, c.status, c.settled, c.input_tokens, c.output_tokens, c.purpose,
-                    c.created_at, c.settled_at
+                    c.created_at, c.settled_at, c.account, c.model, c.turn, c.try_kind, c.left_reason, c.left_words
              FROM model_calls c JOIN step_runs s ON s.id = c.step_run_id WHERE {filter} ORDER BY s.seq, s.attempt, c.call_seq"
         ))?;
         let rows = st.query_map(params![id], |r| {
@@ -3580,6 +3758,18 @@ impl Reader {
                 purpose: purpose_of(&r.get::<_, String>(7)?)?,
                 created_at: r.get(8)?,
                 settled_at: r.get(9)?,
+                account: r.get(10)?,
+                model: r.get(11)?,
+                turn: r.get(12)?,
+                try_kind: r
+                    .get::<_, Option<String>>(13)?
+                    .as_deref()
+                    .and_then(TryKind::parse),
+                left_reason: r
+                    .get::<_, Option<String>>(14)?
+                    .as_deref()
+                    .and_then(LeftReason::parse),
+                left_words: r.get(15)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -3847,6 +4037,10 @@ mod tests {
             taint: Taint::Clean,
             purpose: CallPurpose::Turn,
             prompt: vec![],
+            account: "test-account".into(),
+            model: "test-model".into(),
+            turn: seq,
+            try_kind: TryKind::First,
         }
     }
 
@@ -3893,6 +4087,7 @@ mod tests {
             WriteCommand::SettleCall {
                 call_id: "c1".into(),
                 usage: usage_40(),
+                left: None,
             },
         )
         .unwrap();
@@ -3901,6 +4096,7 @@ mod tests {
             WriteCommand::SettleCall {
                 call_id: "c2".into(),
                 usage: None,
+                left: None,
             },
         )
         .unwrap();
@@ -3908,6 +4104,7 @@ mod tests {
             sys(),
             WriteCommand::MarkLost {
                 call_id: "c3".into(),
+                left: None,
             },
         )
         .unwrap();
@@ -3923,6 +4120,7 @@ mod tests {
                 WriteCommand::SettleCall {
                     call_id: "c1".into(),
                     usage: None,
+                    left: None,
                 }
             )
             .is_err()
@@ -3986,6 +4184,7 @@ mod tests {
             WriteCommand::SettleCall {
                 call_id: "c1".into(),
                 usage: usage_40(),
+                left: None,
             },
         )
         .unwrap();
@@ -3993,6 +4192,7 @@ mod tests {
             sys(),
             WriteCommand::MarkLost {
                 call_id: "c1".into(),
+                left: None,
             },
         )
         .unwrap();

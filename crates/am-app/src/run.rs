@@ -65,8 +65,15 @@
 //! Account or a keyless loopback Account through am-net, refuses every
 //! other Account in words naming epic 4 story 18 before anything is
 //! written or read, pins the Accounts file's sha256 and journals each
-//! Account's destination; a run calls only the seat's own model (its
-//! fallbacks wait for epic 3 story 8). Tests pass am-testkit's `FakeLlm`
+//! Account's destination. Since story 3.8 (AD-19; owner Q1, Q4, Q6) a run
+//! calls the seat's own model, then its fallbacks: each fallback link
+//! passes the seat model's plan-time checks and is journaled as a
+//! destination, and one on a cloud Account (or any Account this Mac cannot
+//! call before epic 4 story 18) is left out with a seat note. The engine
+//! retries, switches and limits each Account through the context's one
+//! [`ExecLimits`] registry. A start while the workflow has an active run is
+//! queued (`run <id> queued behind run <id>`), and the process that ends a
+//! run starts the oldest queued one on the config as it is then. Tests pass am-testkit's `FakeLlm`
 //! through [`crate::providers::fixed`]. No env var, flag or feature swaps
 //! a provider in here.
 //! Story 3.24: the run's clock is [`RunContext`]'s `clock` port, shared with
@@ -79,7 +86,10 @@
 //! decision and who resolved it, never a note; a run left ready after a
 //! decision says so) and, since story 3.7, their spend: each run's and
 //! attempt's settled amounts in the company currency and USD with tokens,
-//! then a section by week, team and seat (`spend`). It
+//! then a section by week, team and seat (`spend`). Since story 3.8 each
+//! attempt is followed by its left tries' run-log lines ("<model> timed
+//! out; used fallback <model>."), and a queued run names the run it waits
+//! behind. It
 //! reads without the project's lock ([`crate::runtime::find_runtime`], a
 //! read-only connection), so it works while a run or `serve` holds the
 //! project, and it has no terminal rule.
@@ -94,10 +104,13 @@ use am_domain::{
     BoxFuture, CancelSignal, ChatOutcome, ChatRequest, Clock, EventSink, Instruction, LlmProvider,
     ModelCapabilities, ProjectIdentity, ProviderError, Terminal,
 };
+use am_engine::limits::ExecLimits;
 use am_engine::prompt::{self, StepPrompt};
-use am_engine::run::{HandOff, Limits, RunError, RunOutcome, RunPlan, StepPlan, run_plan};
+use am_engine::run::{
+    HandOff, Limits, ModelLink, RunError, RunOutcome, RunPlan, StepPlan, run_plan, start_queued,
+};
 use am_engine::schema::OutputSchema;
-use am_store::{InboxItemRow, RunRow, StepRow};
+use am_store::{CallRow, InboxItemRow, RunRow, StepRow};
 use am_tools::table_write::TableWrite;
 use tokio_util::sync::CancellationToken;
 
@@ -113,6 +126,10 @@ const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 4096;
 
 /// The outcome of a run that waits for a person (story 3.3).
 const WAITING: &str = "waiting_human";
+
+/// The outcome of a start queued behind the workflow's active run (story
+/// 3.8).
+const QUEUED: &str = "queued";
 
 /// What started a run made by `agentic run`.
 const ORIGIN_MANUAL: &str = "manual";
@@ -139,6 +156,58 @@ pub struct RunContext {
     /// The run's clock (story 3.24): the plan holds this one, shared, so
     /// the engine reads the time the context gives.
     pub clock: Arc<dyn Clock>,
+    /// Story 3.8 (AD-19): the process's one registry of Account limiters
+    /// and breakers.
+    pub limits: Arc<ExecLimits>,
+}
+
+/// What `agentic stop` runs with (story 3.8, owner Q6).
+pub struct StopContext {
+    pub places: Places,
+    pub identity: Arc<dyn ProjectIdentity>,
+}
+
+/// Story 3.8 (tests' fixed providers): a fallback's fake, asked of the
+/// factory only when the link is first tried, so a run that never switches
+/// asks for its seats' own models only.
+struct Deferred {
+    providers: Providers,
+    model: ModelRef,
+    got: std::sync::OnceLock<Result<Arc<dyn LlmProvider>, String>>,
+}
+
+impl Deferred {
+    fn get(&self) -> Result<Arc<dyn LlmProvider>, ProviderError> {
+        self.got
+            .get_or_init(|| (self.providers)(&self.model))
+            .clone()
+            .map_err(ProviderError::Protocol)
+    }
+}
+
+impl LlmProvider for Deferred {
+    fn account_id(&self) -> String {
+        self.model.account.clone()
+    }
+    fn capabilities(&self, model: &str) -> ModelCapabilities {
+        self.get()
+            .map(|p| p.capabilities(model))
+            .unwrap_or_default()
+    }
+    fn check_file_parts(&self, request: &ChatRequest) -> Result<(), ProviderError> {
+        self.get()?.check_file_parts(request)
+    }
+    fn stream(
+        &self,
+        request: ChatRequest,
+        cancel: Arc<dyn CancelSignal>,
+        sink: Arc<dyn EventSink>,
+    ) -> BoxFuture<Result<ChatOutcome, ProviderError>> {
+        match self.get() {
+            Ok(p) => p.stream(request, cancel, sink),
+            Err(e) => Box::pin(async move { Err(e) }),
+        }
+    }
 }
 
 /// A gate step's provider (story 3.3): a gate makes no model call, so the
@@ -422,6 +491,7 @@ fn schema_of(
 /// endpoint the step was priced on (DR-185); the run pins `accounts`'
 /// sha256 and journals each Account's destination (DR-092). The seats'
 /// notes and warnings come back with the plan, to print before the run.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn plan_of(
     snapshot: &ConfigSnapshot,
     accounts: &PinnedAccounts,
@@ -429,6 +499,7 @@ pub(crate) async fn plan_of(
     workflow: &str,
     providers: &RunProviders,
     clock: Arc<dyn Clock>,
+    limits: Arc<ExecLimits>,
     not_done: &str,
 ) -> Result<Planned, String> {
     let Some(wf) = snapshot.workflows().get(workflow) else {
@@ -515,8 +586,10 @@ pub(crate) async fn plan_of(
                 },
                 limits,
                 model: String::new(),
+                display: String::new(),
                 max_output_tokens: step.max_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
                 provider: Arc::new(NoModelAtGate),
+                fallbacks: Vec::new(),
                 // A gate makes no model call and assembles nothing.
                 prompt: StepPrompt::default(),
                 output_schema: None,
@@ -536,6 +609,11 @@ pub(crate) async fn plan_of(
         }
         // Story 2.6: the seat's own model, or the company default (Q4).
         let route = am_domain::routing::resolve_seat(&crate::routing::seat_input(seat), &facts);
+        let display = route
+            .model
+            .as_ref()
+            .map(|m| am_domain::routing::display(m, &facts))
+            .unwrap_or_default();
         let Some(model) = route.model.as_ref().map(|m| ModelRef {
             account: m.account.clone(),
             model: m.model.clone(),
@@ -550,9 +628,6 @@ pub(crate) async fn plan_of(
         if matches!(providers, RunProviders::Wired(_)) && noted.insert(seat_id.to_string()) {
             for words in route.notes.iter().chain(route.warnings.iter()) {
                 notes.push((seat_id.to_string(), words.clone()));
-            }
-            if let Some(words) = fallback_note(&seat.name, &route.fallback, &facts) {
-                notes.push((seat_id.to_string(), words));
             }
         }
         // Rows 20 and 23 first: this Mac's Accounts and `endpoint_of`.
@@ -588,6 +663,48 @@ pub(crate) async fn plan_of(
                 provider
             }
         };
+        // Story 3.8 (owner Q4): the seat's fallbacks, each through the seat
+        // model's plan-time checks. One that fails a check is left out with
+        // a note giving its reason (review R8: the 4.18 words only for a
+        // cloud Account), and the run still starts.
+        let mut fallbacks = Vec::new();
+        for choice in &route.fallback {
+            let link = ModelRef {
+                account: choice.account.clone(),
+                model: choice.model.clone(),
+            };
+            let shown = am_domain::routing::display(choice, &facts);
+            let planned = fallback_link(
+                snapshot,
+                accounts,
+                places,
+                seat_id,
+                &link,
+                providers,
+                &mut destinations,
+            )
+            .await;
+            match planned {
+                Ok((provider, price)) => fallbacks.push(ModelLink {
+                    account: link.account,
+                    model: link.model,
+                    display: shown,
+                    provider,
+                    price,
+                }),
+                Err(why) => {
+                    if noted.insert(format!("{seat_id}\u{0}{shown}")) {
+                        notes.push((
+                            seat_id.to_string(),
+                            format!(
+                                "{}'s fallback {shown} is left out of this run: {why}",
+                                seat.name
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
         let output_schema = schema_of(snapshot, step, workflow, not_done)?;
         let hand_off = match &step.loop_back {
             Some(l) => HandOff::LoopBack {
@@ -606,8 +723,10 @@ pub(crate) async fn plan_of(
             hand_off,
             limits,
             model: model.model.clone(),
+            display,
             max_output_tokens: step.max_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
             provider,
+            fallbacks,
             prompt: prompt_of(snapshot, seat),
             output_schema,
             grants: seat.grants.clone(),
@@ -644,6 +763,7 @@ pub(crate) async fn plan_of(
             money,
             accounts_sha256,
             destinations,
+            limits,
         },
         notes,
     })
@@ -670,29 +790,52 @@ pub(crate) struct Planned {
     pub(crate) notes: Vec<(String, String)>,
 }
 
-/// Owner Q1(a): a run calls only the seat's own model until epic 3 story 8
-/// wires the fallback chain into the engine.
-fn fallback_note(
-    name: &str,
-    fallback: &[am_domain::routing::ModelChoice],
-    facts: &am_domain::routing::RouteFacts,
-) -> Option<String> {
-    if fallback.is_empty() {
-        return None;
+/// Story 3.8 (owner Q4, review R8): one fallback link through the seat
+/// model's plan-time checks (this Mac's Accounts, callable before 4.18, a
+/// price, Key use when wired), or why it is left out, in words.
+#[allow(clippy::too_many_arguments)]
+async fn fallback_link(
+    snapshot: &ConfigSnapshot,
+    accounts: &PinnedAccounts,
+    places: &Places,
+    seat_id: &str,
+    link: &ModelRef,
+    providers: &RunProviders,
+    destinations: &mut std::collections::BTreeMap<String, am_store::RunDestination>,
+) -> Result<(Arc<dyn LlmProvider>, am_domain::money::CallPrice), String> {
+    // The checks' own words, without a run's "not done" tail.
+    let words = |why: String| why.trim_end_matches([' ', '.']).to_string();
+    let place = crate::prices::locality(&accounts.loaded, seat_id, link, "").map_err(words)?;
+    if !crate::providers::callable_before_4_18(&place) {
+        return Err(
+            "`agentic run` calls no cloud Account until epic 4 story 18 (\"Outside edits and startup that widen wait for the two-step confirmation\") ships, so it is never called and no key is read; the seat's other models are used".into(),
+        );
     }
-    let shown: Vec<String> = fallback
-        .iter()
-        .map(|c| am_domain::routing::display(c, facts))
-        .collect();
-    let (noun, verb) = if shown.len() == 1 {
-        ("fallback", "is")
-    } else {
-        ("fallbacks", "are")
+    let price = crate::prices::price_at(snapshot, &place, seat_id, link, "").map_err(words)?;
+    let provider: Arc<dyn LlmProvider> = match providers {
+        RunProviders::Fixed(providers) => Arc::new(Deferred {
+            providers: providers.clone(),
+            model: link.clone(),
+            got: std::sync::OnceLock::new(),
+        }),
+        RunProviders::Wired(client) => {
+            let (provider, destination) = crate::providers::wired_step(
+                client,
+                places,
+                seat_id,
+                link,
+                &place,
+                accounts.sha256.as_deref(),
+                snapshot.capabilities(),
+                "",
+            )
+            .await
+            .map_err(words)?;
+            destinations.insert(destination.account_id.clone(), destination);
+            provider
+        }
     };
-    Some(format!(
-        "{name}'s {noun} ({}) {verb} not used by `agentic run` until epic 3 story 8; only its own model is called",
-        shown.join(", ")
-    ))
+    Ok((provider, price))
 }
 
 /// The table `step` declares (story 3.6, AD-21): its id, its owning team and
@@ -797,6 +940,115 @@ impl From<String> for Stop {
     }
 }
 
+/// What `run` started: the run (or the queued run, with the run it waits
+/// behind), and the queued runs started after it ended (story 3.8).
+struct Started {
+    outcome: RunOutcome,
+    behind: Option<String>,
+    after: Vec<Result<RunOutcome, String>>,
+}
+
+/// What a queued run that could not start keeps.
+const QUEUED_KEPT: &str = "The queued run was not started and stays queued";
+
+/// Story 3.8 (AD-19, owner Q6): once a run of `workflow` has ended, the
+/// oldest queued run of the workflow starts, on a plan built from the
+/// config as it is now (its snapshot is pinned then, and its caps are the
+/// plan's), and so on while each ends. Each outcome, or why the next one
+/// did not start (it stays queued).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn start_queued_after(
+    store: &am_store::Store,
+    places: &Places,
+    root: &Path,
+    project: &Path,
+    factory: &ProvidersFactory,
+    clock: &Arc<dyn Clock>,
+    limits: &Arc<ExecLimits>,
+    workflow: &str,
+    cancel: &CancellationToken,
+    out: &mut dyn Write,
+) -> Vec<Result<RunOutcome, String>> {
+    let mut started = Vec::new();
+    while !cancel.is_cancelled() {
+        let next = next_queued(
+            store, places, root, project, factory, clock, limits, workflow, cancel, out,
+        )
+        .await;
+        match next {
+            Ok(Some(outcome)) => {
+                let go_on = ended(&outcome.status);
+                started.push(Ok(outcome));
+                if !go_on {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(why) => {
+                started.push(Err(why));
+                break;
+            }
+        }
+    }
+    started
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn next_queued(
+    store: &am_store::Store,
+    places: &Places,
+    root: &Path,
+    project: &Path,
+    factory: &ProvidersFactory,
+    clock: &Arc<dyn Clock>,
+    limits: &Arc<ExecLimits>,
+    workflow: &str,
+    cancel: &CancellationToken,
+    out: &mut dyn Write,
+) -> Result<Option<RunOutcome>, String> {
+    let reader = store.reader().map_err(|e| e.to_string())?;
+    if reader
+        .queued_runs(workflow)
+        .map_err(|e| e.to_string())?
+        .is_empty()
+        || reader
+            .active_run(workflow)
+            .map_err(|e| e.to_string())?
+            .is_some()
+    {
+        return Ok(None);
+    }
+    drop(reader);
+    // The queued run re-checks the config when it starts (owner Q6).
+    no_outside_change(root, store, QUEUED_KEPT)?;
+    let snapshot = snapshot_of(places, root, project, QUEUED_KEPT)?;
+    no_pinned_owner_child(&snapshot)?;
+    let accounts = PinnedAccounts::read(places);
+    let wiring = RunWiring {
+        places: places.clone(),
+        root: root.to_path_buf(),
+        writer: store.writer(),
+    };
+    let providers = factory(&wiring).map_err(|e| format!("{e}. {QUEUED_KEPT}"))?;
+    let Planned { plan, notes } = plan_of(
+        &snapshot,
+        &accounts,
+        places,
+        workflow,
+        &providers,
+        clock.clone(),
+        limits.clone(),
+        QUEUED_KEPT,
+    )
+    .await?;
+    for (seat, words) in &notes {
+        let _ = writeln!(out, "agentic: seat {seat}: {words}");
+    }
+    start_queued(store, &plan, cancel.clone())
+        .await
+        .map_err(|e| format!("the queued run of `{workflow}` did not start: {e}"))
+}
+
 /// Checks 2 to 9, then the run. The open project (its marker, then the
 /// store's lock) is dropped when this returns.
 async fn start(
@@ -804,7 +1056,7 @@ async fn start(
     project: &Path,
     ctx: &RunContext,
     out: &mut dyn Write,
-) -> Result<RunOutcome, Stop> {
+) -> Result<Started, Stop> {
     if !ctx.terminal.interactive() {
         return Err(Stop::Refused(format!(
             "`agentic run` runs only in an interactive terminal: stdin and stdout must both be a terminal, not a pipe, a file or another program, because starting a run is your decision and only you make it. {NOT_STARTED} and the project was not opened; run the command yourself in a terminal"
@@ -855,13 +1107,14 @@ async fn start(
         workflow,
         &providers,
         ctx.clock.clone(),
+        ctx.limits.clone(),
         NOT_STARTED,
     )
     .await?;
     for (seat, words) in &notes {
         let _ = writeln!(out, "agentic: seat {seat}: {words}");
     }
-    run_plan(
+    let outcome = run_plan(
         &opened.store,
         owner(),
         ORIGIN_MANUAL,
@@ -869,48 +1122,71 @@ async fn start(
         CancellationToken::new(),
     )
     .await
-    .map_err(Stop::Engine)
+    .map_err(Stop::Engine)?;
+    // Story 3.8 (owner Q6): a queued run names the run it waits behind:
+    // the active run, or (review R1) the oldest run queued before it.
+    let behind = if outcome.status == QUEUED {
+        opened.store.reader().ok().and_then(|r| {
+            r.active_run(workflow)
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    r.queued_runs(workflow)
+                        .ok()?
+                        .into_iter()
+                        .find(|q| q.id != outcome.run_id)
+                })
+                .map(|r| r.id)
+        })
+    } else {
+        None
+    };
+    // A run that ended, or (review R1) a start queued with no active run
+    // ahead of it, lets the oldest queued run start.
+    let after = if ended(&outcome.status) || outcome.status == QUEUED {
+        start_queued_after(
+            &opened.store,
+            &ctx.places,
+            &root,
+            project,
+            &ctx.providers,
+            &ctx.clock,
+            &ctx.limits,
+            workflow,
+            &CancellationToken::new(),
+            out,
+        )
+        .await
+    } else {
+        Vec::new()
+    };
+    Ok(Started {
+        outcome,
+        behind,
+        after,
+    })
 }
 
 /// Prints how the command ended and gives its exit code: `run <id>
 /// <status>` on `out` for every run that was created (also one the store
 /// stopped), the reason or refusal on `err`.
-fn report(done: Result<RunOutcome, Stop>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+fn report(done: Result<Started, Stop>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     match done {
-        Ok(outcome) => {
-            let _ = writeln!(out, "run {} {}", outcome.run_id, outcome.status);
-            if outcome.status == WAITING {
-                // Waiting is not failing (Decision 4): the run row stays
-                // `running`, and only a person resolves the item.
-                if let Some(item) = &outcome.item {
-                    let _ = writeln!(out, "Review item {item} waits for you in the Inbox");
-                    // Story 3.4: where the owner decides it today.
-                    let _ = writeln!(
-                        out,
-                        "Decide it on this terminal with `agentic gate {item}` (add `--project <folder>` outside the project's folder)"
-                    );
+        Ok(started) => {
+            let code = report_outcome(&started.outcome, started.behind.as_deref(), out, err);
+            // Story 3.8: the queued runs started once it ended; the command's
+            // code is the first run's.
+            for next in started.after {
+                match next {
+                    Ok(outcome) => {
+                        report_outcome(&outcome, None, out, err);
+                    }
+                    Err(why) => {
+                        let _ = writeln!(err, "agentic: {why}");
+                    }
                 }
-                return EXIT_OK;
             }
-            if let Some(reason) = &outcome.reason {
-                let _ = writeln!(
-                    err,
-                    "agentic: run {} {}: {reason}",
-                    outcome.run_id, outcome.status
-                );
-            }
-            if let Some(item) = &outcome.item {
-                let _ = writeln!(
-                    err,
-                    "agentic: run {}: Failure item {item} is in the Inbox",
-                    outcome.run_id
-                );
-            }
-            if outcome.status == "succeeded" {
-                EXIT_OK
-            } else {
-                EXIT_ERRORS
-            }
+            code
         }
         Err(Stop::Engine(RunError::Stopped {
             run_id,
@@ -941,6 +1217,62 @@ fn report(done: Result<RunOutcome, Stop>, out: &mut dyn Write, err: &mut dyn Wri
             let _ = writeln!(err, "agentic: {words}");
             EXIT_ERRORS
         }
+    }
+}
+
+/// One run's lines: `run <id> <status>` (or `run <id> queued behind run
+/// <id>`), and what it waits on or why it failed; its exit code.
+fn report_outcome(
+    outcome: &RunOutcome,
+    behind: Option<&str>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    if outcome.status == QUEUED {
+        let _ = writeln!(
+            out,
+            "run {} queued behind run {}",
+            outcome.run_id,
+            behind.unwrap_or("-")
+        );
+        let _ = writeln!(
+            out,
+            "It starts when that run ends; `agentic stop` cancels it while it waits"
+        );
+        return EXIT_OK;
+    }
+    let _ = writeln!(out, "run {} {}", outcome.run_id, outcome.status);
+    if outcome.status == WAITING {
+        // Waiting is not failing (Decision 4): the run row stays
+        // `running`, and only a person resolves the item.
+        if let Some(item) = &outcome.item {
+            let _ = writeln!(out, "Review item {item} waits for you in the Inbox");
+            // Story 3.4: where the owner decides it today.
+            let _ = writeln!(
+                out,
+                "Decide it on this terminal with `agentic gate {item}` (add `--project <folder>` outside the project's folder)"
+            );
+        }
+        return EXIT_OK;
+    }
+    if let Some(reason) = &outcome.reason {
+        let _ = writeln!(
+            err,
+            "agentic: run {} {}: {reason}",
+            outcome.run_id, outcome.status
+        );
+    }
+    if let Some(item) = &outcome.item {
+        let _ = writeln!(
+            err,
+            "agentic: run {}: Failure item {item} is in the Inbox",
+            outcome.run_id
+        );
+    }
+    if outcome.status == "succeeded" {
+        EXIT_OK
+    } else {
+        EXIT_ERRORS
     }
 }
 
@@ -1014,16 +1346,20 @@ fn ended(status: &str) -> bool {
     matches!(status, "succeeded" | "failed" | "cancelled")
 }
 
-fn run_line(run: &RunRow) -> String {
+fn run_line(run: &RunRow, behind: Option<&str>) -> String {
     let snapshot = match &run.config_hash {
         Some(hash) => hash.chars().take(12).collect::<String>(),
         None => "-".into(),
     };
+    // Story 3.8: a queued run names the run it waits behind.
+    let status = match (run.status.as_str(), behind) {
+        (QUEUED, Some(active)) => format!("queued behind run {active}"),
+        _ => run.status.clone(),
+    };
     format!(
-        "{}  {}  {}  snapshot {snapshot}  {}",
+        "{}  {}  {status}  snapshot {snapshot}  {}",
         run.id,
         run.workflow,
-        run.status,
         duration(
             Some(&run.created_at),
             run.finished_at.as_deref(),
@@ -1083,8 +1419,8 @@ fn ready_to_continue(run: &RunRow, steps: &[StepRow], items: &[InboxItemRow]) ->
             .any(|i| i.kind == am_domain::InboxKind::Review && i.status == "resolved")
 }
 
-/// A run, its step attempts and its Inbox items.
-type RunLines = (RunRow, Vec<StepRow>, Vec<InboxItemRow>);
+/// A run, its step attempts, its Inbox items and (story 3.8) its calls.
+type RunLines = (RunRow, Vec<StepRow>, Vec<InboxItemRow>, Vec<CallRow>);
 
 /// The runs of the project at `project`, newest first, each with its steps
 /// and its Inbox items, and (story 3.7) every model call's spend.
@@ -1115,7 +1451,8 @@ fn read_runs(
     for run in reader.runs().map_err(|e| e.to_string())? {
         let steps = reader.steps(&run.id).map_err(|e| e.to_string())?;
         let items = reader.inbox_items(&run.id).map_err(|e| e.to_string())?;
-        all.push((run, steps, items));
+        let calls = reader.calls_for_run(&run.id).map_err(|e| e.to_string())?;
+        all.push((run, steps, items, calls));
     }
     let spend = reader.spend().map_err(|e| e.to_string())?;
     Ok((all, spend))
@@ -1167,11 +1504,23 @@ fn status_redacted(
         let _ = writeln!(out, "agentic: no runs in {} yet", project.display());
         return EXIT_OK;
     }
-    for (run, steps, items) in &runs {
+    for (run, steps, items, calls) in &runs {
+        // Story 3.8: the workflow's active run a queued one waits behind.
+        let behind = (run.status == QUEUED)
+            .then(|| {
+                runs.iter()
+                    .map(|(r, ..)| r)
+                    .filter(|r| {
+                        r.workflow == run.workflow && r.status != QUEUED && !ended(&r.status)
+                    })
+                    .min_by(|a, b| a.created_at.cmp(&b.created_at))
+                    .map(|r| r.id.as_str())
+            })
+            .flatten();
         let _ = writeln!(
             out,
             "{}{}",
-            run_line(run),
+            run_line(run, behind),
             crate::spend::run_suffix(spend.iter().filter(|s| s.run_id == run.id))
         );
         for step in steps {
@@ -1181,6 +1530,14 @@ fn status_redacted(
                 step_line(step),
                 crate::spend::attempt_suffix(spend.iter().filter(|s| s.step_run_id == step.id))
             );
+            // Story 3.8: each left try's run-log line, under its attempt.
+            for words in calls
+                .iter()
+                .filter(|c| c.step_run_id == step.id)
+                .filter_map(|c| c.left_words.as_deref())
+            {
+                let _ = writeln!(out, "      {words}");
+            }
         }
         for item in items {
             let _ = writeln!(out, "{}", item_line(item));
@@ -1196,6 +1553,80 @@ fn status_redacted(
         let _ = writeln!(out, "{line}");
     }
     EXIT_OK
+}
+
+const STOP_USAGE: &str =
+    "usage: agentic stop [--project <folder>]  (--project defaults to the current folder)";
+
+/// `agentic stop [--project <folder>]` (story 3.8, owner Q6; AD-20's
+/// store side for a queued run): every queued run of the project is
+/// cancelled (`run <id> cancelled`), so it never starts; a run that waits
+/// on a person stays as it is. With nothing queued it says so. Opens the
+/// project as `agentic run` does (its lock), as `Actor::Human`. Returns 0,
+/// 1 when the project cannot be opened or the store refuses, 2 for bad
+/// usage.
+pub fn stop(args: &[String], ctx: StopContext, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let mut out = crate::logging::Redacting::new(out);
+    let mut err = crate::logging::Redacting::new(err);
+    let project = match parse(args) {
+        Ok((positional, project)) if positional.is_empty() => project,
+        Ok(_) => return usage(&mut err, STOP_USAGE, "stop takes no argument but --project"),
+        Err(why) => return usage(&mut err, STOP_USAGE, &why),
+    };
+    let req = OpenRequest {
+        root: project.clone(),
+        confirm_move: false,
+        take_over: false,
+    };
+    let opened = match crate::runtime::open_project(
+        &ctx.places,
+        ctx.identity.as_ref(),
+        &req,
+        &mut NoQuestion,
+    ) {
+        Ok(opened) => opened,
+        Err(e) => {
+            let _ = writeln!(
+                err,
+                "agentic: cannot open the project {}: {e}; nothing was stopped",
+                project.display()
+            );
+            return EXIT_ERRORS;
+        }
+    };
+    let queued: Vec<RunRow> = match opened.store.reader().and_then(|r| r.runs()) {
+        Ok(runs) => runs.into_iter().filter(|r| r.status == QUEUED).collect(),
+        Err(e) => {
+            let _ = writeln!(err, "agentic: cannot read the project's runs: {e}");
+            return EXIT_ERRORS;
+        }
+    };
+    if queued.is_empty() {
+        let _ = writeln!(
+            out,
+            "agentic: nothing to stop in {}: no run is queued; a run that waits on a person stays as it is (decide it with `agentic gate`)",
+            project.display()
+        );
+        return EXIT_OK;
+    }
+    let mut code = EXIT_OK;
+    for run in queued.iter().rev() {
+        match opened.store.writer().exec(
+            owner(),
+            am_store::WriteCommand::CancelQueuedRun {
+                run_id: run.id.clone(),
+            },
+        ) {
+            Ok(()) => {
+                let _ = writeln!(out, "run {} cancelled", run.id);
+            }
+            Err(e) => {
+                let _ = writeln!(err, "agentic: run {} was not cancelled: {e}", run.id);
+                code = EXIT_ERRORS;
+            }
+        }
+    }
+    code
 }
 
 #[cfg(test)]
@@ -1335,6 +1766,7 @@ mod tests {
             "hello",
             &RunProviders::Fixed(providers),
             clock.clone(),
+            ExecLimits::new(),
             NOT_STARTED,
         )
         .await

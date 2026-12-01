@@ -104,6 +104,8 @@ pub fn step(key: &str, provider: Arc<dyn LlmProvider>) -> StepPlan {
         // Story 3.7: a seat on this Mac, so every call is 0 (Conventions,
         // Money); the cost tests price their own steps.
         price: Some(CallPrice::local()),
+        display: String::new(),
+        fallbacks: vec![],
     }
 }
 
@@ -195,6 +197,7 @@ pub fn plan(steps: Vec<StepPlan>) -> RunPlan {
         money: money(),
         accounts_sha256: None,
         destinations: Vec::new(),
+        limits: am_engine::limits::ExecLimits::new(),
     }
 }
 
@@ -617,6 +620,7 @@ impl Cli {
             terminal: Box::new(FakeTerminal::new()),
             providers: am_app::cli::fixed(providers),
             clock: am_testkit::FakeClock::at(CLOCK),
+            limits: am_engine::limits::ExecLimits::new(),
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = am_app::cli::run(&argv, ctx, &mut out, &mut err).await;

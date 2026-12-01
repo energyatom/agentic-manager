@@ -174,7 +174,9 @@ async fn error_bodies(status: u16, body: &str) -> Vec<(&'static str, String)> {
         .await
         .expect("the call ends within 10 s");
         match outcome {
-            Err(ProviderError::Http { status: got, body }) => {
+            Err(ProviderError::Http {
+                status: got, body, ..
+            }) => {
                 assert_eq!(got, status, "{which}");
                 kept.push((which, body));
             }

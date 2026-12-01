@@ -366,6 +366,12 @@ impl Rig {
 
     /// A run with `steps` queued in the open project; returns its id.
     pub fn create_run(&self, steps: &[&str]) -> String {
+        self.create_run_of("wf-test", steps)
+    }
+
+    /// [`Rig::create_run`] of `workflow` (story 3.8, owner Q6: a workflow
+    /// has one active run, so a second running run is another workflow's).
+    pub fn create_run_of(&self, workflow: &str, steps: &[&str]) -> String {
         let id = am_store::new_id();
         self.store
             .as_ref()
@@ -375,7 +381,7 @@ impl Rig {
                 system(),
                 WriteCommand::CreateRun {
                     run_id: id.clone(),
-                    workflow: "wf-test".into(),
+                    workflow: workflow.into(),
                     origin: "manual".into(),
                     steps: steps.iter().map(|s| s.to_string()).collect(),
                     config_hash: None,

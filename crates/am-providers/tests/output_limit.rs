@@ -279,7 +279,7 @@ async fn a_second_400_is_returned_with_no_third_request() {
 
     assert_eq!(egress.requests().len(), 2, "no third request");
     match err {
-        ProviderError::Http { status, body } => {
+        ProviderError::Http { status, body, .. } => {
             assert_eq!(status, 400);
             assert!(body.contains("SECOND"), "the second error: {body}");
         }

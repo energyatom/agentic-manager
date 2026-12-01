@@ -131,6 +131,7 @@ pub async fn drive_run(
                 system("resume"),
                 WriteCommand::MarkLost {
                     call_id: c.id.clone(),
+                    left: None,
                 },
             )?;
         }
@@ -207,6 +208,10 @@ pub async fn drive_run(
                 taint,
                 purpose: CallPurpose::Turn,
                 prompt: Vec::new(),
+                account: provider.account_id(),
+                model: wf.model.clone(),
+                turn: call_seq,
+                try_kind: am_store::TryKind::First,
             },
         )?;
         let outcome = provider

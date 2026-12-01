@@ -405,9 +405,15 @@ fn copy_error(e: &ProviderError) -> ProviderError {
             message: message.clone(),
         },
         ProviderError::Egress(m) => ProviderError::Egress(m.clone()),
-        ProviderError::Http { status, body } => ProviderError::Http {
+        ProviderError::Network(m) => ProviderError::Network(m.clone()),
+        ProviderError::Http {
+            status,
+            body,
+            retry_after_ms,
+        } => ProviderError::Http {
             status: *status,
             body: body.clone(),
+            retry_after_ms: *retry_after_ms,
         },
         ProviderError::Protocol(m) => ProviderError::Protocol(m.clone()),
     }

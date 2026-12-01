@@ -123,6 +123,10 @@ fn rig() -> Rig {
             taint: Taint::Clean,
             purpose: am_store::CallPurpose::Turn,
             prompt: vec![],
+            account: "test-account".into(),
+            model: "test-model".into(),
+            turn: 1,
+            try_kind: am_store::TryKind::First,
         },
     )
     .unwrap();
@@ -240,6 +244,10 @@ impl Rig {
                 taint: Taint::Clean,
                 purpose: am_store::CallPurpose::Turn,
                 prompt: vec![],
+                account: "test-account".into(),
+                model: "test-model".into(),
+                turn: 1,
+                try_kind: am_store::TryKind::First,
             },
         )
         .unwrap();
@@ -529,6 +537,10 @@ fn nothing_leaves_waiting_human() {
             taint: Taint::Clean,
             purpose: am_store::CallPurpose::Turn,
             prompt: vec![],
+            account: "test-account".into(),
+            model: "test-model".into(),
+            turn: 1,
+            try_kind: am_store::TryKind::First,
         },
     )
     .unwrap();
@@ -922,6 +934,10 @@ fn a_loop_back_never_crosses_a_waiting_step() {
             taint: Taint::Clean,
             purpose: am_store::CallPurpose::Turn,
             prompt: vec![],
+            account: "test-account".into(),
+            model: "test-model".into(),
+            turn: 1,
+            try_kind: am_store::TryKind::First,
         },
     )
     .unwrap();
@@ -988,6 +1004,10 @@ fn the_reservation_audit_carries_the_taint() {
                 taint: sent,
                 purpose: am_store::CallPurpose::Turn,
                 prompt: vec![],
+                account: "test-account".into(),
+                model: "test-model".into(),
+                turn: seq,
+                try_kind: am_store::TryKind::First,
             },
         )
         .unwrap();
@@ -1061,6 +1081,10 @@ fn a_failure_never_finishes_a_run_while_another_step_waits() {
                 taint: Taint::Clean,
                 purpose: am_store::CallPurpose::Turn,
                 prompt: vec![],
+                account: "test-account".into(),
+                model: "test-model".into(),
+                turn: 1,
+                try_kind: am_store::TryKind::First,
             },
         )
         .unwrap();

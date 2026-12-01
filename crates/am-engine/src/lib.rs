@@ -12,12 +12,16 @@
 //! crate's own read site of a row's content: the rows a step reads at its
 //! start, as fenced untrusted data (AD-10, AD-43). Story 7 adds [`count`],
 //! the prompt-token count a call's reservation is priced from (AD-9).
+//! Story 8 adds [`limits`], the per-process registry of Account limiters
+//! and breakers, and drives each turn through the seat's fallback chain
+//! with retries (AD-19).
 #![forbid(unsafe_code)]
 
 pub mod cancel;
 pub mod count;
 pub mod gate;
 pub mod journal;
+pub mod limits;
 mod parts;
 pub mod prompt;
 pub(crate) mod row_inputs;

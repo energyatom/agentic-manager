@@ -94,10 +94,30 @@
 //! step takes no output schema, no loop-back and is no gate (refused before
 //! any row).
 //!
-//! A provider error, a reply cut off at its output limit or a cancelled
-//! call fails the step and the run with the reason in words and no item
-//! (story 3.8 adds Failure items for those); the failed turn's text is not
-//! stored, and later steps stay queued.
+//! A reply cut off at its output limit or a cancelled call fails the step
+//! and the run with the reason in words and no item; the failed turn's text
+//! is not stored, and later steps stay queued.
+//!
+//! **Retries, rate limits and the fallback chain (story 3.8; AD-8, AD-9,
+//! AD-19, AD-20, AD-25; owner Q1 to Q7).** Each turn goes through the
+//! seat's links (its model, then [`StepPlan::fallbacks`]). Before each try
+//! the engine checks the wall clock and the link's file parts, waits on its
+//! Account's limiter ([`crate::limits`], one registry per process, no money
+//! held while it waits) and breaker (an open one skips the link with no
+//! row), then reserves the try at the link's price (DR-179). A transient
+//! error retries on the link with full-jitter backoff, at most three tries
+//! per link per turn, honouring `Retry-After` up to 60 s; an error, a
+//! per-call timeout (180 s, or less when the wall clock has less left) or a
+//! refusal switches to the next link, written as the left try's run-log
+//! line (`left_words`) and one `model.fallback_used` entry. A cancel or the
+//! wall clock never retries or switches, and no switch is made while the
+//! request holds a file part (Q5). When no link is left the step fails with
+//! one Failure item in the engine's words, never a response body (DR-110,
+//! DR-131). A switch holds for the rest of the attempt; a new attempt starts
+//! at link 0. The iteration cap counts turns, so retries and switches never
+//! use one up. A start while the workflow has an active run is queued
+//! (`queued`, no steps and no snapshot); [`start_queued`] starts it later on
+//! a plan built from the config as it is then.
 //!
 //! Story 3.7 (AD-8, AD-9, AD-16; owner Q1, Q2, Q11, Q14, Q15): each call
 //! is reserved before it is made, from its request's counted prompt tokens
@@ -112,8 +132,7 @@
 //! row. After a store error, the cleanup marks the open call lost, once, so
 //! no reservation stays open. No cap is checked (epic 4).
 //!
-//! Not here: full labelled prompt assembly (story 5), retries and fallback
-//! (story 8), resume (story 9). The spike's resumable driver stays in
+//! Not here: resume (story 9). The spike's resumable driver stays in
 //! [`crate::journal`].
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -128,13 +147,14 @@ use am_domain::{
     StreamEvent, Taint, ToolCall, ToolRunner, TrustedInput, UntrustedData,
 };
 use am_store::{
-    AttemptWrites, CallPurpose, CallSettlement, NewInboxItem, NewPromptPart, PromptKind,
-    PromptSlot, Reader, StepInput, StepRow, Store, StoreError, WriteCommand, markdown_refusal,
-    new_id,
+    AttemptWrites, CallPurpose, CallSettlement, Left, LeftReason, NewInboxItem, NewPromptPart,
+    PromptKind, PromptSlot, Reader, StepInput, StepRow, Store, StoreError, TryKind, WriteCommand,
+    markdown_refusal, new_id,
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::TokenSignal;
+use crate::limits::{Answer, ExecLimits};
 use crate::prompt::{self, Slots, StepPrompt};
 use crate::row_inputs;
 use crate::row_writer::StoreRowWriter;
@@ -144,6 +164,17 @@ use crate::toolgate::{CallPlace, GateError, GateOutput, StepTools, TABLE_WRITE, 
 /// How long a call cancelled at its wall-clock cap may take to stop before
 /// it is settled at its reservation anyway.
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
+
+/// Story 3.8 (DR-077): the per-call limit, or less when the step's wall
+/// clock has less left.
+const PER_CALL_LIMIT: Duration = Duration::from_secs(180);
+
+/// Story 3.8 (owner Q2): the most tries on one link in one turn.
+const MAX_TRIES: u32 = 3;
+
+/// The audit action of a switch to the next link (story 2.6's entry, now
+/// the engine's).
+pub const FALLBACK_USED: &str = "model.fallback_used";
 
 /// How a step hands its work on (AD-36).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,9 +237,16 @@ pub struct StepPlan {
     pub limits: Limits,
     /// The model id on `provider`'s Account.
     pub model: String,
+    /// Story 3.8: the model as people read it (`LM Studio › gpt-oss-20b`),
+    /// in run-log lines and Failure items; the model id when empty.
+    pub display: String,
     pub max_output_tokens: u32,
     /// A gate step's provider is never called.
     pub provider: Arc<dyn LlmProvider>,
+    /// Story 3.8 (AD-19; owner Q1, Q4): the seat's fallbacks, in order,
+    /// after its own model (link 0: `model`, `provider`, `price`). Each
+    /// passed the seat model's plan-time checks.
+    pub fallbacks: Vec<ModelLink>,
     /// Story 3.5 (AD-27): the seat's goal, backstory, skills, notes, file
     /// names and links, as typed slots; `system` and `instruction` above
     /// are slots 1 and 10. A gate assembles nothing.
@@ -242,6 +280,18 @@ pub struct StepPlan {
     /// which makes no call; any other step without one is refused before
     /// any row.
     pub price: Option<CallPrice>,
+}
+
+/// Story 3.8 (AD-19; owner Q1): one Account › Model link of a seat's
+/// chain, priced from the pinned snapshot like the seat's own model.
+#[derive(Clone)]
+pub struct ModelLink {
+    pub account: String,
+    pub model: String,
+    /// As people read it, for run-log lines and Failure items.
+    pub display: String,
+    pub provider: Arc<dyn LlmProvider>,
+    pub price: CallPrice,
 }
 
 /// Story 3.7 (AD-9, AD-16; owner Q6, Q11): the run's money, from its
@@ -280,6 +330,9 @@ pub struct RunPlan {
     pub accounts_sha256: Option<String>,
     /// Each Account the run may call, journaled when the run is created.
     pub destinations: Vec<am_store::RunDestination>,
+    /// Story 3.8 (AD-19): the process's one registry of limiters and
+    /// breakers, shared by every run.
+    pub limits: Arc<ExecLimits>,
 }
 
 /// How a run ended, or where it waits. A failed run is an outcome, not an
@@ -288,7 +341,8 @@ pub struct RunPlan {
 pub struct RunOutcome {
     pub run_id: String,
     /// `succeeded`, `failed` or `waiting_human` (the run row stays
-    /// `running` while a step waits).
+    /// `running` while a step waits); since story 3.8 `queued`, a manual
+    /// start behind the workflow's active run.
     pub status: String,
     /// Why the run failed, in words; `None` when it succeeded or waits.
     pub reason: Option<String>,
@@ -378,7 +432,8 @@ fn failure_of(
 ) -> Option<String> {
     let out = match turn {
         Ok(out) => out,
-        Err(e) => return Some(format!("the model call failed: {e}")),
+        // Story 3.8 (DR-131): the engine's words, never the provider's.
+        Err(_) => return Some("the model call failed".into()),
     };
     // Story 2.6 (DR-221, Q3): a thinking model's reasoning is never the
     // answer, so a turn with no answer text and no tool call is never an
@@ -545,18 +600,46 @@ async fn run_on(
     // id that does not parse is an error, never a made-up UUID (review P13).
     let run_uuid = uuid::Uuid::parse_str(&run_id)
         .map_err(|e| StoreError::Invalid(format!("the new run id {run_id} is not a UUID: {e}")))?;
-    exec(
-        started_by,
-        WriteCommand::CreateRun {
-            run_id: run_id.clone(),
-            workflow: plan.workflow.clone(),
-            origin: origin.into(),
-            steps: plan.steps.iter().map(|s| s.key.clone()).collect(),
-            config_hash: Some(plan.config_hash.clone()),
-            accounts_sha256: plan.accounts_sha256.clone(),
-            destinations: plan.destinations.clone(),
-        },
-    )?;
+    {
+        // Story 3.8 (AD-19, owner Q6): a workflow has at most one active
+        // run; a start while one is active (running, or waiting at a gate)
+        // queues behind it. The check and the write hold the process's
+        // start lock, so two starts in this process never both run.
+        let _starting = plan.limits.start_lock();
+        // Review R1: nor ahead of a run already queued.
+        let reader = store.reader()?;
+        let busy = reader.active_run(&plan.workflow)?.is_some()
+            || !reader.queued_runs(&plan.workflow)?.is_empty();
+        drop(reader);
+        if busy {
+            exec(
+                started_by,
+                WriteCommand::QueueRun {
+                    run_id: run_id.clone(),
+                    workflow: plan.workflow.clone(),
+                    origin: origin.into(),
+                },
+            )?;
+            return Ok(RunOutcome {
+                run_id,
+                status: "queued".into(),
+                reason: None,
+                item: None,
+            });
+        }
+        exec(
+            started_by,
+            WriteCommand::CreateRun {
+                run_id: run_id.clone(),
+                workflow: plan.workflow.clone(),
+                origin: origin.into(),
+                steps: plan.steps.iter().map(|s| s.key.clone()).collect(),
+                config_hash: Some(plan.config_hash.clone()),
+                accounts_sha256: plan.accounts_sha256.clone(),
+                destinations: plan.destinations.clone(),
+            },
+        )?;
+    }
     let run = Run {
         store,
         exec,
@@ -570,23 +653,83 @@ async fn run_on(
     run.drive_to_outcome(Progress::default()).await
 }
 
+/// Story 3.8 (AD-19, owner Q6): starts the workflow's oldest queued run on
+/// `plan`, built from the config as it is now: the run pins this plan's
+/// snapshot and runs with its caps (re-checked when it starts, not when it
+/// was queued), and is driven as [`run_plan`] drives a run. `Ok(None)` when
+/// the workflow still has an active run, or nothing is queued; nothing is
+/// written then.
+pub async fn start_queued(
+    store: &Store,
+    plan: &RunPlan,
+    cancel: CancellationToken,
+) -> Result<Option<RunOutcome>, RunError> {
+    if plan.steps.is_empty() {
+        return Err(RunError::NoSteps(plan.workflow.clone()));
+    }
+    check_writes(plan)?;
+    check_prices(plan)?;
+    let schemas = compile_schemas(plan)?;
+    let writer = store.writer();
+    let exec = move |actor: Actor, cmd: WriteCommand| writer.exec(actor, cmd);
+    let run_id = {
+        let _starting = plan.limits.start_lock();
+        let reader = store.reader()?;
+        if reader.active_run(&plan.workflow)?.is_some() {
+            return Ok(None);
+        }
+        let Some(queued) = reader.queued_runs(&plan.workflow)?.into_iter().next() else {
+            return Ok(None);
+        };
+        exec(
+            engine(),
+            WriteCommand::StartQueuedRun {
+                run_id: queued.id.clone(),
+                steps: plan.steps.iter().map(|s| s.key.clone()).collect(),
+                config_hash: Some(plan.config_hash.clone()),
+                accounts_sha256: plan.accounts_sha256.clone(),
+                destinations: plan.destinations.clone(),
+            },
+        )?;
+        queued.id
+    };
+    let run_uuid = uuid::Uuid::parse_str(&run_id)
+        .map_err(|e| StoreError::Invalid(format!("the run id {run_id} is not a UUID: {e}")))?;
+    let tooling = Tooling::shipped(store, plan);
+    let run = Run {
+        store,
+        exec: &exec,
+        run_id: &run_id,
+        run_uuid,
+        plan,
+        schemas: &schemas,
+        cancel,
+        tools: &tooling,
+    };
+    run.drive_to_outcome(Progress::default()).await.map(Some)
+}
+
 /// Story 3.7 (AD-9): refuses a plan, before anything is written, whose step
 /// calls a model (any step but a gate) and has no price, or (review M6)
-/// whose step's calls cost money when the run has no rate.
+/// whose step's calls cost money when the run has no rate. Since story 3.8
+/// every fallback link is held to the same rule (DR-179).
 fn check_prices(plan: &RunPlan) -> Result<(), RunError> {
+    let unrated = |step: &StepPlan| RunError::Unrated {
+        step: step.key.clone(),
+        currency: plan.money.rate.currency.clone(),
+    };
+    let no_rate = plan.money.rate.company_micro_per_usd.is_none();
     for step in &plan.steps {
         if matches!(step.hand_off, HandOff::Gate { .. }) {
             continue;
         }
         match &step.price {
             None => return Err(RunError::Unpriced(step.key.clone())),
-            Some(price) if !price.local && plan.money.rate.company_micro_per_usd.is_none() => {
-                return Err(RunError::Unrated {
-                    step: step.key.clone(),
-                    currency: plan.money.rate.currency.clone(),
-                });
-            }
+            Some(price) if !price.local && no_rate => return Err(unrated(step)),
             Some(_) => {}
+        }
+        if no_rate && step.fallbacks.iter().any(|l| !l.price.local) {
+            return Err(unrated(step));
         }
     }
     Ok(())
@@ -1084,7 +1227,13 @@ impl Run<'_> {
             .and_then(|r| r.calls_for_step(step_run_id))
             .map(|calls| calls.into_iter().filter(|c| !c.settled));
         for call in open.into_iter().flatten() {
-            let _ = self.exec(engine(), WriteCommand::MarkLost { call_id: call.id });
+            let _ = self.exec(
+                engine(),
+                WriteCommand::MarkLost {
+                    call_id: call.id,
+                    left: None,
+                },
+            );
         }
     }
 
@@ -1499,6 +1648,11 @@ impl Run<'_> {
         let mut repaired = false;
         // Story 2.6, W1: whether a turn of this attempt asked for a tool.
         let mut after_tools = false;
+        // Story 3.8: the link the attempt's turns start on (sticky: a switch
+        // holds for the rest of the attempt; a new attempt starts at 0).
+        let mut at = 0usize;
+        // Review R6: every link left in the attempt, for its Failure item.
+        let mut trail: Vec<Trail> = Vec::new();
         loop {
             // Nothing starts once the deadline has passed (review P7).
             if tokio::time::Instant::now() >= deadline {
@@ -1512,8 +1666,8 @@ impl Run<'_> {
                     progress,
                 );
             }
-            let made = self.store.reader()?.calls_for_step(&row.id)?.len() as i64;
-            let call_id = new_id();
+            // Story 3.8: the turn's number in the attempt; its tries share it.
+            let turn_no = i64::from(self.turns_of(&row.id)?) + 1;
             let (purpose, own_parts) = match pending_repair.take() {
                 Some(parts) => (CallPurpose::Repair, parts),
                 None => (CallPurpose::Turn, Vec::new()),
@@ -1530,22 +1684,44 @@ impl Run<'_> {
                 },
                 max_output_tokens: step.max_output_tokens,
             };
-            // Story 3.7 (AD-8, AD-9): reserved from this request's counted
-            // prompt tokens, before it is sent.
-            self.exec(
-                engine(),
-                self.reservation(
+            // Story 3.8 (AD-8, AD-9, AD-19): the turn's tries, through the
+            // seat's links; each reserved (story 3.7) before it is sent.
+            let tried = self
+                .try_chain(
                     step,
                     row,
-                    &call_id,
-                    made + 1,
-                    &request,
-                    carry,
-                    purpose,
-                    own_parts,
-                )?,
-            )?;
-            let (turn, timed_out) = self.call_within(step, request, deadline).await;
+                    &mut at,
+                    &mut trail,
+                    Turn {
+                        number: turn_no,
+                        request: &request,
+                        carry,
+                        purpose,
+                        own_parts,
+                        deadline,
+                    },
+                    progress,
+                )
+                .await?;
+            let (call_id, turn, timed_out) = match tried {
+                Tried::Answer {
+                    call_id,
+                    turn,
+                    timed_out,
+                } => (call_id, turn, timed_out),
+                Tried::OutOfTime => {
+                    return self.fail_with_item(
+                        step,
+                        row,
+                        carry,
+                        None,
+                        None,
+                        Cap::WallClock(step.limits.wall_clock),
+                        progress,
+                    );
+                }
+                Tried::Ended(end) => return Ok(end),
+            };
             if timed_out {
                 let usage = turn.as_ref().ok().and_then(|out| out.usage);
                 // Story 3.5 (review R10): a final message in hand that does
@@ -1664,8 +1840,8 @@ impl Run<'_> {
                         );
                     }
                     // The repair is a model call like any other: the
-                    // iteration cap counts it.
-                    let made = self.store.reader()?.calls_for_step(&row.id)?.len() as u32;
+                    // iteration cap counts it (story 3.8: as turns).
+                    let made = self.turns_of(&row.id)?;
                     if made >= step.limits.iterations {
                         return self.fail_with_item(
                             step,
@@ -1686,6 +1862,7 @@ impl Run<'_> {
                         WriteCommand::SettleCall {
                             call_id,
                             usage: out.usage,
+                            left: None,
                         },
                     )?;
                     // The repair's parts: the invalid reply (the attempt's
@@ -1731,8 +1908,9 @@ impl Run<'_> {
                 return self.end_turn(step, row, call_id, out, carry, progress);
             }
             // The iteration cap, from the journal: a turn that asks for
-            // tools needs one more turn, which the cap may not allow.
-            let made = self.store.reader()?.calls_for_step(&row.id)?.len() as u32;
+            // tools needs one more turn, which the cap may not allow (story
+            // 3.8: turns, so retries and switches never use one up).
+            let made = self.turns_of(&row.id)?;
             if made >= step.limits.iterations {
                 return self.fail_with_item(
                     step,
@@ -1752,6 +1930,7 @@ impl Run<'_> {
                 WriteCommand::SettleCall {
                     call_id,
                     usage: out.usage,
+                    left: None,
                 },
             )?;
             let mut results = Vec::new();
@@ -1809,41 +1988,60 @@ impl Run<'_> {
             .map(|findings| (declared.id.clone(), schema::words(&findings)))
     }
 
-    /// One model call, cancelled through its own child token when the
-    /// wall-clock `deadline` passes (the run's token is untouched); `true`
-    /// when that happened. A reply ready at the deadline loses to it.
+    /// Story 3.8: how many turns the attempt `step_run_id` has made (its
+    /// calls' distinct `turn`s; a call from before 0015 is a turn of its
+    /// own), so retries and switches never use up `limits.iterations`.
+    fn turns_of(&self, step_run_id: &str) -> Result<u32, StoreError> {
+        let calls = self.store.reader()?.calls_for_step(step_run_id)?;
+        let turns: BTreeSet<(bool, i64)> = calls
+            .iter()
+            .map(|c| match c.turn {
+                Some(t) => (true, t),
+                None => (false, c.call_seq),
+            })
+            .collect();
+        Ok(turns.len() as u32)
+    }
+
+    /// One model call on `link`, cancelled through its own child token at
+    /// its per-call limit (180 s, or the wall-clock `deadline` when that is
+    /// sooner; the run's token is untouched). A reply ready at the limit
+    /// loses to it.
     async fn call_within(
         &self,
-        step: &StepPlan,
+        link: &ModelLink,
         request: ChatRequest,
         deadline: tokio::time::Instant,
-    ) -> (Result<ChatOutcome, ProviderError>, bool) {
+    ) -> Call {
         let child = self.cancel.child_token();
-        let mut call = step.provider.stream(
+        let limit = (tokio::time::Instant::now() + PER_CALL_LIMIT).min(deadline);
+        let mut call = link.provider.stream(
             request,
             TokenSignal::signal(child.clone()),
             Arc::new(NullSink),
         );
         tokio::select! {
             biased;
-            () = tokio::time::sleep_until(deadline) => {
+            () = tokio::time::sleep_until(limit) => {
                 child.cancel();
-                match tokio::time::timeout(CANCEL_GRACE, call).await {
-                    Ok(turn) => (turn, true),
+                let turn = match tokio::time::timeout(CANCEL_GRACE, call).await {
+                    Ok(turn) => turn,
                     // A call that does not stop settles at its reservation.
-                    Err(_) => (
-                        Ok(ChatOutcome {
-                            text: String::new(),
-                            tool_calls: vec![],
-                            usage: None,
-                            stop: StopReason::Cancelled,
-                            reasoning_chars: 0,
-                        }),
-                        true,
-                    ),
+                    Err(_) => Ok(ChatOutcome {
+                        text: String::new(),
+                        tool_calls: vec![],
+                        usage: None,
+                        stop: StopReason::Cancelled,
+                        reasoning_chars: 0,
+                    }),
+                };
+                if limit >= deadline {
+                    Call::WallClock(turn)
+                } else {
+                    Call::TimedOut(turn.ok().and_then(|out| out.usage))
                 }
             }
-            turn = &mut call => (turn, false),
+            turn = &mut call => Call::Done(turn),
         }
     }
 
@@ -2008,8 +2206,10 @@ impl Run<'_> {
 
     /// Story 3.7 (AD-9; owner Q1, Q2, Q11, Q15): the command that reserves
     /// the call `call_id` of `request`: the request's counted prompt tokens,
-    /// its `max_output_tokens`, the step's price and the run's rate, the
-    /// week the run's clock is in (company time) and the seat's team.
+    /// its `max_output_tokens`, the serving link's price (story 3.8,
+    /// DR-179) and the run's rate, the week the run's clock is in (company
+    /// time) and the seat's team; and the try's Account, model, turn and
+    /// kind.
     #[allow(clippy::too_many_arguments)]
     fn reservation(
         &self,
@@ -2018,16 +2218,11 @@ impl Run<'_> {
         call_id: &str,
         call_seq: i64,
         request: &ChatRequest,
-        carry: Taint,
-        purpose: CallPurpose,
-        prompt: Vec<NewPromptPart>,
+        turn: &Turn<'_>,
+        link: &ModelLink,
+        try_kind: TryKind,
     ) -> Result<WriteCommand, StoreError> {
-        let price = step.price.clone().ok_or_else(|| {
-            StoreError::Invalid(format!(
-                "step `{}` calls a model and has no price; nothing was reserved",
-                step.key
-            ))
-        })?;
+        let price = link.price.clone();
         let money = &self.plan.money;
         let week =
             am_domain::week::budget_week(self.plan.clock.now(), &money.timezone, money.week_start);
@@ -2041,10 +2236,445 @@ impl Run<'_> {
             max_output_tokens: request.max_output_tokens,
             week: week.key(),
             team: step.seat_team.clone(),
-            taint: carry,
-            purpose,
-            prompt,
+            taint: turn.carry,
+            purpose: turn.purpose,
+            prompt: turn.own_parts.clone(),
+            account: link.account.clone(),
+            model: link.model.clone(),
+            turn: turn.number,
+            try_kind,
         })
+    }
+
+    /// Story 3.8 (AD-8, AD-9, AD-19, AD-20; owner Q1 to Q5): one turn's
+    /// tries through the step's links, from link `*at`. Before each try:
+    /// the wall clock, the link's file check (nothing reserved on a
+    /// refusal, and no switch), its Account's limiter (raced against the
+    /// deadline and Stop; no money held while it waits) and breaker (a
+    /// skipped link has no row), then the reservation at the link's price.
+    /// A transient error retries on the link with jittered backoff (at most
+    /// three tries; `Retry-After` honoured and pausing the Account); an
+    /// error, a per-call timeout, a refusal or an open breaker switches to
+    /// the next link, written as the left try's run-log line and one
+    /// `model.fallback_used` entry. A cancel or the wall clock never
+    /// retries or switches. When no link is left the step fails with one
+    /// Failure item in the engine's words (DR-110, DR-131).
+    #[allow(clippy::too_many_arguments)]
+    async fn try_chain(
+        &self,
+        step: &StepPlan,
+        row: &StepRow,
+        at: &mut usize,
+        trail: &mut Vec<Trail>,
+        turn: Turn<'_>,
+        progress: &mut Progress,
+    ) -> Result<Tried, StoreError> {
+        let links = links_of(step)?;
+        let limits = &self.plan.limits;
+        let deadline = turn.deadline;
+        let has_file = !turn.request.file_parts().is_empty();
+        // Review R2 (Q5, DR-231 across turns): a request that holds a file
+        // part never goes to a fallback, even one an earlier turn reached.
+        if has_file {
+            *at = 0;
+        }
+        let mut chain = Chain {
+            links: &links,
+            has_file,
+            file_blocked: false,
+            trail,
+        };
+        let mut kind = TryKind::First;
+        let mut tries = 0u32;
+        // Review R9: a failed try whose run-log line waits until the engine
+        // knows whether its retry was sent.
+        let mut pending: Option<Pending> = None;
+        loop {
+            let link = &links[*at];
+            let local = link.price.local;
+            if tokio::time::Instant::now() >= deadline {
+                self.close_pending(&mut pending, "it was not tried again")?;
+                return Ok(Tried::OutOfTime);
+            }
+            let request = ChatRequest {
+                model: link.model.clone(),
+                ..turn.request.clone()
+            };
+            // Q5 (DR-231): a link's file check runs before its reservation;
+            // a refusal reserves nothing and never switches.
+            if link.provider.check_file_parts(&request).is_err() {
+                self.close_pending(&mut pending, "it was not tried again")?;
+                chain.trail.push(Trail {
+                    display: link.display.clone(),
+                    happened: "cannot read a file part of the request (its type is not one the model reads); nothing was sent".into(),
+                    class: Class::File,
+                });
+                let end = self.chain_failed(step, row, &turn, &chain, progress)?;
+                return Ok(Tried::Ended(end));
+            }
+            // Review R13: the breaker first, so a skipped link takes no
+            // token and no slot.
+            let Some(pass) = limits.admits(&link.account, local) else {
+                self.close_pending(&mut pending, "not tried again (too many recent failures)")?;
+                let leaving = Leaving {
+                    reason: LeftReason::Breaker,
+                    verb: "was skipped (too many recent failures)".into(),
+                    audit: "the Account was skipped: too many recent failures".into(),
+                    class: Class::Breaker,
+                };
+                match self.leave(step, row, at, &turn, &mut chain, None, leaving, progress)? {
+                    Next::Go => {
+                        kind = TryKind::Fallback;
+                        tries = 0;
+                        continue;
+                    }
+                    Next::End(end) => return Ok(Tried::Ended(end)),
+                }
+            };
+            let slot = tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => {
+                    self.close_pending(&mut pending, "the run was stopped before it was tried again")?;
+                    let end = self.fail(
+                        step,
+                        row,
+                        None,
+                        "the run was stopped before the model call was made".into(),
+                        progress,
+                    )?;
+                    return Ok(Tried::Ended(end));
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    self.close_pending(&mut pending, "it was not tried again")?;
+                    return Ok(Tried::OutOfTime);
+                }
+                slot = limits.acquire(&link.account, local) => slot,
+            };
+            // The retry is sent now: its run-log line says so (R9).
+            if let Some(p) = pending.take() {
+                self.exec(
+                    engine(),
+                    WriteCommand::LeftWords {
+                        call_id: p.call_id,
+                        words: format!("{}; {}.", p.failed, p.retry),
+                    },
+                )?;
+            }
+            let call_id = new_id();
+            let made = self.store.reader()?.calls_for_step(&row.id)?.len() as i64;
+            self.exec(
+                engine(),
+                self.reservation(step, row, &call_id, made + 1, &request, &turn, link, kind)?,
+            )?;
+            let ended = self.call_within(link, request, deadline).await;
+            drop(slot);
+            // Review R4: after a Stop nothing is classified, retried or
+            // switched; a call that answered still ends as it answered.
+            let served = matches!(&ended, Call::Done(Ok(out)) if out.stop != StopReason::Refusal);
+            if self.cancel.is_cancelled() && !served {
+                pass.record(Answer::Cancelled);
+                let usage = match &ended {
+                    Call::Done(Ok(out)) => out.usage,
+                    Call::TimedOut(usage) => *usage,
+                    Call::WallClock(Ok(out)) => out.usage,
+                    _ => None,
+                };
+                let end = self.fail(
+                    step,
+                    row,
+                    Some((call_id, usage)),
+                    "the model call was cancelled before it finished".into(),
+                    progress,
+                )?;
+                return Ok(Tried::Ended(end));
+            }
+            let (usage, leaving) = match ended {
+                Call::WallClock(answer) => {
+                    pass.record(Answer::Cancelled);
+                    return Ok(Tried::Answer {
+                        call_id,
+                        turn: answer,
+                        timed_out: true,
+                    });
+                }
+                Call::TimedOut(usage) => {
+                    pass.record(Answer::TimedOut);
+                    (
+                        usage,
+                        Leaving {
+                            reason: LeftReason::Timeout,
+                            verb: "timed out".into(),
+                            audit: format!("no answer within {}", duration_words(PER_CALL_LIMIT)),
+                            class: Class::Timeout,
+                        },
+                    )
+                }
+                Call::Done(Ok(out)) if out.stop == StopReason::Refusal => {
+                    pass.record(Answer::Answered);
+                    (
+                        out.usage,
+                        Leaving {
+                            reason: LeftReason::Refusal,
+                            verb: "refused".into(),
+                            audit: "the model refused".into(),
+                            class: Class::Refusal,
+                        },
+                    )
+                }
+                Call::Done(Ok(out)) => {
+                    pass.record(if out.stop == StopReason::Cancelled {
+                        Answer::Cancelled
+                    } else {
+                        Answer::Answered
+                    });
+                    return Ok(Tried::Answer {
+                        call_id,
+                        turn: Ok(out),
+                        timed_out: false,
+                    });
+                }
+                Call::Done(Err(e)) => {
+                    let failed = Failed::of(&e);
+                    if e.class() == am_domain::ErrorClass::Transient {
+                        pass.record(Answer::Transient);
+                        tries += 1;
+                        let after = retry_after(&e);
+                        if let Some(after) = after {
+                            limits.pause(&link.account, local, after);
+                        }
+                        let wait = limits.backoff(tries).max(after.unwrap_or_default());
+                        // Review R5: a retry that cannot be sent before the
+                        // wall clock is not waited for: the link is left now.
+                        let in_time = tokio::time::Instant::now() + wait < deadline;
+                        if tries < MAX_TRIES && in_time {
+                            self.exec(
+                                engine(),
+                                WriteCommand::SettleCall {
+                                    call_id: call_id.clone(),
+                                    usage: None,
+                                    left: Some(Left {
+                                        reason: LeftReason::Transient,
+                                        words: String::new(),
+                                    }),
+                                },
+                            )?;
+                            pending = Some(Pending {
+                                call_id,
+                                failed: format!("{} {}", link.display, failed.verb),
+                                retry: format!(
+                                    "retried in {} (try {} of {MAX_TRIES})",
+                                    seconds(wait),
+                                    tries + 1
+                                ),
+                            });
+                            // A Stop starts nothing more (AD-20).
+                            tokio::select! {
+                                biased;
+                                () = self.cancel.cancelled() => {
+                                    self.close_pending(&mut pending, "the run was stopped before it was tried again")?;
+                                    let end = self.fail(
+                                        step,
+                                        row,
+                                        None,
+                                        "the run was stopped before the model call was tried again".into(),
+                                        progress,
+                                    )?;
+                                    return Ok(Tried::Ended(end));
+                                }
+                                () = tokio::time::sleep(wait) => {}
+                            }
+                            kind = TryKind::Retry;
+                            continue;
+                        }
+                        let verb = if tries < MAX_TRIES {
+                            format!("{}, and no time was left to retry it", failed.verb)
+                        } else {
+                            format!("{} {MAX_TRIES} times", failed.verb)
+                        };
+                        (
+                            None,
+                            Leaving {
+                                reason: LeftReason::Transient,
+                                verb,
+                                audit: failed.audit,
+                                class: failed.class,
+                            },
+                        )
+                    } else {
+                        pass.record(match e {
+                            ProviderError::Egress(_) | ProviderError::Unsupported { .. } => {
+                                Answer::Cancelled
+                            }
+                            _ => Answer::Answered,
+                        });
+                        (
+                            None,
+                            Leaving {
+                                reason: LeftReason::Error,
+                                verb: failed.verb,
+                                audit: failed.audit,
+                                class: failed.class,
+                            },
+                        )
+                    }
+                }
+            };
+            match self.leave(
+                step,
+                row,
+                at,
+                &turn,
+                &mut chain,
+                Some((call_id, usage)),
+                leaving,
+                progress,
+            )? {
+                Next::Go => {
+                    kind = TryKind::Fallback;
+                    tries = 0;
+                }
+                Next::End(end) => return Ok(Tried::Ended(end)),
+            }
+        }
+    }
+
+    /// Review R9: the run-log line of a failed try whose retry was not sent
+    /// (`tail` says why), written once; nothing when none waits.
+    fn close_pending(&self, pending: &mut Option<Pending>, tail: &str) -> Result<(), StoreError> {
+        if let Some(p) = pending.take() {
+            self.exec(
+                engine(),
+                WriteCommand::LeftWords {
+                    call_id: p.call_id,
+                    words: format!("{}; {tail}.", p.failed),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Story 3.8: the try on link `*at` was left (or the link skipped, with
+    /// no row): the switch to the next link when there is one and the
+    /// request holds no file part (Q5), its run-log line on the left try
+    /// and its `model.fallback_used` entry; otherwise the left try settles
+    /// with its line and the step fails with its Failure item.
+    #[allow(clippy::too_many_arguments)]
+    fn leave(
+        &self,
+        step: &StepPlan,
+        row: &StepRow,
+        at: &mut usize,
+        turn: &Turn<'_>,
+        chain: &mut Chain<'_>,
+        call: Option<(String, Option<am_domain::Usage>)>,
+        leaving: Leaving,
+        progress: &mut Progress,
+    ) -> Result<Next, StoreError> {
+        let from = &chain.links[*at];
+        chain.trail.push(Trail {
+            display: from.display.clone(),
+            happened: leaving.verb.clone(),
+            class: leaving.class,
+        });
+        let next = chain.links.get(*at + 1).filter(|_| !chain.has_file);
+        let words = match next {
+            Some(to) => format!(
+                "{} {}; used fallback {}.",
+                from.display, leaving.verb, to.display
+            ),
+            None if chain.has_file && *at + 1 < chain.links.len() => format!(
+                "{} {}; no fallback is used for a request that holds a file.",
+                from.display, leaving.verb
+            ),
+            None => format!("{} {}; no fallback was left.", from.display, leaving.verb),
+        };
+        if let Some((call_id, usage)) = call {
+            self.exec(
+                engine(),
+                WriteCommand::SettleCall {
+                    call_id,
+                    usage,
+                    left: Some(Left {
+                        reason: leaving.reason.clone(),
+                        words,
+                    }),
+                },
+            )?;
+        }
+        let Some(to) = next else {
+            chain.file_blocked = chain.has_file && *at + 1 < chain.links.len();
+            let end = self.chain_failed(step, row, turn, chain, progress)?;
+            return Ok(Next::End(end));
+        };
+        let reason = match leaving.reason {
+            LeftReason::Transient | LeftReason::Error => "error",
+            LeftReason::Timeout => "timeout",
+            LeftReason::Refusal => "refusal",
+            LeftReason::Breaker => "breaker",
+        };
+        self.exec(
+            engine(),
+            WriteCommand::Audit {
+                action: FALLBACK_USED.into(),
+                target: step.seat.clone(),
+                outcome: "switched".into(),
+                hash: None,
+                args: BTreeMap::from([
+                    ("from_account".into(), from.account.clone()),
+                    ("from_model".into(), from.model.clone()),
+                    ("to_account".into(), to.account.clone()),
+                    ("to_model".into(), to.model.clone()),
+                    ("reason".into(), reason.into()),
+                    ("words".into(), one_line(&leaving.audit)),
+                ]),
+            },
+        )?;
+        *at += 1;
+        Ok(Next::Go)
+    }
+
+    /// Story 3.8 (DR-110): the chain ended with no link left: the step
+    /// fails with one Failure item saying what happened, which fallback was
+    /// tried, what the step spent and the next action.
+    fn chain_failed(
+        &self,
+        step: &StepPlan,
+        row: &StepRow,
+        turn: &Turn<'_>,
+        chain: &Chain<'_>,
+        progress: &mut Progress,
+    ) -> Result<StepEnd, StoreError> {
+        let spent = self.spent(&row.id)?;
+        let cap = provider_cap(chain, spent);
+        self.fail_with_item(step, row, turn.carry, None, None, cap, progress)
+    }
+
+    /// What the step attempt `step_run_id` spent: each entry's settled
+    /// amount, or its reservation while open, in micro-USD and in the
+    /// company currency.
+    fn spent(&self, step_run_id: &str) -> Result<Spent, StoreError> {
+        let reader = self.store.reader()?;
+        let calls: BTreeSet<String> = reader
+            .calls_for_step(step_run_id)?
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        let mut spent = Spent {
+            usd: 0,
+            company: None,
+            currency: self.plan.money.rate.currency.clone(),
+        };
+        for entry in reader
+            .ledger_for_run(self.run_id)?
+            .into_iter()
+            .filter(|l| calls.contains(&l.model_call_id))
+        {
+            spent.usd += entry.settled_micro_usd.unwrap_or(entry.reserved_micro_usd);
+            if let Some(c) = entry.settled_micro_company.or(entry.reserved_micro_company) {
+                *spent.company.get_or_insert(0) += c;
+            }
+        }
+        Ok(spent)
     }
 
     /// A turn that ended without asking for tools: its step's hand-off.
@@ -2368,6 +2998,279 @@ impl Run<'_> {
     }
 }
 
+/// Story 3.8: one turn as the chain tries it: its number in the attempt,
+/// the request (for link 0's model; each link sends it for its own), the
+/// taint it carries, its purpose and a repair's own parts, and the step's
+/// wall-clock deadline.
+struct Turn<'a> {
+    number: i64,
+    request: &'a ChatRequest,
+    carry: Taint,
+    purpose: CallPurpose,
+    own_parts: Vec<NewPromptPart>,
+    deadline: tokio::time::Instant,
+}
+
+/// How a turn's tries ended for the loop.
+enum Tried {
+    /// A try's answer the turn goes on with: a reply, a cut reply, a
+    /// cancel, or (`timed_out`) the call cut at the wall clock. Its call is
+    /// reserved and not settled.
+    Answer {
+        call_id: String,
+        turn: Result<ChatOutcome, ProviderError>,
+        timed_out: bool,
+    },
+    /// The wall clock passed with no call in flight (every try settled).
+    OutOfTime,
+    /// The step ended (its Failure item written, or stopped).
+    Ended(StepEnd),
+}
+
+/// How one call ended.
+enum Call {
+    Done(Result<ChatOutcome, ProviderError>),
+    /// Cut at the per-call limit; the usage it had reported, if final.
+    TimedOut(Option<am_domain::Usage>),
+    /// Cut at the step's wall clock.
+    WallClock(Result<ChatOutcome, ProviderError>),
+}
+
+/// What the next action is, by how the chain's last link failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Class {
+    /// Could not reach a server on this Mac.
+    LocalDown,
+    /// A passing failure (a 429, a 5xx, a network cut elsewhere).
+    Later,
+    /// The Account refused (401, 403) or the call was refused before it
+    /// was sent (blocked, keychain, missing secret).
+    Account,
+    /// The model failed this request (another 4xx, a stream error).
+    Model,
+    Timeout,
+    Refusal,
+    Breaker,
+    /// A file part the model cannot read.
+    File,
+}
+
+/// Why a try (or a skipped link) was left.
+struct Leaving {
+    reason: LeftReason,
+    /// The run-log verb: "timed out", "failed (HTTP 503)".
+    verb: String,
+    /// The switch entry's words (AD-25: never a response body).
+    audit: String,
+    class: Class,
+}
+
+/// One link's part of what happened, for the Failure item.
+struct Trail {
+    display: String,
+    happened: String,
+    class: Class,
+}
+
+/// A turn's chain as it is tried.
+struct Chain<'a> {
+    links: &'a [ModelLink],
+    has_file: bool,
+    /// Q5: a fallback was there and the file rule refused it.
+    file_blocked: bool,
+    /// Every link left in the attempt so far (review R6: across turns).
+    trail: &'a mut Vec<Trail>,
+}
+
+/// Review R9: a failed try settled with its reason, whose run-log line
+/// waits until its retry is sent or not.
+struct Pending {
+    call_id: String,
+    /// `Link Zero failed (HTTP 503)`.
+    failed: String,
+    /// `retried in 1 s (try 2 of 3)`.
+    retry: String,
+}
+
+enum Next {
+    Go,
+    End(StepEnd),
+}
+
+/// What a step attempt spent, settled or reserved.
+struct Spent {
+    usd: i64,
+    company: Option<i64>,
+    currency: String,
+}
+
+/// A provider error in the engine's words (DR-131: never its body).
+struct Failed {
+    verb: String,
+    audit: String,
+    class: Class,
+}
+
+impl Failed {
+    fn of(e: &ProviderError) -> Failed {
+        match e {
+            ProviderError::Http { status, .. } => Failed {
+                verb: format!("failed (HTTP {status})"),
+                audit: format!("the provider answered HTTP {status}"),
+                class: match status {
+                    401 | 403 => Class::Account,
+                    _ if e.class() == am_domain::ErrorClass::Transient => Class::Later,
+                    _ => Class::Model,
+                },
+            },
+            ProviderError::Network(_) => Failed {
+                verb: "could not be reached".into(),
+                audit: "the provider could not be reached".into(),
+                class: Class::Later,
+            },
+            ProviderError::Egress(_) => Failed {
+                verb: "could not be called (the call was refused before it was sent)".into(),
+                audit: "the call was refused before it was sent".into(),
+                class: Class::Account,
+            },
+            ProviderError::Protocol(_) => Failed {
+                verb: "failed (its stream reported an error)".into(),
+                audit: "the provider's stream reported an error".into(),
+                class: Class::Model,
+            },
+            ProviderError::Unsupported { .. } => Failed {
+                verb: "cannot read a file part of the request".into(),
+                audit: "the model cannot read a file part".into(),
+                class: Class::File,
+            },
+        }
+    }
+}
+
+/// Story 3.8: the step's links in order: its own model, then its
+/// fallbacks. Review R14: an own model with no price is refused, never
+/// reserved as free (AD-9).
+fn links_of(step: &StepPlan) -> Result<Vec<ModelLink>, StoreError> {
+    let display = if step.display.is_empty() {
+        step.model.clone()
+    } else {
+        step.display.clone()
+    };
+    let mut links = vec![ModelLink {
+        account: step.provider.account_id(),
+        model: step.model.clone(),
+        display,
+        provider: step.provider.clone(),
+        price: step.price.clone().ok_or_else(|| {
+            StoreError::Invalid(format!(
+                "step `{}` calls a model and has no price; nothing was reserved",
+                step.key
+            ))
+        })?,
+    }];
+    links.extend(step.fallbacks.iter().cloned());
+    Ok(links)
+}
+
+/// The `Retry-After` an error carried (capped at 60 s by the adapter, and
+/// again here).
+fn retry_after(e: &ProviderError) -> Option<Duration> {
+    match e {
+        ProviderError::Http {
+            retry_after_ms: Some(ms),
+            ..
+        } => Some(Duration::from_millis((*ms).min(60_000))),
+        _ => None,
+    }
+}
+
+/// A wait in seconds, as a run-log line says it: `1 s`, `0.5 s`.
+fn seconds(d: Duration) -> String {
+    let ms = d.as_millis();
+    if ms.is_multiple_of(1000) {
+        format!("{} s", ms / 1000)
+    } else {
+        let tenths = (ms + 50) / 100;
+        format!("{}.{} s", tenths / 10, tenths % 10)
+    }
+}
+
+/// One line of at most 300 characters (a switch entry's words).
+fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(300)
+        .collect()
+}
+
+/// An amount in micro-units as a decimal: `0.000405`.
+fn micro_words(micro: i64) -> String {
+    let sign = if micro < 0 { "-" } else { "" };
+    let m = micro.unsigned_abs();
+    format!("{sign}{}.{:06}", m / 1_000_000, m % 1_000_000)
+}
+
+/// Story 3.8 (DR-110, DR-131): the Failure item of a chain with no link
+/// left, in the engine's words.
+fn provider_cap(chain: &Chain<'_>, spent: Spent) -> Cap {
+    let mut what = String::new();
+    for (i, t) in chain.trail.iter().enumerate() {
+        if i == 0 {
+            what.push_str(&format!("{} {}", t.display, t.happened));
+        } else {
+            what.push_str(&format!("; then the fallback {} {}", t.display, t.happened));
+        }
+    }
+    if chain.file_blocked {
+        what.push_str(
+            "; the request holds a file, and a step never switches to a fallback with a file part (its folder rules are checked per model from epic 12)",
+        );
+    }
+    let tried = chain.trail.len() > 1;
+    let class = chain.trail.last().map_or(Class::Model, |t| match t.class {
+        Class::Later if chain.links.iter().any(|l| l.price.local) && local_down(chain) => {
+            Class::LocalDown
+        }
+        other => other,
+    });
+    let mut next = match class {
+        Class::LocalDown => "Start the model server on this Mac, then Re-run step".to_string(),
+        Class::Later | Class::Breaker => "Re-run step later".to_string(),
+        Class::Account => "Check the Account in Accounts, then Re-run step".to_string(),
+        Class::File => "Choose a model that reads this file type, then Re-run step".to_string(),
+        Class::Model | Class::Timeout | Class::Refusal => {
+            "Choose another fallback, or Re-run step".to_string()
+        }
+    };
+    if chain.links.len() == 1 && class != Class::File {
+        next.push_str(", or add a fallback to the seat");
+    }
+    let mut money = format!("{} USD", micro_words(spent.usd));
+    if let Some(company) = spent.company
+        && spent.currency != "USD"
+    {
+        money.push_str(&format!(" ({} {})", micro_words(company), spent.currency));
+    }
+    Cap::Provider {
+        what,
+        tried,
+        spent: money,
+        next,
+    }
+}
+
+/// Whether the chain's last link could not be reached and is on this Mac.
+fn local_down(chain: &Chain<'_>) -> bool {
+    let Some(last) = chain.trail.last() else {
+        return false;
+    };
+    last.happened.starts_with("could not be reached")
+        && chain
+            .links
+            .iter()
+            .any(|l| l.display == last.display && l.price.local)
+}
+
 /// How a tool call ended for the loop.
 enum ToolEnd {
     /// Its untrusted result, to append for the next turn.
@@ -2423,6 +3326,16 @@ enum Cap {
         expected: i64,
         next: i64,
     },
+    /// Story 3.8 (DR-110, DR-131): no link of the seat's chain answered.
+    /// `what` names each link and how it failed, in the engine's words;
+    /// `tried` says a fallback was tried; `spent` is the step's spend
+    /// (settled, or reserved while open); `next` the next action.
+    Provider {
+        what: String,
+        tried: bool,
+        spent: String,
+        next: String,
+    },
 }
 
 impl Cap {
@@ -2466,6 +3379,7 @@ impl Cap {
             Cap::VersionTaken { id, expected, next } => format!(
                 "another run versioned the document `{id}` while this step finished, twice: it expected version {expected}, and the next was {next}"
             ),
+            Cap::Provider { what, .. } => format!("the model call failed: {what}"),
         }
     }
 
@@ -2478,6 +3392,7 @@ impl Cap {
             Cap::Document { id, .. } | Cap::VersionTaken { id, .. } => {
                 format!("Step {key} wrote no version of {id}")
             }
+            Cap::Provider { .. } => format!("Step {key} failed: its model call failed"),
             _ => format!("Step {key} stopped at a cap"),
         }
     }
@@ -2523,6 +3438,19 @@ impl Cap {
             Cap::VersionTaken { id, expected, next } => format!(
                 "Step `{key}` declares the document `{id}`, and twice another run versioned it while this step finished (it expected version {expected}, and the next was {next}). The step failed and the run failed; no version and no Draft were written. The call is in step run {step_run}; run the workflow again."
             ),
+            Cap::Provider {
+                what,
+                tried,
+                spent,
+                next,
+            } => format!(
+                "Step `{key}` failed, so the run failed: {what}.{} The step spent {spent} (settled, or reserved while open). Next: {next}. Step run {step_run} holds its calls.",
+                if *tried {
+                    " Its fallback was tried."
+                } else {
+                    " No fallback was tried."
+                }
+            ),
         }
     }
 }
@@ -2556,6 +3484,7 @@ mod tests {
             money: money(),
             accounts_sha256: None,
             destinations: Vec::new(),
+            limits: crate::limits::ExecLimits::new(),
         };
         let refused = run_plan(
             &store,
@@ -2602,8 +3531,10 @@ mod tests {
                 hand_off: HandOff::Next,
                 limits: Limits::default(),
                 model: "example-local".into(),
+                display: String::new(),
                 max_output_tokens: 64,
                 provider,
+                fallbacks: vec![],
                 prompt: StepPrompt::default(),
                 output_schema: None,
                 grants: Default::default(),
@@ -2618,6 +3549,7 @@ mod tests {
             money: money(),
             accounts_sha256: None,
             destinations: Vec::new(),
+            limits: crate::limits::ExecLimits::new(),
         }
     }
 
@@ -2744,7 +3676,8 @@ mod tests {
             engine.clone(),
             WriteCommand::CreateRun {
                 run_id: run.clone(),
-                workflow: "other".into(),
+                // Review R1: one active run per workflow, so each its own.
+                workflow: format!("other-{run}"),
                 origin: "manual".into(),
                 steps: vec!["other".into()],
                 config_hash: None,
@@ -2786,6 +3719,10 @@ mod tests {
                 taint: Taint::Clean,
                 purpose: CallPurpose::Turn,
                 prompt: vec![],
+                account: "test-account".into(),
+                model: "test-model".into(),
+                turn: 1,
+                try_kind: TryKind::First,
             },
         )
         .unwrap();
@@ -2940,28 +3877,84 @@ mod tests {
         );
     }
 
-    /// A step failed for the provider's reason, then the store refused a
-    /// command (the settlement, or the run's finish): the error keeps the
-    /// step's reason beside the store's, and the run is recorded `failed`.
+    /// A provider that answers with a reply cut at its output limit (a
+    /// step failure with no item: `fail()`'s `SettleAndFinishStep`, then
+    /// `FinishRun`).
+    struct CutOff;
+
+    impl LlmProvider for CutOff {
+        fn account_id(&self) -> String {
+            "local-cut".into()
+        }
+        fn capabilities(&self, _model: &str) -> am_domain::ModelCapabilities {
+            am_domain::ModelCapabilities::default()
+        }
+        fn check_file_parts(&self, _request: &ChatRequest) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn stream(
+            &self,
+            _request: ChatRequest,
+            _cancel: Arc<dyn am_domain::CancelSignal>,
+            _sink: Arc<dyn EventSink>,
+        ) -> am_domain::BoxFuture<Result<ChatOutcome, ProviderError>> {
+            Box::pin(async {
+                Ok(ChatOutcome {
+                    text: "one\ntw".into(),
+                    tool_calls: vec![],
+                    usage: None,
+                    stop: StopReason::MaxTokens,
+                    reasoning_chars: 0,
+                })
+            })
+        }
+    }
+
+    /// A step failed for its own reason, then the store refused a command
+    /// (the settlement, the run's first finish or, since story 3.8, a
+    /// provider failure's `FailWithItem`): the error keeps the step's reason
+    /// beside the store's, and the run is recorded `failed`. Review round 2,
+    /// R11: the first two cases run on a reply cut at `max_tokens`, whose
+    /// failure still settles and finishes the step, then finishes the run;
+    /// the third on a 400, tried once, which fails with a Failure item.
     #[tokio::test]
     async fn a_store_error_after_a_failed_step_keeps_the_steps_reason() {
         type Refuse = fn(&WriteCommand, usize) -> bool;
-        let cases: [(&str, Refuse); 2] = [
-            ("the settlement", |cmd, _| {
-                matches!(cmd, WriteCommand::SettleAndFinishStep { .. })
-            }),
-            ("the run's first finish", |cmd, seen| {
-                matches!(cmd, WriteCommand::FinishRun { .. }) && seen == 0
-            }),
+        let cut = || Arc::new(CutOff) as Arc<dyn LlmProvider>;
+        let failing = || {
+            Arc::new(FakeLlm::new(vec![ScriptedTurn::fail(
+                am_domain::ProviderError::Http {
+                    status: 400,
+                    body: "upstream is down".into(),
+                    retry_after_ms: None,
+                },
+            )])) as Arc<dyn LlmProvider>
+        };
+        type Provider = fn() -> Arc<dyn LlmProvider>;
+        let cases: [(&str, Refuse, Provider, &str); 3] = [
+            (
+                "the settlement",
+                |cmd, _| matches!(cmd, WriteCommand::SettleAndFinishStep { .. }),
+                cut,
+                "max_tokens",
+            ),
+            (
+                "the run's first finish",
+                |cmd, seen| matches!(cmd, WriteCommand::FinishRun { .. }) && seen == 0,
+                cut,
+                "max_tokens",
+            ),
+            (
+                "the failure",
+                |cmd, _| matches!(cmd, WriteCommand::FailWithItem { .. }),
+                failing,
+                "400",
+            ),
         ];
-        for (case, refuse) in cases {
+        for (case, refuse, provider, named) in cases {
             let dir = tempfile::tempdir().unwrap();
             let store = Store::open(&dir.path().join("state.db")).unwrap();
-            let failing = FakeLlm::new(vec![ScriptedTurn::fail(am_domain::ProviderError::Http {
-                status: 500,
-                body: "upstream is down".into(),
-            })]);
-            let plan = one_step(Arc::new(failing));
+            let plan = one_step(provider());
 
             let stopped = run_refusing(&store, &plan, refuse)
                 .await
@@ -2979,7 +3972,7 @@ mod tests {
             assert_eq!(status, "failed", "{case}");
             let reason = reason.as_deref().expect("the step's reason is kept");
             assert!(
-                reason.contains("only") && reason.contains("500"),
+                reason.contains("only") && reason.contains(named),
                 "{case}: {reason}"
             );
             assert!(source.to_string().contains("the disk is full"), "{case}");
@@ -2991,5 +3984,37 @@ mod tests {
             );
             assert_eq!(reader.steps(run_id).unwrap()[0].status, "failed", "{case}");
         }
+    }
+
+    /// Review round 2, R3: a half-open probe whose reservation the store
+    /// refuses does not leave the Account skipped for ever: the probe is
+    /// freed, and the next try is let through as the probe.
+    #[tokio::test(start_paused = true)]
+    async fn a_probe_whose_reservation_fails_frees_the_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.db")).unwrap();
+        let mut plan = one_step(Arc::new(FakeLlm::new(vec![ScriptedTurn::text("done")])));
+        let limits = plan.limits.clone();
+        let account = plan.steps[0].provider.account_id();
+        for _ in 0..5 {
+            limits
+                .admits(&account, true)
+                .expect("closed")
+                .record(crate::limits::Answer::Transient);
+        }
+        assert!(limits.admits(&account, true).is_none(), "open");
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        plan.workflow = "wf-probe".into();
+
+        let refused = run_refusing(&store, &plan, |cmd, _| {
+            matches!(cmd, WriteCommand::ReserveCall { .. })
+        })
+        .await;
+
+        assert!(refused.is_err(), "the probe's reservation was refused");
+        assert!(
+            limits.admits(&account, true).is_some(),
+            "the probe is freed, so the Account is not skipped for ever"
+        );
     }
 }
