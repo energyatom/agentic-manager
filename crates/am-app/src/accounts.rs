@@ -1764,17 +1764,23 @@ async fn test(
     // with `Bearer` from the Keychain entry named by the Account's id.
     // A keyless Account's adapter has no credential reference (story 2.10).
     let keyed = confirmed.key == KeyState::Stored;
+    // `test` opens no project: the shipped output-limit facts only (the
+    // same helper a run uses, ticket 11).
+    let policy = crate::providers::output_limit_policy(
+        &account.provider,
+        &am_config::Capabilities::default(),
+    );
     let provider: Box<dyn LlmProvider> = if account.provider == ANTHROPIC {
         Box::new(AnthropicProvider::new(egress, id))
     } else if keyed {
-        Box::new(
+        Box::new(policy.apply(
             OpenAiCompatProvider::new(egress, id, endpoint.call_base()).with_auth(AuthRef {
                 scheme: AuthScheme::Bearer,
                 account_id: id.to_string(),
             }),
-        )
+        ))
     } else {
-        Box::new(OpenAiCompatProvider::new(egress, id, endpoint.call_base()))
+        Box::new(policy.apply(OpenAiCompatProvider::new(egress, id, endpoint.call_base())))
     };
     // Story 2.6: a keyless Account on this Mac is free.
     let limit = if !keyed && endpoint.loopback {

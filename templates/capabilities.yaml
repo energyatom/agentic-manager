@@ -1,0 +1,20 @@
+schema_version: 2
+models:
+  - provider: openai
+    model: o1
+    output_limit_field: max_completion_tokens
+  - provider: openai
+    model: o3
+    output_limit_field: max_completion_tokens
+  - provider: openai
+    model: o4-mini
+    output_limit_field: max_completion_tokens
+  - provider: openai
+    model: gpt-5
+    output_limit_field: max_completion_tokens
+  - provider: openai
+    model: gpt-5-mini
+    output_limit_field: max_completion_tokens
+  - provider: openai
+    model: gpt-5-nano
+    output_limit_field: max_completion_tokens

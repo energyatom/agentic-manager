@@ -1,0 +1,159 @@
+//! Ticket 11 ("OpenAI calls send the output limit the model expects"):
+//! `models/capabilities.yaml` gains the optional per-model
+//! `output_limit_field` (`max_tokens` or `max_completion_tokens`), the
+//! shipped `templates/capabilities.yaml` carries the defaults, and a project
+//! entry overrides the shipped one.
+//!
+//! The API pinned here (tester, 2026-12-01):
+//! `am_config::parse_capabilities(text) -> (Capabilities, Vec<Finding>)`
+//! (findings named `models/capabilities.yaml`), `am_config::shipped_capabilities()
+//! -> Capabilities` (the `include_str!` of `templates/capabilities.yaml`,
+//! parsed, no finding), and `ModelCapability::output_limit_field:
+//! Option<am_domain::OutputLimitField>`.
+//!
+//! Written before the field exists.
+#![forbid(unsafe_code)]
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use am_config::{Finding, Severity, canonical_bytes, parse_capabilities, shipped_capabilities};
+use am_domain::OutputLimitField;
+use common::{copy_of, edit, findings, snapshot};
+
+const FILE: &str = "models/capabilities.yaml";
+
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn errors(found: &[Finding]) -> Vec<&Finding> {
+    found
+        .iter()
+        .filter(|f| f.severity == Severity::Error)
+        .collect()
+}
+
+fn with_field(value: &str) -> String {
+    format!(
+        "schema_version: 2\nmodels:\n  - provider: openai\n    model: example-reasoner\n    output_limit_field: {value}\n  - provider: openai\n    model: example-chat\n"
+    )
+}
+
+#[test]
+fn capabilities_output_limit_field_parses_both_values() {
+    for (text, want) in [
+        ("max_tokens", OutputLimitField::MaxTokens),
+        (
+            "max_completion_tokens",
+            OutputLimitField::MaxCompletionTokens,
+        ),
+    ] {
+        let (caps, found) = parse_capabilities(&with_field(text));
+        assert!(found.is_empty(), "{text}: {found:#?}");
+        assert_eq!(caps.models.len(), 2);
+        assert_eq!(caps.models[0].output_limit_field, Some(want), "{text}");
+        assert_eq!(caps.models[1].output_limit_field, None, "unset stays unset");
+    }
+}
+
+/// Row "Bad value": a finding naming the allowed values, at the field's line.
+#[test]
+fn capabilities_output_limit_field_rejects_other_values() {
+    let text = with_field("foo");
+    let (_, found) = parse_capabilities(&text);
+    let errs = errors(&found);
+    assert_eq!(errs.len(), 1, "{found:#?}");
+    let f = errs[0];
+    assert_eq!(f.file, FILE);
+    assert_eq!(f.line, 5, "the line of `output_limit_field: foo`");
+    assert!(f.message.contains("max_tokens"), "{}", f.message);
+    assert!(f.message.contains("max_completion_tokens"), "{}", f.message);
+}
+
+#[test]
+fn capabilities_bad_output_limit_field_is_a_project_finding() {
+    let dir = copy_of("valid");
+    edit(
+        dir.path(),
+        FILE,
+        "    reads_audio: false\n",
+        "    reads_audio: false\n    output_limit_field: foo\n",
+    );
+    let found = findings(dir.path());
+    assert!(
+        errors(&found)
+            .iter()
+            .any(|f| f.file == FILE && f.message.contains("max_completion_tokens")),
+        "{found:#?}"
+    );
+}
+
+#[test]
+fn capabilities_output_limit_field_loads_into_the_snapshot() {
+    let dir = copy_of("valid");
+    edit(
+        dir.path(),
+        FILE,
+        "    reads_audio: false\n",
+        "    reads_audio: false\n    output_limit_field: max_completion_tokens\n",
+    );
+    let snap = snapshot(dir.path());
+    assert_eq!(
+        snap.capabilities().models[0].output_limit_field,
+        Some(OutputLimitField::MaxCompletionTokens)
+    );
+}
+
+/// The writer's canonical form keeps the field and the file still loads.
+#[test]
+fn capabilities_canonical_write_keeps_output_limit_field() {
+    let text = with_field("max_completion_tokens");
+    let bytes = canonical_bytes(FILE, text.as_bytes()).unwrap();
+    let canon = String::from_utf8(bytes).unwrap();
+    assert!(
+        canon.contains("output_limit_field: max_completion_tokens"),
+        "{canon}"
+    );
+    let (caps, found) = parse_capabilities(&canon);
+    assert!(found.is_empty(), "{found:#?}");
+    assert_eq!(
+        caps.models[0].output_limit_field,
+        Some(OutputLimitField::MaxCompletionTokens)
+    );
+    assert_eq!(
+        canonical_bytes(FILE, canon.as_bytes()).unwrap(),
+        canon.as_bytes(),
+        "canonical form is stable"
+    );
+}
+
+/// `templates/capabilities.yaml`: parses clean, holds output-limit facts
+/// only, and marks the `gpt-5-mini` the prices file names.
+#[test]
+fn capabilities_shipped_file_parses_clean_with_output_limit_facts_only() {
+    let text = std::fs::read_to_string(repo().join("templates/capabilities.yaml"))
+        .expect("templates/capabilities.yaml exists");
+    let (caps, found) = parse_capabilities(&text);
+    assert!(found.is_empty(), "{found:#?}");
+    assert_eq!(caps, shipped_capabilities(), "the loader reads that file");
+    assert!(!caps.models.is_empty());
+    for m in &caps.models {
+        assert_eq!(m.provider, "openai", "{}", m.model);
+        assert!(m.output_limit_field.is_some(), "{}", m.model);
+        assert_eq!(m.context_window, None, "{}", m.model);
+        assert_eq!(m.max_output_tokens, None, "{}", m.model);
+        assert_eq!(m.tools, None, "{}", m.model);
+        assert_eq!(m.reads_pdf, None, "{}", m.model);
+    }
+    let mini = caps
+        .models
+        .iter()
+        .find(|m| m.model == "gpt-5-mini")
+        .expect("gpt-5-mini is marked");
+    assert_eq!(
+        mini.output_limit_field,
+        Some(OutputLimitField::MaxCompletionTokens)
+    );
+}
