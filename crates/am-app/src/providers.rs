@@ -21,14 +21,15 @@
 //! - [`fixed`] is the tests' seam: fakes by Account › Model, planned with no
 //!   refusal, pin or destination.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use am_config::{KeyState, ModelRef};
+use am_config::{Capabilities, KeyState, ModelRef};
 use am_domain::net::{EgressDirectory, LOCAL_LMSTUDIO, LOCAL_OLLAMA, reserved_local_account};
 use am_domain::{
     AuditSink, BoxFuture, CancelSignal, ChatOutcome, ChatRequest, EgressClient, EgressError,
-    EventSink, LlmProvider, ModelCapabilities, ProviderError, SecretError, SecretStore,
-    SecretString,
+    EventSink, LlmProvider, ModelCapabilities, OutputLimitField, ProviderError, SecretError,
+    SecretStore, SecretString,
 };
 use am_providers::OpenAiCompatProvider;
 use am_store::RunDestination;
@@ -146,9 +147,55 @@ pub(crate) fn callable_before_4_18(place: &Place) -> bool {
     }
 }
 
+/// How an Account's OpenAI-chat adapter names the output limit (ticket 11):
+/// the key per model, from the shipped facts under the project's
+/// `models/capabilities.yaml`, and whether a refused key is retried once.
+#[derive(Debug, Clone, Default)]
+pub struct OutputLimitPolicy {
+    /// Retry once with the other key: an `openai` Account only.
+    pub retry: bool,
+    fields: BTreeMap<String, OutputLimitField>,
+}
+
+impl OutputLimitPolicy {
+    /// The key a call to `model` sends; `max_tokens` unless marked.
+    pub fn field_for(&self, model: &str) -> OutputLimitField {
+        self.fields.get(model).copied().unwrap_or_default()
+    }
+
+    /// The facts as the adapter takes them.
+    pub fn fields(&self) -> BTreeMap<String, OutputLimitField> {
+        self.fields.clone()
+    }
+
+    /// Set on an adapter.
+    pub fn apply(&self, adapter: OpenAiCompatProvider) -> OpenAiCompatProvider {
+        adapter.with_output_limit(self.fields(), self.retry)
+    }
+}
+
+/// The output-limit policy of an Account of `provider`: the shipped
+/// capabilities, then `project`'s entries over them field by field (a
+/// project entry without the field leaves the shipped one).
+pub fn output_limit_policy(provider: &str, project: &Capabilities) -> OutputLimitPolicy {
+    let mut fields = BTreeMap::new();
+    for caps in [&am_config::shipped_capabilities(), project] {
+        for m in caps.models.iter().filter(|m| m.provider == provider) {
+            if let Some(f) = m.output_limit_field {
+                fields.insert(m.model.clone(), f);
+            }
+        }
+    }
+    OutputLimitPolicy {
+        retry: provider == "openai",
+        fields,
+    }
+}
+
 /// One step's provider on the run's client, and the destination the run
 /// journals for it. A keyless Account passes Key use now, on the Accounts
 /// file the run pinned (`pinned`), or the step is refused in words.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn wired_step(
     client: &Arc<dyn EgressClient>,
     places: &Places,
@@ -156,6 +203,7 @@ pub(crate) async fn wired_step(
     model: &ModelRef,
     place: &Place,
     pinned: Option<&str>,
+    project_caps: &Capabilities,
     not_done: &str,
 ) -> Result<(Arc<dyn LlmProvider>, RunDestination), String> {
     let id = model.account.as_str();
@@ -176,7 +224,7 @@ pub(crate) async fn wired_step(
                 ));
             };
             (
-                adapter.with_seat(seat),
+                output_limit_policy(id, project_caps).apply(adapter.with_seat(seat)),
                 RunDestination {
                     account_id: id.to_string(),
                     provider: server.to_string(),
@@ -210,7 +258,10 @@ pub(crate) async fn wired_step(
                 ));
             }
             (
-                OpenAiCompatProvider::new(client.clone(), id, endpoint.call_base()).with_seat(seat),
+                output_limit_policy(&account.provider, project_caps).apply(
+                    OpenAiCompatProvider::new(client.clone(), id, endpoint.call_base())
+                        .with_seat(seat),
+                ),
                 RunDestination {
                     account_id: id.to_string(),
                     provider: account.provider.clone(),

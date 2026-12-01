@@ -38,12 +38,13 @@
 //! model loaded (LM Studio: JPEG, PNG, WebP; Ollama: base64 images). Neither
 //! documents a file or PDF part, so every other type is refused.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use am_domain::{
     AuthRef, BoxFuture, Caller, CancelSignal, ChatOutcome, ChatRequest, EgressClient, EventSink,
-    FileKind, HttpRequest, LlmProvider, ModelCapabilities, Part, ProviderError, Role, StopReason,
-    StreamEvent, ToolCall, UntrustedContent, Usage,
+    FileKind, HttpRequest, LlmProvider, ModelCapabilities, OutputLimitField, Part, ProviderError,
+    Role, StopReason, StreamEvent, ToolCall, UntrustedContent, Usage,
 };
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -70,6 +71,11 @@ pub struct OpenAiCompatProvider {
     vision: bool,
     /// The seat a run's requests serve (AD-12); `None` for `accounts test`.
     seat: Option<String>,
+    /// Models that send something other than `max_tokens` (ticket 11).
+    output_limit: BTreeMap<String, OutputLimitField>,
+    /// Retry once with the other key on a 400 naming the key sent (an
+    /// `openai` Account only).
+    retry_output_limit: bool,
 }
 
 impl OpenAiCompatProvider {
@@ -85,6 +91,8 @@ impl OpenAiCompatProvider {
             auth: None,
             vision: false,
             seat: None,
+            output_limit: BTreeMap::new(),
+            retry_output_limit: false,
         }
     }
 
@@ -125,7 +133,32 @@ impl OpenAiCompatProvider {
         self
     }
 
+    /// Name the output-limit key per model (others send `max_tokens`), and
+    /// whether a 400 naming the key sent is retried once with the other.
+    pub fn with_output_limit(
+        mut self,
+        fields: BTreeMap<String, OutputLimitField>,
+        retry: bool,
+    ) -> Self {
+        self.output_limit = fields;
+        self.retry_output_limit = retry;
+        self
+    }
+
     pub fn request_body(&self, req: &ChatRequest) -> Result<Value, ProviderError> {
+        let field = self
+            .output_limit
+            .get(&req.model)
+            .copied()
+            .unwrap_or_default();
+        self.request_body_with(req, field)
+    }
+
+    fn request_body_with(
+        &self,
+        req: &ChatRequest,
+        field: OutputLimitField,
+    ) -> Result<Value, ProviderError> {
         let mut messages = Vec::new();
         if !req.system.is_empty() {
             let text = req
@@ -230,10 +263,10 @@ impl OpenAiCompatProvider {
         let mut body = json!({
             "model": req.model,
             "messages": messages,
-            "max_tokens": req.max_output_tokens,
             "stream": true,
             "stream_options": {"include_usage": true},
         });
+        body[field.as_str()] = json!(req.max_output_tokens);
         if !req.tools.is_empty() {
             let tools: Vec<Value> = req
                 .tools
@@ -511,6 +544,16 @@ impl LlmProvider for OpenAiCompatProvider {
         let checked = self
             .check_file_parts(&request)
             .and_then(|_| self.request_body(&request));
+        let first_field = self
+            .output_limit
+            .get(&request.model)
+            .copied()
+            .unwrap_or_default();
+        let retry_body = if self.retry_output_limit {
+            self.request_body_with(&request, first_field.other()).ok()
+        } else {
+            None
+        };
         let egress = self.egress.clone();
         let url = format!("{}/chat/completions", self.base_url);
         let auth = self.auth.clone();
@@ -518,19 +561,35 @@ impl LlmProvider for OpenAiCompatProvider {
         let seat = self.seat.clone();
         Box::pin(async move {
             let body = checked?;
-            let req = HttpRequest {
+            let make = |body: &Value| HttpRequest {
                 headers: vec![
                     ("content-type".into(), "application/json".into()),
                     ("accept".into(), "text/event-stream".into()),
                 ],
-                auth,
+                auth: auth.clone(),
                 caller: Some(Caller::Account {
-                    account: account_id,
-                    seat,
+                    account: account_id.clone(),
+                    seat: seat.clone(),
                 }),
-                ..HttpRequest::post_json(url, body.to_string().into_bytes())
+                ..HttpRequest::post_json(url.clone(), body.to_string().into_bytes())
             };
-            let Some(resp) = send_cancellable(&egress, req, &cancel).await? else {
+            let sent = match send_cancellable(&egress, make(&body), &cancel).await {
+                // A 400 naming the key sent: once more with the other key.
+                Err(ProviderError::Http {
+                    status: 400,
+                    body: text,
+                }) if text.contains(first_field.as_str()) => match &retry_body {
+                    Some(retry) => send_cancellable(&egress, make(retry), &cancel).await?,
+                    None => {
+                        return Err(ProviderError::Http {
+                            status: 400,
+                            body: text,
+                        });
+                    }
+                },
+                other => other?,
+            };
+            let Some(resp) = sent else {
                 return Ok(finish(StreamState::default(), &sink, true));
             };
             let state = Arc::new(Mutex::new(StreamState::default()));

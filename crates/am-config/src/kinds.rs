@@ -824,9 +824,24 @@ pub(crate) fn capabilities(rep: &mut Report, root: &Node) -> Capabilities {
                 "reads_images",
                 "reads_office",
                 "reads_audio",
+                "output_limit_field",
             ],
         );
         let pm = provider_and_model(rep, &m);
+        let output_limit_field = m.text(rep, "output_limit_field").and_then(|t| {
+            let parsed = am_domain::OutputLimitField::parse(&t.value);
+            if parsed.is_none() {
+                rep.error(
+                    t.line,
+                    format!(
+                        "'{}' is not a valid output_limit_field: use max_tokens or max_completion_tokens",
+                        t.value
+                    ),
+                    "use one of: max_tokens, max_completion_tokens",
+                );
+            }
+            parsed
+        });
         let cap = ModelCapability {
             provider: String::new(),
             model: String::new(),
@@ -841,6 +856,7 @@ pub(crate) fn capabilities(rep: &mut Report, root: &Node) -> Capabilities {
             reads_images: m.bool(rep, "reads_images"),
             reads_office: m.bool(rep, "reads_office"),
             reads_audio: m.bool(rep, "reads_audio"),
+            output_limit_field,
         };
         if let Some((provider, model)) = pm {
             models.push(ModelCapability {
