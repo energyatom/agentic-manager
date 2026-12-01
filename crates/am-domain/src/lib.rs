@@ -89,8 +89,8 @@ pub use host::{HostPattern, HostPatternError};
 pub use inbox::{Decision, InboxKind, StepStatus};
 pub use llm::{
     ChatOutcome, ChatRequest, ErrorClass, EventSink, LlmProvider, Message, ModelCapabilities,
-    OutputLimitField, Part, ProviderError, Role, StopReason, StreamEvent, ToolCall, ToolSpec,
-    Usage,
+    OutputLimitField, Part, ProviderError, RawStreamSink, Role, StopReason, StreamEvent, ToolCall,
+    ToolSpec, Usage,
 };
 pub use local::{LocalHealth, LocalModel, LocalModelKind};
 pub use mcp::{McpClient, McpError, McpToolInfo};

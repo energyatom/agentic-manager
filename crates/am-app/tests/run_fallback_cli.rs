@@ -141,6 +141,7 @@ impl Env {
             providers: fixed(providers),
             clock: am_testkit::FakeClock::at(CLOCK),
             limits,
+            raw_stream: None,
         };
         let argv = vec![
             workflow.to_string(),

@@ -97,6 +97,7 @@ impl Env {
             providers: wired_providers(maker),
             clock: am_testkit::FakeClock::at(CLOCK),
             limits: am_engine::limits::ExecLimits::new(),
+            raw_stream: None,
         };
         let argv: Vec<String> = vec![
             workflow.to_string(),

@@ -344,6 +344,12 @@ path = "tests/trust/rule_12_leak_scan.rs"
 name = "rule_12_stream"
 path = "tests/trust/rule_12_stream.rs"
 
+# Story 3.26: the weekly local smoke test's repo scans and fixture
+# (tests/trust/rule_smoke_local.rs).
+[[test]]
+name = "rule_smoke_local"
+path = "tests/trust/rule_smoke_local.rs"
+
 [dev-dependencies]
 am-app.workspace = true
 # Story 3.2: the error envelope and the run and event DTOs (AD-14).

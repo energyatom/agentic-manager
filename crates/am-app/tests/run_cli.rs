@@ -405,6 +405,7 @@ async fn run_argv(env: &Env, argv: &[String], providers: Providers, term: FakeTe
         providers: fixed(providers),
         clock: am_testkit::FakeClock::at(CLOCK),
         limits: am_engine::limits::ExecLimits::new(),
+        raw_stream: None,
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = run(argv, ctx, &mut out, &mut err).await;
@@ -1323,6 +1324,7 @@ async fn the_binarys_own_factory_calls_a_local_account_through_am_net() {
         providers: wired_providers(egress(fake.clone())),
         clock: am_testkit::FakeClock::at(CLOCK),
         limits: am_engine::limits::ExecLimits::new(),
+        raw_stream: None,
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = run(&with_project(&["hello"], &root), ctx, &mut out, &mut err).await;
@@ -1407,6 +1409,7 @@ async fn the_binarys_own_factory_calls_a_local_account_through_am_net() {
         providers: wired_providers(egress(cloud.clone())),
         clock: am_testkit::FakeClock::at(CLOCK),
         limits: am_engine::limits::ExecLimits::new(),
+        raw_stream: None,
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = run(&with_project(&["hello"], &root), ctx, &mut out, &mut err).await;
@@ -1667,6 +1670,7 @@ async fn a_server_the_pinned_snapshot_enables_refuses_the_run() {
         providers: fixed(kit.providers()),
         clock: am_testkit::FakeClock::at(CLOCK),
         limits: am_engine::limits::ExecLimits::new(),
+        raw_stream: None,
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
 

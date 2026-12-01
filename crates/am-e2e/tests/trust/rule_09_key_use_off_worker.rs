@@ -551,6 +551,7 @@ fn plan_of_key_use_does_not_block_the_runtime_while_the_lock_is_held() {
             providers: am_app::cli::wired_providers(egress),
             clock: am_testkit::FakeClock::at("2026-11-30T09:00:00Z"),
             limits: am_engine::limits::ExecLimits::new(),
+            raw_stream: None,
         };
         let argv = vec![
             "hello".to_string(),

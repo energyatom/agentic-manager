@@ -1,0 +1,11 @@
+schema_version: 2
+name: Smoke Local
+description: The weekly local smoke test's project (story 3.26). One seat on a local model writes one table row, then a human gate asks the owner to confirm.
+timezone: UTC
+currency: EUR
+default_model:
+  account: local-ollama
+  model: qwen3.5:4b
+teams:
+  - id: core
+    name: Core team

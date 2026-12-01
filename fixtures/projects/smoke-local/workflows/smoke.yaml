@@ -1,0 +1,13 @@
+schema_version: 2
+name: Smoke
+team: core
+description: One model step that writes a row, then one human gate.
+steps:
+  - id: note
+    seat: noter
+    instruction: Write one row to the table with ref "smoke-1" and a short note saying the smoke test ran.
+    table: smoke-notes
+  - id: confirm
+    seat: noter
+    instruction: The owner confirms the row.
+    gate: review

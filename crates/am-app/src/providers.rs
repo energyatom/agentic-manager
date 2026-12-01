@@ -29,8 +29,8 @@ use am_config::{Capabilities, KeyState, ModelRef};
 use am_domain::net::{EgressDirectory, LOCAL_LMSTUDIO, LOCAL_OLLAMA, reserved_local_account};
 use am_domain::{
     AuditSink, BoxFuture, CancelSignal, ChatOutcome, ChatRequest, EgressClient, EgressError,
-    EventSink, LlmProvider, ModelCapabilities, OutputLimitField, ProviderError, SecretError,
-    SecretStore, SecretString,
+    EventSink, LlmProvider, ModelCapabilities, OutputLimitField, ProviderError, RawStreamSink,
+    SecretError, SecretStore, SecretString,
 };
 use am_providers::OpenAiCompatProvider;
 use am_store::RunDestination;
@@ -64,14 +64,18 @@ pub struct RunWiring {
     pub(crate) root: std::path::PathBuf,
     /// The project store's writer: the egress client's audit sink.
     pub(crate) writer: am_store::Writer,
+    /// Story 3.26: the raw-stream sink for this run (smoke project only),
+    /// already scoped to the project's journal.
+    pub(crate) raw_stream: Option<Arc<dyn RawStreamSink>>,
 }
 
 /// One run's providers.
 pub enum RunProviders {
     /// The tests' fakes by Account › Model.
     Fixed(Providers),
-    /// The binary's: the adapters on this egress client.
-    Wired(Arc<dyn EgressClient>),
+    /// The binary's: the adapters on this egress client, and the raw-stream
+    /// sink a reserved local Account's adapter may be given (story 3.26).
+    Wired(Arc<dyn EgressClient>, Option<Arc<dyn RawStreamSink>>),
 }
 
 /// Builds a run's providers once the project is open.
@@ -96,7 +100,7 @@ pub fn wired_providers(egress: RunEgress) -> ProvidersFactory {
             Arc::new(NoKeyInRuns),
             Arc::new(StoreAuditSink::new(wiring.writer.clone())),
         );
-        Ok(RunProviders::Wired(client))
+        Ok(RunProviders::Wired(client, wiring.raw_stream.clone()))
     })
 }
 
@@ -205,6 +209,7 @@ pub(crate) async fn wired_step(
     place: &Place,
     pinned: Option<&str>,
     project_caps: &Capabilities,
+    raw_stream: &Option<Arc<dyn RawStreamSink>>,
     not_done: &str,
 ) -> Result<(Arc<dyn LlmProvider>, RunDestination), String> {
     let id = model.account.as_str();
@@ -223,6 +228,11 @@ pub(crate) async fn wired_step(
                 return Err(format!(
                     "'{id}' is not a reserved local Account. {not_done}"
                 ));
+            };
+            // Story 3.26: a reserved local Account only (never a listed one).
+            let adapter = match raw_stream {
+                Some(sink) => adapter.with_raw_stream(sink.clone()),
+                None => adapter,
             };
             (
                 output_limit_policy(id, project_caps).apply(adapter.with_seat(seat)),
@@ -330,4 +340,51 @@ impl LlmProvider for LocalWords {
             }
         })
     }
+}
+
+/// The sink the adapter calls with no run or step in hand (story 3.26): it
+/// asks the project's journal, read-only, which run and step are running
+/// now, then hands `inner` those ids.
+struct ScopedRawStream {
+    inner: Arc<dyn RawStreamSink>,
+    state_db: std::path::PathBuf,
+}
+
+/// `inner`, told the running run and step of the project whose journal is
+/// at `state_db` (`unknown` when the journal says none).
+pub(crate) fn scoped_raw_stream(
+    inner: Arc<dyn RawStreamSink>,
+    state_db: std::path::PathBuf,
+) -> Arc<dyn RawStreamSink> {
+    Arc::new(ScopedRawStream { inner, state_db })
+}
+
+impl RawStreamSink for ScopedRawStream {
+    fn odd(&self, account: &str, _run_id: &str, _step_id: &str, bytes: &[u8]) {
+        let found = am_store::Reader::open(&self.state_db).ok().and_then(|r| {
+            let run = r.runs().ok()?.into_iter().find(|r| r.status == "running")?;
+            let step = r
+                .steps(&run.id)
+                .ok()?
+                .into_iter()
+                .rev()
+                .find(|s| s.status == "running")?;
+            Some((run.id, step.step_key))
+        });
+        let (run, step) = found.unwrap_or_else(|| ("unknown".into(), "unknown".into()));
+        self.inner.odd(account, &run, &step, bytes);
+    }
+}
+
+/// The sink a run of the project `id` may hand its reserved local Accounts'
+/// adapters (story 3.26): `sink`, scoped to the project's journal, only for
+/// the smoke project.
+pub(crate) fn raw_stream_for(
+    sink: &Option<Arc<dyn RawStreamSink>>,
+    id: &am_domain::ProjectId,
+    layout: &am_domain::RuntimeLayout,
+) -> Option<Arc<dyn RawStreamSink>> {
+    sink.clone()
+        .filter(|_| id.to_string() == crate::smoke::SMOKE_PROJECT_ID)
+        .map(|sink| scoped_raw_stream(sink, layout.state_db()))
 }

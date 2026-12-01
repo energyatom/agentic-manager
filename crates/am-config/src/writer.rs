@@ -2046,6 +2046,86 @@ fn user_errors(files: &BTreeMap<String, Vec<u8>>) -> Vec<Finding> {
         .collect()
 }
 
+/// Story 3.26: gives a project folder just copied from a fixture (never
+/// opened, so it has no History) its fixed `project_id`: one line after
+/// `schema_version` in `company.yaml`, every other byte kept. Refused when
+/// `id` is not a UUIDv7, when the file already holds a `project_id` or has no
+/// `schema_version` line.
+pub fn seed_project_id(root: &Path, id: &str) -> Result<(), String> {
+    if am_domain::ProjectId::parse(id).is_none() {
+        return Err(format!("'{id}' is not a project id (a lowercase UUIDv7)"));
+    }
+    let file = root.join("company.yaml");
+    let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let doc =
+        canon::parse(FileKind::Company, &text).map_err(|e| format!("{}: {e}", file.display()))?;
+    if canon::has_top_key(&doc.tree, "project_id") {
+        return Err(format!("{} already holds a project_id", file.display()));
+    }
+    let after = insert_after_schema_version(&text, &format!("project_id: {id}"))
+        .ok_or_else(|| format!("{} has no `schema_version:` line", file.display()))?;
+    // Atomic: a temporary file beside it, then a rename over it.
+    let tmp = root.join(format!(".company.yaml.tmp-{}", std::process::id()));
+    let done = std::fs::write(&tmp, after).and_then(|_| std::fs::rename(&tmp, &file));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done.map_err(|e| format!("{}: {e}", file.display()))
+}
+
+/// Story 3.26 (review round 1): a new project folder at `dest`, copied from
+/// the template project at `template` and given `project_id` `id`. Built in
+/// a temporary sibling of `dest` and renamed into place, so `dest` either
+/// holds the whole project or does not exist; a failure removes the
+/// temporary folder. `dest` must not exist. Nothing is written into the
+/// template.
+pub fn create_project_from_template(template: &Path, dest: &Path, id: &str) -> Result<(), String> {
+    if dest.exists() {
+        return Err(format!("{} already exists", dest.display()));
+    }
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("{} has no parent folder", dest.display()))?;
+    let name = dest
+        .file_name()
+        .ok_or_else(|| format!("{} is not a folder name", dest.display()))?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    let tmp = parent.join(format!(
+        ".{}.tmp-{}",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    let built = (|| {
+        if tmp.exists() {
+            std::fs::remove_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        }
+        copy_tree(template, &tmp).map_err(|e| format!("{}: {e}", template.display()))?;
+        seed_project_id(&tmp, id)?;
+        std::fs::rename(&tmp, dest).map_err(|e| format!("{}: {e}", dest.display()))
+    })();
+    if built.is_err() {
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    built
+}
+
+/// Copies a folder tree by streams (never `fs::copy`: clonefile fails under
+/// cloud folders).
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            std::fs::write(&target, std::fs::read(entry.path())?)?;
+        }
+    }
+    Ok(())
+}
+
 /// `text` with `line` inserted after its first top-level `schema_version:`
 /// line, ending as that line ends (a last line without one gets the file's
 /// line ending before the new line). `None` without such a line.
@@ -2246,7 +2326,23 @@ pub(crate) fn added_errors(before: Vec<Finding>, after: Vec<Finding>) -> Vec<Fin
 
 #[cfg(test)]
 mod tests {
-    use super::exact_name;
+    use super::{exact_name, seed_project_id};
+
+    #[test]
+    fn seed_project_id_inserts_once_and_keeps_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("company.yaml");
+        let text = "schema_version: 2\nname: X\ntimezone: UTC\n";
+        std::fs::write(&file, text).unwrap();
+        let id = "0193a4b2-7c3e-7a10-8f5d-6b2e9c41d0a7";
+        seed_project_id(dir.path(), id).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            format!("schema_version: 2\nproject_id: {id}\nname: X\ntimezone: UTC\n")
+        );
+        assert!(seed_project_id(dir.path(), id).is_err(), "never over one");
+        assert!(seed_project_id(dir.path(), "nope").is_err());
+    }
 
     fn names(n: &[&str]) -> Vec<String> {
         n.iter().map(|s| s.to_string()).collect()

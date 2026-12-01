@@ -87,7 +87,7 @@ validate:
     #!/usr/bin/env bash
     set -euo pipefail
     cargo build -q -p am-app --bin agentic
-    for project in fixtures/projects/valid*/ fixtures/projects/anatomy/ fixtures/projects/one-step/ fixtures/projects/hand-offs/ fixtures/projects/prompt-parts/ fixtures/projects/rows-documents/ fixtures/projects/costs/ fixtures/projects/thinking-local/ templates/departments/*/ templates/roles/*/ templates/samples/*/; do
+    for project in fixtures/projects/valid*/ fixtures/projects/anatomy/ fixtures/projects/one-step/ fixtures/projects/hand-offs/ fixtures/projects/prompt-parts/ fixtures/projects/rows-documents/ fixtures/projects/costs/ fixtures/projects/thinking-local/ fixtures/projects/smoke-local/ templates/departments/*/ templates/roles/*/ templates/samples/*/; do
         "$CARGO_TARGET_DIR/debug/agentic" validate --template "$project"
     done
 
@@ -107,6 +107,18 @@ supply-chain:
 # gap at commit time.
 install-hooks:
     git config core.hooksPath .githooks
+
+# Story 3.26: the weekly local smoke test, run by the owner in a real terminal
+# against Ollama or LM Studio on this Mac (a tool-capable model, qwen3.5:4b by
+# default); never run by `check` or in CI. It builds `agentic`, makes or reuses
+# the smoke project outside the repository, runs the fixture workflow and asks
+# the gate on this terminal. Checklist: the run succeeded, its output was
+# schema-valid after at most one repair, one table_write row with history, the
+# Keychain gained no entry, the audit shows egress only to 127.0.0.1. Then
+# append a dated line to docs/smoke-log.md. See that file for the rest.
+smoke-local:
+    cargo build -q -p am-app --bin agentic
+    "$CARGO_TARGET_DIR/debug/agentic" smoke-local
 
 # Story 2.5 (owner Q5, AD-17): the canary leak scan over real folders, never
 # run by `check`. The value comes only through stdin, for example

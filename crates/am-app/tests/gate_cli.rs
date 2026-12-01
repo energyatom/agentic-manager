@@ -352,6 +352,7 @@ impl Env {
             providers: am_app::cli::fixed(local(llm)),
             clock: am_testkit::FakeClock::at("2026-11-25T09:00:00Z"),
             limits: am_engine::limits::ExecLimits::new(),
+            raw_stream: None,
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = run(&argv, ctx, &mut out, &mut err).await;
@@ -384,6 +385,7 @@ impl Env {
             providers: am_app::cli::fixed(providers),
             clock: am_testkit::FakeClock::at("2026-11-25T09:00:00Z"),
             limits: am_engine::limits::ExecLimits::new(),
+            raw_stream: None,
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = gate(argv, ctx, &mut out, &mut err).await;

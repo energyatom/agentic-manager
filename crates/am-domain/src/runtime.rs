@@ -269,6 +269,13 @@ impl RuntimeLayout {
         self.dir.join("logs")
     }
 
+    /// Raw model streams the developer-only smoke option saves (story 3.26,
+    /// DR-234): `UntrustedData` at rest, written only by am-app's
+    /// `raw_stream` and never read back.
+    pub fn raw_streams(&self) -> PathBuf {
+        self.dir.join("raw-streams")
+    }
+
     pub fn inbox(&self) -> PathBuf {
         self.dir.join("inbox")
     }
