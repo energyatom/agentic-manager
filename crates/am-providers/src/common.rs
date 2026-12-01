@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use am_domain::{CancelSignal, EgressClient, FilePart, HttpRequest, HttpResponse, ProviderError};
+use am_domain::{
+    CancelSignal, EgressClient, EgressError, FilePart, HttpRequest, HttpResponse, ProviderError,
+};
 
 use crate::sse::{SseDecoder, SseEvent};
 
@@ -129,17 +131,6 @@ fn closing_tag_at(rest: &str) -> Option<usize> {
     })
 }
 
-/// Story 2.6 (AD-25): provider failure words as an audit entry may hold
-/// them (the fallback wrapper's `model.fallback_used`): redacted here, at
-/// this listed redaction site, then one line of at most `max` characters.
-pub(crate) fn audit_words(text: &str, max: usize) -> String {
-    am_domain::redaction::redact(text)
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(max)
-        .collect()
-}
-
 /// The fence label that precedes a native file part (AD-27).
 pub fn file_label(label: &str, file: &FilePart) -> String {
     format!(
@@ -164,7 +155,7 @@ pub async fn send_cancellable(
     let resp = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Ok(None),
-        r = fut => r.map_err(|e| ProviderError::Egress(e.to_string()))?,
+        r = fut => r.map_err(egress_error)?,
     };
     if resp.status != 200 {
         let body = am_net::read_all(resp.body.as_ref())
@@ -184,9 +175,72 @@ pub async fn send_cancellable(
         return Err(ProviderError::Http {
             status: resp.status,
             body: text,
+            retry_after_ms: resp
+                .header("retry-after")
+                .and_then(|v| retry_after_ms(&v, std::time::SystemTime::now())),
         });
     }
     Ok(Some(resp))
+}
+
+/// Story 3.8 (AD-19): a network failure (connect refused, reset, idle
+/// limit, a body cut mid-stream) is `Network`, which is transient; every
+/// other egress refusal (blocked, keychain, missing secret, too large) is
+/// `Egress`, which is not. The words are the egress client's.
+pub(crate) fn egress_error(e: EgressError) -> ProviderError {
+    match e {
+        EgressError::Network(_) => ProviderError::Network(e.to_string()),
+        other => ProviderError::Egress(other.to_string()),
+    }
+}
+
+/// The longest `Retry-After` honoured (story 3.8 Design Notes: 60 s).
+const RETRY_AFTER_CAP_MS: u64 = 60_000;
+
+/// Story 3.8: a `Retry-After` header as milliseconds from `now`, capped at
+/// 60 s: delay seconds, or an HTTP date (IMF-fixdate, `Sun, 06 Nov 1994
+/// 08:49:37 GMT`). `None` for anything else.
+pub(crate) fn retry_after_ms(value: &str, now: std::time::SystemTime) -> Option<u64> {
+    let value = value.trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(secs.saturating_mul(1000).min(RETRY_AFTER_CAP_MS));
+    }
+    let at = http_date_secs(value)?;
+    let now = now.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    Some(
+        at.saturating_sub(now)
+            .saturating_mul(1000)
+            .min(RETRY_AFTER_CAP_MS),
+    )
+}
+
+/// Seconds since the epoch of an IMF-fixdate.
+fn http_date_secs(value: &str) -> Option<u64> {
+    let (_, rest) = value.split_once(", ")?;
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    let [day, month, year, time, "GMT"] = parts.as_slice() else {
+        return None;
+    };
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month = MONTHS.iter().position(|m| m == month)? as i64 + 1;
+    let day: i64 = day.parse().ok()?;
+    let year: i64 = year.parse().ok()?;
+    let mut hms = time.split(':').map(|t| t.parse::<i64>().ok());
+    let (h, m, s) = (hms.next()??, hms.next()??, hms.next()??);
+    if !(1..=31).contains(&day) || h > 23 || m > 59 || s > 60 {
+        return None;
+    }
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + h * 3600 + m * 60 + s).ok()
 }
 
 /// Feed SSE events to `on_event` until it reports done, the body ends, or the
@@ -209,7 +263,8 @@ where
         };
         match chunk {
             None => return Ok(false),
-            Some(Err(e)) => return Err(ProviderError::Egress(e.to_string())),
+            // Story 3.8: a body cut mid-stream is a network failure.
+            Some(Err(e)) => return Err(egress_error(e)),
             Some(Ok(bytes)) => {
                 for ev in decoder.push(&bytes) {
                     if on_event(ev)? {
@@ -224,6 +279,23 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_after_reads_seconds_and_http_dates_capped() {
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(784_111_777);
+        assert_eq!(retry_after_ms("7", now), Some(7_000));
+        assert_eq!(retry_after_ms("120", now), Some(60_000));
+        // 784111777 is Sun, 06 Nov 1994 08:49:37 GMT.
+        assert_eq!(
+            retry_after_ms("Sun, 06 Nov 1994 08:49:47 GMT", now),
+            Some(10_000)
+        );
+        assert_eq!(
+            retry_after_ms("Sun, 06 Nov 1994 08:49:00 GMT", now),
+            Some(0)
+        );
+        assert_eq!(retry_after_ms("soon", now), None);
+    }
 
     #[test]
     fn a_trusted_input_neither_closes_nor_opens_a_fence() {

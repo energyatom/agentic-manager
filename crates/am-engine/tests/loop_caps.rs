@@ -88,6 +88,8 @@ fn step(provider: Arc<dyn LlmProvider>, limits: Limits) -> StepPlan {
         row_inputs: vec![],
         // Story 3.7: a model on this Mac (Conventions, Money: 0).
         price: Some(am_domain::money::CallPrice::local()),
+        display: String::new(),
+        fallbacks: vec![],
     }
 }
 
@@ -118,6 +120,7 @@ fn plan(steps: Vec<StepPlan>) -> RunPlan {
         },
         accounts_sha256: None,
         destinations: Vec::new(),
+        limits: am_engine::limits::ExecLimits::new(),
     }
 }
 
@@ -1303,7 +1306,7 @@ async fn a_tool_call_in_the_repair_reply_fails_the_step_with_the_schema_failure(
 }
 
 /// R9: a provider error on the repair call fails the step (a Failure item
-/// naming the call's failure), settles the repair's reservation at its
+/// naming the call's failure in the engine's words, story 3.8), settles the repair's reservation at its
 /// reservation, and makes no third call.
 #[tokio::test]
 async fn a_provider_error_on_the_repair_fails_the_step_and_settles_its_reservation() {
@@ -1338,14 +1341,16 @@ async fn a_provider_error_on_the_repair_fails_the_step_and_settles_its_reservati
         Some(r.ledger[1].reserved_micro_usd),
         "settled at its reservation"
     );
+    // Story 3.8 (DR-110, DR-131): the reason and the Failure item name the
+    // call's failure in the engine's words, never the provider's text.
+    let reason = outcome.reason.clone().unwrap_or_default();
     assert!(
-        outcome
-            .reason
-            .clone()
-            .unwrap_or_default()
-            .contains("the stream broke"),
+        reason.contains("the model call failed") && reason.contains("its stream reported an error"),
         "{outcome:?}"
     );
+    assert_eq!(r.items.len(), 1, "a Failure item: {:#?}", r.items);
+    let words = format!("{reason} {} {}", r.items[0].title, r.items[0].body);
+    assert!(!words.contains("the stream broke"), "DR-131: {words}");
 }
 
 /// A provider that does not stop when it is cancelled: it answers after

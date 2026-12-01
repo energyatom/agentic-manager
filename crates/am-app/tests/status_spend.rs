@@ -151,6 +151,7 @@ impl Env {
             terminal: Box::new(FakeTerminal::new()),
             providers: am_app::cli::fixed(providers),
             clock: am_testkit::FakeClock::at(at),
+            limits: am_engine::limits::ExecLimits::new(),
         };
         let argv = vec![
             "pair".to_string(),
@@ -464,6 +465,10 @@ fn written_run(db: &Path, rate: Rate, usage: Option<Option<Usage>>) -> String {
             taint: Taint::Clean,
             purpose: CallPurpose::Turn,
             prompt: vec![],
+            account: "test-account".into(),
+            model: "test-model".into(),
+            turn: 1,
+            try_kind: am_store::TryKind::First,
         },
     )
     .unwrap();
@@ -473,6 +478,7 @@ fn written_run(db: &Path, rate: Rate, usage: Option<Option<Usage>>) -> String {
             WriteCommand::SettleCall {
                 call_id: call,
                 usage,
+                left: None,
             },
         )
         .unwrap();
@@ -734,6 +740,7 @@ impl Env {
             terminal: Box::new(FakeTerminal::new()),
             providers: am_app::cli::fixed(providers),
             clock: am_testkit::FakeClock::at(at),
+            limits: am_engine::limits::ExecLimits::new(),
         };
         let argv = vec![
             workflow.to_string(),
@@ -760,6 +767,7 @@ impl Env {
             terminal: Box::new(term),
             providers: am_app::cli::fixed(providers),
             clock: am_testkit::FakeClock::at(IN_W48),
+            limits: am_engine::limits::ExecLimits::new(),
         };
         let argv = vec![
             item.to_string(),

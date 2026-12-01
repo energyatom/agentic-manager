@@ -146,6 +146,20 @@ fn write(root: &Path, rel: &str, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 
+/// A second workflow `gated-again`, the same as `gated`. Story 3.8 (Q6): a
+/// second `agentic run` of a workflow that has an active run (one waiting
+/// at its gate counts) queues behind it, so a test that needs two runs
+/// active at once starts the second on this one.
+fn gated_again(root: &Path) -> &'static str {
+    let text = std::fs::read_to_string(root.join("workflows/gated.yaml")).unwrap();
+    write(
+        root,
+        "workflows/gated-again.yaml",
+        &text.replacen("name: Gated\n", "name: Gated again\n", 1),
+    );
+    "gated-again"
+}
+
 fn edit(root: &Path, rel: &str, from: &str, to: &str) {
     let text = std::fs::read_to_string(root.join(rel)).unwrap();
     assert!(text.contains(from), "{rel} has no `{from}`");
@@ -337,6 +351,7 @@ impl Env {
             terminal: Box::new(FakeTerminal::new()),
             providers: am_app::cli::fixed(local(llm)),
             clock: am_testkit::FakeClock::at("2026-11-25T09:00:00Z"),
+            limits: am_engine::limits::ExecLimits::new(),
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = run(&argv, ctx, &mut out, &mut err).await;
@@ -368,6 +383,7 @@ impl Env {
             terminal: Box::new(term.clone()),
             providers: am_app::cli::fixed(providers),
             clock: am_testkit::FakeClock::at("2026-11-25T09:00:00Z"),
+            limits: am_engine::limits::ExecLimits::new(),
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = gate(argv, ctx, &mut out, &mut err).await;
@@ -475,6 +491,10 @@ fn tainted_waiting(env: &Env, root: &Path, output: &str) -> (String, String) {
             taint: Taint::Clean,
             purpose: am_store::CallPurpose::Turn,
             prompt: vec![],
+            account: "test-account".into(),
+            model: "test-model".into(),
+            turn: 1,
+            try_kind: am_store::TryKind::First,
         },
     )
     .unwrap();
@@ -1276,7 +1296,11 @@ async fn approving_a_tainted_review_needs_its_id_typed() {
     let env = env();
     let root = env.copy_of("hand-offs");
     let (first_run, first) = tainted_waiting(&env, &root, "the first tainted version");
-    let (second_run, second) = tainted_waiting(&env, &root, "the second tainted version");
+    // Story 3.8 (owner Q6, AD-19): a workflow has one active run, so the
+    // second waiting run of `gated` is another project's.
+    let env_b = self::env();
+    let root_b = env_b.copy_of("hand-offs");
+    let (second_run, second) = tainted_waiting(&env_b, &root_b, "the second tainted version");
     let upper = first.to_uppercase();
     let llm = texts(&["prepared"]);
     for (what, typed) in [
@@ -1310,11 +1334,19 @@ async fn approving_a_tainted_review_needs_its_id_typed() {
     let t = FakeTerminal::new();
     t.line("a");
     t.line(&second);
-    let ran = env.gate(&root, &[second.as_str()], &t, llm.clone()).await;
+    let ran = env_b
+        .gate(&root_b, &[second.as_str()], &t, llm.clone())
+        .await;
     assert_eq!(ran.code, 0, "{}", ran.all());
-    assert_eq!(env.item(&root, &second).decision, Some(Decision::Approve));
-    assert_eq!(env.run_status(&root, &second_run), "succeeded");
-    assert_eq!(env.resolved_entries(&root).len(), 2);
+    assert_eq!(
+        env_b.item(&root_b, &second).decision,
+        Some(Decision::Approve)
+    );
+    assert_eq!(env_b.run_status(&root_b, &second_run), "succeeded");
+    assert_eq!(
+        env.resolved_entries(&root).len() + env_b.resolved_entries(&root_b).len(),
+        2
+    );
 
     let env2 = self::env();
     let clean = env2.copy_of("hand-offs");
@@ -1499,6 +1531,7 @@ async fn status_shows_each_items_decision_and_who() {
     const SECRET_NOTE: &str = "status-note-canary-2f61";
     let env = env();
     let root = env.copy_of("hand-offs");
+    let again = gated_again(&root);
 
     let (rejected_run, rejected) = waiting(&env, &root, "gated", &texts(&["a1"])).await;
     let t = FakeTerminal::new();
@@ -1525,8 +1558,10 @@ async fn status_shows_each_items_decision_and_who() {
         am_engine::gate::apply_resolution(&store.writer(), &reader, &ready).unwrap();
     }
 
+    // `ready_run` is still active (`running`), so the third run is on a
+    // second workflow (story 3.8, Q6).
     let returned_llm = texts(&["c1", "c2"]);
-    let (returned_run, returned) = waiting(&env, &root, "gated", &returned_llm).await;
+    let (returned_run, returned) = waiting(&env, &root, again, &returned_llm).await;
     let t = FakeTerminal::new();
     t.line("r");
     t.line(SECRET_NOTE);
@@ -1774,6 +1809,10 @@ fn stuck_run(env: &Env, root: &Path, how: Stuck) -> (String, String) {
                     taint: Taint::Clean,
                     purpose: am_store::CallPurpose::Turn,
                     prompt: vec![],
+                    account: "test-account".into(),
+                    model: "test-model".into(),
+                    turn: 1,
+                    try_kind: am_store::TryKind::First,
                 },
             )
             .unwrap();
@@ -2264,8 +2303,11 @@ fn segments(shown: &str) -> Vec<&str> {
 async fn an_interrupt_ends_the_command_before_the_next_item() {
     let env = env();
     let root = env.copy_of("hand-offs");
+    let again = gated_again(&root);
     let (first_run, first) = waiting(&env, &root, "gated", &texts(&[DRAFT_1])).await;
-    let (_, second) = waiting(&env, &root, "gated", &texts(&["another version"])).await;
+    // Two runs waiting at once: the second on its own workflow (story 3.8,
+    // Q6: a second start of `gated` would queue).
+    let (_, second) = waiting(&env, &root, again, &texts(&["another version"])).await;
     let t = FakeTerminal::new();
     t.line("a");
     let model = Arc::new(CtrlCWhenCalled {

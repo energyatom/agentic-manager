@@ -221,15 +221,50 @@ pub enum ProviderError {
         model: String,
         message: String,
     },
+    /// Refused before or while sending, not transient: blocked by the
+    /// allow-list, a keychain refusal, a missing secret, a body too large.
     #[error("network refused or failed: {0}")]
     Egress(String),
+    /// A network failure (story 3.8): connect refused, reset, idle limit or
+    /// a body cut mid-stream. Transient.
+    /// The words are the egress client's own (`network error: …`).
+    #[error("{0}")]
+    Network(String),
+    /// `retry_after_ms` is the provider's `Retry-After`, already capped.
     #[error("the provider answered HTTP {status}: {body}")]
-    Http { status: u16, body: String },
+    Http {
+        status: u16,
+        body: String,
+        retry_after_ms: Option<u64>,
+    },
     #[error("unexpected provider stream: {0}")]
     Protocol(String),
 }
 
+/// Whether an error may be retried on the same link (story 3.8, AD-19).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorClass {
+    /// Retried with backoff, up to the maximum, before a switch.
+    Transient,
+    /// Never retried; a switch to the next link when the error allows one.
+    Permanent,
+}
+
+/// The HTTP statuses that are transient (story 3.8 Design Notes).
+const TRANSIENT_STATUSES: [u16; 8] = [408, 425, 429, 500, 502, 503, 504, 529];
+
 impl ProviderError {
+    /// The one place the error classes are listed (story 3.8).
+    pub fn class(&self) -> ErrorClass {
+        match self {
+            ProviderError::Network(_) => ErrorClass::Transient,
+            ProviderError::Http { status, .. } if TRANSIENT_STATUSES.contains(status) => {
+                ErrorClass::Transient
+            }
+            _ => ErrorClass::Permanent,
+        }
+    }
+
     /// The worded refusal for a file the model cannot read (AD-30).
     pub fn unsupported(file_name: &str, media_type: &str, model: &str) -> ProviderError {
         ProviderError::Unsupported {

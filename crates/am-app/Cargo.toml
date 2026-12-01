@@ -49,6 +49,9 @@ nix.workspace = true
 
 [dev-dependencies]
 am-app = { path = ".", features = ["test-support"] }
+# Story 3.8: the fallback chain's timeouts and backoffs run on paused time
+# (tests/run_fallback_cli.rs; xtask/tests/paused_time.rs needs it named here).
+tokio = { workspace = true, features = ["test-util"] }
 am-store = { workspace = true, features = ["test-support"] }
 am-config = { workspace = true, features = ["test-support"] }
 am-testkit.workspace = true

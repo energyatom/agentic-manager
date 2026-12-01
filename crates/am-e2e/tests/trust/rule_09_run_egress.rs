@@ -175,6 +175,7 @@ impl Env {
             terminal: Box::new(FakeTerminal::new()),
             providers: am_app::cli::wired_providers(egress),
             clock: am_testkit::FakeClock::at("2026-11-30T09:00:00Z"),
+            limits: am_engine::limits::ExecLimits::new(),
         };
         let argv = vec![
             workflow.to_string(),

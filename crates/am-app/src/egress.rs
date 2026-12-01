@@ -227,35 +227,6 @@ impl AuditSink for StoreAuditSink {
     }
 }
 
-/// Writes each fallback switch (`model.fallback_used`, story 2.6, AD-19)
-/// to the project's audit log through the store's writer, and nothing else:
-/// the sink of `am_providers::fallback::FallbackProvider`. Its entry holds
-/// ids, the reason and redacted one-line words; never a prompt, a reply or
-/// reasoning (AD-25).
-pub struct FallbackAuditSink {
-    writer: Writer,
-}
-
-impl FallbackAuditSink {
-    pub fn new(writer: Writer) -> FallbackAuditSink {
-        FallbackAuditSink { writer }
-    }
-}
-
-impl AuditSink for FallbackAuditSink {
-    fn record(&self, event: AuditEvent) {
-        if event.action != am_providers::fallback::FALLBACK_USED {
-            tracing::warn!(
-                "the fallback audit sink writes only {}, not {}",
-                am_providers::fallback::FALLBACK_USED,
-                event.action
-            );
-            return;
-        }
-        write_audit(&self.writer, event);
-    }
-}
-
 /// One audit event through the writer; a failure is logged, never raised.
 fn write_audit(writer: &Writer, event: AuditEvent) {
     let AuditEvent {

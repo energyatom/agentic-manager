@@ -24,7 +24,7 @@ pub use crate::gate::{GateContext, gate};
 /// [`crate::run`].
 pub use crate::run::{
     NoKeyInRuns, Providers, ProvidersFactory, RunContext, RunEgress, RunProviders, RunWiring,
-    fixed, run, status, system_clock, wired_providers,
+    StopContext, fixed, run, status, stop, system_clock, wired_providers,
 };
 
 /// What the `agentic` binary gives every CLI-class command (AD-15): this

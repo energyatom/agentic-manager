@@ -120,6 +120,9 @@ pub struct GateContext {
     pub providers: ProvidersFactory,
     /// The continued run's clock (story 3.24), as [`crate::run::RunContext`]'s.
     pub clock: Arc<dyn Clock>,
+    /// Story 3.8 (AD-19): the process's one registry of Account limiters
+    /// and breakers, as [`crate::run::RunContext`]'s.
+    pub limits: Arc<am_engine::limits::ExecLimits>,
 }
 
 /// Whether the CLI resolves an item that carries untrusted content (AD-15,
@@ -615,7 +618,7 @@ impl Gate<'_> {
             }
             (InboxKind::Review, "a") => self.approve(item, &run, queue).await,
             (InboxKind::Review, "r") => self.return_it(reader, item, &run, &key, queue).await,
-            (InboxKind::Review, "j") => self.reject(reader, item, &key),
+            (InboxKind::Review, "j") => self.reject(reader, item, &key, queue).await,
             (InboxKind::Question, "answer") => self.answer(item, &key),
             (InboxKind::Failure | InboxKind::Draft, "d") => self.dismiss(item),
             // Story 3.21 (owner Q8): a Draft is only dismissed.
@@ -724,6 +727,7 @@ impl Gate<'_> {
             &run.workflow,
             &providers,
             self.ctx.clock.clone(),
+            self.ctx.limits.clone(),
             KEPT,
         )
         .await?
@@ -852,7 +856,13 @@ impl Gate<'_> {
 
     /// `j`, then `reject`: the gate and the run fail (Question 7); no model
     /// step, so no config check.
-    fn reject(&mut self, reader: &Reader, item: &InboxItemRow, key: &str) -> Result<Next, String> {
+    async fn reject(
+        &mut self,
+        reader: &Reader,
+        item: &InboxItemRow,
+        key: &str,
+        queue: &mut VecDeque<String>,
+    ) -> Result<Next, String> {
         let typed = match self.ask(&format!(
             "Type reject to reject it: step `{key}` fails and the run stops: "
         )) {
@@ -877,7 +887,93 @@ impl Gate<'_> {
             applied.run_id,
             applied.reason.unwrap_or_else(|| "rejected".into())
         );
+        // Story 3.8: the run ended, so a run queued behind it starts.
+        self.queued_after(&item.run_id, queue).await;
         Ok(Next::Go)
+    }
+
+    /// Story 3.8 (AD-19, owner Q6): the run `run_id` has ended, so the oldest
+    /// run queued behind it starts on the config as it is now (and so on
+    /// while each ends); an item a started run waits on is shown next.
+    async fn queued_after(&mut self, run_id: &str, queue: &mut VecDeque<String>) {
+        let workflow = match self.reader().and_then(|r| {
+            r.run(run_id)
+                .map_err(|e| e.to_string())
+                .map(|run| run.map(|run| run.workflow))
+        }) {
+            Ok(Some(workflow)) => workflow,
+            _ => return,
+        };
+        // Review R7 (AD-20): a Ctrl-C reported by the terminal while a
+        // queued run works cancels it, as in `go_on`.
+        let cancel = CancellationToken::new();
+        let opened = self.opened;
+        let ctx = &mut *self.ctx;
+        let mut lines = Vec::new();
+        let mut interrupted = false;
+        let started = {
+            let starting = crate::run::start_queued_after(
+                &opened.store,
+                &ctx.places,
+                self.root,
+                self.project,
+                &ctx.providers,
+                &ctx.clock,
+                &ctx.limits,
+                &workflow,
+                &cancel,
+                &mut lines,
+            );
+            tokio::pin!(starting);
+            let mut poll = tokio::time::interval(INTERRUPT_POLL);
+            loop {
+                tokio::select! {
+                    done = &mut starting => break done,
+                    _ = poll.tick(), if !interrupted => {
+                        if ctx.terminal.interrupted() {
+                            interrupted = true;
+                            cancel.cancel();
+                        }
+                    }
+                }
+            }
+        };
+        let _ = self.out.write_all(&lines);
+        if interrupted {
+            let _ = writeln!(
+                self.err,
+                "agentic: gate: interrupted (Ctrl-C): the queued run that started was stopped"
+            );
+            self.code = EXIT_ERRORS;
+        }
+        for next in started {
+            let outcome = match next {
+                Ok(outcome) => outcome,
+                Err(why) => {
+                    let _ = writeln!(self.err, "agentic: {why}");
+                    continue;
+                }
+            };
+            let _ = writeln!(self.out, "run {} {}", outcome.run_id, outcome.status);
+            match outcome.status.as_str() {
+                "succeeded" => {}
+                "waiting_human" => {
+                    if let Some(item) = outcome.item {
+                        let _ = writeln!(self.out, "Review item {item} waits for you in the Inbox");
+                        queue.push_back(item);
+                    }
+                }
+                _ => {
+                    if let Some(reason) = &outcome.reason {
+                        let _ = writeln!(
+                            self.err,
+                            "agentic: run {} {}: {reason}",
+                            outcome.run_id, outcome.status
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// `d`: a Failure or (story 3.21) a Draft is dismissed; nothing else
@@ -1006,6 +1102,13 @@ impl Gate<'_> {
         // reported: no later item is shown, and nothing more is read.
         if interrupted {
             return Ok(Next::Stop(EXIT_ERRORS));
+        }
+        // Story 3.8: the run ended, so a run queued behind it starts.
+        if matches!(
+            outcome.status.as_str(),
+            "succeeded" | "failed" | "cancelled"
+        ) {
+            self.queued_after(&outcome.run_id, queue).await;
         }
         Ok(Next::Go)
     }

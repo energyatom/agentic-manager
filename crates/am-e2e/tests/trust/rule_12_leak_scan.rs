@@ -305,8 +305,9 @@ fn one_step_journaled() -> am_engine::journal::LinearWorkflow {
 ///   `journal.rs` L258-L276): the failed step's output names the refusal
 ///   (HTTP 401) and shows `[redacted]`.
 /// - The workflow driver (`am_engine::run::run_plan`, which keeps no failed
-///   output and returns the run's reason): the reason names HTTP 401 and
-///   shows `[redacted]`, and the log line that carries it holds no key.
+///   output and returns the run's reason): the reason names HTTP 401 in the
+///   engine's own words and carries no provider text at all (story 3.8,
+///   DR-131), and the log line that carries it holds no key.
 ///
 /// No journal table, log line or file holds the key, whole or as a
 /// fragment.
@@ -366,16 +367,20 @@ async fn a_failed_run_journals_the_refusal_without_the_key() {
 
     // The workflow driver.
     let reason = run_one(&opened.store, anthropic_on(&wire), &logger).await;
-    assert!(reason.contains("401"), "{reason}");
-    assert!(reason.contains(REDACTED), "{reason}");
+    assert!(reason.contains("HTTP 401"), "{reason}");
+    assert!(
+        !reason.contains("invalid x-api-key") && !reason.contains("\"error\""),
+        "DR-131, no provider body in the reason: {reason}"
+    );
     assert_free_of("the run's reason", &reason, &[KEY_A]);
 
     assert_free_of("the journal", &journal_text(&db), &[KEY_A]);
     let log = std::fs::read(opened.layout.logs().join(LOG_FILE)).unwrap();
     bytes_free_of("the log", &log, &[KEY_A]);
+    let logged = String::from_utf8_lossy(&log);
     assert!(
-        String::from_utf8_lossy(&log).contains(REDACTED),
-        "the logged reason shows [redacted]"
+        logged.contains("HTTP 401") && !logged.contains("invalid x-api-key"),
+        "the logged reason names the refusal in the engine's words"
     );
     drop(writer);
     drop(opened);

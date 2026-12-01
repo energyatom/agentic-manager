@@ -312,6 +312,8 @@ async fn duplicate_manifest_ids_are_refused() {
             row_inputs: vec![],
             // Story 3.7: a model on this Mac (Conventions, Money: 0).
             price: Some(am_domain::money::CallPrice::local()),
+            display: String::new(),
+            fallbacks: vec![],
         }],
         clock: am_testkit::FakeClock::at("2026-11-24T10:00:00Z"),
         row_tool: None,
@@ -324,6 +326,7 @@ async fn duplicate_manifest_ids_are_refused() {
         },
         accounts_sha256: None,
         destinations: Vec::new(),
+        limits: am_engine::limits::ExecLimits::new(),
     };
     let owner = Actor::Human {
         person: "owner".into(),

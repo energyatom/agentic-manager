@@ -82,6 +82,20 @@ fn cloud_refusal(step: &str, account: &str, model: &str) -> String {
     )
 }
 
+/// Story 3.8: a registry whose backoffs take no time (the waits are
+/// `retries.rs`'s; these rows count requests).
+struct NoWait;
+
+impl am_engine::limits::Jitter for NoWait {
+    fn below(&self, _ceiling: std::time::Duration) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+}
+
+fn no_waits() -> Arc<am_engine::limits::ExecLimits> {
+    am_engine::limits::ExecLimits::with_jitter(Arc::new(NoWait))
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
@@ -305,6 +319,7 @@ impl Env {
             terminal: Box::new(FakeTerminal::new()),
             providers: am_app::cli::wired_providers(egress),
             clock: am_testkit::FakeClock::at(CLOCK),
+            limits: no_waits(),
         };
         let argv = vec![
             workflow.to_string(),
@@ -330,6 +345,7 @@ impl Env {
             terminal: Box::new(term.clone()),
             providers: am_app::cli::wired_providers(egress),
             clock: am_testkit::FakeClock::at(CLOCK),
+            limits: no_waits(),
         };
         let argv = vec!["--project".to_string(), root.to_string_lossy().into_owned()];
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -513,9 +529,18 @@ async fn a_reserved_local_account_runs_through_am_net() {
         Some(env.accounts_sha256()),
         "DR-092: the run pins this Mac's Accounts file"
     );
+    // Story 3.8: destinations include every link the run may call: the
+    // seat's model and its local fallback; the cloud fallback is left out
+    // until 4.18 (Q4), so it is not a destination.
     let destinations = reader.run_destinations(&run_id).unwrap();
-    assert_eq!(destinations.len(), 1, "{destinations:?}");
-    let d = &destinations[0];
+    assert_eq!(destinations.len(), 2, "{destinations:?}");
+    let of = |id: &str| {
+        destinations
+            .iter()
+            .find(|d| d.account_id == id)
+            .unwrap_or_else(|| panic!("{id} in {destinations:?}"))
+    };
+    let d = of("local-ollama");
     assert_eq!(
         (
             d.account_id.as_str(),
@@ -526,6 +551,9 @@ async fn a_reserved_local_account_runs_through_am_net() {
         ),
         ("local-ollama", "http", "127.0.0.1", 11434, "none")
     );
+    let f = of("local-lmstudio");
+    assert_eq!((f.host.as_str(), f.port), ("127.0.0.1", 1234));
+    assert!(!destinations.iter().any(|d| d.account_id == "anthropic"));
 
     assert!(handed.calls().is_empty(), "{:?}", handed.calls());
     handed.assert_refusing();
@@ -899,11 +927,13 @@ fn set_mode(path: &Path, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
-/// Row 24 (Q1(a)): `agentic run` calls only the seat's own model; one note
-/// says its fallbacks are not used by runs until epic 3 story 8; no request
-/// goes to any fallback.
+/// Row 24, superseded by story 3.8 (owner Q4 of 3.8): the seat's local
+/// fallback is a link of the run (the run succeeds on the seat's own model,
+/// so it is not called); the cloud fallback is left out until epic 4 story
+/// 18 with one note before the run line, naming it; the old "not used until
+/// epic 3 story 8" note is gone; no key is read.
 #[tokio::test]
-async fn runs_call_only_the_seats_own_model() {
+async fn runs_leave_a_cloud_fallback_out_until_4_18() {
     let env = env();
     env.add_anthropic().await;
     let root = env.project("fallbacks");
@@ -913,25 +943,65 @@ async fn runs_call_only_the_seats_own_model() {
     let ran = env.run(&root, "hello", maker(fake.clone(), &handed)).await;
 
     assert_eq!(ran.code, 0, "{}", ran.all());
-    let note = "agentic: seat alpha: Alpha's fallbacks (LM Studio › gpt-oss-20b, Anthropic › claude-haiku-5-5) are not used by `agentic run` until epic 3 story 8";
+    let note = "agentic: seat alpha: Alpha's fallback Anthropic › claude-haiku-5-5 is left out of this run";
+    let line = ran
+        .out
+        .lines()
+        .find(|l| l.starts_with(note))
+        .unwrap_or_else(|| panic!("the 4.18 note on stdout:\n{note}\n---\n{}", ran.all()));
+    assert!(line.contains("epic 4 story 18"), "{line}");
     assert!(
-        ran.out.lines().any(|l| l.starts_with(note)),
-        "row 24's note on stdout:\n{note}\n---\n{}",
-        ran.all()
+        !line.contains("LM Studio"),
+        "the local fallback is used: {line}"
     );
+    assert!(!ran.all().contains("until epic 3 story 8"), "{}", ran.all());
     let note_at = ran.out.find(note).unwrap();
     let run_at = ran.out.find("\nrun ").expect("a run line");
     assert!(note_at < run_at, "the note comes before the run line");
     assert_eq!(urls(&fake), vec![OLLAMA_CHAT.to_string()]);
-    assert!(!urls(&fake).iter().any(|u| u == LMSTUDIO_CHAT));
     assert!(handed.calls().is_empty(), "{:?}", handed.calls());
 }
 
-/// Row 25 (Q6(a), owner Q1 of 2.10): a stopped local server fails the step
-/// in 2.10's words, naming the Account and its address; no switch to a
-/// fallback, so one request only.
+/// Story 3.8 review round 2, R8 (owner Q4; the manager's triage,
+/// 2026-12-01): a fallback whose Account is not one of this Mac's (here
+/// `anthropic`, never added) fails a plan-time check other than "cloud
+/// before 4.18": it is left out with a note giving that real reason, never
+/// the 4.18 wording; the run still starts on the seat's own model. Written
+/// before the fix (tester, 2026-12-01).
 #[tokio::test]
-async fn a_stopped_local_server_fails_the_step_in_words() {
+async fn a_fallback_not_on_this_mac_is_left_out_with_its_real_reason() {
+    let env = env();
+    let root = env.project("not-on-this-mac");
+    let fake = replaying(OLLAMA_CHAT);
+    let handed = Arc::new(Handed::default());
+
+    let ran = env.run(&root, "hello", maker(fake.clone(), &handed)).await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let line = ran
+        .out
+        .lines()
+        .find(|l| l.starts_with("agentic: seat alpha:") && l.contains("claude-haiku-5-5"))
+        .unwrap_or_else(|| panic!("a note for the left-out fallback:\n{}", ran.all()));
+    assert!(
+        line.contains("not one of this Mac's Accounts"),
+        "the note gives the real reason: {line}"
+    );
+    assert!(
+        !line.contains("epic 4 story 18"),
+        "never the 4.18 wording: {line}"
+    );
+    assert_eq!(urls(&fake), vec![OLLAMA_CHAT.to_string()]);
+    assert!(handed.calls().is_empty(), "{:?}", handed.calls());
+}
+
+/// Row 25, superseded by story 3.8: a stopped local server is a network
+/// failure, which is transient: three tries on `local-ollama`, then the
+/// switch to the local fallback `local-lmstudio` (also stopped here), three
+/// tries there; the step fails with one Failure item in the engine's words
+/// naming the next action. The cloud fallback is never called (4.18).
+#[tokio::test]
+async fn a_stopped_local_server_retries_then_switches_then_fails() {
     let env = env();
     env.add_anthropic().await;
     let root = env.project("stopped");
@@ -945,20 +1015,22 @@ async fn a_stopped_local_server_fails_the_step_in_words() {
     assert_eq!(ran.code, 1, "{}", ran.all());
     let (run_id, status) = ran.run_line();
     assert_eq!(status, "failed", "{}", ran.all());
-    assert!(
-        ran.err.contains(
-            "the local model server of the Account 'local-ollama' at 127.0.0.1:11434 is not answering"
-        ),
-        "{}",
-        ran.all()
-    );
-    let requests = client.requests.lock().unwrap().clone();
-    assert_eq!(requests.len(), 1, "no switch: {requests:?}");
-    assert_eq!(requests[0].url, OLLAMA_CHAT);
-    assert_eq!(
-        env.reader(&root).steps(&run_id).unwrap()[0].status,
-        "failed"
-    );
+    let requests: Vec<String> = client
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.url.clone())
+        .collect();
+    let mut want = vec![OLLAMA_CHAT.to_string(); 3];
+    want.extend(vec![LMSTUDIO_CHAT.to_string(); 3]);
+    assert_eq!(requests, want);
+    let reader = env.reader(&root);
+    assert_eq!(reader.steps(&run_id).unwrap()[0].status, "failed");
+    let items = reader.inbox_items(&run_id).unwrap();
+    assert_eq!(items.len(), 1, "{items:#?}");
+    assert_eq!(items[0].kind, am_domain::InboxKind::Failure);
+    assert!(items[0].body.contains("Re-run step"), "{}", items[0].body);
     assert!(handed.calls().is_empty(), "{:?}", handed.calls());
 }
 
@@ -1149,6 +1221,7 @@ async fn a_gate_continuation_on_a_run_from_before_the_pin_skips_the_moved_check(
         terminal: Box::new(FakeTerminal::new()),
         providers: am_app::cli::fixed(providers),
         clock: am_testkit::FakeClock::at(CLOCK),
+        limits: no_waits(),
     };
     let argv = vec![
         "gated".to_string(),

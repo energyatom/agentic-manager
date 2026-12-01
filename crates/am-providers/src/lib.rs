@@ -2,8 +2,8 @@
 //! OpenAI-chat-compatible (LM Studio, Ollama, any compatible endpoint), both
 //! streaming SSE over `am-net`'s `EgressClient`; and local discovery
 //! ([`local`], story 2.4): the models LM Studio and Ollama on this Mac
-//! serve, with each loaded context window; and the fallback wrapper
-//! ([`fallback`], story 2.6).
+//! serve, with each loaded context window. Since story 3.8 the engine
+//! drives a seat's fallback links itself (story 2.6's wrapper is retired).
 //!
 //! File parts (AD-31): each adapter maps a `FilePart` to its provider's native
 //! input or refuses it with `ProviderError::Unsupported` before any byte is
@@ -12,7 +12,6 @@
 
 pub mod anthropic;
 mod common;
-pub mod fallback;
 pub mod local;
 pub mod openai_compat;
 pub mod sse;

@@ -16,8 +16,9 @@
 //!   request ([`cloud_refusal`]).
 //! - A keyless Account passes AD-15's Key-use check at plan time, against
 //!   the Accounts file bytes the run pinned.
-//! - A run calls only the seat's own model (or the company default): its
-//!   fallbacks wait for epic 3 story 8 (Q1(a)).
+//! - Since story 3.8 a run calls the seat's own model (or the company
+//!   default) and then its fallbacks, each link wired here and journaled as
+//!   a destination; a cloud fallback is left out until 4.18 (Q4).
 //! - [`fixed`] is the tests' seam: fakes by Account › Model, planned with no
 //!   refusal, pin or destination.
 
@@ -313,14 +314,15 @@ impl LlmProvider for LocalWords {
         Box::pin(async move {
             let prefix = EgressError::Network(String::new()).to_string();
             match call.await {
-                Err(ProviderError::Egress(e)) if e.starts_with(&prefix) => {
+                // Story 3.8: still a network failure (transient), in words.
+                Err(ProviderError::Network(e)) if e.starts_with(&prefix) => {
                     let cause = e.strip_prefix(prefix.as_str()).unwrap_or(&e);
                     let cause: String = cause
                         .chars()
                         .map(|c| if c.is_control() { ' ' } else { c })
                         .take(300)
                         .collect();
-                    Err(ProviderError::Egress(format!(
+                    Err(ProviderError::Network(format!(
                         "the local model server of the Account '{account}' at {host}:{port} is not answering: it refused the connection, timed out or sent nothing ({cause}). Start the server on this Mac, or check its port, then run the workflow again"
                     )))
                 }

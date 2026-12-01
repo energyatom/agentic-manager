@@ -106,6 +106,8 @@ fn step(
         row_inputs: vec![],
         // Story 3.7: a model on this Mac (Conventions, Money: 0).
         price: Some(am_domain::money::CallPrice::local()),
+        display: String::new(),
+        fallbacks: vec![],
     }
 }
 
@@ -126,6 +128,7 @@ fn plan(steps: Vec<StepPlan>) -> RunPlan {
         // Story 2.6 (DR-092): no Accounts pin here (the engine's own tests).
         accounts_sha256: None,
         destinations: Vec::new(),
+        limits: am_engine::limits::ExecLimits::new(),
     }
 }
 
@@ -544,16 +547,20 @@ async fn two_steps_run_in_order_each_with_its_own_request() {
 // ------------------------------------------------------------------ failures
 
 /// Provider fails: the step and the run are `failed`, the outcome carries
-/// the run id and the provider's words, the call is settled by the store's
+/// the run id and the engine's words for the error (story 3.8, DR-131: the
+/// status, never the provider's body), the call is settled by the store's
 /// rule for a call with no usage (at its zero reservation), the next step
-/// stays queued and its provider is never called.
+/// stays queued and its provider is never called. Story 3.8 retries a
+/// transient 500, so this uses a non-transient 400: one try, no fallback,
+/// the step fails (`retries.rs` covers the 500's three tries).
 #[tokio::test]
 async fn a_provider_error_fails_the_step_and_the_run() {
     let p = project();
     let failing = Arc::new(FakeLlm::new(vec![ScriptedTurn::fail(
         ProviderError::Http {
-            status: 500,
+            status: 400,
             body: "upstream is down".into(),
+            retry_after_ms: None,
         },
     )]));
     let never = Arc::new(FakeLlm::new(vec![ScriptedTurn::text("never")]));
@@ -568,8 +575,9 @@ async fn a_provider_error_fails_the_step_and_the_run() {
 
     assert_eq!(outcome.status, "failed");
     let reason = outcome.reason.clone().expect("the reason, in words");
-    assert!(reason.contains("500"), "{reason}");
-    assert_eq!(failing.calls(), 1, "no retry in this story");
+    assert!(reason.contains("400"), "{reason}");
+    assert!(!reason.contains("upstream is down"), "DR-131: {reason}");
+    assert_eq!(failing.calls(), 1, "a non-transient error is not retried");
     assert_eq!(never.calls(), 0, "the next step never runs");
 
     let after = journal(&p.db);
@@ -611,15 +619,24 @@ async fn a_provider_error_fails_the_step_and_the_run() {
             "run.created",
             "step.started",
             "model_call.reserved",
-            "model_call.settled+step.finished",
+            // Story 3.8 (DR-110): the try settles in its own command, then
+            // the step fails with a Failure item naming the next action.
+            "model_call.settled",
+            "step.finished",
+            "inbox.created",
             "run.finished",
         ]
     );
     assert!(
-        after.audit[3].contains("\"status\":\"failed\"")
-            && after.audit[4].contains("\"status\":\"failed\""),
+        after.audit[4].contains("\"status\":\"failed\"")
+            && after.audit[6].contains("\"status\":\"failed\""),
         "{:?}",
         &after.audit[3..]
+    );
+    assert!(outcome.item.is_some(), "a Failure item: {outcome:?}");
+    assert!(
+        after.audit.iter().all(|a| !a.contains("upstream is down")),
+        "DR-131: no provider body in the audit"
     );
     assert_eq!(
         p.store.reader().unwrap().verify_audit_chain().unwrap(),
@@ -784,6 +801,7 @@ impl LlmProvider for SettlesItsOwnCall {
                 WriteCommand::SettleCall {
                     call_id: open.id,
                     usage: None,
+                    left: None,
                 },
             )
             .unwrap();

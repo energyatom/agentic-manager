@@ -239,6 +239,10 @@ fn the_writer_stamps_step_and_run_times() {
             taint: Taint::Clean,
             purpose: am_store::CallPurpose::Turn,
             prompt: vec![],
+            account: "test-account".into(),
+            model: "test-model".into(),
+            turn: 1,
+            try_kind: am_store::TryKind::First,
         },
     )
     .unwrap();
@@ -361,6 +365,18 @@ fn runs_are_listed_newest_first_with_hash_and_times() {
         .unwrap();
     std::thread::sleep(Duration::from_millis(5));
     create_run(&store, owner(), &second, Some(HASH_B), &["a"]);
+    // Story 3.8 (owner Q6, AD-19): one active run per workflow, so the
+    // earlier run finishes before the next of `wf-1` is created.
+    store
+        .writer()
+        .exec(
+            sys(),
+            WriteCommand::FinishRun {
+                run_id: second.clone(),
+                status: "succeeded".into(),
+            },
+        )
+        .unwrap();
     std::thread::sleep(Duration::from_millis(5));
     create_run(&store, sys(), &third, None, &["a"]);
 
@@ -375,7 +391,7 @@ fn runs_are_listed_newest_first_with_hash_and_times() {
     );
     assert_eq!(
         runs.iter().map(|r| r.status.as_str()).collect::<Vec<_>>(),
-        vec!["running", "running", "succeeded"]
+        vec!["running", "succeeded", "succeeded"]
     );
     assert!(runs.iter().all(|r| r.workflow == "wf-1"));
     assert!(runs[2].finished_at.is_some());
@@ -691,6 +707,10 @@ fn run_step(store: &Store, id: &str, call: &str, output: &str) {
             taint: Taint::Clean,
             purpose: am_store::CallPurpose::Turn,
             prompt: vec![],
+            account: "test-account".into(),
+            model: "test-model".into(),
+            turn: 1,
+            try_kind: am_store::TryKind::First,
         },
     )
     .unwrap();
@@ -765,6 +785,10 @@ fn a_loop_back_keeps_the_old_attempt_and_queues_new_ones() {
             taint: Taint::Clean,
             purpose: am_store::CallPurpose::Turn,
             prompt: vec![],
+            account: "test-account".into(),
+            model: "test-model".into(),
+            turn: 1,
+            try_kind: am_store::TryKind::First,
         },
     )
     .unwrap();
@@ -927,6 +951,10 @@ fn the_loop_back_input_is_journaled_by_the_loop_back() {
             taint: Taint::Tainted,
             purpose: am_store::CallPurpose::Turn,
             prompt: vec![],
+            account: "test-account".into(),
+            model: "test-model".into(),
+            turn: 1,
+            try_kind: am_store::TryKind::First,
         },
     )
     .unwrap();
@@ -1704,6 +1732,18 @@ fn a_run_pins_the_accounts_hash_and_its_destinations() {
                 accounts_sha256: Some(ACCOUNTS_SHA.into()),
                 // Given out of order: the reader orders by Account id.
                 destinations: vec![ollama.clone(), keyless.clone()],
+            },
+        )
+        .unwrap();
+    // Story 3.8 (owner Q6, AD-19): one active run per workflow, so the
+    // earlier run finishes before the next of `wf-1` is created.
+    store
+        .writer()
+        .exec(
+            sys(),
+            WriteCommand::FinishRun {
+                run_id: "run-pinned".into(),
+                status: "succeeded".into(),
             },
         )
         .unwrap();

@@ -3,14 +3,14 @@ title: 'Retries, rate limits and the fallback chain'
 type: feature
 ticket: 8
 created: '2026-12-01'
-status: ready-for-dev
-baseline_revision: '5167200169f1e492215660e1169243751957cae5'
+status: built
+baseline_revision: '64196d82152cf44c97597922597f5a9bd69e0699'
 route: full
 route_source: auto
 risk: high
-review: ''
-review_source: ''
-lenses_ran: []
+review: thorough
+review_source: owner-rule-money-security
+lenses_ran: [correctness, adversarial-money-security]
 review_loop_iteration: 0
 followup_review_recommended: false
 context:
@@ -195,11 +195,214 @@ Line numbers are on `5167200`.
 
 ## Implementation Notes
 
+### Red run (tester, 2026-12-01)
+
+Tests written first, outside every `src/` folder (no stub, no skeleton). The testkit faults the Code Map puts in am-testkit's `src/` are not added: the tests' own rig, `crates/am-engine/tests/common/mod.rs` (a scripted provider with HTTP, `Retry-After`, network, blocked, protocol, refusal and hang acts, call spans on tokio's clock, a per-call probe, pinned `Jitter`s), serves am-engine and, through `#[path]`, `run_fallback_cli.rs`.
+
+New files: `am-engine/tests/{retries.rs, fallback_chain.rs, rate_limits.rs, run_queue.rs, common/mod.rs}`, `am-store/tests/call_tries.rs`, `am-app/tests/{run_fallback_cli.rs, run_queue_cli.rs}`. Rewritten: `am-app/tests/run_providers.rs` rows 17, 24 and 25 (destinations include the local fallback; the 4.18 note replaces "not used until epic 3 story 8"; a stopped server retries 3 times, switches, retries 3 times, then a Failure item). Moved and deleted: `am-providers/tests/fallback.rs` (its tests are in `fallback_chain.rs`) and `am-app/tests/fallback_audit.rs` (its audit-log and chain checks are in `run_fallback_cli.rs`). Mechanical churn in about 35 test files: `StepPlan` (`display`, `fallbacks`), `RunPlan`/`RunContext`/`GateContext` (`limits`), `ReserveCall` (`account`, `model`, `turn`, `try_kind`), `SettleCall`/`MarkLost` (`left`), `ProviderError::Http` (`retry_after_ms`, or `..` in patterns). `crates/am-app/Cargo.toml` dev-deps gain tokio's `test-util` (paused time; `xtask/tests/paused_time.rs`).
+
+API the tests pin beyond the Code Map: `Jitter::below(ceiling) -> Duration`; `ExecLimits::new()` / `ExecLimits::with_jitter(..)` returning `Arc<ExecLimits>`; `ModelLink.price: CallPrice`; `start_queued(store, plan, cancel) -> Result<Option<RunOutcome>, RunError>` (am-app calls it with a plan built from the config at that moment; the queued run pins it then); `RunOutcome.status == "queued"`; `CallRow` try columns as `Option`s (NULL before 0015); `left_words` holds the run-log line ("Link Zero failed (HTTP 503); retried in 1 s (try 2 of 3).", "<from> timed out; used fallback <to>."); `WriteCommand::{QueueRun, StartQueuedRun, CancelQueuedRun}` audited `run.queued`, `run.started`, `run.cancelled`; `Reader::queued_runs(workflow)`; `am_app::cli::{StopContext, stop}` (`agentic stop --project`).
+
+Owner Q2's "step and run caps": the caps that exist now are the attempt's `iterations`, `tool_calls` and `wall_clock`; the run-level money caps are epic 4's. The tests read it as: every try takes the step's wall clock and is a ledger entry with its budget week and team (what epic 4's caps read), and no try or fallback starts once the wall clock or the iterations cap is reached (`every_try_counts_against_the_caps_and_none_starts_past_one`, `wall_clock_during_backoff_fails_with_its_cap`, `no_try_or_fallback_starts_past_the_iterations_cap`). Retries within one turn still count as one turn (row 16).
+
+Commands (each with `CARGO_TARGET_DIR=/Users/hiteshmamgain/Developer/am-wt-3-8/target`), all exit 101 at compile, naming the missing API:
+
+```text
+$ cargo nextest run -p am-engine --test retries --test fallback_chain --test rate_limits --test run_queue
+error[E0432]: unresolved import `am_engine::limits`            --> crates/am-engine/tests/common/mod.rs:41:16
+error[E0432]: unresolved import `am_engine::run::ModelLink`    --> crates/am-engine/tests/common/mod.rs:42:39
+error[E0432]: unresolved import `am_engine::run::start_queued` --> crates/am-engine/tests/run_queue.rs:23:69
+error[E0432]: unresolved import `am_domain::ErrorClass`        --> crates/am-engine/tests/retries.rs:20:17
+error[E0432]: unresolved imports `am_store::LeftReason`, `am_store::TryKind` --> crates/am-engine/tests/fallback_chain.rs:33:16
+error: could not compile `am-engine` (test "retries") due to 4 previous errors
+  (also "fallback_chain" 3, "rate_limits" 3, "run_queue" 4)
+
+$ cargo nextest run -p am-store --test call_tries
+error[E0432]: unresolved imports `am_store::Left`, `am_store::LeftReason`, `am_store::TryKind` --> crates/am-store/tests/call_tries.rs:38:42
+error[E0559]: variant `WriteCommand::ReserveCall` has no field named `account` --> crates/am-store/tests/call_tries.rs:143:13
+error[E0599]: no variant named `QueueRun` / `StartQueuedRun` / `CancelQueuedRun` found for enum `WriteCommand`
+error[E0599]: no method named `queued_runs` found for struct `Reader`
+error[E0609]: no field `left_reason` / `try_kind` / `left_words` / `account` / `turn` / `model` on type `CallRow`
+error: could not compile `am-store` (test "call_tries") due to 39 previous errors
+
+$ cargo nextest run -p am-app --test run_fallback_cli --test run_queue_cli --test run_providers
+error[E0432]: unresolved imports `am_app::cli::StopContext`, `am_app::cli::stop` --> crates/am-app/tests/run_queue_cli.rs:35:44
+error[E0432]: unresolved import `am_engine::limits`          --> crates/am-app/tests/run_fallback_cli.rs:37:16
+error[E0432]: unresolved import `am_engine::run::ModelLink`  --> crates/am-app/tests/../../am-engine/tests/common/mod.rs:42:39
+error[E0433]: cannot find `limits` in `am_engine`            --> crates/am-app/tests/run_providers.rs:89:17
+error[E0560]: struct `RunContext` has no field named `limits`; struct `GateContext` has no field named `limits`
+error: could not compile `am-app` (test "run_fallback_cli") due to 3 previous errors
+  (also "run_queue_cli" 4, "run_providers" 3)
+```
+
+The engine and app files stop at name resolution, so their bodies have not been type-checked yet; the coder fixes any slip there against this plan, never by weakening an assertion.
+
+### Build (coder, 2026-12-01)
+
+Implemented per the Code Map and the owner answers; stopped at `just check` because 11 earlier tests pin behaviour this plan replaces (below). No new dependency, no new feature. Production code about +2,400 / -250 lines (including `limits.rs` 280, `tries.rs` 220, migration 0015 40, and `fallback.rs` -226); test edits about +10 lines.
+
+Decisions within the plan (standing rules):
+- Link 0's Account and its locality come from the step's provider and price (`CallPrice::local`): concurrency 1 and no bucket for a link priced local.
+- A link not callable before 4.18 (cloud, or not on this Mac) is left out with the 4.18 note (Wired runs); with the tests' fixed providers a fallback's fake is asked for only when the link is first tried (the golden run's "asked only for primaries" stays true).
+- The last failing try settles with its `left` (`... ; no fallback was left.`) in its own command, then `FailWithItem` (no settle) writes the Failure item.
+- The breaker counts transient failures; an answered call (a reply, a refusal, a non-transient HTTP error) closes it; a per-call timeout re-opens a probing breaker. An `Egress` refusal tells the breaker nothing.
+- A repair turn's retry or fallback is another try of the same turn: the store refuses a second repair only on another turn (`check_repair` keys on `turn`).
+- `TryKind` and `LeftReason` are `Clone`, not `Copy` (the red-run tests `.clone()` them; clippy's `clone_on_copy`).
+- `agentic stop --project` cancels the project's queued runs only (AD-20's flag and running runs stay with their story); it is wired in `main.rs`.
+- The register: DR-110, 131, 179, 228, 231, 232 closed (PR added at merge); DR-077 retargeted 3.11; DR-235 to DR-239 added (the two epic-specific targets are `unassigned`, as the plan names no story id).
+- Story 2.6's `FallbackAuditSink` (am-app egress.rs) is removed with the wrapper.
+
+Test edits (typing slips and one test-vs-test conflict; no assertion weakened):
+- `am-engine/tests/fallback_chain.rs` `provider_body_canary_reaches_no_words`: the second `plan(` called the shadowed local `plan`; now `common::plan(`.
+- `am-engine/tests/run_queue.rs` (2 places): `journal(..).audit_lines(..)` borrowed a dropped temporary; bound to `j` first.
+- `am-engine/tests/rate_limits.rs` `a_cloud_account_takes_more_than_one_call_at_a_time`: `price` used after a move; `price.clone()`.
+- `am-store/tests/ledger.rs` `a_reservation_journals_both_amounts_and_its_terms`: its exact `model_call.reserved` args gained `account`, `model`, `turn`, `try_kind`, which `call_tries.rs` requires in the same entry.
+- `src/` unit tests (not red-run files): new literal fields; `run.rs`'s store-error test now uses a 400 and refuses `FailWithItem`.
+
+Tests that pin replaced behaviour (not edited; owner or tester to decide):
+- 500 tried once / one ledger entry ("no retry in this story"): `am-engine::run a_provider_error_fails_the_step_and_the_run`, `am-app::run_cli a_provider_failure_fails_the_run_and_prints_the_reason`, `am-e2e::cost_ledger a_failed_call_settles_at_its_reservation` (row 1, 2).
+- Provider text in the reason or step output: `am-engine::loop_caps a_provider_error_on_the_repair_fails_the_step_and_settles_its_reservation` ("the stream broke"), `am-e2e::rule_12_leak_scan a_failed_run_journals_the_refusal_without_the_key` (redacted 401 body in the step output) (DR-131, row 18).
+- Two active runs of one workflow (now queued, Q6, row 13): `am-e2e::rule_15_inbox` (3 tests), `am-e2e::handoff_gate_resolve continue_refuses_a_step_left_running`, `am-app::gate_cli status_shows_each_items_decision_and_who`, `an_interrupt_ends_the_command_before_the_next_item`.
+
+`cargo nextest run`: 2051 tests run: 2040 passed, 11 failed (the 11 above), 8 skipped. fmt, clippy `-D warnings`, doctests, check-deps, check-forbid, denylist, runtime-paths, fixed-hosts, seam-guard, register and validate pass.
+
+### Rewritten older tests (tester, 2026-12-01)
+
+The 11 tests the Build note lists, rewritten to this plan; no `src/` change, no assertion dropped without a stronger one in its place.
+
+- `am-engine::run a_provider_error_fails_the_step_and_the_run`: 500 becomes a non-transient 400 (one try, no fallback). The reason names "400" and not the body (DR-131); the audit gains `model_call.settled`, `step.finished`, `inbox.created` (DR-110 Failure item, `outcome.item` set) and holds no body. Still proves: a provider error fails the step and the run, settles at its reservation, and the next step never runs.
+- `am-app::run_cli a_provider_failure_fails_the_run_and_prints_the_reason`: the same 400 through `agentic run`; the printed reason names 400 and not the body; the audit sequence includes the Failure item. Still proves: exit 1, `run <id> failed`, one settled call with no usage, project closed.
+- `am-e2e::cost_ledger a_failed_call_settles_at_its_reservation`: the original block uses a 400 (one entry at its reservation); a new block scripts 500 three times and asserts 3 tries, 3 `model_calls` rows, 3 ledger entries each settled once at its own reservation (Q1, Q2).
+- `am-engine::loop_caps a_provider_error_on_the_repair_…`: the reason must hold the engine's words ("the model call failed", "its stream reported an error"); one Failure item; the provider text "the stream broke" is in none of reason, item title or body. Still proves: no third call, repair reservation settled at its reservation.
+- `am-e2e::rule_12_leak_scan a_failed_run_journals_the_refusal_without_the_key` (trust): the workflow driver's reason now names "HTTP 401" with no provider body at all (stronger than `[redacted]`); the log names "HTTP 401" with no body. Every key check (reason, step output, journal, log, canary scan of every file) is unchanged; the journaled executor's `[redacted]` step output is unchanged.
+- `am-e2e::rule_15_inbox` (trust) `the_inbox_reads_with_the_cli_token_or_a_session`, `a_tainted_approve_over_the_api_needs_the_item_id`, `concurrent_resolves_over_http_record_one_decision_every_round`: each run that must wait while another of `wf` is active is started on its own workflow (`named("wf-2"|"wf-{n}", …)`). Every RULE-15 assertion (Human-only resolve, typed confirm id, one decision per race over 200 rounds) is unchanged.
+- `am-e2e::handoff_gate_resolve continue_refuses_a_step_left_running`: the "finished run" check runs on workflow `wf-one`, since the first run is still active. Still proves: a step left running, a finished run and an unknown run are not continued.
+- `am-app::gate_cli status_shows_each_items_decision_and_who`, `an_interrupt_ends_the_command_before_the_next_item`: the test's project copy gains `workflows/gated-again.yaml` (a copy of `gated`); the run that must be active alongside another starts on it. Every status, decision, note-canary and interrupt assertion is unchanged.
+
+Checked: `am-store/tests/ledger.rs`'s exact `model_call.reserved` args gaining `account`, `model`, `turn`, `try_kind` matches the plan (Code Map: `ReserveCall` gains those four; `call_tries.rs` reads them in that entry; snake_case like the other args; no secret or prompt text).
+
+`just check`: `Summary [71.453s] 2051 tests run: 2051 passed, 8 skipped`; exit 0.
+
+### Review triage, round 2 (manager, 2026-12-01)
+
+Two Opus reviews; round-2 fixes, each with a failing test first. The iterations-cap question (owner Q2 vs matrix row 16) waits on the owner and has no test.
+
+- R1 Queue order: a new start never overtakes a queued run (the oldest queued run starts first, after its re-check; the new one queues behind it); the writer refuses `CreateRun`/`StartQueuedRun` while the workflow has an unfinished non-queued run; `CancelQueuedRun` needs `Actor::Human`.
+- R2 DR-231 across turns: a later turn whose request holds a `File` part is never sent to a fallback link reached in an earlier turn.
+- R3 Breaker probe: a probe whose write fails or whose future is dropped does not skip the Account for ever; a stale answer that is not the probe neither closes an open breaker nor clears the probe flag.
+- R4 Cancel before classifying: a Stop answered with a non-transient error writes no switch and fails as a stop, not a provider-cap Failure item.
+- R5 No time to retry: switch to the fallback at once, or fail at once with none; no idle wait to the deadline.
+- R6 Failure item trail: a failure on a sticky fallback in a later turn names every link tried in the attempt.
+- R7 A queued run started by `agentic gate` (`queued_after`) is cancelled by Ctrl-C, like `go_on`.
+- R8 Q4: a fallback failing a plan-time check other than cloud is left out with a note giving its real reason, in Wired and Fixed modes.
+- R9 The run log claims a retry only when it was sent.
+- R10 AD-36: the store refuses a second repair reservation on the first repair's turn unless it is a retry or fallback.
+- R11 Restore the two dropped cases of `a_store_error_after_a_failed_step_keeps_the_steps_reason`.
+- R12 Q6 re-check through the real path: a cap changed while queued applies; an outside edit refuses the start and leaves the run queued.
+- R13 A breaker skip takes no rate-limit token or concurrency slot.
+- R14 An unpriced own model is refused, never reserved as free.
+
+### Red run of review round 2 (tester, 2026-12-01)
+
+Tests only, outside every `src/` folder. The rig gains `Act::FailOnCancel` (`am-engine/tests/common/mod.rs`: waits for the cancel, then fails with an error act's error).
+
+Tests per item:
+- R1: `am-engine/tests/run_queue.rs` `a_new_start_never_overtakes_a_queued_run`; `am-store/tests/call_tries.rs` `the_writer_refuses_a_second_active_run_of_a_workflow`, `the_writer_starts_no_queued_run_beside_an_active_one`, `only_a_person_cancels_a_queued_run`; `am-app/tests/run_queue_cli.rs` `an_outside_edit_keeps_the_queued_run_queued_and_it_keeps_its_place` (its second half).
+- R2: `fallback_chain.rs` `a_later_turn_with_a_file_is_never_sent_to_the_fallback` (a tool whose result is a file part).
+- R3: `rate_limits.rs` `a_dropped_probe_does_not_skip_the_account_for_ever`, `a_stale_answer_does_not_close_an_open_breaker`. A probe whose reservation write fails needs the private `run_on` exec seam (a `src/` unit test); the dropped-future case covers the same leak.
+- R4: `retries.rs` `a_stop_answered_with_an_error_is_a_stop_not_a_switch` (with and without a fallback).
+- R5: `retries.rs` `no_time_to_retry_switches_to_the_fallback_at_once`, `no_time_to_retry_and_no_fallback_fails_at_once`.
+- R6: `fallback_chain.rs` `a_later_turn_failure_names_every_link_of_the_attempt`.
+- R7: `run_queue_cli.rs` `an_interrupt_cancels_a_queued_run_the_gate_started`.
+- R8: `run_fallback_cli.rs` `a_fallback_on_an_unknown_account_is_left_out_with_its_reason` (Fixed); `run_providers.rs` `a_fallback_not_on_this_mac_is_left_out_with_its_real_reason` (Wired).
+- R9: `retries.rs` `a_stop_during_the_backoff_claims_no_retry`; `rate_limits.rs` `a_retry_the_breaker_stopped_is_not_claimed`.
+- R10: `am-store/tests/prompt_journal.rs` `a_second_repair_on_the_repair_turn_is_refused_unless_a_retry_or_fallback`.
+- R11: not written here. The test is a `src/` unit test (`am-engine/src/run.rs`, `run_refusing` over the private `run_on`), which the tester may not edit. For the coder: restore both cases on a `fail()` path that still uses `SettleAndFinishStep` then `FinishRun` (a reply cut at `max_tokens`, as `failure_of` words it), refusing `SettleAndFinishStep`, and the first `FinishRun`.
+- R12: `run_queue_cli.rs` `a_cap_changed_while_queued_applies_when_the_run_starts` and the first half of `an_outside_edit_keeps_the_queued_run_queued_and_it_keeps_its_place`. Both halves of R12 pass already (regression cover through `next_queued` and `plan_of`).
+- R13: `rate_limits.rs` `a_breaker_skip_takes_no_token_or_slot`.
+- R14: `run_queue.rs` `an_unpriced_own_model_is_refused_on_every_start` (a new start, a continuation, a queued start). It passes: every public entry runs `check_prices` first, so `links_of`'s `unwrap_or_else(CallPrice::local)` is reachable only from a `src/` unit test; the coder makes `reservation` refuse a `None` price again, as 3.7 did.
+
+Existing tests the fixes will contradict (for the coder; no assertion weakened here): `retries.rs` `wall_clock_during_backoff_fails_with_its_cap` (expects no switch when the 2 s backoff cannot fit; R5 switches at once) and `retry_after_never_waits_past_the_wall_clock` (expects the wall-clock words after waiting 20 s; R5 fails at once); `call_tries.rs` `queued_is_accepted_only_from_queue_run` (starts a queued run while `active` is running; R1's writer refuses it).
+
+Commands (each with `CARGO_TARGET_DIR=/Users/hiteshmamgain/Developer/am-wt-3-8/target`):
+
+```text
+$ cargo nextest run -p am-engine --test retries --test fallback_chain --test rate_limits --test run_queue --no-fail-fast
+Summary 55 tests run: 44 passed, 11 failed
+FAIL fallback_chain a_later_turn_with_a_file_is_never_sent_to_the_fallback
+  no request holding a file part reaches the fallback (calls [1]): RunOutcome { .., status: "succeeded" }
+FAIL fallback_chain a_later_turn_failure_names_every_link_of_the_attempt
+  names every link tried: Step `work` failed, so the run failed: Link One failed (HTTP 400). No fallback was tried. ...
+FAIL rate_limits a_dropped_probe_does_not_skip_the_account_for_ever   the Account is not skipped for ever  left: 0 right: 1
+FAIL rate_limits a_stale_answer_does_not_close_an_open_breaker        the breaker is still open at 11 s  left: 1 right: 0
+FAIL rate_limits a_retry_the_breaker_stopped_is_not_claimed
+  no retry was sent, so none is claimed: Link Zero failed (HTTP 503); retried in 0 s (try 3 of 3).
+FAIL rate_limits a_breaker_skip_takes_no_token_or_slot                a skip waits for no token: 4s
+FAIL retries a_stop_answered_with_an_error_is_a_stop_not_a_switch     retries.rs:527 `fallback`: a model.fallback_used entry was written after the Stop
+FAIL retries a_stop_during_the_backoff_claims_no_retry
+  no retry was sent, so none is claimed: Link Zero failed (HTTP 503); retried in 1 s (try 2 of 3).
+FAIL retries no_time_to_retry_and_no_fallback_fails_at_once           fails at once, no idle wait to the deadline: 10s
+FAIL retries no_time_to_retry_switches_to_the_fallback_at_once
+  left: "failed" right: "succeeded" (reason: it reached its wall_clock cap of 10s)
+FAIL run_queue a_new_start_never_overtakes_a_queued_run
+  the new start queues behind the older queued run: RunOutcome { .., status: "waiting_human" }  left: "running" right: "queued"
+PASS run_queue an_unpriced_own_model_is_refused_on_every_start (R14, see above)
+
+$ cargo nextest run -p am-store --test call_tries --test prompt_journal --no-fail-fast
+FAIL call_tries the_writer_refuses_a_second_active_run_of_a_workflow  a second unfinished run of the workflow is refused
+FAIL call_tries the_writer_starts_no_queued_run_beside_an_active_one  a queued run does not start while run <id> is active
+FAIL call_tries only_a_person_cancels_a_queued_run                    only a person cancels a queued run
+FAIL prompt_journal a_second_repair_on_the_repair_turn_is_refused_unless_a_retry_or_fallback
+  a second repair on the repair turn: ()
+
+$ cargo nextest run -p am-app --test run_queue_cli --test run_fallback_cli --test run_providers --no-fail-fast
+Summary 26 tests run: 22 passed, 4 failed
+FAIL run_fallback_cli a_fallback_on_an_unknown_account_is_left_out_with_its_reason
+  a note names the left-out fallback (never silent): (no line names nowhere-acct)
+FAIL run_providers a_fallback_not_on_this_mac_is_left_out_with_its_real_reason
+  the note gives the real reason: agentic: seat alpha: Alpha's fallback anthropic › claude-haiku-5-5 is left out of this run: `agentic run` calls no cloud Account until epic 4 story 18 ...
+FAIL run_queue_cli an_interrupt_cancels_a_queued_run_the_gate_started
+  the interrupt stops the queued run; without it its call never ends: Elapsed(())
+FAIL run_queue_cli an_outside_edit_keeps_the_queued_run_queued_and_it_keeps_its_place
+  the oldest queued run starts first: ... run <R3> waiting_human  left: "queued" right: "running"
+PASS run_queue_cli a_cap_changed_while_queued_applies_when_the_run_starts (R12, see above)
+```
+
+`cargo clippy -p am-engine -p am-store -p am-app --tests -- -D warnings`: clean.
+
+### Review round 2 fixes (coder, 2026-12-01)
+
+R1 to R14 fixed as triaged (the iterations-cap count unchanged; it waits on the owner). About +400 lines of production code, +150 lines of `src/` unit tests.
+- R1: `run_on` queues when the workflow has an active or a queued run; the writer refuses `CreateRun` and `StartQueuedRun` beside an unfinished non-queued run; `CancelQueuedRun` needs `Actor::Human`; `agentic run` starts the oldest queued run first and names what the new start waits behind.
+- R2: a request with a file part goes back to link 0. R3/R13: the breaker is checked before the limiter; `admits` gives a `Pass` whose probe is freed when dropped, and only the probe's answer closes or re-opens an open breaker. R4: after a Stop nothing is classified or switched. R5: a retry that cannot fit before the wall clock leaves the link at once. R6: the Failure item's trail spans the attempt. R7: `agentic gate` polls Ctrl-C while a queued run it started works. R8: a fallback failing any plan-time check is left out with that check's words (both modes). R9: a failed try settles with its reason and no words; its line is written by the new `WriteCommand::LeftWords` once the retry is sent or not (the 0015 trigger lets the words come once after settlement). R10: a first try of a second repair on the repair turn is refused. R11: both dropped cases restored (on a reply cut at `max_tokens`). R14: `links_of` refuses an unpriced own model.
+- New `src/` unit test: `a_probe_whose_reservation_fails_frees_the_probe`; `take_the_next_version` names a workflow per run (R1).
+
+Test edits (allowed by the coordinator): `retries.rs` `wall_clock_during_backoff_fails_with_its_cap` (now: switches to the fallback at 1 s, inside the wall clock) and `retry_after_never_waits_past_the_wall_clock` (now: fails at once with "no time was left", no idle wait); `call_tries.rs` `queued_is_accepted_only_from_queue_run` (the start is refused beside the active run, then taken once it finished).
+
+Still failing, conflicting with the triage (not edited): R1's writer refusal of a second active run breaks 27 `am-store` tests (`rows`, `row_inputs`, `documents`, `run_journal`, `ledger`, `inbox_resolve`, which create several unfinished runs of one workflow), `am-app::gate_cli approving_a_tainted_review_needs_its_id_typed` and `am-e2e` `rule_15_runs runs_lists_the_run_and_run_by_id_holds_its_steps`, `rule_15_events a_store_unreadable_for_a_while_does_not_republish_unchanged_rows`. R8's notes in Fixed mode add two lines (`D1-Head`'s and `D2-Head`'s cloud fallbacks not on this Mac) to `fixtures/golden/so-far/snapshot.txt`, which is edited by hand: the 4 `golden_so_far` tests fail until it is. nextest: 2073 tests run: 2039 passed, 34 failed, 8 skipped.
+
+### Round 2 test updates for Q6 and R8 (coder, 2026-12-01; cleared by the coordinator)
+
+Q6 (one active run per workflow; the writer refuses a second): each change keeps the test's own subject and assertions.
+- `am-store/tests/{rows,row_inputs,documents,ledger}.rs` rig helpers (`new_run` / `run`): a run made while `wf` has an active run is a run of its own workflow (`wf-<id>`); the first stays `wf` (ledger's spend test still reads `wf`). Covers 6 `documents`, 10 `row_inputs`, 6 `rows` and 2 `ledger` tests.
+- `am-store/tests/inbox_resolve.rs` `a_gate_note_input_needs_a_human_return`: the other run is of `wf-other`.
+- `am-store/tests/run_journal.rs` `runs_are_listed_newest_first_with_hash_and_times`: `second` finishes before `third` is created (statuses now running, succeeded, succeeded); `a_run_pins_the_accounts_hash_and_its_destinations`: `run-pinned` finishes before `run-plain` is created.
+- `am-app/tests/gate_cli.rs` `approving_a_tainted_review_needs_its_id_typed`: the second tainted waiting run is in a second project copy; its approval and the resolved-entry count (still 2 in all) follow it.
+- `am-e2e/tests/trust/support/server.rs` gains `create_run_of(workflow, steps)`; `rule_15_runs runs_lists_the_run_and_run_by_id_holds_its_steps` (protects: `/runs` lists both runs and `/runs/{id}` the steps, for session and CLI token) makes `older` a run of `wf-older`, keeping `run` on `wf-test`; `rule_15_events a_store_unreadable_for_a_while_does_not_republish_unchanged_rows` (protects: no republish burst after an unreadable store) makes its second running run `wf-other`.
+- `am-engine/src/run.rs` unit test helper `take_the_next_version`: each run its own workflow.
+
+R8: `fixtures/golden/so-far/snapshot.txt` gains exactly two lines before `copy: out run <id-1> succeeded`: the notes for D2-Head's fallback `openai › gpt-5-mini` and D1-Head's fallback `anthropic › claude-sonnet-5-5`, each "is left out of this run" because the Account "is not one of this Mac's Accounts". No other line changes.
+
 ## Plan Change Log
 
 - 2026-12-01, planner: draft for the owner's money and security stop. No tests or code until Q1–Q7 are answered. The ticket's `risk = "high"` and `hitl = false` are kept. This is a money story, so the manager runs it with the owner's approval of this plan first.
 
 ## Review Triage Log
+
+### 2026-12-01 — Review pass (round 1: correctness and adversarial money/security, Opus)
+- verdicts: 22 findings (12 correctness, 10 money/security) — no blocker. Owner question: iterations cap counts tries or turns (both reviewers) — asked; owner answered "turns only" (see Owner answers).
+- patched in round 2, tests first (items R1–R14 in Implementation Notes): queue overtaken or stuck and one active run per workflow in the writer, Human-only cancel (R1); file part never sent to a fallback in a later turn (R2, DR-231); breaker probe freed on drop or failed reservation, stale answer ignored (R3, R13); no switch after a Stop (R4); no idle wait when no time to retry (R5); attempt-wide failure trail (R6); Ctrl-C cancels a gate-started queued run (R7); left-out fallback notes give the real reason (R8); no claimed retry that was not sent (R9); one repair per turn in the store (R10); restored dropped unit-test cases (R11); unpriced own model refused (R14); Q6 re-check through the real path (R12, already correct).
+- rejected: egress refusal settled at its full reservation (over-records, the safe direction; no byte sent is rare and visible as a refused call).
 
 ## Design Notes
 
@@ -346,3 +549,13 @@ Owner, verbatim: "Approve 3.8 with the recommended answers to Q1–Q7, plus: Q2:
 - Q2 addition: every try (first, retry, fallback) counts against the step and run caps; no try or fallback starts once a cap is reached. Acceptance test required.
 - Q6 addition: a queued run re-checks config and caps when it actually starts (not when queued); `agentic status` shows it as queued; `agentic stop` cancels it. Acceptance tests required.
 - Build on Opus (money and security story).
+- Q2 clarified (owner, 2026-12-01, verbatim): "Q2: turns only. The iterations cap counts turns, not tries. "Every try counts" applies to the money caps (step and run budgets) and the step's wall-clock limit: every try reserves against them, and no try or fallback starts once one is reached. Keep or add tests for exactly that. Record that this clarifies my earlier Q2 wording." This clarifies the earlier Q2 addition: matrix row 16 stands (retries and switches use no iteration). Tests: `every_try_counts_against_the_caps_and_none_starts_past_one` (every try reserved, wall clock stops further tries and the fallback), `no_try_or_fallback_starts_past_the_iterations_cap` (turns). Step and run money budgets are epic 4's (4.2); DR-240 makes 4.2 test that every try reserves against them and none starts once one is reached.
+
+## Auto Run Result
+
+- Change: retries (transient errors only, 3 tries per model per turn, backoff 1 s doubling to 30 s with jitter, Retry-After up to 60 s, never past the wall clock), per-Account rate limits and a circuit breaker waited before reserving, and an engine-driven fallback chain (2.6's wrapper retired from runs); every try is its own reservation and ledger entry at the serving model's price; a second manual start of a workflow queues, re-checks config and caps when it starts, shows as queued in `agentic status`, and `agentic stop` cancels it; one active run per workflow in the writer.
+- Closes DR-110, DR-131, DR-179, DR-228, DR-231, DR-232 (DR-077 half). New: DR-235..DR-240.
+- Size: production code about 2,800 lines; tests about 4,000 lines (new files plus edits).
+- Reviews: two Opus reviews, no blocker; round 2 fixed 14 items tests first; owner answered the iterations-cap question (turns only).
+- Verification: red runs logged before every src change (build and round 2); `just check` 2,073 passed, 8 skipped.
+- Residual risk: the queue check across processes relies on the project lock plus the writer refusal; a run left `running` after a crash queues later starts until 3.9 (DR-238).

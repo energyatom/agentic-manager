@@ -141,9 +141,15 @@ impl Rig {
     /// A run of `steps`: its id.
     fn run(&self, steps: &[&str]) -> String {
         let id = Uuid::now_v7().to_string();
+        // Story 3.8 (owner Q6, AD-19): one active run per workflow, so a
+        // run made while another is active is a run of its own workflow.
+        let workflow = match self.store.reader().unwrap().active_run("wf").unwrap() {
+            None => "wf".to_string(),
+            Some(_) => format!("wf-{id}"),
+        };
         self.exec(WriteCommand::CreateRun {
             run_id: id.clone(),
-            workflow: "wf".into(),
+            workflow,
             origin: "manual".into(),
             steps: steps.iter().map(|s| s.to_string()).collect(),
             config_hash: Some(HASH.into()),
@@ -216,6 +222,10 @@ impl Rig {
             taint: Taint::Clean,
             purpose: CallPurpose::Turn,
             prompt: vec![],
+            account: "test-account".into(),
+            model: "test-model".into(),
+            turn: seq,
+            try_kind: am_store::TryKind::First,
         }
     }
 
@@ -368,6 +378,8 @@ fn a_reservation_journals_both_amounts_and_its_terms() {
     assert_eq!(
         r.entry("model_call.reserved", &call)["args"],
         json!({
+            // Story 3.8 (call_tries.rs): the try's Account, model, turn and kind.
+            "account": "test-account",
             "call_seq": 1,
             "company_micro_per_usd": 920_000,
             "counted_input_tokens": 1_000,
@@ -375,6 +387,7 @@ fn a_reservation_journals_both_amounts_and_its_terms() {
             "input_micro_usd_per_mtok": 3_000_000,
             "local": 0,
             "max_output_tokens": 4_096,
+            "model": "test-model",
             "output_micro_usd_per_mtok": 15_000_000,
             "prices_updated": UPDATED,
             "purpose": "turn",
@@ -384,6 +397,8 @@ fn a_reservation_journals_both_amounts_and_its_terms() {
             "step_run_id": a.id,
             "taint": 0,
             "team": TEAM,
+            "try_kind": "first",
+            "turn": 1,
             "week": WEEK,
         })
     );
@@ -427,6 +442,7 @@ fn usage_settles_both_currencies_at_the_reserved_terms() {
     r.exec(WriteCommand::SettleCall {
         call_id: call.clone(),
         usage: usage(1_200, 90),
+        left: None,
     })
     .unwrap();
 
@@ -478,6 +494,7 @@ fn missing_usage_settles_at_the_reservation_in_both_currencies() {
     r.exec(WriteCommand::SettleCall {
         call_id: first.clone(),
         usage: None,
+        left: None,
     })
     .unwrap();
     let second = r.reserve_cloud(&one);
@@ -613,6 +630,7 @@ fn a_local_reservation_is_zero_with_tokens_and_time() {
     r.exec(WriteCommand::SettleCall {
         call_id: other.clone(),
         usage: usage(1_200, 90),
+        left: None,
     })
     .unwrap();
     let l = r.entry_of(&run, &other);
@@ -640,6 +658,7 @@ fn a_lost_call_settles_both_currencies_at_its_reservation() {
 
     r.exec(WriteCommand::MarkLost {
         call_id: open.clone(),
+        left: None,
     })
     .unwrap();
 
@@ -656,11 +675,13 @@ fn a_lost_call_settles_both_currencies_at_its_reservation() {
     r.exec(WriteCommand::SettleCall {
         call_id: paid.clone(),
         usage: usage(1_200, 90),
+        left: None,
     })
     .unwrap();
     let (entry, call) = (r.entry_of(&run, &paid), r.call(&run, &paid));
     r.exec(WriteCommand::MarkLost {
         call_id: paid.clone(),
+        left: None,
     })
     .unwrap();
     assert_eq!(r.entry_of(&run, &paid), entry);
@@ -688,6 +709,7 @@ fn the_ledger_refuses_changes_to_what_was_reserved() {
     r.exec(WriteCommand::SettleCall {
         call_id: paid.clone(),
         usage: usage(1_200, 90),
+        left: None,
     })
     .unwrap();
     let before = r.money_state();
@@ -806,6 +828,7 @@ fn the_ledger_refuses_changes_to_what_was_reserved() {
     let again = r.exec(WriteCommand::SettleCall {
         call_id: paid.clone(),
         usage: usage(1, 1),
+        left: None,
     });
     assert!(again.is_err(), "a second settlement is refused");
     assert_eq!(r.money_state(), before);
@@ -836,6 +859,7 @@ fn reserve_and_settle_audit_amounts_never_text() {
     r.exec(WriteCommand::SettleCall {
         call_id: a1.clone(),
         usage: usage(1_200, 90),
+        left: None,
     })
     .unwrap();
     let a2 = r.reserve_cloud(&a);
@@ -1011,6 +1035,7 @@ fn a_ledger_row_is_never_replaced_through_its_rowid_or_inserted_settled() {
     r.exec(WriteCommand::SettleCall {
         call_id: paid.clone(),
         usage: usage(1_200, 90),
+        left: None,
     })
     .unwrap();
     let raw = outside(&r);
@@ -1158,6 +1183,10 @@ fn the_ledger_refuses_bad_terms_and_the_writer_bad_words() {
             taint: Taint::Clean,
             purpose: CallPurpose::Turn,
             prompt: vec![],
+            account: "test-account".into(),
+            model: "test-model".into(),
+            turn: seq,
+            try_kind: am_store::TryKind::First,
         }
     };
     for (what, cmd) in [
@@ -1194,6 +1223,7 @@ fn a_lost_call_audits_what_it_settled_at() {
 
     r.exec(WriteCommand::MarkLost {
         call_id: call.clone(),
+        left: None,
     })
     .unwrap();
 
@@ -1222,11 +1252,13 @@ fn a_calls_tokens_and_settled_at_never_change_once_set() {
     r.exec(WriteCommand::SettleCall {
         call_id: paid.clone(),
         usage: usage(1_200, 90),
+        left: None,
     })
     .unwrap();
     let lost = r.reserve_cloud(&a);
     r.exec(WriteCommand::MarkLost {
         call_id: lost.clone(),
+        left: None,
     })
     .unwrap();
     let open = r.reserve_cloud(&a);
@@ -1250,6 +1282,7 @@ fn a_calls_tokens_and_settled_at_never_change_once_set() {
     r.exec(WriteCommand::SettleCall {
         call_id: open.clone(),
         usage: usage(1_200, 90),
+        left: None,
     })
     .expect("the control: an open call settles once");
     let c = r.call(&run, &open);
@@ -1800,6 +1833,7 @@ fn migration_0013_adds_the_cost_columns_null_on_old_rows() {
             engine(),
             WriteCommand::MarkLost {
                 call_id: "c2".into(),
+                left: None,
             },
         )
         .unwrap();
