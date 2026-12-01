@@ -34,6 +34,13 @@ use am_domain::{
 use am_testkit::{CollectAudit, FakeEgress, FakeProjectIdentity, FakeSecretStore, FakeTerminal};
 
 const OLLAMA_CHAT: &str = "http://127.0.0.1:11434/v1/chat/completions";
+/// Story 3.10 (AD-31): the window read before each try on a reserved local
+/// link, on the same pinned endpoint: the pulled models, then the loaded ones.
+const OLLAMA_TAGS: &str = "http://127.0.0.1:11434/api/tags";
+const OLLAMA_PS: &str = "http://127.0.0.1:11434/api/ps";
+/// Review round 2 (owner, 2026-12-02): the model's num_ctx, the window
+/// Ollama would reload it at (`POST` with exactly `{"model":…}`).
+const OLLAMA_SHOW: &str = "http://127.0.0.1:11434/api/show";
 const KEYLESS: &str = "llama";
 const KEYLESS_URL: &str = "http://127.0.0.1:8080/v1";
 const KEYLESS_CHAT: &str = "http://127.0.0.1:8080/v1/chat/completions";
@@ -49,6 +56,17 @@ fn sse(fixture: &str) -> net::Reply {
     net::Reply {
         status: 200,
         headers: vec![("content-type".into(), "text/event-stream".into())],
+        chunks: vec![am_testkit::recorded(fixture)],
+        head_delay: Duration::ZERO,
+        stalls: false,
+    }
+}
+
+/// A recorded JSON answer (story 3.10's discovery fixtures).
+fn json(fixture: &str) -> net::Reply {
+    net::Reply {
+        status: 200,
+        headers: vec![("content-type".into(), "application/json".into())],
         chunks: vec![am_testkit::recorded(fixture)],
         head_delay: Duration::ZERO,
         stalls: false,
@@ -234,6 +252,11 @@ impl Wire {
     fn new() -> Wire {
         let transport = net::ScriptedTransport::new();
         transport.on(OLLAMA_CHAT, sse("ollama/chat_thinking.sse"));
+        // Story 3.10: Ollama answers the window read with `qwen3.5:4b`
+        // loaded (32,768), as a real server with the model loaded does.
+        transport.on(OLLAMA_TAGS, json("ollama/tags.json"));
+        transport.on(OLLAMA_PS, json("ollama/ps_loaded.json"));
+        transport.on(OLLAMA_SHOW, json("ollama/show_num_ctx_32k.json"));
         transport.on(KEYLESS_CHAT, sse("ollama/chat_thinking.sse"));
         transport.on(MOVED_CHAT, sse("ollama/chat_thinking.sse"));
         Wire {
@@ -352,9 +375,29 @@ async fn a_run_reaches_only_its_pinned_loopback_endpoint() {
     let ran = env.run(&root, "hello", wire.egress()).await;
     assert_eq!(ran.code, 0, "{}", ran.all());
     let hops = wire.transport.hops();
-    assert_eq!(wire.hops(), vec![OLLAMA_CHAT.to_string()], "{}", ran.all());
-    assert_eq!(hops[0].addr.to_string(), "127.0.0.1:11434");
-    assert!(!hops[0].carries_a_credential(), "{:?}", hops[0].headers);
+    // Story 3.10 (manager-approved): the window read (the pulled and the
+    // loaded models), then the call; every hop to the one pinned endpoint,
+    // no other host, no credential.
+    assert_eq!(
+        wire.hops(),
+        vec![
+            OLLAMA_TAGS.to_string(),
+            OLLAMA_PS.to_string(),
+            OLLAMA_SHOW.to_string(),
+            OLLAMA_CHAT.to_string()
+        ],
+        "{}",
+        ran.all()
+    );
+    for hop in &hops {
+        assert_eq!(hop.addr.to_string(), "127.0.0.1:11434", "{}", hop.url);
+        assert!(
+            hop.url.starts_with("http://127.0.0.1:11434/"),
+            "{}",
+            hop.url
+        );
+        assert!(!hop.carries_a_credential(), "{:?}", hop.headers);
+    }
     assert!(
         wire.resolver.all_lookups().is_empty(),
         "no name is resolved"

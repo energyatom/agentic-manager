@@ -44,6 +44,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use am_domain::local::{DEFAULT_CONTEXT_WINDOW, KnownWindow, WindowRead, WindowSource, thousands};
 use am_domain::net::{LOCAL_LMSTUDIO, reserved_local_account};
 use am_domain::{
     BodyChunks, Caller, EgressClient, EgressError, Endpoint, HttpRequest, LocalHealth, LocalModel,
@@ -57,6 +58,12 @@ pub const LM_STUDIO_MODELS: &str = "/api/v1/models";
 pub const OLLAMA_TAGS: &str = "/api/tags";
 /// Ollama's loaded models, with each one's window.
 pub const OLLAMA_PS: &str = "/api/ps";
+/// LM Studio's load request (story 3.10, plan D16).
+pub const LM_STUDIO_LOAD: &str = "/api/v1/models/load";
+/// Ollama's generate endpoint, asked with no prompt: its documented load.
+pub const OLLAMA_GENERATE: &str = "/api/generate";
+/// Ollama's model information: its maximum when a load is impossible.
+pub const OLLAMA_SHOW: &str = "/api/show";
 /// How the words of a server that did not answer begin.
 pub const NOT_ANSWERING: &str = "not answering";
 /// How the words begin when Ollama listed its models, then did not say
@@ -79,6 +86,8 @@ pub struct Limits {
     pub max_models: usize,
     /// The longest id kept, in characters.
     pub max_id: usize,
+    /// A load request (story 3.10, plan D16), head and body together.
+    pub per_load: Duration,
 }
 
 impl Default for Limits {
@@ -88,6 +97,7 @@ impl Default for Limits {
             max_body: 1 << 20,
             max_models: 100,
             max_id: 200,
+            per_load: Duration::from_secs(120),
         }
     }
 }
@@ -464,6 +474,353 @@ async fn ollama(ask: &Ask) -> Result<Found, String> {
         }
     }
     Ok(found)
+}
+
+// ---------------------------------------------------------------- the window
+
+/// The context window a call to `model` on the reserved local Account
+/// `account` is checked against (epic 3 story 10, plan D12 to D16; owner,
+/// 2026-12-01, second round), read now through `egress`:
+///
+/// 1. **loaded**: the window of the model's first loaded instance;
+/// 2. **loaded on demand**: a listed chat model that is not loaded is
+///    loaded with one request whose body is exactly `{"model":"<id>"}` (LM
+///    Studio [`LM_STUDIO_LOAD`], Ollama [`OLLAMA_GENERATE`], the documented
+///    empty-prompt load; no size, no option), then the listing is read again
+///    and its loaded window used;
+/// 3. **provider**: the load is impossible: the provider's per-model maximum
+///    (LM Studio's `max_context_length`; Ollama's [`OLLAMA_SHOW`] `num_ctx`
+///    or `<architecture>.context_length`), capped at
+///    [`DEFAULT_CONTEXT_WINDOW`], with the warning;
+/// 4. **capabilities**: no maximum: `declared` (models/capabilities.yaml's
+///    `context_window`), capped, with the warning;
+/// 5. **default**: [`DEFAULT_CONTEXT_WINDOW`], with the warning.
+///
+/// Refused only when the server does not answer its listing and nothing is
+/// declared (owner Q4); no load is tried on a silent server. Any other id is
+/// `NotChecked` and nothing is sent. Only a window the server reports as
+/// loaded is ever above [`DEFAULT_CONTEXT_WINDOW`].
+pub async fn context_window(
+    egress: Arc<dyn EgressClient>,
+    account: &str,
+    model: &str,
+    declared: Option<u32>,
+    limits: Limits,
+) -> WindowRead {
+    let Some(endpoint) = reserved_local_account(account) else {
+        return WindowRead::NotChecked;
+    };
+    let declared = declared.filter(|n| (1..=MAX_CONTEXT).contains(n));
+    let ask = Ask {
+        egress: egress.clone(),
+        account: account.to_string(),
+        endpoint,
+        limits,
+    };
+    let say = Say { account, model };
+    let models = match discover(egress.clone(), account, limits).await {
+        LocalHealth::Healthy { models, .. } => models,
+        LocalHealth::Unhealthy { .. } => {
+            // Q4: refuse only when nothing is declared; no load is tried.
+            return match declared {
+                None => WindowRead::Refused(format!(
+                    "`{account}` is {NOT_ANSWERING}, so the context window of `{model}` cannot \
+                     be read, and models/capabilities.yaml gives none; nothing was sent"
+                )),
+                Some(c) => capped_declared(&say, c, &format!("`{account}` is {NOT_ANSWERING}")),
+            };
+        }
+    };
+    let listed = models
+        .iter()
+        .find(|m| m.id == model || m.instance_id.as_deref() == Some(model))
+        .cloned();
+    let why = match &listed {
+        None => "the server does not list it".to_string(),
+        Some(m) if m.kind != LocalModelKind::Chat => "it is not a chat model".to_string(),
+        // Review round 1, S3: a call may reach any loaded instance, so the
+        // smallest loaded window is the one it is checked against.
+        Some(m) if m.is_loaded() => match smallest_loaded(m) {
+            Some(tokens) => {
+                return reload_checked(&ask, &say, &m.id, tokens, WindowSource::Loaded, declared)
+                    .await;
+            }
+            None => "the server reports no window for it in range".to_string(),
+        },
+        Some(m) => match load(&ask, &m.id).await {
+            Err(why) => why,
+            Ok(()) => match after_load(egress.clone(), account, model, limits).await {
+                Some(tokens) => {
+                    return reload_checked(
+                        &ask,
+                        &say,
+                        &m.id,
+                        tokens,
+                        WindowSource::LoadedOnDemand,
+                        declared,
+                    )
+                    .await;
+                }
+                None => "still not loaded after the load".to_string(),
+            },
+        },
+    };
+    // (3) the provider's maximum, only of a listed chat model.
+    let maximum = match &listed {
+        Some(m) if m.kind == LocalModelKind::Chat => {
+            if account == LOCAL_LMSTUDIO {
+                m.max_context
+            } else {
+                ollama_maximum(&ask, &m.id).await
+            }
+        }
+        _ => None,
+    };
+    if let Some(max) = maximum {
+        let tokens = max.min(DEFAULT_CONTEXT_WINDOW);
+        return WindowRead::Known(KnownWindow {
+            tokens,
+            source: WindowSource::Provider,
+            warning: Some(format!(
+                "`{model}` on `{account}` could not be loaded ({why}), so its context window is \
+                 not known; it was checked against {} tokens (its maximum is {}, never used \
+                 uncapped); load the model in the server, then run the step again",
+                thousands(u64::from(tokens)),
+                thousands(u64::from(max)),
+            )),
+        });
+    }
+    let why = format!("it could not be loaded ({why}), the server reports no maximum for it");
+    match declared {
+        Some(c) => capped_declared(&say, c, &why),
+        None => WindowRead::Known(KnownWindow {
+            tokens: DEFAULT_CONTEXT_WINDOW,
+            source: WindowSource::Default,
+            warning: Some(format!(
+                "the context window of `{model}` on `{account}` is not known ({why}, and \
+                 models/capabilities.yaml gives none), so it was checked against {} tokens; load \
+                 the model in the server, then run the step again",
+                thousands(u64::from(DEFAULT_CONTEXT_WINDOW)),
+            )),
+        }),
+    }
+}
+
+/// The names the words use.
+struct Say<'a> {
+    account: &'a str,
+    model: &'a str,
+}
+
+/// Review round 2 (owner, 2026-12-02): an Ollama model is checked against
+/// the smaller of its reported window and the window Ollama would reload it
+/// at (the model's own `num_ctx` from [`OLLAMA_SHOW`] when it sets one, else
+/// [`DEFAULT_CONTEXT_WINDOW`]), since Ollama may reload it at that size and
+/// cut the prompt silently; a lowered window says so. LM Studio's reported
+/// window is used as it is.
+async fn reload_checked(
+    ask: &Ask,
+    say: &Say<'_>,
+    id: &str,
+    tokens: u32,
+    source: WindowSource,
+    declared: Option<u32>,
+) -> WindowRead {
+    let read = loaded(say, tokens, source, declared);
+    if ask.account == LOCAL_LMSTUDIO {
+        return read;
+    }
+    let num_ctx = ollama_show(ask, id).await.and_then(|v| num_ctx_of(&v));
+    let reload = num_ctx.unwrap_or(DEFAULT_CONTEXT_WINDOW);
+    if reload >= tokens {
+        return read;
+    }
+    let WindowRead::Known(mut known) = read else {
+        return read;
+    };
+    let why = match num_ctx {
+        Some(_) => "its num_ctx".to_string(),
+        None => format!(
+            "Ollama's default of {}, as the model sets no num_ctx",
+            thousands(u64::from(DEFAULT_CONTEXT_WINDOW))
+        ),
+    };
+    let lowered = format!(
+        "Ollama reports `{}` on `{}` loaded at {} tokens and would reload it at {} ({why}); {} is used",
+        say.model,
+        say.account,
+        thousands(u64::from(tokens)),
+        thousands(u64::from(reload)),
+        thousands(u64::from(reload)),
+    );
+    known.tokens = reload;
+    known.warning = Some(match known.warning {
+        Some(w) => format!("{w}; {lowered}"),
+        None => lowered,
+    });
+    WindowRead::Known(known)
+}
+
+/// A loaded window, with the mismatch warning when `declared` differs (D6).
+fn loaded(say: &Say, tokens: u32, source: WindowSource, declared: Option<u32>) -> WindowRead {
+    let warning = declared.filter(|c| *c != tokens).map(|c| {
+        format!(
+            "the loaded window of `{}` on `{}` is {} tokens and models/capabilities.yaml says {}; \
+             {} is used",
+            say.model,
+            say.account,
+            thousands(u64::from(tokens)),
+            thousands(u64::from(c)),
+            thousands(u64::from(tokens)),
+        )
+    });
+    WindowRead::Known(KnownWindow {
+        tokens,
+        source,
+        warning,
+    })
+}
+
+/// Source (4): the declared window, capped, with the warning.
+fn capped_declared(say: &Say, declared: u32, why: &str) -> WindowRead {
+    let tokens = declared.min(DEFAULT_CONTEXT_WINDOW);
+    WindowRead::Known(KnownWindow {
+        tokens,
+        source: WindowSource::Capabilities,
+        warning: Some(format!(
+            "the context window of `{}` on `{}` is not known ({why}; models/capabilities.yaml \
+             says {}, capped), so it was checked against {} tokens; load the model in the \
+             server, then run the step again",
+            say.model,
+            say.account,
+            thousands(u64::from(declared)),
+            thousands(u64::from(tokens)),
+        )),
+    })
+}
+
+/// One load request for the listed id (D16): `Ok` once the server says the
+/// model loaded, else why not in the engine's words (never a body).
+async fn load(ask: &Ask, id: &str) -> Result<(), String> {
+    let lm_studio = ask.account == LOCAL_LMSTUDIO;
+    let path = if lm_studio {
+        LM_STUDIO_LOAD
+    } else {
+        OLLAMA_GENERATE
+    };
+    let per_load = ask.limits.per_load;
+    let body = ask.post(path, id, per_load).await?;
+    let value: Value = serde_json::from_slice(&body)
+        .map_err(|_| "an answer that is not the server's".to_string())?;
+    let done = if lm_studio {
+        value.get("status").and_then(Value::as_str) == Some("loaded")
+    } else {
+        value.get("done").and_then(Value::as_bool) == Some(true)
+    };
+    if done {
+        Ok(())
+    } else {
+        Err("an answer that does not say it loaded".to_string())
+    }
+}
+
+/// The listing again, after a load: the model's loaded window in range.
+async fn after_load(
+    egress: Arc<dyn EgressClient>,
+    account: &str,
+    model: &str,
+    limits: Limits,
+) -> Option<u32> {
+    let LocalHealth::Healthy { models, .. } = discover(egress, account, limits).await else {
+        return None;
+    };
+    models
+        .iter()
+        .find(|m| m.id == model || m.instance_id.as_deref() == Some(model))
+        .filter(|m| m.kind == LocalModelKind::Chat)
+        .and_then(smallest_loaded)
+}
+
+/// The smallest in-range window of a model's loaded instances (review round
+/// 1, S3); `None` when none reports one.
+fn smallest_loaded(m: &LocalModel) -> Option<u32> {
+    m.loaded_contexts.iter().flatten().copied().min()
+}
+
+/// Ollama's maximum for `id` from [`OLLAMA_SHOW`]: its `num_ctx` parameter
+/// when present, else `model_info["<general.architecture>.context_length"]`;
+/// `None` for any failure or odd answer.
+async fn ollama_maximum(ask: &Ask, id: &str) -> Option<u32> {
+    let value = ollama_show(ask, id).await?;
+    let num_ctx = num_ctx_of(&value);
+    if num_ctx.is_some() {
+        return num_ctx;
+    }
+    let info = value.get("model_info")?;
+    let architecture = info.get("general.architecture")?.as_str()?;
+    window(info.get(format!("{architecture}.context_length").as_str()))
+}
+
+/// [`OLLAMA_SHOW`]'s answer for `id`, as JSON; `None` for any failure.
+async fn ollama_show(ask: &Ask, id: &str) -> Option<Value> {
+    let body = ask
+        .post(OLLAMA_SHOW, id, ask.limits.per_request)
+        .await
+        .ok()?;
+    serde_json::from_slice(&body).ok()
+}
+
+/// The `num_ctx` an Ollama model's parameters set, in range.
+fn num_ctx_of(value: &Value) -> Option<u32> {
+    value
+        .get("parameters")
+        .and_then(Value::as_str)
+        .and_then(|p| {
+            p.lines().find_map(|line| {
+                let mut words = line.split_whitespace();
+                (words.next() == Some("num_ctx"))
+                    .then(|| words.next())
+                    .flatten()
+                    .and_then(|n| n.parse::<u64>().ok())
+            })
+        })
+        .filter(|n| (1..=u64::from(MAX_CONTEXT)).contains(n))
+        .and_then(|n| u32::try_from(n).ok())
+}
+
+impl Ask {
+    /// One fixed POST of `path` with the body exactly `{"model":"<id>"}`,
+    /// as the reserved Account with no credential: the body of a 2xx within
+    /// `limit` and the size cap, or why not in words.
+    async fn post(&self, path: &str, id: &str, limit: Duration) -> Result<Vec<u8>, String> {
+        let body = serde_json::to_vec(&serde_json::json!({ "model": id }))
+            .map_err(|_| "a request that could not be built".to_string())?;
+        let request = HttpRequest {
+            caller: Some(Caller::Account {
+                account: self.account.clone(),
+                seat: None,
+            }),
+            ..HttpRequest::post_json(format!("{}{path}", self.endpoint), body)
+        };
+        let (egress, max_body) = (self.egress.clone(), self.limits.max_body);
+        let read = async move {
+            let response = egress.send(request).await?;
+            if !(200..300).contains(&response.status) {
+                return Ok(Read::Status(response.status));
+            }
+            Ok::<_, EgressError>(match capped(response.body.as_ref(), max_body).await? {
+                Some(body) => Read::Body(body),
+                None => Read::TooLarge,
+            })
+        };
+        match tokio::time::timeout(limit, read).await {
+            Err(_) => Err(format!("no answer within {} s", limit.as_secs_f64())),
+            Ok(Err(e)) => Err(egress_words(e)),
+            Ok(Ok(Read::Body(body))) => Ok(body),
+            Ok(Ok(Read::TooLarge)) => Err(format!("an answer over {}", size_words(max_body))),
+            Ok(Ok(Read::Status(status))) => Err(format!("HTTP {status}")),
+        }
+    }
 }
 
 #[cfg(test)]

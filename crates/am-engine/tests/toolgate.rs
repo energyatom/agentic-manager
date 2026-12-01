@@ -290,6 +290,7 @@ async fn duplicate_manifest_ids_are_refused() {
         ScriptedTurn::text("done"),
     ]));
     let plan = RunPlan {
+        windows: None,
         workflow: "wf".into(),
         config_hash: "0".repeat(64),
         steps: vec![StepPlan {

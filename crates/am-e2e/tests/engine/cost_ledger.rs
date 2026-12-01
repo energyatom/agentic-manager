@@ -1028,6 +1028,7 @@ fn written_run(db: &std::path::Path, rate: Rate, usage: Usage) -> String {
             model: "test-model".into(),
             turn: 1,
             try_kind: am_store::TryKind::First,
+            window: None,
         },
     )
     .unwrap();

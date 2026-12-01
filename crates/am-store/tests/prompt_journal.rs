@@ -626,6 +626,7 @@ impl Rig {
             model: "test-model".into(),
             turn: seq,
             try_kind: am_store::TryKind::First,
+            window: None,
         })
     }
 
@@ -1709,6 +1710,7 @@ fn a_second_repair_on_the_repair_turn_is_refused_unless_a_retry_or_fallback() {
             model: "test-model".into(),
             turn: 2,
             try_kind: kind,
+            window: None,
         })
     };
     repair_try("call-2", 2, am_store::TryKind::First).unwrap();

@@ -347,6 +347,24 @@ path = "tests/trust/taint_documents_write_at_finish.rs"
 name = "capabilities_write_documents"
 path = "tests/trust/capabilities_write_documents.rs"
 
+# Story 3.10: context overflow pauses with a Question (AD-10, AD-15, AD-27,
+# AD-31; owner Q1 to Q3, 2026-12-01).
+[[test]]
+name = "context_overflow"
+path = "tests/engine/context_overflow.rs"
+
+[[test]]
+name = "resume_question_answer"
+path = "tests/engine/resume_question_answer.rs"
+
+[[test]]
+name = "taint_trusted_input_question_answer"
+path = "tests/trust/taint_trusted_input_question_answer.rs"
+
+[[test]]
+name = "rule_15_inbox_question"
+path = "tests/trust/rule_15_inbox_question.rs"
+
 # Story 3.24 (owner quality plan part 1; AD-33's golden e2e, the Structural
 # Seed's tests/golden/): the sample validated, the real flow's refusal
 # pinned and its cut-down copy run on FakeLlm, on every PR. `just

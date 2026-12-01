@@ -470,6 +470,7 @@ fn written_run(db: &Path, rate: Rate, usage: Option<Option<Usage>>) -> String {
             model: "test-model".into(),
             turn: 1,
             try_kind: am_store::TryKind::First,
+            window: None,
         },
     )
     .unwrap();

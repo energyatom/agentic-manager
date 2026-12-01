@@ -237,6 +237,7 @@ impl Rig {
             model: "test-model".into(),
             turn: seq,
             try_kind: am_store::TryKind::First,
+            window: None,
         })
         .unwrap();
         call
@@ -382,7 +383,8 @@ fn doc_write(a: &Attempt, seq: i64, call: &str, document: &str, markdown: &str) 
 #[test]
 fn migration_0017_adds_document_writes_and_the_source_column() {
     let r = rig();
-    assert_eq!(SCHEMA_VERSION, 17);
+    // Story 3.10 adds migration 0018 on top.
+    const { assert!(SCHEMA_VERSION >= 17) };
     let c = r.raw();
     let columns = |table: &str| -> Vec<String> {
         let mut s = c

@@ -651,9 +651,20 @@ pub fn assert_ledger_reconciles(db: &Path, run: &str) {
     let ledger = reader.ledger_for_run(run).unwrap();
     assert_eq!(ledger.len(), calls.len(), "one entry per try");
     let money = eur_money();
-    let served = am_domain::money::cost(&cloud(), &money.rate, USAGE.0, USAGE.1).unwrap();
     let (mut usd, mut company) = (0i64, 0i64);
     for l in &ledger {
+        // AD-9 (story 3.10): each try at its own link's price, as its
+        // reservation journaled it (a local link settles at 0).
+        let price = CallPrice {
+            input_micro_usd_per_mtok: l
+                .input_micro_usd_per_mtok
+                .unwrap_or(cloud().input_micro_usd_per_mtok),
+            output_micro_usd_per_mtok: l
+                .output_micro_usd_per_mtok
+                .unwrap_or(cloud().output_micro_usd_per_mtok),
+            local: l.local.unwrap_or(false),
+        };
+        let served = am_domain::money::cost(&price, &money.rate, USAGE.0, USAGE.1).unwrap();
         assert_eq!(l.state, "settled", "no reservation left open: {l:?}");
         let call = calls.iter().find(|c| c.id == l.model_call_id).unwrap();
         // A lost try (Q1) and a try that was left with no usage (AD-9,

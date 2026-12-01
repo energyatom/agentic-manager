@@ -212,6 +212,7 @@ pub async fn drive_run(
                 model: wf.model.clone(),
                 turn: call_seq,
                 try_kind: am_store::TryKind::First,
+                window: None,
             },
         )?;
         let outcome = provider

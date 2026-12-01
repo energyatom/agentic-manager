@@ -57,6 +57,10 @@ pub enum LeftReason {
     /// The Account's breaker was open (a skipped link has no row, so this
     /// is never on one).
     Breaker,
+    /// Story 3.10: the link's context window could not be read and nothing
+    /// is declared (owner Q4), or the owner chose Use fallback after an
+    /// overflow; never on a row (the link made no call).
+    Window,
 }
 
 impl LeftReason {
@@ -67,6 +71,7 @@ impl LeftReason {
             LeftReason::Timeout => "timeout",
             LeftReason::Refusal => "refusal",
             LeftReason::Breaker => "breaker",
+            LeftReason::Window => "window",
         }
     }
 
@@ -77,6 +82,7 @@ impl LeftReason {
             "timeout" => Some(LeftReason::Timeout),
             "refusal" => Some(LeftReason::Refusal),
             "breaker" => Some(LeftReason::Breaker),
+            "window" => Some(LeftReason::Window),
             _ => None,
         }
     }

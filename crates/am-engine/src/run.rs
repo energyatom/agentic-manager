@@ -149,18 +149,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use am_domain::documents::DocumentTool;
+use am_domain::local::{ContextWindows, KnownWindow, WindowRead, WindowSource, thousands};
 use am_domain::money::{CallPrice, Rate};
 use am_domain::rows::{DeclaredTable, RowInput, RowTool};
 use am_domain::{
     Actor, AuditEvent, AuditSink, ChatOutcome, ChatRequest, Clock, EventSink, InboxKind,
-    Instruction, LlmProvider, Message, Part, ProviderError, Role, StepStatus, StopReason,
-    StreamEvent, Taint, ToolCall, ToolRunner, TrustedInput, UntrustedContent, UntrustedData,
+    Instruction, LlmProvider, Message, Part, ProviderError, QuestionChoice, Role, StepStatus,
+    StopReason, StreamEvent, Taint, ToolCall, ToolRunner, TrustedInput, UntrustedContent,
+    UntrustedData,
 };
 use am_store::{
-    AttemptWrites, CallPurpose, CallSettlement, JOURNAL_ENTRY_LIMIT, Left, LeftReason,
-    NewInboxItem, NewPromptPart, PromptKind, PromptSlot, Reader, StepInput, StepRow, Store,
-    StoreError, ToolCallRow, TryKind, TurnReply, UntrustedText, WriteCommand, markdown_refusal,
-    new_id,
+    AttemptWrites, CallPurpose, CallSettlement, CallWindow, JOURNAL_ENTRY_LIMIT, Left, LeftReason,
+    NewInboxItem, NewOverflow, NewPromptPart, PromptKind, PromptSlot, Reader, StepInput, StepRow,
+    Store, StoreError, ToolCallRow, TryKind, TurnReply, UntrustedText, WriteCommand,
+    markdown_refusal, new_id,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -349,6 +351,11 @@ pub struct RunPlan {
     /// Story 3.8 (AD-19): the process's one registry of limiters and
     /// breakers, shared by every run.
     pub limits: Arc<ExecLimits>,
+    /// Story 3.10 (AD-27, AD-31): the context windows of the links, read
+    /// before each try; `None` checks nothing (the tests' fixed providers,
+    /// the golden run). am-app hands in its reader of the two reserved
+    /// local Accounts, which answers `NotChecked` for every other Account.
+    pub windows: Option<Arc<dyn ContextWindows>>,
 }
 
 /// How a run ended, or where it waits. A failed run is an outcome, not an
@@ -996,12 +1003,29 @@ pub async fn continue_run(
     let run_uuid = uuid::Uuid::parse_str(run_id)
         .map_err(|e| StoreError::Invalid(format!("the run id {run_id} is not a UUID: {e}")))?;
     let mut progress = Progress::default();
+    // Story 3.10 (D8): an overflow's attempt goes on as the same row, by
+    // 3.9's rebuild, with the time it waited for the person not counted.
+    let mut resuming = None;
     if let Some(item) = decided {
+        // Only an unapplied answer reaches here (`ready_to_go_on`, C3).
+        let question = reader.overflow_for_item(&item)?;
         let applied = crate::gate::apply_resolution(&store.writer(), &reader, &item)?;
         progress.reason = applied.reason;
         progress.item = applied.item;
+        let run_failed = applied.run_failed;
         if applied.run_failed {
             progress.finishing = Some("failed");
+        }
+        if let Some(o) = question
+            && !run_failed
+        {
+            let started = reader
+                .steps(run_id)?
+                .into_iter()
+                .find(|s| s.id == o.step_run_id)
+                .and_then(|s| s.started_at);
+            let used = crate::resume::between(started.as_deref(), Some(&o.created_at));
+            resuming = Some(BTreeMap::from([(o.step_run_id.clone(), used)]));
         }
     }
     drop(reader);
@@ -1016,7 +1040,7 @@ pub async fn continue_run(
         schemas: &schemas,
         cancel,
         tools: &tooling,
-        resuming: None,
+        resuming,
         reader: Mutex::new(store.reader()?),
         resumed_by: None,
     };
@@ -1044,11 +1068,27 @@ pub fn ready_to_go_on(reader: &Reader, run_id: &str) -> Result<Option<String>, R
         .iter()
         .filter(|r| r.status == StepStatus::Running.as_str())
     {
-        let resolved = items.iter().find(|item| {
-            item.step_run_id == row.id
-                && item.kind == InboxKind::Review
-                && item.status == "resolved"
-        });
+        // Story 3.10 (D8): or an overflow's Question a person answered and
+        // the engine has not applied yet (review round 1, C3: an applied one
+        // went on, so a stop after it is 3.9's resume, whose wall clock
+        // counts the time the attempt ran after the answer).
+        let mut resolved = None;
+        for item in items
+            .iter()
+            .filter(|i| i.step_run_id == row.id && i.status == "resolved")
+        {
+            let decided = match item.kind {
+                InboxKind::Review => true,
+                InboxKind::Question if !item.choices.is_empty() => reader
+                    .overflow_for_item(&item.id)?
+                    .is_some_and(|o| o.applied_at.is_none()),
+                _ => false,
+            };
+            if decided {
+                resolved = Some(item);
+                break;
+            }
+        }
         match resolved {
             Some(item) if decided.is_none() => decided = Some(item.id.clone()),
             _ => {
@@ -1796,6 +1836,7 @@ impl Run<'_> {
             at: 0,
             deadline,
             first: None,
+            answer: None,
         };
         self.turns(i, row, attempt, progress).await
     }
@@ -1836,6 +1877,8 @@ impl Run<'_> {
             deadline,
             // Story 3.9: a resumed turn's number and first try.
             mut first,
+            // Story 3.10 (S5): the owner's note's record, for the next call.
+            mut answer,
         } = attempt;
         let seat = self.seat_of(step);
         // Story 3.6 (AD-46): what this step is offered, and ToolGate's view
@@ -1872,7 +1915,7 @@ impl Run<'_> {
             };
             let (purpose, own_parts) = match pending_repair.take() {
                 Some(parts) => (CallPurpose::Repair, parts),
-                None => (CallPurpose::Turn, Vec::new()),
+                None => (CallPurpose::Turn, answer.take().into_iter().collect()),
             };
             let request = ChatRequest {
                 model: step.model.clone(),
@@ -2600,9 +2643,17 @@ impl Run<'_> {
         turn: &Turn<'_>,
         link: &ModelLink,
         try_kind: TryKind,
+        window: Option<CallWindow>,
     ) -> Result<WriteCommand, StoreError> {
         let price = link.price.clone();
         let money = &self.plan.money;
+        // Story 3.10 (S5): a turn's own part (the owner's note's record) is
+        // journaled once, with the first try that carries it.
+        let mut prompt = turn.own_parts.clone();
+        if turn.purpose == CallPurpose::Turn && !prompt.is_empty() {
+            let journaled = self.read()?.prompt_parts(&row.id)?;
+            prompt.retain(|p| !journaled.iter().any(|j| j.label == p.label));
+        }
         let week =
             am_domain::week::budget_week(self.plan.clock.now(), &money.timezone, money.week_start);
         Ok(WriteCommand::ReserveCall {
@@ -2617,11 +2668,12 @@ impl Run<'_> {
             team: step.seat_team.clone(),
             taint: turn.carry,
             purpose: turn.purpose,
-            prompt: turn.own_parts.clone(),
+            prompt,
             account: link.account.clone(),
             model: link.model.clone(),
             turn: turn.number,
             try_kind,
+            window,
         })
     }
 
@@ -2675,7 +2727,7 @@ impl Run<'_> {
                 self.close_pending(&mut pending, "it was not tried again")?;
                 return Ok(Tried::OutOfTime);
             }
-            let request = ChatRequest {
+            let mut request = ChatRequest {
                 model: link.model.clone(),
                 ..turn.request.clone()
             };
@@ -2710,6 +2762,113 @@ impl Run<'_> {
                     Next::End(end) => return Ok(Tried::Ended(end)),
                 }
             };
+            // Story 3.10 (AD-27, AD-31; plan D4, D5, D14): the link's window,
+            // read fresh before each try (raced against Stop and the wall
+            // clock, as a load may take a while), and the request counted
+            // against it with the room the answer needs. Nothing is cut: a
+            // request past the window is not sent.
+            let mut checked = None;
+            if let Some(windows) = &self.plan.windows {
+                let read = tokio::select! {
+                    biased;
+                    () = self.cancel.cancelled() => {
+                        self.close_pending(&mut pending, "the run was stopped before it was tried again")?;
+                        let end = self.fail(
+                            step,
+                            row,
+                            None,
+                            "the run was stopped before the model call was made".into(),
+                            progress,
+                        )?;
+                        return Ok(Tried::Ended(end));
+                    }
+                    () = tokio::time::sleep_until(deadline) => {
+                        self.close_pending(&mut pending, "it was not tried again")?;
+                        return Ok(Tried::OutOfTime);
+                    }
+                    read = windows.window(link.account.clone(), link.model.clone()) => read,
+                };
+                match read {
+                    WindowRead::NotChecked => {}
+                    // D14 (owner Q4): the window cannot be read and nothing
+                    // is declared: the link is left with no row and no
+                    // reservation, as an open breaker's.
+                    WindowRead::Refused(words) => {
+                        self.close_pending(&mut pending, "it was not tried again")?;
+                        let words = one_line(&words);
+                        let leaving = Leaving {
+                            reason: LeftReason::Window,
+                            verb: format!("was not called: {words}"),
+                            audit: words,
+                            class: Class::LocalDown,
+                        };
+                        match self
+                            .leave(step, row, at, &turn, &mut chain, None, leaving, progress)?
+                        {
+                            Next::Go => {
+                                kind = TryKind::Fallback;
+                                tries = 0;
+                                continue;
+                            }
+                            Next::End(end) => return Ok(Tried::Ended(end)),
+                        }
+                    }
+                    WindowRead::Known(mut window) => {
+                        // Review round 2 (owner, 2026-12-02): a window
+                        // capped at 4,096 (or the default) is no read
+                        // window, so the reply budget is at most half of it,
+                        // said with the warning; a step's smaller budget and
+                        // a read window are kept as they are.
+                        let capped = matches!(
+                            window.source,
+                            WindowSource::Provider
+                                | WindowSource::Capabilities
+                                | WindowSource::Default
+                        );
+                        let half = window.tokens / 2;
+                        if capped && request.max_output_tokens > half {
+                            let note = format!(
+                                "its reply budget was lowered from {} to {} tokens, half of the {}-token window",
+                                thousands(u64::from(request.max_output_tokens)),
+                                thousands(u64::from(half)),
+                                thousands(u64::from(window.tokens))
+                            );
+                            request.max_output_tokens = half;
+                            window.warning = Some(match window.warning.take() {
+                                Some(w) => format!("{w}; {note}"),
+                                None => note,
+                            });
+                        }
+                        // Review round 1, S1: with the render overhead and
+                        // a 25% margin, for the window check only.
+                        let counted = crate::count::window_tokens(&request);
+                        let needs = counted.saturating_add(u64::from(request.max_output_tokens));
+                        if needs > u64::from(window.tokens) {
+                            self.close_pending(&mut pending, "it was not tried again")?;
+                            let end = self.overflow(
+                                step,
+                                row,
+                                &Overflowed {
+                                    at: *at,
+                                    links: &links,
+                                    has_file,
+                                    counted,
+                                    output: request.max_output_tokens,
+                                    window: &window,
+                                },
+                                &turn,
+                                progress,
+                            )?;
+                            return Ok(Tried::Ended(end));
+                        }
+                        checked = Some(CallWindow {
+                            tokens: window.tokens,
+                            source: window.source,
+                            warning: window.warning,
+                        });
+                    }
+                }
+            }
             let slot = tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => {
@@ -2750,7 +2909,17 @@ impl Run<'_> {
             made_here += 1;
             self.exec(
                 by,
-                self.reservation(step, row, &call_id, made + 1, &request, &turn, link, kind)?,
+                self.reservation(
+                    step,
+                    row,
+                    &call_id,
+                    made + 1,
+                    &request,
+                    &turn,
+                    link,
+                    kind,
+                    checked,
+                )?,
             )?;
             let ended = self.call_within(link, request, deadline).await;
             drop(slot);
@@ -2999,6 +3168,7 @@ impl Run<'_> {
             LeftReason::Timeout => "timeout",
             LeftReason::Refusal => "refusal",
             LeftReason::Breaker => "breaker",
+            LeftReason::Window => "window",
         };
         self.exec(
             engine(),
@@ -3363,6 +3533,110 @@ impl Run<'_> {
         Ok(StepEnd::Failed)
     }
 
+    /// Story 3.10 (AD-27, AD-28, AD-31; plan decision 1, D10, D15): the request of
+    /// `turn` does not fit the window of its link: nothing is sent, nothing
+    /// reserved and nothing cut. The attempt's first overflow waits
+    /// (`waiting_human`) with one Question in the engine's words (both
+    /// sizes, the window's source, the offered choices: Split input, and
+    /// Use fallback when 3.8 would allow a switch) and its overflow record,
+    /// in one transaction; a second one (an attempt asks one Question)
+    /// fails the step with one Failure item naming both sizes.
+    fn overflow(
+        &self,
+        step: &StepPlan,
+        row: &StepRow,
+        over: &Overflowed<'_>,
+        turn: &Turn<'_>,
+        progress: &mut Progress,
+    ) -> Result<StepEnd, StoreError> {
+        let link = &over.links[over.at];
+        let output = over.output;
+        let sizes = Sizes {
+            display: link.display.clone(),
+            prompt: over.counted,
+            output,
+            window: over.window.tokens,
+            source: over.window.source,
+        };
+        if let Some(asked) = self.read()?.overflow_of(&row.id)? {
+            return self.fail_with_item(
+                step,
+                row,
+                turn.carry,
+                None,
+                None,
+                Cap::Window {
+                    sizes,
+                    asked: asked.item_id,
+                },
+                progress,
+            );
+        }
+        // 3.8's rule: a switch needs a next link and a request with no file.
+        let next = over.links.get(over.at + 1).filter(|_| !over.has_file);
+        let mut choices = vec![QuestionChoice::SplitInput];
+        let mut body = sizes.words();
+        // Review round 1, C2: a capped or default read's warning (the
+        // engine's words) is said here too, since no call row keeps it.
+        if let Some(warning) = &over.window.warning {
+            body.push_str(&format!(" About this window: {warning}."));
+        }
+        body.push_str(
+            " Split input: the step and the run end, so you can split its input (for example across steps) and run it again.",
+        );
+        if let Some(next) = next {
+            choices.push(QuestionChoice::UseFallback);
+            let price = &next.price;
+            let where_ = if price.local {
+                "on this Mac"
+            } else if price.input_micro_usd_per_mtok == 0 && price.output_micro_usd_per_mtok == 0 {
+                "a free Account"
+            } else {
+                "a paid Account"
+            };
+            body.push_str(&format!(
+                " Use fallback: the step goes on with {}, {where_}.",
+                next.display
+            ));
+        }
+        if turn.carry.is_tainted() {
+            body.push_str(" This step has read untrusted content.");
+        }
+        let item = NewInboxItem {
+            id: new_id(),
+            kind: InboxKind::Question,
+            payload: None,
+            taint: turn.carry,
+            title: format!("Step {} does not fit {}", step.key, link.display),
+            body,
+            max_returns: None,
+        };
+        let item_id = item.id.clone();
+        self.exec(
+            engine(),
+            WriteCommand::PauseForOverflow {
+                step_run_id: row.id.clone(),
+                overflow: NewOverflow {
+                    id: new_id(),
+                    turn: turn.number,
+                    link_index: over.at as i64,
+                    account: link.account.clone(),
+                    model: link.model.clone(),
+                    prompt_tokens: over.counted,
+                    output_tokens: output,
+                    window: over.window.tokens,
+                    window_source: over.window.source,
+                    warning: over.window.warning.clone(),
+                },
+                choices,
+                item,
+            },
+        )?;
+        progress.open_step = None;
+        progress.item = Some(item_id);
+        Ok(StepEnd::Waiting)
+    }
+
     /// A gate step (AD-36): no model call. It moves from `queued` to
     /// `waiting_human` with its inputs and one Review item whose payload is
     /// the previous step's attempt, in one transaction. No model output
@@ -3435,6 +3709,45 @@ struct Turn<'a> {
     start: Option<(TryKind, u32)>,
 }
 
+/// Story 3.10: where a request did not fit: the link (`at` of `links`),
+/// whether the request holds a file (no switch, 3.8's Q5), its count and the
+/// window read.
+struct Overflowed<'a> {
+    at: usize,
+    links: &'a [ModelLink],
+    has_file: bool,
+    counted: u64,
+    /// The reply budget the request asked for (round 2: lowered at a
+    /// capped window).
+    output: u32,
+    window: &'a KnownWindow,
+}
+
+/// Story 3.10 (D10, D15): the two sizes of an overflow and where the window
+/// came from, as the Question and the Failure item say them.
+struct Sizes {
+    display: String,
+    prompt: u64,
+    output: u32,
+    window: u32,
+    source: WindowSource,
+}
+
+impl Sizes {
+    /// "The prompt is about P tokens, plus O for the answer; D holds W
+    /// (source). Nothing was sent and nothing was cut."
+    fn words(&self) -> String {
+        format!(
+            "The prompt is about {} tokens, plus {} for the answer; {} holds {} ({}). Nothing was sent and nothing was cut.",
+            thousands(self.prompt),
+            thousands(u64::from(self.output)),
+            self.display,
+            thousands(u64::from(self.window)),
+            self.source.words()
+        )
+    }
+}
+
 /// A step attempt's state as its turns go on (story 3.9: built fresh at its
 /// start, or rebuilt from the journal by a resume).
 pub(crate) struct Attempt {
@@ -3445,6 +3758,10 @@ pub(crate) struct Attempt {
     pub(crate) at: usize,
     pub(crate) deadline: tokio::time::Instant,
     pub(crate) first: Option<FirstTry>,
+    /// Story 3.10, review round 1, S5: the owner's note's record, journaled
+    /// with the first call after its answer was applied (label only; the
+    /// note stays on its item).
+    pub(crate) answer: Option<NewPromptPart>,
 }
 
 /// Story 3.9 (Q2, Q4): the turn a resume goes on with: its number (a lost
@@ -3785,6 +4102,12 @@ enum Cap {
     /// Story 3.9: an interrupted attempt could not be resumed; `words` say
     /// why (the engine's, never model text).
     Resume(String),
+    /// Story 3.10 (row 8): a request did not fit its link's window after
+    /// the attempt's one Question (`asked`) was answered.
+    Window {
+        sizes: Sizes,
+        asked: String,
+    },
 }
 
 impl Cap {
@@ -3830,6 +4153,13 @@ impl Cap {
             ),
             Cap::Provider { what, .. } => format!("the model call failed: {what}"),
             Cap::Resume(words) => format!("it could not be resumed after a restart: {words}"),
+            Cap::Window { sizes, .. } => format!(
+                "its prompt of about {} tokens, plus {} for the answer, does not fit {}'s window of {} tokens, after its one Question was answered; nothing was sent and nothing was cut",
+                thousands(sizes.prompt),
+                thousands(u64::from(sizes.output)),
+                sizes.display,
+                thousands(u64::from(sizes.window))
+            ),
         }
     }
 
@@ -3844,6 +4174,7 @@ impl Cap {
             }
             Cap::Provider { .. } => format!("Step {key} failed: its model call failed"),
             Cap::Resume(_) => format!("Step {key} could not be resumed"),
+            Cap::Window { sizes, .. } => format!("Step {key} does not fit {}", sizes.display),
             _ => format!("Step {key} stopped at a cap"),
         }
     }
@@ -3905,6 +4236,11 @@ impl Cap {
             Cap::Resume(words) => format!(
                 "Step `{key}` could not be resumed after a restart, so the step failed and the run failed: {words}. Nothing was sent again. Step run {step_run} holds its calls."
             ),
+            Cap::Window { sizes, asked } => format!(
+                "Step `{key}` does not fit {} either. {} Its Question (Inbox item {asked}) was answered already, and a step attempt asks one Question, so the step failed and the run failed. Step run {step_run} holds its calls.",
+                sizes.display,
+                sizes.words()
+            ),
         }
     }
 }
@@ -3948,6 +4284,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("state.db")).unwrap();
         let plan = RunPlan {
+            windows: None,
             workflow: "wf".into(),
             config_hash: "0".repeat(64),
             steps: vec![],
@@ -3993,6 +4330,7 @@ mod tests {
 
     fn one_step(provider: Arc<dyn LlmProvider>) -> RunPlan {
         RunPlan {
+            windows: None,
             workflow: "wf".into(),
             config_hash: "0".repeat(64),
             steps: vec![StepPlan {
@@ -4181,6 +4519,7 @@ mod tests {
         w.exec(
             engine.clone(),
             WriteCommand::ReserveCall {
+                window: None,
                 step_run_id: step.clone(),
                 call_id: call.clone(),
                 call_seq: 1,

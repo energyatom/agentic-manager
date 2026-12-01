@@ -193,6 +193,7 @@ pub fn with_schema(step: StepPlan, schema: OutputSchema) -> StepPlan {
 /// document.
 pub fn plan(steps: Vec<StepPlan>) -> RunPlan {
     RunPlan {
+        windows: None,
         workflow: "wf".into(),
         config_hash: HASH.into(),
         steps,

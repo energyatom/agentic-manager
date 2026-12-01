@@ -164,8 +164,14 @@ const ALIASED_TYPES: [&str; 3] = ["UntrustedData", "UntrustedContent", "TrustedI
 pub const INSTRUCTION_TEST_SITES: [&str; 1] = ["crates/am-engine/src/run.rs"];
 
 /// The Human-only resolve of an Inbox item and the Human actor's type
-/// (AD-15, story 3.4), matched as tokens.
-const RESOLVE_TOKENS: [&str; 2] = ["resolve_inbox_item", "HumanActor"];
+/// (AD-15, story 3.4), and since story 3.10 the Human-only answer of a
+/// Question that offers choices, matched as tokens.
+const RESOLVE_TOKENS: [&str; 3] = ["resolve_inbox_item", "HumanActor", "answer_question"];
+
+/// Story 3.10 (AD-31): the context-window port, implemented only by am-app
+/// (over am-providers' local discovery and the pinned snapshot).
+const WINDOWS_PORT: &str = "ContextWindows";
+const WINDOWS_HOME: &str = "crates/am-app/src/";
 
 /// The two command handlers that may name them: the API's resolve route
 /// and `agentic gate`.
@@ -633,6 +639,7 @@ fn call_site_findings(root: &Path) -> Vec<String> {
             findings.extend(site_findings(&source.name, &code, &findings));
         }
         findings.extend(resolve_findings(&source.name, &code, &tests));
+        findings.extend(windows_findings(&source.name, &code));
         findings.extend(row_findings(&source.name, &code));
         findings.extend(alias_findings(&source.name, &code, &ALIASED_TYPES));
         findings.extend(port_findings(&source.name, &code));
@@ -1227,15 +1234,52 @@ fn resolve_findings(name: &str, code: &str, tests: &[(usize, usize)]) -> Vec<Str
     let mut findings = Vec::new();
     for line in renamed {
         findings.push(format!(
-            "{name}:{line}: renames or re-exports HumanActor or resolve_inbox_item (`as` or `pub use`); they are named only as themselves, so this rule sees every use of them (AD-15: only a person resolves an Inbox item)"
+            "{name}:{line}: renames or re-exports HumanActor, resolve_inbox_item or answer_question (`as` or `pub use`); they are named only as themselves, so this rule sees every use of them (AD-15: only a person resolves an Inbox item)"
         ));
     }
     for line in misplaced {
         findings.push(format!(
-            "{name}:{line}: names HumanActor or resolve_inbox_item; they (and HumanActor::new, which builds the one resolver) stand in shipped code only in am-domain's definition and re-export, am-store's lib.rs and the two command handlers, the API's Inbox route and `agentic gate` (AD-15: no engine, tool, MCP or other code path resolves an item)"
+            "{name}:{line}: names HumanActor, resolve_inbox_item or answer_question; they (and HumanActor::new, which builds the one resolver) stand in shipped code only in am-domain's definition and re-export, am-store's lib.rs and the two command handlers, the API's Inbox route and `agentic gate` (AD-15: no engine, tool, MCP or other code path resolves an item or answers a Question)"
         ));
     }
     findings
+}
+
+/// Story 3.10 (AD-31): `impl ContextWindows for` (by any path) stands only
+/// under [`WINDOWS_HOME`], and the port is never renamed (`as`) anywhere, so
+/// no other crate can answer the engine's window reads. Each finding names
+/// its line and the port.
+fn windows_findings(name: &str, code: &str) -> Vec<String> {
+    let mut findings = BTreeSet::new();
+    for at in token_offsets(code, WINDOWS_PORT) {
+        let after = code[at + WINDOWS_PORT.len()..].trim_start();
+        let follows = |word: &str| {
+            after.starts_with(word) && !after[word.len()..].chars().next().is_some_and(is_word)
+        };
+        let line = line_at(code, at);
+        if follows("as") {
+            findings.insert((line, "renames"));
+            continue;
+        }
+        if !follows("for") {
+            continue;
+        }
+        // The `impl` this `for` belongs to: the last item start before it.
+        let head = &code[..at];
+        let from = head.rfind([';', '{', '}']).map_or(0, |i| i + 1);
+        let implemented = token_offsets(&head[from..], "impl").len() == 1;
+        if implemented && !name.starts_with(WINDOWS_HOME) {
+            findings.insert((line, "implements"));
+        }
+    }
+    findings
+        .into_iter()
+        .map(|(line, what)| {
+            format!(
+                "{name}:{line}: {what} {WINDOWS_PORT}; the context-window port is implemented only in am-app, over am-providers' local discovery of the two reserved local Accounts, and never renamed (AD-31)"
+            )
+        })
+        .collect()
 }
 
 /// Story 3.6, the store slice (AD-21; rows 48 and 49): outside

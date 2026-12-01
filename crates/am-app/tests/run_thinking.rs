@@ -83,6 +83,10 @@ impl Env {
     /// factory over a maker that hands back `egress` (and keeps the
     /// directory, store and sink it was given unused).
     async fn run(&self, root: &Path, workflow: &str, egress: Arc<FakeEgress>) -> Ran {
+        // Story 3.10 (manager-approved, fixture only): the window read goes
+        // to a recorded Ollama with `qwen3.5:4b` loaded; `egress` sees the
+        // model calls.
+        let egress = am_testkit::Discovering::loaded(egress);
         let maker = Arc::new(
             move |_directory: Arc<dyn EgressDirectory>,
                   _secrets: Arc<dyn SecretStore>,

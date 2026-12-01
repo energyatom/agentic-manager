@@ -24,7 +24,7 @@ pub use crate::gate::{GateContext, gate};
 /// [`crate::run`].
 pub use crate::run::{
     NoKeyInRuns, Providers, ProvidersFactory, RunContext, RunEgress, RunProviders, RunWiring,
-    StopContext, fixed, run, status, stop, system_clock, wired_providers,
+    StopContext, fixed, fixed_with_discovery, run, status, stop, system_clock, wired_providers,
 };
 
 /// `agentic smoke-local` (epic 3 story 26); see [`crate::smoke`].

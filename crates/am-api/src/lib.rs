@@ -136,6 +136,12 @@ pub struct InboxItemDto {
     pub resolved_by: Option<String>,
     #[serde(default)]
     pub resolved_at: Option<String>,
+    /// Story 3.10 (D11): the choices a Question offers (`split_input`,
+    /// `use_fallback`; empty: none), and once answered the one chosen.
+    #[serde(default)]
+    pub choices: Vec<String>,
+    #[serde(default)]
+    pub choice: Option<String>,
 }
 
 /// `GET /api/v1/inbox/{id}`: the item, its payload's text (the producing
@@ -152,7 +158,8 @@ pub struct InboxItemDetailDto {
 }
 
 /// `POST /api/v1/inbox/{id}/resolve`: the decision (`approve`, `return`,
-/// `reject`, `answer`, `dismiss`), the note a return or an answer needs,
+/// `reject`, `answer`, `dismiss`), the note a return or an answer needs
+/// (optional on a Question that offers choices, story 3.10), its `choice`,
 /// and for approving a tainted Review the item's id typed back
 /// (`confirmItemId`, owner condition 2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +170,10 @@ pub struct ResolveBody {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm_item_id: Option<String>,
+    /// Story 3.10 (D11): a Question's typed choice, one it offers; required
+    /// on a Question that offers choices, refused on anything else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<String>,
 }
 
 /// A resolve's answer: the resolved item and its run as they are after the

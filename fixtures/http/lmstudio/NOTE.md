@@ -39,3 +39,22 @@ schema and also not captured (DR-216):
   `google/gemma-4-e4b:2`, which differs from its `key`. A chat call names
   the loaded instance's `id`; `list` shows the `key`. Check it again
   against DR-216's real capture.
+
+Added for story 3.10 (tester, 2026-12-01), also not captured (DR-216):
+
+- `models_no_max.json`: `models_none_loaded.json` with every
+  `max_context_length` null (the documented type is `number | null`), so
+  the provider gives no per-model length.
+
+Added for story 3.10's load on demand (owner, second round; tester,
+2026-12-01), **derived from LM Studio's documented REST v1 "Load a model"
+(`POST /api/v1/models/load`), not captured** (DR-216):
+
+- `load_ok.json`: the documented success shape (`type`, `instance_id`,
+  `load_time_seconds`, `status: "loaded"`), without `load_config` (the
+  request does not ask for it).
+- `load_error.json`: an error body; the docs give none, so its shape is the
+  tester's guess. The parser reads only the status and `status`.
+- `models_loaded_on_demand.json`: `models_none_loaded.json` after that load:
+  `qwen/qwen3.5-9b` loaded at 8192 (the server's own default size, which a
+  load with no `context_length` leaves to the server).

@@ -675,6 +675,7 @@ async fn continue_refuses_a_step_left_running() {
             model: "test-model".into(),
             turn: 1,
             try_kind: am_store::TryKind::First,
+            window: None,
         },
     )
     .unwrap();

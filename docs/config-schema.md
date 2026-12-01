@@ -74,6 +74,7 @@ the shipped one field by field.
 | Field | Meaning |
 |---|---|
 | `output_limit_field` | `max_tokens` (default) or `max_completion_tokens`: the request key that carries the output limit. An `openai` Account's adapter retries once with the other key on an HTTP 400 naming the key it sent. Not privilege-widening (AD-15) |
+| `context_window` | The model's context window in tokens (1 to 100,000,000). Story 3.10: for a model on `local-lmstudio` (`provider: lmstudio`) or `local-ollama` (`provider: ollama`) it is the fourth source of the window a call is checked against, after the loaded window, a load on demand and the server's per-model maximum: used only when the model could not be loaded and the server reports no maximum, always capped at 4,096, with a warning in the journal and the run log. A loaded window that differs from it warns ("a mismatch warns", AD-31). With the server not answering and no `context_window`, the call is refused (the fallback, or a Failure item) |
 
 ## Prices and rates: `models/prices.yaml` (story 3.7)
 

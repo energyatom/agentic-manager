@@ -413,6 +413,7 @@ impl Rig {
             model: "test-model".into(),
             turn: 1,
             try_kind: am_store::TryKind::First,
+            window: None,
         })
         .unwrap();
         self.exec(WriteCommand::SettleAndFinishStep {
@@ -964,6 +965,7 @@ fn apply_follows_the_decision_and_nothing_else() {
         model: "test-model".into(),
         turn: 1,
         try_kind: am_store::TryKind::First,
+        window: None,
     });
     let before = r.state();
     let back = WriteCommand::SettleAndLoopBack {

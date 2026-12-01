@@ -364,6 +364,7 @@ impl Rig {
             model: "test-model".into(),
             turn: seq,
             try_kind: am_store::TryKind::First,
+            window: None,
         })
         .unwrap();
         call
@@ -1705,6 +1706,7 @@ fn a_tainted_attempts_row_stores_its_taint() {
         model: "test-model".into(),
         turn: 1,
         try_kind: am_store::TryKind::First,
+        window: None,
     })
     .unwrap();
     assert_eq!(r.step(&raised.id).taint, Taint::Tainted, "committed");

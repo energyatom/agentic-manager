@@ -117,6 +117,42 @@ impl Decision {
     }
 }
 
+/// What a Question offers the owner to choose (story 3.10, plan decision 1): a
+/// typed choice, never parsed out of text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QuestionChoice {
+    /// End the step and the run, so the owner splits the step's input; the
+    /// engine splits nothing (owner Q3 (a)).
+    SplitInput,
+    /// Continue the attempt on the next link of the model chain.
+    UseFallback,
+}
+
+impl QuestionChoice {
+    pub const ALL: [QuestionChoice; 2] = [QuestionChoice::SplitInput, QuestionChoice::UseFallback];
+
+    /// The choice as the journal spells it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            QuestionChoice::SplitInput => "split_input",
+            QuestionChoice::UseFallback => "use_fallback",
+        }
+    }
+
+    /// The choice spelled exactly `s`, if it is one.
+    pub fn parse(s: &str) -> Option<QuestionChoice> {
+        QuestionChoice::ALL.into_iter().find(|c| c.as_str() == s)
+    }
+
+    /// The choice as the owner reads it.
+    pub fn label(self) -> &'static str {
+        match self {
+            QuestionChoice::SplitInput => "Split input",
+            QuestionChoice::UseFallback => "Use fallback",
+        }
+    }
+}
+
 /// A step attempt's state (AD-8). Stories add `waiting_branches` (3.14)
 /// and `waiting_review` (3.16).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

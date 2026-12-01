@@ -140,7 +140,7 @@ const NOT_STARTED: &str = "No run was started";
 
 pub use crate::providers::{
     NoKeyInRuns, Providers, ProvidersFactory, RunEgress, RunProviders, RunWiring, fixed,
-    wired_providers,
+    fixed_with_discovery, wired_providers,
 };
 
 /// What `agentic run` runs with. `main` builds it with the owner's real
@@ -653,6 +653,16 @@ pub(crate) async fn plan_of(
             RunProviders::Fixed(providers) => {
                 providers(&model).map_err(|why| format!("{why}. {not_done}"))?
             }
+            // Story 3.10: the fake answers as the seat's Account, so the
+            // window is read for the Account the config names.
+            RunProviders::FixedChecked(providers, _) => {
+                let got = providers(&model).map_err(|why| format!("{why}. {not_done}"))?;
+                Arc::new(Deferred {
+                    providers: providers.clone(),
+                    model: model.clone(),
+                    got: std::sync::OnceLock::from(Ok(got)),
+                })
+            }
             RunProviders::Wired(client, raw) => {
                 let (provider, destination) = crate::providers::wired_step(
                     client,
@@ -758,10 +768,14 @@ pub(crate) async fn plan_of(
             accounts.sha256.clone(),
             destinations.into_values().collect(),
         ),
-        RunProviders::Fixed(_) => (None, Vec::new()),
+        RunProviders::Fixed(_) | RunProviders::FixedChecked(..) => (None, Vec::new()),
     };
+    // Story 3.10 (AD-31): the reserved local links' windows, read before
+    // each try, with the pinned snapshot's declared windows.
+    let windows = providers.windows(snapshot.capabilities());
     Ok(Planned {
         plan: RunPlan {
+            windows,
             workflow: workflow.to_string(),
             config_hash: snapshot.hash().to_string(),
             steps,
@@ -821,11 +835,13 @@ async fn fallback_link(
     }
     let price = crate::prices::price_at(snapshot, &place, seat_id, link, "").map_err(words)?;
     let provider: Arc<dyn LlmProvider> = match providers {
-        RunProviders::Fixed(providers) => Arc::new(Deferred {
-            providers: providers.clone(),
-            model: link.clone(),
-            got: std::sync::OnceLock::new(),
-        }),
+        RunProviders::Fixed(providers) | RunProviders::FixedChecked(providers, _) => {
+            Arc::new(Deferred {
+                providers: providers.clone(),
+                model: link.clone(),
+                got: std::sync::OnceLock::new(),
+            })
+        }
         RunProviders::Wired(client, raw) => {
             let (provider, destination) = crate::providers::wired_step(
                 client,
@@ -953,6 +969,8 @@ impl From<String> for Stop {
 /// behind), and the queued runs started after it ended (story 3.8).
 struct Started {
     outcome: RunOutcome,
+    /// Story 3.10: the kind of the item a waiting run waits on.
+    waits_on: Option<am_domain::InboxKind>,
     behind: Option<String>,
     /// Story 3.9: the run it waits behind was interrupted (its process
     /// stopped before it ended).
@@ -1142,6 +1160,23 @@ async fn start(
     )
     .await
     .map_err(Stop::Engine)?;
+    // Story 3.10 (D13): each window warning of the run's calls, once per
+    // attempt, before its outcome.
+    if let Ok(reader) = opened.store.reader() {
+        for line in window_warnings(&reader, &outcome.run_id) {
+            let _ = writeln!(out, "agentic: {line}");
+        }
+    }
+    let waits_on = outcome.item.as_deref().and_then(|id| {
+        opened
+            .store
+            .reader()
+            .ok()?
+            .inbox_item(id)
+            .ok()
+            .flatten()
+            .map(|i| i.kind)
+    });
     // Story 3.8 (owner Q6): a queued run names the run it waits behind:
     // the active run, or (review R1) the oldest run queued before it.
     let behind = if outcome.status == QUEUED {
@@ -1191,6 +1226,7 @@ async fn start(
     };
     Ok(Started {
         outcome,
+        waits_on,
         behind,
         behind_interrupted,
         after,
@@ -1203,7 +1239,13 @@ async fn start(
 fn report(done: Result<Started, Stop>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     match done {
         Ok(started) => {
-            let code = report_outcome(&started.outcome, started.behind.as_deref(), out, err);
+            let code = report_outcome_as(
+                &started.outcome,
+                started.behind.as_deref(),
+                started.waits_on,
+                out,
+                err,
+            );
             if started.behind_interrupted
                 && let Some(behind) = &started.behind
             {
@@ -1266,6 +1308,68 @@ pub(crate) fn report_outcome(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
+    report_outcome_as(outcome, behind, None, out, err)
+}
+
+/// Story 3.10 (D13): the window warnings of `run_id`'s calls, each once per
+/// attempt: `step `<key>` attempt <n>: <words>` (the engine's words).
+pub(crate) fn window_warnings(reader: &am_store::Reader, run_id: &str) -> Vec<String> {
+    let (Ok(steps), Ok(calls)) = (reader.steps(run_id), reader.calls_for_run(run_id)) else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    for step in &steps {
+        let overflow = overflow_warning(reader, &step.id);
+        for words in attempt_warnings(&calls, &step.id, overflow.as_deref()) {
+            lines.push(format!(
+                "step `{}` attempt {}: {words}",
+                step.step_key, step.attempt
+            ));
+        }
+    }
+    lines
+}
+
+/// Review round 1, C2: the window warning of an attempt's overflow record,
+/// if it paused on a capped or default read.
+fn overflow_warning(reader: &am_store::Reader, step_run_id: &str) -> Option<String> {
+    reader
+        .overflow_of(step_run_id)
+        .ok()
+        .flatten()
+        .and_then(|o| o.warning)
+}
+
+/// The distinct window warnings of one attempt's calls, in call order, then
+/// its overflow record's (review round 1, C2).
+fn attempt_warnings<'a>(
+    calls: &'a [CallRow],
+    step_run_id: &str,
+    overflow: Option<&'a str>,
+) -> Vec<&'a str> {
+    let mut seen: Vec<&str> = Vec::new();
+    for words in calls
+        .iter()
+        .filter(|c| c.step_run_id == step_run_id)
+        .filter_map(|c| c.context_warning.as_deref())
+        .chain(overflow)
+    {
+        if !seen.contains(&words) {
+            seen.push(words);
+        }
+    }
+    seen
+}
+
+/// [`report_outcome`], naming the kind of the item a waiting run waits on
+/// (a Review when not known).
+pub(crate) fn report_outcome_as(
+    outcome: &RunOutcome,
+    behind: Option<&str>,
+    waits_on: Option<am_domain::InboxKind>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
     if outcome.status == QUEUED {
         let _ = writeln!(
             out,
@@ -1284,7 +1388,8 @@ pub(crate) fn report_outcome(
         // Waiting is not failing (Decision 4): the run row stays
         // `running`, and only a person resolves the item.
         if let Some(item) = &outcome.item {
-            let _ = writeln!(out, "Review item {item} waits for you in the Inbox");
+            let kind = waits_on.unwrap_or(am_domain::InboxKind::Review).title();
+            let _ = writeln!(out, "{kind} item {item} waits for you in the Inbox");
             // Story 3.4: where the owner decides it today.
             let _ = writeln!(
                 out,
@@ -1463,6 +1568,8 @@ struct RunLines {
     calls: Vec<CallRow>,
     resumes: Vec<am_store::ResumeRow>,
     interrupted: bool,
+    /// Story 3.10, review round 1, C2: each attempt's overflow warning.
+    overflows: std::collections::BTreeMap<String, String>,
 }
 
 /// The runs of the project at `project`, newest first, each with its steps
@@ -1509,6 +1616,11 @@ fn read_runs(
         let calls = reader.calls_for_run(&run.id).map_err(|e| e.to_string())?;
         let resumes = reader.resumes(&run.id).map_err(|e| e.to_string())?;
         let interrupted = interrupted.contains(&run.id);
+        // Review round 1, C2: each attempt's overflow warning.
+        let overflows = steps
+            .iter()
+            .filter_map(|s| overflow_warning(&reader, &s.id).map(|w| (s.id.clone(), w)))
+            .collect();
         all.push(RunLines {
             run,
             steps,
@@ -1516,6 +1628,7 @@ fn read_runs(
             calls,
             resumes,
             interrupted,
+            overflows,
         });
     }
     let spend = reader.spend().map_err(|e| e.to_string())?;
@@ -1576,6 +1689,7 @@ fn status_redacted(
             calls,
             resumes,
             interrupted,
+            overflows,
         } = lines;
         // Story 3.8: the workflow's active run a queued one waits behind.
         let behind = (run.status == QUEUED)
@@ -1607,6 +1721,12 @@ fn status_redacted(
                 .iter()
                 .filter(|c| c.step_run_id == step.id)
                 .filter_map(|c| c.left_words.as_deref())
+            {
+                let _ = writeln!(out, "      {words}");
+            }
+            // Story 3.10 (D13): its window warnings, each once.
+            for words in
+                attempt_warnings(calls, &step.id, overflows.get(&step.id).map(String::as_str))
             {
                 let _ = writeln!(out, "      {words}");
             }

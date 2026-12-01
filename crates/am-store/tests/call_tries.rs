@@ -144,6 +144,7 @@ impl Rig {
             model: model.into(),
             turn,
             try_kind: kind,
+            window: None,
         })
         .unwrap();
         call

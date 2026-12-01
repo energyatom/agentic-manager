@@ -19,7 +19,7 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use crate::common::{
-    drive_sse, file_label, render_engine_result, render_trusted_input, render_untrusted_text,
+    drive_sse, file_label, render_engine_result, render_trusted, render_untrusted_text,
     send_cancellable,
 };
 
@@ -68,7 +68,7 @@ impl AnthropicProvider {
                         content.push(json!({"type": "text", "text": i.text()}))
                     }
                     (Role::User, Part::Trusted(t)) => content.push(
-                        json!({"type": "text", "text": render_trusted_input(t.label(), t.text())}),
+                        json!({"type": "text", "text": render_trusted(t)}),
                     ),
                     (Role::User, Part::Untrusted(d)) => {
                         content.extend(untrusted_blocks(d, &req.model)?)

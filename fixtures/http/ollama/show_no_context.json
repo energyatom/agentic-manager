@@ -1,0 +1,1 @@
+{"parameters":"temperature 1","model_info":{"general.architecture":"qwen35","general.parameter_count":4000000000,"qwen35.embedding_length":2560},"capabilities":["completion","vision","thinking","tools"]}

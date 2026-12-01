@@ -75,3 +75,127 @@ pub enum LocalHealth {
     /// Nothing answered, or not as the server, in words. Never a body.
     Unhealthy { why: String },
 }
+
+/// The window assumed when nothing better is known, and the most any
+/// window not reported as loaded may be (epic 3 story 10; owner, second
+/// round, 2026-12-01: "never a larger guess").
+pub const DEFAULT_CONTEXT_WINDOW: u32 = 4_096;
+
+/// Where a local model's context window came from (story 3.10, plan D12):
+/// the owner's chain, in its order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WindowSource {
+    /// The server reports the model loaded, at this window.
+    Loaded,
+    /// The model was not loaded; the server was asked to load it, then
+    /// reported this window.
+    LoadedOnDemand,
+    /// The load was impossible: the provider's per-model maximum, capped at
+    /// [`DEFAULT_CONTEXT_WINDOW`].
+    Provider,
+    /// No provider maximum: `models/capabilities.yaml` `context_window`,
+    /// capped at [`DEFAULT_CONTEXT_WINDOW`].
+    Capabilities,
+    /// Nothing known: [`DEFAULT_CONTEXT_WINDOW`].
+    Default,
+}
+
+impl WindowSource {
+    pub const ALL: [WindowSource; 5] = [
+        WindowSource::Loaded,
+        WindowSource::LoadedOnDemand,
+        WindowSource::Provider,
+        WindowSource::Capabilities,
+        WindowSource::Default,
+    ];
+
+    /// The source as the journal spells it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WindowSource::Loaded => "loaded",
+            WindowSource::LoadedOnDemand => "loaded_on_demand",
+            WindowSource::Provider => "provider",
+            WindowSource::Capabilities => "capabilities",
+            WindowSource::Default => "default",
+        }
+    }
+
+    /// The source spelled exactly `s`, if it is one.
+    pub fn parse(s: &str) -> Option<WindowSource> {
+        WindowSource::ALL.into_iter().find(|w| w.as_str() == s)
+    }
+
+    /// How a Question names where its window came from (plan D15).
+    pub fn words(self) -> &'static str {
+        match self {
+            WindowSource::Loaded => "its loaded window",
+            WindowSource::LoadedOnDemand => "its window once loaded for this step",
+            WindowSource::Provider => "4,096 at most, as it could not be loaded",
+            WindowSource::Capabilities => {
+                "your models/capabilities.yaml, capped at 4,096, as it could not be loaded"
+            }
+            WindowSource::Default => {
+                "the default of 4,096 tokens, as its real window is not known; it could not be loaded"
+            }
+        }
+    }
+}
+
+/// A window a call is checked against: its size, where it came from and,
+/// for any source but a loaded one that agrees with the declared window, a
+/// one-line warning in the engine's words (never a response body).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownWindow {
+    pub tokens: u32,
+    pub source: WindowSource,
+    pub warning: Option<String>,
+}
+
+/// What reading a link's window gave (story 3.10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowRead {
+    /// Not a reserved local Account: nothing is checked (AD-31).
+    NotChecked,
+    /// The window the call is checked against.
+    Known(KnownWindow),
+    /// The server does not answer and nothing is declared (owner Q4): no
+    /// call; the words say why.
+    Refused(String),
+}
+
+/// The context-window port (story 3.10): the engine asks it before each try
+/// on a link. am-app implements it over `am_providers::local::context_window`.
+pub trait ContextWindows: Send + Sync {
+    /// The window of `model` on `account`, read now.
+    fn window(&self, account: String, model: String) -> crate::BoxFuture<WindowRead>;
+}
+
+/// A count as the words show it: `4,096`, `262,144`.
+pub fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_are_grouped_and_sources_round_trip() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(4096), "4,096");
+        assert_eq!(thousands(262_144), "262,144");
+        assert_eq!(thousands(1_000_000), "1,000,000");
+        for s in WindowSource::ALL {
+            assert_eq!(WindowSource::parse(s.as_str()), Some(s));
+        }
+    }
+}

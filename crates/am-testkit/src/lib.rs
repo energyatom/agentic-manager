@@ -279,6 +279,94 @@ impl EgressClient for FakeEgress {
     }
 }
 
+/// Story 3.10 (AD-31): the reserved local servers' window-read paths
+/// (discovery, a load, Ollama's model information), which a wired run asks
+/// before each try on a reserved local link.
+pub const DISCOVERY_PATHS: [&str; 6] = [
+    "/api/tags",
+    "/api/ps",
+    "/api/v1/models",
+    "/api/v1/models/load",
+    "/api/generate",
+    "/api/show",
+];
+
+/// Story 3.10: an egress client that sends the reserved local servers'
+/// window reads ([`DISCOVERY_PATHS`] on 127.0.0.1:1234 and :11434) to
+/// `discovery` and every other request to `calls`, so a test that counts
+/// its model calls on `calls` sees only those.
+pub struct Discovering {
+    pub calls: Arc<dyn EgressClient>,
+    pub discovery: Arc<FakeEgress>,
+}
+
+impl Discovering {
+    /// `calls`, with `discovery` answering the recorded servers as a Mac
+    /// with Ollama's `qwen3.5:4b` loaded (`ollama/tags.json`,
+    /// `ollama/ps_loaded.json`, `ollama/show_num_ctx_32k.json`) and LM Studio's `models_loaded.json`.
+    pub fn loaded(calls: Arc<dyn EgressClient>) -> Arc<Discovering> {
+        let discovery = FakeEgress::new();
+        discovery.replay("http://127.0.0.1:11434/api/tags", "ollama/tags.json");
+        discovery.replay("http://127.0.0.1:11434/api/ps", "ollama/ps_loaded.json");
+        // Review round 2 (owner, 2026-12-02): the model's num_ctx, as large as
+        // its loaded window, so Ollama would reload it at the same size.
+        discovery.replay(
+            "http://127.0.0.1:11434/api/show",
+            "ollama/show_num_ctx_32k.json",
+        );
+        discovery.replay(
+            "http://127.0.0.1:1234/api/v1/models",
+            "lmstudio/models_loaded.json",
+        );
+        Arc::new(Discovering { calls, discovery })
+    }
+
+    /// `calls`, with an LM Studio that lists `model` as a chat model loaded
+    /// at `window` (and nothing else), as a Mac with only that model loaded.
+    pub fn lm_studio_loaded(
+        calls: Arc<dyn EgressClient>,
+        model: &str,
+        window: u32,
+    ) -> Arc<Discovering> {
+        let discovery = FakeEgress::new();
+        let body = format!(
+            r#"{{"models":[{{"type":"llm","key":"{model}","loaded_instances":[{{"id":"{model}","config":{{"context_length":{window}}}}}],"max_context_length":{window}}}]}}"#
+        );
+        discovery.respond(
+            "http://127.0.0.1:1234/api/v1/models",
+            FakeResponse::json(200, &body),
+        );
+        Arc::new(Discovering { calls, discovery })
+    }
+
+    /// `calls`, with local servers that answer no window read (stopped).
+    pub fn silent(calls: Arc<dyn EgressClient>) -> Arc<Discovering> {
+        Arc::new(Discovering {
+            calls,
+            discovery: FakeEgress::new(),
+        })
+    }
+
+    fn is_discovery(url: &str) -> bool {
+        ["http://127.0.0.1:11434", "http://127.0.0.1:1234"]
+            .iter()
+            .any(|host| {
+                url.strip_prefix(host)
+                    .is_some_and(|path| DISCOVERY_PATHS.contains(&path))
+            })
+    }
+}
+
+impl EgressClient for Discovering {
+    fn send(&self, request: HttpRequest) -> BoxFuture<Result<HttpResponse, EgressError>> {
+        if Discovering::is_discovery(&request.url) {
+            self.discovery.send(request)
+        } else {
+            self.calls.send(request)
+        }
+    }
+}
+
 // ---------------------------------------------------------------- llm
 
 /// What a scripted turn does once its delay is over.

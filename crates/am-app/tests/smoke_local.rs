@@ -242,7 +242,11 @@ impl Env {
     }
 
     async fn wired_on(&self, egress: &Arc<FakeEgress>, var: Vars) -> (Ran, Arc<FakeEgress>) {
-        let keyed = Arc::new(Keyed(egress.clone()));
+        // Story 3.10 (manager-approved, fixture only): the run's window read
+        // goes to a recorded Ollama with the smoke's model loaded, as on a
+        // live server once the smoke's run loads it; the calls go through
+        // [`Keyed`] to `egress`.
+        let keyed = am_testkit::Discovering::loaded(Arc::new(Keyed(egress.clone())));
         let maker = Arc::new(
             move |_d: Arc<dyn EgressDirectory>,
                   _s: Arc<dyn SecretStore>,
@@ -710,6 +714,9 @@ fn thinking_project(env: &Env, id: Option<&str>) -> PathBuf {
 async fn run_hello(env: &Env, root: &Path, chat_url_part: &str, sink: &Arc<Recorder>) -> i32 {
     let egress = FakeEgress::new();
     egress.replay(chat_url_part, LEAK);
+    // Story 3.10 (manager-approved, fixture only): the window read goes to
+    // a recorded Ollama with the seat's model loaded.
+    let egress = am_testkit::Discovering::loaded(egress);
     let maker = Arc::new(
         move |_d: Arc<dyn EgressDirectory>, _s: Arc<dyn SecretStore>, _a: Arc<dyn AuditSink>| {
             egress.clone() as Arc<dyn EgressClient>
@@ -1101,6 +1108,9 @@ async fn the_gate_continuation_and_the_queued_start_it_makes_reach_the_sink() {
     // the binary's factory, whose chat endpoint leaks a thinking tag.
     let egress = FakeEgress::new();
     egress.replay("chat/completions", LEAK);
+    // Story 3.10 (manager-approved, fixture only): the window read goes to
+    // a recorded Ollama with the seat's model loaded.
+    let egress = am_testkit::Discovering::loaded(egress);
     let maker = Arc::new(
         move |_d: Arc<dyn EgressDirectory>, _s: Arc<dyn SecretStore>, _a: Arc<dyn AuditSink>| {
             egress.clone() as Arc<dyn EgressClient>

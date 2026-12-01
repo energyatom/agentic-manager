@@ -524,6 +524,7 @@ pub fn iterations(step: StepPlan, n: u32) -> StepPlan {
 /// at [`eur`] and the given limits registry.
 pub fn plan_of(workflow: &str, steps: Vec<StepPlan>, limits: Arc<ExecLimits>) -> RunPlan {
     RunPlan {
+        windows: None,
         workflow: workflow.into(),
         config_hash: HASH.into(),
         steps,

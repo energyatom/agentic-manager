@@ -88,7 +88,9 @@ async fn reasoning_is_nowhere_at_rest_or_in_a_later_prompt() {
 
     let fake = FakeEgress::new();
     fake.replay(OLLAMA_CHAT, "openai_compat/reasoning_canary.sse");
-    let egress = fake.clone();
+    // Story 3.10 (manager-approved, fixture only): the window read goes to
+    // a recorded Ollama with `qwen3.5:4b` loaded; `fake` sees the calls.
+    let egress = am_testkit::Discovering::loaded(fake.clone());
     let maker = Arc::new(
         move |_directory: Arc<dyn EgressDirectory>,
               _secrets: Arc<dyn SecretStore>,

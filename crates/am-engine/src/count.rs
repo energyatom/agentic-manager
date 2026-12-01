@@ -33,6 +33,31 @@ pub fn prompt_tokens(request: &ChatRequest) -> u64 {
     bytes.div_ceil(BYTES_PER_TOKEN)
 }
 
+/// Story 3.10, review round 1, S1: what a model's server may render around
+/// each part (a fence and its words, a trusted block's heading, a tool
+/// result's wrapper), in bytes, and the chat template's cost per message
+/// and for the system part, in tokens.
+const PART_OVERHEAD_BYTES: u64 = 120;
+const MESSAGE_OVERHEAD_TOKENS: u64 = 8;
+
+/// The count a request is checked against a local window with (story 3.10,
+/// review round 1, S1): [`prompt_tokens`], plus the render overhead (fences,
+/// labels, the chat template), plus a fixed 25% safety margin, rounded up,
+/// since a tokenizer may read dense text at up to one token a byte. The
+/// reservation keeps [`prompt_tokens`]; only the window check uses this.
+pub fn window_tokens(request: &ChatRequest) -> u64 {
+    let parts = request
+        .messages
+        .iter()
+        .map(|m| m.parts.len() as u64)
+        .sum::<u64>()
+        + request.system.len() as u64;
+    let overhead = (parts * PART_OVERHEAD_BYTES).div_ceil(BYTES_PER_TOKEN)
+        + (request.messages.len() as u64 + 1) * MESSAGE_OVERHEAD_TOKENS;
+    let counted = prompt_tokens(request).saturating_add(overhead);
+    counted.saturating_add(counted.div_ceil(4))
+}
+
 fn part_bytes(part: &Part) -> usize {
     match part {
         Part::Instruction(i) => i.text().len(),

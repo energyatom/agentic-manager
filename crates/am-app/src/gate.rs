@@ -73,7 +73,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use am_domain::{
-    Clock, Decision, HumanActor, InboxKind, ProjectIdentity, REVIEWER_HAT, Terminal, TerminalError,
+    Clock, Decision, HumanActor, InboxKind, ProjectIdentity, QuestionChoice, REVIEWER_HAT,
+    Terminal, TerminalError,
 };
 use am_engine::run::{RunError, RunPlan, continue_run};
 use am_store::{InboxItemRow, Reader, RunRow};
@@ -388,6 +389,14 @@ fn one_line(text: &str) -> String {
         .replace('\t', "\\u{0009}")
 }
 
+/// Story 3.10: the key `agentic gate` reads for a Question's choice.
+fn choice_key(choice: QuestionChoice) -> &'static str {
+    match choice {
+        QuestionChoice::UseFallback => "f",
+        QuestionChoice::SplitInput => "p",
+    }
+}
+
 /// The order items are shown in: Review, Question, Failure, Draft, then the
 /// kinds this version does not resolve; oldest first within each.
 fn urgency(kind: InboxKind) -> u8 {
@@ -486,6 +495,16 @@ impl Gate<'_> {
                 Err(EXIT_ERRORS)
             }
         }
+    }
+
+    /// The kind of the item `id` as its waiting line names it (a Review when
+    /// it cannot be read).
+    fn kind_of(&self, id: &str) -> &'static str {
+        self.reader()
+            .ok()
+            .and_then(|r| r.inbox_item(id).ok().flatten())
+            .map_or(InboxKind::Review, |i| i.kind)
+            .title()
     }
 
     /// Asked just before a write: a Ctrl-C that no read reported ends the
@@ -610,6 +629,10 @@ impl Gate<'_> {
         if item.kind == InboxKind::Draft {
             text.push_str(&self.draft_text(reader, item, &steps)?);
         }
+        // Story 3.10 (decision 1): a Question's offered choices, with their keys.
+        for choice in &item.choices {
+            text.push_str(&format!("  {}  {}\n", choice_key(*choice), choice.label()));
+        }
         self.show(&text);
         if let Some(story) = later_story(item.kind) {
             self.show(&format!(
@@ -649,6 +672,9 @@ impl Gate<'_> {
             (InboxKind::Review, "a") => self.approve(item, &run, queue).await,
             (InboxKind::Review, "r") => self.return_it(reader, item, &run, &key, queue).await,
             (InboxKind::Review, "j") => self.reject(reader, item, &key, queue).await,
+            (InboxKind::Question, "answer") if !item.choices.is_empty() => {
+                self.answer_choice(reader, item, &run, &key, queue).await
+            }
             (InboxKind::Question, "answer") => self.answer(item, &key),
             (InboxKind::Failure | InboxKind::Draft, "d") => self.dismiss(item),
             // Story 3.21 (owner Q8): a Draft is only dismissed.
@@ -1028,6 +1054,102 @@ impl Gate<'_> {
         Ok(Next::Go)
     }
 
+    /// Story 3.10 (decision 1, D8; owner Q3): `answer` on a Question that offers
+    /// choices (a context overflow's): the choice by its key (`f` Use
+    /// fallback, `p` Split input; only an offered one), then an optional
+    /// note (an empty line is none). Use fallback passes check 5 first, is
+    /// recorded through the one Human-only command, and the run goes on in
+    /// the foreground on the fallback; Split input is recorded and applied:
+    /// the step and the run end in the engine's words.
+    async fn answer_choice(
+        &mut self,
+        reader: &Reader,
+        item: &InboxItemRow,
+        run: &RunRow,
+        key: &str,
+        queue: &mut VecDeque<String>,
+    ) -> Result<Next, String> {
+        let offered: Vec<String> = item
+            .choices
+            .iter()
+            .map(|c| format!("{} for {}", choice_key(*c), c.label()))
+            .collect();
+        let typed = match self.ask(&format!("Type {}: ", offered.join(", or "))) {
+            Ok(line) => line.trim().to_string(),
+            Err(code) => return Ok(Next::Stop(code)),
+        };
+        let Some(choice) = QuestionChoice::ALL
+            .into_iter()
+            .find(|c| choice_key(*c) == typed)
+        else {
+            self.show(&format!(
+                "`{}` is not one of the choices; nothing was written.\n",
+                neutralised(&typed)
+            ));
+            return Ok(Next::Go);
+        };
+        if !item.choices.contains(&choice) {
+            self.show(&format!(
+                "{} ({}) is not offered for this Question; nothing was written.\n",
+                choice.label(),
+                choice.as_str()
+            ));
+            return Ok(Next::Go);
+        }
+        let note = match self.ask(&format!(
+            "Type a note for the step (one line, at most {} characters), or press Return for none: ",
+            am_store::NOTE_MAX_CHARS
+        )) {
+            Ok(line) => (!line.trim().is_empty()).then_some(line),
+            Err(code) => return Ok(Next::Stop(code)),
+        };
+        // Check 5: the run goes on only on the snapshot it pinned.
+        let plan = match choice {
+            QuestionChoice::UseFallback => Some(self.plan_for(run).await?),
+            QuestionChoice::SplitInput => None,
+        };
+        if self.interrupted() {
+            return Ok(Next::Stop(EXIT_ERRORS));
+        }
+        let recorded = self
+            .opened
+            .store
+            .writer()
+            .answer_question(
+                HumanActor::new("owner", REVIEWER_HAT),
+                &item.id,
+                choice,
+                note,
+            )
+            .map_err(|e| format!("the answer was not recorded: {e}"));
+        if let Err(why) = recorded {
+            // R8: an answer the store refuses ends the command.
+            let _ = writeln!(self.err, "agentic: gate: {why}");
+            return Ok(Next::Stop(EXIT_ERRORS));
+        }
+        self.show(&format!(
+            "Answered {} by You (Reviewer) at step `{key}`.\n",
+            choice.label()
+        ));
+        match plan {
+            Some(plan) => self.go_on(run, &plan, queue).await,
+            None => {
+                let applied = am_engine::gate::apply_resolution(
+                    &self.opened.store.writer(),
+                    reader,
+                    &item.id,
+                )
+                .map_err(|e| format!("the answer was recorded, and applying it failed: {e}"))?;
+                let _ = writeln!(self.out, "run {} failed", applied.run_id);
+                if let Some(reason) = applied.reason {
+                    let _ = writeln!(self.out, "agentic: run {}: {reason}", applied.run_id);
+                }
+                self.queued_after(&item.run_id, queue).await;
+                Ok(Next::Go)
+            }
+        }
+    }
+
     /// The run of a Review the owner approved or returned goes on in the
     /// foreground; an item it raises is shown next.
     async fn go_on(
@@ -1090,7 +1212,8 @@ impl Gate<'_> {
             "succeeded" => {}
             "waiting_human" => {
                 if let Some(item) = outcome.item {
-                    let _ = writeln!(self.out, "Review item {item} waits for you in the Inbox");
+                    let kind = self.kind_of(&item);
+                    let _ = writeln!(self.out, "{kind} item {item} waits for you in the Inbox");
                     // S1: after an interrupt nothing more is shown.
                     if !interrupted {
                         queue.push_front(item);

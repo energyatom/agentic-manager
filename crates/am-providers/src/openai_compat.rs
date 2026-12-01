@@ -50,8 +50,8 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use crate::common::{
-    drive_sse_tapped, file_label, render_engine_result, render_trusted_input,
-    render_untrusted_text, send_cancellable,
+    drive_sse_tapped, file_label, render_engine_result, render_trusted, render_untrusted_text,
+    send_cancellable,
 };
 
 const IMAGE_TYPES: [&str; 3] = ["image/jpeg", "image/png", "image/webp"];
@@ -195,7 +195,7 @@ impl OpenAiCompatProvider {
                                 content.push(json!({"type": "text", "text": i.text()}))
                             }
                             Part::Trusted(t) => content.push(
-                                json!({"type": "text", "text": render_trusted_input(t.label(), t.text())}),
+                                json!({"type": "text", "text": render_trusted(t)}),
                             ),
                             Part::Untrusted(d) => match d.content() {
                                 UntrustedContent::Text(t) => content.push(

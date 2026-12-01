@@ -113,6 +113,7 @@ fn step(
 
 fn plan(steps: Vec<StepPlan>) -> RunPlan {
     RunPlan {
+        windows: None,
         workflow: "wf".into(),
         config_hash: HASH.into(),
         steps,

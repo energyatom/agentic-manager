@@ -33,7 +33,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use am_domain::{
-    Actor, InboxKind, Message, Part, Role, StepStatus, Taint, ToolCall, ToolRunner, UntrustedData,
+    Actor, InboxKind, Message, Part, QuestionChoice, Role, StepStatus, Taint, ToolCall, ToolRunner,
+    TrustedInput, UntrustedData,
 };
 use am_store::{
     CallPurpose, CallRow, LeftReason, NewPromptPart, PromptPartRow, Reader, StepRow, Store,
@@ -102,7 +103,7 @@ pub async fn resume_run_probed(
 
 /// The time between two journal timestamps (zero when either is missing
 /// or the clock went back).
-fn between(from: Option<&str>, to: Option<&str>) -> Duration {
+pub(crate) fn between(from: Option<&str>, to: Option<&str>) -> Duration {
     let parse = |t: Option<&str>| t.and_then(|t| t.parse::<jiff::Timestamp>().ok());
     match (parse(from), parse(to)) {
         (Some(from), Some(to)) => {
@@ -111,6 +112,70 @@ fn between(from: Option<&str>, to: Option<&str>) -> Duration {
         }
         _ => Duration::ZERO,
     }
+}
+
+/// The wall-clock time an attempt used before a resume (story 3.9, Q4;
+/// story 3.10, review round 1, C3 and C5): from its start to its last
+/// journal write, less the time it was down (from its last write before
+/// each earlier resume's ask to that ask) and the time it waited for a
+/// person to answer its overflow's Question (from the Question to the
+/// answer, or to its last write while unanswered). The intervals are merged
+/// first, so a kill during the wait is not subtracted twice, and clipped to
+/// the attempt's span; the time it ran after the answer is counted.
+pub(crate) fn used_time(
+    started: &str,
+    last: Option<&str>,
+    writes: &[String],
+    asks: &[String],
+    waits: &[(String, Option<String>)],
+) -> Duration {
+    let ms = |t: &str| {
+        t.parse::<jiff::Timestamp>()
+            .ok()
+            .map(|t| t.as_millisecond())
+    };
+    let (Some(from), Some(to)) = (ms(started), last.and_then(ms)) else {
+        return Duration::ZERO;
+    };
+    if to <= from {
+        return Duration::ZERO;
+    }
+    let mut dead: Vec<(i64, i64)> = Vec::new();
+    for ask in asks.iter().filter(|a| a.as_str() > started) {
+        if let (Some(before), Some(a)) = (
+            writes.iter().filter(|w| *w < ask).max().and_then(|w| ms(w)),
+            ms(ask),
+        ) {
+            dead.push((before, a));
+        }
+    }
+    for (asked, answered) in waits {
+        if let Some(a) = ms(asked) {
+            dead.push((a, answered.as_deref().and_then(ms).unwrap_or(to)));
+        }
+    }
+    let mut clipped: Vec<(i64, i64)> = dead
+        .into_iter()
+        .map(|(a, b)| (a.max(from), b.min(to)))
+        .filter(|(a, b)| b > a)
+        .collect();
+    clipped.sort_unstable();
+    let mut down = 0i64;
+    let mut current: Option<(i64, i64)> = None;
+    for (a, b) in clipped {
+        match current {
+            Some((ca, cb)) if a <= cb => current = Some((ca, cb.max(b))),
+            Some((ca, cb)) => {
+                down += cb - ca;
+                current = Some((a, b));
+            }
+            None => current = Some((a, b)),
+        }
+    }
+    if let Some((ca, cb)) = current {
+        down += cb - ca;
+    }
+    Duration::from_millis(u64::try_from(to - from - down).unwrap_or(0))
 }
 
 async fn resume_on(
@@ -188,6 +253,7 @@ async fn resume_on(
     // attempt's last write before that resume to the resume's start) is
     // not counted either.
     let asks = reader.resume_asks(run_id)?;
+    let items = reader.inbox_items(run_id)?;
     let mut used = BTreeMap::new();
     for s in steps
         .iter()
@@ -195,18 +261,22 @@ async fn resume_on(
     {
         let last = reader.last_write_of(&s.id)?;
         let writes = reader.write_times_of(&s.id)?;
-        let mut dead = Duration::ZERO;
-        for ask in asks
+        // Story 3.10 (row 32): the time the attempt waited for a person to
+        // answer its overflow's Question is not counted either.
+        let waits: Vec<(String, Option<String>)> = items
             .iter()
-            .filter(|a| s.started_at.as_deref().is_some_and(|st| a.as_str() > st))
-        {
-            if let Some(before) = writes.iter().filter(|w| *w < ask).max() {
-                dead += between(Some(before), Some(ask));
-            }
-        }
+            .filter(|i| {
+                i.step_run_id == s.id && i.kind == InboxKind::Question && !i.choices.is_empty()
+            })
+            .map(|q| (q.created_at.clone(), q.resolved_at.clone()))
+            .collect();
+        let Some(started) = s.started_at.as_deref() else {
+            used.insert(s.id.clone(), Duration::ZERO);
+            continue;
+        };
         used.insert(
             s.id.clone(),
-            between(s.started_at.as_deref(), last.as_deref()).saturating_sub(dead),
+            used_time(started, last.as_deref(), &writes, &asks, &waits),
         );
     }
     let calls = reader.calls_for_run(run_id)?;
@@ -227,19 +297,30 @@ async fn resume_on(
             }
         }
     }
-    // DR-147: a gate a person decided and the engine never applied.
-    let items = reader.inbox_items(run_id)?;
-    let decided = steps
+    // DR-147: a gate a person decided and the engine never applied; story
+    // 3.10 (D9): or an overflow's Question a person answered and the engine
+    // never applied.
+    let mut decided = None;
+    for s in steps
         .iter()
         .filter(|s| s.status == StepStatus::Running.as_str())
-        .find_map(|s| {
-            items
-                .iter()
-                .find(|i| {
-                    i.step_run_id == s.id && i.kind == InboxKind::Review && i.status == "resolved"
-                })
-                .map(|i| i.id.clone())
-        });
+    {
+        for i in items
+            .iter()
+            .filter(|i| i.step_run_id == s.id && i.status == "resolved")
+        {
+            let unapplied = match i.kind {
+                InboxKind::Review => true,
+                InboxKind::Question if !i.choices.is_empty() => reader
+                    .overflow_for_item(&i.id)?
+                    .is_some_and(|o| o.applied_at.is_none()),
+                _ => false,
+            };
+            if unapplied && decided.is_none() {
+                decided = Some(i.id.clone());
+            }
+        }
+    }
     let run_uuid = uuid::Uuid::parse_str(run_id)
         .map_err(|e| StoreError::Invalid(format!("the run id {run_id} is not a UUID: {e}")))?;
 
@@ -375,6 +456,10 @@ struct Rebuilt {
     /// R9: a switch from this link's left try, whose `model.fallback_used`
     /// entry may not have been written before the kill.
     switch_due: Option<(usize, CallRow)>,
+    /// Story 3.10: the turn of each served tool turn in `messages` (a pair
+    /// of messages each), in order, so an owner's answer goes back where it
+    /// was given.
+    turns: Vec<i64>,
 }
 
 /// A tool turn whose reply committed and whose tool calls did not all
@@ -439,6 +524,7 @@ fn rebuild(
         .collect();
     let mut next_tool = 0usize;
     let mut pending = None;
+    let mut turns = Vec::new();
     for (k, call) in served.iter().enumerate() {
         let Some(reply) = replies.iter().find(|r| r.call_id == call.id) else {
             return Ok(Err(format!(
@@ -523,6 +609,7 @@ fn rebuild(
                 todo,
             });
         } else {
+            turns.push(call.turn.unwrap_or(call.call_seq));
             messages.push(Message {
                 role: Role::Assistant,
                 parts: said,
@@ -619,10 +706,64 @@ fn rebuild(
         at,
         words_due,
         switch_due,
+        turns,
     }))
 }
 
 impl Run<'_> {
+    /// Story 3.10 (AD-10 (b)): the owner's note on the applied overflow
+    /// Question `o`, as a `TrustedInput` built by `from_owner_note` with the
+    /// resolver the journal committed and the label of the attempt's one
+    /// `question_answer` input; `None` when the answer carries no note. `Err`
+    /// in words when the input is missing or no person answered (then
+    /// nothing is sent).
+    fn answer_note(
+        &self,
+        row: &StepRow,
+        o: &am_store::OverflowRow,
+    ) -> Result<Result<Option<TrustedInput>, String>, StoreError> {
+        let reader = self.read()?;
+        let inputs = reader.step_inputs(&row.id)?;
+        let Some(input) = inputs
+            .iter()
+            .find(|i| i.kind == "question_answer" && i.from_item.as_deref() == Some(&o.item_id))
+        else {
+            return Ok(Err(format!(
+                "its Question (Inbox item {}) was applied without its answer's input, so the answer cannot be given back; nothing was sent",
+                o.item_id
+            )));
+        };
+        let Some(item) = reader.inbox_item(&o.item_id)? else {
+            return Ok(Err(format!(
+                "its Question (Inbox item {}) does not exist; nothing was sent",
+                o.item_id
+            )));
+        };
+        let Some(resolver) = item.resolver() else {
+            return Ok(Err(format!(
+                "its Question (Inbox item {}) names no person who answered it, so nothing was sent (AD-10)",
+                o.item_id
+            )));
+        };
+        if !matches!(resolver, Actor::Human { .. }) {
+            return Ok(Err(format!(
+                "its Question (Inbox item {}) was answered by {}, not by a person, so the answer is not trusted and nothing was sent (AD-10)",
+                o.item_id,
+                resolver.describe()
+            )));
+        }
+        let Some(note) = item.note else {
+            return Ok(Ok(None));
+        };
+        match TrustedInput::from_owner_note(input.label.clone(), note, &resolver) {
+            Some(trusted) => Ok(Ok(Some(trusted))),
+            None => Ok(Err(format!(
+                "its Question's note (Inbox item {}) is not a person's, so nothing was sent (AD-10)",
+                o.item_id
+            ))),
+        }
+    }
+
     /// Story 3.9: the attempt `row` of step `i` that a kill left `running`,
     /// resumed as the same row (see the module docs).
     pub(crate) async fn resume_step(
@@ -721,6 +862,89 @@ impl Run<'_> {
                 )?;
             }
         }
+        // Story 3.10 (decision 2, D8): an attempt whose overflow's Question was
+        // answered Use fallback goes on at the overflow's turn on the next
+        // link, with the owner's note (if any) where it was given.
+        let mut first = rebuilt.first;
+        let mut at = rebuilt.at;
+        let mut answer: Option<(usize, TrustedInput)> = None;
+        let mut record: Option<NewPromptPart> = None;
+        let overflow = self.read()?.overflow_of(&row.id)?;
+        if let Some(o) = overflow.filter(|o| o.applied_at.is_some()) {
+            if o.choice != Some(QuestionChoice::UseFallback) {
+                return fail(
+                    "its Question was answered Split input, and the step does not go on".into(),
+                    progress,
+                );
+            }
+            match self.answer_note(row, &o)? {
+                Err(why) => return fail(why, progress),
+                Ok(note) => {
+                    let before = rebuilt.turns.iter().filter(|t| **t < o.turn).count();
+                    // S5: its record, for the first call that carries it.
+                    record = note.as_ref().map(|n| NewPromptPart {
+                        slot: am_store::PromptSlot::Trusted,
+                        kind: am_store::PromptKind::Trusted,
+                        label: n.label().to_string(),
+                        taint: Taint::Clean,
+                        text: None,
+                    });
+                    answer = note.map(|n| (2 * before, n));
+                }
+            }
+            // Review round 1, C1: only a call made after the overflow (past
+            // the count it recorded) is the fallback reached; a link left
+            // earlier in the same turn is not.
+            let reached = self.read()?.calls_for_step(&row.id)?.len() as i64 > o.calls_before;
+            if !reached {
+                let from = usize::try_from(o.link_index).unwrap_or(usize::MAX);
+                let Some(to) = links.get(from.saturating_add(1)) else {
+                    return fail(
+                        "its Question was answered Use fallback, and its plan has no link after the one that did not fit".into(),
+                        progress,
+                    );
+                };
+                first = Some(FirstTry {
+                    turn: o.turn,
+                    kind: TryKind::Fallback,
+                    tries: 0,
+                });
+                at = from + 1;
+                // One `model.fallback_used` entry per answer, also across a
+                // kill (R9's rule).
+                let since = o.applied_at.clone().unwrap_or_default();
+                if self
+                    .read()?
+                    .fallbacks_since(&step.seat, &o.account, &since)?
+                    == 0
+                {
+                    let from_display = links.get(from).map_or(o.model.as_str(), |l| &l.display);
+                    self.exec(
+                        engine(),
+                        WriteCommand::Audit {
+                            action: crate::run::FALLBACK_USED.into(),
+                            target: step.seat.clone(),
+                            outcome: "switched".into(),
+                            hash: None,
+                            args: BTreeMap::from([
+                                ("from_account".into(), o.account.clone()),
+                                ("from_model".into(), o.model.clone()),
+                                ("to_account".into(), to.account.clone()),
+                                ("to_model".into(), to.model.clone()),
+                                ("reason".into(), "window".into()),
+                                (
+                                    "words".into(),
+                                    format!(
+                                        "the prompt did not fit the context window of {from_display}; the owner chose Use fallback (Inbox item {})",
+                                        o.item_id
+                                    ),
+                                ),
+                            ]),
+                        },
+                    )?;
+                }
+            }
+        }
         // Q4: the cap minus what the attempt used before the kill.
         let used = self
             .resuming
@@ -740,6 +964,14 @@ impl Run<'_> {
             parts: assembled.user,
         }];
         messages.extend(rebuilt.messages);
+        // AD-10 (b): the note is one trusted part in the user message that
+        // ends the conversation the overflowing request held (never the
+        // system position, never fenced); it neither adds nor clears taint.
+        if let Some((k, note)) = answer
+            && let Some(m) = messages.get_mut(k)
+        {
+            m.parts.push(Part::Trusted(note));
+        }
         let mut carry = rebuilt.carry;
         if let Some(turn) = rebuilt.pending {
             let facts = step_tools(step);
@@ -793,12 +1025,56 @@ impl Run<'_> {
                 messages,
                 carry,
                 after_tools: rebuilt.after_tools,
-                at: rebuilt.at,
+                at,
                 deadline,
-                first: rebuilt.first,
+                first,
+                answer: record,
             },
             progress,
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(s: u64) -> String {
+        let t = jiff::Timestamp::from_second(1_800_000_000 + s as i64).unwrap();
+        am_store::ts(t)
+    }
+
+    fn strings(seconds: &[u64]) -> Vec<String> {
+        seconds.iter().map(|s| at(*s)).collect()
+    }
+
+    /// Review round 1, C5: a kill during the owner's wait overlaps the wait;
+    /// the two intervals are merged, so no second is subtracted twice.
+    #[test]
+    fn a_kill_inside_the_wait_is_not_subtracted_twice() {
+        let used = used_time(
+            &at(0),
+            Some(&at(160)),
+            &strings(&[0, 10, 150, 160]),
+            &strings(&[100]),
+            &[(at(10), Some(at(150)))],
+        );
+        assert_eq!(used, Duration::from_secs(20));
+    }
+
+    /// Review round 1, C3: after the answer, the time the attempt ran on its
+    /// fallback (the apply and the call, until the kill) is counted; only the
+    /// wait and the down-time are not.
+    #[test]
+    fn the_fallback_time_after_the_answer_is_counted() {
+        let used = used_time(
+            &at(0),
+            Some(&at(80)),
+            &strings(&[0, 10, 70, 80]),
+            &strings(&[300]),
+            &[(at(10), Some(at(70)))],
+        );
+        assert_eq!(used, Duration::from_secs(20));
     }
 }

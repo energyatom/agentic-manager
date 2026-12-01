@@ -15,12 +15,24 @@
 //! - reject: the gate and the run fail, with no Failure item; the reason
 //!   names who rejected it.
 //!
+//! Story 3.10 (AD-8, AD-10 (b), AD-15; plan decision 1, decision 2, D8): the answer a
+//! person committed on a context-overflow Question is applied the same way,
+//! as `System(engine)`, once (`WriteCommand::ApplyAnswer`, which marks the
+//! overflow record in the transaction of its effect), and refused before
+//! any write when the committed resolver is not a person:
+//!
+//! - Use fallback: the attempt keeps running, with one `question_answer`
+//!   input naming the item (the note stays there); the drive goes on at the
+//!   overflow's turn on the next link ([`crate::resume`]);
+//! - Split input (owner Q3 (a)): the step and the run fail in the engine's
+//!   words; the engine splits nothing.
+//!
 //! The return count is the journal's (AD-36): this run's Review items on
 //! attempts of the gate's step resolved `return`, this one included; the
 //! writer counts it again inside its transaction and refuses an apply that
 //! disagrees.
 
-use am_domain::{Actor, Decision, InboxKind};
+use am_domain::{Actor, Decision, InboxKind, QuestionChoice};
 use am_store::{NewInboxItem, Reader, StoreError, WriteCommand, Writer, new_id};
 
 /// What an apply did, for the caller's report.
@@ -37,6 +49,8 @@ pub struct Applied {
     pub reason: Option<String>,
     /// The Failure item a return past the maximum raised.
     pub item: Option<String>,
+    /// Story 3.10: the choice applied, on an overflow's Question.
+    pub choice: Option<QuestionChoice>,
 }
 
 fn engine() -> Actor {
@@ -66,6 +80,9 @@ pub fn apply_resolution(
             "refused: Inbox item {item_id} is open: no person has decided on it, so there is nothing to apply (AD-15); nothing was changed"
         )));
     };
+    if item.kind == InboxKind::Question && !item.choices.is_empty() {
+        return apply_answer(writer, reader, item);
+    }
     if item.kind != InboxKind::Review {
         return Err(StoreError::Invalid(format!(
             "refused: the decision on {} item {item_id} has nothing for the engine to apply in this version; nothing was changed",
@@ -92,6 +109,7 @@ pub fn apply_resolution(
         run_failed: false,
         reason: None,
         item: None,
+        choice: None,
     };
     let mut past_max = None;
     match decision {
@@ -134,6 +152,72 @@ pub fn apply_resolution(
         WriteCommand::ApplyResolution {
             item_id: item_id.to_string(),
             past_max,
+        },
+    )?;
+    Ok(applied)
+}
+
+/// The words a run ends with when the owner chose Split input at `key`
+/// (owner Q3 (a)): the engine splits nothing.
+pub fn split_input_words(key: &str) -> String {
+    format!(
+        "you chose Split input at step `{key}`: split its input (for example across steps) and run it again; nothing was cut"
+    )
+}
+
+/// Story 3.10: applies the answer a person committed on the overflow
+/// Question `item` (see the module docs). The resolver is read as committed
+/// and must be a person before anything is written.
+fn apply_answer(
+    writer: &Writer,
+    reader: &Reader,
+    item: am_store::InboxItemRow,
+) -> Result<Applied, StoreError> {
+    let Some(choice) = item.choice else {
+        return Err(StoreError::Invalid(format!(
+            "refused: Inbox item {} holds no choice, so there is nothing to apply; nothing was changed",
+            item.id
+        )));
+    };
+    // R3 (AD-10 (b), AD-15): a forged resolver is refused before any write.
+    if !matches!(item.resolver(), Some(Actor::Human { .. })) {
+        return Err(StoreError::Invalid(format!(
+            "refused: Inbox item {} was not answered by a person, and the engine applies only a person's answer (AD-15); nothing was changed",
+            item.id
+        )));
+    }
+    let step = reader
+        .steps(&item.run_id)?
+        .into_iter()
+        .find(|s| s.id == item.step_run_id)
+        .ok_or_else(|| {
+            StoreError::Invalid(format!(
+                "refused: the step run {} of Inbox item {} is not in its run; nothing was changed",
+                item.step_run_id, item.id
+            ))
+        })?;
+    let mut applied = Applied {
+        run_id: item.run_id.clone(),
+        decision: Decision::Answer,
+        run_failed: false,
+        reason: None,
+        item: None,
+        choice: Some(choice),
+    };
+    let words = match choice {
+        QuestionChoice::UseFallback => None,
+        QuestionChoice::SplitInput => {
+            let words = split_input_words(&step.step_key);
+            applied.run_failed = true;
+            applied.reason = Some(words.clone());
+            Some(words)
+        }
+    };
+    writer.exec(
+        engine(),
+        WriteCommand::ApplyAnswer {
+            item_id: item.id.clone(),
+            words,
         },
     )?;
     Ok(applied)
