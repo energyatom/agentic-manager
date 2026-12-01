@@ -721,7 +721,13 @@ async fn an_unreachable_project_is_named_and_only_force_lifts_its_refusal() {
     let env = env();
     let gone = env.naming("gone", "spare");
     let gone_text = gone.display().to_string();
-    std::fs::remove_dir_all(&gone).unwrap();
+    // Moved aside, not deleted: a deleted folder frees its inode, and on
+    // Linux the next folder made often reuses it, so the fake identity (dev
+    // + inode) would read a later project as the gone one ("project id
+    // changed"). A renamed folder keeps its inode, and its recorded path is
+    // gone all the same.
+    let parked = gone.with_file_name("gone-parked");
+    std::fs::rename(&gone, &parked).unwrap();
     let keychain = FakeSecretStore::new();
 
     let ran = add(&env, &keychain, "spare", "anthropic", None, CANARY).await;
@@ -747,7 +753,12 @@ async fn an_unreachable_project_is_named_and_only_force_lifts_its_refusal() {
     assert_eq!(audit_lines(&env.audit(), "account_removed").len(), 1);
 
     // A reference found in a reachable project is never forced.
-    let _here = env.naming("here", "cloud");
+    let here = env.naming("here", "cloud");
+    assert_ne!(
+        FakeProjectIdentity::identity_of(&here).unwrap().file_id,
+        FakeProjectIdentity::identity_of(&parked).unwrap().file_id,
+        "a later project never shares the gone project's identity"
+    );
     let ran = add(&env, &keychain, "cloud", "anthropic", None, CANARY).await;
     assert_eq!(ran.code, 0, "{}", ran.all());
     let ran = kit.run(&env, &["remove", "cloud", "--force"]).await;
