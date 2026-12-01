@@ -32,38 +32,38 @@
 //! A Draft is dismissed only by a person, through
 //! [`crate::Writer::resolve_inbox_item`] (story 3.4's Human-only path).
 
-use am_domain::{InboxKind, StepStatus, Taint};
+use am_domain::documents::{DocumentFault, DocumentWrite, document_fault};
+use am_domain::{Actor, InboxKind, StepStatus, Taint};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{
-    Entry, NewInboxItem, Reader, StepState, StoreError, call_of_step, create_item, finish_step,
-    flag, require, settle, settled_and_finished, step_of, taint_of,
+    Entry, NewInboxItem, Reader, StepState, StoreError, audit, call_of_step, create_item,
+    finish_step, flag, now_ts, require, run_open_to, settle, settled_and_finished, step_of,
+    taint_of,
 };
 
-/// The most bytes a document version's Markdown may hold: 1 MiB.
-pub const DOCUMENT_MAX_BYTES: usize = 1024 * 1024;
+/// The most bytes a document version's Markdown may hold: 1 MiB (am-domain's
+/// one document check, story 3.20's D9).
+pub use am_domain::documents::DOCUMENT_MAX_BYTES;
 
 /// Why `markdown` cannot be a document version, in words naming the rule
-/// and never quoting the text; `None` when it can: it is not empty after
-/// trimming, holds no NUL and is at most [`DOCUMENT_MAX_BYTES`] bytes. The
-/// engine's check and the writer's are this one.
+/// and never quoting the text; `None` when it can: am-domain's one document
+/// check ([`document_fault`]: not empty after trimming, no NUL, at most
+/// [`DOCUMENT_MAX_BYTES`] bytes). The engine's check and the writer's are
+/// this one.
 pub fn markdown_refusal(markdown: &str) -> Option<String> {
-    if markdown.trim().is_empty() {
-        return Some("its final message is empty or only whitespace, so it is no document".into());
-    }
-    if markdown.contains('\0') {
-        return Some(
-            "its final message holds a NUL character, which a document never holds".into(),
-        );
-    }
-    if markdown.len() > DOCUMENT_MAX_BYTES {
-        return Some(format!(
-            "its final message is {} bytes, past the {DOCUMENT_MAX_BYTES} bytes (1 MiB) a document version may hold",
-            markdown.len()
-        ));
-    }
-    None
+    document_fault(markdown).map(|fault| match fault {
+        DocumentFault::Empty => {
+            "its final message is empty or only whitespace, so it is no document".to_string()
+        }
+        DocumentFault::Nul => {
+            "its final message holds a NUL character, which a document never holds".to_string()
+        }
+        DocumentFault::TooLarge { bytes } => format!(
+            "its final message is {bytes} bytes, past the {DOCUMENT_MAX_BYTES} bytes (1 MiB) a document version may hold"
+        ),
+    })
 }
 
 /// One version of a document (AD-29, AD-35): the producing attempt names
@@ -76,13 +76,17 @@ pub struct DocumentVersionRecord {
     pub version: i64,
     pub run_id: String,
     pub attempt: i64,
-    /// The producing attempt, whose output is the Markdown.
+    /// The producing attempt.
     pub step_run_id: String,
     /// The attempt's taint at its finish (AD-10 (c)).
     pub taint: Taint,
     /// The Markdown's size in bytes.
     pub bytes: i64,
     pub created_at: String,
+    /// Story 3.20 (D3, D4): the call sequence of the attempt's `write_document`
+    /// record that holds the Markdown, or `None` when the attempt made no
+    /// write and its output is the Markdown (3.21).
+    pub source_call_seq: Option<i64>,
 }
 
 /// What [`settle_and_finish`] takes: the command's fields.
@@ -205,7 +209,18 @@ pub(crate) fn settle_and_finish(
             ));
         }
     }
-    if let Some(why) = markdown_refusal(f.output) {
+    // D4: the writer picks the source, the attempt's newest write of its
+    // document; with none, the output with 3.21's check.
+    let source: Option<(i64, i64, i64)> = tx
+        .query_row(
+            "SELECT call_seq, bytes, taint FROM document_writes WHERE step_run_id = ?1 AND document_id = ?2 ORDER BY call_seq DESC LIMIT 1",
+            params![f.step_run_id, f.document_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    if source.is_none()
+        && let Some(why) = markdown_refusal(f.output)
+    {
         return refuse(format!("step run {}: {why}", step.id));
     }
     // Review round 2: the number the Draft's words name is the one this
@@ -235,9 +250,14 @@ pub(crate) fn settle_and_finish(
     // The attempt's taint at its finish, as committed (AD-10 (c)).
     let finished = step_of(tx, f.step_run_id)?;
     let version = next;
-    let bytes = f.output.len() as i64;
+    // Review round 1, R2: the version carries at least its record's own
+    // taint too (defence in depth; the record already holds the attempt's).
+    let (source_call_seq, bytes, taint) = match source {
+        Some((seq, bytes, record)) => (Some(seq), bytes, finished.taint.raise(taint_of(record))),
+        None => (None, f.output.len() as i64, finished.taint),
+    };
     tx.execute(
-        "INSERT INTO document_versions (id, document_id, version, run_id, attempt, step_run_id, taint, bytes, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO document_versions (id, document_id, version, run_id, attempt, step_run_id, taint, bytes, created_at, source_call_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             f.version_id,
             f.document_id,
@@ -245,15 +265,16 @@ pub(crate) fn settle_and_finish(
             finished.run_id,
             finished.attempt,
             f.step_run_id,
-            flag(finished.taint),
+            flag(taint),
             bytes,
-            now
+            now,
+            source_call_seq
         ],
     )?;
     // The Draft carries at least the version's taint (`create_item` raises
     // it to the attempt's, which is the version's).
     let item = NewInboxItem {
-        taint: f.item.taint.raise(finished.taint),
+        taint: f.item.taint.raise(taint),
         ..f.item.clone()
     };
     let mut entries: Vec<Entry> = vec![settled_and_finished(
@@ -263,26 +284,30 @@ pub(crate) fn settle_and_finish(
         "succeeded",
         &output,
     )];
+    let mut args = json!({
+        "attempt": finished.attempt,
+        "bytes": bytes,
+        "document_id": f.document_id,
+        "run_id": finished.run_id,
+        "source": if source_call_seq.is_some() { "call" } else { "output" },
+        "step_run_id": f.step_run_id,
+        "taint": flag(taint),
+        "version": version,
+        "version_id": f.version_id,
+    });
+    if let (Some(seq), Some(map)) = (source_call_seq, args.as_object_mut()) {
+        map.insert("call_seq".into(), Value::from(seq));
+    }
     entries.push((
         "document.versioned".into(),
         format!("document:{}", f.document_id),
-        Some(json!({
-            "attempt": finished.attempt,
-            "bytes": bytes,
-            "document_id": f.document_id,
-            "run_id": finished.run_id,
-            "step_run_id": f.step_run_id,
-            "taint": flag(finished.taint),
-            "version": version,
-            "version_id": f.version_id,
-        })),
+        Some(args),
     ));
     entries.push(create_item(tx, &finished, &item, now)?);
     Ok(entries)
 }
 
-const VERSION_COLUMNS: &str =
-    "id, document_id, version, run_id, attempt, step_run_id, taint, bytes, created_at";
+const VERSION_COLUMNS: &str = "id, document_id, version, run_id, attempt, step_run_id, taint, bytes, created_at, source_call_seq";
 
 fn version_record(r: &rusqlite::Row) -> rusqlite::Result<DocumentVersionRecord> {
     Ok(DocumentVersionRecord {
@@ -295,6 +320,7 @@ fn version_record(r: &rusqlite::Row) -> rusqlite::Result<DocumentVersionRecord> 
         taint: taint_of(r.get(6)?),
         bytes: r.get(7)?,
         created_at: r.get(8)?,
+        source_call_seq: r.get(9)?,
     })
 }
 
@@ -339,4 +365,285 @@ impl Reader {
             )
             .optional()?)
     }
+
+    /// The data-free receipt of the `write_document` record at (`step_run_id`,
+    /// `call_seq`), `None` when there is none (story 3.20): what a result is
+    /// rebuilt from. It holds no Markdown.
+    pub fn document_write_receipt(
+        &self,
+        step_run_id: &str,
+        call_seq: i64,
+    ) -> Result<Option<DocumentWriteReceipt>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT tool_call_id, document_id, call_seq FROM document_writes WHERE step_run_id = ?1 AND call_seq = ?2",
+                params![step_run_id, call_seq],
+                |r| {
+                    Ok(DocumentWriteReceipt {
+                        tool_call_id: r.get(0)?,
+                        document_id: r.get(1)?,
+                        call_seq: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// True when the attempt `step_run_id` holds a `write_document` record
+    /// (story 3.20, D4): the engine then skips its own check of the final
+    /// message, which is no longer the version's source. Data-free.
+    pub fn has_document_write(&self, step_run_id: &str) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM document_writes WHERE step_run_id = ?1)",
+            params![step_run_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The Markdown of the version `version_id` (story 3.20): its source
+    /// record's, or its attempt's output when it has none; `None` for an
+    /// unknown version. A Markdown reader: shipped code names it only in
+    /// am-store and `agentic gate` (`cargo xtask check-deps`).
+    pub fn document_version_text(&self, version_id: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT CASE WHEN v.source_call_seq IS NULL THEN s.output ELSE w.markdown END
+                 FROM document_versions v
+                 JOIN step_runs s ON s.id = v.step_run_id
+                 LEFT JOIN document_writes w
+                   ON w.step_run_id = v.step_run_id AND w.call_seq = v.source_call_seq
+                 WHERE v.id = ?1",
+                params![version_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+}
+
+/// The data-free receipt of one `write_document` record (story 3.20): ids
+/// and the call sequence, never the Markdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentWriteReceipt {
+    pub tool_call_id: String,
+    pub document_id: String,
+    pub call_seq: i64,
+}
+
+/// The tool a document write answers.
+const DOCUMENT_TOOL: &str = "write_document";
+/// The label of its engine result (AD-10 as amended 2026-12-01).
+const ENGINE_LABEL: &str = "tool:write_document";
+
+fn refused(words: String) -> StoreError {
+    StoreError::Invalid(format!("refused: {words}; nothing was changed"))
+}
+
+/// The document command (story 3.20; AD-8, AD-10, AD-24, AD-25, AD-29), in
+/// its own transaction: the record, the call's `succeeded` finish with its
+/// `engine` result, and `document.written`. A key that holds this write
+/// again is a replay and writes nothing; anything else at the key is
+/// refused.
+pub(crate) fn apply_document_write(
+    conn: &mut Connection,
+    actor: &Actor,
+    write: &DocumentWrite,
+) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let at: Option<(String, String, bool)> = tx
+        .query_row(
+            "SELECT tool_call_id, document_id, markdown = ?3 FROM document_writes WHERE step_run_id = ?1 AND call_seq = ?2",
+            params![write.step_run_id, write.call_seq, write.markdown],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    if let Some((tool_call_id, document, same_text)) = at {
+        let step = step_of(&tx, &write.step_run_id)?;
+        let seat = journaled_seat(&tx, &step.id)?;
+        the_attempts_seat(actor, &step, seat.as_deref())?;
+        if tool_call_id == write.tool_call_id && document == write.document_id && same_text {
+            return Ok(());
+        }
+        return Err(refused(format!(
+            "call {} of step run {} holds the write of tool call {tool_call_id}, and this write is not that write again (another tool call, document or text), so it is no replay of it",
+            write.call_seq, write.step_run_id
+        )));
+    }
+    let now = now_ts();
+    let args = checked_write(&tx, actor, write, &now)?;
+    audit::append(
+        &tx,
+        actor,
+        "document.written",
+        &format!("document:{}", write.document_id),
+        "ok",
+        Some(&args),
+        &now,
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Checks the write against the journal, then writes its record and its
+/// call's finish; the audit entry's arguments.
+fn checked_write(
+    tx: &Transaction,
+    actor: &Actor,
+    write: &DocumentWrite,
+    now: &str,
+) -> Result<Value, StoreError> {
+    let step = step_of(tx, &write.step_run_id)?;
+    let seat = journaled_seat(tx, &step.id)?;
+    the_attempts_seat(actor, &step, seat.as_deref())?;
+    if step.status != StepStatus::Running {
+        return Err(refused(format!(
+            "step run {} ({} attempt {}) is {}, and only a running attempt writes a document",
+            step.id,
+            step.step_key,
+            step.attempt,
+            step.status.as_str()
+        )));
+    }
+    run_open_to(tx, &step, "writes a document")?;
+    issued_call(tx, write)?;
+    // The words name the attempt's journaled document, never the write's.
+    match journaled_document(tx, &step.id)? {
+        Some(d) if d == write.document_id => {}
+        Some(d) => {
+            return Err(refused(format!(
+                "step run {} writes only the document `{d}`, and this write names another (AD-29)",
+                step.id
+            )));
+        }
+        None => {
+            return Err(refused(format!(
+                "step run {} declares no document, so it writes none (AD-29)",
+                step.id
+            )));
+        }
+    }
+    if let Some(fault) = document_fault(&write.markdown) {
+        let rule = match fault {
+            DocumentFault::Empty => "is empty or only whitespace".to_string(),
+            DocumentFault::Nul => "holds a NUL character".to_string(),
+            DocumentFault::TooLarge { bytes } => format!(
+                "is {bytes} bytes, past the {DOCUMENT_MAX_BYTES} bytes (1 MiB) a document may hold"
+            ),
+        };
+        return Err(StoreError::DocumentRefused(format!(
+            "refused: the draft {rule}, so it is no document; nothing was changed"
+        )));
+    }
+    let taint = step.taint.raise(write.taint);
+    let bytes = write.markdown.len() as i64;
+    tx.execute(
+        "INSERT INTO document_writes (tool_call_id, step_run_id, call_seq, document_id, markdown, bytes, taint, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            write.tool_call_id,
+            write.step_run_id,
+            write.call_seq,
+            write.document_id,
+            write.markdown,
+            bytes,
+            flag(taint),
+            now
+        ],
+    )?;
+    let finished = tx.execute(
+        "UPDATE tool_calls SET status = 'succeeded', finished_at = ?2, result_kind = 'engine', result_label = ?3 WHERE id = ?1 AND status = 'issued'",
+        params![write.tool_call_id, now, ENGINE_LABEL],
+    )?;
+    if finished != 1 {
+        return Err(refused(format!(
+            "tool call {} is not an issued call",
+            write.tool_call_id
+        )));
+    }
+    Ok(json!({
+        "bytes": bytes,
+        "call_seq": write.call_seq,
+        "document_id": write.document_id,
+        "run_id": step.run_id,
+        "step_run_id": write.step_run_id,
+        "taint": flag(taint),
+        "tool_call_id": write.tool_call_id,
+    }))
+}
+
+/// The seat the attempt journaled when it started.
+fn journaled_seat(conn: &Connection, step_run_id: &str) -> Result<Option<String>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT seat FROM step_runs WHERE id = ?1",
+            params![step_run_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+/// AD-24, AD-29: only the attempt's own seat writes its document.
+fn the_attempts_seat(
+    actor: &Actor,
+    step: &StepState,
+    seat: Option<&str>,
+) -> Result<(), StoreError> {
+    let Actor::Seat {
+        seat: by,
+        run,
+        step: key,
+    } = actor
+    else {
+        return Err(refused(format!(
+            "only the seat running step run {} writes its document (AD-29), and {} is not a seat",
+            step.id,
+            actor.describe()
+        )));
+    };
+    if run.to_string() != step.run_id || *key != step.step_key || Some(by.as_str()) != seat {
+        return Err(refused(format!(
+            "{} is not the seat running step run {} ({} attempt {} of run {}), which alone writes its document (AD-29)",
+            actor.describe(),
+            step.id,
+            step.step_key,
+            step.attempt,
+            step.run_id
+        )));
+    }
+    Ok(())
+}
+
+/// The call at the write's key is an `issued` `write_document` call with
+/// the write's tool call id.
+fn issued_call(conn: &Connection, write: &DocumentWrite) -> Result<(), StoreError> {
+    let call: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT id, tool, status FROM tool_calls WHERE step_run_id = ?1 AND call_seq = ?2",
+            params![write.step_run_id, write.call_seq],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let at = format!("call {} of step run {}", write.call_seq, write.step_run_id);
+    let Some((id, tool, status)) = call else {
+        return Err(refused(format!("{at} journaled no tool call")));
+    };
+    if id != write.tool_call_id {
+        return Err(refused(format!(
+            "the tool call at {at} is {id}, not {}",
+            write.tool_call_id
+        )));
+    }
+    if tool != DOCUMENT_TOOL {
+        return Err(refused(format!(
+            "the tool call at {at} is not a {DOCUMENT_TOOL} call"
+        )));
+    }
+    if status != "issued" {
+        return Err(refused(format!(
+            "the tool call at {at} is {status}, and a document is written only for an issued call"
+        )));
+    }
+    Ok(())
 }

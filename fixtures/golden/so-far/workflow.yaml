@@ -12,10 +12,14 @@ caps:
 steps:
   - id: produce
     seat: d2-head
+    document: document-a
+    table: table-t1
     instruction: Read the rows of table-t1 that D2-E1 to D2-E4 processed and write document-a with write_document, naming the item_id of every row you use. Then move each row you used from processed to handed-off with table_write, giving the reason.
   - id: consolidate
     seat: d1-head
+    document: d1-opinion
     instruction: Consolidate the three branch outputs into d1-opinion with write_document, one labelled section per branch, and say where they disagree.
   - id: report
     seat: d2-head
+    document: report-r1
     instruction: Write the draft of report-r1 with write_document from document-a and d1-opinion, in the plain-report shape.

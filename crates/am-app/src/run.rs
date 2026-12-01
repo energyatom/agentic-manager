@@ -112,6 +112,7 @@ use am_engine::run::{
 use am_engine::schema::OutputSchema;
 use am_store::{CallRow, InboxItemRow, RunRow, StepRow};
 use am_tools::table_write::TableWrite;
+use am_tools::write_document::WriteDocument;
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::{EXIT_ERRORS, EXIT_OK, EXIT_USAGE};
@@ -766,6 +767,7 @@ pub(crate) async fn plan_of(
             steps,
             clock,
             row_tool: Some(row_tool),
+            document_tool: Some(Arc::new(WriteDocument::new())),
             money,
             accounts_sha256,
             destinations,

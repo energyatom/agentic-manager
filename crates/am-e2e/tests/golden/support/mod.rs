@@ -328,6 +328,19 @@ pub fn load(g: &Golden, flow: Option<&str>) -> ConfigSnapshot {
         .unwrap_or_else(|| panic!("the sample does not load: {:#?}", loaded.findings))
 }
 
+/// True when a temporary copy of the sample with `flow` written over the
+/// flow's file loads through am-config with no error.
+pub fn loads(g: &Golden, flow: &str) -> bool {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join(&g.sample);
+    support::copy_files(&g.sample_dir(), &root);
+    std::fs::write(root.join(g.flow_file()), flow).unwrap();
+    am_config::load_in(&root, LoadOptions::template(&root))
+        .unwrap()
+        .snapshot
+        .is_some()
+}
+
 /// The flow `g.workflow` of `snapshot`.
 pub fn flow_of(g: &Golden, snapshot: &ConfigSnapshot) -> Workflow {
     snapshot
@@ -1260,21 +1273,26 @@ pub fn planted_drift_cases(g: &Golden, list: &List, copy_text: &str, book: &Stor
         None => skipped.push("an extra byte: the copy keeps no step".to_string()),
     }
 
-    // A changed `seat:` of a kept step, as text and as loaded.
-    let own = copy
-        .steps
-        .iter()
-        .find_map(|s| Some((s.id.clone(), s.seat.clone()?)));
-    let other = own.as_ref().and_then(|(_, seat)| {
-        seats_with_models(&snapshot, &real)
-            .into_keys()
-            .find(|s| s != seat)
+    // A changed `seat:` of a kept step, as text and as loaded. Story 3.20:
+    // the first kept step and other seat whose planted copy still loads (a
+    // step that declares a table takes only a seat of the table's team).
+    let with_models: Vec<String> = seats_with_models(&snapshot, &real).into_keys().collect();
+    let seat_line = |step: &str, other: &str| {
+        edit_line(copy_text, Some(step), "seat", |l| {
+            format!("{}: {other}", l.split_once(": ").unwrap().0)
+        })
+    };
+    let pick = copy.steps.iter().find_map(|s| {
+        let seat = s.seat.as_ref()?;
+        with_models
+            .iter()
+            .filter(|o| *o != seat)
+            .find(|o| loads(g, &seat_line(&s.id, o)))
+            .map(|o| (s.id.clone(), o.clone()))
     });
-    match (own, other) {
-        (Some((step, _)), Some(other)) => {
-            let planted = edit_line(copy_text, Some(step.as_str()), "seat", |l| {
-                format!("{}: {other}", l.split_once(": ").unwrap().0)
-            });
+    match pick {
+        Some((step, other)) => {
+            let planted = seat_line(&step, &other);
             expect(
                 text_drift(&real_text, &planted, list),
                 &[format!("step `{step}`"), "key `seat`".into()],

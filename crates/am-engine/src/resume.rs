@@ -9,7 +9,8 @@
 //!   file; anything else is refused in words and nothing is written;
 //! - as `System(resume)`: each open model call is marked lost (settled at
 //!   its reservation, Q1); each issued tool call is closed by AD-8's rule
-//!   (a `table_write` whose row never committed stays to be written once at
+//!   (a `table_write` or `write_document` whose write never committed (story
+//!   3.20) stays to be written once at
 //!   its own place; any other is finished `failed`, "interrupted by a
 //!   restart", an untrusted result the model reads); one record names every
 //!   lost call and its amounts;
@@ -46,7 +47,7 @@ use crate::run::{
     RunError, RunOutcome, RunPlan, StepEnd, Tooling, check_prices, check_writes, compile_schemas,
     engine, links_of, step_tools, tooling_for,
 };
-use crate::toolgate::TABLE_WRITE;
+use crate::toolgate::is_engine_written;
 
 /// The result an interrupted tool call (not a `table_write`) is finished
 /// with: untrusted words the model reads (AD-8: it never runs again).
@@ -267,10 +268,11 @@ async fn resume_on(
         )?;
     }
     // AD-8: a tool call in flight never runs again. A running attempt's
-    // `table_write` stays issued, to be written once at its own place (its
-    // row write and its finish commit together, so none committed).
+    // `table_write` or `write_document` (story 3.20) stays issued, to be
+    // written once at its own place (its write and its finish commit
+    // together, so none committed).
     for (running, t) in issued {
-        if running && t.tool == TABLE_WRITE {
+        if running && is_engine_written(&t.tool) {
             continue;
         }
         exec(
@@ -462,7 +464,7 @@ fn rebuild(
             next_tool += 1;
             match journaled {
                 None => todo.push((asked_call.clone(), None)),
-                Some(t) if t.status == "issued" && t.tool == TABLE_WRITE => {
+                Some(t) if t.status == "issued" && is_engine_written(&t.tool) => {
                     todo.push((asked_call.clone(), Some(t.clone())));
                 }
                 Some(t) if !todo.is_empty() => {
@@ -479,8 +481,8 @@ fn rebuild(
                         }),
                         None => {
                             return Ok(Err(format!(
-                                "its table_write call {} holds no receipt of its row; nothing was sent",
-                                t.call_seq
+                                "its {} call {} holds no receipt of its write; nothing was sent",
+                                t.tool, t.call_seq
                             )));
                         }
                     }

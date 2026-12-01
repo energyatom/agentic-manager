@@ -2774,3 +2774,74 @@ async fn gate_shows_a_step_output_holding_a_key_only_redacted() {
         }
     }
 }
+
+// ----------------------------------------------------------- story 3.20
+//
+// Epic 3 story 20 (AD-28, AD-29, AD-46 as amended 2026-12-01; the ticket's
+// verify "one Draft item showing that Markdown"; plan matrix rows 3 and
+// 26): a Draft whose version came from a `write_document` call shows that
+// call's Markdown (read through the store's Markdown reader), not the
+// step's final message, and only a person dismisses it. On a stream copy
+// of `rows-documents` whose writer seat has Write documents switched on.
+// Written before `write_document` exists.
+
+/// The Markdown `summarise` saves with `write_document`, and its final
+/// message (which is not the document).
+const SAVED_MD: &str = "# Saved through the tool\n\n- canary-saved-md-3e9\n";
+const SAVED_FINAL: &str = "I saved the note with write_document.";
+
+#[tokio::test]
+async fn a_write_document_draft_shows_the_calls_markdown_and_is_dismissed_by_a_person() {
+    let env = env();
+    let root = env.copy_of("rows-documents");
+    edit(
+        &root,
+        "seats/writer.md",
+        "capabilities:\n  tables:\n    on: true\n",
+        "capabilities:\n  tables:\n    on: true\n  write_documents:\n    on: true\n",
+    );
+    // SAVED_MD as a JSON string (its newlines escaped; am-app has no JSON
+    // library among its test dependencies).
+    let args = format!(
+        r#"{{"document":"summary-note","markdown":"{}"}}"#,
+        SAVED_MD.replace('\n', "\\n")
+    );
+    let llm = Arc::new(FakeLlm::new(vec![
+        ScriptedTurn::text("nothing to record"),
+        ScriptedTurn::text("Nothing was recorded."),
+        ScriptedTurn::text("saving").tool_call("write_document", &args),
+        ScriptedTurn::text(SAVED_FINAL),
+    ]));
+    let ran = env.run(&root, "record", llm).await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let run = env.runs(&root).remove(0).id;
+    let items = env.items(&root);
+    assert_eq!(items.len(), 1, "{items:#?}");
+    assert_eq!(items[0].kind, InboxKind::Draft);
+    let item = items[0].id.clone();
+
+    let t = FakeTerminal::new();
+    t.line("d");
+    let ran = env.gate(&root, &[], &t, texts(&["never"])).await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let shown = t.shown();
+    assert!(
+        shown.contains("canary-saved-md-3e9"),
+        "the call's Markdown:\n{shown}"
+    );
+    assert!(shown.contains("Saved through the tool"), "{shown}");
+    assert!(
+        !shown.contains(SAVED_FINAL),
+        "not the final message:\n{shown}"
+    );
+    let line = format!("document summary-note  version 1  run {run}");
+    assert!(
+        shown.lines().any(|l| l.trim() == line),
+        "shows `{line}`:\n{shown}"
+    );
+    let row = env.item(&root, &item);
+    assert_eq!(row.status, "resolved");
+    assert_eq!(row.decision, Some(Decision::Dismiss));
+    assert!(by_reviewer(row.resolved_by.as_deref().unwrap()));
+}

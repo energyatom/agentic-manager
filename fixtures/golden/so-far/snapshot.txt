@@ -9,6 +9,9 @@
 # taken from a real run and checked by hand (the system and instruction parts equal the prompt
 # lines above them; a trusted part is the previous step's output, from its script). Lines
 # starting with # and blank lines are not compared.
+# Story 3.20 (row 29): the sample's three steps declare their documents (and produce its table),
+# so each is offered write_document (produce table_write too), versions its final message (the
+# scripts make no call) and raises one clean Draft; the ids after produce's Draft move by one each.
 
 validate: exit 0
 validate: workflows/f2-update.yaml:14: warning: step 'update' is a fan-out step that would write a table; a fan-out step cannot write a table until story 3.14, so `agentic run` refuses it
@@ -49,50 +52,50 @@ step produce: model call 1 <id-3> turn settled, tokens 1200/90
 step produce: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot 1323f85eb009
 step produce: tool call (none)
 step produce: output Document A is written from the processed rows of Table T1, naming the item_id of each row it uses.
-step produce: item (none)
+step produce: item draft <id-4> open taint 0: Draft: document-a version 1
 step produce: row (none)
-step produce: script d2-head turn 1 served, offered []
+step produce: script d2-head turn 1 served, offered [table_write, write_document]
 step produce: request d2-head turn 1 system 1 instruction bytes 291 sha256 98227892505b
 step produce: request d2-head turn 1 system 2 instruction bytes 112 sha256 dcc58d634cc1
 step produce: request d2-head turn 1 system 3 instruction bytes 123 sha256 f2650eb407eb
 step produce: request d2-head turn 1 system 4 instruction bytes 341 sha256 d73e32b06c2e
 step produce: request d2-head turn 1 user 1.1 instruction bytes 232 sha256 f987abcdcefa
 
-step consolidate: attempt 1 <id-4> succeeded, taint 0
+step consolidate: attempt 1 <id-5> succeeded, taint 0
 step consolidate: input step_output from <id-2> `step:produce@1` taint 0
 step consolidate: prompt call 0 part 1 role instruction `Role instructions` taint 0 bytes 385 sha256 79eb56fd7aa8
 step consolidate: prompt call 0 part 2 goal instruction `Goal` taint 0 bytes 143 sha256 691bc3829440
 step consolidate: prompt call 0 part 3 backstory instruction `Backstory` taint 0 bytes 132 sha256 fcbedef2101c
 step consolidate: prompt call 0 part 4 step instruction `Step instruction` taint 0 bytes 135 sha256 2b2339c5df21
 step consolidate: prompt call 0 part 5 trusted trusted `step:produce@1` taint 0 bytes 0 sha256 -
-step consolidate: model call 1 <id-5> turn settled, tokens 900/70
+step consolidate: model call 1 <id-6> turn settled, tokens 900/70
 step consolidate: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot 1323f85eb009
 step consolidate: tool call (none)
 step consolidate: output D1's opinion has one labelled section per branch and says where the branches disagree.
-step consolidate: item (none)
+step consolidate: item draft <id-7> open taint 0: Draft: d1-opinion version 1
 step consolidate: row (none)
-step consolidate: script d1-head turn 1 served, offered []
+step consolidate: script d1-head turn 1 served, offered [write_document]
 step consolidate: request d1-head turn 1 system 1 instruction bytes 385 sha256 79eb56fd7aa8
 step consolidate: request d1-head turn 1 system 2 instruction bytes 143 sha256 691bc3829440
 step consolidate: request d1-head turn 1 system 3 instruction bytes 132 sha256 fcbedef2101c
 step consolidate: request d1-head turn 1 user 1.1 instruction bytes 135 sha256 2b2339c5df21
 step consolidate: request d1-head turn 1 user 1.2 trusted `step:produce@1` bytes 98 sha256 5e3d5955913a
 
-step report: attempt 1 <id-6> succeeded, taint 0
-step report: input step_output from <id-4> `step:consolidate@1` taint 0
+step report: attempt 1 <id-8> succeeded, taint 0
+step report: input step_output from <id-5> `step:consolidate@1` taint 0
 step report: prompt call 0 part 1 role instruction `Role instructions` taint 0 bytes 291 sha256 98227892505b
 step report: prompt call 0 part 2 goal instruction `Goal` taint 0 bytes 112 sha256 dcc58d634cc1
 step report: prompt call 0 part 3 backstory instruction `Backstory` taint 0 bytes 123 sha256 f2650eb407eb
 step report: prompt call 0 part 4 skill instruction `skill:plain-report` taint 0 bytes 341 sha256 d73e32b06c2e
 step report: prompt call 0 part 5 step instruction `Step instruction` taint 0 bytes 107 sha256 60da325e3a22
 step report: prompt call 0 part 6 trusted trusted `step:consolidate@1` taint 0 bytes 0 sha256 -
-step report: model call 1 <id-7> turn settled, tokens 1100/110
+step report: model call 1 <id-9> turn settled, tokens 1100/110
 step report: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot 1323f85eb009
 step report: tool call (none)
 step report: output The draft of Report R1 leads with the decision the Owner needs, then lists each point with the document it comes from.
-step report: item (none)
+step report: item draft <id-10> open taint 0: Draft: report-r1 version 1
 step report: row (none)
-step report: script d2-head turn 2 served, offered []
+step report: script d2-head turn 2 served, offered [write_document]
 step report: request d2-head turn 2 system 1 instruction bytes 291 sha256 98227892505b
 step report: request d2-head turn 2 system 2 instruction bytes 112 sha256 dcc58d634cc1
 step report: request d2-head turn 2 system 3 instruction bytes 123 sha256 f2650eb407eb
@@ -101,7 +104,9 @@ step report: request d2-head turn 2 user 1.1 instruction bytes 107 sha256 60da32
 step report: request d2-head turn 2 user 1.2 trusted `step:consolidate@1` bytes 86 sha256 68b5a78abb6d
 
 rows table-t1: (none)
-inbox: (none)
+inbox: draft <id-4> open step produce taint 0: Draft: document-a version 1
+inbox: draft <id-7> open step consolidate taint 0: Draft: d1-opinion version 1
+inbox: draft <id-10> open step report taint 0: Draft: report-r1 version 1
 script d1-e1: served 0 of 0
 script d1-e2: served 0 of 0
 script d1-e3: served 0 of 0

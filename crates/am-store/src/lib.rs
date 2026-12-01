@@ -88,6 +88,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::thread;
 
+use am_domain::documents::DocumentWrite;
 use am_domain::money::{CallPrice, Rate};
 use am_domain::rows::RowWrite;
 use am_domain::{Actor, Decision, HumanActor, InboxKind, NewIntent, StepStatus, Taint, Usage};
@@ -110,7 +111,9 @@ pub mod user;
 
 pub use audit::{ChainBreak, ChainOk, ConfigNote, verify_jsonl};
 pub use config_history::StoreConfigHistory;
-pub use documents::{DOCUMENT_MAX_BYTES, DocumentVersionRecord, markdown_refusal};
+pub use documents::{
+    DOCUMENT_MAX_BYTES, DocumentVersionRecord, DocumentWriteReceipt, markdown_refusal,
+};
 pub use fsx::stream_copy;
 pub use migrations::{AppliedMigration, OpenReport, PRE_MIGRATION_KEPT, SCHEMA_VERSION};
 use project::ProjectLock;
@@ -234,6 +237,11 @@ pub enum StoreError {
     /// row.
     #[error("{0}")]
     RowRefused(String),
+    /// Story 3.20 (AD-29): a document write whose Markdown fails the one
+    /// document check, in words naming the rule, never quoting the text (an
+    /// untrusted error result; the step goes on).
+    #[error("{0}")]
+    DocumentRefused(String),
     /// Story 3.21 (review round 2): a document step's finish expected the
     /// version number `expected`, and the document's next one is `next`
     /// (another finish took it first, or the number was never the next);
@@ -906,6 +914,9 @@ pub(crate) enum Command {
     /// A seat's row write, which only [`Writer::apply_row_write`] sends
     /// (story 3.6: no `WriteCommand` writes a row).
     Row(RowWrite),
+    /// A seat's document write, which only [`Writer::apply_document_write`]
+    /// sends (story 3.20).
+    Document(DocumentWrite),
 }
 
 /// A person's decision on an Inbox item, as [`Writer::resolve_inbox_item`]
@@ -1078,6 +1089,28 @@ impl Writer {
         self.send(actor, Command::Row(write))
     }
 
+    /// The one document command (story 3.20; AD-8, AD-10, AD-24, AD-25,
+    /// AD-29), not a [`WriteCommand`]. `actor` must be the attempt's own
+    /// `Actor::Seat`, the attempt `running`, the call at (`step_run_id`,
+    /// `call_seq`) an `issued` `write_document` call with `tool_call_id`, the
+    /// document the one the attempt journaled, and the Markdown must pass the
+    /// one document check. In one transaction: the record (the Markdown
+    /// once, its bytes, its taint: the attempt's committed taint raised by
+    /// the write's), the call `succeeded` with its result kind `engine`, and
+    /// `document.written` (ids, the call sequence, the bytes, the taint;
+    /// never the Markdown, no hash of it). A key that holds this write again
+    /// writes nothing and returns `Ok`; any other write at the key is
+    /// refused. Failing Markdown is [`StoreError::DocumentRefused`]; every
+    /// refusal writes nothing. Only am-engine's document writer names it in
+    /// shipped code (`cargo xtask check-deps`).
+    pub fn apply_document_write(
+        &self,
+        actor: Actor,
+        write: DocumentWrite,
+    ) -> Result<(), StoreError> {
+        self.send(actor, Command::Document(write))
+    }
+
     /// Sends one job to the writer thread; returns after it committed (or
     /// was refused).
     fn send(&self, actor: Actor, cmd: Command) -> Result<(), StoreError> {
@@ -1147,6 +1180,9 @@ impl Store {
                         Command::Write(cmd) => apply(&mut conn, &actor, cmd),
                         Command::Resolve(resolve) => apply_resolve(&mut conn, &actor, resolve),
                         Command::Row(write) => rows::apply_row_write(&mut conn, &actor, write),
+                        Command::Document(write) => {
+                            documents::apply_document_write(&mut conn, &actor, write)
+                        }
                     };
                     let _ = reply.send(r);
                 }

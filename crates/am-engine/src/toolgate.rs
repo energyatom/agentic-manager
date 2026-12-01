@@ -43,11 +43,26 @@
 //! data; a store failure is [`GateError::Store`] and stops the step.
 //! [`engine_result_of`] rebuilds a write's result from the store's
 //! data-free receipt (a resume, a drill-down), never from journal text.
+//!
+//! Story 3.20 (AD-10, AD-11, AD-29, AD-46 as amended 2026-12-01):
+//! `write_document` runs here too, on a gate given a document writer and
+//! tool ([`ToolGate::with_documents`]). It is offered and admitted only for
+//! a step that declares `document:` and whose seat's grants hold it (the
+//! Write documents capability's one tool); a call whose `document` is text
+//! naming another id is refused at admission. The document tool checks the
+//! call's Markdown; the gate writes it through the document-writer port,
+//! the one caller of [`DocumentWriter::record_document`], and builds the
+//! success result itself with [`EngineResult::document_written`] from the
+//! declared id and the call sequence only, never the Markdown. Every error
+//! stays words for the model, untrusted.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use am_domain::documents::{
+    DocumentTool, DocumentWrite, DocumentWriteError, DocumentWriter, DocumentWritten,
+};
 use am_domain::rows::{
     DeclaredTable, PreparedRow, RowOp, RowStatus, RowTool, RowWrite, RowWriteError, RowWriter,
     RowWritten,
@@ -58,8 +73,18 @@ use am_domain::{
 };
 use am_store::{Reader, StoreError};
 
-/// The built-in row tool's id: the one local-write tool this version runs.
+/// The built-in row tool's id: a local-write tool this version runs.
 pub const TABLE_WRITE: &str = "table_write";
+
+/// The built-in document tool's id (story 3.20): the other local-write
+/// tool this version runs.
+pub const WRITE_DOCUMENT: &str = "write_document";
+
+/// True for the tools whose success result is an [`EngineResult`] the gate
+/// builds from a committed write: `table_write` and `write_document`.
+pub fn is_engine_written(tool: &str) -> bool {
+    tool == TABLE_WRITE || tool == WRITE_DOCUMENT
+}
 
 /// The action class a tool's manifest declares (AD-11).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,12 +142,14 @@ pub enum GateDecision {
 
 /// What the gate needs to know of the step a call is made in (story 3.6):
 /// the seat's grants (its capabilities' expansion, AD-46: nothing else
-/// grants a tool), the seat's team and the one table the step declares.
+/// grants a tool), the seat's team, the one table the step declares and
+/// (story 3.20) the one document it declares.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepTools {
     pub grants: BTreeSet<String>,
     pub seat_team: String,
     pub table: Option<DeclaredTable>,
+    pub document: Option<String>,
 }
 
 /// Where a call stands in the journal (story 3.6): its attempt's step run,
@@ -167,6 +194,8 @@ pub struct Permit {
     place: CallPlace,
     /// The table the call writes (`table_write` only).
     table: Option<DeclaredTable>,
+    /// The document the call writes (`write_document` only).
+    document: Option<String>,
 }
 
 /// The ids of the gates made so far, so each gate has its own.
@@ -213,6 +242,11 @@ pub struct ToolGate {
     row_writer: Option<Arc<dyn RowWriter>>,
     /// The row tool that prepares a `table_write` call (am-tools').
     row_tool: Option<Arc<dyn RowTool>>,
+    /// The document-writer port `write_document` writes through (story
+    /// 3.20).
+    document_writer: Option<Arc<dyn DocumentWriter>>,
+    /// The document tool that prepares a `write_document` call (am-tools').
+    document_tool: Option<Arc<dyn DocumentTool>>,
     /// This gate's id, carried by its permits.
     id: u64,
     /// Ids the runner declared more than once: always refused.
@@ -234,6 +268,8 @@ impl ToolGate {
             runner: None,
             row_writer: None,
             row_tool: None,
+            document_writer: None,
+            document_tool: None,
             id: NEXT_GATE.fetch_add(1, Ordering::Relaxed),
             duplicates: Vec::new(),
             shadowing: Vec::new(),
@@ -302,6 +338,20 @@ impl ToolGate {
         }
     }
 
+    /// This gate, writing `write_document` through `writer` with `tool`
+    /// (story 3.20, D7). A gate without them refuses `write_document`.
+    pub fn with_documents(
+        self,
+        writer: Arc<dyn DocumentWriter>,
+        tool: Arc<dyn DocumentTool>,
+    ) -> ToolGate {
+        ToolGate {
+            document_writer: Some(writer),
+            document_tool: Some(tool),
+            ..self
+        }
+    }
+
     /// The ids the runner declared that are built-in tools' (review round
     /// 1, R5): never run on the runner; a caller may refuse the runner as a
     /// whole.
@@ -336,7 +386,10 @@ impl ToolGate {
     /// admit for it by grant and class. A granted read tool of the runner,
     /// in name order; then, for a step that declares a table of the seat's
     /// team and whose seat is granted `table_write`, the row tool's spec
-    /// for that table. A capability that is off means its tool is absent.
+    /// for that table; then, for a step that declares a document and whose
+    /// seat is granted `write_document`, the document tool's spec for that
+    /// one id (story 3.20). A capability that is off means its tool is
+    /// absent.
     pub fn offered(&self, step: &StepTools) -> Vec<ToolSpec> {
         let mut specs: Vec<ToolSpec> = self
             .manifests()
@@ -360,6 +413,14 @@ impl ToolGate {
         ) && table.team == step.seat_team
         {
             specs.push(tool.spec(table));
+        }
+        if let (Some(tool), Some(_), Some(document), true) = (
+            &self.document_tool,
+            &self.document_writer,
+            &step.document,
+            step.grants.contains(WRITE_DOCUMENT),
+        ) {
+            specs.push(tool.spec(document));
         }
         specs
     }
@@ -432,6 +493,9 @@ impl ToolGate {
                 table: (call.name == TABLE_WRITE)
                     .then(|| step.table.clone())
                     .flatten(),
+                document: (call.name == WRITE_DOCUMENT)
+                    .then(|| step.document.clone())
+                    .flatten(),
                 call,
                 actor: actor.clone(),
                 place: place.clone(),
@@ -458,6 +522,10 @@ impl ToolGate {
         }
         if permit.call.name == TABLE_WRITE {
             let written = self.write(permit);
+            return Box::pin(async move { written });
+        }
+        if permit.call.name == WRITE_DOCUMENT {
+            let written = self.write_document_call(permit);
             return Box::pin(async move { written });
         }
         match &self.runner {
@@ -523,6 +591,47 @@ impl ToolGate {
         }
     }
 
+    /// A permitted `write_document` (story 3.20): prepared by the document
+    /// tool against the declared document, written through the port as the
+    /// seat, at the call's place and with the attempt's taint. The success
+    /// result is built here from the declared id and the call sequence the
+    /// store answered with: engine values only, never the Markdown.
+    fn write_document_call(&self, permit: Permit) -> Result<GateOutput, GateError> {
+        let (Some(tool), Some(docs), Some(document)) =
+            (&self.document_tool, &self.document_writer, &permit.document)
+        else {
+            return Err(GateError::Store(
+                "this ToolGate has no document tool or document for write_document, so it writes no document"
+                    .to_string(),
+            ));
+        };
+        let prepared = tool
+            .prepare(&permit.call.arguments_json, document)
+            .map_err(GateError::Tool)?;
+        let place = permit.place;
+        let call_seq = place.call_seq;
+        let write = DocumentWrite {
+            tool_call_id: place.tool_call_id,
+            step_run_id: place.step_run_id,
+            call_seq: place.call_seq,
+            document_id: document.clone(),
+            markdown: prepared.markdown,
+            taint: place.taint,
+        };
+        match docs.record_document(permit.actor, write) {
+            // The port's answer only confirms the commit; the result's values
+            // are the gate's own: the declared id and the call's sequence.
+            Ok(_) => Ok(GateOutput::Engine(EngineResult::document_written(
+                &DocumentWritten {
+                    document_id: document.clone(),
+                    call_seq,
+                },
+            ))),
+            Err(DocumentWriteError::Refused(words)) => Err(GateError::Tool(words)),
+            Err(DocumentWriteError::Failed(words)) => Err(GateError::Store(words)),
+        }
+    }
+
     /// The decision for `call` (its name already labelled), uses counted
     /// per (run, `scope`, tool); a refusal is audited with `taint`.
     fn decide(
@@ -566,16 +675,17 @@ impl ToolGate {
                 "Tool \"{tool}\" was refused: it is not available to seat {seat}, which is not granted it ({why})."
             ));
         }
-        // Of the local-write class only `table_write` runs, until the other
-        // tools' stories; external effects wait for story 4.8 (review P2).
+        // Of the local-write class only `table_write` and `write_document`
+        // run, until the other tools' stories; external effects wait for
+        // story 4.8 (review P2).
         let runs = match manifest.class {
             ActionClass::Read => true,
-            ActionClass::LocalWrite => tool == TABLE_WRITE,
+            ActionClass::LocalWrite => is_engine_written(tool),
             ActionClass::ExternalEffect => false,
         };
         if !runs {
             return refuse(format!(
-                "Tool \"{tool}\" was refused: it is a {} tool, and this version runs read tools and table_write only.",
+                "Tool \"{tool}\" was refused: it is a {} tool, and this version runs read tools, table_write and write_document only.",
                 manifest.class.words()
             ));
         }
@@ -586,6 +696,15 @@ impl ToolGate {
                 ));
             }
             if let Err(why) = binding(step, step_key, seat, &call.arguments_json) {
+                return refuse(format!("Tool \"{tool}\" was refused: {why}"));
+            }
+        } else if tool == WRITE_DOCUMENT {
+            if self.document_tool.is_none() || self.document_writer.is_none() {
+                return refuse(format!(
+                    "Tool \"{tool}\" was refused: this run has no document writer, so it writes no document."
+                ));
+            }
+            if let Err(why) = document_binding(step, step_key, &call.arguments_json) {
                 return refuse(format!("Tool \"{tool}\" was refused: {why}"));
             }
         } else if !self.runs.contains(tool) {
@@ -693,13 +812,77 @@ fn binding(
     Ok(())
 }
 
-/// The engine result of the `table_write` call at (`step_run_id`,
-/// `call_seq`), rebuilt from the store's data-free receipt of its committed
-/// write (AD-8; AD-10 as amended 2026-11-24): exactly the result the model
-/// received for it, whatever the row's state now. `None` for a call that
-/// wrote no row (refused, failed, never journaled) and an unknown step
-/// run. Nothing is parsed from journal text or tool output.
+/// `write_document`'s binding (AD-29, AD-10 (b)): the step declares a
+/// document, and the call's `document`, when it is text, names it. The
+/// call's `document` is read and compared, and kept nowhere: the words name
+/// config ids only.
+fn document_binding(step: &StepTools, step_key: &str, arguments_json: &str) -> Result<(), String> {
+    let Some(document) = &step.document else {
+        return Err(format!(
+            "step {step_key} declares no document, so it writes none."
+        ));
+    };
+    // As `table_write` (D5): only a `document` that is a string naming
+    // another document is refused here; the document tool words the rest.
+    let named = serde_json::from_str::<serde_json::Value>(arguments_json)
+        .ok()
+        .and_then(|args| {
+            args.get("document")
+                .and_then(|d| d.as_str().map(|d| d == document))
+        });
+    if named == Some(false) {
+        return Err(format!(
+            "step {step_key} writes only document {document}, and this call names another document."
+        ));
+    }
+    Ok(())
+}
+
+/// The engine result of the `table_write` or `write_document` call at
+/// (`step_run_id`, `call_seq`), dispatched on the journaled tool and
+/// rebuilt from the store's data-free receipt of its committed write (AD-8;
+/// AD-10 as amended 2026-11-24 and 2026-12-01): exactly the result the
+/// model received for it, whatever the row's state now. `None` for a call
+/// that wrote nothing (refused, failed, never journaled), another tool's
+/// call and an unknown step run. Nothing is parsed from journal text or
+/// tool output, and no Markdown is read.
 pub fn engine_result_of(
+    reader: &Reader,
+    step_run_id: &str,
+    call_seq: i64,
+) -> Result<Option<EngineResult>, StoreError> {
+    let tool = reader
+        .tool_calls(step_run_id)?
+        .into_iter()
+        .find(|t| t.call_seq == call_seq)
+        .map(|t| t.tool);
+    match tool.as_deref() {
+        Some(TABLE_WRITE) => row_result_of(reader, step_run_id, call_seq),
+        Some(WRITE_DOCUMENT) => document_result_of(reader, step_run_id, call_seq),
+        _ => Ok(None),
+    }
+}
+
+/// A `write_document` call's engine result, from the store's data-free
+/// receipt (story 3.20).
+fn document_result_of(
+    reader: &Reader,
+    step_run_id: &str,
+    call_seq: i64,
+) -> Result<Option<EngineResult>, StoreError> {
+    Ok(reader
+        .document_write_receipt(step_run_id, call_seq)?
+        .map(|receipt| {
+            EngineResult::document_written(&DocumentWritten {
+                document_id: receipt.document_id,
+                call_seq: receipt.call_seq,
+            })
+        }))
+}
+
+/// A `table_write` call's engine result, from the store's data-free
+/// receipt.
+fn row_result_of(
     reader: &Reader,
     step_run_id: &str,
     call_seq: i64,
@@ -772,6 +955,7 @@ mod tests {
             grants: ["lookup".to_string()].into_iter().collect(),
             seat_team: "core".to_string(),
             table: None,
+            document: None,
         }
     }
 

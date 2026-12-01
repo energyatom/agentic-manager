@@ -35,6 +35,7 @@ fn shown(capability: Capability) -> &'static str {
         Capability::FolderAccess => "Folder access",
         Capability::Files => "Files",
         Capability::Tables => "Tables",
+        Capability::WriteDocuments => "Write documents",
         Capability::Memory => "Memory",
         Capability::HandoffAsk => "Hand-off & Ask",
         Capability::Calculate => "Calculate & analyse",

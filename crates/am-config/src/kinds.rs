@@ -2134,8 +2134,11 @@ pub(crate) fn seat(
     let links = seat_links(rep, stem, &f, &allowed_hosts);
 
     // Grants: the capability expansion, read_skill_file with a skill, then
-    // the listed tools that belong to no capability. Never a skill's
-    // allowed-tools (AD-38).
+    // the listed tools that belong to no capability (`draft_message`,
+    // `propose_change`). A listed tool of a capability grants nothing: it
+    // is an error while its capability is off (story 3.20: `write_document`
+    // comes only from Write documents). Never a skill's allowed-tools
+    // (AD-38).
     let on: Vec<Capability> = capabilities
         .iter()
         .filter(|(_, s)| s.on)

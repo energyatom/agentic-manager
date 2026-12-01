@@ -968,7 +968,9 @@ fn user_version(conn: &Connection) -> i64 {
 /// columns, and the open call is still open (resume decides what it is).
 #[test]
 fn version_15_migrates_to_16() {
-    assert_eq!(SCHEMA_VERSION, 16);
+    // Story 3.20 adds migration 0017: a version-15 database migrates
+    // through 16 to the latest.
+    const { assert!(SCHEMA_VERSION >= 16) };
     let dir = tempfile::tempdir().unwrap();
     let rt = layout(dir.path()).dir().to_path_buf();
     std::fs::create_dir(&rt).unwrap();
@@ -1006,7 +1008,10 @@ fn version_15_migrates_to_16() {
             .any(|m| (m.from, m.to) == (BEFORE_RESUME, BEFORE_RESUME + 1)),
         "{report:?}"
     );
-    assert_eq!(user_version(&Connection::open(&path).unwrap()), 16);
+    assert_eq!(
+        user_version(&Connection::open(&path).unwrap()),
+        SCHEMA_VERSION
+    );
     let reader = store.reader().unwrap();
     assert!(reader.turn_replies("s1").unwrap().is_empty());
     assert!(reader.resumes("r1").unwrap().is_empty());

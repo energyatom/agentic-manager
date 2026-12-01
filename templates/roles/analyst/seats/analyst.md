@@ -20,6 +20,8 @@ capabilities:
   tables:
     on: true
     provider: builtin
+  write_documents:
+    on: true
   calculate:
     on: true
     provider: builtin

@@ -24,6 +24,7 @@ steps:
     instruction: Read the files your route gives you with read_file and write what each one holds, naming the file.
   - id: gather
     seat: d1-head
+    document: d1-folder-digest
     instruction: Gather the three branch outputs and the list of unrouted files into d1-folder-digest with write_document, one labelled section per branch.
     join:
       from: read

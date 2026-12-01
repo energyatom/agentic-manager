@@ -17,6 +17,8 @@ fallback:
 capabilities:
   folder_access:
     on: true
+  write_documents:
+    on: true
 skills: []
 knowledge: []
 links: []
