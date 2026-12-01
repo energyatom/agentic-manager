@@ -1498,6 +1498,66 @@ async fn ctrl_c_or_a_timeout_writes_nothing() {
     }
 }
 
+/// A timed-out prompt says the item still waits and how to answer it.
+#[tokio::test]
+async fn a_timeout_says_the_item_still_waits_and_how_to_answer_it() {
+    let env = env();
+    let root = env.copy_of("hand-offs");
+    let llm = texts(&[DRAFT_1, "never"]);
+    let (_, item) = waiting(&env, &root, "gated", &llm).await;
+    let t = FakeTerminal::new();
+    t.time_out();
+
+    let ran = env.gate(&root, &[], &t, llm.clone()).await;
+
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    let all = ran.all();
+    assert!(
+        all.contains("nothing was typed within 10 minutes; nothing was written for this item"),
+        "{all}"
+    );
+    let folder = root.file_name().unwrap().to_string_lossy().into_owned();
+    let line = all
+        .lines()
+        .find(|l| l.contains("still waiting"))
+        .unwrap_or_else(|| panic!("no still-waiting line: {all}"));
+    assert!(line.contains(&item), "{line}");
+    assert!(line.contains("nothing was decided"), "{line}");
+    assert!(
+        line.contains(&format!("`agentic gate {item} --project ")) && line.contains(&folder),
+        "{line}"
+    );
+}
+
+/// The command in the still-waiting line pastes as is: a project folder with
+/// a space (the smoke project lives under "Application Support") is quoted.
+#[tokio::test]
+async fn the_still_waiting_command_quotes_a_folder_with_a_space() {
+    let env = env();
+    let copied = env.copy_of("hand-offs");
+    let root = copied.with_file_name("hand offs");
+    std::fs::rename(&copied, &root).unwrap();
+    let llm = texts(&[DRAFT_1, "never"]);
+    let (_, item) = waiting(&env, &root, "gated", &llm).await;
+    let t = FakeTerminal::new();
+    t.time_out();
+
+    let ran = env.gate(&root, &[], &t, llm.clone()).await;
+
+    let all = ran.all();
+    let line = all
+        .lines()
+        .find(|l| l.contains("still waiting"))
+        .unwrap_or_else(|| panic!("no still-waiting line: {all}"));
+    assert!(
+        line.contains(&format!(
+            "`agentic gate {item} --project '{}'`",
+            root.display()
+        )),
+        "{line}"
+    );
+}
+
 /// The lines `status` printed for the run `id`: its own line first, then
 /// the lines under it, up to the next run's line.
 fn status_block(out: &str, id: &str, all_ids: &[&str]) -> Vec<String> {

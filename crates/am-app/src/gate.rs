@@ -249,6 +249,7 @@ async fn session(
         out,
         err,
         code: EXIT_OK,
+        current: String::new(),
     };
     gate.decide_all(only).await
 }
@@ -429,6 +430,8 @@ struct Gate<'a> {
     err: &'a mut dyn Write,
     /// The exit code so far.
     code: i32,
+    /// The item being shown, for the time-out line.
+    current: String,
 }
 
 impl Gate<'_> {
@@ -446,6 +449,7 @@ impl Gate<'_> {
         match self.ctx.terminal.read_line(Some(IDLE)) {
             Ok(line) => Ok(line),
             Err(e) => {
+                let timed_out = matches!(e, TerminalError::TimedOut);
                 let why = match e {
                     TerminalError::Interrupted => "interrupted (Ctrl-C)".to_string(),
                     TerminalError::TimedOut => "nothing was typed within 10 minutes".to_string(),
@@ -457,6 +461,28 @@ impl Gate<'_> {
                     self.err,
                     "agentic: gate: {why}; nothing was written for this item"
                 );
+                if timed_out && !self.current.is_empty() {
+                    let item = &self.current;
+                    let flag = if self.project == Path::new(".") {
+                        String::new()
+                    } else {
+                        // Quoted when the folder holds a space or a shell
+                        // character, so the command pastes as is.
+                        let folder = self.root.display().to_string();
+                        if folder
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || "/._-+@:,".contains(c))
+                        {
+                            format!(" --project {folder}")
+                        } else {
+                            format!(" --project '{}'", folder.replace('\'', "'\\''"))
+                        }
+                    };
+                    let _ = writeln!(
+                        self.err,
+                        "agentic: gate: item {item} is still waiting in the Inbox and nothing was decided; answer it with `agentic gate {item}{flag}`"
+                    );
+                }
                 Err(EXIT_ERRORS)
             }
         }
@@ -536,6 +562,7 @@ impl Gate<'_> {
         item: &InboxItemRow,
         queue: &mut VecDeque<String>,
     ) -> Result<Next, String> {
+        self.current = item.id.clone();
         let run = reader
             .run(&item.run_id)
             .map_err(|e| e.to_string())?
