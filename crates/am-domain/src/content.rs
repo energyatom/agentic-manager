@@ -22,6 +22,9 @@
 //! produced, a fixed status word) through its one constructor,
 //! `EngineResult::row_written`; it holds no row data, argument or model
 //! text, and it does not taint. Every error result stays `UntrustedData`.
+//! Story 3.20 (AD-10 as amended 2026-12-01) adds the second constructor,
+//! `EngineResult::document_written`, for a successful `write_document`: the
+//! declared document id and the call sequence, never the Markdown.
 //! (Tests first: these doctests were written before the type; the
 //! implementer may move them onto `EngineResult`.)
 //!
@@ -385,22 +388,26 @@ impl TrustedInput {
     }
 }
 
-/// The result of a successful `table_write` (AD-10 as amended 2026-11-24,
-/// owner Q4): the fourth content kind, built by ToolGate alone through its
-/// one constructor, [`EngineResult::row_written`], from engine values only
-/// (the row id the engine minted, the version the write produced and one
-/// fixed status word). It holds no row data, no argument and no model
-/// text, so it does not taint (and never clears taint). Every error result
-/// stays [`UntrustedData`]. Its fields are private, and it has no
-/// `Default`, `From`, `TryFrom` or `Deserialize` (see the module docs).
+/// The result of a successful `table_write` or `write_document` (AD-10 as
+/// amended 2026-11-24, owner Q4, and 2026-12-01): the fourth content kind,
+/// built by ToolGate alone through its two constructors,
+/// [`EngineResult::row_written`] and [`EngineResult::document_written`],
+/// from engine values only (a row id the engine minted, the version the
+/// write produced and one fixed status word; or the declared document id
+/// and the call sequence). It holds no row data, no Markdown, no argument
+/// and no model text, so it does not taint (and never clears taint). Every
+/// error result stays [`UntrustedData`]. Its fields are private, and it has
+/// no `Default`, `From`, `TryFrom` or `Deserialize` (see the module docs).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineResult {
     label: String,
     text: String,
 }
 
-/// The label of every engine result: the tool it answers.
-const ENGINE_RESULT_LABEL: &str = "tool:table_write";
+/// The label of a `table_write` engine result.
+const ROW_RESULT_LABEL: &str = "tool:table_write";
+/// The label of a `write_document` engine result.
+const DOCUMENT_RESULT_LABEL: &str = "tool:write_document";
 
 impl EngineResult {
     /// The engine result of a committed row write. The text is built from
@@ -414,17 +421,31 @@ impl EngineResult {
             RowStatus::Updated => format!("Row {id} was updated to version {v}."),
         };
         EngineResult {
-            label: ENGINE_RESULT_LABEL.to_string(),
+            label: ROW_RESULT_LABEL.to_string(),
             text,
         }
     }
 
-    /// The tool it answers: `tool:table_write`.
+    /// The engine result of a committed document write (story 3.20): the
+    /// declared document id (a config id) and the call sequence in
+    /// fixed words; never the Markdown, a byte count or a version number
+    /// (the version is given at the step's finish).
+    pub fn document_written(written: &crate::documents::DocumentWritten) -> EngineResult {
+        let (id, seq) = (&written.document_id, written.call_seq);
+        EngineResult {
+            label: DOCUMENT_RESULT_LABEL.to_string(),
+            text: format!(
+                "Saved this attempt's draft of document `{id}` (call {seq}). When the step succeeds, its last saved draft becomes the document's next version."
+            ),
+        }
+    }
+
+    /// The tool it answers: `tool:table_write` or `tool:write_document`.
     pub fn label(&self) -> &str {
         &self.label
     }
 
-    /// The engine's words: the row id, the version and the status word.
+    /// The engine's words: engine values in fixed words.
     pub fn text(&self) -> &str {
         &self.text
     }

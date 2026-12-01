@@ -21,6 +21,8 @@ capabilities:
   tables:
     on: true
     provider: builtin
+  write_documents:
+    on: true
 folders:
   - id: d1-inputs
     path: files/d1-inputs

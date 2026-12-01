@@ -33,6 +33,7 @@ use am_store::{
 };
 use am_testkit::{FakeLlm, FakeProjectIdentity, FakeTerminal, ScriptedTurn};
 use am_tools::table_write::TableWrite;
+use am_tools::write_document::WriteDocument;
 use serde_json::{Value, json};
 
 /// The pinned snapshot's hash: 64 lowercase hex characters.
@@ -186,7 +187,10 @@ pub fn with_schema(step: StepPlan, schema: OutputSchema) -> StepPlan {
 
 /// A run of `steps`. Story 3.6: with am-tools' `table_write` as the row
 /// tool, as `agentic run` wires it (am-app); a step is offered it only when
-/// its seat is granted it and it declares a table.
+/// its seat is granted it and it declares a table. Story 3.20: with
+/// am-tools' `write_document` as the document tool, as `agentic run` wires
+/// it; offered only when the seat is granted it and the step declares a
+/// document.
 pub fn plan(steps: Vec<StepPlan>) -> RunPlan {
     RunPlan {
         workflow: "wf".into(),
@@ -194,6 +198,7 @@ pub fn plan(steps: Vec<StepPlan>) -> RunPlan {
         steps,
         clock: am_testkit::FakeClock::at(CLOCK),
         row_tool: Some(Arc::new(TableWrite::new())),
+        document_tool: Some(Arc::new(WriteDocument::new())),
         money: money(),
         accounts_sha256: None,
         destinations: Vec::new(),

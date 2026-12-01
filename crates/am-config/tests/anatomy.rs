@@ -57,8 +57,17 @@ fn valid_fixture_grants_are_the_table_expansion() {
             "notes/list_notes",
         ])
     );
-    // A built-in tool of no capability, listed in tools:, is granted as is.
+    // Story 3.20 (AD-46 as amended 2026-12-01): beta switches Write
+    // documents on, whose expansion grants write_document (listing it in
+    // tools: alone grants nothing; the capability-less case is
+    // `capabilities_write_documents.rs`'s draft_message).
     let beta = &snap.seats()["beta"];
+    let write_documents =
+        Capability::parse("write_documents").expect("the Write documents capability exists");
+    assert!(
+        beta.capabilities[&write_documents].on,
+        "beta has Write documents on"
+    );
     assert_eq!(
         beta.grants,
         set(&[
@@ -84,7 +93,11 @@ fn a_seat_with_no_capabilities_gets_folder_access_only() {
     let snap = snapshot(&fixture("anatomy"));
     let plain = &snap.seats()["plain"];
     assert_eq!(plain.grants, set(FOLDER_TOOLS));
-    assert_eq!(plain.capabilities.len(), 9, "every capability is filled in");
+    assert_eq!(
+        plain.capabilities.len(),
+        10,
+        "every capability is filled in"
+    );
     for (cap, setting) in &plain.capabilities {
         assert_eq!(setting.on, *cap == Capability::FolderAccess, "{cap:?}");
         assert_eq!(setting.provider, "builtin");

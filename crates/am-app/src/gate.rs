@@ -675,8 +675,10 @@ impl Gate<'_> {
     /// Story 3.21 (AD-28, AD-29): what a Draft shows below the engine's
     /// words: its document id and version (from the version its attempt
     /// wrote), that it came from untrusted content when it is tainted, and
-    /// the Markdown its attempt stored (model text: neutralised, never
-    /// rendered or fetched).
+    /// the version's Markdown (model text: neutralised, never rendered or
+    /// fetched). Story 3.20: the Markdown is the version's own text, read
+    /// with the store's Markdown reader: its last `write_document` draft, or
+    /// the attempt's output when it saved none.
     fn draft_text(
         &self,
         reader: &Reader,
@@ -685,10 +687,10 @@ impl Gate<'_> {
     ) -> Result<String, String> {
         let mut text = String::new();
         let payload = item.payload.as_deref().unwrap_or(&item.step_run_id);
-        match reader
+        let version = reader
             .document_version_of(payload)
-            .map_err(|e| e.to_string())?
-        {
+            .map_err(|e| e.to_string())?;
+        match &version {
             Some(v) => text.push_str(&format!(
                 "  document {}  version {}  run {}\n",
                 one_line(&v.document_id),
@@ -701,11 +703,17 @@ impl Gate<'_> {
             text.push_str(&format!("  {UNTRUSTED_ABOVE}\n"));
         }
         if let Some(step) = steps.iter().find(|s| s.id == payload) {
+            let markdown = match &version {
+                Some(v) => reader
+                    .document_version_text(&v.id)
+                    .map_err(|e| e.to_string())?,
+                None => step.output.clone(),
+            };
             text.push_str(&format!(
                 "  --- the draft written by step `{}` attempt {} ---\n{}",
                 step.step_key,
                 step.attempt,
-                payload_block(step.output.as_deref().unwrap_or(""))
+                payload_block(markdown.as_deref().unwrap_or(""))
             ));
         }
         Ok(text)

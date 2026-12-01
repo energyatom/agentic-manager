@@ -13,6 +13,8 @@ fallback:
 capabilities:
   tables:
     on: true
+  write_documents:
+    on: true
 tools:
   - table_write
   - write_document

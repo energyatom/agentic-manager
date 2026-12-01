@@ -23,6 +23,8 @@ capabilities:
   browse:
     on: true
     provider: builtin
+  write_documents:
+    on: true
 skills: []
 knowledge: []
 links: []

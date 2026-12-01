@@ -119,6 +119,7 @@ fn facts(grants: &[&str], table: Option<DeclaredTable>) -> StepTools {
             .collect::<BTreeSet<String>>(),
         seat_team: "core".into(),
         table,
+        document: None,
     }
 }
 
@@ -317,6 +318,7 @@ async fn duplicate_manifest_ids_are_refused() {
         }],
         clock: am_testkit::FakeClock::at("2026-11-24T10:00:00Z"),
         row_tool: None,
+        document_tool: None,
         // Story 3.7: a company in EUR with no price file (the snapshot
         // `none`); every step here is on this Mac, so its calls cost 0.
         money: am_engine::run::RunMoney {
@@ -634,13 +636,14 @@ fn another_teams_table_is_refused() {
 }
 
 /// Row 10 (AD-11; external effects wait for 4.8, the other local-write
-/// tools for their stories): a granted `write_document`, `draft_message` or
+/// tools for their stories): a granted `draft_message` or
 /// `workspace_write`, and a runner's granted local-write or external-effect
 /// tool, are refused by class in words naming the tool and its class; none
-/// runs.
+/// runs. Story 3.20 (plan matrix row 27) lifts `write_document` out of this
+/// list (`toolgate_documents.rs`).
 #[tokio::test]
 async fn other_local_write_and_external_effect_tools_stay_refused() {
-    for id in ["write_document", "draft_message", "workspace_write"] {
+    for id in ["draft_message", "workspace_write"] {
         let audit = CollectAudit::new();
         let gate = shipped(Rows::none(), audit.clone());
         let refused = gate

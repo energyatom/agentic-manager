@@ -191,14 +191,17 @@ async fn every_tool_request_goes_through_toolgate() {
         ),
         (
             "a granted local-write tool this version does not run",
+            // Story 3.20 (plan Code Map, supersession): `write_document`
+            // now runs; `draft_message` is the local-write tool this
+            // version does not run.
             StepPlan {
-                grants: ["write_document".to_string()].into_iter().collect(),
+                grants: ["draft_message".to_string()].into_iter().collect(),
                 ..writing(step(
                     "collect",
-                    asks("write_document", &json!({"text": "x"})),
+                    asks("draft_message", &json!({"text": "x"})),
                 ))
             },
-            "write_document".to_string(),
+            "draft_message".to_string(),
         ),
         (
             "table_write to another table",

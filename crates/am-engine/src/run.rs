@@ -148,6 +148,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use am_domain::documents::DocumentTool;
 use am_domain::money::{CallPrice, Rate};
 use am_domain::rows::{DeclaredTable, RowInput, RowTool};
 use am_domain::{
@@ -164,12 +165,13 @@ use am_store::{
 use tokio_util::sync::CancellationToken;
 
 use crate::TokenSignal;
+use crate::document_writer::StoreDocumentWriter;
 use crate::limits::{Answer, ExecLimits};
 use crate::prompt::{self, Slots, StepPrompt};
 use crate::row_inputs;
 use crate::row_writer::StoreRowWriter;
 use crate::schema::{self, Compiled, OutputSchema};
-use crate::toolgate::{CallPlace, GateError, GateOutput, StepTools, TABLE_WRITE, ToolGate};
+use crate::toolgate::{CallPlace, GateError, GateOutput, StepTools, ToolGate, is_engine_written};
 
 /// How long a call cancelled at its wall-clock cap may take to stop before
 /// it is settled at its reservation anyway.
@@ -331,6 +333,10 @@ pub struct RunPlan {
     /// (am-tools', which am-app hands in: am-engine may not depend on
     /// am-tools, AD-4); `None`: no step writes a row.
     pub row_tool: Option<Arc<dyn RowTool>>,
+    /// Story 3.20 (AD-29): the document tool `write_document` is prepared
+    /// with (am-tools', handed in by am-app as the row tool is); `None`: no
+    /// step writes a document draft, and the gate refuses the tool.
+    pub document_tool: Option<Arc<dyn DocumentTool>>,
     /// Story 3.7: the rate, timezone and week start every reservation of
     /// the run is priced and dated with.
     pub money: RunMoney,
@@ -641,15 +647,30 @@ pub(crate) fn tooling_for(
     let rows = Arc::new(StoreRowWriter::new(store));
     let refusals = Arc::new(Refusals::default());
     let commits = commits.clone();
+    // Story 3.20 (D7): `write_document` writes through the store's document
+    // command, only on a plan that hands in the document tool.
+    let documents = |gate: ToolGate| match &plan.document_tool {
+        Some(tool) => gate.with_documents(Arc::new(StoreDocumentWriter::new(store)), tool.clone()),
+        None => gate,
+    };
     let Some(tools) = tools else {
-        let gate = ToolGate::shipped(rows, plan.row_tool.clone(), refusals.clone());
+        let gate = documents(ToolGate::shipped(
+            rows,
+            plan.row_tool.clone(),
+            refusals.clone(),
+        ));
         return Ok(Tooling {
             gate,
             refusals,
             commits,
         });
     };
-    let gate = ToolGate::over(tools, rows, plan.row_tool.clone(), refusals.clone());
+    let gate = documents(ToolGate::over(
+        tools,
+        rows,
+        plan.row_tool.clone(),
+        refusals.clone(),
+    ));
     let twice = gate.duplicates();
     if !twice.is_empty() {
         return Err(RunError::Tools(format!(
@@ -1101,12 +1122,13 @@ pub(crate) struct Tooling {
 }
 
 /// What ToolGate needs of `step` (story 3.6): its seat's grants and team,
-/// and the table it declares.
+/// the table it declares and (story 3.20) the document it declares.
 pub(crate) fn step_tools(step: &StepPlan) -> StepTools {
     StepTools {
         grants: step.grants.clone(),
         seat_team: step.seat_team.clone(),
         table: step.table.clone(),
+        document: step.document.clone(),
     }
 }
 
@@ -2443,8 +2465,8 @@ impl Run<'_> {
     /// Runs a call ToolGate admitted at `place` (journaled `issued`), within
     /// the wall-clock `deadline`, and finishes it in the journal: an
     /// untrusted result (or a tool's own failure words) is journaled with
-    /// the finish, tainted (story 3.9, Q5); a successful `table_write` was
-    /// finished by the store's row command itself.
+    /// the finish, tainted (story 3.9, Q5); a successful `table_write` or
+    /// `write_document` was finished by the store's own command.
     #[allow(clippy::too_many_arguments)]
     async fn run_admitted(
         &self,
@@ -2460,9 +2482,10 @@ impl Run<'_> {
         let tools = self.tools;
         let child = self.cancel.child_token();
         let running = tools.gate.run(permit, TokenSignal::signal(child.clone()));
-        let result = if name == TABLE_WRITE {
-            // The row write commits on the store's writer before the gate
-            // answers: its outcome is reported as it is, never raced.
+        let result = if is_engine_written(name) {
+            // The row or document write commits on the store's writer before
+            // the gate answers: its outcome is reported as it is, never
+            // raced.
             let written = running.await;
             if matches!(written, Ok(GateOutput::Engine(_))) {
                 tools.commits.committed();
@@ -3130,7 +3153,10 @@ impl Run<'_> {
 
     /// Story 3.21 (AD-28, AD-29, AD-43): a document step's success. Its
     /// final message must be a document ([`markdown_refusal`]): otherwise
-    /// the step fails with a Failure item and no version. Then the call's
+    /// the step fails with a Failure item and no version. Story 3.20 (D4):
+    /// an attempt that saved a draft with `write_document` skips that check,
+    /// since the writer versions its last saved draft instead; the engine
+    /// asks only the data-free `has_document_write` and never reads it. Then the call's
     /// settlement, the step's finish with the Markdown as its output, the
     /// version (numbered by the writer) and one Draft item on the attempt
     /// commit together. The Draft's words are the engine's: the document id,
@@ -3149,7 +3175,8 @@ impl Run<'_> {
         carry: Taint,
         progress: &mut Progress,
     ) -> Result<StepEnd, StoreError> {
-        if let Some(words) = markdown_refusal(&out.text) {
+        let wrote = self.read()?.has_document_write(&row.id)?;
+        if !wrote && let Some(words) = markdown_refusal(&out.text) {
             return self.fail_with_item(
                 step,
                 row,
@@ -3926,6 +3953,7 @@ mod tests {
             steps: vec![],
             clock: am_testkit::FakeClock::at("2026-11-24T10:00:00Z"),
             row_tool: None,
+            document_tool: None,
             money: money(),
             accounts_sha256: None,
             destinations: Vec::new(),
@@ -3991,6 +4019,7 @@ mod tests {
             }],
             clock: am_testkit::FakeClock::at("2026-11-24T10:00:00Z"),
             row_tool: None,
+            document_tool: None,
             money: money(),
             accounts_sha256: None,
             destinations: Vec::new(),

@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod table_write;
+pub mod write_document;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

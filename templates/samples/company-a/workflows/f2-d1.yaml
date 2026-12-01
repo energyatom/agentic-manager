@@ -12,4 +12,5 @@ caps:
 steps:
   - id: summarise
     seat: d1-head
+    document: d1-summary
     instruction: Read table-t1 through D2's read grant and write d1-summary with write_document, saying what changed this week and the reasons given.

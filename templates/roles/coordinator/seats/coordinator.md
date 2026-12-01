@@ -17,6 +17,8 @@ fallback:
 capabilities:
   folder_access:
     on: true
+  write_documents:
+    on: true
   handoff_ask:
     on: true
     provider: builtin

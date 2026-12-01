@@ -94,6 +94,22 @@
 //! `pub(crate)`, its snapshot call stands inside `fn read_rows`, the
 //! driver names both items only inside `fn inputs_of` (T2), and `fn
 //! inputs_of` names no way to take a part's text out of its fence (T3).
+//!
+//! Story 3.20, "Seats save documents with write_document" (AD-10, AD-29 as
+//! amended 2026-12-01; matrix row 25), over whole files as 3.6's rules:
+//!
+//! - the document-writer port's method `record_document` stands only as the
+//!   one method call in ToolGate, inside its `fn write_document_call`, and
+//!   as the `fn record_document` of its trait ([`DOCUMENTS_PORT`]) and of
+//!   the engine's implementation ([`DOCUMENT_WRITER_IMPL`]);
+//! - the store's document command, `apply_document_write`, stands in
+//!   shipped code only in `crates/am-store/src/` and, once, inside that
+//!   implementation's `fn record_document`;
+//! - `EngineResult::document_written` is called by path only in ToolGate;
+//! - the Markdown reader `document_version_text` stands only in am-store
+//!   and in `agentic gate` ([`MARKDOWN_READER_SITE`]);
+//! - no file makes an alias of `DocumentWriter`, and no file outside
+//!   am-domain imports `am_domain::documents::*`.
 
 use crate::Failure;
 use crate::forbid::{string_literals, strip_comments_and_strings, unterminated_finding};
@@ -167,6 +183,18 @@ const RESOLVE_HOME: &str = "crates/am-store/src/lib.rs";
 /// The crate whose `#[cfg(test)]` items may name both (its own tests of
 /// the resolve).
 const RESOLVE_TEST_CRATE: &str = "crates/am-store/src/";
+
+/// Story 3.20 (AD-29): the document-writer port's method, its trait's file,
+/// the engine's implementation, the store's document command, the engine
+/// result's constructor, the Markdown reader and its one site outside
+/// am-store.
+const DOCUMENT_METHOD: &str = "record_document";
+const DOCUMENTS_PORT: &str = "crates/am-domain/src/documents.rs";
+const DOCUMENT_WRITER_IMPL: &str = "crates/am-engine/src/document_writer.rs";
+const DOCUMENT_COMMAND: &str = "apply_document_write";
+const DOCUMENT_CONSTRUCTOR: &str = "document_written";
+const MARKDOWN_READER: &str = "document_version_text";
+const MARKDOWN_READER_SITE: &str = "crates/am-app/src/gate.rs";
 
 /// The store's row command (story 3.6, the store slice; AD-21).
 const ROW_COMMAND: &str = "apply_row_write";
@@ -608,6 +636,7 @@ fn call_site_findings(root: &Path) -> Vec<String> {
         findings.extend(row_findings(&source.name, &code));
         findings.extend(alias_findings(&source.name, &code, &ALIASED_TYPES));
         findings.extend(port_findings(&source.name, &code));
+        findings.extend(document_findings(&source.name, &code));
         findings.extend(record_findings(&source.name, &code));
         findings.extend(read_path_findings(&source.name, &code, &source.text));
         findings.extend(expose_findings(&source.name, &code));
@@ -891,7 +920,7 @@ fn port_findings(name: &str, code: &str) -> Vec<String> {
         ));
     }
     if name == ROW_WRITER_IMPL {
-        findings.extend(public_items(name, code));
+        findings.extend(public_items(name, code, "StoreRowWriter", "row"));
     }
     if !name.starts_with("crates/am-domain/") {
         let flat = flat_paths(code);
@@ -902,6 +931,97 @@ fn port_findings(name: &str, code: &str) -> Vec<String> {
                 ));
             }
         }
+    }
+    findings
+}
+
+/// Story 3.20 (AD-10, AD-29 as amended 2026-12-01; row 25): the document
+/// write's call sites. See the module docs.
+fn document_findings(name: &str, code: &str) -> Vec<String> {
+    let mut findings = Vec::new();
+    // The port's method: one call in ToolGate, inside its
+    // `fn write_document_call`; defined by the trait and its one
+    // implementation.
+    let offsets = token_offsets(code, DOCUMENT_METHOD);
+    let calls = offsets
+        .iter()
+        .filter(|at| before(code, **at) == Before::Dot)
+        .count();
+    let call_path = fn_body(code, "write_document_call");
+    let mut lines: BTreeSet<usize> = BTreeSet::new();
+    for at in offsets {
+        let allowed = match before(code, at) {
+            Before::Dot => {
+                name == TOOLGATE
+                    && calls == 1
+                    && call_path.is_some_and(|(from, to)| (from..to).contains(&at))
+            }
+            Before::Fn => name == DOCUMENTS_PORT || name == DOCUMENT_WRITER_IMPL,
+            Before::Path | Before::Other => false,
+        };
+        if !allowed {
+            lines.insert(line_at(code, at));
+        }
+    }
+    for line in lines {
+        findings.push(format!(
+            "{name}:{line}: names {DOCUMENT_METHOD}, the document-writer port's method; only ToolGate (am-engine's toolgate module) calls it, once, inside its `fn write_document_call`, and it is defined only by the port in am-domain's documents module and implemented only in am-engine's document_writer module (AD-29 as amended 2026-12-01: write_document goes through ToolGate only)"
+        ));
+    }
+    // The store's command: am-store, and once inside the implementation's
+    // `fn record_document`.
+    if !name.starts_with(ROW_HOME) {
+        let calls = token_offsets(code, DOCUMENT_COMMAND);
+        let the_one = name == DOCUMENT_WRITER_IMPL
+            && calls.len() == 1
+            && before(code, calls[0]) == Before::Dot
+            && fn_body(code, DOCUMENT_METHOD)
+                .is_some_and(|(from, to)| (from..to).contains(&calls[0]));
+        let lines: BTreeSet<usize> = calls
+            .into_iter()
+            .filter(|_| !the_one)
+            .map(|at| line_at(code, at))
+            .collect();
+        for line in lines {
+            findings.push(format!(
+                "{name}:{line}: names {DOCUMENT_COMMAND}, the store's document command; it stands in shipped code only in {ROW_HOME} and in am-engine's document_writer module, the document-writer port's implementation and its one caller (AD-29: no other engine, app, server or tool path writes a document draft)"
+            ));
+        }
+        if name != MARKDOWN_READER_SITE {
+            let lines: BTreeSet<usize> = token_offsets(code, MARKDOWN_READER)
+                .into_iter()
+                .map(|at| line_at(code, at))
+                .collect();
+            for line in lines {
+                findings.push(format!(
+                    "{name}:{line}: names {MARKDOWN_READER}, the store's reader of a document version's Markdown; it stands in shipped code only in {ROW_HOME} and in am-app's gate module, where a person reads a Draft with `agentic gate` (AD-29: the engine never reads a write's Markdown)"
+                ));
+            }
+        }
+    }
+    // The engine result's constructor: by path only in ToolGate.
+    let lines: BTreeSet<usize> = token_offsets(code, DOCUMENT_CONSTRUCTOR)
+        .into_iter()
+        .filter(|at| before(code, *at) == Before::Path && name != TOOLGATE)
+        .map(|at| line_at(code, at))
+        .collect();
+    for line in lines {
+        findings.push(format!(
+            "{name}:{line}: names EngineResult::{DOCUMENT_CONSTRUCTOR}, the engine result's constructor for a document write; only ToolGate (am-engine's toolgate module) builds an EngineResult, from engine values only, and am-domain's content module defines it (AD-10 as amended 2026-12-01)"
+        ));
+    }
+    for (line, token) in alias_lines(code, &["DocumentWriter"]) {
+        findings.push(format!(
+            "{name}:{line}: makes an alias of {token} (`type` or `use … as`); the document-writer port is named as itself so check-deps sees every use of it (AD-29)"
+        ));
+    }
+    if name == DOCUMENT_WRITER_IMPL {
+        findings.extend(public_items(name, code, "StoreDocumentWriter", "document"));
+    }
+    if !name.starts_with("crates/am-domain/") && globs(&flat_paths(code), "documents") {
+        findings.push(format!(
+            "{name}: imports am_domain::documents::* (a glob); outside am-domain the document-writer port and its types are imported by name, so check-deps sees every use of them (AD-29)"
+        ));
     }
     findings
 }
@@ -930,9 +1050,9 @@ fn fn_body(code: &str, function: &str) -> Option<(usize, usize)> {
 }
 
 /// Review round 1, R2: the port's implementation has two public items,
-/// `pub struct StoreRowWriter` and its `pub fn new`; any other (a method,
-/// a field, a `pub(crate)` item) would hand the row command on.
-fn public_items(name: &str, code: &str) -> Vec<String> {
+/// `pub struct <owner>` and its `pub fn new`; any other (a method, a
+/// field, a `pub(crate)` item) would hand the store's `what` command on.
+fn public_items(name: &str, code: &str, owner: &str, what: &str) -> Vec<String> {
     let mut lines: BTreeSet<usize> = BTreeSet::new();
     for at in token_offsets(code, "pub") {
         let item = code[at + 3..]
@@ -942,7 +1062,7 @@ fn public_items(name: &str, code: &str) -> Vec<String> {
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        if item != "struct StoreRowWriter" && item != "fn new" {
+        if item != format!("struct {owner}") && item != "fn new" {
             lines.insert(line_at(code, at));
         }
     }
@@ -950,7 +1070,7 @@ fn public_items(name: &str, code: &str) -> Vec<String> {
         .into_iter()
         .map(|line| {
             format!(
-                "{name}:{line}: makes a public item on StoreRowWriter other than the struct and its `new`; the row-writer port's implementation hands the store's row command to no one but through the port (story 3.6, review round 1, R2; AD-21)"
+                "{name}:{line}: makes a public item on {owner} other than the struct and its `new`; the port's implementation hands the store's {what} command to no one but through the port (story 3.6, review round 1, R2; AD-21, AD-29)"
             )
         })
         .collect()

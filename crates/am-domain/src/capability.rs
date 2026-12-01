@@ -1,4 +1,4 @@
-//! The capability table (AD-46): the nine capabilities a seat switches on,
+//! The capability table (AD-46): the ten capabilities a seat switches on,
 //! the built-in tools each one grants, which provider each one takes, and
 //! the Account kind each Account provider belongs to. It is data, read by the
 //! config loader to expand a seat's capabilities into grants, and later by
@@ -6,7 +6,9 @@
 
 use std::collections::BTreeSet;
 
-/// One of the nine capabilities of a seat (AD-46).
+/// One of the ten capabilities of a seat (AD-46). Write documents
+/// (`write_documents`, story 3.20; owner, 2026-12-01) is the only grant of
+/// `write_document`: naming that tool in a seat's `tools:` grants nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Capability {
     WebSearch,
@@ -15,6 +17,7 @@ pub enum Capability {
     FolderAccess,
     Files,
     Tables,
+    WriteDocuments,
     Memory,
     HandoffAsk,
     Calculate,
@@ -98,6 +101,13 @@ const TABLE: &[Row] = &[
         capability: Tables,
         id: "tables",
         grants: &["table_read", "table_write"],
+        default_on: false,
+        provider: None,
+    },
+    Row {
+        capability: WriteDocuments,
+        id: "write_documents",
+        grants: &["write_document"],
         default_on: false,
         provider: None,
     },
@@ -254,9 +264,9 @@ mod tests {
     use crate::tool_manifest::builtin_tool;
 
     #[test]
-    fn nine_capabilities_with_unique_ids() {
+    fn ten_capabilities_with_unique_ids() {
         let ids: BTreeSet<&str> = Capability::all().iter().map(|c| c.id()).collect();
-        assert_eq!(ids.len(), 9);
+        assert_eq!(ids.len(), 10);
         for c in Capability::all() {
             assert_eq!(Capability::parse(c.id()), Some(c));
         }
@@ -283,7 +293,9 @@ mod tests {
         assert!(builtin_tool(FOLDER_WRITE_TOOL).is_some());
         assert!(builtin_tool(SKILL_TOOL).is_some());
         assert_eq!(capability_of_tool(SKILL_TOOL), None);
-        assert_eq!(capability_of_tool("write_document"), None);
+        assert_eq!(capability_of_tool("write_document"), Some(WriteDocuments));
+        assert_eq!(capability_of_tool("draft_message"), None);
+        assert_eq!(capability_of_tool("propose_change"), None);
     }
 
     #[test]
@@ -312,8 +324,42 @@ mod tests {
         assert_eq!(Browse.provider_kind(), Some(AccountKind::CrawlService));
         assert_eq!(Crawl.provider_kind(), Some(AccountKind::CrawlService));
         assert_eq!(Tables.provider_kind(), None);
+        assert_eq!(WriteDocuments.provider_kind(), None);
         assert!(provider_needs_base_url("firecrawl"));
         assert!(provider_needs_base_url("searxng-remote"));
         assert!(!provider_needs_base_url("brave"));
+    }
+
+    #[test]
+    fn write_documents_grants_only_write_document_and_is_off() {
+        assert_eq!(WriteDocuments.id(), "write_documents");
+        assert_eq!(Capability::parse("write_documents"), Some(WriteDocuments));
+        assert!(!WriteDocuments.default_on());
+        assert_eq!(WriteDocuments.grants(), ["write_document"]);
+        let set = expand(&[WriteDocuments], true);
+        assert_eq!(set.len(), 1);
+        assert!(set.contains("write_document"));
+    }
+
+    #[test]
+    fn write_documents_follows_tables() {
+        let all = Capability::all();
+        let at = all.iter().position(|c| *c == Tables).unwrap();
+        assert_eq!(all[at + 1], WriteDocuments);
+        assert_eq!(all.len(), 10);
+    }
+
+    #[test]
+    fn tables_does_not_grant_write_document() {
+        assert!(!expand(&[Tables], false).contains("write_document"));
+        assert!(!expand(&[FolderAccess], true).contains("write_document"));
+    }
+
+    #[test]
+    fn the_legacy_key_is_not_write_documents() {
+        assert_ne!(
+            Capability::parse(LEGACY_FOLDER_ACCESS_KEY),
+            Some(WriteDocuments)
+        );
     }
 }

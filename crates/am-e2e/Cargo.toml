@@ -323,6 +323,30 @@ path = "tests/trust/taint_resume_inputs.rs"
 name = "resume_review_round2"
 path = "tests/engine/resume_review_round2.rs"
 
+# Story 3.20: seats save documents with write_document (AD-8, AD-10, AD-11,
+# AD-29, AD-46 as amended 2026-12-01). The engine's document writes and
+# their resume are engine tests; the engine result's planted strings, taint
+# at the finish and the Write documents capability are trust tests.
+[[test]]
+name = "documents_write_document"
+path = "tests/engine/documents_write_document.rs"
+
+[[test]]
+name = "resume_write_document"
+path = "tests/engine/resume_write_document.rs"
+
+[[test]]
+name = "taint_tool_result_write_document"
+path = "tests/trust/taint_tool_result_write_document.rs"
+
+[[test]]
+name = "taint_documents_write_at_finish"
+path = "tests/trust/taint_documents_write_at_finish.rs"
+
+[[test]]
+name = "capabilities_write_documents"
+path = "tests/trust/capabilities_write_documents.rs"
+
 # Story 3.24 (owner quality plan part 1; AD-33's golden e2e, the Structural
 # Seed's tests/golden/): the sample validated, the real flow's refusal
 # pinned and its cut-down copy run on FakeLlm, on every PR. `just

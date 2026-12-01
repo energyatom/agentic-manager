@@ -154,6 +154,8 @@ capabilities:
     provider: builtin
   tables:
     on: true
+  write_documents:
+    on: true
 folders:
   - id: work
     path: files/work
@@ -192,7 +194,7 @@ Find new items and add them to the list.
 | `knowledge` | no | `{ file, note? }`: reference files in the runtime folder's `knowledge/<seat-id>/` (a template's `runtime-seed/knowledge/<seat-id>/`); `file` is relative, without `..`; a file missing there is a warning, because the runtime folder does not travel with the project |
 | `links` | no | `{ title, url, group? }`: `url` is http or https; a link the seat's `allowed_hosts` does not admit is a warning |
 | `allowed_hosts` | no | host patterns this seat's tools, readers, link lists and Sources may reach, below |
-| `tools` | no | built-in tools of no capability (`write_document`, `draft_message`, `propose_change`) and MCP tools as `<server-id>/<tool-name>`; `read_skill_file` comes with an attached skill and is an error when listed without one |
+| `tools` | no | built-in tools of no capability (`draft_message`, `propose_change`) and MCP tools as `<server-id>/<tool-name>`; `read_skill_file` comes with an attached skill and is an error when listed without one |
 | `budget` | no | `{ per_run, per_week }` in the company currency |
 
 ### Capabilities
@@ -211,6 +213,7 @@ writing both is an error.
 | `folder_access` | `list_files`, `read_file`, `search_knowledge`; `write_file` only while a folder is `read_write` | `builtin` |
 | `files` | `workspace_read`, `workspace_write` | `builtin` |
 | `tables` | `table_read`, `table_write` | `builtin` |
+| `write_documents` | `write_document` | `builtin` |
 | `memory` | `remember` | `builtin` |
 | `handoff_ask` | `ask_seat` | `builtin` |
 | `calculate` | `calculate`, `stats`, `query_table` | `builtin` |
@@ -218,7 +221,8 @@ writing both is an error.
 A seat's grants are this expansion, plus `read_skill_file` when it has a
 skill attached, plus the built-in tools of no capability and the MCP tools
 it lists in `tools:`. Listing a built-in tool whose capability is off is an
-error ("switch on browse"), as is `write_file` without a `read_write` folder,
+error ("switch on browse"; `write_document` comes only from
+`write_documents`, so naming it in `tools:` grants nothing), as is `write_file` without a `read_write` folder,
 and a provider Account of the wrong kind. A skill never adds a grant.
 
 ### Allowed hosts (story 1.14, AD-48)
@@ -408,6 +412,15 @@ written), a gate step declares no document, and neither does a fan-out step
 line, with its fix. Until epic 4 story 17 classifies it, adding or changing
 `document:` takes effect at Reload or startup without the two-step
 confirmation (the owner's accepted interim risk).
+
+A document step whose seat has Write documents on (`write_documents`) is
+offered `write_document` for that one id (story 3.20): each call saves the
+attempt's draft as Markdown (the same check; a failing call is an error the
+seat reads, and nothing is saved), and when the step succeeds its last saved
+draft becomes the version instead of the final message. Its result names the
+document and the call, never the text. A step without `document:` is never
+offered the tool. Switching Write documents on is widening (epic 4 story
+17).
 
 ## Templates
 

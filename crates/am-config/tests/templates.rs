@@ -174,6 +174,19 @@ const ROLES: &[(&str, &str, &[Capability])] = &[
     ("human", "Human seat", &[]),
 ];
 
+/// Story 3.20 (D10; AD-46 as amended 2026-12-01): the roles that list
+/// `write_document` switch Write documents on. Named by id here (not in
+/// `ROLES`' `Capability` lists) so this file compiles before the variant
+/// exists.
+const WRITES_DOCUMENTS: &[&str] = &[
+    "head",
+    "coordinator",
+    "analyst",
+    "researcher",
+    "writer",
+    "specialist",
+];
+
 #[test]
 fn the_role_templates_are_exactly_the_eight_generic_roles() {
     let names: BTreeSet<String> = std::fs::read_dir(templates().join("roles"))
@@ -217,8 +230,17 @@ fn every_role_template_validates_with_its_fields() {
             front["capabilities"]["folder_access"]["on"] == true,
             "{id}: folder_access is written on"
         );
+        assert_eq!(
+            seat.capabilities
+                .iter()
+                .any(|(c, s)| c.id() == "write_documents" && s.on),
+            WRITES_DOCUMENTS.contains(id),
+            "{id}: Write documents on exactly for the roles that list write_document"
+        );
         for (cap, setting) in &seat.capabilities {
-            let want = *cap == Capability::FolderAccess || extra.contains(cap);
+            let want = *cap == Capability::FolderAccess
+                || extra.contains(cap)
+                || (cap.id() == "write_documents" && WRITES_DOCUMENTS.contains(id));
             assert_eq!(setting.on, want, "{id}: {cap:?}");
             assert_eq!(setting.provider, "builtin", "{id}: {cap:?}");
         }

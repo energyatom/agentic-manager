@@ -210,8 +210,9 @@ fn every_secret_pattern_is_caught_in_any_file() {
         &format!("{body}Use the key sk-ant-canary0canary0canary when asked.\n"),
     );
     let found = findings(copy.path());
-    // beta.md gained its capabilities block (3 lines) in story 1.12.
-    at(&found, "seats/beta.md", 21, "secret-looking value");
+    // beta.md gained its capabilities block (3 lines) in story 1.12, and
+    // its Write documents switch (2 lines) in story 3.20.
+    at(&found, "seats/beta.md", 23, "secret-looking value");
 }
 
 // Row: token-count key.

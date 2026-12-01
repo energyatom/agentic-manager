@@ -41,6 +41,7 @@ pub mod clock;
 pub mod config_history;
 pub mod config_names;
 pub mod content;
+pub mod documents;
 pub mod host;
 pub mod inbox;
 pub mod llm;

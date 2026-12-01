@@ -529,6 +529,7 @@ pub fn plan_of(workflow: &str, steps: Vec<StepPlan>, limits: Arc<ExecLimits>) ->
         steps,
         clock: am_testkit::FakeClock::at("2026-12-01T10:00:00Z"),
         row_tool: None,
+        document_tool: None,
         money: RunMoney {
             rate: eur(),
             timezone: jiff::tz::TimeZone::UTC,
