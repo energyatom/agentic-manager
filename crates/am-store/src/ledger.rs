@@ -13,7 +13,8 @@
 //!   `settled_at`. Usage above the reservation settles as reported (no cap
 //!   is checked: epic 4).
 //! - `MarkLost` settles at the reservation in both currencies too, and
-//!   audits what it settled at.
+//!   audits what it settled at. On a call already settled or lost the writer
+//!   answers `no change` and never reaches it (story 3.18).
 //! - Review M3: the words a reservation journals are checked: the currency
 //!   is three capitals, the week a real `YYYY-MM-DD` date, the team a config
 //!   id (empty only for the spike's rows, which run no seat).
@@ -248,33 +249,43 @@ pub(crate) fn settle(
     })
 }
 
-/// A call that never settled (a crash, a store error): marked `lost` and
-/// settled at its reservation in both currencies, `settled_at` stamped. A
-/// settled call keeps what it settled at. `model_call.lost`'s arguments
-/// (review M8, AD-25): the amounts it settled at and the currency; each is
-/// null when the call was not open, so nothing was settled.
+/// A call's `(status, settled)`, or `None` when no such call exists.
+pub(crate) fn call_state(
+    tx: &Transaction,
+    call_id: &str,
+) -> Result<Option<(String, bool)>, StoreError> {
+    Ok(tx
+        .query_row(
+            "SELECT status, settled FROM model_calls WHERE id = ?1",
+            params![call_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// An open call that never settled (a crash, a store error): marked `lost`
+/// and settled at its reservation in both currencies, `settled_at` stamped.
+/// The caller checked with [`call_state`] that the call is open; a settled
+/// or lost call is a `no change` there. `model_call.lost`'s arguments
+/// (review M8, AD-25): the amounts it settled at and the currency.
 pub(crate) fn mark_lost(
     tx: &Transaction,
     call_id: &str,
     now: &str,
 ) -> Result<Map<String, Value>, StoreError> {
-    let n = tx.execute(
+    tx.execute(
         "UPDATE model_calls SET status = 'lost', settled = 1, settled_at = ?2 WHERE id = ?1 AND settled = 0",
         params![call_id, now],
     )?;
-    let (mut usd, mut company, mut currency) = (None, None, None);
-    if n == 1 {
-        let t = terms(tx, call_id)?;
-        tx.execute(
-            "UPDATE ledger SET settled_micro_usd = ?2, settled_micro_company = ?3, state = 'settled' WHERE model_call_id = ?1",
-            params![call_id, t.reserved_usd, t.reserved_company],
-        )?;
-        (usd, company, currency) = (Some(t.reserved_usd), t.reserved_company, t.currency);
-    }
+    let t = terms(tx, call_id)?;
+    tx.execute(
+        "UPDATE ledger SET settled_micro_usd = ?2, settled_micro_company = ?3, state = 'settled' WHERE model_call_id = ?1",
+        params![call_id, t.reserved_usd, t.reserved_company],
+    )?;
     let mut args = Map::new();
-    args.insert("currency".into(), json!(currency));
-    args.insert("settled_micro_company".into(), json!(company));
-    args.insert("settled_micro_usd".into(), json!(usd));
+    args.insert("currency".into(), json!(t.currency));
+    args.insert("settled_micro_company".into(), json!(t.reserved_company));
+    args.insert("settled_micro_usd".into(), json!(t.reserved_usd));
     Ok(args)
 }
 

@@ -294,7 +294,7 @@ pub enum WriteCommand {
     },
     /// A `queued` step is `running`; stamps its `started_at` (kept if
     /// already set). Any other state is refused in words (AD-8); an unknown
-    /// id changes nothing, as in story 3.1 (story 3.18's). It starts the
+    /// id is refused in words with nothing written (story 3.18). It starts the
     /// attempt with no inputs and leaves its taint as it is; the engine
     /// starts an attempt with [`WriteCommand::StartAttempt`].
     StartStep {
@@ -410,7 +410,9 @@ pub enum WriteCommand {
     },
     /// A call that never settled (crash): marked lost, settled at the
     /// reservation in both currencies, `settled_at` stamped. Story 3.8:
-    /// `left` as for [`WriteCommand::SettleCall`].
+    /// `left` as for [`WriteCommand::SettleCall`]. Story 3.18: a call already
+    /// settled or lost is a safe repeat (outcome `no change`, nothing
+    /// written); an unknown call is refused in words.
     MarkLost {
         call_id: String,
         left: Option<Left>,
@@ -605,7 +607,9 @@ pub enum WriteCommand {
     CancelInterruptedRun {
         run_id: String,
     },
-    /// The run's final status; stamps its `finished_at`. Refused while a
+    /// The run's final status; stamps its `finished_at`. Story 3.18: the same
+    /// status again is `no change`; another status on a finished run, or an
+    /// unknown run, is refused in words. Refused while a
     /// step of the run waits for a person (story 3.3).
     FinishRun {
         run_id: String,
@@ -1256,6 +1260,10 @@ fn apply_resolve(conn: &mut Connection, actor: &Actor, r: &Resolve) -> Result<()
 /// ToolGate's refusal entry (story 3.6): its `taint` argument is a flag.
 const TOOLGATE_REFUSED: &str = "toolgate.refused";
 
+/// The outcome of a command that was a safe repeat and changed no row
+/// (story 3.18): its entry names only what was true.
+const OUTCOME_NO_CHANGE: &str = "no change";
+
 /// The one command executor (story 2.12, AD-6): checks the command, runs it
 /// and appends its audit entries in the caller's transaction. The project
 /// store's writer thread and the user store's guard ([`user::UserStore`])
@@ -1365,6 +1373,8 @@ pub(crate) fn execute(
     let mut config_entry = None;
     // The entries of the story 3.3 commands, built from what committed.
     let mut built: Option<Vec<Entry>> = None;
+    // Set by a command that was a safe repeat and changed no row (3.18).
+    let mut no_change = false;
     // The audit notes a committed or reconciled config intent carried
     // (story 2.1): written right after its own entry, in this transaction,
     // each with the intent's own Actor.
@@ -1400,16 +1410,18 @@ pub(crate) fn execute(
         }
         WriteCommand::StartStep { step_run_id } => {
             // A known step starts as a clean attempt with no inputs; an
-            // unknown id changes nothing and is audited as before (story
-            // 3.18 owns commands that change no row). Its entry is 3.1's.
+            // unknown id is refused with nothing written (story 3.18).
             let known: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM step_runs WHERE id = ?1)",
                 params![step_run_id],
                 |r| r.get(0),
             )?;
-            if known {
-                start_attempt(tx, step_run_id, &[], Taint::Clean, &[], None, &now)?;
+            if !known {
+                return Err(StoreError::Invalid(format!(
+                    "refused: there is no step run {step_run_id}; nothing was written"
+                )));
             }
+            start_attempt(tx, step_run_id, &[], Taint::Clean, &[], None, &now)?;
             built = Some(vec![(
                 "step.started".into(),
                 step_run_id.clone(),
@@ -1521,18 +1533,25 @@ pub(crate) fn execute(
             built = Some(vec![tries::left_words(tx, call_id, words)?]);
         }
         WriteCommand::MarkLost { call_id, left } => {
-            // Only an open call is marked lost; a settled call keeps its cost.
-            let mut why = serde_json::Map::new();
-            let open: bool = tx.query_row(
-                "SELECT EXISTS (SELECT 1 FROM model_calls WHERE id = ?1 AND settled = 0)",
-                params![call_id],
-                |r| r.get(0),
-            )?;
-            if open {
+            // Only an open call is marked lost; a settled or lost call is a
+            // safe repeat that keeps its cost, and an unknown one is refused.
+            let Some((was, settled)) = ledger::call_state(tx, call_id)? else {
+                return Err(StoreError::Invalid(format!(
+                    "refused: there is no model call {call_id}; nothing was written"
+                )));
+            };
+            let args = if settled {
+                no_change = true;
+                let mut a = serde_json::Map::new();
+                a.insert("was".into(), json!(was));
+                a
+            } else {
+                let mut why = serde_json::Map::new();
                 tries::set_left(tx, call_id, left.as_ref(), &mut why)?;
-            }
-            let mut args = ledger::mark_lost(tx, call_id, &now)?;
-            args.extend(why);
+                let mut a = ledger::mark_lost(tx, call_id, &now)?;
+                a.extend(why);
+                a
+            };
             built = Some(vec![(
                 "model_call.lost".into(),
                 call_id.clone(),
@@ -1825,7 +1844,34 @@ pub(crate) fn execute(
             built = Some(vec![tries::cancel_queued(tx, run_id, &now)?]);
         }
         WriteCommand::FinishRun { run_id, status } => {
-            finish_run(tx, run_id, status, &now)?;
+            let row: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT status, finished_at FROM runs WHERE id = ?1",
+                    params![run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match row {
+                None => {
+                    return Err(StoreError::Invalid(format!(
+                        "refused: there is no run {run_id}; nothing was written"
+                    )));
+                }
+                Some((was, Some(_))) if was == *status => {
+                    no_change = true;
+                    built = Some(vec![(
+                        "run.finished".into(),
+                        run_id.clone(),
+                        Some(json!({"status": status, "was": was})),
+                    )]);
+                }
+                Some((was, Some(_))) => {
+                    return Err(StoreError::Invalid(format!(
+                        "refused: run {run_id} finished `{was}` already, not `{status}`; nothing was written"
+                    )));
+                }
+                Some((_, None)) => finish_run(tx, run_id, status, &now)?,
+            }
         }
         WriteCommand::RecordResume { run_id, lost } => {
             built = Some(resume::record(tx, actor, run_id, lost, &now)?);
@@ -1846,6 +1892,16 @@ pub(crate) fn execute(
             kind,
             next_fire,
         } => {
+            let known: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM triggers WHERE id = ?1)",
+                params![trigger_id],
+                |r| r.get(0),
+            )?;
+            if !known {
+                return Err(StoreError::Invalid(format!(
+                    "refused: there is no trigger {trigger_id}; nothing was written"
+                )));
+            }
             tx.execute(
                 "INSERT INTO fires (trigger_id, scheduled_for, fired_at, kind) VALUES (?1, ?2, ?3, ?4)",
                 params![trigger_id, scheduled_for, now, kind],
@@ -1883,6 +1939,7 @@ pub(crate) fn execute(
     }
     let outcome = match cmd {
         WriteCommand::Audit { outcome, .. } => outcome.clone(),
+        _ if no_change => OUTCOME_NO_CHANGE.to_string(),
         _ => "ok".to_string(),
     };
     for (action, target, args) in &entries {
