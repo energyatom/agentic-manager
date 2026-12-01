@@ -718,55 +718,26 @@ impl Gate<'_> {
     /// `continue_run` would refuse is refused here, before anything is
     /// written).
     async fn plan_for(&self, run: &RunRow) -> Result<RunPlan, String> {
-        let history = am_store::StoreConfigHistory::new(&self.opened.store)
-            .map_err(|e| format!("{e}. {KEPT}"))?;
-        let snapshot = crate::serving::current_snapshot(
-            &self.ctx.places,
+        let planning = Planning {
+            places: &self.ctx.places,
+            providers: &self.ctx.providers,
+            clock: &self.ctx.clock,
+            limits: &self.ctx.limits,
+            raw_stream: &self.ctx.raw_stream,
+        };
+        let plan = pinned_plan(
+            &planning,
+            self.opened,
             self.root,
             self.project,
-            &history,
-            KEPT,
-        )?;
-        let enabled = snapshot.owner_children();
-        if !enabled.is_empty() {
-            return Err(format!(
-                "the project's config enables {}: a program that runs as you could type here. Decide the item in the app's Inbox instead. {KEPT}",
-                enabled.join("; ")
-            ));
-        }
-        let now = snapshot.hash().to_string();
-        if run.config_hash.as_deref() != Some(now.as_str()) {
-            return Err(format!(
-                "the project's config is not the snapshot run {} pinned: the run pinned {}, and the project's files now give {now}; a run goes on only on the config it started with (AD-16). {KEPT}; put the files back as they were when the run started, or reject the item (reject and dismiss still work)",
-                run.id,
-                run.config_hash.as_deref().unwrap_or("no snapshot")
-            ));
-        }
-        // Story 2.6: the same factory and plan as `agentic run`.
-        let accounts = PinnedAccounts::read(&self.ctx.places);
-        let wiring = RunWiring {
-            places: self.ctx.places.clone(),
-            root: self.root.to_path_buf(),
-            writer: self.opened.store.writer(),
-            raw_stream: crate::providers::raw_stream_for(
-                &self.ctx.raw_stream,
-                &self.opened.project_id,
-                &self.opened.layout,
-            ),
-        };
-        let providers = (self.ctx.providers)(&wiring).map_err(|e| format!("{e}. {KEPT}"))?;
-        let plan = plan_of(
-            &snapshot,
-            &accounts,
-            &self.ctx.places,
-            &run.workflow,
-            &providers,
-            self.ctx.clock.clone(),
-            self.ctx.limits.clone(),
-            KEPT,
+            run,
+            &Going {
+                kept: KEPT,
+                owner_child: "Decide the item in the app's Inbox instead",
+                way_out: "put the files back as they were when the run started, or reject the item (reject and dismiss still work)",
+            },
         )
-        .await?
-        .plan;
+        .await?;
         let reader = self.reader()?;
         // DR-092 (row 28): the run goes on only to the destinations it
         // journaled when it started; a run with no journal (made before
@@ -1152,9 +1123,91 @@ impl Gate<'_> {
     }
 }
 
+/// What a run that goes on is planned with (story 3.9: shared by `agentic
+/// gate` and `agentic resume`): the parts of the command's context.
+pub(crate) struct Planning<'a> {
+    pub(crate) places: &'a Places,
+    pub(crate) providers: &'a ProvidersFactory,
+    pub(crate) clock: &'a Arc<dyn Clock>,
+    pub(crate) limits: &'a Arc<am_engine::limits::ExecLimits>,
+    pub(crate) raw_stream: &'a Option<Arc<dyn am_domain::RawStreamSink>>,
+}
+
+/// A command's words around [`pinned_plan`]'s refusals: what it keeps,
+/// what to do about an enabled owner child and the way out of a changed
+/// config.
+pub(crate) struct Going<'a> {
+    pub(crate) kept: &'a str,
+    pub(crate) owner_child: &'a str,
+    pub(crate) way_out: &'a str,
+}
+
+/// Story 3.4's check 5, shared since story 3.9 (AD-15, AD-16): the plan of
+/// a run that goes on, from the snapshot the project gives now (read as the
+/// server's pin check reads it, [`crate::serving::current_snapshot`]),
+/// which must be the one the run pinned, with a provider for every step
+/// still to run (the same factory and plan as `agentic run`). No config
+/// that enables a child that runs as the owner.
+pub(crate) async fn pinned_plan(
+    planning: &Planning<'_>,
+    opened: &Opened,
+    root: &Path,
+    project: &Path,
+    run: &RunRow,
+    going: &Going<'_>,
+) -> Result<RunPlan, String> {
+    let kept = going.kept;
+    let history =
+        am_store::StoreConfigHistory::new(&opened.store).map_err(|e| format!("{e}. {kept}"))?;
+    let snapshot =
+        crate::serving::current_snapshot(planning.places, root, project, &history, kept)?;
+    let enabled = snapshot.owner_children();
+    if !enabled.is_empty() {
+        return Err(format!(
+            "the project's config enables {}: a program that runs as you could type here. {}. {kept}",
+            enabled.join("; "),
+            going.owner_child
+        ));
+    }
+    let now = snapshot.hash().to_string();
+    if run.config_hash.as_deref() != Some(now.as_str()) {
+        return Err(format!(
+            "the project's config is not the snapshot run {} pinned: the run pinned {}, and the project's files now give {now}; a run goes on only on the config it started with (AD-16). {kept}; {}",
+            run.id,
+            run.config_hash.as_deref().unwrap_or("no snapshot"),
+            going.way_out
+        ));
+    }
+    // Story 2.6: the same factory and plan as `agentic run`.
+    let accounts = PinnedAccounts::read(planning.places);
+    let wiring = RunWiring {
+        places: planning.places.clone(),
+        root: root.to_path_buf(),
+        writer: opened.store.writer(),
+        raw_stream: crate::providers::raw_stream_for(
+            planning.raw_stream,
+            &opened.project_id,
+            &opened.layout,
+        ),
+    };
+    let providers = (planning.providers)(&wiring).map_err(|e| format!("{e}. {kept}"))?;
+    Ok(plan_of(
+        &snapshot,
+        &accounts,
+        planning.places,
+        &run.workflow,
+        &providers,
+        planning.clock.clone(),
+        planning.limits.clone(),
+        kept,
+    )
+    .await?
+    .plan)
+}
+
 /// The first Account the continuation would call whose destination is not
 /// the one the run journaled (story 2.6, DR-092): moved, or not journaled.
-fn moved_destination(
+pub(crate) fn moved_destination(
     journaled: &[am_store::RunDestination],
     now: &[am_store::RunDestination],
 ) -> Option<String> {

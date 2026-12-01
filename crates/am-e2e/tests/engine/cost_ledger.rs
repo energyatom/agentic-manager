@@ -1037,6 +1037,7 @@ fn written_run(db: &std::path::Path, rate: Rate, usage: Usage) -> String {
             call_id: call,
             usage: Some(usage),
             left: None,
+            reply: None,
         },
     )
     .unwrap();

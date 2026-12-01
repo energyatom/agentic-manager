@@ -394,6 +394,22 @@ impl ToolGate {
         self.decide(actor, &scope, step, None, &call)
     }
 
+    /// Story 3.9 (AD-11): counts `tools` (each a use the journal holds for
+    /// the step run `step_run_id` of the run `run`) into this gate's
+    /// per-step limits, so a resumed attempt's earlier calls still count.
+    pub fn count_uses(&self, run: &str, step_run_id: &str, tools: &[String]) {
+        let mut counts = self.counts.lock().unwrap_or_else(|p| p.into_inner());
+        for tool in tools {
+            *counts
+                .entry(StepTool {
+                    run: run.to_string(),
+                    step: step_run_id.to_string(),
+                    tool: tool.clone(),
+                })
+                .or_insert(0) += 1;
+        }
+    }
+
     /// Admits one call made by `actor` (a seat inside the step run of
     /// `place`, whose step is `step`), as [`ToolGate::check`] decides it,
     /// except that uses count per step run: a new attempt of a step starts

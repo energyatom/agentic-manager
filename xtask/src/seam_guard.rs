@@ -40,6 +40,14 @@
 //! in `crates/am-engine/src/row_writer.rs` and `run.rs`; `admit` only in
 //! `toolgate.rs` and `run.rs`. A gate's `run` needs a `Permit`, which only
 //! `admit` makes.
+//!
+//! Story 3.9 (crash resume) adds the engine's test-only commit probe: the
+//! entry points `run_plan_probed` (in `crates/am-engine/src/run.rs`) and
+//! `resume_run_probed` (in `crates/am-engine/src/resume.rs`) are named only
+//! at their definitions, and their probe type `CommitProbe` only in those
+//! two files, so the binary never holds the probe. Both take a test runner,
+//! so `ToolRunner` may also stand in their signatures and in that of
+//! `run.rs`'s `tooling_for`, which builds the gate over it.
 
 use std::path::Path;
 
@@ -58,43 +66,77 @@ struct Seam {
     /// In a home, only its definition (the name right after `fn`) may
     /// name it; `None`: any place in a home may.
     definition: Option<&'static str>,
-    /// Outside the homes, one more file where the name may appear only in
-    /// a `use` and in the signature of the named `fn` (story 3.3, review
-    /// R7: am-engine's `run_plan_with_tools` takes the runner it hands to
-    /// the ToolGate it builds).
-    also: Option<(&'static str, &'static str)>,
+    /// Outside the homes, files where the name may appear only in a `use`
+    /// and in the signature of the named `fn` (story 3.3, review R7:
+    /// am-engine's `run_plan_with_tools` takes the runner it hands to the
+    /// ToolGate it builds; story 3.9 adds the probed entry points).
+    also: &'static [(&'static str, &'static str)],
     /// What a finding says.
     why: &'static str,
 }
 
-const SEAMS: [Seam; 8] = [
+const SEAMS: [Seam; 12] = [
     Seam {
         name: "with_seams",
         homes: &["crates/am-net/src/"],
         definition: Some("fn with_seams"),
-        also: None,
+        also: &[],
         why: "names NetEgress::with_seams, am-net's test-only constructor; shipped code builds the client with NetEgress::new (decision 7: test seams are constructor parameters, never switches)",
     },
     Seam {
         name: "router_with_fixture",
         homes: &["crates/am-server/src/fixture.rs"],
         definition: Some("fn router_with_fixture"),
-        also: None,
+        also: &[],
         why: "names am_server::router_with_fixture, the test-only router builder; shipped code serves am_server::router (story 3.2: the fixture route is a constructor parameter, never a feature, env var or flag)",
     },
     Seam {
         name: "FixtureRoute",
         homes: &["crates/am-server/src/fixture.rs"],
         definition: None,
-        also: None,
+        also: &[],
         why: "names am_server::FixtureRoute, the test-only UI-class route; shipped code serves am_server::router (story 3.2: the fixture route is a constructor parameter, never a feature, env var or flag)",
     },
     Seam {
         name: "run_plan_with_tools",
         homes: &["crates/am-engine/src/run.rs"],
         definition: Some("fn run_plan_with_tools"),
-        also: None,
+        also: &[],
         why: "names am_engine::run::run_plan_with_tools, the engine's test-only tool seam; shipped code runs a plan with run_plan and hands the engine no tool (story 3.3, owner condition 2: the tool runner is a constructor parameter only tests pass)",
+    },
+    Seam {
+        name: "run_plan_probed",
+        homes: &["crates/am-engine/src/run.rs"],
+        definition: Some("fn run_plan_probed"),
+        also: &[],
+        why: "names am_engine::run::run_plan_probed, the engine's test-only commit-probe seam; shipped code runs a plan with run_plan (story 3.9: the probe is a constructor parameter only tests pass)",
+    },
+    Seam {
+        name: "resume_run_probed",
+        homes: &["crates/am-engine/src/resume.rs"],
+        definition: Some("fn resume_run_probed"),
+        also: &[],
+        why: "names am_engine::resume::resume_run_probed, the engine's test-only resume seam; shipped code resumes a run with resume_run (story 3.9: the probe and the runner are parameters only tests pass)",
+    },
+    Seam {
+        name: "resume_run",
+        homes: &[
+            "crates/am-engine/src/resume.rs",
+            "crates/am-app/src/resume.rs",
+        ],
+        definition: None,
+        also: &[],
+        why: "names am_engine::resume::resume_run outside the engine's resume and `agentic resume` (crates/am-app/src/resume.rs); resume may spend again, so only a person's `agentic resume` starts one (story 3.9, review round 2, R2; owner Q3)",
+    },
+    Seam {
+        name: "CommitProbe",
+        homes: &[
+            "crates/am-engine/src/run.rs",
+            "crates/am-engine/src/resume.rs",
+        ],
+        definition: None,
+        also: &[],
+        why: "names am_engine::run::CommitProbe, the test-only probe of each journal commit, outside the engine's driver and resume; shipped code passes none (story 3.9)",
     },
     Seam {
         name: "ToolRunner",
@@ -104,7 +146,12 @@ const SEAMS: [Seam; 8] = [
             "crates/am-testkit/src/",
         ],
         definition: None,
-        also: Some(("crates/am-engine/src/run.rs", "run_plan_with_tools")),
+        also: &[
+            ("crates/am-engine/src/run.rs", "run_plan_with_tools"),
+            ("crates/am-engine/src/run.rs", "run_plan_probed"),
+            ("crates/am-engine/src/run.rs", "tooling_for"),
+            ("crates/am-engine/src/resume.rs", "resume_run_probed"),
+        ],
         why: "names am_domain::ToolRunner outside am-domain (its definition), ToolGate (crates/am-engine/src/toolgate.rs, its only caller), run_plan_with_tools' signature and am-testkit (its one runner, FixtureTool, a dev-dependency); the binary has no tool (story 3.3, owner condition 2, AD-11)",
     },
     Seam {
@@ -114,7 +161,7 @@ const SEAMS: [Seam; 8] = [
             "crates/am-engine/src/run.rs",
         ],
         definition: None,
-        also: None,
+        also: &[],
         why: "names ToolGate outside its definition and the engine's driver (crates/am-engine/src/run.rs), the one place a gate is built and given a step's facts and a call's place; other shipped code could forge them (story 3.6, review round 1, R3; AD-11)",
     },
     Seam {
@@ -124,7 +171,7 @@ const SEAMS: [Seam; 8] = [
             "crates/am-engine/src/run.rs",
         ],
         definition: None,
-        also: None,
+        also: &[],
         why: "names StoreRowWriter outside its definition and the engine's driver (crates/am-engine/src/run.rs), which alone hands it to ToolGate, its only caller (story 3.6, review round 1, R3; AD-21)",
     },
     Seam {
@@ -134,7 +181,7 @@ const SEAMS: [Seam; 8] = [
             "crates/am-engine/src/run.rs",
         ],
         definition: None,
-        also: None,
+        also: &[],
         why: "names admit, ToolGate's admission of a call, outside ToolGate and the engine's driver (crates/am-engine/src/run.rs), which alone admits a call with its step's facts and its journaled place (story 3.6, review round 1, R3; AD-11)",
     },
 ];
@@ -303,10 +350,12 @@ pub fn run(root: &Path) -> Result<String, Failure> {
             ));
         }
         for seam in &SEAMS {
-            let also = seam
+            let also: Vec<(usize, usize)> = seam
                 .also
+                .iter()
                 .filter(|(file, _)| *file == source.name)
-                .map(|(_, function)| also_ranges(&toks, function));
+                .flat_map(|(_, function)| also_ranges(&toks, function))
+                .collect();
             for (k, t) in toks.iter().enumerate() {
                 if t.text != seam.name {
                     continue;
@@ -317,9 +366,7 @@ pub fn run(root: &Path) -> Result<String, Failure> {
                         continue;
                     }
                 }
-                let allowed = also
-                    .as_ref()
-                    .is_some_and(|ranges| ranges.iter().any(|(a, b)| (*a..=*b).contains(&k)));
+                let allowed = also.iter().any(|(a, b)| (*a..=*b).contains(&k));
                 if !allowed {
                     findings.push(format!("{}:{}: {}", source.name, t.line, seam.why));
                 }
@@ -328,7 +375,7 @@ pub fn run(root: &Path) -> Result<String, Failure> {
     }
     if findings.is_empty() {
         Ok(format!(
-            "{scanned} files clean: only tests and their definitions name NetEgress::with_seams, router_with_fixture, FixtureRoute and run_plan_with_tools; ToolRunner only in am-domain, ToolGate, run_plan_with_tools' signature and am-testkit; ToolGate, StoreRowWriter and admit only in their definitions and the engine's driver; no #[path], include! or macro_rules!; no symlink, unreadable file or manifest target outside the scanned source under crates/"
+            "{scanned} files clean: only tests and their definitions name NetEgress::with_seams, router_with_fixture, FixtureRoute, run_plan_with_tools, run_plan_probed and resume_run_probed; CommitProbe only in the engine's driver and resume; ToolRunner only in am-domain, ToolGate, the engine's test-only entry points' signatures and am-testkit; ToolGate, StoreRowWriter and admit only in their definitions and the engine's driver; no #[path], include! or macro_rules!; no symlink, unreadable file or manifest target outside the scanned source under crates/"
         ))
     } else {
         Err(Failure::Findings(findings))

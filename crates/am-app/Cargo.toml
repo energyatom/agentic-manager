@@ -59,3 +59,7 @@ tempfile.workspace = true
 # Story 1.8's serve test seeds config intents by their sha256.
 sha2.workspace = true
 hex.workspace = true
+# Story 3.9: AC9's raw moves of a resumed attempt back to `queued` on the
+# project's state.db, refused by migration 0010's triggers
+# (tests/resume_cli.rs); a workspace crate already in the Stack.
+rusqlite.workspace = true

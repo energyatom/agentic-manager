@@ -802,6 +802,7 @@ impl LlmProvider for SettlesItsOwnCall {
                     call_id: open.id,
                     usage: None,
                     left: None,
+                    reply: None,
                 },
             )
             .unwrap();

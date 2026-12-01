@@ -302,6 +302,27 @@ path = "tests/engine/engine_result_journal.rs"
 name = "taint_rows_no_read_path"
 path = "tests/trust/taint_rows_no_read_path.rs"
 
+# Story 3.9: crash resume after kill -9 (AD-8, AD-9, AD-10, AD-16; owner
+# answers 2026-12-01). Kills in a child process re-executed from the test
+# binary and in process, resumed with `am_engine::resume`; the shared rig is
+# tests/engine/support/resume.rs (a folder, so not a target).
+[[test]]
+name = "resume_kill_transitions"
+path = "tests/engine/resume_kill_transitions.rs"
+
+[[test]]
+name = "resume_attempt"
+path = "tests/engine/resume_attempt.rs"
+
+[[test]]
+name = "taint_resume_inputs"
+path = "tests/trust/taint_resume_inputs.rs"
+
+# Story 3.9, review round 2 (manager's triage, 2026-12-01).
+[[test]]
+name = "resume_review_round2"
+path = "tests/engine/resume_review_round2.rs"
+
 # Story 3.24 (owner quality plan part 1; AD-33's golden e2e, the Structural
 # Seed's tests/golden/): the sample validated, the real flow's refusal
 # pinned and its cut-down copy run on FakeLlm, on every PR. `just

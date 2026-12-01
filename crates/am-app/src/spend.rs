@@ -185,6 +185,35 @@ pub(crate) fn run_suffix<'a>(rows: impl Iterator<Item = &'a SpendRow>) -> String
     format!("  {} · {}", sum.money(), sum.tokens())
 }
 
+/// Story 3.9 (EXPERIENCE.md's "Run resumed after crash"; currency-neutral,
+/// owner 2026-11-25): a resume's record in one line, `Resumed after restart
+/// · lost 1 in-flight call (EUR 0.4)` or `Resumed after restart · nothing
+/// lost`; the amount is the company currency's (USD when the record has
+/// no currency), as `agentic status` writes spend.
+pub(crate) fn resume_line(record: &am_store::ResumeRow) -> String {
+    let n = record.lost.len();
+    if n == 0 {
+        return "Resumed after restart · nothing lost".into();
+    }
+    // Review round 2, R11: never 0 in the company currency for a paid loss
+    // (a ledger row with no company amount): USD words then.
+    let money = if record.currency.is_empty() || (record.lost_company == 0 && record.lost_usd > 0) {
+        format!("{USD} {}", amount(i128::from(record.lost_usd)))
+    } else {
+        format!(
+            "{} {}",
+            record.currency,
+            amount(i128::from(record.lost_company))
+        )
+    };
+    let calls = if n == 1 {
+        "1 in-flight call".to_string()
+    } else {
+        format!("{n} in-flight calls")
+    };
+    format!("Resumed after restart · lost {calls} ({money})")
+}
+
 /// An attempt's spend after its line: its settled amounts and tokens, its
 /// call count, the calls not settled yet and `local`; empty with no call.
 pub(crate) fn attempt_suffix<'a>(rows: impl Iterator<Item = &'a SpendRow>) -> String {

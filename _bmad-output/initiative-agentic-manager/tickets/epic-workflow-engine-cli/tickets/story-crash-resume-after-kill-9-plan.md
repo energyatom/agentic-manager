@@ -3,14 +3,14 @@ title: 'Crash resume after kill -9'
 type: feature
 ticket: 9
 created: '2026-12-01'
-status: ready-for-dev
+status: built
 baseline_revision: '689c1e962273cd13a8d762ecc667604a8f26f158'
 route: full
 route_source: auto
 risk: high
-review: ''
+review: thorough
 review_source: ''
-lenses_ran: []
+lenses_ran: [correctness, adversarial-money-security]
 review_loop_iteration: 0
 followup_review_recommended: false
 context:
@@ -261,9 +261,180 @@ Line numbers are on `3791ed3`.
 
 ## Implementation Notes
 
+### Red run (tester, 2026-12-01)
+
+Tests written from the ACs, the matrix and the owner's Q5 conditions, before any `src/` change (no file under a `src/` folder was created or changed):
+
+- `crates/am-store/tests/resume.rs` (944 lines): replies and results journaled once with their taint, the 1 MiB entry limit (refused in words, never truncated), the record's amounts from the ledger, append-only, `a_second_mark_lost_changes_nothing`, `CancelInterruptedRun`, `interrupted_runs`, version 15 → 16.
+- `crates/am-e2e/tests/engine/support/resume.rs` (605, rig: `Brain`, in-process kills by a panicking commit probe or an abort in a hanging call).
+- `crates/am-e2e/tests/engine/resume_attempt.rs` (938): matrix rows 1–19, 28, 29, AC3, AC6, prompt mismatch, over-size tool turn.
+- `crates/am-e2e/tests/engine/resume_kill_transitions.rs` (490): AC1 over every commit N, AC9 twin, AC10, AC13, row 21 (child process, SIGKILL).
+- `crates/am-e2e/tests/trust/taint_resume_inputs.rs` (262): rows 27, 36, 37 (AC12), Q5 (a) thinking and (b) taint at rest.
+- `crates/am-app/tests/resume_cli.rs` (1,035): AC2, AC4, AC5, AC7, AC8, AC9, AC10, AC11, AC13, rows 19, 20, 23, 24, 26.
+- `crates/am-e2e/tests/golden/golden_so_far.rs` (+193): the resumed variant.
+- Rewritten older tests: `reply: None` / `result: None` on every `SettleCall` / `FinishToolCall` literal (am-store ledger, call_tries, audit, prompt_journal, rows; am-engine run; am-e2e cost_ledger; am-app status_spend); `call_tries` no longer pins version 15; `handoff_gate_resolve::continue_refuses_a_step_left_running` and `gate_cli::status_shows_each_items_decision_and_who` expect `agentic resume` words.
+- Also: `fixtures/projects/resume/` (`two-step`, validates with 0 errors); `[[test]]` entries in am-e2e's Cargo.toml; `rusqlite` as an am-app dev-dependency (AC9's raw updates).
+
+Tester decisions (standing rules: field names, test structure, limits within the ADs): `am_store::JOURNAL_ENTRY_LIMIT = 1_048_576` bytes per reply or result, over it refused in words naming the limit (the documents' 1 MiB); `agentic resume` takes `RunContext`; `CommitProbe = Arc<dyn Fn(u64) + Send + Sync>` called in the driver's task after every journal commit, row writes included; `Resumed { outcome, resume_id, lost }`; testkit `crash::{CrashChild, HoldAfterCommit, hold_here}` and `ScriptedTurn::hang_after(n, marker)`. Each API is pinned in its file's header.
+
+Commands and output (CARGO_TARGET_DIR shared):
+
+```text
+$ cargo nextest run -p am-store --test resume --test ledger --test call_tries --test audit --test prompt_journal --test rows
+error[E0432]: unresolved imports `am_store::JOURNAL_ENTRY_LIMIT`, `am_store::TurnReply`, `am_store::UntrustedText`
+error[E0559]: variant `WriteCommand::SettleCall` has no field named `reply`
+error[E0599]: no variant named `RecordResume` found for enum `WriteCommand`
+error[E0599]: no variant named `CancelInterruptedRun` found for enum `WriteCommand`
+error[E0599]: no method named `turn_replies` / `resumes` / `interrupted_runs` found for struct `Reader`
+error[E0559]: variant `WriteCommand::FinishToolCall` has no field named `result`
+error[E0609]: no field `result_text` / `result_taint` on type `ToolCallRow`
+error: could not compile `am-store` (test "resume") due to 48 previous errors
+error: could not compile `am-store` (test "ledger" | "call_tries" | "audit" | "prompt_journal" | "rows")  -- exit 101
+
+$ cargo nextest run -p am-e2e --test resume_kill_transitions --test resume_attempt --test taint_resume_inputs --test golden_so_far
+error[E0432]: unresolved import `am_engine::resume`
+error[E0432]: unresolved import `am_engine::run::CommitProbe`
+error[E0425]: cannot find function `run_plan_probed` in module `am_engine::run`
+error[E0432]: unresolved import `am_testkit::crash`
+error[E0425]: cannot find function `resume` in module `am_app::cli`
+error[E0425]: cannot find value `JOURNAL_ENTRY_LIMIT` in crate `am_store`
+error: could not compile `am-e2e` (test "resume_attempt" | "resume_kill_transitions" | "taint_resume_inputs" | "golden_so_far")  -- exit 101
+
+$ cargo nextest run -p am-app --test resume_cli --test status_spend
+error[E0425]: cannot find function `resume` in module `am_app::cli`
+error[E0599]: no method named `hang_after` found for struct `ScriptedTurn`
+error[E0432]: unresolved import `am_testkit::crash`
+error: could not compile `am-app` (test "resume_cli") due to 10 previous errors; (test "status_spend") due to 1  -- exit 101
+
+$ cargo nextest run -p am-engine --test run
+error[E0559]: variant `WriteCommand::SettleCall` has no field named `reply`  -- exit 101
+
+$ cargo nextest run -p am-app --test gate_cli status_shows_each_items_decision_and_who
+FAIL am-app::gate_cli status_shows_each_items_decision_and_who
+panicked at crates/am-app/tests/gate_cli.rs:1629:5 (no "interrupted … agentic resume … agentic stop" line)  -- exit 100
+
+$ cargo nextest run -p am-e2e --test handoff_gate_resolve continue_refuses_a_step_left_running
+FAIL am-e2e::handoff_gate_resolve continue_refuses_a_step_left_running
+panicked at crates/am-e2e/tests/engine/handoff_gate_resolve.rs:686:13: names `agentic resume`: step `draft` attempt 1 of run … was left running, and going on from there (resume) arrives with story 3.9; nothing was changed  -- exit 100
+```
+
+Not done by the tester: `fixtures/projects/resume/` is not yet in the justfile's validate list.
+
+### Build (coder, 2026-12-01)
+
+What was built, by crate:
+
+- **am-store:** migration `0016_resume.sql` (`turn_replies`, `run_resumes`, `resume_lost_calls`, each append-only; `tool_calls.result_text` and `result_taint`, set once with the finish, untrusted and tainted only); `src/resume.rs` (`JOURNAL_ENTRY_LIMIT`, `TurnReply`, `UntrustedText`, `TurnReplyRow`, `ResumeRow`; `RecordResume` as `System(resume)` only; `CancelInterruptedRun` as a person only; `Reader::interrupted_runs`, `turn_replies`, `resumes`, `last_write_of`). `SettleCall.reply` and `FinishToolCall.result` refuse, in words naming 1 MiB (1048576 bytes), an entry over the limit, and refuse a clean reply on a tainted attempt or a clean result. `mark_lost` is unchanged.
+- **am-engine:** `src/resume.rs` (`resume_run`, `resume_run_probed`, `Resumed`; the checks, the closing writes as `System(resume)`, the DR-147 apply, then the same drive; `resume_step` rebuilds the running attempt: prompt re-assembled at `started_at` and compared part by part, slot, kind, label, taint, text and bytes; conversation from replies and results; carry raised by their taints; the in-flight turn re-issued as a `retry` on its sticky link with the lost try counting no try; the wall clock left from `last_write_of`). `src/run.rs`: `CommitProbe`, `run_plan_probed`, one `tooling_for` for every entry point, `run_step` split into its start and `turns`, `try_chain` starting from a resumed kind and try count, the tool turn's reply journaled with its settlement (a reply over the limit fails the step in words, its tools not run), an untrusted result journaled with its finish (over the limit: the call and step fail in words), `redo_write` for an issued `table_write` at its own place, one `Reader` per run (DR-125), `ready_to_go_on`'s words name `agentic resume` and `agentic stop`. `toolgate.rs`: `count_uses`, so a resumed attempt's journaled uses still count against a tool's per-step limit.
+- **am-app:** `src/resume.rs` (`agentic resume`, interactive only); `cli::resume` wraps it in the redaction layer; `gate.rs`'s check 5 is the shared `pinned_plan` (gate's words unchanged); `run.rs`: `status` prints each record and "interrupted — `agentic resume` goes on, `agentic stop` cancels" (only while no process holds the project's lock), `stop` cancels interrupted runs (Q6), `run` names an interrupted run it queues behind; `main.rs` wires `resume`.
+- **am-server:** the `not_continuable` fix words and two comments name `agentic resume`.
+- **am-testkit:** `crash::{CrashChild, HoldAfterCommit, hold_here}`, `ScriptedTurn::hang_after`.
+- **xtask:** seam-guard names `run_plan_probed`, `resume_run_probed` and `CommitProbe` as test-only, and lets `ToolRunner` stand in the signatures of the test-only entry points and `tooling_for`.
+- **justfile:** `fixtures/projects/resume/` added to the `validate` list.
+- **Register:** DR-108, DR-124, DR-125, DR-136, DR-147, DR-159 and DR-238 closed; DR-126 retargeted to 3.14, DR-129 to 3.12.
+
+Decisions within the plan (standing rules):
+
+- The commit probe counts every write command of the drive and each `table_write` whose row committed (counted in the driver right after the gate answers, not inside `StoreRowWriter`, whose only public items stay the struct and `new`, check-deps R2). The resume's own writes are counted too.
+- The rusqlite dev-dependency of am-app is kept: `cargo xtask check-deps` passes, and the connection is used only to show the 0010 triggers refuse a raw move back to `queued` (AC9), as am-store's own tests do.
+- Scope trims (each fails the step in words, with no call and nothing spent): an attempt whose schema repair call was under way, or whose final message waited for its repair; an attempt whose tool result was a file part (never journaled as text); a running gate with no decision; an attempt whose model chain had ended before the kill.
+- A record names every call of the run that is `lost` and named by no record yet (the calls this resume marks, and any an earlier resume marked before a kill stopped it short of its record), so each lost call is named once.
+- A row a step read at its start (`row_inputs`) is read again at resume; a row that changed since makes the prompt check fail the step in words.
+
+Test edits (none weakens, skips or deletes a test):
+
+- `crates/am-store/tests/resume.rs::version_15_migrates_to_16`: the raw version-15 `INSERT INTO tool_calls` lacked `created_at` (NOT NULL since 0007); added `'2026-11-30T10:00:02.000Z'` (a data slip in a never-run body).
+- `crates/am-store/tests/call_tries.rs`: `assert!(SCHEMA_VERSION >= 15)` became `const { assert!(SCHEMA_VERSION >= 15) }` (clippy `assertions_on_constants`).
+- `crates/am-e2e/tests/golden/golden_so_far.rs`: `let argv = vec![…]` became an array (clippy `useless_vec`).
+- `crates/am-e2e/tests/golden/support/mod.rs::render_journal`: renders each resume record under its run line (`resume of run …: Resumed after restart, …`), which the golden variant asserts ("the record is rendered"); a clean run has none, so `fixtures/golden/so-far/snapshot.txt` is unchanged.
+
+- The fixture workflow `two-step` is now `relay` (`fixtures/projects/resume/workflows/relay.yaml`), and the words in `resume_cli.rs`, `resume_kill_transitions.rs` and `support/resume.rs` follow: `cargo xtask denylist` takes every hyphenated fixture file stem as department vocabulary (AD-23) and `two-step` also stands in existing shipped prose, so it failed `just check`. A one-word id is not collected. The plan's text keeps the old name.
+- `xtask/tests/seam_guard.rs::am_engine_names_tool_runner_only_in_toolgate` (story 3.3's test of the old rule) now also lets `ToolRunner` stand in the signatures of `run_plan_probed`, `tooling_for` and `resume_run_probed`, the probe entry points the Code Map adds to the test-only names; it still refuses it anywhere else in am-engine.
+
+- Test correction (manager decision, 2026-12-01; AD-9 as built in 3.8): `support/resume.rs::assert_ledger_reconciles` priced every try that is not lost at the served usage; a try that reports no usage (row 17's 503s) settles at its reservation. The helper now expects a lost try or a try with no usage at its reservation and a served try at its usage, and keeps its property: every row settled once, none left reserved, the totals the sum of each try's one settlement.
+
+### Review triage, round 2 (manager, 2026-12-01)
+
+Two Opus reviews; each item is a round-2 fix, with one failing test first:
+
+- **R1** Q2's "re-send the lost call once" holds per turn: a second lost try of the same turn (another kill) is not re-sent; the step fails in words. The live time a call ran before the kill (reservation to kill) counts against the wall clock; only the dead time is excluded.
+- **R2** Resume is tied to a person below the CLI: `am_engine::resume::resume_run` (and `resume_run_probed`) take an `Actor` and refuse any but `Actor::Human`; the record and the re-send's audit name the person; the seam guard fences the non-probed `resume_run` (shipped caller: `crates/am-app/src/resume.rs` only).
+- **R3** An `issued` `table_write` left for its redo is closed `failed` when the resumed step fails before the redo (gate, inputs refused, rebuild refusal, prompt mismatch, chain ended); no finished run keeps an issued tool call.
+- **R4** Q4 across two resumes: a second resume does not count the first resume's down-time.
+- **R5** A step that reads row R (`row_inputs`) and updates R with `table_write` resumes: its inputs are rebuilt from the journaled after-image (`step_inputs.from_row`), not the live row, also when another run changed R while this one was dead; their taint is kept.
+- **R6** A rebuilt untrusted tool result keeps the label (and content kind) it had the first time (journaled).
+- **R7** The record and "lost N in-flight calls" name only calls lost to the restart (marked by the resume), not calls an earlier store-error cleanup marked lost.
+- **R8** Test fixes: `resume_cli::a_lost_call_is_settled_once_and_its_resend_reserved_anew` compares served tries with their usage terms; `assert_ledger_reconciles` no longer accepts a served try with dropped usage at its reservation; `guard_refuses_every_move_back_to_queued_after_resume` reads the status trail and asserts the only moves; an engine test exercises Q4's arithmetic with an advancing clock (R4's).
+- **R9** Where a resume goes on (retry, fallback, chain ended) comes from the structured columns (`try_kind`, `left_reason`), never from words in `left_words`; a kill between a switch's `SettleCall` and its `model.fallback_used` audit leaves exactly one entry after resume.
+- **R10** `redo_write` respects the attempt's wall clock: an attempt past its cap commits no redone row.
+- **R11** The resume line never shows 0 in the company currency while the USD amount is above zero (USD words instead).
+
+### Red run of review round 2 (tester, 2026-12-01)
+
+No file under a `src/` folder was changed. Tests:
+
+- New target `crates/am-e2e/tests/engine/resume_review_round2.rs` (`[[test]] resume_review_round2` in am-e2e's Cargo.toml): R1 `a_second_lost_try_of_the_same_turn_is_not_sent_again`, `the_live_time_of_a_call_before_the_kill_counts_against_the_wall_clock`; R2 `resume_is_refused_to_anyone_but_a_person`, `the_record_and_the_resend_name_the_person`; R3 `an_issued_table_write_is_closed_failed_when_the_resumed_step_fails_first`; R4 (and R8's clock) `a_second_resume_does_not_count_the_first_resumes_down_time`; R5 `rows_read_at_start_are_rebuilt_from_the_journaled_after_image`; R6 `a_rebuilt_tool_result_keeps_its_label_and_kind`; R7 `the_record_names_only_calls_lost_to_the_restart`; R9 `where_a_resume_goes_on_comes_from_the_columns_not_the_words`, `a_switch_killed_before_or_after_its_audit_has_one_fallback_entry`; R10 `a_redone_write_past_the_wall_clock_commits_no_row`; R11 `the_resume_line_never_shows_a_zero_company_amount_for_a_paid_loss` (at `agentic status`).
+- R1 with real kills: `resume_kill_transitions.rs::killed_twice_loses_two_calls_and_records_two_resumes` is now `killed_twice_in_one_turn_fails_the_step_in_words` (two SIGKILLs in turn 2: the last resume sends nothing, the run fails in words); `resume_cli.rs::a_lost_call_is_settled_once_and_its_resend_reserved_anew` now expects `run <id> failed` and exit 1 (R1) and prices each served try from its ledger terms and its own usage (R8).
+- R2 seam guard: `xtask/tests/seam_guard.rs::shipped_code_resuming_a_run_outside_agentic_resume_fails`.
+- R8: `support/resume.rs::assert_ledger_reconciles` (a served try must keep its usage); `resume_cli.rs::guard_refuses_every_move_back_to_queued_after_resume` (status trail `[running, succeeded]`).
+- Rig: `support/resume.rs` gains `Brain::retry_after`, `kill_in_call_lingering`, `kill_resume_in_call`; its `resume`/`resume_with` and the kill child pass `owner()` to the R2 signature.
+- The wall-clock tests use real time, scaled (as row 16): the store stamps the journal with the system clock, so a `FakeClock` cannot move it. R11's record is written as raw rows (a lost call with a USD amount and no company amount, as a pre-0013 ledger row sums), since today's reservations always carry a company amount.
+
+Commands and output (CARGO_TARGET_DIR shared). First on the current signature (before the R2 switch), then with it:
+
+```text
+$ cargo nextest run -p am-e2e --test resume_review_round2 --no-fail-fast      (before the R2 signature)
+FAIL a_second_lost_try_of_the_same_turn_is_not_sent_again: left "succeeded", right "failed" (RunOutcome … status "succeeded")
+FAIL the_live_time_of_a_call_before_the_kill_counts_against_the_wall_clock: about 1.5 s were left (3 s cap, 1.5 s live before the kill): 3.025671875s
+FAIL an_issued_table_write_is_closed_failed_when_the_resumed_step_fails_first: closed, never left issued; left "issued", right "failed"
+FAIL a_second_resume_does_not_count_the_first_resumes_down_time: about 2 s were left (3 s cap, about 1 s used over two lives): 15.48775ms
+FAIL rows_read_at_start_are_rebuilt_from_the_journaled_after_image: moved false: status "failed", reason "… its prompt's part 3 (`row:entries/…@1`), assembled again from the pinned config at its start, is not the part the journal holds …"
+FAIL a_rebuilt_tool_result_keeps_its_label_and_kind: the label it had the first time; left "tool:labelled_read", right "web:labelled.example/page"
+FAIL the_record_names_only_calls_lost_to_the_restart: nothing lost to the restart: ["01a230cc-…"]
+FAIL where_a_resume_goes_on_comes_from_the_columns_not_the_words: link 0 is not tried again; left 2, right 0
+FAIL a_switch_killed_before_or_after_its_audit_has_one_fallback_entry: after audit false: one entry per switch: []; left 0, right 1
+FAIL a_redone_write_past_the_wall_clock_commits_no_row: no row past the cap
+FAIL the_resume_line_never_shows_a_zero_company_amount_for_a_paid_loss: never 0 in the company currency: Resumed after restart · lost 1 in-flight call (EUR 0)
+Summary: 11 tests run: 0 passed, 11 failed
+
+$ cargo nextest run -p am-e2e --test resume_review_round2 --test resume_kill_transitions --test resume_attempt --test taint_resume_inputs --no-fail-fast      (with the R2 signature)
+error[E0061]: this function takes 4 arguments but 5 arguments were supplied   (resume_run, 5 sites)
+error[E0061]: this function takes 6 arguments but 7 arguments were supplied   (resume_run_probed, 5 sites)
+error: could not compile `am-e2e` (test "resume_review_round2" | "resume_kill_transitions" | "resume_attempt" | "taint_resume_inputs")  -- exit 101
+
+$ cargo nextest run -p am-e2e --test resume_kill_transitions killed_twice ledger_totals no_reservation      (before the R2 signature)
+FAIL killed_twice_in_one_turn_fails_the_step_in_words: left "succeeded", right "failed"
+PASS ledger_totals_equal_the_call_list_after_every_kill, no_reservation_is_left_open_after_resume   (R8's stricter helper holds today)
+
+$ cargo nextest run -p am-app --test resume_cli guard_refuses a_lost_call_is_settled
+FAIL a_lost_call_is_settled_once_and_its_resend_reserved_anew: panicked at resume_cli.rs:516 (exit code) left 0, right 1
+PASS guard_refuses_every_move_back_to_queued_after_resume   (R8: a test fix; the trail is [running, succeeded] today)
+
+$ cargo nextest run -p xtask --test seam_guard shipped_code_resuming
+FAIL shipped_code_resuming_a_run_outside_agentic_resume_fails: the server: must fail:   (no finding today)
+```
+
+### Review round 2 fixes (coder, 2026-12-01)
+
+- R1: a turn whose tries were lost to a restart more than once is not sent again; the step fails with a Failure item (`Cap::Resume`). **Not done: the live time of a call before the kill.** The journal holds no time after the call's reservation, so the kill's time is unknown; counting it needs a liveness write during every call (for example a heartbeat stamp every few hundred milliseconds). That is a new journal write on the hot path, with an AD-24/25 audit question, and it changes owner Q4's "to its last journal write". Manager triage, round 2 (2026-12-01): R1 live time rejected. With one re-send per turn, the uncounted live time is at most one per-call limit (180 s) per kill, and counting it needs a liveness write per call that would change owner Q4. The test `the_live_time_of_a_call_before_the_kill_counts_against_the_wall_clock` was removed by that decision; DR-242 (target 4.2) carries it.
+- R2: `resume_run` and `resume_run_probed` take `by: Actor` and refuse any actor but `Actor::Human`, with nothing written. The resume first writes `run.resume_asked` as the person. `RecordResume` copies that actor into its `run.resumed` entry (`by`), so its pinned fields are unchanged. The first try of a resumed turn is reserved in the person's name. seam-guard fences `resume_run` to the engine's resume and `crates/am-app/src/resume.rs`.
+- R3: every early failure of a resumed attempt (`Run::resume_failed`) closes an issued tool call `failed` before the Failure item.
+- R4: each earlier resume's down-time is subtracted. That is the time from the attempt's last write before that resume's `run.resume_asked` to the ask itself (`Reader::resume_asks`, `write_times_of`).
+- R5: `row_snapshot` takes `at: Option<i64>`. A resumed attempt's `read_rows` reads the after-image its journaled `row` input names. This is still the one read path.
+- R6: `UntrustedText.label` is journaled as the result label (`COALESCE` over `tool:<tool>`), and the rebuild uses it.
+- R7: the record names only the calls this resume marks lost.
+- R9: the decision comes from the columns. A lost try, or a transient left try with no run-log line, is retried on its link; any other left try switches to the next link (or the step fails). A switch writes its `model.fallback_used` entry on resume only when none was written since the try settled (`Reader::fallbacks_since`). Residual: a kill in the one window between a retry's `LeftWords` and its reservation resumes as a switch.
+- R10: `redo_write` checks the deadline first. Past it, the call is closed `failed`, no row is written, and the step hits its wall clock.
+- R11: the record line uses USD words when the company amount is 0 and the USD amount is not.
+- Test edits for the API changes: `label: None` in three `UntrustedText` literals (`am-store/tests/resume.rs`); `row_snapshot(.., None)` in six calls (`am-store/tests/row_inputs.rs`); `read_rows(.., None)` in four unit tests (`am-engine/src/row_inputs.rs`); in `support/resume.rs`, two identical `if` branches merged into one (clippy `if_same_then_else`, same logic).
+
 ## Plan Change Log
 
 ## Review Triage Log
+
+### 2026-12-01 — Review pass (correctness and adversarial money/security, Opus)
+- verdicts: 16 findings (7 correctness, 9 money/security; several shared) — no blocker. Fixed in round 2, tests first (R1–R11 in Implementation Notes): one re-send per turn (R1); resume takes `Actor::Human` and records the person, seam-guarded (R2); an issued `table_write` closed `failed` on every early failure (R3); down-time across two resumes (R4); row inputs rebuilt from the journaled after-image (R5); a tool result's label kept (R6); the record names only calls the resume lost (R7); test fixes (R8); routing from columns, one `fallback.used` audit (R9); `redo_write` checks the deadline (R10); no "EUR 0" for a paid loss (R11).
+- rejected: R1's live time between a call's reservation and a kill — not journaled; bounded to one per-call limit per kill once a turn is re-sent at most once; counting it needs a liveness write per call and would change owner Q4 (DR-242, target 4.2).
 
 ## Design Notes
 
@@ -423,3 +594,12 @@ Owner, verbatim: "Approve 3.9 with the recommended answers to Q1–Q6. Q5 condit
 - Forward note closed: the 3.6 store slice's "Note for 3.9: a resume that requeues an attempt must relax that guard" (story-row-store-and-history-plan.md) needs nothing: resume keeps the attempt `running` and adds no status move, so the no-requeue guard is unchanged (tests in point 1).
 - Register: DR-241 (owner question, epic 4): whether a scheduled run may resume itself.
 - Build on Opus.
+
+## Auto Run Result
+
+- Change: `agentic resume` (interactive, a person only) resumes runs interrupted by a crash or kill -9. The attempt stays `running` (no new status move; the no-requeue guard is unchanged, so the 3.6 forward note needs nothing). Its conversation is rebuilt from the journal: tool turns, results with their taint and label, and row inputs from their after-images; never thinking text; each saved entry 1 MiB at most. The call open at the kill settles once at its reservation, marked lost, and is re-sent once per turn with a fresh reservation. Dead time doesn't count against the wall clock, and a lost try uses no turn. A committed `table_write` is never repeated; an uncommitted one is redone once. Open Inbox items come back once, and recorded decisions are applied once. `agentic stop` cancels an interrupted run without re-sending, and queued runs start after a resume (DR-238).
+- Register: closes DR-108, DR-124, DR-125, DR-136, DR-147, DR-159, DR-238; DR-126 → 3.14, DR-129 → 3.12; new DR-241 (scheduled-run resume, owner, 4.1), DR-242 (live time before a kill, 4.2).
+- Size: production code about 2,900 lines; tests about 5,000 lines.
+- Reviews: two Opus reviews, no blocker; round 2 fixed 11 items tests first, one half-item rejected (DR-242).
+- Verification: red runs logged before every src change; `just check` 2,198 passed, 8 skipped. Kill tests use real SIGKILLs of a child process.
+- Residual risk: R4 and R10 tests use scaled-down real time with wide margins (the store stamps with the system clock).

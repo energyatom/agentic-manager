@@ -480,6 +480,7 @@ fn written_run(db: &Path, rate: Rate, usage: Option<Option<Usage>>) -> String {
                 call_id: call,
                 usage,
                 left: None,
+                reply: None,
             },
         )
         .unwrap();

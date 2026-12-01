@@ -230,7 +230,9 @@ pub(crate) fn not_continuable(message: &str) -> Response {
         StatusCode::CONFLICT,
         "not-continuable",
         message,
-        Some("Run `agentic status` to see the run; resume arrives with story 3.9."),
+        Some(
+            "Run `agentic status` to see the run; `agentic resume` goes on with an interrupted run, and `agentic stop` cancels it.",
+        ),
     )
 }
 

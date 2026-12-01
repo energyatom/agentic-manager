@@ -239,6 +239,63 @@ fn shipped_code_naming_the_engines_tool_seam_fails() {
     assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
 }
 
+// ---------------------------------------- story 3.9, review round 2, R2
+//
+// Resume spends again, and only a person decides that (owner Q3): the
+// non-probed entry `am_engine::resume::resume_run` is fenced as its probed
+// twin is, but with one shipped caller: `agentic resume`
+// (`crates/am-app/src/resume.rs`). Any other shipped file naming it (the
+// server, a scheduler, the engine's driver) is a finding; its definition
+// and the tests folders pass. Written before the fence.
+
+const RESUME_HOME: &str = "crates/am-engine/src/resume.rs";
+const RESUME_DEFINITION: &str = "pub async fn resume_run(store: &Store, run_id: &str, plan: &RunPlan, cancel: CancellationToken, by: Actor) -> Result<Resumed, RunError> {\n    resume_on(store, run_id, plan, cancel, by).await\n}\n";
+
+#[test]
+fn shipped_code_resuming_a_run_outside_agentic_resume_fails() {
+    for (what, file, source) in [
+        (
+            "the server",
+            "crates/am-server/src/lib.rs",
+            "async fn on_start() {\n    let _ = am_engine::resume::resume_run(&store, &id, &plan, cancel, by).await;\n}\n",
+        ),
+        (
+            "agentic run",
+            "crates/am-app/src/run.rs",
+            "async fn start() {\n    let _ = am_engine::resume::resume_run(&store, &id, &plan, cancel, by).await;\n}\n",
+        ),
+        (
+            "the engine's driver",
+            "crates/am-engine/src/run.rs",
+            "pub async fn drive() {\n    let _ = crate::resume::resume_run(&s, &id, &p, c, by).await;\n}\n",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), RESUME_HOME, RESUME_DEFINITION);
+        write(tmp.path(), file, source);
+        let out = guard(tmp.path());
+        let err = stderr(&out);
+        assert!(!out.status.success(), "{what}: must fail: {err}");
+        assert!(err.contains(file), "{what}: names the file: {err}");
+        assert!(err.contains("resume_run"), "{what}: names the entry: {err}");
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    write(tmp.path(), RESUME_HOME, RESUME_DEFINITION);
+    write(
+        tmp.path(),
+        "crates/am-app/src/resume.rs",
+        "async fn resume_one() {\n    let _ = am_engine::resume::resume_run(&store, &id, &plan, cancel, by).await;\n}\n",
+    );
+    write(
+        tmp.path(),
+        "crates/am-e2e/tests/engine/resume_attempt.rs",
+        "async fn t() {\n    let _ = am_engine::resume::resume_run(&s, &id, &p, c, by).await;\n}\n",
+    );
+    let out = guard(tmp.path());
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+}
+
 // ---------------------------------------------------------- review round 1
 //
 // Story 3.3 review patch round 1 (coordinator's triage, 2026-11-23): P4
@@ -734,7 +791,17 @@ fn am_engine_names_tool_runner_only_in_toolgate() {
             if t.starts_with("use ") || t.starts_with("pub use ") {
                 in_use = true;
             }
-            if t.contains("fn run_plan_with_tools") {
+            // Story 3.9: and the test-only probed entry points and the
+            // one builder of a gate over a runner.
+            if [
+                "fn run_plan_with_tools",
+                "fn run_plan_probed",
+                "fn tooling_for",
+                "fn resume_run_probed",
+            ]
+            .iter()
+            .any(|f| t.contains(f))
+            {
                 in_signature = true;
             }
             let count = line.matches("ToolRunner").count();
@@ -759,8 +826,8 @@ fn am_engine_names_tool_runner_only_in_toolgate() {
             }
         }
         assert!(
-            in_uses <= 1 && in_signatures <= 1,
-            "{name}: ToolRunner named {in_uses} time(s) in imports and {in_signatures} time(s) in run_plan_with_tools' signature; one each at most"
+            in_uses <= 1 && in_signatures <= 3,
+            "{name}: ToolRunner named {in_uses} time(s) in imports and {in_signatures} time(s) in the test-only entry points' signatures; one import, and one per signature (three in run.rs) at most"
         );
     }
 }

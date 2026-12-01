@@ -634,6 +634,7 @@ impl Rig {
             call_id: call.into(),
             usage: None,
             left: None,
+            reply: None,
         })
         .unwrap();
     }

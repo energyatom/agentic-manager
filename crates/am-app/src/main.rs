@@ -22,8 +22,12 @@
 //! - `agentic smoke-local` (story 3.26: the weekly smoke test of this binary
 //!   against a real local model server, in a terminal; exit 0 done, 1 not
 //!   finished, 2 refused)
+//! - `agentic resume [--project <folder>]` (story 3.9: goes on with every
+//!   interrupted run, then starts the queued runs; only in a terminal; exit
+//!   0, 1 failed or held, 2 usage)
 //! - `agentic stop [--project <folder>]` (story 3.8: cancels the project's
-//!   queued runs; exit 0, 1 refused, 2 usage)
+//!   queued runs, and since story 3.9 its interrupted runs; exit 0, 1
+//!   refused, 2 usage)
 //! - `agentic spike c3 --db PATH [--cron EXPR] [--tz ZONE]` (sleep/wake demo)
 //! - `agentic spike c7` (Keychain store, read, refused overwrite and delete
 //!   of a fresh canary, inside am-secrets: `am_secrets::self_test`)
@@ -120,6 +124,12 @@ async fn main() {
             let code = status(&argv[1..]);
             std::process::exit(code);
         }
+        Some("resume") => {
+            // Story 3.9: the code is returned after the command dropped the
+            // open project: no `process::exit` in between.
+            let code = resume(&argv[1..]).await;
+            std::process::exit(code);
+        }
         Some("gate") => {
             // The code is returned after the command dropped the open
             // project (the marker, then the store's lock): no
@@ -150,7 +160,7 @@ async fn main() {
         Some("--version") => say(&format!("agentic {}", env!("CARGO_PKG_VERSION"))),
         _ => {
             warn(
-                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic status | agentic gate [<item id>] | agentic smoke-local | agentic stop | agentic spike c3|c7|local-context",
+                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic resume | agentic status | agentic gate [<item id>] | agentic smoke-local | agentic stop | agentic spike c3|c7|local-context",
             );
             std::process::exit(2);
         }
@@ -232,6 +242,31 @@ async fn run(args: &[String]) -> i32 {
         raw_stream: None,
     };
     am_app::cli::run(args, ctx, &mut std::io::stdout(), &mut std::io::stderr()).await
+}
+
+/// `agentic resume [--project <folder>]` (epic 3 story 9, owner Q3): the
+/// command with the owner's side ([`owner_side`]) and the binary's provider
+/// factory, as `run` has them; it resumes only on an interactive terminal.
+async fn resume(args: &[String]) -> i32 {
+    use am_app::cli::{OwnerSide, RunContext};
+    let OwnerSide {
+        places,
+        identity,
+        terminal,
+    } = match owner_side() {
+        Ok(owner) => owner,
+        Err(code) => return code,
+    };
+    let ctx = RunContext {
+        places,
+        identity,
+        terminal,
+        providers: am_app::cli::wired_providers(run_egress()),
+        clock: am_app::cli::system_clock(),
+        limits: am_engine::limits::ExecLimits::new(),
+        raw_stream: None,
+    };
+    am_app::cli::resume(args, ctx, &mut std::io::stdout(), &mut std::io::stderr()).await
 }
 
 /// `agentic gate [<item id>]` (epic 3 story 4, AD-15): the command with the

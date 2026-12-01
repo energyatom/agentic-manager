@@ -39,6 +39,7 @@ pub mod logging;
 mod prices;
 pub mod providers;
 pub mod raw_stream;
+pub mod resume;
 pub mod routing;
 pub mod run;
 pub mod runtime;

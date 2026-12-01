@@ -22,8 +22,8 @@
 //! attempt `failed` with one Failure Inbox item: `iterations` (model turns,
 //! counted from `model_calls` rows), `tool_calls` (counted from `tool_calls`
 //! rows) and `wall_clock` (a fresh attempt's deadline is tokio's clock
-//! right after its `StartAttempt` plus the cap; story 3.9's resume will
-//! count a resumed attempt's persisted `started_at`). Nothing starts once
+//! right after its `StartAttempt` plus the cap; a resumed attempt's is the
+//! cap minus the time it ran before the kill, story 3.9). Nothing starts once
 //! the deadline has passed, and a reply or tool ready at the deadline loses
 //! to it; the call in flight is cancelled through its own child token and
 //! settles by the ledger rule.
@@ -132,10 +132,19 @@
 //! row. After a store error, the cleanup marks the open call lost, once, so
 //! no reservation stays open. No cap is checked (epic 4).
 //!
-//! Not here: resume (story 9). The spike's resumable driver stays in
-//! [`crate::journal`].
+//! **Resume (story 3.9; AD-8, AD-10, AD-16; owner Q1 to Q6).** Each tool
+//! turn's reply commits with its settlement, and each untrusted tool
+//! result with its finish (`turn_replies`, `tool_calls.result_text`), so
+//! [`crate::resume::resume_run`] can rebuild an interrupted attempt's
+//! conversation from the journal and enter this same loop: the attempt
+//! keeps its row (`running`, never back to `queued`), its prompt is
+//! re-assembled at its journaled start and checked against `prompt_parts`,
+//! and only the call in flight at the kill is sent again. Every journal
+//! commit of a drive can call a test-only probe ([`run_plan_probed`]). The
+//! spike's resumable driver stays in [`crate::journal`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -144,12 +153,13 @@ use am_domain::rows::{DeclaredTable, RowInput, RowTool};
 use am_domain::{
     Actor, AuditEvent, AuditSink, ChatOutcome, ChatRequest, Clock, EventSink, InboxKind,
     Instruction, LlmProvider, Message, Part, ProviderError, Role, StepStatus, StopReason,
-    StreamEvent, Taint, ToolCall, ToolRunner, TrustedInput, UntrustedData,
+    StreamEvent, Taint, ToolCall, ToolRunner, TrustedInput, UntrustedContent, UntrustedData,
 };
 use am_store::{
-    AttemptWrites, CallPurpose, CallSettlement, Left, LeftReason, NewInboxItem, NewPromptPart,
-    PromptKind, PromptSlot, Reader, StepInput, StepRow, Store, StoreError, TryKind, WriteCommand,
-    markdown_refusal, new_id,
+    AttemptWrites, CallPurpose, CallSettlement, JOURNAL_ENTRY_LIMIT, Left, LeftReason,
+    NewInboxItem, NewPromptPart, PromptKind, PromptSlot, Reader, StepInput, StepRow, Store,
+    StoreError, ToolCallRow, TryKind, TurnReply, UntrustedText, WriteCommand, markdown_refusal,
+    new_id,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -170,7 +180,7 @@ const CANCEL_GRACE: Duration = Duration::from_secs(5);
 const PER_CALL_LIMIT: Duration = Duration::from_secs(180);
 
 /// Story 3.8 (owner Q2): the most tries on one link in one turn.
-const MAX_TRIES: u32 = 3;
+pub(crate) const MAX_TRIES: u32 = 3;
 
 /// The audit action of a switch to the next link (story 2.6's entry, now
 /// the engine's).
@@ -411,9 +421,55 @@ pub enum RunError {
     NotContinuable(String),
 }
 
-fn engine() -> Actor {
+pub(crate) fn engine() -> Actor {
     Actor::System {
         component: "engine".into(),
+    }
+}
+
+/// Story 3.9 (tests only): called in the driver's own task right after each
+/// journal commit of a drive (every write command and every row write), with
+/// the count from 1, so a test can stop the process exactly after a named
+/// transition. Only [`run_plan_probed`] and
+/// [`crate::resume::resume_run_probed`] take one (`cargo xtask
+/// seam-guard`); shipped code passes none.
+pub type CommitProbe = Arc<dyn Fn(u64) + Send + Sync>;
+
+/// The commits of one drive, counted for its probe (none in shipped code).
+pub(crate) struct Commits {
+    probe: Option<CommitProbe>,
+    n: AtomicU64,
+}
+
+impl Commits {
+    pub(crate) fn new(probe: Option<CommitProbe>) -> Arc<Commits> {
+        Arc::new(Commits {
+            probe,
+            n: AtomicU64::new(0),
+        })
+    }
+
+    /// One commit happened.
+    pub(crate) fn committed(&self) {
+        if let Some(probe) = &self.probe {
+            probe(self.n.fetch_add(1, Ordering::SeqCst) + 1);
+        }
+    }
+
+    /// The store's writer, counting each command it commits.
+    pub(crate) fn exec(
+        self: &Arc<Self>,
+        store: &Store,
+    ) -> impl Fn(Actor, WriteCommand) -> Result<(), StoreError> + Send + Sync + use<> {
+        let writer = store.writer();
+        let commits = self.clone();
+        move |actor: Actor, cmd: WriteCommand| {
+            let done = writer.exec(actor, cmd);
+            if done.is_ok() {
+                commits.committed();
+            }
+            done
+        }
     }
 }
 
@@ -482,21 +538,22 @@ fn duration_words(d: Duration) -> String {
 }
 
 /// The function that executes one write command (the store's writer).
-type Exec<'a> = &'a (dyn Fn(Actor, WriteCommand) -> Result<(), StoreError> + Send + Sync);
+pub(crate) type Exec<'a> =
+    &'a (dyn Fn(Actor, WriteCommand) -> Result<(), StoreError> + Send + Sync);
 
 /// How far a run got, for the cleanup after a store error.
 #[derive(Default)]
-struct Progress {
+pub(crate) struct Progress {
     /// The step run that is started and not finished.
-    open_step: Option<String>,
+    pub(crate) open_step: Option<String>,
     /// Why a step failed, from the moment its turn's failure is known.
-    reason: Option<String>,
+    pub(crate) reason: Option<String>,
     /// The status the engine is about to record for the run, once every
     /// started step has finished: `succeeded` after the last step, `failed`
     /// after a failed one.
-    finishing: Option<&'static str>,
+    pub(crate) finishing: Option<&'static str>,
     /// The Inbox item the run stopped at.
-    item: Option<String>,
+    pub(crate) item: Option<String>,
 }
 
 impl Progress {
@@ -528,9 +585,9 @@ pub async fn run_plan(
     plan: &RunPlan,
     cancel: CancellationToken,
 ) -> Result<RunOutcome, RunError> {
-    let writer = store.writer();
-    let exec = move |actor: Actor, cmd: WriteCommand| writer.exec(actor, cmd);
-    let tooling = Tooling::shipped(store, plan);
+    let commits = Commits::new(None);
+    let exec = commits.exec(store);
+    let tooling = tooling_for(store, plan, None, &commits)?;
     run_on(store, &exec, started_by, origin, plan, cancel, tooling).await
 }
 
@@ -547,13 +604,52 @@ pub async fn run_plan_with_tools(
     cancel: CancellationToken,
     tools: Arc<dyn ToolRunner>,
 ) -> Result<RunOutcome, RunError> {
+    let commits = Commits::new(None);
+    let exec = commits.exec(store);
+    let tooling = tooling_for(store, plan, Some(tools), &commits)?;
+    run_on(store, &exec, started_by, origin, plan, cancel, tooling).await
+}
+
+/// Story 3.9 (tests only): [`run_plan`], or with a runner
+/// [`run_plan_with_tools`], calling `probe` after each journal commit of
+/// the drive (see [`CommitProbe`]). Shipped code never names it (`cargo
+/// xtask seam-guard`).
+pub async fn run_plan_probed(
+    store: &Store,
+    started_by: Actor,
+    origin: &str,
+    plan: &RunPlan,
+    cancel: CancellationToken,
+    tools: Option<Arc<dyn ToolRunner>>,
+    probe: CommitProbe,
+) -> Result<RunOutcome, RunError> {
+    let commits = Commits::new(Some(probe));
+    let exec = commits.exec(store);
+    let tooling = tooling_for(store, plan, tools, &commits)?;
+    run_on(store, &exec, started_by, origin, plan, cancel, tooling).await
+}
+
+/// A run's tools: the shipped ToolGate, or (tests only) one over `tools`'
+/// runner; its row writes counted in `commits`. A runner that declares one
+/// tool id twice, or a built-in's id, is refused before any run is created.
+pub(crate) fn tooling_for(
+    store: &Store,
+    plan: &RunPlan,
+    tools: Option<Arc<dyn ToolRunner>>,
+    commits: &Arc<Commits>,
+) -> Result<Tooling, RunError> {
+    let rows = Arc::new(StoreRowWriter::new(store));
     let refusals = Arc::new(Refusals::default());
-    let gate = ToolGate::over(
-        tools,
-        Arc::new(StoreRowWriter::new(store)),
-        plan.row_tool.clone(),
-        refusals.clone(),
-    );
+    let commits = commits.clone();
+    let Some(tools) = tools else {
+        let gate = ToolGate::shipped(rows, plan.row_tool.clone(), refusals.clone());
+        return Ok(Tooling {
+            gate,
+            refusals,
+            commits,
+        });
+    };
+    let gate = ToolGate::over(tools, rows, plan.row_tool.clone(), refusals.clone());
     let twice = gate.duplicates();
     if !twice.is_empty() {
         return Err(RunError::Tools(format!(
@@ -569,10 +665,11 @@ pub async fn run_plan_with_tools(
             shadowing.join(", ")
         )));
     }
-    let writer = store.writer();
-    let exec = move |actor: Actor, cmd: WriteCommand| writer.exec(actor, cmd);
-    let tooling = Tooling { gate, refusals };
-    run_on(store, &exec, started_by, origin, plan, cancel, tooling).await
+    Ok(Tooling {
+        gate,
+        refusals,
+        commits,
+    })
 }
 
 /// [`run_plan`], with every write command executed by `exec` (the seam for
@@ -641,7 +738,6 @@ async fn run_on(
         )?;
     }
     let run = Run {
-        store,
         exec,
         run_id: &run_id,
         run_uuid,
@@ -649,6 +745,9 @@ async fn run_on(
         schemas: &schemas,
         cancel,
         tools: &tools,
+        resuming: None,
+        reader: Mutex::new(store.reader()?),
+        resumed_by: None,
     };
     run.drive_to_outcome(Progress::default()).await
 }
@@ -670,8 +769,8 @@ pub async fn start_queued(
     check_writes(plan)?;
     check_prices(plan)?;
     let schemas = compile_schemas(plan)?;
-    let writer = store.writer();
-    let exec = move |actor: Actor, cmd: WriteCommand| writer.exec(actor, cmd);
+    let commits = Commits::new(None);
+    let exec = commits.exec(store);
     let run_id = {
         let _starting = plan.limits.start_lock();
         let reader = store.reader()?;
@@ -695,9 +794,8 @@ pub async fn start_queued(
     };
     let run_uuid = uuid::Uuid::parse_str(&run_id)
         .map_err(|e| StoreError::Invalid(format!("the run id {run_id} is not a UUID: {e}")))?;
-    let tooling = Tooling::shipped(store, plan);
+    let tooling = tooling_for(store, plan, None, &commits)?;
     let run = Run {
-        store,
         exec: &exec,
         run_id: &run_id,
         run_uuid,
@@ -705,6 +803,9 @@ pub async fn start_queued(
         schemas: &schemas,
         cancel,
         tools: &tooling,
+        resuming: None,
+        reader: Mutex::new(store.reader()?),
+        resumed_by: None,
     };
     run.drive_to_outcome(Progress::default()).await.map(Some)
 }
@@ -713,7 +814,7 @@ pub async fn start_queued(
 /// calls a model (any step but a gate) and has no price, or (review M6)
 /// whose step's calls cost money when the run has no rate. Since story 3.8
 /// every fallback link is held to the same rule (DR-179).
-fn check_prices(plan: &RunPlan) -> Result<(), RunError> {
+pub(crate) fn check_prices(plan: &RunPlan) -> Result<(), RunError> {
     let unrated = |step: &StepPlan| RunError::Unrated {
         step: step.key.clone(),
         currency: plan.money.rate.currency.clone(),
@@ -743,7 +844,7 @@ fn check_prices(plan: &RunPlan) -> Result<(), RunError> {
 /// schema (its version is its final message as written), a document id that
 /// is not a config id, a writing step with no seat, and one document
 /// declared by seats of two teams. The words name config ids only.
-fn check_writes(plan: &RunPlan) -> Result<(), RunError> {
+pub(crate) fn check_writes(plan: &RunPlan) -> Result<(), RunError> {
     for step in &plan.steps {
         let refused = |why: String| RunError::Writes {
             step: step.key.clone(),
@@ -883,11 +984,10 @@ pub async fn continue_run(
         }
     }
     drop(reader);
-    let writer = store.writer();
-    let exec = move |actor: Actor, cmd: WriteCommand| writer.exec(actor, cmd);
-    let tooling = Tooling::shipped(store, plan);
+    let commits = Commits::new(None);
+    let exec = commits.exec(store);
+    let tooling = tooling_for(store, plan, None, &commits)?;
     let run = Run {
-        store,
         exec: &exec,
         run_id,
         run_uuid,
@@ -895,6 +995,9 @@ pub async fn continue_run(
         schemas: &schemas,
         cancel,
         tools: &tooling,
+        resuming: None,
+        reader: Mutex::new(store.reader()?),
+        resumed_by: None,
     };
     run.drive_to_outcome(progress).await
 }
@@ -906,13 +1009,13 @@ pub async fn continue_run(
 /// no tool call in flight. `agentic gate` and the API's resolve ask it
 /// before they write an approve or a return, so a decision is never
 /// recorded on a run that cannot go on. Refused in words
-/// ([`RunError::NotContinuable`], naming story 3.9's resume).
+/// ([`RunError::NotContinuable`], naming `agentic resume`, story 3.9).
 pub fn ready_to_go_on(reader: &Reader, run_id: &str) -> Result<Option<String>, RunError> {
     let rows = reader.steps(run_id)?;
     let items = reader.inbox_items(run_id)?;
     let resume = |what: String| {
         RunError::NotContinuable(format!(
-            "{what}, and going on from there (resume) arrives with story 3.9; nothing was changed"
+            "{what}: the run was interrupted, and `agentic resume` goes on with it (or `agentic stop` cancels it); nothing was changed"
         ))
     };
     let mut decided = None;
@@ -976,7 +1079,7 @@ impl Ended {
 }
 
 /// How one step attempt ended for the drive loop.
-enum StepEnd {
+pub(crate) enum StepEnd {
     /// It succeeded or looped back: the loop reads the journal again.
     Moved,
     /// It failed, and the run is finished `failed`.
@@ -989,28 +1092,17 @@ enum StepEnd {
 /// [`run_plan_with_tools`] built over a runner, the only holder and caller
 /// of the runner, AD-11) and the refusals ToolGate audited (written to the
 /// store after each check).
-struct Tooling {
+pub(crate) struct Tooling {
     gate: ToolGate,
     refusals: Arc<Refusals>,
-}
-
-impl Tooling {
-    /// The shipped gate (story 3.6): `table_write` through the engine's
-    /// row-writer port over `store`, with the plan's row tool.
-    fn shipped(store: &Store, plan: &RunPlan) -> Tooling {
-        let refusals = Arc::new(Refusals::default());
-        let gate = ToolGate::shipped(
-            Arc::new(StoreRowWriter::new(store)),
-            plan.row_tool.clone(),
-            refusals.clone(),
-        );
-        Tooling { gate, refusals }
-    }
+    /// Story 3.9: the drive's count of journal writes, told of each row
+    /// write (for the test-only probe).
+    commits: Arc<Commits>,
 }
 
 /// What ToolGate needs of `step` (story 3.6): its seat's grants and team,
 /// and the table it declares.
-fn step_tools(step: &StepPlan) -> StepTools {
+pub(crate) fn step_tools(step: &StepPlan) -> StepTools {
     StepTools {
         grants: step.grants.clone(),
         seat_team: step.seat_team.clone(),
@@ -1038,7 +1130,7 @@ impl Refusals {
 /// Story 3.5 (AD-3, AD-36): each step's output schema, compiled; `None` for
 /// a step that declares none. A schema that cannot be compiled refuses the
 /// run in words naming the step and the schema's id.
-fn compile_schemas(plan: &RunPlan) -> Result<Vec<Option<Compiled>>, RunError> {
+pub(crate) fn compile_schemas(plan: &RunPlan) -> Result<Vec<Option<Compiled>>, RunError> {
     plan.steps
         .iter()
         .map(|step| {
@@ -1056,16 +1148,24 @@ fn compile_schemas(plan: &RunPlan) -> Result<Vec<Option<Compiled>>, RunError> {
 }
 
 /// One run being driven.
-struct Run<'a> {
-    store: &'a Store,
-    exec: Exec<'a>,
-    run_id: &'a str,
-    run_uuid: uuid::Uuid,
-    plan: &'a RunPlan,
+pub(crate) struct Run<'a> {
+    pub(crate) exec: Exec<'a>,
+    pub(crate) run_id: &'a str,
+    pub(crate) run_uuid: uuid::Uuid,
+    pub(crate) plan: &'a RunPlan,
     /// The compiled output schema of each plan step, by index.
-    schemas: &'a [Option<Compiled>],
-    cancel: CancellationToken,
-    tools: &'a Tooling,
+    pub(crate) schemas: &'a [Option<Compiled>],
+    pub(crate) cancel: CancellationToken,
+    pub(crate) tools: &'a Tooling,
+    /// Story 3.9: `Some` when this drive resumes an interrupted run: the
+    /// wall-clock time each attempt left `running` had used before the kill
+    /// (its start to its last journal write, Q4).
+    pub(crate) resuming: Option<BTreeMap<String, Duration>>,
+    /// Story 3.9 (DR-125): the run's one reader, read through [`Run::read`].
+    pub(crate) reader: Mutex<Reader>,
+    /// Story 3.9, review round 2, R2: the person who resumed the run; a
+    /// resumed turn's re-send is reserved in their name.
+    pub(crate) resumed_by: Option<Actor>,
 }
 
 /// The latest attempt of each step key among `rows`.
@@ -1123,16 +1223,16 @@ fn reasons_text(reasons: &[String]) -> String {
 /// journaled already, by the loop-back) and the request's parts (trusted
 /// first, then fenced; within each, the previous output, the reasons, the
 /// plan's inputs), with the attempt's taint.
-struct Inputs {
-    rows: Vec<StepInput>,
-    trusted: Vec<Part>,
-    fenced: Vec<Part>,
-    taint: Taint,
+pub(crate) struct Inputs {
+    pub(crate) rows: Vec<StepInput>,
+    pub(crate) trusted: Vec<Part>,
+    pub(crate) fenced: Vec<Part>,
+    pub(crate) taint: Taint,
     /// The previous step's attempt, by `next` (a gate's payload).
-    previous: Option<StepRow>,
+    pub(crate) previous: Option<StepRow>,
     /// Why the attempt must not start (story 3.4: a gate note no person
     /// wrote), in words.
-    refused: Option<String>,
+    pub(crate) refused: Option<String>,
 }
 
 impl Inputs {
@@ -1154,14 +1254,24 @@ impl Inputs {
 }
 
 impl Run<'_> {
-    fn exec(&self, actor: Actor, cmd: WriteCommand) -> Result<(), StoreError> {
+    /// Story 3.9 (DR-125): the run's one read connection, opened once per
+    /// drive (never per turn on the executor). A guard is held only for a
+    /// read, never across an await.
+    pub(crate) fn read(&self) -> Result<std::sync::MutexGuard<'_, Reader>, StoreError> {
+        Ok(self.reader.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    pub(crate) fn exec(&self, actor: Actor, cmd: WriteCommand) -> Result<(), StoreError> {
         (self.exec)(actor, cmd)
     }
 
     /// Drives the run from `progress` and says how it ended, or where it
     /// waits. A store error once the run exists never leaves it `running`
     /// unsaid (see [`RunError::Stopped`]).
-    async fn drive_to_outcome(&self, mut progress: Progress) -> Result<RunOutcome, RunError> {
+    pub(crate) async fn drive_to_outcome(
+        &self,
+        mut progress: Progress,
+    ) -> Result<RunOutcome, RunError> {
         match self.drive(&mut progress).await {
             Ok(ended) => {
                 // A run that already waited (continued with no decision)
@@ -1222,8 +1332,7 @@ impl Run<'_> {
     /// store may refuse them too.
     fn settle_open_calls(&self, step_run_id: &str) {
         let open = self
-            .store
-            .reader()
+            .read()
             .and_then(|r| r.calls_for_step(step_run_id))
             .map(|calls| calls.into_iter().filter(|c| !c.settled));
         for call in open.into_iter().flatten() {
@@ -1239,7 +1348,7 @@ impl Run<'_> {
 
     /// The open item a waiting step of the run waits on.
     fn waiting_item(&self) -> Result<Option<String>, StoreError> {
-        let reader = self.store.reader()?;
+        let reader = self.read()?;
         let waiting: Vec<String> = reader
             .steps(self.run_id)?
             .into_iter()
@@ -1253,8 +1362,8 @@ impl Run<'_> {
             .map(|i| i.id))
     }
 
-    fn steps(&self) -> Result<Vec<StepRow>, StoreError> {
-        self.store.reader()?.steps(self.run_id)
+    pub(crate) fn steps(&self) -> Result<Vec<StepRow>, StoreError> {
+        self.read()?.steps(self.run_id)
     }
 
     /// Drives the created run: each time, from the journal, the first step
@@ -1278,8 +1387,27 @@ impl Run<'_> {
                         next = Some((i, (*row).clone()));
                         break;
                     }
+                    // Story 3.9: the attempt a kill left running goes on as
+                    // the same row (AD-8 has no edge back to `queued`).
+                    Some(StepStatus::Running) if self.resuming.is_some() => {
+                        next = Some((i, (*row).clone()));
+                        break;
+                    }
                     Some(StepStatus::WaitingHuman) => return Ok(Ended::Waiting),
-                    Some(StepStatus::Failed | StepStatus::Cancelled) => return Ok(Ended::Failed),
+                    Some(StepStatus::Failed | StepStatus::Cancelled) => {
+                        // Story 3.9 (row 11): a run whose failed step's
+                        // finish committed and whose own did not.
+                        if self.resuming.is_some()
+                            && self
+                                .read()?
+                                .run(self.run_id)?
+                                .is_some_and(|r| r.finished_at.is_none())
+                        {
+                            progress.finishing = Some("failed");
+                            self.finish_run("failed")?;
+                        }
+                        return Ok(Ended::Failed);
+                    }
                     _ => {
                         return Err(StoreError::Invalid(format!(
                             "step `{}` attempt {} of run {} is {}, and this version does not resume a run from there",
@@ -1293,7 +1421,12 @@ impl Run<'_> {
                 self.finish_run("succeeded")?;
                 return Ok(Ended::Succeeded);
             };
-            match self.run_step(i, &row, &rows, progress).await? {
+            let ran = if row.status == StepStatus::Running.as_str() {
+                self.resume_step(i, &row, &rows, progress).await?
+            } else {
+                self.run_step(i, &row, &rows, progress).await?
+            };
+            match ran {
                 StepEnd::Moved => continue,
                 StepEnd::Failed => return Ok(Ended::Failed),
                 StepEnd::Waiting => return Ok(Ended::Waiting),
@@ -1314,7 +1447,12 @@ impl Run<'_> {
     /// Step `i`'s inputs for its attempt `row`, from the journal `rows`:
     /// every producer's text and taint as committed (AD-10: never
     /// recomputed).
-    fn inputs_of(&self, i: usize, row: &StepRow, rows: &[StepRow]) -> Result<Inputs, StoreError> {
+    pub(crate) fn inputs_of(
+        &self,
+        i: usize,
+        row: &StepRow,
+        rows: &[StepRow],
+    ) -> Result<Inputs, StoreError> {
         let mut inputs = Inputs {
             rows: Vec::new(),
             trusted: Vec::new(),
@@ -1354,7 +1492,7 @@ impl Run<'_> {
         // A loop-back target's new attempt: the producer's reasons, from the
         // `loop_back` input the loop-back journaled for it (AD-43: the edge
         // is stored once).
-        let journaled = self.store.reader()?.step_inputs(&row.id)?;
+        let journaled = self.read()?.step_inputs(&row.id)?;
         for producer in journaled
             .iter()
             .filter(|input| input.kind == "loop_back")
@@ -1402,7 +1540,9 @@ impl Run<'_> {
         // attempt before it starts, in words naming only store ids.
         let rows_read = &self.plan.steps[i].row_inputs;
         if !rows_read.is_empty() {
-            match row_inputs::read_rows(&self.store.reader()?, rows_read)? {
+            // Story 3.9 (R5): a resumed attempt reads the images it read.
+            let at = (row.status == StepStatus::Running.as_str()).then_some(&journaled[..]);
+            match row_inputs::read_rows(&*self.read()?, rows_read, at)? {
                 Ok(reads) => {
                     for read in reads {
                         inputs.taint = inputs.taint.raise(Taint::Tainted);
@@ -1453,8 +1593,7 @@ impl Run<'_> {
             return Ok(Some((*prev).clone()));
         }
         let payload = self
-            .store
-            .reader()?
+            .read()?
             .inbox_items(self.run_id)?
             .into_iter()
             .find(|item| item.step_run_id == prev.id && item.kind == InboxKind::Review)
@@ -1474,7 +1613,7 @@ impl Run<'_> {
                 input.label
             )));
         };
-        let Some(item) = self.store.reader()?.inbox_item(item_id)? else {
+        let Some(item) = self.read()?.inbox_item(item_id)? else {
             return Ok(Err(format!(
                 "its gate note names the Inbox item {item_id}, which does not exist"
             )));
@@ -1621,22 +1760,62 @@ impl Run<'_> {
         };
         progress.open_step = Some(row.id.clone());
         // A fresh attempt's whole cap, from tokio's clock right after its
-        // start committed (review P1; story 3.9's resume will count a
-        // resumed attempt's persisted `started_at`).
+        // start committed (review P1; a resumed attempt's is what it had
+        // left, story 3.9).
         let deadline = tokio::time::Instant::now() + step.limits.wall_clock;
-        let mut messages = vec![Message {
-            role: Role::User,
-            parts: user,
-        }];
-        let seat = Actor::Seat {
+        let attempt = Attempt {
+            system,
+            messages: vec![Message {
+                role: Role::User,
+                parts: user,
+            }],
+            carry: taint,
+            after_tools: false,
+            at: 0,
+            deadline,
+            first: None,
+        };
+        self.turns(i, row, attempt, progress).await
+    }
+
+    /// The seat inside step `step`'s attempt, as its tool calls act.
+    pub(crate) fn seat_of(&self, step: &StepPlan) -> Actor {
+        Actor::Seat {
             seat: step.seat.clone(),
             run: self.run_uuid,
             step: step.key.clone(),
-        };
-        // The taint the next reservation carries: the attempt's, then
-        // tainted once an untrusted tool result is appended (an engine
-        // result leaves it as it is).
-        let mut carry = taint;
+        }
+    }
+
+    /// Step `i`'s attempt `row`, started (or resumed, story 3.9) in the
+    /// state `attempt`: its bounded loop of model turns, to its end or its
+    /// gate.
+    pub(crate) async fn turns(
+        &self,
+        i: usize,
+        row: &StepRow,
+        attempt: Attempt,
+        progress: &mut Progress,
+    ) -> Result<StepEnd, StoreError> {
+        let step = &self.plan.steps[i];
+        let Attempt {
+            system,
+            mut messages,
+            // The taint the next reservation carries: the attempt's, then
+            // tainted once an untrusted tool result is appended (an engine
+            // result leaves it as it is).
+            mut carry,
+            // Story 2.6, W1: whether a turn of this attempt asked for a tool.
+            mut after_tools,
+            // Story 3.8: the link the attempt's turns start on (sticky: a
+            // switch holds for the rest of the attempt; a new attempt starts
+            // at 0).
+            mut at,
+            deadline,
+            // Story 3.9: a resumed turn's number and first try.
+            mut first,
+        } = attempt;
+        let seat = self.seat_of(step);
         // Story 3.6 (AD-46): what this step is offered, and ToolGate's view
         // of it.
         let facts = step_tools(step);
@@ -1646,11 +1825,6 @@ impl Run<'_> {
         // once that call is reserved (at most one per attempt).
         let mut pending_repair: Option<Vec<NewPromptPart>> = None;
         let mut repaired = false;
-        // Story 2.6, W1: whether a turn of this attempt asked for a tool.
-        let mut after_tools = false;
-        // Story 3.8: the link the attempt's turns start on (sticky: a switch
-        // holds for the rest of the attempt; a new attempt starts at 0).
-        let mut at = 0usize;
         // Review R6: every link left in the attempt, for its Failure item.
         let mut trail: Vec<Trail> = Vec::new();
         loop {
@@ -1667,7 +1841,13 @@ impl Run<'_> {
                 );
             }
             // Story 3.8: the turn's number in the attempt; its tries share it.
-            let turn_no = i64::from(self.turns_of(&row.id)?) + 1;
+            // Story 3.9: a resumed turn keeps its number (a lost try used
+            // none, Q4) and goes on from its tries so far.
+            let resumed = first.take();
+            let turn_no = match &resumed {
+                Some(f) => f.turn,
+                None => i64::from(self.turns_of(&row.id)?) + 1,
+            };
             let (purpose, own_parts) = match pending_repair.take() {
                 Some(parts) => (CallPurpose::Repair, parts),
                 None => (CallPurpose::Turn, Vec::new()),
@@ -1699,6 +1879,7 @@ impl Run<'_> {
                         purpose,
                         own_parts,
                         deadline,
+                        start: resumed.map(|f| (f.kind, f.tries)),
                     },
                     progress,
                 )
@@ -1863,6 +2044,7 @@ impl Run<'_> {
                             call_id,
                             usage: out.usage,
                             left: None,
+                            reply: None,
                         },
                     )?;
                     // The repair's parts: the invalid reply (the attempt's
@@ -1925,12 +2107,30 @@ impl Run<'_> {
                     progress,
                 );
             }
+            // Story 3.9 (Q5): the tool turn's reply commits with its
+            // settlement, so a resume rebuilds this turn and never sends it
+            // again; its text and tool calls only (DR-221: never thinking),
+            // with the attempt's taint. An entry over the journal's limit is
+            // never cut short: the step fails in words (condition (c)).
+            let tool_calls_json = tool_calls_json(&out.tool_calls);
+            if out.text.len() > JOURNAL_ENTRY_LIMIT || tool_calls_json.len() > JOURNAL_ENTRY_LIMIT {
+                let why = format!(
+                    "its tool turn's reply is {} bytes, over the journal's limit of 1 MiB (1048576 bytes) per entry, so it cannot be saved for a resume; it is never cut short, its tools were not run and nothing of it was kept",
+                    out.text.len().max(tool_calls_json.len())
+                );
+                return self.fail(step, row, Some((call_id, out.usage)), why, progress);
+            }
             self.exec(
                 engine(),
                 WriteCommand::SettleCall {
                     call_id,
                     usage: out.usage,
                     left: None,
+                    reply: Some(TurnReply {
+                        text: out.text.clone(),
+                        tool_calls_json,
+                        taint: carry,
+                    }),
                 },
             )?;
             let mut results = Vec::new();
@@ -1992,7 +2192,7 @@ impl Run<'_> {
     /// calls' distinct `turn`s; a call from before 0015 is a turn of its
     /// own), so retries and switches never use up `limits.iterations`.
     fn turns_of(&self, step_run_id: &str) -> Result<u32, StoreError> {
-        let calls = self.store.reader()?.calls_for_step(step_run_id)?;
+        let calls = self.read()?.calls_for_step(step_run_id)?;
         let turns: BTreeSet<(bool, i64)> = calls
             .iter()
             .map(|c| match c.turn {
@@ -2054,7 +2254,7 @@ impl Run<'_> {
     /// finished by the store's row command itself (`succeeded`, its result
     /// kind `engine`): it comes back as the engine's result.
     #[allow(clippy::too_many_arguments)]
-    async fn tool_call(
+    pub(crate) async fn tool_call(
         &self,
         facts: &StepTools,
         step: &StepPlan,
@@ -2082,7 +2282,7 @@ impl Run<'_> {
         // The model's name for the tool, as the journal may hold it; the
         // gate labels the call it is handed itself (once).
         let name = tools.gate.label(&call.name);
-        let journaled = self.store.reader()?.tool_calls(&row.id)?;
+        let journaled = self.read()?.tool_calls(&row.id)?;
         let used = journaled.iter().filter(|t| t.status != "refused").count() as u32;
         // AD-8: the call's key is its attempt and its sequence; its row id
         // is the one a row write names.
@@ -2113,7 +2313,119 @@ impl Run<'_> {
             return Ok(ToolEnd::Stopped(end));
         }
         let admitted = tools.gate.admit(seat, facts, &place, call);
-        for event in tools.refusals.take() {
+        self.write_refusals()?;
+        let permit = match admitted {
+            Ok(permit) => permit,
+            Err(why) => {
+                self.exec(engine(), record("refused"))?;
+                let end = self.fail(step, row, None, why, progress)?;
+                return Ok(ToolEnd::Stopped(end));
+            }
+        };
+        // Committed before the tool runs (AD-8).
+        self.exec(engine(), record("issued"))?;
+        self.run_admitted(step, row, &name, &place, permit, carry, deadline, progress)
+            .await
+    }
+
+    /// Story 3.9 (AD-8, P5): a `table_write` the journal holds `issued` and
+    /// whose row write never committed (its transaction holds the receipt
+    /// and the finish): admitted again at its own place (step run, call
+    /// sequence, tool call id) and written once; the store's key refuses a
+    /// second row even across kills.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn redo_write(
+        &self,
+        facts: &StepTools,
+        step: &StepPlan,
+        row: &StepRow,
+        seat: &Actor,
+        call: &ToolCall,
+        issued: &ToolCallRow,
+        carry: Taint,
+        deadline: tokio::time::Instant,
+        progress: &mut Progress,
+    ) -> Result<ToolEnd, StoreError> {
+        // Review round 2, R10: nothing starts once the deadline has passed.
+        if tokio::time::Instant::now() >= deadline {
+            self.exec(
+                engine(),
+                WriteCommand::FinishToolCall {
+                    tool_call_id: issued.id.clone(),
+                    status: "failed".into(),
+                    result: None,
+                },
+            )?;
+            let end = self.fail_with_item(
+                step,
+                row,
+                carry,
+                None,
+                None,
+                Cap::WallClock(step.limits.wall_clock),
+                progress,
+            )?;
+            return Ok(ToolEnd::Stopped(end));
+        }
+        let place = CallPlace {
+            step_run_id: row.id.clone(),
+            call_seq: issued.call_seq,
+            tool_call_id: issued.id.clone(),
+            taint: carry,
+        };
+        let admitted = self.tools.gate.admit(seat, facts, &place, call);
+        self.write_refusals()?;
+        match admitted {
+            Ok(permit) => {
+                self.run_admitted(
+                    step,
+                    row,
+                    &issued.tool,
+                    &place,
+                    permit,
+                    carry,
+                    deadline,
+                    progress,
+                )
+                .await
+            }
+            Err(why) => {
+                self.exec(
+                    engine(),
+                    WriteCommand::FinishToolCall {
+                        tool_call_id: issued.id.clone(),
+                        status: "failed".into(),
+                        result: None,
+                    },
+                )?;
+                Ok(ToolEnd::Stopped(self.fail(step, row, None, why, progress)?))
+            }
+        }
+    }
+
+    /// Story 3.9: the tool uses the journal holds for the attempt `row`
+    /// (but the issued call about to be written again), counted into
+    /// ToolGate's per-step limits as a fresh gate would not.
+    pub(crate) fn count_journaled_uses(
+        &self,
+        row: &StepRow,
+        but: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let journaled = self.read()?.tool_calls(&row.id)?;
+        let tools: Vec<String> = journaled
+            .iter()
+            .filter(|t| t.status != "refused" && Some(t.id.as_str()) != but)
+            .map(|t| t.tool.clone())
+            .collect();
+        self.tools
+            .gate
+            .count_uses(&self.run_uuid.to_string(), &row.id, &tools);
+        Ok(())
+    }
+
+    /// Writes the refusals ToolGate audited.
+    fn write_refusals(&self) -> Result<(), StoreError> {
+        for event in self.tools.refusals.take() {
             self.exec(
                 event.actor,
                 WriteCommand::Audit {
@@ -2125,22 +2437,37 @@ impl Run<'_> {
                 },
             )?;
         }
-        let permit = match admitted {
-            Ok(permit) => permit,
-            Err(why) => {
-                self.exec(engine(), record("refused"))?;
-                let end = self.fail(step, row, None, why, progress)?;
-                return Ok(ToolEnd::Stopped(end));
-            }
-        };
-        // Committed before the tool runs (AD-8).
-        self.exec(engine(), record("issued"))?;
+        Ok(())
+    }
+
+    /// Runs a call ToolGate admitted at `place` (journaled `issued`), within
+    /// the wall-clock `deadline`, and finishes it in the journal: an
+    /// untrusted result (or a tool's own failure words) is journaled with
+    /// the finish, tainted (story 3.9, Q5); a successful `table_write` was
+    /// finished by the store's row command itself.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_admitted(
+        &self,
+        step: &StepPlan,
+        row: &StepRow,
+        name: &str,
+        place: &CallPlace,
+        permit: crate::toolgate::Permit,
+        carry: Taint,
+        deadline: tokio::time::Instant,
+        progress: &mut Progress,
+    ) -> Result<ToolEnd, StoreError> {
+        let tools = self.tools;
         let child = self.cancel.child_token();
         let running = tools.gate.run(permit, TokenSignal::signal(child.clone()));
         let result = if name == TABLE_WRITE {
             // The row write commits on the store's writer before the gate
             // answers: its outcome is reported as it is, never raced.
-            Some(running.await)
+            let written = running.await;
+            if matches!(written, Ok(GateOutput::Engine(_))) {
+                tools.commits.committed();
+            }
+            Some(written)
         } else {
             // A tool done at the deadline loses to it (review P7).
             tokio::select! {
@@ -2152,13 +2479,31 @@ impl Run<'_> {
                 result = running => Some(result),
             }
         };
-        let finish = |status: &str| WriteCommand::FinishToolCall {
+        let finish = |status: &str, result: Option<UntrustedText>| WriteCommand::FinishToolCall {
             tool_call_id: place.tool_call_id.clone(),
             status: status.into(),
+            result,
+        };
+        // Story 3.9 (Q5): an untrusted result is journaled with the finish,
+        // tainted (AD-10); one over the journal's limit is never cut short:
+        // the call fails and so does the step, in words (condition (c)).
+        let journaled = |content: &UntrustedData| match content.content() {
+            UntrustedContent::Text(text) if text.len() > JOURNAL_ENTRY_LIMIT => Err(format!(
+                "tool \"{name}\" gave a result of {} bytes, over the journal's limit of 1 MiB (1048576 bytes) per entry, so it cannot be saved for a resume; it is never cut short, and the model was not given it",
+                text.len()
+            )),
+            UntrustedContent::Text(text) => Ok(Some(UntrustedText {
+                text: text.clone(),
+                taint: Taint::Tainted,
+                label: Some(content.label().to_string()),
+            })),
+            // A file part is never journaled as text: a resume of this
+            // attempt fails in words.
+            UntrustedContent::File(_) => Ok(None),
         };
         match result {
             None => {
-                self.exec(engine(), finish("failed"))?;
+                self.exec(engine(), finish("failed", None))?;
                 let end = self.fail_with_item(
                     step,
                     row,
@@ -2173,29 +2518,40 @@ impl Run<'_> {
             // Finished `succeeded`, result kind `engine`, by the row
             // command's own transaction (AD-10 as amended).
             Some(Ok(GateOutput::Engine(result))) => Ok(ToolEnd::Engine(result)),
-            Some(Ok(GateOutput::Untrusted(content))) => {
-                self.exec(engine(), finish("succeeded"))?;
-                Ok(ToolEnd::Result(content))
-            }
+            Some(Ok(GateOutput::Untrusted(content))) => match journaled(&content) {
+                Ok(text) => {
+                    self.exec(engine(), finish("succeeded", text))?;
+                    Ok(ToolEnd::Result(content))
+                }
+                Err(why) => {
+                    self.exec(engine(), finish("failed", None))?;
+                    Ok(ToolEnd::Stopped(self.fail(step, row, None, why, progress)?))
+                }
+            },
             Some(Err(GateError::Tool(why))) => {
-                self.exec(engine(), finish("failed"))?;
                 // The tool's own words are untrusted too (AD-10).
-                Ok(ToolEnd::Result(UntrustedData::text(
-                    format!("tool:{name}"),
-                    why,
-                )))
+                let content = UntrustedData::text(format!("tool:{name}"), why);
+                match journaled(&content) {
+                    Ok(text) => {
+                        self.exec(engine(), finish("failed", text))?;
+                        Ok(ToolEnd::Result(content))
+                    }
+                    Err(why) => {
+                        self.exec(engine(), finish("failed", None))?;
+                        Ok(ToolEnd::Stopped(self.fail(step, row, None, why, progress)?))
+                    }
+                }
             }
             Some(Err(GateError::Store(why))) => {
                 // A call still in flight ends `failed`; one the row command
                 // finished stays as it committed.
                 let open = self
-                    .store
-                    .reader()?
+                    .read()?
                     .tool_calls(&row.id)?
                     .iter()
                     .any(|t| t.id == place.tool_call_id && t.status == "issued");
                 if open {
-                    self.exec(engine(), finish("failed"))?;
+                    self.exec(engine(), finish("failed", None))?;
                 }
                 let why = format!("tool \"{name}\" could not finish: {why}");
                 let end = self.fail(step, row, None, why, progress)?;
@@ -2284,8 +2640,8 @@ impl Run<'_> {
             file_blocked: false,
             trail,
         };
-        let mut kind = TryKind::First;
-        let mut tries = 0u32;
+        let (mut kind, mut tries) = turn.start.clone().unwrap_or((TryKind::First, 0));
+        let mut made_here = 0u32;
         // Review R9: a failed try whose run-log line waits until the engine
         // knows whether its retry was sent.
         let mut pending: Option<Pending> = None;
@@ -2361,9 +2717,16 @@ impl Run<'_> {
                 )?;
             }
             let call_id = new_id();
-            let made = self.store.reader()?.calls_for_step(&row.id)?.len() as i64;
+            let made = self.read()?.calls_for_step(&row.id)?.len() as i64;
+            // Story 3.9 (R2): the first try of a resumed turn is the re-send
+            // a person asked for, reserved in their name.
+            let by = match (&turn.start, &self.resumed_by) {
+                (Some(_), Some(person)) if made_here == 0 => person.clone(),
+                _ => engine(),
+            };
+            made_here += 1;
             self.exec(
-                engine(),
+                by,
                 self.reservation(step, row, &call_id, made + 1, &request, &turn, link, kind)?,
             )?;
             let ended = self.call_within(link, request, deadline).await;
@@ -2456,6 +2819,7 @@ impl Run<'_> {
                                         reason: LeftReason::Transient,
                                         words: String::new(),
                                     }),
+                                    reply: None,
                                 },
                             )?;
                             pending = Some(Pending {
@@ -2598,6 +2962,7 @@ impl Run<'_> {
                         reason: leaving.reason.clone(),
                         words,
                     }),
+                    reply: None,
                 },
             )?;
         }
@@ -2653,7 +3018,7 @@ impl Run<'_> {
     /// amount, or its reservation while open, in micro-USD and in the
     /// company currency.
     fn spent(&self, step_run_id: &str) -> Result<Spent, StoreError> {
-        let reader = self.store.reader()?;
+        let reader = self.read()?;
         let calls: BTreeSet<String> = reader
             .calls_for_step(step_run_id)?
             .into_iter()
@@ -2809,8 +3174,7 @@ impl Run<'_> {
         let mut stale = None;
         for _ in 0..2 {
             let next = self
-                .store
-                .reader()?
+                .read()?
                 .latest_document_version(document)?
                 .map_or(1, |v| v + 1);
             let item = NewInboxItem {
@@ -2871,7 +3235,37 @@ impl Run<'_> {
     /// The step fails for `why` with no Inbox item (story 3.1's failures):
     /// the open call, if any, settles with the step's finish, then the run
     /// finishes `failed`. A failed turn's text is not stored.
-    fn fail(
+    /// Story 3.9: a resumed attempt fails before its turns go on: its
+    /// `table_write` still issued is closed `failed` (R3), then the step
+    /// fails with one Failure item in `why`'s words.
+    pub(crate) fn resume_failed(
+        &self,
+        step: &StepPlan,
+        row: &StepRow,
+        why: String,
+        progress: &mut Progress,
+    ) -> Result<StepEnd, StoreError> {
+        let issued: Vec<String> = self
+            .read()?
+            .tool_calls(&row.id)?
+            .into_iter()
+            .filter(|t| t.status == "issued")
+            .map(|t| t.id)
+            .collect();
+        for tool_call_id in issued {
+            self.exec(
+                engine(),
+                WriteCommand::FinishToolCall {
+                    tool_call_id,
+                    status: "failed".into(),
+                    result: None,
+                },
+            )?;
+        }
+        self.fail_with_item(step, row, row.taint, None, None, Cap::Resume(why), progress)
+    }
+
+    pub(crate) fn fail(
         &self,
         step: &StepPlan,
         row: &StepRow,
@@ -3009,6 +3403,31 @@ struct Turn<'a> {
     purpose: CallPurpose,
     own_parts: Vec<NewPromptPart>,
     deadline: tokio::time::Instant,
+    /// Story 3.9: a resumed turn's first try's kind and the tries already
+    /// made on its link (`None`: a fresh turn, `First`, none made).
+    start: Option<(TryKind, u32)>,
+}
+
+/// A step attempt's state as its turns go on (story 3.9: built fresh at its
+/// start, or rebuilt from the journal by a resume).
+pub(crate) struct Attempt {
+    pub(crate) system: Vec<Instruction>,
+    pub(crate) messages: Vec<Message>,
+    pub(crate) carry: Taint,
+    pub(crate) after_tools: bool,
+    pub(crate) at: usize,
+    pub(crate) deadline: tokio::time::Instant,
+    pub(crate) first: Option<FirstTry>,
+}
+
+/// Story 3.9 (Q2, Q4): the turn a resume goes on with: its number (a lost
+/// try used none), its next try's kind and the tries already made on its
+/// link (a lost try counts none).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FirstTry {
+    pub(crate) turn: i64,
+    pub(crate) kind: TryKind,
+    pub(crate) tries: u32,
 }
 
 /// How a turn's tries ended for the loop.
@@ -3150,7 +3569,7 @@ impl Failed {
 /// Story 3.8: the step's links in order: its own model, then its
 /// fallbacks. Review R14: an own model with no price is refused, never
 /// reserved as free (AD-9).
-fn links_of(step: &StepPlan) -> Result<Vec<ModelLink>, StoreError> {
+pub(crate) fn links_of(step: &StepPlan) -> Result<Vec<ModelLink>, StoreError> {
     let display = if step.display.is_empty() {
         step.model.clone()
     } else {
@@ -3272,7 +3691,7 @@ fn local_down(chain: &Chain<'_>) -> bool {
 }
 
 /// How a tool call ended for the loop.
-enum ToolEnd {
+pub(crate) enum ToolEnd {
     /// Its untrusted result, to append for the next turn.
     Result(UntrustedData),
     /// The engine's result of a row write (story 3.6), to append for the
@@ -3336,6 +3755,9 @@ enum Cap {
         spent: String,
         next: String,
     },
+    /// Story 3.9: an interrupted attempt could not be resumed; `words` say
+    /// why (the engine's, never model text).
+    Resume(String),
 }
 
 impl Cap {
@@ -3380,6 +3802,7 @@ impl Cap {
                 "another run versioned the document `{id}` while this step finished, twice: it expected version {expected}, and the next was {next}"
             ),
             Cap::Provider { what, .. } => format!("the model call failed: {what}"),
+            Cap::Resume(words) => format!("it could not be resumed after a restart: {words}"),
         }
     }
 
@@ -3393,6 +3816,7 @@ impl Cap {
                 format!("Step {key} wrote no version of {id}")
             }
             Cap::Provider { .. } => format!("Step {key} failed: its model call failed"),
+            Cap::Resume(_) => format!("Step {key} could not be resumed"),
             _ => format!("Step {key} stopped at a cap"),
         }
     }
@@ -3451,8 +3875,29 @@ impl Cap {
                     " No fallback was tried."
                 }
             ),
+            Cap::Resume(words) => format!(
+                "Step `{key}` could not be resumed after a restart, so the step failed and the run failed: {words}. Nothing was sent again. Step run {step_run} holds its calls."
+            ),
         }
     }
+}
+
+/// Story 3.9 (Q5): a tool turn's tool calls as its journaled reply holds
+/// them: a JSON list of `{id, name, arguments_json}`, in order.
+pub(crate) fn tool_calls_json(calls: &[ToolCall]) -> String {
+    serde_json::Value::Array(
+        calls
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "id": c.id,
+                    "name": c.name,
+                    "arguments_json": c.arguments_json,
+                })
+            })
+            .collect(),
+    )
+    .to_string()
 }
 
 #[cfg(test)]
@@ -3584,7 +4029,7 @@ mod tests {
             "manual",
             plan,
             CancellationToken::new(),
-            Tooling::shipped(store, plan),
+            tooling_for(store, plan, None, &Commits::new(None)).unwrap(),
         )
         .await
     }
@@ -3786,7 +4231,7 @@ mod tests {
             "manual",
             plan,
             CancellationToken::new(),
-            Tooling::shipped(store, plan),
+            tooling_for(store, plan, None, &Commits::new(None)).unwrap(),
         )
         .await
         .unwrap();

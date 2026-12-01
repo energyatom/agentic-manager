@@ -952,6 +952,9 @@ impl From<String> for Stop {
 struct Started {
     outcome: RunOutcome,
     behind: Option<String>,
+    /// Story 3.9: the run it waits behind was interrupted (its process
+    /// stopped before it ended).
+    behind_interrupted: bool,
     after: Vec<Result<RunOutcome, String>>,
 }
 
@@ -1155,6 +1158,15 @@ async fn start(
     } else {
         None
     };
+    // Story 3.9 (AD-19, row 24): a run queued behind an interrupted run
+    // names it; nothing new starts.
+    let behind_interrupted = behind.as_ref().is_some_and(|id| {
+        opened
+            .store
+            .reader()
+            .and_then(|r| r.interrupted_runs())
+            .is_ok_and(|runs| runs.iter().any(|r| &r.id == id))
+    });
     // A run that ended, or (review R1) a start queued with no active run
     // ahead of it, lets the oldest queued run start.
     let after = if ended(&outcome.status) || outcome.status == QUEUED {
@@ -1178,6 +1190,7 @@ async fn start(
     Ok(Started {
         outcome,
         behind,
+        behind_interrupted,
         after,
     })
 }
@@ -1189,6 +1202,14 @@ fn report(done: Result<Started, Stop>, out: &mut dyn Write, err: &mut dyn Write)
     match done {
         Ok(started) => {
             let code = report_outcome(&started.outcome, started.behind.as_deref(), out, err);
+            if started.behind_interrupted
+                && let Some(behind) = &started.behind
+            {
+                let _ = writeln!(
+                    out,
+                    "Run {behind} was interrupted (its process stopped before it ended): `agentic resume` goes on with it, and `agentic stop` cancels it"
+                );
+            }
             // Story 3.8: the queued runs started once it ended; the command's
             // code is the first run's.
             for next in started.after {
@@ -1237,7 +1258,7 @@ fn report(done: Result<Started, Stop>, out: &mut dyn Write, err: &mut dyn Write)
 
 /// One run's lines: `run <id> <status>` (or `run <id> queued behind run
 /// <id>`), and what it waits on or why it failed; its exit code.
-fn report_outcome(
+pub(crate) fn report_outcome(
     outcome: &RunOutcome,
     behind: Option<&str>,
     out: &mut dyn Write,
@@ -1431,22 +1452,16 @@ fn item_line(item: &InboxItemRow) -> String {
     line
 }
 
-/// Story 3.4 (Question 1): a run a person's decision was recorded and
-/// applied for, which nothing has continued since (an API resolve, or an
-/// `agentic gate` that stopped): still `running`, no step running or
-/// waiting, a Review resolved.
-fn ready_to_continue(run: &RunRow, steps: &[StepRow], items: &[InboxItemRow]) -> bool {
-    run.status == "running"
-        && !steps
-            .iter()
-            .any(|s| s.status == "running" || s.status == WAITING)
-        && items
-            .iter()
-            .any(|i| i.kind == am_domain::InboxKind::Review && i.status == "resolved")
+/// A run, its step attempts, its Inbox items, (story 3.8) its calls and
+/// (story 3.9) its resume records and whether it is interrupted.
+struct RunLines {
+    run: RunRow,
+    steps: Vec<StepRow>,
+    items: Vec<InboxItemRow>,
+    calls: Vec<CallRow>,
+    resumes: Vec<am_store::ResumeRow>,
+    interrupted: bool,
 }
-
-/// A run, its step attempts, its Inbox items and (story 3.8) its calls.
-type RunLines = (RunRow, Vec<StepRow>, Vec<InboxItemRow>, Vec<CallRow>);
 
 /// The runs of the project at `project`, newest first, each with its steps
 /// and its Inbox items, and (story 3.7) every model call's spend.
@@ -1473,12 +1488,33 @@ fn read_runs(
             project.display()
         ));
     }
+    // Story 3.9: a run is interrupted only when no process holds the
+    // project (one that does may be driving it now).
+    let interrupted: Vec<String> = if am_store::lock_is_held(&layout) {
+        Vec::new()
+    } else {
+        reader
+            .interrupted_runs()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|r| r.id)
+            .collect()
+    };
     let mut all = Vec::new();
     for run in reader.runs().map_err(|e| e.to_string())? {
         let steps = reader.steps(&run.id).map_err(|e| e.to_string())?;
         let items = reader.inbox_items(&run.id).map_err(|e| e.to_string())?;
         let calls = reader.calls_for_run(&run.id).map_err(|e| e.to_string())?;
-        all.push((run, steps, items, calls));
+        let resumes = reader.resumes(&run.id).map_err(|e| e.to_string())?;
+        let interrupted = interrupted.contains(&run.id);
+        all.push(RunLines {
+            run,
+            steps,
+            items,
+            calls,
+            resumes,
+            interrupted,
+        });
     }
     let spend = reader.spend().map_err(|e| e.to_string())?;
     Ok((all, spend))
@@ -1530,12 +1566,20 @@ fn status_redacted(
         let _ = writeln!(out, "agentic: no runs in {} yet", project.display());
         return EXIT_OK;
     }
-    for (run, steps, items, calls) in &runs {
+    for lines in &runs {
+        let RunLines {
+            run,
+            steps,
+            items,
+            calls,
+            resumes,
+            interrupted,
+        } = lines;
         // Story 3.8: the workflow's active run a queued one waits behind.
         let behind = (run.status == QUEUED)
             .then(|| {
                 runs.iter()
-                    .map(|(r, ..)| r)
+                    .map(|l| &l.run)
                     .filter(|r| {
                         r.workflow == run.workflow && r.status != QUEUED && !ended(&r.status)
                     })
@@ -1568,10 +1612,15 @@ fn status_redacted(
         for item in items {
             let _ = writeln!(out, "{}", item_line(item));
         }
-        if ready_to_continue(run, steps, items) {
+        // Story 3.9: each resume's record, then whether the run is
+        // interrupted now (and both ways out).
+        for record in resumes {
+            let _ = writeln!(out, "    {}", crate::spend::resume_line(record));
+        }
+        if *interrupted {
             let _ = writeln!(
                 out,
-                "    ready to continue (resume arrives with story 3.9; `agentic gate` continues only a run it resolves)"
+                "    interrupted — `agentic resume` goes on, `agentic stop` cancels"
             );
         }
     }
@@ -1586,8 +1635,11 @@ const STOP_USAGE: &str =
 
 /// `agentic stop [--project <folder>]` (story 3.8, owner Q6; AD-20's
 /// store side for a queued run): every queued run of the project is
-/// cancelled (`run <id> cancelled`), so it never starts; a run that waits
-/// on a person stays as it is. With nothing queued it says so. Opens the
+/// cancelled (`run <id> cancelled`), so it never starts; since story 3.9
+/// (owner Q6) so is every interrupted run: its open calls settle lost at
+/// their reservation, its tool calls in flight fail and its running steps
+/// and the run are `cancelled`, and nothing is sent. A run that waits on a
+/// person stays as it is. With nothing queued or interrupted it says so. Opens the
 /// project as `agentic run` does (its lock), as `Actor::Human`. Returns 0,
 /// 1 when the project cannot be opened or the store refuses, 2 for bad
 /// usage.
@@ -1620,22 +1672,46 @@ pub fn stop(args: &[String], ctx: StopContext, out: &mut dyn Write, err: &mut dy
             return EXIT_ERRORS;
         }
     };
-    let queued: Vec<RunRow> = match opened.store.reader().and_then(|r| r.runs()) {
-        Ok(runs) => runs.into_iter().filter(|r| r.status == QUEUED).collect(),
+    let read = opened
+        .store
+        .reader()
+        .and_then(|r| Ok((r.runs()?, r.interrupted_runs()?)));
+    let (queued, interrupted): (Vec<RunRow>, Vec<RunRow>) = match read {
+        Ok((runs, interrupted)) => (
+            runs.into_iter().filter(|r| r.status == QUEUED).collect(),
+            interrupted,
+        ),
         Err(e) => {
             let _ = writeln!(err, "agentic: cannot read the project's runs: {e}");
             return EXIT_ERRORS;
         }
     };
-    if queued.is_empty() {
+    if queued.is_empty() && interrupted.is_empty() {
         let _ = writeln!(
             out,
-            "agentic: nothing to stop in {}: no run is queued; a run that waits on a person stays as it is (decide it with `agentic gate`)",
+            "agentic: nothing to stop in {}: no run is queued or interrupted; a run that waits on a person stays as it is (decide it with `agentic gate`)",
             project.display()
         );
         return EXIT_OK;
     }
     let mut code = EXIT_OK;
+    // Story 3.9 (Q6): an interrupted run is cancelled, never re-sent.
+    for run in &interrupted {
+        match opened.store.writer().exec(
+            owner(),
+            am_store::WriteCommand::CancelInterruptedRun {
+                run_id: run.id.clone(),
+            },
+        ) {
+            Ok(()) => {
+                let _ = writeln!(out, "run {} cancelled", run.id);
+            }
+            Err(e) => {
+                let _ = writeln!(err, "agentic: run {} was not cancelled: {e}", run.id);
+                code = EXIT_ERRORS;
+            }
+        }
+    }
     for run in queued.iter().rev() {
         match opened.store.writer().exec(
             owner(),

@@ -59,9 +59,14 @@ impl fmt::Debug for RowRead {
 /// hold the row named (an unknown id, or a row of another table): the
 /// words name the table asked and the row id, never any row's data, and
 /// the attempt must not start. Reading writes nothing.
+///
+/// Story 3.9, review round 2, R5: for a resumed attempt, `journaled` holds
+/// the `row` inputs it journaled when it started; each row is then read as
+/// the after-image that input names (`from_row`), never as it is now.
 pub fn read_rows(
     reader: &Reader,
     rows: &[RowInput],
+    journaled: Option<&[StepInput]>,
 ) -> Result<Result<Vec<RowRead>, String>, StoreError> {
     let mut named = BTreeSet::new();
     for row in rows {
@@ -75,7 +80,26 @@ pub fn read_rows(
     let mut reads = Vec::with_capacity(rows.len());
     for row in rows {
         let id = row.row_id.to_string();
-        let Some(image) = reader.row_snapshot(&row.table_id, &id)? else {
+        let at = match journaled {
+            None => None,
+            Some(inputs) => {
+                let prefix = format!("row:{}/{id}@", row.table_id);
+                match inputs
+                    .iter()
+                    .find(|i| i.kind == "row" && i.label.starts_with(&prefix))
+                    .and_then(|i| i.from_row)
+                {
+                    Some(seq) => Some(seq),
+                    None => {
+                        return Ok(Err(format!(
+                            "it read row {id} of table `{}` at its start, and the journal holds no after-image of that read",
+                            row.table_id
+                        )));
+                    }
+                }
+            }
+        };
+        let Some(image) = reader.row_snapshot(&row.table_id, &id, at)? else {
             return Ok(Err(format!(
                 "it reads row {id} of table `{}`, which the table does not hold",
                 row.table_id
@@ -285,10 +309,13 @@ mod tests {
         let reader = r.store.reader().unwrap();
         let before = r.dump();
 
-        let reads: Vec<RowRead> =
-            read_rows(&reader, &[input(TABLE, &r.dirty), input(TABLE, &r.fine)])
-                .unwrap()
-                .expect("both rows are held");
+        let reads: Vec<RowRead> = read_rows(
+            &reader,
+            &[input(TABLE, &r.dirty), input(TABLE, &r.fine)],
+            None,
+        )
+        .unwrap()
+        .expect("both rows are held");
 
         let label = |row: &str| format!("row:{TABLE}/{row}@1");
         assert_eq!(reads.len(), 2, "one read per row input");
@@ -336,7 +363,7 @@ mod tests {
             ("an unknown id", TABLE, unknown.as_str()),
             ("a row of another table", OTHER_TABLE, r.dirty.as_str()),
         ] {
-            let words = read_rows(&reader, &[input(TABLE, &r.fine), input(table, row)])
+            let words = read_rows(&reader, &[input(TABLE, &r.fine), input(table, row)], None)
                 .unwrap()
                 .expect_err(what);
             assert!(words.contains(table), "{what}: names the table: {words}");
@@ -362,6 +389,7 @@ mod tests {
                 input(TABLE, &r.dirty),
                 input(TABLE, &r.fine),
             ],
+            None,
         )
         .unwrap()
         .expect_err("the same row twice");
@@ -389,7 +417,7 @@ mod tests {
         r.put(&row, stored, 0);
         let before = r.dump();
 
-        let reads = read_rows(&r.store.reader().unwrap(), &[input(TABLE, &row)])
+        let reads = read_rows(&r.store.reader().unwrap(), &[input(TABLE, &row)], None)
             .unwrap()
             .expect("the row is held");
 

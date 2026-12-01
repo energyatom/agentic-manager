@@ -116,6 +116,7 @@ fn populated(root: &Path) -> Store {
                 output_tokens: 7,
             }),
             left: None,
+            reply: None,
         },
     )
     .unwrap();

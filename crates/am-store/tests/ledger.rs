@@ -443,6 +443,7 @@ fn usage_settles_both_currencies_at_the_reserved_terms() {
         call_id: call.clone(),
         usage: usage(1_200, 90),
         left: None,
+        reply: None,
     })
     .unwrap();
 
@@ -495,6 +496,7 @@ fn missing_usage_settles_at_the_reservation_in_both_currencies() {
         call_id: first.clone(),
         usage: None,
         left: None,
+        reply: None,
     })
     .unwrap();
     let second = r.reserve_cloud(&one);
@@ -631,6 +633,7 @@ fn a_local_reservation_is_zero_with_tokens_and_time() {
         call_id: other.clone(),
         usage: usage(1_200, 90),
         left: None,
+        reply: None,
     })
     .unwrap();
     let l = r.entry_of(&run, &other);
@@ -676,6 +679,7 @@ fn a_lost_call_settles_both_currencies_at_its_reservation() {
         call_id: paid.clone(),
         usage: usage(1_200, 90),
         left: None,
+        reply: None,
     })
     .unwrap();
     let (entry, call) = (r.entry_of(&run, &paid), r.call(&run, &paid));
@@ -710,6 +714,7 @@ fn the_ledger_refuses_changes_to_what_was_reserved() {
         call_id: paid.clone(),
         usage: usage(1_200, 90),
         left: None,
+        reply: None,
     })
     .unwrap();
     let before = r.money_state();
@@ -829,6 +834,7 @@ fn the_ledger_refuses_changes_to_what_was_reserved() {
         call_id: paid.clone(),
         usage: usage(1, 1),
         left: None,
+        reply: None,
     });
     assert!(again.is_err(), "a second settlement is refused");
     assert_eq!(r.money_state(), before);
@@ -860,6 +866,7 @@ fn reserve_and_settle_audit_amounts_never_text() {
         call_id: a1.clone(),
         usage: usage(1_200, 90),
         left: None,
+        reply: None,
     })
     .unwrap();
     let a2 = r.reserve_cloud(&a);
@@ -1036,6 +1043,7 @@ fn a_ledger_row_is_never_replaced_through_its_rowid_or_inserted_settled() {
         call_id: paid.clone(),
         usage: usage(1_200, 90),
         left: None,
+        reply: None,
     })
     .unwrap();
     let raw = outside(&r);
@@ -1253,6 +1261,7 @@ fn a_calls_tokens_and_settled_at_never_change_once_set() {
         call_id: paid.clone(),
         usage: usage(1_200, 90),
         left: None,
+        reply: None,
     })
     .unwrap();
     let lost = r.reserve_cloud(&a);
@@ -1283,6 +1292,7 @@ fn a_calls_tokens_and_settled_at_never_change_once_set() {
         call_id: open.clone(),
         usage: usage(1_200, 90),
         left: None,
+        reply: None,
     })
     .expect("the control: an open call settles once");
     let c = r.call(&run, &open);

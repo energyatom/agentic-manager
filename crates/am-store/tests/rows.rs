@@ -1818,6 +1818,7 @@ fn finish_tool_call_journals_untrusted() {
         r.exec(WriteCommand::FinishToolCall {
             tool_call_id: call.clone(),
             status: status.into(),
+            result: None,
         })
         .unwrap();
     }
@@ -2039,6 +2040,7 @@ fn each_result_kind_guard_aborts_with_its_own_words() {
     r.exec(WriteCommand::FinishToolCall {
         tool_call_id: finished.clone(),
         status: "succeeded".into(),
+        result: None,
     })
     .unwrap();
     let c = r.raw();
@@ -2123,6 +2125,7 @@ fn a_tool_call_with_a_result_kind_never_changes() {
     r.exec(WriteCommand::FinishToolCall {
         tool_call_id: finished.clone(),
         status: "failed".into(),
+        result: None,
     })
     .unwrap();
     let open = r.issue(&a, 3);
@@ -3013,6 +3016,7 @@ fn a_kinded_call_is_never_replaced_by_its_rowid() {
     r.exec(WriteCommand::FinishToolCall {
         tool_call_id: finished.clone(),
         status: "succeeded".into(),
+        result: None,
     })
     .unwrap();
     let kinded = r.tool_call(&a, &finished);

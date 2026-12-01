@@ -14,7 +14,8 @@
 //! the prompt-token count a call's reservation is priced from (AD-9).
 //! Story 8 adds [`limits`], the per-process registry of Account limiters
 //! and breakers, and drives each turn through the seat's fallback chain
-//! with retries (AD-19).
+//! with retries (AD-19). Story 9 adds [`resume`]: an interrupted run goes on
+//! from its journal, sending again only the call in flight at a kill (AD-8).
 #![forbid(unsafe_code)]
 
 pub mod cancel;
@@ -24,6 +25,7 @@ pub mod journal;
 pub mod limits;
 mod parts;
 pub mod prompt;
+pub mod resume;
 pub(crate) mod row_inputs;
 pub mod row_writer;
 pub mod run;
