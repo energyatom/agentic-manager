@@ -295,6 +295,7 @@ async fn duplicate_manifest_ids_are_refused() {
             person: "owner".into(),
             hat: "Owner".into(),
         },
+        fan_outs: vec![],
         workflow: "wf".into(),
         config_hash: "0".repeat(64),
         steps: vec![StepPlan {
@@ -881,6 +882,7 @@ impl Journaled {
                 config_hash: None,
                 accounts_sha256: None,
                 destinations: Vec::new(),
+                branches: vec![],
             },
         )
         .unwrap();

@@ -12,11 +12,13 @@
 # Story 3.20 (row 29): the sample's three steps declare their documents (and produce its table),
 # so each is offered write_document (produce table_write too), versions its final message (the
 # scripts make no call) and raises one clean Draft; the ids after produce's Draft move by one each.
+# Story 3.14 (D16): the copy runs the fan-out `branches` (one branch per seat, each its own
+# attempt on its seat's script) and the fan-in `consolidate` with its join, reading each branch's
+# output labelled branch:<seat> in declared order; the ids after produce move by six. The real
+# flow's refusal names only `handoff`; validate prints no fan-out warning (D11).
 
 validate: exit 0
-validate: workflows/f2-update.yaml:14: warning: step 'update' is a fan-out step that would write a table; a fan-out step cannot write a table until story 3.14, so `agentic run` refuses it
-validate:   fix: keep it until story 3.14 allows `table:` on fan-out steps, or move the writes to a step with one `seat:` and a `table:`
-validate: agentic validate: <sample>: 0 errors, 1 warning (snapshot <config>)
+validate: agentic validate: <sample>: 0 errors, 0 warnings (snapshot <config>)
 
 # The real flow, the sample as it is: refused before any run row, the factory never asked.
 stop: step produce
@@ -28,14 +30,14 @@ stop: err agentic: step `produce` of the workflow `f1` declares `handoff`, which
 
 # The cut-down copy, installed over the flow's file in a second copy of the sample.
 copy: removed produce.handoff until 3.15
-copy: removed consolidate.join until 3.14
 copy: removed consolidate.handoff until 3.15
 copy: removed report.handoff until 3.15, 3.16
-copy: removed step branches until 3.14
 copy: removed step approve until 3.13
 copy: exit 0
-copy: asked local-lmstudio gpt-oss-20b 3
+copy: asked local-lmstudio gpt-oss-20b 6
 copy: out agentic: seat d2-head: D2-Head's fallback openai › gpt-5-mini is left out of this run: the seat `d2-head` runs on the Account `openai`, which is not one of this Mac's Accounts, so whether its calls cost money cannot be known and they cannot be reserved (AD-9); add the Account with `agentic accounts add`, or choose another Account in seats/d2-head.md
+copy: out agentic: seat d1-e1: D1-E1's fallback anthropic › claude-haiku-5-5 is left out of this run: the seat `d1-e1` runs on the Account `anthropic`, which is not one of this Mac's Accounts, so whether its calls cost money cannot be known and they cannot be reserved (AD-9); add the Account with `agentic accounts add`, or choose another Account in seats/d1-e1.md
+copy: out agentic: seat d1-e3: D1-E3's fallback openai › gpt-5-mini is left out of this run: the seat `d1-e3` runs on the Account `openai`, which is not one of this Mac's Accounts, so whether its calls cost money cannot be known and they cannot be reserved (AD-9); add the Account with `agentic accounts add`, or choose another Account in seats/d1-e3.md
 copy: out agentic: seat d1-head: D1-Head's fallback anthropic › claude-sonnet-5-5 is left out of this run: the seat `d1-head` runs on the Account `anthropic`, which is not one of this Mac's Accounts, so whether its calls cost money cannot be known and they cannot be reserved (AD-9); add the Account with `agentic accounts add`, or choose another Account in seats/d1-head.md
 copy: out run <id-1> succeeded
 
@@ -61,39 +63,111 @@ step produce: request d2-head turn 1 system 3 instruction bytes 123 sha256 f2650
 step produce: request d2-head turn 1 system 4 instruction bytes 341 sha256 d73e32b06c2e
 step produce: request d2-head turn 1 user 1.1 instruction bytes 232 sha256 f987abcdcefa
 
-step consolidate: attempt 1 <id-5> succeeded, taint 0
-step consolidate: input step_output from <id-2> `step:produce@1` taint 0
+step branches: attempt 1 <id-5> succeeded, taint 0
+step branches: input step_output from <id-2> `step:produce@1` taint 0
+step branches: prompt call 0 part 1 role instruction `Role instructions` taint 0 bytes 312 sha256 aa90867db745
+step branches: prompt call 0 part 2 goal instruction `Goal` taint 0 bytes 90 sha256 b3f2b31afa53
+step branches: prompt call 0 part 3 backstory instruction `Backstory` taint 0 bytes 93 sha256 f2a779e0c242
+step branches: prompt call 0 part 4 skill instruction `skill:structured-review` taint 0 bytes 406 sha256 a585b0ac0e3e
+step branches: prompt call 0 part 5 step instruction `Step instruction` taint 0 bytes 75 sha256 e4100a473a83
+step branches: prompt call 0 part 6 trusted trusted `step:produce@1` taint 0 bytes 0 sha256 -
+step branches: model call 1 <id-6> turn settled, tokens 800/60
+step branches: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot 1323f85eb009
+step branches: tool call (none)
+step branches: output D1-E1's review: findings, risks, required actions and confidence, each citing its part of Document A.
+step branches: item (none)
+step branches: row (none)
+step branches: script d1-e1 turn 1 served, offered []
+step branches: request d1-e1 turn 1 system 1 instruction bytes 312 sha256 aa90867db745
+step branches: request d1-e1 turn 1 system 2 instruction bytes 90 sha256 b3f2b31afa53
+step branches: request d1-e1 turn 1 system 3 instruction bytes 93 sha256 f2a779e0c242
+step branches: request d1-e1 turn 1 system 4 instruction bytes 406 sha256 a585b0ac0e3e
+step branches: request d1-e1 turn 1 user 1.1 instruction bytes 75 sha256 e4100a473a83
+step branches: request d1-e1 turn 1 user 1.2 trusted `step:produce@1` bytes 98 sha256 5e3d5955913a
+step branches: script d1-e2 turn 1 served, offered []
+step branches: request d1-e2 turn 1 system 1 instruction bytes 341 sha256 968c4ee63982
+step branches: request d1-e2 turn 1 system 2 instruction bytes 90 sha256 b3f2b31afa53
+step branches: request d1-e2 turn 1 system 3 instruction bytes 99 sha256 c6291a619b1f
+step branches: request d1-e2 turn 1 system 4 instruction bytes 406 sha256 a585b0ac0e3e
+step branches: request d1-e2 turn 1 user 1.1 instruction bytes 75 sha256 e4100a473a83
+step branches: request d1-e2 turn 1 user 1.2 trusted `step:produce@1` bytes 98 sha256 5e3d5955913a
+step branches: script d1-e3 turn 1 served, offered []
+step branches: request d1-e3 turn 1 system 1 instruction bytes 347 sha256 3ca13e3f7114
+step branches: request d1-e3 turn 1 system 2 instruction bytes 90 sha256 b3f2b31afa53
+step branches: request d1-e3 turn 1 system 3 instruction bytes 80 sha256 8b2058ac267c
+step branches: request d1-e3 turn 1 system 4 instruction bytes 406 sha256 a585b0ac0e3e
+step branches: request d1-e3 turn 1 user 1.1 instruction bytes 75 sha256 e4100a473a83
+step branches: request d1-e3 turn 1 user 1.2 trusted `step:produce@1` bytes 98 sha256 5e3d5955913a
+
+step branches: attempt 1 <id-7> succeeded, taint 0
+step branches: input step_output from <id-2> `step:produce@1` taint 0
+step branches: prompt call 0 part 1 role instruction `Role instructions` taint 0 bytes 341 sha256 968c4ee63982
+step branches: prompt call 0 part 2 goal instruction `Goal` taint 0 bytes 90 sha256 b3f2b31afa53
+step branches: prompt call 0 part 3 backstory instruction `Backstory` taint 0 bytes 99 sha256 c6291a619b1f
+step branches: prompt call 0 part 4 skill instruction `skill:structured-review` taint 0 bytes 406 sha256 a585b0ac0e3e
+step branches: prompt call 0 part 5 step instruction `Step instruction` taint 0 bytes 75 sha256 e4100a473a83
+step branches: prompt call 0 part 6 trusted trusted `step:produce@1` taint 0 bytes 0 sha256 -
+step branches: model call 1 <id-8> turn settled, tokens 820/62
+step branches: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot 1323f85eb009
+step branches: tool call (none)
+step branches: output D1-E2's review: every figure in Document A checked twice; findings, risks, required actions and confidence.
+step branches: item (none)
+step branches: row (none)
+
+step branches: attempt 1 <id-9> succeeded, taint 0
+step branches: input step_output from <id-2> `step:produce@1` taint 0
+step branches: prompt call 0 part 1 role instruction `Role instructions` taint 0 bytes 347 sha256 3ca13e3f7114
+step branches: prompt call 0 part 2 goal instruction `Goal` taint 0 bytes 90 sha256 b3f2b31afa53
+step branches: prompt call 0 part 3 backstory instruction `Backstory` taint 0 bytes 80 sha256 8b2058ac267c
+step branches: prompt call 0 part 4 skill instruction `skill:structured-review` taint 0 bytes 406 sha256 a585b0ac0e3e
+step branches: prompt call 0 part 5 step instruction `Step instruction` taint 0 bytes 75 sha256 e4100a473a83
+step branches: prompt call 0 part 6 trusted trusted `step:produce@1` taint 0 bytes 0 sha256 -
+step branches: model call 1 <id-10> turn settled, tokens 810/58
+step branches: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot 1323f85eb009
+step branches: tool call (none)
+step branches: output D1-E3's review: findings, risks, required actions and confidence, with the risks first.
+step branches: item (none)
+step branches: row (none)
+
+step consolidate: attempt 1 <id-11> succeeded, taint 0
+step consolidate: input branch_output from <id-5> `branch:d1-e1` taint 0
+step consolidate: input branch_output from <id-7> `branch:d1-e2` taint 0
+step consolidate: input branch_output from <id-9> `branch:d1-e3` taint 0
 step consolidate: prompt call 0 part 1 role instruction `Role instructions` taint 0 bytes 385 sha256 79eb56fd7aa8
 step consolidate: prompt call 0 part 2 goal instruction `Goal` taint 0 bytes 143 sha256 691bc3829440
 step consolidate: prompt call 0 part 3 backstory instruction `Backstory` taint 0 bytes 132 sha256 fcbedef2101c
 step consolidate: prompt call 0 part 4 step instruction `Step instruction` taint 0 bytes 135 sha256 2b2339c5df21
-step consolidate: prompt call 0 part 5 trusted trusted `step:produce@1` taint 0 bytes 0 sha256 -
-step consolidate: model call 1 <id-6> turn settled, tokens 900/70
+step consolidate: prompt call 0 part 5 trusted trusted `branch:d1-e1` taint 0 bytes 0 sha256 -
+step consolidate: prompt call 0 part 6 trusted trusted `branch:d1-e2` taint 0 bytes 0 sha256 -
+step consolidate: prompt call 0 part 7 trusted trusted `branch:d1-e3` taint 0 bytes 0 sha256 -
+step consolidate: model call 1 <id-12> turn settled, tokens 900/70
 step consolidate: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot 1323f85eb009
 step consolidate: tool call (none)
 step consolidate: output D1's opinion has one labelled section per branch and says where the branches disagree.
-step consolidate: item draft <id-7> open taint 0: Draft: d1-opinion version 1
+step consolidate: item draft <id-13> open taint 0: Draft: d1-opinion version 1
 step consolidate: row (none)
 step consolidate: script d1-head turn 1 served, offered [write_document]
 step consolidate: request d1-head turn 1 system 1 instruction bytes 385 sha256 79eb56fd7aa8
 step consolidate: request d1-head turn 1 system 2 instruction bytes 143 sha256 691bc3829440
 step consolidate: request d1-head turn 1 system 3 instruction bytes 132 sha256 fcbedef2101c
 step consolidate: request d1-head turn 1 user 1.1 instruction bytes 135 sha256 2b2339c5df21
-step consolidate: request d1-head turn 1 user 1.2 trusted `step:produce@1` bytes 98 sha256 5e3d5955913a
+step consolidate: request d1-head turn 1 user 1.2 trusted `branch:d1-e1` bytes 101 sha256 02487268cde0
+step consolidate: request d1-head turn 1 user 1.3 trusted `branch:d1-e2` bytes 107 sha256 a11e9cd8bb96
+step consolidate: request d1-head turn 1 user 1.4 trusted `branch:d1-e3` bytes 87 sha256 f5ff3ecc28ba
 
-step report: attempt 1 <id-8> succeeded, taint 0
-step report: input step_output from <id-5> `step:consolidate@1` taint 0
+step report: attempt 1 <id-14> succeeded, taint 0
+step report: input step_output from <id-11> `step:consolidate@1` taint 0
 step report: prompt call 0 part 1 role instruction `Role instructions` taint 0 bytes 291 sha256 98227892505b
 step report: prompt call 0 part 2 goal instruction `Goal` taint 0 bytes 112 sha256 dcc58d634cc1
 step report: prompt call 0 part 3 backstory instruction `Backstory` taint 0 bytes 123 sha256 f2650eb407eb
 step report: prompt call 0 part 4 skill instruction `skill:plain-report` taint 0 bytes 341 sha256 d73e32b06c2e
 step report: prompt call 0 part 5 step instruction `Step instruction` taint 0 bytes 107 sha256 60da325e3a22
 step report: prompt call 0 part 6 trusted trusted `step:consolidate@1` taint 0 bytes 0 sha256 -
-step report: model call 1 <id-9> turn settled, tokens 1100/110
+step report: model call 1 <id-15> turn settled, tokens 1100/110
 step report: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot 1323f85eb009
 step report: tool call (none)
 step report: output The draft of Report R1 leads with the decision the Owner needs, then lists each point with the document it comes from.
-step report: item draft <id-10> open taint 0: Draft: report-r1 version 1
+step report: item draft <id-16> open taint 0: Draft: report-r1 version 1
 step report: row (none)
 step report: script d2-head turn 2 served, offered [write_document]
 step report: request d2-head turn 2 system 1 instruction bytes 291 sha256 98227892505b
@@ -104,11 +178,17 @@ step report: request d2-head turn 2 user 1.1 instruction bytes 107 sha256 60da32
 step report: request d2-head turn 2 user 1.2 trusted `step:consolidate@1` bytes 86 sha256 68b5a78abb6d
 
 rows table-t1: (none)
+
 inbox: draft <id-4> open step produce taint 0: Draft: document-a version 1
-inbox: draft <id-7> open step consolidate taint 0: Draft: d1-opinion version 1
-inbox: draft <id-10> open step report taint 0: Draft: report-r1 version 1
-script d1-e1: served 0 of 0
-script d1-e2: served 0 of 0
-script d1-e3: served 0 of 0
+inbox: draft <id-13> open step consolidate taint 0: Draft: d1-opinion version 1
+inbox: draft <id-16> open step report taint 0: Draft: report-r1 version 1
+
+script d1-e1: served 1 of 1
+
+script d1-e2: served 1 of 1
+
+script d1-e3: served 1 of 1
+
 script d1-head: served 1 of 1
+
 script d2-head: served 2 of 2

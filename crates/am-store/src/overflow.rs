@@ -273,10 +273,30 @@ fn answer(tx: &Transaction, actor: &Actor, a: &Answer, now: &str) -> Result<Entr
     if a.note.is_some() {
         check_note(Decision::Answer, a.note.as_deref())?;
     }
-    let moved = tx.execute(
-        "UPDATE step_runs SET status = 'running', updated_at = ?2 WHERE id = ?1 AND status = 'waiting_human'",
-        params![item.step_run_id, now],
-    )?;
+    // AD-8's Human edge `waiting_human → running`; story 3.14 (D8, owner
+    // Q1): a fan-in's Retry leaves it waiting, and the engine's apply moves
+    // it back to `waiting_branches` once it re-checked config and caps.
+    // Owner, 2026-12-02 (verbatim): "Refuse Continue when no branch
+    // succeeded; the message names Retry and Stop as the options."
+    if a.choice == QuestionChoice::ContinueWithFinished
+        && crate::fanout::succeeded_branches(tx, &item.step_run_id)? == 0
+    {
+        return refuse_w(format!(
+            "no branch succeeded, so Inbox item {} cannot continue with the finished branches: there are none to read; answer Retry to run the branches again, or Stop the run with `agentic stop`",
+            item.id
+        ));
+    }
+    let moved = if a.choice == QuestionChoice::RetryBranches {
+        tx.execute(
+            "UPDATE step_runs SET updated_at = ?2 WHERE id = ?1 AND status = 'waiting_human'",
+            params![item.step_run_id, now],
+        )?
+    } else {
+        tx.execute(
+            "UPDATE step_runs SET status = 'running', updated_at = ?2 WHERE id = ?1 AND status = 'waiting_human'",
+            params![item.step_run_id, now],
+        )?
+    };
     if moved != 1 {
         let step = step_of(tx, &item.step_run_id)?;
         return refuse_w(format!(
@@ -329,6 +349,10 @@ pub(crate) fn apply(
         return refuse(format!(
             "Inbox item {item_id} is not a Question that offers choices, so there is no answer to apply"
         ));
+    }
+    // Story 3.14 (D9): a fan-in Question's answer.
+    if item.choices.iter().all(|c| c.is_fan_in()) {
+        return crate::fanout::apply_fail(tx, &item, words, now);
     }
     let (Some(Decision::Answer), Some(choice), "resolved") =
         (item.decision, item.choice, item.status.as_str())
@@ -401,6 +425,12 @@ pub(crate) fn apply(
                 "to_link": record.link_index + 1,
             }))])
         }
+        QuestionChoice::ContinueWithFinished
+        | QuestionChoice::RetryBranches
+        | QuestionChoice::FailRun => refuse(format!(
+            "the answer `{}` to Inbox item {item_id} belongs to a fan-in Question, not an overflow's",
+            choice.as_str()
+        )),
         QuestionChoice::SplitInput => {
             let Some(words) = words.filter(|w| !w.trim().is_empty()) else {
                 return refuse(

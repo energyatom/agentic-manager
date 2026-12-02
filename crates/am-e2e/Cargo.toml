@@ -435,6 +435,51 @@ path = "tests/trust/rule_smoke_local.rs"
 name = "start_step_test_only"
 path = "tests/engine/start_step_test_only.rs"
 
+# Story 3.14: parallel fan-out and fan-in with quorum and timeout (AD-8,
+# AD-9, AD-19, AD-20, AD-27, AD-40, AD-43; owner answers 2026-12-02). The
+# run graph's join, branch failures, money, stop, resume, parallelism,
+# table writes and lineage are engine tests; taint and the fan-in Question
+# over the API are trust tests. Shared rig: tests/engine/support/fanout.rs.
+[[test]]
+name = "fanout_join"
+path = "tests/engine/fanout_join.rs"
+
+[[test]]
+name = "fanout_branch_failure"
+path = "tests/engine/fanout_branch_failure.rs"
+
+[[test]]
+name = "fanout_reservations"
+path = "tests/engine/fanout_reservations.rs"
+
+[[test]]
+name = "fanout_stop"
+path = "tests/engine/fanout_stop.rs"
+
+[[test]]
+name = "fanout_resume_kill"
+path = "tests/engine/fanout_resume_kill.rs"
+
+[[test]]
+name = "fanout_parallel"
+path = "tests/engine/fanout_parallel.rs"
+
+[[test]]
+name = "fanout_table_write"
+path = "tests/engine/fanout_table_write.rs"
+
+[[test]]
+name = "fanout_lineage"
+path = "tests/engine/fanout_lineage.rs"
+
+[[test]]
+name = "taint_fanout"
+path = "tests/trust/taint_fanout.rs"
+
+[[test]]
+name = "rule_15_inbox_fan_in"
+path = "tests/trust/rule_15_inbox_fan_in.rs"
+
 [dev-dependencies]
 am-app.workspace = true
 # Story 3.2: the error envelope and the run and event DTOs (AD-14).
@@ -451,7 +496,9 @@ am-mcp.workspace = true
 am-secrets.workspace = true
 am-server.workspace = true
 am-testkit.workspace = true
-tokio.workspace = true
+# Story 3.14: the fan-out join's timeouts run on paused time
+# (tests/engine/fanout_*.rs; xtask/tests/paused_time.rs needs it named here).
+tokio = { workspace = true, features = ["test-util"] }
 tokio-util.workspace = true
 jiff.workspace = true
 tempfile.workspace = true

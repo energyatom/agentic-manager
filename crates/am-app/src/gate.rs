@@ -61,7 +61,7 @@
 //! without a model step), and an item it raises (the gate again after a
 //! return) is shown in the same session. A Ctrl-C (or SIGTERM, SIGHUP,
 //! SIGQUIT) while the run works cancels it (R10). A Question's answer is recorded, and its step goes on
-//! with its own story (3.10, 3.14). Exit 0 when every typed decision was
+//! by the step that asked. Exit 0 when every typed decision was
 //! recorded and each continued run succeeded, waits again or ended by the
 //! owner's reject; 1 on a refusal, an interrupt, a time-out or a continued
 //! run that failed otherwise (past `max_returns` included); 2 for usage.
@@ -402,11 +402,15 @@ fn one_line(text: &str) -> String {
         .replace('\t', "\\u{0009}")
 }
 
-/// Story 3.10: the key `agentic gate` reads for a Question's choice.
+/// Story 3.10: the key `agentic gate` reads for a Question's choice. Story
+/// 3.14: a fan-in Question's choices are typed by their ids.
 fn choice_key(choice: QuestionChoice) -> &'static str {
     match choice {
         QuestionChoice::UseFallback => "f",
         QuestionChoice::SplitInput => "p",
+        QuestionChoice::ContinueWithFinished
+        | QuestionChoice::RetryBranches
+        | QuestionChoice::FailRun => choice.as_str(),
     }
 }
 
@@ -1102,7 +1106,7 @@ impl Gate<'_> {
             return Ok(Next::Stop(EXIT_ERRORS));
         }
         self.show(&format!(
-            "Answered by You (Reviewer). Step `{key}` goes on with the stories that ask questions (3.10, 3.14); `agentic gate` does not run it.\n"
+            "Answered by You (Reviewer). The answer is stored on the item; step `{key}` goes on only by the step that asked, and `agentic gate` does not run it.\n"
         ));
         Ok(Next::Go)
     }
@@ -1157,9 +1161,14 @@ impl Gate<'_> {
             Err(code) => return Ok(Next::Stop(code)),
         };
         // Check 5: the run goes on only on the snapshot it pinned.
+        // Story 3.14 (D8, owner Q1): Continue and Retry go on in the
+        // foreground on the pinned snapshot (re-checked when pressed); Fail
+        // is applied here.
         let plan = match choice {
-            QuestionChoice::UseFallback => Some(self.plan_for(run).await?),
-            QuestionChoice::SplitInput => None,
+            QuestionChoice::UseFallback
+            | QuestionChoice::ContinueWithFinished
+            | QuestionChoice::RetryBranches => Some(self.plan_for(run).await?),
+            QuestionChoice::SplitInput | QuestionChoice::FailRun => None,
         };
         if self.interrupted() {
             return Ok(Next::Stop(EXIT_ERRORS));
@@ -1184,6 +1193,22 @@ impl Gate<'_> {
             "Answered {} by You (Reviewer) at step `{key}`.\n",
             choice.label()
         ));
+        // Review round 2 (item 5; owner Q1): a Retry re-reads the project's
+        // config right before it is applied, not the hash its plan loaded.
+        if choice == QuestionChoice::RetryBranches {
+            let kept = "The answer is recorded and not applied";
+            let history = am_store::StoreConfigHistory::new(&self.opened.store)
+                .map_err(|e| format!("{e}. {kept}"))?;
+            let places = &self.ctx.places;
+            let now =
+                crate::serving::current_snapshot(places, self.root, self.project, &history, kept)?;
+            if run.config_hash.as_deref() != Some(now.hash()) {
+                return Err(format!(
+                    "the project's config changed since run {} pinned it, so the Retry is not applied (AD-16). {kept}",
+                    run.id
+                ));
+            }
+        }
         match plan {
             Some(plan) => self.go_on(run, &plan, queue).await,
             None => {

@@ -204,6 +204,7 @@ impl Mover {
                     config_hash: None,
                     accounts_sha256: None,
                     destinations: Vec::new(),
+                    branches: vec![],
                 },
             )
             .unwrap();

@@ -107,7 +107,8 @@ use am_domain::{
 use am_engine::limits::ExecLimits;
 use am_engine::prompt::{self, StepPrompt};
 use am_engine::run::{
-    HandOff, Limits, ModelLink, RunError, RunOutcome, RunPlan, StepPlan, run_plan, start_queued,
+    BranchFailure, FanOutPlan, HandOff, JoinPlan, JoinWait, Limits, MissingNote, MissingReason,
+    ModelLink, RunError, RunOutcome, RunPlan, StepPlan, run_plan, start_queued,
 };
 use am_engine::schema::OutputSchema;
 use am_store::{CallRow, InboxItemRow, RunRow, StepRow};
@@ -522,15 +523,6 @@ pub(crate) async fn plan_of(
             "this project has no workflow `{workflow}`; {known}. {not_done}"
         ));
     };
-    // Story 3.6 (row 40), first: a fan-out step that would write a table,
-    // in `agentic validate`'s words, until story 3.14.
-    for step in &wf.steps {
-        if let Some((message, fix)) = am_config::fan_out_table_refusal(snapshot, step) {
-            return Err(format!(
-                "workflow `{workflow}`: {message}; fix: {fix}. {not_done}"
-            ));
-        }
-    }
     // Before any provider is asked for: a step this version would run as
     // one plain turn, with its gate, hand-off, fan-out or schema skipped.
     for step in &wf.steps {
@@ -553,212 +545,253 @@ pub(crate) async fn plan_of(
     let mut noted = std::collections::BTreeSet::new();
     let mut destinations: std::collections::BTreeMap<String, am_store::RunDestination> =
         std::collections::BTreeMap::new();
-    for step in &wf.steps {
-        let Some(seat_id) = step.seat.as_deref() else {
-            return Err(format!(
-                "step `{}` of the workflow `{workflow}` has no `seat:` of its own, and this version of `agentic run` runs a step only on its one seat. {not_done}",
-                step.id
-            ));
-        };
-        let Some(seat) = snapshot.seats().get(seat_id) else {
-            return Err(format!(
-                "step `{}` of the workflow `{workflow}` names the seat `{seat_id}`, which this project does not have. {not_done}",
-                step.id
-            ));
-        };
-        // A seat with no instructions sends no system part (never an empty one).
-        let system = if seat.instructions.trim().is_empty() {
-            Vec::new()
+    // Story 3.14 (D18): each fan-out step's branches and join.
+    let mut fan_outs: Vec<FanOutPlan> = Vec::new();
+    for (index, step) in wf.steps.iter().enumerate() {
+        // Story 3.14: a fan-out step runs on each of its `seats:`, one
+        // branch per seat; any other step on its one `seat:`.
+        let seat_ids: Vec<String> = if step.fan_out {
+            step.seats.clone()
         } else {
-            vec![Instruction::authored(seat.instructions.clone())]
+            match step.seat.as_deref() {
+                Some(seat) => vec![seat.to_string()],
+                None => {
+                    return Err(format!(
+                        "step `{}` of the workflow `{workflow}` has no `seat:` of its own and no `seats:`, and `agentic run` runs a step on its one seat, or on each seat of a fan-out step. {not_done}",
+                        step.id
+                    ));
+                }
+            }
         };
-        let limits = Limits {
-            iterations: step.limits.iterations,
-            tool_calls: step.limits.tool_calls,
-            wall_clock: step.limits.wall_clock,
-        };
-        // Story 3.6 (AD-21, AD-46): the seat's grants and team, and the
-        // table the step declares, with its columns as the snapshot holds
-        // them.
-        let table = table_of(snapshot, step, workflow, not_done)?;
-        // A gate makes no model call (AD-36): its seat needs no model, and
-        // no provider is asked for it.
-        if step.gate.is_some() {
-            steps.push(StepPlan {
+        if seat_ids.is_empty() {
+            return Err(format!(
+                "step `{}` of the workflow `{workflow}` fans out to no seat, and a fan-out step runs on 2 to 8 seats. {not_done}",
+                step.id
+            ));
+        }
+        let mut built: Vec<StepPlan> = Vec::new();
+        for seat_id in &seat_ids {
+            let seat_id = seat_id.as_str();
+            let Some(seat) = snapshot.seats().get(seat_id) else {
+                return Err(format!(
+                    "step `{}` of the workflow `{workflow}` names the seat `{seat_id}`, which this project does not have. {not_done}",
+                    step.id
+                ));
+            };
+            // A seat with no instructions sends no system part (never an empty one).
+            let system = if seat.instructions.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![Instruction::authored(seat.instructions.clone())]
+            };
+            let limits = Limits {
+                iterations: step.limits.iterations,
+                tool_calls: step.limits.tool_calls,
+                wall_clock: step.limits.wall_clock,
+            };
+            // Story 3.6 (AD-21, AD-46): the seat's grants and team, and the
+            // table the step declares, with its columns as the snapshot holds
+            // them.
+            let table = table_of(snapshot, step, workflow, not_done)?;
+            // A gate makes no model call (AD-36): its seat needs no model, and
+            // no provider is asked for it.
+            if step.gate.is_some() {
+                built.push(StepPlan {
+                    key: step.id.clone(),
+                    seat: seat_id.to_string(),
+                    system,
+                    instruction: Instruction::authored(step.instruction.clone()),
+                    inputs: Vec::new(),
+                    hand_off: HandOff::Gate {
+                        max_returns: step.max_returns,
+                    },
+                    limits,
+                    model: String::new(),
+                    display: String::new(),
+                    max_output_tokens: step.max_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
+                    provider: Arc::new(NoModelAtGate),
+                    fallbacks: Vec::new(),
+                    // A gate makes no model call and assembles nothing.
+                    prompt: StepPrompt::default(),
+                    output_schema: None,
+                    grants: seat.grants.clone(),
+                    seat_team: seat.team.clone(),
+                    table,
+                    // Story 3.21: a gate declares none (a config error); the
+                    // engine refuses one that does.
+                    document: step.document.clone(),
+                    // Story 3.22: no config key names rows a step reads yet
+                    // (3.15 and 7.2 fill the slot).
+                    row_inputs: Vec::new(),
+                    // Story 3.7: a gate makes no call, so it has no price.
+                    price: None,
+                });
+                continue;
+            }
+            // Story 2.6: the seat's own model, or the company default (Q4).
+            let route = am_domain::routing::resolve_seat(&crate::routing::seat_input(seat), &facts);
+            let display = route
+                .model
+                .as_ref()
+                .map(|m| am_domain::routing::display(m, &facts))
+                .unwrap_or_default();
+            let Some(model) = route.model.as_ref().map(|m| ModelRef {
+                account: m.account.clone(),
+                model: m.model.clone(),
+            }) else {
+                return Err(format!(
+                    "step `{}` of the workflow `{workflow}` runs on the seat `{seat_id}`, which has no model; set `model:` (its `account` and `model`) in seats/{seat_id}.md. {not_done}",
+                    step.id
+                ));
+            };
+            // The seat's notes: the binary's runs only (the tests' fixed
+            // providers are planned as before).
+            if matches!(providers, RunProviders::Wired(..)) && noted.insert(seat_id.to_string()) {
+                for words in route.notes.iter().chain(route.warnings.iter()) {
+                    notes.push((seat_id.to_string(), words.clone()));
+                }
+            }
+            // Rows 20 and 23 first: this Mac's Accounts and `endpoint_of`.
+            let place = crate::prices::locality(&accounts.loaded, seat_id, &model, not_done)?;
+            // Q2: no cloud Account before 4.18, before any price, provider,
+            // Keychain read or request.
+            if matches!(providers, RunProviders::Wired(..))
+                && !crate::providers::callable_before_4_18(&place)
+            {
+                return Err(crate::providers::cloud_refusal(&step.id, &model, not_done));
+            }
+            let price = crate::prices::price_at(snapshot, &place, seat_id, &model, not_done)?;
+            if !price.local && cloud_seat.is_none() {
+                cloud_seat = Some(seat_id.to_string());
+            }
+            let provider = match providers {
+                RunProviders::Fixed(providers) => {
+                    providers(&model).map_err(|why| format!("{why}. {not_done}"))?
+                }
+                // Story 3.10: the fake answers as the seat's Account, so the
+                // window is read for the Account the config names.
+                RunProviders::FixedChecked(providers, _) => {
+                    let got = providers(&model).map_err(|why| format!("{why}. {not_done}"))?;
+                    Arc::new(Deferred {
+                        providers: providers.clone(),
+                        model: model.clone(),
+                        got: std::sync::OnceLock::from(Ok(got)),
+                    })
+                }
+                RunProviders::Wired(client, raw) => {
+                    let (provider, destination) = crate::providers::wired_step(
+                        client,
+                        places,
+                        seat_id,
+                        &model,
+                        &place,
+                        accounts.sha256.as_deref(),
+                        snapshot.capabilities(),
+                        raw,
+                        not_done,
+                    )
+                    .await?;
+                    destinations.insert(destination.account_id.clone(), destination);
+                    provider
+                }
+            };
+            // Story 3.8 (owner Q4): the seat's fallbacks, each through the seat
+            // model's plan-time checks. One that fails a check is left out with
+            // a note giving its reason (review R8: the 4.18 words only for a
+            // cloud Account), and the run still starts.
+            let mut fallbacks = Vec::new();
+            for choice in &route.fallback {
+                let link = ModelRef {
+                    account: choice.account.clone(),
+                    model: choice.model.clone(),
+                };
+                let shown = am_domain::routing::display(choice, &facts);
+                let planned = fallback_link(
+                    snapshot,
+                    accounts,
+                    places,
+                    seat_id,
+                    &link,
+                    providers,
+                    &mut destinations,
+                )
+                .await;
+                match planned {
+                    Ok((provider, price)) => fallbacks.push(ModelLink {
+                        account: link.account,
+                        model: link.model,
+                        display: shown,
+                        provider,
+                        price,
+                    }),
+                    Err(why) => {
+                        if noted.insert(format!("{seat_id}\u{0}{shown}")) {
+                            notes.push((
+                                seat_id.to_string(),
+                                format!(
+                                    "{}'s fallback {shown} is left out of this run: {why}",
+                                    seat.name
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            let output_schema = schema_of(snapshot, step, workflow, not_done)?;
+            let hand_off = match &step.loop_back {
+                Some(l) => HandOff::LoopBack {
+                    to: l.to.clone(),
+                    field: l.reasons.clone(),
+                    max: l.max,
+                },
+                None => HandOff::Next,
+            };
+            built.push(StepPlan {
                 key: step.id.clone(),
                 seat: seat_id.to_string(),
                 system,
                 instruction: Instruction::authored(step.instruction.clone()),
                 inputs: Vec::new(),
-                hand_off: HandOff::Gate {
-                    max_returns: step.max_returns,
-                },
+                hand_off,
                 limits,
-                model: String::new(),
-                display: String::new(),
+                model: model.model.clone(),
+                display,
                 max_output_tokens: step.max_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
-                provider: Arc::new(NoModelAtGate),
-                fallbacks: Vec::new(),
-                // A gate makes no model call and assembles nothing.
-                prompt: StepPrompt::default(),
-                output_schema: None,
+                provider,
+                fallbacks,
+                prompt: prompt_of(snapshot, seat),
+                output_schema,
                 grants: seat.grants.clone(),
                 seat_team: seat.team.clone(),
                 table,
-                // Story 3.21: a gate declares none (a config error); the
-                // engine refuses one that does.
+                // Story 3.21 (AD-29): the one document the step versions.
                 document: step.document.clone(),
-                // Story 3.22: no config key names rows a step reads yet
-                // (3.15 and 7.2 fill the slot).
+                // Story 3.22: no config key names rows a step reads yet (3.15
+                // and 7.2 fill the slot).
                 row_inputs: Vec::new(),
-                // Story 3.7: a gate makes no call, so it has no price.
-                price: None,
+                price: Some(price),
             });
-            continue;
         }
-        // Story 2.6: the seat's own model, or the company default (Q4).
-        let route = am_domain::routing::resolve_seat(&crate::routing::seat_input(seat), &facts);
-        let display = route
-            .model
-            .as_ref()
-            .map(|m| am_domain::routing::display(m, &facts))
-            .unwrap_or_default();
-        let Some(model) = route.model.as_ref().map(|m| ModelRef {
-            account: m.account.clone(),
-            model: m.model.clone(),
-        }) else {
-            return Err(format!(
-                "step `{}` of the workflow `{workflow}` runs on the seat `{seat_id}`, which has no model; set `model:` (its `account` and `model`) in seats/{seat_id}.md. {not_done}",
-                step.id
-            ));
-        };
-        // The seat's notes: the binary's runs only (the tests' fixed
-        // providers are planned as before).
-        if matches!(providers, RunProviders::Wired(..)) && noted.insert(seat_id.to_string()) {
-            for words in route.notes.iter().chain(route.warnings.iter()) {
-                notes.push((seat_id.to_string(), words.clone()));
-            }
-        }
-        // Rows 20 and 23 first: this Mac's Accounts and `endpoint_of`.
-        let place = crate::prices::locality(&accounts.loaded, seat_id, &model, not_done)?;
-        // Q2: no cloud Account before 4.18, before any price, provider,
-        // Keychain read or request.
-        if matches!(providers, RunProviders::Wired(..))
-            && !crate::providers::callable_before_4_18(&place)
-        {
-            return Err(crate::providers::cloud_refusal(&step.id, &model, not_done));
-        }
-        let price = crate::prices::price_at(snapshot, &place, seat_id, &model, not_done)?;
-        if !price.local && cloud_seat.is_none() {
-            cloud_seat = Some(seat_id.to_string());
-        }
-        let provider = match providers {
-            RunProviders::Fixed(providers) => {
-                providers(&model).map_err(|why| format!("{why}. {not_done}"))?
-            }
-            // Story 3.10: the fake answers as the seat's Account, so the
-            // window is read for the Account the config names.
-            RunProviders::FixedChecked(providers, _) => {
-                let got = providers(&model).map_err(|why| format!("{why}. {not_done}"))?;
-                Arc::new(Deferred {
-                    providers: providers.clone(),
-                    model: model.clone(),
-                    got: std::sync::OnceLock::from(Ok(got)),
-                })
-            }
-            RunProviders::Wired(client, raw) => {
-                let (provider, destination) = crate::providers::wired_step(
-                    client,
-                    places,
-                    seat_id,
-                    &model,
-                    &place,
-                    accounts.sha256.as_deref(),
-                    snapshot.capabilities(),
-                    raw,
-                    not_done,
-                )
-                .await?;
-                destinations.insert(destination.account_id.clone(), destination);
-                provider
-            }
-        };
-        // Story 3.8 (owner Q4): the seat's fallbacks, each through the seat
-        // model's plan-time checks. One that fails a check is left out with
-        // a note giving its reason (review R8: the 4.18 words only for a
-        // cloud Account), and the run still starts.
-        let mut fallbacks = Vec::new();
-        for choice in &route.fallback {
-            let link = ModelRef {
-                account: choice.account.clone(),
-                model: choice.model.clone(),
+        if step.fan_out {
+            let join = match wf.steps.get(index + 1).and_then(|next| {
+                next.join
+                    .as_ref()
+                    .filter(|j| j.from == step.id)
+                    .map(|j| (next, j))
+            }) {
+                Some((next, j)) => Some(join_plan(next, j, &seat_ids, workflow, not_done)?),
+                None => None,
             };
-            let shown = am_domain::routing::display(choice, &facts);
-            let planned = fallback_link(
-                snapshot,
-                accounts,
-                places,
-                seat_id,
-                &link,
-                providers,
-                &mut destinations,
-            )
-            .await;
-            match planned {
-                Ok((provider, price)) => fallbacks.push(ModelLink {
-                    account: link.account,
-                    model: link.model,
-                    display: shown,
-                    provider,
-                    price,
-                }),
-                Err(why) => {
-                    if noted.insert(format!("{seat_id}\u{0}{shown}")) {
-                        notes.push((
-                            seat_id.to_string(),
-                            format!(
-                                "{}'s fallback {shown} is left out of this run: {why}",
-                                seat.name
-                            ),
-                        ));
-                    }
-                }
-            }
+            steps.push(built[0].clone());
+            fan_outs.push(FanOutPlan {
+                step: step.id.clone(),
+                branches: built,
+                max_parallel: step.max_parallel,
+                join,
+            });
+        } else {
+            steps.extend(built);
         }
-        let output_schema = schema_of(snapshot, step, workflow, not_done)?;
-        let hand_off = match &step.loop_back {
-            Some(l) => HandOff::LoopBack {
-                to: l.to.clone(),
-                field: l.reasons.clone(),
-                max: l.max,
-            },
-            None => HandOff::Next,
-        };
-        steps.push(StepPlan {
-            key: step.id.clone(),
-            seat: seat_id.to_string(),
-            system,
-            instruction: Instruction::authored(step.instruction.clone()),
-            inputs: Vec::new(),
-            hand_off,
-            limits,
-            model: model.model.clone(),
-            display,
-            max_output_tokens: step.max_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
-            provider,
-            fallbacks,
-            prompt: prompt_of(snapshot, seat),
-            output_schema,
-            grants: seat.grants.clone(),
-            seat_team: seat.team.clone(),
-            table,
-            // Story 3.21 (AD-29): the one document the step versions.
-            document: step.document.clone(),
-            // Story 3.22: no config key names rows a step reads yet (3.15
-            // and 7.2 fill the slot).
-            row_inputs: Vec::new(),
-            price: Some(price),
-        });
     }
     let money = crate::prices::run_money(snapshot, cloud_seat.as_deref(), not_done)?;
     // Owner Q1: am-tools' `table_write`; only a step whose seat is granted
@@ -791,8 +824,73 @@ pub(crate) async fn plan_of(
             limits,
             // Story 3.11 (D4): a stop is the owner's.
             stopped_by: owner(),
+            fan_outs,
         },
         notes,
+    })
+}
+
+/// Story 3.14 (AD-27 as amended; owner Q3): the one missing-branch line for
+/// the seat `seat_id` and `reason`, built only from a validated config id
+/// and fixed words: `branch:<seat_id> gave no output: <reason>`. `None` when
+/// `seat_id` is not a config id, so no other text can enter it.
+pub fn missing_branch_line(seat_id: &str, reason: MissingReason) -> Option<String> {
+    if !am_domain::config_names::is_config_id(seat_id) {
+        return None;
+    }
+    let words = match reason {
+        MissingReason::TimedOut => "timed out",
+        MissingReason::Failed => "failed",
+        MissingReason::CancelledAtQuorum => "cancelled at quorum",
+    };
+    Some(format!("branch:{seat_id} gave no output: {words}"))
+}
+
+/// Story 3.14 (D18): the join of the fan-in `next` over `seats`, with one
+/// fixed missing-branch line per seat and reason (Q3).
+fn join_plan(
+    next: &am_config::Step,
+    join: &am_config::Join,
+    seats: &[String],
+    workflow: &str,
+    not_done: &str,
+) -> Result<JoinPlan, String> {
+    let mut missing_notes = Vec::new();
+    for seat in seats {
+        for reason in [
+            MissingReason::TimedOut,
+            MissingReason::Failed,
+            MissingReason::CancelledAtQuorum,
+        ] {
+            let Some(line) = missing_branch_line(seat, reason) else {
+                return Err(format!(
+                    "the fan-in `{}` of the workflow `{workflow}` joins a seat whose id is not a config id, so its missing-branch line cannot be built. {not_done}",
+                    next.id
+                ));
+            };
+            missing_notes.push(MissingNote {
+                seat: seat.clone(),
+                reason,
+                text: Instruction::authored(line),
+            });
+        }
+    }
+    let n = u32::try_from(seats.len()).unwrap_or(u32::MAX);
+    let (wait, need) = match join.wait {
+        am_config::JoinWait::All => (JoinWait::All, n),
+        am_config::JoinWait::Quorum => (JoinWait::Quorum, join.quorum.unwrap_or(n).min(n)),
+    };
+    Ok(JoinPlan {
+        fan_in: next.id.clone(),
+        wait,
+        need,
+        timeout: join.timeout,
+        on_branch_failure: match join.on_branch_failure {
+            am_config::BranchFailure::Fail => BranchFailure::Fail,
+            am_config::BranchFailure::Continue => BranchFailure::Continue,
+            am_config::BranchFailure::Ask => BranchFailure::Ask,
+        },
+        missing_notes,
     })
 }
 
@@ -2212,7 +2310,7 @@ fn stop_directly(
             owner(),
             am_store::WriteCommand::StopRun {
                 run_id: run.id.clone(),
-                call: None,
+                calls: vec![],
                 by: am_store::StopBy::Direct,
                 nonce: None,
             },

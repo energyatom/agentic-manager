@@ -126,16 +126,45 @@ pub enum QuestionChoice {
     SplitInput,
     /// Continue the attempt on the next link of the model chain.
     UseFallback,
+    /// Story 3.14 (AD-40): a fan-in runs with the branches that finished,
+    /// the others listed missing.
+    ContinueWithFinished,
+    /// Story 3.14 (AD-40, AD-8 as amended): new attempts of only the
+    /// branches that did not succeed, and the fan-in waits again.
+    RetryBranches,
+    /// Story 3.14 (AD-40): the fan-in and the run fail.
+    FailRun,
 }
 
 impl QuestionChoice {
-    pub const ALL: [QuestionChoice; 2] = [QuestionChoice::SplitInput, QuestionChoice::UseFallback];
+    pub const ALL: [QuestionChoice; 5] = [
+        QuestionChoice::SplitInput,
+        QuestionChoice::UseFallback,
+        QuestionChoice::ContinueWithFinished,
+        QuestionChoice::RetryBranches,
+        QuestionChoice::FailRun,
+    ];
+
+    /// The three choices a fan-in Question offers, in order (story 3.14, D9).
+    pub const FAN_IN: [QuestionChoice; 3] = [
+        QuestionChoice::ContinueWithFinished,
+        QuestionChoice::RetryBranches,
+        QuestionChoice::FailRun,
+    ];
+
+    /// Whether the choice is one a fan-in Question offers.
+    pub fn is_fan_in(self) -> bool {
+        QuestionChoice::FAN_IN.contains(&self)
+    }
 
     /// The choice as the journal spells it.
     pub fn as_str(self) -> &'static str {
         match self {
             QuestionChoice::SplitInput => "split_input",
             QuestionChoice::UseFallback => "use_fallback",
+            QuestionChoice::ContinueWithFinished => "continue_with_finished",
+            QuestionChoice::RetryBranches => "retry_branches",
+            QuestionChoice::FailRun => "fail_run",
         }
     }
 
@@ -149,17 +178,21 @@ impl QuestionChoice {
         match self {
             QuestionChoice::SplitInput => "Split input",
             QuestionChoice::UseFallback => "Use fallback",
+            QuestionChoice::ContinueWithFinished => "Continue with the finished branches",
+            QuestionChoice::RetryBranches => "Retry the failed branches",
+            QuestionChoice::FailRun => "Fail the run",
         }
     }
 }
 
-/// A step attempt's state (AD-8). Stories add `waiting_branches` (3.14)
-/// and `waiting_review` (3.16).
+/// A step attempt's state (AD-8). Story 3.14 adds `waiting_branches` (a
+/// fan-in waiting for its join, AD-40); `waiting_review` comes with 3.16.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StepStatus {
     Queued,
     Running,
     WaitingHuman,
+    WaitingBranches,
     LoopedBack,
     Succeeded,
     Failed,
@@ -167,10 +200,11 @@ pub enum StepStatus {
 }
 
 impl StepStatus {
-    pub const ALL: [StepStatus; 7] = [
+    pub const ALL: [StepStatus; 8] = [
         StepStatus::Queued,
         StepStatus::Running,
         StepStatus::WaitingHuman,
+        StepStatus::WaitingBranches,
         StepStatus::LoopedBack,
         StepStatus::Succeeded,
         StepStatus::Failed,
@@ -183,6 +217,7 @@ impl StepStatus {
             StepStatus::Queued => "queued",
             StepStatus::Running => "running",
             StepStatus::WaitingHuman => "waiting_human",
+            StepStatus::WaitingBranches => "waiting_branches",
             StepStatus::LoopedBack => "looped_back",
             StepStatus::Succeeded => "succeeded",
             StepStatus::Failed => "failed",

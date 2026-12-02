@@ -224,6 +224,7 @@ impl Rig {
             config_hash: Some(HASH.into()),
             accounts_sha256: None,
             destinations: Vec::new(),
+            branches: vec![],
         })
         .unwrap();
         Run { id, uuid }
@@ -3261,12 +3262,23 @@ fn no_status_but_waiting_branches_goes_back_to_queued() {
 /// `failed`, `cancelled` and `looped_back`, a raw move to
 /// `waiting_branches` is aborted with "an attempt waits for branches only
 /// from queued", and the attempt stays as it was.
+///
+/// Story 3.14 (owner Q1; AD-8 as amended 2026-12-02): `waiting_human →
+/// waiting_branches` is the fan-in Retry's edge, for an attempt that never
+/// started (`fanout_store.rs` S15 pins that it passes). So each attempt
+/// here is started (its `started_at` set) before its move, and every move
+/// is still refused.
 #[test]
 fn only_a_queued_attempt_waits_for_branches() {
     let r = rig();
     let c = r.raw();
     for status in NOT_QUEUED {
         let id = fresh_attempt(&r);
+        c.execute(
+            "UPDATE step_runs SET started_at = '2026-11-24T10:00:00.000Z' WHERE id = ?1",
+            params![id],
+        )
+        .unwrap();
         set_status(&c, &id, status);
         let before = r.step(&id);
 

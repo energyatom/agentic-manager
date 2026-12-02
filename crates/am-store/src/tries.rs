@@ -10,7 +10,7 @@
 use rusqlite::{Transaction, params};
 use serde_json::{Value, json};
 
-use crate::{RunDestination, StoreError, new_id};
+use crate::{RunDestination, StoreError};
 
 /// What a try is to its turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,6 +210,7 @@ pub(crate) fn start_queued(
     tx: &Transaction,
     run_id: &str,
     steps: &[String],
+    branches: &[crate::NewBranch],
     config_hash: &Option<String>,
     accounts_sha256: &Option<String>,
     destinations: &[RunDestination],
@@ -237,13 +238,11 @@ pub(crate) fn start_queued(
             params![run_id, d.account_id, d.provider, d.scheme, d.host, i64::from(d.port), d.key_state],
         )?;
     }
-    for (i, s) in steps.iter().enumerate() {
-        tx.execute(
-            "INSERT INTO step_runs (id, run_id, step_key, seq, status, updated_at) VALUES (?1, ?2, ?3, ?4, 'queued', ?5)",
-            params![new_id(), run_id, s, i as i64, now],
-        )?;
-    }
+    crate::fanout::insert_steps(tx, run_id, steps, branches, now)?;
     let mut args = json!({"config_hash": config_hash, "steps": steps.len()});
+    if !branches.is_empty() {
+        args["branches"] = json!(branches.len());
+    }
     if let Some(h) = accounts_sha256 {
         args["accounts_sha256"] = json!(h);
     }

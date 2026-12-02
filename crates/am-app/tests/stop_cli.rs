@@ -1862,7 +1862,7 @@ async fn agentic_run_exits_1_when_a_queued_run_it_started_was_stopped() {
                 },
                 am_store::WriteCommand::StopRun {
                     run_id: r1.clone(),
-                    call: None,
+                    calls: vec![],
                     by: am_store::StopBy::Direct,
                     nonce: None,
                 },

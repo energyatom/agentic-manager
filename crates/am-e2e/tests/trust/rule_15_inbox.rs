@@ -558,6 +558,7 @@ async fn an_inbox_event_carries_only_the_id_and_status() {
             config_hash: Some(PINNED.into()),
             accounts_sha256: None,
             destinations: Vec::new(),
+            branches: vec![],
         },
     )
     .unwrap();
@@ -809,6 +810,7 @@ fn failed_run(rig: &Rig) -> String {
             config_hash: Some(PINNED.into()),
             accounts_sha256: None,
             destinations: Vec::new(),
+            branches: vec![],
         },
     )
     .unwrap();
@@ -954,6 +956,7 @@ fn stuck(rig: &Rig, how: Stuck) -> String {
             config_hash: Some(PINNED.into()),
             accounts_sha256: None,
             destinations: Vec::new(),
+            branches: vec![],
         },
     )
     .unwrap();

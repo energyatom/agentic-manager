@@ -69,6 +69,7 @@ fn populated(root: &Path) -> Store {
             config_hash: Some(sha256_hex("the config files")),
             accounts_sha256: None,
             destinations: Vec::new(),
+            branches: vec![],
         },
     )
     .unwrap();
@@ -368,6 +369,7 @@ fn a_resolution_is_audited_as_you_reviewer_without_the_note() {
             config_hash: Some(sha256_hex("the config files")),
             accounts_sha256: None,
             destinations: Vec::new(),
+            branches: vec![],
         },
     )
     .unwrap();

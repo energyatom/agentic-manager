@@ -352,8 +352,9 @@ pub struct Step {
     pub output_schema: Option<String>,
     /// Output tokens per model call in this step.
     pub max_tokens: Option<u32>,
-    /// The run-graph keys the step declares (AD-40..AD-42: `seats`, `join`,
-    /// `over_folder`, `routes`, `files`, `handoff`, `review`,
+    /// The run-graph keys the step declares that `agentic run` cannot
+    /// honour yet (AD-40..AD-42: `over_folder`, `routes`, `files`,
+    /// `handoff`, `review`; story 3.14 runs `seats`, `join` and
     /// `max_parallel`), names only, sorted. Their values are checked from
     /// epic 3 on; a runner that cannot honour one refuses the step by this
     /// list instead of running it as a plain turn.
@@ -379,9 +380,11 @@ pub struct Step {
     /// Story 3.6 (AD-21, owner Q3): `table:`, the one table the step writes,
     /// of its seat's team; it binds `table_write`, never grants it (only the
     /// Tables capability does, AD-46). Kept on a fan-out step too (which
-    /// cannot write a table until story 3.14). Adding or changing it takes
+    /// whose every seat writes it, story 3.14). Adding or changing it takes
     /// effect at Reload or startup without the two-step confirmation until
     /// epic 4 story 17 classifies it as widening (owner Q3, accepted).
+    /// Story 3.14 (D11): allowed on a fan-out step, each branch writing it
+    /// as its own seat, every seat of the table's team with Tables on.
     pub table: Option<String>,
     /// Story 3.21 (AD-29, AD-35, owner Q3 and Q5): `document:`, the one
     /// document the step versions: its final message (Markdown) is stored
@@ -397,11 +400,51 @@ pub struct Step {
     /// validate` and `agentic run` alike (the ToolGate slice's review round
     /// 1, R8).
     pub fan_out: bool,
-    /// A fan-out step's `seats:` (AD-40), the seat ids as written; empty on
-    /// a step with one `seat:`. Story 3.6 reads it only to warn that a
-    /// fan-out step whose seats hold `table_write` cannot write a table
-    /// until story 3.14; 3.14 checks and runs it.
+    /// A fan-out step's `seats:` (AD-40), the seat ids in declared order:
+    /// 2 to 8 distinct known seats, each with a model (story 3.14); empty
+    /// on a step with one `seat:`.
     pub seats: Vec<String>,
+    /// Story 3.14 (AD-40): a fan-in's `join:`, on the step right after its
+    /// fan-out step; `None` on every other step.
+    pub join: Option<Join>,
+    /// Story 3.14 (AD-40): how many branches of a fan-out step run at once,
+    /// 1 to 8; 4 when absent (and on a step that is not a fan-out).
+    pub max_parallel: u32,
+}
+
+/// How many branches of a fan-out step run at once when it names no
+/// `max_parallel` (AD-40).
+pub const DEFAULT_MAX_PARALLEL: u32 = 4;
+
+/// A fan-in's `join:` (AD-40, story 3.14).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Join {
+    /// The fan-out step it waits for: the step right before it.
+    pub from: String,
+    pub wait: JoinWait,
+    /// How many branches must succeed under `wait: quorum` (1 to the
+    /// number of branches); `None` under `wait: all`.
+    pub quorum: Option<u32>,
+    /// How long the fan-in waits from the fan-out's start: over 0, at most
+    /// 24 h; 30 min when absent.
+    pub timeout: std::time::Duration,
+    pub on_branch_failure: BranchFailure,
+}
+
+/// `join.wait`: every branch, or a quorum of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinWait {
+    All,
+    Quorum,
+}
+
+/// `join.on_branch_failure` (AD-40): fail the run, continue once a quorum
+/// succeeded (needs `wait: quorum`), or ask a person with a Question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchFailure {
+    Fail,
+    Continue,
+    Ask,
 }
 
 /// A step's loop-back (AD-36): when its output's `reasons` field lists

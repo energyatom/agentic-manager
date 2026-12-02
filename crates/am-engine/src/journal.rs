@@ -88,6 +88,7 @@ pub fn create_run(
             config_hash: None,
             accounts_sha256: None,
             destinations: Vec::new(),
+            branches: vec![],
         },
     )?;
     Ok(run_id)

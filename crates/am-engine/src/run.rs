@@ -324,6 +324,10 @@ pub struct RunMoney {
     pub week_start: jiff::civil::Weekday,
 }
 
+pub use crate::fanout::{
+    BranchFailure, FanOutPlan, JoinPlan, JoinWait, MissingNote, MissingReason,
+};
+
 /// A run to make: the workflow's steps in order, built from one config
 /// snapshot.
 #[derive(Clone)]
@@ -365,6 +369,11 @@ pub struct RunPlan {
     /// committed as (`StopRun` is `Actor::Human` only). am-app sets the
     /// owner; there is no default.
     pub stopped_by: Actor,
+    /// Story 3.14 (D18; AD-40): one entry per fan-out step: its branches'
+    /// plans (each on its own seat), `max_parallel` and its join. The
+    /// fan-out step's entry in [`RunPlan::steps`] is its first branch's
+    /// plan; the engine reads this list for that key.
+    pub fan_outs: Vec<FanOutPlan>,
 }
 
 /// How a run ended, or where it waits. A failed run is an outcome, not an
@@ -785,6 +794,9 @@ async fn run_on(
                 config_hash: Some(plan.config_hash.clone()),
                 accounts_sha256: plan.accounts_sha256.clone(),
                 destinations: plan.destinations.clone(),
+                // Story 3.14 (plan decision 2): one queued row per branch, before any
+                // branch starts.
+                branches: branches_of(plan),
             },
         )?;
     }
@@ -797,8 +809,9 @@ async fn run_on(
         cancel,
         tools: &tools,
         resuming: None,
-        reader: Mutex::new(store.reader()?),
+        reader: Arc::new(Mutex::new(store.reader()?)),
         resumed_by: None,
+        branch: false,
     };
     run.drive_to_outcome(Progress::default()).await
 }
@@ -831,16 +844,26 @@ pub async fn start_queued(
         let Some(queued) = reader.queued_runs(&plan.workflow)?.into_iter().next() else {
             return Ok(None);
         };
-        exec(
-            engine(),
+        let steps: Vec<String> = plan.steps.iter().map(|s| s.key.clone()).collect();
+        let start = if plan.fan_outs.is_empty() {
             WriteCommand::StartQueuedRun {
                 run_id: queued.id.clone(),
-                steps: plan.steps.iter().map(|s| s.key.clone()).collect(),
+                steps,
                 config_hash: Some(plan.config_hash.clone()),
                 accounts_sha256: plan.accounts_sha256.clone(),
                 destinations: plan.destinations.clone(),
-            },
-        )?;
+            }
+        } else {
+            WriteCommand::StartQueuedBranchedRun {
+                run_id: queued.id.clone(),
+                steps,
+                branches: branches_of(plan),
+                config_hash: Some(plan.config_hash.clone()),
+                accounts_sha256: plan.accounts_sha256.clone(),
+                destinations: plan.destinations.clone(),
+            }
+        };
+        exec(engine(), start)?;
         queued.id
     };
     let run_uuid = uuid::Uuid::parse_str(&run_id)
@@ -855,10 +878,77 @@ pub async fn start_queued(
         cancel,
         tools: &tooling,
         resuming: None,
-        reader: Mutex::new(store.reader()?),
+        reader: Arc::new(Mutex::new(store.reader()?)),
         resumed_by: None,
+        branch: false,
     };
     run.drive_to_outcome(Progress::default()).await.map(Some)
+}
+
+/// Story 3.14 (plan decision 2): each fan-out step's branches, in declared order.
+fn branches_of(plan: &RunPlan) -> Vec<am_store::NewBranch> {
+    plan.fan_outs
+        .iter()
+        .flat_map(|f| {
+            f.branches.iter().map(|b| am_store::NewBranch {
+                step_key: f.step.clone(),
+                branch_key: b.seat.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Story 3.14 (D18): every step plan a run may start: the steps in order,
+/// and each fan-out step's branches.
+fn all_plans(plan: &RunPlan) -> impl Iterator<Item = &StepPlan> {
+    plan.steps
+        .iter()
+        .chain(plan.fan_outs.iter().flat_map(|f| f.branches.iter()))
+}
+
+/// Story 3.14 (D18): a fan-out plan names a step of the plan, its
+/// branches are that step's on distinct seats (2 to 8), and its join names
+/// the step right after it.
+pub(crate) fn check_fan_outs(plan: &RunPlan) -> Result<(), RunError> {
+    for fan in &plan.fan_outs {
+        let refused = |why: String| RunError::Writes {
+            step: fan.step.clone(),
+            why,
+        };
+        let Some(i) = plan.steps.iter().position(|s| s.key == fan.step) else {
+            return Err(refused("it fans out and the plan has no such step".into()));
+        };
+        if !(2..=8).contains(&fan.branches.len()) {
+            return Err(refused(format!(
+                "it fans out to {} branches, and a fan-out step has 2 to 8",
+                fan.branches.len()
+            )));
+        }
+        for (n, b) in fan.branches.iter().enumerate() {
+            if b.key != fan.step || !am_domain::config_names::is_config_id(&b.seat) {
+                return Err(refused(
+                    "a branch is not this step's, or its seat is not a config id".into(),
+                ));
+            }
+            if fan.branches[..n].iter().any(|o| o.seat == b.seat) {
+                return Err(refused(format!("it names the seat {} twice", b.seat)));
+            }
+            if !matches!(b.hand_off, HandOff::Next) || b.document.is_some() {
+                return Err(refused(
+                    "a branch neither loops back, gates nor versions a document".into(),
+                ));
+            }
+        }
+        if let Some(join) = &fan.join
+            && plan.steps.get(i + 1).is_none_or(|s| s.key != join.fan_in)
+        {
+            return Err(refused(format!(
+                "its fan-in `{}` is not the step right after it",
+                join.fan_in
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Story 3.7 (AD-9): refuses a plan, before anything is written, whose step
@@ -871,7 +961,7 @@ pub(crate) fn check_prices(plan: &RunPlan) -> Result<(), RunError> {
         currency: plan.money.rate.currency.clone(),
     };
     let no_rate = plan.money.rate.company_micro_per_usd.is_none();
-    for step in &plan.steps {
+    for step in all_plans(plan) {
         if matches!(step.hand_off, HandOff::Gate { .. }) {
             continue;
         }
@@ -896,7 +986,8 @@ pub(crate) fn check_prices(plan: &RunPlan) -> Result<(), RunError> {
 /// is not a config id, a writing step with no seat, and one document
 /// declared by seats of two teams. The words name config ids only.
 pub(crate) fn check_writes(plan: &RunPlan) -> Result<(), RunError> {
-    for step in &plan.steps {
+    check_fan_outs(plan)?;
+    for step in all_plans(plan) {
         let refused = |why: String| RunError::Writes {
             step: step.key.clone(),
             why,
@@ -1067,8 +1158,9 @@ pub async fn continue_run(
         cancel,
         tools: &tooling,
         resuming,
-        reader: Mutex::new(store.reader()?),
+        reader: Arc::new(Mutex::new(store.reader()?)),
         resumed_by: None,
+        branch: false,
     };
     run.drive_to_outcome(progress).await
 }
@@ -1105,6 +1197,13 @@ pub fn ready_to_go_on(reader: &Reader, run_id: &str) -> Result<Option<String>, R
         {
             let decided = match item.kind {
                 InboxKind::Review => true,
+                // Story 3.14 (D7, D9): a fan-in's Continue or Fail, applied
+                // by its start or by the engine's apply.
+                InboxKind::Question
+                    if !item.choices.is_empty() && item.choices.iter().all(|c| c.is_fan_in()) =>
+                {
+                    row.started_at.is_none() && item.closed.is_none()
+                }
                 InboxKind::Question if !item.choices.is_empty() => reader
                     .overflow_for_item(&item.id)?
                     .is_some_and(|o| o.applied_at.is_none()),
@@ -1185,6 +1284,10 @@ pub(crate) enum StepEnd {
     /// Story 3.11 (owner answer 2026-12-02): an interrupt, not the owner's
     /// stop: nothing was written; the run is left interrupted (3.9).
     Interrupted,
+    /// Story 3.14 (D5, D14): a branch stopped at its safe point by its
+    /// token (a stop, or a join that no longer waits for it), writing
+    /// nothing: its call in flight, for the coordinator's one write.
+    Stopped(Option<am_store::StopCall>),
 }
 
 /// The tools of a run: its ToolGate (the shipped one, or the one
@@ -1262,16 +1365,24 @@ pub(crate) struct Run<'a> {
     /// (its start to its last journal write, Q4).
     pub(crate) resuming: Option<BTreeMap<String, Duration>>,
     /// Story 3.9 (DR-125): the run's one reader, read through [`Run::read`].
-    pub(crate) reader: Mutex<Reader>,
+    /// Story 3.14: shared by the run's branches (a guard is never held
+    /// across an await).
+    pub(crate) reader: Arc<Mutex<Reader>>,
     /// Story 3.9, review round 2, R2: the person who resumed the run; a
     /// resumed turn's re-send is reserved in their name.
     pub(crate) resumed_by: Option<Actor>,
+    /// Story 3.14 (D14, D15): this drives one fan-out branch with its own
+    /// child token: a failure ends the branch only (no item, the run goes
+    /// on), and a stop or a join cancel hands its call back
+    /// ([`StepEnd::Stopped`]) for the coordinator's one write.
+    pub(crate) branch: bool,
 }
 
 /// The latest attempt of each step key among `rows`.
 fn latest(rows: &[StepRow]) -> BTreeMap<&str, &StepRow> {
     let mut out: BTreeMap<&str, &StepRow> = BTreeMap::new();
-    for row in rows {
+    // Story 3.14: a fan-out step's branches are read by the coordinator.
+    for row in rows.iter().filter(|r| r.branch_key.is_none()) {
         let keep = out
             .get(row.step_key.as_str())
             .is_none_or(|seen| seen.attempt < row.attempt);
@@ -1333,6 +1444,10 @@ pub(crate) struct Inputs {
     /// Why the attempt must not start (story 3.4: a gate note no person
     /// wrote), in words.
     pub(crate) refused: Option<String>,
+    /// Story 3.14 (Q3, AD-27 as amended): a fan-in's missing-branch lines,
+    /// am-app's fixed `Instruction`s, each with its part's label, for the
+    /// step slot right after the step instruction.
+    pub(crate) missing: Vec<(String, Instruction)>,
 }
 
 impl Inputs {
@@ -1362,7 +1477,26 @@ impl Run<'_> {
     }
 
     pub(crate) fn exec(&self, actor: Actor, cmd: WriteCommand) -> Result<(), StoreError> {
-        (self.exec)(actor, cmd)
+        // Story 3.14 review round 2 (item 4; owner Q2): a branch whose finish
+        // the store refuses still settles its call from its reported usage.
+        let own = match &cmd {
+            WriteCommand::SettleAndFinishStep {
+                call_id,
+                usage: Some(u),
+                ..
+            } if self.branch => Some((call_id.clone(), *u)),
+            _ => None,
+        };
+        let done = (self.exec)(actor, cmd);
+        if let (Err(_), Some((call_id, u))) = (&done, own) {
+            let release = false;
+            self.settle_dropped(std::iter::once(am_store::StopCall {
+                call_id,
+                usage: Some(u),
+                release,
+            }));
+        }
+        done
     }
 
     /// Drives the run from `progress` and says how it ended, or where it
@@ -1506,6 +1640,22 @@ impl Run<'_> {
             let latest = latest(&rows);
             let mut next = None;
             for (i, step) in self.plan.steps.iter().enumerate() {
+                // Story 3.14 (AD-40): a fan-out step's branches and its join,
+                // from the journal.
+                if let Some(fan) = self.fan_out_of(&step.key) {
+                    match self.fan_state(i, fan, &rows)? {
+                        crate::fanout::FanState::Done => continue,
+                        crate::fanout::FanState::Drive => {
+                            next = Some((i, None));
+                            break;
+                        }
+                        crate::fanout::FanState::Waiting => return Ok(Ended::Waiting),
+                        crate::fanout::FanState::Failed => {
+                            self.finish_failed_run(progress)?;
+                            return Ok(Ended::Failed);
+                        }
+                    }
+                }
                 let Some(row) = latest.get(step.key.as_str()) else {
                     return Err(StoreError::Invalid(format!(
                         "the journal of run {} holds no step `{}`, which its plan has",
@@ -1515,28 +1665,33 @@ impl Run<'_> {
                 match StepStatus::parse(&row.status) {
                     Some(StepStatus::Succeeded) => continue,
                     Some(StepStatus::Queued) => {
-                        next = Some((i, (*row).clone()));
+                        next = Some((i, Some((*row).clone())));
+                        break;
+                    }
+                    // Story 3.14 (D7, D9): a fan-in a person answered that
+                    // never started: Continue starts it; Fail is applied.
+                    Some(StepStatus::Running) if row.started_at.is_none() => {
+                        if let Some((item, QuestionChoice::FailRun)) = self.fan_in_answer(row)? {
+                            let applied = {
+                                let reader = self.read()?;
+                                crate::gate::apply_resolution_with(self.exec, &reader, &item)?
+                            };
+                            progress.reason = applied.reason;
+                            progress.finishing = Some("failed");
+                            return Ok(Ended::Failed);
+                        }
+                        next = Some((i, Some((*row).clone())));
                         break;
                     }
                     // Story 3.9: the attempt a kill left running goes on as
                     // the same row (AD-8 has no edge back to `queued`).
                     Some(StepStatus::Running) if self.resuming.is_some() => {
-                        next = Some((i, (*row).clone()));
+                        next = Some((i, Some((*row).clone())));
                         break;
                     }
                     Some(StepStatus::WaitingHuman) => return Ok(Ended::Waiting),
                     Some(StepStatus::Failed | StepStatus::Cancelled) => {
-                        // Story 3.9 (row 11): a run whose failed step's
-                        // finish committed and whose own did not.
-                        if self.resuming.is_some()
-                            && self
-                                .read()?
-                                .run(self.run_id)?
-                                .is_some_and(|r| r.finished_at.is_none())
-                        {
-                            progress.finishing = Some("failed");
-                            self.finish_run("failed")?;
-                        }
+                        self.finish_failed_run(progress)?;
                         return Ok(Ended::Failed);
                     }
                     _ => {
@@ -1552,10 +1707,22 @@ impl Run<'_> {
                 self.finish_run("succeeded")?;
                 return Ok(Ended::Succeeded);
             };
-            let ran = if row.status == StepStatus::Running.as_str() {
-                self.resume_step(i, &row, &rows, progress).await?
-            } else {
-                self.run_step(i, &row, &rows, progress).await?
+            let ran = match row {
+                None => {
+                    let fan = self.fan_out_of(&self.plan.steps[i].key).ok_or_else(|| {
+                        StoreError::Invalid(format!(
+                            "step `{}` is no fan-out step",
+                            self.plan.steps[i].key
+                        ))
+                    })?;
+                    self.drive_fan_out(i, fan, progress).await?
+                }
+                Some(row)
+                    if row.status == StepStatus::Running.as_str() && row.started_at.is_some() =>
+                {
+                    self.resume_step(i, &row, &rows, progress).await?
+                }
+                Some(row) => self.run_step(i, &row, &rows, progress).await?,
             };
             match ran {
                 StepEnd::Moved => continue,
@@ -1563,7 +1730,47 @@ impl Run<'_> {
                 StepEnd::Waiting => return Ok(Ended::Waiting),
                 StepEnd::Cancelled => return Ok(Ended::Cancelled),
                 StepEnd::Interrupted => return Ok(Ended::Interrupted),
+                StepEnd::Stopped(_) => {
+                    return Err(StoreError::Invalid(format!(
+                        "run {} stopped a step as a branch, and its drive drives no branch",
+                        self.run_id
+                    )));
+                }
             }
+        }
+    }
+
+    /// Story 3.9 (row 11): a run whose failed step's finish committed and
+    /// whose own did not, finished `failed` on resume.
+    fn finish_failed_run(&self, progress: &mut Progress) -> Result<(), StoreError> {
+        if self.resuming.is_some()
+            && self
+                .read()?
+                .run(self.run_id)?
+                .is_some_and(|r| r.finished_at.is_none())
+        {
+            progress.finishing = Some("failed");
+            self.finish_run("failed")?;
+        }
+        Ok(())
+    }
+
+    /// Story 3.14 (D18): the plan of step `i`'s attempt `row`: a fan-out
+    /// branch's own (its seat's), or the step's.
+    /// Review round 1 (item 6): a branch whose seat the plan does not
+    /// have is refused, never run on another plan.
+    pub(crate) fn plan_of(&self, i: usize, row: &StepRow) -> Result<&StepPlan, StoreError> {
+        let step = &self.plan.steps[i];
+        match (&row.branch_key, self.fan_out_of(&step.key)) {
+            (None, _) => Ok(step),
+            (Some(seat), fan) => fan
+                .and_then(|f| f.branches.iter().find(|b| &b.seat == seat))
+                .ok_or_else(|| {
+                    StoreError::Invalid(format!(
+                        "the plan of run {} has no branch {seat} of step `{}`",
+                        self.run_id, step.key
+                    ))
+                }),
         }
     }
 
@@ -1593,13 +1800,32 @@ impl Run<'_> {
             taint: Taint::Clean,
             previous: None,
             refused: None,
+            missing: Vec::new(),
         };
         let latest = latest(rows);
+        // Story 3.14 (D17, AD-27, AD-43): a fan-in receives each finished
+        // branch's output as its own input, labelled `branch:<seat>` in the
+        // fan-out's declared order (a `TrustedInput` only from a clean
+        // branch), and each missing branch as an edge and a fixed line.
+        if let Some(fan) = i
+            .checked_sub(1)
+            .and_then(|p| self.fan_out_of(&self.plan.steps[p].key))
+            .filter(|f| f.join.is_some())
+        {
+            self.branch_inputs(fan, rows, &mut inputs)?;
+            if inputs.refused.is_some() {
+                return Ok(inputs);
+            }
+        }
         // `next`: the previous step's latest attempt, which succeeded; across
         // an approved gate, the output that gate's Review carried (story
         // 3.4, Decision 4: the producer's attempt, with its committed taint).
+        let after_fan_out = i
+            .checked_sub(1)
+            .is_some_and(|p| self.fan_out_of(&self.plan.steps[p].key).is_some());
         if let Some(prev) = i
             .checked_sub(1)
+            .filter(|_| !after_fan_out)
             .and_then(|p| self.previous_output(p, &latest, rows).transpose())
             .transpose()?
         {
@@ -1671,7 +1897,7 @@ impl Run<'_> {
         // `row` edge and a fenced part; reading any row taints the attempt,
         // whatever the row's mark. A row the table does not hold stops the
         // attempt before it starts, in words naming only store ids.
-        let rows_read = &self.plan.steps[i].row_inputs;
+        let rows_read = &self.plan_of(i, row)?.row_inputs;
         if !rows_read.is_empty() {
             // Story 3.9 (R5): a resumed attempt reads the images it read.
             let at = (row.status == StepStatus::Running.as_str()).then_some(&journaled[..]);
@@ -1691,7 +1917,7 @@ impl Run<'_> {
         // The plan's own inputs: untrusted, so every attempt is tainted.
         // Their parts are the assembler's (it fences them last, after the
         // produced ones); only their rows are journaled here.
-        for data in &self.plan.steps[i].inputs {
+        for data in &self.plan_of(i, row)?.inputs {
             inputs.taint = inputs.taint.raise(Taint::Tainted);
             inputs.rows.push(StepInput {
                 kind: "untrusted".into(),
@@ -1703,6 +1929,70 @@ impl Run<'_> {
             });
         }
         Ok(inputs)
+    }
+
+    /// Story 3.14 (D17): the fan-in's inputs from the branches of `fan`: a `branch_output` input per succeeded branch (its latest
+    /// attempt, with its committed taint) and a `branch_missing` edge per
+    /// other branch with am-app's fixed line for its reason. Never a branch's
+    /// text in a line (Q3).
+    fn branch_inputs(
+        &self,
+        fan: &FanOutPlan,
+        rows: &[StepRow],
+        inputs: &mut Inputs,
+    ) -> Result<(), StoreError> {
+        let latest = crate::fanout::latest_branches(rows, &fan.step);
+        let notes = fan
+            .join
+            .as_ref()
+            .map(|j| &j.missing_notes[..])
+            .unwrap_or(&[]);
+        for b in &fan.branches {
+            let Some(branch) = latest.get(b.seat.as_str()) else {
+                continue;
+            };
+            let label = format!("branch:{}", b.seat);
+            if branch.status == StepStatus::Succeeded.as_str()
+                && let Some(output) = &branch.output
+            {
+                let part =
+                    TrustedInput::from_step_output(label.clone(), output.clone(), branch.taint);
+                inputs.add(
+                    StepInput {
+                        kind: "branch_output".into(),
+                        from_step_run: Some(branch.id.clone()),
+                        from_item: None,
+                        from_row: None,
+                        label,
+                        taint: branch.taint,
+                    },
+                    part,
+                );
+                continue;
+            }
+            let reason = crate::fanout::missing_reason(branch);
+            let Some(note) = notes
+                .iter()
+                .find(|n| n.seat == b.seat && Some(n.reason) == reason)
+            else {
+                inputs.refused = Some(format!(
+                    "the plan holds no line for the missing branch {label}, so the fan-in cannot name it"
+                ));
+                return Ok(());
+            };
+            inputs.rows.push(StepInput {
+                kind: "branch_missing".into(),
+                from_step_run: Some(branch.id.clone()),
+                from_item: None,
+                from_row: None,
+                label: label.clone(),
+                taint: Taint::Clean,
+            });
+            inputs
+                .missing
+                .push((format!("missing:{label}"), note.text.clone()));
+        }
+        Ok(())
     }
 
     /// The output step `p` hands the next step by `next`: its latest
@@ -1804,14 +2094,14 @@ impl Run<'_> {
     }
 
     /// Runs step `i`'s queued attempt `row` to its end, or to its gate.
-    async fn run_step(
+    pub(crate) async fn run_step(
         &self,
         i: usize,
         row: &StepRow,
         rows: &[StepRow],
         progress: &mut Progress,
     ) -> Result<StepEnd, StoreError> {
-        let step = &self.plan.steps[i];
+        let step = self.plan_of(i, row)?;
         // Story 3.22 (review triage round 1, R7; AD-8, AD-43): the rows a
         // step reads are read before its start commits, and the store
         // refuses an edge whose after-image is no longer its row's current
@@ -1836,21 +2126,26 @@ impl Run<'_> {
                 trusted,
                 fenced,
                 taint,
+                missing,
                 ..
             } = inputs;
             // Story 3.5 (AD-27): the one assembler builds the request's parts
             // in AD-27's order, and the journal's record of each, read at the
-            // attempt's start (the clock once per try).
-            let assembled = prompt::assemble(
-                Slots {
-                    role: step.system.clone(),
-                    prompt: step.prompt.clone(),
-                    step: step.instruction.clone(),
-                    trusted,
-                    produced_untrusted: fenced,
-                    plan_inputs: step.inputs.clone(),
-                },
-                self.plan.clock.now(),
+            // attempt's start (the clock once per try). Story 3.14: a
+            // fan-in's missing-branch lines follow the step instruction.
+            let assembled = prompt::with_missing(
+                prompt::assemble(
+                    Slots {
+                        role: step.system.clone(),
+                        prompt: step.prompt.clone(),
+                        step: step.instruction.clone(),
+                        trusted,
+                        produced_untrusted: fenced,
+                        plan_inputs: step.inputs.clone(),
+                    },
+                    self.plan.clock.now(),
+                ),
+                missing,
             );
             // Committed before the first call (AD-8): the attempt's start,
             // its inputs, its taint and the prompt it was sent.
@@ -1931,7 +2226,7 @@ impl Run<'_> {
         attempt: Attempt,
         progress: &mut Progress,
     ) -> Result<StepEnd, StoreError> {
-        let step = &self.plan.steps[i];
+        let step = self.plan_of(i, row)?;
         let Attempt {
             system,
             mut messages,
@@ -3616,6 +3911,12 @@ impl Run<'_> {
             progress.open_step = None;
             return Ok(StepEnd::Interrupted);
         }
+        // Story 3.14 (D5, D14): a branch writes nothing at its safe point;
+        // its coordinator commits every branch's call in one write.
+        if self.branch {
+            progress.open_step = None;
+            return Ok(StepEnd::Stopped(call));
+        }
         progress.reason = None;
         progress.finishing = Some("cancelled");
         progress.stopping = true;
@@ -3623,7 +3924,7 @@ impl Run<'_> {
             self.plan.stopped_by.clone(),
             WriteCommand::StopRun {
                 run_id: self.run_id.to_string(),
-                call,
+                calls: call.into_iter().collect(),
                 by: crate::stop::asked_by(),
                 nonce: crate::stop::asked_nonce(),
             },
@@ -3657,6 +3958,11 @@ impl Run<'_> {
         };
         self.exec(engine(), finish)?;
         progress.open_step = None;
+        // Story 3.14 (D6, D10): a branch's failure ends the branch only; its
+        // join decides the run.
+        if self.branch {
+            return Ok(StepEnd::Failed);
+        }
         progress.finishing = Some("failed");
         self.finish_run("failed")?;
         Ok(StepEnd::Failed)
@@ -3678,6 +3984,27 @@ impl Run<'_> {
         progress: &mut Progress,
     ) -> Result<StepEnd, StoreError> {
         progress.reason = Some(format!("step `{}` failed: {}", step.key, cap.reason()));
+        // Story 3.14 (D6): a branch at a maximum fails as a branch, with no
+        // item of its own; its join raises the one Failure item.
+        if self.branch {
+            let finish = match settle {
+                Some(c) => WriteCommand::SettleAndFinishStep {
+                    call_id: c.call_id,
+                    usage: c.usage,
+                    step_run_id: row.id.clone(),
+                    status: "failed".into(),
+                    output,
+                },
+                None => WriteCommand::FinishStep {
+                    step_run_id: row.id.clone(),
+                    status: "failed".into(),
+                    output,
+                },
+            };
+            self.exec(engine(), finish)?;
+            progress.open_step = None;
+            return Ok(StepEnd::Failed);
+        }
         let item = NewInboxItem {
             id: new_id(),
             kind: InboxKind::Failure,
@@ -3723,6 +4050,16 @@ impl Run<'_> {
         // raised stops here; no item is created after a stop.
         if self.cancel.is_cancelled() {
             return self.stop(None, progress);
+        }
+        // Story 3.14: a branch never waits for a person (its join would wait
+        // on it); one whose request does not fit its window fails.
+        if self.branch {
+            let link = &over.links[over.at];
+            let why = format!(
+                "its request of {} tokens with room for {} more does not fit the {}-token window of {}, and a branch does not stop to ask",
+                over.counted, over.output, over.window.tokens, link.display
+            );
+            return self.fail(step, row, None, why, progress);
         }
         let link = &over.links[over.at];
         let output = over.output;
@@ -4464,6 +4801,7 @@ mod tests {
         let store = Store::open(&dir.path().join("state.db")).unwrap();
         let plan = RunPlan {
             windows: None,
+            fan_outs: vec![],
             stopped_by: Actor::Human {
                 person: "owner".into(),
                 hat: "Owner".into(),
@@ -4514,6 +4852,7 @@ mod tests {
     fn one_step(provider: Arc<dyn LlmProvider>) -> RunPlan {
         RunPlan {
             windows: None,
+            fan_outs: vec![],
             stopped_by: Actor::Human {
                 person: "owner".into(),
                 hat: "Owner".into(),
@@ -4682,6 +5021,7 @@ mod tests {
                 config_hash: None,
                 accounts_sha256: None,
                 destinations: Vec::new(),
+                branches: vec![],
             },
         )
         .unwrap();

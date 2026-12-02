@@ -314,6 +314,33 @@ pub fn assemble(slots: Slots, now: jiff::Timestamp) -> Assembled {
     }
 }
 
+/// Story 3.14 (AD-27 as amended, Q3): a fan-in's missing-branch lines,
+/// am-app's fixed `Instruction`s, placed in the step slot right after the
+/// step instruction (in the request and in the journal's records), each
+/// with its own label. The engine places them; it authors none.
+pub fn with_missing(mut assembled: Assembled, missing: Vec<(String, Instruction)>) -> Assembled {
+    if missing.is_empty() {
+        return assembled;
+    }
+    let at = assembled
+        .parts
+        .iter()
+        .position(|p| p.slot == PromptSlot::Step)
+        .map_or(assembled.parts.len(), |n| n + 1);
+    let records: Vec<NewPromptPart> = missing
+        .iter()
+        .map(|(label, text)| instruction_record(PromptSlot::Step, label, text))
+        .collect();
+    assembled.parts.splice(at..at, records);
+    let first = usize::from(!assembled.user.is_empty());
+    let parts: Vec<Part> = missing
+        .into_iter()
+        .map(|(_, text)| Part::Instruction(text))
+        .collect();
+    assembled.user.splice(first..first, parts);
+    assembled
+}
+
 /// The record of an input part: a trusted or a fenced one. Its text is kept
 /// only for a plan input's text (`keep_text`), which has no other home; a
 /// producer's or a note's stays on its own row (AD-43). A native file part

@@ -132,7 +132,7 @@ async fn a_closed_item_is_refused_over_the_api_with_run_cancelled() {
             owner(),
             WriteCommand::StopRun {
                 run_id: run.run_id.clone(),
-                call: None,
+                calls: vec![],
                 by: am_store::StopBy::Direct,
                 nonce: None,
             },

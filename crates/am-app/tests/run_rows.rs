@@ -24,9 +24,10 @@
 //!   runs and no row is written;
 //! - story 3.6c: the plan builder fills no step's `row_inputs` slot, so no
 //!   step of `agentic run` reads a row (3.15 and 7.2 fill it from config);
-//! - the fan-out workflow `spread` (its step `share` lists `writer`, which
-//!   holds `table_write`) is refused before any run or provider, in the
-//!   words of `agentic validate`'s warning (matrix row 40).
+//! - story 3.14 (D11): the fan-out workflow `spread` (its step `share`
+//!   lists `writer` and `copier`, both holding `table_write`, and declares
+//!   `table: entries`) validates with no warning and runs, each branch
+//!   writing its row as its own seat (matrix row 40, rewritten).
 //!
 //! No network, no real model. Written before the keys, the mapping or the
 //! row tool exist.
@@ -97,11 +98,42 @@ impl Env {
         self.run_workflow(root, "record", llm).await
     }
 
+    /// `agentic run <workflow>` on the fixture, each model id served by its
+    /// own `FakeLlm` (story 3.14: one script per branch seat).
+    async fn run_routed(
+        &self,
+        root: &Path,
+        workflow: &str,
+        by_model: &[(&str, &Arc<FakeLlm>)],
+    ) -> Ran {
+        let routes: Vec<(String, Arc<FakeLlm>)> = by_model
+            .iter()
+            .map(|(m, l)| (m.to_string(), (*l).clone()))
+            .collect();
+        let providers: am_app::cli::Providers = Arc::new(move |model: &ModelRef| {
+            routes
+                .iter()
+                .find(|(m, _)| *m == model.model)
+                .map(|(_, l)| l.clone() as Arc<dyn LlmProvider>)
+                .ok_or_else(|| format!("no provider for model {}", model.model))
+        });
+        self.run_with(root, workflow, providers).await
+    }
+
     /// `agentic run <workflow>` on the fixture, every model served by `llm`.
     async fn run_workflow(&self, root: &Path, workflow: &str, llm: &Arc<FakeLlm>) -> Ran {
         let served = llm.clone();
         let providers: am_app::cli::Providers =
             Arc::new(move |_model: &ModelRef| Ok(served.clone() as Arc<dyn LlmProvider>));
+        self.run_with(root, workflow, providers).await
+    }
+
+    async fn run_with(
+        &self,
+        root: &Path,
+        workflow: &str,
+        providers: am_app::cli::Providers,
+    ) -> Ran {
         let ctx = RunContext {
             places: self.places.clone(),
             identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
@@ -413,16 +445,15 @@ async fn a_step_declaring_another_teams_table_is_refused_before_any_row() {
     }
 }
 
-/// Row 40 (owner, 2026-11-24): a fan-out step that would write a table
-/// cannot run until story 3.14. `agentic validate --template` on the
-/// fixture exits 0 with a warning at `workflows/spread.yaml` saying so,
-/// with a fix; `agentic run spread` is refused in the same words, the
-/// warning's message and its fix, from the one am-config function both
-/// use. It is refused first, before `agentic run`'s generic refusal of
-/// run-graph keys and before any provider: exit 1, no model called, no
-/// run and no row.
+/// Row 40, rewritten by story 3.14 (D11; matrix row 19): a fan-out step
+/// may declare `table:`. `agentic validate --template` on the fixture
+/// exits 0 with no warning at all (3.6's fan-out warning is gone); `agentic
+/// run spread` runs its two branches, `writer` and `copier`, each offered
+/// exactly am-tools' `table_write` spec for `entries` and each landing its
+/// own row as its own seat (an `Actor::Seat` of this run and step `share`,
+/// its own branch attempt); the run succeeds.
 #[tokio::test]
-async fn a_fan_out_step_that_writes_a_table_is_refused_with_the_validate_words() {
+async fn a_fan_out_step_that_declares_its_table_runs_each_branch_writing_as_its_seat() {
     let env = env();
     let root = env.fixture();
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -436,44 +467,65 @@ async fn a_fan_out_step_that_writes_a_table_is_refused_with_the_validate_words()
     );
     let out = String::from_utf8(out).unwrap();
     assert_eq!(code, 0, "{out}{}", String::from_utf8_lossy(&err));
-    let lines: Vec<&str> = out.lines().collect();
-    let at = lines
-        .iter()
-        .position(|l| l.starts_with("workflows/spread.yaml:") && l.contains(": warning: "))
-        .unwrap_or_else(|| panic!("a warning at workflows/spread.yaml:\n{out}"));
-    let message = lines[at]
-        .split_once(": warning: ")
-        .map(|(_, m)| m.trim().to_string())
-        .unwrap();
-    let fix = lines
-        .get(at + 1)
-        .and_then(|l| l.trim_start().strip_prefix("fix: "))
-        .unwrap_or_else(|| panic!("a fix after the warning:\n{out}"))
-        .trim()
-        .to_string();
-    assert!(
-        message.contains("share") && message.contains("3.14"),
-        "{message}"
-    );
-    let llm = Arc::new(FakeLlm::new(vec![ScriptedTurn::text("never")]));
+    assert!(!out.contains(": warning: "), "no warning: {out}");
+    assert!(!out.contains("3.14"), "{out}");
+    let writer = Arc::new(FakeLlm::new(vec![
+        ScriptedTurn::text("recording").tool_call(
+            "table_write",
+            r#"{"table":"entries","data":{"ref":"w-1","title":"the writer's share"}}"#,
+        ),
+        ScriptedTurn::text("recorded"),
+    ]));
+    let copier = Arc::new(FakeLlm::new(vec![
+        ScriptedTurn::text("recording").tool_call(
+            "table_write",
+            r#"{"table":"entries","data":{"ref":"c-1","title":"the copier's share"}}"#,
+        ),
+        ScriptedTurn::text("recorded"),
+    ]));
 
-    let ran = env.run_workflow(&root, "spread", &llm).await;
+    let ran = env
+        .run_routed(
+            &root,
+            "spread",
+            &[("example-local", &writer), ("example-copier", &copier)],
+        )
+        .await;
 
-    assert_eq!(ran.code, 1, "{}", ran.all());
-    let said = ran.all();
-    assert!(
-        said.contains(&message),
-        "the warning's words: {message}\n{said}"
-    );
-    assert!(said.contains(&fix), "the warning's fix: {fix}\n{said}");
-    assert!(
-        !said.contains("cannot honour yet"),
-        "refused by the fan-out check, before the run-graph keys: {said}"
-    );
-    assert_eq!(llm.calls(), 0, "no model is called");
-    if let Some(reader) = env.reader(&root) {
-        assert!(reader.runs().unwrap().is_empty(), "no run");
-        assert!(reader.table_rows_of("entries").unwrap().is_empty());
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    for llm in [&writer, &copier] {
+        assert_eq!(
+            llm.requests()[0].tools,
+            vec![TableWrite::new().spec(&entries())],
+            "each branch is offered the declared table's spec"
+        );
+    }
+    let reader = env.reader(&root).expect("the run's journal");
+    let run_row = reader.runs().unwrap().remove(0);
+    assert_eq!(run_row.status, "succeeded");
+    let rows = reader.table_rows_of("entries").unwrap();
+    assert_eq!(rows.len(), 2, "{rows:#?}");
+    let steps = reader.steps(&run_row.id).unwrap();
+    for (seat, marker) in [("writer", "w-1"), ("copier", "c-1")] {
+        let branch = steps
+            .iter()
+            .find(|s| s.step_key == "share" && s.branch_key.as_deref() == Some(seat))
+            .unwrap_or_else(|| panic!("a branch of {seat}: {steps:#?}"));
+        assert_eq!(branch.status, "succeeded");
+        let image = reader.row_written_at(&branch.id, 1).unwrap().unwrap();
+        assert!(image.data.contains(marker), "{seat}: {}", image.data);
+        assert_eq!(image.seat.as_deref(), Some(seat));
+        match &image.actor {
+            Actor::Seat {
+                seat: by,
+                run,
+                step,
+            } => assert_eq!(
+                (by.as_str(), run.to_string(), step.as_str()),
+                (seat, run_row.id.clone(), "share")
+            ),
+            other => panic!("{seat}: the seat wrote it: {other:?}"),
+        }
     }
 }
 

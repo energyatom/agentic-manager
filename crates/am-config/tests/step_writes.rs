@@ -22,14 +22,15 @@
 //! a document step with `output_schema`, `loop_back` or `gate`, and
 //! `document:` on a fan-out step (the document halves, story 3.6b).
 //!
-//! Row 40 (owner, 2026-11-24): a fan-out step (`seats:` or `over_folder:`)
-//! that declares `table:`, or whose seats hold `table_write`, cannot write
-//! a table until story 3.14. It is a warning (never an error) at the step,
-//! saying so and naming the fix; the project still loads. On a fan-out step
-//! `table:` is checked for existence only. The Company A sample's one such
-//! step gets exactly that warning (its ids are read from
-//! `fixtures/templates/sample.json`, AD-23). Written before the key exists
-//! (today it is reported as an unknown key) and before the warning.
+//! Row 40, rewritten by story 3.14 (D11, the ticket): a fan-out step may
+//! declare `table:`; each branch writes it under these rules. 3.6's warning
+//! is gone: a fan-out step whose seats hold `table_write` and that declares
+//! no table gets no finding (the tool is simply not offered), and one that
+//! declares a table of its seats' team, every seat with Tables on, loads
+//! with no finding and keeps it (story 3.14's `fanout_validate.rs` pins the
+//! refusals). The Company A sample's update step declares its table and the
+//! sample loads with no finding (its ids are read from
+//! `fixtures/templates/sample.json`, AD-23).
 #![forbid(unsafe_code)]
 
 mod common;
@@ -37,12 +38,12 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use am_config::load;
-use common::{errors, project_with, snapshot, warnings};
+use common::{errors, project_with, snapshot};
 use serde_json::Value;
 
 const COMPANY: &str = "schema_version: 2\nname: Small Project\ntimezone: UTC\ncurrency: EUR\nteams:\n  - id: core\n    name: Core team\n  - id: side\n    name: Side team\n";
 
-const SEATS: [(&str, &str); 4] = [
+const SEATS: [(&str, &str); 5] = [
     (
         "seats/writer.md",
         "---\nschema_version: 2\nname: Writer\nrole: Analyst\nteam: core\nmodel:\n  account: local-lmstudio\n  model: example-local\ncapabilities:\n  tables:\n    on: true\n---\nRecord the entries.\n",
@@ -54,6 +55,12 @@ const SEATS: [(&str, &str); 4] = [
     (
         "seats/outsider.md",
         "---\nschema_version: 2\nname: Outsider\nrole: Writer\nteam: side\nmodel:\n  account: local-lmstudio\n  model: example-local\ncapabilities:\n  tables:\n    on: true\n---\nWrite for the other team.\n",
+    ),
+    // Story 3.14: a second `core` seat with Tables on, so a fan-out step
+    // (two to eight seats) can declare `entries`.
+    (
+        "seats/copier.md",
+        "---\nschema_version: 2\nname: Copier\nrole: Analyst\nteam: core\nmodel:\n  account: local-lmstudio\n  model: example-local\ncapabilities:\n  tables:\n    on: true\n---\nRecord your share.\n",
     ),
     (
         "seats/owner.md",
@@ -284,64 +291,38 @@ fn step_block(text: &str, id: &str) -> Vec<u32> {
     block
 }
 
-/// The warnings of `found` that say a step cannot write a table until
-/// story 3.14.
+/// The findings of `found` that still name story 3.14 (3.6's fan-out
+/// warning); story 3.14 leaves none.
 fn fan_out_warnings(found: &[am_config::Finding]) -> Vec<&am_config::Finding> {
-    warnings(found)
-        .into_iter()
+    found
+        .iter()
         .filter(|f| f.message.contains("3.14"))
         .collect()
 }
 
-/// The project at `root` loads (no error, a snapshot) with exactly one
-/// fan-out warning: in `file`, at a line of step `id`'s block, saying the
-/// fan-out step `id` cannot write a table until story 3.14 and that
-/// `agentic run` refuses it, with a fix.
-fn assert_warned(root: &Path, file: &str, id: &str) {
-    let loaded = load(root).unwrap();
-    assert!(
-        errors(&loaded.findings).is_empty(),
-        "a warning, never an error: {:#?}",
-        loaded.findings
-    );
-    assert_keys_known(&loaded.findings);
-    let found = fan_out_warnings(&loaded.findings);
-    assert_eq!(found.len(), 1, "one warning: {:#?}", loaded.findings);
-    let w = found[0];
-    let text = std::fs::read_to_string(root.join(file)).unwrap();
-    assert_eq!(w.file, file, "{w:#?}");
-    assert!(
-        step_block(&text, id).contains(&w.line),
-        "at the step `{id}` ({:?}): {w:#?}",
-        step_block(&text, id)
-    );
-    for word in [id, "fan-out", "table", "3.14", "agentic run"] {
-        assert!(w.message.contains(word), "names `{word}`: {w:#?}");
-    }
-    assert!(!w.fix.trim().is_empty(), "a fix: {w:#?}");
-    assert!(loaded.snapshot.is_some(), "a warning keeps the snapshot");
-}
-
-/// Row 40 (owner, 2026-11-24): a fan-out step that would write a table is
-/// warned, never refused: one whose seats include a seat with Tables on
-/// (`writer` holds `table_write`), one that declares `table:` on seats
-/// without it, and an `over_folder:` step that declares `table:`. Each
-/// gets one warning at the step, naming it, story 3.14 and `agentic run`,
-/// with a fix; the project loads. A fan-out step whose seats lack
-/// `table_write` and that declares no table gets none.
+/// Row 40, rewritten by story 3.14 (D11): a fan-out step that would write a
+/// table loads with no finding at all: one whose seats hold `table_write`
+/// and that declares no table, and one that declares `table: entries` with
+/// both seats of `core` and Tables on (its table kept). A fan-out step one
+/// of whose seats has Tables off and that declares the table is an error at
+/// `table:` (V6), never a 3.14 warning.
 #[test]
-fn a_fan_out_step_that_writes_a_table_is_warned_with_the_reason() {
+fn a_fan_out_step_that_writes_a_table_gets_no_warning_and_keeps_its_table() {
     let dir = project(
-        "  - id: spread\n    seats:\n      - writer\n      - reader\n    instruction: Record your share.\n",
+        "  - id: spread\n    seats:\n      - writer\n      - copier\n    instruction: Record your share.\n",
         &[],
     );
-    assert_warned(dir.path(), WF, "spread");
+    let loaded = load(dir.path()).unwrap();
+    assert!(loaded.findings.is_empty(), "{:#?}", loaded.findings);
+    assert_eq!(step_of(dir.path(), "spread").table, None);
 
     let dir = project(
-        "  - id: spread\n    seats:\n      - reader\n    instruction: Record your share.\n    table: entries\n",
+        "  - id: spread\n    seats:\n      - writer\n      - copier\n    instruction: Record your share.\n    table: entries\n",
         &[],
     );
-    assert_warned(dir.path(), WF, "spread");
+    let loaded = load(dir.path()).unwrap();
+    assert!(loaded.findings.is_empty(), "{:#?}", loaded.findings);
+    assert_keys_known(&loaded.findings);
     assert_eq!(
         step_of(dir.path(), "spread").table.as_deref(),
         Some("entries"),
@@ -349,21 +330,12 @@ fn a_fan_out_step_that_writes_a_table_is_warned_with_the_reason() {
     );
 
     let dir = project(
-        "  - id: spread\n    over_folder: inputs\n    routes:\n      - match:\n          - \"*.csv\"\n        seat: reader\n    instruction: Record each file's entries.\n    table: entries\n",
-        &[],
-    );
-    assert_warned(dir.path(), WF, "spread");
-
-    let dir = project(
-        "  - id: spread\n    seats:\n      - reader\n    instruction: Read your share.\n",
+        "  - id: spread\n    seats:\n      - writer\n      - reader\n    instruction: Record your share.\n    table: entries\n",
         &[],
     );
     let found = load(dir.path()).unwrap().findings;
-    assert!(
-        fan_out_warnings(&found).is_empty(),
-        "no table and no table_write: no warning: {found:#?}"
-    );
-    assert!(errors(&found).is_empty(), "{found:#?}");
+    assert!(fan_out_warnings(&found).is_empty(), "{found:#?}");
+    assert_refused_at(dir.path(), WF, &["table: entries"], &["reader"]);
 }
 
 /// Row 40 with row 31: on a fan-out step `table:` is still checked for
@@ -371,7 +343,7 @@ fn a_fan_out_step_that_writes_a_table_is_warned_with_the_reason() {
 #[test]
 fn a_fan_out_steps_unknown_table_is_an_error() {
     let dir = project(
-        "  - id: spread\n    seats:\n      - writer\n    instruction: Record your share.\n    table: ghost\n",
+        "  - id: spread\n    seats:\n      - writer\n      - copier\n    instruction: Record your share.\n    table: ghost\n",
         &[],
     );
     assert_refused_at(dir.path(), WF, &["table: ghost"], &["ghost"]);
@@ -382,14 +354,13 @@ fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// Row 40 on the Company A sample (its ids are read from
-/// `fixtures/templates/sample.json`, AD-23): the sample loads with exactly
-/// one finding, the fan-out warning on the chained flow's update workflow,
-/// at its fan-out step (the one step there with `seats:`); its other
-/// fan-out steps (the report flow's branches, the folder flow's read),
-/// whose seats lack `table_write`, get none.
+/// Row 40 on the Company A sample, rewritten by story 3.14 (D11; ids read
+/// from `fixtures/templates/sample.json`, AD-23): the chained flow's update
+/// workflow has one fan-out step (the one step there with `seats:`); it
+/// declares the sample's table, keeps it, and the sample loads with no
+/// finding.
 #[test]
-fn the_sample_f2_update_gets_exactly_that_warning() {
+fn the_sample_f2_update_declares_its_table_and_loads_with_no_finding() {
     let expect: Value = serde_json::from_str(
         &std::fs::read_to_string(repo().join("fixtures/templates/sample.json")).unwrap(),
     )
@@ -413,29 +384,35 @@ fn the_sample_f2_update_gets_exactly_that_warning() {
         .collect();
     assert_eq!(fan_out.len(), 1, "one fan-out step in {file}: {fan_out:?}");
 
-    assert_warned(&sample, &file, &fan_out[0]);
     let loaded = load(&sample).unwrap();
-    assert_eq!(
-        loaded.findings.len(),
-        1,
-        "that warning is the sample's only finding: {:#?}",
+    assert!(
+        loaded.findings.is_empty(),
+        "the sample loads with no finding: {:#?}",
         loaded.findings
     );
+    let step = loaded.snapshot.as_ref().unwrap().workflows()[workflow]
+        .steps
+        .iter()
+        .find(|s| s.id == fan_out[0])
+        .unwrap()
+        .clone();
+    assert_eq!(step.table.as_deref(), expect["table"]["id"].as_str());
+    assert!(step.fan_out);
 }
 
 // ------------------------------------------------- review round 1 (3.23)
 
-/// Review round 1, R8 (manager, 2026-11-25): one fan-out decision. am-config
-/// computes it once, as `Step.fan_out`, and validate's warning and `agentic
-/// run`'s refusal (`am_config::fan_out_table_refusal`) both follow it. A
-/// step with `over_folder: ~` (a key written with no value), its own
-/// `seat:` and `table:` gets one answer from all three, whichever it is.
-/// The controls: a step listing `seats:` fans out; a plain step does not.
+/// Review round 1, R8 (manager, 2026-11-25), rewritten by story 3.14: the
+/// one fan-out decision is `Step.fan_out`; 3.6's warning and `agentic
+/// run`'s refusal (`am_config::fan_out_table_refusal`) are gone, so no
+/// finding names story 3.14 any more. A step listing `seats:` fans out; a
+/// plain step does not. (`over_folder` is story 12.23's: `agentic run`
+/// still refuses it as a run-graph key, `run_rows.rs` pins that.)
 #[test]
 fn an_empty_over_folder_gets_one_fan_out_decision() {
     let dir = project(
         &format!(
-            "  - id: odd\n    seat: writer\n    over_folder: ~\n    instruction: Record the entries.\n    table: entries\n  - id: spread\n    seats:\n      - writer\n    instruction: Record your share.\n{}",
+            "{}  - id: spread\n    seats:\n      - writer\n      - copier\n    instruction: Record your share.\n    table: entries\n",
             COLLECT
         ),
         &[],
@@ -447,25 +424,11 @@ fn an_empty_over_folder_gets_one_fan_out_decision() {
         "{:#?}",
         loaded.findings
     );
-    let text = std::fs::read_to_string(root.join(WF)).unwrap();
-    let odd_lines = step_block(&text, "odd");
-    let warned = fan_out_warnings(&loaded.findings)
-        .iter()
-        .any(|f| f.file == WF && odd_lines.contains(&f.line));
-    let snap = snapshot(root);
-    let odd = step_of(root, "odd");
-
-    assert_eq!(
-        odd.fan_out, warned,
-        "Step.fan_out and validate's warning agree: {:#?}",
+    assert!(
+        fan_out_warnings(&loaded.findings).is_empty(),
+        "{:#?}",
         loaded.findings
     );
-    assert_eq!(
-        am_config::fan_out_table_refusal(&snap, &odd).is_some(),
-        warned,
-        "agentic run's check and validate's warning agree"
-    );
-
     assert!(step_of(root, "spread").fan_out, "`seats:` fans out");
     assert!(!step_of(root, "collect").fan_out, "a plain step does not");
 }

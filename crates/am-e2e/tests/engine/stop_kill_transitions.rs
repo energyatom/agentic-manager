@@ -306,7 +306,7 @@ fn stop_directly(db: &Path, run: &str) {
             owner(),
             WriteCommand::StopRun {
                 run_id: run.to_string(),
-                call: None,
+                calls: vec![],
                 by: am_store::StopBy::Direct,
                 nonce: None,
             },

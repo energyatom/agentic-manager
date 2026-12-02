@@ -21,6 +21,7 @@
 pub mod cancel;
 pub mod count;
 pub mod document_writer;
+pub mod fanout;
 pub mod gate;
 pub mod journal;
 pub mod limits;

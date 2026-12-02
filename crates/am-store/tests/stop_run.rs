@@ -200,7 +200,7 @@ impl Rig {
             owner(),
             WriteCommand::StopRun {
                 run_id: run.into(),
-                call,
+                calls: call.into_iter().collect(),
                 by: StopBy::Direct,
                 nonce: None,
             },
@@ -218,6 +218,7 @@ impl Rig {
             config_hash: Some(HASH.into()),
             accounts_sha256: None,
             destinations: Vec::new(),
+            branches: vec![],
         })
         .unwrap();
         run
@@ -631,7 +632,7 @@ fn a_call_from_before_0019_is_uncertain_and_never_released() {
         owner(),
         WriteCommand::StopRun {
             run_id: "r1".into(),
-            call: stop_call("c1", None, true),
+            calls: stop_call("c1", None, true).into_iter().collect(),
             by: StopBy::Direct,
             nonce: None,
         },
@@ -654,7 +655,7 @@ fn a_call_from_before_0019_is_uncertain_and_never_released() {
         owner(),
         WriteCommand::StopRun {
             run_id: "r1".into(),
-            call: None,
+            calls: vec![],
             by: StopBy::Direct,
             nonce: None,
         },
@@ -891,7 +892,7 @@ fn stop_run_is_refused_for_every_actor_but_a_person() {
                 actor.clone(),
                 WriteCommand::StopRun {
                     run_id: id.into(),
-                    call,
+                    calls: call.into_iter().collect(),
                     by: StopBy::Direct,
                     nonce: None,
                 },
@@ -1550,7 +1551,7 @@ fn counts(conn: &Connection) -> Vec<i64> {
 /// waiting run can then be stopped and its item closed.
 #[test]
 fn migration_0019_keeps_every_row_and_the_pre_migration_copy() {
-    const { assert!(SCHEMA_VERSION == 19) };
+    const { assert!(SCHEMA_VERSION >= 19) };
     let dir = tempfile::tempdir().unwrap();
     let path = database_at_18(dir.path());
     rows_at_18(&path);
@@ -1604,7 +1605,7 @@ fn migration_0019_keeps_every_row_and_the_pre_migration_copy() {
             owner(),
             WriteCommand::StopRun {
                 run_id: "r2".into(),
-                call: None,
+                calls: vec![],
                 by: StopBy::Direct,
                 nonce: None,
             },
@@ -1633,7 +1634,7 @@ fn stop_run_records_the_stop_requests_nonce() {
         owner(),
         WriteCommand::StopRun {
             run_id: run.clone(),
-            call: stop_call(&call, None, false),
+            calls: stop_call(&call, None, false).into_iter().collect(),
             by: StopBy::AgenticStop,
             nonce: Some("0f1e2d3c-nonce".into()),
         },

@@ -1,3 +1,9 @@
 {
-  "turns": []
+  "turns": [
+    {
+      "step": "branches",
+      "text": "D1-E1's review: findings, risks, required actions and confidence, each citing its part of Document A.",
+      "usage": [800, 60]
+    }
+  ]
 }

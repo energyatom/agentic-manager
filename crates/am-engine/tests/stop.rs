@@ -900,7 +900,7 @@ async fn a_refused_stop_leaves_the_run_unfinished_and_writes_nothing_as_the_syst
             owner(),
             am_store::WriteCommand::StopRun {
                 run_id: run_id.clone(),
-                call: None,
+                calls: vec![],
                 by: am_store::StopBy::Direct,
                 nonce: None,
             },

@@ -245,19 +245,10 @@ fn sample() -> PathBuf {
 /// Story 3.6's ToolGate slice (matrix row 40, owner 2026-11-24) supersedes
 /// "0 errors, 0 warnings" for the sample alone: it exits 0 with exactly one
 /// warning (pinned by `the_sample_validates_with_the_one_fan_out_warning`).
-fn assert_sample_warned_once(path: &Path) {
-    let (code, out, err) = validate(&["--template", path.to_str().unwrap()]);
-    assert_eq!(code, 0, "{}:\n{out}{err}", path.display());
-    assert!(
-        out.contains("0 errors, 1 warning") && !out.contains("0 errors, 1 warnings"),
-        "{}:\n{out}",
-        path.display()
-    );
-}
-
 #[test]
 fn sample_company_template_exits_zero() {
-    assert_sample_warned_once(&sample());
+    // Story 3.14 (D11): the sample's 3.6 fan-out warning is gone.
+    assert_clean(&sample());
 }
 
 #[test]
@@ -268,70 +259,42 @@ fn every_template_folder_exits_zero() {
         10,
         "1 department, 8 roles, 1 sample: {folders:?}"
     );
-    let sample = sample();
     for folder in folders {
-        if folder == sample {
-            assert_sample_warned_once(&folder);
-        } else {
-            assert_clean(&folder);
-        }
+        assert_clean(&folder);
     }
 }
 
-/// Story 3.6's ToolGate slice (matrix row 40, owner 2026-11-24): the
-/// Company A sample's chained flow has a fan-out step whose seats hold
-/// `table_write`, which cannot write a table until story 3.14. `agentic
-/// validate --template` on the sample exits 0 and prints exactly one
-/// warning, at that step of the update workflow, naming the step, a table
-/// and story 3.14, with its fix on the next line; the summary is "0
-/// errors, 1 warning". The sample's other fan-out steps print nothing.
+/// Story 3.6's ToolGate slice (matrix row 40) gave the Company A sample's
+/// chained flow one warning; story 3.14 (D11) allows `table:` on a fan-out
+/// step and the sample's update step declares its table. `agentic validate
+/// --template` on the sample exits 0 with no warning at all (none naming a
+/// fan-out step, a table or story 3.14), and the update workflow's one
+/// fan-out step declares the sample's table (ids read from
+/// `fixtures/templates/sample.json`, AD-23).
 #[test]
-fn the_sample_validates_with_the_one_fan_out_warning() {
+fn the_sample_validates_with_no_fan_out_warning() {
     let sample = sample();
     let workflow = sample_expect()["chained_flows"]["update"]
         .as_str()
         .expect("the chained flow's update workflow")
         .to_string();
+    let table = sample_expect()["table"]["id"]
+        .as_str()
+        .expect("the sample's table")
+        .to_string();
     let file = format!("workflows/{workflow}.yaml");
     let text = std::fs::read_to_string(sample.join(&file)).unwrap();
-    let lines: Vec<&str> = text.lines().collect();
-    // The one step of the workflow that lists `seats:`, and its lines.
-    let mut steps: Vec<(String, Vec<usize>)> = Vec::new();
-    for (i, l) in lines.iter().enumerate() {
-        if let Some(id) = l.trim_start().strip_prefix("- id: ") {
-            steps.push((id.to_string(), vec![i + 1]));
-        } else if let Some((_, block)) = steps.last_mut()
-            && (l.starts_with("    ") || l.trim().is_empty())
-        {
-            block.push(i + 1);
-        }
-    }
-    let fan_out: Vec<&(String, Vec<usize>)> = steps
-        .iter()
-        .filter(|(_, block)| {
-            block
-                .iter()
-                .any(|n| lines[n - 1].trim_start().starts_with("seats:"))
-        })
-        .collect();
-    assert_eq!(fan_out.len(), 1, "one fan-out step in {file}: {steps:?}");
-    let (step, block) = fan_out[0];
+    assert!(
+        text.lines().any(|l| l.trim() == format!("table: {table}")),
+        "the update step declares its table:\n{text}"
+    );
 
     let (code, out, err) = validate(&["--template", sample.to_str().unwrap()]);
 
-    assert_eq!(code, 0, "warnings alone exit 0:\n{out}{err}");
-    let warned: Vec<&str> = out.lines().filter(|l| l.contains(": warning: ")).collect();
-    assert_eq!(warned.len(), 1, "exactly one warning:\n{out}");
-    let warning = warned[0];
-    let at = block
-        .iter()
-        .any(|n| warning.starts_with(&format!("{file}:{n}: warning: ")));
-    assert!(at, "at the step `{step}` of {file} ({block:?}):\n{out}");
-    for word in [step.as_str(), "fan-out", "table", "3.14"] {
-        assert!(warning.contains(word), "names `{word}`: {warning}");
-    }
-    has_finding_with_fix(&out, warning);
-    assert!(out.contains("0 errors, 1 warning"), "{out}");
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!out.contains(": warning: "), "no warning:\n{out}");
+    assert!(!out.contains("3.14"), "{out}");
+    assert!(out.contains("0 errors, 0 warnings"), "{out}");
 }
 
 // Story 1.13: the project id and the seed reference files.

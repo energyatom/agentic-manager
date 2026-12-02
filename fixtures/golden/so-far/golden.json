@@ -14,11 +14,6 @@
     },
     {
       "step": "consolidate",
-      "key": "join",
-      "until": ["3.14"]
-    },
-    {
-      "step": "consolidate",
       "key": "handoff",
       "until": ["3.15"]
     },
@@ -29,11 +24,6 @@
     }
   ],
   "removed_steps": [
-    {
-      "step": "branches",
-      "until": ["3.14"],
-      "why": "a fan-out step (seats, max_parallel): with those keys removed it would have no seat, so no key removal can make it run"
-    },
     {
       "step": "approve",
       "until": ["3.13"],

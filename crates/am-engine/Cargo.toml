@@ -27,6 +27,9 @@ serde_json.workspace = true
 uuid.workspace = true
 # Story 3.5: output schemas (AD-36), the only user is src/schema.rs.
 jsonschema.workspace = true
+# Story 3.14 (D15): a fan-out's branch futures, driven concurrently in the
+# run's one task (`FuturesUnordered`); workspace-pinned, already in the graph.
+futures-util.workspace = true
 
 [dev-dependencies]
 am-testkit.workspace = true

@@ -2233,19 +2233,23 @@ pub(crate) fn declared_crawl_on(root: &Node) -> bool {
         .is_some_and(|(_, v)| v.kind == Kind::Bool(true))
 }
 
-/// A step's run-graph keys (AD-40..AD-42), declared in `workflows/*.yaml`
-/// and checked from epic 3 (stories 3.14-3.16) and 4.15. `Step::run_graph`
-/// names the ones a step declares.
-const RUN_GRAPH_KEYS: &[&str] = &[
-    "seats",
-    "join",
-    "over_folder",
-    "routes",
-    "files",
-    "handoff",
-    "review",
-    "max_parallel",
-];
+/// A step's run-graph keys (AD-40..AD-42) that `agentic run` cannot
+/// honour yet, declared in `workflows/*.yaml` and checked by their stories
+/// (3.15, 3.16, 4.15 and 12.23). `Step::run_graph` names the ones a step
+/// declares. Story 3.14 checks and runs `seats`, `join` and `max_parallel`
+/// ([`FAN_OUT_KEYS`]), as 3.3 did for `loop_back`.
+const RUN_GRAPH_KEYS: &[&str] = &["over_folder", "routes", "files", "handoff", "review"];
+
+/// Story 3.14 (AD-40): a fan-out step's `seats` and `max_parallel`, and a
+/// fan-in's `join`.
+const FAN_OUT_KEYS: &[&str] = &["seats", "join", "max_parallel"];
+
+/// How many seats a fan-out step names (AD-40).
+const FAN_OUT_SEATS: std::ops::RangeInclusive<usize> = 2..=8;
+
+/// A join's longest `timeout` (AD-40), and its default.
+const JOIN_TIMEOUT_MAX: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+const JOIN_TIMEOUT_DEFAULT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 /// A step's hand-off and loop keys (story 3.3, AD-36, AD-11): `loop_back`,
 /// `gate` and `limits`, and story 3.4's `max_returns` beside `gate`. They
@@ -2256,19 +2260,232 @@ const STEP_LOOP_KEYS: &[&str] = &["loop_back", "gate", "limits", "max_returns"];
 /// 3.4, Decision 1).
 const DEFAULT_MAX_RETURNS: u32 = 2;
 
-/// A fan-out step's `seats:`, the ids as written (story 3.6: only read to
-/// warn that one holding `table_write` cannot write a table until story
-/// 3.14, which checks them); an entry that is not text is left to 3.14.
-fn declared_seats(s: &Fields) -> Vec<String> {
-    match s.get("seats").map(|n| &n.kind) {
-        Some(Kind::Seq(items)) => items
-            .iter()
-            .filter_map(|n| match &n.kind {
-                Kind::Str(id) => Some(id.clone()),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
+/// Story 3.14 (AD-40; Q3's owner condition): a fan-out step's `seats:`, 2
+/// to 8 distinct config ids, each a known seat with a model (checked once
+/// every seat is read). Each problem is an error at the `seats:` line or
+/// its entry's, with its fix. The ids in declared order (only the ones
+/// that are config ids).
+fn fan_out_seats(rep: &mut Report, refs: &mut Refs, s: &Fields, step: &str) -> Vec<String> {
+    let Some(line) = line_of_key(s, "seats").filter(|_| !s.absent("seats")) else {
+        return Vec::new();
+    };
+    let ids = s.ids(rep, "seats");
+    let written = s.list(rep, "seats").len();
+    if !FAN_OUT_SEATS.contains(&written) {
+        rep.error(
+            line,
+            format!(
+                "fan-out step '{step}' names {written} seat(s) in `seats:`; a fan-out step runs on 2 to 8 seats"
+            ),
+            "list 2 to 8 seats under `seats:`, or give the step one `seat:` instead",
+        );
+    }
+    let mut out: Vec<String> = Vec::new();
+    for t in &ids {
+        if out.contains(&t.value) {
+            rep.error(
+                line,
+                format!(
+                    "fan-out step '{step}' names the seat '{}' twice in `seats:`; each branch is one seat",
+                    t.value
+                ),
+                format!("remove the second '{}' from `seats:`", t.value),
+            );
+            continue;
+        }
+        refs.push(rep, t.line, RefKind::Seat, &t.value);
+        refs.push(rep, t.line, RefKind::ModelSeat, &t.value);
+        out.push(t.value.clone());
+    }
+    out
+}
+
+/// A fan-in's `join:` as the checks across steps read it: its line, `from`,
+/// and `quorum` with its line (story 3.14).
+type JoinPlace = (u32, Text, Option<(u32, u32)>);
+
+/// What the checks across a workflow's fan-out steps need of one step
+/// (story 3.14).
+struct FanOutPlace {
+    id: Option<String>,
+    line: u32,
+    /// A fan-out step (`seats:` or `over_folder:`), and how many seats it
+    /// names (`None` for a folder fan-out).
+    fan_out: bool,
+    seats: Option<usize>,
+    /// A fan-in's `join:` as read: its line, `from`, and `quorum` with its
+    /// line.
+    join: Option<JoinPlace>,
+}
+
+/// Story 3.14 (AD-40): a fan-in's `join:` on a step that is not a fan-out
+/// step. Every problem is an error at its line with its fix. Returns the
+/// join and, for the checks across steps, its line, `from` and quorum.
+fn step_join(
+    rep: &mut Report,
+    s: &Fields,
+    fan_out: bool,
+    step: &str,
+) -> (Option<Join>, Option<JoinPlace>) {
+    let Some(node) = s.get("join").filter(|n| n.kind != Kind::Null) else {
+        return (None, None);
+    };
+    if fan_out {
+        rep.error(
+            node.line.min(line_of_key(s, "join").unwrap_or(node.line)),
+            format!(
+                "fan-out step '{step}' declares `join:`; a join belongs to the fan-in, the step right after the fan-out, which runs on one seat"
+            ),
+            "move `join:` to the step after this one, which names one `seat:`",
+        );
+        return (None, None);
+    }
+    let join_line = line_of_key(s, "join").unwrap_or(node.line);
+    let Some(j) = fields(rep, node, "join") else {
+        return (None, None);
+    };
+    j.allow(
+        rep,
+        &["from", "wait", "quorum", "timeout", "on_branch_failure"],
+    );
+    let from = j.req_id(rep, "from");
+    let wait = j.choice(rep, "wait", &["all", "quorum"]);
+    let bad_wait = !j.absent("wait") && wait.is_none();
+    let wait_value = match wait.as_ref().map(|t| t.value.as_str()) {
+        Some("quorum") => JoinWait::Quorum,
+        _ => JoinWait::All,
+    };
+    let quorum = j.int(rep, "quorum", 1, 8).map(|q| q as u32);
+    let quorum_line = line_of_key(&j, "quorum");
+    let bad_quorum = !j.absent("quorum") && quorum.is_none();
+    let mut ok = from.is_some() && !bad_wait && !bad_quorum;
+    match (wait_value, quorum, bad_quorum) {
+        (JoinWait::Quorum, None, false) => {
+            rep.error(
+                wait.as_ref().map_or(join_line, |t| t.line),
+                format!(
+                    "the join of step '{step}' waits for a quorum and names none; `wait: quorum` needs `quorum:`"
+                ),
+                "add `quorum:` with how many branches must succeed (1 to the number of seats), or set `wait: all`",
+            );
+            ok = false;
+        }
+        (JoinWait::All, Some(_), _) => {
+            rep.error(
+                quorum_line.unwrap_or(join_line),
+                format!(
+                    "the join of step '{step}' names a quorum and waits for all branches; a quorum is read only with `wait: quorum`"
+                ),
+                "set `wait: quorum`, or remove `quorum:`",
+            );
+            ok = false;
+        }
+        _ => {}
+    }
+    let timeout = j.duration(
+        rep,
+        "timeout",
+        std::time::Duration::from_secs(1),
+        JOIN_TIMEOUT_MAX,
+    );
+    if !j.absent("timeout") && timeout.is_none() {
+        ok = false;
+    }
+    let policy = j.choice(rep, "on_branch_failure", &["fail", "continue", "ask"]);
+    if !j.absent("on_branch_failure") && policy.is_none() {
+        ok = false;
+    }
+    let on_branch_failure = match policy.as_ref().map(|t| t.value.as_str()) {
+        Some("continue") => BranchFailure::Continue,
+        Some("ask") => BranchFailure::Ask,
+        _ => BranchFailure::Fail,
+    };
+    if on_branch_failure == BranchFailure::Continue && wait_value != JoinWait::Quorum {
+        rep.error(
+            policy.as_ref().map_or(join_line, |t| t.line),
+            format!(
+                "the join of step '{step}' continues after a branch failure and waits for all branches; `on_branch_failure: continue` needs a quorum"
+            ),
+            "set `wait: quorum` with a `quorum:`, or choose `on_branch_failure: fail` or `ask`",
+        );
+        ok = false;
+    }
+    let place = from
+        .clone()
+        .map(|f| (join_line, f, quorum.zip(quorum_line)));
+    let join = from.filter(|_| ok).map(|f| Join {
+        from: f.value,
+        wait: wait_value,
+        quorum,
+        timeout: timeout.unwrap_or(JOIN_TIMEOUT_DEFAULT),
+        on_branch_failure,
+    });
+    (join, place)
+}
+
+/// Story 3.14 (AD-40, D10, D13): the checks across a workflow's fan-out
+/// steps. A fan-out step is followed by its fan-in or is the last step; a
+/// join's `from` is the fan-out step right before it; its quorum is at most
+/// the number of seats.
+fn fan_out_checks(rep: &mut Report, steps: &[FanOutPlace]) {
+    for (i, step) in steps.iter().enumerate() {
+        let name = step.id.as_deref().unwrap_or("?");
+        if step.fan_out
+            && let Some(next) = steps.get(i + 1)
+        {
+            let joins_this = next
+                .join
+                .as_ref()
+                .is_some_and(|(_, from, _)| Some(from.value.as_str()) == step.id.as_deref());
+            if !joins_this {
+                let next_name = next.id.as_deref().unwrap_or("?");
+                rep.error(
+                    step.line,
+                    format!(
+                        "fan-out step '{name}' is followed by step '{next_name}', which is not its fan-in; a fan-out step is followed by the step that joins it (`join: {{ from: {name} }}`) or is the workflow's last step"
+                    ),
+                    format!(
+                        "add `join:` with `from: {name}` to step '{next_name}', or make '{name}' the last step"
+                    ),
+                );
+            }
+        }
+        let Some((join_line, from, quorum)) = &step.join else {
+            continue;
+        };
+        let before = i.checked_sub(1).map(|b| &steps[b]);
+        match before {
+            Some(b) if b.fan_out && b.id.as_deref() == Some(from.value.as_str()) => {
+                if let (Some(n), Some((q, line))) = (b.seats, quorum)
+                    && (*q as usize) > n
+                {
+                    rep.error(
+                        *line,
+                        format!(
+                            "the join of step '{name}' needs a quorum of {q}, and '{}' fans out to {n} seats; a quorum is 1 to the number of branches",
+                            from.value
+                        ),
+                        format!("set `quorum:` to a number from 1 to {n}"),
+                    );
+                }
+            }
+            _ => {
+                let _ = join_line;
+                rep.error(
+                    from.line,
+                    format!(
+                        "step '{name}' joins '{}', which is not the fan-out step right before it; a fan-in joins the fan-out step (`seats:`) just before it",
+                        from.value
+                    ),
+                    match before.and_then(|b| b.id.as_deref()) {
+                        Some(prev) => format!(
+                            "set `from:` to the fan-out step before '{name}', or make '{prev}' a fan-out step with `seats:`"
+                        ),
+                        None => "remove `join:`; the first step has no fan-out before it".to_string(),
+                    },
+                );
+            }
+        }
     }
 }
 
@@ -2446,8 +2663,7 @@ fn hand_off_checks(rep: &mut Report, steps: &[StepHandOff]) {
 /// message as written, so the step takes no `output_schema` (a JSON reply
 /// is no Markdown note) and no `loop_back` (whose reply is its reasons);
 /// a gate makes no model call, so it writes no document; and a fan-out
-/// step versions none (one version per succeeded attempt, story 3.14 runs
-/// fan-out). Each is an error at the `document:` line, with its fix.
+/// step versions none (one version per succeeded attempt). Each is an error at the `document:` line, with its fix.
 fn document_checks(rep: &mut Report, s: &Fields, document: &Text, gate: bool, fan_out: bool) {
     let id = &document.value;
     let clash = |key: &str, why: &str| -> (String, String) {
@@ -2485,7 +2701,7 @@ fn document_checks(rep: &mut Report, s: &Fields, document: &Text, gate: bool, fa
     if fan_out {
         found.push((
             format!(
-                "a fan-out step (`seats:` or `over_folder:`) declares `document: {id}`; a fan-out step versions no document (story 3.14 runs fan-out)"
+                "a fan-out step (`seats:` or `over_folder:`) declares `document: {id}`; a fan-out step versions no document (one version per succeeded attempt, and its branches are many)"
             ),
             "remove `document:` from the fan-out step, and version the document from a step with one `seat:`".to_string(),
         ));
@@ -2554,6 +2770,8 @@ pub(crate) fn workflow(
     // Story 3.3: each step's place, its loop-back target and its gate, for
     // the checks across steps below.
     let mut hand_offs: Vec<StepHandOff> = Vec::new();
+    // Story 3.14: each step's place in the run graph.
+    let mut fan_out_places: Vec<FanOutPlace> = Vec::new();
     for item in items {
         let Some(s) = fields(rep, item, "step") else {
             continue;
@@ -2570,6 +2788,7 @@ pub(crate) fn workflow(
         ];
         allowed.extend_from_slice(STEP_LOOP_KEYS);
         allowed.extend_from_slice(RUN_GRAPH_KEYS);
+        allowed.extend_from_slice(FAN_OUT_KEYS);
         s.allow(rep, &allowed);
         // The run-graph keys the step declares (a key with no value counts:
         // it is written down), names only.
@@ -2582,11 +2801,38 @@ pub(crate) fn workflow(
         let id = s.req_id(rep, "id");
         // A fan-out step names its seats (or its folder routes) instead.
         let fan_out = !s.absent("seats") || !s.absent("over_folder");
-        let seat = if fan_out {
-            s.id(rep, "seat")
-        } else {
-            s.req_id(rep, "seat")
-        };
+        let step_name = id.as_ref().map_or("?", |t| t.value.as_str()).to_string();
+        // Story 3.14 (AD-40, D13): a fan-out step runs on its seats, has no
+        // seat of its own, and neither loops back, gates nor versions a
+        // document (that is `document_checks`'s, below).
+        if fan_out {
+            for (key, why) in [
+                (
+                    "seat",
+                    "it runs on the seats `seats:` names, one branch each",
+                ),
+                (
+                    "loop_back",
+                    "each branch is one attempt, counted on its own",
+                ),
+                ("gate", "a gate makes no model call and reviews one output"),
+                ("max_returns", "it is no gate, so nothing returns to it"),
+            ] {
+                if let Some(line) = line_of_key(&s, key).filter(|_| !s.absent(key)) {
+                    // At the `seats:` line, which says what the step is.
+                    rep.error(
+                        line_of_key(&s, "seats").unwrap_or(line),
+                        format!(
+                            "fan-out step '{step_name}' declares `{key}`; a fan-out step takes no `{key}:`, as {why}"
+                        ),
+                        format!(
+                            "remove `{key}:` from the fan-out step, or give it one `seat:` instead of `seats:`"
+                        ),
+                    );
+                }
+            }
+        }
+        let seat = if fan_out { None } else { s.req_id(rep, "seat") };
         if let Some(seat) = &seat {
             refs.push(rep, seat.line, RefKind::Seat, &seat.value);
         }
@@ -2607,7 +2853,32 @@ pub(crate) fn workflow(
         // a kebab-case id; checked below against the step's other keys and,
         // once every file is read, for one team per document.
         let document = s.id(rep, "document");
-        let fan_out_seats = declared_seats(&s);
+        let fan_out_seats = fan_out_seats(rep, refs, &s, &step_name);
+        // Story 3.14 (AD-40): `max_parallel`, 1 to 8 (4 when absent), only on
+        // a fan-out step.
+        let max_parallel = if fan_out {
+            s.int(rep, "max_parallel", 1, 8)
+                .map_or(DEFAULT_MAX_PARALLEL, |v| v as u32)
+        } else {
+            if let Some(line) = line_of_key(&s, "max_parallel") {
+                rep.error(
+                    line,
+                    format!(
+                        "step '{step_name}' declares `max_parallel` and runs on one seat; `max_parallel` bounds the branches of a fan-out step (`seats:`)"
+                    ),
+                    "remove `max_parallel:`, or make the step a fan-out step with `seats:`",
+                );
+            }
+            DEFAULT_MAX_PARALLEL
+        };
+        let (join, join_place) = step_join(rep, &s, fan_out, &step_name);
+        fan_out_places.push(FanOutPlace {
+            id: id.as_ref().map(|t| t.value.clone()),
+            line: s.line,
+            fan_out,
+            seats: (!s.absent("seats")).then_some(fan_out_seats.len()),
+            join: join_place,
+        });
         let (loop_back, to) = step_loop_back(rep, &s);
         let gate = step_gate(rep, &s);
         let max_returns = step_max_returns(rep, &s, gate.is_some() || !s.absent("gate"));
@@ -2642,7 +2913,6 @@ pub(crate) fn workflow(
                 rep,
                 StepWrites {
                     step: id.value.clone(),
-                    line: s.line,
                     table: table.clone(),
                     document: document.clone(),
                     seat: if fan_out {
@@ -2675,11 +2945,14 @@ pub(crate) fn workflow(
                 document: value(document),
                 fan_out,
                 seats: fan_out_seats,
+                join,
+                max_parallel,
             });
         }
     }
     unique(rep, "step", &step_ids);
     hand_off_checks(rep, &hand_offs);
+    fan_out_checks(rep, &fan_out_places);
     Some(Workflow {
         id: stem.to_string(),
         name: name?.value,

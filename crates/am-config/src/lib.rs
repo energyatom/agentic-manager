@@ -107,7 +107,6 @@ pub use writer::{
     WriteError, canonical_bytes, config_files, create_project_from_template, seed_project_id,
     sha256_hex,
 };
-pub use writes::{fan_out_table_refusal, fan_out_table_words};
 
 use finding::Report;
 use refs::{Known, Refs};
@@ -703,8 +702,16 @@ impl Loader {
         let mut known = std::mem::take(&mut self.declared);
         known.builtin_tools = am_domain::tool_manifest::builtin_tool_ids();
         // Story 3.6: what a step's `table:` is checked against.
+        let default_model = self
+            .company
+            .as_ref()
+            .is_some_and(|c| c.default_model.is_some());
         for (id, seat) in &self.seats {
             known.seat_teams.insert(id.clone(), seat.team.clone());
+            // Story 3.14: a fan-out branch's seat runs on a model.
+            if seat.model.is_some() || default_model {
+                known.model_seats.insert(id.clone());
+            }
             if seat.grants.contains(writes::TABLE_WRITE) {
                 known.table_writers.insert(id.clone());
             }

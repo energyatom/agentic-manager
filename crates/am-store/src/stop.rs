@@ -85,7 +85,7 @@ pub(crate) fn stop_run(
     tx: &Transaction,
     actor: &Actor,
     run_id: &str,
-    call: Option<&crate::StopCall>,
+    calls: &[crate::StopCall],
     by: StopBy,
     nonce: Option<&str>,
     now: &str,
@@ -122,7 +122,7 @@ pub(crate) fn stop_run(
     let waiting = waits(tx, run_id)?;
     let was = if waiting {
         "waiting"
-    } else if by != StopBy::Direct || call.is_some() {
+    } else if by != StopBy::Direct || !calls.is_empty() {
         "running"
     } else {
         "interrupted"
@@ -130,53 +130,12 @@ pub(crate) fn stop_run(
     let mut entries: Vec<Entry> = Vec::new();
     let actor_json =
         serde_json::to_string(actor).map_err(|e| StoreError::Invalid(e.to_string()))?;
-    // The call in flight: released on proof, else settled.
+    // The calls in flight (one per branch, story 3.14): released on
+    // proof, else settled.
     let mut released = 0usize;
-    if let Some(c) = call {
-        let found: Option<(String, i64, Option<String>)> = tx
-            .query_row(
-                "SELECT s.run_id, c.settled, c.sent FROM model_calls c JOIN step_runs s ON s.id = c.step_run_id WHERE c.id = ?1",
-                params![c.call_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        let Some((of_run, settled, sent)) = found else {
-            return Err(refused(format!("there is no model call {}", c.call_id)));
-        };
-        if of_run != run_id {
-            return Err(refused(format!(
-                "model call {} is not a call of run {run_id}",
-                c.call_id
-            )));
-        }
-        if settled != 0 {
-            return Err(refused(format!(
-                "model call {} has settled already, so the stop does not settle it",
-                c.call_id
-            )));
-        }
-        if c.release {
-            if sent.as_deref() != Some("no") {
-                return Err(refused(format!(
-                    "model call {} may have been sent (its sent mark is {}), so it is never released at zero; it settles at its reservation (owner Q2)",
-                    c.call_id,
-                    sent.as_deref().unwrap_or("missing")
-                )));
-            }
-            let args = crate::ledger::release(tx, &c.call_id, now)?;
-            released = 1;
-            entries.push((
-                "model_call.released".into(),
-                c.call_id.clone(),
-                Some(Value::Object(args)),
-            ));
-        } else {
-            let settled = crate::ledger::settle(tx, &c.call_id, c.usage, now)?;
-            entries.push((
-                "model_call.settled".into(),
-                c.call_id.clone(),
-                Some(Value::Object(settled.args())),
-            ));
+    for c in calls {
+        if settle_cancelled_call(tx, run_id, c, now, &mut entries)? {
+            released += 1;
         }
     }
     // Every other open call of the run: lost at its reservation.
@@ -219,16 +178,17 @@ pub(crate) fn stop_run(
     // that the engine never applied: closed `run_cancelled`, deciding
     // nothing (AD-28 as amended). No other item is touched.
     let to_close: Vec<(String, String)> = {
-        let mut st = tx.prepare(
+        let mut st = tx.prepare(&format!(
             "SELECT i.id, i.kind FROM inbox_items i JOIN step_runs s ON s.id = i.step_run_id
              WHERE i.run_id = ?1 AND i.closed IS NULL AND (
                    (i.status = 'open' AND s.status = 'waiting_human')
                 OR (i.status = 'resolved' AND s.status = 'running'
                     AND (i.kind = 'review'
                          OR (i.kind = 'question' AND EXISTS (
-                             SELECT 1 FROM context_overflows o WHERE o.item_id = i.id AND o.applied_at IS NULL)))))
-             ORDER BY i.rowid",
-        )?;
+                             SELECT 1 FROM context_overflows o WHERE o.item_id = i.id AND o.applied_at IS NULL))))
+                OR {FAN_IN_UNAPPLIED})
+             ORDER BY i.rowid"
+        ))?;
         st.query_map(params![run_id], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?
     };
@@ -248,11 +208,11 @@ pub(crate) fn stop_run(
         ));
     }
     // The running and waiting steps end `cancelled` (AD-8's edges from
-    // `running` and `waiting_human`); queued steps stay queued and never
-    // start.
+    // `running`, `waiting_human` and, story 3.14, `waiting_branches`);
+    // queued steps (and queued branches) stay queued and never start.
     let steps: Vec<String> = {
         let mut st = tx.prepare(
-            "SELECT id FROM step_runs WHERE run_id = ?1 AND status IN ('running', 'waiting_human') ORDER BY seq, attempt",
+            "SELECT id FROM step_runs WHERE run_id = ?1 AND status IN ('running', 'waiting_human', 'waiting_branches') ORDER BY seq, attempt, rowid",
         )?;
         st.query_map(params![run_id], |r| r.get(0))?
             .collect::<Result<_, _>>()?
@@ -282,7 +242,7 @@ pub(crate) fn stop_run(
             // stop` printed it (none for a stop with no request).
             "nonce": nonce,
             "released_calls": released,
-            "settled_calls": usize::from(call.is_some()) - released,
+            "settled_calls": calls.len() - released,
             "was": was,
         })),
     ));
@@ -293,15 +253,87 @@ pub(crate) fn stop_run(
 /// on it waits for the engine's apply.
 fn waits(tx: &Transaction, run_id: &str) -> Result<bool, StoreError> {
     Ok(tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM step_runs WHERE run_id = ?1 AND status IN ('waiting_human', 'waiting_review'))
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM step_runs WHERE run_id = ?1 AND status IN ('waiting_human', 'waiting_review'))
              OR EXISTS (SELECT 1 FROM inbox_items i JOIN step_runs s ON s.id = i.step_run_id
                         WHERE i.run_id = ?1 AND i.status = 'resolved' AND s.status = 'running' AND i.closed IS NULL
                           AND (i.kind = 'review'
                                OR (i.kind = 'question' AND EXISTS (
-                                   SELECT 1 FROM context_overflows o WHERE o.item_id = i.id AND o.applied_at IS NULL))))",
+                                   SELECT 1 FROM context_overflows o WHERE o.item_id = i.id AND o.applied_at IS NULL))))
+             OR EXISTS (SELECT 1 FROM inbox_items i JOIN step_runs s ON s.id = i.step_run_id
+                        WHERE i.run_id = ?1 AND i.closed IS NULL AND {FAN_IN_UNAPPLIED})"
+        ),
         params![run_id],
         |r| r.get(0),
     )?)
+}
+
+/// Story 3.14 (D14): a fan-in Question a person answered and the engine
+/// has not applied, as a condition on `i` (the item) and `s` (its step): a
+/// Retry leaves the fan-in `waiting_human`; Continue and Fail move it to a
+/// `running` that never started. Each is applied by the fan-in moving on.
+pub(crate) const FAN_IN_UNAPPLIED: &str = "(i.kind = 'question' AND i.status = 'resolved'
+    AND ((i.choice = 'retry_branches' AND s.status = 'waiting_human')
+      OR (i.choice IN ('continue_with_finished', 'fail_run') AND s.status = 'running' AND s.started_at IS NULL)))";
+
+/// One call a stop or a join cancel names (owner Q2; AD-9 as amended): released at
+/// zero only when it asks to be and its `sent` mark is `no`, else settled
+/// from the usage its provider reported, or at its reservation. Refused
+/// for a call of another run or one settled already. Pushes its entry;
+/// returns whether it was released.
+pub(crate) fn settle_cancelled_call(
+    tx: &Transaction,
+    run_id: &str,
+    c: &StopCall,
+    now: &str,
+    entries: &mut Vec<Entry>,
+) -> Result<bool, StoreError> {
+    let found: Option<(String, i64, Option<String>)> = tx
+        .query_row(
+            "SELECT s.run_id, c.settled, c.sent FROM model_calls c JOIN step_runs s ON s.id = c.step_run_id WHERE c.id = ?1",
+            params![c.call_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((of_run, settled, sent)) = found else {
+        return Err(refused(format!("there is no model call {}", c.call_id)));
+    };
+    if of_run != run_id {
+        return Err(refused(format!(
+            "model call {} is not a call of run {run_id}",
+            c.call_id
+        )));
+    }
+    if settled != 0 {
+        return Err(refused(format!(
+            "model call {} has settled already, so the stop does not settle it",
+            c.call_id
+        )));
+    }
+    if c.release {
+        if sent.as_deref() != Some("no") {
+            return Err(refused(format!(
+                "model call {} may have been sent (its sent mark is {}), so it is never released at zero; it settles at its reservation (owner Q2)",
+                c.call_id,
+                sent.as_deref().unwrap_or("missing")
+            )));
+        }
+        let args = crate::ledger::release(tx, &c.call_id, now)?;
+        entries.push((
+            "model_call.released".into(),
+            c.call_id.clone(),
+            Some(Value::Object(args)),
+        ));
+        Ok(true)
+    } else {
+        let settled = crate::ledger::settle(tx, &c.call_id, c.usage, now)?;
+        entries.push((
+            "model_call.settled".into(),
+            c.call_id.clone(),
+            Some(Value::Object(settled.args())),
+        ));
+        Ok(false)
+    }
 }
 
 /// `MarkSent`: the engine journals that it is about to send the open call

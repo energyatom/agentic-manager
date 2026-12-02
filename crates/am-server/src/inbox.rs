@@ -381,10 +381,18 @@ pub(crate) async fn resolve(
                     Err(refusal) => return Ok(Err(refusal)),
                 };
                 // Story 3.10: Use fallback goes on with the run, so it is
-                // checked as an approve is.
+                // checked as an approve is; story 3.14 (D8, owner Q1): so do
+                // a fan-in's Continue and Retry.
                 let goes_on = (item.kind == InboxKind::Review
                     && matches!(decision, Decision::Approve | Decision::Return))
-                    || choice == Some(QuestionChoice::UseFallback);
+                    || matches!(
+                        choice,
+                        Some(
+                            QuestionChoice::UseFallback
+                                | QuestionChoice::ContinueWithFinished
+                                | QuestionChoice::RetryBranches
+                        )
+                    );
                 if goes_on && let Err(refusal) = ready_to_go_on(reader, &item, pin.as_deref())? {
                     return Ok(Err(refusal));
                 }
@@ -630,6 +638,7 @@ mod tests {
                 config_hash: Some(PINNED.into()),
                 accounts_sha256: None,
                 destinations: Vec::new(),
+                branches: vec![],
             },
         )
         .unwrap();
