@@ -19,3 +19,4 @@ steps:
       - d2-e4
     instruction: Work only on the rows of your share of table-t1, as your seat's instructions define it. Read the rows of your share added since the last run and move each one from new to processed or dismissed with table_write, giving the reason for every change.
     max_parallel: 4
+    table: table-t1

@@ -579,6 +579,7 @@ fn item_by_system(e: &Env, kind: am_domain::InboxKind) -> String {
             config_hash: None,
             accounts_sha256: None,
             destinations: Vec::new(),
+            branches: vec![],
         },
     )
     .unwrap();

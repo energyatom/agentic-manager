@@ -139,6 +139,7 @@ impl Rig {
             config_hash: Some(HASH.into()),
             accounts_sha256: None,
             destinations: Vec::new(),
+            branches: vec![],
         })
         .unwrap();
         let step = self.reader().steps(&run).unwrap().remove(0).id;

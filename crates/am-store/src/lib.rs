@@ -100,6 +100,7 @@ use serde_json::{Value, json};
 pub mod audit;
 mod config_history;
 mod documents;
+mod fanout;
 mod fsx;
 mod ledger;
 pub mod legacy;
@@ -119,6 +120,7 @@ pub use config_history::StoreConfigHistory;
 pub use documents::{
     DOCUMENT_MAX_BYTES, DocumentVersionRecord, DocumentWriteReceipt, markdown_refusal,
 };
+pub use fanout::{BranchCancel, JoinEnd, NewBranch, OnBranchFailure};
 pub use fsx::stream_copy;
 pub use migrations::{AppliedMigration, OpenReport, PRE_MIGRATION_KEPT, SCHEMA_VERSION};
 pub use overflow::{CallWindow, NewOverflow, OverflowRow};
@@ -283,8 +285,18 @@ pub fn ts(t: jiff::Timestamp) -> String {
     t.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
 
+/// The writer's clock (review round 2, item 1: the join deadline is set
+/// and checked on it): the wall clock, or a test's clock (`test-support`).
+pub fn now() -> jiff::Timestamp {
+    #[cfg(feature = "test-support")]
+    if let Some(t) = testing::writer_now() {
+        return t;
+    }
+    jiff::Timestamp::now()
+}
+
 fn now_ts() -> String {
-    ts(jiff::Timestamp::now())
+    ts(now())
 }
 
 pub fn new_id() -> String {
@@ -304,6 +316,13 @@ pub enum WriteCommand {
     /// audited), and `destinations` journals each Account the run may call,
     /// both in this transaction; `None` and empty for a run with no pin (the
     /// tests' fixed providers, the spike).
+    ///
+    /// Story 3.14 (AD-8, AD-40; plan decision 2): `branches` names the branches of each
+    /// fan-out step, in declared order: such a step gets one queued row per
+    /// branch (its `branch_key` the seat, the step's one position, the first
+    /// attempt) and no row without a branch. A branch of a step the run does
+    /// not have, a repeated one or one not named by a config id is refused
+    /// with nothing written.
     CreateRun {
         run_id: String,
         workflow: String,
@@ -312,6 +331,7 @@ pub enum WriteCommand {
         config_hash: Option<String>,
         accounts_sha256: Option<String>,
         destinations: Vec<RunDestination>,
+        branches: Vec<NewBranch>,
     },
     /// A `queued` step is `running`; stamps its `started_at` (kept if
     /// already set). Any other state is refused in words (AD-8); an unknown
@@ -639,6 +659,81 @@ pub enum WriteCommand {
         accounts_sha256: Option<String>,
         destinations: Vec<RunDestination>,
     },
+    /// Story 3.14: [`WriteCommand::StartQueuedRun`] for a workflow with a
+    /// fan-out step: its branches are queued as
+    /// [`WriteCommand::CreateRun`] queues them. Audited `run.started`.
+    StartQueuedBranchedRun {
+        run_id: String,
+        steps: Vec<String>,
+        branches: Vec<NewBranch>,
+        config_hash: Option<String>,
+        accounts_sha256: Option<String>,
+        destinations: Vec<RunDestination>,
+    },
+    /// Story 3.14 (AD-8, AD-40; D3): before the first branch of a fan-out
+    /// starts, its fan-in (the step right after it) moves `queued →
+    /// waiting_branches` with its persisted deadline, once: the writer's
+    /// now plus `timeout_ms` (review round 2: refused unless after its now).
+    /// Only `System(engine)` sends it. Audited `fan_out.begun`.
+    /// Review round 1 (item 1): with the join's `need` (1 to the branch
+    /// count) and `on_branch_failure`, persisted once; the writer decides
+    /// every later join command from them.
+    BeginFanOut {
+        fan_in_step_run_id: String,
+        timeout_ms: u64,
+        need: u32,
+        on_branch_failure: OnBranchFailure,
+    },
+    /// Story 3.14 (D5; row 32): the join is met, re-checked from the
+    /// committed branch rows in this transaction: at least one branch
+    /// succeeded, and every branch has finished once the ones `cancel`
+    /// names (each still queued or running, never one that succeeded) are
+    /// cancelled `cancelled_at_join`, each call settled or released by the
+    /// owner's rule (Q2), other open calls lost and issued tool calls
+    /// failed. The fan-in `waiting_branches → queued`. Only
+    /// `System(engine)` sends it. Audited `join.met` and
+    /// `branch.cancelled_at_join`.
+    MeetJoin {
+        fan_in_step_run_id: String,
+        cancel: Vec<BranchCancel>,
+    },
+    /// Story 3.14 (D5, D9): the join ends unmet, with the cancels checked
+    /// as for [`WriteCommand::MeetJoin`]: `Fail` fails the fan-in and the
+    /// run with its Failure item; `Ask` moves the fan-in to `waiting_human`
+    /// with one Question offering the three fan-in choices, once per fan-in
+    /// attempt. Refused when every branch succeeded. Only `System(engine)`
+    /// sends it. Audited `join.ended` (outcome `failed` or `asked`).
+    EndJoin {
+        fan_in_step_run_id: String,
+        outcome: JoinEnd,
+        cancel: Vec<BranchCancel>,
+    },
+    /// Story 3.14 (D10): a fan-out step with no fan-in whose every branch
+    /// finished, not all succeeded: one Failure item on its failed branch
+    /// `branch_step_run_id` naming the failed branches, and the run
+    /// `failed`, in one transaction. Refused unless that step run is a
+    /// branch that failed or was cancelled and no branch of its step is
+    /// unfinished. Only `System(engine)` sends it. Audited `fan_out.failed`,
+    /// `inbox.created` and `run.finished`.
+    EndFanOut {
+        branch_step_run_id: String,
+        item: NewInboxItem,
+    },
+    /// Story 3.14 (owner Q1, D8; AD-8 as amended): the engine's apply of a
+    /// person's Retry on the fan-in Question `item_id`: attempt + 1 of each
+    /// failed or cancelled branch, queued, and the fan-in that never started
+    /// `waiting_human → waiting_branches` with a new deadline (round 2: the
+    /// later of the answer and the writer's now, plus `timeout_ms`), in one
+    /// transaction. Refused unless a person answered Retry (as committed).
+    /// Only `System(engine)` sends it. Audited `join.retried`.
+    /// Review round 1 (item 2): refused unless `config_hash` is the run's
+    /// pinned snapshot (AD-16).
+    RetryBranches {
+        fan_in_step_run_id: String,
+        item_id: String,
+        timeout_ms: u64,
+        config_hash: String,
+    },
     /// Story 3.8 (owner Q6, `agentic stop`): a `queued` run is `cancelled`
     /// and finished; it never starts. Any other run is refused. Audited
     /// `run.cancelled`.
@@ -683,14 +778,26 @@ pub enum WriteCommand {
     /// `agentic stop`'s path through the store (a dead holder's or a
     /// waiting run); the others are the engine's stop at a safe point of a
     /// run it drives, so `was` is `running` unless a step waits.
+    ///
+    /// Story 3.14 (D14, DR-245): `calls` holds one call per branch in
+    /// flight; a fan-in waiting for branches and an answered, unapplied
+    /// fan-in Question are cancelled and closed with the run; queued
+    /// branches stay queued.
     StopRun {
         run_id: String,
-        call: Option<StopCall>,
+        calls: Vec<StopCall>,
         by: StopBy,
         /// Review round 2, N1: the nonce of the stop request the holder
         /// took (`agentic stop` printed it), audited with `run.cancelled`;
         /// `None` for a stop with no request.
         nonce: Option<String>,
+    },
+    /// Story 3.14 review round 2 (item 3; owner Q2): a call the engine cut
+    /// on an error path, settled as a stop settles it (released at zero only
+    /// on the journal's proof it was never sent). Only `System(engine)`.
+    SettleDroppedCall {
+        run_id: String,
+        call: StopCall,
     },
     /// Story 3.11 (plan D7, AD-8): the engine journals that it is about to
     /// send the open call `call_id` (`sent`: `no → yes`, once), committed
@@ -780,6 +887,11 @@ impl WriteCommand {
                     "steps": steps.len(),
                     "workflow": workflow,
                 });
+                if let WriteCommand::CreateRun { branches, .. } = self
+                    && !branches.is_empty()
+                {
+                    args["branches"] = json!(branches.len());
+                }
                 if let Some(h) = accounts_sha256 {
                     args["accounts_sha256"] = json!(h);
                 }
@@ -798,10 +910,17 @@ impl WriteCommand {
             | WriteCommand::QueueRun { .. }
             | WriteCommand::LeftWords { .. }
             | WriteCommand::StartQueuedRun { .. }
+            | WriteCommand::StartQueuedBranchedRun { .. }
+            | WriteCommand::BeginFanOut { .. }
+            | WriteCommand::MeetJoin { .. }
+            | WriteCommand::EndJoin { .. }
+            | WriteCommand::RetryBranches { .. }
+            | WriteCommand::EndFanOut { .. }
             | WriteCommand::CancelQueuedRun { .. }
             | WriteCommand::RecordResume { .. }
             | WriteCommand::CancelInterruptedRun { .. }
             | WriteCommand::StopRun { .. }
+            | WriteCommand::SettleDroppedCall { .. }
             | WriteCommand::MarkSent { .. } => return None,
             WriteCommand::RecordToolCall {
                 tool_call_id,
@@ -1496,6 +1615,11 @@ pub(crate) fn execute(
         config_hash,
         accounts_sha256,
         ..
+    }
+    | WriteCommand::StartQueuedBranchedRun {
+        config_hash,
+        accounts_sha256,
+        ..
     } = cmd
         && [config_hash, accounts_sha256]
             .into_iter()
@@ -1565,6 +1689,7 @@ pub(crate) fn execute(
             config_hash,
             accounts_sha256,
             destinations,
+            branches,
         } => {
             // Story 3.8, review R1 (AD-19): one active run per workflow.
             tries::no_active_run(tx, workflow)?;
@@ -1578,12 +1703,7 @@ pub(crate) fn execute(
                     params![run_id, d.account_id, d.provider, d.scheme, d.host, i64::from(d.port), d.key_state],
                 )?;
             }
-            for (i, s) in steps.iter().enumerate() {
-                tx.execute(
-                    "INSERT INTO step_runs (id, run_id, step_key, seq, status, updated_at) VALUES (?1, ?2, ?3, ?4, 'queued', ?5)",
-                    params![new_id(), run_id, s, i as i64, now],
-                )?;
-            }
+            fanout::insert_steps(tx, run_id, steps, branches, &now)?;
         }
         WriteCommand::StartStep { step_run_id } => {
             // A known step starts as a clean attempt with no inputs; an
@@ -2049,11 +2169,93 @@ pub(crate) fn execute(
                 tx,
                 run_id,
                 steps,
+                &[],
                 config_hash,
                 accounts_sha256,
                 destinations,
                 &now,
             )?]);
+        }
+        WriteCommand::StartQueuedBranchedRun {
+            run_id,
+            steps,
+            branches,
+            config_hash,
+            accounts_sha256,
+            destinations,
+        } => {
+            built = Some(vec![tries::start_queued(
+                tx,
+                run_id,
+                steps,
+                branches,
+                config_hash,
+                accounts_sha256,
+                destinations,
+                &now,
+            )?]);
+        }
+        WriteCommand::BeginFanOut {
+            fan_in_step_run_id,
+            timeout_ms,
+            need,
+            on_branch_failure,
+        } => {
+            built = Some(fanout::begin(
+                tx,
+                actor,
+                fan_in_step_run_id,
+                *timeout_ms,
+                (*need, *on_branch_failure),
+                &now,
+            )?);
+        }
+        WriteCommand::MeetJoin {
+            fan_in_step_run_id,
+            cancel,
+        } => {
+            built = Some(fanout::meet(tx, actor, fan_in_step_run_id, cancel, &now)?);
+        }
+        WriteCommand::EndJoin {
+            fan_in_step_run_id,
+            outcome,
+            cancel,
+        } => {
+            built = Some(fanout::end(
+                tx,
+                actor,
+                fan_in_step_run_id,
+                outcome,
+                cancel,
+                &now,
+            )?);
+        }
+        WriteCommand::EndFanOut {
+            branch_step_run_id,
+            item,
+        } => {
+            built = Some(fanout::end_fan_out(
+                tx,
+                actor,
+                branch_step_run_id,
+                item,
+                &now,
+            )?);
+        }
+        WriteCommand::RetryBranches {
+            fan_in_step_run_id,
+            item_id,
+            timeout_ms,
+            config_hash,
+        } => {
+            built = Some(fanout::retry(
+                tx,
+                actor,
+                fan_in_step_run_id,
+                (item_id, config_hash),
+                *timeout_ms,
+                &now,
+            )?);
         }
         WriteCommand::CancelQueuedRun { run_id } => {
             // Review R1: only a person cancels a queued run.
@@ -2103,24 +2305,22 @@ pub(crate) fn execute(
         }
         WriteCommand::StopRun {
             run_id,
-            call,
+            calls,
             by,
             nonce,
         } => {
-            match stop::stop_run(
-                tx,
-                actor,
-                run_id,
-                call.as_ref(),
-                *by,
-                nonce.as_deref(),
-                &now,
-            )? {
+            match stop::stop_run(tx, actor, run_id, calls, *by, nonce.as_deref(), &now)? {
                 stop::Stopped::Done(entries) => built = Some(entries),
                 // Story 3.18: a run already cancelled changes nothing, and
                 // nothing is written (plan, matrix row 28).
                 stop::Stopped::AlreadyCancelled => return Ok(()),
             }
+        }
+        WriteCommand::SettleDroppedCall { run_id, call } => {
+            fanout::engine_only(actor, "settles a dropped call")?;
+            let mut entries = Vec::new();
+            stop::settle_cancelled_call(tx, run_id, call, &now, &mut entries)?;
+            built = Some(entries);
         }
         WriteCommand::MarkSent { call_id } => {
             // Audited `model_call.sent` in the same transaction (AGENTS.md:
@@ -2358,7 +2558,15 @@ fn raise_taint(
 
 /// The kinds of input stories 3.3, 3.4 and 3.22 journal (AD-43; story 3.17
 /// adds the rest).
-const INPUT_KINDS: [&str; 5] = ["step_output", "loop_back", "untrusted", "gate_note", "row"];
+const INPUT_KINDS: [&str; 7] = [
+    "step_output",
+    "loop_back",
+    "untrusted",
+    "gate_note",
+    "row",
+    "branch_output",
+    "branch_missing",
+];
 
 /// Journals `inputs` of the attempt `step` and returns the attempt's taint
 /// (the highest of its own, `taint` and each input's) and how many rows
@@ -2414,6 +2622,19 @@ fn journal_inputs(
                 "refused: a `{}` input comes from no Inbox item (only a `gate_note` does); nothing was changed",
                 input.kind
             )));
+        }
+        // Story 3.14 (D17, AD-43): a fan-in's edges from its branches. A
+        // `branch_output` comes from a succeeded branch with at least its
+        // committed taint; a `branch_missing` names a branch that gave no
+        // output (failed or cancelled), carries none of it and is clean.
+        if matches!(input.kind.as_str(), "branch_output" | "branch_missing") {
+            let input_taint = fanout::branch_input(tx, step, input)?;
+            attempt = attempt.raise(input_taint);
+            tx.execute(
+                "INSERT INTO step_inputs (step_run_id, kind, from_step_run, label, taint, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![step.id, input.kind, input.from_step_run, input.label, flag(input_taint), now],
+            )?;
+            continue;
         }
         // The kind decides the producer and the taint (review R6): a plan
         // input is untrusted, always tainted and has no producer; a step's
@@ -2643,9 +2864,12 @@ fn unapplied_decision(
         .query_row(
             "SELECT s.step_key, i.id FROM inbox_items i JOIN step_runs s ON s.id = i.step_run_id
              WHERE i.run_id = ?1 AND i.status = 'resolved' AND s.status = 'running' AND s.id IS NOT ?2
+               AND i.closed IS NULL
                AND (i.kind = 'review'
                     OR (i.kind = 'question' AND EXISTS (
-                        SELECT 1 FROM context_overflows o WHERE o.item_id = i.id AND o.applied_at IS NULL)))
+                        SELECT 1 FROM context_overflows o WHERE o.item_id = i.id AND o.applied_at IS NULL))
+                    OR (i.kind = 'question' AND i.choice IN ('continue_with_finished', 'fail_run')
+                        AND s.started_at IS NULL))
              LIMIT 1",
             params![run_id, except],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -2715,8 +2939,22 @@ fn start_attempt(
         check_writes(writes)?;
     }
     let step = step_of(tx, step_run_id)?;
-    require(&step, &[StepStatus::Queued], "starts")?;
+    // Story 3.14 (D7, DR-002): a fan-in a person answered Continue is
+    // `running` and never started; it starts here, once.
+    if step.status != StepStatus::Running || !fanout::continued(tx, &step)? {
+        require(&step, &[StepStatus::Queued], "starts")?;
+    }
     run_open_for(tx, &step)?;
+    // Review round 1 (items 1, 5, 6): a fan-in starts only once its join
+    // let it, naming every branch once; a branch runs only as its own seat.
+    fanout::check_start(
+        tx,
+        &step,
+        inputs,
+        writes
+            .map(|w| w.seat.as_str())
+            .filter(|s| !s.trim().is_empty()),
+    )?;
     let journaled_before: i64 = tx.query_row(
         "SELECT COALESCE(MAX(taint), 0) FROM step_inputs WHERE step_run_id = ?1",
         params![step_run_id],
@@ -2779,6 +3017,10 @@ fn check_writes(writes: &AttemptWrites) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Story 3.14 (R4): the label prefix of a fan-in's missing-branch line
+/// (`missing:branch:<seat>`).
+const MISSING_PREFIX: &str = "missing:";
+
 /// Story 3.5 (AD-27, AD-10): the checks on an attempt's own prompt (a
 /// `StartAttempt`'s); returns the attempt's taint, raised by an untrusted
 /// part. Each refusal names the offending part's label.
@@ -2809,7 +3051,15 @@ fn check_attempt_prompt(
             ));
         }
         seen.push((part.slot, label.as_str()));
-        if part.slot == PromptSlot::Step {
+        // Story 3.14 (R4, AD-27 as amended): after the step instruction, a
+        // fan-in's missing-branch lines are instructions of the step slot,
+        // each labelled `missing:branch:<seat>`, and the slot repeats for
+        // them only.
+        let missing_line = part.slot == PromptSlot::Step && label.starts_with(MISSING_PREFIX);
+        if missing_line && last != Some(PromptSlot::Step) {
+            return refuse("is a missing-branch line, which follows the step instruction");
+        }
+        if part.slot == PromptSlot::Step && !missing_line {
             steps += 1;
         }
         if matches!(part.slot, PromptSlot::Reply | PromptSlot::Repair) {
@@ -2819,7 +3069,7 @@ fn check_attempt_prompt(
             if part.slot < prev {
                 return refuse("is out of AD-27's order");
             }
-            if part.slot == prev && !part.slot.repeats() {
+            if part.slot == prev && !part.slot.repeats() && !missing_line {
                 return refuse(&format!(
                     "repeats the `{}` slot, which holds one part",
                     part.slot.as_str()
@@ -2893,14 +3143,26 @@ fn check_attempt_prompt(
     // Story 3.5, review T6: every input the attempt journaled is a part of
     // its prompt (the other half of the label check above).
     if !prompt.is_empty() {
-        let mut st = tx.prepare("SELECT label FROM step_inputs WHERE step_run_id = ?1")?;
-        let journaled: Vec<String> = st
-            .query_map(params![step_run_id], |r| r.get(0))?
+        let mut st = tx.prepare("SELECT label, kind FROM step_inputs WHERE step_run_id = ?1")?;
+        let journaled: Vec<(String, String)> = st
+            .query_map(params![step_run_id], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
-        for label in journaled {
-            let shown = prompt.iter().any(|p| {
-                matches!(p.kind, PromptKind::Trusted | PromptKind::Untrusted) && p.label == label
-            });
+        for (label, kind) in journaled {
+            // Story 3.14: a missing branch is shown by its line, never by an
+            // input part (it gave no output).
+            let shown = if kind == "branch_missing" {
+                let line = format!("{MISSING_PREFIX}{label}");
+                prompt.iter().any(|p| {
+                    p.slot == PromptSlot::Step
+                        && p.kind == PromptKind::Instruction
+                        && p.label == line
+                })
+            } else {
+                prompt.iter().any(|p| {
+                    matches!(p.kind, PromptKind::Trusted | PromptKind::Untrusted)
+                        && p.label == label
+                })
+            };
             if !shown {
                 return Err(StoreError::Invalid(format!(
                     "refused: the input `{label}` of this attempt is not a part of its prompt, and every journaled input is one (AD-27, AD-43); nothing was changed"
@@ -3125,19 +3387,21 @@ fn loop_back(
         "UPDATE step_runs SET status = 'looped_back', output = ?2, finished_at = ?3, updated_at = ?3 WHERE id = ?1",
         params![producer.id, output, now],
     )?;
+    // Story 3.14: a fan-out step in the span queues the next attempt of
+    // each of its branches, in declared order.
     let mut st = tx.prepare(
-        "SELECT step_key, seq, MAX(attempt) FROM step_runs WHERE run_id = ?1 AND seq BETWEEN ?2 AND ?3 GROUP BY step_key, seq ORDER BY seq",
+        "SELECT step_key, seq, MAX(attempt), branch_key FROM step_runs WHERE run_id = ?1 AND seq BETWEEN ?2 AND ?3 GROUP BY step_key, seq, branch_key ORDER BY seq, MIN(rowid)",
     )?;
-    let rows: Vec<(String, i64, i64)> = st
+    let rows: Vec<(String, i64, i64, String)> = st
         .query_map(params![producer.run_id, target_seq, producer.seq], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })?
         .collect::<Result<_, _>>()?;
-    for (key, seq, attempt) in &rows {
+    for (key, seq, attempt, branch) in &rows {
         let id = new_id();
         tx.execute(
-            "INSERT INTO step_runs (id, run_id, step_key, seq, attempt, status, taint, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 'queued', 0, ?6)",
-            params![id, producer.run_id, key, seq, attempt + 1, now],
+            "INSERT INTO step_runs (id, run_id, step_key, seq, attempt, status, taint, updated_at, branch_key) VALUES (?1, ?2, ?3, ?4, ?5, 'queued', 0, ?6, ?7)",
+            params![id, producer.run_id, key, seq, attempt + 1, now, branch],
         )?;
         if key == to {
             match back {
@@ -3691,6 +3955,21 @@ pub mod testing {
 
     use crate::StoreError;
 
+    type Clock = Box<dyn Fn() -> jiff::Timestamp + Send>;
+    static CLOCK: std::sync::Mutex<Option<Clock>> = std::sync::Mutex::new(None);
+
+    /// Sets (or, with `None`, clears) the clock the writer reads in this
+    /// process (one process per test under nextest).
+    pub fn set_writer_clock(clock: Option<Clock>) {
+        if let Ok(mut c) = CLOCK.lock() {
+            *c = clock;
+        }
+    }
+
+    pub(crate) fn writer_now() -> Option<jiff::Timestamp> {
+        CLOCK.lock().ok()?.as_ref().map(|f| f())
+    }
+
     /// A database (0600) at `version`, built from the first `version`
     /// migrations with no reports; past the latest, all of them and then
     /// that `user_version`.
@@ -3785,6 +4064,17 @@ pub struct StepRow {
     pub started_at: Option<String>,
     /// When the step finished; `None` until then.
     pub finished_at: Option<String>,
+    /// Story 3.14 (AD-8, AD-40): the seat of a fan-out branch; `None` for a
+    /// step with no branch.
+    pub branch_key: Option<String>,
+    /// A fan-in's persisted join deadline, set when it entered
+    /// `waiting_branches`; `None` otherwise.
+    pub join_deadline: Option<String>,
+    /// `cancelled_at_join` for a branch a join cancelled; `None` otherwise.
+    pub ended_reason: Option<String>,
+    /// Review round 1 (item 4): what cut a branch at its join:
+    /// `cancelled_at_quorum`, `timed_out` or `cancelled`; `None` otherwise.
+    pub cancel_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4047,6 +4337,14 @@ pub struct LedgerRow {
     /// A call on this Mac (0 in both currencies).
     pub local: Option<bool>,
     pub created_at: String,
+    /// Story 3.14 (AD-9, AD-40), read through joins: the step run (the
+    /// branch's own step scope) the call was reserved on, its branch key
+    /// (`None` for a step with no branch), the seat it journaled and the
+    /// run's workflow.
+    pub step_run_id: String,
+    pub branch_key: Option<String>,
+    pub seat: Option<String>,
+    pub workflow: String,
 }
 
 /// One model call's spend (story 3.7, [`Reader::spend`]): where it ran, its
@@ -4211,7 +4509,7 @@ impl Reader {
     /// attempts in order.
     pub fn steps(&self, run_id: &str) -> Result<Vec<StepRow>, StoreError> {
         let mut st = self.conn.prepare(
-            "SELECT id, step_key, seq, attempt, status, output, taint, started_at, finished_at FROM step_runs WHERE run_id = ?1 ORDER BY seq, attempt",
+            "SELECT id, step_key, seq, attempt, status, output, taint, started_at, finished_at, NULLIF(branch_key, ''), join_deadline, ended_reason, cancel_reason FROM step_runs WHERE run_id = ?1 ORDER BY seq, attempt, rowid",
         )?;
         let rows = st.query_map(params![run_id], |r| {
             Ok(StepRow {
@@ -4224,6 +4522,10 @@ impl Reader {
                 taint: taint_of(r.get(6)?),
                 started_at: r.get(7)?,
                 finished_at: r.get(8)?,
+                branch_key: r.get(9)?,
+                join_deadline: r.get(10)?,
+                ended_reason: r.get(11)?,
+                cancel_reason: r.get(12)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -4411,11 +4713,16 @@ impl Reader {
 
     pub fn ledger_for_run(&self, run_id: &str) -> Result<Vec<LedgerRow>, StoreError> {
         let mut st = self.conn.prepare(
-            "SELECT model_call_id, reserved_micro_usd, settled_micro_usd, state, rate_snapshot, currency,
-                    prices_updated, week, team, reserved_micro_company, settled_micro_company,
-                    input_micro_usd_per_mtok, output_micro_usd_per_mtok, company_micro_per_usd,
-                    counted_input_tokens, max_output_tokens, local, created_at
-             FROM ledger WHERE run_id = ?1 ORDER BY created_at, rowid",
+            "SELECT l.model_call_id, l.reserved_micro_usd, l.settled_micro_usd, l.state, l.rate_snapshot, l.currency,
+                    l.prices_updated, l.week, l.team, l.reserved_micro_company, l.settled_micro_company,
+                    l.input_micro_usd_per_mtok, l.output_micro_usd_per_mtok, l.company_micro_per_usd,
+                    l.counted_input_tokens, l.max_output_tokens, l.local, l.created_at,
+                    COALESCE(c.step_run_id, ''), NULLIF(s.branch_key, ''), s.seat, COALESCE(r.workflow, '')
+             FROM ledger l
+             LEFT JOIN model_calls c ON c.id = l.model_call_id
+             LEFT JOIN step_runs s ON s.id = c.step_run_id
+             LEFT JOIN runs r ON r.id = l.run_id
+             WHERE l.run_id = ?1 ORDER BY l.created_at, l.rowid",
         )?;
         let rows = st.query_map(params![run_id], |r| {
             Ok(LedgerRow {
@@ -4437,6 +4744,10 @@ impl Reader {
                 max_output_tokens: r.get(15)?,
                 local: r.get::<_, Option<i64>>(16)?.map(|l| l != 0),
                 created_at: r.get(17)?,
+                step_run_id: r.get(18)?,
+                branch_key: r.get(19)?,
+                seat: r.get(20)?,
+                workflow: r.get(21)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -4592,6 +4903,7 @@ mod tests {
                 config_hash: None,
                 accounts_sha256: None,
                 destinations: Vec::new(),
+                branches: vec![],
             },
         )
         .unwrap();
@@ -4672,6 +4984,7 @@ mod tests {
                     config_hash: Some(bad.to_string()),
                     accounts_sha256: None,
                     destinations: Vec::new(),
+                    branches: vec![],
                 },
             );
             assert!(matches!(refused, Err(StoreError::Invalid(_))), "{bad:?}");
@@ -4694,6 +5007,7 @@ mod tests {
                 config_hash: None,
                 accounts_sha256: None,
                 destinations: Vec::new(),
+                branches: vec![],
             },
         )
         .unwrap();
@@ -4749,6 +5063,7 @@ mod tests {
                 config_hash: None,
                 accounts_sha256: None,
                 destinations: Vec::new(),
+                branches: vec![],
             },
         )
         .unwrap();
@@ -4834,6 +5149,7 @@ mod tests {
                 config_hash: None,
                 accounts_sha256: None,
                 destinations: Vec::new(),
+                branches: vec![],
             },
         )
         .unwrap();
@@ -4931,6 +5247,7 @@ mod tests {
                 config_hash: None,
                 accounts_sha256: None,
                 destinations: Vec::new(),
+                branches: vec![],
             },
         )
         .unwrap();

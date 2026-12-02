@@ -107,6 +107,7 @@ fn plan(steps: Vec<StepPlan>) -> RunPlan {
     RunPlan {
         windows: None,
         stopped_by: owner(),
+        fan_outs: vec![],
         workflow: "wf".into(),
         config_hash: HASH.into(),
         steps,

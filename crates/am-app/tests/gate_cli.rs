@@ -451,6 +451,7 @@ fn tainted_waiting(env: &Env, root: &Path, output: &str) -> (String, String) {
             config_hash: Some(snapshot_hash(root)),
             accounts_sha256: None,
             destinations: Vec::new(),
+            branches: vec![],
         },
     )
     .unwrap();
@@ -545,7 +546,7 @@ fn tainted_waiting(env: &Env, root: &Path, output: &str) -> (String, String) {
 }
 
 /// A run of `gated` whose step `draft` waits with an open Question made by
-/// a System pause (nothing creates one before stories 3.10 and 3.14).
+/// a System pause (a Question with no choices: only the store makes one).
 fn question_waiting(env: &Env, root: &Path) -> (String, String) {
     let opened = env.open(root);
     let w = opened.store.writer();
@@ -560,6 +561,7 @@ fn question_waiting(env: &Env, root: &Path) -> (String, String) {
             config_hash: Some(snapshot_hash(root)),
             accounts_sha256: None,
             destinations: Vec::new(),
+            branches: vec![],
         },
     )
     .unwrap();
@@ -606,6 +608,7 @@ fn failed_run(env: &Env, root: &Path) -> (String, String) {
             config_hash: Some(snapshot_hash(root)),
             accounts_sha256: None,
             destinations: Vec::new(),
+            branches: vec![],
         },
     )
     .unwrap();
@@ -1391,8 +1394,8 @@ async fn dismiss_resolves_a_failure() {
 /// Row 35 (Question 3): a Question (made by a System pause) is answered
 /// with `answer` and then the answer's text: stored once on the item, the
 /// step leaves `waiting_human` for `running`, and `agentic gate` does not
-/// continue the run (no model is called): it says the step continues with
-/// its story (3.10, 3.14).
+/// continue the run (no model is called): it says `agentic gate` does not
+/// run it. Story 3.14: the words name no story any more.
 #[tokio::test]
 async fn a_question_is_answered_and_not_continued() {
     const ANSWER: &str = "use the second source";
@@ -1418,7 +1421,8 @@ async fn a_question_is_answered_and_not_continued() {
     assert_eq!(draft.status, "running");
     assert_eq!(llm.calls(), 0, "the run is not continued");
     let said = format!("{}{}", t.shown(), ran.all());
-    assert!(said.contains("3.10") || said.contains("3.14"), "{said}");
+    assert!(said.contains("does not run it"), "{said}");
+    assert!(!said.contains("3.14"), "no story number: {said}");
     env.assert_closed(&root);
 }
 
@@ -1835,6 +1839,7 @@ fn stuck_run(env: &Env, root: &Path, how: Stuck) -> (String, String) {
             config_hash: Some(snapshot_hash(root)),
             accounts_sha256: None,
             destinations: Vec::new(),
+            branches: vec![],
         },
     )
     .unwrap();
@@ -2540,6 +2545,7 @@ async fn titles_and_bodies_are_shown_escaped() {
             config_hash: Some(snapshot_hash(&root)),
             accounts_sha256: None,
             destinations: Vec::new(),
+            branches: vec![],
         },
     )
     .unwrap();

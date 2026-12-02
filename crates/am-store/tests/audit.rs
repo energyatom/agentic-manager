@@ -59,6 +59,7 @@ fn populated(root: &Path) -> Store {
             config_hash: Some(config_hash()),
             accounts_sha256: None,
             destinations: Vec::new(),
+            branches: vec![],
         },
     )
     .unwrap();

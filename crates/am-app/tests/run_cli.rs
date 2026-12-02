@@ -1752,12 +1752,13 @@ async fn a_file_the_app_wrote_that_was_changed_outside_it_refuses_the_run() {
 }
 
 /// What this version cannot honour (review of story 3.1): a step that
-/// declares a run-graph key (a review gate, a hand-off, a fan-out over
-/// seats) would run as one plain turn and report `succeeded` with the
-/// gate, hand-off or fan-out skipped. Each is refused before the run is
-/// created, naming the step and the key; no provider is asked for and no
-/// run row is written. Story 3.5 (superseded): `output_schema` is no
-/// longer in this list; the engine checks it (see `run_prompt.rs`).
+/// declares a run-graph key (a review gate, a hand-off) would run as one
+/// plain turn and report `succeeded` with the gate or hand-off skipped.
+/// Each is refused before the run is created, naming the step and the key;
+/// no provider is asked for and no run row is written. Story 3.5
+/// (superseded): `output_schema` is no longer in this list; the engine
+/// checks it (see `run_prompt.rs`). Story 3.14: `seats` is honoured (a
+/// fan-out), so it left this list (`fanout_cli.rs` runs one).
 #[tokio::test]
 async fn a_step_this_version_cannot_honour_refuses_the_run_by_name() {
     for (key, step) in [
@@ -1769,7 +1770,6 @@ async fn a_step_this_version_cannot_honour_refuses_the_run_by_name() {
             "handoff",
             "    seat: alpha\n    handoff:\n      to: core/hello/check\n      payload: document:note\n",
         ),
-        ("seats", "    seats:\n      - alpha\n"),
     ] {
         let env = env();
         let root = env.copy_of("one-step");
@@ -2087,10 +2087,12 @@ async fn status_lists_attempts_and_a_waiting_step() {
     env.assert_closed(&root);
 }
 
-/// Row 30: a step that declares a run-graph key (`handoff`, `review`,
-/// `seats` or `join`; AD-40..AD-42) is still refused by `agentic run` as in
-/// 3.1, before any run row and before any provider is asked for. Green on
-/// arrival (a regression guard).
+/// Row 30: a step that declares a run-graph key (`handoff`, `review`;
+/// AD-41, AD-42) is still refused by `agentic run` as in 3.1, before any
+/// run row and before any provider is asked for. Green on arrival (a
+/// regression guard). Story 3.14: `seats` and `join` are honoured now (a
+/// one-seat `seats:` and a bare `join: all` are config errors, V1 and V3),
+/// so they left this list.
 #[tokio::test]
 async fn run_graph_keys_are_still_refused() {
     for (key, lines) in [
@@ -2102,8 +2104,6 @@ async fn run_graph_keys_are_still_refused() {
             "review",
             "    seat: alpha\n    review:\n      seat: alpha\n      max_returns: 2\n",
         ),
-        ("seats", "    seats:\n      - alpha\n"),
-        ("join", "    seat: alpha\n    join: all\n"),
     ] {
         let env = env();
         let root = env.copy_of("one-step");

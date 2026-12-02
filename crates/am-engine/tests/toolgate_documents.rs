@@ -555,6 +555,7 @@ fn store_with_an_issued_call(dir: &tempfile::TempDir) -> (Store, String, String,
             config_hash: None,
             accounts_sha256: None,
             destinations: Vec::new(),
+            branches: vec![],
         },
     )
     .unwrap();

@@ -175,6 +175,7 @@ dependencies = [
  "am-store",
  "am-testkit",
  "croner",
+ "futures-util",
  "hex",
  "jiff 0.2.46",
  "jiff 1.0.0",

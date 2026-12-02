@@ -94,6 +94,7 @@ fn create_run(store: &Store, actor: Actor, run_id: &str, hash: Option<&str>, ste
                 config_hash: hash.map(str::to_string),
                 accounts_sha256: None,
                 destinations: Vec::new(),
+                branches: vec![],
             },
         )
         .unwrap();
@@ -1736,6 +1737,7 @@ fn a_run_pins_the_accounts_hash_and_its_destinations() {
                 accounts_sha256: Some(ACCOUNTS_SHA.into()),
                 // Given out of order: the reader orders by Account id.
                 destinations: vec![ollama.clone(), keyless.clone()],
+                branches: vec![],
             },
         )
         .unwrap();

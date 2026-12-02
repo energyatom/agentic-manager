@@ -155,6 +155,7 @@ impl Rig {
             config_hash: Some(HASH.into()),
             accounts_sha256: None,
             destinations: Vec::new(),
+            branches: vec![],
         })
         .unwrap();
         id

@@ -106,6 +106,7 @@ impl Rig {
             config_hash: Some(HASH.into()),
             accounts_sha256: None,
             destinations: Vec::new(),
+            branches: vec![],
         })
         .unwrap();
         let step = self.reader().steps(&run).unwrap().remove(0).id;
@@ -562,6 +563,7 @@ fn the_writer_refuses_a_second_active_run_of_a_workflow() {
         config_hash: Some(HASH.into()),
         accounts_sha256: None,
         destinations: Vec::new(),
+        branches: vec![],
     });
 
     assert!(

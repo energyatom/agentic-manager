@@ -123,6 +123,7 @@ fn running(taint: Taint) -> Rig {
                 config_hash: None,
                 accounts_sha256: None,
                 destinations: Vec::new(),
+                branches: vec![],
             },
         )
         .unwrap();
@@ -313,8 +314,9 @@ fn refused(result: Result<(), StoreError>, what: &str) -> String {
 
 #[test]
 fn schema_is_version_18_and_left_reason_has_window() {
-    // Story 3.11 adds migration 0019 (the stop's sent mark and close).
-    assert_eq!(SCHEMA_VERSION, 19);
+    // Story 3.11 adds migration 0019 (the stop's sent mark and close);
+    // story 3.14 adds 0020 (branch rows and the join).
+    assert_eq!(SCHEMA_VERSION, 20);
     assert_eq!(LeftReason::Window.as_str(), "window");
     assert_eq!(QuestionChoice::SplitInput.as_str(), "split_input");
     assert_eq!(QuestionChoice::UseFallback.as_str(), "use_fallback");
@@ -323,7 +325,8 @@ fn schema_is_version_18_and_left_reason_has_window() {
         Some(QuestionChoice::UseFallback)
     );
     assert_eq!(QuestionChoice::parse("Use fallback"), None);
-    assert_eq!(QuestionChoice::ALL.len(), 2);
+    // Story 3.14 adds the fan-in Question's three choices.
+    assert_eq!(QuestionChoice::ALL.len(), 5);
 }
 
 // ------------------------------------------------------------------ the pause

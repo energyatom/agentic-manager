@@ -994,6 +994,15 @@ pub fn structure_drift(real: &Workflow, copy: &Workflow, list: &List) -> Vec<Str
         expected
             .run_graph
             .retain(|key| !removed.contains(key.as_str()));
+        // Story 3.14: `join` and `max_parallel` are step fields now, not
+        // run-graph keys; a removed one is absent from the copy (its
+        // default, 4 for `max_parallel`).
+        if removed.contains("join") {
+            expected.join = None;
+        }
+        if removed.contains("max_parallel") {
+            expected.max_parallel = 4;
+        }
         step_fields(&mut problems, &expected, got);
     }
     problems
@@ -1016,6 +1025,8 @@ fn step_fields(problems: &mut Vec<String>, want: &Step, got: &Step) {
         document,
         fan_out,
         seats,
+        join,
+        max_parallel,
     } = want;
     let at = |field: &str| format!("step `{id}`, field `{field}`,");
     differ(problems, &at("seat"), seat, &got.seat);
@@ -1037,6 +1048,13 @@ fn step_fields(problems: &mut Vec<String>, want: &Step, got: &Step) {
     differ(problems, &at("document"), document, &got.document);
     differ(problems, &at("fan_out"), fan_out, &got.fan_out);
     differ(problems, &at("seats"), seats, &got.seats);
+    differ(problems, &at("join"), join, &got.join);
+    differ(
+        problems,
+        &at("max_parallel"),
+        max_parallel,
+        &got.max_parallel,
+    );
 }
 
 /// The removed list's own rules (owner Q3): every entry names a step, or a

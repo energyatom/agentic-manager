@@ -402,8 +402,9 @@ async fn resume_on(
         cancel,
         tools: &tooling,
         resuming: Some(used),
-        reader: std::sync::Mutex::new(store.reader()?),
+        reader: Arc::new(std::sync::Mutex::new(store.reader()?)),
         resumed_by: Some(by),
+        branch: false,
     };
     let outcome = driven.drive_to_outcome(progress).await?;
     Ok(Resumed {
@@ -773,7 +774,7 @@ impl Run<'_> {
         rows: &[StepRow],
         progress: &mut Progress,
     ) -> Result<StepEnd, StoreError> {
-        let step = &self.plan.steps[i];
+        let step = self.plan_of(i, row)?;
         progress.open_step = Some(row.id.clone());
         let fail =
             |why: String, progress: &mut Progress| self.resume_failed(step, row, why, progress);
@@ -796,16 +797,19 @@ impl Run<'_> {
         };
         // DR-159: the prompt re-assembled at the attempt's journaled start,
         // checked part by part against what the journal says it was sent.
-        let assembled = prompt::assemble(
-            Slots {
-                role: step.system.clone(),
-                prompt: step.prompt.clone(),
-                step: step.instruction.clone(),
-                trusted: inputs.trusted,
-                produced_untrusted: inputs.fenced,
-                plan_inputs: step.inputs.clone(),
-            },
-            started,
+        let assembled = prompt::with_missing(
+            prompt::assemble(
+                Slots {
+                    role: step.system.clone(),
+                    prompt: step.prompt.clone(),
+                    step: step.instruction.clone(),
+                    trusted: inputs.trusted,
+                    produced_untrusted: inputs.fenced,
+                    plan_inputs: step.inputs.clone(),
+                },
+                started,
+            ),
+            inputs.missing,
         );
         let links = links_of(step)?;
         let (rebuilt, journaled) = {

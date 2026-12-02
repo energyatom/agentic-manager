@@ -14,6 +14,10 @@ pub(crate) const RESERVED_ACCOUNTS: &[&str] = &am_domain::net::RESERVED_LOCAL_AC
 pub(crate) enum RefKind {
     Team,
     Seat,
+    /// Story 3.14 (AD-40): a fan-out branch's seat, which must have a model
+    /// (its own or the company default); an unknown seat is reported by its
+    /// `Seat` reference.
+    ModelSeat,
     Account,
     Schema,
     Workflow,
@@ -90,15 +94,12 @@ pub(crate) struct Edge {
 }
 
 /// What a workflow step declares it writes (story 3.6, AD-21), checked once
-/// every seat and table is read: a single-seat step's `table:` against its
-/// seat's team and Tables capability; a fan-out step that would write a
-/// table is warned about (it cannot until story 3.14).
+/// every seat and table is read: a step's `table:` against its seat's (or,
+/// on a fan-out step, each seat's) team and Tables capability.
 #[derive(Debug, Clone)]
 pub(crate) struct StepWrites {
     /// The step's id.
     pub step: String,
-    /// The line of the step's mapping (its `- id:` item).
-    pub line: u32,
     /// `table:`, with its line.
     pub table: Option<crate::fields::Text>,
     /// Story 3.21: `document:`, with its line (one team per document id).
@@ -206,6 +207,9 @@ pub(crate) struct Known {
     /// Story 3.6: each table's owning team, for the tables that read
     /// cleanly.
     pub table_teams: BTreeMap<String, String>,
+    /// Story 3.14: the seats that run on a model (their own `model:` or the
+    /// company default).
+    pub model_seats: BTreeSet<String>,
 }
 
 fn list<'a>(ids: impl Iterator<Item = &'a String>) -> String {
@@ -334,26 +338,37 @@ fn cycles<'e>(edges: &[&'e Edge]) -> Vec<(Vec<String>, &'e Edge)> {
     found
 }
 
-/// Story 3.6 (AD-21, AD-46; owner Q3 and the fan-out decision of
-/// 2026-11-24): what a step declares it writes, against its seat. A
-/// fan-out step that declares `table:`, or lists a seat whose grants hold
-/// `table_write`, gets one warning at its line (the words `agentic run`
-/// refuses it in). A single-seat step's table must belong to its seat's
-/// team, and its seat must have the Tables capability on: declaring a
-/// table grants nothing. An unknown table, seat or team is reported by its
+/// Story 3.6 (AD-21, AD-46; owner Q3): what a step declares it writes,
+/// against its seat. A step's table must belong to its seat's team, and
+/// its seat must have the Tables capability on: declaring a table grants
+/// nothing. Story 3.14 (D11): a fan-out step's table, against each of its
+/// seats; one whose seats hold `table_write` and that declares no table
+/// gets no finding (the tool is simply not offered). An unknown table, seat or team is reported by its
 /// own reference, so it is skipped here.
 fn step_writes(w: &StepWrites, known: &Known, rep: &mut Report) {
-    if w.fan_out {
-        let holds = |seat: &str| known.table_writers.contains(seat);
-        if crate::writes::fan_out_writes_table(w.table.is_some(), &w.seats, holds) {
-            let (message, fix) = crate::writes::fan_out_table_words(&w.step);
-            rep.warning(w.line, message, fix);
-        }
-        return;
-    }
-    let (Some(table), Some(seat)) = (&w.table, &w.seat) else {
+    // Story 3.14 (D11): a fan-out step's `table:` is written by each of its
+    // seats, so each is held to a single-seat step's rules.
+    let seats: Vec<&String> = if w.fan_out {
+        w.seats.iter().collect()
+    } else {
+        w.seat.iter().collect()
+    };
+    let Some(table) = &w.table else {
         return;
     };
+    for seat in seats {
+        seat_writes(w, table, seat, known, rep);
+    }
+}
+
+/// One seat's write of the step's table: of its team, with Tables on.
+fn seat_writes(
+    w: &StepWrites,
+    table: &crate::fields::Text,
+    seat: &str,
+    known: &Known,
+    rep: &mut Report,
+) {
     let (Some(owner), Some(team)) = (
         known.table_teams.get(&table.value),
         known.seat_teams.get(seat),
@@ -458,6 +473,19 @@ fn check(r: &PendingRef, known: &Known, rep: &mut Report) {
                     format!(
                         "use a team declared under teams: in company.yaml: {}",
                         list(known.teams.iter())
+                    ),
+                );
+            }
+        }
+        RefKind::ModelSeat => {
+            if known.seats.contains(id) && !known.model_seats.contains(id) {
+                rep.error(
+                    r.line,
+                    format!(
+                        "seat '{id}' has no model, and a fan-out step runs a model call on each of its seats; a seat with no model (a person) is no branch"
+                    ),
+                    format!(
+                        "give seats/{id}.md a `model:`, or remove '{id}' from `seats:`"
                     ),
                 );
             }

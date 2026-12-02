@@ -70,6 +70,15 @@ pub fn apply_resolution(
     reader: &Reader,
     item_id: &str,
 ) -> Result<Applied, StoreError> {
+    apply_resolution_with(&|actor, cmd| writer.exec(actor, cmd), reader, item_id)
+}
+
+/// [`apply_resolution`] through `exec` (a drive's counted writer).
+pub(crate) fn apply_resolution_with(
+    exec: &(dyn Fn(Actor, WriteCommand) -> Result<(), StoreError> + Send + Sync),
+    reader: &Reader,
+    item_id: &str,
+) -> Result<Applied, StoreError> {
     let item = reader.inbox_item(item_id)?.ok_or_else(|| {
         StoreError::Invalid(format!(
             "refused: there is no Inbox item {item_id}; nothing was changed"
@@ -81,7 +90,7 @@ pub fn apply_resolution(
         )));
     };
     if item.kind == InboxKind::Question && !item.choices.is_empty() {
-        return apply_answer(writer, reader, item);
+        return apply_answer(exec, reader, item);
     }
     if item.kind != InboxKind::Review {
         return Err(StoreError::Invalid(format!(
@@ -147,7 +156,7 @@ pub fn apply_resolution(
         }
         Decision::Approve | Decision::Answer | Decision::Dismiss => {}
     }
-    writer.exec(
+    exec(
         engine(),
         WriteCommand::ApplyResolution {
             item_id: item_id.to_string(),
@@ -165,11 +174,17 @@ pub fn split_input_words(key: &str) -> String {
     )
 }
 
+/// The words a run ends with when the owner chose Fail at the fan-in
+/// `key` (story 3.14, D9).
+pub fn fail_run_words(key: &str) -> String {
+    format!("you chose to fail the run at the fan-in `{key}`; no branch is run again")
+}
+
 /// Story 3.10: applies the answer a person committed on the overflow
 /// Question `item` (see the module docs). The resolver is read as committed
 /// and must be a person before anything is written.
 fn apply_answer(
-    writer: &Writer,
+    exec: &(dyn Fn(Actor, WriteCommand) -> Result<(), StoreError> + Send + Sync),
     reader: &Reader,
     item: am_store::InboxItemRow,
 ) -> Result<Applied, StoreError> {
@@ -212,8 +227,20 @@ fn apply_answer(
             applied.reason = Some(words.clone());
             Some(words)
         }
+        // Story 3.14 (D7, D8): a fan-in's Continue is applied by its start,
+        // and its Retry by the drive's `RetryBranches` (once config and caps
+        // are re-checked); nothing is written here.
+        QuestionChoice::ContinueWithFinished | QuestionChoice::RetryBranches => {
+            return Ok(applied);
+        }
+        QuestionChoice::FailRun => {
+            let words = fail_run_words(&step.step_key);
+            applied.run_failed = true;
+            applied.reason = Some(words.clone());
+            Some(words)
+        }
     };
-    writer.exec(
+    exec(
         engine(),
         WriteCommand::ApplyAnswer {
             item_id: item.id.clone(),

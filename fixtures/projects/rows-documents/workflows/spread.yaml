@@ -1,9 +1,11 @@
 schema_version: 2
 name: Spread
 team: core
-description: A fan-out step whose seat holds table_write; it cannot run until a fan-out step may write a table.
+description: A fan-out step of two seats that each write their share of the entries (epic 3 story 14 allows table on a fan-out step).
 steps:
   - id: share
     seats:
       - writer
+      - copier
     instruction: Record your share of the entries with table_write.
+    table: entries

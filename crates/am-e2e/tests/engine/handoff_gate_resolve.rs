@@ -635,6 +635,7 @@ async fn continue_refuses_a_step_left_running() {
             config_hash: Some(HASH.into()),
             accounts_sha256: None,
             destinations: Vec::new(),
+            branches: vec![],
         },
     )
     .unwrap();

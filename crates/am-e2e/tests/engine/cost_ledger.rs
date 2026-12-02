@@ -982,6 +982,7 @@ fn written_run(db: &std::path::Path, rate: Rate, usage: Usage) -> String {
             config_hash: None,
             accounts_sha256: None,
             destinations: Vec::new(),
+            branches: vec![],
         },
     )
     .unwrap();

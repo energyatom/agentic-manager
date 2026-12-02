@@ -6,10 +6,10 @@
 //! The sample's ids are department vocabulary and may not appear in `crates/`
 //! (AD-23), so its expectations are read from `fixtures/templates/sample.json`.
 //!
-//! Story 3.6's ToolGate slice (matrix row 40, owner 2026-11-24) supersedes
-//! "no findings" for the sample alone: it loads with exactly one warning,
-//! that its chained flow's fan-out update step cannot write a table until
-//! story 3.14.
+//! Story 3.6's ToolGate slice (matrix row 40, owner 2026-11-24) gave the
+//! sample one warning, that its chained flow's fan-out update step could
+//! not write a table until story 3.14; story 3.14 (D11) allows `table:` on
+//! a fan-out step, so the sample is back to "no findings".
 #![forbid(unsafe_code)]
 
 mod common;
@@ -17,7 +17,7 @@ mod common;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use am_config::{ConfigSnapshot, Seat, Severity, SourceOutput, Trigger, load};
+use am_config::{ConfigSnapshot, Seat, SourceOutput, Trigger, load};
 use am_domain::capability::Capability;
 use am_domain::workspace::Access;
 use common::set;
@@ -72,26 +72,11 @@ fn clean_snapshot(root: &Path) -> ConfigSnapshot {
     loaded.snapshot.expect("no errors gives a snapshot")
 }
 
-/// The sample's snapshot. Story 3.6's ToolGate slice (matrix row 40,
-/// owner 2026-11-24): the sample loads with exactly one finding, the
-/// warning that its chained flow's fan-out update step cannot write a
-/// table until story 3.14 (`step_writes.rs` pins its words and line); any
-/// other finding fails, as in [`clean_snapshot`].
+/// The sample's snapshot. Story 3.14 (D11): the sample loads with no
+/// finding at all, as [`clean_snapshot`] requires (3.6's fan-out warning is
+/// gone).
 fn sample_snapshot() -> ConfigSnapshot {
-    let root = sample();
-    let loaded = load(&root).expect("the template folder exists");
-    let file = format!("workflows/{}.yaml", s(&expect()["chained_flows"]["update"]));
-    let only_that = loaded.findings.len() == 1
-        && loaded.findings[0].file == file
-        && loaded.findings[0].severity == Severity::Warning
-        && loaded.findings[0].message.contains("3.14");
-    assert!(
-        only_that,
-        "{}: only the fan-out warning in {file}: {:#?}",
-        root.display(),
-        loaded.findings
-    );
-    loaded.snapshot.expect("a warning keeps the snapshot")
+    clean_snapshot(&sample())
 }
 
 /// A template YAML file as data, for the run-graph keys the loader accepts
