@@ -1,0 +1,18 @@
+schema_version: 2
+name: Outbound
+team: left
+description: The left team makes a piece of work; a seat of the right team reviews it before it is handed to the right team's workflow.
+steps:
+  - id: make
+    seat: maker
+    instruction: Make the piece of work in a few lines.
+    handoff:
+      to: right/inbound
+      payload: output
+      review:
+        seat: checker
+        max_returns: 2
+        timeout: 10m
+  - id: wrap
+    seat: maker
+    instruction: Say in one line what was handed over.

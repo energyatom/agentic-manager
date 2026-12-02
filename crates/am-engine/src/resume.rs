@@ -321,6 +321,10 @@ async fn resume_on(
             }
         }
     }
+    // Story 3.16: or a person's decision on a held hand-off's Review item.
+    if decided.is_none() {
+        decided = crate::review::unapplied_item(&reader, run_id)?;
+    }
     let run_uuid = uuid::Uuid::parse_str(run_id)
         .map_err(|e| StoreError::Invalid(format!("the run id {run_id} is not a UUID: {e}")))?;
 

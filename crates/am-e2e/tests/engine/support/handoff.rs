@@ -75,6 +75,7 @@ pub fn into_step(from: &str, to: &str, to_teams: &[&str], payload: HandOffPayloa
             to_workflow: SEND_WF.into(),
             to_step: Some(to.into()),
             payload,
+            review: None,
         },
         unaccepted: vec![],
     }
@@ -91,6 +92,7 @@ pub fn into_workflow(from: &str, payload: HandOffPayload) -> HandOffPlan {
             to_workflow: RECV_WF.into(),
             to_step: None,
             payload,
+            review: None,
         },
         unaccepted: vec![],
     }

@@ -4,11 +4,12 @@
 //! step target is the next step of the sending workflow, a workflow target
 //! is another workflow; every receiving team other than the sending
 //! workflow's lists `<sending-team>/<sending-workflow>` in its `accepts:`;
-//! and workflow hand-offs form no cycle.
+//! workflow hand-offs form no cycle; and (story 3.16) a review's seat
+//! exists and its team accepts the sending workflow too.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::entities::{Company, Seat, Workflow};
+use crate::entities::{Company, ReviewDecl, Seat, Step, Workflow};
 use crate::finding::Report;
 use crate::refs::HandOffLine;
 
@@ -48,6 +49,10 @@ pub(crate) fn check(
             .entry(at.file.clone())
             .or_insert_with(|| Report::new(&at.file));
         let name = &step.id;
+        let entry = format!("{}/{}", w.team, w.id);
+        if let Some(r) = &h.review {
+            review(rep, at, r, step, w, seats, &teams);
+        }
         if !teams.contains_key(h.to_team.as_str()) {
             rep.error(
                 at.to_line,
@@ -165,7 +170,6 @@ pub(crate) fn check(
                 vec![target.team.clone()]
             }
         };
-        let entry = format!("{}/{}", w.team, w.id);
         for team in receiving.iter().filter(|t| **t != w.team) {
             let accepted = teams
                 .get(team.as_str())
@@ -185,6 +189,61 @@ pub(crate) fn check(
         }
     }
     cycles(&edges, reports);
+}
+
+/// Story 3.16 (AD-42; R2, R3, R8, D11): the reviewer is a known seat; its
+/// team accepts `<sending-team>/<sending-workflow>` unless it is the
+/// sending team (an error at the review's `seat:` line); a seat reviewing
+/// its own step is a warning.
+fn review(
+    rep: &mut Report,
+    at: &HandOffLine,
+    r: &ReviewDecl,
+    step: &Step,
+    w: &Workflow,
+    seats: &BTreeMap<String, Seat>,
+    teams: &BTreeMap<&str, BTreeSet<&str>>,
+) {
+    let name = &step.id;
+    let entry = format!("{}/{}", w.team, w.id);
+    let entry = entry.as_str();
+    let review_line = r.line as u32;
+    let seat_line = at.review_seat_line.unwrap_or(review_line);
+    let Some(reviewer) = seats.get(&r.seat) else {
+        rep.error(
+            review_line,
+            format!(
+                "the review of the hand-off of step '{name}' names seat '{}', which does not exist",
+                r.seat.escape_debug()
+            ),
+            "set `seat:` under `review:` to the id of a seat (its file name in seats/ without .md)",
+        );
+        return;
+    };
+    if step.seat.as_deref() == Some(r.seat.as_str()) {
+        rep.warning(
+            seat_line,
+            format!(
+                "step '{name}' is reviewed by its own seat '{}'; a seat reviewing the work it wrote checks nothing new",
+                r.seat
+            ),
+            "name another seat under `review:`, one that did not write the step's output",
+        );
+    }
+    let team = &reviewer.team;
+    if *team != w.team && !teams.get(team.as_str()).is_some_and(|a| a.contains(entry)) {
+        rep.error(
+            seat_line,
+            format!(
+                "the review of the hand-off of step '{name}' is by seat '{}' of team '{team}', which does not accept hand-offs from '{entry}'",
+                r.seat
+            ),
+            format!(
+                "add `- {entry}` under `accepts:` of team '{team}' in company.yaml, or name a reviewer of team '{}'",
+                w.team
+            ),
+        );
+    }
 }
 
 /// The sending workflow and the step's index, by the file and step id.

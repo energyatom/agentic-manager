@@ -318,7 +318,8 @@ fn schema_is_version_18_and_left_reason_has_window() {
     // Story 3.11 adds migration 0019 (the stop's sent mark and close);
     // story 3.14 adds 0020 (branch rows and the join); story 3.15 adds
     // 0021 (hand-off deliveries).
-    assert_eq!(SCHEMA_VERSION, 21);
+    // Story 3.16 adds 0022 (review gates).
+    assert_eq!(SCHEMA_VERSION, 22);
     assert_eq!(LeftReason::Window.as_str(), "window");
     assert_eq!(QuestionChoice::SplitInput.as_str(), "split_input");
     assert_eq!(QuestionChoice::UseFallback.as_str(), "use_fallback");

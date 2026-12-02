@@ -901,7 +901,8 @@ fn migration_0020_keeps_every_step_run_and_re_creates_every_trigger_but_the_list
 #[test]
 fn schema_is_version_20() {
     // Story 3.15 adds 0021 (hand-off deliveries).
-    assert_eq!(SCHEMA_VERSION, 21);
+    // Story 3.16 adds 0022 (review gates).
+    assert_eq!(SCHEMA_VERSION, 22);
     assert_eq!(
         QuestionChoice::ContinueWithFinished.as_str(),
         "continue_with_finished"

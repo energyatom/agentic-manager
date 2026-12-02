@@ -86,6 +86,10 @@ pub struct JoinPlan {
     pub timeout: Duration,
     pub on_branch_failure: BranchFailure,
     pub missing_notes: Vec<MissingNote>,
+    /// Review round 2, item 5a: per branch key (a config id), am-app's fixed
+    /// line telling a reviewer of this fan-in it may return that branch;
+    /// the engine places those its join counted, authoring none.
+    pub branch_lines: Vec<(String, Instruction)>,
 }
 
 /// A fan-out step (D18): its key, one plan per branch (each with its seat

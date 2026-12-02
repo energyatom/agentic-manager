@@ -3149,10 +3149,12 @@ fn no_row_types_debug_holds_data_or_a_table_id() {
 // CHECK). Written before the fix.
 
 /// Every status a step attempt leaves `queued` for, but `waiting_branches`.
-const NOT_QUEUED: [&str; 7] = [
+/// Story 3.16: `waiting_review` is not set up here by hand: migration
+/// 0022 admits it only from `running` on a step whose hand-off is reviewed
+/// (`review_store` S2 covers that guard).
+const NOT_QUEUED: [&str; 6] = [
     "running",
     "waiting_human",
-    "waiting_review",
     "succeeded",
     "failed",
     "cancelled",

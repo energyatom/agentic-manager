@@ -186,7 +186,11 @@ pub(crate) fn stop_run(
                     AND (i.kind = 'review'
                          OR (i.kind = 'question' AND EXISTS (
                              SELECT 1 FROM context_overflows o WHERE o.item_id = i.id AND o.applied_at IS NULL))))
-                OR {FAN_IN_UNAPPLIED})
+                OR {FAN_IN_UNAPPLIED}
+                OR (i.review_delivery IS NOT NULL AND i.status IN ('open', 'resolved')
+                    AND s.status IN ('waiting_review', 'succeeded') AND i.expired_at IS NULL
+                    AND EXISTS (SELECT 1 FROM handoff_deliveries d
+                                WHERE d.id = i.review_delivery AND d.review = 'held')))
              ORDER BY i.rowid"
         ))?;
         st.query_map(params![run_id], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -210,9 +214,14 @@ pub(crate) fn stop_run(
     // The running and waiting steps end `cancelled` (AD-8's edges from
     // `running`, `waiting_human` and, story 3.14, `waiting_branches`);
     // queued steps (and queued branches) stay queued and never start.
+    // Story 3.16 (DR-247): a producer waiting for its review and its review
+    // step run, queued or running, end `cancelled` too.
     let steps: Vec<String> = {
         let mut st = tx.prepare(
-            "SELECT id FROM step_runs WHERE run_id = ?1 AND status IN ('running', 'waiting_human', 'waiting_branches') ORDER BY seq, attempt, rowid",
+            "SELECT id FROM step_runs WHERE run_id = ?1
+               AND (status IN ('running', 'waiting_human', 'waiting_branches', 'waiting_review')
+                    OR (status = 'queued' AND review_of IS NOT NULL))
+             ORDER BY seq, attempt, rowid",
         )?;
         st.query_map(params![run_id], |r| r.get(0))?
             .collect::<Result<_, _>>()?
@@ -253,11 +262,15 @@ pub(crate) fn stop_run(
 }
 
 /// Whether a step of the run waits for a person, or a person's decision
-/// on it waits for the engine's apply.
+/// on it waits for the engine's apply. Review round 1, item 16: a producer
+/// `waiting_review` waits for a person only when its reviewer is one (as
+/// resume.rs reads it); an AI review is running or interrupted.
 fn waits(tx: &Transaction, run_id: &str) -> Result<bool, StoreError> {
     Ok(tx.query_row(
         &format!(
-            "SELECT EXISTS (SELECT 1 FROM step_runs WHERE run_id = ?1 AND status IN ('waiting_human', 'waiting_review'))
+            "SELECT EXISTS (SELECT 1 FROM step_runs s WHERE s.run_id = ?1 AND (s.status = 'waiting_human'
+                OR (s.status = 'waiting_review' AND EXISTS (SELECT 1 FROM run_hand_offs h
+                    WHERE h.run_id = s.run_id AND h.from_step = s.step_key AND h.review_person = 1))))
              OR EXISTS (SELECT 1 FROM inbox_items i JOIN step_runs s ON s.id = i.step_run_id
                         WHERE i.run_id = ?1 AND i.status = 'resolved' AND s.status = 'running' AND i.closed IS NULL
                           AND (i.kind = 'review'

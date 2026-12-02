@@ -47,7 +47,8 @@ pub struct Applied {
     pub run_failed: bool,
     /// Why the run failed, in words, when it did.
     pub reason: Option<String>,
-    /// The Failure item a return past the maximum raised.
+    /// The Failure item a return past the maximum (or a held hand-off's
+    /// reject) raised.
     pub item: Option<String>,
     /// Story 3.10: the choice applied, on an overflow's Question.
     pub choice: Option<QuestionChoice>,
@@ -128,10 +129,34 @@ pub(crate) fn apply_resolution_with(
                 "rejected at step `{}` by {who} (Review item {item_id})",
                 gate.step_key
             ));
+            // Review round 2, item 5b: a held hand-off's reject raises one
+            // Failure item, and the outcome names it.
+            if crate::review::holds(reader, &item.run_id, &gate.id)? {
+                let failure = NewInboxItem {
+                    id: new_id(),
+                    kind: InboxKind::Failure,
+                    payload: Some(gate.id.clone()),
+                    taint: item.taint,
+                    title: "A reviewed hand-off was rejected".into(),
+                    body: format!(
+                        "The hand-off of step `{}` (attempt {}) did not pass its review.",
+                        gate.step_key, gate.attempt
+                    ),
+                    max_returns: None,
+                };
+                applied.item = Some(failure.id.clone());
+                past_max = Some(failure);
+            }
         }
         Decision::Return => {
             let max = item.max_returns.unwrap_or(0);
-            let returns = reader.returns_at(&item.run_id, &gate.step_key)?;
+            // Story 3.16 (D9): a hand-off's Review item counts on its review
+            // gate's returns, this one included.
+            let returns = if crate::review::holds(reader, &item.run_id, &gate.id)? {
+                reader.returns_of_gate(&item.run_id, &gate.step_key)? + 1
+            } else {
+                reader.returns_at(&item.run_id, &gate.step_key)?
+            };
             if returns > max {
                 let failure = NewInboxItem {
                     id: new_id(),

@@ -10,6 +10,16 @@
             "timeout": 1800
           }
         ]
+      },
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/check-red-run-logged.sh",
+            "timeout": 30
+          }
+        ]
       }
     ]
   }

@@ -135,6 +135,30 @@ pub struct GateContext {
     pub raw_stream: Option<Arc<dyn am_domain::RawStreamSink>>,
 }
 
+/// Story 3.16: the held hand-off delivery a Review item reviews, if it is a
+/// hand-off's review.
+fn held_hand_off(
+    reader: &Reader,
+    item: &InboxItemRow,
+) -> Result<Option<am_store::DeliveryRow>, String> {
+    Ok(reader
+        .deliveries_of_run(&item.run_id)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|d| d.from_step_run == item.step_run_id && d.review.as_deref() == Some("held")))
+}
+
+/// The returns counted so far against a Review item's `max_returns`: its
+/// step gate's (3.4), or a hand-off review gate's (3.16, D9).
+fn returns_so_far(reader: &Reader, item: &InboxItemRow, key: &str) -> Result<u32, String> {
+    let returns = if held_hand_off(reader, item)?.is_some() {
+        reader.returns_of_gate(&item.run_id, key)
+    } else {
+        reader.returns_at(&item.run_id, key)
+    };
+    returns.map_err(|e| e.to_string())
+}
+
 /// Whether the CLI resolves an item that carries untrusted content (AD-15,
 /// amended 2026-11-19; Question 5). In v0.1 it does, with the item's id
 /// typed back; from the build that serves the Inbox UI (story 6.7) this is
@@ -254,6 +278,17 @@ async fn session(
     let root = project
         .canonicalize()
         .unwrap_or_else(|_| project.to_path_buf());
+    // Story 3.16 (owner Q3): a person's hand-off review past its due time
+    // is expired before anything is shown, so it is never decided.
+    let now = am_store::ts(ctx.clock.now());
+    for item in am_engine::review::expire_overdue(&opened.store, &now)
+        .map_err(|e| format!("overdue reviews could not be expired: {e}"))?
+    {
+        let _ = writeln!(
+            out,
+            "agentic: review item {item} expired: its review timed out, so its run failed"
+        );
+    }
     let mut gate = Gate {
         ctx,
         opened: &opened,
@@ -642,9 +677,15 @@ impl Gate<'_> {
         );
         let tainted = item.taint.is_tainted();
         if item.kind == InboxKind::Review {
-            let returns = reader
-                .returns_at(&item.run_id, &key)
-                .map_err(|e| e.to_string())?;
+            // Story 3.16: a hand-off's review names where it goes.
+            if let Some(d) = held_hand_off(reader, item)? {
+                text.push_str(&format!(
+                    "  review of the hand-off to {}/{}\n",
+                    d.to_teams.join(","),
+                    d.to_workflow
+                ));
+            }
+            let returns = returns_so_far(reader, item, &key)?;
             text.push_str(&format!(
                 "  returns so far: {returns} of {}\n",
                 item.max_returns.unwrap_or(0)
@@ -893,9 +934,7 @@ impl Gate<'_> {
     ) -> Result<Next, String> {
         let plan = self.plan_for(run).await?;
         let max = item.max_returns.unwrap_or(0);
-        let returns = reader
-            .returns_at(&item.run_id, key)
-            .map_err(|e| e.to_string())?;
+        let returns = returns_so_far(reader, item, key)?;
         if returns + 1 > max {
             // Row 6: the last return ends the run.
             let typed = match self.ask(&format!(
@@ -1313,6 +1352,12 @@ impl Gate<'_> {
             }
         };
         let _ = writeln!(self.out, "run {} {}", outcome.run_id, outcome.status);
+        // Story 3.16: a delivery a person's approve released is delivered
+        // now (its receiving run queued; `agentic resume` starts it).
+        if let Err(e) = am_engine::handoff::deliver_pending(&opened.store) {
+            let _ = writeln!(self.err, "agentic: gate: a hand-off was not delivered: {e}");
+            self.code = EXIT_ERRORS;
+        }
         if outcome.status == crate::run::CANCELLED {
             crate::run::stopped_words(
                 &outcome.run_id,

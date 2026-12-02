@@ -1,0 +1,18 @@
+schema_version: 2
+name: Stepped
+team: left
+description: The left team makes a piece of work; a seat of the right team reviews it before it reaches the person's gate.
+steps:
+  - id: make
+    seat: maker
+    instruction: Make the piece of work in a few lines.
+    handoff:
+      to: left/stepped/approve
+      payload: output
+      review:
+        seat: checker
+        max_returns: 1
+  - id: approve
+    seat: owner
+    instruction: Approve or return the piece of work.
+    gate: review

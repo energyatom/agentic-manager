@@ -71,7 +71,7 @@ pub struct ResumeRow {
 type LostRow = (String, Option<i64>, Option<i64>, Option<String>);
 
 /// The words of an entry over the limit.
-fn over_limit(what: &str, bytes: usize) -> StoreError {
+pub(crate) fn over_limit(what: &str, bytes: usize) -> StoreError {
     StoreError::Invalid(format!(
         "refused: {what} is {bytes} bytes, over the journal's limit of 1 MiB (1048576 bytes) per entry; it is never cut short, so nothing was written"
     ))
@@ -240,6 +240,15 @@ pub(crate) fn record(
     )])
 }
 
+/// Whether run `?1` waits on a person: at an open gate, or at a person's
+/// hand-off review not yet resolved (a resolved, unapplied one is resumed).
+const WAITS: &str =
+    "SELECT EXISTS (SELECT 1 FROM step_runs s WHERE s.run_id = ?1 AND (s.status = 'waiting_human'
+            OR (s.status = 'waiting_review' AND EXISTS (SELECT 1 FROM run_hand_offs h
+                WHERE h.run_id = s.run_id AND h.from_step = s.step_key AND h.review_person = 1)
+            AND NOT EXISTS (SELECT 1 FROM inbox_items i WHERE i.step_run_id = s.id
+                AND i.review_delivery IS NOT NULL AND i.status = 'resolved'))))";
+
 /// Whether the run `run_id` is interrupted (Design Notes, "Interrupted,
 /// defined"): unfinished, not queued, and no step waits for a person.
 pub(crate) fn interrupted_in(tx: &Transaction, run_id: &str) -> Result<bool, StoreError> {
@@ -261,11 +270,7 @@ pub(crate) fn interrupted_in(tx: &Transaction, run_id: &str) -> Result<bool, Sto
     {
         return Ok(false);
     }
-    let waits: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM step_runs WHERE run_id = ?1 AND status IN ('waiting_human', 'waiting_review'))",
-        params![run_id],
-        |r| r.get(0),
-    )?;
+    let waits: bool = tx.query_row(WAITS, params![run_id], |r| r.get(0))?;
     Ok(!waits)
 }
 
@@ -339,11 +344,7 @@ impl Reader {
             if run.status == "queued" {
                 continue;
             }
-            let waits: bool = self.conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM step_runs WHERE run_id = ?1 AND status IN ('waiting_human', 'waiting_review'))",
-                params![run.id],
-                |r| r.get(0),
-            )?;
+            let waits: bool = self.conn.query_row(WAITS, params![run.id], |r| r.get(0))?;
             if !waits {
                 out.push(run);
             }

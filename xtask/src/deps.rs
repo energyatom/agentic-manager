@@ -652,6 +652,7 @@ fn call_site_findings(root: &Path) -> Vec<String> {
         findings.extend(alias_findings(&source.name, &code, &ALIASED_TYPES));
         findings.extend(port_findings(&source.name, &code));
         findings.extend(document_findings(&source.name, &code));
+        findings.extend(verdict_findings(&source.name, &code));
         findings.extend(record_findings(&source.name, &code));
         findings.extend(read_path_findings(&source.name, &code, &source.text));
         findings.extend(expose_findings(&source.name, &code));
@@ -1060,6 +1061,47 @@ fn document_findings(name: &str, code: &str) -> Vec<String> {
         ));
     }
     findings
+}
+
+/// Story 3.16 (AD-42, C4): the verdict grammar's module and its one
+/// caller, the review driver.
+const VERDICT_HOME: &str = "crates/am-engine/src/verdict.rs";
+const VERDICT_CALLER: &str = "crates/am-engine/src/review.rs";
+
+/// Story 3.16 (AD-42, C4): `verdict::read` is named only in the review
+/// driver: a path to it (spaced or split over lines), an import of it
+/// (alone, in a group or renamed), a glob or an alias of the module fails
+/// in every other shipped file.
+fn verdict_findings(name: &str, code: &str) -> Vec<String> {
+    if name == VERDICT_HOME || name == VERDICT_CALLER {
+        return Vec::new();
+    }
+    let mut lines: BTreeSet<usize> = BTreeSet::new();
+    for at in token_offsets(code, "verdict") {
+        let rest = code[at + "verdict".len()..].trim_start();
+        let named = if let Some(after) = rest.strip_prefix("::") {
+            let after = after.trim_start();
+            if let Some(group) = after.strip_prefix('{') {
+                let group = &group[..group.find('}').unwrap_or(group.len())];
+                !token_offsets(group, "read").is_empty() || group.contains('*')
+            } else {
+                after.starts_with('*') || token_offsets(after, "read").first() == Some(&0)
+            }
+        } else {
+            rest.starts_with("as") && !rest[2..].chars().next().is_some_and(is_word)
+        };
+        if named {
+            lines.insert(line_at(code, at));
+        }
+    }
+    lines
+        .into_iter()
+        .map(|line| {
+            format!(
+                "{name}:{line}: names verdict::read, the AI reviewer's verdict grammar; it is called only in {VERDICT_CALLER}, the review driver (AD-42, owner condition C4: one reader between a model reply and a released hand-off)"
+            )
+        })
+        .collect()
 }
 
 /// The byte span of the body of `fn <function>` in `code` (its braces

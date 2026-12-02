@@ -21,18 +21,21 @@
 # so the branches, the fan-in, report and their Drafts are tainted (a document payload is never a
 # TrustedInput, AD-10); report reads consolidate's hand-off. The real flow is now refused at report
 # for its hand-off's `review` (3.16); the copy takes out only report.handoff (3.13, 3.16).
+# Story 3.16 (D13; owner Q4 (a)): a reviewed hand-off is honoured, and one into a `gate: review`
+# step too; the real flow is now refused at report because it hands off to approve, a person's
+# step with no gate (DR-137); the copy still takes out report.handoff, until 3.13 alone.
 
 validate: exit 0
 validate: agentic validate: <sample>: 0 errors, 0 warnings (snapshot <config>)
 
 # The real flow, the sample as it is: refused before any run row, the factory never asked.
 stop: step report
-stop: keys review
+stop: keys handoff
 stop: exit 1
 stop: runs 0
 stop: asked 0
-stop: err agentic: step `report` of the workflow `f1` declares `review`, which this version of `agentic run` cannot honour yet: it runs each step as one plain model turn and would skip it without saying so. No run was started
-copy: removed report.handoff until 3.13, 3.16
+stop: err agentic: step `report` of the workflow `f1` hands off to `approve`, a person's step, which this version of `agentic run` cannot honour yet. No run was started
+copy: removed report.handoff until 3.13
 
 # The cut-down copy, installed over the flow's file in a second copy of the sample.
 copy: removed step approve until 3.13

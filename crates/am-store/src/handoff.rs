@@ -51,6 +51,9 @@ pub struct NewHandOff {
     pub to_workflow: String,
     pub to_step: Option<String>,
     pub payload: HandOffPayload,
+    /// Story 3.16 (AD-42, AD-16): the hand-off's review, pinned with it;
+    /// `None` for a hand-off that is not reviewed.
+    pub review: Option<crate::NewReview>,
 }
 
 /// One delivery, as journaled (AD-41, AD-43).
@@ -78,6 +81,9 @@ pub struct DeliveryRow {
     pub to_run: Option<String>,
     pub status: String,
     pub created_at: String,
+    /// Story 3.16 (plan decision 1): `held` while its review is open, then how the hold
+    /// ended; `None` for a delivery that is not reviewed.
+    pub review: Option<String>,
 }
 
 /// A row a `rows` payload carries, at the after-image it had at the
@@ -165,6 +171,9 @@ pub(crate) fn pin(
                 }
             }
         }
+        if let Some(r) = &h.review {
+            crate::review::check_pin(r)?;
+        }
         if seen.contains(&h.from_step.as_str()) {
             return Err(refused(format!(
                 "step `{}` declares a second hand-off, and a step declares at most one",
@@ -179,8 +188,9 @@ pub(crate) fn pin(
             }
             HandOffPayload::Rows { table_id } => (None, None, Some(table_id.as_str())),
         };
+        let r = h.review.as_ref();
         tx.execute(
-            "INSERT INTO run_hand_offs (run_id, from_step, from_team, to_teams, to_workflow, to_step, payload_kind, payload_document, payload_document_team, payload_table) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO run_hand_offs (run_id, from_step, from_team, to_teams, to_workflow, to_step, payload_kind, payload_document, payload_document_team, payload_table, review_seat, review_team, review_person, review_max_returns, review_timeout_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 run_id,
                 h.from_step,
@@ -191,7 +201,12 @@ pub(crate) fn pin(
                 h.payload.kind(),
                 doc,
                 doc_team,
-                table
+                table,
+                r.map(|r| r.seat.as_str()),
+                r.map(|r| r.team.as_str()),
+                r.map(|r| i64::from(r.person)),
+                r.map(|r| i64::from(r.max_returns)),
+                r.and_then(|r| r.timeout_ms)
             ],
         )?;
     }
@@ -207,6 +222,7 @@ struct Declared {
     document: Option<String>,
     document_team: Option<String>,
     table: Option<String>,
+    reviewed: bool,
 }
 
 /// On the success commit of the attempt `step_run_id`: when its step
@@ -248,12 +264,13 @@ pub(crate) fn on_success(
             ))
         },
     )?;
-    if status != "succeeded" || !branch_key.is_empty() {
+    // Story 3.16 (plan decision 2): a reviewed attempt's success is `waiting_review`.
+    if !matches!(status.as_str(), "succeeded" | "waiting_review") || !branch_key.is_empty() {
         return Ok(Vec::new());
     }
     let declared: Option<Declared> = tx
         .query_row(
-            "SELECT from_team, to_teams, to_workflow, to_step, payload_kind, payload_document, payload_document_team, payload_table FROM run_hand_offs WHERE run_id = ?1 AND from_step = ?2",
+            "SELECT from_team, to_teams, to_workflow, to_step, payload_kind, payload_document, payload_document_team, payload_table, review_seat IS NOT NULL FROM run_hand_offs WHERE run_id = ?1 AND from_step = ?2",
             params![run_id, step_key],
             |r| {
                 Ok(Declared {
@@ -265,6 +282,7 @@ pub(crate) fn on_success(
                     document: r.get(5)?,
                     document_team: r.get(6)?,
                     table: r.get(7)?,
+                    reviewed: r.get(8)?,
                 })
             },
         )
@@ -301,7 +319,7 @@ pub(crate) fn on_success(
     }
     let prior: Option<(String, String, Option<String>, Option<String>)> = tx
         .query_row(
-            "SELECT id, status, to_run, to_step FROM handoff_deliveries WHERE from_run = ?1 AND from_step = ?2 AND status IN ('pending', 'delivered')",
+            "SELECT id, status, to_run, to_step FROM handoff_deliveries WHERE from_run = ?1 AND from_step = ?2 AND status IN ('pending', 'delivered') AND review IS NOT 'held'",
             params![run_id, step_key],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
@@ -310,6 +328,7 @@ pub(crate) fn on_success(
     if let Some((_, prior_status, prior_run, prior_step)) = &prior
         && prior_status == "delivered"
         && prior_step.is_none()
+        && !d.reviewed
     {
         // A run made and not refused, stopped or started (checked above):
         // still queued, so this attempt's payload reaches it.
@@ -393,7 +412,10 @@ pub(crate) fn on_success(
         }
     };
     // The payload is formed: the earlier attempt's live delivery gives way
-    // (a payload refused above leaves it as it was).
+    // (a payload refused above leaves it as it was). Review round 1, item
+    // 6: a held one gives way only at its approve ([`approve_hold`]), so a
+    // reject, a timeout or a failure leaves the live delivery as it was.
+    let prior = if d.reviewed { None } else { prior };
     if let Some((prior_id, ..)) = &prior {
         tx.execute(
             "UPDATE handoff_deliveries SET status = 'superseded', ended_at = ?2 WHERE id = ?1",
@@ -403,8 +425,11 @@ pub(crate) fn on_success(
     let id = crate::new_id();
     let label = format!("handoff:{}/{workflow}/{step_key}@{version}", d.from_team);
     let to_run = d.to_step.as_ref().map(|_| run_id.clone());
+    // Story 3.16 (plan decision 1): a reviewed hand-off is written held; nothing reads,
+    // delivers or starts it before its approve commits.
+    let held = d.reviewed.then_some("held");
     tx.execute(
-        "INSERT INTO handoff_deliveries (id, from_run, from_step_run, from_step, from_workflow, from_team, from_seat, payload_kind, payload_step_run, payload_document_version, payload_document, payload_document_team, payload_table, snapshot_seq, payload_version, label, taint, to_teams, to_workflow, to_step, to_run, status, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 'pending', ?22)",
+        "INSERT INTO handoff_deliveries (id, from_run, from_step_run, from_step, from_workflow, from_team, from_seat, payload_kind, payload_step_run, payload_document_version, payload_document, payload_document_team, payload_table, snapshot_seq, payload_version, label, taint, to_teams, to_workflow, to_step, to_run, status, created_at, review) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 'pending', ?22, ?23)",
         params![
             id,
             run_id,
@@ -427,7 +452,8 @@ pub(crate) fn on_success(
             d.to_workflow,
             d.to_step,
             to_run,
-            now
+            now,
+            held
         ],
     )?;
     for (row_id, seq) in &rows {
@@ -467,8 +493,95 @@ pub(crate) fn on_success(
             // Round 2, item 4: the queued run this delivery now feeds (a
             // re-point), if any.
             "reached_run": reached,
+            "review": held,
         })),
     )]);
+    Ok(entries)
+}
+
+/// Review round 1, item 6 (3.15's re-run rule with a review): the approve
+/// of the held delivery `delivery_id` ends its hold. The earlier attempt's
+/// live delivery is superseded first and, when it made a receiving run
+/// still queued, that run is re-pointed to this delivery. When that run was
+/// refused, stopped or started while this one was held, the earlier one
+/// stays as it is, this one ends `cancelled` with one Failure item (a
+/// sending step starts one receiving run, owner, 2026-12-02).
+pub(crate) fn approve_hold(
+    tx: &Transaction,
+    delivery_id: &str,
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
+    let (run_id, step_key, from_step_run, taint, workflow): (String, String, String, i64, String) =
+        tx.query_row(
+            "SELECT from_run, from_step, from_step_run, taint, to_workflow FROM handoff_deliveries WHERE id = ?1",
+            params![delivery_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+    if let Some(why) = made_run_refusal(tx, &run_id, &step_key)? {
+        tx.execute(
+            "UPDATE handoff_deliveries SET review = 'cancelled', status = 'cancelled', ended_at = ?2 WHERE id = ?1 AND review = 'held'",
+            params![delivery_id, now],
+        )?;
+        let item = crate::new_id();
+        let words = format!(
+            "The approved hand-off from step {step_key} into the workflow {workflow} was not delivered ({why}): a sending step starts one receiving run (owner, 2026-12-02). The step's own work is kept."
+        );
+        insert_failure(
+            tx,
+            &item,
+            &run_id,
+            &from_step_run,
+            taint_of(taint),
+            "Hand-off refused",
+            &words,
+            now,
+        )?;
+        return Ok(vec![
+            (
+                "inbox.created".into(),
+                item,
+                Some(json!({"kind": "failure", "step_run_id": from_step_run, "taint": taint})),
+            ),
+            (
+                "handoff.refused".into(),
+                delivery_id.to_string(),
+                Some(json!({"reason": why})),
+            ),
+        ]);
+    }
+    let prior: Option<(String, String, Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT id, status, to_run, to_step FROM handoff_deliveries WHERE from_run = ?1 AND from_step = ?2 AND status IN ('pending', 'delivered') AND review IS NOT 'held'",
+            params![run_id, step_key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let mut entries = Vec::new();
+    let mut reach = None;
+    if let Some((prior_id, prior_status, prior_run, prior_step)) = prior {
+        tx.execute(
+            "UPDATE handoff_deliveries SET status = 'superseded', ended_at = ?2 WHERE id = ?1",
+            params![prior_id, now],
+        )?;
+        if let ("delivered", Some(child), None) = (prior_status.as_str(), prior_run, prior_step) {
+            reach = Some(child);
+        }
+        entries.push((
+            "handoff.superseded".into(),
+            prior_id,
+            Some(json!({"by": delivery_id, "to_run": reach})),
+        ));
+    }
+    tx.execute(
+        "UPDATE handoff_deliveries SET review = 'approved' WHERE id = ?1 AND review = 'held'",
+        params![delivery_id],
+    )?;
+    if let Some(child) = &reach {
+        tx.execute(
+            "UPDATE handoff_deliveries SET status = 'delivered', to_run = ?2, ended_at = ?3 WHERE id = ?1",
+            params![delivery_id, child, now],
+        )?;
+    }
     Ok(entries)
 }
 
@@ -498,10 +611,16 @@ fn refuse_at_commit(
     // success: one into a step is superseded; one that made a run still
     // queued is refused and that run cancelled before it starts.
     let mut ended: Vec<Entry> = Vec::new();
+    // Story 3.16: a reviewed attempt whose payload is refused has nothing
+    // to review; its own work is kept, as for any refused hand-off.
+    tx.execute(
+        "UPDATE step_runs SET status = 'succeeded', finished_at = ?2, updated_at = ?2 WHERE id = ?1 AND status = 'waiting_review'",
+        params![step_run_id, now],
+    )?;
     if PAYLOAD_REASONS.contains(&r.reason) {
         let prior: Option<(String, String, Option<String>, Option<String>)> = tx
             .query_row(
-                "SELECT id, status, to_run, to_step FROM handoff_deliveries WHERE from_run = ?1 AND from_step = ?2 AND status IN ('pending', 'delivered')",
+                "SELECT id, status, to_run, to_step FROM handoff_deliveries WHERE from_run = ?1 AND from_step = ?2 AND status IN ('pending', 'delivered') AND review IS NOT 'held'",
                 params![r.run_id, r.step_key],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
@@ -666,7 +785,7 @@ pub(crate) fn input_delivery(
     let found: Option<(String, i64, String)> = tx
         .query_row(
             "SELECT id, taint, payload_kind FROM handoff_deliveries
-             WHERE label = ?3 AND status IN ('pending', 'delivered')
+             WHERE label = ?3 AND status IN ('pending', 'delivered') AND review IS NOT 'held'
                AND ((to_run = ?1 AND to_step = ?2)
                     OR (to_step IS NULL AND to_run = ?1
                         AND ?2 = (SELECT step_key FROM step_runs WHERE run_id = ?1 ORDER BY seq LIMIT 1)))
@@ -699,7 +818,7 @@ pub(crate) fn carries_row(
 ) -> Result<bool, StoreError> {
     Ok(tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM handoff_rows r JOIN handoff_deliveries d ON d.id = r.delivery_id
-          WHERE r.seq = ?3 AND d.status IN ('pending', 'delivered')
+          WHERE r.seq = ?3 AND d.status IN ('pending', 'delivered') AND d.review IS NOT 'held'
             AND ((d.to_run = ?1 AND d.to_step = ?2)
                 OR (d.to_step IS NULL AND d.to_run = ?1
                     AND ?2 = (SELECT step_key FROM step_runs WHERE run_id = ?1 ORDER BY seq LIMIT 1))))",
@@ -727,6 +846,12 @@ pub(crate) fn deliver(
     if d.to_step.is_some() {
         return Err(refused(format!(
             "delivery {delivery_id} goes into a step of its own run, which its receiving attempt reads"
+        )));
+    }
+    // Story 3.16 (plan decision 1): a held delivery is never delivered.
+    if d.review.as_deref() == Some("held") {
+        return Err(refused(format!(
+            "delivery {delivery_id} is held for its review, and nothing is delivered before its approve commits (AD-42)"
         )));
     }
     match d.status.as_str() {
@@ -925,7 +1050,7 @@ pub(crate) fn stop(tx: &Transaction, run_id: &str, now: &str) -> Result<Vec<Entr
     };
     for id in pending {
         tx.execute(
-            "UPDATE handoff_deliveries SET status = 'cancelled', ended_at = ?2 WHERE id = ?1",
+            "UPDATE handoff_deliveries SET status = 'cancelled', ended_at = ?2, review = CASE WHEN review = 'held' THEN 'cancelled' ELSE review END WHERE id = ?1",
             params![id, now],
         )?;
         entries.push((
@@ -955,7 +1080,7 @@ pub(crate) fn stop(tx: &Transaction, run_id: &str, now: &str) -> Result<Vec<Entr
     Ok(entries)
 }
 
-pub(crate) const DELIVERY_COLUMNS: &str = "id, from_run, from_step_run, from_step, from_workflow, from_team, COALESCE(from_seat, ''), payload_kind, payload_step_run, payload_document_version, payload_document, payload_table, snapshot_seq, payload_version, label, taint, to_teams, to_workflow, to_step, to_run, status, created_at";
+pub(crate) const DELIVERY_COLUMNS: &str = "id, from_run, from_step_run, from_step, from_workflow, from_team, COALESCE(from_seat, ''), payload_kind, payload_step_run, payload_document_version, payload_document, payload_table, snapshot_seq, payload_version, label, taint, to_teams, to_workflow, to_step, to_run, status, created_at, review";
 
 pub(crate) fn delivery_row(r: &rusqlite::Row) -> rusqlite::Result<DeliveryRow> {
     let teams: String = r.get(16)?;
@@ -982,6 +1107,7 @@ pub(crate) fn delivery_row(r: &rusqlite::Row) -> rusqlite::Result<DeliveryRow> {
         to_run: r.get(19)?,
         status: r.get(20)?,
         created_at: r.get(21)?,
+        review: r.get(22)?,
     })
 }
 

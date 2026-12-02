@@ -1,0 +1,17 @@
+schema_version: 2
+name: Review gates
+description: A synthetic project whose hand-offs are reviewed by a seat of another team or by a person before they move (epic 3 story 16).
+timezone: UTC
+currency: EUR
+teams:
+  - id: left
+    name: Left team
+    description: Makes work and hands it over once it is reviewed.
+  - id: right
+    name: Right team
+    description: Takes what the left team hands over, and reviews the left team's hand-offs.
+    accepts:
+      - left/outbound
+      - left/stepped
+      - left/personal
+      - left/gathered

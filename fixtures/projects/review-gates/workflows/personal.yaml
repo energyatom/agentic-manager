@@ -1,0 +1,15 @@
+schema_version: 2
+name: Personal
+team: left
+description: The left team makes a piece of work; a person reviews it in the Inbox before it is handed to the right team's workflow.
+steps:
+  - id: make
+    seat: maker
+    instruction: Make the piece of work in a few lines.
+    handoff:
+      to: right/inbound
+      payload: output
+      review:
+        seat: owner
+        max_returns: 2
+        timeout: 24h

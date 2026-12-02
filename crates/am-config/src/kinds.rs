@@ -2234,17 +2234,24 @@ pub(crate) fn declared_crawl_on(root: &Node) -> bool {
         .is_some_and(|(_, v)| v.kind == Kind::Bool(true))
 }
 
-/// A step's run-graph keys (AD-40..AD-42) that `agentic run` cannot
-/// honour yet, declared in `workflows/*.yaml` and checked by their stories
-/// (3.15, 3.16, 4.15 and 12.23). `Step::run_graph` names the ones a step
-/// declares. Story 3.14 checks and runs `seats`, `join` and `max_parallel`
-/// ([`FAN_OUT_KEYS`]), as 3.3 did for `loop_back`.
-const RUN_GRAPH_KEYS: &[&str] = &["over_folder", "routes", "files", "review"];
+/// A step's run-graph keys (AD-40) that `agentic run` cannot honour yet,
+/// declared in `workflows/*.yaml` and checked by their stories (4.15 and
+/// 12.23). `Step::run_graph` names the ones a step declares. Story 3.14
+/// checks and runs `seats`, `join` and `max_parallel` ([`FAN_OUT_KEYS`]),
+/// as 3.3 did for `loop_back`; 3.16 moved `review` into `handoff:`.
+const RUN_GRAPH_KEYS: &[&str] = &["over_folder", "routes", "files"];
 
 /// Story 3.15 (AD-41): a step's cross-department hand-off, `handoff: { to,
-/// payload, review? }`; `agentic run` honours it (a `review:` inside it is
-/// 3.16's, refused by the runner until then).
+/// payload, review? }`; `agentic run` honours it, and its `review:` (story
+/// 3.16, AD-42).
 const HAND_OFF_KEY: &str = "handoff";
+
+/// Story 3.16 (AD-42): a review's longest `timeout`.
+const REVIEW_TIMEOUT_MAX: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+
+/// Story 3.16 (AD-36): a review's `max_returns` when absent, and its most.
+const REVIEW_MAX_RETURNS_DEFAULT: u32 = 2;
+const REVIEW_MAX_RETURNS_MAX: i64 = 5;
 
 /// Story 3.14 (AD-40): a fan-out step's `seats` and `max_parallel`, and a
 /// fan-in's `join`.
@@ -2552,7 +2559,7 @@ fn step_hand_off(
     }
     let h = fields(rep, node, "handoff")?;
     h.allow(rep, &["to", "payload", "review"]);
-    let review = h.get("review").is_some();
+    let review = hand_off_review(rep, &h, step);
     let to = match h.text(rep, "to") {
         Some(t) => Some(t),
         None => {
@@ -2661,15 +2668,156 @@ fn step_hand_off(
     });
     let (to_team, to_workflow, to_step) = to_parts?;
     let payload = payload_decl?;
-    refs.hand_off_line(rep, step, to.map_or(line, |t| t.line), line);
+    let review_seat_line = review.as_ref().map(|(_, l)| *l);
+    refs.hand_off_line(
+        rep,
+        step,
+        to.map_or(line, |t| t.line),
+        line,
+        review_seat_line,
+    );
     Some(HandOffDecl {
         to_team,
         to_workflow,
         to_step,
         payload,
-        review,
+        review: review.map(|(r, _)| r),
         line: line as usize,
     })
+}
+
+/// Story 3.16 (AD-42, R1, R4, R5): a hand-off's `review: { seat,
+/// max_returns?, timeout? }`. Every finding on its shape and values sits at
+/// the `review:` line. The declaration and the line of its `seat:` (for
+/// the checks across files) when it is sound.
+fn hand_off_review(rep: &mut Report, h: &Fields, step: &str) -> Option<(ReviewDecl, u32)> {
+    let line = line_of_key(h, "review")?;
+    let node = h.get("review")?;
+    let entries = match &node.kind {
+        Kind::Map(m) if !m.is_empty() => m,
+        other => {
+            let what = if matches!(other, Kind::Map(_)) {
+                "an empty mapping"
+            } else {
+                node.type_name()
+            };
+            rep.error(
+                line,
+                format!(
+                    "the `review` of the hand-off of step '{step}' must be key: value pairs naming its `seat`, not {what}"
+                ),
+                "write `review:` with `seat: <seat-id>` under it, and `max_returns:` (0 to 5) and `timeout:` (such as 10m) when wanted",
+            );
+            return None;
+        }
+    };
+    let r = Fields {
+        entries,
+        line,
+        what: "review",
+    };
+    r.allow(rep, &["seat", "max_returns", "timeout"]);
+    let value_of = |n: &Node| -> String {
+        match &n.kind {
+            Kind::Str(s) => format!("'{}'", shown(s)),
+            _ => n
+                .raw
+                .as_ref()
+                .map_or_else(|| n.type_name().to_string(), |raw| shown(raw)),
+        }
+    };
+    let seat_line = line_of_key(&r, "seat").unwrap_or(line);
+    let seat = match r.get("seat") {
+        Some(Node {
+            kind: Kind::Str(s), ..
+        }) if !s.trim().is_empty() => Some(s.clone()),
+        None
+        | Some(Node {
+            kind: Kind::Null, ..
+        }) => {
+            rep.error(
+                line,
+                format!("the `review` of the hand-off of step '{step}' names no `seat`"),
+                "add `seat: <seat-id>` under `review:`, the seat that reviews the payload before it is delivered",
+            );
+            None
+        }
+        Some(n) => {
+            rep.error(
+                line,
+                format!(
+                    "the `seat` of the review of the hand-off of step '{step}' is {}, not a seat id",
+                    value_of(n)
+                ),
+                "set `seat:` under `review:` to the id of a seat (its file name in seats/ without .md)",
+            );
+            None
+        }
+    };
+    let max_returns = match r.get("max_returns") {
+        None
+        | Some(Node {
+            kind: Kind::Null, ..
+        }) => Some(REVIEW_MAX_RETURNS_DEFAULT),
+        Some(Node {
+            kind: Kind::Int(i), ..
+        }) if (0..=REVIEW_MAX_RETURNS_MAX).contains(i) => Some(*i as u32),
+        Some(n) => {
+            rep.error(
+                line,
+                format!(
+                    "the `max_returns` of the review of the hand-off of step '{step}' is {}; it must be a whole number from 0 to {REVIEW_MAX_RETURNS_MAX}",
+                    value_of(n)
+                ),
+                format!(
+                    "set `max_returns:` under `review:` to a whole number from 0 to {REVIEW_MAX_RETURNS_MAX}, or remove it for {REVIEW_MAX_RETURNS_DEFAULT}"
+                ),
+            );
+            None
+        }
+    };
+    let min = std::time::Duration::from_secs(1);
+    let timeout = match r.get("timeout") {
+        None
+        | Some(Node {
+            kind: Kind::Null, ..
+        }) => Some(None),
+        Some(n) => {
+            let parsed = match &n.kind {
+                Kind::Str(s) => crate::fields::parse_duration(s),
+                _ => None,
+            };
+            match parsed {
+                Some(d) if (min..=REVIEW_TIMEOUT_MAX).contains(&d) => Some(Some(d)),
+                _ => {
+                    rep.error(
+                        line,
+                        format!(
+                            "the `timeout` of the review of the hand-off of step '{step}' is {}; it must be a duration from {} to {}",
+                            value_of(n),
+                            crate::fields::duration_words(min),
+                            crate::fields::duration_words(REVIEW_TIMEOUT_MAX)
+                        ),
+                        format!(
+                            "set `timeout:` under `review:` to a duration from {} to {}, such as 30s, 10m or 24h, or remove it for no timeout",
+                            crate::fields::duration_words(min),
+                            crate::fields::duration_words(REVIEW_TIMEOUT_MAX)
+                        ),
+                    );
+                    None
+                }
+            }
+        }
+    };
+    Some((
+        ReviewDecl {
+            seat: seat?,
+            max_returns: max_returns?,
+            timeout: timeout?,
+            line: line as usize,
+        },
+        seat_line,
+    ))
 }
 
 /// What the checks across a workflow's steps need of one step (story 3.3).
@@ -2973,7 +3121,24 @@ pub(crate) fn workflow(
         allowed.extend_from_slice(RUN_GRAPH_KEYS);
         allowed.extend_from_slice(FAN_OUT_KEYS);
         allowed.push(HAND_OFF_KEY);
-        s.allow(rep, &allowed);
+        s.allow_except(rep, &allowed, &["review"]);
+        // Story 3.16 (D12, AD-41): a review belongs to the hand-off it
+        // gates, never to the step.
+        if let Some(line) = line_of_key(&s, "review") {
+            rep.error(
+                line,
+                format!(
+                    "step '{}' declares `review:` beside its other keys; a review gates a hand-off and is written inside it",
+                    s.get("id")
+                        .and_then(|n| match &n.kind {
+                            Kind::Str(v) => Some(shown(v)),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| "?".to_string())
+                ),
+                "put `review:` inside the step's `handoff:`, under `to:` and `payload:`",
+            );
+        }
         // The run-graph keys the step declares (a key with no value counts:
         // it is written down), names only.
         let mut run_graph: Vec<String> = RUN_GRAPH_KEYS

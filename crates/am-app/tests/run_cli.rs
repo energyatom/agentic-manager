@@ -1753,73 +1753,94 @@ async fn a_file_the_app_wrote_that_was_changed_outside_it_refuses_the_run() {
 
 /// Story 3.15: a valid hand-off of `check`'s output into the next step of
 /// the same workflow (its own team, so no `accepts` entry), with a
-/// `review:` inside it, which `agentic run` still cannot honour (3.16).
+/// `review:` inside it, which `agentic run` honours since story 3.16.
 const REVIEWED_HANDOFF: &str = "    seat: alpha\n    handoff:\n      to: core/hello/after\n      payload: output\n      review:\n        seat: alpha\n        max_returns: 2\n  - id: after\n    seat: alpha\n    instruction: Say it again in one line.\n";
+
+/// Story 3.16 (D12): a step-level `review:`, outside `handoff:`, is a
+/// config error at its own line (line 8 of the workflow written below).
+const STEP_LEVEL_REVIEW: &str =
+    "    seat: alpha\n    review:\n      seat: alpha\n      max_returns: 2\n";
 
 /// What this version cannot honour (review of story 3.1): a step that
 /// declares a run-graph key (a review gate, a hand-off) would run as one
 /// plain turn and report `succeeded` with the gate or hand-off skipped.
-/// Each is refused before the run is created, naming the step and the key;
-/// no provider is asked for and no run row is written. Story 3.5
-/// (superseded): `output_schema` is no longer in this list; the engine
-/// checks it (see `run_prompt.rs`). Story 3.14: `seats` is honoured (a
-/// fan-out), so it left this list (`fanout_cli.rs` runs one).
+/// Story 3.5 (superseded): `output_schema` left this list. Story 3.14:
+/// `seats` is honoured (a fan-out), so it left this list (`fanout_cli.rs`
+/// runs one). Story 3.16: the last two cases left it too: a `review:`
+/// inside a hand-off is honoured (the producer waits on its reviewer's
+/// verdict, then the hand-off moves), and a step-level `review:` is a
+/// config error (D12), refused before the run is created naming the file
+/// and line; no run row, no model call.
 #[tokio::test]
-async fn a_step_this_version_cannot_honour_refuses_the_run_by_name() {
-    for (key, step) in [
-        (
-            "review",
-            "    seat: alpha\n    review:\n      seat: alpha\n      max_returns: 2\n",
-        ),
-        // Story 3.15: `handoff` is honoured; a `review:` inside it stays
-        // refused (3.16), naming `review`.
-        ("review", REVIEWED_HANDOFF),
-    ] {
-        let env = env();
-        let root = env.copy_of("one-step");
-        write(
-            &root,
-            "workflows/hello.yaml",
-            &format!(
-                "schema_version: 2\nname: Hello\nteam: core\nsteps:\n  - id: check\n    instruction: Say hello in one line.\n{step}"
-            ),
-        );
-        let loaded = am_config::load(&root).unwrap();
-        assert!(
-            loaded.snapshot.is_some(),
-            "{key}: the config itself is valid: {:#?}",
-            loaded.findings
-        );
-        let llm = fake(ScriptedTurn::text("never"));
-        let kit = Kit::local(llm.clone());
+async fn a_reviewed_hand_off_runs_and_a_step_level_review_is_a_config_error() {
+    let workflow = |step: &str| {
+        format!(
+            "schema_version: 2\nname: Hello\nteam: core\nsteps:\n  - id: check\n    instruction: Say hello in one line.\n{step}"
+        )
+    };
 
-        let ran = kit.run(&env, &root, &["hello"]).await;
+    // A reviewed hand-off: `check`, its review by `alpha`, then `after`.
+    let env = env();
+    let root = env.copy_of("one-step");
+    write(&root, "workflows/hello.yaml", &workflow(REVIEWED_HANDOFF));
+    let loaded = am_config::load(&root).unwrap();
+    assert!(
+        loaded.snapshot.is_some(),
+        "the config is valid: {:#?}",
+        loaded.findings
+    );
+    let llm = Arc::new(FakeLlm::new(vec![
+        ScriptedTurn::text("checked"),
+        ScriptedTurn::text(r#"{"verdict":"approve"}"#),
+        ScriptedTurn::text("again"),
+    ]));
+    let kit = Kit::local(llm.clone());
 
-        assert_eq!(ran.code, 1, "{key}: {}", ran.all());
-        assert!(
-            ran.err.contains("`check`"),
-            "{key}: names the step: {}",
-            ran.all()
-        );
-        assert!(
-            ran.err.contains(&format!("`{key}`")),
-            "{key}: names the key: {}",
-            ran.all()
-        );
-        assert!(
-            ran.err.contains("agentic run") && ran.err.contains("cannot honour"),
-            "{key}: {}",
-            ran.all()
-        );
-        assert!(
-            !ran.out.lines().any(|l| l.starts_with("run ")),
-            "{key}: {}",
-            ran.out
-        );
-        assert!(env.runs(&root).is_empty(), "{key}: no run row");
-        assert!(kit.asked().is_empty() && llm.calls() == 0, "{key}");
-        env.assert_closed(&root);
-    }
+    let ran = kit.run(&env, &root, &["hello"]).await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert!(!ran.err.contains("cannot honour"), "{}", ran.all());
+    let runs = env.runs(&root);
+    assert_eq!(runs.len(), 1, "{runs:#?}");
+    assert_eq!(runs[0].status, "succeeded", "{}", ran.all());
+    assert_eq!(llm.calls(), 3, "check, its review, after");
+    env.assert_closed(&root);
+
+    // A step-level review: a config error, so no run.
+    let env = self::env();
+    let root = env.copy_of("one-step");
+    write(&root, "workflows/hello.yaml", &workflow(STEP_LEVEL_REVIEW));
+    let loaded = am_config::load(&root).unwrap();
+    assert!(loaded.snapshot.is_none(), "a config error");
+    assert!(
+        loaded
+            .findings
+            .iter()
+            .any(|f| f.severity == am_config::Severity::Error
+                && f.file == "workflows/hello.yaml"
+                && f.line == 8),
+        "at the `review:` line: {:#?}",
+        loaded.findings
+    );
+    let llm = fake(ScriptedTurn::text("never"));
+    let kit = Kit::local(llm.clone());
+
+    let ran = kit.run(&env, &root, &["hello"]).await;
+
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    assert!(
+        ran.err.contains("workflows/hello.yaml:8:"),
+        "names the file and line: {}",
+        ran.all()
+    );
+    assert!(
+        !ran.out.lines().any(|l| l.starts_with("run ")),
+        "{}",
+        ran.out
+    );
+    assert!(env.runs(&root).is_empty(), "no run row");
+    assert!(kit.asked().is_empty() && llm.calls() == 0);
+    env.assert_closed(&root);
 }
 
 /// Busy: while another process holds the store's lock, the run is refused
@@ -2096,18 +2117,14 @@ async fn status_lists_attempts_and_a_waiting_step() {
 /// run row and before any provider is asked for. Green on arrival (a
 /// regression guard). Story 3.14: `seats` and `join` are honoured now (a
 /// one-seat `seats:` and a bare `join: all` are config errors, V1 and V3),
-/// so they left this list.
+/// so they left this list. Story 3.16: a `review:` inside a hand-off is
+/// honoured; a step-level `review:` is a config error (D12), still refused.
 #[tokio::test]
 async fn run_graph_keys_are_still_refused() {
-    for (key, lines) in [
-        // Story 3.15: `handoff` is honoured; a `review:` inside it stays
-        // refused (3.16), naming `review`.
-        ("review", REVIEWED_HANDOFF),
-        (
-            "review",
-            "    seat: alpha\n    review:\n      seat: alpha\n      max_returns: 2\n",
-        ),
-    ] {
+    // Story 3.15: `handoff` is honoured. Story 3.16: a `review:` inside a
+    // hand-off is honoured too (it left this list); a step-level `review:`
+    // is refused still, now as a config error (D12) that names it.
+    for (key, lines) in [("review", STEP_LEVEL_REVIEW)] {
         let env = env();
         let root = env.copy_of("one-step");
         write(
@@ -2123,11 +2140,7 @@ async fn run_graph_keys_are_still_refused() {
         let ran = kit.run(&env, &root, &["hello"]).await;
 
         assert_eq!(ran.code, 1, "{key}: {}", ran.all());
-        assert!(
-            ran.err.contains(&format!("`{key}`")),
-            "{key}: names the key: {}",
-            ran.all()
-        );
+        assert!(ran.err.contains(key), "{key}: names the key: {}", ran.all());
         assert!(env.runs(&root).is_empty(), "{key}: no run row");
         assert!(kit.asked().is_empty() && llm.calls() == 0, "{key}");
     }

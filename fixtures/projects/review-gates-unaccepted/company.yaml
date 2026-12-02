@@ -1,0 +1,12 @@
+schema_version: 2
+name: Review gates unaccepted
+description: A synthetic project whose hand-off names a reviewer of a team that does not accept the sending workflow (epic 3 story 16); validation refuses it.
+timezone: UTC
+currency: EUR
+teams:
+  - id: left
+    name: Left team
+    description: Makes work and hands it to its own other workflow.
+  - id: right
+    name: Right team
+    description: Holds the reviewer, and lists no accepts entry for the left team's workflow.

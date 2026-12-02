@@ -18,7 +18,8 @@
 //! RunPlan.fan_outs: Vec<FanOutPlan>
 //! FanOutPlan { step: String, branches: Vec<StepPlan>, max_parallel: u32, join: Option<JoinPlan> }
 //! JoinPlan { fan_in: String, wait: JoinWait, need: u32, timeout: Duration,
-//!            on_branch_failure: BranchFailure, missing_notes: Vec<MissingNote> }
+//!            on_branch_failure: BranchFailure, missing_notes: Vec<MissingNote>,
+//!            branch_lines: Vec<(String, Instruction)> }
 //! MissingNote { seat: String, reason: MissingReason, text: Instruction }
 //! MissingReason::{TimedOut, Failed, CancelledAtQuorum}
 //! am_engine::run::{JoinWait::{All, Quorum}, BranchFailure::{Fail, Continue, Ask}}
@@ -172,6 +173,13 @@ pub fn join_of(seats: &[&str], wait: JoinWait, need: u32, policy: BranchFailure)
         timeout: TIMEOUT,
         on_branch_failure: policy,
         missing_notes: notes(seats),
+        branch_lines: seats
+            .iter()
+            .map(|s| {
+                let line = format!("A return may name the branch key `{s}`.");
+                (s.to_string(), Instruction::authored(line))
+            })
+            .collect(),
     }
 }
 

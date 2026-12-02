@@ -1,0 +1,20 @@
+schema_version: 2
+name: Gathered
+team: left
+description: Two left seats each do a share; the fan-in gathers them, and a seat of the right team reviews the gathered work before it is handed over.
+steps:
+  - id: spread
+    seats:
+      - maker
+      - helper
+    instruction: Do your share of the work in a few lines.
+  - id: gather
+    seat: maker
+    instruction: Gather the shares into one piece of work.
+    join:
+      from: spread
+    handoff:
+      to: right/inbound
+      payload: output
+      review:
+        seat: checker

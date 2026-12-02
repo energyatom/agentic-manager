@@ -353,9 +353,9 @@ pub struct Step {
     /// Output tokens per model call in this step.
     pub max_tokens: Option<u32>,
     /// The run-graph keys the step declares that `agentic run` cannot
-    /// honour yet (AD-40..AD-42: `over_folder`, `routes`, `files`,
-    /// `handoff`, `review`; story 3.14 runs `seats`, `join` and
-    /// `max_parallel`), names only, sorted. Their values are checked from
+    /// honour yet (AD-40: `over_folder`, `routes`, `files`; story 3.14 runs
+    /// `seats`, `join` and `max_parallel`, 3.15 `handoff` and 3.16 its
+    /// `review`), names only, sorted. Their values are checked from
     /// epic 3 on; a runner that cannot honour one refuses the step by this
     /// list instead of running it as a plain turn.
     pub run_graph: Vec<String>,
@@ -420,16 +420,28 @@ pub struct Step {
 
 /// Story 3.15 (AD-41): a step's hand-off. `to_step` names the next step of
 /// the same workflow (a delivery into a step), `None` the first step of
-/// another workflow (a delivery into a workflow). `review` is set when a
-/// `review:` sits inside it (epic 3 story 16's). `line` is the `handoff:`
-/// line.
+/// another workflow (a delivery into a workflow). `review` is the
+/// `review:` inside it (story 3.16, AD-42). `line` is the `handoff:` line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandOffDecl {
     pub to_team: String,
     pub to_workflow: String,
     pub to_step: Option<String>,
     pub payload: PayloadDecl,
-    pub review: bool,
+    pub review: Option<ReviewDecl>,
+    pub line: usize,
+}
+
+/// Story 3.16 (AD-42): a hand-off's `review: { seat, max_returns, timeout? }`.
+/// `seat` reviews the payload before it is delivered (a model seat runs a
+/// review step, a person's seat gets a Review item); `max_returns` counts
+/// the returns of this gate, 0 to 5 (2 when absent); `timeout` is 1 s to 7
+/// days, none when absent. `line` is the `review:` line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewDecl {
+    pub seat: String,
+    pub max_returns: u32,
+    pub timeout: Option<std::time::Duration>,
     pub line: usize,
 }
 

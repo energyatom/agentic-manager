@@ -397,6 +397,8 @@ pub struct ScriptedTurn {
     usage_on_cancel: Option<Usage>,
     /// Story 3.11: a hanging turn that never answers its cancel.
     ignore_cancel: bool,
+    /// Story 3.16: the stop reason a reply ends with, when not the usual.
+    stop: Option<StopReason>,
 }
 
 impl ScriptedTurn {
@@ -411,6 +413,14 @@ impl ScriptedTurn {
             ending: Ending::Reply,
             usage_on_cancel: None,
             ignore_cancel: false,
+            stop: None,
+        }
+    }
+    /// Story 3.16: a turn the model refuses: no text, `StopReason::Refusal`.
+    pub fn refusal() -> Self {
+        ScriptedTurn {
+            stop: Some(StopReason::Refusal),
+            ..ScriptedTurn::text("")
         }
     }
     /// A turn that fails with `error` (no events), e.g. `ProviderError::Http`.
@@ -504,6 +514,7 @@ impl Clone for ScriptedTurn {
             delay: self.delay,
             usage_on_cancel: self.usage_on_cancel,
             ignore_cancel: self.ignore_cancel,
+            stop: self.stop,
             ending: match &self.ending {
                 Ending::Reply => Ending::Reply,
                 Ending::Fail(e) => Ending::Fail(copy_error(e)),
@@ -658,7 +669,9 @@ impl LlmProvider for FakeLlm {
             if let Some(u) = turn.usage {
                 sink.on_event(StreamEvent::Usage(u));
             }
-            let stop = if turn.tool_calls.is_empty() {
+            let stop = if let Some(stop) = turn.stop {
+                stop
+            } else if turn.tool_calls.is_empty() {
                 StopReason::EndTurn
             } else {
                 StopReason::ToolUse

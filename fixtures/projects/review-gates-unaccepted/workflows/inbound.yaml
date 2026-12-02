@@ -1,0 +1,8 @@
+schema_version: 2
+name: Inbound
+team: left
+description: The left team works on what its other workflow hands it.
+steps:
+  - id: take
+    seat: maker
+    instruction: Work on what you are handed and answer in one line.
