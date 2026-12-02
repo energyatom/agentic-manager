@@ -173,7 +173,10 @@ fn apply_step(
     stamp: Option<i32>,
     finish: Option<OnCreate<'_>>,
 ) -> Result<(), StoreError> {
-    let tx = conn.transaction()?;
+    // IMMEDIATE: takes the write lock at BEGIN through the busy handler; a
+    // deferred transaction that reads first and then writes fails at once
+    // with SQLITE_BUSY when another connection committed in between.
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     step_in(&tx, sql, from, backup, report, stamp)?;
     if let Some(finish) = finish {
         finish(&tx)?;
@@ -353,7 +356,7 @@ fn migrate_steps(
     // leaves a created store unmarked.
     if let (0, Some(finish)) = (found, on_create) {
         let all = (|| -> Result<(), StoreError> {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             for (index, sql) in migrations.iter().enumerate() {
                 let id = if index == 0 { stamp } else { None };
                 step_in(&tx, sql, index as i64, None, true, id)?;
