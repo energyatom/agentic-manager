@@ -108,6 +108,8 @@ fn plan(steps: Vec<StepPlan>) -> RunPlan {
         windows: None,
         stopped_by: owner(),
         fan_outs: vec![],
+        hand_offs: vec![],
+        receiving: Default::default(),
         workflow: "wf".into(),
         config_hash: HASH.into(),
         steps,

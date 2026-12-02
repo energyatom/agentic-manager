@@ -425,6 +425,7 @@ fn written_run(db: &Path, rate: Rate, usage: Option<Option<Usage>>) -> String {
             accounts_sha256: None,
             destinations: Vec::new(),
             branches: vec![],
+            hand_offs: vec![],
         },
     )
     .unwrap();

@@ -452,6 +452,7 @@ fn tainted_waiting(env: &Env, root: &Path, output: &str) -> (String, String) {
             accounts_sha256: None,
             destinations: Vec::new(),
             branches: vec![],
+            hand_offs: vec![],
         },
     )
     .unwrap();
@@ -562,6 +563,7 @@ fn question_waiting(env: &Env, root: &Path) -> (String, String) {
             accounts_sha256: None,
             destinations: Vec::new(),
             branches: vec![],
+            hand_offs: vec![],
         },
     )
     .unwrap();
@@ -609,6 +611,7 @@ fn failed_run(env: &Env, root: &Path) -> (String, String) {
             accounts_sha256: None,
             destinations: Vec::new(),
             branches: vec![],
+            hand_offs: vec![],
         },
     )
     .unwrap();
@@ -1840,6 +1843,7 @@ fn stuck_run(env: &Env, root: &Path, how: Stuck) -> (String, String) {
             accounts_sha256: None,
             destinations: Vec::new(),
             branches: vec![],
+            hand_offs: vec![],
         },
     )
     .unwrap();
@@ -2546,6 +2550,7 @@ async fn titles_and_bodies_are_shown_escaped() {
             accounts_sha256: None,
             destinations: Vec::new(),
             branches: vec![],
+            hand_offs: vec![],
         },
     )
     .unwrap();

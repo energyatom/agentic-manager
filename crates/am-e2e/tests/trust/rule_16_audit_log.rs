@@ -70,6 +70,7 @@ fn populated(root: &Path) -> Store {
             accounts_sha256: None,
             destinations: Vec::new(),
             branches: vec![],
+            hand_offs: vec![],
         },
     )
     .unwrap();
@@ -370,6 +371,7 @@ fn a_resolution_is_audited_as_you_reviewer_without_the_note() {
             accounts_sha256: None,
             destinations: Vec::new(),
             branches: vec![],
+            hand_offs: vec![],
         },
     )
     .unwrap();

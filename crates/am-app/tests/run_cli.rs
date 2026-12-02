@@ -1751,6 +1751,11 @@ async fn a_file_the_app_wrote_that_was_changed_outside_it_refuses_the_run() {
     assert_eq!(env.runs(&root).len(), 2);
 }
 
+/// Story 3.15: a valid hand-off of `check`'s output into the next step of
+/// the same workflow (its own team, so no `accepts` entry), with a
+/// `review:` inside it, which `agentic run` still cannot honour (3.16).
+const REVIEWED_HANDOFF: &str = "    seat: alpha\n    handoff:\n      to: core/hello/after\n      payload: output\n      review:\n        seat: alpha\n        max_returns: 2\n  - id: after\n    seat: alpha\n    instruction: Say it again in one line.\n";
+
 /// What this version cannot honour (review of story 3.1): a step that
 /// declares a run-graph key (a review gate, a hand-off) would run as one
 /// plain turn and report `succeeded` with the gate or hand-off skipped.
@@ -1766,10 +1771,9 @@ async fn a_step_this_version_cannot_honour_refuses_the_run_by_name() {
             "review",
             "    seat: alpha\n    review:\n      seat: alpha\n      max_returns: 2\n",
         ),
-        (
-            "handoff",
-            "    seat: alpha\n    handoff:\n      to: core/hello/check\n      payload: document:note\n",
-        ),
+        // Story 3.15: `handoff` is honoured; a `review:` inside it stays
+        // refused (3.16), naming `review`.
+        ("review", REVIEWED_HANDOFF),
     ] {
         let env = env();
         let root = env.copy_of("one-step");
@@ -2096,10 +2100,9 @@ async fn status_lists_attempts_and_a_waiting_step() {
 #[tokio::test]
 async fn run_graph_keys_are_still_refused() {
     for (key, lines) in [
-        (
-            "handoff",
-            "    seat: alpha\n    handoff:\n      to: core/hello/check\n      payload: document:note\n",
-        ),
+        // Story 3.15: `handoff` is honoured; a `review:` inside it stays
+        // refused (3.16), naming `review`.
+        ("review", REVIEWED_HANDOFF),
         (
             "review",
             "    seat: alpha\n    review:\n      seat: alpha\n      max_returns: 2\n",

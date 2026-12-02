@@ -8,25 +8,20 @@
   },
   "removed_keys": [
     {
-      "step": "produce",
-      "key": "handoff",
-      "until": ["3.15"]
-    },
-    {
-      "step": "consolidate",
-      "key": "handoff",
-      "until": ["3.15"]
-    },
-    {
       "step": "report",
       "key": "handoff",
-      "until": ["3.15", "3.16"]
+      "until": [
+        "3.13",
+        "3.16"
+      ]
     }
   ],
   "removed_steps": [
     {
       "step": "approve",
-      "until": ["3.13"],
+      "until": [
+        "3.13"
+      ],
       "why": "it runs on the Owner's seat, which has no model, and removing keys cannot give it gate: review (DR-137)"
     }
   ]

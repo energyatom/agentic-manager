@@ -374,6 +374,58 @@ pub struct RunPlan {
     /// fan-out step's entry in [`RunPlan::steps`] is its first branch's
     /// plan; the engine reads this list for that key.
     pub fan_outs: Vec<FanOutPlan>,
+    /// Story 3.15 (AD-41, D6, D10): the hand-offs the workflow declares,
+    /// from the pinned snapshot, each with the receiving teams that do not
+    /// accept it there (am-app's check). Pinned with the run at its
+    /// creation; a run with an unaccepted one is refused before any row.
+    pub hand_offs: Vec<HandOffPlan>,
+    /// Story 3.15, review round 1 (item 2): what the workflow's team
+    /// accepts, from the pinned snapshot, checked when a run a hand-off
+    /// queued is to start. Empty accepts nothing from another team.
+    pub receiving: Receiving,
+}
+
+/// Story 3.15 (AD-41): the receiving side of a plan: its workflow's team
+/// and that team's `accepts:` entries (`<team>/<workflow>`), config ids.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Receiving {
+    pub team: String,
+    pub accepts: Vec<String>,
+}
+
+/// Story 3.15, review round 1 (item 2): the one runtime accepts check,
+/// made under the start lock by [`run_plan`] and [`start_queued`]: the
+/// run's own declared hand-offs the receiving teams do not accept, else
+/// the delivery that made it when the plan's team does not accept its
+/// sender.
+enum Unaccepted {
+    Outgoing { step: String, teams: Vec<String> },
+    Incoming { delivery: String },
+}
+
+fn unaccepted(plan: &RunPlan, incoming: Option<&am_store::DeliveryRow>) -> Option<Unaccepted> {
+    if let Some(h) = plan.hand_offs.iter().find(|h| !h.unaccepted.is_empty()) {
+        return Some(Unaccepted::Outgoing {
+            step: h.declared.from_step.clone(),
+            teams: h.unaccepted.clone(),
+        });
+    }
+    let d = incoming?;
+    let entry = format!("{}/{}", d.from_team, d.from_workflow);
+    let accepted = (!plan.receiving.team.is_empty() && d.from_team == plan.receiving.team)
+        || plan.receiving.accepts.iter().any(|a| a == &entry);
+    (!accepted).then(|| Unaccepted::Incoming {
+        delivery: d.id.clone(),
+    })
+}
+
+/// Story 3.15 (AD-41): one declared hand-off: its config ids, and the
+/// receiving teams whose `accepts:` does not list the sending workflow
+/// (empty when every one does). Nothing in it comes from a payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandOffPlan {
+    pub declared: am_store::NewHandOff,
+    pub unaccepted: Vec<String>,
 }
 
 /// How a run ended, or where it waits. A failed run is an outcome, not an
@@ -413,6 +465,14 @@ pub enum RunError {
     /// written.
     #[error("step `{step}` cannot run: {why}")]
     Writes { step: String, why: String },
+    /// Story 3.15 (AD-41, D10): a hand-off the run declares is not accepted
+    /// by `teams` in the receiving departments' `accepts:`; no run was
+    /// created, and one `handoff.refused` audit entry was written.
+    #[error(
+        "step `{step}` hands off to team(s) {} that do not accept it in company.yaml (AD-41); no run was created",
+        teams.join(", ")
+    )]
+    HandOffRefused { step: String, teams: Vec<String> },
     /// Story 3.7 (AD-9): a step that calls a model has no price, so its
     /// calls cannot be reserved; nothing was written.
     #[error(
@@ -763,6 +823,20 @@ async fn run_on(
         // queues behind it. The check and the write hold the process's
         // start lock, so two starts in this process never both run.
         let _starting = plan.limits.start_lock();
+        // Story 3.15 (D10; review round 1, item 2): a declared hand-off the
+        // receiving departments do not accept starts nothing; the refusal is
+        // audited once.
+        if let Some(Unaccepted::Outgoing { step, teams }) = unaccepted(plan, None) {
+            exec(
+                engine_actor(),
+                WriteCommand::RefuseHandOff {
+                    workflow: plan.workflow.clone(),
+                    from_step: step.clone(),
+                    teams: teams.clone(),
+                },
+            )?;
+            return Err(RunError::HandOffRefused { step, teams });
+        }
         // Review R1: nor ahead of a run already queued.
         let reader = store.reader()?;
         let busy = reader.active_run(&plan.workflow)?.is_some()
@@ -797,6 +871,8 @@ async fn run_on(
                 // Story 3.14 (plan decision 2): one queued row per branch, before any
                 // branch starts.
                 branches: branches_of(plan),
+                // Story 3.15 (D6): the declared hand-offs, pinned with the run.
+                hand_offs: hand_offs_of(plan),
             },
         )?;
     }
@@ -845,6 +921,54 @@ pub async fn start_queued(
             return Ok(None);
         };
         let steps: Vec<String> = plan.steps.iter().map(|s| s.key.clone()).collect();
+        // Story 3.15 (review round 1, item 2): the runtime accepts check,
+        // under the start lock: a queued run that fails it is cancelled
+        // with one Failure item and one `handoff.refused`, and never starts.
+        // The delivery the run reads (owner, 2026-12-02: the one made into
+        // it last, the final successful attempt's).
+        let incoming = match reader.run_origin(&queued.id)?.and_then(|o| o.handoff_id) {
+            Some(_) => reader.delivery_into_run(&queued.id)?,
+            None => None,
+        };
+        drop(reader);
+        if let Some(refusal) = unaccepted(plan, incoming.as_ref()) {
+            let item = new_id();
+            let reason = match refusal {
+                Unaccepted::Incoming { delivery } => {
+                    exec(
+                        engine_actor(),
+                        WriteCommand::RefuseDelivery {
+                            delivery_id: delivery,
+                            item_id: item.clone(),
+                        },
+                    )?;
+                    "the receiving team no longer accepts the hand-off that queued it".to_string()
+                }
+                Unaccepted::Outgoing { step, teams } => {
+                    exec(
+                        engine_actor(),
+                        WriteCommand::RefuseQueuedRun {
+                            run_id: queued.id.clone(),
+                            item_id: item.clone(),
+                            from_step: step.clone(),
+                            teams: teams.clone(),
+                            steps,
+                            branches: branches_of(plan),
+                        },
+                    )?;
+                    format!(
+                        "step `{step}` hands off to team(s) {} that no longer accept it",
+                        teams.join(", ")
+                    )
+                }
+            };
+            return Ok(Some(RunOutcome {
+                run_id: queued.id,
+                status: "cancelled".into(),
+                reason: Some(reason),
+                item: Some(item),
+            }));
+        }
         let start = if plan.fan_outs.is_empty() {
             WriteCommand::StartQueuedRun {
                 run_id: queued.id.clone(),
@@ -852,6 +976,7 @@ pub async fn start_queued(
                 config_hash: Some(plan.config_hash.clone()),
                 accounts_sha256: plan.accounts_sha256.clone(),
                 destinations: plan.destinations.clone(),
+                hand_offs: hand_offs_of(plan),
             }
         } else {
             WriteCommand::StartQueuedBranchedRun {
@@ -861,6 +986,7 @@ pub async fn start_queued(
                 config_hash: Some(plan.config_hash.clone()),
                 accounts_sha256: plan.accounts_sha256.clone(),
                 destinations: plan.destinations.clone(),
+                hand_offs: hand_offs_of(plan),
             }
         };
         exec(engine(), start)?;
@@ -883,6 +1009,31 @@ pub async fn start_queued(
         branch: false,
     };
     run.drive_to_outcome(Progress::default()).await.map(Some)
+}
+
+/// Story 3.15 (owner answer A, 2026-12-02: "the 1 MiB limit applies"): a
+/// delivered version's text as it is, or words when it is over the bytes a
+/// version may hold; never cut.
+fn delivered_text_within_limit(text: String, version: &str) -> Result<String, String> {
+    let limit = am_domain::documents::DOCUMENT_MAX_BYTES;
+    if text.len() > limit {
+        return Err(format!(
+            "the document version {version} a hand-off carried is {} bytes, past the {limit} bytes (1 MiB) a version may hold, so it was not read",
+            text.len()
+        ));
+    }
+    Ok(text)
+}
+
+/// Story 3.15 (D6): the hand-offs the run pins.
+fn hand_offs_of(plan: &RunPlan) -> Vec<am_store::NewHandOff> {
+    plan.hand_offs.iter().map(|h| h.declared.clone()).collect()
+}
+
+fn engine_actor() -> Actor {
+    Actor::System {
+        component: "engine".into(),
+    }
 }
 
 /// Story 3.14 (plan decision 2): each fan-out step's branches, in declared order.
@@ -1487,7 +1638,28 @@ impl Run<'_> {
             } if self.branch => Some((call_id.clone(), *u)),
             _ => None,
         };
+        // Story 3.15 (D8): a success commit that wrote a delivery into
+        // another workflow is followed by its delivery, once.
+        let succeeded = match &cmd {
+            WriteCommand::FinishStep {
+                step_run_id,
+                status,
+                ..
+            }
+            | WriteCommand::SettleAndFinishStep {
+                step_run_id,
+                status,
+                ..
+            } if status == "succeeded" => Some(step_run_id.clone()),
+            WriteCommand::SettleAndFinishDocumentStep { step_run_id, .. } => {
+                Some(step_run_id.clone())
+            }
+            _ => None,
+        };
         let done = (self.exec)(actor, cmd);
+        if let (Ok(()), Some(step_run_id)) = (&done, succeeded) {
+            self.deliver_from(&step_run_id);
+        }
         if let (Err(_), Some((call_id, u))) = (&done, own) {
             let release = false;
             self.settle_dropped(std::iter::once(am_store::StopCall {
@@ -1497,6 +1669,36 @@ impl Run<'_> {
             }));
         }
         done
+    }
+
+    /// Story 3.15 (D8): the pending delivery into another workflow that the
+    /// attempt `step_run_id` wrote, delivered now as one queued run. A
+    /// failure leaves it pending, for `agentic resume` to deliver.
+    fn deliver_from(&self, step_run_id: &str) {
+        let pending = match self.read() {
+            Ok(reader) => reader
+                .deliveries_of_run(self.run_id)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|d| {
+                    d.from_step_run == step_run_id && d.to_step.is_none() && d.status == "pending"
+                }),
+            Err(_) => None,
+        };
+        if let Some(d) = pending
+            && let Err(e) = (self.exec)(
+                engine_actor(),
+                WriteCommand::DeliverHandOff {
+                    delivery_id: d.id.clone(),
+                    run_id: new_id(),
+                },
+            )
+        {
+            // Round 2, item 2: the store commits every refusal it knows of,
+            // so an error here is the store's own; said, never swallowed,
+            // and `agentic resume` delivers the delivery again.
+            tracing::warn!(run = %self.run_id, delivery = %d.id, "a hand-off was not delivered: {e}");
+        }
     }
 
     /// Drives the run from `progress` and says how it ended, or where it
@@ -1823,9 +2025,15 @@ impl Run<'_> {
         let after_fan_out = i
             .checked_sub(1)
             .is_some_and(|p| self.fan_out_of(&self.plan.steps[p].key).is_some());
+        // Story 3.15 (AD-41, D4): a step a hand-off delivers into reads the
+        // delivered payload instead of its previous step's output.
+        if self.hand_off_input(i, &mut inputs)? {
+            return Ok(inputs);
+        }
+        let handed = self.receives_hand_off(i)?;
         if let Some(prev) = i
             .checked_sub(1)
-            .filter(|_| !after_fan_out)
+            .filter(|_| !after_fan_out && !handed)
             .and_then(|p| self.previous_output(p, &latest, rows).transpose())
             .transpose()?
         {
@@ -1999,6 +2207,156 @@ impl Run<'_> {
     /// attempt when that succeeded; for an approved gate, the attempt its
     /// Review item carried (story 3.4, Decision 4). `None` when there is
     /// none.
+    /// Story 3.15: whether step `i` reads a hand-off: the target of a
+    /// declared into-step hand-off, or the first step of a run a hand-off
+    /// started.
+    fn receives_hand_off(&self, i: usize) -> Result<bool, StoreError> {
+        let key = &self.plan.steps[i].key;
+        if self
+            .plan
+            .hand_offs
+            .iter()
+            .any(|h| h.declared.to_step.as_deref() == Some(key.as_str()))
+        {
+            return Ok(true);
+        }
+        if i == 0 {
+            return Ok(self
+                .read()?
+                .run_origin(self.run_id)?
+                .is_some_and(|o| o.handoff_id.is_some()));
+        }
+        Ok(false)
+    }
+
+    /// Story 3.15 (AD-10, AD-27, AD-41, AD-43; owner Q1, Q2): the delivery
+    /// step `i` reads, as one `handoff` input labelled with the delivery's
+    /// own label: an `output` payload is a `TrustedInput` only from an
+    /// untainted producer (its committed taint, as the delivery holds it),
+    /// a document version is fenced text, and rows are a `handoff` edge and
+    /// one fenced `row` part each, read as the delivery pinned them.
+    /// `Ok(true)` when the attempt must not start (the delivery is missing
+    /// or cannot be read): `inputs.refused` says why.
+    fn hand_off_input(&self, i: usize, inputs: &mut Inputs) -> Result<bool, StoreError> {
+        let key = self.plan.steps[i].key.as_str();
+        let reader = self.read()?;
+        let from_step = self
+            .plan
+            .hand_offs
+            .iter()
+            .find(|h| h.declared.to_step.as_deref() == Some(key))
+            .map(|h| h.declared.from_step.clone());
+        let delivery = match from_step {
+            Some(from) => reader
+                .deliveries_of_run(self.run_id)?
+                .into_iter()
+                .rfind(|d| {
+                    d.from_step == from
+                        && d.to_step.as_deref() == Some(key)
+                        && matches!(d.status.as_str(), "pending" | "delivered")
+                }),
+            // Owner, 2026-12-02: the run's one hand-off carries the final
+            // successful attempt's payload: the delivery made into it last.
+            None if i == 0 => match reader.run_origin(self.run_id)?.and_then(|o| o.handoff_id) {
+                Some(_) => reader.delivery_into_run(self.run_id)?,
+                None => return Ok(false),
+            },
+            None => return Ok(false),
+        };
+        let Some(d) = delivery else {
+            // Review round 1, item 3: a hand-off refused at its sending
+            // commit fails the receiving step in words.
+            let refused = reader
+                .deliveries_of_run(self.run_id)?
+                .into_iter()
+                .any(|d| d.to_step.as_deref() == Some(key) && d.status == "refused");
+            inputs.refused = Some(if refused {
+                format!(
+                    "the hand-off into step `{key}` was refused when its sending step finished (its Failure item says why), so nothing was delivered"
+                )
+            } else {
+                format!(
+                    "it reads the hand-off delivered into step `{key}`, and the journal holds none"
+                )
+            });
+            return Ok(true);
+        };
+        let edge = |taint: Taint| StepInput {
+            kind: "handoff".into(),
+            from_step_run: None,
+            from_item: None,
+            from_row: None,
+            label: d.label.clone(),
+            taint,
+        };
+        match d.payload_kind.as_str() {
+            "output" => {
+                let producer = d.payload_step_run.clone().unwrap_or_default();
+                let text = reader
+                    .steps(&d.from_run)?
+                    .into_iter()
+                    .find(|r| r.id == producer)
+                    .and_then(|r| r.output)
+                    .unwrap_or_default();
+                let part = TrustedInput::from_step_output(d.label.clone(), text, d.taint);
+                inputs.add(edge(d.taint), part);
+            }
+            "document" => {
+                // AD-29 as amended (owner, 2026-12-02): only this hand-off
+                // input assembly reads a delivered version's text; it goes
+                // through unparsed into the fenced slot, tainting the
+                // reader, within the 1 MiB a version holds.
+                let version = d.payload_document_version.clone().unwrap_or_default();
+                let Some(text) = reader.delivered_document_text(&d.id)? else {
+                    inputs.refused = Some(format!(
+                        "it reads the document version {version} a hand-off carried, and the journal holds no text for it"
+                    ));
+                    return Ok(true);
+                };
+                let text = match delivered_text_within_limit(text, &version) {
+                    Ok(text) => text,
+                    Err(words) => {
+                        inputs.refused = Some(words);
+                        return Ok(true);
+                    }
+                };
+                inputs.add(
+                    edge(Taint::Tainted),
+                    Part::from(UntrustedData::text(d.label.clone(), text)),
+                );
+            }
+            _ => {
+                let table = d.payload_table.clone().unwrap_or_default();
+                let rows = reader.delivered_rows(&d.id)?;
+                // The edge's own part names the rows that follow, by their
+                // ids only; each row's text is its own `row` part (AD-43:
+                // never stored twice).
+                let reads = match row_inputs::read_delivered(&reader, &table, &rows)? {
+                    Ok(reads) => reads,
+                    Err(why) => {
+                        inputs.refused = Some(why);
+                        return Ok(true);
+                    }
+                };
+                let named: Vec<&str> = reads.iter().map(|r| r.input.label.as_str()).collect();
+                inputs.add(
+                    edge(Taint::Tainted),
+                    Part::from(UntrustedData::text(
+                        d.label.clone(),
+                        format!(
+                            "The rows of table {table} this hand-off carries, as they were when it was sent: {}",
+                            named.join(", ")
+                        ),
+                    )),
+                );
+                for read in reads {
+                    inputs.add(read.input, Part::from(read.part));
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn previous_output(
         &self,
         p: usize,
@@ -4781,6 +5139,18 @@ pub(crate) fn tool_calls_json(calls: &[ToolCall]) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// Owner answer A (2026-12-02): a delivered version's text over the
+    /// 1 MiB a version may hold is refused in words, never cut.
+    #[test]
+    fn a_delivered_text_over_one_mib_is_refused_in_words_never_cut() {
+        let limit = am_domain::documents::DOCUMENT_MAX_BYTES;
+        let fits = "a".repeat(limit);
+        assert_eq!(delivered_text_within_limit(fits.clone(), "v-1"), Ok(fits));
+        let over = "a".repeat(limit + 1);
+        let words = delivered_text_within_limit(over, "v-1").unwrap_err();
+        assert!(words.contains("1 MiB"), "{words}");
+    }
     use super::*;
 
     /// Story 3.7: a company in EUR with no price file (no rate, the
@@ -4802,6 +5172,8 @@ mod tests {
         let plan = RunPlan {
             windows: None,
             fan_outs: vec![],
+            hand_offs: vec![],
+            receiving: Default::default(),
             stopped_by: Actor::Human {
                 person: "owner".into(),
                 hat: "Owner".into(),
@@ -4853,6 +5225,8 @@ mod tests {
         RunPlan {
             windows: None,
             fan_outs: vec![],
+            hand_offs: vec![],
+            receiving: Default::default(),
             stopped_by: Actor::Human {
                 person: "owner".into(),
                 hat: "Owner".into(),
@@ -5022,6 +5396,7 @@ mod tests {
                 accounts_sha256: None,
                 destinations: Vec::new(),
                 branches: vec![],
+                hand_offs: vec![],
             },
         )
         .unwrap();

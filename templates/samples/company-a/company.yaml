@@ -18,6 +18,8 @@ teams:
   - id: owner
     name: Owner
     description: The Owner's own unit. It holds only the Owner's seat.
+    accepts:
+      - d2/f1
 hats:
   - id: ceo
     name: CEO

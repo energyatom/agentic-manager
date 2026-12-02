@@ -504,6 +504,17 @@ pub fn request_lines(request: &ChatRequest, blank_hand_ons: bool) -> Vec<String>
                     let text = if blank_hand_ons { "" } else { t.text() };
                     line(at, "trusted", Some(t.label()), text)
                 }
+                // Story 3.15: a produced input fenced because its producer
+                // was tainted, or a document hand-off (AD-10), is a hand-on
+                // too.
+                Part::Untrusted(d)
+                    if blank_hand_ons
+                        && ["step:", "branch:", "handoff:"]
+                            .iter()
+                            .any(|p| d.label().starts_with(p)) =>
+                {
+                    line(at, "untrusted", Some(d.label()), "")
+                }
                 Part::Untrusted(d) => line(at, "untrusted", Some(d.label()), &untrusted_text(d)),
                 Part::AssistantText(text) => line(at, "assistant", None, text),
                 Part::ToolCall(c) => line(at, "tool_call", Some(&c.name), &c.arguments_json),
@@ -1003,6 +1014,11 @@ pub fn structure_drift(real: &Workflow, copy: &Workflow, list: &List) -> Vec<Str
         if removed.contains("max_parallel") {
             expected.max_parallel = 4;
         }
+        // Story 3.15: `handoff` is a step field now, not a run-graph key; a
+        // removed one is absent from the copy.
+        if removed.contains("handoff") {
+            expected.handoff = None;
+        }
         step_fields(&mut problems, &expected, got);
     }
     problems
@@ -1027,6 +1043,7 @@ fn step_fields(problems: &mut Vec<String>, want: &Step, got: &Step) {
         seats,
         join,
         max_parallel,
+        handoff,
     } = want;
     let at = |field: &str| format!("step `{id}`, field `{field}`,");
     differ(problems, &at("seat"), seat, &got.seat);
@@ -1054,6 +1071,16 @@ fn step_fields(problems: &mut Vec<String>, want: &Step, got: &Step) {
         &at("max_parallel"),
         max_parallel,
         &got.max_parallel,
+    );
+    // Story 3.15: the hand-off, line aside (the copy is laid out alone).
+    let line_free = |h: &Option<am_config::HandOffDecl>| {
+        h.clone().map(|h| am_config::HandOffDecl { line: 0, ..h })
+    };
+    differ(
+        problems,
+        &at("handoff"),
+        &line_free(handoff),
+        &line_free(&got.handoff),
     );
 }
 
@@ -1193,10 +1220,30 @@ pub async fn put_back(g: &Golden, list: &List, entry: &Entry) -> Result<(), Stri
     let runs = runs_in(&cli, &root);
     let calls = router.served().len() + factory.egress.requests().len();
     let (for_key, wanted) = match entry {
+        // Story 3.15: `agentic run` honours `handoff`; one that carries a
+        // `review:` (3.16) is refused naming `review`.
+        Entry::Key(k) if k.key == "handoff" => (
+            keys.iter().any(|key| key == "handoff" || key == "review"),
+            " naming `review` (its hand-off's review gate)".to_string(),
+        ),
         Entry::Key(k) => (keys.contains(&k.key), format!(" naming `{}`", k.key)),
         Entry::Step(_) => (true, String::new()),
     };
     if ran.code == 1 && runs == 0 && calls == 0 && step.as_deref() == Some(entry.step()) && for_key
+    {
+        return Ok(());
+    }
+    // Story 3.15: a hand-off put back alone whose target is a step the
+    // copy still takes out is refused by the config check, at its step,
+    // before any run.
+    if let Entry::Key(k) = entry
+        && k.key == "handoff"
+        && ran.code == 1
+        && runs == 0
+        && calls == 0
+        && ran
+            .err
+            .contains(&format!("the hand-off of step '{}'", k.step))
     {
         return Ok(());
     }
@@ -1338,7 +1385,16 @@ pub fn planted_drift_cases(g: &Golden, list: &List, copy_text: &str, book: &Stor
             );
             expect(
                 structure_drift(&real, &copy, &short),
-                &[format!("step `{}`", k.step), "field `run_graph`".into()],
+                // Story 3.15: a hand-off is a step field of its own, not a
+                // run-graph key.
+                &[
+                    format!("step `{}`", k.step),
+                    if k.key == "handoff" {
+                        "field `handoff`".into()
+                    } else {
+                        "field `run_graph`".into()
+                    },
+                ],
                 "a key left out that the list does not name, as loaded",
             );
             // A listed key that the copy still holds.
@@ -1514,6 +1570,9 @@ pub fn tracks_product(list: &List, real: &Workflow, stopped: &Stopped) -> Vec<St
     for k in &list.removed_keys {
         match real.steps.iter().find(|s| s.id == k.step) {
             Some(s) if s.run_graph.contains(&k.key) => {}
+            // Story 3.15: a hand-off is honoured unless it carries a
+            // review gate (3.16), which is what keeps it out.
+            Some(s) if k.key == "handoff" && s.handoff.as_ref().is_some_and(|h| h.review) => {}
             Some(s) => problems.push(format!(
                 "the removed key `{}.{}` is not one of the step's run-graph keys {:?}: `agentic run` honours it, so the copy must keep it",
                 k.step, k.key, s.run_graph
@@ -1549,7 +1608,14 @@ pub fn tracks_product(list: &List, real: &Workflow, stopped: &Stopped) -> Vec<St
         .removed_keys
         .iter()
         .filter(|k| &k.step == step)
-        .map(|k| k.key.clone())
+        // Story 3.15: a removed hand-off is refused for its review gate.
+        .map(|k| {
+            if k.key == "handoff" {
+                "review".to_string()
+            } else {
+                k.key.clone()
+            }
+        })
         .collect();
     listed.sort();
     let mut named = stopped.keys.clone();

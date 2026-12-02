@@ -125,6 +125,18 @@ pub(crate) struct Refs {
     pub edges: Vec<Edge>,
     pub hosts: Vec<HostCheck>,
     pub step_writes: Vec<PendingWrites>,
+    /// Story 3.15: each hand-off's file, step, `to:` line and `handoff:`
+    /// line, for the checks across files.
+    pub hand_off_lines: Vec<HandOffLine>,
+}
+
+/// Story 3.15: where a step's hand-off is written.
+#[derive(Debug, Clone)]
+pub(crate) struct HandOffLine {
+    pub file: String,
+    pub step: String,
+    pub to_line: u32,
+    pub line: u32,
 }
 
 impl Refs {
@@ -134,6 +146,16 @@ impl Refs {
             line,
             kind,
             id: id.to_string(),
+        });
+    }
+
+    /// Story 3.15: where a step's hand-off is written.
+    pub fn hand_off_line(&mut self, rep: &Report, step: &str, to_line: u32, line: u32) {
+        self.hand_off_lines.push(HandOffLine {
+            file: rep.file.clone(),
+            step: step.to_string(),
+            to_line,
+            line,
         });
     }
 

@@ -207,6 +207,9 @@ pub fn plan(steps: Vec<StepPlan>) -> RunPlan {
         // Story 3.11 (D4): the person a stop of the run is recorded as.
         stopped_by: owner(),
         fan_outs: vec![],
+        // Story 3.15: no hand-off declared.
+        hand_offs: vec![],
+        receiving: Default::default(),
     }
 }
 

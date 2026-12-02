@@ -66,6 +66,7 @@ mod cron;
 pub mod entities;
 mod fields;
 mod finding;
+mod hand_offs;
 mod kinds;
 mod linediff;
 mod migrate;
@@ -729,6 +730,14 @@ impl Loader {
             }
         }
         refs::resolve(&self.refs, &known, &mut self.reports);
+        // Story 3.15 (AD-41, AD-44): every hand-off's checks across files.
+        hand_offs::check(
+            &self.refs.hand_off_lines,
+            self.company.as_ref(),
+            &self.seats,
+            &self.workflows,
+            &mut self.reports,
+        );
         migrate::word_blocked(&self.places.project, &mut self.reports, &self.files);
         let mut findings: Vec<Finding> = self
             .reports

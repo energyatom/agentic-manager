@@ -37,7 +37,9 @@
     },
     {
       "id": "owner",
-      "accepts": [],
+      "accepts": [
+        "d2/f1"
+      ],
       "seats": []
     }
   ],

@@ -534,6 +534,7 @@ async fn a_failed_step_with_the_run_unfinished_finishes_it_failed() {
             accounts_sha256: None,
             destinations: Vec::new(),
             branches: vec![],
+            hand_offs: vec![],
         },
     )
     .unwrap();

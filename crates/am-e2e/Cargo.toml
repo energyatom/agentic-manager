@@ -480,6 +480,47 @@ path = "tests/trust/taint_fanout.rs"
 name = "rule_15_inbox_fan_in"
 path = "tests/trust/rule_15_inbox_fan_in.rs"
 
+# Story 3.15: cross-department hand-offs (tests/engine/support/handoff.rs).
+[[test]]
+name = "handoff_cross_delivery"
+path = "tests/engine/handoff_cross_delivery.rs"
+
+[[test]]
+name = "handoff_cross_refusal"
+path = "tests/engine/handoff_cross_refusal.rs"
+
+[[test]]
+name = "handoff_cross_workflow"
+path = "tests/engine/handoff_cross_workflow.rs"
+
+[[test]]
+name = "handoff_cross_resume"
+path = "tests/engine/handoff_cross_resume.rs"
+
+[[test]]
+name = "handoff_cross_stop"
+path = "tests/engine/handoff_cross_stop.rs"
+
+[[test]]
+name = "handoff_cross_round1"
+path = "tests/engine/handoff_cross_round1.rs"
+
+[[test]]
+name = "handoff_cross_owner"
+path = "tests/engine/handoff_cross_owner.rs"
+
+[[test]]
+name = "taint_handoff_cross"
+path = "tests/trust/taint_handoff_cross.rs"
+
+[[test]]
+name = "taint_handoff_provenance"
+path = "tests/trust/taint_handoff_provenance.rs"
+
+[[test]]
+name = "handoff_access"
+path = "tests/trust/handoff_access.rs"
+
 [dev-dependencies]
 am-app.workspace = true
 # Story 3.2: the error envelope and the run and event DTOs (AD-14).

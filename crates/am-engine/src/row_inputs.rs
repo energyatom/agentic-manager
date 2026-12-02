@@ -165,9 +165,46 @@ fn printable_unescaped(text: &str) -> String {
     out
 }
 
+/// Story 3.15 (AD-10, AD-41, owner Q2): the rows a `rows` hand-off carries,
+/// each read as the after-image the delivery pinned at the sending commit
+/// (never as the row is now), through this module's one read site: a `row`
+/// edge and a fenced part each, as [`read_rows`] gives them. `Ok(Err)` in
+/// words naming store ids only when an image is gone.
+pub fn read_delivered(
+    reader: &Reader,
+    table_id: &str,
+    rows: &[am_store::DeliveredRow],
+) -> Result<Result<Vec<RowRead>, String>, StoreError> {
+    // Read through [`read_rows`], the one read site, with each row pinned
+    // to its delivered after-image as a resumed read pins it.
+    let mut named = Vec::with_capacity(rows.len());
+    let mut pinned = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Ok(row_id) = uuid::Uuid::parse_str(&row.row_id) else {
+            return Ok(Err(format!(
+                "it reads row {} of table `{table_id}` as a hand-off carried it, and that is not a row id",
+                row.row_id
+            )));
+        };
+        named.push(RowInput {
+            table_id: table_id.to_string(),
+            row_id,
+        });
+        pinned.push(StepInput {
+            kind: "row".into(),
+            from_step_run: None,
+            from_item: None,
+            from_row: Some(row.seq),
+            label: format!("row:{table_id}/{row_id}@"),
+            taint: am_domain::Taint::Tainted,
+        });
+    }
+    read_rows(reader, &named, Some(&pinned))
+}
+
 /// The read site's tests (story 3.22; AD-10 as amended and restated
 /// 2026-11-24, AD-43; plan matrix rows 38 and 47). Review triage round 2,
-/// T2: the module is `pub(crate)`, so they moved here from
+/// T2: they moved here from
 /// `tests/row_inputs.rs`. They name none of the store's other row readers,
 /// its row command or its row records (`cargo xtask check-deps` reads this
 /// file whole): the rows are made, and the store read back, by raw SQL on
@@ -175,6 +212,26 @@ fn printable_unescaped(text: &str) -> String {
 /// store in a temporary folder; no network, no model.
 #[cfg(test)]
 mod tests {
+
+    /// Story 3.15, review round 1, item 3: a delivered row whose image
+    /// cannot be read is words for the step, never a store error.
+    #[test]
+    fn a_delivered_row_that_cannot_be_read_is_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        drop(am_store::Store::open(&db).unwrap());
+        let reader = am_store::Reader::open(&db).unwrap();
+        let got = super::read_delivered(
+            &reader,
+            "entries",
+            &[am_store::DeliveredRow {
+                row_id: uuid::Uuid::now_v7().to_string(),
+                seq: 999,
+            }],
+        )
+        .expect("no store error");
+        assert!(got.is_err(), "words");
+    }
     use std::path::PathBuf;
 
     use am_domain::rows::RowInput;

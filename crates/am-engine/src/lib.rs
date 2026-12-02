@@ -23,6 +23,7 @@ pub mod count;
 pub mod document_writer;
 pub mod fanout;
 pub mod gate;
+pub mod handoff;
 pub mod journal;
 pub mod limits;
 mod parts;

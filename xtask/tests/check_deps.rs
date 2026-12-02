@@ -4083,3 +4083,52 @@ fn an_item_naming_a_check_after_a_nested_semicolon_or_a_fn_prefixed_name_is_a_fi
         stderr(&out)
     );
 }
+
+/// Story 3.15 (AD-29 as amended, owner 2026-12-02): the store's reader of a
+/// delivered version's Markdown, `delivered_document_text`, stands outside
+/// am-store only as one method call inside the engine driver's
+/// `fn hand_off_input`; a second caller anywhere fails the check.
+#[test]
+fn the_delivered_version_reader_has_one_caller_the_hand_off_input_assembly() {
+    let one = "fn hand_off_input(r: &am_store::Reader, d: &str) -> Option<String> {\n    r.delivered_document_text(d).unwrap()\n}\n";
+    let store = "impl Reader {\n    pub fn delivered_document_text(&self, d: &str) -> Result<Option<String>, ()> { Ok(None) }\n}\n";
+    let tmp = tempfile::tempdir().unwrap();
+    common::write(tmp.path(), "crates/am-store/src/handoff.rs", store);
+    common::write(tmp.path(), "crates/am-engine/src/run.rs", one);
+    let out = deps_at(tmp.path());
+    assert!(
+        out.status.success(),
+        "the one caller passes: {}",
+        stderr(&out)
+    );
+
+    for (what, file, source) in [
+        (
+            "a second call in the driver, outside the assembly",
+            "crates/am-engine/src/run.rs",
+            format!("{one}fn peek(r: &am_store::Reader, d: &str) -> bool {{\n    r.delivered_document_text(d).is_ok()\n}}\n"),
+        ),
+        (
+            "a caller in another engine file",
+            "crates/am-engine/src/prompt.rs",
+            "fn peek(r: &am_store::Reader, d: &str) -> bool {\n    r.delivered_document_text(d).is_ok()\n}\n".to_string(),
+        ),
+        (
+            "a caller in am-app",
+            "crates/am-app/src/run.rs",
+            "fn peek(r: &am_store::Reader, d: &str) -> bool {\n    r.delivered_document_text(d).is_ok()\n}\n".to_string(),
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        common::write(tmp.path(), "crates/am-store/src/handoff.rs", store);
+        common::write(tmp.path(), "crates/am-engine/src/run.rs", one);
+        common::write(tmp.path(), file, &source);
+        let out = deps_at(tmp.path());
+        assert!(!out.status.success(), "{what}: refused");
+        assert!(
+            stderr(&out).contains("delivered_document_text"),
+            "{what}: {}",
+            stderr(&out)
+        );
+    }
+}
