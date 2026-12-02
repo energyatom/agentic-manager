@@ -115,3 +115,43 @@ fn the_project_store_check_is_not_fooled_by_a_first_migration() {
         writer.join().unwrap();
     }
 }
+
+/// Deterministic form of the race: a reader holds a read transaction while
+/// the first migration starts, and lets go within the busy timeout. The
+/// migration waits for it instead of failing at once with "database is locked".
+#[test]
+fn a_first_migration_waits_for_a_reader_that_lets_go() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("state.db");
+    std::fs::File::create(&path).unwrap();
+    let reader = rusqlite::Connection::open(&path).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM sqlite_master;")
+        .unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        reader.execute_batch("COMMIT").unwrap();
+    });
+    let started = Instant::now();
+    am_store::Store::open(&path).expect("the first migration waits for the reader");
+    assert!(started.elapsed() < Duration::from_secs(4));
+    release.join().unwrap();
+}
+
+/// The same in WAL mode: another connection holds the write lock across the
+/// first migration's start and commits; the migration waits and then runs.
+#[test]
+fn a_first_migration_waits_for_a_writer_in_wal_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("state.db");
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.pragma_update(None, "journal_mode", "WAL").unwrap();
+    other.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        other.execute_batch("COMMIT").unwrap();
+        other
+    });
+    am_store::Store::open(&path).expect("the first migration waits for the writer");
+    drop(release.join().unwrap());
+}
