@@ -1,0 +1,5 @@
+# A hung test fails fast instead of running to the CI job's 45-minute timeout
+# (a user-store race test once did). Slowest test seen: 35 s under full
+# parallel load; 5 x 60 s leaves about 8x headroom for a slower runner.
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 5 }

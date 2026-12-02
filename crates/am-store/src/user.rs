@@ -273,6 +273,7 @@ impl UserStore {
         fsx::create_private_file_if_missing(&path)
             .map_err(|e| StoreError::io(format!("cannot create {}", path.display()), e))?;
         let mut conn = Connection::open(&path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
         check(&path, &conn)?;
         crate::configure(&conn)?;
         let mark = |tx: &Transaction| set_recovered(tx);

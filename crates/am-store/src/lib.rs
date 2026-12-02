@@ -1262,6 +1262,8 @@ pub struct Store {
 }
 
 fn configure(conn: &Connection) -> Result<(), StoreError> {
+    // First, so the journal-mode switch below waits for a reader too.
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -1295,6 +1297,7 @@ impl Store {
         fsx::create_private_file_if_missing(path)
             .map_err(|e| StoreError::io(format!("cannot create {}", path.display()), e))?;
         let mut conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         // Refuse another store's database, a newer one (or a foreign one)
         // before anything, even the journal mode, is written.
         refuse_other_store(path, migrations::application_id(&conn)?)?;
