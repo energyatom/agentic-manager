@@ -1,0 +1,11 @@
+schema_version: 2
+name: Forth
+team: left
+description: Hands its output to the right team's workflow.
+steps:
+  - id: go
+    seat: ping
+    instruction: Answer in one line.
+    handoff:
+      to: right/back
+      payload: output

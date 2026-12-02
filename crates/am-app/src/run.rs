@@ -374,7 +374,109 @@ pub(crate) fn no_outside_change_in(
 /// What a step declares that this version of `agentic run` cannot honour
 /// yet: its run-graph keys (AD-40..AD-42), by name.
 fn not_honoured(step: &am_config::Step) -> Vec<&str> {
-    step.run_graph.iter().map(String::as_str).collect()
+    let mut keys: Vec<&str> = step.run_graph.iter().map(String::as_str).collect();
+    // Story 3.15: a review gate on a hand-off is epic 3 story 16's.
+    if step.handoff.as_ref().is_some_and(|h| h.review) && !keys.contains(&"review") {
+        keys.push("review");
+    }
+    keys
+}
+
+/// Story 3.15 (AD-41; plan decisions 2 and 10): the hand-offs `wf` declares, from the
+/// pinned snapshot: config ids only, with the receiving teams (each seat's
+/// team of the target step, or the target workflow's team) that do not
+/// list `<sending-team>/<sending-workflow>` in `accepts:` (the engine
+/// refuses the run with any). A step that hands off into a gate is not
+/// honoured yet (3.13, 3.16).
+fn hand_offs_of(
+    snapshot: &ConfigSnapshot,
+    wf: &am_config::Workflow,
+    not_done: &str,
+) -> Result<Vec<am_engine::run::HandOffPlan>, String> {
+    let seat_team = |seat: &str| snapshot.seats().get(seat).map(|s| s.team.clone());
+    let accepted = |team: &str, entry: &str| {
+        snapshot
+            .company()
+            .teams
+            .iter()
+            .find(|t| t.id == team)
+            .is_some_and(|t| t.accepts.iter().any(|a| a == entry))
+    };
+    let entry = format!("{}/{}", wf.team, wf.id);
+    let mut out = Vec::new();
+    for (i, step) in wf.steps.iter().enumerate() {
+        let Some(h) = &step.handoff else {
+            continue;
+        };
+        let to_teams: Vec<String> = match &h.to_step {
+            Some(to) => {
+                let Some(target) = wf.steps.get(i + 1).filter(|t| &t.id == to) else {
+                    return Err(format!(
+                        "step `{}` of the workflow `{}` hands off to step `{to}`, which is not the step after it. {not_done}",
+                        step.id, wf.id
+                    ));
+                };
+                let person = !target.fan_out
+                    && target.seat.as_deref().is_some_and(|s| {
+                        snapshot
+                            .seats()
+                            .get(s)
+                            .is_some_and(|seat| seat.model.is_none())
+                    });
+                if target.gate.is_some() || person {
+                    return Err(format!(
+                        "step `{}` of the workflow `{}` hands off to `{to}`, a person's step, which this version of `agentic run` cannot honour yet. {not_done}",
+                        step.id, wf.id
+                    ));
+                }
+                let mut teams: Vec<String> = Vec::new();
+                for seat in target.seat.iter().chain(target.seats.iter()) {
+                    if let Some(t) = seat_team(seat)
+                        && !teams.contains(&t)
+                    {
+                        teams.push(t);
+                    }
+                }
+                teams
+            }
+            None => match snapshot.workflows().get(&h.to_workflow) {
+                Some(target) => vec![target.team.clone()],
+                None => vec![h.to_team.clone()],
+            },
+        };
+        let payload = match &h.payload {
+            am_config::PayloadDecl::Output => am_store::HandOffPayload::Output,
+            am_config::PayloadDecl::Document(id) => am_store::HandOffPayload::Document {
+                document_id: id.clone(),
+                // A document belongs to its declaring seats' team (3.21).
+                team: step
+                    .seat
+                    .as_deref()
+                    .and_then(seat_team)
+                    .unwrap_or_else(|| wf.team.clone()),
+            },
+            am_config::PayloadDecl::Rows(table) => am_store::HandOffPayload::Rows {
+                table_id: table.clone(),
+            },
+        };
+        let unaccepted: Vec<String> = to_teams
+            .iter()
+            .filter(|t| **t != wf.team && !accepted(t, &entry))
+            .cloned()
+            .collect();
+        out.push(am_engine::run::HandOffPlan {
+            declared: am_store::NewHandOff {
+                from_step: step.id.clone(),
+                from_team: wf.team.clone(),
+                to_teams,
+                to_workflow: h.to_workflow.clone(),
+                to_step: h.to_step.clone(),
+                payload,
+            },
+            unaccepted,
+        });
+    }
+    Ok(out)
 }
 
 /// The real clock: the engine reads it at each attempt's start, so a
@@ -536,6 +638,8 @@ pub(crate) async fn plan_of(
             ));
         }
     }
+    // Story 3.15: the declared hand-offs, before any provider is asked for.
+    let hand_offs = hand_offs_of(snapshot, wf, not_done)?;
     let mut steps = Vec::new();
     // Story 3.7: a seat whose calls cost money, for the rate's check.
     let mut cloud_seat = None;
@@ -825,6 +929,19 @@ pub(crate) async fn plan_of(
             // Story 3.11 (D4): a stop is the owner's.
             stopped_by: owner(),
             fan_outs,
+            hand_offs,
+            // Review round 1, item 2: what this workflow's team accepts, for
+            // the engine's check when a run a hand-off queued starts.
+            receiving: am_engine::run::Receiving {
+                team: wf.team.clone(),
+                accepts: snapshot
+                    .company()
+                    .teams
+                    .iter()
+                    .find(|t| t.id == wf.team)
+                    .map(|t| t.accepts.clone())
+                    .unwrap_or_default(),
+            },
         },
         notes,
     })
@@ -1079,11 +1196,120 @@ struct Started {
     /// stopped before it ended).
     behind_interrupted: bool,
     after: Vec<Result<RunOutcome, String>>,
+    /// Story 3.15 (D8): the runs its hand-offs started once it ended, each
+    /// with the run that sent it.
+    hand_offs: Vec<HandOffStarted>,
     /// Story 3.11 (D14): how the run was stopped, when it was.
     stopped: Option<am_engine::stop::StopBy>,
     /// Story 3.11 review R10: how a stop was asked for, if one was (for a
     /// queued run it started that was stopped).
     stopped_by: Option<am_engine::stop::StopBy>,
+}
+
+/// Story 3.15: a run a hand-off started, and the run that sent it.
+struct HandOffStarted {
+    from: String,
+    workflow: String,
+    outcome: Result<RunOutcome, String>,
+}
+
+/// Story 3.15 (D8; until epic 4 story 1's scheduler loop): once `senders`
+/// ended, every pending hand-off into another workflow is delivered (once)
+/// and each queued run a sender's hand-offs made starts, on a plan built
+/// from its own workflow's config as it is now (C3); the runs those start
+/// are senders in turn.
+#[allow(clippy::too_many_arguments)]
+async fn drive_hand_offs(
+    store: &am_store::Store,
+    places: &Places,
+    root: &Path,
+    project: &Path,
+    factory: &ProvidersFactory,
+    clock: &Arc<dyn Clock>,
+    limits: &Arc<ExecLimits>,
+    raw_stream: &Option<Arc<dyn am_domain::RawStreamSink>>,
+    senders: Vec<String>,
+    cancel: &CancellationToken,
+    out: &mut dyn Write,
+) -> Vec<HandOffStarted> {
+    let mut started = Vec::new();
+    let mut senders: std::collections::VecDeque<String> = senders.into();
+    while let Some(sender) = senders.pop_front() {
+        if cancel.is_cancelled() {
+            break;
+        }
+        if am_engine::handoff::deliver_pending(store).is_err() {
+            break;
+        }
+        let Ok(reader) = store.reader() else {
+            break;
+        };
+        let queued: Vec<RunRow> = reader
+            .runs()
+            .unwrap_or_default()
+            .into_iter()
+            .rev()
+            .filter(|r| r.status == QUEUED)
+            .filter(|r| {
+                reader
+                    .run_origin(&r.id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|o| o.parent_run.as_deref() == Some(sender.as_str()))
+            })
+            .collect();
+        drop(reader);
+        let mut workflows: Vec<String> = Vec::new();
+        for r in &queued {
+            if !workflows.contains(&r.workflow) {
+                workflows.push(r.workflow.clone());
+            }
+        }
+        // Review round 1, item 7: only a run whose `parent_run` is this
+        // sender starts (and is printed), and only when it is the oldest
+        // queued run of its workflow (AD-19's order); any other queued run
+        // waits for its own turn.
+        for workflow in workflows {
+            loop {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let next_is_child = store.reader().ok().and_then(|r| {
+                    let first = r.queued_runs(&workflow).ok()?.into_iter().next()?;
+                    let parent = r.run_origin(&first.id).ok()??.parent_run;
+                    Some(parent.as_deref() == Some(sender.as_str()))
+                });
+                if next_is_child != Some(true) {
+                    break;
+                }
+                let outcome = match next_queued(
+                    store, places, root, project, factory, clock, limits, raw_stream, &workflow,
+                    cancel, out,
+                )
+                .await
+                {
+                    Ok(Some(o)) => Ok(o),
+                    Ok(None) => break,
+                    Err(why) => Err(why),
+                };
+                let go_on = outcome.as_ref().is_ok_and(|o| ended(&o.status));
+                if let Ok(o) = &outcome
+                    && go_on
+                {
+                    senders.push_back(o.run_id.clone());
+                }
+                started.push(HandOffStarted {
+                    from: sender.clone(),
+                    workflow: workflow.clone(),
+                    outcome,
+                });
+                if !go_on {
+                    break;
+                }
+            }
+        }
+    }
+    started
 }
 
 /// What a queued run that could not start keeps.
@@ -1361,12 +1587,44 @@ async fn start(
     };
     let stopped = (outcome.status == CANCELLED)
         .then(|| watcher.asked().unwrap_or(am_engine::stop::StopBy::Token));
+    // Story 3.15 (D8): the runs its hand-offs (and those of the queued runs
+    // it started) made, once they ended; never after a stop.
+    let hand_offs = if ended(&outcome.status) && outcome.status != CANCELLED {
+        let mut senders = vec![outcome.run_id.clone()];
+        senders.extend(
+            after
+                .iter()
+                .filter_map(|a| a.as_ref().ok())
+                .filter(|o| ended(&o.status))
+                .map(|o| o.run_id.clone()),
+        );
+        am_engine::stop::asked_through(
+            watcher.ask(),
+            drive_hand_offs(
+                &opened.store,
+                &ctx.places,
+                &root,
+                project,
+                &ctx.providers,
+                &ctx.clock,
+                &ctx.limits,
+                &raw_stream,
+                senders,
+                &watcher.token(),
+                out,
+            ),
+        )
+        .await
+    } else {
+        Vec::new()
+    };
     Ok(Started {
         outcome,
         waits_on,
         behind,
         behind_interrupted,
         after,
+        hand_offs,
         stopped,
         stopped_by: watcher.asked(),
     })
@@ -1420,6 +1678,26 @@ fn report(done: Result<Started, Stop>, out: &mut dyn Write, err: &mut dyn Write)
                         if why.starts_with("interrupted: ") {
                             code = EXIT_ERRORS;
                         }
+                    }
+                }
+            }
+            // Story 3.15 (D8): each run a hand-off started, after the line
+            // naming it (ids and config ids only).
+            for h in started.hand_offs {
+                match h.outcome {
+                    Ok(outcome) => {
+                        let _ = writeln!(
+                            out,
+                            "agentic: hand-off run {} of workflow `{}` from run {}",
+                            outcome.run_id, h.workflow, h.from
+                        );
+                        if report_outcome(&outcome, None, out, err) != EXIT_OK {
+                            code = code.max(EXIT_ERRORS);
+                        }
+                    }
+                    Err(why) => {
+                        let _ = writeln!(err, "agentic: {why}");
+                        code = code.max(EXIT_ERRORS);
                     }
                 }
             }
@@ -1680,6 +1958,45 @@ fn ended(status: &str) -> bool {
     matches!(status, "succeeded" | "failed" | "cancelled")
 }
 
+/// Story 3.15 (owner Q6, 2026-12-02): after a stopped run, each run its
+/// hand-offs already started (it keeps its own course), from the journal's
+/// ids and the workflow's config id only.
+pub fn started_hand_off_lines(reader: &am_store::Reader, run_id: &str) -> Vec<String> {
+    match reader.started_hand_off_runs(run_id) {
+        Ok(started) => started
+            .into_iter()
+            .map(|r| {
+                format!(
+                    "agentic: run {run_id} had started hand-off run {} of workflow `{}`",
+                    r.id, r.workflow
+                )
+            })
+            .collect(),
+        Err(e) => vec![format!(
+            "agentic: run {run_id}: the runs its hand-offs started could not be read: {e}"
+        )],
+    }
+}
+
+/// [`started_hand_off_lines`] on `out`, through a read-only Reader of
+/// `state_db`; a reader that cannot open is said on `err` (review round 1,
+/// item 9).
+fn started_hand_offs(state_db: &Path, run_id: &str, out: &mut dyn Write, err: &mut dyn Write) {
+    match am_store::Reader::open(state_db) {
+        Ok(reader) => {
+            for line in started_hand_off_lines(&reader, run_id) {
+                let _ = writeln!(out, "{line}");
+            }
+        }
+        Err(e) => {
+            let _ = writeln!(
+                err,
+                "agentic: run {run_id}: the runs its hand-offs started could not be read: {e}"
+            );
+        }
+    }
+}
+
 fn run_line(run: &RunRow, behind: Option<&str>) -> String {
     let snapshot = match &run.config_hash {
         Some(hash) => hash.chars().take(12).collect::<String>(),
@@ -1750,6 +2067,8 @@ struct RunLines {
     interrupted: bool,
     /// Story 3.10, review round 1, C2: each attempt's overflow warning.
     overflows: std::collections::BTreeMap<String, String>,
+    /// Story 3.15 (D14): the run that sent it, for a run a hand-off started.
+    parent: Option<(String, String)>,
 }
 
 /// The runs of the project at `project`, newest first, each with its steps
@@ -1796,6 +2115,12 @@ fn read_runs(
         let calls = reader.calls_for_run(&run.id).map_err(|e| e.to_string())?;
         let resumes = reader.resumes(&run.id).map_err(|e| e.to_string())?;
         let interrupted = interrupted.contains(&run.id);
+        // Story 3.15 (D14): the run a hand-off run was sent by.
+        // Round 2, item 4: with the delivery it reads.
+        let parent = reader
+            .run_origin(&run.id)
+            .map_err(|e| e.to_string())?
+            .and_then(|o| Some((o.parent_run?, o.handoff_id.unwrap_or_default())));
         // Review round 1, C2: each attempt's overflow warning.
         let overflows = steps
             .iter()
@@ -1809,6 +2134,7 @@ fn read_runs(
             resumes,
             interrupted,
             overflows,
+            parent,
         });
     }
     let spend = reader.spend().map_err(|e| e.to_string())?;
@@ -1870,6 +2196,7 @@ fn status_redacted(
             resumes,
             interrupted,
             overflows,
+            parent,
         } = lines;
         // Story 3.8: the workflow's active run a queued one waits behind.
         let behind = (run.status == QUEUED)
@@ -1889,6 +2216,14 @@ fn status_redacted(
             run_line(run, behind),
             crate::spend::run_suffix(spend.iter().filter(|s| s.run_id == run.id))
         );
+        // Story 3.15 (D14): a run a hand-off started names the run that
+        // sent it (journal ids only).
+        if let Some((parent, delivery)) = parent {
+            let _ = writeln!(
+                out,
+                "  origin: hand-off from run {parent}, delivery {delivery}"
+            );
+        }
         for step in steps {
             let _ = writeln!(
                 out,
@@ -2211,6 +2546,7 @@ fn ask_the_holder(
                 .is_some_and(|r| r.status == CANCELLED)
             {
                 let _ = writeln!(out, "run {id} cancelled");
+                started_hand_offs(&layout.state_db(), id, out, err);
                 stopped = true;
             }
         }
@@ -2325,6 +2661,7 @@ fn stop_directly(
                 for item in closed.iter().filter(|i| i.closed.is_some()) {
                     let _ = writeln!(out, "item {} closed: run cancelled", item.id);
                 }
+                started_hand_offs(&opened.layout.state_db(), &run.id, out, err);
             }
             Err(e) => {
                 let _ = writeln!(err, "agentic: run {} was not cancelled: {e}", run.id);

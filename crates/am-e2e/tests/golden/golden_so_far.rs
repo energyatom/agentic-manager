@@ -197,7 +197,7 @@ async fn a_planted_script_change_fails_naming_the_step() {
         .filter(|l| !l.contains(": output "))
     {
         assert!(
-            line.contains(" trusted `"),
+            line.contains("trusted `"),
             "only the hand-on moves: {}",
             m.text
         );
@@ -267,7 +267,7 @@ async fn an_empty_hand_on_fails_naming_the_steps_that_receive_it() {
         .collect();
     assert_eq!(m.tags, receiving, "{}", m.text);
     for line in diff_lines(&m.text, '+') {
-        assert!(line.contains(" trusted `"), "{}", m.text);
+        assert!(line.contains("trusted `"), "{}", m.text);
         assert!(line.contains(" bytes 0 "), "{}", m.text);
     }
 }
@@ -357,6 +357,12 @@ fn the_copy_is_the_real_flow_minus_the_removed_list() {
         } else {
             copy_text
         };
+        // Story 3.15: a cut that keeps a hand-off into a step it takes out
+        // is no loadable copy (validate refuses it), so it plants nothing.
+        if !loads(&g, &copy_text) {
+            eprintln!("{shape}: skipped: the cut keeps a hand-off into a removed step");
+            continue;
+        }
         let planted = planted_drift_cases(&g, &list, &copy_text, &book);
         for why in &planted.skipped {
             eprintln!("{shape}: skipped: {why}");

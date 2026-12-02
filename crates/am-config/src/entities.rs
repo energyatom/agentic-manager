@@ -410,6 +410,36 @@ pub struct Step {
     /// Story 3.14 (AD-40): how many branches of a fan-out step run at once,
     /// 1 to 8; 4 when absent (and on a step that is not a fan-out).
     pub max_parallel: u32,
+    /// Story 3.15 (AD-41): `handoff: { to, payload, review? }`, the step's
+    /// cross-department hand-off, accepted by every receiving team in
+    /// `company.yaml`. Adding a target or an `accepts:` entry is
+    /// privilege-widening, applied unchecked until epic 4 story 17
+    /// classifies it (owner Q5, DR-258).
+    pub handoff: Option<HandOffDecl>,
+}
+
+/// Story 3.15 (AD-41): a step's hand-off. `to_step` names the next step of
+/// the same workflow (a delivery into a step), `None` the first step of
+/// another workflow (a delivery into a workflow). `review` is set when a
+/// `review:` sits inside it (epic 3 story 16's). `line` is the `handoff:`
+/// line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandOffDecl {
+    pub to_team: String,
+    pub to_workflow: String,
+    pub to_step: Option<String>,
+    pub payload: PayloadDecl,
+    pub review: bool,
+    pub line: usize,
+}
+
+/// What a hand-off carries (AD-41): the step's output, the document it
+/// writes (its version), or the rows of the table it writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PayloadDecl {
+    Output,
+    Document(String),
+    Rows(String),
 }
 
 /// How many branches of a fan-out step run at once when it names no

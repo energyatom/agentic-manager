@@ -56,6 +56,7 @@ fn tainted_first_step(dir: &std::path::Path, steps: &[&str]) -> (Store, String, 
             accounts_sha256: None,
             destinations: Vec::new(),
             branches: vec![],
+            hand_offs: vec![],
         },
     )
     .unwrap();

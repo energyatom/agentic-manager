@@ -89,6 +89,17 @@ fn values(s: &ConfigSnapshot) -> String {
     // canonical emit changes by design; the values it loads are compared.
     let mut prices = s.prices().clone();
     prices.sha256 = None;
+    // Story 3.15: a hand-off's `line` is where `handoff:` sits in its file,
+    // which a canonical emit moves by design; the values it loads are
+    // compared.
+    let mut workflows = s.workflows().clone();
+    for w in workflows.values_mut() {
+        for step in &mut w.steps {
+            if let Some(h) = &mut step.handoff {
+                h.line = 0;
+            }
+        }
+    }
     format!(
         "{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}",
         s.company(),
@@ -96,7 +107,7 @@ fn values(s: &ConfigSnapshot) -> String {
         s.capabilities(),
         s.tools(),
         s.seats(),
-        s.workflows(),
+        workflows,
         s.tables(),
         s.schemas(),
         s.dashboards(),

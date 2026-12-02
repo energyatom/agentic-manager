@@ -144,6 +144,7 @@ fn base(taint: Taint) -> Rig {
                 accounts_sha256: None,
                 destinations: Vec::new(),
                 branches: vec![],
+                hand_offs: vec![],
             },
         )
         .unwrap();
@@ -1124,6 +1125,7 @@ fn a_gate_note_input_needs_a_human_return() {
         accounts_sha256: None,
         destinations: Vec::new(),
         branches: vec![],
+        hand_offs: vec![],
     })
     .unwrap();
     let other_gate = r.reader().steps(&other).unwrap()[1].id.clone();

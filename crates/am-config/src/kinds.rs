@@ -9,6 +9,7 @@ use am_domain::capability::{
     self, AccountKind, BUILTIN_PROVIDER, Capability, FOLDER_WRITE_TOOL, LEGACY_FOLDER_ACCESS_KEY,
     SKILL_TOOL, capability_of_tool,
 };
+use am_domain::config_names::is_config_id;
 use am_domain::tool_manifest::{ActionClass, builtin_tool, builtin_tool_ids};
 use am_domain::workspace::Access;
 
@@ -2238,7 +2239,12 @@ pub(crate) fn declared_crawl_on(root: &Node) -> bool {
 /// (3.15, 3.16, 4.15 and 12.23). `Step::run_graph` names the ones a step
 /// declares. Story 3.14 checks and runs `seats`, `join` and `max_parallel`
 /// ([`FAN_OUT_KEYS`]), as 3.3 did for `loop_back`.
-const RUN_GRAPH_KEYS: &[&str] = &["over_folder", "routes", "files", "handoff", "review"];
+const RUN_GRAPH_KEYS: &[&str] = &["over_folder", "routes", "files", "review"];
+
+/// Story 3.15 (AD-41): a step's cross-department hand-off, `handoff: { to,
+/// payload, review? }`; `agentic run` honours it (a `review:` inside it is
+/// 3.16's, refused by the runner until then).
+const HAND_OFF_KEY: &str = "handoff";
 
 /// Story 3.14 (AD-40): a fan-out step's `seats` and `max_parallel`, and a
 /// fan-in's `join`.
@@ -2487,6 +2493,183 @@ fn fan_out_checks(rep: &mut Report, steps: &[FanOutPlace]) {
             }
         }
     }
+}
+
+/// Story 3.15: what a step's hand-off is checked against within its step.
+struct HandOffPlace<'a> {
+    fan_out: bool,
+    gate: bool,
+    loop_back: bool,
+    document: Option<&'a str>,
+    table: Option<&'a str>,
+}
+
+/// A value for a message: printable, never a raw control character (C2).
+fn shown(v: &str) -> String {
+    v.escape_debug().to_string()
+}
+
+/// Story 3.15 (AD-41; V1, V2's form, V5, V7): `handoff: { to, payload,
+/// review? }`. `to` is `<team>/<workflow>` or `<team>/<workflow>/<step>`,
+/// config ids; `payload` is `output`, `document:<the step's document>` or
+/// `rows:<the step's table>`; not on a fan-out step, a gate or a step that
+/// loops back. The declaration when its shape is sound; its `to:` and
+/// `payload:` lines go to `refs` for the checks across files.
+fn step_hand_off(
+    rep: &mut Report,
+    refs: &mut Refs,
+    s: &Fields,
+    step: &str,
+    place: HandOffPlace,
+) -> Option<HandOffDecl> {
+    let line = line_of_key(s, HAND_OFF_KEY)?;
+    let node = s.get(HAND_OFF_KEY)?;
+    for (yes, what, fix) in [
+        (
+            place.fan_out,
+            "a fan-out step sends no hand-off; its fan-in (the step after it) sends one",
+            "move `handoff:` to the fan-in step after it",
+        ),
+        (
+            place.gate,
+            "a gate makes no model call and has no output of its own to hand off",
+            "move `handoff:` to the step before the gate, or remove it",
+        ),
+        (
+            place.loop_back,
+            "a step that loops back hands its work back inside the workflow, not to another department",
+            "remove `loop_back:` or `handoff:` from the step",
+        ),
+    ] {
+        if yes {
+            rep.error(
+                line,
+                format!("step '{step}' declares `handoff`; {what}"),
+                fix,
+            );
+            return None;
+        }
+    }
+    let h = fields(rep, node, "handoff")?;
+    h.allow(rep, &["to", "payload", "review"]);
+    let review = h.get("review").is_some();
+    let to = match h.text(rep, "to") {
+        Some(t) => Some(t),
+        None => {
+            rep.error(
+                line,
+                format!("the hand-off of step '{step}' has no `to:`"),
+                "add `to: <team-id>/<workflow-id>` (another workflow) or `to: <team-id>/<workflow-id>/<step-id>` (the next step)",
+            );
+            None
+        }
+    };
+    let payload = match h.text(rep, "payload") {
+        Some(t) => Some(t),
+        None => {
+            rep.error(
+                line,
+                format!("the hand-off of step '{step}' has no `payload:`"),
+                "add `payload: output`, `payload: document:<the step's document>` or `payload: rows:<the step's table>`",
+            );
+            None
+        }
+    };
+    let to_parts = to.as_ref().and_then(|t| {
+        let parts: Vec<&str> = t.value.split('/').collect();
+        if (2..=3).contains(&parts.len()) && parts.iter().all(|p| is_config_id(p)) {
+            Some((
+                parts[0].to_string(),
+                parts[1].to_string(),
+                parts.get(2).map(|p| p.to_string()),
+            ))
+        } else {
+            rep.error(
+                t.line,
+                format!(
+                    "the hand-off `to` '{}' of step '{step}' is not <team-id>/<workflow-id> or <team-id>/<workflow-id>/<step-id>",
+                    shown(&t.value)
+                ),
+                "name the receiving team and workflow by their ids (lowercase words joined by hyphens), and the next step's id to hand off into a step of this workflow",
+            );
+            None
+        }
+    });
+    let payload_decl = payload.as_ref().and_then(|p| {
+        let v = p.value.as_str();
+        let bad = |rep: &mut Report, why: String, fix: String| {
+            rep.error(p.line, why, fix);
+            None
+        };
+        if v == "output" {
+            return Some(PayloadDecl::Output);
+        }
+        if let Some(id) = v.strip_prefix("document:") {
+            return match place.document {
+                Some(own) if own == id && is_config_id(id) => {
+                    Some(PayloadDecl::Document(id.to_string()))
+                }
+                Some(own) => bad(
+                    rep,
+                    format!(
+                        "the hand-off payload '{}' of step '{step}' is not the document the step writes ('{own}')",
+                        shown(v)
+                    ),
+                    format!("write `payload: document:{own}`, or `payload: output`"),
+                ),
+                None => bad(
+                    rep,
+                    format!(
+                        "the hand-off payload '{}' of step '{step}' names a document, and the step writes none",
+                        shown(v)
+                    ),
+                    "declare `document:` on the step, or write `payload: output`".to_string(),
+                ),
+            };
+        }
+        if let Some(id) = v.strip_prefix("rows:") {
+            return match place.table {
+                Some(own) if own == id && is_config_id(id) => {
+                    Some(PayloadDecl::Rows(id.to_string()))
+                }
+                Some(own) => bad(
+                    rep,
+                    format!(
+                        "the hand-off payload '{}' of step '{step}' is not the table the step writes ('{own}')",
+                        shown(v)
+                    ),
+                    format!("write `payload: rows:{own}`, or `payload: output`"),
+                ),
+                None => bad(
+                    rep,
+                    format!(
+                        "the hand-off payload '{}' of step '{step}' names rows of a table, and the step writes none",
+                        shown(v)
+                    ),
+                    "declare `table:` on the step, or write `payload: output`".to_string(),
+                ),
+            };
+        }
+        bad(
+            rep,
+            format!(
+                "the hand-off payload '{}' of step '{step}' is not output, document:<id> or rows:<table-id>",
+                shown(v)
+            ),
+            "write `payload: output`, `payload: document:<the step's document>` or `payload: rows:<the step's table>`".to_string(),
+        )
+    });
+    let (to_team, to_workflow, to_step) = to_parts?;
+    let payload = payload_decl?;
+    refs.hand_off_line(rep, step, to.map_or(line, |t| t.line), line);
+    Some(HandOffDecl {
+        to_team,
+        to_workflow,
+        to_step,
+        payload,
+        review,
+        line: line as usize,
+    })
 }
 
 /// What the checks across a workflow's steps need of one step (story 3.3).
@@ -2789,6 +2972,7 @@ pub(crate) fn workflow(
         allowed.extend_from_slice(STEP_LOOP_KEYS);
         allowed.extend_from_slice(RUN_GRAPH_KEYS);
         allowed.extend_from_slice(FAN_OUT_KEYS);
+        allowed.push(HAND_OFF_KEY);
         s.allow(rep, &allowed);
         // The run-graph keys the step declares (a key with no value counts:
         // it is written down), names only.
@@ -2903,6 +3087,22 @@ pub(crate) fn workflow(
         if let Some(d) = &document {
             document_checks(rep, &s, d, gate.is_some() || !s.absent("gate"), fan_out);
         }
+        // Story 3.15 (AD-41): the hand-off's own shape, here; its target,
+        // its receiving teams' `accepts` and the cycle check once every
+        // file is read.
+        let handoff = step_hand_off(
+            rep,
+            refs,
+            &s,
+            &step_name,
+            HandOffPlace {
+                fan_out,
+                gate: gate.is_some() || !s.absent("gate"),
+                loop_back: !s.absent("loop_back"),
+                document: document.as_ref().map(|d| d.value.as_str()),
+                table: table.as_ref().map(|t| t.value.as_str()),
+            },
+        );
         hand_offs.push(StepHandOff {
             id: id.as_ref().map(|t| t.value.clone()),
             loop_back_to: to,
@@ -2947,6 +3147,7 @@ pub(crate) fn workflow(
                 seats: fan_out_seats,
                 join,
                 max_parallel,
+                handoff,
             });
         }
     }

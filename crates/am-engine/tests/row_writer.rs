@@ -66,6 +66,7 @@ fn rig() -> Rig {
             accounts_sha256: None,
             destinations: Vec::new(),
             branches: vec![],
+            hand_offs: vec![],
         },
     )
     .unwrap();

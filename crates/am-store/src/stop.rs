@@ -246,6 +246,9 @@ pub(crate) fn stop_run(
             "was": was,
         })),
     ));
+    // Story 3.15 (DR-246; owner Q6): its pending deliveries and the queued
+    // runs its hand-offs made end with it; a started one keeps going.
+    entries.extend(crate::handoff::stop(tx, run_id, now)?);
     Ok(Stopped::Done(entries))
 }
 

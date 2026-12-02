@@ -421,6 +421,29 @@ impl Reader {
             .optional()?
             .flatten())
     }
+
+    /// Story 3.15 (AD-29 as amended, owner 2026-12-02): the Markdown of the
+    /// document version the delivery `delivery_id` carries, by the same
+    /// join as [`Reader::document_version_text`]; `None` for a delivery
+    /// that carries no version. Its one shipped caller outside am-store is
+    /// the engine's hand-off input assembly (`cargo xtask check-deps`).
+    pub fn delivered_document_text(&self, delivery_id: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT CASE WHEN v.source_call_seq IS NULL THEN s.output ELSE w.markdown END
+                 FROM handoff_deliveries d
+                 JOIN document_versions v ON v.id = d.payload_document_version
+                 JOIN step_runs s ON s.id = v.step_run_id
+                 LEFT JOIN document_writes w
+                   ON w.step_run_id = v.step_run_id AND w.call_seq = v.source_call_seq
+                 WHERE d.id = ?1",
+                params![delivery_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
 }
 
 /// The data-free receipt of one `write_document` record (story 3.20): ids

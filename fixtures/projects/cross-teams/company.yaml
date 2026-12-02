@@ -1,0 +1,16 @@
+schema_version: 2
+name: Cross teams
+description: A synthetic project whose workflows hand work from one team to another (epic 3 story 15).
+timezone: UTC
+currency: EUR
+teams:
+  - id: left
+    name: Left team
+    description: Sends its work to the right team.
+  - id: right
+    name: Right team
+    description: Takes what the left team's workflows hand over.
+    accepts:
+      - left/outbound
+      - left/held
+      - left/listed

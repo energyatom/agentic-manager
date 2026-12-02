@@ -342,6 +342,7 @@ impl Rig {
                     branch_key: seat.to_string(),
                 })
                 .collect(),
+            hand_offs: vec![],
         })?;
         Ok(run)
     }
@@ -899,7 +900,8 @@ fn migration_0020_keeps_every_step_run_and_re_creates_every_trigger_but_the_list
 /// S22: the schema is version 20.
 #[test]
 fn schema_is_version_20() {
-    assert_eq!(SCHEMA_VERSION, 20);
+    // Story 3.15 adds 0021 (hand-off deliveries).
+    assert_eq!(SCHEMA_VERSION, 21);
     assert_eq!(
         QuestionChoice::ContinueWithFinished.as_str(),
         "continue_with_finished"

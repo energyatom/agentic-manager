@@ -102,6 +102,7 @@ mod config_history;
 mod documents;
 mod fanout;
 mod fsx;
+mod handoff;
 mod ledger;
 pub mod legacy;
 mod migrations;
@@ -122,6 +123,7 @@ pub use documents::{
 };
 pub use fanout::{BranchCancel, JoinEnd, NewBranch, OnBranchFailure};
 pub use fsx::stream_copy;
+pub use handoff::{DeliveredRow, DeliveryRow, HandOffPayload, NewHandOff, RunOrigin};
 pub use migrations::{AppliedMigration, OpenReport, PRE_MIGRATION_KEPT, SCHEMA_VERSION};
 pub use overflow::{CallWindow, NewOverflow, OverflowRow};
 use project::ProjectLock;
@@ -332,6 +334,10 @@ pub enum WriteCommand {
         accounts_sha256: Option<String>,
         destinations: Vec<RunDestination>,
         branches: Vec<NewBranch>,
+        /// Story 3.15 (AD-41, D6): the hand-offs the run declares, pinned
+        /// with it (config ids only); the store writes each delivery itself
+        /// on the success commit of the declaring step.
+        hand_offs: Vec<NewHandOff>,
     },
     /// A `queued` step is `running`; stamps its `started_at` (kept if
     /// already set). Any other state is refused in words (AD-8); an unknown
@@ -658,6 +664,8 @@ pub enum WriteCommand {
         config_hash: Option<String>,
         accounts_sha256: Option<String>,
         destinations: Vec<RunDestination>,
+        /// Story 3.15: as for [`WriteCommand::CreateRun`].
+        hand_offs: Vec<NewHandOff>,
     },
     /// Story 3.14: [`WriteCommand::StartQueuedRun`] for a workflow with a
     /// fan-out step: its branches are queued as
@@ -669,6 +677,49 @@ pub enum WriteCommand {
         config_hash: Option<String>,
         accounts_sha256: Option<String>,
         destinations: Vec<RunDestination>,
+        /// Story 3.15: as for [`WriteCommand::CreateRun`].
+        hand_offs: Vec<NewHandOff>,
+    },
+    /// Story 3.15 (AD-41, D8, D11): a pending delivery into another
+    /// workflow becomes one queued run `run_id` (`origin = handoff`, its
+    /// `parent_run` and `handoff_id`), once: a delivered one changes
+    /// nothing. Refused: a step delivery, a delivery cancelled or refused, a
+    /// sending run that was stopped (DR-246). A workflow already in the
+    /// sending run's chain is not started: the delivery is `refused` with a
+    /// Failure item on the sending attempt. Only `System(engine)` sends it.
+    /// Audited `handoff.started` (or `handoff.refused`).
+    DeliverHandOff {
+        delivery_id: String,
+        run_id: String,
+    },
+    /// Story 3.15 (D10): a run refused before it was created because a
+    /// hand-off it declares is not accepted by `teams`: the audit entry
+    /// alone (`handoff.refused`, ids only). Only `System(engine)` sends it.
+    RefuseHandOff {
+        workflow: String,
+        from_step: String,
+        teams: Vec<String>,
+    },
+    /// Story 3.15 (D10): a delivered hand-off whose queued run the
+    /// receiving config no longer accepts: the run `cancelled` with no step
+    /// run, the delivery `refused`, one Failure item `item_id` on the run.
+    /// Only `System(engine)` sends it. Audited `handoff.refused`.
+    RefuseDelivery {
+        delivery_id: String,
+        item_id: String,
+    },
+    /// Story 3.15, review round 1 (item 2): a queued run whose own hand-off
+    /// from `from_step` is no longer accepted by `teams` when it is to
+    /// start: its `steps` (and `branches`) are queued, none starts, one
+    /// Failure item `item_id` on the declaring step, the run `cancelled`.
+    /// Only `System(engine)` sends it. Audited `handoff.refused`.
+    RefuseQueuedRun {
+        run_id: String,
+        item_id: String,
+        from_step: String,
+        teams: Vec<String>,
+        steps: Vec<String>,
+        branches: Vec<NewBranch>,
     },
     /// Story 3.14 (AD-8, AD-40; D3): before the first branch of a fan-out
     /// starts, its fan-in (the step right after it) moves `queued →
@@ -911,6 +962,9 @@ impl WriteCommand {
             | WriteCommand::LeftWords { .. }
             | WriteCommand::StartQueuedRun { .. }
             | WriteCommand::StartQueuedBranchedRun { .. }
+            | WriteCommand::DeliverHandOff { .. }
+            | WriteCommand::RefuseDelivery { .. }
+            | WriteCommand::RefuseQueuedRun { .. }
             | WriteCommand::BeginFanOut { .. }
             | WriteCommand::MeetJoin { .. }
             | WriteCommand::EndJoin { .. }
@@ -969,6 +1023,25 @@ impl WriteCommand {
                 step_run_id.clone(),
                 Some(json!({"output_sha256": output_sha256(output), "status": status})),
             ),
+            WriteCommand::RefuseHandOff {
+                workflow,
+                from_step,
+                teams,
+            } => {
+                let ids = std::iter::once(workflow.as_str())
+                    .chain(std::iter::once(from_step.as_str()))
+                    .chain(teams.iter().map(String::as_str));
+                for id in ids {
+                    if !am_domain::config_names::is_config_id(id) {
+                        return None;
+                    }
+                }
+                (
+                    "handoff.refused".into(),
+                    workflow.clone(),
+                    Some(json!({"from_step": from_step, "reason": "not_accepted", "teams": teams})),
+                )
+            }
             WriteCommand::FinishRun { run_id, status } => (
                 "run.finished".into(),
                 run_id.clone(),
@@ -1690,6 +1763,7 @@ pub(crate) fn execute(
             accounts_sha256,
             destinations,
             branches,
+            hand_offs,
         } => {
             // Story 3.8, review R1 (AD-19): one active run per workflow.
             tries::no_active_run(tx, workflow)?;
@@ -1704,6 +1778,7 @@ pub(crate) fn execute(
                 )?;
             }
             fanout::insert_steps(tx, run_id, steps, branches, &now)?;
+            handoff::pin(tx, run_id, steps, branches, hand_offs)?;
         }
         WriteCommand::StartStep { step_run_id } => {
             // A known step starts as a clean attempt with no inputs; an
@@ -2164,6 +2239,7 @@ pub(crate) fn execute(
             config_hash,
             accounts_sha256,
             destinations,
+            hand_offs,
         } => {
             built = Some(vec![tries::start_queued(
                 tx,
@@ -2175,6 +2251,7 @@ pub(crate) fn execute(
                 destinations,
                 &now,
             )?]);
+            handoff::pin(tx, run_id, steps, &[], hand_offs)?;
         }
         WriteCommand::StartQueuedBranchedRun {
             run_id,
@@ -2183,6 +2260,7 @@ pub(crate) fn execute(
             config_hash,
             accounts_sha256,
             destinations,
+            hand_offs,
         } => {
             built = Some(vec![tries::start_queued(
                 tx,
@@ -2194,6 +2272,63 @@ pub(crate) fn execute(
                 destinations,
                 &now,
             )?]);
+            handoff::pin(tx, run_id, steps, branches, hand_offs)?;
+        }
+        WriteCommand::DeliverHandOff {
+            delivery_id,
+            run_id,
+        } => match handoff::deliver(tx, actor, delivery_id, run_id, &now)? {
+            Some(entries) => built = Some(entries),
+            None => {
+                no_change = true;
+                built = Some(vec![(
+                    "handoff.unchanged".into(),
+                    delivery_id.clone(),
+                    Some(json!({"status": "delivered"})),
+                )]);
+            }
+        },
+        WriteCommand::RefuseHandOff { .. } => {
+            fanout::engine_only(actor, "records a refused hand-off")?;
+            if cmd.audit_entry().is_none() {
+                return Err(StoreError::Invalid(
+                    "refused: a refused hand-off is recorded with config ids only; nothing was written".into(),
+                ));
+            }
+        }
+        WriteCommand::RefuseDelivery {
+            delivery_id,
+            item_id,
+        } => {
+            built = Some(handoff::refuse_delivery(
+                tx,
+                actor,
+                delivery_id,
+                item_id,
+                &now,
+            )?);
+        }
+        WriteCommand::RefuseQueuedRun {
+            run_id,
+            item_id,
+            from_step,
+            teams,
+            steps,
+            branches,
+        } => {
+            built = Some(handoff::refuse_queued_run(
+                tx,
+                actor,
+                &handoff::RefuseQueued {
+                    run_id,
+                    item_id,
+                    from_step,
+                    teams,
+                    steps,
+                    branches,
+                },
+                &now,
+            )?);
         }
         WriteCommand::BeginFanOut {
             fan_in_step_run_id,
@@ -2378,11 +2513,22 @@ pub(crate) fn execute(
             config_entry = Some(config_history::drop_intent(tx, intent_id)?);
         }
     }
-    let entries = match (config_entry, built) {
+    let mut entries = match (config_entry, built) {
         (Some(entry), _) => vec![entry],
         (None, Some(entries)) => entries,
         (None, None) => cmd.audit_entry().into_iter().collect(),
     };
+    // Story 3.15 (AD-41, D6): the success commit of an attempt of a step
+    // that declares a hand-off writes its delivery, here, in the same
+    // transaction, whichever command succeeded it.
+    match cmd {
+        WriteCommand::FinishStep { step_run_id, .. }
+        | WriteCommand::SettleAndFinishStep { step_run_id, .. }
+        | WriteCommand::SettleAndFinishDocumentStep { step_run_id, .. } => {
+            entries.extend(handoff::on_success(tx, step_run_id, &now)?);
+        }
+        _ => {}
+    }
     if entries.is_empty() {
         return Err(StoreError::Invalid("the command has no audit entry".into()));
     }
@@ -2558,7 +2704,7 @@ fn raise_taint(
 
 /// The kinds of input stories 3.3, 3.4 and 3.22 journal (AD-43; story 3.17
 /// adds the rest).
-const INPUT_KINDS: [&str; 7] = [
+const INPUT_KINDS: [&str; 8] = [
     "step_output",
     "loop_back",
     "untrusted",
@@ -2566,6 +2712,7 @@ const INPUT_KINDS: [&str; 7] = [
     "row",
     "branch_output",
     "branch_missing",
+    "handoff",
 ];
 
 /// Journals `inputs` of the attempt `step` and returns the attempt's taint
@@ -2591,8 +2738,43 @@ fn journal_inputs(
         // Story 3.22 (AD-43): only a `row` input names an after-image, and
         // it is checked on its own (AD-10: the row's mark is a floor, and
         // reading any row taints the reader).
+        // Story 3.15 (AD-10, AD-41, AD-43): a `handoff` input names, by its
+        // label, the delivery into this step (or the one that made this
+        // run); it carries at least the delivery's taint, and a document or
+        // rows payload is fenced data, so tainted (owner Q1). It taints its
+        // reader with it; a step delivery is `delivered` when first read.
+        if input.kind == "handoff" {
+            if input.from_step_run.is_some()
+                || input.from_item.is_some()
+                || input.from_row.is_some()
+            {
+                return Err(StoreError::Invalid(format!(
+                    "refused: the `handoff` input `{}` names its delivery by its label only, with no producer, item or row; nothing was changed",
+                    input.label
+                )));
+            }
+            let Some((delivery, floor, kind)) =
+                handoff::input_delivery(tx, &step.run_id, &step.step_key, &input.label)?
+            else {
+                return Err(StoreError::Invalid(format!(
+                    "refused: the `handoff` input `{}` names no delivery into this step; nothing was changed",
+                    input.label
+                )));
+            };
+            let mut input_taint = input.taint.raise(floor);
+            if kind != "output" {
+                input_taint = input_taint.raise(Taint::Tainted);
+            }
+            attempt = attempt.raise(input_taint);
+            tx.execute(
+                "INSERT INTO step_inputs (step_run_id, kind, from_delivery, label, taint, created_at) VALUES (?1, 'handoff', ?2, ?3, ?4, ?5)",
+                params![step.id, delivery, input.label, flag(input_taint), now],
+            )?;
+            handoff::mark_read(tx, &delivery, now)?;
+            continue;
+        }
         if input.kind == "row" {
-            let floor = row_input(tx, input)?;
+            let floor = row_input(tx, step, input)?;
             let input_taint = input.taint.raise(floor);
             attempt = attempt.raise(input_taint).raise(Taint::Tainted);
             tx.execute(
@@ -2673,7 +2855,11 @@ fn journal_inputs(
 /// the step was sent is what its journal names): an older one is
 /// [`StoreError::RowRefused`], so the engine reads the row again. Returns
 /// the after-image's taint: the floor of the input's.
-fn row_input(tx: &rusqlite::Transaction, input: &StepInput) -> Result<Taint, StoreError> {
+fn row_input(
+    tx: &rusqlite::Transaction,
+    step: &StepState,
+    input: &StepInput,
+) -> Result<Taint, StoreError> {
     let refuse = |why: String| {
         Err(StoreError::Invalid(format!(
             "refused: the `row` input `{}` {why}; a row input names the after-image of a row the step read (AD-43); nothing was changed",
@@ -2697,7 +2883,11 @@ fn row_input(tx: &rusqlite::Transaction, input: &StepInput) -> Result<Taint, Sto
             "names after-image {seq}, which is labelled `{label}`"
         ));
     }
-    if let Some(moved) = rows::image_moved(tx, seq)? {
+    if let Some(moved) = rows::image_moved(tx, seq)?
+        // Story 3.15 (owner Q2): a row a hand-off carries is read as it was
+        // at the sending commit.
+        && !handoff::carries_row(tx, &step.run_id, &step.step_key, seq)?
+    {
         return Err(StoreError::RowRefused(format!(
             "refused: the row input `{}` names after-image {seq}, and {moved}; a row input names the row's current after-image (AD-8, AD-43); nothing was changed",
             input.label
@@ -4473,6 +4663,106 @@ impl Reader {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Story 3.15 (D14): how the run came to be; `None` for no such run.
+    pub fn run_origin(&self, run_id: &str) -> Result<Option<RunOrigin>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                // Round 2, item 4: the delivery the run reads (the one
+                // delivered into it last), else the one that made it.
+                "SELECT origin, parent_run, COALESCE((SELECT d.id FROM handoff_deliveries d WHERE d.to_run = runs.id AND d.to_step IS NULL AND d.status = 'delivered' ORDER BY d.created_at DESC, d.rowid DESC LIMIT 1), handoff_id) FROM runs WHERE id = ?1",
+                params![run_id],
+                |r| {
+                    Ok(RunOrigin {
+                        origin: r.get(0)?,
+                        parent_run: r.get(1)?,
+                        handoff_id: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Story 3.15: the deliveries the run sent, in the order they were
+    /// written.
+    pub fn deliveries_of_run(&self, run_id: &str) -> Result<Vec<DeliveryRow>, StoreError> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {} FROM handoff_deliveries WHERE from_run = ?1 ORDER BY created_at, rowid",
+            handoff::DELIVERY_COLUMNS
+        ))?;
+        let rows = st.query_map(params![run_id], handoff::delivery_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Story 3.15: one delivery by id.
+    pub fn delivery(&self, id: &str) -> Result<Option<DeliveryRow>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {} FROM handoff_deliveries WHERE id = ?1",
+                    handoff::DELIVERY_COLUMNS
+                ),
+                params![id],
+                handoff::delivery_row,
+            )
+            .optional()?)
+    }
+
+    /// Story 3.15 (owner, 2026-12-02: one receiving run per sending step,
+    /// carrying the final successful attempt's version): the delivery a
+    /// run made by a hand-off reads, the one delivered into it last.
+    pub fn delivery_into_run(&self, run_id: &str) -> Result<Option<DeliveryRow>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {} FROM handoff_deliveries WHERE to_run = ?1 AND to_step IS NULL AND status = 'delivered' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    handoff::DELIVERY_COLUMNS
+                ),
+                params![run_id],
+                handoff::delivery_row,
+            )
+            .optional()?)
+    }
+
+    /// Story 3.15 (owner Q2): the rows a `rows` delivery carries, each at
+    /// its after-image at the sending commit, in the order written.
+    pub fn delivered_rows(&self, delivery_id: &str) -> Result<Vec<DeliveredRow>, StoreError> {
+        let mut st = self.conn.prepare(
+            "SELECT row_id, seq FROM handoff_rows WHERE delivery_id = ?1 ORDER BY rowid",
+        )?;
+        let rows = st.query_map(params![delivery_id], |r| {
+            Ok(DeliveredRow {
+                row_id: r.get(0)?,
+                seq: r.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Story 3.15 (D8): every pending delivery into another workflow, of
+    /// every run, in the order written (resume delivers each).
+    pub fn pending_hand_offs(&self) -> Result<Vec<DeliveryRow>, StoreError> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {} FROM handoff_deliveries WHERE status = 'pending' AND to_step IS NULL ORDER BY created_at, rowid",
+            handoff::DELIVERY_COLUMNS
+        ))?;
+        let rows = st.query_map([], handoff::delivery_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Story 3.15 (Q6): the runs `run_id`'s hand-offs made that already
+    /// started (their steps were queued when they started; a queued run
+    /// cancelled before it started is not one), oldest first.
+    pub fn started_hand_off_runs(&self, run_id: &str) -> Result<Vec<RunRow>, StoreError> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {RUN_COLUMNS} FROM runs WHERE parent_run = ?1 AND status IS NOT 'queued' AND EXISTS (SELECT 1 FROM step_runs s WHERE s.run_id = runs.id) ORDER BY created_at, rowid"
+        ))?;
+        let rows = st.query_map(params![run_id], run_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn run(&self, run_id: &str) -> Result<Option<RunRow>, StoreError> {
         Ok(self
             .conn
@@ -4904,6 +5194,7 @@ mod tests {
                 accounts_sha256: None,
                 destinations: Vec::new(),
                 branches: vec![],
+                hand_offs: vec![],
             },
         )
         .unwrap();
@@ -4985,6 +5276,7 @@ mod tests {
                     accounts_sha256: None,
                     destinations: Vec::new(),
                     branches: vec![],
+                    hand_offs: vec![],
                 },
             );
             assert!(matches!(refused, Err(StoreError::Invalid(_))), "{bad:?}");
@@ -5008,6 +5300,7 @@ mod tests {
                 accounts_sha256: None,
                 destinations: Vec::new(),
                 branches: vec![],
+                hand_offs: vec![],
             },
         )
         .unwrap();
@@ -5064,6 +5357,7 @@ mod tests {
                 accounts_sha256: None,
                 destinations: Vec::new(),
                 branches: vec![],
+                hand_offs: vec![],
             },
         )
         .unwrap();
@@ -5150,6 +5444,7 @@ mod tests {
                 accounts_sha256: None,
                 destinations: Vec::new(),
                 branches: vec![],
+                hand_offs: vec![],
             },
         )
         .unwrap();
@@ -5248,6 +5543,7 @@ mod tests {
                 accounts_sha256: None,
                 destinations: Vec::new(),
                 branches: vec![],
+                hand_offs: vec![],
             },
         )
         .unwrap();

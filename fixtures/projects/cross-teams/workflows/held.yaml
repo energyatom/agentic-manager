@@ -1,0 +1,15 @@
+schema_version: 2
+name: Held
+team: left
+description: The left team makes a piece of work and hands its output to the right team's workflow; then a person approves it.
+steps:
+  - id: make
+    seat: maker
+    instruction: Make the piece of work in a few lines.
+    handoff:
+      to: right/inbound
+      payload: output
+  - id: approve
+    seat: owner
+    instruction: Approve or return the piece of work.
+    gate: review

@@ -1,0 +1,12 @@
+schema_version: 2
+name: Listed
+team: left
+description: The left team lists items with table_write and hands the rows it wrote to the right team's workflow.
+steps:
+  - id: list
+    seat: maker
+    instruction: Record each item you are given with table_write, then say what you recorded.
+    table: items
+    handoff:
+      to: right/inbound
+      payload: rows:items

@@ -107,6 +107,7 @@ impl Rig {
             accounts_sha256: None,
             destinations: Vec::new(),
             branches: vec![],
+            hand_offs: vec![],
         })
         .unwrap();
         let step = self.reader().steps(&run).unwrap().remove(0).id;
@@ -457,6 +458,7 @@ fn queued_is_accepted_only_from_queue_run() {
             config_hash: Some(HASH.into()),
             accounts_sha256: None,
             destinations: Vec::new(),
+            hand_offs: vec![],
         })
     };
     // Review round 2, R1: a queued run starts only once the workflow's
@@ -516,6 +518,7 @@ fn a_queued_run_is_cancelled_only_while_queued() {
             config_hash: Some(HASH.into()),
             accounts_sha256: None,
             destinations: Vec::new(),
+            hand_offs: vec![],
         })
         .is_err(),
         "a cancelled run never starts"
@@ -564,6 +567,7 @@ fn the_writer_refuses_a_second_active_run_of_a_workflow() {
         accounts_sha256: None,
         destinations: Vec::new(),
         branches: vec![],
+        hand_offs: vec![],
     });
 
     assert!(
@@ -588,6 +592,7 @@ fn the_writer_starts_no_queued_run_beside_an_active_one() {
         config_hash: Some(HASH.into()),
         accounts_sha256: None,
         destinations: Vec::new(),
+        hand_offs: vec![],
     });
 
     assert!(

@@ -98,6 +98,9 @@ async fn session(
     let root = project
         .canonicalize()
         .unwrap_or_else(|_| project.to_path_buf());
+    // Story 3.15 (D8): a hand-off a dead process committed but did not
+    // deliver is delivered now, once (its run is queued below).
+    am_engine::handoff::deliver_pending(&opened.store).map_err(|e| e.to_string())?;
     let reader = opened.store.reader().map_err(|e| e.to_string())?;
     let interrupted = reader.interrupted_runs().map_err(|e| e.to_string())?;
     let queued: BTreeSet<String> = reader
@@ -134,6 +137,20 @@ async fn session(
                 let _ = writeln!(err, "agentic: run {}: {words}", run.id);
                 code = EXIT_ERRORS;
             }
+        }
+    }
+    // Story 3.15 (D8): the hand-offs the resumed runs committed, delivered
+    // and queued, start with the rest.
+    if !watcher.token().is_cancelled() {
+        am_engine::handoff::deliver_pending(&opened.store).map_err(|e| e.to_string())?;
+        if let Ok(reader) = opened.store.reader()
+            && let Ok(runs) = reader.runs()
+        {
+            workflows.extend(
+                runs.into_iter()
+                    .filter(|r| r.status == "queued")
+                    .map(|r| r.workflow),
+            );
         }
     }
     // DR-238: the runs the dead process would have started.

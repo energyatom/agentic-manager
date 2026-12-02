@@ -76,6 +76,7 @@ impl Rig {
             accounts_sha256: None,
             destinations: Vec::new(),
             branches: vec![],
+            hand_offs: vec![],
         })
         .unwrap();
         let step = self.reader().steps(&id).unwrap().remove(0).id;

@@ -527,6 +527,8 @@ pub fn plan_of(workflow: &str, steps: Vec<StepPlan>, limits: Arc<ExecLimits>) ->
         windows: None,
         stopped_by: owner(),
         fan_outs: vec![],
+        hand_offs: vec![],
+        receiving: Default::default(),
         workflow: workflow.into(),
         config_hash: HASH.into(),
         steps,

@@ -1,0 +1,11 @@
+schema_version: 2
+name: Items
+team: left
+description: One row per item the left team lists.
+key: ref
+columns:
+  - id: ref
+    type: text
+    required: true
+  - id: title
+    type: text

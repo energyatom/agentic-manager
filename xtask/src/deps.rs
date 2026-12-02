@@ -202,6 +202,14 @@ const DOCUMENT_CONSTRUCTOR: &str = "document_written";
 const MARKDOWN_READER: &str = "document_version_text";
 const MARKDOWN_READER_SITE: &str = "crates/am-app/src/gate.rs";
 
+/// Story 3.15 (AD-29 as amended, owner 2026-12-02: "only the hand-off input
+/// assembly may read a delivered version's text, enforced by check-deps"):
+/// the store's reader of a delivered document version's Markdown, and its
+/// one shipped caller outside am-store: one method call inside the engine
+/// driver's hand-off input assembly.
+const DELIVERED_READER: &str = "delivered_document_text";
+const DELIVERED_READER_FN: &str = "hand_off_input";
+
 /// The store's row command (story 3.6, the store slice; AD-21).
 const ROW_COMMAND: &str = "apply_row_write";
 
@@ -1004,6 +1012,27 @@ fn document_findings(name: &str, code: &str) -> Vec<String> {
                     "{name}:{line}: names {MARKDOWN_READER}, the store's reader of a document version's Markdown; it stands in shipped code only in {ROW_HOME} and in am-app's gate module, where a person reads a Draft with `agentic gate` (AD-29: the engine never reads a write's Markdown)"
                 ));
             }
+        }
+    }
+    // Story 3.15 (AD-29 as amended): the delivered version's reader stands
+    // outside am-store only as one method call in the driver's hand-off
+    // input assembly.
+    if !name.starts_with(ROW_HOME) {
+        let calls = token_offsets(code, DELIVERED_READER);
+        let the_one = name == ROW_DRIVER
+            && calls.len() == 1
+            && before(code, calls[0]) == Before::Dot
+            && fn_body(code, DELIVERED_READER_FN)
+                .is_some_and(|(from, to)| (from..to).contains(&calls[0]));
+        let lines: BTreeSet<usize> = calls
+            .into_iter()
+            .filter(|_| !the_one)
+            .map(|at| line_at(code, at))
+            .collect();
+        for line in lines {
+            findings.push(format!(
+                "{name}:{line}: names {DELIVERED_READER}, the store's reader of a delivered document version's Markdown; it stands in shipped code only in {ROW_HOME} and as one method call in am-engine's fn {DELIVERED_READER_FN}, the hand-off input assembly (AD-29 as amended, story 3.15: the text goes through unparsed, fenced and tainting)"
+            ));
         }
     }
     // The engine result's constructor: by path only in ToolGate.

@@ -1,0 +1,14 @@
+schema_version: 2
+name: Cross teams cycle
+description: A synthetic project whose two workflows hand work to each other, a cycle validate refuses (epic 3 story 15).
+timezone: UTC
+currency: EUR
+teams:
+  - id: left
+    name: Left team
+    accepts:
+      - right/back
+  - id: right
+    name: Right team
+    accepts:
+      - left/forth
