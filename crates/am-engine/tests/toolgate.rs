@@ -337,6 +337,7 @@ async fn duplicate_manifest_ids_are_refused() {
         accounts_sha256: None,
         destinations: Vec::new(),
         limits: am_engine::limits::ExecLimits::new(),
+        reviews: vec![],
     };
     let owner = Actor::Human {
         person: "owner".into(),

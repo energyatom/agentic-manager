@@ -383,6 +383,24 @@ pub struct RunPlan {
     /// accepts, from the pinned snapshot, checked when a run a hand-off
     /// queued is to start. Empty accepts nothing from another team.
     pub receiving: Receiving,
+    /// Story 3.16 (AD-42): the review of each reviewed hand-off, by its
+    /// sending step. The store pins the reviewer with the run (AD-16).
+    pub reviews: Vec<ReviewPlan>,
+}
+
+/// Story 3.16 (AD-42, D3 to D7): a hand-off's review. `reviewer` is the AI
+/// reviewer seat's plan (key `<step>.review`, its own instruction slots, the
+/// fixed review instruction am-app authors as its `instruction`, and as its
+/// output schema's repair the repair instruction, else the review
+/// instruction again; no grant is offered); `None` for a person.
+#[derive(Clone)]
+pub struct ReviewPlan {
+    pub from_step: String,
+    pub seat: String,
+    pub person: bool,
+    pub max_returns: u32,
+    pub timeout: Option<Duration>,
+    pub reviewer: Option<StepPlan>,
 }
 
 /// Story 3.15 (AD-41): the receiving side of a plan: its workflow's team
@@ -626,7 +644,7 @@ fn failure_of(
 }
 
 /// A duration in its shortest whole unit: `2h`, `10m`, `30s`.
-fn duration_words(d: Duration) -> String {
+pub(crate) fn duration_words(d: Duration) -> String {
     let s = d.as_secs();
     if s > 0 && s.is_multiple_of(3600) {
         format!("{}h", s / 3600)
@@ -1375,6 +1393,10 @@ pub fn ready_to_go_on(reader: &Reader, run_id: &str) -> Result<Option<String>, R
             }
         }
     }
+    // Story 3.16: or a person's decision on a held hand-off's Review item.
+    if decided.is_none() {
+        decided = crate::review::unapplied_item(reader, run_id)?;
+    }
     if let Some(call) = reader.calls_for_run(run_id)?.iter().find(|c| !c.settled) {
         return Err(resume(format!(
             "the model call {} of run {run_id} never settled",
@@ -1602,6 +1624,18 @@ pub(crate) struct Inputs {
 }
 
 impl Inputs {
+    fn empty() -> Inputs {
+        Inputs {
+            rows: Vec::new(),
+            trusted: Vec::new(),
+            fenced: Vec::new(),
+            taint: Taint::Clean,
+            previous: None,
+            refused: None,
+            missing: Vec::new(),
+        }
+    }
+
     /// An input to journal with the attempt's start, and its part.
     fn add(&mut self, row: StepInput, part: Part) {
         self.place(row.taint, part);
@@ -1674,7 +1708,7 @@ impl Run<'_> {
     /// Story 3.15 (D8): the pending delivery into another workflow that the
     /// attempt `step_run_id` wrote, delivered now as one queued run. A
     /// failure leaves it pending, for `agentic resume` to deliver.
-    fn deliver_from(&self, step_run_id: &str) {
+    pub(crate) fn deliver_from(&self, step_run_id: &str) {
         let pending = match self.read() {
             Ok(reader) => reader
                 .deliveries_of_run(self.run_id)
@@ -1841,6 +1875,7 @@ impl Run<'_> {
             let rows = self.steps()?;
             let latest = latest(&rows);
             let mut next = None;
+            let mut reviewing = false;
             for (i, step) in self.plan.steps.iter().enumerate() {
                 // Story 3.14 (AD-40): a fan-out step's branches and its join,
                 // from the journal.
@@ -1865,7 +1900,15 @@ impl Run<'_> {
                     )));
                 };
                 match StepStatus::parse(&row.status) {
-                    Some(StepStatus::Succeeded) => continue,
+                    // Story 3.16 (AD-42, plan decision 2): a producer whose reviewed
+                    // hand-off is held waits for its review (a document
+                    // producer stays `succeeded`, its delivery held).
+                    Some(StepStatus::Succeeded) if self.held(row)?.is_none() => continue,
+                    Some(StepStatus::Succeeded | StepStatus::WaitingReview) => {
+                        next = Some((i, Some((*row).clone())));
+                        reviewing = true;
+                        break;
+                    }
                     Some(StepStatus::Queued) => {
                         next = Some((i, Some((*row).clone())));
                         break;
@@ -1910,6 +1953,7 @@ impl Run<'_> {
                 return Ok(Ended::Succeeded);
             };
             let ran = match row {
+                Some(row) if reviewing => self.drive_review(i, &row, progress).await?,
                 None => {
                     let fan = self.fan_out_of(&self.plan.steps[i].key).ok_or_else(|| {
                         StoreError::Invalid(format!(
@@ -1995,15 +2039,7 @@ impl Run<'_> {
         row: &StepRow,
         rows: &[StepRow],
     ) -> Result<Inputs, StoreError> {
-        let mut inputs = Inputs {
-            rows: Vec::new(),
-            trusted: Vec::new(),
-            fenced: Vec::new(),
-            taint: Taint::Clean,
-            previous: None,
-            refused: None,
-            missing: Vec::new(),
-        };
+        let mut inputs = Inputs::empty();
         let latest = latest(rows);
         // Story 3.14 (D17, AD-27, AD-43): a fan-in receives each finished
         // branch's output as its own input, labelled `branch:<seat>` in the
@@ -2027,8 +2063,10 @@ impl Run<'_> {
             .is_some_and(|p| self.fan_out_of(&self.plan.steps[p].key).is_some());
         // Story 3.15 (AD-41, D4): a step a hand-off delivers into reads the
         // delivered payload instead of its previous step's output.
-        if self.hand_off_input(i, &mut inputs)? {
-            return Ok(inputs);
+        match self.delivery_into(i, &mut inputs)? {
+            Some(d) if self.hand_off_input(&d, &mut inputs)? => return Ok(inputs),
+            None if inputs.refused.is_some() => return Ok(inputs),
+            _ => {}
         }
         let handed = self.receives_hand_off(i)?;
         if let Some(prev) = i
@@ -2098,6 +2136,38 @@ impl Run<'_> {
                     inputs.refused = Some(why);
                     return Ok(inputs);
                 }
+            }
+        }
+        // Story 3.16 (D8, AD-10 (a)): a returned producer's new attempt reads
+        // its reviewer's note from the return verdict its input names, with
+        // at least the reviewer's committed taint (a tainted reviewer's note
+        // is fenced and taints the reader).
+        let notes: Vec<&StepInput> = journaled
+            .iter()
+            .filter(|input| input.kind == "review_note")
+            .collect();
+        if !notes.is_empty() {
+            let verdicts = self.read()?.verdicts_of_run(self.run_id)?;
+            for input in notes {
+                let found = verdicts.iter().find(|v| {
+                    v.verdict == "return"
+                        && rows.iter().any(|r| {
+                            r.id == v.producer_step_run_id
+                                && input.label
+                                    == format!("review-note:{}@{}", r.step_key, r.attempt)
+                        })
+                });
+                let Some(v) = found else {
+                    inputs.refused = Some(format!(
+                        "its review note `{}` names no return verdict of this run",
+                        input.label
+                    ));
+                    return Ok(inputs);
+                };
+                let taint = input.taint.raise(v.taint);
+                let note = v.note.clone().unwrap_or_default();
+                let part = TrustedInput::from_step_output(input.label.clone(), note, taint);
+                inputs.place(taint, part);
             }
         }
         // Story 3.22 (AD-10, AD-43): the rows the plan names, read now from
@@ -2229,15 +2299,13 @@ impl Run<'_> {
         Ok(false)
     }
 
-    /// Story 3.15 (AD-10, AD-27, AD-41, AD-43; owner Q1, Q2): the delivery
-    /// step `i` reads, as one `handoff` input labelled with the delivery's
-    /// own label: an `output` payload is a `TrustedInput` only from an
-    /// untainted producer (its committed taint, as the delivery holds it),
-    /// a document version is fenced text, and rows are a `handoff` edge and
-    /// one fenced `row` part each, read as the delivery pinned them.
-    /// `Ok(true)` when the attempt must not start (the delivery is missing
-    /// or cannot be read): `inputs.refused` says why.
-    fn hand_off_input(&self, i: usize, inputs: &mut Inputs) -> Result<bool, StoreError> {
+    /// Story 3.15: the delivery step `i` reads: `None` when it reads none,
+    /// or (`inputs.refused` set) when it is missing.
+    fn delivery_into(
+        &self,
+        i: usize,
+        inputs: &mut Inputs,
+    ) -> Result<Option<am_store::DeliveryRow>, StoreError> {
         let key = self.plan.steps[i].key.as_str();
         let reader = self.read()?;
         let from_step = self
@@ -2254,14 +2322,15 @@ impl Run<'_> {
                     d.from_step == from
                         && d.to_step.as_deref() == Some(key)
                         && matches!(d.status.as_str(), "pending" | "delivered")
+                        && d.review.as_deref() != Some("held")
                 }),
             // Owner, 2026-12-02: the run's one hand-off carries the final
             // successful attempt's payload: the delivery made into it last.
             None if i == 0 => match reader.run_origin(self.run_id)?.and_then(|o| o.handoff_id) {
                 Some(_) => reader.delivery_into_run(self.run_id)?,
-                None => return Ok(false),
+                None => return Ok(None),
             },
-            None => return Ok(false),
+            None => return Ok(None),
         };
         let Some(d) = delivery else {
             // Review round 1, item 3: a hand-off refused at its sending
@@ -2279,8 +2348,63 @@ impl Run<'_> {
                     "it reads the hand-off delivered into step `{key}`, and the journal holds none"
                 )
             });
-            return Ok(true);
+            return Ok(None);
         };
+        Ok(Some(d))
+    }
+
+    /// Story 3.16 (D5, owner Q5): the payload of the held delivery `d` an AI
+    /// reviewer reads, through the one hand-off input assembly: its
+    /// `handoff` input and its one part (a rows payload's edge part and its
+    /// rows, fenced as one part under the delivery's label). `Err` in words
+    /// when it cannot be read.
+    pub(crate) fn review_payload(
+        &self,
+        d: &am_store::DeliveryRow,
+    ) -> Result<Result<(StepInput, Part), String>, StoreError> {
+        let mut inputs = Inputs::empty();
+        if self.hand_off_input(d, &mut inputs)? {
+            return Ok(Err(inputs.refused.unwrap_or_default()));
+        }
+        if inputs.fenced.len() > 1 {
+            let mut text = Vec::new();
+            for part in &inputs.fenced {
+                // Review round 2, item 5c: a part that is not text is
+                // refused (the gate fails, code `payload`), never dropped.
+                let Part::Untrusted(u) = part else {
+                    return Ok(Err(format!("the hand-off {} is not text", d.label)));
+                };
+                let am_domain::UntrustedContent::Text(t) = u.content() else {
+                    return Ok(Err(format!("the hand-off {} is not text", d.label)));
+                };
+                text.push(format!("{}:\n{t}", u.label()));
+            }
+            inputs.fenced = vec![Part::from(UntrustedData::text(
+                d.label.clone(),
+                text.join("\n\n"),
+            ))];
+        }
+        let part = inputs.trusted.into_iter().chain(inputs.fenced).next();
+        match (inputs.rows.into_iter().next(), part) {
+            (Some(row), Some(part)) => Ok(Ok((row, part))),
+            _ => Ok(Err(format!("the hand-off {} carries nothing", d.label))),
+        }
+    }
+
+    /// Story 3.15 (AD-10, AD-27, AD-41, AD-43; owner Q1, Q2): the delivery
+    /// `d` read as one `handoff` input labelled with its own label: an
+    /// `output` payload is a `TrustedInput` only from an untainted producer
+    /// (its committed taint, as the delivery holds it), a document version
+    /// is fenced text, and rows are a `handoff` edge and one fenced `row`
+    /// part each, read as the delivery pinned them. `Ok(true)` when it
+    /// cannot be read: `inputs.refused` says why. Story 3.16: also the AI
+    /// reviewer's one read of a held delivery ([`Run::review_payload`]).
+    fn hand_off_input(
+        &self,
+        d: &am_store::DeliveryRow,
+        inputs: &mut Inputs,
+    ) -> Result<bool, StoreError> {
+        let reader = self.read()?;
         let edge = |taint: Taint| StepInput {
             kind: "handoff".into(),
             from_step_run: None,
@@ -2985,7 +3109,7 @@ impl Run<'_> {
     /// Story 3.8: how many turns the attempt `step_run_id` has made (its
     /// calls' distinct `turn`s; a call from before 0015 is a turn of its
     /// own), so retries and switches never use up `limits.iterations`.
-    fn turns_of(&self, step_run_id: &str) -> Result<u32, StoreError> {
+    pub(crate) fn turns_of(&self, step_run_id: &str) -> Result<u32, StoreError> {
         let calls = self.read()?.calls_for_step(step_run_id)?;
         let turns: BTreeSet<(bool, i64)> = calls
             .iter()
@@ -3453,7 +3577,7 @@ impl Run<'_> {
     /// retries or switches. When no link is left the step fails with one
     /// Failure item in the engine's words (DR-110, DR-131).
     #[allow(clippy::too_many_arguments)]
-    async fn try_chain(
+    pub(crate) async fn try_chain(
         &self,
         step: &StepPlan,
         row: &StepRow,
@@ -3758,7 +3882,11 @@ impl Run<'_> {
                         },
                     )
                 }
-                Call::Done(Ok(out)) if out.stop == StopReason::Refusal => {
+                // Story 3.16 (C4): a reviewer's refusal is a reply its
+                // verdict grammar reads as unclear, never a switch.
+                Call::Done(Ok(out))
+                    if out.stop == StopReason::Refusal && !crate::review::is_review(row) =>
+                {
                     pass.record(Answer::Answered);
                     (
                         out.usage,
@@ -4300,6 +4428,12 @@ impl Run<'_> {
         progress: &mut Progress,
     ) -> Result<StepEnd, StoreError> {
         progress.reason = Some(format!("step `{}` failed: {why}", step.key));
+        // Story 3.16 (owner Q1 (a)): a review's failure fails its gate.
+        if crate::review::is_review(row) {
+            let settle = call.map(|(call_id, usage)| CallSettlement { call_id, usage });
+            let failed = crate::review::model_failed();
+            return self.review_failed(row, settle, &why, failed, progress);
+        }
         let finish = match call {
             Some((call_id, usage)) => WriteCommand::SettleAndFinishStep {
                 call_id,
@@ -4342,6 +4476,15 @@ impl Run<'_> {
         progress: &mut Progress,
     ) -> Result<StepEnd, StoreError> {
         progress.reason = Some(format!("step `{}` failed: {}", step.key, cap.reason()));
+        // Story 3.16 (owner Q1 (a)): a review at a cap fails its gate; at
+        // its wall clock, it timed out.
+        if crate::review::is_review(row) {
+            let outcome = match cap {
+                Cap::WallClock(_) => am_store::ReviewOutcome::TimedOut,
+                _ => crate::review::model_failed(),
+            };
+            return self.review_failed(row, settle, &cap.reason(), outcome, progress);
+        }
         // Story 3.14 (D6): a branch at a maximum fails as a branch, with no
         // item of its own; its join raises the one Failure item.
         if self.branch {
@@ -4410,13 +4553,21 @@ impl Run<'_> {
             return self.stop(None, progress);
         }
         // Story 3.14: a branch never waits for a person (its join would wait
-        // on it); one whose request does not fit its window fails.
-        if self.branch {
+        // on it); one whose request does not fit its window fails. Story
+        // 3.16 (owner Q1 (a)): so does a review, failing its gate.
+        if self.branch || crate::review::is_review(row) {
             let link = &over.links[over.at];
             let why = format!(
-                "its request of {} tokens with room for {} more does not fit the {}-token window of {}, and a branch does not stop to ask",
+                "its request of {} tokens with room for {} more does not fit the {}-token window of {}",
                 over.counted, over.output, over.window.tokens, link.display
             );
+            if !self.branch {
+                let overflow = am_store::ReviewOutcome::Failed {
+                    code: "overflow".into(),
+                };
+                return self.review_failed(row, None, &why, overflow, progress);
+            }
+            let why = format!("{why}, and a branch does not stop to ask");
             return self.fail(step, row, None, why, progress);
         }
         let link = &over.links[over.at];
@@ -4571,16 +4722,16 @@ impl Run<'_> {
 /// the request (for link 0's model; each link sends it for its own), the
 /// taint it carries, its purpose and a repair's own parts, and the step's
 /// wall-clock deadline.
-struct Turn<'a> {
-    number: i64,
-    request: &'a ChatRequest,
-    carry: Taint,
-    purpose: CallPurpose,
-    own_parts: Vec<NewPromptPart>,
-    deadline: tokio::time::Instant,
+pub(crate) struct Turn<'a> {
+    pub(crate) number: i64,
+    pub(crate) request: &'a ChatRequest,
+    pub(crate) carry: Taint,
+    pub(crate) purpose: CallPurpose,
+    pub(crate) own_parts: Vec<NewPromptPart>,
+    pub(crate) deadline: tokio::time::Instant,
     /// Story 3.9: a resumed turn's first try's kind and the tries already
     /// made on its link (`None`: a fresh turn, `First`, none made).
-    start: Option<(TryKind, u32)>,
+    pub(crate) start: Option<(TryKind, u32)>,
 }
 
 /// Story 3.10: where a request did not fit: the link (`at` of `links`),
@@ -4649,7 +4800,7 @@ pub(crate) struct FirstTry {
 }
 
 /// How a turn's tries ended for the loop.
-enum Tried {
+pub(crate) enum Tried {
     /// A try's answer the turn goes on with: a reply, a cut reply, a
     /// cancel, or (`timed_out`) the call cut at the wall clock. Its call is
     /// reserved and not settled.
@@ -4703,7 +4854,7 @@ struct Leaving {
 }
 
 /// One link's part of what happened, for the Failure item.
-struct Trail {
+pub(crate) struct Trail {
     display: String,
     happened: String,
     class: Class,
@@ -5174,6 +5325,7 @@ mod tests {
             fan_outs: vec![],
             hand_offs: vec![],
             receiving: Default::default(),
+            reviews: vec![],
             stopped_by: Actor::Human {
                 person: "owner".into(),
                 hat: "Owner".into(),
@@ -5227,6 +5379,7 @@ mod tests {
             fan_outs: vec![],
             hand_offs: vec![],
             receiving: Default::default(),
+            reviews: vec![],
             stopped_by: Actor::Human {
                 person: "owner".into(),
                 hat: "Owner".into(),

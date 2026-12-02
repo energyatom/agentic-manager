@@ -29,6 +29,7 @@ pub mod limits;
 mod parts;
 pub mod prompt;
 pub mod resume;
+pub mod review;
 pub(crate) mod row_inputs;
 pub mod row_writer;
 pub mod run;
@@ -36,5 +37,6 @@ pub mod scheduler;
 pub mod schema;
 pub mod stop;
 pub mod toolgate;
+pub mod verdict;
 
 pub use cancel::{CancelTree, TokenSignal};

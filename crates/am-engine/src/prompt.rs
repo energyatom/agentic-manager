@@ -314,8 +314,9 @@ pub fn assemble(slots: Slots, now: jiff::Timestamp) -> Assembled {
     }
 }
 
-/// Story 3.14 (AD-27 as amended, Q3): a fan-in's missing-branch lines,
-/// am-app's fixed `Instruction`s, placed in the step slot right after the
+/// Story 3.14 (AD-27 as amended, Q3): a fan-in's missing-branch lines (or,
+/// story 3.16, a reviewer's branch-key lines), am-app's fixed
+/// `Instruction`s, placed in the step slot right after the
 /// step instruction (in the request and in the journal's records), each
 /// with its own label. The engine places them; it authors none.
 pub fn with_missing(mut assembled: Assembled, missing: Vec<(String, Instruction)>) -> Assembled {

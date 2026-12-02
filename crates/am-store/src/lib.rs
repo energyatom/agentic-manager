@@ -110,6 +110,7 @@ mod overflow;
 pub mod project;
 mod prompt;
 mod resume;
+mod review;
 mod rows;
 mod stop;
 mod stop_request;
@@ -133,6 +134,7 @@ pub use project::{
 };
 pub use prompt::{CallPurpose, NewPromptPart, PromptKind, PromptPartRow, PromptSlot};
 pub use resume::{JOURNAL_ENTRY_LIMIT, ResumeRow, TurnReply, TurnReplyRow, UntrustedText};
+pub use review::{NewReview, OverdueReview, ReviewOutcome, VerdictRow};
 pub use rows::{
     ROW_MAX_BYTES, ROW_MAX_COLUMNS, RowHistoryRecord, RowReceipt, RowRecord, RowSnapshot,
 };
@@ -785,6 +787,56 @@ pub enum WriteCommand {
         timeout_ms: u64,
         config_hash: String,
     },
+    /// Story 3.16 (AD-42, D3): one `queued` review step run of the held
+    /// attempt `producer_step_run_id` (`<step>.review`, the producer's
+    /// attempt number, `review_of`), for its pinned AI reviewer. Refused: a
+    /// producer that waits for no review, a person reviewer, a second
+    /// review. The review attempt then starts with `StartAttempt`, as its
+    /// pinned reviewer, writing nothing, with exactly one `handoff` input
+    /// naming the held delivery. Only `System(engine)` sends it. Audited
+    /// `review.started`.
+    StartReview {
+        producer_step_run_id: String,
+        review_step_run_id: String,
+    },
+    /// Story 3.16 (AD-8, AD-9, AD-42; DR-126; owner Q1 (a)): the review
+    /// attempt's verdict, in one transaction with its final settle, its
+    /// finish, one `review_verdicts` row (its actor the attempt's journaled
+    /// seat, its taint at least the attempt's) and its effect. Approve: the
+    /// delivery released and the producer `succeeded`. Return or Unclear
+    /// within the pinned `max_returns` (recounted here): the delivery
+    /// superseded, the producer `looped_back`, its next attempt queued (a
+    /// return's note as one `review_note` input). Past it, Reject,
+    /// TimedOut, Failed: the producer and the run `failed`, the delivery
+    /// cancelled, and `item` (a Failure) created. `item` is required
+    /// exactly then. Nothing in it names an Inbox item to resolve (C1).
+    /// Only `System(engine)` sends it. Audited `review.verdict`.
+    CommitReview {
+        review_step_run_id: String,
+        settle: Option<CallSettlement>,
+        output: Option<String>,
+        outcome: ReviewOutcome,
+        item: Option<NewInboxItem>,
+    },
+    /// Story 3.16 (AD-28, Q3): a person reviewer's one Review item on the
+    /// held attempt, naming its delivery, with the pinned `max_returns`;
+    /// resolved only by [`Writer::resolve_inbox_item`] and applied by
+    /// `ApplyResolution`. Only `System(engine)` sends it. Audited
+    /// `inbox.created` and `review.item`.
+    RaiseReviewItem {
+        producer_step_run_id: String,
+        item: NewInboxItem,
+    },
+    /// Story 3.16 (Q3): a person's hand-off Review item at or past its due
+    /// time (`now`): expired (never resolved, answered or applied after),
+    /// the producer and the run `failed`, the delivery cancelled
+    /// `timed_out`, the `failure` item. Before its due time, refused. Only
+    /// `System(engine)` sends it. Audited `review.expired`.
+    ExpireReview {
+        item_id: String,
+        now: String,
+        failure: NewInboxItem,
+    },
     /// Story 3.8 (owner Q6, `agentic stop`): a `queued` run is `cancelled`
     /// and finished; it never starts. Any other run is refused. Audited
     /// `run.cancelled`.
@@ -975,6 +1027,10 @@ impl WriteCommand {
             | WriteCommand::CancelInterruptedRun { .. }
             | WriteCommand::StopRun { .. }
             | WriteCommand::SettleDroppedCall { .. }
+            | WriteCommand::StartReview { .. }
+            | WriteCommand::CommitReview { .. }
+            | WriteCommand::RaiseReviewItem { .. }
+            | WriteCommand::ExpireReview { .. }
             | WriteCommand::MarkSent { .. } => return None,
             WriteCommand::RecordToolCall {
                 tool_call_id,
@@ -1740,6 +1796,8 @@ pub(crate) fn execute(
         | WriteCommand::PauseStep { step_run_id, .. }
         | WriteCommand::FailWithItem { step_run_id, .. } => {
             no_decision_on(tx, step_run_id)?;
+            // Story 3.16: a review step run ends only by its verdict.
+            review::not_a_review(tx, step_run_id)?;
         }
         _ => {}
     }
@@ -1965,7 +2023,20 @@ pub(crate) fn execute(
             let step = step_of(tx, step_run_id)?;
             require(&step, &[StepStatus::Running], "finishes")?;
             documents::refuse_other_success(tx, &step, status)?;
-            finish_step(tx, step_run_id, status, output, &now)?;
+            if status == "succeeded" && review::holds(tx, step_run_id)? {
+                // Story 3.16 (plan decision 2): a reviewed success waits for its verdict.
+                review::finish_held(tx, step_run_id, output, &now)?;
+                built = Some(vec![(
+                    "step.finished".into(),
+                    step_run_id.clone(),
+                    Some(json!({
+                        "output_sha256": output.as_deref().map(audit::sha256_hex),
+                        "status": "waiting_review",
+                    })),
+                )]);
+            } else {
+                finish_step(tx, step_run_id, status, output, &now)?;
+            }
         }
         WriteCommand::SettleAndFinishStep {
             call_id,
@@ -1979,12 +2050,18 @@ pub(crate) fn execute(
             documents::refuse_other_success(tx, &step, status)?;
             call_of_step(tx, call_id, step_run_id)?;
             let settled = settle(tx, call_id, *usage, &now)?;
-            finish_step(tx, step_run_id, status, output, &now)?;
+            // Story 3.16 (plan decision 2): a reviewed success waits for its verdict.
+            let held = status == "succeeded" && review::holds(tx, step_run_id)?;
+            if held {
+                review::finish_held(tx, step_run_id, output, &now)?;
+            } else {
+                finish_step(tx, step_run_id, status, output, &now)?;
+            }
             built = Some(vec![settled_and_finished(
                 call_id,
                 &settled,
                 step_run_id,
-                status,
+                if held { "waiting_review" } else { status },
                 output,
             )]);
         }
@@ -2457,6 +2534,57 @@ pub(crate) fn execute(
             stop::settle_cancelled_call(tx, run_id, call, &now, &mut entries)?;
             built = Some(entries);
         }
+        WriteCommand::StartReview {
+            producer_step_run_id,
+            review_step_run_id,
+        } => {
+            built = Some(review::start(
+                tx,
+                actor,
+                producer_step_run_id,
+                review_step_run_id,
+                &now,
+            )?);
+        }
+        WriteCommand::CommitReview {
+            review_step_run_id,
+            settle: settlement,
+            output,
+            outcome,
+            item,
+        } => {
+            built = Some(review::commit(
+                tx,
+                actor,
+                &review::Commit {
+                    review_id: review_step_run_id,
+                    settle: settlement.as_ref(),
+                    output,
+                    outcome,
+                    item: item.as_ref(),
+                },
+                &now,
+            )?);
+        }
+        WriteCommand::RaiseReviewItem {
+            producer_step_run_id,
+            item,
+        } => {
+            built = Some(review::raise_item(
+                tx,
+                actor,
+                producer_step_run_id,
+                item,
+                &now,
+            )?);
+        }
+        WriteCommand::ExpireReview {
+            item_id,
+            now: at,
+            failure,
+        } => {
+            built = Some(review::expire(tx, actor, item_id, at, failure, &now)?);
+        }
         WriteCommand::MarkSent { call_id } => {
             // Audited `model_call.sent` in the same transaction (AGENTS.md:
             // every mutation commits with its audit entry; DR-249).
@@ -2704,7 +2832,7 @@ fn raise_taint(
 
 /// The kinds of input stories 3.3, 3.4 and 3.22 journal (AD-43; story 3.17
 /// adds the rest).
-const INPUT_KINDS: [&str; 8] = [
+const INPUT_KINDS: [&str; 9] = [
     "step_output",
     "loop_back",
     "untrusted",
@@ -2713,6 +2841,7 @@ const INPUT_KINDS: [&str; 8] = [
     "branch_output",
     "branch_missing",
     "handoff",
+    "review_note",
 ];
 
 /// Journals `inputs` of the attempt `step` and returns the attempt's taint
@@ -2772,6 +2901,14 @@ fn journal_inputs(
             )?;
             handoff::mark_read(tx, &delivery, now)?;
             continue;
+        }
+        // Story 3.16 (D8): a return note is journaled by its verdict's own
+        // commit, never by a start.
+        if input.kind == "review_note" {
+            return Err(StoreError::Invalid(format!(
+                "refused: the `review_note` input `{}` is written only with its verdict (AD-42); nothing was changed",
+                input.label
+            )));
         }
         if input.kind == "row" {
             let floor = row_input(tx, step, input)?;
@@ -3135,23 +3272,34 @@ fn start_attempt(
         require(&step, &[StepStatus::Queued], "starts")?;
     }
     run_open_for(tx, &step)?;
+    // Story 3.16 (D4, D5): a review attempt reads its producer's held
+    // delivery alone.
+    let reviews = review::producer_of(tx, step_run_id)?;
     // Review round 1 (items 1, 5, 6): a fan-in starts only once its join
     // let it, naming every branch once; a branch runs only as its own seat.
-    fanout::check_start(
-        tx,
-        &step,
-        inputs,
-        writes
-            .map(|w| w.seat.as_str())
-            .filter(|s| !s.trim().is_empty()),
-    )?;
+    if reviews.is_none() {
+        fanout::check_start(
+            tx,
+            &step,
+            inputs,
+            writes
+                .map(|w| w.seat.as_str())
+                .filter(|s| !s.trim().is_empty()),
+        )?;
+    }
     let journaled_before: i64 = tx.query_row(
         "SELECT COALESCE(MAX(taint), 0) FROM step_inputs WHERE step_run_id = ?1",
         params![step_run_id],
         |r| r.get(0),
     )?;
     let taint = taint.raise(taint_of(journaled_before));
-    let (taint, journaled) = journal_inputs(tx, &step, inputs, taint, now)?;
+    let (taint, journaled) = match &reviews {
+        Some(producer) => review::journal_input(tx, &step, producer, inputs, writes, taint, now)?,
+        None => journal_inputs(tx, &step, inputs, taint, now)?,
+    };
+    if reviews.is_some() {
+        review::check_prompt(tx, step_run_id, prompt)?;
+    }
     // Story 3.5: the prompt's own checks, after the inputs it names are
     // journaled; an untrusted part raises the attempt's taint.
     let taint = check_attempt_prompt(tx, step_run_id, prompt, taint)?;
@@ -3245,7 +3393,10 @@ fn check_attempt_prompt(
         // fan-in's missing-branch lines are instructions of the step slot,
         // each labelled `missing:branch:<seat>`, and the slot repeats for
         // them only.
-        let missing_line = part.slot == PromptSlot::Step && label.starts_with(MISSING_PREFIX);
+        // Story 3.16, review round 2 (item 5a): so do a reviewer's
+        // branch-key lines, labelled `branch-key:<key>`.
+        let missing_line = part.slot == PromptSlot::Step
+            && (label.starts_with(MISSING_PREFIX) || label.starts_with("branch-key:"));
         if missing_line && last != Some(PromptSlot::Step) {
             return refuse("is a missing-branch line, which follows the step instruction");
         }
@@ -3311,7 +3462,8 @@ fn check_attempt_prompt(
             // The input's journaled taint decides the kind: a clean input is
             // a trusted part, a tainted one is fenced (AD-10).
             let named: bool = tx.query_row(
-                "SELECT EXISTS (SELECT 1 FROM step_inputs WHERE step_run_id = ?1 AND label = ?2 AND taint = ?3)",
+                "SELECT EXISTS (SELECT 1 FROM step_inputs WHERE step_run_id = ?1 AND label = ?2 AND taint = ?3)
+                     OR EXISTS (SELECT 1 FROM review_inputs WHERE step_run_id = ?1 AND label = ?2 AND taint = ?3)",
                 params![step_run_id, part.label, flag(part.taint)],
                 |r| r.get(0),
             )?;
@@ -3333,7 +3485,10 @@ fn check_attempt_prompt(
     // Story 3.5, review T6: every input the attempt journaled is a part of
     // its prompt (the other half of the label check above).
     if !prompt.is_empty() {
-        let mut st = tx.prepare("SELECT label, kind FROM step_inputs WHERE step_run_id = ?1")?;
+        let mut st = tx.prepare(
+            "SELECT label, kind FROM step_inputs WHERE step_run_id = ?1
+             UNION ALL SELECT label, 'handoff' FROM review_inputs WHERE step_run_id = ?1",
+        )?;
         let journaled: Vec<(String, String)> = st
             .query_map(params![step_run_id], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
@@ -3580,7 +3735,7 @@ fn loop_back(
     // Story 3.14: a fan-out step in the span queues the next attempt of
     // each of its branches, in declared order.
     let mut st = tx.prepare(
-        "SELECT step_key, seq, MAX(attempt), branch_key FROM step_runs WHERE run_id = ?1 AND seq BETWEEN ?2 AND ?3 GROUP BY step_key, seq, branch_key ORDER BY seq, MIN(rowid)",
+        "SELECT step_key, seq, MAX(attempt), branch_key FROM step_runs WHERE run_id = ?1 AND seq BETWEEN ?2 AND ?3 AND review_of IS NULL GROUP BY step_key, seq, branch_key ORDER BY seq, MIN(rowid)",
     )?;
     let rows: Vec<(String, i64, i64, String)> = st
         .query_map(params![producer.run_id, target_seq, producer.seq], |r| {
@@ -3867,10 +4022,23 @@ fn resolve_item(
             r.decision.as_str()
         )));
     }
-    check_note(r.decision, r.note.as_deref())?;
+    // Story 3.16 (Q3): a hand-off's Review item is resolved while its
+    // producer waits for the review (it stays `waiting_review` until the
+    // engine applies the decision), never once expired or past its due
+    // time on the writer's clock (review round 1, item 1).
+    let hand_off = review::resolvable(tx, &item.id, now)?;
+    // Review round 1, item 8: a person's reject of a hand-off's Review item
+    // may carry a note (checked as a return's), which its Failure item
+    // carries; a step gate's reject still carries none.
+    let reject_note = hand_off && r.decision == Decision::Reject && r.note.is_some();
+    if reject_note {
+        check_note(Decision::Return, r.note.as_deref())?;
+    } else {
+        check_note(r.decision, r.note.as_deref())?;
+    }
     // AD-8's one Human edge: a Review's or a Question's step leaves
     // `waiting_human` for `running`, and nothing else moves.
-    if matches!(item.kind, InboxKind::Review | InboxKind::Question) {
+    if matches!(item.kind, InboxKind::Review | InboxKind::Question) && !hand_off {
         let moved = tx.execute(
             "UPDATE step_runs SET status = 'running', updated_at = ?2 WHERE id = ?1 AND status = 'waiting_human'",
             params![item.step_run_id, now],
@@ -3887,7 +4055,7 @@ fn resolve_item(
         }
     }
     let by = serde_json::to_string(actor).map_err(|e| StoreError::Invalid(e.to_string()))?;
-    let note = if r.decision.takes_note() {
+    let note = if r.decision.takes_note() || reject_note {
         r.note.as_deref()
     } else {
         None
@@ -3959,6 +4127,11 @@ fn apply_resolution(
             resolver_words(item.resolved_by.as_deref())
         ));
     }
+    // Story 3.16: a hand-off's Review item releases, returns or rejects
+    // its held delivery.
+    if let Some(entries) = review::apply_person(tx, item_id, past_max, now)? {
+        return Ok(entries);
+    }
     let gate = step_of(tx, &item.step_run_id)?;
     if gate.status != StepStatus::Running {
         return refuse(format!(
@@ -4014,7 +4187,8 @@ fn apply_resolution(
             // AD-36: the count is the journal's, this return included.
             let returns: i64 = tx.query_row(
                 "SELECT count(*) FROM inbox_items i JOIN step_runs s ON s.id = i.step_run_id
-                 WHERE i.run_id = ?1 AND i.kind = 'review' AND i.status = 'resolved' AND i.decision = 'return' AND s.step_key = ?2",
+                 WHERE i.run_id = ?1 AND i.kind = 'review' AND i.status = 'resolved' AND i.decision = 'return' AND s.step_key = ?2
+                   AND i.review_delivery IS NULL",
                 params![gate.run_id, gate.step_key],
                 |r| r.get(0),
             )?;
@@ -4745,7 +4919,7 @@ impl Reader {
     /// every run, in the order written (resume delivers each).
     pub fn pending_hand_offs(&self) -> Result<Vec<DeliveryRow>, StoreError> {
         let mut st = self.conn.prepare(&format!(
-            "SELECT {} FROM handoff_deliveries WHERE status = 'pending' AND to_step IS NULL ORDER BY created_at, rowid",
+            "SELECT {} FROM handoff_deliveries WHERE status = 'pending' AND to_step IS NULL AND review IS NOT 'held' ORDER BY created_at, rowid",
             handoff::DELIVERY_COLUMNS
         ))?;
         let rows = st.query_map([], handoff::delivery_row)?;
@@ -4921,8 +5095,13 @@ impl Reader {
     /// The journaled inputs of one step attempt, in the order they were
     /// written (story 3.3, AD-43).
     pub fn step_inputs(&self, step_run_id: &str) -> Result<Vec<StepInput>, StoreError> {
+        // Story 3.16 (D5): a review attempt's one payload read is a
+        // `handoff` input, journaled on `review_inputs`.
         let mut st = self.conn.prepare(
-            "SELECT kind, from_step_run, from_item, from_row, label, taint FROM step_inputs WHERE step_run_id = ?1 ORDER BY id",
+            "SELECT kind, from_step_run, from_item, from_row, label, taint FROM (
+               SELECT kind, from_step_run, from_item, from_row, label, taint, id AS o FROM step_inputs WHERE step_run_id = ?1
+               UNION ALL SELECT 'handoff', NULL, NULL, NULL, label, taint, 0 FROM review_inputs WHERE step_run_id = ?1)
+             ORDER BY o",
         )?;
         let rows = st.query_map(params![step_run_id], |r| {
             Ok(StepInput {
@@ -4978,11 +5157,12 @@ impl Reader {
         overflow::overflow_where(&self.conn, "item_id = ?1", item_id)
     }
 
-    /// Every open Inbox item of every run, oldest first (story 3.4).
+    /// Every open Inbox item of every run, oldest first (story 3.4); an
+    /// expired hand-off Review item (story 3.16, Q3) is not open.
     pub fn open_items(&self) -> Result<Vec<InboxItemRow>, StoreError> {
         items_where(
             &self.conn,
-            "status = 'open' AND closed IS NULL",
+            "status = 'open' AND closed IS NULL AND expired_at IS NULL",
             None,
             "created_at, rowid",
         )
@@ -4994,7 +5174,8 @@ impl Reader {
     pub fn returns_at(&self, run_id: &str, step_key: &str) -> Result<u32, StoreError> {
         let n: i64 = self.conn.query_row(
             "SELECT count(*) FROM inbox_items i JOIN step_runs s ON s.id = i.step_run_id
-             WHERE i.run_id = ?1 AND i.kind = 'review' AND i.status = 'resolved' AND i.decision = 'return' AND s.step_key = ?2",
+             WHERE i.run_id = ?1 AND i.kind = 'review' AND i.status = 'resolved' AND i.decision = 'return' AND s.step_key = ?2
+               AND i.review_delivery IS NULL",
             params![run_id, step_key],
             |r| r.get(0),
         )?;

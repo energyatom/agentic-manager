@@ -186,13 +186,15 @@ impl QuestionChoice {
 }
 
 /// A step attempt's state (AD-8). Story 3.14 adds `waiting_branches` (a
-/// fan-in waiting for its join, AD-40); `waiting_review` comes with 3.16.
+/// fan-in waiting for its join, AD-40); story 3.16 adds `waiting_review`
+/// (a producer whose reviewed hand-off waits for its verdict, AD-42).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StepStatus {
     Queued,
     Running,
     WaitingHuman,
     WaitingBranches,
+    WaitingReview,
     LoopedBack,
     Succeeded,
     Failed,
@@ -200,11 +202,12 @@ pub enum StepStatus {
 }
 
 impl StepStatus {
-    pub const ALL: [StepStatus; 8] = [
+    pub const ALL: [StepStatus; 9] = [
         StepStatus::Queued,
         StepStatus::Running,
         StepStatus::WaitingHuman,
         StepStatus::WaitingBranches,
+        StepStatus::WaitingReview,
         StepStatus::LoopedBack,
         StepStatus::Succeeded,
         StepStatus::Failed,
@@ -218,6 +221,7 @@ impl StepStatus {
             StepStatus::Running => "running",
             StepStatus::WaitingHuman => "waiting_human",
             StepStatus::WaitingBranches => "waiting_branches",
+            StepStatus::WaitingReview => "waiting_review",
             StepStatus::LoopedBack => "looped_back",
             StepStatus::Succeeded => "succeeded",
             StepStatus::Failed => "failed",

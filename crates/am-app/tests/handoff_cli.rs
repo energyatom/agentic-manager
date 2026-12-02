@@ -5,8 +5,8 @@
 //! - `agentic validate` names file, line and fix for a hand-off the
 //!   receiving team does not accept, and refuses a cycle of workflow
 //!   hand-offs;
-//! - `agentic run` honours `handoff` and still refuses a `review:` inside
-//!   one (3.16), on the Company A sample and on a written copy;
+//! - `agentic run` honours `handoff`, and (story 3.16) a `review:` inside
+//!   one, on a written copy;
 //! - `agentic run` of a sending workflow drives the receiving workflow's
 //!   run after the sending run ends, and `agentic status` shows that run's
 //!   origin;
@@ -80,17 +80,6 @@ impl StepBlock {
 
     fn has(&self, key: &str) -> bool {
         self.line_of(key).is_some()
-    }
-
-    /// Whether its `handoff:` mapping holds a `review:` key.
-    fn handoff_has_review(&self) -> bool {
-        let Some(at) = self.lines.iter().position(|l| l.trim() == "handoff:") else {
-            return false;
-        };
-        self.lines[at + 1..]
-            .iter()
-            .take_while(|l| indent(l) > 4)
-            .any(|l| l.trim_start().starts_with("review:"))
     }
 }
 
@@ -320,17 +309,6 @@ fn by_model(models: Vec<(String, Arc<FakeLlm>)>) -> am_app::cli::Providers {
     })
 }
 
-/// Providers that serve each Account with its own `FakeLlm`.
-fn by_account(accounts: Vec<(&'static str, Arc<FakeLlm>)>) -> am_app::cli::Providers {
-    Arc::new(move |m: &ModelRef| {
-        accounts
-            .iter()
-            .find(|(id, _)| *id == m.account)
-            .map(|(_, l)| l.clone() as Arc<dyn LlmProvider>)
-            .ok_or_else(|| format!("no provider for {}", m.account))
-    })
-}
-
 /// The two teams' models: `left` serves the left team's seat, `right` the
 /// right team's.
 fn teams_on(ids: &Ids, left: &Arc<FakeLlm>, right: &Arc<FakeLlm>) -> am_app::cli::Providers {
@@ -360,10 +338,6 @@ fn validate(args: &[String]) -> Ran {
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = am_app::cli::validate(args, &mut out, &mut err);
     ran_of(code, out, err)
-}
-
-fn repo() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
 impl Env {
@@ -661,68 +635,19 @@ async fn agentic_validate_refuses_a_cycle_of_workflow_hand_offs_at_its_handoff_l
 
 // ------------------------------------------------------------ C2
 
-/// C2 (D12; owner Q3): `agentic run` honours `handoff` and still refuses a
-/// `review:` inside one (3.16).
+/// C2 (D12; owner Q3), changed by story 3.16 (DR-259's review half
+/// closed): `agentic run` honours `handoff` and a `review:` inside one.
 ///
-/// - The Company A sample's report workflow (found from its files: the
-///   workflow with a `review:` inside a `handoff:`): refused naming
-///   `review` and the step that holds it, and no longer naming its first
-///   hand-off step; no run row, no model call.
-/// - The fixture's outbound sender with a `review:` added to its hand-off:
-///   refused naming `review` and the step; no run row, no model call.
+/// - The fixture's outbound sender with a `review:` added to its hand-off
+///   (a seat of the receiving team reviews): honoured; the reviewer's
+///   approve releases the hand-off and both runs succeed.
 /// - The fixture as written: `agentic run` of the sender is not refused.
+///
+/// (Before 3.16 this test also ran the Company A sample's reviewed report
+/// workflow and asserted the refusal; that workflow is now honoured and is
+/// driven end to end by `am-e2e`'s `review_gate` on a temporary copy.)
 #[tokio::test]
-async fn agentic_run_honours_handoff_and_still_refuses_review_inside_it() {
-    // The one sample under templates/samples/ (its ids stay out of
-    // crates/, AD-23).
-    let samples: Vec<PathBuf> = std::fs::read_dir(repo().join("templates/samples"))
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.join("company.yaml").is_file())
-        .collect();
-    assert_eq!(samples.len(), 1, "{samples:?}");
-    let (report_wf, first_handoff, reviewed) = files_of(&samples[0].join("workflows"))
-        .into_iter()
-        .find_map(|(stem, text)| {
-            let steps = steps_of(&text);
-            let reviewed = steps.iter().find(|s| s.handoff_has_review())?;
-            let first = steps.iter().find(|s| s.has("handoff")).unwrap();
-            Some((stem, first.id.clone(), reviewed.id.clone()))
-        })
-        .expect("a sample workflow with a review inside a hand-off");
-    assert_ne!(first_handoff, reviewed, "its first hand-off has no review");
-    let env = env();
-    let sample = env.dir.path().join("projects").join("sample");
-    am_testkit::copy_tree(&samples[0], &sample);
-    let sample = sample.canonicalize().unwrap();
-    let llm = texts(&["never"]);
-
-    let ran = env
-        .run(
-            &sample,
-            &report_wf,
-            by_account(vec![
-                ("local-ollama", llm.clone()),
-                ("local-lmstudio", llm.clone()),
-            ]),
-        )
-        .await;
-
-    assert_eq!(ran.code, 1, "{}", ran.all());
-    assert!(ran.err.contains("`review`"), "names review: {}", ran.all());
-    assert!(
-        ran.err.contains(&format!("`{reviewed}`")),
-        "names the step holding it: {}",
-        ran.all()
-    );
-    assert!(
-        !ran.err.contains(&format!("`{first_handoff}`")),
-        "the plain hand-off step is honoured now: {}",
-        ran.all()
-    );
-    assert!(env.runs(&sample).is_empty(), "no run row");
-    assert_eq!(llm.calls(), 0);
-
+async fn agentic_run_honours_handoff_and_a_review_inside_it() {
     // The fixture's sender with a review inside its hand-off.
     let env = env_fresh();
     let root = env.copy_of(FIXTURE);
@@ -743,21 +668,26 @@ async fn agentic_run_honours_handoff_and_still_refuses_review_inside_it() {
     lines.insert(payload_at + 2, format!("        seat: {reviewer}"));
     lines.insert(payload_at + 3, "        max_returns: 2".to_string());
     std::fs::write(&path, lines.join("\n") + "\n").unwrap();
-    let (left, right) = (texts(&["never"]), texts(&["never"]));
+    // The reviewer is the right team's model seat: its verdict, then the
+    // receiving run's answer.
+    let (left, right) = (
+        texts(&["made", "wrapped"]),
+        texts(&[r#"{"verdict":"approve"}"#, "taken"]),
+    );
 
     let ran = env
         .run(&root, &ids.outbound, teams_on(&ids, &left, &right))
         .await;
 
-    assert_eq!(ran.code, 1, "{}", ran.all());
-    assert!(ran.err.contains("`review`"), "{}", ran.all());
-    assert!(
-        ran.err.contains(&format!("`{}`", ids.make)),
-        "{}",
-        ran.all()
-    );
-    assert!(env.runs(&root).is_empty(), "no run row");
-    assert_eq!(left.calls() + right.calls(), 0);
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert!(!ran.all().contains("cannot honour"), "{}", ran.all());
+    let sender = env.one_run_of(&root, &ids.outbound);
+    assert_eq!(sender.status, "succeeded", "{}", ran.all());
+    let received = env.one_run_of(&root, &ids.inbound);
+    assert_eq!(received.status, "succeeded", "{}", ran.all());
+    assert_eq!(left.calls(), 2);
+    assert_eq!(right.calls(), 2, "the review, then the receiving step");
+    assert_eq!(env.delivery_statuses(&root, &sender.id), vec!["delivered"]);
 
     // As written: honoured.
     let env = env_fresh();

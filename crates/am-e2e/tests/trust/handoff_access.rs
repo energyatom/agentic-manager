@@ -213,6 +213,7 @@ async fn an_accepts_entry_adds_no_grant_table_or_tool() {
         to_workflow,
         to_step,
         payload,
+        review,
     } = declared;
     let ids: Vec<String> = [from_step, from_team, to_workflow]
         .into_iter()
@@ -234,6 +235,19 @@ async fn an_accepts_entry_adds_no_grant_table_or_tool() {
         HandOffPayload::Rows { table_id } => {
             assert!(am_domain::config_names::is_config_id(&table_id));
         }
+    }
+    // Story 3.16: a review names only config ids (a seat and its team),
+    // and adds no grant either.
+    if let Some(am_store::NewReview {
+        seat,
+        team,
+        person: _,
+        max_returns: _,
+        timeout_ms: _,
+    }) = review
+    {
+        assert!(am_domain::config_names::is_config_id(&seat));
+        assert!(am_domain::config_names::is_config_id(&team));
     }
 
     let p = project();

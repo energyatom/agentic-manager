@@ -137,6 +137,9 @@ pub(crate) struct HandOffLine {
     pub step: String,
     pub to_line: u32,
     pub line: u32,
+    /// Story 3.16: the line of the review's `seat:` (the `review:` line in
+    /// flow style), when the hand-off is reviewed.
+    pub review_seat_line: Option<u32>,
 }
 
 impl Refs {
@@ -150,12 +153,20 @@ impl Refs {
     }
 
     /// Story 3.15: where a step's hand-off is written.
-    pub fn hand_off_line(&mut self, rep: &Report, step: &str, to_line: u32, line: u32) {
+    pub fn hand_off_line(
+        &mut self,
+        rep: &Report,
+        step: &str,
+        to_line: u32,
+        line: u32,
+        review_seat_line: Option<u32>,
+    ) {
         self.hand_off_lines.push(HandOffLine {
             file: rep.file.clone(),
             step: step.to_string(),
             to_line,
             line,
+            review_seat_line,
         });
     }
 

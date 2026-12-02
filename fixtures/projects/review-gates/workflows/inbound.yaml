@@ -1,0 +1,8 @@
+schema_version: 2
+name: Inbound
+team: right
+description: The right team works on what it is handed.
+steps:
+  - id: take
+    seat: taker
+    instruction: Work on what you are handed and answer in one line.

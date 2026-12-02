@@ -91,12 +91,15 @@ fn values(s: &ConfigSnapshot) -> String {
     prices.sha256 = None;
     // Story 3.15: a hand-off's `line` is where `handoff:` sits in its file,
     // which a canonical emit moves by design; the values it loads are
-    // compared.
+    // compared. Story 3.16: so is the line of its `review:`.
     let mut workflows = s.workflows().clone();
     for w in workflows.values_mut() {
         for step in &mut w.steps {
             if let Some(h) = &mut step.handoff {
                 h.line = 0;
+                if let Some(r) = &mut h.review {
+                    r.line = 0;
+                }
             }
         }
     }

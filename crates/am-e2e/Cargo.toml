@@ -510,6 +510,20 @@ name = "handoff_cross_owner"
 path = "tests/engine/handoff_cross_owner.rs"
 
 [[test]]
+name = "review_gate"
+path = "tests/engine/review_gate.rs"
+
+# Story 3.16, review round 1 (tester, 2026-12-03): the triaged items 3, 4,
+# 5c, 5d, 7, 9 and 11 at the engine.
+[[test]]
+name = "review_round1"
+path = "tests/engine/review_round1.rs"
+
+[[test]]
+name = "review_round2"
+path = "tests/engine/review_round2.rs"
+
+[[test]]
 name = "taint_handoff_cross"
 path = "tests/trust/taint_handoff_cross.rs"
 
@@ -520,6 +534,14 @@ path = "tests/trust/taint_handoff_provenance.rs"
 [[test]]
 name = "handoff_access"
 path = "tests/trust/handoff_access.rs"
+
+[[test]]
+name = "review_human_only"
+path = "tests/trust/review_human_only.rs"
+
+[[test]]
+name = "taint_review"
+path = "tests/trust/taint_review.rs"
 
 [dev-dependencies]
 am-app.workspace = true

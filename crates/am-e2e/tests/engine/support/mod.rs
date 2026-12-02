@@ -210,6 +210,7 @@ pub fn plan(steps: Vec<StepPlan>) -> RunPlan {
         // Story 3.15: no hand-off declared.
         hand_offs: vec![],
         receiving: Default::default(),
+        reviews: vec![],
     }
 }
 

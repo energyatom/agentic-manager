@@ -374,20 +374,17 @@ pub(crate) fn no_outside_change_in(
 /// What a step declares that this version of `agentic run` cannot honour
 /// yet: its run-graph keys (AD-40..AD-42), by name.
 fn not_honoured(step: &am_config::Step) -> Vec<&str> {
-    let mut keys: Vec<&str> = step.run_graph.iter().map(String::as_str).collect();
-    // Story 3.15: a review gate on a hand-off is epic 3 story 16's.
-    if step.handoff.as_ref().is_some_and(|h| h.review) && !keys.contains(&"review") {
-        keys.push("review");
-    }
-    keys
+    step.run_graph.iter().map(String::as_str).collect()
 }
 
 /// Story 3.15 (AD-41; plan decisions 2 and 10): the hand-offs `wf` declares, from the
 /// pinned snapshot: config ids only, with the receiving teams (each seat's
 /// team of the target step, or the target workflow's team) that do not
 /// list `<sending-team>/<sending-workflow>` in `accepts:` (the engine
-/// refuses the run with any). A step that hands off into a gate is not
-/// honoured yet (3.13, 3.16).
+/// refuses the run with any). Story 3.16 (owner Q4 (a)): a hand-off into a
+/// `gate: review` step is honoured; into a person's step with no gate it is
+/// not yet (3.13). A declared review is pinned with its reviewer seat's team
+/// and whether that seat is a person (no model).
 fn hand_offs_of(
     snapshot: &ConfigSnapshot,
     wf: &am_config::Workflow,
@@ -423,7 +420,13 @@ fn hand_offs_of(
                             .get(s)
                             .is_some_and(|seat| seat.model.is_none())
                     });
-                if target.gate.is_some() || person {
+                // Item 12: into a `gate: review` step only with `review:`.
+                let refused = if target.gate.is_some() {
+                    h.review.is_none()
+                } else {
+                    person
+                };
+                if refused {
                     return Err(format!(
                         "step `{}` of the workflow `{}` hands off to `{to}`, a person's step, which this version of `agentic run` cannot honour yet. {not_done}",
                         step.id, wf.id
@@ -459,11 +462,14 @@ fn hand_offs_of(
                 table_id: table.clone(),
             },
         };
-        let unaccepted: Vec<String> = to_teams
-            .iter()
-            .filter(|t| **t != wf.team && !accepted(t, &entry))
-            .cloned()
-            .collect();
+        // D11 at run time: the reviewer's team must accept the sender too.
+        let reviewer_team = h.review.as_ref().and_then(|r| seat_team(&r.seat));
+        let mut unaccepted: Vec<String> = Vec::new();
+        for t in to_teams.iter().chain(reviewer_team.iter()) {
+            if *t != wf.team && !accepted(t, &entry) && !unaccepted.contains(t) {
+                unaccepted.push(t.clone());
+            }
+        }
         out.push(am_engine::run::HandOffPlan {
             declared: am_store::NewHandOff {
                 from_step: step.id.clone(),
@@ -472,6 +478,18 @@ fn hand_offs_of(
                 to_workflow: h.to_workflow.clone(),
                 to_step: h.to_step.clone(),
                 payload,
+                review: h.review.as_ref().map(|r| {
+                    let seat = snapshot.seats().get(&r.seat);
+                    am_store::NewReview {
+                        seat: r.seat.clone(),
+                        team: seat.map(|s| s.team.clone()).unwrap_or_default(),
+                        person: reviewer_is_person(snapshot, &r.seat),
+                        max_returns: r.max_returns,
+                        timeout_ms: r
+                            .timeout
+                            .map(|t| i64::try_from(t.as_millis()).unwrap_or(i64::MAX)),
+                    }
+                }),
             },
             unaccepted,
         });
@@ -651,7 +669,11 @@ pub(crate) async fn plan_of(
         std::collections::BTreeMap::new();
     // Story 3.14 (D18): each fan-out step's branches and join.
     let mut fan_outs: Vec<FanOutPlan> = Vec::new();
-    for (index, step) in wf.steps.iter().enumerate() {
+    // Story 3.16 (AD-42, D3 to D7): each AI reviewer is planned as a step
+    // `<step>.review` on its seat, through the same path as any step.
+    let (mut reviews, review_steps) = reviews_of(snapshot, wf);
+    let wf_len = wf.steps.len();
+    for (index, step) in wf.steps.iter().chain(review_steps.iter()).enumerate() {
         // Story 3.14: a fan-out step runs on each of its `seats:`, one
         // branch per seat; any other step on its one `seat:`.
         let seat_ids: Vec<String> = if step.fan_out {
@@ -876,6 +898,20 @@ pub(crate) async fn plan_of(
                 price: Some(price),
             });
         }
+        if index >= wf_len {
+            if let (Some(review), Some(mut reviewer)) = (
+                reviews
+                    .iter_mut()
+                    .find(|r| review_key(&r.from_step) == step.id),
+                built.pop(),
+            ) {
+                // D6: no grant, so no tool is offered. With no output
+                // schema, its one repair is the review instruction again.
+                reviewer.grants = Default::default();
+                review.reviewer = Some(reviewer);
+            }
+            continue;
+        }
         if step.fan_out {
             let join = match wf.steps.get(index + 1).and_then(|next| {
                 next.join
@@ -942,9 +978,84 @@ pub(crate) async fn plan_of(
                     .map(|t| t.accepts.clone())
                     .unwrap_or_default(),
             },
+            reviews,
         },
         notes,
     })
+}
+
+/// Story 3.16 (D4): the fixed review instruction an AI reviewer is given
+/// after its seat's own instruction slots, before its one payload part;
+/// also its one repair, asked after an unclear reply (C4).
+const REVIEW_INSTRUCTION: &str = "Review the hand-off below. Reply with exactly one JSON object and nothing else: {\"verdict\": \"approve\" | \"return\" | \"reject\", \"note\": \"...\"}. A note is required with return and reject: say what must change, or why it is rejected. Add \"branch\": \"<key>\" only to return one branch, with a branch key listed below.";
+
+/// Whether the reviewer seat `seat` is a person: no model of its own and no
+/// company default model to fall back on, or a Human seat (as `plan_of`
+/// resolves a seat's model, story 2.6).
+fn reviewer_is_person(snapshot: &ConfigSnapshot, seat: &str) -> bool {
+    snapshot.seats().get(seat).is_none_or(|s| {
+        crate::routing::seat_input(s).human
+            || (s.model.is_none() && snapshot.company().default_model.is_none())
+    })
+}
+
+/// The review step's key of the producing step `step` (D3).
+fn review_key(step: &str) -> String {
+    format!("{step}.review")
+}
+
+/// Story 3.16 (AD-42, AD-16): the reviews `wf` declares on its hand-offs,
+/// from the snapshot, and for each AI reviewer (a seat with a model) the
+/// step its plan is built from: `<step>.review` on the reviewer's seat with
+/// the review instruction, at most one call and one repair, no tool call
+/// (D7), writing nothing. A person reviewer (no model) gets no step.
+fn reviews_of(
+    snapshot: &ConfigSnapshot,
+    wf: &am_config::Workflow,
+) -> (Vec<am_engine::run::ReviewPlan>, Vec<am_config::Step>) {
+    let mut reviews = Vec::new();
+    let mut steps = Vec::new();
+    for step in &wf.steps {
+        let Some(r) = step.handoff.as_ref().and_then(|h| h.review.as_ref()) else {
+            continue;
+        };
+        let person = reviewer_is_person(snapshot, &r.seat);
+        if !person {
+            steps.push(am_config::Step {
+                id: review_key(&step.id),
+                seat: Some(r.seat.clone()),
+                instruction: REVIEW_INSTRUCTION.to_string(),
+                description: None,
+                output_schema: None,
+                max_tokens: None,
+                run_graph: Vec::new(),
+                loop_back: None,
+                gate: None,
+                max_returns: 0,
+                limits: am_config::StepLimits {
+                    iterations: 2,
+                    tool_calls: 0,
+                    ..Default::default()
+                },
+                table: None,
+                document: None,
+                fan_out: false,
+                seats: Vec::new(),
+                join: None,
+                max_parallel: 0,
+                handoff: None,
+            });
+        }
+        reviews.push(am_engine::run::ReviewPlan {
+            from_step: step.id.clone(),
+            seat: r.seat.clone(),
+            person,
+            max_returns: r.max_returns,
+            timeout: r.timeout,
+            reviewer: None,
+        });
+    }
+    (reviews, steps)
 }
 
 /// Story 3.14 (AD-27 as amended; owner Q3): the one missing-branch line for
@@ -1008,6 +1119,15 @@ fn join_plan(
             am_config::BranchFailure::Ask => BranchFailure::Ask,
         },
         missing_notes,
+        // Review round 2, item 5a: a reviewer's line for each branch key
+        // (config ids, checked above); the engine places the counted ones.
+        branch_lines: seats
+            .iter()
+            .map(|s| {
+                let line = format!("A return may name the branch key `{s}`.");
+                (s.clone(), Instruction::authored(line))
+            })
+            .collect(),
     })
 }
 
@@ -2019,9 +2139,15 @@ fn run_line(run: &RunRow, behind: Option<&str>) -> String {
     )
 }
 
-fn step_line(step: &StepRow) -> String {
+fn step_line(step: &StepRow, reviewer: Option<&str>) -> String {
     // A step that waits for a person is not running (story 3.3).
-    let took = if step.status == WAITING {
+    // Story 3.16: a producer waits on its reviewer (a pinned config id).
+    let waiting_review = step.status == "waiting_review";
+    let status = match reviewer.filter(|_| waiting_review) {
+        Some(seat) => format!("{} on `{seat}`", step.status),
+        None => step.status.clone(),
+    };
+    let took = if step.status == WAITING || waiting_review {
         "waiting".to_string()
     } else {
         duration(
@@ -2031,8 +2157,8 @@ fn step_line(step: &StepRow) -> String {
         )
     };
     format!(
-        "    {}  attempt {}  {}  {took}",
-        step.step_key, step.attempt, step.status
+        "    {}  attempt {}  {status}  {took}",
+        step.step_key, step.attempt
     )
 }
 
@@ -2069,14 +2195,21 @@ struct RunLines {
     overflows: std::collections::BTreeMap<String, String>,
     /// Story 3.15 (D14): the run that sent it, for a run a hand-off started.
     parent: Option<(String, String)>,
+    /// Story 3.16: the pinned reviewer seat of each `waiting_review` attempt.
+    reviewers: std::collections::BTreeMap<String, String>,
 }
+
+/// What `agentic status` reads: the runs, the spend and (story 3.16, Q3)
+/// the overdue person review items.
+type StatusRead = (
+    Vec<RunLines>,
+    Vec<am_store::SpendRow>,
+    Vec<am_store::OverdueReview>,
+);
 
 /// The runs of the project at `project`, newest first, each with its steps
 /// and its Inbox items, and (story 3.7) every model call's spend.
-fn read_runs(
-    places: &Places,
-    project: &Path,
-) -> Result<(Vec<RunLines>, Vec<am_store::SpendRow>), String> {
+fn read_runs(places: &Places, project: &Path) -> Result<StatusRead, String> {
     let layout = crate::runtime::find_runtime(places, project).map_err(|e| e.to_string())?;
     let db = layout.state_db();
     if !db.is_file() {
@@ -2126,6 +2259,15 @@ fn read_runs(
             .iter()
             .filter_map(|s| overflow_warning(&reader, &s.id).map(|w| (s.id.clone(), w)))
             .collect();
+        let mut reviewers = std::collections::BTreeMap::new();
+        for s in steps.iter().filter(|s| s.status == "waiting_review") {
+            if let Some(seat) = reader
+                .review_seat_of(&run.id, &s.step_key)
+                .map_err(|e| e.to_string())?
+            {
+                reviewers.insert(s.id.clone(), seat);
+            }
+        }
         all.push(RunLines {
             run,
             steps,
@@ -2135,10 +2277,15 @@ fn read_runs(
             interrupted,
             overflows,
             parent,
+            reviewers,
         });
     }
     let spend = reader.spend().map_err(|e| e.to_string())?;
-    Ok((all, spend))
+    // Story 3.16 (Q3): read only; nothing is expired here.
+    let overdue = reader
+        .overdue_reviews(&am_store::ts(am_store::now()))
+        .map_err(|e| e.to_string())?;
+    Ok((all, spend, overdue))
 }
 
 /// `agentic status [--project <folder>]`: `args` are the words after
@@ -2172,7 +2319,7 @@ fn status_redacted(
         Ok(_) => return usage(err, STATUS_USAGE, "status takes no argument but --project"),
         Err(why) => return usage(err, STATUS_USAGE, &why),
     };
-    let (runs, spend) = match read_runs(places, &project) {
+    let (runs, spend, overdue) = match read_runs(places, &project) {
         Ok(read) => read,
         Err(why) => {
             let _ = writeln!(
@@ -2197,6 +2344,7 @@ fn status_redacted(
             interrupted,
             overflows,
             parent,
+            reviewers,
         } = lines;
         // Story 3.8: the workflow's active run a queued one waits behind.
         let behind = (run.status == QUEUED)
@@ -2228,7 +2376,7 @@ fn status_redacted(
             let _ = writeln!(
                 out,
                 "{}{}",
-                step_line(step),
+                step_line(step, reviewers.get(&step.id).map(String::as_str)),
                 crate::spend::attempt_suffix(spend.iter().filter(|s| s.step_run_id == step.id))
             );
             // Story 3.8: each left try's run-log line, under its attempt.
@@ -2260,6 +2408,15 @@ fn status_redacted(
                 "    interrupted — `agentic resume` goes on, `agentic stop` cancels"
             );
         }
+    }
+    // Story 3.16 (owner Q3): each overdue person review item, from journal
+    // values and config ids only.
+    for o in &overdue {
+        let _ = writeln!(
+            out,
+            "agentic: review item {} for step `{}` of run {} is overdue since {} (reviewer `{}`)",
+            o.item_id, o.step_key, o.run_id, o.due_at, o.reviewer
+        );
     }
     for line in crate::spend::section(&spend) {
         let _ = writeln!(out, "{line}");

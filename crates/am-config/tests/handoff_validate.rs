@@ -14,7 +14,7 @@
 //!                                 # another workflow (its first step)
 //!     payload: document:summary-note   # output | document:<the step's own
 //!                                      # document> | rows:<the step's own table>
-//!     review: { … }               # reserved for 3.16; accepted unchecked
+//!     review: { … }               # epic 3 story 16: checked in review_validate.rs
 //! ```
 //!
 //! - `to` and `payload` are required; every part of `to` is a known config
@@ -30,7 +30,8 @@
 //!   `handoff` (error at the `handoff:` line).
 //! - A cycle of workflow hand-offs is an error at the `handoff:` line of
 //!   the hand-off that closes it.
-//! - `handoff` is no longer a run-graph key; `review` stays one.
+//! - `handoff` is no longer a run-graph key (and since story 3.16 nor is
+//!   `review`, which lives inside `handoff:`).
 //!
 //! The API pinned here (the plan's "Names the red-run tests compile
 //! against"):
@@ -38,7 +39,8 @@
 //! ```text
 //! Step.handoff: Option<am_config::HandOffDecl>
 //! am_config::HandOffDecl { to_team: String, to_workflow: String,
-//!     to_step: Option<String>, payload: PayloadDecl, review: bool, line: usize }
+//!     to_step: Option<String>, payload: PayloadDecl,
+//!     review: Option<am_config::ReviewDecl>, line: usize }   // story 3.16: was `bool`
 //! am_config::PayloadDecl::{Output, Document(String), Rows(String)}
 //! ```
 //!
@@ -51,7 +53,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use am_config::{Finding, HandOffDecl, PayloadDecl, load};
+use am_config::{Finding, HandOffDecl, PayloadDecl, ReviewDecl, load};
 use common::{copy_dir, errors, project_with, snapshot, write};
 use serde_json::Value;
 
@@ -262,7 +264,7 @@ fn decl(
     workflow: &str,
     step: Option<&str>,
     payload: PayloadDecl,
-    review: bool,
+    review: Option<ReviewDecl>,
     line: u32,
 ) -> HandOffDecl {
     HandOffDecl {
@@ -278,8 +280,8 @@ fn decl(
 // ------------------------------------------------------------ V1: the shape
 
 /// V1 (AD-41): `handoff:` is a mapping of `to` and `payload`, in block or
-/// flow style; `review` inside it is reserved (accepted unchecked, kept as
-/// `review: true`). The parsed declaration holds the declared values and
+/// flow style; `review` inside it is parsed (story 3.16; its checks are in
+/// review_validate.rs). The parsed declaration holds the declared values and
 /// the `handoff:` line, and `handoff` is no longer a run-graph key. A
 /// scalar, a missing `to` or `payload`, or another key is an error.
 #[test]
@@ -300,7 +302,7 @@ fn handoff_is_a_mapping_of_to_and_payload_with_review_reserved() {
             "flow",
             Some("second"),
             PayloadDecl::Output,
-            false,
+            None,
             line_of(root, WF, "handoff:")
         ))
     );
@@ -330,12 +332,12 @@ fn handoff_is_a_mapping_of_to_and_payload_with_review_reserved() {
             "flow",
             Some("second"),
             PayloadDecl::Output,
-            false,
+            None,
             line_of(dir.path(), WF, "handoff:")
         ))
     );
 
-    // `review:` is reserved: accepted, unchecked, recorded.
+    // `review:` inside the hand-off is parsed (story 3.16).
     let steps = format!(
         "{}{}",
         step(
@@ -351,7 +353,17 @@ fn handoff_is_a_mapping_of_to_and_payload_with_review_reserved() {
     let dir = project(&steps);
     assert_clean(dir.path(), "a hand-off with review");
     let h = step_of(dir.path(), "flow", "first").handoff.unwrap();
-    assert!(h.review, "{h:?}");
+    let review_at = line_of(dir.path(), WF, "review:") as usize;
+    assert_eq!(
+        h.review,
+        Some(ReviewDecl {
+            seat: "seat-c".into(),
+            max_returns: 2,
+            timeout: None,
+            line: review_at,
+        }),
+        "{h:?}"
+    );
     assert_eq!(h.to_step.as_deref(), Some("second"));
 
     // A scalar is no mapping.
@@ -527,7 +539,7 @@ fn a_workflow_target_is_another_workflow_and_takes_no_step() {
             "other",
             None,
             PayloadDecl::Output,
-            false,
+            None,
             line_of(root, WF, "handoff:")
         ))
     );
@@ -917,7 +929,7 @@ fn s(v: &Value) -> &str {
 /// `fixtures/templates/sample.json` and the sample's own workflow): the
 /// producer hands its document to the fan-out step, the fan-in hands its
 /// document back to the report step, and the report step hands its
-/// document to the next step with `review` reserved. Every fixture project
+/// document to the next step with a `review` of the sample's reviewer. Every fixture project
 /// that declares a hand-off validates with no error and parses it.
 #[test]
 fn the_templates_and_fixtures_validate() {
@@ -995,7 +1007,16 @@ fn the_templates_and_fixtures_validate() {
         assert_eq!(h.to_workflow, wf, "{}", st.id);
         assert_eq!(h.to_step.as_deref(), Some(next.id.as_str()), "{}", st.id);
         assert_eq!(h.payload, PayloadDecl::Document(doc.into()), "{}", st.id);
-        assert_eq!(h.review, review, "{}", st.id);
+        assert_eq!(h.review.is_some(), review, "{}", st.id);
+        if let Some(r) = &h.review {
+            assert_eq!(r.seat, s(&flow["reviewer"]), "{}", st.id);
+            assert_eq!(
+                u64::from(r.max_returns),
+                flow["max_returns"].as_u64().unwrap(),
+                "{}",
+                st.id
+            );
+        }
         if let Some(want) = want {
             assert_eq!(format!("{team}/{wf}/{}", next.id), want, "{}", st.id);
         }
@@ -1031,11 +1052,12 @@ fn the_templates_and_fixtures_validate() {
                 .map(|t| t.lines().any(|l| l.trim_start().starts_with("handoff:")))
                 .unwrap_or(false)
         });
-        // A fixture whose name says it holds a cycle is meant to fail.
+        // A fixture whose name says it holds a cycle, or (story 3.16) an
+        // unaccepted reviewer, is meant to fail.
         let meant_to_fail = p
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with("-cycle"));
+            .is_some_and(|n| n.ends_with("-cycle") || n.ends_with("-unaccepted"));
         if !declares || meant_to_fail {
             continue;
         }
@@ -1138,10 +1160,29 @@ fn removing_the_receiving_teams_accepts_entry_refuses_the_sample_at_the_handoff_
 
     let loaded = load(dir.path()).unwrap();
     let errs = errors(&loaded.findings);
-    assert_eq!(errs.len(), 1, "one error: {:#?}", loaded.findings);
-    let f = errs[0];
+    // Story 3.16 (D11): the receiving team also holds the sample's reviewer
+    // seat, so the same removed entry refuses that review at its `seat:`
+    // line too (`review_validate` asserts that error). Exactly one error
+    // sits at the producer's `handoff:` line, and every error is in the
+    // workflow file.
+    let at_handoff: Vec<_> = errs
+        .iter()
+        .filter(|f| f.line as usize == producer_line)
+        .collect();
+    assert_eq!(
+        at_handoff.len(),
+        1,
+        "one error at the hand-off: {:#?}",
+        loaded.findings
+    );
+    assert!(
+        errs.iter()
+            .all(|f| f.file == format!("workflows/{wf}.yaml")),
+        "{:#?}",
+        loaded.findings
+    );
+    let f = at_handoff[0];
     assert_eq!(f.file, format!("workflows/{wf}.yaml"), "{f:#?}");
-    assert_eq!(f.line as usize, producer_line, "{f:#?}");
     assert!(
         f.message.contains(&receiving) && f.message.contains(&entry),
         "{f:#?}"

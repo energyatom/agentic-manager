@@ -19,7 +19,7 @@
 //! against", build start 2026-12-02):
 //!
 //! ```text
-//! SCHEMA_VERSION == 21                       // migration 0021_hand_offs.sql
+//! SCHEMA_VERSION == 21                       // migration 0021_hand_offs.sql (22 since 3.16)
 //! am_store::HandOffPayload::{Output, Document { document_id, team }, Rows { table_id }}
 //! am_store::NewHandOff { from_step, from_team, to_teams, to_workflow, to_step, payload }
 //! WriteCommand::CreateRun { .., hand_offs: Vec<NewHandOff> }
@@ -146,6 +146,7 @@ fn into_step(workflow: &str, from_step: &str, to: &str, payload: HandOffPayload)
         to_workflow: workflow.into(),
         to_step: Some(to.into()),
         payload,
+        review: None,
     }
 }
 
@@ -158,6 +159,7 @@ fn into_workflow(from_step: &str, to_workflow: &str, payload: HandOffPayload) ->
         to_workflow: to_workflow.into(),
         to_step: None,
         payload,
+        review: None,
     }
 }
 
@@ -805,7 +807,8 @@ fn migration_0021_adds_the_delivery_table_and_columns_and_keeps_every_existing_t
 /// S18: the schema is version 21.
 #[test]
 fn schema_is_version_21() {
-    assert_eq!(SCHEMA_VERSION, 21);
+    // Story 3.16 adds 0022 (review gates).
+    assert_eq!(SCHEMA_VERSION, 22);
 }
 
 // ------------------------------------------------------------ the delivery row (S2 to S7)

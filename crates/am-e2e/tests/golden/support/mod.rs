@@ -1548,6 +1548,11 @@ pub fn refused_at(err: &str) -> (Option<String>, Vec<String>) {
         return (None, Vec::new());
     };
     let step = rest.split('`').next().unwrap_or_default().to_string();
+    // Story 3.16 (owner Q4 (a)): a hand-off into a person's step with no
+    // gate (3.13) is refused for its `handoff`.
+    if rest.contains("` hands off to `") && rest.contains("a person's step") {
+        return (Some(step), vec!["handoff".to_string()]);
+    }
     let keys = rest
         .split_once(" declares ")
         .and_then(|(_, after)| after.split_once(", which "))
@@ -1570,9 +1575,9 @@ pub fn tracks_product(list: &List, real: &Workflow, stopped: &Stopped) -> Vec<St
     for k in &list.removed_keys {
         match real.steps.iter().find(|s| s.id == k.step) {
             Some(s) if s.run_graph.contains(&k.key) => {}
-            // Story 3.15: a hand-off is honoured unless it carries a
-            // review gate (3.16), which is what keeps it out.
-            Some(s) if k.key == "handoff" && s.handoff.as_ref().is_some_and(|h| h.review) => {}
+            // Story 3.16: a hand-off is honoured unless it goes into a
+            // person's step with no gate (3.13), which is what keeps it out.
+            Some(s) if k.key == "handoff" && s.handoff.as_ref().is_some_and(|h| h.review.is_some()) => {}
             Some(s) => problems.push(format!(
                 "the removed key `{}.{}` is not one of the step's run-graph keys {:?}: `agentic run` honours it, so the copy must keep it",
                 k.step, k.key, s.run_graph
@@ -1608,14 +1613,7 @@ pub fn tracks_product(list: &List, real: &Workflow, stopped: &Stopped) -> Vec<St
         .removed_keys
         .iter()
         .filter(|k| &k.step == step)
-        // Story 3.15: a removed hand-off is refused for its review gate.
-        .map(|k| {
-            if k.key == "handoff" {
-                "review".to_string()
-            } else {
-                k.key.clone()
-            }
-        })
+        .map(|k| k.key.clone())
         .collect();
     listed.sort();
     let mut named = stopped.keys.clone();

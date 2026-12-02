@@ -543,6 +543,7 @@ pub fn plan_of(workflow: &str, steps: Vec<StepPlan>, limits: Arc<ExecLimits>) ->
         accounts_sha256: None,
         destinations: Vec::new(),
         limits,
+        reviews: vec![],
     }
 }
 

@@ -98,6 +98,15 @@ async fn session(
     let root = project
         .canonicalize()
         .unwrap_or_else(|_| project.to_path_buf());
+    // Story 3.16 (owner Q3): a person's hand-off review past its due time
+    // is expired lazily, failing its run with a Failure item.
+    let now = am_store::ts(ctx.clock.now());
+    for item in am_engine::review::expire_overdue(&opened.store, &now).map_err(|e| e.to_string())? {
+        let _ = writeln!(
+            out,
+            "agentic: review item {item} expired: its review timed out, so its run failed"
+        );
+    }
     // Story 3.15 (D8): a hand-off a dead process committed but did not
     // deliver is delivered now, once (its run is queued below).
     am_engine::handoff::deliver_pending(&opened.store).map_err(|e| e.to_string())?;

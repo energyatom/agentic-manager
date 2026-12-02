@@ -127,6 +127,7 @@ fn plan(steps: Vec<StepPlan>) -> RunPlan {
         accounts_sha256: None,
         destinations: Vec::new(),
         limits: am_engine::limits::ExecLimits::new(),
+        reviews: vec![],
     }
 }
 
