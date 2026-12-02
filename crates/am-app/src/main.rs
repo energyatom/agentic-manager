@@ -402,6 +402,11 @@ async fn serve(args: &Args) -> i32 {
             }
         },
     };
+    if let Some(o) = &opened {
+        // Story 3.11 review R3: the lock record names the server at once,
+        // so `agentic stop` never signals it (its start and end included).
+        let _ = am_store::mark_holder(&o.layout, am_store::HolderRole::Serve);
+    }
     if let (Some(o), Some(p)) = (&opened, &project) {
         for line in &o.lines {
             say(&format!("agentic: project {p}: {line}"));

@@ -123,3 +123,39 @@ async fn a_spike_attempt_journals_no_seat() {
         );
     }
 }
+
+/// Story 3.11 review R7 (D7, AD-8): the spike's executor also commits each
+/// call's `sent` mark (audited `model_call.sent`) after its reservation and
+/// before the provider is called, so no call it made reads as unsent.
+#[tokio::test]
+async fn the_spike_marks_each_call_sent_before_it_streams() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let store = am_store::Store::open(&db).unwrap();
+    let w = store.writer();
+    let llm = Arc::new(FakeLlm::new(vec![
+        ScriptedTurn::text("ok").usage(1000, 100),
+    ]));
+    let run = create_run(&w, system("test"), &wf(), "manual").unwrap();
+    let status = drive_run(&db, &w, llm.clone(), &wf(), &run, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(status, "succeeded");
+    let calls = store.reader().unwrap().calls_for_run(&run).unwrap();
+    assert_eq!(calls.len(), 2);
+    for call in &calls {
+        assert_eq!(call.sent.as_deref(), Some("yes"), "{call:#?}");
+    }
+    let mut out = Vec::new();
+    store
+        .reader()
+        .unwrap()
+        .export_audit_jsonl(&mut out)
+        .unwrap();
+    let audit = String::from_utf8(out).unwrap();
+    let sent = audit
+        .lines()
+        .filter(|l| l.contains("\"action\":\"model_call.sent\""))
+        .count();
+    assert_eq!(sent, 2, "{audit}");
+}

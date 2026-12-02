@@ -52,4 +52,11 @@ pub trait Terminal: Send {
     /// writes, because an interrupt is otherwise acted on only while a read
     /// waits.
     fn interrupted(&mut self) -> bool;
+    /// Story 3.11 review R12: whether the last interrupt `interrupted()` or
+    /// a read reported came from SIGTERM (`agentic stop`'s ask) rather than
+    /// Ctrl-C, SIGINT, SIGHUP or SIGQUIT, so a stop names its cause. A
+    /// terminal that cannot tell says false.
+    fn interrupt_was_terminate(&self) -> bool {
+        false
+    }
 }

@@ -638,4 +638,7 @@ impl Terminal for RedactingTerminal {
     fn interrupted(&mut self) -> bool {
         self.inner.interrupted()
     }
+    fn interrupt_was_terminate(&self) -> bool {
+        self.inner.interrupt_was_terminate()
+    }
 }

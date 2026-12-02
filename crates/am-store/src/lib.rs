@@ -109,6 +109,8 @@ pub mod project;
 mod prompt;
 mod resume;
 mod rows;
+mod stop;
+mod stop_request;
 mod tries;
 pub mod user;
 
@@ -121,12 +123,17 @@ pub use fsx::stream_copy;
 pub use migrations::{AppliedMigration, OpenReport, PRE_MIGRATION_KEPT, SCHEMA_VERSION};
 pub use overflow::{CallWindow, NewOverflow, OverflowRow};
 use project::ProjectLock;
-pub use project::{LockHolder, lock_holder, lock_is_held, open_runtime, open_runtime_unchanged};
+pub use project::{
+    HolderRole, LockHolder, lock_holder, lock_is_held, mark_holder, open_runtime,
+    open_runtime_unchanged,
+};
 pub use prompt::{CallPurpose, NewPromptPart, PromptKind, PromptPartRow, PromptSlot};
 pub use resume::{JOURNAL_ENTRY_LIMIT, ResumeRow, TurnReply, TurnReplyRow, UntrustedText};
 pub use rows::{
     ROW_MAX_BYTES, ROW_MAX_COLUMNS, RowHistoryRecord, RowReceipt, RowRecord, RowSnapshot,
 };
+pub use stop::{StopBy, StopCall};
+pub use stop_request::{StopRequest, take_stop_request, write_stop_request};
 pub use tries::{Left, LeftReason, TryKind};
 
 /// The project store's `application_id` (story 2.12, AD-7): stamped on
@@ -168,7 +175,9 @@ pub enum StoreError {
     )]
     Locked {
         lock: PathBuf,
-        holder: Option<LockHolder>,
+        /// Boxed (story 3.11 review R2: the record grew its marks), so the
+        /// error stays small.
+        holder: Option<Box<LockHolder>>,
     },
     #[error(
         "the project's old runtime folder {} is still open in another process ({}); close the older app there first",
@@ -177,7 +186,7 @@ pub enum StoreError {
     )]
     LegacyLocked {
         dir: PathBuf,
-        holder: Option<LockHolder>,
+        holder: Option<Box<LockHolder>>,
     },
     #[error(
         "moving the project's old runtime folder {} out of the project stopped: the copy of {file} did not match the original (sha256); the old folder is left where it is, untouched; free some disk space or check the disk, then open the project again",
@@ -654,6 +663,44 @@ pub enum WriteCommand {
     CancelInterruptedRun {
         run_id: String,
     },
+    /// Story 3.11 (AD-8, AD-9, AD-20, AD-28 as amended; owner answers
+    /// 2026-12-02): a person stops a run that is running, interrupted or
+    /// waiting at a gate, in one transaction, leaving no reservation open:
+    /// `call` (the call in flight) settles from its reported usage, else at
+    /// its reservation, and is released at zero only when it asks to be and
+    /// its `sent` mark is `no` (Q2); every other open call is lost at its
+    /// reservation; issued tool calls fail as untrusted; the item a waiting
+    /// step waits on (or an unapplied decision) is closed `run_cancelled`,
+    /// deciding nothing; the running and waiting steps and the run are
+    /// `cancelled`. Refused unless the actor is `Actor::Human`; a run
+    /// already `cancelled` is `no change` with nothing written; a queued,
+    /// finished or unknown run is refused in words. Audited `run.cancelled`
+    /// (`was`, `by`: `agentic stop`), `step.finished`, `model_call.settled`,
+    /// `model_call.lost`, `model_call.released`, `tool_call.finished` and
+    /// `inbox.closed`, ids, amounts and counts only.
+    ///
+    /// `by` says how the stop was asked for (plan D4): `Direct` is
+    /// `agentic stop`'s path through the store (a dead holder's or a
+    /// waiting run); the others are the engine's stop at a safe point of a
+    /// run it drives, so `was` is `running` unless a step waits.
+    StopRun {
+        run_id: String,
+        call: Option<StopCall>,
+        by: StopBy,
+        /// Review round 2, N1: the nonce of the stop request the holder
+        /// took (`agentic stop` printed it), audited with `run.cancelled`;
+        /// `None` for a stop with no request.
+        nonce: Option<String>,
+    },
+    /// Story 3.11 (plan D7, AD-8): the engine journals that it is about to
+    /// send the open call `call_id` (`sent`: `no → yes`, once), committed
+    /// before the provider is called, so a call still at `no` is proven
+    /// never sent. Only `System(engine)` sends it; a call that is unknown,
+    /// settled, released, marked already or older than the mark is
+    /// refused. Audited `model_call.sent` (the call's id only, AD-25).
+    MarkSent {
+        call_id: String,
+    },
     /// The run's final status; stamps its `finished_at`. Story 3.18: the same
     /// status again is `no change`; another status on a finished run, or an
     /// unknown run, is refused in words. Refused while a
@@ -753,7 +800,9 @@ impl WriteCommand {
             | WriteCommand::StartQueuedRun { .. }
             | WriteCommand::CancelQueuedRun { .. }
             | WriteCommand::RecordResume { .. }
-            | WriteCommand::CancelInterruptedRun { .. } => return None,
+            | WriteCommand::CancelInterruptedRun { .. }
+            | WriteCommand::StopRun { .. }
+            | WriteCommand::MarkSent { .. } => return None,
             WriteCommand::RecordToolCall {
                 tool_call_id,
                 step_run_id,
@@ -1606,7 +1655,7 @@ pub(crate) fn execute(
             check_repair(tx, step_run_id, *purpose, prompt, carried, *turn, try_kind)?;
             let run_id = step.run_id;
             tx.execute(
-                "INSERT INTO model_calls (id, step_run_id, call_seq, status, settled, purpose, created_at, account, model, turn, try_kind, context_window, context_source, context_warning) VALUES (?1, ?2, ?3, 'issued', 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                "INSERT INTO model_calls (id, step_run_id, call_seq, status, settled, purpose, created_at, account, model, turn, try_kind, context_window, context_source, context_warning, sent) VALUES (?1, ?2, ?3, 'issued', 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'no')",
                 params![
                     call_id,
                     step_run_id,
@@ -2048,6 +2097,33 @@ pub(crate) fn execute(
         }
         WriteCommand::CancelInterruptedRun { run_id } => {
             built = Some(resume::cancel_interrupted(tx, actor, run_id, &now)?);
+        }
+        WriteCommand::StopRun {
+            run_id,
+            call,
+            by,
+            nonce,
+        } => {
+            match stop::stop_run(
+                tx,
+                actor,
+                run_id,
+                call.as_ref(),
+                *by,
+                nonce.as_deref(),
+                &now,
+            )? {
+                stop::Stopped::Done(entries) => built = Some(entries),
+                // Story 3.18: a run already cancelled changes nothing, and
+                // nothing is written (plan, matrix row 28).
+                stop::Stopped::AlreadyCancelled => return Ok(()),
+            }
+        }
+        WriteCommand::MarkSent { call_id } => {
+            // Audited `model_call.sent` in the same transaction (AGENTS.md:
+            // every mutation commits with its audit entry; DR-249).
+            stop::mark_sent(tx, actor, call_id)?;
+            built = Some(vec![("model_call.sent".into(), call_id.clone(), None)]);
         }
         WriteCommand::UpsertTrigger { trigger: t } => {
             tx.execute(
@@ -3288,6 +3364,12 @@ fn resolve_item(
             r.item_id
         )));
     };
+    // Story 3.11 (AD-28 as amended): a closed item is never resolved.
+    if let Some(words) = closed_words(&item) {
+        return Err(StoreError::Invalid(format!(
+            "refused: {words}; nothing was written"
+        )));
+    }
     if item.status == "resolved" {
         return Err(StoreError::Invalid(format!(
             "refused: Inbox item {} was resolved already: `{}` by {} at {}; an item is resolved once; nothing was changed",
@@ -3393,6 +3475,11 @@ fn apply_resolution(
     let Some(item) = item_of(tx, item_id)? else {
         return refuse(format!("there is no Inbox item {item_id}"));
     };
+    // Story 3.11 (AD-28 as amended): a closed item's decision is never
+    // applied.
+    if let Some(words) = closed_words(&item) {
+        return refuse(words);
+    }
     let decision = match (item.status.as_str(), item.decision) {
         ("resolved", Some(d)) => d,
         _ => {
@@ -3532,6 +3619,17 @@ fn apply_resolution(
             decision.as_str()
         )),
     }
+}
+
+/// Story 3.11 (AD-28 as amended): why a closed item cannot be decided,
+/// answered or applied; `None` for an item that was never closed.
+pub(crate) fn closed_words(item: &InboxItemRow) -> Option<String> {
+    item.closed.as_ref().map(|_| {
+        format!(
+            "Inbox item {} was closed: its run was cancelled by a person's stop (`agentic stop`), so it can never be decided, answered or applied",
+            item.id
+        )
+    })
 }
 
 /// Finishes the run, never while a step of it waits for a person (review
@@ -3717,6 +3815,10 @@ pub struct CallRow {
     pub context_window: Option<i64>,
     pub context_source: Option<am_domain::local::WindowSource>,
     pub context_warning: Option<String>,
+    /// Story 3.11 (plan D7): `no` from the reservation, `yes` once the
+    /// engine committed that it sends the call; `None` on a call from
+    /// before 0019 (uncertain: never released).
+    pub sent: Option<String>,
 }
 
 /// One Inbox item (AD-28; stories 3.3 and 3.4).
@@ -3746,6 +3848,13 @@ pub struct InboxItemRow {
     /// the one a person chose once answered.
     pub choices: Vec<QuestionChoice>,
     pub choice: Option<QuestionChoice>,
+    /// Story 3.11 (AD-28 as amended): `run_cancelled` once a person's stop
+    /// closed the item its run waited on, when, and by whom (the actor as
+    /// JSON); `None` on an item that was never closed. A closed item is
+    /// never resolved, answered or applied.
+    pub closed: Option<String>,
+    pub closed_at: Option<String>,
+    pub closed_by: Option<String>,
 }
 
 impl InboxItemRow {
@@ -3759,7 +3868,7 @@ impl InboxItemRow {
 }
 
 /// The columns of an [`InboxItemRow`], in [`raw_item`]'s order.
-const ITEM_COLUMNS: &str = "id, kind, status, run_id, step_run_id, payload, taint, title, body, created_at, resolved_at, resolved_by, decision, note, max_returns, choices, choice";
+const ITEM_COLUMNS: &str = "id, kind, status, run_id, step_run_id, payload, taint, title, body, created_at, resolved_at, resolved_by, decision, note, max_returns, choices, choice, closed, closed_at, closed_by";
 
 /// An item row as SQLite holds it, before its kind and decision are read.
 struct RawItem {
@@ -3791,6 +3900,9 @@ fn raw_item(r: &rusqlite::Row) -> rusqlite::Result<RawItem> {
             max_returns: max_returns.and_then(|m| u32::try_from(m).ok()),
             choices: Vec::new(),
             choice: None,
+            closed: r.get(17)?,
+            closed_at: r.get(18)?,
+            closed_by: r.get(19)?,
         },
         kind: r.get(1)?,
         decision: r.get(12)?,
@@ -4128,7 +4240,7 @@ impl Reader {
         let mut st = self.conn.prepare(&format!(
             "SELECT c.id, c.step_run_id, c.call_seq, c.status, c.settled, c.input_tokens, c.output_tokens, c.purpose,
                     c.created_at, c.settled_at, c.account, c.model, c.turn, c.try_kind, c.left_reason, c.left_words,
-                    c.context_window, c.context_source, c.context_warning
+                    c.context_window, c.context_source, c.context_warning, c.sent
              FROM model_calls c JOIN step_runs s ON s.id = c.step_run_id WHERE {filter} ORDER BY s.seq, s.attempt, c.call_seq"
         ))?;
         let rows = st.query_map(params![id], |r| {
@@ -4161,6 +4273,7 @@ impl Reader {
                     .as_deref()
                     .and_then(am_domain::local::WindowSource::parse),
                 context_warning: r.get(18)?,
+                sent: r.get(19)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -4272,7 +4385,12 @@ impl Reader {
 
     /// Every open Inbox item of every run, oldest first (story 3.4).
     pub fn open_items(&self) -> Result<Vec<InboxItemRow>, StoreError> {
-        items_where(&self.conn, "status = 'open'", None, "created_at, rowid")
+        items_where(
+            &self.conn,
+            "status = 'open' AND closed IS NULL",
+            None,
+            "created_at, rowid",
+        )
     }
 
     /// How many of `run_id`'s Review items on attempts of the step

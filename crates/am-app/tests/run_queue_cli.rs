@@ -12,8 +12,9 @@
 //!   the oldest queued run, on the config as it is then (its snapshot is
 //!   pinned when it starts).
 //! - `agentic stop --project <folder>` cancels a queued run (it never
-//!   starts) and leaves a run waiting on a person as it is; with nothing
-//!   queued or running it says so.
+//!   starts); since story 3.11 it also cancels a run waiting on a person
+//!   and closes its item "run cancelled"; with nothing to stop it says
+//!   nothing is running.
 //!
 //! What these tests pin, beyond `gate_cli.rs`:
 //!
@@ -316,9 +317,12 @@ async fn the_queued_run_pins_the_config_it_starts_on() {
     assert_ne!(second.config_hash, first.config_hash);
 }
 
-/// Owner Q6 addition: `agentic stop` cancels the queued run (it is
-/// `cancelled`, named on stdout) and leaves R1, which waits on a person, as
-/// it is; when R1 ends, R2 never starts.
+/// Owner Q6 addition, rewritten by story 3.11 (the owner's answer of
+/// 2026-12-02: a run waiting at a gate is cancelled and its item closed
+/// "run cancelled"): `agentic stop` cancels the queued run R2 (it never
+/// starts) and R1, which waits on a person, and closes R1's Review; each is
+/// named on stdout. Afterwards `agentic gate` has nothing to decide, R2
+/// never starts and no model is called.
 #[tokio::test]
 async fn stop_cancels_a_queued_run() {
     let env = env();
@@ -326,20 +330,34 @@ async fn stop_cancels_a_queued_run() {
     let llm = texts(&["first draft", "first published", "never"]);
     let r1 = waiting(&env, &root, &llm).await;
     let r2 = queued(&env, &root, &llm, &r1).await;
+    let item = env
+        .reader(&root)
+        .inbox_items(&r1)
+        .unwrap()
+        .into_iter()
+        .find(|i| i.status == "open")
+        .expect("R1's Review")
+        .id;
 
     let stopped = env.stop(&root);
 
     assert_eq!(stopped.code, 0, "{}", stopped.all());
-    assert!(
-        stopped
-            .out
-            .lines()
-            .any(|l| l.contains(&r2) && l.contains("cancelled")),
-        "{}",
-        stopped.all()
-    );
+    for line in [
+        format!("run {r1} cancelled"),
+        format!("item {item} closed: run cancelled"),
+        format!("run {r2} cancelled"),
+    ] {
+        assert!(
+            stopped.out.lines().any(|l| l.trim() == line),
+            "{line}: {}",
+            stopped.all()
+        );
+    }
     assert_eq!(env.run_row(&root, &r2).status, "cancelled");
-    assert_eq!(env.run_row(&root, &r1).status, "running");
+    assert_eq!(env.run_row(&root, &r1).status, "cancelled");
+    let closed = env.reader(&root).inbox_item(&item).unwrap().unwrap();
+    assert_eq!(closed.closed.as_deref(), Some("run_cancelled"));
+    assert_eq!(closed.decision, None);
     let line = env
         .status(&root)
         .out
@@ -352,13 +370,16 @@ async fn stop_cancels_a_queued_run() {
     let t = FakeTerminal::new();
     t.line("a");
     let ran = env.gate(&root, &t, &llm).await;
-    assert_eq!(ran.code, 0, "{}", ran.all());
     assert!(!ran.out.contains(&r2), "R2 never starts: {}", ran.all());
-    assert_eq!(llm.calls(), 2);
+    assert_eq!(llm.calls(), 1, "only R1's draft was ever sent");
+    assert_eq!(env.run_row(&root, &r1).status, "cancelled");
     assert_eq!(env.run_row(&root, &r2).status, "cancelled");
 }
 
-/// `agentic stop` with nothing queued says so and changes nothing.
+/// `agentic stop` with nothing queued, rewritten by story 3.11: the run
+/// that waits on a person is cancelled and its item closed (plan decision 2, D11), each
+/// named on stdout; a second `agentic stop` then has nothing to stop and
+/// says so in D11's words, changing nothing.
 #[tokio::test]
 async fn stop_with_nothing_queued_says_so() {
     let env = env();
@@ -370,11 +391,35 @@ async fn stop_with_nothing_queued_says_so() {
 
     assert_eq!(stopped.code, 0, "{}", stopped.all());
     assert!(
-        stopped.out.contains("nothing"),
-        "says nothing was stopped: {}",
+        stopped
+            .out
+            .lines()
+            .any(|l| l.trim() == format!("run {r1} cancelled")),
+        "{}",
         stopped.all()
     );
-    assert_eq!(env.run_row(&root, &r1).status, "running");
+    assert!(
+        stopped
+            .out
+            .lines()
+            .any(|l| l.starts_with("item ") && l.ends_with(" closed: run cancelled")),
+        "{}",
+        stopped.all()
+    );
+    assert_eq!(env.run_row(&root, &r1).status, "cancelled");
+
+    let again = env.stop(&root);
+
+    assert_eq!(again.code, 0, "{}", again.all());
+    assert!(
+        again.out.contains("nothing is running in")
+            && again
+                .out
+                .contains("no run is running, waiting, queued or interrupted"),
+        "says nothing was stopped: {}",
+        again.all()
+    );
+    assert_eq!(env.run_row(&root, &r1).status, "cancelled");
 }
 
 // ------------------------------------------------------- review round 2
@@ -592,7 +637,8 @@ impl LlmProvider for CtrlCOnCall {
 /// after the run it waited behind ends (`queued_after`) is cancelled by a
 /// Ctrl-C on the terminal, as the run of the decision is (`go_on`). R1's
 /// gate is approved and R1 ends; R2 starts and its draft is in flight when
-/// the owner presses Ctrl-C: R2 stops and the command exits 1. (Without it
+/// the owner presses Ctrl-C: R2 stops, left interrupted (owner answer of
+/// 2026-12-02), and the command exits 1. (Without it
 /// the draft waits for ever; the test gives up after 30 s.)
 #[tokio::test(start_paused = true)]
 async fn an_interrupt_cancels_a_queued_run_the_gate_started() {
@@ -628,12 +674,18 @@ async fn an_interrupt_cancels_a_queued_run_the_gate_started() {
     assert_eq!(ran.code, 1, "{}", ran.all());
     assert_eq!(env.run_row(&root, &r1).status, "succeeded");
     assert_eq!(model.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // Story 3.11, owner answer 2026-12-02: a Ctrl-C is not `agentic
+    // stop`'s marked stop, so R2 is left interrupted and resumable (as 3.9
+    // leaves a killed run), never `failed` and never made final; the
+    // command says how to go on with it.
+    let r2_row = env.run_row(&root, &r2);
+    assert_eq!(r2_row.status, "running", "R2 interrupted: {}", ran.all());
+    assert!(r2_row.finished_at.is_none());
     assert!(
-        matches!(
-            env.run_row(&root, &r2).status.as_str(),
-            "failed" | "cancelled"
-        ),
-        "R2 stops: {}",
+        ran.all().contains(&format!(
+            "run {r2} is kept as it was: `agentic resume` goes on with it, or `agentic stop` cancels it"
+        )),
+        "{}",
         ran.all()
     );
 }

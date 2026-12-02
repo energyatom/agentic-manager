@@ -289,6 +289,41 @@ pub(crate) fn mark_lost(
     Ok(args)
 }
 
+/// Story 3.11 (owner Q2, AD-9 as amended): an open call the journal proves
+/// was never sent (`sent = no`) is `released`: settled at zero in both
+/// currencies (none in the company currency for a row from before 0013),
+/// `settled_at` stamped. The caller checked the mark; a trigger checks it
+/// again. `model_call.released`'s arguments: what was reserved and the
+/// zero it settled at.
+pub(crate) fn release(
+    tx: &Transaction,
+    call_id: &str,
+    now: &str,
+) -> Result<Map<String, Value>, StoreError> {
+    let n = tx.execute(
+        "UPDATE model_calls SET status = 'released', settled = 1, settled_at = ?2 WHERE id = ?1 AND settled = 0 AND sent = 'no'",
+        params![call_id, now],
+    )?;
+    if n != 1 {
+        return Err(StoreError::Invalid(format!(
+            "refused: model call {call_id} is not an open call marked unsent, so it is not released; nothing was changed"
+        )));
+    }
+    let t = terms(tx, call_id)?;
+    let company = t.reserved_company.map(|_| 0i64);
+    tx.execute(
+        "UPDATE ledger SET settled_micro_usd = 0, settled_micro_company = ?2, state = 'settled' WHERE model_call_id = ?1",
+        params![call_id, company],
+    )?;
+    let mut args = Map::new();
+    args.insert("currency".into(), json!(t.currency));
+    args.insert("reserved_micro_company".into(), json!(t.reserved_company));
+    args.insert("reserved_micro_usd".into(), json!(t.reserved_usd));
+    args.insert("settled_micro_company".into(), json!(company));
+    args.insert("settled_micro_usd".into(), json!(0));
+    Ok(args)
+}
+
 fn terms(tx: &Transaction, call_id: &str) -> Result<Terms, StoreError> {
     tx.query_row(
         "SELECT reserved_micro_usd, reserved_micro_company, currency, input_micro_usd_per_mtok,

@@ -525,6 +525,7 @@ pub fn iterations(step: StepPlan, n: u32) -> StepPlan {
 pub fn plan_of(workflow: &str, steps: Vec<StepPlan>, limits: Arc<ExecLimits>) -> RunPlan {
     RunPlan {
         windows: None,
+        stopped_by: owner(),
         workflow: workflow.into(),
         config_hash: HASH.into(),
         steps,

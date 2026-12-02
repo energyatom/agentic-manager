@@ -241,6 +241,10 @@ fn answer(tx: &Transaction, actor: &Actor, a: &Answer, now: &str) -> Result<Entr
     let Some(item) = item_of(tx, &a.item_id)? else {
         return refuse_w(format!("there is no Inbox item {}", a.item_id));
     };
+    // Story 3.11 (AD-28 as amended): a closed Question is never answered.
+    if let Some(words) = crate::closed_words(&item) {
+        return refuse_w(words);
+    }
     if item.status == "resolved" {
         return refuse_w(format!(
             "Inbox item {} was resolved already: `{}` by {} at {}; an item is resolved once",
@@ -316,6 +320,11 @@ pub(crate) fn apply(
     let Some(item) = item_of(tx, item_id)? else {
         return refuse(format!("there is no Inbox item {item_id}"));
     };
+    // Story 3.11 (AD-28 as amended): a closed Question's answer is never
+    // applied.
+    if let Some(words) = crate::closed_words(&item) {
+        return refuse(words);
+    }
     if item.kind != InboxKind::Question || item.choices.is_empty() {
         return refuse(format!(
             "Inbox item {item_id} is not a Question that offers choices, so there is no answer to apply"

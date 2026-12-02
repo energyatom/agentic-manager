@@ -132,6 +132,9 @@ const WAITING: &str = "waiting_human";
 /// 3.8).
 const QUEUED: &str = "queued";
 
+/// The outcome of a run stopped at a safe point (story 3.11).
+pub(crate) const CANCELLED: &str = "cancelled";
+
 /// What started a run made by `agentic run`.
 const ORIGIN_MANUAL: &str = "manual";
 
@@ -786,6 +789,8 @@ pub(crate) async fn plan_of(
             accounts_sha256,
             destinations,
             limits,
+            // Story 3.11 (D4): a stop is the owner's.
+            stopped_by: owner(),
         },
         notes,
     })
@@ -976,6 +981,11 @@ struct Started {
     /// stopped before it ended).
     behind_interrupted: bool,
     after: Vec<Result<RunOutcome, String>>,
+    /// Story 3.11 (D14): how the run was stopped, when it was.
+    stopped: Option<am_engine::stop::StopBy>,
+    /// Story 3.11 review R10: how a stop was asked for, if one was (for a
+    /// queued run it started that was stopped).
+    stopped_by: Option<am_engine::stop::StopBy>,
 }
 
 /// What a queued run that could not start keeps.
@@ -1079,7 +1089,12 @@ async fn next_queued(
     }
     start_queued(store, &plan, cancel.clone())
         .await
-        .map_err(|e| format!("the queued run of `{workflow}` did not start: {e}"))
+        .map_err(|e| match e {
+            RunError::Interrupted { run_id } => {
+                format!("interrupted: {}", kept_words(&run_id))
+            }
+            e => format!("the queued run of `{workflow}` did not start: {e}"),
+        })
 }
 
 /// Checks 2 to 9, then the run. The open project (its marker, then the
@@ -1115,6 +1130,11 @@ async fn start(
                     project.display()
                 )
             })?;
+    // Story 3.11 (D8; review R2): SIGINT, SIGTERM, SIGHUP or SIGQUIT stops
+    // the run at its next safe point. Installed as soon as the project is
+    // held, then the lock record is marked `run`, stoppable.
+    let watcher = crate::stop_watch::Watcher::install();
+    watcher.mark(&opened.layout, am_store::HolderRole::Run);
     for line in &opened.lines {
         let _ = writeln!(out, "agentic: project {}: {line}", project.display());
     }
@@ -1151,12 +1171,25 @@ async fn start(
     for (seat, words) in &notes {
         let _ = writeln!(out, "agentic: seat {seat}: {words}");
     }
-    let outcome = run_plan(
-        &opened.store,
-        owner(),
-        ORIGIN_MANUAL,
-        &plan,
-        CancellationToken::new(),
+    // A stop that came while the run was being planned starts nothing.
+    if watcher.token().is_cancelled() {
+        return Err(Stop::Refused(format!(
+            "stopped before the run started ({}); {NOT_STARTED}",
+            watcher
+                .asked()
+                .unwrap_or(am_engine::stop::StopBy::Token)
+                .as_str()
+        )));
+    }
+    let outcome = am_engine::stop::asked_through(
+        watcher.ask(),
+        run_plan(
+            &opened.store,
+            owner(),
+            ORIGIN_MANUAL,
+            &plan,
+            watcher.token(),
+        ),
     )
     .await
     .map_err(Stop::Engine)?;
@@ -1205,31 +1238,39 @@ async fn start(
             .is_ok_and(|runs| runs.iter().any(|r| &r.id == id))
     });
     // A run that ended, or (review R1) a start queued with no active run
-    // ahead of it, lets the oldest queued run start.
+    // ahead of it, lets the oldest queued run start; never after a stop
+    // (story 3.11: the watcher's token is cancelled then).
     let after = if ended(&outcome.status) || outcome.status == QUEUED {
-        start_queued_after(
-            &opened.store,
-            &ctx.places,
-            &root,
-            project,
-            &ctx.providers,
-            &ctx.clock,
-            &ctx.limits,
-            &raw_stream,
-            workflow,
-            &CancellationToken::new(),
-            out,
+        am_engine::stop::asked_through(
+            watcher.ask(),
+            start_queued_after(
+                &opened.store,
+                &ctx.places,
+                &root,
+                project,
+                &ctx.providers,
+                &ctx.clock,
+                &ctx.limits,
+                &raw_stream,
+                workflow,
+                &watcher.token(),
+                out,
+            ),
         )
         .await
     } else {
         Vec::new()
     };
+    let stopped = (outcome.status == CANCELLED)
+        .then(|| watcher.asked().unwrap_or(am_engine::stop::StopBy::Token));
     Ok(Started {
         outcome,
         waits_on,
         behind,
         behind_interrupted,
         after,
+        stopped,
+        stopped_by: watcher.asked(),
     })
 }
 
@@ -1246,6 +1287,9 @@ fn report(done: Result<Started, Stop>, out: &mut dyn Write, err: &mut dyn Write)
                 out,
                 err,
             );
+            if let Some(by) = started.stopped {
+                stopped_words(&started.outcome.run_id, by, err);
+            }
             if started.behind_interrupted
                 && let Some(behind) = &started.behind
             {
@@ -1255,14 +1299,29 @@ fn report(done: Result<Started, Stop>, out: &mut dyn Write, err: &mut dyn Write)
                 );
             }
             // Story 3.8: the queued runs started once it ended; the command's
-            // code is the first run's.
+            // code is the first run's, but a queued run it started and that
+            // was stopped says so and makes it 1 (story 3.11 review R10).
+            let mut code = code;
             for next in started.after {
                 match next {
                     Ok(outcome) => {
                         report_outcome(&outcome, None, out, err);
+                        if outcome.status == CANCELLED {
+                            stopped_words(
+                                &outcome.run_id,
+                                started.stopped_by.unwrap_or(am_engine::stop::StopBy::Token),
+                                err,
+                            );
+                            code = EXIT_ERRORS;
+                        }
                     }
                     Err(why) => {
                         let _ = writeln!(err, "agentic: {why}");
+                        // Owner answer 2026-12-02: a queued run left
+                        // interrupted ends the command 1.
+                        if why.starts_with("interrupted: ") {
+                            code = EXIT_ERRORS;
+                        }
                     }
                 }
             }
@@ -1289,6 +1348,11 @@ fn report(done: Result<Started, Stop>, out: &mut dyn Write, err: &mut dyn Write)
                 EXIT_ERRORS
             }
         }
+        Err(Stop::Engine(RunError::Interrupted { run_id })) => {
+            let _ = writeln!(out, "run {run_id} interrupted");
+            let _ = writeln!(err, "agentic: interrupted: {}", kept_words(&run_id));
+            EXIT_ERRORS
+        }
         Err(Stop::Engine(e)) => {
             let _ = writeln!(err, "agentic: {e}. {NOT_STARTED}");
             EXIT_ERRORS
@@ -1298,6 +1362,24 @@ fn report(done: Result<Started, Stop>, out: &mut dyn Write, err: &mut dyn Write)
             EXIT_ERRORS
         }
     }
+}
+
+/// Story 3.11, owner answer 2026-12-02: what a run left interrupted by a
+/// signal that is not `agentic stop`'s says.
+pub(crate) fn kept_words(run_id: &str) -> String {
+    format!(
+        "run {run_id} is kept as it was: `agentic resume` goes on with it, or `agentic stop` cancels it"
+    )
+}
+
+/// Story 3.11 (D14): what a run stopped at a safe point says, after its
+/// `run <id> cancelled` line.
+pub(crate) fn stopped_words(run_id: &str, by: am_engine::stop::StopBy, err: &mut dyn Write) {
+    let _ = writeln!(
+        err,
+        "agentic: run {run_id} stopped at a safe point ({}); its rows, journal and Inbox items are kept; nothing is resumed",
+        by.as_str()
+    );
 }
 
 /// One run's lines: `run <id> <status>` (or `run <id> queued behind run
@@ -1755,16 +1837,45 @@ fn status_redacted(
 const STOP_USAGE: &str =
     "usage: agentic stop [--project <folder>]  (--project defaults to the current folder)";
 
-/// `agentic stop [--project <folder>]` (story 3.8, owner Q6; AD-20's
-/// store side for a queued run): every queued run of the project is
-/// cancelled (`run <id> cancelled`), so it never starts; since story 3.9
-/// (owner Q6) so is every interrupted run: its open calls settle lost at
-/// their reservation, its tool calls in flight fail and its running steps
-/// and the run are `cancelled`, and nothing is sent. A run that waits on a
-/// person stays as it is. With nothing queued or interrupted it says so. Opens the
-/// project as `agentic run` does (its lock), as `Actor::Human`. Returns 0,
-/// 1 when the project cannot be opened or the store refuses, 2 for bad
-/// usage.
+/// Story 3.11 (D10): how long `agentic stop` waits, in all, for the
+/// process it asked to stop to end, and how often it looks.
+const HOLDER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const HOLDER_POLL: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// D11's words when there is nothing to stop.
+fn nothing_running(project: &Path) -> String {
+    format!(
+        "agentic: nothing is running in {}: no run is running, waiting, queued or interrupted",
+        project.display()
+    )
+}
+
+/// `agentic stop [--project <folder>]` (stories 3.8, 3.9 and 3.11; AD-20 as
+/// amended 2026-12-02; owner answers 2026-12-02: Q1 a graceful SIGTERM
+/// only, never a force-kill, a dead holder's run cancelled directly; a run
+/// waiting at a gate cancelled and its item closed "run cancelled"):
+///
+/// - A live process on this Mac holds the project (its lock is held, its
+///   record reads the same twice, names this Mac and a live process, and
+///   that process is not a recorded `agentic serve`) while a run is
+///   running, waiting or queued: it is sent one SIGTERM, never SIGKILL and
+///   never a second signal (D9); its run stops at the next safe point. The
+///   command waits up to 10 s for it to end (D10), names each run it
+///   cancelled (`run <id> cancelled`), then goes on as below. A holder that
+///   has not ended is named, and nothing more is done (exit 1).
+/// - `agentic serve` holding the project is never signalled; what waits is
+///   named, with how to cancel it (D12; exit 1, or 0 when nothing waits).
+/// - With no live holder (none, or a dead one's record left), the project
+///   is opened as `agentic run` opens it (its lock) and, as the owner, each
+///   interrupted or waiting run is stopped (`StopRun`: open calls settled
+///   at their reservation, the waited-on item closed `run_cancelled`) and
+///   each queued run cancelled (D11): `run <id> cancelled`, and `item <id>
+///   closed: run cancelled` for each closed item.
+/// - With nothing to stop: "nothing is running in <project>", exit 0.
+///
+/// Returns 0, 1 (a holder that did not end, a holder on another Mac or
+/// that cannot be named, serve with something waiting, a refusal), 2 for
+/// bad usage.
 pub fn stop(args: &[String], ctx: StopContext, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let mut out = crate::logging::Redacting::new(out);
     let mut err = crate::logging::Redacting::new(err);
@@ -1773,8 +1884,291 @@ pub fn stop(args: &[String], ctx: StopContext, out: &mut dyn Write, err: &mut dy
         Ok(_) => return usage(&mut err, STOP_USAGE, "stop takes no argument but --project"),
         Err(why) => return usage(&mut err, STOP_USAGE, &why),
     };
+    // Review R1: only the folder this Mac records for the project is
+    // looked at (a copy with the same project_id is refused); a project
+    // with no runtime folder yet has no holder, and the direct path opens
+    // it (and says when nothing is running).
+    let layout =
+        match crate::runtime::recorded_runtime(&ctx.places, ctx.identity.as_ref(), &project) {
+            Ok(layout) => layout,
+            Err(why) => {
+                let _ = writeln!(err, "agentic: {why}; nothing was stopped");
+                return EXIT_ERRORS;
+            }
+        };
+    let mut stopped = false;
+    if let Some(layout) = &layout
+        && am_store::lock_is_held(layout)
+    {
+        match ask_the_holder(&ctx, &project, layout, &mut out, &mut err) {
+            Held::Ended { stopped: any } => stopped = any,
+            Held::Done(code) => return code,
+        }
+    }
+    stop_directly(&ctx, &project, stopped, &mut out, &mut err)
+}
+
+/// What asking the live holder came to.
+enum Held {
+    /// It ended (or held nothing to stop and let go): go on directly;
+    /// `stopped` when it cancelled a run (review R9: then "nothing is
+    /// running" is never said).
+    Ended { stopped: bool },
+    /// The command ends with this code.
+    Done(i32),
+}
+
+/// The unfinished runs of the project, read without its lock.
+fn unfinished_runs(layout: &am_domain::RuntimeLayout) -> Result<Vec<RunRow>, String> {
+    am_store::Reader::open(&layout.state_db())
+        .and_then(|r| r.unfinished_runs())
+        .map_err(|e| format!("cannot read the project's runs: {e}"))
+}
+
+/// D9, D10, D12: the project's lock is held. Chooses the holder by the
+/// lock (never by a name), and asks it to stop once, gracefully.
+fn ask_the_holder(
+    ctx: &StopContext,
+    project: &Path,
+    layout: &am_domain::RuntimeLayout,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Held {
+    let runs = match unfinished_runs(layout) {
+        Ok(runs) => runs,
+        Err(words) => {
+            let _ = writeln!(err, "agentic: {words}; nothing was stopped");
+            return Held::Done(EXIT_ERRORS);
+        }
+    };
+    // D9: never a signal when nothing is running, waiting or queued.
+    if runs.is_empty() {
+        let _ = writeln!(out, "{}", nothing_running(project));
+        return Held::Done(EXIT_OK);
+    }
+    // The record, read twice the same (a holder that changes under us is
+    // never signalled).
+    let first = am_store::lock_holder(layout);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let second = am_store::lock_holder(layout);
+    let holder = match (first, second) {
+        (Some(a), Some(b)) if a == b => a,
+        _ => {
+            let _ = writeln!(
+                err,
+                "agentic: a process holds {}, and its lock record ({}) cannot be read or changed while it was read, so it is not asked to stop; nothing was stopped",
+                project.display(),
+                layout.lock().display()
+            );
+            return Held::Done(EXIT_ERRORS);
+        }
+    };
+    // Review R4: a pid that can never be the holder is refused first.
+    if let Err(why) = crate::stop_watch::signallable(holder.pid) {
+        let _ = writeln!(
+            err,
+            "agentic: the lock record of {} names {holder}: {why}; nothing was stopped",
+            project.display()
+        );
+        return Held::Done(EXIT_ERRORS);
+    }
+    // Review R4: this Mac's name must be read; an empty name never matches
+    // (an empty host is no match).
+    let here = match ctx.identity.mac_name() {
+        Ok(name) if !name.trim().is_empty() => name,
+        Ok(_) => {
+            let _ = writeln!(
+                err,
+                "agentic: the name of this Mac cannot be read (it is empty), so no lock record can be matched to this Mac; {holder} is not asked to stop, and nothing was stopped"
+            );
+            return Held::Done(EXIT_ERRORS);
+        }
+        Err(e) => {
+            let _ = writeln!(
+                err,
+                "agentic: the name of this Mac cannot be read ({e}), so no lock record can be matched to this Mac; {holder} is not asked to stop, and nothing was stopped"
+            );
+            return Held::Done(EXIT_ERRORS);
+        }
+    };
+    if holder.host != here.replace(['\n', '\r'], " ") {
+        let _ = writeln!(
+            err,
+            "agentic: {} holds {}, and that is not this Mac ({here}); it is not asked to stop from here, and nothing was stopped. Stop it on {}",
+            holder,
+            project.display(),
+            holder.host
+        );
+        return Held::Done(EXIT_ERRORS);
+    }
+    if !crate::runtime::pid_alive(holder.pid) {
+        let _ = writeln!(
+            err,
+            "agentic: {} is named as holding {}, and that process cannot be asked to stop from here; nothing was stopped",
+            holder,
+            project.display()
+        );
+        return Held::Done(EXIT_ERRORS);
+    }
+    // D12: `agentic serve` runs no workflow in this version and is never
+    // signalled. Review R3: known from its lock record's mark (or its
+    // command), so its start and end (no `serving/<pid>` yet, or no more)
+    // are covered too.
+    let serving = ctx.places.user.serving_dir().join(holder.pid.to_string());
+    let serve_command = holder.command.split_whitespace().nth(1) == Some("serve");
+    if holder.role.as_deref() == Some("serve") || serve_command || serving.exists() {
+        let waits = what_waits(layout, &runs);
+        let _ = writeln!(
+            err,
+            "agentic: `agentic serve` (process {}) holds {}; it runs no workflow in this version, so nothing is running there, but {} cannot be cancelled while the server holds the project: stop the server, then `agentic stop`",
+            holder.pid,
+            project.display(),
+            waits
+        );
+        return Held::Done(EXIT_ERRORS);
+    }
+    // Review R2: only `agentic run`, `resume` or `gate` that marked itself
+    // stoppable (its stop watcher in place) is asked; any other holder is
+    // named, and nothing is done.
+    let stoppable_role = matches!(holder.role.as_deref(), Some("run" | "resume" | "gate"));
+    if !(holder.stoppable && stoppable_role) {
+        let _ = writeln!(
+            err,
+            "agentic: {holder} holds {}; it is not a run, resume or gate ready to be asked to stop (another command, or one whose stop watcher is not in place yet), so it is not signalled and nothing was stopped. Let it end, then run `agentic stop` again",
+            project.display()
+        );
+        return Held::Done(EXIT_ERRORS);
+    }
+    let active: Vec<String> = runs
+        .iter()
+        .filter(|r| r.status != QUEUED)
+        .map(|r| r.id.clone())
+        .collect();
+    // Review R4: right before the signal, the lock is still held, its
+    // record is the one checked above, and the process started before it
+    // wrote that record.
+    let last = am_store::lock_holder(layout);
+    if !am_store::lock_is_held(layout) || last.as_ref() != Some(&holder) {
+        let _ = writeln!(
+            err,
+            "agentic: the holder of {} changed while it was checked ({holder}), so it is not asked to stop; nothing was stopped. Run `agentic stop` again",
+            project.display()
+        );
+        return Held::Done(EXIT_ERRORS);
+    }
+    if let Err(why) = crate::stop_watch::started_by(holder.pid, &holder.started_at) {
+        let _ = writeln!(
+            err,
+            "agentic: {holder}: {why}; it is not asked to stop, and nothing was stopped"
+        );
+        return Held::Done(EXIT_ERRORS);
+    }
+    // Owner answer 2026-12-02: the stop request (owner-only, single-use,
+    // naming this process, its start time and the runs) is written before
+    // the signal; only with it does the holder make its run final.
+    let request = am_store::StopRequest {
+        pid: holder.pid,
+        started_at: holder.started_at.clone(),
+        runs: active.clone(),
+        nonce: am_store::new_id(),
+    };
+    let request_path = match am_store::write_stop_request(layout, &request) {
+        Ok(path) => path,
+        Err(e) => {
+            let _ = writeln!(
+                err,
+                "agentic: the stop request for {holder} cannot be written ({e}); it is not asked to stop, and nothing was stopped"
+            );
+            return Held::Done(EXIT_ERRORS);
+        }
+    };
+    // D9: one SIGTERM, never SIGKILL, never again (owner Q1).
+    if let Err(why) = crate::stop_watch::ask_holder(holder.pid) {
+        let _ = std::fs::remove_file(&request_path);
+        let _ = writeln!(err, "agentic: {holder}: {why}; nothing was stopped");
+        return Held::Done(EXIT_ERRORS);
+    }
+    // Review round 2, N1: the nonce, so the owner can tell this stop
+    // (audited with it) from a forged one.
+    let _ = writeln!(
+        out,
+        "agentic: stop request {} sent to process {}",
+        request.nonce, holder.pid
+    );
+    // D10: wait for it to end, 10 s in all; no escalation.
+    let started = std::time::Instant::now();
+    while am_store::lock_is_held(layout) && started.elapsed() < HOLDER_WAIT {
+        std::thread::sleep(HOLDER_POLL);
+    }
+    // Single-use: a request the holder did not take is never left for a
+    // later process.
+    let _ = std::fs::remove_file(&request_path);
+    let mut stopped = false;
+    if let Ok(reader) = am_store::Reader::open(&layout.state_db()) {
+        for id in &active {
+            if reader
+                .run(id)
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.status == CANCELLED)
+            {
+                let _ = writeln!(out, "run {id} cancelled");
+                stopped = true;
+            }
+        }
+    }
+    if am_store::lock_is_held(layout) {
+        let _ = writeln!(
+            err,
+            "agentic: {holder} holds {}: it was asked to stop; it has not ended; nothing more was done (process {})",
+            project.display(),
+            holder.pid
+        );
+        return Held::Done(EXIT_ERRORS);
+    }
+    Held::Ended { stopped }
+}
+
+/// D12's words for what waits in the project: each run that waits on an
+/// item, is queued or was interrupted.
+fn what_waits(layout: &am_domain::RuntimeLayout, runs: &[RunRow]) -> String {
+    let reader = am_store::Reader::open(&layout.state_db()).ok();
+    let mut parts = Vec::new();
+    for run in runs {
+        if run.status == QUEUED {
+            parts.push(format!("run {} is queued", run.id));
+            continue;
+        }
+        let waiting = reader.as_ref().and_then(|r| {
+            let steps = r.steps(&run.id).ok()?;
+            r.inbox_items(&run.id).ok()?.into_iter().find(|i| {
+                i.status == "open"
+                    && i.closed.is_none()
+                    && steps
+                        .iter()
+                        .any(|s| s.id == i.step_run_id && s.status == WAITING)
+            })
+        });
+        match waiting {
+            Some(item) => parts.push(format!("run {} waits on item {}", run.id, item.id)),
+            None => parts.push(format!("run {} was interrupted", run.id)),
+        }
+    }
+    parts.join(", and ")
+}
+
+/// D11: no live process holds the project: open it (its lock) and stop,
+/// as the owner, every interrupted and waiting run, and cancel every
+/// queued one.
+fn stop_directly(
+    ctx: &StopContext,
+    project: &Path,
+    already_stopped: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
     let req = OpenRequest {
-        root: project.clone(),
+        root: project.to_path_buf(),
         confirm_move: false,
         take_over: false,
     };
@@ -1794,39 +2188,45 @@ pub fn stop(args: &[String], ctx: StopContext, out: &mut dyn Write, err: &mut dy
             return EXIT_ERRORS;
         }
     };
-    let read = opened
-        .store
-        .reader()
-        .and_then(|r| Ok((r.runs()?, r.interrupted_runs()?)));
-    let (queued, interrupted): (Vec<RunRow>, Vec<RunRow>) = match read {
-        Ok((runs, interrupted)) => (
-            runs.into_iter().filter(|r| r.status == QUEUED).collect(),
-            interrupted,
-        ),
+    let runs = match opened.store.reader().and_then(|r| r.unfinished_runs()) {
+        Ok(runs) => runs,
         Err(e) => {
             let _ = writeln!(err, "agentic: cannot read the project's runs: {e}");
             return EXIT_ERRORS;
         }
     };
-    if queued.is_empty() && interrupted.is_empty() {
-        let _ = writeln!(
-            out,
-            "agentic: nothing to stop in {}: no run is queued or interrupted; a run that waits on a person stays as it is (decide it with `agentic gate`)",
-            project.display()
-        );
+    if runs.is_empty() {
+        // Review R9: never said after a run was stopped.
+        if !already_stopped {
+            let _ = writeln!(out, "{}", nothing_running(project));
+        }
         return EXIT_OK;
     }
+    let (queued, stopping): (Vec<RunRow>, Vec<RunRow>) =
+        runs.into_iter().partition(|r| r.status == QUEUED);
     let mut code = EXIT_OK;
-    // Story 3.9 (Q6): an interrupted run is cancelled, never re-sent.
-    for run in &interrupted {
+    // Interrupted (a dead holder's, Q1) and waiting runs: one person's stop
+    // each, nothing sent.
+    for run in &stopping {
         match opened.store.writer().exec(
             owner(),
-            am_store::WriteCommand::CancelInterruptedRun {
+            am_store::WriteCommand::StopRun {
                 run_id: run.id.clone(),
+                call: None,
+                by: am_store::StopBy::Direct,
+                nonce: None,
             },
         ) {
             Ok(()) => {
                 let _ = writeln!(out, "run {} cancelled", run.id);
+                let closed = opened
+                    .store
+                    .reader()
+                    .and_then(|r| r.inbox_items(&run.id))
+                    .unwrap_or_default();
+                for item in closed.iter().filter(|i| i.closed.is_some()) {
+                    let _ = writeln!(out, "item {} closed: run cancelled", item.id);
+                }
             }
             Err(e) => {
                 let _ = writeln!(err, "agentic: run {} was not cancelled: {e}", run.id);

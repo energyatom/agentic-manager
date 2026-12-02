@@ -114,6 +114,7 @@ fn step(
 fn plan(steps: Vec<StepPlan>) -> RunPlan {
     RunPlan {
         windows: None,
+        stopped_by: owner(),
         workflow: "wf".into(),
         config_hash: HASH.into(),
         steps,
@@ -331,6 +332,9 @@ async fn one_step_succeeds_and_the_journal_holds_it() {
             "run.created",
             "step.started",
             "model_call.reserved",
+            // Story 3.11 (D7, DR-249): the send is journaled and audited
+            // before the provider is called.
+            "model_call.sent",
             "model_call.settled+step.finished",
             "run.finished",
         ]
@@ -410,17 +414,25 @@ async fn every_transition_is_committed_before_the_provider_is_called() {
     assert_eq!(at_call.ledger[0].settled_micro_usd, None);
     assert_eq!(
         actions(&at_call.audit),
-        vec!["run.created", "step.started", "model_call.reserved"]
+        // Story 3.11 (D7, DR-249): the send is committed, with its audit
+        // entry, before the provider is called.
+        vec![
+            "run.created",
+            "step.started",
+            "model_call.reserved",
+            "model_call.sent"
+        ]
     );
     assert!(by_owner(&at_call.audit[0]), "{}", at_call.audit[0]);
     assert!(by_engine(&at_call.audit[1]), "{}", at_call.audit[1]);
     assert!(by_engine(&at_call.audit[2]), "{}", at_call.audit[2]);
+    assert!(by_engine(&at_call.audit[3]), "{}", at_call.audit[3]);
 
     // After: the rest of the journal, appended to what was there.
     let after = journal(&p.db);
-    assert_eq!(after.audit[..3], at_call.audit[..]);
+    assert_eq!(after.audit[..4], at_call.audit[..]);
     assert_eq!(
-        actions(&after.audit)[3..],
+        actions(&after.audit)[4..],
         ["model_call.settled+step.finished", "run.finished"]
     );
     assert!(after.calls[0].settled);
@@ -532,9 +544,11 @@ async fn two_steps_run_in_order_each_with_its_own_request() {
             "run.created",
             "step.started",
             "model_call.reserved",
+            "model_call.sent",
             "model_call.settled+step.finished",
             "step.started",
             "model_call.reserved",
+            "model_call.sent",
             "model_call.settled+step.finished",
             "run.finished",
         ]
@@ -621,6 +635,7 @@ async fn a_provider_error_fails_the_step_and_the_run() {
             "run.created",
             "step.started",
             "model_call.reserved",
+            "model_call.sent",
             // Story 3.8 (DR-110): the try settles in its own command, then
             // the step fails with a Failure item naming the next action.
             "model_call.settled",
@@ -630,10 +645,10 @@ async fn a_provider_error_fails_the_step_and_the_run() {
         ]
     );
     assert!(
-        after.audit[4].contains("\"status\":\"failed\"")
-            && after.audit[6].contains("\"status\":\"failed\""),
+        after.audit[5].contains("\"status\":\"failed\"")
+            && after.audit[7].contains("\"status\":\"failed\""),
         "{:?}",
-        &after.audit[3..]
+        &after.audit[4..]
     );
     assert!(outcome.item.is_some(), "a Failure item: {outcome:?}");
     assert!(
@@ -755,6 +770,7 @@ async fn a_cut_off_or_cancelled_turn_fails_the_step() {
                 "run.created",
                 "step.started",
                 "model_call.reserved",
+                "model_call.sent",
                 "model_call.settled+step.finished",
                 "run.finished",
             ],
@@ -873,17 +889,18 @@ async fn a_store_error_after_the_run_was_created_fails_the_run_and_names_it() {
             "run.created",
             "step.started",
             "model_call.reserved",
+            "model_call.sent",
             "model_call.settled",
             "step.finished",
             "run.finished",
         ]
     );
-    assert!(by_engine(&after.audit[4]) && by_engine(&after.audit[5]));
+    assert!(by_engine(&after.audit[5]) && by_engine(&after.audit[6]));
     assert!(
-        after.audit[4].contains("\"status\":\"failed\"")
-            && after.audit[5].contains("\"status\":\"failed\""),
+        after.audit[5].contains("\"status\":\"failed\"")
+            && after.audit[6].contains("\"status\":\"failed\""),
         "{:?}",
-        &after.audit[4..]
+        &after.audit[5..]
     );
     assert_eq!(
         p.store.reader().unwrap().verify_audit_chain().unwrap(),

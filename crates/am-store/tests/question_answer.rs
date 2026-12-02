@@ -313,7 +313,8 @@ fn refused(result: Result<(), StoreError>, what: &str) -> String {
 
 #[test]
 fn schema_is_version_18_and_left_reason_has_window() {
-    assert_eq!(SCHEMA_VERSION, 18);
+    // Story 3.11 adds migration 0019 (the stop's sent mark and close).
+    assert_eq!(SCHEMA_VERSION, 19);
     assert_eq!(LeftReason::Window.as_str(), "window");
     assert_eq!(QuestionChoice::SplitInput.as_str(), "split_input");
     assert_eq!(QuestionChoice::UseFallback.as_str(), "use_fallback");

@@ -109,6 +109,31 @@ impl CrashChild {
         let _ = self.child.wait();
     }
 
+    /// Story 3.11: the child's process id.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Story 3.11: waits up to `within` for the child to exit and gives its
+    /// status; `None` when it is still running then (it is left running).
+    pub fn wait_exit(&mut self, within: Duration) -> Option<std::process::ExitStatus> {
+        let started = Instant::now();
+        loop {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                return Some(status);
+            }
+            if started.elapsed() > within {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Story 3.11: whether the child is still running.
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
     /// Waits for the child to exit and panics unless it succeeded within
     /// `within`.
     pub fn wait_success(mut self, within: Duration) {

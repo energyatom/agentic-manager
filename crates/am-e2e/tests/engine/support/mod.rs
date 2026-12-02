@@ -204,6 +204,8 @@ pub fn plan(steps: Vec<StepPlan>) -> RunPlan {
         accounts_sha256: None,
         destinations: Vec::new(),
         limits: am_engine::limits::ExecLimits::new(),
+        // Story 3.11 (D4): the person a stop of the run is recorded as.
+        stopped_by: owner(),
     }
 }
 

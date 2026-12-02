@@ -2217,12 +2217,13 @@ impl LlmProvider for CtrlCWhenCalled {
 }
 
 /// R10: a Ctrl-C on the terminal while the run `agentic gate` continues is
-/// working on a model step cancels that run's token: the step ends
-/// (`failed` or `cancelled`, as 3.3's cancellation ends it), the run stops,
-/// and the command exits 1. (Without it the model call waits forever; the
-/// test gives up after 30 s.)
+/// working on a model step cancels that run's token: the run stops and the
+/// command exits 1. (Without it the model call waits forever; the test
+/// gives up after 30 s.) Story 3.11, owner answer of 2026-12-02: a Ctrl-C
+/// is not `agentic stop`'s stop, so the run is left interrupted and
+/// resumable, as 3.9 leaves a killed run (it was "failed or cancelled").
 #[tokio::test]
-async fn an_interrupt_while_the_run_goes_on_cancels_it() {
+async fn an_interrupt_while_the_run_goes_on_stops_it_and_leaves_it_interrupted() {
     let env = env();
     let root = env.copy_of("hand-offs");
     let (run, item) = waiting(&env, &root, "gated", &texts(&[DRAFT_1])).await;
@@ -2254,13 +2255,14 @@ async fn an_interrupt_while_the_run_goes_on_cancels_it() {
         .into_iter()
         .find(|s| s.step_key == "publish")
         .unwrap();
+    assert_eq!(publish.status, "running", "{publish:?}");
+    assert_eq!(env.run_status(&root, &run), "running", "left interrupted");
     assert!(
-        matches!(publish.status.as_str(), "failed" | "cancelled"),
-        "{publish:?}"
-    );
-    assert!(
-        matches!(env.run_status(&root, &run).as_str(), "failed" | "cancelled"),
-        "the run stops"
+        ran.all().contains(&format!(
+            "run {run} is kept as it was: `agentic resume` goes on with it, or `agentic stop` cancels it"
+        )),
+        "{}",
+        ran.all()
     );
     env.assert_closed(&root);
 }
@@ -3352,4 +3354,163 @@ async fn an_ollama_prompt_past_its_reload_window_is_never_sent() {
         .find(|i| i.kind == InboxKind::Question)
         .expect("a Question");
     assert!(q.body.contains("4,096"), "{}", q.body);
+}
+
+// ------------------------------------------------------------ story 3.11
+//
+// Epic 3 story 11 (AD-8, AD-20, AD-28; the owner's answer of 2026-12-02: a
+// run waiting at a gate is cancelled by `agentic stop` and its item closed
+// "run cancelled", so it can't be approved later): G1 and G2. Written before
+// the stop exists (tester, 2026-12-02). Pinned:
+//
+// ```text
+// a run `agentic gate` continues, interrupted mid-stream: step and run
+//     `cancelled` (AD-8's `running → cancelled`), its call settled; exit 1
+// agentic gate: a closed item is never listed as open; `agentic gate <id>`
+//     prints "item <id> was closed: its run was cancelled by `agentic
+//     stop`; it cannot be decided" and exits 1, writing nothing
+// InboxItemRow.closed: Option<String>   // "run_cancelled"
+// ```
+
+mod stopped {
+    use super::*;
+    use am_app::cli::{StopContext, stop};
+
+    /// `agentic stop --project <root>`.
+    pub fn stop_now(env: &Env, root: &Path) -> Ran {
+        let ctx = StopContext {
+            places: env.places.clone(),
+            identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+        };
+        let argv = vec!["--project".to_string(), root.to_string_lossy().into_owned()];
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = stop(&argv, ctx, &mut out, &mut err);
+        Ran {
+            code,
+            out: String::from_utf8(out).unwrap(),
+            err: String::from_utf8(err).unwrap(),
+        }
+    }
+}
+
+/// G1 (row 26), as the owner answered on 2026-12-02: a Ctrl-C on the
+/// terminal while the run `agentic gate` continues is streaming `publish`
+/// leaves that run interrupted and resumable (as 3.9 leaves a killed run):
+/// nothing is made final, the approval stays recorded, the command says
+/// how to resume or stop the run and exits 1.
+#[tokio::test]
+async fn an_interrupt_while_gate_continues_a_run_leaves_it_interrupted() {
+    let env = env();
+    let root = env.copy_of("hand-offs");
+    let (run, item) = waiting(&env, &root, "gated", &texts(&[DRAFT_1])).await;
+    let t = FakeTerminal::new();
+    t.line("a");
+    let model = Arc::new(CtrlCWhenCalled {
+        term: t.clone(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let provider: Arc<dyn LlmProvider> = model.clone();
+    let providers: Providers = Arc::new(move |m: &ModelRef| {
+        if m.account == "local-lmstudio" {
+            Ok(provider.clone())
+        } else {
+            Err(format!("no provider for {}", m.account))
+        }
+    });
+    let argv = vec!["--project".to_string(), root.to_string_lossy().into_owned()];
+
+    let ran = tokio::time::timeout(Duration::from_secs(30), env.gate_argv(&argv, &t, providers))
+        .await
+        .expect("the interrupt stops the run");
+
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    assert_eq!(model.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let approved = env.item(&root, &item);
+    assert_eq!(approved.decision, Some(Decision::Approve));
+    assert_eq!(approved.closed, None, "the item was decided, not waited on");
+    // Story 3.11, owner answer 2026-12-02: a Ctrl-C leaves the run
+    // interrupted and resumable (as 3.9), never final: `publish` stays
+    // running, the run unfinished, and the command says how to go on.
+    let publish = env
+        .steps(&root, &run)
+        .into_iter()
+        .find(|s| s.step_key == "publish")
+        .unwrap();
+    assert_eq!(publish.status, "running", "{publish:?}");
+    assert_eq!(env.run_status(&root, &run), "running");
+    assert!(
+        ran.all().contains(&format!(
+            "run {run} is kept as it was: `agentic resume` goes on with it, or `agentic stop` cancels it"
+        )),
+        "{}",
+        ran.all()
+    );
+    assert!(
+        !env.items(&root)
+            .iter()
+            .any(|i| i.run_id == run && i.kind == InboxKind::Failure),
+        "an interrupt raises no Failure item"
+    );
+    env.assert_closed(&root);
+}
+
+/// G2 (D13): after `agentic stop` cancelled R1 at its gate and closed its
+/// Review, `agentic gate` lists only R2's open Review (of `returned`), never
+/// R1's closed one; `agentic gate <R1's item>` refuses it in D13's words
+/// and exits 1; nothing about R1's item changes and no model is called
+/// for R1.
+#[tokio::test]
+async fn gate_does_not_list_a_closed_item_and_refuses_it_by_id() {
+    let env = env();
+    let root = env.copy_of("hand-offs");
+    let (r1, closed) = waiting(&env, &root, "gated", &texts(&[DRAFT_1])).await;
+    let stopped = stopped::stop_now(&env, &root);
+    assert_eq!(stopped.code, 0, "{}", stopped.all());
+    assert!(
+        stopped
+            .out
+            .lines()
+            .any(|l| l.trim() == format!("item {closed} closed: run cancelled")),
+        "{}",
+        stopped.all()
+    );
+    let before = env.item(&root, &closed);
+    assert_eq!(before.closed.as_deref(), Some("run_cancelled"));
+    let (r2, open) = waiting(&env, &root, "returned", &texts(&[DRAFT_1])).await;
+
+    let t = FakeTerminal::new();
+    t.line("s");
+    let listed = env.gate(&root, &[], &t, texts(&["never"])).await;
+    let shown = t.shown();
+    assert!(shown.contains(&open), "R2's item is listed: {shown}");
+    assert!(
+        !shown.contains(&closed) && !listed.out.contains(&closed),
+        "a closed item is never listed: {shown}\n{}",
+        listed.all()
+    );
+
+    let llm = texts(&["never"]);
+    let t = FakeTerminal::new();
+    t.line("a");
+    let refused = env.gate(&root, &[&closed], &t, llm.clone()).await;
+
+    assert_eq!(refused.code, 1, "{}", refused.all());
+    assert!(
+        refused.all().contains(&format!(
+            "item {closed} was closed: its run was cancelled by `agentic stop`; it cannot be decided"
+        )),
+        "{}\n{}",
+        refused.all(),
+        t.shown()
+    );
+    assert_eq!(llm.calls(), 0);
+    assert_eq!(env.item(&root, &closed), before, "nothing changed");
+    assert_eq!(env.run_status(&root, &r1), "cancelled");
+    assert_eq!(env.run_status(&root, &r2), "running");
+    assert!(
+        !env.resolved_entries(&root)
+            .iter()
+            .any(|l| l.contains(&closed)),
+        "no decision on the closed item"
+    );
 }

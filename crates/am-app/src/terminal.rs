@@ -60,8 +60,11 @@ mod unix {
         /// The input ended.
         End,
         Failed(String),
-        /// SIGINT, SIGTERM, SIGHUP or SIGQUIT.
-        Interrupt,
+        /// SIGINT, SIGTERM, SIGHUP or SIGQUIT; `term` for SIGTERM (story
+        /// 3.11 review R12: `agentic stop`'s ask, told apart).
+        Interrupt {
+            term: bool,
+        },
     }
 
     /// The helper thread and the signal watcher, started at the first read.
@@ -74,6 +77,8 @@ mod unix {
         /// Events taken off the channel while looking for a pending
         /// interrupt, kept for the next read.
         held: VecDeque<Event>,
+        /// Story 3.11 review R12: the last interrupt reported was SIGTERM.
+        last_term: bool,
     }
 
     /// Puts the terminal's settings back when dropped.
@@ -129,9 +134,10 @@ mod unix {
                         signal(kind).map_err(|e| io("signals cannot be watched", &e))?
                     };
                     let on_signal = events_tx.clone();
+                    let term = kind == SignalKind::terminate();
                     runtime.spawn(async move {
                         while signals.recv().await.is_some() {
-                            if on_signal.send(Event::Interrupt).is_err() {
+                            if on_signal.send(Event::Interrupt { term }).is_err() {
                                 break;
                             }
                         }
@@ -151,7 +157,7 @@ mod unix {
                                 Ok(0) => Event::End,
                                 Ok(_) => Event::Byte(byte[0]),
                                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                                    Event::Interrupt
+                                    Event::Interrupt { term: false }
                                 }
                                 Err(e) => Event::Failed(e.to_string()),
                             };
@@ -166,6 +172,7 @@ mod unix {
                     want,
                     asked: false,
                     held: VecDeque::new(),
+                    last_term: false,
                 });
             }
             self.input
@@ -215,7 +222,10 @@ mod unix {
                     Err(TerminalError::Io(e))
                 }
                 // The asked-for byte is still owed: `asked` stays.
-                Event::Interrupt => Err(TerminalError::Interrupted),
+                Event::Interrupt { term } => {
+                    input.last_term = term;
+                    Err(TerminalError::Interrupted)
+                }
             }
         }
 
@@ -344,7 +354,7 @@ mod unix {
                     .collect();
                 for event in pending {
                     match event {
-                        Event::Interrupt => kept.push_back(Event::Interrupt),
+                        Event::Interrupt { term } => kept.push_back(Event::Interrupt { term }),
                         // The byte asked for arrived (and is dropped).
                         Event::Byte(_) | Event::End | Event::Failed(_) => input.asked = false,
                     }
@@ -366,11 +376,18 @@ mod unix {
             let mut found = false;
             while let Ok(event) = input.events.try_recv() {
                 match event {
-                    Event::Interrupt => found = true,
+                    Event::Interrupt { term } => {
+                        found = true;
+                        input.last_term = term;
+                    }
                     other => input.held.push_back(other),
                 }
             }
             found
+        }
+
+        fn interrupt_was_terminate(&self) -> bool {
+            self.input.as_ref().is_some_and(|i| i.last_term)
         }
     }
 }

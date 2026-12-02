@@ -176,6 +176,17 @@ pub(crate) fn item_resolved() -> Response {
     )
 }
 
+/// Story 3.11 (AD-28 as amended, plan D13): the item was closed by a
+/// person's stop of its run, so it is never decided.
+pub(crate) fn run_cancelled() -> Response {
+    error(
+        StatusCode::CONFLICT,
+        "run-cancelled",
+        "This Inbox item was closed when its run was cancelled by `agentic stop`; it can never be decided, answered or applied.",
+        Some("Nothing was written. Start the workflow again to make a new run."),
+    )
+}
+
 pub(crate) fn not_waiting() -> Response {
     error(
         StatusCode::CONFLICT,

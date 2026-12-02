@@ -215,6 +215,14 @@ pub async fn drive_run(
                 window: None,
             },
         )?;
+        // Story 3.11 review R7 (D7, AD-8): the send is journaled before the
+        // provider is called, as the run driver does.
+        writer.exec(
+            system("engine"),
+            WriteCommand::MarkSent {
+                call_id: call_id.clone(),
+            },
+        )?;
         let outcome = provider
             .stream(
                 request,

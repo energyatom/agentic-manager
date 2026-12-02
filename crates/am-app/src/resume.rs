@@ -21,7 +21,6 @@ use std::path::Path;
 
 use am_engine::run::RunError;
 use am_store::RunRow;
-use tokio_util::sync::CancellationToken;
 
 use crate::cli::{EXIT_ERRORS, EXIT_OK};
 use crate::gate::{Going, Planning, moved_destination, pinned_plan};
@@ -87,6 +86,12 @@ async fn session(
                     project.display()
                 )
             })?;
+    // Story 3.11 (D8; review R2): SIGINT, SIGTERM, SIGHUP or SIGQUIT stops
+    // the run being resumed at its next safe point, and nothing more
+    // starts. Installed as soon as the project is held, then the lock
+    // record is marked `resume`, stoppable.
+    let watcher = crate::stop_watch::Watcher::install();
+    watcher.mark(&opened.layout, am_store::HolderRole::Resume);
     for line in &opened.lines {
         let _ = writeln!(out, "agentic: project {}: {line}", project.display());
     }
@@ -114,8 +119,16 @@ async fn session(
     let mut code = EXIT_OK;
     let mut workflows: BTreeSet<String> = queued;
     for run in &interrupted {
+        if watcher.token().is_cancelled() {
+            break;
+        }
         workflows.insert(run.workflow.clone());
-        match resume_one(&opened, &root, project, ctx, run, out, err).await {
+        let resumed = am_engine::stop::asked_through(
+            watcher.ask(),
+            resume_one(&opened, &root, project, ctx, run, &watcher, out, err),
+        )
+        .await;
+        match resumed {
             Ok(c) => code = code.max(c),
             Err(words) => {
                 let _ = writeln!(err, "agentic: run {}: {words}", run.id);
@@ -127,43 +140,75 @@ async fn session(
     let raw_stream =
         crate::providers::raw_stream_for(&ctx.raw_stream, &opened.project_id, &opened.layout);
     for workflow in &workflows {
-        let after = start_queued_after(
-            &opened.store,
-            &ctx.places,
-            &root,
-            project,
-            &ctx.providers,
-            &ctx.clock,
-            &ctx.limits,
-            &raw_stream,
-            workflow,
-            &CancellationToken::new(),
-            out,
+        let after = am_engine::stop::asked_through(
+            watcher.ask(),
+            start_queued_after(
+                &opened.store,
+                &ctx.places,
+                &root,
+                project,
+                &ctx.providers,
+                &ctx.clock,
+                &ctx.limits,
+                &raw_stream,
+                workflow,
+                &watcher.token(),
+                out,
+            ),
         )
         .await;
         for next in after {
             match next {
                 Ok(outcome) => {
                     code = code.max(report_outcome(&outcome, None, out, err));
+                    // Story 3.11 review R10: a queued run it started and
+                    // that was stopped says so.
+                    if outcome.status == crate::run::CANCELLED {
+                        crate::run::stopped_words(
+                            &outcome.run_id,
+                            watcher.asked().unwrap_or(am_engine::stop::StopBy::Token),
+                            err,
+                        );
+                        code = code.max(EXIT_ERRORS);
+                    }
                 }
                 Err(why) => {
                     let _ = writeln!(err, "agentic: {why}");
+                    if why.starts_with("interrupted: ") {
+                        code = EXIT_ERRORS;
+                    }
                 }
             }
         }
+    }
+    // Story 3.11 review R10: a stop that came between runs (so stopped
+    // none at a safe point) still ends the command 1, in words.
+    if watcher.token().is_cancelled() && code == EXIT_OK {
+        let _ = writeln!(
+            err,
+            "agentic: stopped ({}); nothing more was resumed or started",
+            watcher
+                .asked()
+                .unwrap_or(am_engine::stop::StopBy::Token)
+                .as_str()
+        );
+        code = EXIT_ERRORS;
     }
     Ok(code)
 }
 
 /// Resumes the interrupted run `run`: its pinned plan, checked (config,
 /// Accounts file, destinations), then the engine's resume; prints its
-/// record and outcome and gives the outcome's exit code.
+/// record and outcome and gives the outcome's exit code. Story 3.11: driven
+/// with `watcher`'s token, so a signal stops it at its next safe point.
+#[allow(clippy::too_many_arguments)]
 async fn resume_one(
     opened: &Opened,
     root: &Path,
     project: &Path,
     ctx: &RunContext,
     run: &RunRow,
+    watcher: &crate::stop_watch::Watcher,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<i32, String> {
@@ -212,7 +257,7 @@ async fn resume_one(
         &opened.store,
         &run.id,
         &plan,
-        CancellationToken::new(),
+        watcher.token(),
         crate::runtime::owner(),
     )
     .await;
@@ -228,7 +273,21 @@ async fn resume_one(
             if let Some(record) = record {
                 let _ = writeln!(out, "{}", crate::spend::resume_line(&record));
             }
-            Ok(report_outcome(&resumed.outcome, None, out, err))
+            let code = report_outcome(&resumed.outcome, None, out, err);
+            // Story 3.11 (D14): a run stopped at a safe point says so.
+            if resumed.outcome.status == crate::run::CANCELLED {
+                crate::run::stopped_words(
+                    &run.id,
+                    watcher.asked().unwrap_or(am_engine::stop::StopBy::Token),
+                    err,
+                );
+            }
+            Ok(code)
+        }
+        // Owner answer 2026-12-02: a signal that is not `agentic stop`'s
+        // leaves the run interrupted; nothing was written.
+        Err(RunError::Interrupted { run_id }) => {
+            Err(format!("interrupted: {}", crate::run::kept_words(&run_id)))
         }
         Err(RunError::Stopped {
             run_id,

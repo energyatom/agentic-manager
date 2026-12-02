@@ -77,8 +77,8 @@ use am_domain::{
     Terminal, TerminalError,
 };
 use am_engine::run::{RunError, RunPlan, continue_run};
+use am_engine::stop::{StopBy, asked_through};
 use am_store::{InboxItemRow, Reader, RunRow};
-use tokio_util::sync::CancellationToken;
 
 use crate::cli::{EXIT_ERRORS, EXIT_OK};
 use crate::run::{NoQuestion, PinnedAccounts, ProvidersFactory, RunWiring, parse, plan_of, usage};
@@ -103,6 +103,12 @@ const UNTRUSTED_AT_CHOICE: &str = "Remember: this output came from untrusted con
 /// What every line of model text is shown behind (review R7), so a line
 /// that copies the app's own is told apart by it.
 const PAYLOAD_PREFIX: &str = "  | ";
+
+/// Story 3.11 (plan D13, AD-28 as amended): why an item its run's stop
+/// closed is not decided.
+pub(crate) fn closed_words(id: &str) -> String {
+    format!("item {id} was closed: its run was cancelled by `agentic stop`; it cannot be decided")
+}
 
 /// How often a continued run looks for a Ctrl-C on the terminal (R10).
 const INTERRUPT_POLL: Duration = Duration::from_millis(100);
@@ -236,6 +242,12 @@ async fn session(
             ));
         }
     };
+    // Story 3.11 review R2: SIGINT, SIGTERM, SIGHUP or SIGQUIT stops the
+    // run this gate continues at its next safe point. Installed as soon as
+    // the project is held, then the lock record is marked `gate`,
+    // stoppable.
+    let watcher = crate::stop_watch::Watcher::install();
+    watcher.mark(&opened.layout, am_store::HolderRole::Gate);
     for line in &opened.lines {
         let _ = writeln!(out, "agentic: project {}: {line}", project.display());
     }
@@ -251,6 +263,7 @@ async fn session(
         err,
         code: EXIT_OK,
         current: String::new(),
+        watcher: &watcher,
     };
     gate.decide_all(only).await
 }
@@ -441,6 +454,9 @@ struct Gate<'a> {
     code: i32,
     /// The item being shown, for the time-out line.
     current: String,
+    /// Story 3.11 review R2: the stop watcher, whose token every run this
+    /// gate continues is driven under.
+    watcher: &'a crate::stop_watch::Watcher,
 }
 
 impl Gate<'_> {
@@ -453,6 +469,16 @@ impl Gate<'_> {
     /// dropped first (review R9), and only a line ended by Return answers
     /// (R11: a partial line then the end of input is `Closed`).
     fn ask(&mut self, prompt: &str) -> Result<String, i32> {
+        // Story 3.11 review R2: a stop asked before this prompt ends the
+        // command, with nothing written.
+        if self.watcher.token().is_cancelled() {
+            let _ = writeln!(
+                self.err,
+                "agentic: gate: stopped ({}); nothing was written for this item",
+                self.stop_cause().as_str()
+            );
+            return Err(EXIT_ERRORS);
+        }
         self.ctx.terminal.discard_typed_ahead();
         self.show(prompt);
         match self.ctx.terminal.read_line(Some(IDLE)) {
@@ -507,10 +533,17 @@ impl Gate<'_> {
             .title()
     }
 
+    /// Story 3.11 review R12, owner answer 2026-12-02: how a stop was asked
+    /// for: `agentic stop` only when the watcher took its stop request;
+    /// anything else is an interrupt.
+    fn stop_cause(&self) -> StopBy {
+        self.watcher.asked().unwrap_or(StopBy::Interrupt)
+    }
+
     /// Asked just before a write: a Ctrl-C that no read reported ends the
     /// command with nothing written.
     fn interrupted(&mut self) -> bool {
-        if self.ctx.terminal.interrupted() {
+        if self.watcher.token().is_cancelled() || self.ctx.terminal.interrupted() {
             let _ = writeln!(
                 self.err,
                 "agentic: gate: interrupted (Ctrl-C); nothing was written for this item"
@@ -532,6 +565,8 @@ impl Gate<'_> {
         let reader = self.reader()?;
         if let Some(id) = only {
             return match reader.inbox_item(id).map_err(|e| e.to_string())? {
+                // Story 3.11 (D13): a closed item is never decided.
+                Some(item) if item.closed.is_some() => Err(closed_words(&item.id)),
                 Some(item) if item.status == "open" => Ok(VecDeque::from([item.id])),
                 Some(item) => Err(format!(
                     "Inbox item {id} is resolved already ({} by {}); nothing was written",
@@ -563,7 +598,7 @@ impl Gate<'_> {
             let Some(item) = reader.inbox_item(&id).map_err(|e| e.to_string())? else {
                 continue;
             };
-            if item.status != "open" {
+            if item.status != "open" || item.closed.is_some() {
                 continue;
             }
             match self.decide(&reader, &item, &mut queue).await? {
@@ -946,7 +981,15 @@ impl Gate<'_> {
         };
         // Review R7 (AD-20): a Ctrl-C reported by the terminal while a
         // queued run works cancels it, as in `go_on`.
-        let cancel = CancellationToken::new();
+        // Story 3.11 review R2: under the watcher's token, so a SIGTERM
+        // stops it too.
+        let cancel = self.watcher.token().child_token();
+        // Story 3.11 (D4, review R12): the stop's cause as the watcher or
+        // the terminal saw it.
+        let ask = self.watcher.ask();
+        // Review round 2, N4: with no watcher listening (off macOS), a
+        // terminal SIGTERM is an interrupt like any other.
+        let listening = self.watcher.listening();
         let opened = self.opened;
         let ctx = &mut *self.ctx;
         let mut lines = Vec::new();
@@ -954,18 +997,21 @@ impl Gate<'_> {
         let raw_stream =
             crate::providers::raw_stream_for(&ctx.raw_stream, &opened.project_id, &opened.layout);
         let started = {
-            let starting = crate::run::start_queued_after(
-                &opened.store,
-                &ctx.places,
-                self.root,
-                self.project,
-                &ctx.providers,
-                &ctx.clock,
-                &ctx.limits,
-                &raw_stream,
-                &workflow,
-                &cancel,
-                &mut lines,
+            let starting = asked_through(
+                ask.clone(),
+                crate::run::start_queued_after(
+                    &opened.store,
+                    &ctx.places,
+                    self.root,
+                    self.project,
+                    &ctx.providers,
+                    &ctx.clock,
+                    &ctx.limits,
+                    &raw_stream,
+                    &workflow,
+                    &cancel,
+                    &mut lines,
+                ),
             );
             tokio::pin!(starting);
             let mut poll = tokio::time::interval(INTERRUPT_POLL);
@@ -975,17 +1021,24 @@ impl Gate<'_> {
                     _ = poll.tick(), if !interrupted => {
                         if ctx.terminal.interrupted() {
                             interrupted = true;
-                            cancel.cancel();
+                            // Owner answer 2026-12-02 (review R12): a SIGTERM is the
+                            // watcher's to judge by `agentic stop`'s request; any other
+                            // interrupt leaves the run interrupted.
+                            if !listening || !ctx.terminal.interrupt_was_terminate() {
+                                ask.ask(StopBy::Interrupt);
+                                cancel.cancel();
+                            }
                         }
                     }
                 }
             }
         };
+        let interrupted = interrupted || cancel.is_cancelled();
         let _ = self.out.write_all(&lines);
         if interrupted {
             let _ = writeln!(
                 self.err,
-                "agentic: gate: interrupted (Ctrl-C): the queued run that started was stopped"
+                "agentic: gate: interrupted: the queued run that started was stopped"
             );
             self.code = EXIT_ERRORS;
         }
@@ -1160,10 +1213,21 @@ impl Gate<'_> {
     ) -> Result<Next, String> {
         // R10: a Ctrl-C (or SIGTERM, SIGHUP, SIGQUIT) reported by the
         // terminal while the run works cancels it.
-        let cancel = CancellationToken::new();
+        // Story 3.11 review R2: under the watcher's token, so a SIGTERM
+        // stops it too.
+        let cancel = self.watcher.token().child_token();
+        // Story 3.11 (D4, row 26; review R12): the interrupt is a stop at a
+        // safe point, recorded with its cause; the run ends `cancelled`.
+        let ask = self.watcher.ask();
+        // Review round 2, N4: with no watcher listening (off macOS), a
+        // terminal SIGTERM is an interrupt like any other.
+        let listening = self.watcher.listening();
         let opened = self.opened;
         let terminal = &mut self.ctx.terminal;
-        let going = continue_run(&opened.store, &run.id, plan, cancel.clone());
+        let going = asked_through(
+            ask.clone(),
+            continue_run(&opened.store, &run.id, plan, cancel.clone()),
+        );
         tokio::pin!(going);
         let mut poll = tokio::time::interval(INTERRUPT_POLL);
         let mut interrupted = false;
@@ -1173,15 +1237,22 @@ impl Gate<'_> {
                 _ = poll.tick(), if !interrupted => {
                     if terminal.interrupted() {
                         interrupted = true;
-                        cancel.cancel();
+                        // Owner answer 2026-12-02 (review R12): a SIGTERM is the
+                        // watcher's to judge by `agentic stop`'s request; any other
+                        // interrupt leaves the run interrupted.
+                        if !listening || !terminal.interrupt_was_terminate() {
+                            ask.ask(StopBy::Interrupt);
+                            cancel.cancel();
+                        }
                     }
                 }
             }
         };
+        let interrupted = interrupted || cancel.is_cancelled();
         if interrupted {
             let _ = writeln!(
                 self.err,
-                "agentic: gate: interrupted (Ctrl-C): the run of the decision was stopped"
+                "agentic: gate: interrupted: the run of the decision was stopped"
             );
             self.code = EXIT_ERRORS;
         }
@@ -1201,6 +1272,15 @@ impl Gate<'_> {
                     "run {run_id}: the store refused a command while the run was journaled: {source}. The run is recorded as {status}; `agentic status` shows it"
                 ));
             }
+            // Owner answer 2026-12-02: a signal that is not `agentic stop`'s
+            // leaves the continued run interrupted; nothing was written.
+            Err(RunError::Interrupted { run_id }) => {
+                let _ = writeln!(self.out, "run {run_id} interrupted");
+                return Err(format!(
+                    "the decision was recorded, and the run was interrupted: {}",
+                    crate::run::kept_words(&run_id)
+                ));
+            }
             Err(e) => {
                 return Err(format!(
                     "the decision was recorded, and the run did not go on: {e}"
@@ -1208,6 +1288,13 @@ impl Gate<'_> {
             }
         };
         let _ = writeln!(self.out, "run {} {}", outcome.run_id, outcome.status);
+        if outcome.status == crate::run::CANCELLED {
+            crate::run::stopped_words(
+                &outcome.run_id,
+                ask.asked().unwrap_or(StopBy::Token),
+                &mut self.err,
+            );
+        }
         match outcome.status.as_str() {
             "succeeded" => {}
             "waiting_human" => {

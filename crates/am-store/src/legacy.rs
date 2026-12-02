@@ -293,7 +293,7 @@ fn take_lock(legacy: &Path) -> Result<HeldLock, StoreError> {
         Ok(()) => Ok(HeldLock(Some(file))),
         Err(TryLockError::WouldBlock) => Err(StoreError::LegacyLocked {
             dir: legacy.to_path_buf(),
-            holder: project::read_holder(&path),
+            holder: project::read_holder(&path).map(Box::new),
         }),
         Err(TryLockError::Error(e)) => {
             Err(StoreError::io(format!("cannot lock {}", path.display()), e))

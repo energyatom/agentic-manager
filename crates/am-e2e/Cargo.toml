@@ -318,6 +318,22 @@ path = "tests/engine/resume_attempt.rs"
 name = "taint_resume_inputs"
 path = "tests/trust/taint_resume_inputs.rs"
 
+# Story 3.11: agentic stop cancels running runs (AD-8, AD-9, AD-10, AD-20,
+# AD-28; owner answers 2026-12-02). A kill at every commit of a stop, a
+# stop that keeps taint and items as they were, and a closed item refused
+# over the API.
+[[test]]
+name = "stop_kill_transitions"
+path = "tests/engine/stop_kill_transitions.rs"
+
+[[test]]
+name = "taint_stop_unchanged"
+path = "tests/trust/taint_stop_unchanged.rs"
+
+[[test]]
+name = "rule_15_inbox_run_cancelled"
+path = "tests/trust/rule_15_inbox_run_cancelled.rs"
+
 # Story 3.9, review round 2 (manager's triage, 2026-12-01).
 [[test]]
 name = "resume_review_round2"
