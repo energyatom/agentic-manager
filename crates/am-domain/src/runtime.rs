@@ -248,6 +248,14 @@ impl RuntimeLayout {
         self.dir.join("state.db")
     }
 
+    /// Story 3.11 (owner answer 2026-12-02): the stop request `agentic
+    /// stop` writes for the process `pid` before its SIGTERM (owner-only,
+    /// single-use); the holder takes it to know the signal is the owner's
+    /// stop.
+    pub fn stop_request(&self, pid: u32) -> PathBuf {
+        self.dir.join(format!("stop-{pid}.request"))
+    }
+
     /// The port `agentic serve` bound (owner-only, removed at exit): every
     /// egress client of the project refuses it to Accounts and MCP servers
     /// (AD-12, story 2.2).

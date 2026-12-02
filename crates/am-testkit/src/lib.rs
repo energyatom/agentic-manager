@@ -392,6 +392,11 @@ pub struct ScriptedTurn {
     usage: Option<Usage>,
     delay: Duration,
     ending: Ending,
+    /// Story 3.11: the usage a hanging turn reports with its cancelled
+    /// outcome.
+    usage_on_cancel: Option<Usage>,
+    /// Story 3.11: a hanging turn that never answers its cancel.
+    ignore_cancel: bool,
 }
 
 impl ScriptedTurn {
@@ -404,6 +409,8 @@ impl ScriptedTurn {
             usage: None,
             delay: Duration::ZERO,
             ending: Ending::Reply,
+            usage_on_cancel: None,
+            ignore_cancel: false,
         }
     }
     /// A turn that fails with `error` (no events), e.g. `ProviderError::Http`.
@@ -468,6 +475,19 @@ impl ScriptedTurn {
         self.ending = Ending::HangAfter(deltas, marker.to_path_buf());
         self
     }
+    /// Story 3.11: a hanging turn ([`ScriptedTurn::hang`],
+    /// [`ScriptedTurn::hang_after`]) reports `usage` with its cancelled
+    /// outcome, as a provider that counted the tokens it streamed does.
+    pub fn usage_on_cancel(mut self, usage: Usage) -> Self {
+        self.usage_on_cancel = Some(usage);
+        self
+    }
+    /// Story 3.11: a hanging turn never answers its cancel (a deaf
+    /// provider): it waits for ever, so only its caller can drop it.
+    pub fn ignoring_cancel(mut self) -> Self {
+        self.ignore_cancel = true;
+        self
+    }
     /// Wait this long before answering (cancel still ends the wait).
     pub fn delay(mut self, delay: Duration) -> Self {
         self.delay = delay;
@@ -482,6 +502,8 @@ impl Clone for ScriptedTurn {
             tool_calls: self.tool_calls.clone(),
             usage: self.usage,
             delay: self.delay,
+            usage_on_cancel: self.usage_on_cancel,
+            ignore_cancel: self.ignore_cancel,
             ending: match &self.ending {
                 Ending::Reply => Ending::Reply,
                 Ending::Fail(e) => Ending::Fail(copy_error(e)),
@@ -596,23 +618,34 @@ impl LlmProvider for FakeLlm {
         Box::pin(async move {
             checked?;
             let turn = turn.ok_or_else(|| ProviderError::Protocol("no scripted turn".into()))?;
+            let on_cancel = ChatOutcome {
+                usage: turn.usage_on_cancel,
+                ..cancelled_outcome()
+            };
             tokio::select! {
-                _ = cancel.cancelled() => return Ok(cancelled_outcome()),
+                _ = cancel.cancelled() => return Ok(on_cancel),
                 _ = tokio::time::sleep(turn.delay) => {}
             }
+            // Story 3.11: a deaf provider never answers its cancel.
+            let hang = |cancel: Arc<dyn CancelSignal>, deaf: bool| async move {
+                if deaf {
+                    std::future::pending::<()>().await;
+                }
+                cancel.cancelled().await;
+            };
             match turn.ending {
                 Ending::Fail(e) => return Err(e),
                 Ending::Hang => {
-                    cancel.cancelled().await;
-                    return Ok(cancelled_outcome());
+                    hang(cancel, turn.ignore_cancel).await;
+                    return Ok(on_cancel);
                 }
                 Ending::HangAfter(deltas, marker) => {
                     for w in turn.text.split_inclusive(' ').take(deltas) {
                         sink.on_event(StreamEvent::TextDelta(w.to_string()));
                     }
                     let _ = std::fs::write(&marker, b"hung");
-                    cancel.cancelled().await;
-                    return Ok(cancelled_outcome());
+                    hang(cancel, turn.ignore_cancel).await;
+                    return Ok(on_cancel);
                 }
                 Ending::Reply => {}
             }

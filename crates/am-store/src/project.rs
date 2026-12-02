@@ -41,6 +41,44 @@ pub struct LockHolder {
     pub command: String,
     /// UTC RFC 3339 with ms and `Z`.
     pub started_at: String,
+    /// Story 3.11 review R2, R3: what the holder runs (`run`, `resume`,
+    /// `gate` or `serve`), as it marked itself ([`mark_holder`]); `None`
+    /// for any other command, or before the holder marked its record.
+    pub role: Option<String>,
+    /// Story 3.11 review R2: the holder marked itself as one that a SIGTERM
+    /// stops gracefully (its stop watcher is installed). Only such a holder
+    /// is ever asked by `agentic stop`.
+    pub stoppable: bool,
+}
+
+/// What a lock holder runs (story 3.11 review R2, R3), as it marks its own
+/// record with [`mark_holder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HolderRole {
+    /// `agentic run`, once its stop watcher is installed: stoppable.
+    Run,
+    /// `agentic resume`, once its stop watcher is installed: stoppable.
+    Resume,
+    /// `agentic gate`, once its stop watcher is installed: stoppable.
+    Gate,
+    /// `agentic serve`: named, never stoppable.
+    Serve,
+}
+
+impl HolderRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HolderRole::Run => "run",
+            HolderRole::Resume => "resume",
+            HolderRole::Gate => "gate",
+            HolderRole::Serve => "serve",
+        }
+    }
+
+    /// Whether a SIGTERM stops this holder gracefully.
+    pub fn stoppable(self) -> bool {
+        !matches!(self, HolderRole::Serve)
+    }
 }
 
 impl fmt::Display for LockHolder {
@@ -65,14 +103,23 @@ impl LockHolder {
             host: host.replace(['\n', '\r'], " "),
             command,
             started_at: now_ts(),
+            role: None,
+            stoppable: false,
         }
     }
 
     fn to_text(&self) -> String {
-        format!(
+        let mut text = format!(
             "pid: {}\nhost: {}\ncommand: {}\nstarted: {}\n",
             self.pid, self.host, self.command, self.started_at
-        )
+        );
+        if let Some(role) = &self.role {
+            text.push_str(&format!("role: {role}\n"));
+        }
+        if self.stoppable {
+            text.push_str("stoppable: yes\n");
+        }
+        text
     }
 
     fn parse(text: &str) -> Option<LockHolder> {
@@ -86,12 +133,14 @@ impl LockHolder {
             host: field("host")?,
             command: field("command")?,
             started_at: field("started")?,
+            role: field("role"),
+            stoppable: field("stoppable").as_deref() == Some("yes"),
         })
     }
 }
 
 /// Words for a refusal: the holder, or that it could not be read.
-pub(crate) fn holder_words(holder: &Option<LockHolder>) -> String {
+pub(crate) fn holder_words(holder: &Option<Box<LockHolder>>) -> String {
     match holder {
         Some(h) => h.to_string(),
         None => "its holder could not be read".to_string(),
@@ -230,7 +279,7 @@ fn acquire(layout: &RuntimeLayout, host: String) -> Result<ProjectLock, StoreErr
     match file.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
-            let holder = read_holder(&path);
+            let holder = read_holder(&path).map(Box::new);
             return Err(StoreError::Locked { lock: path, holder });
         }
         Err(TryLockError::Error(e)) => return Err(io_err("lock", e)),
@@ -242,6 +291,51 @@ fn acquire(layout: &RuntimeLayout, host: String) -> Result<ProjectLock, StoreErr
         .map_err(|e| io_err("write", e))?;
     file.sync_all().map_err(|e| io_err("write", e))?;
     Ok(ProjectLock { file })
+}
+
+/// Story 3.11 review R2, R3: the holder of `layout`'s lock marks its own
+/// record with what it runs (`role`) and, for `run`, `resume` and `gate`,
+/// that a SIGTERM stops it gracefully. It is called once the holder's stop
+/// watcher is installed (`agentic serve` right after its open). Refused,
+/// with nothing written, unless this process holds the lock: the lock is
+/// held and the record names this process. Only the two mark lines change;
+/// pid, host, command and start time stay as the open wrote them.
+pub fn mark_holder(layout: &RuntimeLayout, role: HolderRole) -> Result<(), StoreError> {
+    let path = layout.lock();
+    let refused = |why: String| {
+        StoreError::Invalid(format!(
+            "refused: the lock record {} is not marked: {why}",
+            path.display()
+        ))
+    };
+    if !lock_is_held(layout) {
+        return Err(refused("this project's lock is not held".into()));
+    }
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| StoreError::io(format!("cannot read {}", path.display()), e))?;
+    let Some(mut holder) = LockHolder::parse(&text) else {
+        return Err(refused("the record cannot be read".into()));
+    };
+    if holder.pid != std::process::id() {
+        return Err(refused(format!(
+            "it names process {}, not this one",
+            holder.pid
+        )));
+    }
+    holder.role = Some(role.as_str().to_string());
+    holder.stoppable = role.stoppable();
+    // The same file (its OS lock is on this file), rewritten in place.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .map_err(|e| StoreError::io(format!("cannot open {}", path.display()), e))?;
+    let io_err = |e| StoreError::io(format!("cannot write {}", path.display()), e);
+    file.set_len(0).map_err(io_err)?;
+    file.seek(SeekFrom::Start(0)).map_err(io_err)?;
+    file.write_all(holder.to_text().as_bytes())
+        .map_err(io_err)?;
+    file.sync_all().map_err(io_err)?;
+    Ok(())
 }
 
 /// The holder recorded in a runtime folder's lock file, read without taking
@@ -290,8 +384,17 @@ mod tests {
             host: "box".into(),
             command: "agentic serve --project /p".into(),
             started_at: "2026-11-20T10:00:00.000Z".into(),
+            role: None,
+            stoppable: false,
         };
         assert_eq!(LockHolder::parse(&h.to_text()), Some(h.clone()));
+        // Story 3.11 review R2: the marks round-trip too.
+        let marked = LockHolder {
+            role: Some("run".into()),
+            stoppable: true,
+            ..h.clone()
+        };
+        assert_eq!(LockHolder::parse(&marked.to_text()), Some(marked));
         assert_eq!(
             h.to_string(),
             "pid 42 on box, running `agentic serve --project /p`, started 2026-11-20T10:00:00.000Z"

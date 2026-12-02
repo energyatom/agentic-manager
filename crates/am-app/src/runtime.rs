@@ -542,7 +542,7 @@ impl Drop for MarkerGuard {
 }
 
 /// True while process `pid` runs on this Mac.
-fn pid_alive(pid: u32) -> bool {
+pub(crate) fn pid_alive(pid: u32) -> bool {
     if pid == std::process::id() {
         return true;
     }
@@ -1114,6 +1114,55 @@ pub fn find_runtime(places: &Places, root: &Path) -> Result<RuntimeLayout, Refus
         ));
     }
     Ok(layout)
+}
+
+/// Story 3.11 review R1: the runtime folder of the project at `root` for
+/// `agentic stop`, found without a lock or a write, and only when this Mac
+/// records `root` itself under its id (as `open_project` checks: the
+/// folder's identity against the root records). `Ok(None)` when the
+/// project has no id or no runtime folder on this Mac yet (nothing can
+/// hold it); a copy of the project (the same `project_id`) or a moved
+/// folder is refused in words, so no lock of the original is read and no
+/// process of it is asked.
+pub fn recorded_runtime(
+    places: &Places,
+    identity: &dyn ProjectIdentity,
+    root: &Path,
+) -> Result<Option<RuntimeLayout>, Refusal> {
+    let Ok(head) = am_config::read_company(root) else {
+        return Ok(None);
+    };
+    let Some(id) = head.project_id else {
+        return Ok(None);
+    };
+    let layout = places.base.project(&id);
+    if !layout.dir().is_dir() {
+        return Ok(None);
+    }
+    let canonical = root.canonicalize().map_err(|e| {
+        Refusal(format!(
+            "the project folder {} cannot be read: {e}",
+            root.display()
+        ))
+    })?;
+    let id_root = identity.root(&canonical).map_err(identity_words)?;
+    match records(&places.base)
+        .iter()
+        .find(|r| r.root.same_root(&id_root))
+    {
+        Some(rec) if rec.project_id == id => Ok(Some(layout)),
+        Some(rec) => refuse(format!(
+            "this folder's project id changed: this Mac records {} as project '{}', but its company.yaml has '{id}'; `agentic stop` reads no lock and asks no process from here. Open the project once with `agentic serve --project {}` to settle it",
+            canonical.display(),
+            rec.project_id,
+            canonical.display()
+        )),
+        None => refuse(format!(
+            "{} is not the folder this Mac records for project {id} (it is a copy of the project, or the project moved); `agentic stop` reads no lock and asks no process from here. Run it with the project's own folder, or open this one once with `agentic serve --project {}` to settle it",
+            canonical.display(),
+            canonical.display()
+        )),
+    }
 }
 
 /// A project opened for the interim CLI Account edit (story 2.1, AD-15):

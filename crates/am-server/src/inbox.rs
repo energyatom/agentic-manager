@@ -27,7 +27,7 @@
 //! checked as an approve is (R1, R2) before anything is written.
 //!
 //! Every refusal is AD-14's envelope and changes nothing: `not-found`,
-//! `no-project`, `item-resolved`, `not-waiting`, `decision-not-allowed`,
+//! `no-project`, `run-cancelled` (story 3.11), `item-resolved`, `not-waiting`, `decision-not-allowed`,
 //! `note-required`, `confirm-required` (Decision 6), `config-changed` and
 //! `not-continuable` (review round 1).
 
@@ -80,6 +80,7 @@ pub(crate) fn item_dto(item: InboxItemRow) -> InboxItemDto {
             .map(|c| c.as_str().to_string())
             .collect(),
         choice: item.choice.map(|c| c.as_str().to_string()),
+        closed: item.closed.map(|_| "runCancelled".to_string()),
     }
 }
 
@@ -131,6 +132,8 @@ pub(crate) async fn one(State(state): State<AppState>, Path(id): Path<String>) -
 /// Why a resolve was refused before or by the store.
 enum Refusal {
     NotFound,
+    /// Story 3.11: closed by a person's stop of its run.
+    RunCancelled,
     Resolved,
     NotWaiting,
     NotAllowed(String),
@@ -148,6 +151,7 @@ impl Refusal {
     fn response(self) -> Response {
         match self {
             Refusal::NotFound => envelope::not_found(),
+            Refusal::RunCancelled => envelope::run_cancelled(),
             Refusal::Resolved => envelope::item_resolved(),
             Refusal::NotWaiting => envelope::not_waiting(),
             Refusal::NotAllowed(words) => envelope::decision_not_allowed(&words),
@@ -184,6 +188,10 @@ fn check(
     item: &InboxItemRow,
     body: &ResolveBody,
 ) -> Result<(Decision, Option<QuestionChoice>), Refusal> {
+    // Story 3.11 (D13): a closed item is never decided.
+    if item.closed.is_some() {
+        return Err(Refusal::RunCancelled);
+    }
     if item.status == "resolved" {
         return Err(Refusal::Resolved);
     }
@@ -408,6 +416,7 @@ pub(crate) async fn resolve(
                 // store refused the note in its own words.
                 let now = reader.inbox_item(&id)?;
                 return match (now, e) {
+                    (Some(now), _) if now.closed.is_some() => Ok(Err(Refusal::RunCancelled)),
                     (Some(now), _) if now.status == "resolved" => Ok(Err(Refusal::Resolved)),
                     (_, StoreError::Invalid(words)) if choice.is_some() => {
                         Ok(Err(Refusal::NoteInvalid(words)))

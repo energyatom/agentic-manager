@@ -179,6 +179,11 @@ use crate::toolgate::{CallPlace, GateError, GateOutput, StepTools, ToolGate, is_
 /// it is settled at its reservation anyway.
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
 
+/// Story 3.11 (plan D5; DR-145 as narrowed): how long a stopped call's
+/// provider may take to answer its cancel before the call is settled at its
+/// reservation and dropped.
+pub const STOP_GRACE: Duration = Duration::from_millis(500);
+
 /// Story 3.8 (DR-077): the per-call limit, or less when the step's wall
 /// clock has less left.
 const PER_CALL_LIMIT: Duration = Duration::from_secs(180);
@@ -356,6 +361,10 @@ pub struct RunPlan {
     /// the golden run). am-app hands in its reader of the two reserved
     /// local Accounts, which answers `NotChecked` for every other Account.
     pub windows: Option<Arc<dyn ContextWindows>>,
+    /// Story 3.11 (plan D4; AD-20, AD-24): the person a stop of this run is
+    /// committed as (`StopRun` is `Actor::Human` only). am-app sets the
+    /// owner; there is no default.
+    pub stopped_by: Actor,
 }
 
 /// How a run ended, or where it waits. A failed run is an outcome, not an
@@ -365,7 +374,8 @@ pub struct RunOutcome {
     pub run_id: String,
     /// `succeeded`, `failed` or `waiting_human` (the run row stays
     /// `running` while a step waits); since story 3.8 `queued`, a manual
-    /// start behind the workflow's active run.
+    /// start behind the workflow's active run; since story 3.11
+    /// `cancelled`, a run stopped at a safe point.
     pub status: String,
     /// Why the run failed, in words; `None` when it succeeded or waits.
     pub reason: Option<String>,
@@ -422,6 +432,14 @@ pub enum RunError {
         reason: Option<String>,
         source: Box<StoreError>,
     },
+    /// Story 3.11 (owner answer 2026-12-02, verbatim in part: "Any other
+    /// signal, including Ctrl-C, SIGHUP and plain SIGTERM, leaves the run
+    /// interrupted and resumable, as in 3.9"): the run was interrupted by a
+    /// signal that is not `agentic stop`'s; nothing was written at its safe
+    /// point, so it is left as a kill leaves it, for `agentic resume` or
+    /// `agentic stop`.
+    #[error("run {run_id} was interrupted; it is kept as it was")]
+    Interrupted { run_id: String },
     /// Story 3.4 (AD-16, Question 2): a run goes on only on the snapshot it
     /// pinned; nothing was written.
     #[error(
@@ -567,6 +585,11 @@ pub(crate) struct Progress {
     pub(crate) finishing: Option<&'static str>,
     /// The Inbox item the run stopped at.
     pub(crate) item: Option<String>,
+    /// Story 3.11 review R6: the stop's `StopRun` was sent. If the store
+    /// refuses it, the run is left as it is (interrupted: `agentic stop`'s
+    /// direct path ends it whole), never finished as the System in
+    /// separate transactions.
+    pub(crate) stopping: bool,
 }
 
 impl Progress {
@@ -1006,6 +1029,9 @@ pub async fn continue_run(
     // Story 3.10 (D8): an overflow's attempt goes on as the same row, by
     // 3.9's rebuild, with the time it waited for the person not counted.
     let mut resuming = None;
+    // Story 3.11 (D5): a run stopped before it goes on never has the
+    // decision applied: the stop at the top of the drive closes the item.
+    let decided = decided.filter(|_| !cancel.is_cancelled());
     if let Some(item) = decided {
         // Only an unapplied answer reaches here (`ready_to_go_on`, C3).
         let question = reader.overflow_for_item(&item)?;
@@ -1127,6 +1153,11 @@ enum Ended {
     Failed,
     /// A step waits for a person; the run row stays `running`.
     Waiting,
+    /// Story 3.11: the run was stopped at a safe point (`cancelled`).
+    Cancelled,
+    /// Story 3.11 (owner answer 2026-12-02): an interrupt that is not the
+    /// owner's stop; nothing was written, the run is left interrupted.
+    Interrupted,
 }
 
 impl Ended {
@@ -1135,6 +1166,8 @@ impl Ended {
             Ended::Succeeded => "succeeded",
             Ended::Failed => "failed",
             Ended::Waiting => StepStatus::WaitingHuman.as_str(),
+            Ended::Cancelled => "cancelled",
+            Ended::Interrupted => "running",
         }
     }
 }
@@ -1147,6 +1180,11 @@ pub(crate) enum StepEnd {
     Failed,
     /// It waits for a person.
     Waiting,
+    /// Story 3.11: the run was stopped at a safe point; it is `cancelled`.
+    Cancelled,
+    /// Story 3.11 (owner answer 2026-12-02): an interrupt, not the owner's
+    /// stop: nothing was written; the run is left interrupted (3.9).
+    Interrupted,
 }
 
 /// The tools of a run: its ToolGate (the shipped one, or the one
@@ -1332,9 +1370,23 @@ impl Run<'_> {
     /// unsaid (see [`RunError::Stopped`]).
     pub(crate) async fn drive_to_outcome(
         &self,
-        mut progress: Progress,
+        progress: Progress,
     ) -> Result<RunOutcome, RunError> {
+        let outcome = self.drive_to_outcome_inner(progress).await;
+        // Review round 2, N2: once it returns, no run is driven (a stop
+        // request naming it is no longer taken).
+        crate::stop::done_driving();
+        outcome
+    }
+
+    async fn drive_to_outcome_inner(&self, mut progress: Progress) -> Result<RunOutcome, RunError> {
+        // Story 3.11 (owner answer 2026-12-02): the run this process drives,
+        // which a stop request must name.
+        crate::stop::now_driving(self.run_id);
         match self.drive(&mut progress).await {
+            Ok(Ended::Interrupted) => Err(RunError::Interrupted {
+                run_id: self.run_id.to_string(),
+            }),
             Ok(ended) => {
                 // A run that already waited (continued with no decision)
                 // names the item it waits on.
@@ -1346,6 +1398,15 @@ impl Run<'_> {
                     status: ended.as_str().into(),
                     reason: progress.reason,
                     item: progress.item,
+                })
+            }
+            Err(source) if progress.stopping => {
+                // Story 3.11 review R6: nothing more is written.
+                Err(RunError::Stopped {
+                    run_id: self.run_id.to_string(),
+                    status: "running".into(),
+                    reason: progress.reason,
+                    source: Box::new(source),
                 })
             }
             Err(source) => {
@@ -1433,6 +1494,14 @@ impl Run<'_> {
     /// failed or one waits.
     async fn drive(&self, progress: &mut Progress) -> Result<Ended, StoreError> {
         loop {
+            // Story 3.11 (plan D5): a stop before the next step (or the
+            // first) is committed here, and nothing more starts.
+            if self.cancel.is_cancelled() {
+                return Ok(match self.stop(None, progress)? {
+                    StepEnd::Interrupted => Ended::Interrupted,
+                    _ => Ended::Cancelled,
+                });
+            }
             let rows = self.steps()?;
             let latest = latest(&rows);
             let mut next = None;
@@ -1492,6 +1561,8 @@ impl Run<'_> {
                 StepEnd::Moved => continue,
                 StepEnd::Failed => return Ok(Ended::Failed),
                 StepEnd::Waiting => return Ok(Ended::Waiting),
+                StepEnd::Cancelled => return Ok(Ended::Cancelled),
+                StepEnd::Interrupted => return Ok(Ended::Interrupted),
             }
         }
     }
@@ -2201,6 +2272,11 @@ impl Run<'_> {
             let mut results = Vec::new();
             let mut untrusted = false;
             for call in &out.tool_calls {
+                // Story 3.11 (D5): a stop before each tool's admission; a
+                // tool already running (an engine write) is never raced.
+                if self.cancel.is_cancelled() {
+                    return self.stop(None, progress);
+                }
                 match self
                     .tool_call(&facts, step, row, &seat, call, carry, deadline, progress)
                     .await?
@@ -2280,13 +2356,46 @@ impl Run<'_> {
     ) -> Call {
         let child = self.cancel.child_token();
         let limit = (tokio::time::Instant::now() + PER_CALL_LIMIT).min(deadline);
-        let mut call = link.provider.stream(
+        let stream = link.provider.stream(
             request,
             TokenSignal::signal(child.clone()),
             Arc::new(NullSink),
         );
+        // Story 3.11 review R8: whether the call's future was ever polled
+        // (a provider may start sending only when first polled).
+        let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut call = {
+            let polled = polled.clone();
+            Box::pin(async move {
+                polled.store(true, std::sync::atomic::Ordering::SeqCst);
+                stream.await
+            })
+        };
+        let unpolled = || ChatOutcome {
+            text: String::new(),
+            tool_calls: vec![],
+            usage: None,
+            stop: StopReason::Cancelled,
+            reasoning_chars: 0,
+        };
         tokio::select! {
             biased;
+            // Story 3.11 (D5): a stop cancels the call's child token with
+            // the run's; the provider has `STOP_GRACE` to answer it (with
+            // the usage it counted), else the call is dropped and settles
+            // at its reservation. A call never polled yet is dropped
+            // without being polled (review R8): nothing more is sent.
+            () = self.cancel.cancelled() => {
+                child.cancel();
+                if !polled.load(std::sync::atomic::Ordering::SeqCst) {
+                    drop(call);
+                    return Call::Done(Ok(unpolled()));
+                }
+                match tokio::time::timeout(STOP_GRACE, call).await {
+                    Ok(turn) => Call::Done(turn),
+                    Err(_) => Call::Done(Ok(unpolled())),
+                }
+            }
             () = tokio::time::sleep_until(limit) => {
                 child.cancel();
                 let turn = match tokio::time::timeout(CANCEL_GRACE, call).await {
@@ -2772,14 +2881,9 @@ impl Run<'_> {
                 let read = tokio::select! {
                     biased;
                     () = self.cancel.cancelled() => {
+                        // Story 3.11 (D5): nothing is reserved yet.
                         self.close_pending(&mut pending, "the run was stopped before it was tried again")?;
-                        let end = self.fail(
-                            step,
-                            row,
-                            None,
-                            "the run was stopped before the model call was made".into(),
-                            progress,
-                        )?;
+                        let end = self.stop(None, progress)?;
                         return Ok(Tried::Ended(end));
                     }
                     () = tokio::time::sleep_until(deadline) => {
@@ -2872,14 +2976,9 @@ impl Run<'_> {
             let slot = tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => {
+                    // Story 3.11 (D5): nothing is reserved yet.
                     self.close_pending(&mut pending, "the run was stopped before it was tried again")?;
-                    let end = self.fail(
-                        step,
-                        row,
-                        None,
-                        "the run was stopped before the model call was made".into(),
-                        progress,
-                    )?;
+                    let end = self.stop(None, progress)?;
                     return Ok(Tried::Ended(end));
                 }
                 () = tokio::time::sleep_until(deadline) => {
@@ -2921,11 +3020,52 @@ impl Run<'_> {
                     checked,
                 )?,
             )?;
+            // Story 3.11 (D5, owner Q2): a stop that landed after the
+            // reservation and before the sent mark releases the call: the
+            // journal proves it was never sent.
+            if self.cancel.is_cancelled() {
+                drop(slot);
+                pass.record(Answer::Cancelled);
+                let end = self.stop(
+                    Some(am_store::StopCall {
+                        call_id,
+                        usage: None,
+                        release: true,
+                    }),
+                    progress,
+                )?;
+                return Ok(Tried::Ended(end));
+            }
+            // Story 3.11 (D7, AD-8): the send is journaled before the
+            // provider is called.
+            self.exec(
+                engine(),
+                WriteCommand::MarkSent {
+                    call_id: call_id.clone(),
+                },
+            )?;
+            // After the mark the send is uncertain: a stop settles the call
+            // at its reservation, never releases it (Q2).
+            if self.cancel.is_cancelled() {
+                drop(slot);
+                pass.record(Answer::Cancelled);
+                let end = self.stop(
+                    Some(am_store::StopCall {
+                        call_id,
+                        usage: None,
+                        release: false,
+                    }),
+                    progress,
+                )?;
+                return Ok(Tried::Ended(end));
+            }
             let ended = self.call_within(link, request, deadline).await;
             drop(slot);
             // Review R4: after a Stop nothing is classified, retried or
             // switched; a call that answered still ends as it answered.
-            let served = matches!(&ended, Call::Done(Ok(out)) if out.stop != StopReason::Refusal);
+            // Story 3.11: the stop commits here, the call settled at the
+            // usage its provider reported, else at its reservation.
+            let served = matches!(&ended, Call::Done(Ok(out)) if out.stop != StopReason::Refusal && out.stop != StopReason::Cancelled);
             if self.cancel.is_cancelled() && !served {
                 pass.record(Answer::Cancelled);
                 let usage = match &ended {
@@ -2934,11 +3074,12 @@ impl Run<'_> {
                     Call::WallClock(Ok(out)) => out.usage,
                     _ => None,
                 };
-                let end = self.fail(
-                    step,
-                    row,
-                    Some((call_id, usage)),
-                    "the model call was cancelled before it finished".into(),
+                let end = self.stop(
+                    Some(am_store::StopCall {
+                        call_id,
+                        usage,
+                        release: false,
+                    }),
                     progress,
                 )?;
                 return Ok(Tried::Ended(end));
@@ -3023,18 +3164,13 @@ impl Run<'_> {
                                     tries + 1
                                 ),
                             });
-                            // A Stop starts nothing more (AD-20).
+                            // A Stop starts nothing more (AD-20); story
+                            // 3.11: it is committed here.
                             tokio::select! {
                                 biased;
                                 () = self.cancel.cancelled() => {
                                     self.close_pending(&mut pending, "the run was stopped before it was tried again")?;
-                                    let end = self.fail(
-                                        step,
-                                        row,
-                                        None,
-                                        "the run was stopped before the model call was tried again".into(),
-                                        progress,
-                                    )?;
+                                    let end = self.stop(None, progress)?;
                                     return Ok(Tried::Ended(end));
                                 }
                                 () = tokio::time::sleep(wait) => {}
@@ -3462,6 +3598,40 @@ impl Run<'_> {
         self.fail_with_item(step, row, row.taint, None, None, Cap::Resume(why), progress)
     }
 
+    /// Story 3.11 (plan D3, D4, D5; AD-8, AD-9, AD-20): the run was
+    /// stopped; at this safe point one `StopRun` commits, as the plan's
+    /// person, the call in flight (`call`: settled at its reported usage or
+    /// its reservation, or released when the journal proves it unsent),
+    /// every other open call lost, the running step and the run
+    /// `cancelled`. No Failure item, and nothing more starts.
+    pub(crate) fn stop(
+        &self,
+        call: Option<am_store::StopCall>,
+        progress: &mut Progress,
+    ) -> Result<StepEnd, StoreError> {
+        // Owner answer 2026-12-02: only `agentic stop`'s request (or a
+        // caller's own token, which no signal names) is final; an interrupt
+        // writes nothing and leaves the run interrupted, as a kill does.
+        if crate::stop::asked_by() == crate::stop::StopBy::Interrupt {
+            progress.open_step = None;
+            return Ok(StepEnd::Interrupted);
+        }
+        progress.reason = None;
+        progress.finishing = Some("cancelled");
+        progress.stopping = true;
+        self.exec(
+            self.plan.stopped_by.clone(),
+            WriteCommand::StopRun {
+                run_id: self.run_id.to_string(),
+                call,
+                by: crate::stop::asked_by(),
+                nonce: crate::stop::asked_nonce(),
+            },
+        )?;
+        progress.open_step = None;
+        Ok(StepEnd::Cancelled)
+    }
+
     pub(crate) fn fail(
         &self,
         step: &StepPlan,
@@ -3549,6 +3719,11 @@ impl Run<'_> {
         turn: &Turn<'_>,
         progress: &mut Progress,
     ) -> Result<StepEnd, StoreError> {
+        // Story 3.11 review R11: a stop that landed before the Question is
+        // raised stops here; no item is created after a stop.
+        if self.cancel.is_cancelled() {
+            return self.stop(None, progress);
+        }
         let link = &over.links[over.at];
         let output = over.output;
         let sizes = Sizes {
@@ -3649,6 +3824,10 @@ impl Run<'_> {
         max_returns: u32,
         progress: &mut Progress,
     ) -> Result<StepEnd, StoreError> {
+        // Story 3.11 review R11: no Review item is created after a stop.
+        if self.cancel.is_cancelled() {
+            return self.stop(None, progress);
+        }
         let (payload, payload_taint, body) = match &inputs.previous {
             Some(prev) => (
                 Some(prev.id.clone()),
@@ -4285,6 +4464,10 @@ mod tests {
         let store = Store::open(&dir.path().join("state.db")).unwrap();
         let plan = RunPlan {
             windows: None,
+            stopped_by: Actor::Human {
+                person: "owner".into(),
+                hat: "Owner".into(),
+            },
             workflow: "wf".into(),
             config_hash: "0".repeat(64),
             steps: vec![],
@@ -4331,6 +4514,10 @@ mod tests {
     fn one_step(provider: Arc<dyn LlmProvider>) -> RunPlan {
         RunPlan {
             windows: None,
+            stopped_by: Actor::Human {
+                person: "owner".into(),
+                hat: "Owner".into(),
+            },
             workflow: "wf".into(),
             config_hash: "0".repeat(64),
             steps: vec![StepPlan {

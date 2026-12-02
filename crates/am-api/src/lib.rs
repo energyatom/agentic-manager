@@ -142,6 +142,10 @@ pub struct InboxItemDto {
     pub choices: Vec<String>,
     #[serde(default)]
     pub choice: Option<String>,
+    /// Story 3.11 (AD-28 as amended, plan D13): `runCancelled` once a
+    /// person's stop closed the item; it can never be decided then.
+    #[serde(default)]
+    pub closed: Option<String>,
 }
 
 /// `GET /api/v1/inbox/{id}`: the item, its payload's text (the producing

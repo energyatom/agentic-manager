@@ -32,6 +32,7 @@ pub mod row_writer;
 pub mod run;
 pub mod scheduler;
 pub mod schema;
+pub mod stop;
 pub mod toolgate;
 
 pub use cancel::{CancelTree, TokenSignal};

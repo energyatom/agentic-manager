@@ -291,6 +291,10 @@ async fn duplicate_manifest_ids_are_refused() {
     ]));
     let plan = RunPlan {
         windows: None,
+        stopped_by: am_domain::Actor::Human {
+            person: "owner".into(),
+            hat: "Owner".into(),
+        },
         workflow: "wf".into(),
         config_hash: "0".repeat(64),
         steps: vec![StepPlan {
