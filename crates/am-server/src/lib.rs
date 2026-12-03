@@ -24,6 +24,8 @@
 //!   one Human-only command and applies it as `System(engine)`; it runs no
 //!   model step. Each Inbox change is one `inbox.updated` event carrying
 //!   only the item's id and status.
+//! - story 3.17: `GET /api/v1/lineage/{kind}/{id}` (CLI class), the lineage of
+//!   an output computed from the journal on read ([`am_engine::lineage`]).
 //!
 //! Session ids, CSRF values, launch and pairing codes and the CLI token are
 //! held in memory only, compared in constant time, and never logged.
@@ -34,6 +36,7 @@ mod events;
 mod fixture;
 mod guard;
 mod inbox;
+mod lineage;
 mod pairing;
 mod routes;
 mod runs;

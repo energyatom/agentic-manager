@@ -391,7 +391,7 @@ fn redaction_findings(name: &str, code: &str) -> Vec<String> {
 /// like `expose_secret`, they are named only where a sink or a check calls
 /// them today (the tester's grep of 2026-11-26, recorded in the plan), and
 /// in their definitions. A site is allowed by its file.
-pub const REDACTION_CHECK_SITES: [&str; 12] = [
+pub const REDACTION_CHECK_SITES: [&str; 13] = [
     "crates/am-domain/src/redaction.rs",
     "crates/am-config/src/lib.rs",
     "crates/am-config/src/checks.rs",
@@ -404,6 +404,9 @@ pub const REDACTION_CHECK_SITES: [&str; 12] = [
     "crates/am-providers/src/anthropic.rs",
     "crates/am-providers/src/openai_compat.rs",
     "crates/am-store/src/audit.rs",
+    // Story 3.17, owner decision 2026-12-03 (DR-270): the lineage route
+    // redacts every string it returns.
+    "crates/am-server/src/lineage.rs",
 ];
 
 /// The redaction layer's public checks: `am_domain::redaction`'s `redact`,

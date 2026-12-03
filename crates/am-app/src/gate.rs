@@ -336,7 +336,7 @@ fn no_owner_child(project: &Path) -> Result<(), String> {
 /// separator or tag character; `am_domain::text`) written as `\u{XXXX}`,
 /// so it never drives, hides or reorders what the owner reads (Decision
 /// 5, review R7).
-fn neutralised(text: &str) -> String {
+pub(crate) fn neutralised(text: &str) -> String {
     am_domain::text::escape_hidden(text).0
 }
 
@@ -420,7 +420,7 @@ fn segmented(text: &str) -> (String, usize) {
 /// the output and, when any character was escaped, one line saying how
 /// many. Story 2.5, review round 1, I4 (AD-17): the text is redacted before
 /// it is cut into segments, so no secret is split across two of them.
-fn payload_block(text: &str) -> String {
+pub(crate) fn payload_block(text: &str) -> String {
     let (mut out, hidden) = segmented(&am_domain::redaction::redact(text));
     out.push_str("  --- end of the output ---\n");
     if hidden > 0 {
@@ -434,7 +434,7 @@ fn payload_block(text: &str) -> String {
 /// One line of words read from a row (an item's title or body; review
 /// S7): hidden characters escaped as in a payload, and a newline or a tab
 /// too, so it stays one line.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     neutralised(text)
         .replace('\n', "\\u{000A}")
         .replace('\t', "\\u{0009}")
