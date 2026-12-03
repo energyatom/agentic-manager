@@ -7,6 +7,9 @@
 # 2026-11-19 owner folder-access direction: entry 9 (native file parts, file chips and their probes) added after 7, before the sweep (8).
 # 2026-11-30 owner (2.6 plan approved): entry 11 now builds after 6 (moved after it in table order; `after` gains 6) and is restated in place: story 6 owns thinking models, DR-221 and `accounts test`'s local limit; 11 keeps only the OpenAI output-limit field.
 # 2026-12-02 owner (DR-244): "Sofia assigns DR-244 to a specific story." New entry 15 (Ollama calls send num_ctx through its native API, after 4, 11 and 3.13) sits after 9, before the sweep (8); the sweep also waits on 15.
+# Retired 2026-12-03 (owner, epic 3 end-of-epic check; moved to epic-triggers-budgets-safety-floor, never reused here): 15 -> 4.20. The sweep (8) no longer waits on 15, so this epic can close without waiting on 3.13.
+
+next_id = 16
 
 [[entry]]
 id = 1
@@ -152,23 +155,12 @@ hitl = false
 risk = "high"
 
 [[entry]]
-id = 15
-type = "story"
-title = "Ollama calls send num_ctx through its native API"
-description = "Owner decision 2026-12-02 (DR-244): Ollama's OpenAI-compatible API sends no `num_ctx`, so Ollama may reload a model at its default window and story 3.10 checks Ollama prompts against the smaller of the loaded window and the model's own `num_ctx`, else 4,096. Calls to the reserved `local-ollama` Account (and an owner-typed Ollama URL) go through Ollama's native chat API and send `num_ctx` explicitly, so the window a call runs at is the one the engine knows; the window used is the one story 3.13's live reload check (`just golden-local`) found Ollama honours. The 4,096 reload-window check for loaded Ollama models is lifted: 3.10's overflow check uses the sent `num_ctx` for them, and a model that is not loaded keeps its own `num_ctx`. LM Studio and other compatible endpoints keep the compatible adapter. Same egress loopback exception and redaction as story 4; Ollama's native types stay inside the adapter and out of am-domain and the port signature. No Account or key is needed (RULE-20)."
-verify = "Written first, failing, on recorded fixtures (no network, no real model): a call to a fixture Ollama is a native-API request whose options carry `num_ctx`, and the same call to an LM Studio fixture is unchanged; a model loaded at a larger window than 4,096 now passes 3.10's overflow check at that window, where before it was checked against 4,096; a prompt over the sent `num_ctx` still pauses with a Question; a recorded Ollama native reply (content, thinking text, token counts) settles in the ledger and reads like a compatible reply; only 127.0.0.1:11434 is contacted. The owner runs `just golden-local` once and records the result."
-covers = ["R2"]
-after = [4, 11, "3.13"]
-hitl = false
-risk = "medium"
-
-[[entry]]
 id = 8
 type = "story"
 title = "Refactor sweep"
 description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner."
 verify = "`just check` and CI on main are green, including the rule_09 and rule_12 suites, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
-after = [1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15]
+after = [1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14]
 hitl = false
 risk = "low"
