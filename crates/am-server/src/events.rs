@@ -24,6 +24,7 @@ use am_api::{
 use axum::extract::ws::{Message, WebSocket};
 use tokio::sync::watch;
 
+use crate::redacted;
 use crate::runs::{run_dto, step_dto};
 use crate::state::AppState;
 
@@ -120,7 +121,11 @@ pub(crate) async fn stream(mut socket: WebSocket, log: EventLog, since: Option<u
     loop {
         for e in log.after(cursor) {
             cursor = e.seq;
-            let Ok(text) = serde_json::to_string(&e) else {
+            // Story 3.27 (AD-17, plan R1): each frame is redacted at send.
+            let Ok(frame) = serde_json::to_value(&e) else {
+                continue;
+            };
+            let Ok(text) = serde_json::to_string(&redacted::value(&frame)) else {
                 continue;
             };
             if socket.send(Message::Text(text.into())).await.is_err() {

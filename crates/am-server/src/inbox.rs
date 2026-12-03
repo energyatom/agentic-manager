@@ -41,6 +41,7 @@ use axum::response::Response;
 use std::sync::{Arc, Mutex};
 
 use crate::envelope;
+use crate::redacted;
 use crate::runs::{read, run_dto};
 use crate::state::AppState;
 
@@ -89,7 +90,7 @@ pub(crate) async fn list(State(state): State<AppState>) -> Response {
     match read(&state, |r| r.open_items()).await {
         Ok(items) => {
             let items: Vec<InboxItemDto> = items.into_iter().map(item_dto).collect();
-            envelope::json(StatusCode::OK, &items)
+            redacted::json(StatusCode::OK, &items)
         }
         Err(refused) => refused(),
     }
@@ -115,7 +116,7 @@ pub(crate) async fn one(State(state): State<AppState>, Path(id): Path<String>) -
     match found {
         Ok(Some((item, payload))) => {
             let note = item.note.clone();
-            envelope::json(
+            redacted::json(
                 StatusCode::OK,
                 &InboxItemDetailDto {
                     item: item_dto(item),
@@ -154,15 +155,21 @@ impl Refusal {
             Refusal::RunCancelled => envelope::run_cancelled(),
             Refusal::Resolved => envelope::item_resolved(),
             Refusal::NotWaiting => envelope::not_waiting(),
-            Refusal::NotAllowed(words) => envelope::decision_not_allowed(&words),
+            // Story 3.27 (plan R4): words that may hold stored text are
+            // redacted; the rest are compiled in.
+            Refusal::NotAllowed(words) => envelope::decision_not_allowed(&redacted::text(&words)),
             Refusal::NoteRequired => envelope::note_required(),
             Refusal::ConfirmRequired => envelope::confirm_required(),
-            Refusal::ConfigChanged(words) => envelope::config_changed(&words),
-            Refusal::NotContinuable(words) => envelope::not_continuable(&words),
-            Refusal::Bad(words) => envelope::bad_request(&words),
-            Refusal::ChoiceRequired(offered) => envelope::choice_required(&offered),
-            Refusal::ChoiceNotOffered(words) => envelope::choice_not_offered(&words),
-            Refusal::NoteInvalid(words) => envelope::note_invalid(&words),
+            Refusal::ConfigChanged(words) => envelope::config_changed(&redacted::text(&words)),
+            Refusal::NotContinuable(words) => envelope::not_continuable(&redacted::text(&words)),
+            Refusal::Bad(words) => envelope::bad_request(&redacted::text(&words)),
+            Refusal::ChoiceRequired(offered) => {
+                envelope::choice_required(&redacted::text(&offered))
+            }
+            Refusal::ChoiceNotOffered(words) => {
+                envelope::choice_not_offered(&redacted::text(&words))
+            }
+            Refusal::NoteInvalid(words) => envelope::note_invalid(&redacted::text(&words)),
         }
     }
 }
@@ -478,17 +485,17 @@ pub(crate) async fn resolve(
             .take()
     };
     match done {
-        Ok(Ok(Ok(resolution))) => envelope::json(StatusCode::OK, &resolution),
+        Ok(Ok(Ok(resolution))) => redacted::json(StatusCode::OK, &resolution),
         Ok(Ok(Err(refusal))) => refusal.response(),
         Ok(Err(e)) => {
             tracing::warn!(error = %e, "an Inbox resolve could not be completed");
             match unapplied() {
-                Some(resolution) => envelope::json(StatusCode::OK, &resolution),
+                Some(resolution) => redacted::json(StatusCode::OK, &resolution),
                 None => envelope::internal(),
             }
         }
         Err(_) => match unapplied() {
-            Some(resolution) => envelope::json(StatusCode::OK, &resolution),
+            Some(resolution) => redacted::json(StatusCode::OK, &resolution),
             None => envelope::internal(),
         },
     }

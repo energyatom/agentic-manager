@@ -14,6 +14,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 
 use crate::envelope;
+use crate::redacted;
 use crate::runs::read;
 use crate::state::AppState;
 
@@ -43,34 +44,8 @@ pub(crate) async fn one(
     })
     .await;
     match found {
-        Ok(Some(json)) => envelope::json(StatusCode::OK, &redacted(&json)),
+        Ok(Some(json)) => redacted::json(StatusCode::OK, &json),
         Ok(None) => envelope::not_found(),
         Err(refused) => refused(),
-    }
-}
-
-/// `value` with every string, and every key, passed through the redaction
-/// layer (the recursion of the audit log's `redacted`). Keys that become
-/// equal keep every value: the second is `[redacted]#2`, and so on.
-fn redacted(value: &serde_json::Value) -> serde_json::Value {
-    use serde_json::{Map, Value};
-    match value {
-        Value::String(text) => Value::String(am_domain::redaction::redact(text)),
-        Value::Array(items) => Value::Array(items.iter().map(redacted).collect()),
-        Value::Object(map) => {
-            let mut out = Map::new();
-            for (k, v) in map {
-                let key = am_domain::redaction::redact(k);
-                let mut unique = key.clone();
-                let mut n = 1;
-                while out.contains_key(&unique) {
-                    n += 1;
-                    unique = format!("{key}#{n}");
-                }
-                out.insert(unique, redacted(v));
-            }
-            Value::Object(out)
-        }
-        other => other.clone(),
     }
 }

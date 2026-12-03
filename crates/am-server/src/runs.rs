@@ -11,6 +11,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 
 use crate::envelope;
+use crate::redacted;
 use crate::state::AppState;
 
 pub(crate) fn run_dto(r: RunRow) -> RunDto {
@@ -64,7 +65,7 @@ pub(crate) async fn list(State(state): State<AppState>) -> Response {
     match read(&state, |r| r.runs()).await {
         Ok(rows) => {
             let runs: Vec<RunDto> = rows.into_iter().map(run_dto).collect();
-            envelope::json(StatusCode::OK, &runs)
+            redacted::json(StatusCode::OK, &runs)
         }
         Err(refused) => refused(),
     }
@@ -82,7 +83,7 @@ pub(crate) async fn one(State(state): State<AppState>, Path(id): Path<String>) -
     match found {
         Ok(Some((run, steps))) => {
             let steps = steps.into_iter().map(|s| step_dto(&run.id, s)).collect();
-            envelope::json(
+            redacted::json(
                 StatusCode::OK,
                 &RunDetailDto {
                     run: run_dto(run),
