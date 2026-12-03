@@ -391,7 +391,7 @@ fn redaction_findings(name: &str, code: &str) -> Vec<String> {
 /// like `expose_secret`, they are named only where a sink or a check calls
 /// them today (the tester's grep of 2026-11-26, recorded in the plan), and
 /// in their definitions. A site is allowed by its file.
-pub const REDACTION_CHECK_SITES: [&str; 13] = [
+pub const REDACTION_CHECK_SITES: [&str; 17] = [
     "crates/am-domain/src/redaction.rs",
     "crates/am-config/src/lib.rs",
     "crates/am-config/src/checks.rs",
@@ -407,7 +407,123 @@ pub const REDACTION_CHECK_SITES: [&str; 13] = [
     // Story 3.17, owner decision 2026-12-03 (DR-270): the lineage route
     // redacts every string it returns.
     "crates/am-server/src/lineage.rs",
+    // Story 3.27 (owner, 2026-12-03; AD-17): the routes that return stored
+    // text answer through the shared helper, `redacted.rs`, the only
+    // am-server file that calls `redact`; each route file fixed is listed
+    // (`route_redaction_findings`).
+    "crates/am-server/src/redacted.rs",
+    "crates/am-server/src/runs.rs",
+    "crates/am-server/src/inbox.rs",
+    "crates/am-server/src/events.rs",
 ];
+
+/// Story 3.27 (AD-17; plan R3): the am-server files, where a route that
+/// reads the project store answers.
+const ROUTE_HOME: &str = "crates/am-server/src/";
+
+/// Story 3.27 (review fix 3): the one am-server file that calls the
+/// redaction layer.
+const ROUTE_HELPER: &str = "crates/am-server/src/redacted.rs";
+
+/// Story 3.27 (AD-17; plan R3; review fixes 1 to 3): a shipped am-server
+/// file whose code outside its test module reads the project store returns
+/// stored text. A store read is the token `Reader` (under any alias, since
+/// its import names it), a call of the routes' reader `read(` bare or by
+/// `runs::read(`, or any `use` of `runs`' `read` (under any alias); not a
+/// method `.read(`, another path's `X::read(` or `fn read(`. Such a file is
+/// listed in [`REDACTION_CHECK_SITES`] and answers only through
+/// `redacted::json`: `envelope::json` (by path or import), `Json` (axum's)
+/// and `Response::builder` are refused there. In am-server only
+/// [`ROUTE_HELPER`] names the redaction layer. Each finding names its line.
+fn route_redaction_findings(name: &str, code: &str, tests: &[(usize, usize)]) -> Vec<String> {
+    if !name.starts_with(ROUTE_HOME) {
+        return Vec::new();
+    }
+    let shipped = |at: usize| !in_ranges(tests, line_at(code, at));
+    let statement = |at: usize| &code[code[..at].rfind(';').map_or(0, |n| n + 1)..at];
+    let in_use_of = |at: usize, module: &str| {
+        let st = statement(at);
+        token_offsets(st, "use")
+            .first()
+            .is_some_and(|u| !token_offsets(&st[*u..], module).is_empty())
+    };
+    let mut findings = Vec::new();
+    if name != ROUTE_HELPER {
+        for at in token_offsets(code, "redaction")
+            .into_iter()
+            .chain(token_offsets(code, "redact"))
+            .filter(|at| shipped(*at))
+        {
+            findings.push(format!(
+                "{name}:{}: names the redaction layer; in am-server only {ROUTE_HELPER} calls it, and route files answer through its redacted::json, value and text (story 3.27; AD-17)",
+                line_at(code, at)
+            ));
+        }
+    }
+    let mut reads: Vec<usize> = token_offsets(code, "Reader")
+        .into_iter()
+        .filter(|at| shipped(*at))
+        .collect();
+    reads.extend(token_offsets(code, "read").into_iter().filter(|at| {
+        let before = code[..*at].trim_end();
+        let called = code[at + "read".len()..].trim_start().starts_with('(');
+        let by_runs = before
+            .strip_suffix("::")
+            .is_some_and(|b| b.trim_end().ends_with("runs"));
+        let path_or_method = before.ends_with('.') || before.ends_with("::");
+        let defined = before
+            .strip_suffix("fn")
+            .is_some_and(|b| !b.chars().next_back().is_some_and(is_word));
+        let imported = in_use_of(*at, "runs");
+        shipped(*at) && (imported || (called && (by_runs || (!path_or_method && !defined))))
+    }));
+    reads.sort_unstable();
+    if reads.is_empty() {
+        return findings;
+    }
+    if !REDACTION_CHECK_SITES.contains(&name) {
+        for at in &reads {
+            findings.push(format!(
+                "{name}:{}: reads the project store, so this route file returns stored text; it must be listed in REDACTION_CHECK_SITES (xtask/src/deps.rs) and answer through redacted::json, so every string passes the redaction layer (story 3.27; AD-17)",
+                line_at(code, *at)
+            ));
+        }
+    }
+    let mut replies: Vec<(usize, &str)> = Vec::new();
+    for at in token_offsets(code, "json") {
+        let before = code[..at].trim_end();
+        let by_path = before
+            .strip_suffix("::")
+            .is_some_and(|b| b.trim_end().ends_with("envelope"));
+        if by_path || in_use_of(at, "envelope") {
+            replies.push((at, "envelope::json"));
+        }
+    }
+    replies.extend(
+        token_offsets(code, "Json")
+            .into_iter()
+            .map(|at| (at, "Json")),
+    );
+    replies.extend(
+        token_offsets(code, "builder")
+            .into_iter()
+            .filter(|at| {
+                code[..*at]
+                    .trim_end()
+                    .strip_suffix("::")
+                    .is_some_and(|b| b.trim_end().ends_with("Response"))
+            })
+            .map(|at| (at, "Response::builder")),
+    );
+    replies.sort_unstable();
+    for (at, how) in replies.into_iter().filter(|(at, _)| shipped(*at)) {
+        findings.push(format!(
+            "{name}:{}: answers with {how} in a route file that reads the project store; stored text answers through redacted::json, which passes every string through the redaction layer (story 3.27; AD-17)",
+            line_at(code, at)
+        ));
+    }
+    findings
+}
 
 /// The redaction layer's public checks: `am_domain::redaction`'s `redact`,
 /// `holds_secret` and `StreamRedactor`, and `am_config::looks_like_a_secret`.
@@ -670,6 +786,7 @@ fn call_site_findings(root: &Path) -> Vec<String> {
         findings.extend(expose_findings(&source.name, &code));
         findings.extend(redaction_findings(&source.name, &code));
         findings.extend(redaction_check_findings(&source.name, &code));
+        findings.extend(route_redaction_findings(&source.name, &code, &tests));
         findings.extend(derived_findings(&source.name, &code));
     }
     findings

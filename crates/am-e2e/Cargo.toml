@@ -569,6 +569,41 @@ path = "tests/engine/lineage_cli.rs"
 name = "rule_15_lineage"
 path = "tests/trust/rule_15_lineage.rs"
 
+# Story 3.27 (AD-17; owner, 2026-12-03): one canary-key test per route that
+# returns stored text. Shared rig: tests/trust/support/route_redaction.rs.
+[[test]]
+name = "rule_12_route_redaction_inbox_item"
+path = "tests/trust/rule_12_route_redaction_inbox_item.rs"
+
+[[test]]
+name = "rule_12_route_redaction_inbox_list"
+path = "tests/trust/rule_12_route_redaction_inbox_list.rs"
+
+[[test]]
+name = "rule_12_route_redaction_inbox_resolve"
+path = "tests/trust/rule_12_route_redaction_inbox_resolve.rs"
+
+[[test]]
+name = "rule_12_route_redaction_runs"
+path = "tests/trust/rule_12_route_redaction_runs.rs"
+
+[[test]]
+name = "rule_12_route_redaction_run_detail"
+path = "tests/trust/rule_12_route_redaction_run_detail.rs"
+
+[[test]]
+name = "rule_12_route_redaction_lineage"
+path = "tests/trust/rule_12_route_redaction_lineage.rs"
+
+[[test]]
+name = "rule_12_route_redaction_events"
+path = "tests/trust/rule_12_route_redaction_events.rs"
+
+# Story 3.27 review fixes: a resolve refusal carrying outside words.
+[[test]]
+name = "rule_12_route_redaction_inbox_refusal"
+path = "tests/trust/rule_12_route_redaction_inbox_refusal.rs"
+
 [dev-dependencies]
 am-app.workspace = true
 # Story 3.2: the error envelope and the run and event DTOs (AD-14).

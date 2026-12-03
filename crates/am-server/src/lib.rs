@@ -38,6 +38,7 @@ mod guard;
 mod inbox;
 mod lineage;
 mod pairing;
+mod redacted;
 mod routes;
 mod runs;
 mod secret;
