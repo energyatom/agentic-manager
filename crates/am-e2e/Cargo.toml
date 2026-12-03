@@ -382,10 +382,11 @@ name = "rule_15_inbox_question"
 path = "tests/trust/rule_15_inbox_question.rs"
 
 # Story 3.24 (owner quality plan part 1; AD-33's golden e2e, the Structural
-# Seed's tests/golden/): the sample validated, the real flow's refusal
-# pinned and its cut-down copy run on FakeLlm, on every PR. `just
+# Seed's tests/golden/), story 3.13: the sample validated and its real report
+# flow run to its end on FakeLlm, with its three variants, on every PR. `just
 # check` runs it with no feature, ignore or recipe (`golden_targets_listed`,
-# `golden_so_far_runs_in_just_check`); its rig lives in tests/golden/support/.
+# `golden_so_far_runs_in_just_check`); `just golden` runs it alone; its rig
+# lives in tests/golden/support/.
 [[test]]
 name = "golden_so_far"
 path = "tests/golden/golden_so_far.rs"
@@ -428,6 +429,13 @@ path = "tests/trust/rule_12_stream.rs"
 [[test]]
 name = "rule_smoke_local"
 path = "tests/trust/rule_smoke_local.rs"
+
+# Story 3.13: `agentic golden-local`'s repo scans (no CI workflow names it or
+# its variables; the raw-stream switch read only in golden_local.rs; the
+# test-support seam compiled out of the binary) and the coverage gate.
+[[test]]
+name = "rule_golden_local"
+path = "tests/trust/rule_golden_local.rs"
 
 # Story 3.18 (DR-127): `WriteCommand::StartStep` is named by no production
 # source outside am-store.
@@ -605,7 +613,9 @@ name = "rule_12_route_redaction_inbox_refusal"
 path = "tests/trust/rule_12_route_redaction_inbox_refusal.rs"
 
 [dev-dependencies]
-am-app.workspace = true
+# Story 3.13: the tainted-row golden variant's seam
+# (`am_app::run::testing::with_row_inputs`), compiled only under the feature.
+am-app = { workspace = true, features = ["test-support"] }
 # Story 3.2: the error envelope and the run and event DTOs (AD-14).
 am-api.workspace = true
 am-config = { workspace = true, features = ["test-support"] }

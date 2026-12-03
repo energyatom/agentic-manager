@@ -33,6 +33,7 @@ pub mod accounts;
 pub mod cli;
 pub mod egress;
 pub mod gate;
+pub mod golden_local;
 pub mod identity;
 pub mod key_use;
 pub mod lineage;

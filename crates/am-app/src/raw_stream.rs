@@ -1,5 +1,6 @@
 //! The raw-stream file writer (story 3.26, DR-234): the only code that
-//! writes the file `agentic smoke-local`'s developer option saves.
+//! writes the file `agentic smoke-local`'s (and, story 3.13,
+//! `agentic golden-local`'s) developer option saves.
 //!
 //! The bytes are a model server's response, so they are `UntrustedData`,
 //! marked at rest: the file's suffix is `.raw.untrusted` and its first line
@@ -13,11 +14,13 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use am_domain::{RawStreamSink, RuntimeLayout};
+use am_domain::{ProjectId, RawStreamSink, RuntimeLayout};
 
 /// Saves each odd reply under the project's `raw_streams()` folder.
 pub struct FileRawStream {
     layout: RuntimeLayout,
+    /// Story 3.13: the project this sink was made for, if any.
+    project: Option<ProjectId>,
     written: Mutex<Vec<PathBuf>>,
     warnings: Mutex<Vec<String>>,
 }
@@ -26,8 +29,18 @@ impl FileRawStream {
     pub fn new(layout: RuntimeLayout) -> FileRawStream {
         FileRawStream {
             layout,
+            project: None,
             written: Mutex::new(Vec::new()),
             warnings: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Story 3.13: a sink made for the one project `project` (golden-local's
+    /// scratch project), whose runs alone hand it to their adapters.
+    pub fn for_project(layout: RuntimeLayout, project: ProjectId) -> FileRawStream {
+        FileRawStream {
+            project: Some(project),
+            ..FileRawStream::new(layout)
         }
     }
 
@@ -89,6 +102,10 @@ impl RawStreamSink for FileRawStream {
                 }
             }
         }
+    }
+
+    fn project(&self) -> Option<String> {
+        self.project.map(|p| p.to_string())
     }
 }
 

@@ -2810,6 +2810,18 @@ impl Run<'_> {
         // of it.
         let facts = step_tools(step);
         let offered = self.tools.gate.offered(&facts);
+        // Story 3.13 (AD-8): the offer is fixed for the attempt, so its
+        // names are journaled once (insert-or-ignore on a resumed turn) and
+        // the run's journal shows what the model was offered.
+        if !offered.is_empty() {
+            self.exec(
+                engine(),
+                WriteCommand::RecordOfferedTools {
+                    step_run_id: row.id.clone(),
+                    tools: offered.iter().map(|t| t.name.clone()).collect(),
+                },
+            )?;
+        }
         // Story 3.5 (AD-36): the repair call's own parts, once the final
         // message failed its schema and a turn and time remain; `repaired`
         // once that call is reserved (at most one per attempt).

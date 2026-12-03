@@ -602,6 +602,53 @@ fn schema_of(
     Ok(Some(OutputSchema::new(id.clone(), schema.clone(), repair)))
 }
 
+/// Story 3.13: the extra rows a step reads in a test-support build (the
+/// golden run's tainted-row variant, `agentic run` passing no row inputs
+/// until epic 4); always none in the binary.
+fn extra_row_inputs(step: &str) -> Vec<am_domain::rows::RowInput> {
+    #[cfg(feature = "test-support")]
+    {
+        testing::rows_for(step)
+    }
+    #[cfg(not(feature = "test-support"))]
+    {
+        let _ = step;
+        Vec::new()
+    }
+}
+
+/// Story 3.13 (test-support only, never in the binary): a seam that adds
+/// rows a step reads at its start, for the run inside one future. It can
+/// only add an untrusted input (which taints the step); it never clears a
+/// taint.
+#[cfg(feature = "test-support")]
+pub mod testing {
+    use am_domain::rows::RowInput;
+
+    tokio::task_local! {
+        static ROWS: Vec<(String, RowInput)>;
+    }
+
+    /// Runs `fut` with `rows` (a step key and a row it reads) added to the
+    /// plans `agentic run` builds inside it.
+    pub async fn with_row_inputs<F: std::future::Future>(
+        rows: Vec<(String, RowInput)>,
+        fut: F,
+    ) -> F::Output {
+        ROWS.scope(rows, fut).await
+    }
+
+    pub(crate) fn rows_for(step: &str) -> Vec<RowInput> {
+        ROWS.try_with(|rows| {
+            rows.iter()
+                .filter(|(key, _)| key == step)
+                .map(|(_, row)| row.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+}
+
 /// The engine's plan for `workflow`, built from `snapshot` only: per step,
 /// the seat's instructions as the system part, the step's instruction, the
 /// seat's model and the step's output limit, on the provider the factory
@@ -893,8 +940,9 @@ pub(crate) async fn plan_of(
                 // Story 3.21 (AD-29): the one document the step versions.
                 document: step.document.clone(),
                 // Story 3.22: no config key names rows a step reads yet (3.15
-                // and 7.2 fill the slot).
-                row_inputs: Vec::new(),
+                // and 7.2 fill the slot). Story 3.13: a test-support build
+                // may add rows for the golden run's tainted-row variant.
+                row_inputs: extra_row_inputs(&step.id),
                 price: Some(price),
             });
         }

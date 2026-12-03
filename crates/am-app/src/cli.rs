@@ -27,6 +27,9 @@ pub use crate::run::{
     StopContext, fixed, fixed_with_discovery, run, status, stop, system_clock, wired_providers,
 };
 
+/// `agentic golden-local` (epic 3 story 13); see [`crate::golden_local`].
+pub use crate::golden_local::{GoldenContext, golden_local};
+
 /// `agentic smoke-local` (epic 3 story 26); see [`crate::smoke`].
 pub use crate::smoke::{SmokeContext, discovery_egress, smoke_local};
 

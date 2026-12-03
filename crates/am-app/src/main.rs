@@ -19,6 +19,8 @@
 //!   a configured workflow, only in a terminal; exit 0 succeeded, 1 failed or
 //!   refused, 2 usage) and `agentic status [--project <folder>]` (the runs,
 //!   newest first, with their steps; reads only)
+//! - `agentic golden-local <template> <workflow>` (story 3.13: the golden
+//!   run on a real local model, in a scratch copy of the template).
 //! - `agentic smoke-local` (story 3.26: the weekly smoke test of this binary
 //!   against a real local model server, in a terminal; exit 0 done, 1 not
 //!   finished, 2 refused)
@@ -147,6 +149,12 @@ async fn main() {
             let code = smoke_local(&argv[1..]).await;
             std::process::exit(code);
         }
+        Some("golden-local") => {
+            // Story 3.13: the code is returned after the command dropped the
+            // open project: no `process::exit` in between.
+            let code = golden_local(&argv[1..]).await;
+            std::process::exit(code);
+        }
         Some("stop") => {
             let code = stop(&argv[1..]);
             std::process::exit(code);
@@ -164,7 +172,7 @@ async fn main() {
         Some("--version") => say(&format!("agentic {}", env!("CARGO_PKG_VERSION"))),
         _ => {
             warn(
-                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic resume | agentic status | agentic lineage <id> | agentic gate [<item id>] | agentic smoke-local | agentic stop | agentic spike c3|c7|local-context",
+                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic resume | agentic status | agentic lineage <id> | agentic gate [<item id>] | agentic smoke-local | agentic golden-local <template> <workflow> | agentic stop | agentic spike c3|c7|local-context",
             );
             std::process::exit(2);
         }
@@ -329,6 +337,34 @@ async fn smoke_local(args: &[String]) -> i32 {
         var: Arc::new(|name| std::env::var(name).ok()),
     };
     am_app::cli::smoke_local(ctx, &mut std::io::stdout(), &mut std::io::stderr()).await
+}
+
+/// `agentic golden-local <template folder> <workflow>` (story 3.13): the
+/// golden run of a sample's flow on a real local model, in a scratch copy.
+/// The owner's side ([`owner_side`]), the binary's provider factory and
+/// am-net's client for the preflight, as `agentic smoke-local`'s.
+async fn golden_local(args: &[String]) -> i32 {
+    use am_app::cli::{GoldenContext, OwnerSide};
+    let OwnerSide {
+        places,
+        identity,
+        terminal,
+    } = match owner_side() {
+        Ok(owner) => owner,
+        Err(code) => return code,
+    };
+    let ctx = GoldenContext {
+        egress: am_app::cli::discovery_egress(&places, run_egress()),
+        places,
+        identity,
+        terminal,
+        providers: am_app::cli::wired_providers(run_egress()),
+        clock: am_app::cli::system_clock(),
+        limits: am_engine::limits::ExecLimits::new(),
+        var: Arc::new(|name| std::env::var(name).ok()),
+        scratch_base: None,
+    };
+    am_app::cli::golden_local(args, ctx, &mut std::io::stdout(), &mut std::io::stderr()).await
 }
 
 /// `agentic stop [--project <folder>]` (story 3.8, owner Q6): cancels the

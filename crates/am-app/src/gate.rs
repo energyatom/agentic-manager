@@ -188,12 +188,33 @@ pub async fn gate(
     let mut out = crate::logging::Redacting::new(out);
     let mut err = crate::logging::Redacting::new(err);
     ctx.terminal = Box::new(crate::logging::RedactingTerminal::new(ctx.terminal));
+    gate_redacted(args, &mut ctx, &mut out, &mut err).await
+}
+
+/// Story 3.13: `terminal` wrapped as [`gate`] wraps its own, for a caller
+/// that keeps a [`GateContext`] across [`gate_by_ref`] calls.
+pub(crate) fn redacting_terminal(terminal: Box<dyn Terminal>) -> Box<dyn Terminal> {
+    Box::new(crate::logging::RedactingTerminal::new(terminal))
+}
+
+/// Story 3.13: `agentic gate` on a context the caller keeps, so
+/// `agentic golden-local` asks again on the same terminal while a step of
+/// its run waits for a person. The caller wraps the terminal once with
+/// [`redacting_terminal`], as [`gate`] does.
+pub(crate) async fn gate_by_ref(
+    args: &[String],
+    ctx: &mut GateContext,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let mut out = crate::logging::Redacting::new(out);
+    let mut err = crate::logging::Redacting::new(err);
     gate_redacted(args, ctx, &mut out, &mut err).await
 }
 
 async fn gate_redacted(
     args: &[String],
-    mut ctx: GateContext,
+    ctx: &mut GateContext,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
@@ -205,7 +226,7 @@ async fn gate_redacted(
         },
         Err(why) => return usage(err, GATE_USAGE, &why),
     };
-    match session(only.as_deref(), &project, &mut ctx, out, err).await {
+    match session(only.as_deref(), &project, ctx, out, err).await {
         Ok(code) => code,
         Err(words) => {
             let _ = writeln!(err, "agentic: {words}");

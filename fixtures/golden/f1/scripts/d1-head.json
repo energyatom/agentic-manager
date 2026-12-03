@@ -1,0 +1,19 @@
+{
+  "turns": [
+    {
+      "step": "consolidate",
+      "text": "D1's opinion has one labelled section per branch and says where the branches disagree.",
+      "usage": [900, 70]
+    },
+    {
+      "step": "report.review",
+      "text": "{\"verdict\":\"return\",\"note\":\"Lead with the decision the Owner needs and cite each point's document.\"}",
+      "usage": [700, 30]
+    },
+    {
+      "step": "report.review",
+      "text": "{\"verdict\":\"approve\"}",
+      "usage": [720, 12]
+    }
+  ]
+}

@@ -822,7 +822,8 @@ fn migration_0021_adds_the_delivery_table_and_columns_and_keeps_every_existing_t
 fn schema_is_version_21() {
     // Story 3.16 adds 0022 (review gates); story 3.16b adds 0023 (held
     // document versions).
-    assert_eq!(SCHEMA_VERSION, 23);
+    // Story 3.13 adds 0024 (offered tools per attempt).
+    assert_eq!(SCHEMA_VERSION, 24);
 }
 
 // ------------------------------------------------------------ the delivery row (S2 to S7)
