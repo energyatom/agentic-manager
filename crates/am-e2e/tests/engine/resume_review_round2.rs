@@ -52,7 +52,7 @@ mod resume_rig;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use am_domain::{
     Actor, BoxFuture, CancelSignal, InboxKind, Taint, ToolCall, ToolRunner, UntrustedContent,
@@ -313,9 +313,12 @@ async fn an_issued_table_write_is_closed_failed_when_the_resumed_step_fails_firs
 /// before kill 1, was down 3.5 s, ran about 0.5 s more after resume 1 and
 /// was killed again. Resume 2 counts about 1 s used, not the 4.5 s from
 /// its start to its last write (the first down-time is not counted
-/// twice): a call that hangs fails at the cap with about 2 s left.
-#[tokio::test]
+/// twice): a call that hangs fails at the cap with about 2 s left. Story
+/// 3.12: on paused time, with the journal stamped from the same clock, so
+/// load cannot move it.
+#[tokio::test(start_paused = true)]
 async fn a_second_resume_does_not_count_the_first_resumes_down_time() {
+    writer_clock_on_paused_time();
     let (_dir, db) = fresh_db();
     let cap = wall_clock(Duration::from_secs(3));
     let half = Duration::from_millis(500);
@@ -360,7 +363,7 @@ async fn a_second_resume_does_not_count_the_first_resumes_down_time() {
         .tool_turns(3)
         .hang_before(1)
         .arc();
-    let started = Instant::now();
+    let started = tokio::time::Instant::now();
     let done = resume_with(&db, &run, &reading_plan(hanging, cap), FixtureTool::new())
         .await
         .unwrap();
@@ -368,7 +371,7 @@ async fn a_second_resume_does_not_count_the_first_resumes_down_time() {
 
     assert_eq!(done.outcome.status, "failed", "{:?}", done.outcome);
     assert!(
-        took >= Duration::from_millis(1_200) && took <= Duration::from_millis(2_800),
+        took >= Duration::from_millis(1_990) && took <= Duration::from_millis(2_050),
         "about 2 s were left (3 s cap, about 1 s used over two lives): {took:?}"
     );
     let failure = failures(&db);

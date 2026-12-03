@@ -84,15 +84,32 @@ fn a_hanging_tool_is_stopped_at_the_limit_and_named() {
     let dir = tempfile::tempdir().unwrap();
     let mut t = working(dir.path());
     t.diskutil = stub(dir.path(), "diskutil-hangs", PLIST, 0, Some(30));
+    // Story 3.12 (DR-035): only `diskutil` gets the short limit. The stub
+    // `stat` answers first under a limit of its own, wide enough for a fresh
+    // script under a fully loaded parallel run (it once took over 3 s), so the
+    // error can only name the hanging tool.
+    let a = MacosIdentity::with_tool_limits(
+        t.stat.clone(),
+        t.diskutil.clone(),
+        t.scutil.clone(),
+        [
+            Duration::from_secs(60),
+            Duration::from_secs(3),
+            Duration::from_secs(60),
+        ],
+    );
     let started = Instant::now();
-    // The limit is wide enough for the stub `stat` to answer while the
-    // whole suite runs in parallel; only `diskutil` hangs (30 s).
-    let err = adapter(&t, Duration::from_secs(3))
-        .root(dir.path())
-        .unwrap_err();
+    let err = a.root(dir.path()).unwrap_err();
+    let took = started.elapsed();
+    // Stopped, not waited out: the stub sleeps 30 s, and `stat` answers
+    // well inside the rest of that.
     assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "stopped at the limit"
+        took >= Duration::from_secs(3),
+        "waited for the limit: {took:?}"
+    );
+    assert!(
+        took < Duration::from_secs(25),
+        "stopped at the limit: {took:?}"
     );
     let (tool, output) = tool_error(err);
     assert!(
@@ -100,6 +117,19 @@ fn a_hanging_tool_is_stopped_at_the_limit_and_named() {
         "{tool}"
     );
     assert!(output.contains("no answer within 3 s"), "{output}");
+}
+
+#[test]
+fn one_limit_applies_to_every_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = working(dir.path());
+    let a = adapter(&t, Duration::from_secs(7));
+    assert_eq!(a.limit(), Duration::from_secs(7));
+    assert_eq!(a.limits(), [Duration::from_secs(7); 3]);
+    assert_eq!(
+        MacosIdentity::macos().limits(),
+        [Duration::from_secs(10); 3]
+    );
 }
 
 #[test]

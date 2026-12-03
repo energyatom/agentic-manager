@@ -96,7 +96,8 @@ mod macos {
         stat: PathBuf,
         diskutil: PathBuf,
         scutil: PathBuf,
-        limit: Duration,
+        /// Each tool's limit: `stat`, `diskutil`, `scutil`.
+        limits: [Duration; 3],
     }
 
     impl MacosIdentity {
@@ -118,16 +119,35 @@ mod macos {
             scutil: PathBuf,
             limit: Duration,
         ) -> MacosIdentity {
+            MacosIdentity::with_tool_limits(stat, diskutil, scutil, [limit; 3])
+        }
+
+        /// An adapter over these tools (absolute paths), each with its own
+        /// limit, in the order `stat`, `diskutil`, `scutil` (story 3.12: a
+        /// test lets only the tool it hangs have the short one).
+        pub fn with_tool_limits(
+            stat: PathBuf,
+            diskutil: PathBuf,
+            scutil: PathBuf,
+            limits: [Duration; 3],
+        ) -> MacosIdentity {
             MacosIdentity {
                 stat,
                 diskutil,
                 scutil,
-                limit,
+                limits,
             }
         }
 
+        /// The longest of the tools' limits (the one limit when they share
+        /// it, as in production).
         pub fn limit(&self) -> Duration {
-            self.limit
+            self.limits.into_iter().max().unwrap_or_default()
+        }
+
+        /// Each tool's limit: `stat`, `diskutil`, `scutil`.
+        pub fn limits(&self) -> [Duration; 3] {
+            self.limits
         }
 
         pub fn tools(&self) -> [&Path; 3] {
@@ -135,7 +155,17 @@ mod macos {
         }
 
         fn run(&self, tool: &Path, args: &[&str]) -> Result<String, IdentityError> {
-            run_tool(tool, args, self.limit)
+            let [stat, diskutil, scutil] = self.limits;
+            let limit = if tool == self.stat {
+                stat
+            } else if tool == self.diskutil {
+                diskutil
+            } else if tool == self.scutil {
+                scutil
+            } else {
+                self.limit()
+            };
+            run_tool(tool, args, limit)
         }
     }
 

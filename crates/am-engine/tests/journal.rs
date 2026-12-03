@@ -11,6 +11,7 @@ use std::time::Duration;
 use am_domain::money::{CallPrice, Rate};
 use am_domain::{Actor, Instruction};
 use am_engine::journal::{LinearWorkflow, create_run, drive_run};
+use am_engine::run::RunMoney;
 use am_testkit::{FakeLlm, ScriptedTurn};
 use tokio_util::sync::CancellationToken;
 
@@ -39,11 +40,17 @@ fn wf() -> LinearWorkflow {
             output_micro_usd_per_mtok: 15_000_000,
             local: false,
         },
-        rate: Rate {
-            currency: "USD".into(),
-            company_micro_per_usd: Some(1_000_000),
-            snapshot: "test".into(),
-            prices_updated: None,
+        // Story 3.12 (DR-184): the run's money, as the run driver takes it:
+        // the rate and the timezone and `week_start` of its budget week.
+        money: RunMoney {
+            rate: Rate {
+                currency: "USD".into(),
+                company_micro_per_usd: Some(1_000_000),
+                snapshot: "test".into(),
+                prices_updated: None,
+            },
+            timezone: jiff::tz::TimeZone::UTC,
+            week_start: jiff::civil::Weekday::Monday,
         },
         system: Instruction::authored("You are a step in a test workflow."),
         step_prompt,
@@ -158,4 +165,55 @@ async fn the_spike_marks_each_call_sent_before_it_streams() {
         .filter(|l| l.contains("\"action\":\"model_call.sent\""))
         .count();
     assert_eq!(sent, 2, "{audit}");
+}
+
+/// Story 3.12 (DR-184; AGENTS.md: never hard-code a timezone): the spike's
+/// reservations take their budget week in the workflow's timezone and
+/// `week_start`, as the run driver's do, not from the UTC week. The
+/// timezone here is UTC+14 and the week starts on a day whose week differs
+/// from the UTC Monday week now.
+#[tokio::test]
+async fn the_reserved_week_is_the_workflows_timezone_and_week_start() {
+    use am_domain::week::budget_week;
+    use jiff::civil::Weekday;
+    let tz = jiff::tz::TimeZone::fixed(jiff::tz::offset(14));
+    let utc_week = |at| budget_week(at, &jiff::tz::TimeZone::UTC, Weekday::Monday).key();
+    let now = jiff::Timestamp::now();
+    let week_start = [
+        Weekday::Monday,
+        Weekday::Tuesday,
+        Weekday::Wednesday,
+        Weekday::Thursday,
+        Weekday::Friday,
+        Weekday::Saturday,
+        Weekday::Sunday,
+    ]
+    .into_iter()
+    .find(|ws| budget_week(now, &tz, *ws).key() != utc_week(now))
+    .expect("six of seven week starts differ from the UTC Monday week");
+    let mut w = wf();
+    w.steps = vec!["a".into()];
+    w.money.timezone = tz.clone();
+    w.money.week_start = week_start;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let store = am_store::Store::open(&db).unwrap();
+    let writer = store.writer();
+    let llm = Arc::new(FakeLlm::new(vec![ScriptedTurn::text("ok").usage(10, 1)]));
+    let before = budget_week(jiff::Timestamp::now(), &tz, week_start).key();
+    let run = create_run(&writer, system("test"), &w, "manual").unwrap();
+    let status = drive_run(&db, &writer, llm, &w, &run, CancellationToken::new())
+        .await
+        .unwrap();
+    let after = budget_week(jiff::Timestamp::now(), &tz, week_start).key();
+
+    assert_eq!(status, "succeeded");
+    let ledger = store.reader().unwrap().ledger_for_run(&run).unwrap();
+    assert_eq!(ledger.len(), 1);
+    let week = ledger[0].week.clone().expect("a week");
+    assert!(
+        week == before || week == after,
+        "the week in UTC+14 from {week_start:?} ({before}), not {week}"
+    );
 }

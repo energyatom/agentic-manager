@@ -178,11 +178,15 @@ fn linear() -> LinearWorkflow {
             output_micro_usd_per_mtok: 0,
             local: false,
         },
-        rate: Rate {
-            currency: "USD".into(),
-            company_micro_per_usd: Some(1_000_000),
-            snapshot: "test".into(),
-            prices_updated: None,
+        money: am_engine::run::RunMoney {
+            rate: Rate {
+                currency: "USD".into(),
+                company_micro_per_usd: Some(1_000_000),
+                snapshot: "test".into(),
+                prices_updated: None,
+            },
+            timezone: jiff::tz::TimeZone::UTC,
+            week_start: jiff::civil::Weekday::Monday,
         },
         system: Instruction::authored("You are a step in a test workflow."),
         step_prompt: |step_key, workflow| {

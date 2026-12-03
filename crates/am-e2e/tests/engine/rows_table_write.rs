@@ -76,7 +76,7 @@ async fn a_scripted_table_write_lands_rows_with_version_taint_and_history() {
         &p.db,
         vec![
             write(insert(
-                json!({"ref": "r-1", "title": "first", "amount": 2.5}),
+                json!({"ref": "r-1", "title": "first", "amount": -7.125}),
             )),
             write_with(|r| update(&newest_row(r, TABLE), 1, json!({"title": "second"}))),
             say("recorded"),
@@ -107,7 +107,7 @@ async fn a_scripted_table_write_lands_rows_with_version_taint_and_history() {
     assert_eq!(row.taint, Taint::Clean);
     assert_eq!(
         data_of(&row.data),
-        json!({"ref": "r-1", "title": "second", "amount": 2.5})
+        json!({"ref": "r-1", "title": "second", "amount": -7.125})
     );
     let calls = j.tool_calls_of(&attempt.id);
     assert_eq!(calls.len(), 2, "{calls:#?}");
@@ -140,7 +140,7 @@ async fn a_scripted_table_write_lands_rows_with_version_taint_and_history() {
     assert_eq!(history[1].op, "update");
     assert_eq!(
         data_of(&history[0].data),
-        json!({"ref": "r-1", "title": "first", "amount": 2.5})
+        json!({"ref": "r-1", "title": "first", "amount": -7.125})
     );
     assert_eq!(data_of(&history[1].data), data_of(&row.data));
     assert!(history[0].seq < history[1].seq);
@@ -153,15 +153,13 @@ async fn a_scripted_table_write_lands_rows_with_version_taint_and_history() {
         assert_eq!(number(&entry["args"]["version"]), Some(n as i64 + 1));
         assert_eq!(number(&entry["args"]["call_seq"]), Some(n as i64 + 1));
         assert!(audited_clean(&entry["args"]["taint"]), "{entry}");
-        // `at` is a real wall-clock stamp, so its digits can hold a canary
-        // such as "2.5" (14:51:32.52…); the row data is checked everywhere
-        // else in the entry.
-        let mut scrubbed = entry.clone();
-        if let Some(fields) = scrubbed.as_object_mut() {
-            fields.remove("at");
-        }
-        let text = scrubbed.to_string();
-        for value in ["first", "second", "2.5", "r-1"] {
+        // Story 3.12: the whole entry, its wall-clock `at` too. Each canary
+        // holds a letter or "-7.", which neither an RFC 3339 time
+        // (2026-12-03T14:51:32.527Z, where "-" is followed by a 0..3 month or
+        // day digit) nor a UUID or hex hash can hold; "2.5" once matched
+        // the time 14:51:32.52.
+        let text = entry.to_string();
+        for value in ["first", "second", "-7.125", "r-1"] {
             assert!(!text.contains(value), "no row data in the audit: {text}");
         }
     }

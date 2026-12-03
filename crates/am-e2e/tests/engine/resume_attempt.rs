@@ -23,7 +23,7 @@ mod resume_rig;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use am_domain::{
     ChatOutcome, Decision, HumanActor, InboxKind, Part, REVIEWER_HAT, Role, StopReason, Taint,
@@ -819,11 +819,14 @@ async fn the_lost_try_uses_no_turn_and_the_cap_counts_from_the_journal() {
 
 /// Row 16 and AC6 (Q4, DR-136): the wall clock left is the cap minus the
 /// time the attempt ran before the kill (its journaled start to its last
-/// journal write); the down-time does not count. Real time, scaled down: a
-/// 3 s cap, about 1 s used, 3.5 s down: the resumed attempt is not failed at
-/// once, and a resumed call that hangs fails at the cap within about 2 s.
-#[tokio::test]
+/// journal write); the down-time does not count. A 3 s cap, 1 s used, 3.5 s
+/// down: the resumed attempt is not failed at once, and a resumed call that
+/// hangs fails at the cap 2 s after the resume. Story 3.12: on paused time,
+/// with the journal stamped from the same clock, so load cannot move it
+/// (it once failed at 1.08 s and at 3.725 s on real time).
+#[tokio::test(start_paused = true)]
 async fn the_down_time_does_not_count_against_the_wall_clock() {
+    writer_clock_on_paused_time();
     let cap = Limits {
         wall_clock: Duration::from_secs(3),
         ..Limits::default()
@@ -878,15 +881,15 @@ async fn the_down_time_does_not_count_against_the_wall_clock() {
         .tool_turns(2)
         .hang_before(1)
         .arc();
-    let started = Instant::now();
+    let started = tokio::time::Instant::now();
     let done = resume_with(&db2, &run2, &reading_plan(hanging, cap), FixtureTool::new())
         .await
         .unwrap();
     let took = started.elapsed();
     assert_eq!(done.outcome.status, "failed", "{:?}", done.outcome);
     assert!(
-        took >= Duration::from_millis(1_200) && took <= Duration::from_millis(2_800),
-        "about 2 s were left: {took:?}"
+        took >= Duration::from_millis(1_990) && took <= Duration::from_millis(2_050),
+        "2 s were left (3 s cap, 1 s used, the 3.5 s down not counted): {took:?}"
     );
     let j = journal(&db2);
     let failure = j

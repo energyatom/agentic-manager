@@ -969,7 +969,7 @@ fn an_insert_writes_the_row_and_its_after_image_together() {
         Some(writes(Some(TABLE), None)),
         "the attempt's writes are journaled at its start"
     );
-    let data = json!({ "ref": "r-1", "title": "first", "amount": 2.5 });
+    let data = json!({ "ref": "r-1", "title": "first", "amount": -7.125 });
     let call = r.issue(&a, 1);
     let row = Uuid::now_v7();
 
@@ -1051,14 +1051,14 @@ fn an_insert_writes_the_row_and_its_after_image_together() {
     assert_eq!(e["args"]["step_run_id"], a.id.as_str());
     assert!(audited_clean(&e["args"]["taint"]), "{e}");
     assert!(!e["args"]["columns"].is_null(), "a column count: {e}");
-    // The canaries are checked on the entry without its wall-clock `at`: a
-    // time such as `…:52.5…` holds "2.5" (the flake fixed for am-e2e in #51).
-    let mut e = e.clone();
-    e.as_object_mut()
-        .expect("an audit entry is an object")
-        .remove("at");
+    // Story 3.12: the whole entry, its wall-clock `at` too. "-7." cannot
+    // occur in an RFC 3339 time, a UUID or a hex hash ("2.5" once matched a
+    // time such as `…:52.5…`).
     let text = e.to_string();
-    assert!(!text.contains("first") && !text.contains("2.5"), "{text}");
+    assert!(
+        !text.contains("first") && !text.contains("-7.125"),
+        "{text}"
+    );
 }
 
 /// Row 3: an update names the version it read; version 2 is version 1 with

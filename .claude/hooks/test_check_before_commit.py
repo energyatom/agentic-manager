@@ -1,0 +1,206 @@
+# Run with: python3 -I .claude/hooks/test_check_before_commit.py
+# Runs check_before_commit.py as a subprocess with a fake `just` first on
+# PATH: the fake records where it ran and with which CARGO_TARGET_DIR, and
+# exits with FAKE_JUST_RC. "Gated" means the hook ran `just check`; only git
+# is used for real (a scratch repo and worktree), never cargo.
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HOOK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "check_before_commit.py")
+SHARED = "/shared-target/agentic-manager"
+
+FAKE_JUST = """#!/bin/sh
+printf '%s|%s\\n' "$PWD" "${CARGO_TARGET_DIR:-}" >> "$FAKE_JUST_LOG"
+exit "${FAKE_JUST_RC:-0}"
+"""
+
+
+def git(*args, cwd):
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd,
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+class Hook(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        t = os.path.realpath(cls.tmp.name)
+        cls.main = os.path.join(t, "main")
+        cls.wt = os.path.join(t, "wt")
+        cls.bin = os.path.join(t, "bin")
+        cls.log = os.path.join(t, "just.log")
+        os.makedirs(cls.main)
+        os.makedirs(cls.bin)
+        git("init", "-q", cwd=cls.main)
+        git("commit", "-q", "--allow-empty", "-m", "x", cwd=cls.main)
+        git("worktree", "add", "-q", "-b", "b", cls.wt, cwd=cls.main)
+        just = os.path.join(cls.bin, "just")
+        with open(just, "w") as f:
+            f.write(FAKE_JUST)
+        os.chmod(just, 0o755)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def setUp(self):
+        if os.path.exists(self.log):
+            os.remove(self.log)
+
+    def run_hook(self, tool_input, rc=0, cwd=None):
+        env = {k: v for k, v in os.environ.items() if k != "CARGO_TARGET_DIR"}
+        env["CARGO_TARGET_DIR"] = SHARED
+        env["CLAUDE_PROJECT_DIR"] = self.main
+        env["PATH"] = self.bin + os.pathsep + env.get("PATH", "/usr/bin:/bin")
+        env["FAKE_JUST_LOG"] = self.log
+        env["FAKE_JUST_RC"] = str(rc)
+        if isinstance(tool_input, str):
+            tool_input = {"command": tool_input}
+        p = {"cwd": cwd or self.main, "tool_input": tool_input}
+        r = subprocess.run([sys.executable, "-I", HOOK], input=json.dumps(p), env=env,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        return r.returncode
+
+    def gate_runs(self):
+        if not os.path.exists(self.log):
+            return []
+        with open(self.log) as f:
+            return [tuple(line.rstrip("\n").split("|", 1)) for line in f if line.strip()]
+
+    def assert_not_gated(self, tool_input):
+        self.setUp()
+        self.assertEqual(self.run_hook(tool_input, rc=1), 0, tool_input)
+        self.assertEqual(self.gate_runs(), [], "gated, though no git commit runs: %r" % (tool_input,))
+
+    def assert_gated(self, tool_input, where=None):
+        self.setUp()
+        self.assertEqual(self.run_hook(tool_input, rc=0), 0, tool_input)
+        runs = self.gate_runs()
+        self.assertEqual(len(runs), 1, "not gated: %r" % (tool_input,))
+        self.assertEqual(os.path.realpath(runs[0][0]), os.path.realpath(where or self.main))
+        os.remove(self.log)
+        # And a red gate blocks it.
+        self.assertEqual(self.run_hook(tool_input, rc=1), 2, tool_input)
+
+    # The false positives of 2026-12-03 and their kin: the words alone.
+    def test_merge_then_worktree_remove_is_not_a_commit(self):
+        self.assert_not_gated(
+            "gh pr merge 88 --squash --subject 'Story 3.12: the commit hook' && git worktree remove ../wt")
+        self.assert_not_gated("gh pr merge 88 --squash --body \"git commit hook\" && git worktree prune")
+
+    def test_gh_run_list_commit_flag_is_not_a_commit(self):
+        self.assert_not_gated("gh run list --commit 2fe77d5 --repo o/r")
+        self.assert_not_gated("gh run list --commit \"$(git rev-parse HEAD)\" --limit 5")
+
+    def test_match_head_commit_flag_is_not_a_commit(self):
+        self.assert_not_gated("gh pr merge 88 --squash --match-head-commit 2fe77d5")
+        self.assert_not_gated("git push && gh pr merge 88 --squash --match-head-commit $(git rev-parse HEAD)")
+
+    def test_other_git_subcommands_naming_commit_are_not_a_commit(self):
+        self.assert_not_gated("git log --oneline | grep commit")
+        self.assert_not_gated("git show --stat HEAD && echo commit")
+        self.assert_not_gated("git commit-tree HEAD^{tree} -m x")
+        self.assert_not_gated("git log --grep=commit")
+        self.assert_not_gated("echo 'git commit -m x'")
+        self.assert_not_gated("grep -rn \"git commit\" .claude/hooks")
+
+    def test_words_in_the_description_are_not_a_command(self):
+        self.assert_not_gated({"command": "git status --short", "description": "Check before git commit"})
+
+    # Real commits.
+    def test_plain_commit(self):
+        self.assert_gated("git commit -m 'Story 3.12: sweep'")
+
+    def test_commit_by_absolute_path_and_with_env_prefix(self):
+        self.assert_gated("/usr/bin/git commit -am x")
+        self.assert_gated("GIT_AUTHOR_NAME=x FOO=1 git commit -m x")
+        self.assert_gated("env GIT_EDITOR=true git commit")
+
+    def test_commit_with_git_options_before_the_subcommand(self):
+        self.assert_gated("git -c user.name=x commit -m y")
+        self.assert_gated("git --no-pager -c core.editor=true commit -m y")
+        self.assert_gated("git --git-dir=.git --work-tree=. commit -m y")
+        self.assert_gated("git --git-dir .git commit -m y")
+
+    def test_commit_with_dash_c_dir_gates_that_tree(self):
+        self.assert_gated("git -C %s commit -m x" % self.main, where=self.main)
+
+    def test_commit_inside_a_chain_pipe_or_lines(self):
+        self.assert_gated("cargo fmt && git add -A && git commit -m x")
+        self.assert_gated("cargo fmt; git commit -m x || echo failed")
+        self.assert_gated("true || git commit -m x")
+        self.assert_gated("cargo fmt\ngit commit -m x")
+        self.assert_gated("git commit -F - <<'EOF'\nStory 3.12\nEOF")
+        self.assert_gated("git commit -m x | tee out.log")
+
+    def test_commit_in_a_subshell(self):
+        self.assert_gated("(cd crates && git commit -m x)")
+        self.assert_gated("echo $(git commit -m x)")
+        self.assert_gated("echo `git commit -m x`")
+        self.assert_gated("{ git commit -m x; }")
+
+    def test_commit_through_a_shell_or_eval(self):
+        self.assert_gated("bash -c \"git add . && git commit -m x\"")
+        self.assert_gated("sh -lc 'git commit -m x'")
+        self.assert_gated("zsh -c 'cd x; git -c a=b commit'")
+        self.assert_gated("eval \"git commit -m x\"")
+        self.assert_gated("eval git commit -m x")
+        self.assert_gated("xargs git commit -m x < /dev/null")
+
+    def test_a_multi_line_message_is_one_commit(self):
+        self.assert_gated("git commit -m \"first line\n\nCo-Authored-By: x\"")
+        self.assert_gated("git commit -m \"$(cat <<'EOF'\nStory 3.12: sweep\n\nCo-Authored-By: x\nEOF\n)\"")
+
+    def test_a_here_document_is_data_unless_a_shell_reads_it(self):
+        self.assert_not_gated("gh pr create --title t --body \"$(cat <<'EOF'\nRun the git commit hook tests\nEOF\n)\"")
+        self.assert_not_gated("python3 - <<'EOF'\nprint('it\\'s git commit text')\nEOF\ngit diff --stat")
+        self.assert_not_gated("cat <<EOF > notes.txt\ngit commit -m x\nEOF")
+        self.assert_gated("bash <<'EOF'\ngit commit -m x\nEOF")
+        self.assert_gated("cat <<EOF\nnotes\nEOF\ngit commit -m x")
+        # A here-document that never ends cannot be read: the words decide.
+        self.assert_gated("cat <<EOF\ngit commit -m x")
+
+    def test_a_substitution_inside_double_quotes_still_runs(self):
+        self.assert_gated("echo \"$(git commit -m x)\"")
+        self.assert_gated("echo \"`git commit -m x`\"")
+        self.assert_not_gated("echo \"$(git rev-parse HEAD)\"")
+
+    def test_shell_options_before_dash_c(self):
+        self.assert_gated("bash -o pipefail -c 'git commit -m x'")
+        self.assert_gated("bash --norc -e -c 'git commit -m x'")
+        self.assert_not_gated("bash -c 'gh run list --commit abc'")
+
+    def test_unparseable_command_holding_the_words_is_gated(self):
+        self.assert_gated("git commit -m \"unterminated")
+
+    def test_no_command_field_falls_back_to_the_words(self):
+        self.assert_gated({"input": "git commit -m x"})
+        self.assert_not_gated({"input": "ls -la"})
+
+    # The worktree CARGO_TARGET_DIR rerouting (2026-12-01) is kept.
+    def test_a_worktree_commit_builds_into_its_own_target(self):
+        self.run_hook("git -C %s commit -m x" % self.wt)
+        runs = self.gate_runs()
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(os.path.realpath(runs[0][0]), os.path.realpath(self.wt))
+        self.assertEqual(runs[0][1], os.path.join(os.path.realpath(self.wt), "target"))
+
+    def test_the_main_checkout_keeps_the_shared_target(self):
+        self.run_hook("git commit -m x")
+        runs = self.gate_runs()
+        self.assertEqual(runs, [(self.main, SHARED)])
+
+    def test_unreadable_payload_blocks(self):
+        env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ.get("PATH", ""),
+                   FAKE_JUST_LOG=self.log)
+        r = subprocess.run([sys.executable, "-I", HOOK], input="not json", env=env,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        self.assertEqual(r.returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

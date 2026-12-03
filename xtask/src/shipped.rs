@@ -115,39 +115,106 @@ fn unreadable(name: &str) -> String {
 
 /// A crate manifest's `[lib]` and `[[bin]]` `path` keys and its `build`
 /// key: each must name a file the scans read (review R3).
+///
+/// Story 3.12 (DR-130): with `#[path]`, `include!` and `macro_rules!`
+/// refused, a module reaches only files under its crate's `src/` by rustc's
+/// rules, all of them read; the one way left for the build to read a file
+/// outside the scanned set is a manifest target. So every TOML spelling of
+/// one is checked, failing closed: table headers are read with spaces and
+/// quotes removed, a dotted key is joined to its table, a `lib`, `bin` or
+/// `package` given as an inline table or array is a finding (the canonical
+/// `[lib]`, `[[bin]]` and `[package]` tables are the only accepted forms),
+/// and a target whose value is not a one-line string with no escape is a
+/// finding too.
 fn manifest_targets(root: &Path, krate: &Path, tree: &mut Tree) {
     let manifest = krate.join("Cargo.toml");
     let Ok(text) = std::fs::read_to_string(&manifest) else {
         return;
     };
     let shown = rel(root, &manifest);
-    let mut section = String::new();
+    let mut section: Vec<String> = Vec::new();
     for line in text.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
+        let line = line.trim();
         if line.starts_with('[') {
-            section = line.to_string();
+            let header = line.split('#').next().unwrap_or("");
+            section = key_path(header.trim_matches(|c| c == '[' || c == ']'));
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        let key = key.trim();
-        let checked = matches!(
-            (section.as_str(), key),
-            ("[lib]" | "[[bin]]", "path") | ("[package]", "build")
-        );
+        let mut full = section.clone();
+        full.extend(key_path(key));
+        let full = full.join(".");
         let value = value.trim();
-        if !checked || !value.starts_with('"') {
+        let checked = match full.as_str() {
+            "lib.path" | "bin.path" | "package.build" => true,
+            "lib" | "bin" | "package" => {
+                tree.findings.push(format!(
+                    "{shown}: `{full}` is set as an inline table or array; write it as a `[{full}]` table so the scans can check its targets (story 3.12, DR-130)"
+                ));
+                continue;
+            }
+            _ => false,
+        };
+        if !checked {
             continue;
         }
-        let target = value.trim_matches('"');
-        if !in_scanned_set(root, krate, target) {
+        let shown_key = full.rsplit('.').next().unwrap_or(&full).to_string();
+        // `build = true` or `false` names no file (build.rs or none).
+        if shown_key == "build"
+            && matches!(
+                value.split('#').next().unwrap_or("").trim(),
+                "true" | "false"
+            )
+        {
+            continue;
+        }
+        let Some(target) = plain_string(value) else {
             tree.findings.push(format!(
-                "{shown}: `{key} = \"{target}\"` in {} names a file outside the shipped source the scans read; keep the crate's library and binaries under src/ and its build script at build.rs (story 3.3)",
-                if section.is_empty() { "the manifest" } else { section.as_str() }
+                "{shown}: `{shown_key}` in `{full}` is not a one-line string with no escape, so the scans cannot tell which file it names; write it as a plain \"…\" string (story 3.12, DR-130)"
+            ));
+            continue;
+        };
+        if !in_scanned_set(root, krate, &target) {
+            let place = full.rsplit_once('.').map_or("the manifest", |(s, _)| s);
+            tree.findings.push(format!(
+                "{shown}: `{shown_key} = \"{target}\"` in [{place}] names a file outside the shipped source the scans read; keep the crate's library and binaries under src/ and its build script at build.rs (story 3.3)"
             ));
         }
     }
+}
+
+/// A TOML key or header (`a.b`, `"a" . 'b'`, ` lib `) as its parts, with
+/// spaces and quotes removed.
+fn key_path(key: &str) -> Vec<String> {
+    key.split('.')
+        .map(|part| {
+            part.trim()
+                .trim_matches(|c| c == '"' || c == '\'')
+                .trim()
+                .to_string()
+        })
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// The text of a one-line TOML string with no escape (`"…"` or `'…'`, then
+/// at most a comment), or `None` for anything else.
+fn plain_string(value: &str) -> Option<String> {
+    let quote = value.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    let rest = &value[1..];
+    if rest.starts_with(quote) {
+        // `""` or a multi-line `"""`: no file, or not read here.
+        return None;
+    }
+    let end = rest.find(quote)?;
+    let text = &rest[..end];
+    let after = rest[end + 1..].trim();
+    if text.contains('\\') || !(after.is_empty() || after.starts_with('#')) {
+        return None;
+    }
+    Some(text.to_string())
 }
 
 /// True when `target`, relative to the crate folder `krate`, is a file the

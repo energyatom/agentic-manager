@@ -15,13 +15,16 @@
 //! function. Each call is reserved from its request's counted prompt tokens
 //! ([`crate::count`]) and `max_output_tokens` at the workflow's price and
 //! rate; the writer computes the amounts and settles the usage at the
-//! reserved terms. The spike has no clock or company: its week is the UTC
-//! week of the system time, and it names no team.
+//! reserved terms. The spike has no clock or company and names no team.
+//!
+//! Story 3.12 (DR-184): its week is the system time's week in the
+//! workflow's timezone and `week_start` ([`crate::run::RunMoney`], as the
+//! run driver takes them); none is written here.
 
 use std::path::Path;
 use std::sync::Arc;
 
-use am_domain::money::{CallPrice, Rate};
+use am_domain::money::CallPrice;
 use am_domain::{
     Actor, ChatRequest, EventSink, Instruction, LlmProvider, Message, Part, Role, StopReason,
     StreamEvent,
@@ -33,6 +36,7 @@ use am_store::{
 use tokio_util::sync::CancellationToken;
 
 use crate::TokenSignal;
+use crate::run::RunMoney;
 
 #[derive(Debug, Clone)]
 pub struct LinearWorkflow {
@@ -42,8 +46,9 @@ pub struct LinearWorkflow {
     pub max_output_tokens: u32,
     /// The model's price terms (story 3.7).
     pub price: CallPrice,
-    /// The company currency's rate, with the rate-snapshot id (AD-9).
-    pub rate: Rate,
+    /// The company currency's rate, with the rate-snapshot id (AD-9), and
+    /// the timezone and `week_start` of the budget week (story 3.12).
+    pub money: RunMoney,
     /// The system part of every step's request. The caller builds it:
     /// am-engine authors no `Instruction` (AD-10, story 3.5).
     pub system: Instruction,
@@ -192,8 +197,8 @@ pub async fn drive_run(
         let call_id = new_id();
         let week = am_domain::week::budget_week(
             jiff::Timestamp::now(),
-            &jiff::tz::TimeZone::UTC,
-            jiff::civil::Weekday::Monday,
+            &wf.money.timezone,
+            wf.money.week_start,
         );
         writer.exec(
             system("engine"),
@@ -202,7 +207,7 @@ pub async fn drive_run(
                 call_id: call_id.clone(),
                 call_seq,
                 price: wf.price.clone(),
-                rate: wf.rate.clone(),
+                rate: wf.money.rate.clone(),
                 counted_input_tokens: crate::count::prompt_tokens(&request),
                 max_output_tokens: wf.max_output_tokens,
                 week: week.key(),

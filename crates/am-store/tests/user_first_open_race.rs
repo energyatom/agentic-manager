@@ -19,6 +19,12 @@ use am_domain::runtime::AppDataLayout;
 use am_store::user::{UserReader, UserStore};
 
 const ROUNDS: usize = 150;
+/// The project store's sweep is shorter (story 3.12): each round runs every
+/// project migration with full sync (about 85 ms alone, 130 ms against the
+/// reader loop, so 150 rounds took 20 s on a quiet Mac and many times that
+/// under a loaded run, near nextest's 300 s stop). The exact interleaving
+/// is pinned by `a_first_migration_between_the_project_checks_reads_is_accepted`.
+const PROJECT_ROUNDS: usize = 50;
 /// No round may spin longer than this: a writer that fails or stalls makes the
 /// round fail instead of hanging the run (a CI job once ran 45 minutes).
 const ROUND_DEADLINE: Duration = Duration::from_secs(30);
@@ -82,7 +88,7 @@ fn a_reader_opening_during_the_first_migration_never_calls_it_foreign() {
 
 #[test]
 fn the_project_store_check_is_not_fooled_by_a_first_migration() {
-    for round in 0..ROUNDS {
+    for round in 0..PROJECT_ROUNDS {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("state.db");
         std::fs::File::create(&path).unwrap();
@@ -154,4 +160,38 @@ fn a_first_migration_waits_for_a_writer_in_wal_mode() {
     });
     am_store::Store::open(&path).expect("the first migration waits for the writer");
     drop(release.join().unwrap());
+}
+
+/// Story 3.12 (DR-094): the project store's `check_database` given the user
+/// store's interleaving. A first migration (it stamps the id and the
+/// version and creates the tables in one transaction) commits between the
+/// check's `application_id` and `user_version` reads, on a new file opened
+/// `immutable` (no `-wal` yet) and on one already in WAL mode. Either side of
+/// the migration, the check passes: it accepts id 0, so the only mixed state
+/// it can read (id 0 with the new version) is a store it must accept.
+#[test]
+fn a_first_migration_between_the_project_checks_reads_is_accepted() {
+    for wal in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("state.db");
+        if wal {
+            let new = rusqlite::Connection::open(&path).unwrap();
+            new.pragma_update(None, "journal_mode", "WAL").unwrap();
+            drop(new);
+        } else {
+            std::fs::File::create(&path).unwrap();
+        }
+        let migrated = AtomicBool::new(false);
+        let first_migration = || {
+            drop(am_store::Store::open(&path).unwrap());
+            migrated.store(true, Ordering::SeqCst);
+        };
+        let r = am_store::testing::check_database_with(&path, &first_migration);
+        assert!(migrated.load(Ordering::SeqCst), "the seam ran (wal: {wal})");
+        assert!(r.is_ok(), "mid-check migration refused (wal: {wal}): {r:?}");
+        // After it, the check sees the migrated store and passes.
+        am_store::check_database(&path).unwrap();
+        let reader = am_store::Reader::open(&path).unwrap();
+        drop(reader);
+    }
 }

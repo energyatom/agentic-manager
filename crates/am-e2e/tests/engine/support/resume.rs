@@ -697,3 +697,20 @@ pub fn assert_ledger_reconciles(db: &Path, run: &str) {
         .sum();
     assert_eq!((total_usd, total_company), (usd, company));
 }
+
+/// Story 3.12: the store writer's clock follows this test's paused tokio
+/// clock (`#[tokio::test(start_paused = true)]`), so the journal's times, and
+/// with them the wall clock a resumed attempt has used, are the virtual times
+/// the test sets, whatever the load on the machine. The writer thread reads
+/// the clock inside the runtime's context. Call it first, inside the test's
+/// runtime.
+pub fn writer_clock_on_paused_time() {
+    let handle = tokio::runtime::Handle::current();
+    let base = jiff::Timestamp::now();
+    let t0 = tokio::time::Instant::now();
+    am_store::testing::set_writer_clock(Some(Box::new(move || {
+        let _in_runtime = handle.enter();
+        let since = tokio::time::Instant::now() - t0;
+        base + jiff::SignedDuration::try_from(since).expect("a short test")
+    })));
+}

@@ -15,6 +15,7 @@ use am_domain::{
 };
 use am_engine::TokenSignal;
 use am_engine::journal::{LinearWorkflow, create_run, drive_run};
+use am_engine::run::RunMoney;
 use am_store::Store;
 use tokio_util::sync::CancellationToken;
 
@@ -78,7 +79,13 @@ pub fn spike_workflow(steps: usize) -> LinearWorkflow {
             output_micro_usd_per_mtok: 15_000_000,
             local: false,
         },
-        rate: usd_rate("spike-2026-11-19"),
+        // Story 3.12 (DR-184): the week in this Mac's timezone, from
+        // company.yaml's default `week_start` (the spike has no company).
+        money: RunMoney {
+            rate: usd_rate("spike-2026-11-19"),
+            timezone: jiff::tz::TimeZone::system(),
+            week_start: jiff::civil::Weekday::Monday,
+        },
         system: Instruction::authored("You are a step in a test workflow."),
         step_prompt: spike_step_prompt,
     }
@@ -607,12 +614,14 @@ pub fn c4_verdict(rows: &[C4Row]) -> Result<(), String> {
 /// The spike's own price list (story 3.7: its snapshot label).
 const SPIKE_PRICES: &str = "anthropic-list-2026-11-19";
 
-/// The spike's company is in USD: its company amounts are its USD amounts
-/// (rate 1), priced by am-domain's one money function (story 3.7).
+/// The spike has no company, so no company currency: its company amounts
+/// are its amounts in the price list's base currency (rate 1), priced by
+/// am-domain's one money function (story 3.7). Story 3.12 (DR-184): the
+/// currency is the price list's, named once in `prices`, not a literal.
 fn usd_rate(snapshot: &str) -> Rate {
     Rate {
-        currency: "USD".into(),
-        company_micro_per_usd: Some(1_000_000),
+        currency: crate::prices::USD.into(),
+        company_micro_per_usd: Some(crate::prices::ONE_USD),
         snapshot: snapshot.into(),
         prices_updated: None,
     }

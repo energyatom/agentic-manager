@@ -1223,6 +1223,21 @@ pub(crate) fn check_writes(plan: &RunPlan) -> Result<(), RunError> {
             step: step.key.clone(),
             why,
         };
+        // Story 3.12 (DR-178): a named seat and a declared table follow the
+        // one config-id rule (am-domain's) a document follows, as the store
+        // checks them.
+        if !step.seat.trim().is_empty() && !am_domain::config_names::is_config_id(&step.seat) {
+            return Err(refused(
+                "it names a seat whose id is not a config id (kebab-case: lowercase letters and digits joined by hyphens); a seat is named by its config id".into(),
+            ));
+        }
+        if let Some(table) = &step.table
+            && !am_domain::config_names::is_config_id(&table.id)
+        {
+            return Err(refused(
+                "it declares a table whose id is not a config id (kebab-case: lowercase letters and digits joined by hyphens); a table is named by its config id".into(),
+            ));
+        }
         // Review round 2: a step that writes names the seat that writes it.
         if (step.document.is_some() || step.table.is_some()) && step.seat.trim().is_empty() {
             return Err(refused(
@@ -5474,6 +5489,51 @@ mod tests {
             destinations: Vec::new(),
             limits: crate::limits::ExecLimits::new(),
         }
+    }
+
+    /// Story 3.12 (DR-178, AD-21): before anything is written, a plan is
+    /// refused whose step names a seat, or declares a table, whose id is
+    /// not a config id (a space, a `/`, U+202E, U+200B or a capital): the
+    /// one rule document ids follow. Kebab-case ids pass (the control).
+    #[test]
+    fn a_seat_or_table_id_outside_the_id_rule_is_refused() {
+        let provider: Arc<dyn LlmProvider> = Arc::new(FakeLlm::new(vec![]));
+        let table = |id: &str| am_domain::rows::DeclaredTable {
+            id: id.into(),
+            team: "core".into(),
+            columns: vec![],
+        };
+        for bad in [
+            "entries table",
+            "entries/x",
+            "entries\u{202E}x",
+            "entries\u{200B}x",
+            "Entries",
+        ] {
+            let mut plan = one_step(provider.clone());
+            plan.steps[0].table = Some(table(bad));
+            assert!(
+                matches!(check_writes(&plan), Err(RunError::Writes { .. })),
+                "table {bad:?}: refused"
+            );
+            for writes in [None, Some("table"), Some("document")] {
+                let mut plan = one_step(provider.clone());
+                plan.steps[0].seat = bad.into();
+                match writes {
+                    Some("table") => plan.steps[0].table = Some(table("entries")),
+                    Some(_) => plan.steps[0].document = Some(NOTE.into()),
+                    None => {}
+                }
+                assert!(
+                    matches!(check_writes(&plan), Err(RunError::Writes { .. })),
+                    "seat {bad:?} writing {writes:?}: refused"
+                );
+            }
+        }
+        let mut plan = one_step(provider.clone());
+        plan.steps[0].table = Some(table("entries"));
+        assert!(check_writes(&plan).is_ok(), "the control: kebab-case ids");
+        assert!(check_writes(&one_document_step(provider)).is_ok());
     }
 
     fn refused() -> StoreError {
