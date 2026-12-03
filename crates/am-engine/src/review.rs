@@ -430,7 +430,13 @@ impl Run<'_> {
                             kind: PromptKind::Assistant,
                             label: format!("reply:{}@{}", row.step_key, row.attempt),
                             taint: carry,
-                            text: Some(text.clone()),
+                            // 3.16a residual: a reply over the journal's
+                            // limit is journaled as its sha256 hex only.
+                            text: Some(if text.len() > JOURNAL_ENTRY_LIMIT {
+                                am_store::audit::sha256_hex(text)
+                            } else {
+                                text.clone()
+                            }),
                         },
                         NewPromptPart {
                             slot: PromptSlot::Repair,

@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::entities::{Company, ReviewDecl, Seat, Step, Workflow};
+use crate::entities::{Company, PayloadDecl, ReviewDecl, Seat, Step, Workflow};
 use crate::finding::Report;
 use crate::refs::HandOffLine;
 
@@ -52,6 +52,18 @@ pub(crate) fn check(
         let entry = format!("{}/{}", w.team, w.id);
         if let Some(r) = &h.review {
             review(rep, at, r, step, w, seats, &teams);
+            // Story 3.16b (AD-42 "Approve makes current what was seen").
+            if let (PayloadDecl::Output, Some(doc)) = (&h.payload, &step.document) {
+                rep.error(
+                    r.line as u32,
+                    format!(
+                        "the hand-off of step '{name}' is reviewed with `payload: output`, but the step versions document '{doc}': its reviewer would see the final message while an approve makes the document's version current"
+                    ),
+                    format!(
+                        "use `payload: document:{doc}`, so the reviewer sees the version an approve makes current"
+                    ),
+                );
+            }
         }
         if !teams.contains_key(h.to_team.as_str()) {
             rep.error(

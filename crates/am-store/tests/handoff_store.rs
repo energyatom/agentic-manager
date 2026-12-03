@@ -652,6 +652,15 @@ fn database_at_20(root: &Path) -> PathBuf {
     path
 }
 
+/// Story 3.16b: migration 0023 re-creates these 0012 triggers (the held
+/// document version's `waiting_review` exemption) and narrows 0012's
+/// append-only guard to the version's review state; each still exists.
+const REMADE_IN_0023: [&str; 3] = [
+    "document_versions_name_their_attempt",
+    "step_runs_versioned_output_fixed",
+    "document_versions_no_update",
+];
+
 /// Every trigger of the database: name → SQL.
 fn triggers(conn: &Connection) -> BTreeMap<String, String> {
     conn.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'")
@@ -722,6 +731,10 @@ fn migration_0021_adds_the_delivery_table_and_columns_and_keeps_every_existing_t
     assert_eq!(steps, before_steps, "every step run is kept");
     let after = triggers(&conn);
     for (name, sql) in &before_triggers {
+        if REMADE_IN_0023.contains(&name.as_str()) {
+            assert!(after.contains_key(name), "{name} still exists");
+            continue;
+        }
         assert_eq!(
             after.get(name),
             Some(sql),
@@ -807,8 +820,9 @@ fn migration_0021_adds_the_delivery_table_and_columns_and_keeps_every_existing_t
 /// S18: the schema is version 21.
 #[test]
 fn schema_is_version_21() {
-    // Story 3.16 adds 0022 (review gates).
-    assert_eq!(SCHEMA_VERSION, 22);
+    // Story 3.16 adds 0022 (review gates); story 3.16b adds 0023 (held
+    // document versions).
+    assert_eq!(SCHEMA_VERSION, 23);
 }
 
 // ------------------------------------------------------------ the delivery row (S2 to S7)
@@ -2675,6 +2689,7 @@ fn refuse_queued_run_cancels_it_with_a_failure_item_on_the_declaring_step() {
                     item_id: item.clone(),
                     from_step: "produce".into(),
                     teams: vec![TEAM_RIGHT.into()],
+                    document: None,
                     steps: vec!["produce".into(), "tail".into()],
                     branches: vec![],
                 },
@@ -2687,6 +2702,7 @@ fn refuse_queued_run_cancels_it_with_a_failure_item_on_the_declaring_step() {
         item_id: item.clone(),
         from_step: "produce".into(),
         teams: vec![TEAM_RIGHT.into()],
+        document: None,
         steps: vec!["produce".into(), "tail".into()],
         branches: vec![],
     })
@@ -2714,6 +2730,7 @@ fn refuse_queued_run_cancels_it_with_a_failure_item_on_the_declaring_step() {
             item_id: new_id(),
             from_step: "produce".into(),
             teams: vec![TEAM_RIGHT.into()],
+            document: None,
             steps: vec!["produce".into()],
             branches: vec![],
         }),

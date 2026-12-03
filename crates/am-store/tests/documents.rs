@@ -510,6 +510,7 @@ fn a_document_version_and_its_draft_commit_with_the_step() {
             bytes: md.len() as i64,
             created_at: versions[0].created_at.clone(),
             source_call_seq: None,
+            review: "unreviewed".into(),
         }]
     );
     assert_timestamp(&versions[0].created_at);

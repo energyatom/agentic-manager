@@ -326,3 +326,194 @@ fn human_actor_is_never_named_in_the_review_driver() {
         refused(what, REVIEW, &source, marker, &[marker]);
     }
 }
+
+// ------------------------------------------------------------ X4 (3.16b)
+
+/// The gate's review display, the one allowed caller of the gate-only
+/// reader (AD-29 "Person review reads", owner 2026-12-03).
+const GATE_APP: &str = "crates/am-app/src/gate.rs";
+const STORE_DOCUMENTS: &str = "crates/am-store/src/documents.rs";
+
+/// The store's gate-only reader of a held version.
+const HELD_READER: &str = "impl Reader {\n    pub fn held_version_text_for_review(&self, item: &str) -> Result<String, ()> { Err(()) }\n}\n";
+
+/// `agentic gate`'s review display with its one call; a comment and a
+/// literal name it too.
+const GATE_SRC: &str = "// The held text comes only from held_version_text_for_review (AD-29).\nconst WHY: &str = \"held_version_text_for_review is called only here\";\nfn decide(reader: &am_store::Reader, item: &str) -> Option<String> {\n    reader.held_version_text_for_review(item).ok()\n}\n";
+
+/// A tree of the base files, the store's reader, the gate's one call and
+/// a test calling it, with `files` replacing or adding to them.
+fn held_tree(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let mut all: Vec<(&str, &str)> = vec![
+        (STORE_DOCUMENTS, HELD_READER),
+        (GATE_APP, GATE_SRC),
+        (
+            "crates/am-app/tests/review_gate_display.rs",
+            "fn t(r: &am_store::Reader) {\n    let _ = r.held_version_text_for_review(\"i\");\n}\n",
+        ),
+    ];
+    for (file, _) in files {
+        all.retain(|(f, _)| f != file);
+    }
+    all.extend(files.iter().copied());
+    tree(&all)
+}
+
+/// X4 (3.16b, owner item (a), AD-29 "Person review reads"):
+/// `held_version_text_for_review` is called only in `agentic gate`'s review
+/// display, `crates/am-app/src/gate.rs`. The shipped tree passes and has
+/// exactly that one caller outside am-store; the base tree with the gate's
+/// call (and a test's) passes; a planted call in am-engine (the driver
+/// `run.rs`, the review driver, an engine file named `gate.rs`), in
+/// another am-app file (`run.rs`) and in am-server fails, naming the file,
+/// the line and the reader (by method, by path, split over lines, through
+/// an alias of the reader type).
+#[test]
+fn the_held_version_reader_is_called_only_in_the_gate_display() {
+    let shipped = xtask(&["check-deps"]);
+    assert!(
+        shipped.status.success(),
+        "the shipped tree passes: {}",
+        stderr(&shipped)
+    );
+    let mut callers = Vec::new();
+    for dir in [
+        "crates/am-engine/src",
+        "crates/am-app/src",
+        "crates/am-server/src",
+        "crates/am-config/src",
+        "crates/am-tools/src",
+        "crates/am-providers/src",
+    ] {
+        for e in walk(&repo_root().join(dir)) {
+            let text = std::fs::read_to_string(&e).unwrap();
+            if text.contains("held_version_text_for_review(") {
+                callers.push(e.display().to_string());
+            }
+        }
+    }
+    assert_eq!(
+        callers.len(),
+        1,
+        "exactly one shipped caller file outside am-store: {callers:?}"
+    );
+    assert!(callers[0].ends_with(GATE_APP), "{callers:?}");
+
+    let base = held_tree(&[]);
+    let out = deps_at(base.path());
+    assert!(
+        out.status.success(),
+        "the gate's one call passes: {}",
+        stderr(&out)
+    );
+
+    let method = "pub fn peek(r: &am_store::Reader, item: &str) -> Option<String> {\n    r.held_version_text_for_review(item).ok()\n}\n";
+    let path = "pub fn peek(r: &am_store::Reader, item: &str) -> Option<String> {\n    am_store::Reader::held_version_text_for_review(r, item).ok()\n}\n";
+    let split = "pub fn peek(r: &am_store::Reader, item: &str) -> Option<String> {\n    r\n        . held_version_text_for_review (item)\n        .ok()\n}\n";
+    let alias = "use am_store::Reader as Journal;\npub fn peek(r: &Journal, item: &str) -> Option<String> {\n    Journal::held_version_text_for_review(r, item).ok()\n}\n";
+    let run_with = format!("{RUN}{method}");
+    let review_with = format!("{REVIEW_SRC}{split}");
+    for (what, file, source) in [
+        (
+            "a method call in the engine driver",
+            DRIVER,
+            run_with.as_str(),
+        ),
+        (
+            "a call split over lines in the review driver",
+            REVIEW,
+            review_with.as_str(),
+        ),
+        (
+            "a path call in an engine file named gate.rs",
+            "crates/am-engine/src/gate.rs",
+            path,
+        ),
+        (
+            "a method call in am-app's run.rs",
+            "crates/am-app/src/run.rs",
+            method,
+        ),
+        (
+            "an alias call in am-app's run.rs",
+            "crates/am-app/src/run.rs",
+            alias,
+        ),
+        (
+            "a method call in am-server",
+            "crates/am-server/src/inbox.rs",
+            method,
+        ),
+        (
+            "a path call in am-server",
+            "crates/am-server/src/runs.rs",
+            path,
+        ),
+    ] {
+        let tmp = held_tree(&[(file, source)]);
+        let out = deps_at(tmp.path());
+        let err = stderr(&out);
+        assert!(!out.status.success(), "{what}: must fail: {err}");
+        let lines = lines_holding(source, "held_version_text_for_review");
+        assert!(
+            lines.iter().any(|n| err.contains(&format!("{file}:{n}"))),
+            "{what}: names {file} at a line holding the reader ({lines:?}): {err}"
+        );
+        assert!(
+            err.contains("held_version_text_for_review"),
+            "{what}: names the reader: {err}"
+        );
+    }
+}
+
+// ------------------------------------------------------------ X4, round 2
+
+/// The person review display in `agentic gate`: the method `decide` of
+/// `impl Gate` in `crates/am-app/src/gate.rs` (the shipped call site).
+const GATE_DISPLAY: &str = "struct Gate;\nimpl Gate {\n    /// The review display: the held text through the gate-only reader.\n    async fn decide(&mut self, reader: &am_store::Reader, item: &InboxItemRow) -> Result<(), String> {\n        match reader.held_version_text_for_review(&item.id) {\n            Ok(held) => self.show(&held),\n            Err(e) => self.show(&e.to_string()),\n        }\n        Ok(())\n    }\n}\n";
+
+/// X4 round 2 (AD-29 "Person review reads"): inside `gate.rs` the reader is
+/// called only in its review display, `fn decide`. The call there passes;
+/// a planted call in another function of `gate.rs` (a free function, or
+/// another method of `impl Gate`, by method or by path) fails, naming the
+/// file, the line and the reader.
+#[test]
+fn the_held_version_reader_is_called_only_in_the_review_display_function_of_gate() {
+    let base = held_tree(&[(GATE_APP, GATE_DISPLAY)]);
+    let out = deps_at(base.path());
+    assert!(
+        out.status.success(),
+        "the call inside `fn decide` passes: {}",
+        stderr(&out)
+    );
+
+    let free = format!(
+        "{GATE_DISPLAY}pub fn peek(r: &am_store::Reader, item: &str) -> Option<String> {{\n    r.held_version_text_for_review(item).ok()\n}}\n"
+    );
+    let by_path = format!(
+        "{GATE_DISPLAY}fn peek(r: &am_store::Reader, item: &str) -> Option<String> {{\n    am_store::Reader::held_version_text_for_review(r, item).ok()\n}}\n"
+    );
+    let other_method = "struct Gate;\nimpl Gate {\n    async fn decide(&mut self, reader: &am_store::Reader, item: &InboxItemRow) -> Result<(), String> {\n        match reader.held_version_text_for_review(&item.id) {\n            Ok(held) => self.show(&held),\n            Err(e) => self.show(&e.to_string()),\n        }\n        Ok(())\n    }\n    fn dismiss(&mut self, reader: &am_store::Reader, item: &InboxItemRow) {\n        let _ = reader.held_version_text_for_review(&item.id);\n    }\n}\n".to_string();
+    for (what, source) in [
+        ("a free function in gate.rs", free),
+        ("a path call in another function of gate.rs", by_path),
+        ("another method of impl Gate", other_method),
+    ] {
+        let tmp = held_tree(&[(GATE_APP, source.as_str())]);
+        let out = deps_at(tmp.path());
+        let err = stderr(&out);
+        assert!(!out.status.success(), "{what}: must fail: {err}");
+        // The planted call is the last line naming the reader.
+        let planted = *lines_holding(&source, "held_version_text_for_review")
+            .last()
+            .unwrap();
+        assert!(
+            err.contains(&format!("{GATE_APP}:{planted}")),
+            "{what}: names {GATE_APP}:{planted}: {err}"
+        );
+        assert!(
+            err.contains("held_version_text_for_review"),
+            "{what}: names the reader: {err}"
+        );
+    }
+}

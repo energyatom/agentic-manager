@@ -226,6 +226,9 @@ pub(crate) fn stop_run(
         st.query_map(params![run_id], |r| r.get(0))?
             .collect::<Result<_, _>>()?
     };
+    // Story 3.16b: a held document version of a stopped run fails, kept
+    // (marked before its producer ends).
+    entries.extend(crate::documents::fail_held(tx, run_id)?);
     for id in &steps {
         tx.execute(
             "UPDATE step_runs SET status = 'cancelled', finished_at = ?2, updated_at = ?2 WHERE id = ?1",

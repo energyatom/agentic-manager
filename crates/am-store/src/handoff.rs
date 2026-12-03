@@ -611,11 +611,28 @@ fn refuse_at_commit(
     // success: one into a step is superseded; one that made a run still
     // queued is refused and that run cancelled before it starts.
     let mut ended: Vec<Entry> = Vec::new();
-    // Story 3.16: a reviewed attempt whose payload is refused has nothing
-    // to review; its own work is kept, as for any refused hand-off.
+    // Story 3.16b review (owner: "on fail it stays in history marked as
+    // such"): a held document version nobody will review fails (kept,
+    // never current), marked before its producer, which fails with the
+    // run; nothing later reads it.
+    let held_version: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM document_versions v JOIN step_runs s ON s.id = v.step_run_id
+          WHERE v.step_run_id = ?1 AND v.review = 'awaiting_review' AND s.status = 'waiting_review')",
+        params![step_run_id],
+        |row| row.get(0),
+    )?;
+    let fails = if held_version {
+        ended.extend(crate::documents::end_hold(tx, step_run_id, "failed", now)?);
+        "failed"
+    } else {
+        // Story 3.16: a reviewed attempt whose payload is refused has
+        // nothing to review; its own work is kept, as for any refused
+        // hand-off.
+        "succeeded"
+    };
     tx.execute(
-        "UPDATE step_runs SET status = 'succeeded', finished_at = ?2, updated_at = ?2 WHERE id = ?1 AND status = 'waiting_review'",
-        params![step_run_id, now],
+        "UPDATE step_runs SET status = ?3, finished_at = ?2, updated_at = ?2 WHERE id = ?1 AND status = 'waiting_review'",
+        params![step_run_id, now, fails],
     )?;
     if PAYLOAD_REASONS.contains(&r.reason) {
         let prior: Option<(String, String, Option<String>, Option<String>)> = tx
@@ -703,8 +720,14 @@ fn refuse_at_commit(
         Some(step) => format!("step {step} of {}", d.to_workflow),
         None => format!("the workflow {}", d.to_workflow),
     };
+    // Round 2, item 4: a held version this refusal fails is not kept.
+    let after = if held_version {
+        "The step's held document version is marked failed and the run failed."
+    } else {
+        "The step's own work is kept; nothing was delivered."
+    };
     let words = format!(
-        "The hand-off from {}/{} step {} into {target} was refused: {why}. The step's own work is kept; nothing was delivered.",
+        "The hand-off from {}/{} step {} into {target} was refused: {why}. {after}",
         d.from_team, r.workflow, r.step_key
     );
     let item = crate::new_id();
@@ -730,6 +753,14 @@ fn refuse_at_commit(
             Some(json!({"from_step_run": step_run_id, "reason": r.reason})),
         ),
     ]);
+    if held_version {
+        crate::finish_run(tx, &r.run_id, "failed", now)?;
+        ended.push((
+            "run.finished".into(),
+            r.run_id.clone(),
+            Some(json!({"status": "failed"})),
+        ));
+    }
     Ok(ended)
 }
 
@@ -1155,6 +1186,7 @@ pub(crate) fn refuse_queued_run(
     }
     let ids: Vec<&str> = std::iter::once(cmd.from_step.as_str())
         .chain(cmd.teams.iter().map(String::as_str))
+        .chain(cmd.document.map(String::as_str))
         .collect();
     if ids.iter().any(|id| !is_config_id(id)) {
         return Err(refused(
@@ -1171,11 +1203,23 @@ pub(crate) fn refuse_queued_run(
         "UPDATE runs SET status = 'cancelled', finished_at = ?2, updated_at = ?2 WHERE id = ?1",
         params![cmd.run_id, now],
     )?;
-    let words = format!(
-        "The queued run was cancelled before it started: step {} hands off to team(s) {} that no longer accept it in company.yaml.",
-        cmd.from_step,
-        cmd.teams.join(", ")
-    );
+    let words = match cmd.document {
+        Some(doc) => format!(
+            "The queued run was cancelled before it started: step {} versions document {doc} and hands off its output under a review, which would never be shown that version (AD-42). Hand off `payload: document:{doc}` instead.",
+            cmd.from_step
+        ),
+        None => format!(
+            "The queued run was cancelled before it started: step {} hands off to team(s) {} that no longer accept it in company.yaml.",
+            cmd.from_step,
+            cmd.teams.join(", ")
+        ),
+    };
+    let audit = match cmd.document {
+        Some(doc) => {
+            json!({"document": doc, "from_step": cmd.from_step, "reason": "review_not_shown_document"})
+        }
+        None => json!({"from_step": cmd.from_step, "reason": "not_accepted", "teams": cmd.teams}),
+    };
     insert_failure(
         tx,
         cmd.item_id,
@@ -1195,7 +1239,7 @@ pub(crate) fn refuse_queued_run(
         (
             "handoff.refused".into(),
             cmd.run_id.to_string(),
-            Some(json!({"from_step": cmd.from_step, "reason": "not_accepted", "teams": cmd.teams})),
+            Some(audit),
         ),
     ])
 }
@@ -1206,6 +1250,7 @@ pub(crate) struct RefuseQueued<'a> {
     pub item_id: &'a str,
     pub from_step: &'a String,
     pub teams: &'a [String],
+    pub document: Option<&'a String>,
     pub steps: &'a [String],
     pub branches: &'a [NewBranch],
 }

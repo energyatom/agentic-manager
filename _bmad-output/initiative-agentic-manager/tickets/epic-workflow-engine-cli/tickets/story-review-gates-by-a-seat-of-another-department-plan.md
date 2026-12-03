@@ -511,6 +511,118 @@ Items: (1) HIGH, Q3: a person's apply is judged by the item's `resolved_at`, not
 - Round 2 targets: 99/99 green; `just check` green (2,817 tests passed, 8 skipped; register prints only its existing "assumed" warnings).
 - **Code: 3,545 net lines** under `src/`, `migrations/` and Cargo files (git numstat plus untracked files), under the 3,600 stop. Status set to built (3.16a). Nothing committed.
 
+## 3.16b: the owner's document hold (build start 2026-12-03, branch `story/3-16b`, baseline main 9488e440690b8631fc0119d18526bf9811b663d0)
+
+3.16a merged as #82; #81 amended AD-8 and AD-29 (held document versions). Spec: the owner's words (verbatim above) and AD-8/AD-29 as on main: a version made by an attempt whose hand-off carries a review gate is saved `awaiting_review` while its step is `waiting_review`; it is shown to the reviewer only (hand-off input exception), never current, never handed off, never read by later steps, lineage-driven inputs or document readers until approved. Every version carries a review state `unreviewed | awaiting_review | approved | returned | failed`; only `unreviewed` or `approved` can be current, handed off or read. On approve, in the verdict's transaction, the version becomes `approved` and current and its Draft is raised (none before). On return or fail it stays in history marked `returned` or `failed`, never deleted. Moves are one way (triggers).
+
+- **Migration 0023** (0022 shipped in #82, so it is not edited): `document_versions.review` (NOT NULL DEFAULT `unreviewed`, CHECK the five states), one-way and no-delete triggers; DROP and re-create `document_versions_name_their_attempt` and `step_runs_versioned_output_fixed` with the `waiting_review` exemption (the producer is set `waiting_review` before the version insert). S1-style test for the re-created triggers.
+- **am-store:** the held document success (producer `waiting_review`, version `awaiting_review`, no Draft); approve (AI and person) → `approved`, producer `succeeded`, Draft raised in the same transaction; return/fail/timeout/past-max/reject → `returned` or `failed`; the current-version filter in every reader of `document_versions` (latest version, document read, `write_document`'s base, hand-off payloads), with the reviewer's read through the delivery-keyed reader only.
+- **Repair-prompt gap (3.16a residual):** an over-long first reply is journaled as its sha256 hex in the repair call's `Reply` prompt part too; no store error, no re-send.
+- **Register:** DR-266 closed.
+
+**3.16b tests (written first):** `a_reviewed_document_producer_waits_in_waiting_review`; `an_awaiting_version_is_not_current`; `an_awaiting_version_is_not_handed_off`; `an_awaiting_version_is_not_read_by_a_later_step_a_document_read_or_write_documents_base`; `the_reviewer_sees_the_awaiting_version_through_the_hand_off_input_only`; `approve_makes_the_version_current_and_raises_its_draft_in_one_transaction` (AI and person); `return_and_fail_keep_the_version_in_history_marked`; `a_version_is_never_deleted_and_its_review_state_moves_one_way`; `a_loop_back_after_a_return_writes_a_new_held_version`; `migration_0023_recreates_the_two_triggers_and_keeps_every_other`; `an_over_long_first_reply_is_journaled_as_its_hash_in_the_repair_prompt` (no store error, no re-send).
+
+### 3.16b red run (tester and manager, 2026-12-03; no `src/` file touched on `story/3-16b`)
+
+Tests: `crates/am-store/tests/document_hold.rs` (the plan's store tests, `schema_is_version_23`, and the guard `an_awaiting_versions_output_never_changes`), `crates/am-e2e/tests/engine/document_hold.rs` (the four e2e tests, registered in `crates/am-e2e/Cargo.toml`). API the build follows: `DocumentVersionRecord.review: String`; `document_versions.review` NOT NULL DEFAULT `unreviewed` with a CHECK; migration 0023, `SCHEMA_VERSION == 23`; `Reader::latest_document_version` returns the newest current (unreviewed or approved) version; new `Reader::run_document_version(run_id, document_id) -> Result<Option<DocumentVersionRecord>, StoreError>`; `document_version_text` returns None unless the version is unreviewed or approved; `delivered_document_text` stays the reviewer's read. The engine numbers Drafts with a read that counts every version (a held one included), so a loop-back is not refused as stale. 0023 also narrows 0012's `document_versions_no_update` (same name) so only the review column moves; DELETE and every other column stay refused.
+
+- `cargo nextest run -p am-store --test document_hold --test review_store -p am-e2e --test document_hold` → does not compile: `no field review on type DocumentVersionRecord` (6), `no method named run_document_version found for struct Reader` (5).
+- `cargo nextest run -p am-store --test review_store --test fanout_store` → 56 run, 54 passed, 2 failed: `schema_is_version_22` and `schema_is_version_20` (now expect 23).
+
+Existing tests changed before the code: `SCHEMA_VERSION` 22 → 23 in `crates/am-store/tests/{fanout_store.rs, question_answer.rs, handoff_store.rs, review_store.rs}`; the trigger-preservation tests in `review_store.rs` (0022), `handoff_store.rs` (0021) and `fanout_store.rs` (0020) skip the byte check only for the three triggers 0023 re-creates (`REMADE_IN_0023`) and still require them to exist. No 3.16a test asserted the old hold behaviour.
+
+### 3.16b build (coder and manager, 2026-12-03; after the 3.16b red-run entry; no commit, no cargo clean, no new dependency)
+
+- **Migration 0023** (`0023_document_hold.sql`): `document_versions.review` NOT NULL DEFAULT `unreviewed`, CHECK the five states; `document_versions_no_update` narrowed so only `review` moves; new `document_versions_review_one_way` (`awaiting_review` → `approved | returned | failed` only); 0012's no-delete trigger kept; `document_versions_name_their_attempt` re-created (a succeeded attempt gives `unreviewed`, a `waiting_review` attempt gives `awaiting_review`); `step_runs_versioned_output_fixed` re-created (output fixed; status moves only out of `waiting_review`). No table rebuilt.
+- **am-store `documents.rs`:** a reviewed document success ends `waiting_review` with its version `awaiting_review` and no Draft (the command's Draft is checked, not raised). `end_hold`, called from `review::end_producer` on every verdict path (AI commit, person apply, expiry, past max): succeeded → `approved` and the Draft raised in the same transaction; looped_back → `returned`; failed → `failed`. Readers: `latest_document_version` and `document_version_text` see only `unreviewed` or `approved`; new `run_document_version` and `next_document_version` (counts every version); `delivered_document_text` unchanged (the reviewer's read). The Draft's words are rebuilt at approve from one `pub fn draft_words` the engine also uses.
+- **Stop and refusal:** a stop marks the run's held versions `failed` (`stop.rs`). A reviewed document hand-off refused at its commit leaves its producer `succeeded` (as before) and marks its held version `failed`, since `awaiting_review` cannot move back to `unreviewed` (coder's decision, recorded here).
+- **am-engine:** Drafts numbered with `next_document_version` (a loop-back is not stale). The review repair's `Reply` prompt part is journaled as the reply's sha256 hex when the reply is over `JOURNAL_ENTRY_LIMIT` (3.16a residual closed).
+- **Register:** DR-266 closed (commit pending).
+- Tests changed after the red run: `crates/am-e2e/tests/engine/document_hold.rs` `a_loop_back_after_a_return_writes_a_new_held_version` used `delivery_from`, which requires exactly one delivery from the step, while a loop-back leaves two (attempt 1 superseded, attempt 2 approved); it now asserts exactly two and that the approved one carries version 2 (stricter). `crates/am-store/tests/documents.rs`: `review: "unreviewed"` in a `DocumentVersionRecord` literal (new required field).
+
+### 3.16b verification (2026-12-03)
+
+- `just check` green: 2,830 tests passed, 8 skipped.
+- **3.16b code: 205 net lines** (src +188/−45, migration 62), under the ~290 estimate. **Tests:** about 1,856 lines added, 8 removed. Status set to built. Nothing committed.
+
+### 3.16b review (coordinator triage, 2026-12-03): fix list, tests first
+
+(1) HIGH: a held producer whose reviewed document hand-off is refused when its success is written fails with a Failure item, never stays `succeeded`; its version is marked `failed`; no later step reads its output. **This reverses the decision recorded under "3.16b build" (producer left `succeeded`), per the owner's words "on fail it stays in history marked as such".** (2) LOW: 0023 ties the step to its version: `waiting_review → succeeded` is refused unless the step's version is `approved`, and `end_producer` marks the version before it updates the step. (3) LOW: register note on per-run current versions and the Draft's words. (4) Nits recorded below. Held for the owner, not built: (a) a person reviewer seeing the held version's text; (b) a reviewed `payload: output` hand-off on a document step.
+
+### 3.16b review red run (tester and manager, 2026-12-03; no `src/` change since the 3.16b build: the `src/` diff is still 8 files, +188/−45)
+
+- `cargo nextest run -p am-store --test document_hold -p am-e2e --test document_hold` → 16 run, 13 passed, 3 failed:
+  - `am-store::document_hold a_reviewed_document_producer_refused_at_its_commit_fails` (1: attempt 1 approved, delivered, its receiving run started; `tail` loops back; attempt 2's hand-off refused `already_started`; producer attempt 2 is `succeeded`, expected `failed`);
+  - `am-e2e::document_hold a_reviewed_document_producer_refused_at_its_commit_fails_the_run` (1: the same through the engine, re-run by a gate Return; attempt 2 `succeeded`);
+  - `am-store::document_hold migration_0023_succeeds_a_held_producer_only_with_its_version_approved` (2: a raw `waiting_review → succeeded` with the version `awaiting_review` is accepted).
+
+### 3.16b review fixes (coder and manager, 2026-12-03; no `cargo clean`, no new dependency, nothing committed)
+
+- **1 (reverses the 3.16b build decision):** `handoff::refuse_at_commit`, for a `waiting_review` producer whose version is `awaiting_review` (any refusal reason): the version is marked `failed` first (`documents::end_hold`, with its `document.reviewed` entry), the producer moves `waiting_review → failed`, the one existing "Hand-off refused" Failure item is raised, and the run finishes `failed` (`run.finished`), so nothing later starts. Non-document and unreviewed cases end `succeeded` as before.
+- **2:** 0023's re-created `step_runs_versioned_output_fixed` refuses `waiting_review → succeeded` unless the step's version is `approved`; `review::end_producer` checks the producer is waiting, marks the version, then updates the step.
+- **3:** register DR-267 (residual, accepted): per-run current follows AD-29, and the Draft an approve raises names its version ("Draft: <document> version <n>", with the run).
+- **4 (nits):** a 3.16a-era database gets no backfill: 0023's `review` column defaults to `unreviewed` for every existing version, which is right for development databases only (no release shipped 3.16a's hold-less versions). A stop marks the run's held versions `failed` (before it cancels the steps).
+- **Held for the owner, not built:** (a) a person reviewer seeing the held version's text; (b) a reviewed `payload: output` hand-off on a document step.
+- Code this round: about +30 net lines (Rust ~27, SQL ~3); 3.16b total about 235. No test changed after the red run.
+- `just check` green: 2,833 tests passed, 8 skipped. Status set to built.
+
+### 3.16b owner items (a)/(b) (owner approved 2026-12-03; binding text: PR #83, AD-29 "Person review reads", AD-42 "Approve makes current what was seen")
+
+Owner, verbatim: "(a) A gate-only reader: only agentic gate, only for an open Review item, enforced by the build check... The document is shown fenced as untrusted and escaped against spoofing and hidden characters; long documents are paged or clearly marked as partial, never silently cut. (b) Validation refuses a reviewed payload: output hand-off on a document step. Record the general rule: what an approval makes current must be what the reviewer saw."
+
+Tasks:
+- [x] **(a) am-store:** `Reader::held_version_text_for_review(item_id)`: the text of the held version an open, unexpired, unclosed hand-off Review item names, only while that version is `awaiting_review`; refused otherwise. `document_version_text` never returns an awaiting version (already so; kept by test).
+- [x] **(a) am-app `gate.rs`:** the review display shows it as `UntrustedData` in a labelled untrusted fence, escaped so it cannot spoof the fence or its label, with bidi overrides, zero-width characters, ANSI escapes and other C0/C1 controls made visible; a text longer than one page is paged or clearly marked partial with how to see the rest, never silently cut.
+- [x] **(a) xtask check-deps:** `held_version_text_for_review` is called only in `crates/am-app/src/gate.rs`.
+- [x] **(b) am-config:** validate refuses `review:` on a `payload: output` hand-off from a step that declares `document:` (file:line, fix "use `payload: document:<id>`"); the engine/app refuses the same hand-off at run time.
+- [x] **General rule:** the verdict records the shown version id as its payload ref; an approve whose shown version is not the held version fails the gate, never approves.
+
+### Red run (a)/(b) (tester and manager, 2026-12-03; no `src/` change since the 3.16b review fixes)
+
+API the build follows: `Reader::held_version_text_for_review(&self, item_id: &str) -> Result<String, StoreError>` (Ok text, refusal in words; the held delivery's `payload_document_version`, only while `awaiting_review`, the item open, unclosed, not expired and before its due time by the writer clock); `VerdictRow.version_id: Option<String>` (the shown version for a document payload, None otherwise). No new command fields: an approve whose shown version is not the held version (a reviewed `payload: output` hand-off from a `document:` step) fails the gate in the store (producer, run and version `failed`, no Draft, nothing delivered, one Failure item written by the store).
+
+- `cargo nextest run -p am-store --test held_version_review` → does not compile: `no method named held_version_text_for_review found for struct Reader`, `no field version_id on type VerdictRow` (4).
+- `cargo nextest run -p am-app --test review_gate_display -p xtask --test check_deps_review -p am-config --test review_validate -p am-e2e --test document_hold` → 24 run, 19 passed, 5 failed: `am-config::review_validate a_reviewed_output_hand_off_from_a_document_step_is_an_error` (no finding), `am-e2e::document_hold a_reviewed_output_hand_off_from_a_document_step_is_refused_at_run_time` (runs to `succeeded`), `am-app::review_gate_display the_held_text_is_shown_fenced_untrusted_and_escaped` and `a_long_held_text_is_paged_or_marked_partial_never_silently_cut` (the gate prints the step's final message, not the held version), `xtask::check_deps_review the_held_version_reader_is_called_only_in_the_gate_display` (no rule, zero callers).
+
+### (a)/(b) build (coder and manager, 2026-12-03; after the "Red run (a)/(b)" entry; nothing committed, no `cargo clean`, no new dependency)
+
+- **(a) reader:** `Reader::held_version_text_for_review` (am-store `review.rs`) refuses in words unless the item is an open, unclosed, unexpired hand-off Review item before its due time (writer clock) whose version is `awaiting_review`; it and `document_version_text` share `documents::version_markdown`; `document_version_text` still never returns an awaiting version.
+- **General rule:** 0023 adds `review_verdicts.version_id`, tied by trigger to the delivery's version; every verdict records it (`VerdictRow.version_id`). An approve (AI or person) over a held version the reviewer was not shown fails the gate in the store (verdict `failed`, code `unshown_version`, store-written Failure item, version `failed`, no Draft, delivery `cancelled`). No command gained a field.
+- **(a) gate display (`am-app/src/gate.rs`):** a person's review of a document hand-off shows the held text through the reader, under a label line naming the document as untrusted, escaped and fenced as the gate already fences; pages of 200 lines (Return for the next page, `q` stops with a "partial" line saying how to read the rest), never silently cut.
+- **(a) check-deps:** the reader may be named outside am-store only in `crates/am-app/src/gate.rs` (aliases caught).
+- **(b):** am-config `hand_offs.rs` refuses `review:` on a `payload: output` hand-off from a `document:` step (error at the `review:` line, fix "use payload: document:<id>"); `run_plan` refuses such a plan before `CreateRun` with `RunError::UnshownReview`, one audit entry via the new `WriteCommand::RefuseUnshownReview` (`handoff.refused`, ids only, engine actor only), no run.
+- Test changed after the red run: `crates/am-store/tests/held_version_review.rs` (tester's) asserted `to_run.is_none()` as "never delivered", which cannot hold for an into-step hand-off (3.15 sets `to_run` when the delivery is written); it now asserts the delivery is `cancelled` (the assertion that its review is not `approved` is unchanged).
+- `just check` green: 2,845 tests passed, 8 skipped.
+- **Sizes before the round-2 fixes (3.16b on `story/3-16b`):** code about 511 net lines under `src/` and `migrations/` (this round about 265 with doc comments); tests about 3,700 lines added (this round about 1,850). Status set to built.
+
+### 3.16b round-2 review (final; coordinator triage, 2026-12-03)
+
+(1) `start_queued` calls `unshown_review(plan)`, so a queued run (or one a hand-off queued) cannot escape the run-time refusal; (2) when `held_version_text_for_review` refuses, the gate offers only skip, return or reject and says why; (3) the unshown-approve Failure text names the payload kind (no "was shown its output" for rows); no validate refusal for reviewed rows from a document step (the approve already fails closed), register entry instead; (4) a refusal at commit that fails a held version says the version is marked failed and the run failed (drops "the step's own work is kept; nothing was delivered"); (5) `fail_held` writes `document.reviewed` as `end_hold` does; (6) `PAGE_LINES` about 40; (7) check-deps allows `held_version_text_for_review` only inside gate.rs's review display function (`decide` of `impl Gate`).
+
+### Red run (round 2 fixes) (tester and manager, 2026-12-03; no `src/` change since the (a)/(b) build)
+
+- `cargo nextest run -p am-e2e --test document_hold -p am-app --test review_gate_display -p am-store --test held_version_review --test document_hold -p xtask --test check_deps_review` → 38 run, 31 passed, 7 failed (exactly the new tests):
+  - `am-e2e::document_hold a_queued_start_of_a_reviewed_output_hand_off_from_a_document_step_is_refused` (1: `start_queued` runs it to `failed` instead of refusing before any step);
+  - `am-app::review_gate_display when_the_held_text_is_refused_approve_is_not_offered` (2: the prompt still offers "a to approve");
+  - `am-store::held_version_review the_unshown_approve_failure_names_the_payload_kind` (3: a rows payload's Failure says "was shown its output");
+  - `am-store::document_hold a_refusal_at_commit_that_fails_a_held_version_says_so` (4: body ends "The step's own work is kept; nothing was delivered.");
+  - `am-store::document_hold every_path_that_fails_a_held_version_audits_document_reviewed` (5: a stop's `fail_held` writes no `document.reviewed`);
+  - `am-app::review_gate_display the_gate_pauses_once_per_screen` (6: 100 lines shown with no pause);
+  - `xtask::check_deps_review the_held_version_reader_is_called_only_in_the_review_display_function_of_gate` (7: a call planted in a free function of gate.rs passes).
+- Known clash for the build: the earlier X4 test's `GATE_SRC` places the call in `fn held_text`; once only `decide` is allowed, `GATE_SRC` moves the call into `fn decide` (test fixture text, not an assertion).
+
+### Round-2 fixes (coder and manager, 2026-12-03; final round; nothing committed, no `cargo clean`, no new dependency)
+
+- **1:** `start_queued` calls `unshown_review(plan)` after the accepts check, before any step; a failing queued run is refused through `RefuseQueuedRun`, which gains `document: Option<String>` (the run cancelled with one Failure item and one `handoff.refused`, reason `review_not_shown_document`).
+- **2:** when `held_version_text_for_review` refuses, the gate prints "Approve is not offered: …" and offers only r, j or s; typing `a` writes nothing and says why.
+- **3:** the unshown-approve Failure text names what the reviewer was shown: its output, the rows it hands off, or another document version. No validate refusal for reviewed rows from a document step; register DR-268 (target 3.16, must close no) records that AD-42's general rule may later refuse it, and that the gate shows step output for a rows payload.
+- **4:** a refusal at commit that fails a held version says the held version is marked failed and the run failed; "The step's own work is kept; nothing was delivered." stays only for the other case.
+- **5:** `fail_held` returns one `document.reviewed` entry (review `failed`) per held version, shaped like `end_hold`'s; the stop adds them to its audit entries.
+- **6:** `PAGE_LINES` = 40. **7:** check-deps allows `held_version_text_for_review` in gate.rs only inside the body of `fn decide`.
+- Tests changed after the red run (no assertion weakened): `crates/am-store/tests/handoff_store.rs` `document: None` on three `RefuseQueuedRun` literals (new field); `xtask/tests/check_deps_review.rs` `GATE_SRC` fixture's function renamed `held_text` → `decide` (the known clash).
+- `just check` green: 2,852 tests passed, 8 skipped.
+- **Sizes (3.16b on `story/3-16b`, all rounds):** code **608** net lines under `src/` and `migrations/` (this round about 95), just past the coordinator's 600 mark for 3.16b, reported; tests about 4,300 lines added (this round about 600). Status set to built.
+
 ## Plan Change Log
 
 

@@ -805,6 +805,15 @@ fn step_rows(conn: &Connection) -> Vec<RawStep> {
     .collect()
 }
 
+/// Story 3.16b: migration 0023 re-creates these 0012 triggers (the held
+/// document version's `waiting_review` exemption) and narrows 0012's
+/// append-only guard to the version's review state; each still exists.
+const REMADE_IN_0023: [&str; 3] = [
+    "document_versions_name_their_attempt",
+    "step_runs_versioned_output_fixed",
+    "document_versions_no_update",
+];
+
 /// The triggers 0020 may change (D01, D7, Q1, D9); every other trigger at
 /// version 19 is re-created byte for byte.
 const CHANGED: [&str; 6] = [
@@ -858,7 +867,7 @@ fn migration_0020_keeps_every_step_run_and_re_creates_every_trigger_but_the_list
         let now = after
             .get(name)
             .unwrap_or_else(|| panic!("the trigger {name} is re-created"));
-        if !CHANGED.contains(&name.as_str()) {
+        if !CHANGED.contains(&name.as_str()) && !REMADE_IN_0023.contains(&name.as_str()) {
             assert_eq!(now, sql, "{name} is re-created byte for byte");
         }
     }
@@ -901,8 +910,9 @@ fn migration_0020_keeps_every_step_run_and_re_creates_every_trigger_but_the_list
 #[test]
 fn schema_is_version_20() {
     // Story 3.15 adds 0021 (hand-off deliveries).
-    // Story 3.16 adds 0022 (review gates).
-    assert_eq!(SCHEMA_VERSION, 22);
+    // Story 3.16 adds 0022 (review gates); story 3.16b adds 0023 (held
+    // document versions).
+    assert_eq!(SCHEMA_VERSION, 23);
     assert_eq!(
         QuestionChoice::ContinueWithFinished.as_str(),
         "continue_with_finished"

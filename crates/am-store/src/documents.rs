@@ -87,6 +87,101 @@ pub struct DocumentVersionRecord {
     /// record that holds the Markdown, or `None` when the attempt made no
     /// write and its output is the Markdown (3.21).
     pub source_call_seq: Option<i64>,
+    /// Story 3.16b (AD-29 "Held versions"): `unreviewed`, `awaiting_review`,
+    /// `approved`, `returned` or `failed`; only `unreviewed` and `approved`
+    /// are current and read.
+    pub review: String,
+}
+
+/// The review states a version is current, handed off and read in.
+const CURRENT: &str = "review IN ('unreviewed', 'approved')";
+
+/// The words of a version's Draft item (AD-28): the engine's when it
+/// writes an unreviewed version, the store's when an approve raises a
+/// held version's Draft; ids, numbers and config ids only.
+pub fn draft_words(document: &str, version: i64, step_key: &str, run_id: &str) -> (String, String) {
+    (
+        format!("Draft: {document} version {version}"),
+        format!(
+            "Step `{step_key}` wrote version {version} of {document} in run {run_id}. Drafts only: Agentic Manager never sends it."
+        ),
+    )
+}
+
+/// Story 3.16b: the held version of the producer `step_run_id` (if any)
+/// leaves `awaiting_review` as its producer leaves `waiting_review` for
+/// `status`: `succeeded` approves it and raises its Draft (the entry
+/// returned), `looped_back` returns it, anything else fails it.
+pub(crate) fn end_hold(
+    tx: &Transaction,
+    step_run_id: &str,
+    status: &str,
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
+    let review = match status {
+        "succeeded" => "approved",
+        "looped_back" => "returned",
+        _ => "failed",
+    };
+    let held: Option<(String, i64, i64)> = tx
+        .query_row(
+            "SELECT document_id, version, taint FROM document_versions WHERE step_run_id = ?1 AND review = 'awaiting_review'",
+            params![step_run_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((document, version, taint)) = held else {
+        return Ok(Vec::new());
+    };
+    tx.execute(
+        "UPDATE document_versions SET review = ?2 WHERE step_run_id = ?1 AND review = 'awaiting_review'",
+        params![step_run_id, review],
+    )?;
+    let mut entries: Vec<Entry> = vec![(
+        "document.reviewed".into(),
+        format!("document:{document}"),
+        Some(json!({"review": review, "step_run_id": step_run_id, "version": version})),
+    )];
+    if review == "approved" {
+        let step = step_of(tx, step_run_id)?;
+        let (title, body) = draft_words(&document, version, &step.step_key, &step.run_id);
+        let item = NewInboxItem {
+            id: crate::new_id(),
+            kind: InboxKind::Draft,
+            payload: Some(step.id.clone()),
+            taint: taint_of(taint),
+            title,
+            body,
+            max_returns: None,
+        };
+        entries.push(create_item(tx, &step, &item, now)?);
+    }
+    Ok(entries)
+}
+
+/// Story 3.16b: every held version of the run `run_id` fails (a stop),
+/// each audited `document.reviewed` as [`end_hold`] audits it.
+pub(crate) fn fail_held(tx: &Transaction, run_id: &str) -> Result<Vec<Entry>, StoreError> {
+    let held: Vec<(String, i64, String)> = tx
+        .prepare(
+            "SELECT document_id, version, step_run_id FROM document_versions WHERE run_id = ?1 AND review = 'awaiting_review' ORDER BY rowid",
+        )?
+        .query_map(params![run_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    tx.execute(
+        "UPDATE document_versions SET review = 'failed' WHERE run_id = ?1 AND review = 'awaiting_review'",
+        params![run_id],
+    )?;
+    Ok(held
+        .into_iter()
+        .map(|(document, version, step_run_id)| {
+            (
+                "document.reviewed".into(),
+                format!("document:{document}"),
+                Some(json!({"review": "failed", "step_run_id": step_run_id, "version": version})),
+            )
+        })
+        .collect())
 }
 
 /// What [`settle_and_finish`] takes: the command's fields.
@@ -246,7 +341,16 @@ pub(crate) fn settle_and_finish(
     call_of_step(tx, f.call_id, f.step_run_id)?;
     let settled = settle(tx, f.call_id, f.usage, now)?;
     let output = Some(f.output.to_string());
-    finish_step(tx, f.step_run_id, "succeeded", &output, now)?;
+    // Story 3.16b: a reviewed attempt waits, its version held and its Draft
+    // raised only by the approve ([`end_hold`]).
+    let held = crate::review::holds(tx, f.step_run_id)?;
+    let (status, review) = if held {
+        crate::review::finish_held(tx, f.step_run_id, &output, now)?;
+        ("waiting_review", "awaiting_review")
+    } else {
+        finish_step(tx, f.step_run_id, "succeeded", &output, now)?;
+        ("succeeded", "unreviewed")
+    };
     // The attempt's taint at its finish, as committed (AD-10 (c)).
     let finished = step_of(tx, f.step_run_id)?;
     let version = next;
@@ -257,7 +361,7 @@ pub(crate) fn settle_and_finish(
         None => (None, f.output.len() as i64, finished.taint),
     };
     tx.execute(
-        "INSERT INTO document_versions (id, document_id, version, run_id, attempt, step_run_id, taint, bytes, created_at, source_call_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT INTO document_versions (id, document_id, version, run_id, attempt, step_run_id, taint, bytes, created_at, source_call_seq, review) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             f.version_id,
             f.document_id,
@@ -268,7 +372,8 @@ pub(crate) fn settle_and_finish(
             flag(taint),
             bytes,
             now,
-            source_call_seq
+            source_call_seq,
+            review
         ],
     )?;
     // The Draft carries at least the version's taint (`create_item` raises
@@ -281,7 +386,7 @@ pub(crate) fn settle_and_finish(
         f.call_id,
         &settled,
         f.step_run_id,
-        "succeeded",
+        status,
         &output,
     )];
     let mut args = json!({
@@ -291,6 +396,7 @@ pub(crate) fn settle_and_finish(
         "run_id": finished.run_id,
         "source": if source_call_seq.is_some() { "call" } else { "output" },
         "step_run_id": f.step_run_id,
+        "review": review,
         "taint": flag(taint),
         "version": version,
         "version_id": f.version_id,
@@ -303,11 +409,13 @@ pub(crate) fn settle_and_finish(
         format!("document:{}", f.document_id),
         Some(args),
     ));
-    entries.push(create_item(tx, &finished, &item, now)?);
+    if !held {
+        entries.push(create_item(tx, &finished, &item, now)?);
+    }
     Ok(entries)
 }
 
-const VERSION_COLUMNS: &str = "id, document_id, version, run_id, attempt, step_run_id, taint, bytes, created_at, source_call_seq";
+const VERSION_COLUMNS: &str = "id, document_id, version, run_id, attempt, step_run_id, taint, bytes, created_at, source_call_seq, review";
 
 fn version_record(r: &rusqlite::Row) -> rusqlite::Result<DocumentVersionRecord> {
     Ok(DocumentVersionRecord {
@@ -321,6 +429,7 @@ fn version_record(r: &rusqlite::Row) -> rusqlite::Result<DocumentVersionRecord> 
         bytes: r.get(7)?,
         created_at: r.get(8)?,
         source_call_seq: r.get(9)?,
+        review: r.get(10)?,
     })
 }
 
@@ -339,15 +448,46 @@ impl Reader {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// The newest version number of `document_id` (`MAX(version)`), `None`
-    /// for a document with none (review round 2): the engine words a Draft
-    /// with this + 1 and sends that number as the version it expects.
+    /// The newest current version number of `document_id` (story 3.16b:
+    /// `unreviewed` or `approved`), `None` for a document with none.
     pub fn latest_document_version(&self, document_id: &str) -> Result<Option<i64>, StoreError> {
         Ok(self.conn.query_row(
-            "SELECT MAX(version) FROM document_versions WHERE document_id = ?1",
+            &format!(
+                "SELECT MAX(version) FROM document_versions WHERE document_id = ?1 AND {CURRENT}"
+            ),
             params![document_id],
             |r| r.get(0),
         )?)
+    }
+
+    /// The number the next version of `document_id` takes: every version
+    /// counts, held ones too (review round 2, story 3.16b): the engine words
+    /// a Draft with it and sends it as the version it expects.
+    pub fn next_document_version(&self, document_id: &str) -> Result<i64, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(MAX(version), 0) + 1 FROM document_versions WHERE document_id = ?1",
+            params![document_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Story 3.16b: the run `run_id`'s version of `document_id`, its newest
+    /// current one (`unreviewed` or `approved`); `None` while it has none.
+    pub fn run_document_version(
+        &self,
+        run_id: &str,
+        document_id: &str,
+    ) -> Result<Option<DocumentVersionRecord>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {VERSION_COLUMNS} FROM document_versions WHERE run_id = ?1 AND document_id = ?2 AND {CURRENT} ORDER BY version DESC LIMIT 1"
+                ),
+                params![run_id, document_id],
+                version_record,
+            )
+            .optional()?)
     }
 
     /// The version the attempt `step_run_id` wrote, if any (story 3.21):
@@ -403,18 +543,32 @@ impl Reader {
 
     /// The Markdown of the version `version_id` (story 3.20): its source
     /// record's, or its attempt's output when it has none; `None` for an
-    /// unknown version. A Markdown reader: shipped code names it only in
-    /// am-store and `agentic gate` (`cargo xtask check-deps`).
+    /// unknown version and (story 3.16b) one that is not current. A Markdown
+    /// reader: shipped code names it only in am-store and `agentic gate`
+    /// (`cargo xtask check-deps`).
     pub fn document_version_text(&self, version_id: &str) -> Result<Option<String>, StoreError> {
+        self.version_markdown(version_id, CURRENT)
+    }
+
+    /// The Markdown of the version `version_id` while its review state
+    /// meets `review` (a fixed condition on `review`, never a value read
+    /// from a row).
+    pub(crate) fn version_markdown(
+        &self,
+        version_id: &str,
+        review: &str,
+    ) -> Result<Option<String>, StoreError> {
         Ok(self
             .conn
             .query_row(
-                "SELECT CASE WHEN v.source_call_seq IS NULL THEN s.output ELSE w.markdown END
+                &format!(
+                    "SELECT CASE WHEN v.source_call_seq IS NULL THEN s.output ELSE w.markdown END
                  FROM document_versions v
                  JOIN step_runs s ON s.id = v.step_run_id
                  LEFT JOIN document_writes w
                    ON w.step_run_id = v.step_run_id AND w.call_seq = v.source_call_seq
-                 WHERE v.id = ?1",
+                 WHERE v.id = ?1 AND v.{review}"
+                ),
                 params![version_id],
                 |r| r.get::<_, Option<String>>(0),
             )
