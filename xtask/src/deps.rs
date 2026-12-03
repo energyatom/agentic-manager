@@ -107,7 +107,10 @@
 //!   implementation's `fn record_document`;
 //! - `EngineResult::document_written` is called by path only in ToolGate;
 //! - the Markdown reader `document_version_text` stands only in am-store
-//!   and in `agentic gate` ([`MARKDOWN_READER_SITE`]);
+//!   and in `agentic gate` ([`MARKDOWN_READER_SITE`]); so does the
+//!   gate-only reader of a held version, `held_version_text_for_review`
+//!   (story 3.16b, AD-29 "Person review reads"), there only inside the
+//!   review display `fn decide`;
 //! - no file makes an alias of `DocumentWriter`, and no file outside
 //!   am-domain imports `am_domain::documents::*`.
 
@@ -201,6 +204,12 @@ const DOCUMENT_COMMAND: &str = "apply_document_write";
 const DOCUMENT_CONSTRUCTOR: &str = "document_written";
 const MARKDOWN_READER: &str = "document_version_text";
 const MARKDOWN_READER_SITE: &str = "crates/am-app/src/gate.rs";
+/// Story 3.16b (AD-29 "Person review reads", owner 2026-12-03): the store's
+/// gate-only reader of a held version, named outside am-store only in
+/// [`MARKDOWN_READER_SITE`], the person review display.
+const HELD_READER: &str = "held_version_text_for_review";
+/// Its one function there: the review display (`decide` of `impl Gate`).
+const HELD_READER_FN: &str = "decide";
 
 /// Story 3.15 (AD-29 as amended, owner 2026-12-02: "only the hand-off input
 /// assembly may read a delivered version's text, enforced by check-deps"):
@@ -1013,6 +1022,21 @@ fn document_findings(name: &str, code: &str) -> Vec<String> {
                     "{name}:{line}: names {MARKDOWN_READER}, the store's reader of a document version's Markdown; it stands in shipped code only in {ROW_HOME} and in am-app's gate module, where a person reads a Draft with `agentic gate` (AD-29: the engine never reads a write's Markdown)"
                 ));
             }
+        }
+        // Round 2, item 7: in the gate module, only inside its review
+        // display, `fn decide`.
+        let display = (name == MARKDOWN_READER_SITE)
+            .then(|| fn_body(code, HELD_READER_FN))
+            .flatten();
+        let lines: BTreeSet<usize> = token_offsets(code, HELD_READER)
+            .into_iter()
+            .filter(|at| !display.is_some_and(|(from, to)| (from..to).contains(at)))
+            .map(|at| line_at(code, at))
+            .collect();
+        for line in lines {
+            findings.push(format!(
+                "{name}:{line}: names {HELD_READER}, the store's gate-only reader of a held document version; it stands in shipped code only in {ROW_HOME} and in am-app's gate module's fn {HELD_READER_FN}, where a person reviews an open hand-off Review item with `agentic gate` (AD-29 \"Person review reads\")"
+            ));
         }
     }
     // Story 3.15 (AD-29 as amended): the delivered version's reader stands

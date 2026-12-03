@@ -491,6 +491,15 @@ pub enum RunError {
         teams.join(", ")
     )]
     HandOffRefused { step: String, teams: Vec<String> },
+    /// Story 3.16b (AD-42 "Approve makes current what was seen"): a step
+    /// that versions `document` hands off `payload: output` under a review,
+    /// so its reviewer would see the final message while an approve makes
+    /// the version current; no run was created, and one `handoff.refused`
+    /// audit entry was written.
+    #[error(
+        "step `{step}` hands off `payload: output` under a review but versions document `{document}`: its reviewer would see the final message while an approve makes the version current (AD-42); use `payload: document:{document}`. No run was created"
+    )]
+    UnshownReview { step: String, document: String },
     /// Story 3.7 (AD-9): a step that calls a model has no price, so its
     /// calls cannot be reserved; nothing was written.
     #[error(
@@ -855,6 +864,19 @@ async fn run_on(
             )?;
             return Err(RunError::HandOffRefused { step, teams });
         }
+        // Story 3.16b (owner item (b)): a reviewed output hand-off from a
+        // document step starts nothing; the refusal is audited once.
+        if let Some((step, document)) = unshown_review(plan) {
+            exec(
+                engine_actor(),
+                WriteCommand::RefuseUnshownReview {
+                    workflow: plan.workflow.clone(),
+                    from_step: step.clone(),
+                    document: document.clone(),
+                },
+            )?;
+            return Err(RunError::UnshownReview { step, document });
+        }
         // Review R1: nor ahead of a run already queued.
         let reader = store.reader()?;
         let busy = reader.active_run(&plan.workflow)?.is_some()
@@ -970,6 +992,7 @@ pub async fn start_queued(
                             item_id: item.clone(),
                             from_step: step.clone(),
                             teams: teams.clone(),
+                            document: None,
                             steps,
                             branches: branches_of(plan),
                         },
@@ -984,6 +1007,31 @@ pub async fn start_queued(
                 run_id: queued.id,
                 status: "cancelled".into(),
                 reason: Some(reason),
+                item: Some(item),
+            }));
+        }
+        // Story 3.16b (round 2, item 1): a queued run cannot escape the
+        // refusal `run_plan` makes before a start.
+        if let Some((step, document)) = unshown_review(plan) {
+            let item = new_id();
+            exec(
+                engine_actor(),
+                WriteCommand::RefuseQueuedRun {
+                    run_id: queued.id.clone(),
+                    item_id: item.clone(),
+                    from_step: step.clone(),
+                    teams: Vec::new(),
+                    document: Some(document.clone()),
+                    steps,
+                    branches: branches_of(plan),
+                },
+            )?;
+            return Ok(Some(RunOutcome {
+                run_id: queued.id,
+                status: "cancelled".into(),
+                reason: Some(format!(
+                    "step `{step}` versions document {document} and hands off its output under a review, which is never shown that version"
+                )),
                 item: Some(item),
             }));
         }
@@ -1044,6 +1092,20 @@ fn delivered_text_within_limit(text: String, version: &str) -> Result<String, St
 }
 
 /// Story 3.15 (D6): the hand-offs the run pins.
+/// Story 3.16b: the first reviewed `payload: output` hand-off from a step
+/// that versions a document: the step and its document.
+fn unshown_review(plan: &RunPlan) -> Option<(String, String)> {
+    plan.hand_offs.iter().find_map(|h| {
+        let d = &h.declared;
+        let document = all_plans(plan)
+            .find(|s| s.key == d.from_step)?
+            .document
+            .clone()?;
+        (d.review.is_some() && d.payload == am_store::HandOffPayload::Output)
+            .then(|| (d.from_step.clone(), document))
+    })
+}
+
 fn hand_offs_of(plan: &RunPlan) -> Vec<am_store::NewHandOff> {
     plan.hand_offs.iter().map(|h| h.declared.clone()).collect()
 }
@@ -4287,20 +4349,16 @@ impl Run<'_> {
         // once. A second refusal fails the step with a Failure item.
         let mut stale = None;
         for _ in 0..2 {
-            let next = self
-                .read()?
-                .latest_document_version(document)?
-                .map_or(1, |v| v + 1);
+            // Story 3.16b: every version counts, held ones too.
+            let next = self.read()?.next_document_version(document)?;
+            let (title, body) = am_store::draft_words(document, next, &step.key, self.run_id);
             let item = NewInboxItem {
                 id: new_id(),
                 kind: InboxKind::Draft,
                 payload: Some(row.id.clone()),
                 taint: carry,
-                title: format!("Draft: {document} version {next}"),
-                body: format!(
-                    "Step `{}` wrote version {next} of {document} in run {}. Drafts only: Agentic Manager never sends it.",
-                    step.key, self.run_id
-                ),
+                title,
+                body,
                 max_returns: None,
             };
             let sent = self.exec(

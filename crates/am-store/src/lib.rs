@@ -120,7 +120,7 @@ pub mod user;
 pub use audit::{ChainBreak, ChainOk, ConfigNote, verify_jsonl};
 pub use config_history::StoreConfigHistory;
 pub use documents::{
-    DOCUMENT_MAX_BYTES, DocumentVersionRecord, DocumentWriteReceipt, markdown_refusal,
+    DOCUMENT_MAX_BYTES, DocumentVersionRecord, DocumentWriteReceipt, draft_words, markdown_refusal,
 };
 pub use fanout::{BranchCancel, JoinEnd, NewBranch, OnBranchFailure};
 pub use fsx::stream_copy;
@@ -702,6 +702,16 @@ pub enum WriteCommand {
         from_step: String,
         teams: Vec<String>,
     },
+    /// Story 3.16b (AD-42 "Approve makes current what was seen"): a run
+    /// refused before it was created because its step `from_step`, which
+    /// versions `document`, hands off `payload: output` under a review: the
+    /// audit entry alone (`handoff.refused`, ids only). Only
+    /// `System(engine)` sends it.
+    RefuseUnshownReview {
+        workflow: String,
+        from_step: String,
+        document: String,
+    },
     /// Story 3.15 (D10): a delivered hand-off whose queued run the
     /// receiving config no longer accepts: the run `cancelled` with no step
     /// run, the delivery `refused`, one Failure item `item_id` on the run.
@@ -715,11 +725,15 @@ pub enum WriteCommand {
     /// start: its `steps` (and `branches`) are queued, none starts, one
     /// Failure item `item_id` on the declaring step, the run `cancelled`.
     /// Only `System(engine)` sends it. Audited `handoff.refused`.
+    /// Story 3.16b (round 2, item 1): with `document`, the refusal is
+    /// instead that `from_step` versions it and hands off `payload: output`
+    /// under a review (`teams` then empty).
     RefuseQueuedRun {
         run_id: String,
         item_id: String,
         from_step: String,
         teams: Vec<String>,
+        document: Option<String>,
         steps: Vec<String>,
         branches: Vec<NewBranch>,
     },
@@ -1096,6 +1110,25 @@ impl WriteCommand {
                     "handoff.refused".into(),
                     workflow.clone(),
                     Some(json!({"from_step": from_step, "reason": "not_accepted", "teams": teams})),
+                )
+            }
+            WriteCommand::RefuseUnshownReview {
+                workflow,
+                from_step,
+                document,
+            } => {
+                if ![workflow, from_step, document]
+                    .iter()
+                    .all(|id| am_domain::config_names::is_config_id(id))
+                {
+                    return None;
+                }
+                (
+                    "handoff.refused".into(),
+                    workflow.clone(),
+                    Some(
+                        json!({"document": document, "from_step": from_step, "reason": "review_not_shown_document"}),
+                    ),
                 )
             }
             WriteCommand::FinishRun { run_id, status } => (
@@ -2365,7 +2398,7 @@ pub(crate) fn execute(
                 )]);
             }
         },
-        WriteCommand::RefuseHandOff { .. } => {
+        WriteCommand::RefuseHandOff { .. } | WriteCommand::RefuseUnshownReview { .. } => {
             fanout::engine_only(actor, "records a refused hand-off")?;
             if cmd.audit_entry().is_none() {
                 return Err(StoreError::Invalid(
@@ -2390,6 +2423,7 @@ pub(crate) fn execute(
             item_id,
             from_step,
             teams,
+            document,
             steps,
             branches,
         } => {
@@ -2401,6 +2435,7 @@ pub(crate) fn execute(
                     item_id,
                     from_step,
                     teams,
+                    document: document.as_ref(),
                     steps,
                     branches,
                 },

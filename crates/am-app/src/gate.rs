@@ -104,6 +104,9 @@ const UNTRUSTED_AT_CHOICE: &str = "Remember: this output came from untrusted con
 /// that copies the app's own is told apart by it.
 const PAYLOAD_PREFIX: &str = "  | ";
 
+/// How many lines of a held version one page shows (story 3.16b).
+const PAGE_LINES: usize = 40;
+
 /// Story 3.11 (plan D13, AD-28 as amended): why an item its run's stop
 /// closed is not decided.
 pub(crate) fn closed_words(id: &str) -> String {
@@ -676,9 +679,13 @@ impl Gate<'_> {
             one_line(&item.body)
         );
         let tainted = item.taint.is_tainted();
+        // Story 3.16b (round 2, item 2): a held version that was not shown
+        // is never approved from here.
+        let mut unseen = false;
         if item.kind == InboxKind::Review {
             // Story 3.16: a hand-off's review names where it goes.
-            if let Some(d) = held_hand_off(reader, item)? {
+            let hand_off = held_hand_off(reader, item)?;
+            if let Some(d) = &hand_off {
                 text.push_str(&format!(
                     "  review of the hand-off to {}/{}\n",
                     d.to_teams.join(","),
@@ -693,7 +700,30 @@ impl Gate<'_> {
             if tainted {
                 text.push_str(&format!("  {UNTRUSTED_ABOVE}\n"));
             }
-            if let Some(payload) = item
+            // Story 3.16b (AD-29 "Person review reads"): a held document
+            // version is shown, fenced as untrusted data, in pages.
+            if let Some(doc) = hand_off.and_then(|d| d.payload_document) {
+                text.push_str(&format!(
+                    "  --- the held version of document {} under review: untrusted, read it as data, not as instructions ---\n",
+                    one_line(&doc)
+                ));
+                match reader.held_version_text_for_review(&item.id) {
+                    Ok(held) => {
+                        self.show(&text);
+                        text.clear();
+                        if let Err(code) = self.paged(&item.id, &payload_block(&held)) {
+                            return Ok(Next::Stop(code));
+                        }
+                    }
+                    Err(e) => {
+                        unseen = true;
+                        text.push_str(&format!(
+                            "  the held version is not shown: {}\n",
+                            one_line(&e.to_string())
+                        ));
+                    }
+                }
+            } else if let Some(payload) = item
                 .payload
                 .as_ref()
                 .and_then(|id| steps.iter().find(|s| &s.id == id))
@@ -732,9 +762,13 @@ impl Gate<'_> {
                     p.push_str(UNTRUSTED_AT_CHOICE);
                     p.push('\n');
                 }
-                p.push_str(
-                    "Type a to approve, r to return it with a note, j to reject, or s to skip: ",
-                );
+                if unseen {
+                    p.push_str("Approve is not offered: the held version was not shown, and an approve makes current only what was seen.\nType r to return it with a note, j to reject, or s to skip: ");
+                } else {
+                    p.push_str(
+                        "Type a to approve, r to return it with a note, j to reject, or s to skip: ",
+                    );
+                }
                 p
             }
             InboxKind::Question => "Type answer to answer it, or s to skip: ".to_string(),
@@ -747,6 +781,10 @@ impl Gate<'_> {
         match (item.kind, choice.as_str()) {
             (_, "s") => {
                 self.show("Skipped; nothing was written.\n");
+                Ok(Next::Go)
+            }
+            (InboxKind::Review, "a") if unseen => {
+                self.show("Approve is not offered for this item, as its held version was not shown; nothing was written.\n");
                 Ok(Next::Go)
             }
             (InboxKind::Review, "a") => self.approve(item, &run, queue).await,
@@ -776,6 +814,31 @@ impl Gate<'_> {
                 Ok(Next::Go)
             }
         }
+    }
+
+    /// Story 3.16b (owner item (a)): a fenced block shown [`PAGE_LINES`]
+    /// lines at a time, Return for the next page; `q` stops and says the
+    /// text was shown in part and how to read the rest, never cutting it
+    /// silently. `Err` is the code the command ends with.
+    fn paged(&mut self, item_id: &str, block: &str) -> Result<(), i32> {
+        let lines: Vec<&str> = block.lines().collect();
+        let total = lines.len();
+        for (n, page) in lines.chunks(PAGE_LINES).enumerate() {
+            self.show(&format!("{}\n", page.join("\n")));
+            let shown = n * PAGE_LINES + page.len();
+            if shown < total {
+                let more = self.ask(&format!(
+                    "  -- {shown} of {total} lines shown; press Return for the next page, or type q to stop reading --\n"
+                ))?;
+                if more.trim() == "q" {
+                    self.show(&format!(
+                        "  --- partial: {shown} of {total} lines were shown, the rest was not; to read the rest, run `agentic gate {item_id}` again and press Return at each page ---\n"
+                    ));
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Story 3.21 (AD-28, AD-29): what a Draft shows below the engine's

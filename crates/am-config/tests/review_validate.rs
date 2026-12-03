@@ -1038,3 +1038,74 @@ fn removing_the_reviewers_accepts_entry_refuses_the_sample_at_the_review_seat_li
     );
     assert!(loaded.snapshot.is_none());
 }
+
+// ------------------------------------------------------------ 3.16b (b)
+
+/// `flow`: `first` (seat-a) declares `document: doc-one` and hands off to
+/// the next step `second` (seat-b) with `payload` and `review_block`.
+fn document_into_step(payload: &str, review_block: &str) -> tempfile::TempDir {
+    let steps = format!(
+        "{}{}",
+        step(
+            "first",
+            "seat-a",
+            &format!(
+                "    document: doc-one\n{}",
+                handoff("core/flow/second", payload, review_block)
+            )
+        ),
+        step("second", "seat-b", "")
+    );
+    full(&steps, &[], &[])
+}
+
+/// 3.16b owner item (b) (AD-42 "Approve makes current what was seen"): a
+/// `review:` on a `payload: output` hand-off from a step that declares
+/// `document:` is an error at the hand-off's `review:` or `payload:` line
+/// of the workflow file, its message naming `payload: output` and its fix
+/// naming `payload: document:` (the reviewer would see the final message
+/// while the approve makes the document version current). Block and flow
+/// style alike. `payload: document:doc-one` with the same review, the same
+/// output hand-off without a review, and a reviewed output hand-off from a
+/// step with no `document:` all validate.
+#[test]
+fn a_reviewed_output_hand_off_from_a_document_step_is_an_error() {
+    for (what, block) in [
+        ("block style", review(&["seat: seat-b"])),
+        (
+            "flow style",
+            "      review: { seat: seat-b, max_returns: 1 }\n".to_string(),
+        ),
+    ] {
+        let dir = document_into_step("output", &block);
+        let root = dir.path();
+        let review_at = review_line(root, "first");
+        let payload_at = line_after(root, WF, "- id: first", "payload:");
+        let hits = refused_at(
+            root,
+            WF,
+            &[review_at, payload_at],
+            &["payload: output"],
+            what,
+        );
+        assert!(
+            hits.iter().any(|f| f.fix.contains("payload: document:")),
+            "{what}: the fix names `payload: document:<id>`: {hits:#?}"
+        );
+        assert!(
+            hits.iter().all(|f| f.severity == Severity::Error),
+            "{what}: {hits:#?}"
+        );
+        no_unknown_key(&dir, what);
+    }
+
+    let fixed = document_into_step("document:doc-one", &review(&["seat: seat-b"]));
+    assert_clean(fixed.path(), "a reviewed document payload");
+    let unreviewed = document_into_step("output", "");
+    assert_clean(unreviewed.path(), "an unreviewed output hand-off");
+    let plain = into_step(&review(&["seat: seat-b"]));
+    assert_clean(
+        plain.path(),
+        "a reviewed output hand-off of a step with no document",
+    );
+}

@@ -86,6 +86,9 @@ pub struct VerdictRow {
     pub taint: Taint,
     pub return_no: i64,
     pub created_at: String,
+    /// Story 3.16b (AD-42): the document version the reviewer was shown,
+    /// the held delivery's; `None` for any other payload.
+    pub version_id: Option<String>,
 }
 
 /// A person reviewer's open Review item past its due time (Q3): journal
@@ -213,12 +216,13 @@ struct Held {
     label: String,
     taint: Taint,
     kind: String,
+    version: Option<String>,
 }
 
 fn held_of(tx: &Transaction, producer: &str) -> Result<Option<Held>, StoreError> {
     Ok(tx
         .query_row(
-            "SELECT id, label, taint, payload_kind FROM handoff_deliveries WHERE from_step_run = ?1 AND review = 'held'",
+            "SELECT id, label, taint, payload_kind, payload_document_version FROM handoff_deliveries WHERE from_step_run = ?1 AND review = 'held'",
             params![producer],
             |r| {
                 Ok(Held {
@@ -226,6 +230,7 @@ fn held_of(tx: &Transaction, producer: &str) -> Result<Option<Held>, StoreError>
                     label: r.get(1)?,
                     taint: taint_of(r.get(2)?),
                     kind: r.get(3)?,
+                    version: r.get(4)?,
                 })
             },
         )
@@ -431,7 +436,7 @@ struct Verdict<'a> {
     producer: &'a StepState,
     review_step: Option<&'a str>,
     item: Option<&'a str>,
-    delivery: &'a str,
+    delivery: &'a Held,
     verdict: &'a str,
     code: Option<&'a str>,
     note: Option<&'a str>,
@@ -445,14 +450,14 @@ fn insert_verdict(tx: &Transaction, v: &Verdict, now: &str) -> Result<String, St
     let id = crate::new_id();
     let actor = serde_json::to_string(v.actor).map_err(|e| StoreError::Invalid(e.to_string()))?;
     tx.execute(
-        "INSERT INTO review_verdicts (id, run_id, producer_step_run_id, review_step_run_id, item_id, delivery_id, verdict, code, note, branch, actor, taint, return_no, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        "INSERT INTO review_verdicts (id, run_id, producer_step_run_id, review_step_run_id, item_id, delivery_id, verdict, code, note, branch, actor, taint, return_no, created_at, version_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         params![
             id,
             v.producer.run_id,
             v.producer.id,
             v.review_step,
             v.item,
-            v.delivery,
+            v.delivery.id,
             v.verdict,
             v.code,
             v.note,
@@ -460,7 +465,8 @@ fn insert_verdict(tx: &Transaction, v: &Verdict, now: &str) -> Result<String, St
             actor,
             flag(v.taint),
             v.return_no,
-            now
+            now,
+            v.delivery.version
         ],
     )?;
     Ok(id)
@@ -489,19 +495,31 @@ fn end_hold(
     Ok(Vec::new())
 }
 
-/// The producer leaves `waiting_review` for `status` (a document attempt's
-/// `succeeded` never moves, 0012).
+/// The producer leaves `waiting_review` for `status`, and its held
+/// document version (story 3.16b) with it: approved with its Draft,
+/// returned or failed.
 fn end_producer(
     tx: &Transaction,
     producer: &str,
     status: &str,
     now: &str,
-) -> Result<(), StoreError> {
+) -> Result<Vec<Entry>, StoreError> {
+    let waits: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM step_runs WHERE id = ?1 AND status = 'waiting_review')",
+        params![producer],
+        |r| r.get(0),
+    )?;
+    if !waits {
+        return Ok(Vec::new());
+    }
+    // The version first: 0023 lets a held producer succeed only once its
+    // version is `approved`.
+    let entries = crate::documents::end_hold(tx, producer, status, now)?;
     tx.execute(
         "UPDATE step_runs SET status = ?2, finished_at = ?3, updated_at = ?3 WHERE id = ?1 AND status = 'waiting_review'",
         params![producer, status, now],
     )?;
-    Ok(())
+    Ok(entries)
 }
 
 /// A return within `max_returns`: the producer `looped_back`, its attempt
@@ -512,8 +530,8 @@ fn queue_again(
     producer: &StepState,
     branch: Option<&str>,
     now: &str,
-) -> Result<(String, usize), StoreError> {
-    end_producer(tx, &producer.id, "looped_back", now)?;
+) -> Result<(String, usize, Vec<Entry>), StoreError> {
+    let ended = end_producer(tx, &producer.id, "looped_back", now)?;
     let mut note_to = None;
     let mut queued = 0;
     if let Some(b) = branch {
@@ -540,7 +558,7 @@ fn queue_again(
         "INSERT INTO step_runs (id, run_id, step_key, seq, attempt, status, taint, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 'queued', 0, ?6)",
         params![id, producer.run_id, producer.step_key, producer.seq, next + 1, now],
     )?;
-    Ok((note_to.unwrap_or(id), queued + 1))
+    Ok((note_to.unwrap_or(id), queued + 1, ended))
 }
 
 /// D10 (review round 1, item 10): a branch return names a branch the
@@ -591,7 +609,7 @@ fn fail_gate(
             item.kind.title()
         )));
     }
-    end_producer(tx, &producer.id, "failed", now)?;
+    let mut entries = end_producer(tx, &producer.id, "failed", now)?;
     // The item's payload is always the producing attempt the gate failed.
     let raised = NewInboxItem {
         taint: item.taint.raise(taint),
@@ -601,14 +619,58 @@ fn fail_gate(
     let at = crate::step_of(tx, &producer.id)?;
     let created = crate::create_item(tx, &at, &raised, now)?;
     crate::finish_run(tx, &producer.run_id, "failed", now)?;
-    Ok(vec![
-        created,
-        (
-            "run.finished".into(),
-            producer.run_id.clone(),
-            Some(json!({"status": "failed"})),
+    entries.push(created);
+    entries.push((
+        "run.finished".into(),
+        producer.run_id.clone(),
+        Some(json!({"status": "failed"})),
+    ));
+    Ok(entries)
+}
+
+/// The code of the verdict an approve becomes when its reviewer was not
+/// shown the held version.
+const UNSHOWN: &str = "unshown_version";
+
+/// Story 3.16b (AD-42 "Approve makes current what was seen"): an approve
+/// whose reviewer was shown something other than the producer's held
+/// document version (a reviewed `payload: output` hand-off from a document
+/// step) never approves: the Failure item, in the store's words, that
+/// fails the gate instead; `None` when what was shown is what is held.
+fn unshown(
+    tx: &Transaction,
+    producer: &StepState,
+    held: &Held,
+    verdict: &str,
+) -> Result<Option<NewInboxItem>, StoreError> {
+    if verdict != "approve" {
+        return Ok(None);
+    }
+    let document: Option<String> = tx
+        .query_row(
+            "SELECT document_id FROM document_versions WHERE step_run_id = ?1 AND review = 'awaiting_review' AND id IS NOT ?2",
+            params![producer.id, held.version],
+            |r| r.get(0),
+        )
+        .optional()?;
+    // Round 2, item 3: what the reviewer was shown, by payload kind.
+    let shown = match held.kind.as_str() {
+        "rows" => "the rows it hands off",
+        "document" => "another document version",
+        _ => "its output",
+    };
+    Ok(document.map(|doc| NewInboxItem {
+        id: crate::new_id(),
+        kind: InboxKind::Failure,
+        payload: Some(producer.id.clone()),
+        taint: Taint::Clean,
+        title: "A reviewed hand-off did not show its document".into(),
+        body: format!(
+            "The review of step `{}` (attempt {}) was shown {shown}, not its held version of {doc}, so the approve makes nothing current and the gate fails (AD-42). Hand off `payload: document:{doc}` to review the document itself.",
+            producer.step_key, producer.attempt
         ),
-    ])
+        max_returns: None,
+    }))
 }
 
 /// [`crate::WriteCommand::CommitReview`]'s fields.
@@ -742,6 +804,11 @@ pub(crate) fn commit(
         }
         _ => {}
     }
+    let unshown = unshown(tx, &producer, &held, verdict)?;
+    let (verdict, end, code) = match unshown {
+        Some(_) => ("failed", "failed", Some(UNSHOWN)),
+        None => (verdict, end, code),
+    };
     let mut entries = Vec::new();
     if let Some(s) = c.settle {
         crate::call_of_step(tx, &s.call_id, c.review_id)?;
@@ -786,7 +853,7 @@ pub(crate) fn commit(
             producer: &producer,
             review_step: Some(c.review_id),
             item: None,
-            delivery: &held.id,
+            delivery: &held,
             verdict,
             code,
             note,
@@ -799,12 +866,13 @@ pub(crate) fn commit(
     )?;
     let took_over = end_hold(tx, &held.id, end, now)?;
     let mut effect = json!({});
-    if let Some(item) = c.item {
+    if let Some(item) = c.item.or(unshown.as_ref()) {
         entries.extend(fail_gate(tx, &producer, item, taint, now)?);
     } else if verdict == "approve" {
-        end_producer(tx, &producer.id, "succeeded", now)?;
+        entries.extend(end_producer(tx, &producer.id, "succeeded", now)?);
     } else {
-        let (to, queued) = queue_again(tx, &producer, branch, now)?;
+        let (to, queued, ended) = queue_again(tx, &producer, branch, now)?;
+        entries.extend(ended);
         effect = json!({"queued": queued});
         if let (ReviewOutcome::Return { .. }, Some(_)) = (c.outcome, note) {
             tx.execute(
@@ -1045,7 +1113,7 @@ pub(crate) fn expire(
             producer: &producer,
             review_step: None,
             item: Some(item_id),
-            delivery: &held.id,
+            delivery: &held,
             verdict: "timed_out",
             code: None,
             note: None,
@@ -1129,15 +1197,20 @@ pub(crate) fn apply_person(
         }
         _ => {}
     }
+    let unshown = unshown(tx, &producer, &held, verdict)?;
+    let (verdict, end, code) = match unshown {
+        Some(_) => ("failed", "failed", Some(UNSHOWN)),
+        None => (verdict, end, None),
+    };
     let verdict_id = insert_verdict(
         tx,
         &Verdict {
             producer: &producer,
             review_step: None,
             item: Some(item_id),
-            delivery: &held.id,
+            delivery: &held,
             verdict,
-            code: None,
+            code,
             note: item.note.as_deref(),
             branch: None,
             actor: &resolver,
@@ -1161,14 +1234,20 @@ pub(crate) fn apply_person(
         })),
     )];
     match (decision, past_max) {
+        _ if let Some(failure) = &unshown => {
+            entries.extend(fail_gate(tx, &producer, failure, item.taint, now)?);
+        }
         (am_domain::Decision::Reject, given) => {
             let failure = reject_failure(given, &producer, &pin.seat, item.note.as_deref());
             entries.extend(fail_gate(tx, &producer, &failure, item.taint, now)?);
         }
         (_, Some(failure)) => entries.extend(fail_gate(tx, &producer, failure, item.taint, now)?),
-        (am_domain::Decision::Approve, None) => end_producer(tx, &producer.id, "succeeded", now)?,
+        (am_domain::Decision::Approve, None) => {
+            entries.extend(end_producer(tx, &producer.id, "succeeded", now)?);
+        }
         (_, None) => {
-            let (to, _) = queue_again(tx, &producer, None, now)?;
+            let (to, _, ended) = queue_again(tx, &producer, None, now)?;
+            entries.extend(ended);
             let input = StepInput {
                 kind: "gate_note".into(),
                 from_step_run: None,
@@ -1220,7 +1299,7 @@ fn reject_failure(
     }
 }
 
-const VERDICT_COLUMNS: &str = "id, run_id, producer_step_run_id, review_step_run_id, item_id, delivery_id, verdict, code, note, branch, actor, taint, return_no, created_at";
+const VERDICT_COLUMNS: &str = "id, run_id, producer_step_run_id, review_step_run_id, item_id, delivery_id, verdict, code, note, branch, actor, taint, return_no, created_at, version_id";
 
 fn verdict_row(r: &rusqlite::Row) -> rusqlite::Result<VerdictRow> {
     let actor: String = r.get(10)?;
@@ -1242,6 +1321,7 @@ fn verdict_row(r: &rusqlite::Row) -> rusqlite::Result<VerdictRow> {
         taint: taint_of(r.get(11)?),
         return_no: r.get(12)?,
         created_at: r.get(13)?,
+        version_id: r.get(14)?,
     })
 }
 
@@ -1313,6 +1393,60 @@ impl Reader {
                 |r| r.get(0),
             )
             .optional()?)
+    }
+
+    /// Story 3.16b (AD-29 "Person review reads", owner item (a)): the text
+    /// of the held document version the hand-off Review item `item_id`
+    /// names, for `agentic gate`'s review display alone (`cargo xtask
+    /// check-deps`): only while the item is open, unclosed, unexpired and
+    /// before its due time by the writer's clock, and its version still
+    /// `awaiting_review`; refused in words otherwise. It writes nothing.
+    pub fn held_version_text_for_review(&self, item_id: &str) -> Result<String, StoreError> {
+        let no = |why: &str| {
+            refused(format!(
+                "Inbox item {item_id} {why}, so no held version is read for its review (AD-29)"
+            ))
+        };
+        type Item = (String, String, Option<String>, Option<String>, String);
+        type Found = (Item, Option<i64>, Option<String>, Option<String>);
+        let found: Option<Found> = self
+            .conn
+            .query_row(
+                "SELECT i.kind, i.status, i.closed, i.expired_at, i.created_at, h.review_timeout_ms, v.id, v.review
+                   FROM inbox_items i
+                   JOIN handoff_deliveries d ON d.id = i.review_delivery AND d.review = 'held'
+                   JOIN step_runs p ON p.id = i.step_run_id
+                   LEFT JOIN run_hand_offs h ON h.run_id = p.run_id AND h.from_step = p.step_key AND h.review_seat IS NOT NULL
+                   LEFT JOIN document_versions v ON v.id = d.payload_document_version
+                  WHERE i.id = ?1",
+                params![item_id],
+                |r| {
+                    Ok((
+                        (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?),
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some(((kind, status, closed, expired, created), timeout, version, review)) = found
+        else {
+            return Err(no("is no held hand-off's Review item"));
+        };
+        if kind != "review" || status != "open" || closed.is_some() || expired.is_some() {
+            return Err(no("is not open"));
+        }
+        if let Some(t) = timeout
+            && crate::now() >= due(&created, t)?
+        {
+            return Err(no("is past its due time"));
+        }
+        let (Some(version), Some("awaiting_review")) = (version, review.as_deref()) else {
+            return Err(no("names no document version awaiting review"));
+        };
+        self.version_markdown(&version, "review = 'awaiting_review'")?
+            .ok_or_else(|| no("names a version with no text"))
     }
 
     /// Story 3.16 (Q3): the open person Review items of hand-offs whose due

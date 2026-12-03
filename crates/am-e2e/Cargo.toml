@@ -523,6 +523,12 @@ path = "tests/engine/review_round1.rs"
 name = "review_round2"
 path = "tests/engine/review_round2.rs"
 
+# Story 3.16b (tester, 2026-12-03): the owner's document hold (AD-8, AD-29
+# "Held versions", AD-42) and the repair prompt's hashed reply.
+[[test]]
+name = "document_hold"
+path = "tests/engine/document_hold.rs"
+
 [[test]]
 name = "taint_handoff_cross"
 path = "tests/trust/taint_handoff_cross.rs"

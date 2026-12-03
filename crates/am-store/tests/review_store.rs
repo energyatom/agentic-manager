@@ -851,6 +851,15 @@ fn database_at_21(root: &Path) -> PathBuf {
     path
 }
 
+/// Story 3.16b: migration 0023 re-creates these 0012 triggers (the held
+/// document version's `waiting_review` exemption) and narrows 0012's
+/// append-only guard to the version's review state; each still exists.
+const REMADE_IN_0023: [&str; 3] = [
+    "document_versions_name_their_attempt",
+    "step_runs_versioned_output_fixed",
+    "document_versions_no_update",
+];
+
 /// Every object of `kind` in `sqlite_master`: name → (sql, rootpage).
 fn objects(conn: &Connection, kind: &str) -> BTreeMap<String, (Option<String>, i64)> {
     conn.prepare("SELECT name, sql, rootpage FROM sqlite_master WHERE type = ?1")
@@ -930,6 +939,10 @@ fn migration_0022_adds_columns_and_tables_and_keeps_every_existing_trigger() {
 
     let after_triggers = objects(&conn, "trigger");
     for (name, sql) in &before_triggers {
+        if REMADE_IN_0023.contains(&name.as_str()) {
+            assert!(after_triggers.contains_key(name), "{name} still exists");
+            continue;
+        }
         assert_eq!(
             after_triggers.get(name).map(|t| &t.0),
             Some(&sql.0),
@@ -1040,7 +1053,8 @@ fn migration_0022_adds_columns_and_tables_and_keeps_every_existing_trigger() {
 /// S14: the schema is version 22, and `waiting_review` is a step state.
 #[test]
 fn schema_is_version_22() {
-    assert_eq!(SCHEMA_VERSION, 22);
+    // Story 3.16b adds 0023 (held document versions).
+    assert_eq!(SCHEMA_VERSION, 23);
     assert_eq!(StepStatus::WaitingReview.as_str(), "waiting_review");
     assert!(StepStatus::ALL.contains(&StepStatus::WaitingReview));
 }
