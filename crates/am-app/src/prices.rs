@@ -37,10 +37,11 @@ use crate::accounts::AccountEndpoint;
 use crate::runtime::Places;
 
 /// The base currency of every price (`models/prices.yaml` is in USD).
-const USD: &str = "USD";
+/// Story 3.12 (DR-184): the spike, which has no company, prices in it too.
+pub(crate) const USD: &str = "USD";
 
 /// One USD in micro-USD: a USD company's rate.
-const ONE_USD: i64 = 1_000_000;
+pub(crate) const ONE_USD: i64 = 1_000_000;
 
 const PRICES_FILE: &str = "models/prices.yaml";
 

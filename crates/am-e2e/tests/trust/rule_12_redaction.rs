@@ -28,6 +28,8 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
+#[path = "support/bounded.rs"]
+mod bounded;
 #[path = "support/egress.rs"]
 mod net;
 #[path = "support/rule_12.rs"]
@@ -951,39 +953,21 @@ async fn a_keychain_refusal_says_nothing_was_sent_and_never_network() {
 // `main_redaction.rs`, I5 in `crates/am-testkit/tests/leak_scan.rs`.
 // ===================================================================
 
-/// The wall-clock bound of the hostile-input tests: generous for a loaded
-/// CI runner and a debug build, and still thousands of times below what a
-/// quadratic scan of a megabyte takes (the review measured about 18
-/// minutes).
-const BOUND: Duration = Duration::from_secs(5);
-
-/// Runs `work` on its own thread and returns its result, or panics when it
-/// is not done within `limit`. The thread is left behind on a timeout;
-/// nextest ends this test's process with the test.
-fn within<T: Send + 'static>(
-    limit: Duration,
-    what: &str,
-    work: impl FnOnce() -> T + Send + 'static,
-) -> T {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let started = std::time::Instant::now();
-    std::thread::spawn(move || {
-        let _ = tx.send(work());
-    });
-    match rx.recv_timeout(limit) {
-        Ok(value) => value,
-        Err(_) => panic!(
-            "{what}: not done within {limit:?} (still running after {:?})",
-            started.elapsed()
-        ),
-    }
+/// A benign text of `len` bytes: words and spaces, no key shape, no
+/// header, nothing registered (the twin a hostile input is timed against).
+fn prose(len: usize) -> String {
+    let mut text = "the cat ".repeat(len / 8 + 1);
+    text.truncate(len);
+    text
 }
 
 /// I1 (review S1, C7): a 1 MiB body of `s-` repeated (every `s` at a token
 /// boundary, the start of a known prefix) passes through `redact` and
-/// `holds_secret` within a fixed bound, unchanged and not a secret; and
-/// through each adapter's error-body path, which keeps at most 2,000 bytes
-/// of it. Registered values are present, so their matching runs too.
+/// `holds_secret` in linear time, unchanged and not a secret; and through
+/// each adapter's error-body path, which keeps at most 2,000 bytes of it.
+/// Registered values are present, so their matching runs too. Story 3.12:
+/// each is timed against 1 MiB of prose through the same code
+/// (`support/bounded.rs`), not a fixed 5 s, which load broke.
 #[test]
 fn a_hostile_megabyte_redacts_within_a_fixed_bound() {
     register(KEY_C);
@@ -991,22 +975,35 @@ fn a_hostile_megabyte_redacts_within_a_fixed_bound() {
     let body = "s-".repeat(512 * 1024);
     assert_eq!(body.len(), 1024 * 1024);
 
-    let text = body.clone();
-    let out = within(BOUND, "redact of 1 MiB of `s-`", move || redact(&text));
+    let (text, twin) = (body.clone(), prose(body.len()));
+    let out = bounded::linear_against(
+        "redact of 1 MiB of `s-`",
+        move || redact(&text),
+        move || drop(redact(&twin)),
+    );
     assert!(out == body, "nothing in it is a secret");
-    let text = body.clone();
-    assert!(!within(BOUND, "holds_secret of 1 MiB of `s-`", move || {
-        holds_secret(&text)
-    }));
+    let (text, twin) = (body.clone(), prose(body.len()));
+    assert!(!bounded::linear_against(
+        "holds_secret of 1 MiB of `s-`",
+        move || holds_secret(&text),
+        move || {
+            let _ = holds_secret(&twin);
+        },
+    ));
 
-    let text = body.clone();
-    let kept = within(BOUND, "the error-body path on 1 MiB of `s-`", move || {
+    let bodies = |text: &str| {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(error_bodies(500, &text))
-    });
+            .block_on(error_bodies(500, text))
+    };
+    let (text, twin) = (body.clone(), prose(body.len()));
+    let kept = bounded::linear_against(
+        "the error-body path on 1 MiB of `s-`",
+        move || bodies(&text),
+        move || drop(bodies(&twin)),
+    );
     for (which, kept) in kept {
         assert!(kept.len() <= 2000, "{which}: {} bytes kept", kept.len());
         assert!(body.starts_with(&kept), "{which}: the body's start is kept");
@@ -1442,10 +1439,13 @@ fn audit_arg_keys_and_an_import_source_are_redacted() {
 #[test]
 fn a_hostile_megabyte_of_pem_headers_redacts_within_a_fixed_bound() {
     let body = "-----BEGIN ".repeat(1024 * 1024 / 11);
-    let text = body.clone();
-    let out = within(BOUND, "redact of 1 MiB of PEM headers", move || {
-        redact(&text)
-    });
+    let (text, twin) = (body.clone(), prose(body.len()));
+    // Story 3.12: timed against prose of the same size (`support/bounded.rs`).
+    let out = bounded::linear_against(
+        "redact of 1 MiB of PEM headers",
+        move || redact(&text),
+        move || drop(redact(&twin)),
+    );
     assert!(out == body, "no private-key block is in it");
 }
 

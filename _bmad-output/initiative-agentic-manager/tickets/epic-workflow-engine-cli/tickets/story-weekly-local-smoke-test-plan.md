@@ -1,7 +1,7 @@
 ---
 title: 'Weekly local smoke test'
 type: feature
-ticket: '3.26'
+ticket: 26
 created: '2026-12-01'
 status: built
 baseline_revision: 'cab52b0a2ab6eba32e9bd91018b91aebb16ec883'

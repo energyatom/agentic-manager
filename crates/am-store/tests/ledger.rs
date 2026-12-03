@@ -1949,3 +1949,62 @@ fn a_failing_0013_names_the_backup_and_leaves_version_12() {
     drop(c);
     assert_eq!(tables_of(&path), before, "every row as it was");
 }
+
+/// Story 3.12 (DR-186, AD-9): a reservation on an attempt that journaled a
+/// seat names that seat's team: an empty or blank team is refused in
+/// words, with nothing written, so no unattributed row joins the team
+/// roll-up. An attempt with no seat (the spike's linear workflow) still
+/// reserves with no team, and a seated attempt with its team is accepted
+/// (the controls).
+#[test]
+fn a_seated_attempt_never_reserves_without_a_team() {
+    let r = rig();
+    let run = r.run(&["draft", "spike"]);
+    let a = r.begin(&run, "draft");
+    let before = r.money_state();
+    for team in ["", " ", "\t"] {
+        let mut cmd = r.reserve_cmd(&a, &new_id(), cloud(), eur(), 1_000, 4_096);
+        if let WriteCommand::ReserveCall { team: t, .. } = &mut cmd {
+            *t = team.into();
+        }
+        let refused = r.exec(cmd);
+        assert!(
+            refused.is_err(),
+            "team {team:?} on a seated attempt is refused"
+        );
+        let words = refused.unwrap_err().to_string();
+        assert!(words.contains("team"), "{team:?}: names the team: {words}");
+        assert_eq!(r.money_state(), before, "{team:?}: nothing written");
+    }
+    r.reserve_cloud(&a);
+
+    let spike = r
+        .reader()
+        .steps(&run)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.step_key == "spike")
+        .unwrap();
+    r.exec(WriteCommand::StartAttempt {
+        step_run_id: spike.id.clone(),
+        inputs: vec![],
+        taint: Taint::Clean,
+        prompt: vec![],
+        writes: AttemptWrites {
+            seat: String::new(),
+            table: None,
+            document: None,
+        },
+    })
+    .unwrap();
+    let unseated = Attempt {
+        key: "spike".into(),
+        id: spike.id,
+    };
+    let mut cmd = r.reserve_cmd(&unseated, &new_id(), cloud(), eur(), 1_000, 4_096);
+    if let WriteCommand::ReserveCall { team, .. } = &mut cmd {
+        *team = String::new();
+    }
+    r.exec(cmd)
+        .expect("the control: an attempt with no seat reserves with no team");
+}

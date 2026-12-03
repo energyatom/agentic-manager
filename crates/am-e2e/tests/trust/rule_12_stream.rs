@@ -24,6 +24,9 @@
 //! 2026-11-26): red because the type does not exist.
 #![forbid(unsafe_code)]
 
+#[path = "support/bounded.rs"]
+mod bounded;
+
 use am_domain::SecretString;
 use am_domain::redaction::{MARKER, StreamRedactor, register};
 
@@ -162,41 +165,31 @@ fn a_registered_value_is_redacted_by_the_stream() {
 /// The most the stream holds back.
 const CAP: usize = 64 * 1024;
 
-/// Runs `work` on its own thread; panics when it is not done within
-/// `limit` (the thread is left behind, and nextest ends the process).
-fn within<T: Send + 'static>(
-    limit: std::time::Duration,
-    what: &str,
-    work: impl FnOnce() -> T + Send + 'static,
-) -> T {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(work());
-    });
-    rx.recv_timeout(limit)
-        .unwrap_or_else(|_| panic!("{what}: not done within {limit:?}"))
+/// `pieces` pushes of `piece` through a new stream: the largest amount it
+/// held after any push, the bytes pushed and everything that came out.
+fn pushes(piece: &str, pieces: usize) -> (usize, usize, String) {
+    let mut r = StreamRedactor::new();
+    let (mut pushed, mut out, mut max_held) = (0usize, String::new(), 0usize);
+    for _ in 0..pieces {
+        out.push_str(&r.push(piece));
+        pushed += piece.len();
+        max_held = max_held.max(pushed - out.len());
+    }
+    out.push_str(&r.finish());
+    (max_held, pushed, out)
 }
 
 /// R2: 40,000 pushes of 8 bytes with no line end (one long run of key
-/// characters, the case that is held back longest) finish within 2 s, and
-/// after every push the stream holds at most 64 KiB; nothing in it is a
-/// secret, so all of it comes out, unchanged.
+/// characters, the case that is held back longest) finish in linear time,
+/// and after every push the stream holds at most 64 KiB; nothing in it is a
+/// secret, so all of it comes out, unchanged. Story 3.12: timed against
+/// 40,000 pushes of an 8-byte line (`support/bounded.rs`), not a fixed 2 s.
 #[test]
 fn forty_thousand_small_pushes_finish_within_a_bound_and_hold_at_most_64_kib() {
-    let (max_held, pushed, out) = within(
-        std::time::Duration::from_secs(2),
+    let (max_held, pushed, out) = bounded::linear_against(
         "40,000 pushes of 8 bytes",
-        || {
-            let mut r = StreamRedactor::new();
-            let (mut pushed, mut out, mut max_held) = (0usize, String::new(), 0usize);
-            for _ in 0..40_000 {
-                out.push_str(&r.push("abcdefgh"));
-                pushed += 8;
-                max_held = max_held.max(pushed - out.len());
-            }
-            out.push_str(&r.finish());
-            (max_held, pushed, out)
-        },
+        || pushes("abcdefgh", 40_000),
+        || drop(pushes("abc def\n", 40_000)),
     );
     assert!(max_held <= CAP, "held {max_held} bytes at most, cap {CAP}");
     assert_eq!(out.len(), pushed);
@@ -471,22 +464,24 @@ fn a_pem_header_split_across_the_cap_still_redacts_the_block() {
 
 /// S5 (probe case 6): 100,000 eight-byte lines pushed after a block header
 /// (each a line of the base64 alphabet, so the block is held as long as
-/// the rules hold it) finish within 5 s: only the new text is searched for
-/// the end line.
+/// the rules hold it) finish in linear time: only the new text is searched
+/// for the end line. Story 3.12: timed against the same lines of prose with
+/// no header (`support/bounded.rs`), not a fixed 5 s.
 #[test]
 fn a_hundred_thousand_short_lines_after_a_block_header_finish_within_a_bound() {
-    let done = within(
-        std::time::Duration::from_secs(5),
+    let lines = |head: String, line: &'static str| {
+        let mut r = StreamRedactor::new();
+        let mut out = r.push(&head);
+        for _ in 0..100_000 {
+            out.push_str(&r.push(line));
+        }
+        out.push_str(&r.finish());
+        out
+    };
+    let done = bounded::linear_against(
         "100,000 eight-byte lines after a block header",
-        || {
-            let mut r = StreamRedactor::new();
-            let mut out = r.push(&format!("{}\n", begin()));
-            for _ in 0..100_000 {
-                out.push_str(&r.push("AAAAAAA\n"));
-            }
-            out.push_str(&r.finish());
-            out
-        },
+        move || lines(format!("{}\n", begin()), "AAAAAAA\n"),
+        move || drop(lines("the cat ".repeat(4) + "\n", "the cat\n")),
     );
     assert!(!done.contains(&begin()), "the header never comes out");
 }
@@ -574,23 +569,27 @@ fn a_prefixed_pem_body_never_comes_out() {
 }
 
 /// T4 (r4 probe case 8): one push of 1 MiB of lone headers, each followed
-/// by a line that cannot be PEM body, finishes within 2 s; every header is
-/// redacted and every text line comes out.
+/// by a line that cannot be PEM body, finishes in linear time; every
+/// header is redacted and every text line comes out. Story 3.12: timed
+/// against one push of prose lines of the same size (`support/bounded.rs`),
+/// not a fixed 2 s.
 #[test]
 fn a_megabyte_push_of_lone_headers_finishes_within_a_bound() {
     let unit = format!("{}\nx y\n", begin());
     let count = 1024 * 1024 / unit.len() + 1;
     let big = unit.repeat(count);
     assert!(big.len() >= 1024 * 1024);
-    let out = within(
-        std::time::Duration::from_secs(2),
+    let twin = "the cat\n".repeat(big.len() / 8 + 1);
+    let one_push = |text: &str| {
+        let mut r = StreamRedactor::new();
+        let mut out = r.push(text);
+        out.push_str(&r.finish());
+        out
+    };
+    let out = bounded::linear_against(
         "one 1 MiB push of lone headers",
-        move || {
-            let mut r = StreamRedactor::new();
-            let mut out = r.push(&big);
-            out.push_str(&r.finish());
-            out
-        },
+        move || one_push(&big),
+        move || drop(one_push(&twin)),
     );
     assert!(!out.contains("PRIVATE KEY"), "every header is redacted");
     assert_eq!(

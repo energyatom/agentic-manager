@@ -1642,11 +1642,21 @@ impl Store {
 /// created or written, not even a `-wal` or `-shm` file. An absent file passes (the resolver's check before
 /// any write, AD-32).
 pub fn check_database(path: &Path) -> Result<(), StoreError> {
+    check_database_with(path, &|| {})
+}
+
+/// [`check_database`], calling `after_first_read` between its two reads: the
+/// test-only seam (story 3.12) that lets a test commit a first migration
+/// there. No read transaction is needed: id 0 passes, so the only mixed
+/// state the two reads can see (id 0 read before a first migration, its
+/// version after) is a store the check must pass anyway.
+fn check_database_with(path: &Path, after_first_read: &dyn Fn()) -> Result<(), StoreError> {
     if !path.exists() {
         return Ok(());
     }
     let conn = open_read_only(path)?;
     refuse_other_store(path, migrations::application_id(&conn)?)?;
+    after_first_read();
     migrations::refuse_newer(migrations::user_version(&conn)?)
 }
 
@@ -1933,6 +1943,21 @@ pub(crate) fn execute(
         } => {
             let step = step_of(tx, step_run_id)?;
             require(&step, &[StepStatus::Running], "reserves a model call")?;
+            // Story 3.12 (DR-186, AD-9): a call of an attempt that journaled
+            // a seat is that seat's team's spend, so it names the team; only
+            // an attempt with no seat (the spike's) reserves with none.
+            if team.trim().is_empty() {
+                let seat: Option<String> = tx.query_row(
+                    "SELECT seat FROM step_runs WHERE id = ?1",
+                    params![step_run_id],
+                    |r| r.get(0),
+                )?;
+                if let Some(seat) = seat {
+                    return Err(StoreError::Invalid(format!(
+                        "refused: a call of the seat `{seat}` is reserved with the seat's team, and none was given, so it would join no team's spend; nothing was written"
+                    )));
+                }
+            }
             if let Some(w) = window
                 && !(1..=16_777_216).contains(&w.tokens)
             {
@@ -3364,7 +3389,15 @@ fn start_attempt(
 
 /// Story 3.6 (AD-21): what an attempt may write. A table is a config id
 /// and needs the seat that writes it; so does a document (story 3.21).
+/// Story 3.12 (DR-178): a named seat and a table follow the one config-id
+/// rule a document follows (am-domain's), so no format or bidi character
+/// (U+202E, U+200B) is in either.
 fn check_writes(writes: &AttemptWrites) -> Result<(), StoreError> {
+    if !writes.seat.trim().is_empty() && !am_domain::config_names::is_config_id(&writes.seat) {
+        return Err(StoreError::Invalid(
+            "refused: an attempt's seat is named by its config id, kebab-case (lowercase letters and digits joined by hyphens), and this one is not; nothing was changed".into(),
+        ));
+    }
     if let Some(document) = &writes.document {
         // Review round 2: the one config-id rule (am-domain's), as the
         // validator and the engine apply it.
@@ -3380,9 +3413,9 @@ fn check_writes(writes: &AttemptWrites) -> Result<(), StoreError> {
         }
     }
     if let Some(table) = &writes.table {
-        if table.trim().is_empty() || table.contains(char::is_control) {
+        if !am_domain::config_names::is_config_id(table) {
             return Err(StoreError::Invalid(
-                "refused: an attempt's table is named by its config id, and this one is empty or holds a control character; nothing was changed".into(),
+                "refused: an attempt's table is named by its config id, kebab-case (lowercase letters and digits joined by hyphens), and this one is not; nothing was changed".into(),
             ));
         }
         if writes.seat.trim().is_empty() {
@@ -4360,6 +4393,12 @@ pub mod testing {
 
     type Clock = Box<dyn Fn() -> jiff::Timestamp + Send>;
     static CLOCK: std::sync::Mutex<Option<Clock>> = std::sync::Mutex::new(None);
+
+    /// [`crate::check_database`] with a call between its `application_id`
+    /// and `user_version` reads (story 3.12, the interleaving test).
+    pub fn check_database_with(path: &Path, after_first_read: &dyn Fn()) -> Result<(), StoreError> {
+        crate::check_database_with(path, after_first_read)
+    }
 
     /// Sets (or, with `None`, clears) the clock the writer reads in this
     /// process (one process per test under nextest).

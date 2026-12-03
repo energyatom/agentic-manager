@@ -737,6 +737,94 @@ fn a_manifest_target_outside_the_scanned_files_is_a_finding() {
     clean("targets in their default places", tmp.path());
 }
 
+/// Story 3.12 (DR-130): the scans read every `.rs` of a crate but its
+/// `tests/`, `benches/` and `examples/`; with `#[path]`, `include!` and
+/// `macro_rules!` refused, the only way left for the build to reach a file
+/// outside that set is a manifest target. So a manifest target however
+/// TOML spells it is checked: a literal string, an inline table, a dotted
+/// key, an array of inline tables, a spaced or quoted table header, and a
+/// value the check cannot read (an escape or a multi-line string) is a
+/// finding of its own. Dependency `path`s are not targets, and the
+/// default places spelled either way pass.
+#[test]
+fn a_manifest_target_however_spelled_is_checked() {
+    for (what, manifest, key) in [
+        (
+            "a literal-string [lib] path",
+            "[package]\nname = \"am-app\"\n\n[lib]\npath = 'tests/hid/lib.rs'\n",
+            "path",
+        ),
+        (
+            "an inline-table lib",
+            "lib = { path = \"tests/hid/lib.rs\" }\n\n[package]\nname = \"am-app\"\n",
+            "lib",
+        ),
+        (
+            "a dotted lib.path at the top",
+            "lib.path = \"tests/hid/lib.rs\"\n\n[package]\nname = \"am-app\"\n",
+            "path",
+        ),
+        (
+            "an array of inline-table bins",
+            "bin = [{ name = \"x\", path = \"examples/x.rs\" }]\n\n[package]\nname = \"am-app\"\n",
+            "bin",
+        ),
+        (
+            "a spaced [ lib ] header",
+            "[package]\nname = \"am-app\"\n\n[ lib ]\npath = \"tests/hid/lib.rs\"\n",
+            "path",
+        ),
+        (
+            "a quoted [[\"bin\"]] header",
+            "[package]\nname = \"am-app\"\n\n[[\"bin\"]]\nname = \"x\"\npath = \"examples/x.rs\"\n",
+            "path",
+        ),
+        (
+            "an escape in the path",
+            "[package]\nname = \"am-app\"\n\n[lib]\npath = \"te\\u0073ts/hid/lib.rs\"\n",
+            "path",
+        ),
+        (
+            "a multi-line path",
+            "[package]\nname = \"am-app\"\n\n[lib]\npath = \"\"\"tests/hid/lib.rs\"\"\"\n",
+            "path",
+        ),
+        (
+            "a literal-string build",
+            "[package]\nname = \"am-app\"\nbuild = '../../tools/build.rs'\n",
+            "build",
+        ),
+        (
+            "a dotted package.build",
+            "package.name = \"am-app\"\npackage.build = \"../../tools/build.rs\"\n",
+            "build",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "crates/am-app/Cargo.toml", manifest);
+        write(tmp.path(), "crates/am-app/src/lib.rs", "pub fn f() {}\n");
+        write(tmp.path(), "crates/am-app/tests/hid/lib.rs", RUNNER_USE);
+        write(tmp.path(), "crates/am-app/examples/x.rs", RUNNER_USE);
+        write(tmp.path(), "tools/build.rs", RUNNER_USE);
+        found(what, tmp.path(), "crates/am-app/Cargo.toml", &[key]);
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    write(
+        tmp.path(),
+        "crates/am-app/Cargo.toml",
+        "[package]\nname = \"am-app\"\nbuild = 'build.rs'\n\n[lib]\npath = 'src/lib.rs'\n\n[[bin]]\nname = \"agentic\"\npath = \"src/main.rs\" # the binary\n\n[dependencies]\nam-domain = { path = \"../am-domain\" }\n\n[dev-dependencies]\nam-app = { path = \".\", features = [\"test-support\"] }\n\n[[test]]\nname = \"t\"\npath = \"tests/hid/lib.rs\"\n",
+    );
+    write(tmp.path(), "crates/am-app/src/lib.rs", "pub fn f() {}\n");
+    write(tmp.path(), "crates/am-app/src/main.rs", "fn main() {}\n");
+    write(tmp.path(), "crates/am-app/build.rs", "fn main() {}\n");
+    write(tmp.path(), "crates/am-app/tests/hid/lib.rs", RUNNER_USE);
+    clean(
+        "targets in their default places, dependencies and tests",
+        tmp.path(),
+    );
+}
+
 /// R3: a `.rs` the scans cannot read is a finding naming it, never a file
 /// silently left out.
 #[cfg(unix)]

@@ -1168,6 +1168,75 @@ fn a_document_id_outside_the_id_rule_never_starts() {
     );
 }
 
+/// Story 3.12 (DR-178, AD-21): a table and the seat that writes it are
+/// named by their config ids, the one rule document ids follow: an attempt
+/// whose table or seat holds a space, a `/`, a right-to-left override
+/// (U+202E), a zero-width space (U+200B) or a capital does not start
+/// (a seat is checked whenever one is named), with nothing written and the
+/// attempt `queued` with no writes. Kebab-case ids start (the control).
+#[test]
+fn a_table_or_seat_id_outside_the_id_rule_never_starts() {
+    let r = rig_with(&["summarise"]);
+    let queued = r.latest(&r.run, "summarise");
+    let bad_ids = [
+        "summary table",
+        "summary/table",
+        "summary\u{202E}table",
+        "summary\u{200B}table",
+        "Summary",
+    ];
+    let mut cases: Vec<(String, AttemptWrites)> = Vec::new();
+    for bad in bad_ids {
+        cases.push((format!("table {bad:?}"), writes(Some(bad), None)));
+        cases.push((
+            format!("seat {bad:?} writing a table"),
+            AttemptWrites {
+                seat: bad.into(),
+                table: Some("entries".into()),
+                document: None,
+            },
+        ));
+        cases.push((
+            format!("seat {bad:?} with no writes"),
+            AttemptWrites {
+                seat: bad.into(),
+                table: None,
+                document: None,
+            },
+        ));
+        cases.push((
+            format!("seat {bad:?} versioning a document"),
+            AttemptWrites {
+                seat: bad.into(),
+                table: None,
+                document: Some(DOCUMENT.into()),
+            },
+        ));
+    }
+    for (what, w) in cases {
+        let before = r.state();
+        let refused = r.start_with(&r.run, "summarise", w, Taint::Clean, vec![], vec![]);
+        assert!(refused.is_err(), "{what}: refused");
+        assert_eq!(r.state(), before, "{what}: nothing written");
+        assert_eq!(r.step(&queued.id).status, "queued", "{what}");
+        assert_eq!(
+            r.reader().attempt_writes(&queued.id).unwrap(),
+            None,
+            "{what}"
+        );
+    }
+
+    r.start_with(
+        &r.run,
+        "summarise",
+        writes(Some("entries"), None),
+        Taint::Clean,
+        vec![],
+        vec![],
+    )
+    .expect("the control: kebab-case table and seat ids");
+}
+
 // ------------------------------------------------------------ migration 0012
 //
 // Row 41 (AD-7, AD-35): 0012 adds `document_versions` and
