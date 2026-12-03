@@ -124,6 +124,10 @@ async fn main() {
             let code = status(&argv[1..]);
             std::process::exit(code);
         }
+        Some("lineage") => {
+            let code = lineage(&argv[1..]);
+            std::process::exit(code);
+        }
         Some("resume") => {
             // Story 3.9: the code is returned after the command dropped the
             // open project: no `process::exit` in between.
@@ -160,7 +164,7 @@ async fn main() {
         Some("--version") => say(&format!("agentic {}", env!("CARGO_PKG_VERSION"))),
         _ => {
             warn(
-                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic resume | agentic status | agentic gate [<item id>] | agentic smoke-local | agentic stop | agentic spike c3|c7|local-context",
+                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic resume | agentic status | agentic lineage <id> | agentic gate [<item id>] | agentic smoke-local | agentic stop | agentic spike c3|c7|local-context",
             );
             std::process::exit(2);
         }
@@ -348,6 +352,23 @@ fn run_egress() -> am_app::cli::RunEgress {
         std::sync::Arc::new(am_net::NetEgress::new(directory, secrets, audit))
             as std::sync::Arc<dyn am_domain::EgressClient>
     })
+}
+
+/// `agentic lineage <id>` (epic 3 story 17): reads the project's journal
+/// without its lock, with any stdin; it writes nothing.
+fn lineage(args: &[String]) -> i32 {
+    match am_app::runtime::Places::from_env() {
+        Ok(places) => am_app::cli::lineage(
+            args,
+            &places,
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+        ),
+        Err(e) => {
+            warn(&format!("agentic: {e}"));
+            1
+        }
+    }
 }
 
 /// `agentic status` (epic 3 story 1): reads the project's runs without its

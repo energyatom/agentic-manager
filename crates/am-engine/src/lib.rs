@@ -26,6 +26,7 @@ pub mod gate;
 pub mod handoff;
 pub mod journal;
 pub mod limits;
+pub mod lineage;
 mod parts;
 pub mod prompt;
 pub mod resume;

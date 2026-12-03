@@ -427,3 +427,74 @@ fn audit_verify(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
         }
     }
 }
+
+/// `agentic lineage <id> [--project <folder>] [--format text|json|markdown]`
+/// (epic 3 story 17; AD-43): `args` are the words after `lineage`. Only
+/// reads; the output passes the redaction layer as `agentic status`'s does
+/// (AD-17). Returns 0, 1 (an unknown id, no project database, an unreadable
+/// store) or 2 (usage). See [`crate::lineage`].
+pub fn lineage(
+    args: &[String],
+    places: &crate::runtime::Places,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    use crate::lineage::{Format, LINEAGE_USAGE, database};
+    let refuse = |err: &mut dyn Write, why: &str| {
+        let mut err = crate::logging::Redacting::new(err);
+        crate::run::usage(&mut err, LINEAGE_USAGE, why)
+    };
+    let mut format = Format::Text;
+    let mut rest = Vec::new();
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        if word == "--format" {
+            match words.next().and_then(|v| Format::parse(v)) {
+                Some(f) => format = f,
+                None => return refuse(err, "--format is text, json or markdown"),
+            }
+        } else {
+            rest.push(word.clone());
+        }
+    }
+    let (id, project) = match crate::run::parse(&rest) {
+        Ok((positional, project)) if positional.len() == 1 => (positional[0].clone(), project),
+        Ok(_) => return refuse(err, "give exactly one id"),
+        Err(why) => return refuse(err, &why),
+    };
+    match database(places, &project) {
+        Ok(db) => lineage_from_db(&db, &id, format, out, err),
+        Err(why) => {
+            let mut err = crate::logging::Redacting::new(err);
+            let _ = writeln!(
+                err,
+                "agentic: cannot read the lineage of {id} in {}: {why}",
+                project.display()
+            );
+            EXIT_ERRORS
+        }
+    }
+}
+
+/// Prints the lineage of `id` from the project database at `db`, read-only,
+/// through the redaction layer; the error words go to `err`.
+pub fn lineage_from_db(
+    db: &Path,
+    id: &str,
+    format: crate::lineage::Format,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let mut out = crate::logging::Redacting::new(out);
+    let mut err = crate::logging::Redacting::new(err);
+    match crate::lineage::text_of(db, id, format) {
+        Ok(text) => {
+            let _ = out.write_all(text.as_bytes());
+            EXIT_OK
+        }
+        Err(why) => {
+            let _ = writeln!(err, "agentic: {why}");
+            EXIT_ERRORS
+        }
+    }
+}

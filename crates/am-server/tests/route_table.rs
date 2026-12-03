@@ -42,6 +42,13 @@ fn expected() -> Vec<RouteSpec> {
         spec("GET", "/api/v1/runs", RouteClass::CliClass, false),
         spec("GET", "/api/v1/runs/{id}", RouteClass::CliClass, false),
         spec("GET", "/api/v1/events", RouteClass::CliClass, false),
+        // Story 3.17: the lineage of an output, computed from the journal.
+        spec(
+            "GET",
+            "/api/v1/lineage/{kind}/{id}",
+            RouteClass::CliClass,
+            false,
+        ),
         // Story 3.4: the Inbox reads are CLI class; the resolve is UI class
         // (Question 4, an owner-approved deviation from the ticket's "CLI
         // class", 2026-11-24) and changes state.

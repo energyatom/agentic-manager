@@ -549,6 +549,26 @@ path = "tests/trust/review_human_only.rs"
 name = "taint_review"
 path = "tests/trust/taint_review.rs"
 
+[[test]]
+name = "lineage_walk"
+path = "tests/engine/lineage_walk.rs"
+
+[[test]]
+name = "lineage_review"
+path = "tests/engine/lineage_review.rs"
+
+[[test]]
+name = "lineage_export"
+path = "tests/engine/lineage_export.rs"
+
+[[test]]
+name = "lineage_cli"
+path = "tests/engine/lineage_cli.rs"
+
+[[test]]
+name = "rule_15_lineage"
+path = "tests/trust/rule_15_lineage.rs"
+
 [dev-dependencies]
 am-app.workspace = true
 # Story 3.2: the error envelope and the run and event DTOs (AD-14).

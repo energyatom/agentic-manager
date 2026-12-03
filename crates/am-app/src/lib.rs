@@ -35,6 +35,7 @@ pub mod egress;
 pub mod gate;
 pub mod identity;
 pub mod key_use;
+pub mod lineage;
 pub mod logging;
 mod prices;
 pub mod providers;

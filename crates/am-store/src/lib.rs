@@ -105,6 +105,7 @@ mod fsx;
 mod handoff;
 mod ledger;
 pub mod legacy;
+mod lineage;
 mod migrations;
 mod overflow;
 pub mod project;
@@ -125,6 +126,9 @@ pub use documents::{
 pub use fanout::{BranchCancel, JoinEnd, NewBranch, OnBranchFailure};
 pub use fsx::stream_copy;
 pub use handoff::{DeliveredRow, DeliveryRow, HandOffPayload, NewHandOff, RunOrigin};
+pub use lineage::{
+    LineageCall, LineageDelivery, LineageInput, LineageStep, LineageTarget, LineageVersion,
+};
 pub use migrations::{AppliedMigration, OpenReport, PRE_MIGRATION_KEPT, SCHEMA_VERSION};
 pub use overflow::{CallWindow, NewOverflow, OverflowRow};
 use project::ProjectLock;
