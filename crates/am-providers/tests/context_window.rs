@@ -1076,3 +1076,21 @@ async fn a_failed_show_is_named_in_the_words() {
         "{w}"
     );
 }
+
+/// Review round 2: an Ollama that answers its list but not which models are
+/// loaded is not called "not answering": the refusal says it answers and
+/// why, and asks for no start.
+#[tokio::test]
+async fn a_server_that_answered_is_not_called_not_answering() {
+    let egress = FakeEgress::new();
+    egress.replay(OLL_TAGS, "ollama/tags.json");
+    egress.respond(OLL_PS, FakeResponse::json(500, "{}"));
+    match read(&egress, OLL, QWEN_OLL, None).await {
+        WindowRead::Refused(words) => {
+            assert!(words.starts_with("`local-ollama` answers, but"), "{words}");
+            assert!(!words.contains("is not answering"), "{words}");
+            assert!(words.contains("nothing was sent"), "{words}");
+        }
+        other => panic!("refused, not {other:?}"),
+    }
+}

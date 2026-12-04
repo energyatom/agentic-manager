@@ -148,6 +148,14 @@ fn sorted_hops(ran: &Wired) -> Vec<String> {
     hops
 }
 
+/// Story 4.20, review round 2: a `local-ollama` test call: its window read
+/// (the pulled and the loaded models), then the call, sorted.
+fn ollama_hops() -> Vec<String> {
+    let mut hops = vec![get(OLL_TAGS), get(OLL_PS), post(OLL_CHAT)];
+    hops.sort();
+    hops
+}
+
 fn get(url: &str) -> String {
     format!("Get {url}")
 }
@@ -815,7 +823,7 @@ async fn test_of_a_local_account_streams_a_reply_with_no_credential() {
     ] {
         let wire = LocalWire::new();
         if chat == OLL_CHAT {
-            wire.on(chat, Answer::native("openai_compat/c1_count_stream.sse"));
+            wire.on_ollama_chat(Answer::native("openai_compat/c1_count_stream.sse"));
         } else {
             wire.on(chat, Answer::sse("openai_compat/c1_count_stream.sse"));
         }
@@ -838,12 +846,19 @@ async fn test_of_a_local_account_streams_a_reply_with_no_credential() {
             "{id}: {}",
             ran.out
         );
-        assert_eq!(
-            sorted_hops(&ran),
-            [post(chat)],
-            "{id}: one call to its port"
-        );
-        let hop = &ran.hops[0];
+        // Story 4.20, review round 2: `local-ollama` reads its window
+        // first, then makes its one call.
+        let want = if chat == OLL_CHAT {
+            ollama_hops()
+        } else {
+            vec![post(chat)]
+        };
+        assert_eq!(sorted_hops(&ran), want, "{id}: one call to its port");
+        let hop = ran
+            .hops
+            .iter()
+            .find(|h| h.line() == post(chat))
+            .expect("the call");
         assert!(!hop.carries_a_credential(), "{id}: {:?}", hop.headers);
         let body = String::from_utf8_lossy(&hop.body);
         assert!(
@@ -901,7 +916,14 @@ async fn test_of_a_stopped_local_account_says_its_server_is_not_answering() {
         ] {
             assert!(!has_word(&ran.err, word), "{id}: no `{word}`: {}", ran.err);
         }
-        assert_eq!(sorted_hops(&ran), [post(chat)], "{id}");
+        // Story 4.20, review round 2: `local-ollama` reads its window first,
+        // so nothing more is sent to a stopped Ollama.
+        let want = if chat == OLL_CHAT {
+            vec![get(OLL_TAGS)]
+        } else {
+            vec![post(chat)]
+        };
+        assert_eq!(sorted_hops(&ran), want, "{id}");
         assert!(ran.calls.is_empty(), "{id}: {:?}", ran.calls);
     }
 }
@@ -938,18 +960,21 @@ async fn test_of_a_local_account_without_a_model_uses_the_one_loaded() {
     assert!(ran.calls.is_empty(), "{:?}", ran.calls);
 
     let wire = LocalWire::both_running();
-    wire.on(
-        OLL_CHAT,
-        Answer::native("openai_compat/c1_count_stream.sse"),
-    );
+    wire.on_ollama_chat(Answer::native("openai_compat/c1_count_stream.sse"));
     let ran = on_wire(&home, &keychain, &wire, &["test", "local-ollama"]).await;
     assert_eq!(ran.code, 0, "ollama, one loaded: {}", ran.all());
     assert_eq!(
         ran.hops.iter().map(SeenHop::line).collect::<Vec<_>>(),
-        [get(OLL_TAGS), get(OLL_PS), post(OLL_CHAT)],
-        "Ollama's discovery only, then the call"
+        [
+            get(OLL_TAGS),
+            get(OLL_PS),
+            get(OLL_TAGS),
+            get(OLL_PS),
+            post(OLL_CHAT)
+        ],
+        "Ollama's discovery, its window read (round 2), then the call"
     );
-    let body = String::from_utf8_lossy(&ran.hops[2].body);
+    let body = String::from_utf8_lossy(&ran.hops[4].body);
     assert!(body.contains("\"model\":\"qwen3.5:4b\""), "{body}");
     assert!(ran.out.contains("(model qwen3.5:4b"), "{}", ran.out);
 
@@ -1271,10 +1296,7 @@ async fn test_of_ollama_without_a_model_never_picks_an_embedding_model() {
     let wire = LocalWire::new();
     wire.on(OLL_TAGS, Answer::fixture(OLL_TAGS_EMBEDDING));
     wire.on(OLL_PS, ollama_loaded(&[EMBED], 2048));
-    wire.on(
-        OLL_CHAT,
-        Answer::native("openai_compat/c1_count_stream.sse"),
-    );
+    wire.on_ollama_chat(Answer::native("openai_compat/c1_count_stream.sse"));
 
     let ran = on_wire(&home, &keychain, &wire, &["test", "local-ollama"]).await;
 
@@ -1290,19 +1312,22 @@ async fn test_of_ollama_without_a_model_never_picks_an_embedding_model() {
     let wire = LocalWire::new();
     wire.on(OLL_TAGS, Answer::fixture(OLL_TAGS_EMBEDDING));
     wire.on(OLL_PS, ollama_loaded(&[EMBED, "qwen3.5:4b"], 32768));
-    wire.on(
-        OLL_CHAT,
-        Answer::native("openai_compat/c1_count_stream.sse"),
-    );
+    wire.on_ollama_chat(Answer::native("openai_compat/c1_count_stream.sse"));
 
     let ran = on_wire(&home, &keychain, &wire, &["test", "local-ollama"]).await;
 
     assert_eq!(ran.code, 0, "the one chat model loaded: {}", ran.all());
     assert_eq!(
         ran.hops.iter().map(SeenHop::line).collect::<Vec<_>>(),
-        [get(OLL_TAGS), get(OLL_PS), post(OLL_CHAT)]
+        [
+            get(OLL_TAGS),
+            get(OLL_PS),
+            get(OLL_TAGS),
+            get(OLL_PS),
+            post(OLL_CHAT)
+        ]
     );
-    let body = String::from_utf8_lossy(&ran.hops[2].body);
+    let body = String::from_utf8_lossy(&ran.hops[4].body);
     assert!(body.contains("\"model\":\"qwen3.5:4b\""), "{body}");
     assert!(!body.contains(EMBED), "{body}");
 }
@@ -1464,10 +1489,7 @@ async fn test_of_a_local_account_on_the_apps_own_port_is_refused_before_discover
         for args in [vec!["test", id, "--model", "m"], vec!["test", id]] {
             let wire = LocalWire::both_running();
             wire.on(LMS_CHAT, Answer::sse("openai_compat/c1_count_stream.sse"));
-            wire.on(
-                OLL_CHAT,
-                Answer::native("openai_compat/c1_count_stream.sse"),
-            );
+            wire.on_ollama_chat(Answer::native("openai_compat/c1_count_stream.sse"));
 
             let ran = on_wire(&home, &keychain, &wire, &args).await;
 
@@ -1561,7 +1583,7 @@ async fn test_of_a_thinking_model_shows_only_its_answer() {
     let home = home();
     let keychain = FakeSecretStore::new();
     let wire = LocalWire::new();
-    wire.on(OLL_CHAT, Answer::native("ollama/chat_thinking.sse"));
+    wire.on_ollama_chat(Answer::native("ollama/chat_thinking.sse"));
 
     let ran = on_wire(
         &home,
@@ -1572,11 +1594,17 @@ async fn test_of_a_thinking_model_shows_only_its_answer() {
     .await;
 
     assert_eq!(ran.code, 0, "{}", ran.all());
-    assert_eq!(sorted_hops(&ran), [post(OLL_CHAT)]);
-    let body = String::from_utf8_lossy(&ran.hops[0].body).into_owned();
-    // Story 4.20: the native reply budget; no window, as nothing was checked.
+    assert_eq!(sorted_hops(&ran), ollama_hops());
+    let chat = ran
+        .hops
+        .iter()
+        .find(|h| h.line() == post(OLL_CHAT))
+        .expect("the call");
+    let body = String::from_utf8_lossy(&chat.body).into_owned();
+    // Story 4.20: the native reply budget, and (review round 2) the window
+    // am-engine checked, read from the server first.
     assert!(body.contains("\"num_predict\":2048"), "{body}");
-    assert!(!body.contains("num_ctx"), "{body}");
+    assert!(body.contains("\"num_ctx\":32768"), "{body}");
     assert_eq!(
         reply_lines(&ran.out),
         ["one", "two", "three"],
@@ -1634,7 +1662,7 @@ async fn show_thinking_prints_the_thinking_apart_on_stderr() {
     let home = home();
     let keychain = FakeSecretStore::new();
     let wire = LocalWire::new();
-    wire.on(OLL_CHAT, Answer::native("ollama/chat_thinking.sse"));
+    wire.on_ollama_chat(Answer::native("ollama/chat_thinking.sse"));
 
     let ran = on_wire(
         &home,
@@ -1679,7 +1707,7 @@ data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
 data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":9,\"total_tokens\":14}}\n\n\
 data: [DONE]\n\n";
     let wire = LocalWire::new();
-    wire.on(OLL_CHAT, Answer::native_body(sse));
+    wire.on_ollama_chat(Answer::native_body(sse));
     let ran = on_wire(
         &home,
         &keychain,
@@ -1708,7 +1736,7 @@ async fn test_cut_while_thinking_says_so() {
     let home = home();
     let keychain = FakeSecretStore::new();
     let wire = LocalWire::new();
-    wire.on(OLL_CHAT, Answer::native("ollama/chat_thinking_cut.sse"));
+    wire.on_ollama_chat(Answer::native("ollama/chat_thinking_cut.sse"));
 
     let ran = on_wire(
         &home,
@@ -1728,7 +1756,7 @@ async fn test_cut_while_thinking_says_so() {
     );
     assert!(reply_lines(&ran.out).is_empty(), "no reply: {}", ran.out);
     assert!(!ran.all().contains("Thinking Process:"), "{}", ran.all());
-    assert_eq!(sorted_hops(&ran), [post(OLL_CHAT)], "one call, no retry");
+    assert_eq!(sorted_hops(&ran), ollama_hops(), "one call, no retry");
 }
 
 /// Review round 1, W3 (C3): with `--show-thinking`, the cut-while-thinking
@@ -1738,7 +1766,7 @@ async fn show_thinking_cut_refusal_does_not_say_not_shown() {
     let home = home();
     let keychain = FakeSecretStore::new();
     let wire = LocalWire::new();
-    wire.on(OLL_CHAT, Answer::native("ollama/chat_thinking_cut.sse"));
+    wire.on_ollama_chat(Answer::native("ollama/chat_thinking_cut.sse"));
 
     let ran = on_wire(
         &home,
@@ -1782,7 +1810,7 @@ data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
 data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":9,\"total_tokens\":14}}\n\n\
 data: [DONE]\n\n";
     let wire = LocalWire::new();
-    wire.on(OLL_CHAT, Answer::native_body(sse));
+    wire.on_ollama_chat(Answer::native_body(sse));
 
     let ran = on_wire(
         &home,
@@ -1831,10 +1859,7 @@ async fn test_of_a_leaked_think_tag_shows_only_the_answer() {
     let home = home();
     let keychain = FakeSecretStore::new();
     let wire = LocalWire::new();
-    wire.on(
-        OLL_CHAT,
-        Answer::native("ollama/chat_thinking_tag_leak.sse"),
-    );
+    wire.on_ollama_chat(Answer::native("ollama/chat_thinking_tag_leak.sse"));
     let ran = on_wire(
         &home,
         &keychain,
@@ -1870,7 +1895,7 @@ async fn test_of_a_think_tag_with_nothing_after_it_fails_in_words() {
         "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1795000000,\"model\":\"qwen3.5:4b\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"draft</think>\\n\"},\"finish_reason\":\"stop\"}]}\n\n",
         "data: [DONE]\n\n"
     );
-    wire.on(OLL_CHAT, Answer::native_body(body));
+    wire.on_ollama_chat(Answer::native_body(body));
     let ran = on_wire(
         &home,
         &keychain,
@@ -1896,10 +1921,7 @@ async fn test_of_a_second_stray_think_tag_shows_only_the_answer() {
     let home = home();
     let keychain = FakeSecretStore::new();
     let wire = LocalWire::new();
-    wire.on(
-        OLL_CHAT,
-        Answer::native("ollama/chat_thinking_tag_leak_twice.sse"),
-    );
+    wire.on_ollama_chat(Answer::native("ollama/chat_thinking_tag_leak_twice.sse"));
     let ran = on_wire(
         &home,
         &keychain,
@@ -1925,6 +1947,121 @@ async fn test_of_a_second_stray_think_tag_shows_only_the_answer() {
         ran.out
             .contains("agentic: the model thought first (705 characters)"),
         "{}",
+        ran.out
+    );
+}
+
+/// Story 4.20, review round 2 (owner, 2026-12-04: "a local-ollama call with
+/// no num_ctx is refused rather than sent"): `test local-ollama` sends the
+/// window am-engine checked as `num_ctx`, read from the server first; when
+/// the window cannot be read (Ollama answers its list of models but not
+/// which are loaded), the test is refused in words and no `/api/chat`
+/// request is sent.
+#[tokio::test]
+async fn test_of_local_ollama_sends_its_checked_window_or_nothing() {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    let wire = LocalWire::new();
+    wire.on_ollama_chat(Answer::native("openai_compat/c1_count_stream.sse"));
+    let ran = on_wire(
+        &home,
+        &keychain,
+        &wire,
+        &["test", "local-ollama", "--model", "qwen3.5:4b"],
+    )
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let chat = ran
+        .hops
+        .iter()
+        .find(|h| h.line() == post(OLL_CHAT))
+        .expect("the call");
+    let body = String::from_utf8_lossy(&chat.body).into_owned();
+    assert!(body.contains("\"num_ctx\":32768"), "{body}");
+
+    let wire = LocalWire::new();
+    wire.on(
+        OLL_CHAT,
+        Answer::native("openai_compat/c1_count_stream.sse"),
+    );
+    wire.on(OLL_TAGS, Answer::fixture(OLL_TAGS_FIXTURE));
+    wire.on(OLL_PS, Answer::json(500, "{}"));
+    let ran = on_wire(
+        &home,
+        &keychain,
+        &wire,
+        &["test", "local-ollama", "--model", "qwen3.5:4b"],
+    )
+    .await;
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    assert!(
+        !sorted_hops(&ran).contains(&post(OLL_CHAT)),
+        "no /api/chat request: {:?}",
+        sorted_hops(&ran)
+    );
+    assert!(ran.err.contains("was not sent"), "{}", ran.err);
+    // Review round 2: Ollama answered, so it is not told it is not
+    // answering or to be started; the words say what it did answer.
+    assert!(ran.err.contains("answers, but"), "{}", ran.err);
+    assert!(ran.err.contains("context window"), "{}", ran.err);
+    assert!(!ran.err.contains("not answering"), "{}", ran.err);
+    assert!(!ran.err.contains("Start Ollama"), "{}", ran.err);
+    assert_eq!(sorted_hops(&ran), {
+        let mut hops = vec![get(OLL_TAGS), get(OLL_PS)];
+        hops.sort();
+        hops
+    });
+}
+
+/// Review round 2: `test local-ollama` on a pulled model that is not loaded
+/// reads its maximum (`/api/show`, 262,144) and loads it at this Mac's
+/// `local_windows` value (16,384), as a run would; the load does not take
+/// here, so the call is sent at that window (source `provider`), said on
+/// stdout, as `num_ctx`.
+#[tokio::test]
+async fn test_of_local_ollama_uses_this_macs_local_window() {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    let file = home.places.user.accounts_file();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &file,
+        "schema_version: 2\naccounts: []\nlocal_windows:\n  local-ollama: 16384\n",
+    )
+    .unwrap();
+    let wire = LocalWire::new();
+    wire.on_ollama_chat(Answer::native("openai_compat/c1_count_stream.sse"));
+    wire.on(
+        "http://127.0.0.1:11434/api/show",
+        Answer::fixture("ollama/show_model_info.json"),
+    );
+    wire.on(
+        "http://127.0.0.1:11434/api/generate",
+        Answer::fixture("ollama/generate_load.json"),
+    );
+    let ran = on_wire(
+        &home,
+        &keychain,
+        &wire,
+        &["test", "local-ollama", "--model", "qwen3.8:27b"],
+    )
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let body_of = |line: String| {
+        let hop = ran
+            .hops
+            .iter()
+            .find(|h| h.line() == line)
+            .unwrap_or_else(|| panic!("{line} in {:?}", sorted_hops(&ran)));
+        String::from_utf8_lossy(&hop.body).into_owned()
+    };
+    let load = body_of(post("http://127.0.0.1:11434/api/generate"));
+    assert!(load.contains("\"num_ctx\":16384"), "{load}");
+    let chat = body_of(post(OLL_CHAT));
+    assert!(chat.contains("\"num_ctx\":16384"), "{chat}");
+    assert!(
+        ran.out.contains("could not be loaded"),
+        "the warning: {}",
         ran.out
     );
 }

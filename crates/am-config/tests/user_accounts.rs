@@ -1146,19 +1146,19 @@ fn user_loaded(text: &str) -> user_accounts::LoadedAccounts {
 
 /// Story 4.20 (AD-31 as amended 2026-12-04, owner): the top-level
 /// `local_windows` map sets the window a built-in local Account's model that
-/// is not loaded is loaded at. It takes only the built-in local ids as keys
-/// (`local-ollama`, and `local-lmstudio`, which has no effect in v1) and a
-/// whole number of tokens as each value; it is not an Account entry, so
-/// AD-17's refusal of a reserved id as an entry is unchanged.
+/// is not loaded is loaded at. Review round 2 (owner, 2026-12-04): its only
+/// key is `local-ollama`, with a whole number of tokens; it is not an
+/// Account entry, so AD-17's refusal of a reserved id as an entry is
+/// unchanged.
 #[test]
 fn local_windows_takes_the_built_in_local_ids_and_a_number() {
     let loaded = user_loaded(
-        "schema_version: 2\naccounts:\n  - id: anthropic\n    provider: anthropic\n    secret_ref: anthropic\nlocal_windows:\n  local-ollama: 65536\n  local-lmstudio: 8192\n",
+        "schema_version: 2\naccounts:\n  - id: anthropic\n    provider: anthropic\n    secret_ref: anthropic\nlocal_windows:\n  local-ollama: 65536\n",
     );
     assert!(loaded.findings.is_empty(), "{:#?}", loaded.findings);
     assert_eq!(ids(&loaded.accounts), vec!["anthropic".to_string()]);
     assert_eq!(loaded.accounts.local_window("local-ollama"), Some(65536));
-    assert_eq!(loaded.accounts.local_window("local-lmstudio"), Some(8192));
+    assert_eq!(loaded.accounts.local_window("local-lmstudio"), None);
     assert_eq!(loaded.accounts.local_window("anthropic"), None);
 
     // No map: nothing set (the 32,768 default applies at the read).
@@ -1218,4 +1218,26 @@ fn local_windows_refuses_any_other_key_and_any_value_not_a_number() {
         "schema_version: 2\naccounts:\n  - id: local-ollama\n    provider: openai-compatible\n    base_url: http://127.0.0.1:11434/v1\n",
     );
     at_line(&found, USER_ACCOUNTS_FILE, 3, "reserved local Account");
+}
+
+/// Review round 2 (owner, 2026-12-04: "local_windows accepts only
+/// local-ollama; validate refuses local-lmstudio with a message that its
+/// window is set in LM Studio itself"): a `local-lmstudio` key is an Error
+/// at its line saying so, with a fix, and sets nothing; `local-ollama`
+/// beside it still loads.
+#[test]
+fn local_windows_refuses_local_lmstudio_whose_window_is_set_in_lm_studio() {
+    let loaded = user_loaded(
+        "schema_version: 2\nlocal_windows:\n  local-ollama: 65536\n  local-lmstudio: 8192\n",
+    );
+    let errors = user_errors(&loaded.findings);
+    assert_eq!(errors.len(), 1, "{:#?}", loaded.findings);
+    let f = errors[0];
+    assert!(f.file.ends_with(USER_ACCOUNTS_FILE), "{f:?}");
+    assert_eq!(f.line, 4, "{f:?}");
+    assert!(f.message.contains("local-lmstudio"), "{f:?}");
+    assert!(f.message.contains("set in LM Studio itself"), "{f:?}");
+    assert!(f.fix.contains("remove"), "{f:?}");
+    assert_eq!(loaded.accounts.local_window("local-lmstudio"), None);
+    assert_eq!(loaded.accounts.local_window("local-ollama"), Some(65536));
 }

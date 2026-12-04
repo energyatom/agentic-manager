@@ -171,10 +171,9 @@ impl LocalWindows {
     /// Story 4.20 (AD-31): the window a model that is not loaded is loaded
     /// at, per built-in local Account, from this Mac's Accounts file.
     pub fn with_local_windows(mut self, accounts: &am_config::UserAccounts) -> LocalWindows {
-        for id in [LOCAL_LMSTUDIO, LOCAL_OLLAMA] {
-            if let Some(w) = accounts.local_window(id) {
-                self.local.insert(id.to_string(), w);
-            }
+        // Review round 2 (owner, 2026-12-04): only `local-ollama` has one.
+        if let Some(w) = accounts.local_window(LOCAL_OLLAMA) {
+            self.local.insert(LOCAL_OLLAMA.to_string(), w);
         }
         self
     }

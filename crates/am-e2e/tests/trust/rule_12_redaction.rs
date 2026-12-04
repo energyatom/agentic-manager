@@ -142,7 +142,7 @@ fn request() -> ChatRequest {
         }],
         tools: Vec::new(),
         max_output_tokens: 64,
-        context_window: None,
+        context_window: am_domain::CheckedWindow::no_window_checked(),
     }
 }
 
@@ -172,10 +172,16 @@ async fn error_bodies(status: u16, body: &str) -> Vec<(&'static str, String)> {
                 "http://127.0.0.1:8080/v1",
             ))
         };
+        // Story 4.20, review round 2: `local-ollama` is called only with
+        // the engine's checked window.
+        let mut req = request();
+        if which == "ollama-native" {
+            req.context_window = am_domain::CheckedWindow::engine_checked(4096);
+        }
         let outcome = tokio::time::timeout(
             Duration::from_secs(10),
             provider.stream(
-                request(),
+                req,
                 Arc::new(NeverCancel),
                 Arc::new(CollectEvents::default()),
             ),

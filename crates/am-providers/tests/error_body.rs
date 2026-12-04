@@ -44,7 +44,7 @@ fn request() -> ChatRequest {
         }],
         tools: Vec::new(),
         max_output_tokens: 64,
-        context_window: None,
+        context_window: am_domain::CheckedWindow::no_window_checked(),
     }
 }
 

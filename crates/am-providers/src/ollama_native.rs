@@ -5,8 +5,10 @@
 //!
 //! - **The window.** `options.num_ctx` is the request's
 //!   `context_window`, the window am-engine checked the prompt against,
-//!   copied as it is; with none, no `num_ctx` is sent (Ollama then keeps a
-//!   loaded model's size). `options.num_predict` is the reply budget.
+//!   copied as it is. A request with no window is refused before anything
+//!   is sent (review round 2; owner, 2026-12-04: "a local-ollama call with
+//!   no num_ctx is refused rather than sent"). `options.num_predict` is the
+//!   reply budget.
 //! - **Only the reserved endpoint**, through `EgressClient`, as
 //!   `Caller::Account` with no credential (as story 2.4's local calls).
 //! - **The reply** reads like the compatible adapter's: `message.content`
@@ -239,11 +241,15 @@ impl OllamaNativeProvider {
                 }
             }
         }
-        // AD-31: `num_ctx` only as the engine checked it, never filled.
-        let mut options = json!({"num_predict": req.max_output_tokens});
-        if let Some(window) = req.context_window {
-            options["num_ctx"] = json!(window.tokens());
-        }
+        // AD-31: `num_ctx` only as the engine checked it, never filled; a
+        // request with none is refused (owner, 2026-12-04).
+        let Some(num_ctx) = req.context_window.tokens() else {
+            return Err(ProviderError::Protocol(format!(
+                "a call to `{}` is sent only with the context window am-engine checked it against (num_ctx), and this one has none, so nothing was sent",
+                self.account_id
+            )));
+        };
+        let options = json!({"num_predict": req.max_output_tokens, "num_ctx": num_ctx});
         let mut body = json!({
             "model": req.model,
             "messages": messages,

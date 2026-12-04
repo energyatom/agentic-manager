@@ -11,7 +11,7 @@ risk: medium
 review: 'thorough'
 review_source: ''
 lenses_ran: [blind-hunter, edge-case-hunter, verification-gap, intent-alignment]
-review_loop_iteration: 1
+review_loop_iteration: 2
 context:
   - '{project-root}/_bmad-output/initiative-agentic-manager/architecture-agentic-manager/architecture-agentic-manager.md'
   - '{project-root}/fixtures/http/ollama/NOTE.md'
@@ -53,6 +53,8 @@ context:
 - D7 (Q4): only `local-ollama` uses the native API; LM Studio and every compatible call are unchanged byte for byte; owner-added Ollama Accounts are DR-274.
 - D8 (Q5): the three native replies were captured live by the manager on 2026-12-04 and are recorded in `fixtures/http/ollama/` (NOTE.md).
 - D9: DR-244 closes with this story.
+- D10 (owner, 2026-12-04, before merge): once am-engine sets the window it cannot be cleared or changed by a provider, and a `local-ollama` call with no `num_ctx` is refused rather than sent.
+- D11 (owner, 2026-12-04, before merge): `local_windows` accepts only `local-ollama`; validate refuses `local-lmstudio` with a message that its window is set in LM Studio itself.
 
 </frozen-after-approval>
 
@@ -109,6 +111,17 @@ context:
 - `cargo nextest run -p am-app --test run_providers --no-fail-fast` -- 14 run: 7 passed, 7 failed: `a_reserved_local_account_runs_through_am_net` (run_providers.rs:518, the request went to `/v1/chat/completions`), `a_cold_ollama_model_loads_and_runs_at_the_local_window` (:1340), `a_seat_with_no_model_runs_on_the_company_default`, `runs_leave_a_cloud_fallback_out_until_4_18`, `a_fallback_not_on_this_mac_is_left_out_with_its_real_reason`, `a_stopped_local_server_retries_then_switches_then_fails`; `an_lm_studio_call_sends_no_window` passes before and after (D7: unchanged), once its own `"options"` check stopped matching `stream_options`.
 - `cargo nextest run -p am-e2e --test rule_09_run_egress --no-fail-fast` -- 3 run: 1 passed, 2 failed: `a_run_reaches_only_its_pinned_loopback_endpoint` (:377, hops still `/api/show` and `/v1/chat/completions`), `a_run_never_calls_the_keychain` (:473).
 - `cargo nextest run -p xtask --test seam_guard` -- 16 of 23 run before the stop at the first failure: 15 passed, 1 failed: `a_checked_window_made_outside_the_engine_fails` (seam_guard.rs:1143, the guard does not know `engine_checked`).
+
+### Red run (round 2: owner's changes before merge, 2026-12-04)
+
+Owner, verbatim: "once am-engine sets the window it can't be cleared or changed by a provider, and a local-ollama call with no num_ctx is refused rather than sent." and "local_windows accepts only local-ollama; validate refuses local-lmstudio with a message that its window is set in LM Studio itself." Tests written first, before any `src/` change of this round:
+
+- `cargo nextest run -p am-providers --test ollama_native` -- compile errors naming the missing API: `error[E0599]: no associated function or constant named not_checked found for struct CheckedWindow`; `error[E0277]: can't compare u32 with Option<_>`; `error[E0308]: mismatched types`.
+- `cargo nextest run -p am-config --test user_accounts --no-fail-fast` -- 32 run: 31 passed, 1 failed: `local_windows_refuses_local_lmstudio_whose_window_is_set_in_lm_studio`.
+- `cargo nextest run -p xtask --test seam_guard --no-fail-fast` -- 24 run: 23 passed, 1 failed: `a_provider_that_clears_or_makes_a_window_fails`.
+- `cargo nextest run -p am-app --test accounts_local --no-fail-fast` -- 30 run: 26 passed, 4 failed: `test_of_local_ollama_sends_its_checked_window_or_nothing`, `test_of_a_stopped_local_account_says_its_server_is_not_answering`, `test_cut_while_thinking_says_so`, `test_of_a_thinking_model_shows_only_its_answer` (the test call sends no window and reads none).
+
+Design (round 2): `ChatRequest.context_window` is a `CheckedWindow` (no `Option`), its inner value private, read with `tokens() -> Option<u32>`; its two makers are seam-guarded: `engine_checked` only in am-domain's `llm.rs` and am-engine's `run.rs` and `window.rs`; `no_window_checked` only in am-domain's `llm.rs`, `crates/am-engine/src/`, and am-app's `accounts.rs` and `spike.rs` (the request builders), so no provider can clear, raise, lower or replace one. The native adapter refuses a request with no window (`ProviderError::Protocol`, nothing sent). `agentic accounts test local-ollama` therefore asks am-engine's new `window::checked_request` (the same read, budget halving and count as a run) and sends that window, or refuses in words with no `/api/chat` request. `local_windows` takes only `local-ollama`; `local-lmstudio` is an Error saying its window is set in LM Studio itself.
 
 ### After the red run
 
@@ -182,3 +195,27 @@ Rejected:
 - R26 no-maximum sends what Ollama reports, not a literal 4,096: false; owner Q2 "calls send the window Ollama reports after loading" (it is loaded at 4,096).
 - R28 `is_widening` as prose: owner accepted the doc comment (2026-12-04).
 - R31 `local_windows` whole numbers only: "a number of tokens".
+
+### 2026-12-04 (round 2, the last: the owner's two changes only; blind-hunter, edge-case-hunter, verification-gap, intent-alignment; Opus)
+
+**Code review complete.** 0 `decision-needed`, 9 `patch`, 0 `defer`, 8 rejected.
+
+- [x] [Review][Patch] `window::checked_request` returns the window's warning (capped window, lowered reply budget); `accounts test` prints it [crates/am-engine/src/window.rs, crates/am-app/src/accounts.rs]
+- [x] [Review][Patch] One count rule for a run and a test call (`window::needs`, used by `run.rs`) [crates/am-engine/src/window.rs, run.rs]
+- [x] [Review][Patch] A server that answered is no longer worded "not answering" (nor told to start): `local.rs` tells discovery's answered failures apart, and `test_local` matches only the exact not-answering read [crates/am-providers/src/local.rs, crates/am-app/src/accounts.rs]
+- [x] [Review][Patch] `no_window_checked` homes narrowed to am-engine's `run.rs`, `review.rs`, `journal.rs` (not the whole crate) [xtask/src/seam_guard.rs]
+- [x] [Review][Patch] Seam test: another engine module clearing a window, and `engine_checked` outside its homes, both fail [xtask/tests/seam_guard.rs]
+- [x] [Review][Patch] The adapter's refusal names its own Account [crates/am-providers/src/ollama_native.rs]
+- [x] [Review][Patch] Direct tests of `checked_request`: read window kept, capped halved with its warning, over the window, refused, not checked [crates/am-engine/tests/context_window.rs]
+- [x] [Review][Patch] `accounts test local-ollama` on an unloaded model loads and sends at this Mac's `local_windows` value; the answered-500 case pins its words and hops [crates/am-app/tests/accounts_local.rs]
+- [x] [Review][Patch] `agentic validate` refuses `local-lmstudio` at file:line with the LM Studio words and a fix [crates/am-app/tests/user_accounts.rs]; config-schema says a call with no window is refused
+
+Rejected:
+- The window field is `pub` and `CheckedWindow` is `Copy`: a provider holds only the request it was handed, and both makers are seam-guarded, so it can only copy its own window (no clear, raise, lower or replace); no compile-fail harness without a new dependency.
+- `NO_WINDOW` refusal classed as a stream error in a run: not reachable there (a wired run reads every reserved local link's window; `local-ollama` is never `NotChecked`).
+- `accounts test` uses no declared window: it has no project; the comment now says so.
+- Accounts-file findings not printed by `accounts test`: `agentic validate` reports them (test above).
+- The test call reads the model list twice (discovery, then the window read): correct, cheap, rare.
+- `FIXED_WORDS` gains `window` and `studio`: needed so the owner's refusal words are not masked; neither is a key shape.
+- No user doc for `accounts test` beyond config-schema: the command's own words say what happened.
+- A refusal string match in `test_local`: now an exact prefix built from the same constant.

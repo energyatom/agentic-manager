@@ -2756,3 +2756,24 @@ async fn fu6_list_names_an_invalid_entry_by_its_line_not_its_id() {
         ran.all()
     );
 }
+
+/// Story 4.20, review round 2 (owner, 2026-12-04): `agentic validate` refuses
+/// a `local-lmstudio` key in `local_windows` at its file and line, saying its
+/// window is set in LM Studio itself, with a fix.
+#[test]
+fn validate_refuses_a_local_lmstudio_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("windows.yaml");
+    std::fs::write(
+        &file,
+        "schema_version: 2\naccounts: []\nlocal_windows:\n  local-ollama: 65536\n  local-lmstudio: 8192\n",
+    )
+    .unwrap();
+    let home = Home::new(Some(&file));
+    let project = copy_of("one-step");
+    let (code, out) = home.validate(&[project.path().to_str().unwrap()]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("accounts.yaml:5:"), "{out}");
+    assert!(out.contains("set in LM Studio itself"), "{out}");
+    assert!(out.contains("remove this line"), "{out}");
+}

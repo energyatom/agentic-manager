@@ -52,7 +52,10 @@
 //! Story 4.20 (AD-31, owner 2026-12-04) adds the checked window: its one
 //! constructor, `CheckedWindow::engine_checked`, is named only in am-domain's
 //! `llm.rs` (its definition) and am-engine's `run.rs` (the window check), so
-//! no provider adapter, am-app or other engine module can make one.
+//! no provider adapter, am-app or other engine module can make one. Review
+//! round 2 (owner, 2026-12-04) adds am-engine's `window.rs` to its homes and
+//! guards `CheckedWindow::no_window_checked`, the request with no window, to the
+//! request builders, so no provider can clear a window it was handed.
 
 use std::path::Path;
 
@@ -80,7 +83,7 @@ struct Seam {
     why: &'static str,
 }
 
-const SEAMS: [Seam; 13] = [
+const SEAMS: [Seam; 14] = [
     Seam {
         name: "with_seams",
         homes: &["crates/am-net/src/"],
@@ -191,10 +194,28 @@ const SEAMS: [Seam; 13] = [
     },
     Seam {
         name: "engine_checked",
-        homes: &["crates/am-domain/src/llm.rs", "crates/am-engine/src/run.rs"],
+        homes: &[
+            "crates/am-domain/src/llm.rs",
+            "crates/am-engine/src/run.rs",
+            "crates/am-engine/src/window.rs",
+        ],
         definition: None,
         also: &[],
-        why: "names am_domain::CheckedWindow::engine_checked outside its definition and the engine's window check (crates/am-engine/src/run.rs), the one place a call's checked window is made; an adapter only copies it into num_ctx and never raises, lowers or fills it (story 4.20, AD-31, owner 2026-12-04)",
+        why: "names am_domain::CheckedWindow::engine_checked outside its definition and the engine's window checks (crates/am-engine/src/run.rs and window.rs), the one place a call's checked window is made; an adapter only copies it into num_ctx and never raises, lowers or fills it (story 4.20, AD-31, owner 2026-12-04)",
+    },
+    Seam {
+        name: "no_window_checked",
+        homes: &[
+            "crates/am-domain/src/llm.rs",
+            "crates/am-engine/src/run.rs",
+            "crates/am-engine/src/review.rs",
+            "crates/am-engine/src/journal.rs",
+            "crates/am-app/src/accounts.rs",
+            "crates/am-app/src/spike.rs",
+        ],
+        definition: None,
+        also: &[],
+        why: "names am_domain::CheckedWindow::no_window_checked outside the code that builds requests (am-domain, am-engine's run.rs, review.rs and journal.rs, am-app's accounts.rs and spike.rs); once am-engine sets a call's window no provider may clear or replace it (story 4.20 review round 2, owner 2026-12-04)",
     },
 ];
 

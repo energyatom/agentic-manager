@@ -3359,12 +3359,7 @@ async fn an_ollama_prompt_past_4096_is_sent_at_its_loaded_window() {
     assert_eq!(ran.code, 0, "{}", ran.all());
     assert!(ran.out.contains("succeeded"), "{}", ran.all());
     assert_eq!(oll.calls(), 1, "sent once");
-    assert_eq!(
-        oll.requests()[0]
-            .context_window
-            .map(am_domain::CheckedWindow::tokens),
-        Some(131_072)
-    );
+    assert_eq!(oll.requests()[0].context_window.tokens(), Some(131_072));
     assert!(
         !env.items(&root)
             .into_iter()

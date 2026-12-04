@@ -17,8 +17,9 @@
 //!
 //! ```text
 //! am_domain::CheckedWindow::engine_checked(tokens: u32) -> CheckedWindow  // tests and am-engine only
-//! am_domain::CheckedWindow::tokens(self) -> u32
-//! am_domain::ChatRequest { context_window: Option<CheckedWindow>, .. }
+//! am_domain::CheckedWindow::tokens(self) -> Option<u32>
+//! am_domain::CheckedWindow::no_window_checked() -> CheckedWindow  // shipped: am-domain, am-engine, am-app's request builders only
+//! am_domain::ChatRequest { context_window: CheckedWindow, .. }   // round 2: no Option
 //! am_providers::OllamaNativeProvider::local(egress)        // `local-ollama`, 127.0.0.1:11434
 //!     .with_seat(&str) .with_vision(bool) .with_raw_stream(sink)
 //!     .request_body(&ChatRequest) -> Result<serde_json::Value, ProviderError>
@@ -85,7 +86,10 @@ fn request(window: Option<u32>) -> ChatRequest {
         }],
         tools: Vec::new(),
         max_output_tokens: 256,
-        context_window: window.map(CheckedWindow::engine_checked),
+        context_window: window.map_or_else(
+            CheckedWindow::no_window_checked,
+            CheckedWindow::engine_checked,
+        ),
     }
 }
 
@@ -179,14 +183,46 @@ fn num_ctx_is_exactly_the_checked_window() {
     assert!(egress.requests().is_empty(), "building sends nothing");
 }
 
-/// No window (an `accounts test` call, or a link the engine did not check):
-/// no `num_ctx`, never one the adapter fills in.
+/// Review round 2 (owner, 2026-12-04: "a local-ollama call with no
+/// num_ctx is refused rather than sent"): a request with no checked window
+/// is refused in words, before any byte is sent; never one the adapter
+/// fills in.
+#[tokio::test]
+async fn a_request_with_no_window_is_refused_and_nothing_is_sent() {
+    let egress = FakeEgress::new();
+    egress.replay(CHAT, "ollama/chat_native_plain.ndjson");
+    let adapter = OllamaNativeProvider::local(egress.clone());
+    let built = adapter.request_body(&request(None));
+    assert!(
+        matches!(&built, Err(ProviderError::Protocol(words)) if words.contains("num_ctx") && words.contains("nothing was sent")),
+        "{built:?}"
+    );
+    let sent = adapter
+        .stream(
+            request(None),
+            Cancel::new(),
+            Arc::new(CollectEvents::default()),
+        )
+        .await;
+    assert!(
+        matches!(&sent, Err(ProviderError::Protocol(words)) if words.contains("nothing was sent")),
+        "{sent:?}"
+    );
+    assert!(egress.requests().is_empty(), "no /api/chat request");
+}
+
+/// Review round 2 (owner): the window a request carries is the engine's
+/// as it is: a clone carries the same, `tokens` reads it, and the type
+/// offers no way to change it (no setter, no `Option` to take; its two
+/// makers are named only where `xtask seam-guard` allows).
 #[test]
-fn no_window_sends_no_num_ctx() {
-    let adapter = OllamaNativeProvider::local(FakeEgress::new());
-    let body = adapter.request_body(&request(None)).unwrap();
-    assert_eq!(body["options"], json!({"num_predict": 256}));
-    assert!(!body.to_string().contains("num_ctx"));
+fn the_window_is_read_only_and_travels_with_the_request() {
+    let req = request(Some(32768));
+    let copy = req.clone();
+    assert_eq!(copy.context_window, req.context_window);
+    assert_eq!(req.context_window.tokens(), Some(32768));
+    let none: CheckedWindow = request(None).context_window;
+    assert_eq!(none.tokens(), None);
 }
 
 /// The window the adapter sends is the one it was handed, read back from

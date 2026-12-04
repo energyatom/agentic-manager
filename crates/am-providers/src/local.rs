@@ -77,6 +77,9 @@ pub const NOT_ANSWERING: &str = "not answering";
 /// How the words begin when Ollama listed its models, then did not say
 /// which are loaded (review round 2, V7).
 pub const LOADED_NOT_READ: &str = "it lists its models, but not which are loaded: ";
+/// How the words begin when something answered on the port, but not as
+/// the server (story 4.20, review round 2: told apart from not answering).
+const SOMETHING_ANSWERS: &str = "something answers on";
 /// Besides ASCII letters and digits, the only characters an id may hold
 /// (review round 2, V2).
 pub const ID_PUNCTUATION: &str = "._:/@+-";
@@ -183,7 +186,7 @@ impl Ask {
     /// Nothing of the body.
     fn not_the(&self, list: List, status: Option<u16>) -> String {
         let mut words = format!(
-            "something answers on {}, but not as {}",
+            "{SOMETHING_ANSWERS} {}, but not as {}",
             self.at(),
             list.words()
         );
@@ -555,14 +558,22 @@ pub async fn context_window_at(
     let say = Say { account, model };
     let models = match discover(egress.clone(), account, limits).await {
         LocalHealth::Healthy { models, .. } => models,
-        LocalHealth::Unhealthy { .. } => {
+        LocalHealth::Unhealthy { why } => {
+            // Story 4.20, review round 2: a server that answered is not
+            // called "not answering"; discovery's own words say why.
+            let answered = why.starts_with(LOADED_NOT_READ) || why.starts_with(SOMETHING_ANSWERS);
+            let state = if answered {
+                format!("`{account}` answers, but {}", one_line(&why))
+            } else {
+                format!("`{account}` is {NOT_ANSWERING}")
+            };
             // Q4: refuse only when nothing is declared; no load is tried.
             return match declared {
                 None => WindowRead::Refused(format!(
-                    "`{account}` is {NOT_ANSWERING}, so the context window of `{model}` cannot \
-                     be read, and models/capabilities.yaml gives none; nothing was sent"
+                    "{state}, so the context window of `{model}` cannot be read, and \
+                     models/capabilities.yaml gives none; nothing was sent"
                 )),
-                Some(c) => capped_declared(&say, c, &format!("`{account}` is {NOT_ANSWERING}")),
+                Some(c) => capped_declared(&say, c, &state),
             };
         }
     };

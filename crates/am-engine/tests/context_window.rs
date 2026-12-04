@@ -900,10 +900,7 @@ async fn a_loaded_window_keeps_the_reply_budget() {
 
 /// The window the provider was handed on its `n`th request, as tokens.
 fn handed(provider: &Scripted, n: usize) -> Option<u32> {
-    provider.seen()[n]
-        .request
-        .context_window
-        .map(am_domain::CheckedWindow::tokens)
+    provider.seen()[n].request.context_window.tokens()
 }
 
 /// Story 4.20 (owner Q2): the engine hands the provider the window it checked
@@ -1005,4 +1002,84 @@ async fn a_prompt_of_about_1400_tokens_fits_the_4096_fallback() {
     let j = journal(&p.db, &outcome.run_id);
     assert_eq!(j.calls[0].context_window, Some(4096));
     assert_eq!(j.ledger[0].max_output_tokens, Some(2048));
+}
+
+// ------------------------------------------------------------------ story 4.20, review round 2: one call's check
+
+fn one_request(text_tokens: usize, max_output_tokens: u32) -> am_domain::ChatRequest {
+    am_domain::ChatRequest {
+        model: "model-0".into(),
+        system: Vec::new(),
+        messages: vec![am_domain::Message {
+            role: am_domain::Role::User,
+            parts: vec![am_domain::Part::Instruction(
+                am_domain::Instruction::authored(big_text(text_tokens)),
+            )],
+        }],
+        tools: Vec::new(),
+        max_output_tokens,
+        context_window: am_domain::CheckedWindow::no_window_checked(),
+    }
+}
+
+/// `window::checked_request` (`agentic accounts test local-ollama`): a read
+/// window is set as it is, with the budget kept and no warning; a capped one
+/// halves the budget and says so; a request past the window, a refused
+/// read and a link that is not checked are refused in words, never sent.
+#[tokio::test]
+async fn one_calls_check_sets_halves_or_refuses() {
+    use am_engine::window::checked_request;
+    let read = Windows::new().set(
+        "local-ollama",
+        "model-0",
+        vec![known(32768, WindowSource::Loaded)],
+    );
+    let (req, warning) = checked_request(read.as_ref(), "local-ollama", one_request(100, 4000))
+        .await
+        .unwrap();
+    assert_eq!(req.context_window.tokens(), Some(32768));
+    assert_eq!(req.max_output_tokens, 4000);
+    assert_eq!(warning, None);
+
+    let capped = Windows::new().set(
+        "local-ollama",
+        "model-0",
+        vec![capped(WindowSource::Default)],
+    );
+    let (req, warning) = checked_request(capped.as_ref(), "local-ollama", one_request(100, 4000))
+        .await
+        .unwrap();
+    assert_eq!(req.context_window.tokens(), Some(4096));
+    assert_eq!(req.max_output_tokens, 2048);
+    let warning = warning.expect("the capped window and the lowered budget are said");
+    assert!(
+        warning.contains("2,048") && warning.contains("lowered"),
+        "{warning}"
+    );
+
+    let small = Windows::new().set(
+        "local-ollama",
+        "model-0",
+        vec![known(4096, WindowSource::Loaded)],
+    );
+    let over = checked_request(small.as_ref(), "local-ollama", one_request(5_000, 256)).await;
+    assert!(
+        matches!(&over, Err(w) if w.contains("nothing was sent") && w.contains("4,096")),
+        "{over:?}"
+    );
+
+    let refused = Windows::new().set(
+        "local-ollama",
+        "model-0",
+        vec![WindowRead::Refused("not readable; nothing was sent".into())],
+    );
+    let got = checked_request(refused.as_ref(), "local-ollama", one_request(10, 64)).await;
+    assert_eq!(got.err().as_deref(), Some("not readable; nothing was sent"));
+
+    let unchecked = Windows::new();
+    let got = checked_request(unchecked.as_ref(), "local-ollama", one_request(10, 64)).await;
+    assert!(
+        matches!(&got, Err(w) if w.contains("not checked") && w.contains("nothing was sent")),
+        "{got:?}"
+    );
 }

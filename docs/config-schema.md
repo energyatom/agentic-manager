@@ -75,14 +75,15 @@ local_windows:
   local-ollama: 65536
 ```
 
-Its keys are only `local-ollama` and `local-lmstudio`, each value a whole
-number from 1 to 16,777,216; anything else is an Error at its line. It
+Its one key is `local-ollama`, its value a whole number from 1 to
+16,777,216; anything else is an Error at its line. `local-lmstudio` is
+refused too: LM Studio's context window is set in LM Studio itself. It
 applies only when the app loads a model itself: a `local-ollama` model that
 is not loaded is loaded at this value (32,768 when unset), capped at the
 model's maximum from Ollama's `/api/show`, or at 4,096 when Ollama gives no
 maximum; the call then sends the window Ollama reports as `num_ctx`. A model
 that is already loaded is checked and sent at its loaded window, whatever
-this map says. In v1 a `local-lmstudio` value has no effect. Raising a value
+this map says. A `local-ollama` call with no checked window is refused, never sent; `agentic accounts test local-ollama` reads the window the same way first. Raising a value
 is not privilege-widening (owner, 2026-12-04).
 
 ## Model facts: `models/capabilities.yaml` (ticket 11)

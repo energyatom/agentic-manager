@@ -247,7 +247,7 @@ pub async fn c1_probe(
         messages: vec![user(C1_TOOL_PROMPT)],
         tools: vec![tool],
         max_output_tokens,
-        context_window: None,
+        context_window: am_domain::CheckedWindow::no_window_checked(),
     };
     let sink = Arc::new(Collect::default());
     let out = provider
@@ -262,7 +262,7 @@ pub async fn c1_probe(
         messages: vec![user(C1_STREAM_PROMPT)],
         tools: vec![],
         max_output_tokens,
-        context_window: None,
+        context_window: am_domain::CheckedWindow::no_window_checked(),
     };
     let sink = Arc::new(Collect::default());
     let token = CancellationToken::new();
@@ -428,7 +428,7 @@ pub async fn files_to_models(
                 }],
                 tools: vec![],
                 max_output_tokens: 1024,
-                context_window: None,
+                context_window: am_domain::CheckedWindow::no_window_checked(),
             };
             let (outcome, usage) = match m.provider.check_file_parts(&req) {
                 Err(ProviderError::Unsupported { message, .. }) => {

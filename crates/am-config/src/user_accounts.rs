@@ -11,10 +11,11 @@
 //!   empty list with no finding (the first add on a Mac).
 //! - `local_windows` (epic 4 story 20; AD-31 as amended 2026-12-04, owner):
 //!   a separate top-level map, not an Account entry, so AD-17's refusal of
-//!   a reserved id as an entry is unchanged. Its keys are only the built-in
-//!   local Account ids and each value a whole number of tokens; it sets the
-//!   window a model that is not loaded is loaded at (capped at the model's
-//!   maximum when read). In v1 only `local-ollama`'s value has an effect.
+//!   a reserved id as an entry is unchanged. Its one key is `local-ollama`
+//!   (review round 2, owner 2026-12-04; `local-lmstudio` is refused, as its
+//!   window is set in LM Studio itself), its value a whole number of
+//!   tokens; it sets the window a model that is not loaded is loaded at
+//!   (capped at the model's maximum when read).
 //!   Not privilege-widening (AD-15; for story 4.17's exhaustive match;
 //!   owner, 2026-12-04): it sizes a local model's context, adding no host,
 //!   tool, spend ceiling or file access.
@@ -41,7 +42,7 @@ pub const LEGACY_ACCOUNTS_FILE: &str = "models/accounts.yaml";
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UserAccounts {
     accounts: Vec<Account>,
-    /// `local_windows`: a built-in local Account id to its window, in
+    /// `local_windows`: `local-ollama` to its window, in
     /// tokens (story 4.20).
     local_windows: BTreeMap<String, u32>,
 }
@@ -265,4 +266,7 @@ const SCHEMA_FIELDS: &[&str] = &[
 ];
 
 /// Words of the app's own messages that a file may also hold.
-const FIXED_WORDS: &[&str] = &["localhost"];
+/// Story 4.20, review round 2: `window` and `studio` are in the file as
+/// part of `local_windows` and `local-lmstudio`, and in the words that
+/// refuse an LM Studio window.
+const FIXED_WORDS: &[&str] = &["localhost", "window", "studio"];

@@ -80,7 +80,7 @@ fn request(model: &str, prompt: &str) -> ChatRequest {
         }],
         tools: vec![tool("lookup_word", "word"), tool("count_letters", "text")],
         max_output_tokens: 256,
-        context_window: None,
+        context_window: am_domain::CheckedWindow::no_window_checked(),
     }
 }
 

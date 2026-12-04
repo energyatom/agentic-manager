@@ -209,6 +209,21 @@ impl LocalWire {
         self.answers.lock().unwrap().insert(url.into(), answer);
     }
 
+    /// Story 4.20, review round 2: `local-ollama`'s chat answered with
+    /// `answer`, and, unless already scripted, its window read answered by
+    /// the recorded server with `qwen3.5:4b` loaded at 32,768 (a call is
+    /// sent only with the window am-engine checked).
+    pub fn on_ollama_chat(&self, answer: Answer) {
+        let mut answers = self.answers.lock().unwrap();
+        answers.insert(OLL_CHAT.into(), answer);
+        answers
+            .entry(OLL_TAGS.into())
+            .or_insert_with(|| Answer::fixture(OLL_TAGS_FIXTURE));
+        answers
+            .entry(OLL_PS.into())
+            .or_insert_with(|| Answer::fixture(OLL_PS_LOADED));
+    }
+
     pub fn hops(&self) -> Vec<SeenHop> {
         self.hops.lock().unwrap().clone()
     }
