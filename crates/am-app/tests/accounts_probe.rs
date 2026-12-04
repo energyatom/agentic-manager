@@ -598,6 +598,181 @@ async fn a_server_that_is_down_stores_nothing() {
     assert!(w.calls.is_empty(), "{:?}", w.calls);
 }
 
+/// Review round 2 (low): a 429 (a rate limit, like a 408 timeout) is no
+/// judgement of the model, so nothing is stored, exit 1.
+#[tokio::test]
+async fn an_http_429_stores_nothing() {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    let root = project(&home, false);
+    let wire = LocalWire::new();
+    let mut answers = vec![Answer::body(
+        429,
+        "text/event-stream",
+        tool_sse("gpt-oss-20b", "report_total", r#"{"total":5}"#).as_bytes(),
+    )];
+    answers.extend(passing("gpt-oss-20b"));
+    wire.on_each(LMS_CHAT, answers);
+
+    let w = probe(
+        &home,
+        &keychain,
+        &wire,
+        &root,
+        "local-lmstudio",
+        "gpt-oss-20b",
+    )
+    .await;
+
+    assert_eq!(w.code, 1, "{}", w.all());
+    assert!(w.err.contains("nothing was stored"), "{}", w.all());
+    assert!(
+        !w.all().contains("HTTP 429)"),
+        "not a failed part: {}",
+        w.all()
+    );
+    assert!(probes(&home, &root).is_empty(), "nothing stored");
+}
+
+/// Review round 2 (low): a hop the egress check blocks (a redirect off the
+/// endpoint) is named in the words and written to the project's audit log
+/// as `egress.blocked`; nothing is stored.
+#[tokio::test]
+async fn a_blocked_hop_reaches_the_projects_audit_log() {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    let root = project(&home, false);
+    let wire = LocalWire::new();
+    let elsewhere = "http://127.0.0.1:9999/v1/chat/completions";
+    wire.on(LMS_CHAT, Answer::redirect(307, elsewhere));
+    wire.on_each(elsewhere, passing("gpt-oss-20b"));
+
+    let w = probe(
+        &home,
+        &keychain,
+        &wire,
+        &root,
+        "local-lmstudio",
+        "gpt-oss-20b",
+    )
+    .await;
+
+    assert_eq!(w.code, 1, "{}", w.all());
+    assert!(
+        !w.urls().iter().any(|u| u == elsewhere),
+        "no hop off the endpoint: {:?}",
+        w.urls()
+    );
+    assert!(w.err.contains("in the project's audit log"), "{}", w.all());
+    assert!(probes(&home, &root).is_empty(), "nothing stored");
+    let l = layout(&home, &root).expect("the project has an id");
+    let mut export = Vec::new();
+    Reader::open(&l.state_db())
+        .unwrap()
+        .export_audit_jsonl(&mut export)
+        .unwrap();
+    let export = String::from_utf8(export).unwrap();
+    let blocks: Vec<&str> = export
+        .lines()
+        .filter(|e| e.contains(r#""action":"egress.blocked""#))
+        .collect();
+    assert_eq!(blocks.len(), 1, "{export}");
+    assert!(blocks[0].contains(r#""port":"9999""#), "{}", blocks[0]);
+}
+
+/// Review round 2 (low): a window warning from call 1 is still said when
+/// call 2 then gets no answer (the server went away); nothing is stored.
+#[tokio::test]
+async fn a_window_warning_is_said_when_a_later_call_fails() {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    let root = project(&home, false);
+    std::fs::create_dir_all(root.join("models")).unwrap();
+    std::fs::write(
+        root.join("models/capabilities.yaml"),
+        "schema_version: 2\nmodels:\n  - provider: ollama\n    model: qwen3.5:4b\n    context_window: 65536\n",
+    )
+    .unwrap();
+    let wire = LocalWire::new();
+    wire.on(OLL_TAGS, Answer::fixture(OLL_TAGS_FIXTURE));
+    wire.on(OLL_PS, Answer::fixture(OLL_PS_LOADED));
+    wire.on_each(
+        OLL_CHAT,
+        vec![
+            Answer::native_body(&tool_sse("qwen3.5:4b", "report_total", r#"{"total":5}"#)),
+            Answer::refused(),
+        ],
+    );
+
+    let w = probe(&home, &keychain, &wire, &root, "local-ollama", "qwen3.5:4b").await;
+
+    assert_eq!(w.code, 1, "{}", w.all());
+    assert!(w.err.contains("not answering"), "{}", w.all());
+    assert!(
+        w.all().contains("models/capabilities.yaml says 65,536"),
+        "the window warning is said: {}",
+        w.all()
+    );
+    assert!(probes(&home, &root).is_empty(), "nothing stored");
+}
+
+/// Review round 2 (low, rule C7): a project waiting for a config fix is
+/// refused before it is opened: no runtime folder, no marker, no id.
+#[tokio::test]
+async fn invalid_config_is_refused_before_the_project_is_opened() {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    let root = project(&home, false);
+    std::fs::write(
+        root.join("seats/zeta.md"),
+        "---\nschema_version: 2\nname: [Zeta\n---\nBroken.\n",
+    )
+    .unwrap();
+    let wire = LocalWire::new();
+    wire.on_each(LMS_CHAT, passing("gpt-oss-20b"));
+    let before = home.tree();
+
+    let w = probe(
+        &home,
+        &keychain,
+        &wire,
+        &root,
+        "local-lmstudio",
+        "gpt-oss-20b",
+    )
+    .await;
+
+    assert_eq!(w.code, 1, "{}", w.all());
+    assert!(w.err.contains("agentic validate"), "{}", w.all());
+    assert!(w.hops.is_empty(), "nothing sent: {:?}", w.urls());
+    assert_nothing_opened(&home, &before);
+}
+
+/// Every path added since `before`, but for the user store's files.
+fn added(home: &Home, before: &std::collections::BTreeMap<PathBuf, Vec<u8>>) -> Vec<PathBuf> {
+    home.tree()
+        .into_iter()
+        .filter(|(p, bytes)| before.get(p) != Some(bytes))
+        .map(|(p, _)| p)
+        .filter(|p| !p.to_string_lossy().contains("user.db"))
+        .collect()
+}
+
+/// No runtime folder, no open marker and no project id written.
+fn assert_nothing_opened(home: &Home, before: &std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+    let added = added(home, before);
+    assert!(
+        added.iter().all(|p| !p.starts_with(home.places.base.dir())),
+        "no runtime folder: {added:?}"
+    );
+    assert!(
+        added.iter().all(|p| p
+            .file_name()
+            .is_none_or(|n| n != am_domain::runtime::OPEN_MARKER && n != "company.yaml")),
+        "no marker and no project id: {added:?}"
+    );
+}
+
 /// Row "HTTP 4xx from server": the server refusing the tool call is a
 /// failed probe in the app's words; its body is never shown or stored.
 #[tokio::test]
@@ -864,6 +1039,36 @@ async fn an_unknown_account_is_refused() {
     assert!(w.err.contains("nosuch"), "{}", w.all());
     assert!(w.hops.is_empty() && w.calls.is_empty());
     assert!(probes(&home, &root).is_empty());
+}
+
+/// Review round 2 (low, rule C7): the cloud, unknown-Account and own-port
+/// refusals come before the project is opened, so they leave no runtime
+/// folder, no marker and no project id.
+#[tokio::test]
+async fn refusals_leave_no_runtime_folder() {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    add_keyed(&home, &keychain, "cloud", "anthropic", None, CLOUD_CANARY).await;
+    let root = project(&home, false);
+    am_app::runtime::record_serving(&home.places.app_data, 1234).unwrap();
+    let before = home.tree();
+
+    for (account, model, words) in [
+        ("cloud", "claude-haiku-5-5", "epic 4 story 18"),
+        ("nosuch", "m", "nosuch"),
+        (
+            "local-lmstudio",
+            "gpt-oss-20b",
+            "the app's own server is listening on port 1234",
+        ),
+    ] {
+        let w = probe(&home, &keychain, &LocalWire::new(), &root, account, model).await;
+        assert_eq!(w.code, 1, "{account}: {}", w.all());
+        assert!(w.err.contains(words), "{account}: {}", w.all());
+        assert!(w.hops.is_empty(), "{account}: {:?}", w.urls());
+        assert_nothing_opened(&home, &before);
+    }
+    am_app::runtime::clear_serving(&home.places.app_data);
 }
 
 /// Row "Bad usage": exit 2 with the usage, nothing sent; `--project`

@@ -134,6 +134,13 @@ pub(super) async fn probe(
             crate::egress::own_server_words(port)
         ));
     }
+    // A project waiting for a config migration, or with invalid config, is
+    // refused before it is opened too (review C7).
+    let root = project
+        .canonicalize()
+        .unwrap_or_else(|_| project.to_path_buf());
+    let snapshot = crate::run::snapshot_of(places, &root, project, not_done)
+        .map_err(|e| Stop(crate::cli::EXIT_ERRORS, e))?;
     // The project's database holds the result (AD-35): opened as `agentic
     // stop` opens it, before anything is sent.
     let req = OpenRequest {
@@ -156,11 +163,6 @@ pub(super) async fn probe(
             ),
         )
     })?;
-    let root = project
-        .canonicalize()
-        .unwrap_or_else(|_| project.to_path_buf());
-    let snapshot = crate::run::snapshot_of(places, &root, project, not_done)
-        .map_err(|e| Stop(crate::cli::EXIT_ERRORS, e))?;
     // Blocks are kept for the words and written to the project's audit log.
     let blocks = Arc::new(Blocks::default());
     let sink: Arc<dyn AuditSink> = Arc::new(Both(
@@ -230,9 +232,11 @@ pub(super) async fn probe(
         windows.as_ref().map(|w| w as &dyn ContextWindows),
     )
     .await;
-    let outcome = match outcome {
-        Ok(outcome) => outcome,
-        Err(e) => return refuse(not_judged(id, model, &reserved, &e, &blocks)),
+    // A capped window or a lowered reply budget is said, as `test` says it,
+    // also when a later call got no answer (review round 2).
+    let warnings = match &outcome {
+        Ok(outcome) => &outcome.warnings,
+        Err(e) => &e.warnings,
     };
     // Story 2.9: the file chips the model's merged facts claim.
     let claimed = crate::routing::provider_of(id, &loaded)
@@ -259,13 +263,22 @@ pub(super) async fn probe(
         match part {
             Ok(part) => files.push((fixture.chip, part)),
             // Nothing judged on any call: nothing is stored (2.7).
-            Err(e) => return refuse(not_judged(id, model, &reserved, &e, &blocks)),
+            Err(e) => {
+                // The text probe's warnings are still said (review round 2).
+                for warning in warnings {
+                    let _ = writeln!(out, "agentic: {}", one_line(warning));
+                }
+                return refuse(not_judged(id, model, &reserved, &e, &blocks));
+            }
         }
     }
-    // A capped window or a lowered reply budget is said, as `test` says it.
-    for warning in &outcome.warnings {
+    for warning in warnings {
         let _ = writeln!(out, "agentic: {}", one_line(warning));
     }
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(e) => return refuse(not_judged(id, model, &reserved, &e.error, &blocks)),
+    };
     let lines = part_lines(&outcome);
     let why = (!outcome.passed()).then(|| {
         lines
