@@ -61,7 +61,9 @@ use am_testkit::{FakeEgress, FakeLlm, FakeProjectIdentity, FakeTerminal, Scripte
 use sha2::{Digest, Sha256};
 
 const CLOCK: &str = "2026-12-04T09:00:00Z";
-const OLLAMA_CHAT: &str = "/v1/chat/completions";
+/// Story 4.20 (AD-31): `local-ollama` calls go to Ollama's native chat API;
+/// the compatible captures are replayed re-written as its NDJSON.
+const OLLAMA_CHAT: &str = "/api/chat";
 const RAW_SWITCH: &str = "AGENTIC_GOLDEN_RAW_STREAM";
 const MODEL_VAR: &str = "AGENTIC_GOLDEN_MODEL";
 const ACCOUNT_VAR: &str = "AGENTIC_GOLDEN_ACCOUNT";
@@ -417,9 +419,7 @@ impl EgressClient for FirstOdd {
         request
             .headers
             .push(("authorization".into(), format!("Bearer {HEADER_CANARY}")));
-        if request.url.contains("chat/completions")
-            && self.chats.fetch_add(1, Ordering::SeqCst) == 0
-        {
+        if request.url.contains(OLLAMA_CHAT) && self.chats.fetch_add(1, Ordering::SeqCst) == 0 {
             self.odd.send(request)
         } else {
             self.clean.send(request)
@@ -433,9 +433,9 @@ impl Env {
     /// call carries the header canary.
     async fn wired(&self, var: Vars) -> (Ran, Arc<FakeEgress>) {
         let odd = FakeEgress::new();
-        odd.replay(OLLAMA_CHAT, LEAK);
+        odd.replay_as_native(OLLAMA_CHAT, LEAK);
         let clean = FakeEgress::new();
-        clean.replay(OLLAMA_CHAT, CLEAN);
+        clean.replay_as_native(OLLAMA_CHAT, CLEAN);
         let calls = Arc::new(FirstOdd {
             odd: odd.clone(),
             clean,
@@ -961,7 +961,7 @@ fn thinking_project(env: &Env, id: &str) -> PathBuf {
 /// sink.
 async fn run_hello(env: &Env, root: &Path, sink: Arc<dyn RawStreamSink>) {
     let egress = FakeEgress::new();
-    egress.replay("/chat/completions", LEAK);
+    egress.replay_as_native(OLLAMA_CHAT, LEAK);
     let egress = am_testkit::Discovering::loaded(egress);
     let maker = Arc::new(
         move |_d: Arc<dyn EgressDirectory>, _s: Arc<dyn SecretStore>, _a: Arc<dyn AuditSink>| {

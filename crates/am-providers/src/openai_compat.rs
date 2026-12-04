@@ -1,6 +1,9 @@
 //! OpenAI-chat-compatible adapter (`{base_url}/chat/completions`, streaming
-//! SSE): OpenAI's cloud, LM Studio (`local-lmstudio`, 127.0.0.1:1234), Ollama
-//! (`local-ollama`, 127.0.0.1:11434) and compatible endpoints.
+//! SSE): OpenAI's cloud, LM Studio (`local-lmstudio`, 127.0.0.1:1234) and
+//! compatible endpoints. Since story 4.20 a run's and `accounts test`'s
+//! calls to `local-ollama` go through [`crate::ollama_native`] instead, so
+//! this adapter has no Ollama constructor (review round 1). It sets no
+//! window: `ChatRequest::context_window` is never read here.
 //!
 //! The stream (story 2.3):
 //! - text is `delta.content` only; a reasoning model's thinking
@@ -54,7 +57,7 @@ use crate::common::{
     send_cancellable,
 };
 
-const IMAGE_TYPES: [&str; 3] = ["image/jpeg", "image/png", "image/webp"];
+pub(crate) const IMAGE_TYPES: [&str; 3] = ["image/jpeg", "image/png", "image/webp"];
 
 /// The host of an OpenAI Account's one endpoint (AD-48).
 pub const OPENAI_HOST: &str = "api.openai.com";
@@ -82,7 +85,7 @@ pub struct OpenAiCompatProvider {
 }
 
 /// The most of a response the raw-stream option keeps.
-const RAW_STREAM_CAP: usize = 1_048_576;
+pub(crate) const RAW_STREAM_CAP: usize = 1_048_576;
 
 impl OpenAiCompatProvider {
     pub fn new(
@@ -106,11 +109,6 @@ impl OpenAiCompatProvider {
     /// LM Studio's reserved local Account.
     pub fn lm_studio(egress: Arc<dyn EgressClient>) -> Self {
         Self::reserved(egress, am_domain::net::LOCAL_LMSTUDIO)
-    }
-
-    /// Ollama's reserved local Account.
-    pub fn ollama(egress: Arc<dyn EgressClient>) -> Self {
-        Self::reserved(egress, am_domain::net::LOCAL_OLLAMA)
     }
 
     /// A reserved local Account at the endpoint am-domain defines for it,
@@ -349,7 +347,7 @@ fn on_content(st: &mut StreamState, sink: &Arc<dyn EventSink>, t: &str) {
 /// thinking, an unclosed `<think>` to the end; every other `</think>` is
 /// dropped. A cleaned answer is trimmed at the end, and at the start when
 /// it starts the reply (`at_start`). With no tag, the content unchanged.
-fn split_thinking(held: &str, at_start: bool) -> (String, String) {
+pub(crate) fn split_thinking(held: &str, at_start: bool) -> (String, String) {
     let mut thought = String::new();
     let mut answer = String::new();
     let mut s = held;
@@ -446,7 +444,7 @@ impl StreamState {
 /// Whether a thinking tag lies in `tail` followed by `piece` (the end of
 /// what came before, then the new delta); `tail` is then set to the last
 /// characters, enough to hold the start of a tag.
-fn saw_tag(tail: &mut String, piece: &str) -> bool {
+pub(crate) fn saw_tag(tail: &mut String, piece: &str) -> bool {
     let joined = format!("{tail}{piece}");
     let found = joined.contains(THINK_START) || joined.contains(THINK_END);
     let keep = THINK_END.len() - 1;
@@ -678,7 +676,7 @@ impl LlmProvider for OpenAiCompatProvider {
 /// An odd reply (DR-234): a stray thinking tag in the content or the
 /// reasoning, the answer said two or more times, or no answer and no tool
 /// call.
-fn is_odd(tagged: bool, outcome: &ChatOutcome) -> bool {
+pub(crate) fn is_odd(tagged: bool, outcome: &ChatOutcome) -> bool {
     tagged
         || (outcome.text.trim().is_empty() && outcome.tool_calls.is_empty())
         || repeats(&outcome.text)

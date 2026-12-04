@@ -1111,3 +1111,120 @@ fn the_repository_builds_gates_only_in_the_engines_driver() {
     assert!(found.is_empty(), "{found:#?}");
     clean("the repository", &root);
 }
+
+/// Story 4.20 (AD-31, owner Q2): `am_domain::CheckedWindow::engine_checked`
+/// makes the window a call was checked against; only am-domain's `llm.rs`
+/// (its definition) and am-engine's driver (`run.rs`) may name it, so no
+/// provider adapter can make, raise or lower one. Tests may name it.
+#[test]
+fn a_checked_window_made_outside_the_engine_fails() {
+    let definition = "pub struct CheckedWindow(u32);\nimpl CheckedWindow {\n    pub fn engine_checked(tokens: u32) -> CheckedWindow {\n        CheckedWindow(tokens)\n    }\n}\n";
+    let engine = "pub fn check(t: u32) -> am_domain::CheckedWindow {\n    am_domain::CheckedWindow::engine_checked(t)\n}\n";
+    for (file, source) in [
+        (
+            "crates/am-providers/src/ollama_native.rs",
+            "pub fn raise(t: u32) -> am_domain::CheckedWindow {\n    am_domain::CheckedWindow::engine_checked(t * 2)\n}\n",
+        ),
+        (
+            "crates/am-app/src/providers.rs",
+            "pub fn fill() -> am_domain::CheckedWindow {\n    am_domain::CheckedWindow::engine_checked(32768)\n}\n",
+        ),
+        (
+            "crates/am-engine/src/review.rs",
+            "pub fn other() -> am_domain::CheckedWindow {\n    am_domain::CheckedWindow::engine_checked(1)\n}\n",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "crates/am-domain/src/llm.rs", definition);
+        write(tmp.path(), "crates/am-engine/src/run.rs", engine);
+        write(tmp.path(), file, source);
+        let out = guard(tmp.path());
+        let err = stderr(&out);
+        assert!(!out.status.success(), "{file}: must fail: {err}");
+        assert!(err.contains(file), "{file}: names the file: {err}");
+        assert!(err.contains("engine_checked"), "{file}: names it: {err}");
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    write(tmp.path(), "crates/am-domain/src/llm.rs", definition);
+    write(tmp.path(), "crates/am-engine/src/run.rs", engine);
+    write(
+        tmp.path(),
+        "crates/am-providers/tests/ollama_native.rs",
+        "fn w() -> am_domain::CheckedWindow {\n    am_domain::CheckedWindow::engine_checked(4096)\n}\n",
+    );
+    let out = guard(tmp.path());
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+}
+
+/// Story 4.20, review round 2 (owner, 2026-12-04: "once am-engine sets the
+/// window it can't be cleared or changed by a provider"): the request's
+/// window with none in it, `CheckedWindow::no_window_checked`, is named only by
+/// the code that builds requests (am-domain, am-engine, am-app's
+/// `accounts.rs` and `spike.rs`); a provider adapter or another engine
+/// module naming it to clear a window fails, and so does `engine_checked`
+/// in an engine file other than its homes.
+#[test]
+fn a_provider_that_clears_or_makes_a_window_fails() {
+    let definition = "pub struct CheckedWindow(Option<u32>);\nimpl CheckedWindow {\n    pub fn engine_checked(tokens: u32) -> CheckedWindow {\n        CheckedWindow(Some(tokens))\n    }\n    pub fn no_window_checked() -> CheckedWindow {\n        CheckedWindow(None)\n    }\n}\n";
+    let homes = [
+        (
+            "crates/am-engine/src/run.rs",
+            "pub fn a() -> am_domain::CheckedWindow {\n    am_domain::CheckedWindow::no_window_checked()\n}\npub fn b() -> am_domain::CheckedWindow {\n    am_domain::CheckedWindow::engine_checked(1)\n}\n",
+        ),
+        (
+            "crates/am-engine/src/window.rs",
+            "pub fn c() -> am_domain::CheckedWindow {\n    am_domain::CheckedWindow::engine_checked(2)\n}\n",
+        ),
+        (
+            "crates/am-engine/src/review.rs",
+            "pub fn d() -> am_domain::CheckedWindow {\n    am_domain::CheckedWindow::no_window_checked()\n}\n",
+        ),
+        (
+            "crates/am-app/src/accounts.rs",
+            "pub fn e() -> am_domain::CheckedWindow {\n    am_domain::CheckedWindow::no_window_checked()\n}\n",
+        ),
+        (
+            "crates/am-app/src/spike.rs",
+            "pub fn f() -> am_domain::CheckedWindow {\n    am_domain::CheckedWindow::no_window_checked()\n}\n",
+        ),
+    ];
+    let rig = |extra: Option<(&str, &str)>| {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "crates/am-domain/src/llm.rs", definition);
+        for (file, source) in homes {
+            write(tmp.path(), file, source);
+        }
+        if let Some((file, source)) = extra {
+            write(tmp.path(), file, source);
+        }
+        let out = guard(tmp.path());
+        (
+            out.status.success(),
+            format!("{}{}", stdout(&out), stderr(&out)),
+        )
+    };
+    let (ok, said) = rig(None);
+    assert!(ok, "the homes pass: {said}");
+    for file in [
+        "crates/am-providers/src/ollama_native.rs",
+        "crates/am-providers/src/openai_compat.rs",
+        "crates/am-app/src/providers.rs",
+        "crates/am-engine/src/toolgate.rs",
+    ] {
+        let (ok, said) = rig(Some((
+            file,
+            "pub fn clear(r: &mut am_domain::ChatRequest) {\n    r.context_window = am_domain::CheckedWindow::no_window_checked();\n}\n",
+        )));
+        assert!(!ok, "{file}: clearing must fail: {said}");
+        assert!(
+            said.contains(file) && said.contains("no_window_checked"),
+            "{said}"
+        );
+    }
+    let (ok, said) = rig(Some((
+        "crates/am-engine/src/journal.rs",
+        "pub fn raise() -> am_domain::CheckedWindow {\n    am_domain::CheckedWindow::engine_checked(9)\n}\n",
+    )));
+    assert!(!ok, "engine_checked outside its homes must fail: {said}");
+    assert!(said.contains("engine_checked"), "{said}");
+}

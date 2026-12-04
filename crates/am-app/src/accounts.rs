@@ -106,7 +106,7 @@ use am_engine::TokenSignal;
 use am_providers::anthropic::ANTHROPIC_HOST;
 use am_providers::local;
 use am_providers::openai_compat::{OPENAI_BASE_URL, OPENAI_HOST};
-use am_providers::{AnthropicProvider, OpenAiCompatProvider};
+use am_providers::{AnthropicProvider, OllamaNativeProvider, OpenAiCompatProvider};
 use tokio_util::sync::CancellationToken;
 
 mod change;
@@ -1789,7 +1789,7 @@ async fn test(
         CLOUD_TEST_TOKENS
     };
     let show = shown.thinking;
-    match test_call(provider.as_ref(), &model, limit, shown, out).await {
+    match test_call(provider.as_ref(), test_request(&model, limit), shown, out).await {
         Ok(reply) => {
             after_reply(&reply, &model, limit, show, out)?;
             let tokens = tokens_words(&reply);
@@ -1830,14 +1830,11 @@ async fn test(
 
 /// `test`'s one call: the fixed prompt to `model`, each piece of the reply
 /// printed as it arrives ([`printable`]: newlines kept).
-async fn test_call(
-    provider: &dyn LlmProvider,
-    model: &str,
-    limit: u32,
-    shown: ThinkingShown<'_>,
-    out: &mut dyn Write,
-) -> Result<ChatOutcome, ProviderError> {
-    let request = ChatRequest {
+/// The one-line test request to `model` with the reply budget `limit`, with
+/// no checked window (a `local-ollama` test has it checked by am-engine,
+/// story 4.20 review round 2).
+fn test_request(model: &str, limit: u32) -> ChatRequest {
+    ChatRequest {
         model: model.to_string(),
         system: Vec::new(),
         messages: vec![Message {
@@ -1846,7 +1843,16 @@ async fn test_call(
         }],
         tools: Vec::new(),
         max_output_tokens: limit,
-    };
+        context_window: am_domain::CheckedWindow::no_window_checked(),
+    }
+}
+
+async fn test_call(
+    provider: &dyn LlmProvider,
+    request: ChatRequest,
+    shown: ThinkingShown<'_>,
+    out: &mut dyn Write,
+) -> Result<ChatOutcome, ProviderError> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut call = provider.stream(
         request,
@@ -2153,18 +2159,64 @@ async fn test_local(
             call
         }
     };
-    let provider = if id == LOCAL_LMSTUDIO {
-        OpenAiCompatProvider::lm_studio(egress)
-    } else {
-        OpenAiCompatProvider::ollama(egress)
-    };
+    // Story 4.20 (AD-31): `local-ollama` through Ollama's native chat API,
+    // with the window am-engine checks now, read from the server as a run
+    // reads it (this Mac's `local_windows` included; no project, so no
+    // declared window); with none, nothing is
+    // sent (review round 2; owner, 2026-12-04). LM Studio through the
+    // compatible one, unchanged.
+    let request = test_request(&model, LOCAL_TEST_TOKENS);
+    let (provider, api, request): (Box<dyn LlmProvider>, &str, ChatRequest) =
+        if id == LOCAL_LMSTUDIO {
+            (
+                Box::new(OpenAiCompatProvider::lm_studio(egress)),
+                "/v1",
+                request,
+            )
+        } else {
+            let (loaded, _) = crate::prices::this_macs_accounts(&ctx.places);
+            let windows = crate::providers::LocalWindows::new(
+                egress.clone(),
+                &am_config::Capabilities::default(),
+            )
+            .with_local_windows(&loaded.accounts);
+            match am_engine::window::checked_request(&windows, id, request).await {
+                Ok((request, warning)) => {
+                    // Review round 2: a capped window and a lowered reply
+                    // budget are said, as a run journals them.
+                    if let Some(warning) = warning {
+                        let _ = writeln!(out, "agentic: {}", one_line(&warning));
+                    }
+                    (
+                        Box::new(OllamaNativeProvider::local(egress)),
+                        "/api",
+                        request,
+                    )
+                }
+                // Only the read of a server that did not answer at all.
+                Err(words) if words.starts_with(&format!("`{id}` is {}", local::NOT_ANSWERING)) => {
+                    return refuse(local_not_answering(
+                        id,
+                        endpoint,
+                        &server,
+                        ", so its context window could not be read and the test call was not sent",
+                    ));
+                }
+                Err(words) => {
+                    return refuse(format!(
+                        "the test call of the Account '{id}' (model {model}) was not sent: {}",
+                        one_line(&format!("{words}{}", blocks.words()))
+                    ));
+                }
+            }
+        };
     let show = shown.thinking;
-    match test_call(&provider, &model, LOCAL_TEST_TOKENS, shown, out).await {
+    match test_call(provider.as_ref(), request, shown, out).await {
         Ok(reply) => {
             after_reply(&reply, &model, LOCAL_TEST_TOKENS, show, out)?;
             let _ = writeln!(
                 out,
-                "agentic: the Account '{id}' answered from {endpoint}/v1 (model {model}, {}); it is a local Account, so no credential was sent",
+                "agentic: the Account '{id}' answered from {endpoint}{api} (model {model}, {}); it is a local Account, so no credential was sent",
                 tokens_words(&reply)
             );
             Ok(())

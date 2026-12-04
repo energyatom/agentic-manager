@@ -39,5 +39,6 @@ pub mod schema;
 pub mod stop;
 pub mod toolgate;
 pub mod verdict;
+pub mod window;
 
 pub use cancel::{CancelTree, TokenSignal};

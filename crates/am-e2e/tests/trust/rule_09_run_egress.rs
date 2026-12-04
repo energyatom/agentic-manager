@@ -33,7 +33,8 @@ use am_domain::{
 };
 use am_testkit::{CollectAudit, FakeEgress, FakeProjectIdentity, FakeSecretStore, FakeTerminal};
 
-const OLLAMA_CHAT: &str = "http://127.0.0.1:11434/v1/chat/completions";
+/// Story 4.20 (AD-31): `local-ollama` calls go to Ollama's native chat API.
+const OLLAMA_CHAT: &str = "http://127.0.0.1:11434/api/chat";
 /// Story 3.10 (AD-31): the window read before each try on a reserved local
 /// link, on the same pinned endpoint: the pulled models, then the loaded ones.
 const OLLAMA_TAGS: &str = "http://127.0.0.1:11434/api/tags";
@@ -251,7 +252,7 @@ struct Wire {
 impl Wire {
     fn new() -> Wire {
         let transport = net::ScriptedTransport::new();
-        transport.on(OLLAMA_CHAT, sse("ollama/chat_thinking.sse"));
+        transport.on(OLLAMA_CHAT, json("ollama/chat_native_plain.ndjson"));
         // Story 3.10: Ollama answers the window read with `qwen3.5:4b`
         // loaded (32,768), as a real server with the model loaded does.
         transport.on(OLLAMA_TAGS, json("ollama/tags.json"));
@@ -380,10 +381,11 @@ async fn a_run_reaches_only_its_pinned_loopback_endpoint() {
     // no other host, no credential.
     assert_eq!(
         wire.hops(),
+        // Story 4.20: a loaded model's window is used as reported, so
+        // `/api/show` is not read; the call is native, with `num_ctx`.
         vec![
             OLLAMA_TAGS.to_string(),
             OLLAMA_PS.to_string(),
-            OLLAMA_SHOW.to_string(),
             OLLAMA_CHAT.to_string()
         ],
         "{}",

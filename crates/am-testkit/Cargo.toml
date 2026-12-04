@@ -21,6 +21,9 @@ am-domain.workspace = true
 am-net.workspace = true
 tokio.workspace = true
 jiff.workspace = true
+# Story 4.20: `ollama_native_from_sse` re-writes the owner's compatible
+# Ollama captures as native NDJSON; a workspace crate already in the Stack.
+serde_json.workspace = true
 
 [dev-dependencies]
 # Paused time for deterministic timeouts and delays (story 1.3).

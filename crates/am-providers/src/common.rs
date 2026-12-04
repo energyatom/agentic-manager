@@ -201,6 +201,12 @@ pub async fn send_cancellable(
     Ok(Some(resp))
 }
 
+/// A stream's own error words (an error event or line), redacted where they
+/// enter (story 2.5, owner Q2(a)); `provider error` when there are none.
+pub(crate) fn stream_error_words(words: Option<&str>) -> String {
+    words.map_or("provider error".to_string(), am_domain::redaction::redact)
+}
+
 /// Story 3.8 (AD-19): a network failure (connect refused, reset, idle
 /// limit, a body cut mid-stream) is `Network`, which is transient; every
 /// other egress refusal (blocked, keychain, missing secret, too large) is

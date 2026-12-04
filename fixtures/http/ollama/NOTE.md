@@ -127,3 +127,41 @@ into memory").
   the tester's guess.
 - `ps_loaded_large.json`: `ps_loaded.json` with `context_length` 131072
   (the CLI test's fallback, loaded already).
+
+## Native chat captures (story 4.20)
+
+The manager captured these live on 2026-12-04 (the owner's answer to the
+4.20 plan's Q5) from the owner's Ollama 0.40.19 with `qwen3.5:4b` (runner
+`mlx`), through `POST http://127.0.0.1:11434/api/chat` with
+`"stream":true` and `"options":{"num_ctx":32768,…}`. No key was sent. The
+body is NDJSON: one JSON object a line, the last with `"done":true`.
+Ollama streams the model's thinking in `message.thinking`, apart from
+`message.content`.
+
+- `chat_native_plain.ndjson`: "Say OK." 383 characters of thinking, then
+  the answer `OK`; `done_reason: stop`, `prompt_eval_count` 13 and
+  `eval_count` 105 (the output count includes the thinking).
+- `chat_native_thinking_tool_call.ndjson`: one `add` tool (two numbers) and
+  a prompt to add 2 and 3 with it. 141 characters of thinking, then one
+  line holding the whole tool call (`id` `call_qab197a9`,
+  `function.index` 0, `name` `add`, `arguments` the JSON object
+  `{"a":2,"b":3}`, not a string), no answer; `done_reason: stop` (not a
+  tool-call reason), `prompt_eval_count` 287 and `eval_count` 78.
+- `chat_native_cut_num_predict.ndjson`: a counting prompt at
+  `num_predict` 8, with no thinking: the answer `One, Two, Three, Four,`
+  cut off; `done_reason: length`, `prompt_eval_count` 21 and `eval_count` 8.
+
+The implementer trimmed each line to what the parser reads, plus the model
+id: `model`, `message` as captured (`role`, `content`, `thinking`,
+`tool_calls`), `done`, `done_reason`, `prompt_eval_count` and
+`eval_count`. Dropped from every line: `created_at`; from the last line:
+`total_duration`, `load_duration`, `prompt_eval_duration`,
+`eval_duration` and `prompt_eval_cached_count`. Each line is re-serialised
+as compact JSON, in the captured order; the text is kept as captured
+(synthetic model output on fixed prompts).
+
+The other tests of `local-ollama`'s native path (am-app, am-e2e and the
+smoke tests) replay the compatible captures above (`chat_thinking*.sse` and
+the hand-written streams in the tests) re-written as native NDJSON by
+`am_testkit::ollama_native_from_sse`: **derived**, not captured. Only the
+three `chat_native_*` files are Ollama's own native output.
