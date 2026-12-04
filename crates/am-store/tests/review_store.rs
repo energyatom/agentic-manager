@@ -1056,7 +1056,8 @@ fn schema_is_version_22() {
     // Story 3.16b adds 0023 (held document versions).
     // Story 3.13 adds 0024 (offered tools per attempt).
     // Story 2.7 adds 0025 (capability probes).
-    assert_eq!(SCHEMA_VERSION, 25);
+    // Story 2.9 adds 0026 (file probes).
+    assert_eq!(SCHEMA_VERSION, 26);
     assert_eq!(StepStatus::WaitingReview.as_str(), "waiting_review");
     assert!(StepStatus::ALL.contains(&StepStatus::WaitingReview));
 }

@@ -112,6 +112,7 @@ use tokio_util::sync::CancellationToken;
 mod change;
 mod migrate;
 mod probe;
+mod probe_files;
 
 use crate::cli::{EXIT_ERRORS, EXIT_OK, EXIT_USAGE};
 use crate::key_use::{self, Refused};
@@ -1666,6 +1667,11 @@ pub(crate) fn probe_prompts() -> am_engine::probe::ProbePrompts {
     }
 }
 
+/// Story 2.9: the file probe's fixed prompt, authored here (AD-10).
+pub(crate) fn file_prompt() -> Instruction {
+    Instruction::authored("The attached file shows one word. Reply with that word only.")
+}
+
 /// `test`'s refusal of an Account the key-use check refused.
 fn refused_words(
     id: &str,
@@ -1825,17 +1831,26 @@ async fn test(
         &account.provider,
         &am_config::Capabilities::default(),
     );
+    // Story 2.9: the shipped file facts, as its output-limit policy.
+    let files = crate::providers::file_inputs_policy(
+        &account.provider,
+        &am_config::Capabilities::default(),
+    );
     let provider: Box<dyn LlmProvider> = if account.provider == ANTHROPIC {
-        Box::new(AnthropicProvider::new(egress, id))
+        Box::new(files.apply_anthropic(AnthropicProvider::new(egress, id)))
     } else if keyed {
-        Box::new(policy.apply(
+        Box::new(policy.apply(files.apply_compat(
             OpenAiCompatProvider::new(egress, id, endpoint.call_base()).with_auth(AuthRef {
                 scheme: AuthScheme::Bearer,
                 account_id: id.to_string(),
             }),
-        ))
+        )))
     } else {
-        Box::new(policy.apply(OpenAiCompatProvider::new(egress, id, endpoint.call_base())))
+        Box::new(policy.apply(files.apply_compat(OpenAiCompatProvider::new(
+            egress,
+            id,
+            endpoint.call_base(),
+        ))))
     };
     // Story 2.6: a keyless Account on this Mac is free.
     let limit = if !keyed && endpoint.loopback {
@@ -2224,7 +2239,13 @@ async fn test_local(
     let (provider, api, request): (Box<dyn LlmProvider>, &str, ChatRequest) =
         if id == LOCAL_LMSTUDIO {
             (
-                Box::new(OpenAiCompatProvider::lm_studio(egress)),
+                Box::new(
+                    crate::providers::file_inputs_policy(
+                        "lmstudio",
+                        &am_config::Capabilities::default(),
+                    )
+                    .apply_compat(OpenAiCompatProvider::lm_studio(egress)),
+                ),
                 "/v1",
                 request,
             )
@@ -2243,7 +2264,13 @@ async fn test_local(
                         let _ = writeln!(out, "agentic: {}", one_line(&warning));
                     }
                     (
-                        Box::new(OllamaNativeProvider::local(egress)),
+                        Box::new(
+                            crate::providers::file_inputs_policy(
+                                "ollama",
+                                &am_config::Capabilities::default(),
+                            )
+                            .apply_ollama(OllamaNativeProvider::local(egress)),
+                        ),
                         "/api",
                         request,
                     )

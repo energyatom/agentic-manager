@@ -296,6 +296,139 @@ pub fn merged_capability(
     })
 }
 
+/// A model's file facts (story 2.9, AD-31), each field taken from the
+/// project's `models/capabilities.yaml` when it sets it, else from the
+/// shipped file.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MergedFileInputs {
+    pub reads_pdf: Option<am_domain::chips::Fact<bool>>,
+    pub reads_images: Option<am_domain::chips::Fact<bool>>,
+    pub reads_office: Option<am_domain::chips::Fact<bool>>,
+    pub reads_audio: Option<am_domain::chips::Fact<bool>>,
+    pub limits: am_domain::FileLimits,
+    pub estimate: am_domain::FileEstimate,
+    /// Parsed and shipped, not enforced (DR-284).
+    pub pdf_max_pages: Option<u64>,
+}
+
+impl MergedFileInputs {
+    /// As the file chips read them.
+    pub fn file_facts(&self) -> am_domain::chips::FileFacts {
+        am_domain::chips::FileFacts {
+            reads_pdf: self.reads_pdf,
+            reads_images: self.reads_images,
+            reads_office: self.reads_office,
+            reads_audio: self.reads_audio,
+        }
+    }
+
+    /// As an adapter takes them: an unset flag reads false.
+    pub fn inputs(&self) -> am_domain::FileInputs {
+        let flag = |f: Option<am_domain::chips::Fact<bool>>| f.is_some_and(|f| f.value);
+        am_domain::FileInputs {
+            reads: am_domain::ModelCapabilities {
+                reads_pdf: flag(self.reads_pdf),
+                reads_images: flag(self.reads_images),
+                reads_office: flag(self.reads_office),
+                reads_audio: flag(self.reads_audio),
+            },
+            limits: self.limits,
+            estimate: self.estimate,
+        }
+    }
+}
+
+/// The merged file facts of `provider`'s `model` (story 2.9): the project's
+/// set fields over the shipped ones, field by field. `None` when neither
+/// file names that provider and model.
+pub fn merged_file_inputs(
+    provider: &str,
+    model: &str,
+    project: &Capabilities,
+) -> Option<MergedFileInputs> {
+    merged_file_inputs_over(provider, model, project, &shipped_capabilities())
+}
+
+fn merged_file_inputs_over(
+    provider: &str,
+    model: &str,
+    project: &Capabilities,
+    shipped: &Capabilities,
+) -> Option<MergedFileInputs> {
+    use am_domain::chips::{Fact, Known};
+    let find = |caps: &Capabilities| {
+        caps.models
+            .iter()
+            .find(|m| m.provider == provider && m.model == model)
+            .cloned()
+    };
+    let own = find(project);
+    let base = find(shipped);
+    if own.is_none() && base.is_none() {
+        return None;
+    }
+    let (own, base) = (own.as_ref(), base.as_ref());
+    let flag = |field: fn(&ModelCapability) -> Option<bool>| {
+        own.and_then(field)
+            .map(|value| Fact {
+                value,
+                from: Known::Project,
+            })
+            .or_else(|| {
+                base.and_then(field).map(|value| Fact {
+                    value,
+                    from: Known::Shipped,
+                })
+            })
+    };
+    let num =
+        |field: fn(&ModelCapability) -> Option<u64>| own.and_then(field).or(base.and_then(field));
+    Some(MergedFileInputs {
+        reads_pdf: flag(|m| m.reads_pdf),
+        reads_images: flag(|m| m.reads_images),
+        reads_office: flag(|m| m.reads_office),
+        reads_audio: flag(|m| m.reads_audio),
+        limits: am_domain::FileLimits {
+            file_max_bytes: num(|m| m.file_max_bytes),
+            image_max_bytes: num(|m| m.image_max_bytes),
+            request_max_bytes: num(|m| m.request_max_bytes),
+        },
+        estimate: am_domain::FileEstimate {
+            pdf_page_tokens: num(|m| m.pdf_page_tokens),
+            image_token_pixels: num(|m| m.image_token_pixels),
+            text_token_chars: num(|m| m.text_token_chars),
+        },
+        pdf_max_pages: num(|m| m.pdf_max_pages),
+    })
+}
+
+/// The merged file inputs of every model either file names for `provider`
+/// (story 2.9), keyed by model: what an adapter is handed.
+pub fn file_inputs(
+    provider: &str,
+    project: &Capabilities,
+) -> BTreeMap<String, am_domain::FileInputs> {
+    let shipped = shipped_capabilities();
+    let mut out = BTreeMap::new();
+    for m in shipped.models.iter().chain(project.models.iter()) {
+        if m.provider != provider || out.contains_key(&m.model) {
+            continue;
+        }
+        // Review round 2: a model whose files set no `reads_*` flag (an
+        // entry that only sets a window, say) is left out, so the adapter
+        // keeps its provider default, as for a model in neither file.
+        if let Some(merged) = merged_file_inputs_over(provider, &m.model, project, &shipped)
+            && (merged.reads_pdf.is_some()
+                || merged.reads_images.is_some()
+                || merged.reads_office.is_some()
+                || merged.reads_audio.is_some())
+        {
+            out.insert(m.model.clone(), merged.inputs());
+        }
+    }
+    out
+}
+
 /// Reads and checks the project at `root` (no reference-file check).
 pub fn load(root: &Path) -> Result<Loaded, LoadError> {
     load_in(root, LoadOptions::default())

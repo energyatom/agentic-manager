@@ -123,6 +123,12 @@ pub struct ModelCapability {
     pub context_window: Option<u64>,
     pub max_output_tokens: Option<u64>,
     pub tools: Option<bool>,
+    /// The `reads_*` flags: which file types the model reads natively (AD-31,
+    /// the file chips of story 2.9). Classification proposed as not
+    /// privilege-widening for story 4.17 (DR-282): a flag lets a file the
+    /// seat already holds through its folder grant go to a model the config
+    /// already lets it call, adding no host, tool, spend ceiling or file
+    /// access; the cloud folder-link two-step (epic 12) still gates cloud.
     pub reads_pdf: Option<bool>,
     pub reads_images: Option<bool>,
     pub reads_office: Option<bool>,
@@ -138,6 +144,33 @@ pub struct ModelCapability {
     /// 4.17's exhaustive match): it is a known fact shown on a chip, and adds
     /// no host, tool, spend ceiling or file access.
     pub structured_output: Option<bool>,
+    /// The largest single non-text file part the model takes, in bytes
+    /// (story 2.9, AD-31). Not privilege-widening (AD-15; for story 4.17's
+    /// exhaustive match; proposed, DR-282): a size limit on what is sent. A
+    /// project value overrides the shipped one either way, so it can loosen
+    /// a shipped limit, but it adds no host, tool, spend ceiling or file
+    /// access: the file must already reach the seat through its grants.
+    pub file_max_bytes: Option<u64>,
+    /// The largest image part, in bytes (story 2.9). Not privilege-widening,
+    /// as `file_max_bytes`.
+    pub image_max_bytes: Option<u64>,
+    /// The largest sum of a request's non-text file parts, in bytes (story
+    /// 2.9). Not privilege-widening, as `file_max_bytes`.
+    pub request_max_bytes: Option<u64>,
+    /// The most PDF pages the model takes (story 2.9; parsed, not enforced:
+    /// enforcing needs a page count, DR-284). Not privilege-widening, as
+    /// `file_max_bytes`.
+    pub pdf_max_pages: Option<u64>,
+    /// Estimated input tokens per PDF page (story 2.9). Not
+    /// privilege-widening (AD-15): an estimate, no host, tool, spend ceiling
+    /// or file access.
+    pub pdf_page_tokens: Option<u64>,
+    /// Image pixels per estimated input token (story 2.9). Not
+    /// privilege-widening, as `pdf_page_tokens`.
+    pub image_token_pixels: Option<u64>,
+    /// Text characters per estimated input token (story 2.9). Not
+    /// privilege-widening, as `pdf_page_tokens`.
+    pub text_token_chars: Option<u64>,
 }
 
 /// `tools.yaml`: built-in tool settings, search and MCP servers. (Its

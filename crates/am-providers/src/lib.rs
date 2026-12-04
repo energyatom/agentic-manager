@@ -16,6 +16,7 @@ mod common;
 pub mod local;
 pub mod ollama_native;
 pub mod openai_compat;
+pub mod openai_responses;
 pub mod sse;
 
 pub use anthropic::AnthropicProvider;

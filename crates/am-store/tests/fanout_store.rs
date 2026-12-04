@@ -914,7 +914,8 @@ fn schema_is_version_20() {
     // document versions).
     // Story 3.13 adds 0024 (offered tools per attempt).
     // Story 2.7 adds 0025 (capability probes).
-    assert_eq!(SCHEMA_VERSION, 25);
+    // Story 2.9 adds 0026 (file probes).
+    assert_eq!(SCHEMA_VERSION, 26);
     assert_eq!(
         QuestionChoice::ContinueWithFinished.as_str(),
         "continue_with_finished"

@@ -13,6 +13,14 @@
 //! Keychain read until epic 4 story 18 (owner, 2026-11-22). A call that
 //! got no answer to judge stores nothing; no model text is printed or kept.
 //!
+//! Story 2.9: after the two calls, one more per file chip the model's
+//! merged facts claim (PDF, images, office files, in that order), each
+//! carrying the app's own synthetic fixture (`probe_files`) and passing only
+//! when the reply names the fixture's word. A fixture the adapter refuses
+//! fails in the adapter's words with nothing sent. A claimed audio chip is
+//! not probed (no audio fixture ships yet, DR-281). The file results are
+//! stored with the probe, one row per chip.
+//!
 //! `chips` reads the project's config and, when this Mac has its runtime
 //! folder, its stored probes; it sends nothing, reads no key and creates no
 //! runtime folder.
@@ -22,7 +30,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use am_config::user_accounts::LoadedAccounts;
-use am_domain::chips::{ProbeFact, chips as chips_of};
+use am_domain::chips::{FileChip, FileProbeFact, ProbeFact, chips as chips_of, file_chips};
 use am_domain::local::ContextWindows;
 use am_domain::net::{LOCAL_LMSTUDIO, LOCAL_OLLAMA, reserved_local_account};
 use am_domain::routing::ModelChoice;
@@ -38,6 +46,13 @@ use crate::runtime::{OpenRequest, owner};
 
 /// The store version that holds `capability_probes`.
 const PROBES_VERSION: i64 = 25;
+
+/// The store version that holds `capability_file_probes` (story 2.9).
+const FILE_PROBES_VERSION: i64 = 26;
+
+/// No audio fixture ships yet, so a claimed Reads audio chip is not probed.
+const AUDIO_NOT_PROBED: &str =
+    "Reads audio not probed: no audio fixture ships yet (register DR-281); its chip stays known";
 
 /// Where an Account's calls go, as a probe row records it: `<provider>
 /// <base URL>`. A probe counts for the chips only while it still matches.
@@ -63,10 +78,7 @@ fn part_lines(outcome: &ProbeOutcome) -> Vec<String> {
         ("Schema output", &outcome.schema_output),
     ]
     .into_iter()
-    .map(|(what, part)| match part {
-        Part::Passed => format!("{what} passed"),
-        Part::Failed(why) => format!("{what} failed: {why}."),
-    })
+    .map(|(what, part)| part_line(what, part))
     .collect()
 }
 
@@ -170,14 +182,17 @@ pub(super) async fn probe(
                 let windows =
                     crate::providers::LocalWindows::new(egress.clone(), snapshot.capabilities())
                         .with_local_windows(&loaded.accounts);
+                let files = crate::providers::file_inputs_policy("ollama", snapshot.capabilities());
                 (
-                    Box::new(OllamaNativeProvider::local(egress)),
+                    Box::new(files.apply_ollama(OllamaNativeProvider::local(egress))),
                     Some(windows),
                     destination,
                 )
             } else {
+                let files =
+                    crate::providers::file_inputs_policy("lmstudio", snapshot.capabilities());
                 (
-                    Box::new(OpenAiCompatProvider::lm_studio(egress)),
+                    Box::new(files.apply_compat(OpenAiCompatProvider::lm_studio(egress))),
                     None,
                     destination,
                 )
@@ -190,12 +205,16 @@ pub(super) async fn probe(
                 &confirmed.account.provider,
                 snapshot.capabilities(),
             );
+            let files = crate::providers::file_inputs_policy(
+                &confirmed.account.provider,
+                snapshot.capabilities(),
+            );
             (
-                Box::new(policy.apply(OpenAiCompatProvider::new(
+                Box::new(policy.apply(files.apply_compat(OpenAiCompatProvider::new(
                     egress,
                     id,
                     confirmed.endpoint.call_base(),
-                ))),
+                )))),
                 None,
                 format!(
                     "{} {}",
@@ -219,6 +238,40 @@ pub(super) async fn probe(
         Ok(outcome) => &outcome.warnings,
         Err(e) => &e.warnings,
     };
+    // Story 2.9: the file chips the model's merged facts claim.
+    let claimed = crate::routing::provider_of(id, &loaded)
+        .and_then(|p| am_config::merged_file_inputs(p, model, snapshot.capabilities()))
+        .map(|m| m.file_facts())
+        .unwrap_or_default();
+    let claims = |chip: FileChip| claimed.of(chip).is_some_and(|f| f.value);
+    let mut files: Vec<(FileChip, Part)> = Vec::new();
+    for fixture in &super::probe_files::PROBE_FILES {
+        if !claims(fixture.chip) {
+            continue;
+        }
+        let part = am_engine::probe::file_probe(
+            provider.as_ref(),
+            model,
+            LOCAL_TEST_TOKENS,
+            &super::file_prompt(),
+            fixture.data(),
+            fixture.word,
+            probe_prompts().unchecked,
+            windows.as_ref().map(|w| w as &dyn ContextWindows),
+        )
+        .await;
+        match part {
+            Ok(part) => files.push((fixture.chip, part)),
+            // Nothing judged on any call: nothing is stored (2.7).
+            Err(e) => {
+                // The text probe's warnings are still said (review round 2).
+                for warning in warnings {
+                    let _ = writeln!(out, "agentic: {}", one_line(warning));
+                }
+                return refuse(not_judged(id, model, &reserved, &e, &blocks));
+            }
+        }
+    }
     for warning in warnings {
         let _ = writeln!(out, "agentic: {}", one_line(warning));
     }
@@ -235,6 +288,19 @@ pub(super) async fn probe(
             .collect::<Vec<_>>()
             .join(" ")
     });
+    let file_lines: Vec<String> = files
+        .iter()
+        .map(|(chip, part)| part_line(chip.label(), part))
+        .collect();
+    let file_rows = files
+        .iter()
+        .zip(&file_lines)
+        .map(|((chip, part), line)| am_store::FileProbe {
+            chip: chip.as_str().to_string(),
+            passed: *part == Part::Passed,
+            why: (*part != Part::Passed).then(|| line.clone()),
+        })
+        .collect();
     opened
         .store
         .writer()
@@ -247,6 +313,7 @@ pub(super) async fn probe(
                 tool_call_passed: outcome.tool_call == Part::Passed,
                 schema_output_passed: outcome.schema_output == Part::Passed,
                 why,
+                files: file_rows,
             },
         )
         .map_err(|e| {
@@ -255,25 +322,75 @@ pub(super) async fn probe(
                 format!("the probe's result could not be stored: {e}"),
             )
         })?;
-    for line in &lines {
+    for line in lines.iter().chain(&file_lines) {
         let _ = writeln!(out, "{line}");
     }
+    if claims(FileChip::Audio) {
+        let _ = writeln!(out, "{AUDIO_NOT_PROBED}.");
+    }
     let shown = one_line(model);
-    if outcome.passed() {
+    let mut tested: Vec<&str> = Vec::new();
+    let mut known: Vec<&str> = Vec::new();
+    for name in ["Tools", "Structured output"] {
+        if outcome.passed() {
+            tested.push(name);
+        } else {
+            known.push(name);
+        }
+    }
+    for (chip, part) in &files {
+        if *part == Part::Passed {
+            tested.push(chip.label());
+        } else {
+            known.push(chip.label());
+        }
+    }
+    if known.is_empty() {
         let _ = writeln!(
             out,
-            "agentic: {id} › {shown} passed the probe; its Tools and Structured output chips read tested{}",
+            "agentic: {id} › {shown} passed the probe; its {} read tested{}",
+            chip_names(&tested),
             block_words(&blocks)
         );
         Ok(())
     } else {
+        let also = if tested.is_empty() {
+            String::new()
+        } else {
+            format!("; its {} read tested", chip_names(&tested))
+        };
         Err(Stop(
             crate::cli::EXIT_ERRORS,
             format!(
-                "{id} › {shown} did not pass the probe; its Tools and Structured output chips stay known (or not known), as before{}",
+                "{id} › {shown} did not pass the probe; its {} {} known (or not known), as before{also}{}",
+                chip_names(&known),
+                if known.len() == 1 { "stays" } else { "stay" },
                 block_words(&blocks)
             ),
         ))
+    }
+}
+
+/// One part in the words `probe` prints and stores: `<what> passed` or
+/// `<what> failed: <why>.`.
+fn part_line(what: &str, part: &Part) -> String {
+    match part {
+        Part::Passed => format!("{what} passed"),
+        Part::Failed(why) => format!("{what} failed: {}.", why.trim_end_matches('.')),
+    }
+}
+
+/// `Tools and Structured output chips`, `Reads images chip`.
+fn chip_names(names: &[&str]) -> String {
+    let joined = match names {
+        [] => String::new(),
+        [one] => (*one).to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    };
+    if names.len() == 1 {
+        format!("{joined} chip")
+    } else {
+        format!("{joined} chips")
     }
 }
 
@@ -363,6 +480,7 @@ pub(super) fn chips(
     let layout = crate::runtime::recorded_runtime(places, ctx.identity.as_ref(), &root)
         .map_err(|e| Stop(crate::cli::EXIT_ERRORS, format!("{e}. {not_done}")))?;
     let mut probes = Vec::new();
+    let mut file_probes = Vec::new();
     if let Some(layout) = layout
         && layout.state_db().is_file()
     {
@@ -377,6 +495,14 @@ pub(super) fn chips(
                 Stop(
                     crate::cli::EXIT_ERRORS,
                     format!("cannot read the project's probes: {e}"),
+                )
+            })?;
+        }
+        if reader.schema_version().unwrap_or(0) >= FILE_PROBES_VERSION {
+            file_probes = reader.latest_file_probes().map_err(|e| {
+                Stop(
+                    crate::cli::EXIT_ERRORS,
+                    format!("cannot read the project's file probes: {e}"),
                 )
             })?;
         }
@@ -414,6 +540,26 @@ pub(super) fn chips(
             one_line(&pair.model)
         );
         for chip in chips_of(&model_facts, &cost, probe.as_ref(), &destination) {
+            let _ = writeln!(out, "  {}", chip.words());
+        }
+        // Story 2.9: the four file chips.
+        let file_facts = crate::routing::provider_of(&pair.account, &loaded)
+            .and_then(|p| am_config::merged_file_inputs(p, &pair.model, snapshot.capabilities()))
+            .map(|m| m.file_facts())
+            .unwrap_or_default();
+        let file_probe_facts: Vec<FileProbeFact> = file_probes
+            .iter()
+            .filter(|p| p.account_id == pair.account && p.model == pair.model)
+            .filter_map(|p| {
+                Some(FileProbeFact {
+                    chip: FileChip::parse(&p.chip)?,
+                    passed: p.passed,
+                    date: local_date(&p.probed_at),
+                    destination: p.destination.clone(),
+                })
+            })
+            .collect();
+        for chip in file_chips(&file_facts, &file_probe_facts, &destination) {
             let _ = writeln!(out, "  {}", chip.words());
         }
     }

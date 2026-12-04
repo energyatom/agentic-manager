@@ -8,12 +8,14 @@
 //! input counts the larger is kept (DR-185). The output count is the
 //! provider's own, thinking included.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use am_domain::{
     AuthRef, AuthScheme, BoxFuture, Caller, CancelSignal, ChatOutcome, ChatRequest, EgressClient,
-    EventSink, FileKind, HttpRequest, LlmProvider, ModelCapabilities, Part, ProviderError, Role,
-    StopReason, StreamEvent, ToolCall, UntrustedContent, UntrustedData, Usage,
+    EventSink, FileInputs, FileKind, HttpRequest, LlmProvider, ModelCapabilities, Part,
+    ProviderError, Role, StopReason, StreamEvent, ToolCall, UntrustedContent, UntrustedData, Usage,
+    check_files,
 };
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -34,6 +36,9 @@ pub struct AnthropicProvider {
     base_url: String,
     /// The seat a run's requests serve (AD-12); `None` for `accounts test`.
     seat: Option<String>,
+    /// Story 2.9: the merged per-model file facts; a model not listed keeps
+    /// the provider default (PDF and images).
+    file_inputs: BTreeMap<String, FileInputs>,
 }
 
 impl AnthropicProvider {
@@ -43,7 +48,29 @@ impl AnthropicProvider {
             account_id: account_id.into(),
             base_url: format!("https://{ANTHROPIC_HOST}"),
             seat: None,
+            file_inputs: BTreeMap::new(),
         }
+    }
+
+    /// Hand the adapter each model's file facts (story 2.9): which types it
+    /// reads and its size limits, from the merged capabilities files.
+    pub fn with_file_inputs(mut self, file_inputs: BTreeMap<String, FileInputs>) -> Self {
+        self.file_inputs = file_inputs;
+        self
+    }
+
+    /// A model's file facts: the map's entry, else the provider default
+    /// (AD-31: PDF and images natively; no office files, no audio).
+    fn file_inputs_of(&self, model: &str) -> FileInputs {
+        self.file_inputs.get(model).copied().unwrap_or(FileInputs {
+            reads: ModelCapabilities {
+                reads_pdf: true,
+                reads_images: true,
+                reads_office: false,
+                reads_audio: false,
+            },
+            ..FileInputs::default()
+        })
     }
 
     /// Name the seat every request serves: `Caller::Account { seat }` (AD-12).
@@ -373,31 +400,16 @@ impl LlmProvider for AnthropicProvider {
         self.account_id.clone()
     }
 
-    fn capabilities(&self, _model: &str) -> ModelCapabilities {
-        // Shipped defaults (AD-31): PDF and images natively; no office files, no audio.
-        ModelCapabilities {
-            reads_pdf: true,
-            reads_images: true,
-            reads_office: false,
-            reads_audio: false,
-        }
+    fn capabilities(&self, model: &str) -> ModelCapabilities {
+        self.file_inputs_of(model).reads
     }
 
     fn check_file_parts(&self, request: &ChatRequest) -> Result<(), ProviderError> {
-        let caps = self.capabilities(&request.model);
-        for (name, media_type) in request.file_parts() {
-            let kind = FileKind::of(&media_type);
-            let ok = caps.reads(kind)
-                && (kind != FileKind::Image || IMAGE_TYPES.contains(&media_type.as_str()));
-            if !ok {
-                return Err(ProviderError::unsupported(
-                    &name,
-                    &media_type,
-                    &request.model,
-                ));
-            }
-        }
-        Ok(())
+        let inputs = self.file_inputs_of(&request.model);
+        // The Messages API takes PDF and these image types natively.
+        check_files(request, inputs.reads, &inputs.limits, |kind, media_type| {
+            kind == FileKind::Pdf || (kind == FileKind::Image && IMAGE_TYPES.contains(&media_type))
+        })
     }
 
     fn stream(
