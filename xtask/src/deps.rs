@@ -54,7 +54,11 @@
 //!   ([`ROW_WRITER_IMPL`], its one caller);
 //! - the readers of row content on the store's `Reader` ([`ROW_READERS`])
 //!   stand there only too; the data-free receipt (`row_receipt`) is not
-//!   one of them.
+//!   one of them;
+//! - since story 4.21, the store's import row command, `apply_row_import`,
+//!   stands in shipped code only there and in golden-local's test-row
+//!   seeding ([`IMPORT_SITE`], AD-21's named Import call site), and its
+//!   type `RowImport` is never renamed.
 //!
 //! Story 3.6, the ToolGate slice (AD-10 and AD-21 as amended 2026-11-24;
 //! owner conditions Q1, Q4 and b; matrix rows 33, 37 and 43), over whole
@@ -221,6 +225,20 @@ const DELIVERED_READER_FN: &str = "hand_off_input";
 
 /// The store's row command (story 3.6, the store slice; AD-21).
 const ROW_COMMAND: &str = "apply_row_write";
+
+/// Story 4.21 (AD-21's later Import write path): the store's import row
+/// command, its one shipped call site outside [`ROW_HOME`] (golden-local's
+/// test-row seeding of its scratch copy) and its argument type, never
+/// renamed.
+const IMPORT_COMMAND: &str = "apply_row_import";
+const IMPORT_SITE: &str = "crates/am-app/src/golden_local.rs";
+const IMPORT_TYPES: [&str; 1] = ["RowImport"];
+/// Story 4.21 (review round 2): golden-local's public seeding function,
+/// named in shipped code only where it is defined ([`IMPORT_SITE`]) and
+/// re-exported for tests ([`SEED_EXPORT`]), so no other command can seed a
+/// project without naming the import row command.
+const SEED_FN: &str = "seed_test_rows";
+const SEED_EXPORT: &str = "crates/am-app/src/cli.rs";
 
 /// The store `Reader`'s methods that read row content (story 3.6, row 49),
 /// named uniquely in `crates/` (review round 1, R4).
@@ -777,6 +795,7 @@ fn call_site_findings(root: &Path) -> Vec<String> {
         findings.extend(resolve_findings(&source.name, &code, &tests));
         findings.extend(windows_findings(&source.name, &code));
         findings.extend(row_findings(&source.name, &code));
+        findings.extend(import_findings(&source.name, &code));
         findings.extend(alias_findings(&source.name, &code, &ALIASED_TYPES));
         findings.extend(port_findings(&source.name, &code));
         findings.extend(document_findings(&source.name, &code));
@@ -1497,6 +1516,46 @@ fn windows_findings(name: &str, code: &str) -> Vec<String> {
         .collect()
 }
 
+/// Story 4.21 (AD-21's later Import write path; matrix row 12): the token
+/// [`IMPORT_COMMAND`] stands in shipped code only in [`ROW_HOME`] and
+/// [`IMPORT_SITE`]; the token [`SEED_FN`] only in [`IMPORT_SITE`] and
+/// [`SEED_EXPORT`]; an alias of [`IMPORT_TYPES`] (`type` or `use … as`) is
+/// a finding in every file. Each finding names its line and the token.
+fn import_findings(name: &str, code: &str) -> Vec<String> {
+    let mut findings: Vec<String> = alias_lines(code, &IMPORT_TYPES)
+        .into_iter()
+        .map(|(line, token)| {
+            format!(
+                "{name}:{line}: makes an alias of {token} (`type` or `use … as`); the import row command's type is named as itself, so check-deps sees every use of it (story 4.21; AD-21)"
+            )
+        })
+        .collect();
+    if name != IMPORT_SITE && name != SEED_EXPORT {
+        let seeds: BTreeSet<usize> = token_offsets(code, SEED_FN)
+            .into_iter()
+            .map(|at| line_at(code, at))
+            .collect();
+        for line in seeds {
+            findings.push(format!(
+                "{name}:{line}: names {SEED_FN}, golden-local's test-row seeding; it stands in shipped code only in {IMPORT_SITE} and its re-export in {SEED_EXPORT}, so only `agentic golden-local` seeds (story 4.21)"
+            ));
+        }
+    }
+    if name.starts_with(ROW_HOME) || name == IMPORT_SITE {
+        return findings;
+    }
+    let lines: BTreeSet<usize> = token_offsets(code, IMPORT_COMMAND)
+        .into_iter()
+        .map(|at| line_at(code, at))
+        .collect();
+    for line in lines {
+        findings.push(format!(
+            "{name}:{line}: names {IMPORT_COMMAND}, the store's import row command; it stands in shipped code only in am-store and in golden-local's test-row seeding of its scratch copy, AD-21's one named Import call site (story 4.21)"
+        ));
+    }
+    findings
+}
+
 /// Story 3.6, the store slice (AD-21; rows 48 and 49): outside
 /// [`ROW_HOME`], the token `apply_row_write` (but in [`ROW_WRITER_IMPL`],
 /// the ToolGate slice's one caller) or a [`ROW_READERS`] name anywhere in a
@@ -1681,7 +1740,7 @@ pub fn run(metadata: Option<&Path>, root: &Path) -> Result<String, Failure> {
     let calls = call_site_findings(root);
     match check(&doc) {
         Ok(summary) if calls.is_empty() => Ok(format!(
-            "{summary}; only am-engine builds a TrustedInput, and Instruction::authored is called only at its listed sites (AD-10); only the two command handlers name the Inbox resolve and HumanActor outside am-domain and am-store (AD-15); only ToolGate calls the row-writer port and builds an engine result, only the engine's port implementation names the store's row command, and outside am-store only the engine's row_inputs module reads a row, through one row_snapshot call in read_rows, for the engine's driver's inputs_of alone (AD-10, AD-21, AD-43); SecretString::expose_secret is named only in AD-17's files, the redaction layer's helpers only in am-domain, its checks only in their sink and check files, its writer and terminal only where they are used, with no alias or re-export, and SecretString::derived only in am-net (AD-17)"
+            "{summary}; only am-engine builds a TrustedInput, and Instruction::authored is called only at its listed sites (AD-10); only the two command handlers name the Inbox resolve and HumanActor outside am-domain and am-store (AD-15); only ToolGate calls the row-writer port and builds an engine result, only the engine's port implementation names the store's row command, only golden-local's test-row seeding names the store's import row command outside am-store, and its seeding function only there and in its re-export, and outside am-store only the engine's row_inputs module reads a row, through one row_snapshot call in read_rows, for the engine's driver's inputs_of alone (AD-10, AD-21, AD-43); SecretString::expose_secret is named only in AD-17's files, the redaction layer's helpers only in am-domain, its checks only in their sink and check files, its writer and terminal only where they are used, with no alias or re-export, and SecretString::derived only in am-net (AD-17)"
         )),
         Ok(_) => Err(Failure::Findings(calls)),
         Err(Failure::Findings(mut findings)) => {

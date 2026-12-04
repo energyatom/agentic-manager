@@ -28,6 +28,11 @@
 //!     // prints `agentic golden-local: scratch project: <path>`
 //! am_app::raw_stream::FileRawStream::for_project(layout: RuntimeLayout, project: ProjectId)
 //! am_domain::RawStreamSink::project(&self) -> Option<String>        // default None
+//! // Story 4.21 (golden-local seeds labelled test rows into the scratch copy):
+//! //   agentic golden-local <template folder> <workflow> [--seed-rows <file>]
+//! //   prints `agentic golden-local: seeded <n> test rows into table <id> of the scratch copy`
+//! am_app::cli::seed_test_rows(places: &Places, identity: &dyn ProjectIdentity,
+//!     root: &Path, template: &Path, seed: &Path) -> Result<usize, String>
 //! ```
 //!
 //! Variables: `AGENTIC_GOLDEN_MODEL` (default `qwen3.5:4b`) on the reserved
@@ -48,15 +53,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use am_app::cli::{
-    GoldenContext, RunContext, fixed, fixed_with_discovery, golden_local, run, wired_providers,
+    GoldenContext, RunContext, fixed, fixed_with_discovery, golden_local, run, seed_test_rows,
+    wired_providers,
 };
 use am_app::runtime::Places;
 use am_config::ModelRef;
 use am_domain::net::EgressDirectory;
 use am_domain::{
-    AuditSink, BoxFuture, CancelSignal, ChatOutcome, ChatRequest, EgressClient, EgressError,
+    Actor, AuditSink, BoxFuture, CancelSignal, ChatOutcome, ChatRequest, EgressClient, EgressError,
     EventSink, HttpRequest, HttpResponse, LlmProvider, ModelCapabilities, Part, ProjectId,
-    ProviderError, RawStreamSink, RuntimeLayout, SecretStore,
+    ProviderError, RawStreamSink, RuntimeLayout, SecretStore, Taint, UntrustedContent,
 };
 use am_store::Reader;
 use am_testkit::{FakeEgress, FakeLlm, FakeProjectIdentity, FakeTerminal, ScriptedTurn};
@@ -821,7 +827,8 @@ async fn a_piped_terminal_is_refused_before_anything_is_made() {
     assert_eq!(term.reads(), 0);
 }
 
-/// Usage: golden-local takes exactly a template folder and a workflow.
+/// Usage: golden-local takes exactly a template folder and a workflow,
+/// then optionally `--seed-rows <file>` (story 4.21).
 #[tokio::test]
 async fn golden_local_takes_a_template_folder_and_a_workflow() {
     let env = env();
@@ -833,6 +840,25 @@ async fn golden_local_takes_a_template_folder_and_a_workflow() {
             sample().to_string_lossy().into_owned(),
             flow(),
             "extra".to_string(),
+        ],
+        // Story 4.21: `--seed-rows` takes exactly one file, after the two.
+        vec![
+            sample().to_string_lossy().into_owned(),
+            flow(),
+            "--seed-rows".to_string(),
+        ],
+        vec![
+            sample().to_string_lossy().into_owned(),
+            flow(),
+            "--seed-rows".to_string(),
+            seed_fixture().to_string_lossy().into_owned(),
+            "extra".to_string(),
+        ],
+        vec![
+            "--seed-rows".to_string(),
+            seed_fixture().to_string_lossy().into_owned(),
+            sample().to_string_lossy().into_owned(),
+            flow(),
         ],
     ] {
         let term = FakeTerminal::new();
@@ -1126,4 +1152,630 @@ fn the_binary_dispatches_golden_local_and_refuses_a_pipe() {
         "dispatched, not unknown: {said}"
     );
     assert!(made(&tmp).is_empty(), "nothing was made in the temp dir");
+}
+
+// ------------------------------------------------------------------ seeded test rows (story 4.21)
+//
+// Epic 4 story 21 (DR-275; AD-21's named Import call site, AD-23, AD-36):
+// `agentic golden-local <template> <workflow> --seed-rows <file>` writes the
+// file's clearly labelled test rows into the freshly made scratch copy's
+// table only, through the store's import command under
+// `Actor::Import { source: "golden-local test rows" }`, tainted at rest; the
+// first step then reads them through its declared table. Never into the
+// template, the repository or another command's project. Matrix rows 10,
+// 11 and 12 (the `run` part). Written before `--seed-rows` exists.
+
+/// The source every seeded row's after-image names (plan, Boundaries).
+const SEED_SOURCE: &str = "golden-local test rows";
+/// A row id the seed file does not hold: the model invents it.
+const INVENTED_ROW: &str = "0193a6f0-1c00-7000-8000-0000000000ff";
+
+/// `fixtures/golden-local/rows.json`, the file `just golden-local` passes.
+fn seed_fixture() -> PathBuf {
+    am_testkit::fixture("golden-local/rows.json")
+}
+
+/// The seed file: its table and its rows (row id, data).
+struct Seed {
+    table: String,
+    rows: Vec<(String, serde_json::Value)>,
+}
+
+fn seed() -> Seed {
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(seed_fixture()).unwrap()).unwrap();
+    Seed {
+        table: v["table"].as_str().expect("a table").to_string(),
+        rows: v["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|r| {
+                (
+                    r["row_id"].as_str().expect("a row id").to_string(),
+                    r["data"].clone(),
+                )
+            })
+            .collect(),
+    }
+}
+
+fn sample_json() -> serde_json::Value {
+    serde_json::from_str(&sample_text()).unwrap()
+}
+
+/// The sample's table (`table.id` in sample.json).
+fn sample_table() -> String {
+    sample_json()["table"]["id"].as_str().unwrap().to_string()
+}
+
+impl Env {
+    /// golden-local on the sample's flow with `extra` arguments after the
+    /// two.
+    async fn golden_with(&self, ctx: GoldenContext, extra: &[String]) -> Ran {
+        let mut args = vec![sample().to_string_lossy().into_owned(), flow()];
+        args.extend(extra.iter().cloned());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = golden_local(&args, ctx, &mut out, &mut err).await;
+        Ran {
+            code,
+            out: String::from_utf8(out).unwrap(),
+            err: String::from_utf8(err).unwrap(),
+        }
+    }
+
+    /// The rows of `table` in the scratch project's journal, when it was
+    /// made and opened; none otherwise.
+    fn scratch_rows(&self, table: &str) -> usize {
+        let Some(root) = scratch_project(&self.scratch) else {
+            return 0;
+        };
+        let Ok(id) = am_config::read_company(&root).map(|c| c.project_id) else {
+            return 0;
+        };
+        let Some(id) = id else { return 0 };
+        let db = self.places.base.project(&id).state_db();
+        if !db.exists() {
+            return 0;
+        }
+        Reader::open(&db)
+            .unwrap()
+            .table_rows_of(table)
+            .unwrap()
+            .len()
+    }
+}
+
+/// The local model of a seeded run: the first request that offers
+/// `table_write` (the first step's, which declares the table) is answered
+/// with two updates, of the first seeded row and of an invented id; every
+/// other request goes to [`Model`].
+struct Producer {
+    model: Arc<Model>,
+    first: FakeLlm,
+    seen: Mutex<Vec<ChatRequest>>,
+}
+
+impl Producer {
+    fn new(seed: &Seed) -> Arc<Producer> {
+        let moved = serde_json::json!({
+            "table": seed.table,
+            "row_id": seed.rows[0].0,
+            "expected_version": 1,
+            "data": { "status": "handed-off" }
+        });
+        let invented = serde_json::json!({
+            "table": seed.table,
+            "row_id": INVENTED_ROW,
+            "expected_version": 1,
+            "data": { "status": "handed-off" }
+        });
+        Arc::new(Producer {
+            model: Model::new(),
+            first: FakeLlm::new(vec![
+                ScriptedTurn::text("Moving the rows I used.")
+                    .tool_call("table_write", &moved.to_string())
+                    .tool_call("table_write", &invented.to_string())
+                    .usage(400, 20),
+            ]),
+            seen: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn providers(self: &Arc<Self>) -> am_app::cli::Providers {
+        let me = self.clone();
+        Arc::new(move |_m: &ModelRef| Ok(me.clone() as Arc<dyn LlmProvider>))
+    }
+
+    /// The first step's first request.
+    fn produce_request(&self) -> ChatRequest {
+        self.seen
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("a request offered table_write")
+    }
+}
+
+impl LlmProvider for Producer {
+    fn account_id(&self) -> String {
+        OLLAMA.into()
+    }
+    fn capabilities(&self, _model: &str) -> ModelCapabilities {
+        ModelCapabilities::default()
+    }
+    fn check_file_parts(&self, _request: &ChatRequest) -> Result<(), ProviderError> {
+        Ok(())
+    }
+    fn stream(
+        &self,
+        request: ChatRequest,
+        cancel: Arc<dyn CancelSignal>,
+        sink: Arc<dyn EventSink>,
+    ) -> BoxFuture<Result<ChatOutcome, ProviderError>> {
+        let offers_write = request.tools.iter().any(|t| t.name == "table_write");
+        let mut seen = self.seen.lock().unwrap();
+        if offers_write && seen.is_empty() {
+            seen.push(request.clone());
+            drop(seen);
+            self.first.stream(request, cancel, sink)
+        } else {
+            drop(seen);
+            self.model.stream(request, cancel, sink)
+        }
+    }
+}
+
+/// The fixture: three rows of the sample's table, each clearly labelled a
+/// test row in its key (`item_id`) and its `text`, at the status the first
+/// step moves on (`processed`), with fixed UUIDv7 ids and only the table's
+/// columns.
+#[test]
+fn the_seed_fixture_holds_three_labelled_test_rows_of_the_sample_table() {
+    let seed = seed();
+    let sample = sample_json();
+    assert_eq!(seed.table, sample_table());
+    assert_eq!(seed.rows.len(), 3);
+    let columns: BTreeSet<String> = sample["table"]["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap().to_string())
+        .collect();
+    let ids: BTreeSet<&String> = seed.rows.iter().map(|(id, _)| id).collect();
+    assert_eq!(ids.len(), 3, "distinct row ids");
+    for (id, data) in &seed.rows {
+        assert_eq!(id.len(), 36, "{id}");
+        assert_eq!(id.as_bytes()[14], b'7', "a UUIDv7: {id}");
+        let object = data.as_object().expect("data is an object");
+        for key in object.keys() {
+            assert!(columns.contains(key), "`{key}` is a column of the table");
+        }
+        let key = sample["table"]["key"].as_str().unwrap();
+        assert!(
+            data[key]
+                .as_str()
+                .unwrap()
+                .contains("golden-local test row"),
+            "{data}"
+        );
+        assert!(
+            data["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("golden-local test row"),
+            "{data}"
+        );
+        assert_eq!(data["status"], "processed");
+        data["received"]
+            .as_str()
+            .unwrap()
+            .parse::<jiff::Timestamp>()
+            .expect("RFC 3339");
+    }
+}
+
+/// Matrix row 10: `--seed-rows <the fixture>` on fakes. The scratch copy's
+/// table holds exactly the file's rows: each first after-image equal to the
+/// file's data, by the Import actor, with no run provenance, tainted. The
+/// first step's request shows each row fenced, labelled
+/// `row:<table>/<id>@1`, never trusted; its `table_write` update of a
+/// seeded row succeeds and of an invented id is refused (no such row). The
+/// sample's files are byte-identical and `git status --short templates/`
+/// prints nothing.
+#[tokio::test]
+async fn seed_rows_writes_the_files_rows_into_the_scratch_copy_only() {
+    let env = env();
+    let before = hashes(&sample());
+    let seed = seed();
+    let producer = Producer::new(&seed);
+    let term = env.owner_at_the_gate();
+    let ctx = env.context(
+        &term,
+        fixed(producer.providers()),
+        ollama_up("ollama/tags.json"),
+        vars(&[]),
+    );
+
+    let ran = env
+        .golden_with(
+            ctx,
+            &[
+                "--seed-rows".to_string(),
+                seed_fixture().to_string_lossy().into_owned(),
+            ],
+        )
+        .await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert!(
+        ran.out.contains(&format!(
+            "agentic golden-local: seeded 3 test rows into table {} of the scratch copy",
+            seed.table
+        )),
+        "{}",
+        ran.all()
+    );
+    let root = ran.scratch();
+    let reader = Reader::open(&env.layout(&root).state_db()).unwrap();
+    let rows = reader.table_rows_of(&seed.table).unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| r.row_id.clone())
+            .collect::<BTreeSet<_>>(),
+        seed.rows.iter().map(|(id, _)| id.clone()).collect(),
+        "exactly the file's rows"
+    );
+    for (n, (id, data)) in seed.rows.iter().enumerate() {
+        let images = reader.row_history_of(&seed.table, id).unwrap();
+        let first = &images[0];
+        assert_eq!(first.version, 1);
+        assert_eq!(
+            first.actor,
+            Actor::Import {
+                source: SEED_SOURCE.into()
+            }
+        );
+        assert_eq!(first.op, "insert");
+        assert_eq!(
+            first.taint,
+            Taint::Tainted,
+            "seeded rows are tainted at rest"
+        );
+        assert_eq!(
+            (
+                first.run_id.as_deref(),
+                first.step_run_id.as_deref(),
+                first.seat.as_deref(),
+                first.call_seq,
+                first.tool_call_id.as_deref(),
+            ),
+            (None, None, None, None, None),
+            "no run provenance"
+        );
+        let stored: serde_json::Value = serde_json::from_str(&first.data).unwrap();
+        assert_eq!(&stored, data, "the file's data");
+        if n == 0 {
+            assert_eq!(images.len(), 2, "the first step updated the seeded row");
+            let now: serde_json::Value = serde_json::from_str(&images[1].data).unwrap();
+            assert_eq!(now["status"], "handed-off");
+        } else {
+            assert_eq!(images.len(), 1);
+        }
+    }
+    assert!(
+        reader
+            .table_row_by_id(&seed.table, INVENTED_ROW)
+            .unwrap()
+            .is_none(),
+        "an invented id is never written"
+    );
+
+    let request = producer.produce_request();
+    let parts: Vec<&Part> = request
+        .messages
+        .iter()
+        .flat_map(|m| m.parts.iter())
+        .collect();
+    for (id, _) in &seed.rows {
+        let label = format!("row:{}/{id}@1", seed.table);
+        let fenced: Vec<String> = parts
+            .iter()
+            .filter_map(|p| match p {
+                Part::Untrusted(d) if d.label() == label => match d.content() {
+                    UntrustedContent::Text(t) => Some(t.clone()),
+                    UntrustedContent::File(f) => Some(f.name.clone()),
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fenced.len(), 1, "one fence `{label}`: {parts:#?}");
+        assert!(fenced[0].contains("golden-local test row"), "{}", fenced[0]);
+    }
+    for p in &parts {
+        if let Part::Trusted(t) = p {
+            assert!(!t.text().contains("golden-local test row"), "never trusted");
+        }
+    }
+    assert!(
+        request
+            .system
+            .iter()
+            .all(|i| !i.text().contains("golden-local test row")),
+        "never system"
+    );
+
+    let producer_step = sample_json()["report_flow"]["producer"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let run = reader
+        .runs()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.workflow == flow())
+        .unwrap();
+    let produce = reader
+        .steps(&run.id)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.step_key == producer_step)
+        .expect("the first step ran");
+    assert_eq!(produce.taint, Taint::Tainted, "the rows taint their reader");
+    let statuses: Vec<String> = reader
+        .tool_calls(&produce.id)
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.tool == "table_write")
+        .map(|t| t.status)
+        .collect();
+    assert_eq!(statuses.len(), 2, "{statuses:?}");
+    assert_eq!(statuses[0], "succeeded", "{statuses:?}");
+    assert_ne!(statuses[1], "succeeded", "{statuses:?}");
+
+    assert_eq!(hashes(&sample()), before, "the sample is unchanged");
+    let git = std::process::Command::new("git")
+        .args(["status", "--short", "templates/"])
+        .current_dir(am_testkit::repo_root())
+        .output()
+        .expect("git runs");
+    assert!(git.status.success());
+    assert!(
+        git.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&git.stdout)
+    );
+}
+
+/// Matrix row 11: a missing seed file, one that is not JSON, one with no
+/// rows, one with a row id that is not a UUID or data that is not an object
+/// (after a good row), and a table the scratch project lacks: each is
+/// refused in words, the command exits non-zero, no row is written in the
+/// scratch copy, no model is called and the template is unchanged.
+#[tokio::test]
+async fn a_missing_or_bad_seed_file_is_refused_and_no_row_is_written() {
+    let before = hashes(&sample());
+    let table = sample_table();
+    let good = &seed().rows[0];
+    let good = serde_json::json!({ "row_id": good.0, "data": good.1 });
+    let missing_table = "no-such-table-4e1a";
+    for (what, file, text, names) in [
+        ("a missing file", "missing-seed.json", None, "missing-seed.json"),
+        (
+            "not JSON",
+            "seed.json",
+            Some("{\"table\": ".to_string()),
+            "seed.json",
+        ),
+        (
+            "no rows",
+            "seed.json",
+            Some(serde_json::json!({ "table": table }).to_string()),
+            "seed.json",
+        ),
+        (
+            "a row id that is not a UUID",
+            "seed.json",
+            Some(
+                serde_json::json!({ "table": table, "rows": [good, { "row_id": "not-a-uuid", "data": { "item_id": "golden-local test row 9", "status": "processed" } }] })
+                    .to_string(),
+            ),
+            "not-a-uuid",
+        ),
+        (
+            "data that is not an object",
+            "seed.json",
+            Some(
+                serde_json::json!({ "table": table, "rows": [good, { "row_id": "0193a6f0-1c00-7000-8000-000000000009", "data": ["golden-local test row 9"] }] })
+                    .to_string(),
+            ),
+            "0193a6f0-1c00-7000-8000-000000000009",
+        ),
+        (
+            "a table the scratch project lacks",
+            "seed.json",
+            Some(serde_json::json!({ "table": missing_table, "rows": [good] }).to_string()),
+            missing_table,
+        ),
+    ] {
+        let env = env();
+        let path = env.scratch.parent().unwrap().join(file);
+        if let Some(text) = &text {
+            std::fs::write(&path, text).unwrap();
+        }
+        let model = Model::new();
+        let term = env.owner_at_the_gate();
+        let ctx = env.context(
+            &term,
+            fixed(model.providers()),
+            ollama_up("ollama/tags.json"),
+            vars(&[]),
+        );
+
+        let ran = env
+            .golden_with(
+                ctx,
+                &[
+                    "--seed-rows".to_string(),
+                    path.to_string_lossy().into_owned(),
+                ],
+            )
+            .await;
+
+        assert_ne!(ran.code, 0, "{what}: {}", ran.all());
+        assert!(ran.err.contains(names), "{what}: names `{names}`: {}", ran.all());
+        assert!(
+            !ran.all().contains("golden-local test row"),
+            "{what}: no row data in the words: {}",
+            ran.all()
+        );
+        assert_eq!(model.calls(), 0, "{what}: no model call");
+        assert_eq!(env.scratch_rows(&table), 0, "{what}: no row written");
+        assert_eq!(env.scratch_rows(missing_table), 0, "{what}");
+    }
+    assert_eq!(hashes(&sample()), before);
+}
+
+/// Matrix row 11, through `seed_test_rows` itself: a scratch root inside
+/// the template or the repository, or a runtime store (state db) inside the
+/// repository, is refused in words with nothing written or made there. A
+/// scratch project made outside both is seeded with the file's three rows.
+#[test]
+fn seeding_is_refused_inside_the_repo_or_the_template() {
+    let env = env();
+    let identity = FakeProjectIdentity::new("Test Mac");
+    let before = hashes(&sample());
+    let repo = am_testkit::repo_root();
+    let in_template = sample().join("agentic-golden-local-not-made");
+    let in_repo = repo.join("agentic-golden-local-not-made");
+    let home_in_repo = repo.join(".golden-local-seed-not-made");
+    let root = env.scratch.join("seed-target");
+    let id = ProjectId::mint();
+    am_config::create_project_from_template(&sample(), &root, &id.to_string()).unwrap();
+    let root = root.canonicalize().unwrap();
+
+    for (what, places, at) in [
+        (
+            "a root inside the template",
+            env.places.clone(),
+            in_template.clone(),
+        ),
+        (
+            "a root inside the repository",
+            env.places.clone(),
+            in_repo.clone(),
+        ),
+        (
+            "a state db inside the repository",
+            Places::under(
+                &home_in_repo.join("Library/Application Support"),
+                &home_in_repo,
+            ),
+            root.clone(),
+        ),
+    ] {
+        let words =
+            seed_test_rows(&places, &identity, &at, &sample(), &seed_fixture()).expect_err(what);
+        assert!(!words.is_empty(), "{what}");
+        assert!(!words.contains("golden-local test row"), "{what}: {words}");
+    }
+    assert!(!in_template.exists());
+    assert!(!in_repo.exists());
+    assert!(
+        !home_in_repo.exists(),
+        "no store was made in the repository"
+    );
+    assert_eq!(hashes(&sample()), before);
+    assert!(
+        !env.places.base.project(&id).state_db().exists(),
+        "nothing was opened for the refused cases"
+    );
+
+    let seeded = seed_test_rows(&env.places, &identity, &root, &sample(), &seed_fixture())
+        .expect("a scratch project outside the repository is seeded");
+    assert_eq!(seeded, 3);
+    let reader = Reader::open(&env.places.base.project(&id).state_db()).unwrap();
+    assert_eq!(reader.table_rows_of(&sample_table()).unwrap().len(), 3);
+    assert_eq!(hashes(&sample()), before);
+}
+
+/// Review round 1 (matrix row 11): the repository check does not rest on
+/// the path this binary was built from. A template in another checkout (a
+/// folder holding `.git`) refuses a scratch root anywhere inside that
+/// checkout, though the root is outside the template itself, and nothing
+/// is opened or written.
+#[test]
+fn seeding_is_refused_inside_another_checkout_of_the_template() {
+    let env = env();
+    let identity = FakeProjectIdentity::new("Test Mac");
+    let checkout = env.scratch.join("another-checkout");
+    std::fs::create_dir_all(checkout.join(".git")).unwrap();
+    let template = checkout.join("templates/the-sample");
+    am_config::create_project_from_template(&sample(), &template, &ProjectId::mint().to_string())
+        .unwrap();
+    let root = checkout.join("elsewhere/seed-target");
+    let id = ProjectId::mint();
+    am_config::create_project_from_template(&sample(), &root, &id.to_string()).unwrap();
+
+    let words = seed_test_rows(&env.places, &identity, &root, &template, &seed_fixture())
+        .expect_err("a root inside the template's checkout is refused");
+    assert!(words.contains("the repository"), "{words}");
+    assert!(!words.contains("golden-local test row"), "{words}");
+    assert!(
+        !env.places.base.project(&id).state_db().exists(),
+        "nothing was opened"
+    );
+}
+
+/// Matrix row 12 (the `run` part): `agentic run` never seeds. It refuses
+/// `--seed-rows` (exit non-zero), and a run of the sample's flow on a copy
+/// leaves the copy's table empty.
+#[tokio::test]
+async fn agentic_run_never_seeds() {
+    let env = env();
+    let root = env.scratch.join("run-copy");
+    am_config::create_project_from_template(&sample(), &root, &ProjectId::mint().to_string())
+        .unwrap();
+    am_config::set_every_seat_model(&root, OLLAMA, DEFAULT_MODEL).unwrap();
+    let root = root.canonicalize().unwrap();
+    let model = Model::new();
+    let context = || RunContext {
+        places: env.places.clone(),
+        identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+        terminal: Box::new(FakeTerminal::new()),
+        providers: fixed(model.providers()),
+        clock: am_testkit::FakeClock::at(CLOCK),
+        limits: am_engine::limits::ExecLimits::new(),
+        raw_stream: None,
+    };
+    let project = root.to_string_lossy().into_owned();
+
+    let seeded = vec![
+        flow(),
+        "--project".to_string(),
+        project.clone(),
+        "--seed-rows".to_string(),
+        seed_fixture().to_string_lossy().into_owned(),
+    ];
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(&seeded, context(), &mut out, &mut err).await;
+    assert_ne!(code, 0, "{}", String::from_utf8_lossy(&err));
+
+    let plain = vec![flow(), "--project".to_string(), project];
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let _ = run(&plain, context(), &mut out, &mut err).await;
+
+    let db = env.layout(&root).state_db();
+    let reader = Reader::open(&db).unwrap_or_else(|e| {
+        panic!(
+            "the run opened the project ({e}): {}{}",
+            String::from_utf8_lossy(&out),
+            String::from_utf8_lossy(&err)
+        )
+    });
+    assert!(
+        reader.table_rows_of(&sample_table()).unwrap().is_empty(),
+        "`agentic run` writes no test rows"
+    );
 }

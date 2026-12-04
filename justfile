@@ -131,9 +131,11 @@ golden:
 # outside the repository; the sample is never edited. Run by the owner in a
 # real terminal; never by `check` or in CI. See
 # docs/3.13-golden-local-checklist.md for its variables and checklist.
+# Story 4.21: the scratch copy's table is seeded with the labelled test rows
+# of fixtures/golden-local/rows.json (tainted, Import), never the sample.
 golden-local:
     cargo build -q -p am-app --bin agentic
-    "$CARGO_TARGET_DIR/debug/agentic" golden-local templates/samples/company-a f1
+    "$CARGO_TARGET_DIR/debug/agentic" golden-local templates/samples/company-a f1 --seed-rows fixtures/golden-local/rows.json
 
 # Story 3.13 (DR-112): line coverage of the tests, the gate CI's Linux job
 # applies (80% of the lines of am-engine and am-store). Needs cargo-llvm-cov

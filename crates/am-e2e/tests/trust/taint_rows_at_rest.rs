@@ -78,8 +78,9 @@ async fn a_tainted_steps_rows_carry_taint_in_row_and_history() {
 /// Row 13: run 1's tainted step writes the row to version 2 (taint 1). Run
 /// 2's clean step updates it to version 3: the row stays tainted, version
 /// 3's after-image records taint 1 (the row's after the write, AD-10
-/// restated 2026-11-24), versions 1 and 2 are unchanged, and the clean
-/// writer stays clean. A raw `UPDATE` lowering the taint is aborted and
+/// restated 2026-11-24), versions 1 and 2 are unchanged, and the writer is
+/// tainted by reading the row through its declared table (story 4.21). A
+/// raw `UPDATE` lowering the taint is aborted and
 /// changes nothing.
 #[tokio::test]
 async fn taint_never_falls_on_a_clean_rewrite() {
@@ -121,10 +122,22 @@ async fn taint_never_falls_on_a_clean_rewrite() {
         "version 3's after-image records the row's taint, not the writer's"
     );
     let j = journal(&p.db);
+    // Story 4.21 (superseded expectation; was `Clean`, "writing a tainted
+    // row does not taint the writer"): the rewriting step reads its declared
+    // table's rows at its start, the tainted row among them, so it is
+    // tainted by that read (AD-10), with the row's edge journaled.
+    let rewrite = j.attempt("rewrite", 1);
     assert_eq!(
-        j.attempt("rewrite", 1).taint,
-        Taint::Clean,
-        "writing a tainted row does not taint the writer (its result is the engine's)"
+        rewrite.taint,
+        Taint::Tainted,
+        "the writer read the tainted row through its declared table"
+    );
+    assert!(
+        j.inputs_of(&rewrite.id)
+            .iter()
+            .any(|i| i.kind == "row" && i.taint == Taint::Tainted),
+        "{:#?}",
+        j.inputs_of(&rewrite.id)
     );
 
     let c = Connection::open(&p.db).unwrap();

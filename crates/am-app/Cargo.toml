@@ -39,6 +39,10 @@ tokio.workspace = true
 tokio-util.workspace = true
 jiff.workspace = true
 tracing.workspace = true
+# Story 4.21: golden-local reads its `--seed-rows` file as JSON and its row
+# ids as UUIDs (workspace crates already in the Stack).
+serde_json.workspace = true
+uuid.workspace = true
 
 # Story 2.1 (AD-15, Stack): termios through nix's `term` feature, to read
 # the Account key with echo off (`terminal.rs`, Unix only); the `^C` test

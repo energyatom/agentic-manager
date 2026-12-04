@@ -2275,11 +2275,37 @@ impl Run<'_> {
         // `row` edge and a fenced part; reading any row taints the attempt,
         // whatever the row's mark. A row the table does not hold stops the
         // attempt before it starts, in words naming only store ids.
-        let rows_read = &self.plan_of(i, row)?.row_inputs;
+        // Story 4.21 (AD-36, *Declared-table rows*): then the rows of the
+        // step's declared table, when it lies within the seat's team grant
+        // (ToolGate's offer test: its own team's table, `table_write`
+        // granted): listed now for a fresh attempt, as journaled for a
+        // resumed one, a row the plan names read once; at most 1 MiB of row
+        // text, refused in words before any row is loaded or cut.
+        let step_plan = self.plan_of(i, row)?;
+        let mut rows_read = step_plan.row_inputs.clone();
+        // Story 3.9 (R5): a resumed attempt reads the images it read. Only
+        // a started attempt is resumed: a fan-in a person's Continue moved
+        // to `running` has no start yet and reads its rows fresh (story
+        // 4.21, review round 2).
+        let at = (row.status == StepStatus::Running.as_str() && row.started_at.is_some())
+            .then_some(&journaled[..]);
+        if let Some(table) = declared_table_read(step_plan) {
+            // Rows the attempt already reads (the slot's, a hand-off's
+            // delivered rows) are not read twice.
+            let mut named = rows_read.clone();
+            named.extend(row_inputs::rows_already_read(&inputs.rows));
+            match row_inputs::declared_rows(&*self.read()?, table, &named, at)? {
+                Ok(more) => rows_read.extend(more),
+                Err(why) => {
+                    inputs.refused = Some(why);
+                    return Ok(inputs);
+                }
+            }
+        }
         if !rows_read.is_empty() {
-            // Story 3.9 (R5): a resumed attempt reads the images it read.
-            let at = (row.status == StepStatus::Running.as_str()).then_some(&journaled[..]);
-            match row_inputs::read_rows(&*self.read()?, rows_read, at)? {
+            match row_inputs::read_rows(&*self.read()?, &rows_read, at)?
+                .and_then(|reads| row_inputs::within_bound(&reads).map(|()| reads))
+            {
                 Ok(reads) => {
                     for read in reads {
                         inputs.taint = inputs.taint.raise(Taint::Tainted);
@@ -2752,7 +2778,9 @@ impl Run<'_> {
             );
             match started {
                 Ok(()) => break (assembled.system, assembled.user, taint),
-                Err(StoreError::RowRefused(words)) if !step.row_inputs.is_empty() => {
+                Err(StoreError::RowRefused(words))
+                    if !step.row_inputs.is_empty() || declared_table_read(step).is_some() =>
+                {
                     if tries < 2 {
                         continue;
                     }
@@ -5396,6 +5424,16 @@ pub(crate) fn tool_calls_json(calls: &[ToolCall]) -> String {
             .collect(),
     )
     .to_string()
+}
+
+/// Story 4.21 (AD-36, *Declared-table rows*): the table whose rows `step`
+/// reads at each attempt's start: its declared table when it lies within
+/// the seat's team grant (ToolGate's offer test: the seat's own team's
+/// table, `table_write` granted); `None` otherwise.
+fn declared_table_read(step: &StepPlan) -> Option<&DeclaredTable> {
+    step.table
+        .as_ref()
+        .filter(|t| step.grants.contains(crate::toolgate::TABLE_WRITE) && t.team == step.seat_team)
 }
 
 #[cfg(test)]

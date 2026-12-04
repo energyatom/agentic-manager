@@ -39,6 +39,11 @@
 //! [`Reader::row_receipt`] reads the typed record a result is rebuilt from,
 //! which holds no data.
 //!
+//! Story 4.21 (AD-21's Import write path): [`crate::Writer::apply_row_import`]
+//! inserts one row under an `Actor::Import`, tainted at rest, with an
+//! after-image holding no run provenance; [`Reader::table_row_refs`] lists a
+//! table's current rows as ids and byte sizes, never their data.
+//!
 //! Story 3.22 (AD-10, AD-43): [`Reader::row_snapshot`] is a row's current
 //! after-image, [`RowSnapshot`]: the one content reader shipped code
 //! outside this crate names, and only in am-engine's `row_inputs` module,
@@ -152,6 +157,37 @@ impl fmt::Debug for RowSnapshot {
             .field("taint", &self.taint)
             .finish()
     }
+}
+
+/// One row to import (story 4.21; AD-21's Import write path): the table,
+/// a row id new in it and the row's columns as a JSON object. Its `Debug`
+/// prints the data's size, never the data.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RowImport {
+    pub table_id: String,
+    pub row_id: uuid::Uuid,
+    /// The row's columns, a JSON object.
+    pub data_json: String,
+}
+
+impl fmt::Debug for RowImport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RowImport")
+            .field("table_id", &self.table_id)
+            .field("row_id", &self.row_id)
+            .field("data_bytes", &self.data_json.len())
+            .finish()
+    }
+}
+
+/// One current row of a table, as ids and the stored data's byte length
+/// (story 4.21): never the data, so a reader can bound what it will load
+/// before it loads any of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowRef {
+    pub row_id: String,
+    /// `length(CAST(data AS BLOB))`: the stored data's bytes.
+    pub bytes: i64,
 }
 
 /// The label a `row` input reading after-image `seq` carries
@@ -268,6 +304,74 @@ pub(crate) fn apply_row_write(
     let now = now_ts();
     let (target, args) = checked_write(&tx, actor, write, &now)?;
     audit::append(&tx, actor, "row.written", &target, "ok", Some(&args), &now)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The import row command (story 4.21; see [`crate::Writer::apply_row_import`]),
+/// in its own transaction: an `Actor::Import` only; an insert only, of a
+/// row id new in its table; the data a JSON object within
+/// [`ROW_MAX_BYTES`] and [`ROW_MAX_COLUMNS`] (the seat path's own checks).
+/// It writes the after-image (version 1, taint 1, the Import actor, no run
+/// provenance, op `insert`), then the row, then `row.written` (ids, op,
+/// version, taint and a column count; never the data). A refusal's words
+/// hold no row data, and nothing is written.
+pub(crate) fn apply_row_import(
+    conn: &mut Connection,
+    actor: &Actor,
+    import: &RowImport,
+) -> Result<(), StoreError> {
+    if !matches!(actor, Actor::Import { .. }) {
+        return Err(refused(format!(
+            "only an Import imports a row, and {} is not one",
+            actor.describe()
+        )));
+    }
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let table = &import.table_id;
+    let row_id = import.row_id.to_string();
+    if current(&tx, table, &row_id)?.is_some() {
+        return Err(refused(format!(
+            "table `{table}` already holds row `{row_id}`, and an import never replaces a row"
+        )));
+    }
+    if import.data_json.len() > 2 * ROW_MAX_BYTES {
+        return Err(data_refused(format!(
+            "the row holds {} bytes of JSON, over the cap of {ROW_MAX_BYTES} bytes a row",
+            import.data_json.len()
+        )));
+    }
+    let data = object(&tx, &import.data_json, "the row's data")?;
+    let columns = within_caps(&tx, &data, None)?;
+    let taint = Taint::Tainted;
+    let actor_json =
+        serde_json::to_string(actor).map_err(|e| StoreError::Invalid(e.to_string()))?;
+    let now = now_ts();
+    // The after-image first: the row's triggers need it (AD-21, AD-24).
+    tx.execute(
+        "INSERT INTO row_history (table_id, row_id, version, data, taint, actor, op, created_at)
+         VALUES (?1, ?2, 1, ?3, ?4, ?5, 'insert', ?6)",
+        params![table, row_id, data, flag(taint), actor_json, now],
+    )?;
+    tx.execute(
+        "INSERT INTO table_rows (table_id, row_id, data, version, taint, created_at, updated_at) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?5)",
+        params![table, row_id, data, flag(taint), now],
+    )?;
+    let args = json!({
+        "columns": columns,
+        "op": "insert",
+        "taint": flag(taint),
+        "version": 1,
+    });
+    audit::append(
+        &tx,
+        actor,
+        "row.written",
+        &format!("row:{table}/{row_id}"),
+        "ok",
+        Some(&args),
+        &now,
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -692,6 +796,22 @@ impl Reader {
             "SELECT {ROW_COLUMNS} FROM table_rows WHERE table_id = ?1 ORDER BY created_at, rowid"
         ))?;
         let rows = st.query_map(params![table_id], row_record)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The current rows of `table_id` in creation order, as ids and the
+    /// stored data's byte length (story 4.21): never the data. An unknown
+    /// table lists none.
+    pub fn table_row_refs(&self, table_id: &str) -> Result<Vec<RowRef>, StoreError> {
+        let mut st = self.conn.prepare(
+            "SELECT row_id, length(CAST(data AS BLOB)) FROM table_rows WHERE table_id = ?1 ORDER BY created_at, rowid",
+        )?;
+        let rows = st.query_map(params![table_id], |r| {
+            Ok(RowRef {
+                row_id: r.get(0)?,
+                bytes: r.get(1)?,
+            })
+        })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
