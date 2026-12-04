@@ -1,0 +1,8 @@
+schema_version: 2
+name: Received
+team: checkers
+description: The checkers receive the reviewed note.
+steps:
+  - id: take
+    seat: receiver
+    instruction: Say in one line what you received.

@@ -271,3 +271,13 @@ Four lenses ran: blind, edge case, verification gap and intent alignment. None f
 - **(e) The fan-in test depends on am-app.** am-app decides fan-in by `join:`; the engine decides by the previous step's fan-out join. `agentic validate` ties the two together.
 
 **Verification.** The golden snapshot `fixtures/golden/f1/snapshot.txt` moves in this commit. The `report.review` instruction is 228 bytes now, where it was 309, because the `branch` sentence is gone on a single-step producer. `just check` is green: 2,993 tests run, all passed, 8 skipped.
+
+## Owner's golden-local record (2026-12-04)
+
+Ollama 0.40.19, `qwen3.5:4b`, `local-ollama`, on branch `story/3-13`. The owner chose option (d): record the result and merge, and a full F1 pass becomes DR-275 (must close, 4.13).
+
+- **Run 1** (before the thinking-budget fix): F1 passed on Ollama up to the review. `produce`, three branches, `consolidate` and `report` all succeeded on their first attempt. The window was 32,768 (`loaded`), sent as `num_ctx` (4.20). `report.review` then failed three times as unclear (`shape`, then `branch` twice). Each review used its whole 4,096-token reply budget thinking, and the repair repeated an instruction that offered `branch` to a single-step producer. Both are fixed in this story: a thinking local model with no step budget gets half the window, and a single-step review offers no `branch` (AD-31 note, #96).
+- **Run 2** (after the fix): `produce` failed. The model invented four row ids, and each `table_write` was refused (row not in Table T1). The model then rewrote document-a until `write_document` hit its five-uses-per-step limit, which held. Refusals and the tool limit worked as designed.
+- **Why F1 cannot fully pass here:** F1's `produce` step reads Table T1's rows. The scratch copy holds no rows, and the 3.13 profile gives the model no way to read rows. A full F1 pass needs table-row reading (epic 4, 4.13 runs the full tool set): DR-275.
+- **Live review check** (owner, 2026-12-04): `agentic golden-local fixtures/projects/review-local note`, a document write followed by an AI review on another team's seat, all on `qwen3.5:4b`. `write` succeeded, and `write.review` used a reply budget of 16,384 (half of 32,768). It gave a clear `approve` on its first call, using 1,759 output tokens with no repair. The hand-off run `received` succeeded. This proves the thinking-budget default and the repair fix give a clear verdict on a real local model.
+- The reference sample is unchanged (`git status --short templates/` is clean).

@@ -1,0 +1,15 @@
+schema_version: 2
+name: Note
+team: makers
+description: The author writes note-a; the critic reviews it before it is handed to the checkers.
+steps:
+  - id: write
+    seat: author
+    document: note-a
+    instruction: Write note-a with write_document in three short bullet points saying why a team should write down its decisions.
+    handoff:
+      to: checkers/received
+      payload: document:note-a
+      review:
+        seat: critic
+        max_returns: 2
