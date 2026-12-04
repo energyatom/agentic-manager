@@ -268,10 +268,10 @@ async fn anthropic_unlisted_model_keeps_the_provider_default() {
     assert_eq!(egress.requests().len(), 1, "only the PDF call went out");
 }
 
-/// Row "Too large": a 20-byte PDF over `file_max_bytes: 10` is refused
-/// naming the size and the limit; an image over `image_max_bytes`, and a
-/// request whose files sum over `request_max_bytes`, likewise; zero
-/// requests each time.
+/// Row "Too large": a 20-byte PDF (28 bytes base64-encoded, DR-287) over
+/// `file_max_bytes: 10` is refused naming the encoded size and the limit;
+/// an image over `image_max_bytes`, and a request whose encoded files sum
+/// over `request_max_bytes` (56), likewise; zero requests each time.
 #[tokio::test]
 async fn anthropic_refuses_a_file_over_a_limit() {
     let twenty = || file("big.pdf", "application/pdf", &[b'x'; 20]);
@@ -282,7 +282,7 @@ async fn anthropic_refuses_a_file_over_a_limit() {
                 ..FileLimits::default()
             },
             vec![twenty()],
-            "20",
+            "28",
         ),
         (
             FileLimits {
@@ -290,7 +290,7 @@ async fn anthropic_refuses_a_file_over_a_limit() {
                 ..FileLimits::default()
             },
             vec![file("big.png", "image/png", &[b'x'; 20])],
-            "20",
+            "28",
         ),
         (
             FileLimits {
@@ -298,7 +298,7 @@ async fn anthropic_refuses_a_file_over_a_limit() {
                 ..FileLimits::default()
             },
             vec![twenty(), twenty()],
-            "40",
+            "56",
         ),
     ] {
         let egress = FakeEgress::new();
@@ -824,4 +824,131 @@ async fn ollama_native_follows_the_facts() {
     let o = ollama(&egress, map(MODEL, reads(false, false, false, false)));
     unsupported_words(stream(&o, request(MODEL, vec![png()])).await.0);
     assert_eq!(egress.requests().len(), 1, "no refused call went out");
+}
+
+// ------------------------------------------------- DR-287: encoded size
+
+/// DR-287 (owner, 2026-12-04): every adapter sends a file part as base64
+/// inline (Anthropic `source.data`, Responses and compatible data URLs,
+/// Ollama `images`), so each one holds its limits to the encoded size,
+/// 4 × ceil(raw / 3). A 76-byte file is under a 100-byte limit raw but 104
+/// bytes encoded: refused in words naming the limit and the encoded size,
+/// with zero requests. A 72-byte file (96 encoded, just under) is sent.
+/// An adapter's name, its egress, the adapter, an over-limit request and a
+/// just-under one.
+type Case = (
+    &'static str,
+    Arc<FakeEgress>,
+    Box<dyn LlmProvider>,
+    ChatRequest,
+    ChatRequest,
+);
+
+#[tokio::test]
+async fn dr_287_every_adapter_holds_limits_to_the_encoded_size() {
+    let limit = |field: &str| match field {
+        "file" => FileLimits {
+            file_max_bytes: Some(100),
+            ..FileLimits::default()
+        },
+        "image" => FileLimits {
+            image_max_bytes: Some(100),
+            ..FileLimits::default()
+        },
+        _ => FileLimits {
+            request_max_bytes: Some(100),
+            ..FileLimits::default()
+        },
+    };
+    for field in ["file", "image", "request"] {
+        let png = |n: usize| file("photo.png", "image/png", &vec![b'x'; n]);
+        let pdf = |n: usize| file("scan.pdf", "application/pdf", &vec![b'x'; n]);
+        let xlsx = |n: usize| file("sheet.xlsx", XLSX, &vec![b'x'; n]);
+        let checked = |parts: Vec<Part>| {
+            let mut r = request(MODEL, parts);
+            r.context_window = CheckedWindow::engine_checked(4096);
+            r
+        };
+
+        let cases: Vec<Case> = {
+            let mut v: Vec<Case> = Vec::new();
+            let e = FakeEgress::new();
+            let a = anthropic(
+                &e,
+                map_limits(MODEL, reads(true, true, false, false), limit(field)),
+            );
+            let (over, under) = if field == "image" {
+                (request(MODEL, vec![png(76)]), request(MODEL, vec![png(72)]))
+            } else {
+                (request(MODEL, vec![pdf(76)]), request(MODEL, vec![pdf(72)]))
+            };
+            v.push(("anthropic", e, Box::new(a), over, under));
+
+            let e = FakeEgress::new();
+            e.replay("/responses", "openai_responses/text.sse");
+            let o = openai(&e, map_limits(MODEL, openai_reads(), limit(field)));
+            let (over, under) = if field == "image" {
+                (request(MODEL, vec![png(76)]), request(MODEL, vec![png(72)]))
+            } else {
+                (
+                    request(MODEL, vec![xlsx(76)]),
+                    request(MODEL, vec![xlsx(72)]),
+                )
+            };
+            v.push(("openai responses", e, Box::new(o), over, under));
+
+            let e = FakeEgress::new();
+            let l = lm_studio(
+                &e,
+                map_limits(MODEL, reads(false, true, false, false), limit(field)),
+            );
+            v.push((
+                "compatible",
+                e,
+                Box::new(l),
+                request(MODEL, vec![png(76)]),
+                request(MODEL, vec![png(72)]),
+            ));
+
+            let e = FakeEgress::new();
+            let o = ollama(
+                &e,
+                map_limits(MODEL, reads(false, true, false, false), limit(field)),
+            );
+            v.push((
+                "ollama native",
+                e,
+                Box::new(o),
+                checked(vec![png(76)]),
+                checked(vec![png(72)]),
+            ));
+            v
+        };
+
+        for (name, egress, adapter, over, under) in cases {
+            let words = unsupported_words(stream(adapter.as_ref(), over).await.0);
+            assert!(
+                words.contains("104"),
+                "{name} {field}: names the encoded size: {words}"
+            );
+            assert!(
+                words.contains("100"),
+                "{name} {field}: names the limit: {words}"
+            );
+            assert!(
+                words.ends_with("Nothing was sent."),
+                "{name} {field}: {words}"
+            );
+            assert!(
+                egress.requests().is_empty(),
+                "{name} {field}: zero requests"
+            );
+
+            stream(adapter.as_ref(), under)
+                .await
+                .0
+                .unwrap_or_else(|e| panic!("{name} {field}: 96 encoded is sent: {e:?}"));
+            assert_eq!(egress.requests().len(), 1, "{name} {field}: one request");
+        }
+    }
 }
