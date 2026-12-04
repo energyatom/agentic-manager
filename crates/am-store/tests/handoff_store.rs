@@ -824,7 +824,8 @@ fn schema_is_version_21() {
     // document versions).
     // Story 3.13 adds 0024 (offered tools per attempt).
     // Story 2.7 adds 0025 (capability probes).
-    assert_eq!(SCHEMA_VERSION, 25);
+    // Story 2.9 adds 0026 (file probes).
+    assert_eq!(SCHEMA_VERSION, 26);
 }
 
 // ------------------------------------------------------------ the delivery row (S2 to S7)

@@ -132,7 +132,7 @@ pub use lineage::{
 };
 pub use migrations::{AppliedMigration, OpenReport, PRE_MIGRATION_KEPT, SCHEMA_VERSION};
 pub use overflow::{CallWindow, NewOverflow, OverflowRow};
-pub use probes::ProbeRow;
+pub use probes::{FileProbe, FileProbeRow, ProbeRow};
 use project::ProjectLock;
 pub use project::{
     HolderRole, LockHolder, lock_holder, lock_is_held, mark_holder, open_runtime,
@@ -962,7 +962,10 @@ pub enum WriteCommand {
     /// passed. `destination` is the Account's `<provider> <base_url>` then;
     /// `why` is the app's own words, never model text. Audited
     /// `capability.probed`, target `<account> › <model>`, args `passed`,
-    /// `tool_call` and `schema_output` (no words, no content).
+    /// `tool_call` and `schema_output` (no words, no content). Story 2.9:
+    /// `files` are its file probes, one row each in the same transaction
+    /// with the same time; the audit args gain `<chip>` = `passed` or
+    /// `failed` per row.
     RecordProbe {
         account_id: String,
         model: String,
@@ -970,6 +973,7 @@ pub enum WriteCommand {
         tool_call_passed: bool,
         schema_output_passed: bool,
         why: Option<String>,
+        files: Vec<FileProbe>,
     },
     /// An audit-only entry (refusals, blocked egress). `target` names what
     /// was acted on (ids, root and relative path), never content; `hash` is
@@ -1206,17 +1210,22 @@ impl WriteCommand {
                 model,
                 tool_call_passed,
                 schema_output_passed,
+                files,
                 ..
             } => {
                 let part = |p: bool| if p { "passed" } else { "failed" };
+                let mut args = json!({
+                    "passed": (tool_call_passed & schema_output_passed && files.iter().all(|f| f.passed)).to_string(),
+                    "schema_output": part(*schema_output_passed),
+                    "tool_call": part(*tool_call_passed),
+                });
+                for f in files {
+                    args[f.chip.as_str()] = json!(part(f.passed));
+                }
                 (
                     "capability.probed".into(),
                     format!("{account_id} › {model}"),
-                    Some(json!({
-                        "passed": (tool_call_passed & schema_output_passed).to_string(),
-                        "schema_output": part(*schema_output_passed),
-                        "tool_call": part(*tool_call_passed),
-                    })),
+                    Some(args),
                 )
             }
             WriteCommand::BeginConfigIntent { .. }
@@ -2756,6 +2765,7 @@ pub(crate) fn execute(
             tool_call_passed,
             schema_output_passed,
             why,
+            files,
         } => {
             probes::insert(
                 tx,
@@ -2767,6 +2777,9 @@ pub(crate) fn execute(
                 why,
                 &now,
             )?;
+            for f in files {
+                probes::insert_file(tx, account_id, model, destination, f, &now)?;
+            }
         }
         WriteCommand::Audit { .. } => {}
         WriteCommand::BeginConfigIntent { id, intent } => {

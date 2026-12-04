@@ -168,6 +168,135 @@ impl ModelCapabilities {
     }
 }
 
+/// A model's file size limits, in bytes (story 2.9, AD-31). `None` is no
+/// limit known.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileLimits {
+    /// Each non-text file part.
+    pub file_max_bytes: Option<u64>,
+    /// Each image part.
+    pub image_max_bytes: Option<u64>,
+    /// The sum of a request's non-text file parts.
+    pub request_max_bytes: Option<u64>,
+}
+
+/// What the caller measured of a file, for an estimate (story 2.9). Nothing
+/// here counts pages or decodes an image (AD-30): the caller supplies it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileMeasure {
+    PdfPages(u64),
+    ImagePixels { width: u64, height: u64 },
+    TextChars(u64),
+}
+
+/// A model's per-type token estimates (story 2.9). `None` is no estimate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileEstimate {
+    pub pdf_page_tokens: Option<u64>,
+    pub image_token_pixels: Option<u64>,
+    pub text_token_chars: Option<u64>,
+}
+
+impl FileEstimate {
+    /// The estimated tokens of a measured file, rounded up; `None` when the
+    /// model has no estimate for that type.
+    pub fn tokens(&self, measure: FileMeasure) -> Option<u64> {
+        match measure {
+            FileMeasure::PdfPages(n) => self.pdf_page_tokens.map(|t| n.saturating_mul(t)),
+            FileMeasure::ImagePixels { width, height } => self
+                .image_token_pixels
+                .filter(|d| *d > 0)
+                .map(|d| width.saturating_mul(height).div_ceil(d)),
+            FileMeasure::TextChars(n) => self
+                .text_token_chars
+                .filter(|d| *d > 0)
+                .map(|d| n.div_ceil(d)),
+        }
+    }
+}
+
+/// A model's file facts as an adapter uses them (story 2.9): which types it
+/// reads, its size limits and its estimates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileInputs {
+    pub reads: ModelCapabilities,
+    pub limits: FileLimits,
+    pub estimate: FileEstimate,
+}
+
+/// The one file check every adapter's `check_file_parts` calls (story 2.9,
+/// AD-30, AD-31). A non-text file part passes only when `reads` says the
+/// model reads its kind, `native(kind, media_type)` says the adapter's API
+/// takes that type, and no limit is passed (each file, each image, and the
+/// sum of the request's raw non-text file bytes; DR-287). Plain text always
+/// passes.
+/// Nothing is converted; a refusal is a worded `Unsupported`.
+pub fn check_files(
+    request: &ChatRequest,
+    reads: ModelCapabilities,
+    limits: &FileLimits,
+    native: impl Fn(FileKind, &str) -> bool,
+) -> Result<(), ProviderError> {
+    let model = request.model.as_str();
+    let mut sum: u64 = 0;
+    for m in &request.messages {
+        for p in &m.parts {
+            let data = match p {
+                Part::Untrusted(d) => d,
+                Part::ToolResult { content, .. } => content,
+                _ => continue,
+            };
+            let UntrustedContent::File(f) = data.content() else {
+                continue;
+            };
+            let kind = f.kind();
+            if kind == FileKind::Text {
+                continue;
+            }
+            if !reads.reads(kind) || !native(kind, &f.media_type) {
+                return Err(ProviderError::unsupported(&f.name, &f.media_type, model));
+            }
+            let bytes = f.bytes.len() as u64;
+            if let Some(limit) = limits.file_max_bytes
+                && bytes > limit
+            {
+                return Err(ProviderError::too_large(
+                    &f.name,
+                    &f.media_type,
+                    model,
+                    bytes,
+                    limit,
+                ));
+            }
+            if kind == FileKind::Image
+                && let Some(limit) = limits.image_max_bytes
+                && bytes > limit
+            {
+                return Err(ProviderError::too_large(
+                    &f.name,
+                    &f.media_type,
+                    model,
+                    bytes,
+                    limit,
+                ));
+            }
+            sum = sum.saturating_add(bytes);
+            if let Some(limit) = limits.request_max_bytes
+                && sum > limit
+            {
+                return Err(ProviderError::Unsupported {
+                    media_type: f.media_type.clone(),
+                    model: model.to_string(),
+                    message: format!(
+                        "The files in this call to {model} come to {sum} bytes, over its limit of {limit} bytes per request. Send fewer or smaller files. Nothing was sent."
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The request-body key that carries a call's output limit. Newer OpenAI
 /// models refuse `max_tokens` and want `max_completion_tokens` (ticket 11).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,6 +436,24 @@ impl ProviderError {
             model: model.to_string(),
             message: format!(
                 "The model {model} cannot read {file_name} ({media_type}). Choose a model that reads this file type, or route the file to another seat. Nothing was sent."
+            ),
+        }
+    }
+
+    /// The worded refusal for a file over one of the model's size limits
+    /// (story 2.9).
+    pub fn too_large(
+        file_name: &str,
+        media_type: &str,
+        model: &str,
+        bytes: u64,
+        limit: u64,
+    ) -> ProviderError {
+        ProviderError::Unsupported {
+            media_type: media_type.to_string(),
+            model: model.to_string(),
+            message: format!(
+                "{file_name} ({media_type}) is {bytes} bytes, over the limit of {limit} bytes that {model} takes. Send a smaller file. Nothing was sent."
             ),
         }
     }

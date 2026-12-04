@@ -1,0 +1,11 @@
+: Story 2.9 recording, written by hand in OpenAI's Responses API stream format (no live capture; no key, no real host).
+
+event: response.created
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_fixture_1","object":"response","created_at":1795000000,"status":"in_progress","model":"example-model-2026-10-01","output":[],"incomplete_details":null,"error":null,"usage":null}}
+
+event: response.in_progress
+data: {"type":"response.in_progress","sequence_number":1,"response":{"id":"resp_fixture_1","object":"response","created_at":1795000000,"status":"in_progress","model":"example-model-2026-10-01","output":[],"incomplete_details":null,"error":null,"usage":null}}
+
+event: error
+data: {"type":"error","sequence_number":2,"code":"invalid_file","message":"The file could not be read ERROR-CANARY.","param":null}
+

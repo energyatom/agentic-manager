@@ -286,6 +286,12 @@ async fn chips_reads_known_from_the_shipped_list() {
             "Structured output ○ known (shipped model list)".to_string(),
             "Context 131,072 ○ known (shipped model list)".to_string(),
             "Cost Free (local)".to_string(),
+            // Story 2.9: the four file chips follow 2.7's four (its plan:
+            // "`chips` prints exactly eight lines per block").
+            "Reads PDF no ○ known (shipped model list)".to_string(),
+            "Reads images no ○ known (shipped model list)".to_string(),
+            "Reads office files no ○ known (shipped model list)".to_string(),
+            "Reads audio no ○ known (shipped model list)".to_string(),
         ],
         "{}",
         w.all()

@@ -14,13 +14,18 @@
 //! or a server's body. An HTTP 4xx is the server refusing the call, a
 //! failed part; any other provider error means nothing was judged, so the
 //! probe is `Err` and nothing is to be stored.
+//!
+//! Story 2.9 adds [`file_probe`]: one call per claimed file chip, carrying
+//! the app's own synthetic fixture as an untrusted file part, passing only
+//! when the reply names the fixture's known word. A fixture the adapter
+//! refuses fails in the adapter's own `Unsupported` words, with no call.
 
 use std::sync::Arc;
 
 use am_domain::local::ContextWindows;
 use am_domain::{
-    ChatOutcome, ChatRequest, EventSink, Instruction, LlmProvider, Message, ProviderError, Role,
-    StopReason, StreamEvent, ToolSpec,
+    ChatOutcome, ChatRequest, CheckedWindow, EventSink, Instruction, LlmProvider, Message,
+    ProviderError, Role, StopReason, StreamEvent, ToolSpec, UntrustedData,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -113,6 +118,69 @@ pub async fn probe(
         schema_output,
         warnings,
     })
+}
+
+/// One file probe (story 2.9): one call to `model` with the reply budget
+/// `limit`, its user message `prompt` then `file` (the app's own fixture,
+/// untrusted), no tool. The adapter's `check_file_parts` runs first: a
+/// refusal is a failed part in its own words, and nothing is sent. An HTTP
+/// 4xx (but 408 and 429) is the server refusing the file; any other error
+/// is `Err` (nothing judged). Passes when the reply names `word`, ignoring
+/// ASCII case; the reply's text is never kept.
+#[allow(clippy::too_many_arguments)]
+pub async fn file_probe(
+    provider: &dyn LlmProvider,
+    model: &str,
+    limit: u32,
+    prompt: &Instruction,
+    file: UntrustedData,
+    word: &str,
+    unchecked: CheckedWindow,
+    windows: Option<&dyn ContextWindows>,
+) -> Result<Part, ProviderError> {
+    let request = ChatRequest {
+        model: model.to_string(),
+        system: Vec::new(),
+        messages: vec![Message {
+            role: Role::User,
+            parts: vec![
+                am_domain::Part::Instruction(prompt.clone()),
+                am_domain::Part::Untrusted(file),
+            ],
+        }],
+        tools: Vec::new(),
+        max_output_tokens: limit,
+        context_window: unchecked,
+    };
+    match provider.check_file_parts(&request) {
+        Ok(()) => {}
+        Err(ProviderError::Unsupported { message, .. }) => return Ok(Part::Failed(message)),
+        Err(e) => return Err(e),
+    }
+    let mut warnings = Vec::new();
+    Ok(
+        match send(provider, request, windows, &mut warnings).await? {
+            (Ok(reply), sent) => judge_file(&reply, sent, word),
+            (Err(status), _) => {
+                Part::Failed(format!("the server refused the file (HTTP {status})"))
+            }
+        },
+    )
+}
+
+fn judge_file(reply: &ChatOutcome, limit: u32, word: &str) -> Part {
+    if let Some(words) = thinking_words(reply, limit) {
+        return Part::Failed(words);
+    }
+    if reply
+        .text
+        .to_ascii_lowercase()
+        .contains(&word.to_ascii_lowercase())
+    {
+        Part::Passed
+    } else {
+        Part::Failed("the reply did not name the word in the file".to_string())
+    }
 }
 
 fn request(

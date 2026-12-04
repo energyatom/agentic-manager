@@ -20,19 +20,21 @@
 //!   none; `done_reason` `length` is `MaxTokens`, and a reply with a tool
 //!   call is `ToolUse` (Ollama says `stop`). An odd reply's raw bytes go to
 //!   the raw-stream sink when one is installed (story 3.26).
-//! - **File parts** (AD-31): images only, and only for a vision model, as
+//! - **File parts** (AD-31): images only, and only for a model whose file
+//!   facts (story 2.9; else `with_vision`) say it reads images, as
 //!   base64 in the message's `images`; everything else is refused before
 //!   any byte is sent.
 //!
 //! Ollama's native types stay in this module: nothing here is in am-domain
 //! or a port signature.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use am_domain::{
-    BoxFuture, Caller, CancelSignal, ChatOutcome, ChatRequest, EgressClient, EventSink, FileKind,
-    HttpRequest, HttpResponse, LlmProvider, ModelCapabilities, Part, ProviderError, RawStreamSink,
-    Role, StopReason, StreamEvent, ToolCall, UntrustedContent, Usage,
+    BoxFuture, Caller, CancelSignal, ChatOutcome, ChatRequest, EgressClient, EventSink, FileInputs,
+    FileKind, HttpRequest, HttpResponse, LlmProvider, ModelCapabilities, Part, ProviderError,
+    RawStreamSink, Role, StopReason, StreamEvent, ToolCall, UntrustedContent, Usage, check_files,
 };
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -54,6 +56,9 @@ pub struct OllamaNativeProvider {
     seat: Option<String>,
     /// Story 3.26: where the raw bytes of an odd reply go.
     raw_stream: Option<Arc<dyn RawStreamSink>>,
+    /// Story 2.9: the merged per-model file facts; a model not listed keeps
+    /// the default (`with_vision`, else text only).
+    file_inputs: BTreeMap<String, FileInputs>,
 }
 
 impl OllamaNativeProvider {
@@ -70,7 +75,26 @@ impl OllamaNativeProvider {
             vision: false,
             seat: None,
             raw_stream: None,
+            file_inputs: BTreeMap::new(),
         }
+    }
+
+    /// Hand the adapter each model's file facts (story 2.9).
+    pub fn with_file_inputs(mut self, file_inputs: BTreeMap<String, FileInputs>) -> Self {
+        self.file_inputs = file_inputs;
+        self
+    }
+
+    /// A model's file facts: the map's entry, else images only under
+    /// `with_vision`, else text only.
+    fn file_inputs_of(&self, model: &str) -> FileInputs {
+        self.file_inputs.get(model).copied().unwrap_or(FileInputs {
+            reads: ModelCapabilities {
+                reads_images: self.vision,
+                ..ModelCapabilities::default()
+            },
+            ..FileInputs::default()
+        })
     }
 
     /// Name the seat every request serves: `Caller::Account { seat }`.
@@ -138,7 +162,7 @@ impl OllamaNativeProvider {
                                     texts.push(file_label(d.label(), f));
                                     match f.kind() {
                                         FileKind::Image
-                                            if self.vision
+                                            if self.capabilities(&req.model).reads_images
                                                 && IMAGE_TYPES.contains(&f.media_type.as_str()) =>
                                         {
                                             images.push(json!(
@@ -442,30 +466,16 @@ impl LlmProvider for OllamaNativeProvider {
         self.account_id.clone()
     }
 
-    fn capabilities(&self, _model: &str) -> ModelCapabilities {
-        ModelCapabilities {
-            reads_pdf: false,
-            reads_images: self.vision,
-            reads_office: false,
-            reads_audio: false,
-        }
+    fn capabilities(&self, model: &str) -> ModelCapabilities {
+        self.file_inputs_of(model).reads
     }
 
     fn check_file_parts(&self, request: &ChatRequest) -> Result<(), ProviderError> {
-        let caps = self.capabilities(&request.model);
-        for (name, media_type) in request.file_parts() {
-            let kind = FileKind::of(&media_type);
-            let ok = caps.reads(kind)
-                && (kind != FileKind::Image || IMAGE_TYPES.contains(&media_type.as_str()));
-            if !ok {
-                return Err(ProviderError::unsupported(
-                    &name,
-                    &media_type,
-                    &request.model,
-                ));
-            }
-        }
-        Ok(())
+        let inputs = self.file_inputs_of(&request.model);
+        // `/api/chat` takes JPEG, PNG and WebP images natively, nothing else.
+        check_files(request, inputs.reads, &inputs.limits, |kind, media_type| {
+            kind == FileKind::Image && IMAGE_TYPES.contains(&media_type)
+        })
     }
 
     fn stream(

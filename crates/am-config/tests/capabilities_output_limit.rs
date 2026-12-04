@@ -132,7 +132,7 @@ fn capabilities_canonical_write_keeps_output_limit_field() {
 /// `templates/capabilities.yaml`: parses clean, keeps the output-limit
 /// facts of the six OpenAI reasoning models and no other, and marks the
 /// `gpt-5-mini` the prices file names. (Story 2.7 adds the chip facts to
-/// the same file; plan change 3.)
+/// the same file; plan change 3. Story 2.9 adds the file facts.)
 #[test]
 fn capabilities_shipped_file_parses_clean_and_keeps_its_output_limit_facts() {
     let text = std::fs::read_to_string(repo().join("templates/capabilities.yaml"))
@@ -165,7 +165,9 @@ fn capabilities_shipped_file_parses_clean_and_keeps_its_output_limit_facts() {
             m.model
         );
         assert_eq!(m.max_output_tokens, None, "{}", m.model);
-        assert_eq!(m.reads_pdf, None, "{}", m.model);
+        // Story 2.9 ships the OpenAI file facts (its plan's "Shipped facts"
+        // row): these models read PDF.
+        assert_eq!(m.reads_pdf, Some(true), "{}", m.model);
     }
     let mini = caps
         .models

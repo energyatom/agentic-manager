@@ -20,6 +20,50 @@ pub enum ChipKind {
     StructuredOutput,
     Context,
     Cost,
+    /// A file chip (story 2.9).
+    File(FileChip),
+}
+
+/// The four file chips (story 2.9, AD-31), in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileChip {
+    Pdf,
+    Images,
+    Office,
+    Audio,
+}
+
+impl FileChip {
+    /// Every file chip, in chip order.
+    pub const ALL: [FileChip; 4] = [
+        FileChip::Pdf,
+        FileChip::Images,
+        FileChip::Office,
+        FileChip::Audio,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FileChip::Pdf => "Reads PDF",
+            FileChip::Images => "Reads images",
+            FileChip::Office => "Reads office files",
+            FileChip::Audio => "Reads audio",
+        }
+    }
+
+    /// The stored name (`capability_file_probes.chip`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FileChip::Pdf => "pdf",
+            FileChip::Images => "images",
+            FileChip::Office => "office",
+            FileChip::Audio => "audio",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<FileChip> {
+        FileChip::ALL.into_iter().find(|c| c.as_str() == text)
+    }
 }
 
 impl ChipKind {
@@ -30,6 +74,7 @@ impl ChipKind {
             ChipKind::StructuredOutput => "Structured output",
             ChipKind::Context => "Context",
             ChipKind::Cost => "Cost",
+            ChipKind::File(c) => c.label(),
         }
     }
 }
@@ -89,7 +134,11 @@ impl Chip {
         // A bool fact that holds reads by its mark alone; one that does not
         // says "no".
         let value = match self.kind {
-            ChipKind::Tools | ChipKind::StructuredOutput if self.value != "no" => "",
+            ChipKind::Tools | ChipKind::StructuredOutput | ChipKind::File(_)
+                if self.value != "no" =>
+            {
+                ""
+            }
             _ => self.value.as_str(),
         };
         let mark = match &self.mark {
@@ -129,6 +178,77 @@ pub struct ProbeFact {
     pub date: String,
     /// The Account's destination when it was probed (`<provider> <base_url>`).
     pub destination: String,
+}
+
+/// A model's known file facts (story 2.9), merged from the shipped and the
+/// project file.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FileFacts {
+    pub reads_pdf: Option<Fact<bool>>,
+    pub reads_images: Option<Fact<bool>>,
+    pub reads_office: Option<Fact<bool>>,
+    pub reads_audio: Option<Fact<bool>>,
+}
+
+impl FileFacts {
+    /// The fact behind one chip.
+    pub fn of(&self, chip: FileChip) -> Option<Fact<bool>> {
+        match chip {
+            FileChip::Pdf => self.reads_pdf,
+            FileChip::Images => self.reads_images,
+            FileChip::Office => self.reads_office,
+            FileChip::Audio => self.reads_audio,
+        }
+    }
+}
+
+/// The latest file probe of one chip of one Account and model (story 2.9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileProbeFact {
+    pub chip: FileChip,
+    pub passed: bool,
+    /// `YYYY-MM-DD`.
+    pub date: String,
+    /// The Account's destination when it was probed.
+    pub destination: String,
+}
+
+/// The four file chips of a model, in [`FileChip`] order (story 2.9).
+/// `probes` holds the latest probe per chip of that exact Account and
+/// model; a chip reads tested only from a passed probe of that chip at
+/// `destination`, else known from its fact, else not known.
+pub fn file_chips(facts: &FileFacts, probes: &[FileProbeFact], destination: &str) -> Vec<Chip> {
+    FileChip::ALL
+        .into_iter()
+        .map(|chip| {
+            let kind = ChipKind::File(chip);
+            let tested = probes
+                .iter()
+                .find(|p| p.chip == chip && p.passed && p.destination == destination)
+                // Review round 2: never while the facts say the model does not
+                // read the type, since the adapter then refuses it.
+                .filter(|_| !facts.of(chip).is_some_and(|f| !f.value));
+            match (tested, facts.of(chip)) {
+                (Some(p), _) => Chip {
+                    kind,
+                    value: "yes".into(),
+                    mark: Mark::Tested {
+                        date: p.date.clone(),
+                    },
+                },
+                (None, Some(f)) => Chip {
+                    kind,
+                    value: if f.value { "yes" } else { "no" }.into(),
+                    mark: Mark::Known(f.from),
+                },
+                (None, None) => Chip {
+                    kind,
+                    value: String::new(),
+                    mark: Mark::NotKnown,
+                },
+            }
+        })
+        .collect()
 }
 
 /// The four chips of a model, in [`ChipKind`] order. `probe` is the latest

@@ -901,9 +901,21 @@ pub(crate) fn capabilities(rep: &mut Report, root: &Node) -> Capabilities {
                 "reads_audio",
                 "output_limit_field",
                 "structured_output",
+                "file_max_bytes",
+                "image_max_bytes",
+                "request_max_bytes",
+                "pdf_max_pages",
+                "pdf_page_tokens",
+                "image_token_pixels",
+                "text_token_chars",
             ],
         );
         let pm = provider_and_model(rep, &m);
+        // Story 2.9: byte limits 1..=10^12, page ceilings and estimates
+        // 1..=10^6.
+        let bytes =
+            |rep: &mut Report, name: &str| m.int(rep, name, 1, 1_000_000_000_000).map(|v| v as u64);
+        let count = |rep: &mut Report, name: &str| m.int(rep, name, 1, 1_000_000).map(|v| v as u64);
         let output_limit_field = m.text(rep, "output_limit_field").and_then(|t| {
             let parsed = am_domain::OutputLimitField::parse(&t.value);
             if parsed.is_none() {
@@ -934,6 +946,13 @@ pub(crate) fn capabilities(rep: &mut Report, root: &Node) -> Capabilities {
             reads_audio: m.bool(rep, "reads_audio"),
             output_limit_field,
             structured_output: m.bool(rep, "structured_output"),
+            file_max_bytes: bytes(rep, "file_max_bytes"),
+            image_max_bytes: bytes(rep, "image_max_bytes"),
+            request_max_bytes: bytes(rep, "request_max_bytes"),
+            pdf_max_pages: count(rep, "pdf_max_pages"),
+            pdf_page_tokens: count(rep, "pdf_page_tokens"),
+            image_token_pixels: count(rep, "image_token_pixels"),
+            text_token_chars: count(rep, "text_token_chars"),
         };
         if let Some((provider, model)) = pm {
             models.push(ModelCapability {

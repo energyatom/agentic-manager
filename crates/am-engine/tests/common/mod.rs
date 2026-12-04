@@ -259,6 +259,20 @@ impl Scripted {
         })
     }
 
+    /// Story 2.9: as [`Scripted::new`], for a model that reads the file
+    /// types `caps` says (its `check_file_parts` refuses the rest).
+    pub fn reading(account: &str, acts: Vec<Act>, caps: ModelCapabilities) -> Arc<Scripted> {
+        Arc::new(Scripted {
+            account: account.into(),
+            acts,
+            seen: Arc::new(Mutex::new(Vec::new())),
+            active: Arc::new(AtomicUsize::new(0)),
+            most_active: Arc::new(AtomicUsize::new(0)),
+            probe: Mutex::new(None),
+            caps,
+        })
+    }
+
     /// Runs `probe` at the start of every call, before the act.
     pub fn probe(&self, probe: impl Fn() + Send + Sync + 'static) {
         *self.probe.lock().unwrap() = Some(Arc::new(probe));

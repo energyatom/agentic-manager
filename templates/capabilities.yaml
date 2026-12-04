@@ -5,56 +5,150 @@ models:
     tools: true
     structured_output: true
     context_window: 131072
+    reads_pdf: false
+    reads_images: false
+    reads_office: false
+    reads_audio: false
+    text_token_chars: 4
   - provider: ollama
     model: qwen2.5:7b-instruct
     tools: true
     structured_output: true
     context_window: 32768
+    reads_pdf: false
+    reads_images: false
+    reads_office: false
+    reads_audio: false
+    text_token_chars: 4
   - provider: openai
     model: o1
     output_limit_field: max_completion_tokens
     tools: true
     structured_output: true
     context_window: 200000
+    reads_pdf: true
+    reads_images: true
+    reads_office: true
+    reads_audio: false
+    file_max_bytes: 52428800
+    request_max_bytes: 52428800
+    pdf_page_tokens: 3000
+    image_token_pixels: 750
+    text_token_chars: 4
   - provider: openai
     model: o3
     output_limit_field: max_completion_tokens
     tools: true
     structured_output: true
     context_window: 200000
+    reads_pdf: true
+    reads_images: true
+    reads_office: true
+    reads_audio: false
+    file_max_bytes: 52428800
+    request_max_bytes: 52428800
+    pdf_page_tokens: 3000
+    image_token_pixels: 750
+    text_token_chars: 4
   - provider: openai
     model: o4-mini
     output_limit_field: max_completion_tokens
     tools: true
     structured_output: true
     context_window: 200000
+    reads_pdf: true
+    reads_images: true
+    reads_office: true
+    reads_audio: false
+    file_max_bytes: 52428800
+    request_max_bytes: 52428800
+    pdf_page_tokens: 3000
+    image_token_pixels: 750
+    text_token_chars: 4
   - provider: openai
     model: gpt-5
     output_limit_field: max_completion_tokens
     tools: true
     structured_output: true
     context_window: 400000
+    reads_pdf: true
+    reads_images: true
+    reads_office: true
+    reads_audio: false
+    file_max_bytes: 52428800
+    request_max_bytes: 52428800
+    pdf_page_tokens: 3000
+    image_token_pixels: 750
+    text_token_chars: 4
   - provider: openai
     model: gpt-5-mini
     output_limit_field: max_completion_tokens
     tools: true
     structured_output: true
     context_window: 400000
+    reads_pdf: true
+    reads_images: true
+    reads_office: true
+    reads_audio: false
+    file_max_bytes: 52428800
+    request_max_bytes: 52428800
+    pdf_page_tokens: 3000
+    image_token_pixels: 750
+    text_token_chars: 4
   - provider: openai
     model: gpt-5-nano
     output_limit_field: max_completion_tokens
     tools: true
     structured_output: true
     context_window: 400000
+    reads_pdf: true
+    reads_images: true
+    reads_office: true
+    reads_audio: false
+    file_max_bytes: 52428800
+    request_max_bytes: 52428800
+    pdf_page_tokens: 3000
+    image_token_pixels: 750
+    text_token_chars: 4
   - provider: anthropic
     model: claude-opus-5-5
     tools: true
     structured_output: true
+    reads_pdf: true
+    reads_images: true
+    reads_office: false
+    reads_audio: false
+    request_max_bytes: 134217728
+    image_max_bytes: 10485760
+    pdf_max_pages: 100
+    pdf_page_tokens: 3000
+    image_token_pixels: 750
+    text_token_chars: 4
   - provider: anthropic
     model: claude-sonnet-5-5
     tools: true
     structured_output: true
+    reads_pdf: true
+    reads_images: true
+    reads_office: false
+    reads_audio: false
+    request_max_bytes: 134217728
+    image_max_bytes: 10485760
+    pdf_max_pages: 100
+    pdf_page_tokens: 3000
+    image_token_pixels: 750
+    text_token_chars: 4
   - provider: anthropic
     model: claude-haiku-5-5
     tools: true
     structured_output: true
+    reads_pdf: true
+    reads_images: true
+    reads_office: false
+    reads_audio: false
+    request_max_bytes: 134217728
+    image_max_bytes: 10485760
+    pdf_max_pages: 100
+    pdf_page_tokens: 3000
+    image_token_pixels: 750
+    text_token_chars: 4

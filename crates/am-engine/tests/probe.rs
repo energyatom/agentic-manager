@@ -327,3 +327,277 @@ async fn a_thinking_cut_fails_with_the_thinking_words() {
     }
     assert_eq!(thinker.requests.lock().unwrap().len(), 2);
 }
+
+// ------------------------------------------------------------ story 2.9
+//
+// Story 2.9 ("Models take files"; R7, AD-30, AD-31): `file_probe`, one
+// synthetic-fixture call per claimed file chip. The API pinned (tests
+// first, 2026-12-04; the plan's Code Map):
+//
+// ```text
+// pub async fn file_probe(
+//     provider: &dyn LlmProvider,
+//     model: &str,
+//     limit: u32,                         // the call's max_output_tokens
+//     prompt: &Instruction,               // the caller's (am-app authors it)
+//     file: UntrustedData,                // the app's own fixture, a file part
+//     word: &str,                         // the fixture's known word
+//     unchecked: CheckedWindow,           // the caller's no_window_checked()
+//     windows: Option<&dyn ContextWindows>,
+// ) -> Result<Part, ProviderError>
+//     // one call, user message [Instruction(prompt), Untrusted(file)], no tools;
+//     // provider.check_file_parts first: Unsupported -> Ok(Failed(its message)), no stream call;
+//     // HTTP 4xx but 408/429 -> Ok(Failed("the server refused the file (HTTP n)"));
+//     // any other error (network, 408, 429, a refused window) -> Err;
+//     // a thinking cut -> Failed(thinking words, as `probe`);
+//     // Passed when reply.text contains `word` ignoring ASCII case, else
+//     // Failed("the reply did not name the word in the file")
+// ```
+
+use am_domain::{CheckedWindow, FilePart, UntrustedData};
+use am_engine::probe::file_probe;
+
+const WORD: &str = "LANTERN";
+
+fn fixture_png() -> UntrustedData {
+    UntrustedData::file(
+        "probe:word.png",
+        FilePart {
+            name: "word.png".into(),
+            media_type: "image/png".into(),
+            bytes: b"\x89PNG\r\n\x1a\nfixture".to_vec(),
+        },
+    )
+}
+
+fn file_prompt() -> Instruction {
+    Instruction::authored("The attached file shows one word. Reply with that word only.")
+}
+
+/// A provider that reads the file types `caps` says, plays `replies` in
+/// order and records every `stream` call.
+struct FileReader {
+    caps: ModelCapabilities,
+    replies: Mutex<Vec<Result<ChatOutcome, ProviderError>>>,
+    requests: Mutex<Vec<ChatRequest>>,
+}
+
+impl FileReader {
+    fn new(caps: ModelCapabilities, reply: Result<ChatOutcome, ProviderError>) -> Self {
+        FileReader {
+            caps,
+            replies: Mutex::new(vec![reply]),
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+    fn images(reply: Result<ChatOutcome, ProviderError>) -> Self {
+        Self::new(
+            ModelCapabilities {
+                reads_images: true,
+                ..ModelCapabilities::default()
+            },
+            reply,
+        )
+    }
+    fn streams(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+}
+
+fn says(text: &str) -> Result<ChatOutcome, ProviderError> {
+    Ok(ChatOutcome {
+        text: text.into(),
+        tool_calls: vec![],
+        usage: None,
+        stop: StopReason::EndTurn,
+        reasoning_chars: 0,
+    })
+}
+
+impl LlmProvider for FileReader {
+    fn account_id(&self) -> String {
+        "local-lmstudio".into()
+    }
+    fn capabilities(&self, _model: &str) -> ModelCapabilities {
+        self.caps
+    }
+    fn check_file_parts(&self, request: &ChatRequest) -> Result<(), ProviderError> {
+        for (name, mt) in request.file_parts() {
+            if !self.caps.reads(am_domain::FileKind::of(&mt)) {
+                return Err(ProviderError::unsupported(&name, &mt, &request.model));
+            }
+        }
+        Ok(())
+    }
+    fn stream(
+        &self,
+        request: ChatRequest,
+        _cancel: Arc<dyn CancelSignal>,
+        _sink: Arc<dyn EventSink>,
+    ) -> BoxFuture<Result<ChatOutcome, ProviderError>> {
+        let checked = self.check_file_parts(&request);
+        self.requests.lock().unwrap().push(request);
+        let reply = self.replies.lock().unwrap().remove(0);
+        Box::pin(async move {
+            checked?;
+            reply
+        })
+    }
+}
+
+async fn run_file(p: &FileReader) -> Result<Part, ProviderError> {
+    file_probe(
+        p,
+        MODEL,
+        LIMIT,
+        &file_prompt(),
+        fixture_png(),
+        WORD,
+        CheckedWindow::no_window_checked(),
+        None,
+    )
+    .await
+}
+
+/// Row "File probe pass": the reply names the word, in lower case inside
+/// prose; one call, its user message the caller's prompt then the file as
+/// `Part::Untrusted`, no tool, for the model, at the limit.
+#[tokio::test]
+async fn a_file_probe_passes_when_the_reply_names_the_word() {
+    let p = FileReader::images(says("The picture shows the word lantern."));
+    assert_eq!(run_file(&p).await.unwrap(), Part::Passed);
+
+    let reqs = p.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 1, "one call");
+    let r = &reqs[0];
+    assert_eq!(r.model, MODEL);
+    assert_eq!(r.max_output_tokens, LIMIT);
+    assert!(r.tools.is_empty(), "no tool");
+    assert_eq!(r.messages.len(), 1);
+    let parts = &r.messages[0].parts;
+    assert_eq!(parts.len(), 2, "{parts:?}");
+    assert_eq!(parts[0], am_domain::Part::Instruction(file_prompt()));
+    assert_eq!(parts[1], am_domain::Part::Untrusted(fixture_png()));
+    assert_eq!(
+        r.file_parts(),
+        vec![("word.png".to_string(), "image/png".to_string())]
+    );
+}
+
+/// Row "File probe miss": a reply without the word fails in the app's
+/// words, never the reply's.
+#[tokio::test]
+async fn a_file_probe_fails_when_the_reply_misses_the_word() {
+    let p = FileReader::images(says("I see a REPLY-CANARY drawing."));
+    assert_eq!(
+        run_file(&p).await.unwrap(),
+        Part::Failed("the reply did not name the word in the file".into())
+    );
+}
+
+/// Row "File probe refused": the adapter refuses the fixture; the part
+/// fails with the adapter's own `Unsupported` words and no stream call is
+/// made.
+#[tokio::test]
+async fn a_refused_fixture_fails_with_the_adapter_words_and_no_call() {
+    let p = FileReader::new(ModelCapabilities::default(), says("never"));
+    let expected = match ProviderError::unsupported("word.png", "image/png", MODEL) {
+        ProviderError::Unsupported { message, .. } => message,
+        _ => unreachable!(),
+    };
+    assert_eq!(run_file(&p).await.unwrap(), Part::Failed(expected));
+    assert_eq!(p.streams(), 0, "no stream call");
+}
+
+/// Row "File probe HTTP 4xx": the server refusing the file is a failed
+/// part in the app's words, its body never kept.
+#[tokio::test]
+async fn an_http_400_fails_the_file_probe_without_its_body() {
+    let p = FileReader::images(Err(ProviderError::Http {
+        status: 400,
+        body: "BODY-CANARY: image input not supported".into(),
+        retry_after_ms: None,
+    }));
+    assert_eq!(
+        run_file(&p).await.unwrap(),
+        Part::Failed("the server refused the file (HTTP 400)".into())
+    );
+}
+
+/// Row "Not judged": a 408, a 429 or a network error is no judgement of
+/// the model, so `Err` (nothing to store).
+#[tokio::test]
+async fn a_timeout_rate_limit_or_network_error_is_an_err() {
+    for e in [
+        ProviderError::Http {
+            status: 429,
+            body: "slow down".into(),
+            retry_after_ms: Some(1000),
+        },
+        ProviderError::Http {
+            status: 408,
+            body: "timeout".into(),
+            retry_after_ms: None,
+        },
+        ProviderError::Network("network error: connection refused".into()),
+    ] {
+        let words = e.to_string();
+        let p = FileReader::images(Err(e));
+        assert!(run_file(&p).await.is_err(), "{words}");
+    }
+}
+
+/// A thinking cut fails with the thinking words, naming the limit, with
+/// no thinking text.
+#[tokio::test]
+async fn a_thinking_cut_fails_the_file_probe() {
+    let p = FileReader::images(Ok(ChatOutcome {
+        text: String::new(),
+        tool_calls: vec![],
+        usage: None,
+        stop: StopReason::MaxTokens,
+        reasoning_chars: 2048,
+    }));
+    match run_file(&p).await.unwrap() {
+        Part::Failed(words) => {
+            assert!(words.contains("thinking"), "{words}");
+            assert!(words.contains("512"), "names the output limit: {words}");
+        }
+        Part::Passed => panic!("a thinking cut cannot pass"),
+    }
+}
+
+/// The PDF pass the CLI cannot reach on this Mac (Design Notes, probe
+/// reach): a provider that reads PDF passes a PDF fixture whose word the
+/// reply names.
+#[tokio::test]
+async fn a_pdf_file_probe_passes_on_a_provider_that_reads_pdf() {
+    let p = FileReader::new(
+        ModelCapabilities {
+            reads_pdf: true,
+            ..ModelCapabilities::default()
+        },
+        says("MARIGOLD"),
+    );
+    let pdf = UntrustedData::file(
+        "probe:word.pdf",
+        FilePart {
+            name: "word.pdf".into(),
+            media_type: "application/pdf".into(),
+            bytes: b"%PDF-1.4 fixture".to_vec(),
+        },
+    );
+    let part = file_probe(
+        &p,
+        MODEL,
+        LIMIT,
+        &file_prompt(),
+        pdf,
+        "MARIGOLD",
+        CheckedWindow::no_window_checked(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(part, Part::Passed);
+}

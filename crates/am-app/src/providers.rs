@@ -40,7 +40,7 @@ use am_domain::{
     EventSink, LlmProvider, ModelCapabilities, OutputLimitField, ProviderError, RawStreamSink,
     SecretError, SecretStore, SecretString,
 };
-use am_providers::{OllamaNativeProvider, OpenAiCompatProvider};
+use am_providers::{AnthropicProvider, OllamaNativeProvider, OpenAiCompatProvider};
 use am_store::RunDestination;
 
 use crate::egress::{ProjectDirectory, StoreAuditSink};
@@ -309,6 +309,44 @@ pub fn output_limit_policy(provider: &str, project: &Capabilities) -> OutputLimi
     }
 }
 
+/// Which files an Account's adapter sends (story 2.9, AD-31): each model's
+/// merged file facts (the shipped capabilities under the project's
+/// `models/capabilities.yaml`), and whether a request with a non-text file
+/// part goes through OpenAI's Responses API (an `openai` Account only).
+#[derive(Debug, Clone, Default)]
+pub struct FilePolicy {
+    pub inputs: BTreeMap<String, am_domain::FileInputs>,
+    pub responses: bool,
+}
+
+impl FilePolicy {
+    /// Set on an OpenAI-chat adapter.
+    pub fn apply_compat(&self, adapter: OpenAiCompatProvider) -> OpenAiCompatProvider {
+        adapter
+            .with_file_inputs(self.inputs.clone())
+            .with_responses_api(self.responses)
+    }
+
+    /// Set on an Anthropic adapter.
+    pub fn apply_anthropic(&self, adapter: AnthropicProvider) -> AnthropicProvider {
+        adapter.with_file_inputs(self.inputs.clone())
+    }
+
+    /// Set on Ollama's native adapter.
+    pub fn apply_ollama(&self, adapter: OllamaNativeProvider) -> OllamaNativeProvider {
+        adapter.with_file_inputs(self.inputs.clone())
+    }
+}
+
+/// The file policy of an Account of `provider` (story 2.9): `lmstudio` and
+/// `ollama` for the reserved Accounts, else the listed Account's provider.
+pub fn file_inputs_policy(provider: &str, project: &Capabilities) -> FilePolicy {
+    FilePolicy {
+        inputs: am_config::file_inputs(provider, project),
+        responses: provider == "openai",
+    }
+}
+
 /// One step's provider on the run's client, and the destination the run
 /// journals for it. A keyless Account passes Key use now, on the Accounts
 /// file the run pinned (`pinned`), or the step is refused in words.
@@ -344,6 +382,9 @@ pub(crate) async fn wired_step(
                         Some(sink) => adapter.with_raw_stream(sink.clone()),
                         None => adapter,
                     };
+                    // Story 2.9: the facts of LM Studio's models.
+                    let adapter =
+                        file_inputs_policy("lmstudio", project_caps).apply_compat(adapter);
                     (
                         Arc::new(
                             output_limit_policy(id, project_caps).apply(adapter.with_seat(seat)),
@@ -352,7 +393,8 @@ pub(crate) async fn wired_step(
                     )
                 }
                 LOCAL_OLLAMA => {
-                    let adapter = OllamaNativeProvider::local(client.clone()).with_seat(seat);
+                    let adapter = file_inputs_policy("ollama", project_caps)
+                        .apply_ollama(OllamaNativeProvider::local(client.clone()).with_seat(seat));
                     let adapter = match raw_stream {
                         Some(sink) => adapter.with_raw_stream(sink.clone()),
                         None => adapter,
@@ -402,8 +444,10 @@ pub(crate) async fn wired_step(
             (
                 Arc::new(
                     output_limit_policy(&account.provider, project_caps).apply(
-                        OpenAiCompatProvider::new(client.clone(), id, endpoint.call_base())
-                            .with_seat(seat),
+                        file_inputs_policy(&account.provider, project_caps).apply_compat(
+                            OpenAiCompatProvider::new(client.clone(), id, endpoint.call_base())
+                                .with_seat(seat),
+                        ),
                     ),
                 ) as Arc<dyn LlmProvider>,
                 RunDestination {

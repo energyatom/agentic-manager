@@ -38,16 +38,22 @@
 //!   server had not finished is not a call.
 //!
 //! File parts (AD-31): local servers read images only, and only with a vision
-//! model loaded (LM Studio: JPEG, PNG, WebP; Ollama: base64 images). Neither
-//! documents a file or PDF part, so every other type is refused.
+//! model loaded (LM Studio: JPEG, PNG, WebP). Neither documents a file or PDF
+//! part, so every other type is refused. Story 2.9: which model reads images
+//! comes from the merged file facts (`with_file_inputs`; an unlisted model
+//! keeps `with_vision`), and an `openai` Account (`with_responses_api`)
+//! sends a request with a non-text file part through
+//! [`crate::openai_responses`], which takes PDF, office files, images and
+//! audio natively.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use am_domain::{
     AuthRef, BoxFuture, Caller, CancelSignal, ChatOutcome, ChatRequest, EgressClient, EventSink,
-    FileKind, HttpRequest, LlmProvider, ModelCapabilities, OutputLimitField, Part, ProviderError,
-    RawStreamSink, Role, StopReason, StreamEvent, ToolCall, UntrustedContent, Usage,
+    FileInputs, FileKind, HttpRequest, LlmProvider, ModelCapabilities, OutputLimitField, Part,
+    ProviderError, RawStreamSink, Role, StopReason, StreamEvent, ToolCall, UntrustedContent, Usage,
+    check_files,
 };
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -82,6 +88,12 @@ pub struct OpenAiCompatProvider {
     /// Story 3.26 (DR-234): where the raw bytes of an odd reply go; `None`
     /// unless the caller installs one.
     raw_stream: Option<Arc<dyn RawStreamSink>>,
+    /// Story 2.9: the merged per-model file facts; a model not listed keeps
+    /// the default (`with_vision`, else text only).
+    file_inputs: BTreeMap<String, FileInputs>,
+    /// Story 2.9: send a request with a non-text file part through the
+    /// Responses API (an `openai` Account only).
+    responses: bool,
 }
 
 /// The most of a response the raw-stream option keeps.
@@ -103,6 +115,8 @@ impl OpenAiCompatProvider {
             output_limit: BTreeMap::new(),
             retry_output_limit: false,
             raw_stream: None,
+            file_inputs: BTreeMap::new(),
+            responses: false,
         }
     }
 
@@ -148,6 +162,41 @@ impl OpenAiCompatProvider {
         self.output_limit = fields;
         self.retry_output_limit = retry;
         self
+    }
+
+    /// Hand the adapter each model's file facts (story 2.9).
+    pub fn with_file_inputs(mut self, file_inputs: BTreeMap<String, FileInputs>) -> Self {
+        self.file_inputs = file_inputs;
+        self
+    }
+
+    /// Send a request that carries a non-text file part to
+    /// `{base_url}/responses` (story 2.9; AD-31, an `openai` Account).
+    pub fn with_responses_api(mut self, responses: bool) -> Self {
+        self.responses = responses;
+        self
+    }
+
+    /// A model's file facts: the map's entry, else images only under
+    /// `with_vision`, else text only.
+    fn file_inputs_of(&self, model: &str) -> FileInputs {
+        self.file_inputs.get(model).copied().unwrap_or(FileInputs {
+            reads: ModelCapabilities {
+                reads_images: self.vision,
+                ..ModelCapabilities::default()
+            },
+            ..FileInputs::default()
+        })
+    }
+
+    /// Whether `req` goes through the Responses API: set for the Account,
+    /// and the request carries a non-text file part.
+    fn uses_responses(&self, req: &ChatRequest) -> bool {
+        self.responses
+            && req
+                .file_parts()
+                .iter()
+                .any(|(_, media_type)| FileKind::of(media_type) != FileKind::Text)
     }
 
     /// Hand `sink` the response bytes of every odd reply (a stray thinking
@@ -202,7 +251,7 @@ impl OpenAiCompatProvider {
                                 UntrustedContent::File(f) => {
                                     content.push(json!({"type": "text", "text": file_label(d.label(), f)}));
                                     match f.kind() {
-                                        FileKind::Image if self.vision && IMAGE_TYPES.contains(&f.media_type.as_str()) => {
+                                        FileKind::Image if self.capabilities(&req.model).reads_images && IMAGE_TYPES.contains(&f.media_type.as_str()) => {
                                             let b64 = base64::engine::general_purpose::STANDARD.encode(&f.bytes);
                                             content.push(json!({"type": "image_url", "image_url": {"url": format!("data:{};base64,{}", f.media_type, b64)}}));
                                         }
@@ -547,30 +596,25 @@ impl LlmProvider for OpenAiCompatProvider {
         self.account_id.clone()
     }
 
-    fn capabilities(&self, _model: &str) -> ModelCapabilities {
-        ModelCapabilities {
-            reads_pdf: false,
-            reads_images: self.vision,
-            reads_office: false,
-            reads_audio: false,
-        }
+    fn capabilities(&self, model: &str) -> ModelCapabilities {
+        self.file_inputs_of(model).reads
     }
 
     fn check_file_parts(&self, request: &ChatRequest) -> Result<(), ProviderError> {
-        let caps = self.capabilities(&request.model);
-        for (name, media_type) in request.file_parts() {
-            let kind = FileKind::of(&media_type);
-            let ok = caps.reads(kind)
-                && (kind != FileKind::Image || IMAGE_TYPES.contains(&media_type.as_str()));
-            if !ok {
-                return Err(ProviderError::unsupported(
-                    &name,
-                    &media_type,
-                    &request.model,
-                ));
-            }
+        let inputs = self.file_inputs_of(&request.model);
+        if self.uses_responses(request) {
+            return check_files(
+                request,
+                inputs.reads,
+                &inputs.limits,
+                crate::openai_responses::native,
+            );
         }
-        Ok(())
+        // Chat Completions takes JPEG, PNG and WebP images natively, nothing
+        // else.
+        check_files(request, inputs.reads, &inputs.limits, |kind, media_type| {
+            kind == FileKind::Image && IMAGE_TYPES.contains(&media_type)
+        })
     }
 
     fn stream(
@@ -579,6 +623,9 @@ impl LlmProvider for OpenAiCompatProvider {
         cancel: Arc<dyn CancelSignal>,
         sink: Arc<dyn EventSink>,
     ) -> BoxFuture<Result<ChatOutcome, ProviderError>> {
+        if self.uses_responses(&request) {
+            return self.stream_responses(request, cancel, sink);
+        }
         let checked = self
             .check_file_parts(&request)
             .and_then(|_| self.request_body(&request));
@@ -669,6 +716,43 @@ impl LlmProvider for OpenAiCompatProvider {
                 raw_stream.odd(&account_id, "", "", &raw);
             }
             Ok(outcome)
+        })
+    }
+}
+
+impl OpenAiCompatProvider {
+    /// Story 2.9: a request with a non-text file part on an `openai`
+    /// Account, through the Responses API: the same check first, the same
+    /// Account, auth and seat.
+    fn stream_responses(
+        &self,
+        request: ChatRequest,
+        cancel: Arc<dyn CancelSignal>,
+        sink: Arc<dyn EventSink>,
+    ) -> BoxFuture<Result<ChatOutcome, ProviderError>> {
+        let checked = self
+            .check_file_parts(&request)
+            .and_then(|_| crate::openai_responses::request_body(&request));
+        let egress = self.egress.clone();
+        let http = HttpRequest {
+            headers: vec![
+                ("content-type".into(), "application/json".into()),
+                ("accept".into(), "text/event-stream".into()),
+            ],
+            auth: self.auth.clone(),
+            caller: Some(Caller::Account {
+                account: self.account_id.clone(),
+                seat: self.seat.clone(),
+            }),
+            ..HttpRequest::post_json(format!("{}/responses", self.base_url), Vec::new())
+        };
+        Box::pin(async move {
+            let body = checked?;
+            let http = HttpRequest {
+                body: body.to_string().into_bytes(),
+                ..http
+            };
+            crate::openai_responses::send(egress, http, cancel, sink).await
         })
     }
 }
