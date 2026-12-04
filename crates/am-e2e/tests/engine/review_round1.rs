@@ -257,6 +257,7 @@ impl ContextWindows for ReviewerSmall {
                     tokens: 4096,
                     source: WindowSource::Loaded,
                     warning: None,
+                    thinks: false,
                 })
             } else {
                 WindowRead::NotChecked
@@ -501,4 +502,56 @@ async fn a_reviewer_whose_team_does_not_accept_the_sender_starts_nothing() {
     assert_eq!(j.entries("handoff.refused").len(), 1, "{:#?}", j.audit);
     assert_eq!(j.audit.len(), 1, "{:#?}", j.audit);
     assert_eq!(producer.calls() + checker.calls(), 0);
+}
+
+// ------------------------------------------------------------ story 3.13, thinking reply budget
+
+/// Windows by model: [`THINKING_MODEL`] is loaded at 32,768 tokens and its
+/// listing says it thinks; every other model is not checked.
+struct ReviewerThinks;
+
+const THINKING_MODEL: &str = "review-thinks";
+
+impl ContextWindows for ReviewerThinks {
+    fn window(&self, _account: String, model: String) -> BoxFuture<WindowRead> {
+        Box::pin(async move {
+            if model == THINKING_MODEL {
+                WindowRead::Known(KnownWindow {
+                    tokens: 32768,
+                    source: WindowSource::Loaded,
+                    warning: None,
+                    thinks: true,
+                })
+            } else {
+                WindowRead::NotChecked
+            }
+        })
+    }
+}
+
+/// Story 3.13 golden-local fix (owner, 2026-12-04; AD-31): an AI reviewer
+/// sets no reply budget, so on a thinking local model its call is sent
+/// half the window (16,384 at 32,768), and so is its repair, not the 4,096
+/// default each spent thinking in the owner's run.
+#[tokio::test]
+async fn a_thinking_reviewer_with_no_budget_is_sent_half_its_window() {
+    let p = project();
+    let producer = texts(&["The draft."]);
+    // An unclear first reply, so the one repair is sent too.
+    let checker = says_in_turn(&["I think it is fine.".to_string(), approve()]);
+    let mut review = ai_review(PRODUCER, checker.clone(), 2, None);
+    let reviewer = review.reviewer.as_mut().unwrap();
+    reviewer.model = THINKING_MODEL.into();
+    reviewer.max_output_tokens = None;
+    let plan = RunPlan {
+        windows: Some(Arc::new(ReviewerThinks) as Arc<dyn ContextWindows>),
+        ..gated_flow(producer.clone(), review)
+    };
+
+    let out = drive(&p.store, &plan).await;
+
+    assert_eq!(checker.calls(), 2, "the review and its repair: {out:?}");
+    for r in checker.requests() {
+        assert_eq!(r.max_output_tokens, 16384);
+    }
 }

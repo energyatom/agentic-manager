@@ -333,6 +333,6 @@ fn checklist(out: &mut dyn Write, root: &Path, account: &str, model: &str) {
     );
     let _ = writeln!(
         out,
-        "Send back the lines of docs/3.13-golden-local-checklist.md section 6."
+        "Send back the lines of docs/3.13-golden-local-checklist.md section 5."
     );
 }

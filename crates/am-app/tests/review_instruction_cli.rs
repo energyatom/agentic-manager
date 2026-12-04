@@ -1,0 +1,168 @@
+//! Epic 3 story 13, golden-local fix (owner, 2026-12-04, verbatim: "Also
+//! fix the repair call: find why a single-step review's repair produced a
+//! branch key (wrong verdict format shown?) and fix it, tests first.").
+//!
+//! The root cause: the AI review instruction am-app authors always offered
+//! `"branch": "<key>"`, and the engine's one repair repeats that
+//! instruction, so a reviewer of a single-step producer was shown a
+//! verdict format with a key its grammar refuses there (AD-42, C4).
+//!
+//! - a single-step producer's review call and its repair (after an unclear
+//!   reply) never mention `branch`;
+//! - a fan-in producer's review call and its repair still offer it.
+//!
+//! On stream copies of `fixtures/projects/review-gates`, edited in code:
+//! the reviewer seat gets its own model (a generic id) so its requests are
+//! read apart. No network, no real model. Written before the fix (coder,
+//! 2026-12-04).
+#![forbid(unsafe_code)]
+#![cfg(unix)]
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use am_app::cli::{RunContext, run};
+use am_app::runtime::Places;
+use am_config::ModelRef;
+use am_domain::{ChatRequest, LlmProvider, Message, Part};
+use am_engine::limits::ExecLimits;
+use am_testkit::{FakeLlm, FakeProjectIdentity, FakeTerminal, ScriptedTurn};
+
+const CLOCK: &str = "2026-12-04T09:00:00Z";
+const FIXTURE: &str = "review-gates";
+/// The reviewer's own model in the copy (generic).
+const REVIEW_MODEL: &str = "example-review";
+/// A reply the verdict grammar reads as unclear (`shape`): it asks the one
+/// repair.
+const UNCLEAR: &str = "I think the work is fine.";
+const APPROVE: &str = r#"{"verdict":"approve"}"#;
+
+fn texts(turns: &[&str]) -> Arc<FakeLlm> {
+    Arc::new(FakeLlm::new(
+        turns.iter().map(|t| ScriptedTurn::text(*t)).collect(),
+    ))
+}
+
+fn copy_of(dir: &Path) -> PathBuf {
+    let root = dir.join("projects").join(FIXTURE);
+    am_testkit::copy_tree(&am_testkit::fixture(&format!("projects/{FIXTURE}")), &root);
+    let seat = root.join("seats/checker.md");
+    let text = std::fs::read_to_string(&seat).unwrap();
+    assert!(text.contains("model: example-right"), "{text}");
+    std::fs::write(
+        &seat,
+        text.replace("model: example-right", &format!("model: {REVIEW_MODEL}")),
+    )
+    .unwrap();
+    root.canonicalize().unwrap()
+}
+
+/// Runs `workflow` of a fresh copy; returns the reviewer's requests.
+async fn reviewed(workflow: &str) -> Vec<ChatRequest> {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let root = copy_of(dir.path());
+    let left = texts(&["A share.", "Another share.", "The gathered work.", "More."]);
+    let right = texts(&["Taken.", "Taken."]);
+    let review = texts(&[UNCLEAR, APPROVE]);
+    let models: Vec<(String, Arc<FakeLlm>)> = vec![
+        ("example-left".into(), left),
+        ("example-right".into(), right),
+        (REVIEW_MODEL.into(), review.clone()),
+    ];
+    let providers: am_app::cli::Providers = Arc::new(move |m: &ModelRef| {
+        models
+            .iter()
+            .find(|(id, _)| *id == m.model)
+            .map(|(_, l)| l.clone() as Arc<dyn LlmProvider>)
+            .ok_or_else(|| format!("no provider for {} {}", m.account, m.model))
+    });
+    let ctx = RunContext {
+        places: Places::under(&home.join("Library/Application Support"), &home),
+        identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+        terminal: Box::new(FakeTerminal::new()),
+        providers: am_app::cli::fixed(providers),
+        clock: am_testkit::FakeClock::at(CLOCK),
+        limits: ExecLimits::new(),
+        raw_stream: None,
+    };
+    let argv = vec![
+        workflow.to_string(),
+        "--project".to_string(),
+        root.to_string_lossy().into_owned(),
+    ];
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(&argv, ctx, &mut out, &mut err).await;
+    let said = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out),
+        String::from_utf8_lossy(&err)
+    );
+    assert_eq!(code, 0, "{said}");
+    let asked = review.requests();
+    assert_eq!(asked.len(), 2, "the review call and its one repair: {said}");
+    asked
+}
+
+/// Every instruction text the request carries (system and messages).
+fn instructions(r: &ChatRequest) -> Vec<String> {
+    let mut out: Vec<String> = r.system.iter().map(|i| i.text().to_string()).collect();
+    for m in &r.messages {
+        out.extend(parts_text(m));
+    }
+    out
+}
+
+fn parts_text(m: &Message) -> Vec<String> {
+    m.parts
+        .iter()
+        .filter_map(|p| match p {
+            Part::Instruction(i) => Some(i.text().to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The last user message of the request: the review instruction on the
+/// first call, the repair on the second.
+fn last_instruction(r: &ChatRequest) -> String {
+    parts_text(r.messages.last().expect("a message")).join("\n")
+}
+
+#[tokio::test]
+async fn a_single_step_review_and_its_repair_never_offer_branch() {
+    let asked = reviewed("stepped").await;
+    for (n, r) in asked.iter().enumerate() {
+        for i in instructions(r) {
+            assert!(!i.contains("branch"), "request {n} offers branch: {i}");
+        }
+    }
+    // The root cause: the repair repeats the review instruction.
+    let review = parts_text(&asked[0].messages[0]).join("\n");
+    assert!(review.contains(&last_instruction(&asked[1])), "{review}");
+    // The repair asks with the same verdict format, minus `branch`.
+    let repair = last_instruction(&asked[1]);
+    assert!(repair.contains("\"verdict\""), "{repair}");
+    assert!(
+        instructions(&asked[0])
+            .iter()
+            .any(|i| i.contains("\"verdict\"")),
+        "{:?}",
+        asked[0]
+    );
+}
+
+#[tokio::test]
+async fn a_fan_in_review_and_its_repair_still_offer_branch() {
+    let asked = reviewed("gathered").await;
+    assert!(
+        instructions(&asked[0])
+            .iter()
+            .any(|i| i.contains("\"branch\"")),
+        "{:?}",
+        asked[0]
+    );
+    let repair = last_instruction(&asked[1]);
+    assert!(repair.contains("\"branch\""), "{repair}");
+}

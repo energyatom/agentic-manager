@@ -152,6 +152,10 @@ pub struct KnownWindow {
     pub tokens: u32,
     pub source: WindowSource,
     pub warning: Option<String>,
+    /// Story 3.13 (AD-31, owner 2026-12-04): the server's own listing, read
+    /// with this window, says the model thinks ([`LocalModel::thinks`] is
+    /// `Some(true)`). Unknown, unlisted or not answering: `false`.
+    pub thinks: bool,
 }
 
 /// What reading a link's window gave (story 3.10).

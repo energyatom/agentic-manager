@@ -1004,6 +1004,7 @@ impl ContextWindows for StopsThenTooSmall {
                 tokens: 8,
                 source: am_domain::local::WindowSource::Loaded,
                 warning: None,
+                thinks: false,
             })
         })
     }

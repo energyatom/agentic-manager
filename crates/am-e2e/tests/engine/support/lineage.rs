@@ -87,7 +87,7 @@ pub fn paid(text: &str) -> Arc<FakeLlm> {
 pub fn cloudy(step: StepPlan) -> StepPlan {
     StepPlan {
         price: Some(cloud()),
-        max_output_tokens: 1_024,
+        max_output_tokens: Some(1_024),
         ..step
     }
 }

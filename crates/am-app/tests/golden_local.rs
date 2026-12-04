@@ -47,7 +47,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use am_app::cli::{GoldenContext, RunContext, fixed, golden_local, run, wired_providers};
+use am_app::cli::{
+    GoldenContext, RunContext, fixed, fixed_with_discovery, golden_local, run, wired_providers,
+};
 use am_app::runtime::Places;
 use am_config::ModelRef;
 use am_domain::net::EgressDirectory;
@@ -590,8 +592,51 @@ async fn golden_local_copies_the_sample_runs_it_and_leaves_the_sample_unchanged(
         said.matches(&root.to_string_lossy().into_owned()).count() >= 2,
         "the checklist names the scratch path: {said}"
     );
+    // Owner, 2026-12-04 ("Fix the 'section 6' wording"): the closing line
+    // names the checklist's "## 5. Send back".
+    let checklist = std::fs::read_to_string(
+        am_testkit::repo_root().join("docs/3.13-golden-local-checklist.md"),
+    )
+    .unwrap();
+    assert!(checklist.contains("\n## 5. Send back\n"), "{checklist}");
+    assert!(
+        said.contains("Send back the lines of docs/3.13-golden-local-checklist.md section 5."),
+        "{said}"
+    );
+    assert!(!said.contains("section 6"), "{said}");
     only_loopback(&egress);
     assert!(model.calls() > 0);
+}
+
+/// Story 3.13 golden-local fix (owner, 2026-12-04; AD-31), end to end
+/// through am-app's plan and the window read on the recorded Ollama
+/// listing (`qwen3.5:4b` lists `thinking`, loaded at 32,768): the sample
+/// review step, which sets no `max_tokens`, is sent half the window, 16,384.
+#[tokio::test]
+async fn a_thinking_ollama_review_is_sent_half_its_loaded_window() {
+    let env = env();
+    let model = Model::new();
+    let egress = FakeEgress::new();
+    egress.replay("/api/tags", "ollama/tags.json");
+    egress.replay("/api/ps", "ollama/ps_loaded.json");
+    let term = env.owner_at_the_gate();
+    let ctx = env.context(
+        &term,
+        fixed_with_discovery(model.providers(), egress.clone()),
+        egress.clone(),
+        vars(&[("CI", "")]),
+    );
+
+    let ran = env.golden(ctx).await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let reviews = model.review.requests();
+    assert!(!reviews.is_empty(), "the review was called: {}", ran.all());
+    for r in &reviews {
+        assert_eq!(r.max_output_tokens, 16384, "{}", ran.all());
+        assert_eq!(r.context_window.tokens(), Some(32768));
+    }
+    only_loopback(&egress);
 }
 
 /// A second run makes a new scratch project (never the first one again):

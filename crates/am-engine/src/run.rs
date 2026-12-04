@@ -259,7 +259,10 @@ pub struct StepPlan {
     /// Story 3.8: the model as people read it (`LM Studio › gpt-oss-20b`),
     /// in run-log lines and Failure items; the model id when empty.
     pub display: String,
-    pub max_output_tokens: u32,
+    /// The step's `max_tokens`; `None`: the step sets no reply budget, so
+    /// the engine chooses one ([`DEFAULT_MAX_OUTPUT_TOKENS`], or half a
+    /// thinking local model's window, AD-31; story 3.13).
+    pub max_output_tokens: Option<u32>,
     /// A gate step's provider is never called.
     pub provider: Arc<dyn LlmProvider>,
     /// Story 3.8 (AD-19; owner Q1, Q4): the seat's fallbacks, in order,
@@ -606,12 +609,18 @@ impl EventSink for NullSink {
     fn on_event(&self, _event: StreamEvent) {}
 }
 
+/// A request's reply budget when its step sets none and no window rule
+/// applies (story 3.13 moved it here from am-app; AD-31).
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 4096;
+
 /// Why a turn did not finish its step, in words; `None` for a turn that
-/// ended its turn or asked for tools.
+/// ended its turn or asked for tools. `budget`: the reply budget the call
+/// was sent with.
 fn failure_of(
     step: &StepPlan,
     turn: &Result<ChatOutcome, ProviderError>,
     after_tools: bool,
+    budget: u32,
 ) -> Option<String> {
     let out = match turn {
         Ok(out) => out,
@@ -628,13 +637,27 @@ fn failure_of(
     let empty_turn = no_answer && step.document.is_none() && !after_tools;
     match out.stop {
         StopReason::Cancelled => Some("the model call was cancelled before it finished".into()),
+        // Story 3.13 review: a step with no `max_tokens` was sent the
+        // engine's budget, said as such.
+        StopReason::MaxTokens
+            if no_answer && out.reasoning_chars > 0 && step.max_output_tokens.is_none() =>
+        {
+            Some(format!(
+                "the reply was cut off at its reply budget of {} tokens while the model was still thinking; nothing of its answer arrived. The step sets no `max_tokens`, so the engine chose that budget; set `max_tokens` on this step, or choose a model that does not think first.",
+                budget
+            ))
+        }
         StopReason::MaxTokens if no_answer && out.reasoning_chars > 0 => Some(format!(
             "the reply was cut off at the step's output limit of {} tokens (max_tokens) while the model was still thinking; nothing of its answer arrived. Raise `max_tokens` on this step, or choose a model that does not think first.",
-            step.max_output_tokens
+            budget
+        )),
+        StopReason::MaxTokens if step.max_output_tokens.is_none() => Some(format!(
+            "the reply was cut off at its reply budget of {} tokens (the step sets no `max_tokens`, so the engine chose it)",
+            budget
         )),
         StopReason::MaxTokens => Some(format!(
             "the reply was cut off at the step's output limit of {} tokens (max_tokens)",
-            step.max_output_tokens
+            budget
         )),
         StopReason::Refusal => Some("the model refused to answer".into()),
         StopReason::ToolUse if out.tool_calls.is_empty() => {
@@ -2864,7 +2887,7 @@ impl Run<'_> {
                     CallPurpose::Repair => Vec::new(),
                     CallPurpose::Turn => offered.clone(),
                 },
-                max_output_tokens: step.max_output_tokens,
+                max_output_tokens: step.max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
                 context_window: am_domain::CheckedWindow::no_window_checked(),
             };
             // Story 3.8 (AD-8, AD-9, AD-19): the turn's tries, through the
@@ -2887,12 +2910,13 @@ impl Run<'_> {
                     progress,
                 )
                 .await?;
-            let (call_id, turn, timed_out) = match tried {
+            let (call_id, turn, timed_out, budget) = match tried {
                 Tried::Answer {
                     call_id,
                     turn,
                     timed_out,
-                } => (call_id, turn, timed_out),
+                    budget,
+                } => (call_id, turn, timed_out, budget),
                 Tried::OutOfTime => {
                     return self.fail_with_item(
                         step,
@@ -2947,7 +2971,7 @@ impl Run<'_> {
                     progress,
                 );
             }
-            if let Some(why) = failure_of(step, &turn, after_tools) {
+            if let Some(why) = failure_of(step, &turn, after_tools, budget) {
                 let usage = turn.as_ref().ok().and_then(|out| out.usage);
                 return self.fail(step, row, Some((call_id, usage)), why, progress);
             }
@@ -3787,6 +3811,14 @@ impl Run<'_> {
                         }
                     }
                     WindowRead::Known(mut window) => {
+                        // Story 3.13 (AD-31, owner 2026-12-04): a thinking
+                        // local model on a step with no reply budget gets
+                        // half the window; 3.10's halving and check follow.
+                        crate::window::thinking_default(
+                            &mut window,
+                            step.max_output_tokens.is_none(),
+                            &mut request,
+                        );
                         // Review round 2 (owner, 2026-12-02): a capped
                         // window halves the reply budget, said with the
                         // warning (`window::halve_for_capped`).
@@ -3912,6 +3944,8 @@ impl Run<'_> {
                 )?;
                 return Ok(Tried::Ended(end));
             }
+            // Story 3.13: the budget sent, for a cut-off's words.
+            let budget = request.max_output_tokens;
             let ended = self.call_within(link, request, deadline).await;
             drop(slot);
             // Review R4: after a Stop nothing is classified, retried or
@@ -3944,6 +3978,7 @@ impl Run<'_> {
                         call_id,
                         turn: answer,
                         timed_out: true,
+                        budget,
                     });
                 }
                 Call::TimedOut(usage) => {
@@ -3984,6 +4019,7 @@ impl Run<'_> {
                         call_id,
                         turn: Ok(out),
                         timed_out: false,
+                        budget,
                     });
                 }
                 Call::Done(Err(e)) => {
@@ -4880,6 +4916,8 @@ pub(crate) enum Tried {
         call_id: String,
         turn: Result<ChatOutcome, ProviderError>,
         timed_out: bool,
+        /// The reply budget the call was sent with (story 3.13).
+        budget: u32,
     },
     /// The wall clock passed with no call in flight (every try settled).
     OutOfTime,
@@ -5468,7 +5506,7 @@ mod tests {
                 limits: Limits::default(),
                 model: "example-local".into(),
                 display: String::new(),
-                max_output_tokens: 64,
+                max_output_tokens: Some(64),
                 provider,
                 fallbacks: vec![],
                 prompt: StepPrompt::default(),

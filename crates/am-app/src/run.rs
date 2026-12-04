@@ -123,9 +123,6 @@ const RUN_USAGE: &str = "usage: agentic run <workflow> [--project <folder>]  (--
 const STATUS_USAGE: &str =
     "usage: agentic status [--project <folder>]  (--project defaults to the current folder)";
 
-/// A step's output limit when it names no `max_tokens`.
-const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 4096;
-
 /// The outcome of a run that waits for a person (story 3.3).
 const WAITING: &str = "waiting_human";
 
@@ -781,7 +778,8 @@ pub(crate) async fn plan_of(
                     limits,
                     model: String::new(),
                     display: String::new(),
-                    max_output_tokens: step.max_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
+                    // Story 3.13 (AD-31): `None` lets am-engine choose.
+                    max_output_tokens: step.max_tokens,
                     provider: Arc::new(NoModelAtGate),
                     fallbacks: Vec::new(),
                     // A gate makes no model call and assembles nothing.
@@ -929,7 +927,8 @@ pub(crate) async fn plan_of(
                 limits,
                 model: model.model.clone(),
                 display,
-                max_output_tokens: step.max_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
+                // Story 3.13 (AD-31): `None` lets am-engine choose.
+                max_output_tokens: step.max_tokens,
                 provider,
                 fallbacks,
                 prompt: prompt_of(snapshot, seat),
@@ -1035,8 +1034,14 @@ pub(crate) async fn plan_of(
 
 /// Story 3.16 (D4): the fixed review instruction an AI reviewer is given
 /// after its seat's own instruction slots, before its one payload part;
-/// also its one repair, asked after an unclear reply (C4).
-const REVIEW_INSTRUCTION: &str = "Review the hand-off below. Reply with exactly one JSON object and nothing else: {\"verdict\": \"approve\" | \"return\" | \"reject\", \"note\": \"...\"}. A note is required with return and reject: say what must change, or why it is rejected. Add \"branch\": \"<key>\" only to return one branch, with a branch key listed below.";
+/// also its one repair, asked after an unclear reply (C4). Story 3.13
+/// (owner, 2026-12-04): this one is for a producer that is not a fan-in,
+/// so it offers no `branch` key, which the verdict grammar refuses there.
+const REVIEW_INSTRUCTION: &str = "Review the hand-off below. Reply with exactly one JSON object and nothing else: {\"verdict\": \"approve\" | \"return\" | \"reject\", \"note\": \"...\"}. A note is required with return and reject: say what must change, or why it is rejected.";
+
+/// The review instruction for a fan-in producer (its step declares
+/// `join:`): it may return one branch, by a branch key listed below.
+const FAN_IN_REVIEW_INSTRUCTION: &str = "Review the hand-off below. Reply with exactly one JSON object and nothing else: {\"verdict\": \"approve\" | \"return\" | \"reject\", \"note\": \"...\"}. A note is required with return and reject: say what must change, or why it is rejected. Add \"branch\": \"<key>\" only to return one branch, with a branch key listed below.";
 
 /// Whether the reviewer seat `seat` is a person: no model of its own and no
 /// company default model to fall back on, or a Human seat (as `plan_of`
@@ -1073,7 +1078,13 @@ fn reviews_of(
             steps.push(am_config::Step {
                 id: review_key(&step.id),
                 seat: Some(r.seat.clone()),
-                instruction: REVIEW_INSTRUCTION.to_string(),
+                // Story 3.13: `branch` is offered only on a fan-in.
+                instruction: if step.join.is_some() {
+                    FAN_IN_REVIEW_INSTRUCTION
+                } else {
+                    REVIEW_INSTRUCTION
+                }
+                .to_string(),
                 description: None,
                 output_schema: None,
                 max_tokens: None,

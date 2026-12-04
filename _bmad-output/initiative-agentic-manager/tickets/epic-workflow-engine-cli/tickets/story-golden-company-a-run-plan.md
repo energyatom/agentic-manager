@@ -202,3 +202,72 @@ The Linux portability job runs the tests once again, and its limit is back to 45
 ## Owner change (2026-12-04): weekly coverage backstop, DR-273
 
 The per-PR job's change filter leaves a gap: a test change outside am-engine and am-store can lower their coverage unseen. That gap is recorded as DR-273, an accepted risk. The backstop is `.github/workflows/coverage-weekly.yml`, which runs the same gate on main every Monday at 03:00 UTC and on demand. It has no change filter and never runs on a PR. Its test, `a_weekly_coverage_run_on_main_backstops_the_change_filter`, was written first and seen failing (the file was missing), then the workflow made it pass.
+
+## Owner change (2026-12-04): golden-local fixes after the qwen3.5:4b run
+
+The owner's `just golden-local` run on Ollama `qwen3.5:4b` failed at F1's `report` review. Every `report.review` first call used exactly 4,096 output tokens with an empty reply (the model spent the whole default budget thinking; window 32,768, `loaded`). Its repairs (522, 3,744 and 4,038 tokens) gave `unclear` verdicts: `shape` once, then `branch` twice. Owner, verbatim: "Product fix instead: for local Accounts only, when the model reports thinking and the step sets no reply budget, the default reply budget is half the window. Cloud models are unchanged. Small AD note if needed, documents-only PR first. Also fix the repair call: find why a single-step review's repair produced a branch key (wrong verdict format shown?) and fix it, tests first. Fix the 'section 6' wording." AD-31 was amended in documents-only PR #96 (reply budget of a thinking local model).
+
+### F1. The reply-budget rule
+
+- **"The model reports thinking"** means the reserved local server's own model listing says so: Ollama's `/api/tags` entry has a `capabilities` array holding `thinking`, or LM Studio's `capabilities.reasoning` is `true`. This is the `LocalModel.thinks` that discovery (story 2.6, `am_providers::local::{ollama_facts, lm_studio_facts}`) already reads, and `context_window_at` already runs that discovery before every try. A listing that says nothing (`None`), a model that is not listed, and a server that does not answer all count as not thinking. `models/capabilities.yaml` has no thinking field, so it is not a source. Checked live on the owner's Ollama 0.40.19: `/api/tags` lists `qwen3.5:4b` with `["completion","vision","thinking","tools"]`, so a loaded model needs no `/api/show` read.
+- **Carried on the window read.** `am_domain::local::KnownWindow` gains `thinks: bool`, which `context_window_at` sets from the listed model on every `Known` path. The engine learns it with the window, from the same read; no second request is made.
+- **"The step sets no reply budget."** `StepPlan.max_output_tokens` becomes `Option<u32>`: `None` means the step has no `max_tokens`. am-app passes `step.max_tokens` through and no longer defaults it. am-engine owns `DEFAULT_MAX_OUTPUT_TOKENS = 4096`, the request default when nothing else applies. An AI review step (`<step>.review`, built by am-app with `max_tokens: None`) sets none, so the rule covers it. That review is the call that failed.
+- **Where it lives.** It sits in am-engine's `try_chain`, in the `WindowRead::Known` branch where the reply budget is already adjusted (`crate::window`). The new `window::thinking_default` runs before `halve_for_capped`: when the step sets none and `window.thinks` is true, `request.max_output_tokens = window.tokens / 2`. Then `halve_for_capped` and 3.10's `needs` check run unchanged, so prompt plus reply must still fit, and a request that does not fit pauses with its Question and nothing is cut. The reservation (AD-9) already takes `request.max_output_tokens`, so the call row records the budget sent. `Tried::Answer` carries the budget sent, so a cut-off failure names the real limit, not the step's.
+- **Cloud unchanged.** A cloud link reads `WindowRead::NotChecked` (or the plan has no port), so the branch is never entered and its request keeps 4,096, the old default. A test runs the same cloud step with and without a window port and compares the whole `ChatRequest` it received for equality.
+- **Consequence, recorded in AD-31.** On a large loaded window, a prompt over half the window now pauses where 4,096 let it through (owner's rule taken literally, with 3.10's check unchanged).
+
+### F2. Repair root cause
+
+The review instruction, which am-app authors as `REVIEW_INSTRUCTION` in `crates/am-app/src/run.rs`, is fixed. It always says `Add "branch": "<key>" only to return one branch, with a branch key listed below.`, whether or not the producer is a fan-in. The reviewer plan has no output schema, so the engine's one repair repeats `reviewer.instruction` (`review.rs`: `again = reviewer.output_schema.map_or(&reviewer.instruction, ..)`). Both the review prompt and the repair prompt therefore offered a `branch` key to the single-step producer `report`, which has no `branch-key:` lines. The small model followed the format shown and named a branch, and `verdict.rs` correctly read it as `unclear` (`branch`). Fix: `reviews_of` picks the instruction by the producer's shape. When the producer is a fan-in (its step declares `join:`), it keeps the current text with the `branch` sentence. Otherwise it uses the same text without that sentence and without `branch` in the format. The engine's grammar is unchanged.
+
+### F3. The closing line
+
+golden-local's checklist ends with "Send back the lines of docs/3.13-golden-local-checklist.md section 5." This matches the checklist's "## 5. Send back".
+
+### Tests first (files)
+
+- `crates/am-engine/tests/context_window.rs`: a thinking local model with no step budget is sent half the window (16,384 at 32,768); a step budget is kept; a non-thinking local model keeps 4,096; a cloud call's request equals the no-port run's byte for byte; a thinking model on a capped 4,096 default window gets 2,048; 3.10's overflow check holds (a prompt that fits with 4,096 pauses with the half budget, and nothing is sent).
+- `crates/am-e2e/tests/engine/review_round1.rs`: an AI reviewer on a thinking loaded window with no budget is sent half the window.
+- `crates/am-app/tests/review_instruction_cli.rs` (new; fixture `review-gates`): on the single-step `stepped`, neither the review call nor its repair (after an unclear reply) mentions `branch`. On the fan-in `gathered`, both still offer `branch`.
+- `crates/am-app/tests/golden_local.rs`: the closing line names section 5 and not section 6.
+
+### Red run of the golden-local fixes (coder, 2026-12-04; no file under any `src/` touched)
+
+```text
+$ cargo nextest run -p am-app --test review_instruction_cli --test golden_local
+        FAIL am-app::review_instruction_cli a_single_step_review_and_its_repair_never_offer_branch
+             request 0 offers branch: ChatRequest { model: "example-review", ... "Review the hand-off below. Reply with exactly one JSON object ...
+        PASS am-app::review_instruction_cli a_fan_in_review_and_its_repair_still_offer_branch   (guards the fan-in case through the fix)
+        FAIL am-app::golden_local golden_local_copies_the_sample_runs_it_and_leaves_the_sample_unchanged
+             Send back the lines of docs/3.13-golden-local-checklist.md section 6.
+$ cargo nextest run -p am-engine --test context_window
+error[E0560]: struct `KnownWindow` has no field named `thinks`
+error[E0425]: cannot find value `DEFAULT_MAX_OUTPUT_TOKENS` in module `am_engine::run`
+error[E0308]: mismatched types   (`max_output_tokens: None` / `Some(1000)` on a `u32` field)
+$ cargo nextest run -p am-e2e --test review_round1
+error[E0560]: struct `KnownWindow` has no field named `thinks`
+error[E0308]: mismatched types
+```
+
+### Review triage of the golden-local fixes (Opus `bmad-code-review`, round 1, 2026-12-04)
+
+Four lenses ran: blind, edge case, verification gap and intent alignment. None failed.
+
+**Patched:**
+
+- **Cut-off wording.** A step with no `max_tokens` now has its own words: "cut off at its reply budget of N tokens … the step sets no `max_tokens`, so the engine chose that budget". Test: `a_cut_off_names_the_half_window_budget_it_was_sent_with`.
+- **The budget is now said.** `thinking_default` adds a note to the window's warning, so the call row and an overflow Question explain the 16,384. This replaces the "lowered" note, which no longer fires on a capped window for a thinking model.
+- **End-to-end test** through am-app's plan and the window read. `golden_local::a_thinking_ollama_review_is_sent_half_its_loaded_window` uses the recorded `tags.json` (which lists `thinking`) with `ps_loaded.json` at 32,768. Every F1 review request asks for 16,384, with window 32,768. This test fails if am-app ever defaults `max_tokens` again.
+- **The repair is now tested too.** The review test sends an unclear reply first, so its repair is also sent 16,384.
+- **`review_instruction_cli` assertions narrowed.** They now check only the instruction parts, and pin the root cause: the repair repeats the review instruction.
+- **Comments fixed.** The overflow test's sizes, the capped-window order, and the domain doc (no engine policy in `KnownWindow::thinks`). `tests/run.rs` now uses `DEFAULT_MAX_OUTPUT_TOKENS`, and the dead `thinks: false` in the providers' helpers is explained.
+
+**Deferred and recorded, not changed. These are the owner's rule taken literally, or existing behaviour:**
+
+- **(a) LM Studio reasoning models get no thinking flag.** LM Studio's recorded listings give `capabilities.reasoning` as an object (`{"allowed_options":[…],"default":"on"}`). Story 2.6's `lm_studio_facts` reads only a boolean, so such a model reads as not thinking and keeps 4,096. Widening that reading changes 2.6's discovery facts, so it is left for an owner call. golden-local runs on Ollama.
+- **(b) A thinking AI reviewer can now overflow.** When its prompt is over half the window, the review fails its gate with `overflow` (AD-42, as built), rather than pausing.
+- **(c) Small windows give a budget below 4,096.** A loaded window under 8,192 tokens gives less than 4,096 ("half the window"). On a very large window, nothing caps the budget.
+- **(d) An answered fan-in still offers `branch`.** A fan-in whose branch Question a person answered gets no keys counted, but its instruction still offers `branch` (unchanged from 3.16; edge case).
+- **(e) The fan-in test depends on am-app.** am-app decides fan-in by `join:`; the engine decides by the previous step's fan-out join. `agentic validate` ties the two together.
+
+**Verification.** The golden snapshot `fixtures/golden/f1/snapshot.txt` moves in this commit. The `report.review` instruction is 228 bytes now, where it was 309, because the `branch` sentence is gone on a single-step producer. `just check` is green: 2,993 tests run, all passed, 8 skipped.

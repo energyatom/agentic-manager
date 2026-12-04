@@ -74,7 +74,7 @@ fn step(provider: Arc<dyn LlmProvider>, limits: Limits) -> StepPlan {
         hand_off: HandOff::Next,
         limits,
         model: "example-local".into(),
-        max_output_tokens: 256,
+        max_output_tokens: Some(256),
         provider,
         prompt: am_engine::prompt::StepPrompt::default(),
         output_schema: None,
