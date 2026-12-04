@@ -37,6 +37,7 @@
 pub mod actor;
 pub mod audit;
 pub mod capability;
+pub mod chips;
 pub mod clock;
 pub mod config_history;
 pub mod config_names;

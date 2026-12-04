@@ -900,6 +900,7 @@ pub(crate) fn capabilities(rep: &mut Report, root: &Node) -> Capabilities {
                 "reads_office",
                 "reads_audio",
                 "output_limit_field",
+                "structured_output",
             ],
         );
         let pm = provider_and_model(rep, &m);
@@ -932,6 +933,7 @@ pub(crate) fn capabilities(rep: &mut Report, root: &Node) -> Capabilities {
             reads_office: m.bool(rep, "reads_office"),
             reads_audio: m.bool(rep, "reads_audio"),
             output_limit_field,
+            structured_output: m.bool(rep, "structured_output"),
         };
         if let Some((provider, model)) = pm {
             models.push(ModelCapability {

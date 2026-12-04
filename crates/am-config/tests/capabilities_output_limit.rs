@@ -129,22 +129,42 @@ fn capabilities_canonical_write_keeps_output_limit_field() {
     );
 }
 
-/// `templates/capabilities.yaml`: parses clean, holds output-limit facts
-/// only, and marks the `gpt-5-mini` the prices file names.
+/// `templates/capabilities.yaml`: parses clean, keeps the output-limit
+/// facts of the six OpenAI reasoning models and no other, and marks the
+/// `gpt-5-mini` the prices file names. (Story 2.7 adds the chip facts to
+/// the same file; plan change 3.)
 #[test]
-fn capabilities_shipped_file_parses_clean_with_output_limit_facts_only() {
+fn capabilities_shipped_file_parses_clean_and_keeps_its_output_limit_facts() {
     let text = std::fs::read_to_string(repo().join("templates/capabilities.yaml"))
         .expect("templates/capabilities.yaml exists");
     let (caps, found) = parse_capabilities(&text);
     assert!(found.is_empty(), "{found:#?}");
     assert_eq!(caps, shipped_capabilities(), "the loader reads that file");
     assert!(!caps.models.is_empty());
-    for m in &caps.models {
+    let mut marked: Vec<&str> = caps
+        .models
+        .iter()
+        .filter(|m| m.output_limit_field.is_some())
+        .map(|m| m.model.as_str())
+        .collect();
+    marked.sort_unstable();
+    assert_eq!(
+        marked,
+        vec!["gpt-5", "gpt-5-mini", "gpt-5-nano", "o1", "o3", "o4-mini"]
+    );
+    for m in caps
+        .models
+        .iter()
+        .filter(|m| m.output_limit_field.is_some())
+    {
         assert_eq!(m.provider, "openai", "{}", m.model);
-        assert!(m.output_limit_field.is_some(), "{}", m.model);
-        assert_eq!(m.context_window, None, "{}", m.model);
+        assert_eq!(
+            m.output_limit_field,
+            Some(OutputLimitField::MaxCompletionTokens),
+            "{}",
+            m.model
+        );
         assert_eq!(m.max_output_tokens, None, "{}", m.model);
-        assert_eq!(m.tools, None, "{}", m.model);
         assert_eq!(m.reads_pdf, None, "{}", m.model);
     }
     let mini = caps

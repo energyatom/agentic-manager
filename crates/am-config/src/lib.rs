@@ -222,10 +222,78 @@ pub fn parse_capabilities(text: &str) -> (Capabilities, Vec<Finding>) {
     (caps, rep.findings)
 }
 
-/// The shipped `templates/capabilities.yaml` (output-limit facts), compiled
-/// in; a project's `models/capabilities.yaml` overrides it field by field.
+/// The shipped `templates/capabilities.yaml` (output-limit facts and, story
+/// 2.7, the known model facts the chips show), compiled in; a project's
+/// `models/capabilities.yaml` overrides it field by field.
 pub fn shipped_capabilities() -> Capabilities {
     parse_capabilities(include_str!("../../../templates/capabilities.yaml")).0
+}
+
+/// A model's chip facts (story 2.7), each field taken from the project's
+/// `models/capabilities.yaml` when it sets it, else from the shipped file,
+/// with the file that supplied it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MergedCapability {
+    pub tools: Option<am_domain::chips::Fact<bool>>,
+    pub structured_output: Option<am_domain::chips::Fact<bool>>,
+    pub context_window: Option<am_domain::chips::Fact<u64>>,
+}
+
+impl MergedCapability {
+    /// As the chips read them.
+    pub fn facts(&self) -> am_domain::chips::ModelFacts {
+        am_domain::chips::ModelFacts {
+            tools: self.tools,
+            structured_output: self.structured_output,
+            context_window: self.context_window,
+        }
+    }
+}
+
+/// The merged facts of `provider`'s `model` (story 2.7): the project's set
+/// fields over the shipped ones, field by field. `None` when neither file
+/// names that provider and model.
+pub fn merged_capability(
+    provider: &str,
+    model: &str,
+    project: &Capabilities,
+) -> Option<MergedCapability> {
+    use am_domain::chips::{Fact, Known};
+    let shipped = shipped_capabilities();
+    let find = |caps: &Capabilities| {
+        caps.models
+            .iter()
+            .find(|m| m.provider == provider && m.model == model)
+            .cloned()
+    };
+    let own = find(project);
+    let base = find(&shipped);
+    if own.is_none() && base.is_none() {
+        return None;
+    }
+    fn pick<T: Copy>(
+        own: Option<&ModelCapability>,
+        base: Option<&ModelCapability>,
+        field: fn(&ModelCapability) -> Option<T>,
+    ) -> Option<Fact<T>> {
+        own.and_then(field)
+            .map(|value| Fact {
+                value,
+                from: Known::Project,
+            })
+            .or_else(|| {
+                base.and_then(field).map(|value| Fact {
+                    value,
+                    from: Known::Shipped,
+                })
+            })
+    }
+    let (own, base) = (own.as_ref(), base.as_ref());
+    Some(MergedCapability {
+        tools: pick(own, base, |m| m.tools),
+        structured_output: pick(own, base, |m| m.structured_output),
+        context_window: pick(own, base, |m| m.context_window),
+    })
 }
 
 /// Reads and checks the project at `root` (no reference-file check).
