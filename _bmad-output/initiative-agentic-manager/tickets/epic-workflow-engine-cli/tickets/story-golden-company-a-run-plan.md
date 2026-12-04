@@ -192,3 +192,9 @@ $ cargo nextest run -p am-app --test golden_local a_sink_made_for
 ### Opus security review of the raw-stream switch, round 1
 - 0 high, 0 medium, 1 low; all six owner requirements hold (off by default and never in CI; reserved local Accounts only; 0600/0700, untrusted mark, never read back; path from `RuntimeLayout::raw_streams()`; response bytes only, canary test; own scratch project only).
 - `[low]` `[patch]` `raw_stream_for` also let a project-bound sink through for the smoke project — now decided by the sink's binding alone; test `a_sink_made_for_a_project_never_reaches_the_smoke_project` (red, then green).
+
+## Owner change after review (2026-12-04): coverage in its own job
+
+The owner kept the coverage gate per PR, as the ticket says, but moved it into its own parallel Linux job, `Linux coverage gate (80% lines, am-engine and am-store)`. That job frees runner disk first, because the plain and instrumented targets overran the runner disk with an ld "Bus error". It runs its steps only when `crates/am-engine/`, `crates/am-store/` or `ci.yml` changed. Otherwise it passes at once, so a required check never waits.
+
+The Linux portability job runs the tests once again, and its limit is back to 45 minutes. `rule_golden_local`'s CI test was rewritten first and seen failing (`left: ["macos", "linux"]`, `right: [..., "coverage"]`), then the workflow change made it pass.

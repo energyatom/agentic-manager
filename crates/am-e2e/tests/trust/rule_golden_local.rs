@@ -15,7 +15,7 @@
 //! - The `agentic` binary dispatches `golden-local`; `just golden` runs the
 //!   one golden test, `just golden-local` the command, `just coverage` the
 //!   coverage; `just check` never runs golden-local.
-//! - CI keeps its two jobs; the Linux job runs the tests under `cargo
+//! - CI runs the coverage gate as its own Linux job: `cargo
 //!   llvm-cov nextest` (0.9.2) and fails under 80% lines on am-engine and
 //!   am-store (DR-112).
 //! - The owner's checklist names the switch; the register closes DR-112 and
@@ -346,24 +346,48 @@ fn the_command_and_the_recipes_exist() {
     }
 }
 
-/// DR-112: CI keeps its two jobs; the Linux job runs the tests under `cargo
-/// llvm-cov nextest`, installed at 0.9.2, and fails under 80% of lines on
-/// am-engine and am-store; the macOS job still runs `just check`.
+/// DR-112 (owner, 2026-12-04): the coverage gate is its own parallel Linux
+/// job, so the Linux portability job runs the tests once, within 45 minutes.
+/// The coverage job frees runner disk, runs `cargo llvm-cov nextest`
+/// (installed at 0.9.2) and fails under 80% of lines on am-engine and
+/// am-store; it runs those steps only when am-engine, am-store or the CI file
+/// changed, and otherwise passes so a required check never waits. The macOS
+/// job still runs `just check`.
 #[test]
-fn ci_fails_the_linux_job_under_80_percent_lines_on_engine_and_store() {
+fn ci_fails_the_coverage_job_under_80_percent_lines_on_engine_and_store() {
     let ci = read(".github/workflows/ci.yml");
     assert_eq!(
         jobs(&ci),
-        vec!["macos".to_string(), "linux".to_string()],
-        "the two jobs the owner's merge rule counts"
+        vec![
+            "macos".to_string(),
+            "linux".to_string(),
+            "coverage".to_string()
+        ],
+        "the jobs the owner's merge rule and ruleset count"
+    );
+    let coverage = job(&ci, "coverage");
+    assert!(
+        coverage.contains(&format!("name: {COVERAGE_JOB_NAME}")),
+        "{coverage}"
+    );
+    assert!(coverage.contains("cargo llvm-cov nextest"), "{coverage}");
+    assert!(coverage.contains("cargo-llvm-cov@0.9.2"), "{coverage}");
+    assert!(coverage.contains("--fail-under-lines 80"), "{coverage}");
+    assert!(coverage.contains("--exclude am-desktop"), "{coverage}");
+    assert!(coverage.contains("Free runner disk space"), "{coverage}");
+    for path in ["crates/am-engine/", "crates/am-store/"] {
+        assert!(coverage.contains(path), "the change filter names {path}");
+    }
+    assert!(
+        !coverage.contains("\n    if:") && !ci.contains("paths:"),
+        "no workflow or job-level skip: a skipped required check never reports"
     );
     let linux = job(&ci, "linux");
-    assert!(linux.contains("cargo llvm-cov nextest"), "{linux}");
-    assert!(linux.contains("cargo-llvm-cov@0.9.2"), "{linux}");
-    assert!(linux.contains("--fail-under-lines 80"), "{linux}");
-    for package in ["am-engine", "am-store"] {
-        assert!(linux.contains(package), "the gate names {package}: {linux}");
-    }
+    assert!(
+        !linux.contains("llvm-cov"),
+        "the Linux job runs the tests once"
+    );
+    assert!(linux.contains("timeout-minutes: 45"), "{linux}");
     assert!(
         linux.contains("--exclude am-desktop"),
         "the Linux job still builds and tests every crate but am-desktop: {linux}"
@@ -372,6 +396,9 @@ fn ci_fails_the_linux_job_under_80_percent_lines_on_engine_and_store() {
     assert!(macos.contains("run: just check"), "{macos}");
     assert!(!macos.contains("llvm-cov"), "coverage runs on Linux only");
 }
+
+/// The coverage job's display name, which the owner adds to the ruleset.
+const COVERAGE_JOB_NAME: &str = "Linux coverage gate (80% lines, am-engine and am-store)";
 
 /// The owner's checklist names `just golden-local`, the model variables and
 /// the switch, and no placeholder is left from before this story.

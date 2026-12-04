@@ -3,8 +3,9 @@
 # (cargo-deny licences/bans/sources on both graphs, cargo-audit), builds the
 # `agentic` binary and uploads it. A Linux portability job builds every crate
 # but am-desktop and runs the tests (AD-47); it catches a macOS-only API outside
-# a cfg gate. Story 3.13 (DR-112): it runs them under cargo-llvm-cov and fails
-# under 80% of the lines of am-engine and am-store. No Windows, release or signing jobs (epic 11). Actions are pinned
+# a cfg gate. Story 3.13 (DR-112): a parallel Linux coverage job runs them under
+# cargo-llvm-cov and fails under 80% of the lines of am-engine and am-store.
+# No Windows, release or signing jobs (epic 11). Actions are pinned
 # by commit SHA and the token is read-only. Downloads (the toolchain, crates.io,
 # the advisory database) retry through .github/retry.sh and cargo's own
 # retries, and the Rust cache is kept even when a run fails, so a runner's
@@ -64,24 +65,16 @@ jobs:
   linux:
     name: Linux portability (core build + tests)
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
-      # Story 3.13: the plain target and cargo-llvm-cov's instrumented target
-      # together overran the runner's disk (ld "Bus error" while linking).
-      # Remove preinstalled SDKs this job never uses to make room.
-      - name: Free runner disk space
-        run: |
-          df -h /
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
-          df -h /
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Rust toolchain (rust-toolchain.toml)
-        run: bash .github/retry.sh rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy,llvm-tools-preview
+        run: bash .github/retry.sh rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
       - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
-          tool: cargo-nextest@0.9.152,cargo-llvm-cov@0.9.2
+          tool: cargo-nextest@0.9.152
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
@@ -91,11 +84,70 @@ jobs:
         run: cargo build --workspace --exclude am-desktop --all-targets
       - name: Tests
         run: cargo nextest run --workspace --exclude am-desktop
-      # Story 3.13 (DR-112): the tests run again under line coverage
-      # (cargo-llvm-cov builds its own instrumented target), and the job fails
-      # under 80% of the lines of am-engine and am-store (their src/; every
-      # other crate, xtask and every tests/ folder are left out of the report).
+
+  # Story 3.13 (DR-112; owner, 2026-12-04): the coverage gate runs in its own
+  # parallel Linux job, so the portability job runs the tests once. It fails
+  # under 80% of the lines of am-engine and am-store (their src/; every other
+  # crate, xtask and every tests/ folder are left out of the report). Its steps
+  # run only when am-engine, am-store or this file changed; otherwise the job
+  # passes at once, so a required check never waits on a skipped job.
+  coverage:
+    name: Linux coverage gate (80% lines, am-engine and am-store)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Changed am-engine or am-store
+        id: changes
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT" = "pull_request" ]; then
+            base="$(git merge-base "origin/$BASE_REF" HEAD)"
+          elif [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            base="$BEFORE"
+          else
+            base="$(git merge-base origin/main HEAD 2>/dev/null || true)"
+          fi
+          if [ -z "$base" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"; echo "no base commit: running"; exit 0
+          fi
+          changed="$(git diff --name-only "$base" HEAD -- crates/am-engine/ crates/am-store/ .github/workflows/ci.yml)"
+          if [ -n "$changed" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"; echo "$changed"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"; echo "am-engine and am-store unchanged: gate passes without a run"
+          fi
+      # The plain and instrumented targets overran the runner disk (ld "Bus
+      # error"); remove preinstalled SDKs this job never uses.
+      - name: Free runner disk space
+        if: steps.changes.outputs.run == 'true'
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+          df -h /
+      - name: Rust toolchain (rust-toolchain.toml)
+        if: steps.changes.outputs.run == 'true'
+        run: bash .github/retry.sh rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component llvm-tools-preview
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        if: steps.changes.outputs.run == 'true'
+        with:
+          tool: cargo-nextest@0.9.152,cargo-llvm-cov@0.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.changes.outputs.run == 'true'
+        with:
+          cache-on-failure: true
+          key: coverage
+      - name: Fetch crates (retried)
+        if: steps.changes.outputs.run == 'true'
+        run: bash .github/retry.sh cargo fetch --locked
       - name: Line-coverage gate, 80% on am-engine and am-store
+        if: steps.changes.outputs.run == 'true'
         run: >-
           cargo llvm-cov nextest --workspace --exclude am-desktop
           --ignore-filename-regex '(crates/am-(api|app|config|connectors|desktop|domain|e2e|extract|glob|mcp|net|providers|render|secrets|server|services|testkit|tools)/|xtask/|/tests/)'
