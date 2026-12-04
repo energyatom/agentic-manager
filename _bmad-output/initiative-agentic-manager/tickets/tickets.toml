@@ -39,6 +39,7 @@ risk = "high"
 after = [
   { epic = 1, needs = "store writer, journal tables, audit log, config snapshot, the Company A sample template" },
   { epic = 2, needs = "LlmProvider adapters, Account resolution, model fallback, loaded context window read" },
+  { epic = 4, needs = "story 3.13 only: Ollama calls send num_ctx through the native API (4.20), for golden-local on Ollama (added 2026-12-04, owner; out of table order, see epic 3 Notes)" },
 ]
 
 [[epic]]
