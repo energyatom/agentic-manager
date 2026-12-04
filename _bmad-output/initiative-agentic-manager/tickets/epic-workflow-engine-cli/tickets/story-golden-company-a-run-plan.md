@@ -198,3 +198,7 @@ $ cargo nextest run -p am-app --test golden_local a_sink_made_for
 The owner kept the coverage gate per PR, as the ticket says, but moved it into its own parallel Linux job, `Linux coverage gate (80% lines, am-engine and am-store)`. That job frees runner disk first, because the plain and instrumented targets overran the runner disk with an ld "Bus error". It runs its steps only when `crates/am-engine/`, `crates/am-store/` or `ci.yml` changed. Otherwise it passes at once, so a required check never waits.
 
 The Linux portability job runs the tests once again, and its limit is back to 45 minutes. `rule_golden_local`'s CI test was rewritten first and seen failing (`left: ["macos", "linux"]`, `right: [..., "coverage"]`), then the workflow change made it pass.
+
+## Owner change (2026-12-04): weekly coverage backstop, DR-273
+
+The per-PR job's change filter leaves a gap: a test change outside am-engine and am-store can lower their coverage unseen. That gap is recorded as DR-273, an accepted risk. The backstop is `.github/workflows/coverage-weekly.yml`, which runs the same gate on main every Monday at 03:00 UTC and on demand. It has no change filter and never runs on a PR. Its test, `a_weekly_coverage_run_on_main_backstops_the_change_filter`, was written first and seen failing (the file was missing), then the workflow made it pass.

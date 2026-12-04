@@ -397,6 +397,32 @@ fn ci_fails_the_coverage_job_under_80_percent_lines_on_engine_and_store() {
     assert!(!macos.contains("llvm-cov"), "coverage runs on Linux only");
 }
 
+/// DR-273 (owner, 2026-12-04): a weekly coverage run on main backstops the
+/// per-PR job's change filter. It runs the same gate on every crate's tests
+/// with no change filter, on a schedule and on demand, never on a PR.
+#[test]
+fn a_weekly_coverage_run_on_main_backstops_the_change_filter() {
+    let weekly = read(".github/workflows/coverage-weekly.yml");
+    assert!(weekly.contains("schedule:"), "{weekly}");
+    assert!(weekly.contains("- cron:"), "{weekly}");
+    assert!(weekly.contains("workflow_dispatch:"), "{weekly}");
+    assert!(!weekly.contains("pull_request"), "never on a PR: {weekly}");
+    assert!(weekly.contains("ref: main"), "it measures main: {weekly}");
+    assert!(weekly.contains("cargo llvm-cov nextest"), "{weekly}");
+    assert!(weekly.contains("cargo-llvm-cov@0.9.2"), "{weekly}");
+    assert!(weekly.contains("--fail-under-lines 80"), "{weekly}");
+    assert!(weekly.contains("--exclude am-desktop"), "{weekly}");
+    assert!(weekly.contains("Free runner disk space"), "{weekly}");
+    assert!(
+        !weekly.contains("steps.changes"),
+        "no change filter: {weekly}"
+    );
+    assert!(
+        weekly.contains("contents: read"),
+        "read-only token: {weekly}"
+    );
+}
+
 /// The coverage job's display name, which the owner adds to the ruleset.
 const COVERAGE_JOB_NAME: &str = "Linux coverage gate (80% lines, am-engine and am-store)";
 
