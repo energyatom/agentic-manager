@@ -31,7 +31,7 @@
 //!     limit: u32,                                       // each call's max_output_tokens
 //!     prompts: &ProbePrompts,
 //!     windows: Option<&dyn am_domain::local::ContextWindows>,
-//! ) -> Result<ProbeOutcome, ProviderError>
+//! ) -> Result<ProbeOutcome, NotJudged>   // NotJudged { error, warnings } (review round 2)
 //!     // with `Some(windows)`, each request goes through
 //!     // `window::checked_request(windows, &provider.account_id(), request)`
 //!     // before it is sent (local-ollama); a refused window is
@@ -57,7 +57,7 @@ use am_domain::{
     BoxFuture, CancelSignal, ChatOutcome, ChatRequest, EventSink, Instruction, LlmProvider,
     ModelCapabilities, ProviderError, StopReason,
 };
-use am_engine::probe::{Part, ProbeOutcome, ProbePrompts, TOOL_NAME, probe};
+use am_engine::probe::{NotJudged, Part, ProbeOutcome, ProbePrompts, TOOL_NAME, probe};
 use am_testkit::{FakeLlm, ScriptedTurn};
 use serde_json::{Value, json};
 
@@ -82,7 +82,7 @@ fn prompts() -> ProbePrompts {
     }
 }
 
-async fn run(llm: &FakeLlm) -> Result<ProbeOutcome, ProviderError> {
+async fn run(llm: &FakeLlm) -> Result<ProbeOutcome, NotJudged> {
     probe(llm, MODEL, LIMIT, &prompts(), None).await
 }
 

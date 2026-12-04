@@ -72,6 +72,14 @@ impl ProbeOutcome {
     }
 }
 
+/// Nothing was judged: the provider error, and the window check's warnings
+/// of the calls checked before it, for the caller to say still.
+#[derive(Debug)]
+pub struct NotJudged {
+    pub error: ProviderError,
+    pub warnings: Vec<String>,
+}
+
 struct NullSink;
 impl EventSink for NullSink {
     fn on_event(&self, _event: StreamEvent) {}
@@ -80,14 +88,15 @@ impl EventSink for NullSink {
 /// Runs the two calls to `model`, each with the reply budget `limit`. With
 /// `windows`, each request is checked against the window read now first
 /// ([`crate::window::checked_request`]); a refused window is
-/// `Err(ProviderError::Egress(words))` and nothing is sent.
+/// `Err` with `ProviderError::Egress(words)` and nothing is sent. An `Err`
+/// keeps the warnings of the calls checked before it.
 pub async fn probe(
     provider: &dyn LlmProvider,
     model: &str,
     limit: u32,
     prompts: &ProbePrompts,
     windows: Option<&dyn ContextWindows>,
-) -> Result<ProbeOutcome, ProviderError> {
+) -> Result<ProbeOutcome, NotJudged> {
     let tool = ToolSpec {
         name: TOOL_NAME.to_string(),
         description: "Reports the total.".to_string(),
@@ -95,14 +104,24 @@ pub async fn probe(
     };
     let mut warnings = Vec::new();
     let first = request(model, limit, prompts, &prompts.tool_call, vec![tool]);
-    let tool_call = match send(provider, first, windows, &mut warnings).await? {
+    let not_judged = |error, warnings: &mut Vec<String>| NotJudged {
+        error,
+        warnings: std::mem::take(warnings),
+    };
+    let tool_call = match send(provider, first, windows, &mut warnings)
+        .await
+        .map_err(|e| not_judged(e, &mut warnings))?
+    {
         (Ok(reply), sent) => judge_tool_call(&reply, sent),
         (Err(status), _) => {
             Part::Failed(format!("the server refused the tool call (HTTP {status})"))
         }
     };
     let second = request(model, limit, prompts, &prompts.schema_output, Vec::new());
-    let schema_output = match send(provider, second, windows, &mut warnings).await? {
+    let schema_output = match send(provider, second, windows, &mut warnings)
+        .await
+        .map_err(|e| not_judged(e, &mut warnings))?
+    {
         (Ok(reply), sent) => judge_schema_output(&reply, sent),
         (Err(status), _) => Part::Failed(format!(
             "the server refused the schema output (HTTP {status})"
