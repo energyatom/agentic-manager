@@ -36,12 +36,15 @@
 //!                         pub estimate: FileEstimate }
 //!     // Debug, Clone, Copy, Default, PartialEq, Eq
 //! ProviderError::too_large(file_name: &str, media_type: &str, model: &str, bytes: u64,
-//!                          limit: u64) -> ProviderError
+//!                          encoded: u64, limit: u64) -> ProviderError
 //!     // an Unsupported { media_type, model, message } whose message names the
-//!     // file, the size and the limit, and ends "Nothing was sent."
+//!     // file, the size, its base64-encoded size and the limit, and ends
+//!     // "Nothing was sent." (DR-287: `encoded` added, 2026-12-04)
 //! pub fn check_files(request: &ChatRequest, reads: ModelCapabilities, limits: &FileLimits,
 //!                    native: impl Fn(FileKind, &str) -> bool) -> Result<(), ProviderError>
 //!     // `native(kind, media_type)`: whether the adapter's API takes that type
+//!     // DR-287 (owner, 2026-12-04): every limit is held to the file's
+//!     // base64-encoded size, 4 × ceil(raw / 3), as every adapter sends it
 //!
 //! // am_domain::chips
 //! pub enum FileChip { Pdf, Images, Office, Audio }      // Debug, Clone, Copy, PartialEq, Eq
@@ -230,10 +233,11 @@ fn text_always_passes() {
         check_files(&req, ModelCapabilities::default(), &limits, no_native),
         Ok(())
     );
-    // A text part beside a small PDF does not push the sum over the limit.
+    // A text part beside a small PDF (6 bytes, 8 encoded) does not push the
+    // sum over the limit.
     let mixed = request(vec![
         part("notes.txt", "text/plain", 50),
-        part("scan.pdf", "application/pdf", 8),
+        part("scan.pdf", "application/pdf", 6),
     ]);
     assert_eq!(
         check_files(&mixed, all_reads(), &limits, any_native),
@@ -256,16 +260,17 @@ fn no_file_part_passes() {
     );
 }
 
-/// Row "Too large": a file over `file_max_bytes` is refused with the size
-/// and the limit in words; at the limit it passes.
+/// Row "Too large": a file whose encoded size is over `file_max_bytes` is
+/// refused with the size, the encoded size and the limit in words; at the
+/// limit it passes (DR-287: 12 bytes encode to 16, 20 to 28).
 #[test]
 fn a_file_over_file_max_bytes_is_refused() {
     let limits = FileLimits {
-        file_max_bytes: Some(10),
+        file_max_bytes: Some(16),
         image_max_bytes: None,
         request_max_bytes: None,
     };
-    let at = request(vec![part("small.pdf", "application/pdf", 10)]);
+    let at = request(vec![part("small.pdf", "application/pdf", 12)]);
     assert_eq!(check_files(&at, all_reads(), &limits, any_native), Ok(()));
 
     let over = request(vec![part("big.pdf", "application/pdf", 20)]);
@@ -274,8 +279,8 @@ fn a_file_over_file_max_bytes_is_refused() {
     assert_eq!(mt, "application/pdf");
     assert_eq!(model, MODEL);
     assert!(message.contains("big.pdf"), "{message}");
-    assert!(message.contains("20"), "names the size: {message}");
-    assert!(message.contains("10"), "names the limit: {message}");
+    assert!(message.contains("28"), "names the encoded size: {message}");
+    assert!(message.contains("16"), "names the limit: {message}");
     assert!(message.ends_with("Nothing was sent."), "{message}");
 }
 
@@ -285,7 +290,7 @@ fn a_file_over_file_max_bytes_is_refused() {
 fn an_image_over_image_max_bytes_is_refused() {
     let limits = FileLimits {
         file_max_bytes: None,
-        image_max_bytes: Some(10),
+        image_max_bytes: Some(16),
         request_max_bytes: None,
     };
     let img = request(vec![part("big.png", "image/png", 20)]);
@@ -293,7 +298,7 @@ fn an_image_over_image_max_bytes_is_refused() {
         unsupported(check_files(&img, all_reads(), &limits, any_native).unwrap_err());
     assert!(message.contains("big.png"), "{message}");
     assert!(
-        message.contains("20") && message.contains("10"),
+        message.contains("28") && message.contains("16"),
         "{message}"
     );
 
@@ -301,14 +306,15 @@ fn an_image_over_image_max_bytes_is_refused() {
     assert_eq!(check_files(&pdf, all_reads(), &limits, any_native), Ok(()));
 }
 
-/// The sum of the request's non-text file bytes is held to
-/// `request_max_bytes`, though each file is under every other limit.
+/// The sum of the request's encoded non-text file bytes is held to
+/// `request_max_bytes`, though each file is under every other limit
+/// (DR-287: 15 bytes encode to 20, 20 to 28).
 #[test]
 fn the_request_sum_is_held_to_request_max_bytes() {
     let limits = FileLimits {
         file_max_bytes: Some(100),
         image_max_bytes: Some(100),
-        request_max_bytes: Some(30),
+        request_max_bytes: Some(40),
     };
     let under = request(vec![
         part("a.pdf", "application/pdf", 15),
@@ -325,8 +331,91 @@ fn the_request_sum_is_held_to_request_max_bytes() {
     ]);
     let (_, _, message) =
         unsupported(check_files(&over, all_reads(), &limits, any_native).unwrap_err());
-    assert!(message.contains("40"), "names the sum: {message}");
-    assert!(message.contains("30"), "names the limit: {message}");
+    assert!(message.contains("56"), "names the encoded sum: {message}");
+    assert!(message.contains("40"), "names the limit: {message}");
+    assert!(message.ends_with("Nothing was sent."), "{message}");
+}
+
+/// DR-287 (owner, 2026-12-04): each limit is held to the file's
+/// base64-encoded size (4 × ceil(raw / 3)), the size every adapter sends.
+/// A 76-byte file is under a 100-byte limit raw but 104 bytes encoded: it
+/// is refused before any request, in words naming the real limit and the
+/// encoded size. A 72-byte file (96 encoded, just under) and a 75-byte
+/// file (100 encoded, at the limit) pass.
+#[test]
+fn dr_287_each_limit_is_held_to_the_encoded_size() {
+    let limit_sets = [
+        (
+            "file_max_bytes",
+            FileLimits {
+                file_max_bytes: Some(100),
+                ..FileLimits::default()
+            },
+        ),
+        (
+            "image_max_bytes",
+            FileLimits {
+                image_max_bytes: Some(100),
+                ..FileLimits::default()
+            },
+        ),
+        (
+            "request_max_bytes",
+            FileLimits {
+                request_max_bytes: Some(100),
+                ..FileLimits::default()
+            },
+        ),
+    ];
+    for (field, limits) in limit_sets {
+        let over = request(vec![part("photo.png", "image/png", 76)]);
+        let (mt, model, message) = unsupported(
+            check_files(&over, all_reads(), &limits, any_native)
+                .expect_err(&format!("{field}: 76 raw, 104 encoded, over 100")),
+        );
+        assert_eq!(mt, "image/png");
+        assert_eq!(model, MODEL);
+        assert!(
+            message.contains("104"),
+            "{field} names the encoded size: {message}"
+        );
+        assert!(
+            message.contains("100"),
+            "{field} names the limit: {message}"
+        );
+        assert!(
+            message.contains("encoded"),
+            "{field} says the size is encoded: {message}"
+        );
+        assert!(message.ends_with("Nothing was sent."), "{message}");
+
+        for raw in [72, 75] {
+            let under = request(vec![part("photo.png", "image/png", raw)]);
+            assert_eq!(
+                check_files(&under, all_reads(), &limits, any_native),
+                Ok(()),
+                "{field}: {raw} raw is at or under 100 encoded"
+            );
+        }
+    }
+}
+
+/// DR-287: the request sum adds encoded sizes: two 36-byte files are 72
+/// raw but 96 encoded, over a 90-byte request limit.
+#[test]
+fn dr_287_the_request_sum_adds_encoded_sizes() {
+    let limits = FileLimits {
+        request_max_bytes: Some(90),
+        ..FileLimits::default()
+    };
+    let req = request(vec![
+        part("a.pdf", "application/pdf", 36),
+        part("b.pdf", "application/pdf", 36),
+    ]);
+    let (_, _, message) =
+        unsupported(check_files(&req, all_reads(), &limits, any_native).unwrap_err());
+    assert!(message.contains("96"), "names the encoded sum: {message}");
+    assert!(message.contains("90"), "names the limit: {message}");
     assert!(message.ends_with("Nothing was sent."), "{message}");
 }
 
@@ -364,13 +453,14 @@ fn too_large_is_a_worded_unsupported() {
         "application/pdf",
         MODEL,
         20,
+        28,
         10,
     ));
     assert_eq!(mt, "application/pdf");
     assert_eq!(model, MODEL);
     assert!(message.contains("big.pdf"), "{message}");
     assert!(
-        message.contains("20") && message.contains("10"),
+        message.contains("20") && message.contains("28") && message.contains("10"),
         "{message}"
     );
     assert!(message.contains(MODEL), "{message}");
@@ -646,4 +736,19 @@ fn each_probe_marks_its_own_chip() {
         }
     );
     assert_eq!(chip(&all, FileChip::Audio).mark, Mark::NotKnown);
+}
+
+/// DR-287 review: an image over both its limits is refused naming the
+/// tighter one, the size it must get under.
+#[test]
+fn dr_287_the_tighter_limit_is_named() {
+    let limits = FileLimits {
+        file_max_bytes: Some(100),
+        image_max_bytes: Some(50),
+        request_max_bytes: None,
+    };
+    let req = request(vec![part("photo.png", "image/png", 76)]);
+    let (_, _, message) =
+        unsupported(check_files(&req, all_reads(), &limits, any_native).unwrap_err());
+    assert!(message.contains("limit of 50 bytes"), "{message}");
 }

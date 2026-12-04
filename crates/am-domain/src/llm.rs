@@ -169,7 +169,7 @@ impl ModelCapabilities {
 }
 
 /// A model's file size limits, in bytes (story 2.9, AD-31). `None` is no
-/// limit known.
+/// limit known. Each is held to a file's base64-encoded size (DR-287).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FileLimits {
     /// Each non-text file part.
@@ -228,9 +228,16 @@ pub struct FileInputs {
 /// AD-30, AD-31). A non-text file part passes only when `reads` says the
 /// model reads its kind, `native(kind, media_type)` says the adapter's API
 /// takes that type, and no limit is passed (each file, each image, and the
-/// sum of the request's raw non-text file bytes; DR-287). Plain text always
-/// passes.
+/// sum of the request's non-text files). Plain text always passes.
 /// Nothing is converted; a refusal is a worded `Unsupported`.
+///
+/// DR-287 (owner, 2026-12-04): every limit is held to the file's
+/// base64-encoded size, because every adapter that calls this (Anthropic,
+/// the Responses API, OpenAI-compatible, Ollama native) sends a file part
+/// inline as base64 and the provider counts those bytes. An adapter that
+/// uploads raw bytes (a Files API, say) would need the raw size instead;
+/// none does today. The `data:<type>;base64,` prefix of a data URL (tens of
+/// bytes) is not counted.
 pub fn check_files(
     request: &ChatRequest,
     reads: ModelCapabilities,
@@ -257,30 +264,25 @@ pub fn check_files(
                 return Err(ProviderError::unsupported(&f.name, &f.media_type, model));
             }
             let bytes = f.bytes.len() as u64;
-            if let Some(limit) = limits.file_max_bytes
-                && bytes > limit
+            let encoded = base64_len(bytes);
+            let image_limit = limits.image_max_bytes.filter(|_| kind == FileKind::Image);
+            // The tightest limit passed, so the refusal names the size to aim for.
+            if let Some(limit) = [limits.file_max_bytes, image_limit]
+                .into_iter()
+                .flatten()
+                .filter(|l| encoded > *l)
+                .min()
             {
                 return Err(ProviderError::too_large(
                     &f.name,
                     &f.media_type,
                     model,
                     bytes,
+                    encoded,
                     limit,
                 ));
             }
-            if kind == FileKind::Image
-                && let Some(limit) = limits.image_max_bytes
-                && bytes > limit
-            {
-                return Err(ProviderError::too_large(
-                    &f.name,
-                    &f.media_type,
-                    model,
-                    bytes,
-                    limit,
-                ));
-            }
-            sum = sum.saturating_add(bytes);
+            sum = sum.saturating_add(encoded);
             if let Some(limit) = limits.request_max_bytes
                 && sum > limit
             {
@@ -288,13 +290,19 @@ pub fn check_files(
                     media_type: f.media_type.clone(),
                     model: model.to_string(),
                     message: format!(
-                        "The files in this call to {model} come to {sum} bytes, over its limit of {limit} bytes per request. Send fewer or smaller files. Nothing was sent."
+                        "The files in this call to {model} come to {sum} bytes once base64-encoded for sending, over its limit of {limit} bytes per request. Send fewer or smaller files. Nothing was sent."
                     ),
                 });
             }
         }
     }
     Ok(())
+}
+
+/// The length of `raw` bytes in standard padded base64: 4 × ceil(raw / 3)
+/// (DR-287).
+fn base64_len(raw: u64) -> u64 {
+    raw.div_ceil(3).saturating_mul(4)
 }
 
 /// The request-body key that carries a call's output limit. Newer OpenAI
@@ -441,19 +449,21 @@ impl ProviderError {
     }
 
     /// The worded refusal for a file over one of the model's size limits
-    /// (story 2.9).
+    /// (story 2.9): `bytes` is the file's size, `encoded` its base64 size as
+    /// the provider counts it (DR-287), `limit` the provider's limit.
     pub fn too_large(
         file_name: &str,
         media_type: &str,
         model: &str,
         bytes: u64,
+        encoded: u64,
         limit: u64,
     ) -> ProviderError {
         ProviderError::Unsupported {
             media_type: media_type.to_string(),
             model: model.to_string(),
             message: format!(
-                "{file_name} ({media_type}) is {bytes} bytes, over the limit of {limit} bytes that {model} takes. Send a smaller file. Nothing was sent."
+                "{file_name} ({media_type}) is {bytes} bytes, {encoded} bytes once base64-encoded for sending, over the limit of {limit} bytes that {model} takes. Send a smaller file. Nothing was sent."
             ),
         }
     }
