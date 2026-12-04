@@ -1133,6 +1133,99 @@ async fn a_tainted_row_read_by_the_first_step_taints_everything_after_it() {
     }
 }
 
+/// Story 4.21, matrix row 9 (AD-10, AD-36 *Declared-table rows*): the same
+/// fixture-tainted row, read with no test seam: the first step declares its
+/// table, so it reads the row through its declared table at its start.
+/// The first step journals the row as a tainted `row` input; every later
+/// attempt, every delivery and every Draft of the run is tainted; the
+/// compact lines equal the snapshot's `variant tainted-row` section.
+#[tokio::test]
+async fn a_tainted_row_in_the_declared_table_taints_everything_after_it() {
+    let g = golden();
+    let snapshot = load(&g);
+    let real = flow_of(&g, &snapshot);
+    let gate_key = gate_step(&real).id;
+    let first = real.steps[0].clone();
+    let table_id = first
+        .table
+        .clone()
+        .expect("the first step declares its table");
+    let primaries: BTreeSet<(String, String)> =
+        seats_with_models(&snapshot, &real).into_values().collect();
+
+    let cli = support::cli();
+    let root = cli.copy_from(&g.sample_dir());
+    let row = seed_tainted_row(&cli, &root, &snapshot, &table_id).await;
+    let router = Router::new(&snapshot, &g.scripts);
+    let factory = Factory::new(router.clone(), primaries);
+    let ran = run_flow(&cli, &root, &g.workflow, factory.providers(), g.clock()).await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let (gated, term, _) = answer_gate(&cli, &root, &gate_key, factory.providers(), g.clock())
+        .await
+        .expect("a Review waits at the gate step");
+    assert_eq!(gated.code, 0, "{}", gated.all());
+    assert_eq!(term.reads(), 2, "a tainted Review needs its id typed back");
+
+    let db = cli.db(&root);
+    let actual = compact(
+        "tainted-row",
+        &[("run", ran.code), ("gate", gated.code)],
+        &db,
+        &g.workflow,
+    )
+    .join("\n")
+        + "\n";
+    assert_snapshot_as(
+        "golden_tainted_row_declared.actual.txt",
+        &expected_variant(&g, "tainted-row"),
+        &actual,
+    );
+    let j = support::journal(&db);
+    let run = j.runs.iter().find(|r| r.workflow == g.workflow).unwrap();
+    assert_eq!(run.status, "succeeded");
+    let mine: Vec<_> = j
+        .steps
+        .iter()
+        .filter(|s| reader_run_of(&db, &s.id) == run.id)
+        .collect();
+    let read_row = mine
+        .iter()
+        .find(|s| s.step_key == first.id)
+        .expect("the first step ran");
+    let label = format!("row:{}/{}@1", row.table_id, row.row_id);
+    let edges: Vec<_> = j
+        .inputs_of(&read_row.id)
+        .into_iter()
+        .filter(|i| i.kind == "row")
+        .collect();
+    assert_eq!(edges.len(), 1, "{edges:#?}");
+    assert_eq!(edges[0].label, label);
+    assert!(edges[0].taint.is_tainted() && edges[0].from_row.is_some());
+    for s in &mine {
+        assert!(
+            s.taint.is_tainted(),
+            "attempt {} of `{}` is tainted",
+            s.attempt,
+            s.step_key
+        );
+    }
+    let reader = am_store::Reader::open(&db).unwrap();
+    let deliveries = reader.deliveries_of_run(&run.id).unwrap();
+    assert!(!deliveries.is_empty());
+    for d in deliveries {
+        assert!(d.taint.is_tainted(), "the delivery from `{}`", d.from_step);
+    }
+    let drafts: Vec<_> = j
+        .items
+        .iter()
+        .filter(|i| i.run_id == run.id && i.kind.as_str() == "draft")
+        .collect();
+    assert!(!drafts.is_empty());
+    for d in drafts {
+        assert!(d.taint.is_tainted(), "the Draft `{}`", d.title);
+    }
+}
+
 /// The run id of the step run `step_run_id`.
 fn reader_run_of(db: &std::path::Path, step_run_id: &str) -> String {
     let reader = am_store::Reader::open(db).unwrap();

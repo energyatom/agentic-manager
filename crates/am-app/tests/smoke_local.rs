@@ -234,6 +234,36 @@ impl Env {
         (ran, llm, egress)
     }
 
+    /// [`Env::good`] when the run's step reads a row an earlier run wrote
+    /// (story 4.21): its Review is tainted, so after `a` the owner types the
+    /// open Review item's id, read from the journal while the prompt waits.
+    async fn good_typing_the_id(&self, var: Vars) -> (Ran, Arc<FakeLlm>, Arc<FakeEgress>) {
+        let llm = Arc::new(FakeLlm::new(vec![
+            ScriptedTurn::text("writing").tool_call("table_write", &insert()),
+            ScriptedTurn::text("wrote it"),
+        ]));
+        let served = llm.clone();
+        let providers: am_app::cli::Providers =
+            Arc::new(move |_m: &ModelRef| Ok(served.clone() as Arc<dyn LlmProvider>));
+        let egress = ollama_up("ollama/tags.json");
+        let term = FakeTerminal::new();
+        let typing = term.clone();
+        let db = self.layout().state_db();
+        term.line_and("a", move || {
+            let item = Reader::open(&db)
+                .unwrap()
+                .open_items()
+                .unwrap()
+                .into_iter()
+                .find(|i| i.taint.is_tainted())
+                .expect("a tainted Review waits");
+            typing.line(&item.id);
+        });
+        let ctx = self.context(&term, fixed(providers), egress.clone(), var);
+        let ran = self.smoke(ctx).await;
+        (ran, llm, egress)
+    }
+
     /// The same, on the binary's own factory over `egress`, whose chat
     /// endpoint replays `stream` (a `fixtures/http/` file). The chat calls
     /// go through [`Keyed`].
@@ -387,9 +417,19 @@ async fn a_second_run_reuses_the_project_and_the_runtime_folder() {
     );
     std::fs::write(&seat, &edited).unwrap();
 
-    let (second, ..) = env.good(vars(&[])).await;
+    // Story 4.21 (superseded expectation): the second run's writing step
+    // reads the row the first run wrote through its declared table, so it
+    // is tainted, and its Review asks the owner to type the item's id after
+    // `a` (owner condition 2 of story 3.4). The owner types it here.
+    let (second, ..) = env.good_typing_the_id(vars(&[])).await;
 
     assert_eq!(second.code, 0, "{}", second.all());
+    let runs = env.reader().runs().unwrap();
+    let steps = env.reader().steps(&runs[0].id).unwrap();
+    assert!(
+        steps.iter().any(|s| s.taint.is_tainted()),
+        "the second run's step read the first run's row: {steps:#?}"
+    );
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), "kept");
     assert_eq!(
         std::fs::read_to_string(&seat).unwrap(),

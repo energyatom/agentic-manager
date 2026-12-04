@@ -18,6 +18,16 @@
 //! is refused), and the developer-only [`RAW_OPTION`] (`1`) hands the run a
 //! [`FileRawStream`] made for the scratch project alone, which saves the raw
 //! response of an odd local reply (DR-234).
+//!
+//! Story 4.21 (DR-275; AD-21's named Import call site, AD-23, AD-36):
+//! `--seed-rows <file>` writes the file's test rows into the freshly made
+//! scratch copy's table, and nowhere else, through the store's import row
+//! command under `Actor::Import { source: "golden-local test rows" }`,
+//! tainted at rest ([`seed_test_rows`]). The file names the table and its
+//! rows (`{"table": "<id>", "rows": [{"row_id": "<uuid>", "data": {…}}]}`),
+//! so no table or row noun lives here; every row is checked before any is
+//! written, and a scratch root or runtime store inside the repository or the
+//! template is refused. No other command seeds.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -50,8 +60,13 @@ const RAW_OPTION: &str = "AGENTIC_GOLDEN_RAW_STREAM";
 /// run waits for a person.
 const MAX_GATES: usize = 8;
 
-const USAGE: &str =
-    "usage: agentic golden-local <template folder> <workflow>  (run it in a terminal)";
+const USAGE: &str = "usage: agentic golden-local <template folder> <workflow> [--seed-rows <file>]  (run it in a terminal)";
+
+/// The option naming the seed file (story 4.21).
+const SEED_OPTION: &str = "--seed-rows";
+
+/// The source every seeded row's after-image names (story 4.21).
+const SEED_SOURCE: &str = "golden-local test rows";
 
 /// What `agentic golden-local` runs with. `main` builds it with the owner's
 /// real terminal, smoke's discovery client and the process environment;
@@ -93,9 +108,19 @@ pub async fn golden_local(
         var,
         scratch_base,
     } = ctx;
-    let [template, workflow] = args else {
-        let _ = writeln!(err, "agentic golden-local: {USAGE}");
-        return EXIT_USAGE;
+    let (template, workflow, seed) = match args {
+        [template, workflow] => (template, workflow, None),
+        [template, workflow, option, file]
+            if option == SEED_OPTION
+                && !template.starts_with("--")
+                && !workflow.starts_with("--") =>
+        {
+            (template, workflow, Some(PathBuf::from(file)))
+        }
+        _ => {
+            let _ = writeln!(err, "agentic golden-local: {USAGE}");
+            return EXIT_USAGE;
+        }
     };
     if var("CI").is_some_and(|ci| !ci.is_empty()) {
         let _ = writeln!(
@@ -134,6 +159,14 @@ pub async fn golden_local(
         let _ = writeln!(err, "agentic golden-local: {words}");
         return EXIT_ERRORS;
     }
+    // Story 4.21: the seed file is read and every row checked before
+    // anything is made.
+    if let Some(seed) = &seed
+        && let Err(words) = read_seed(seed)
+    {
+        let _ = writeln!(err, "agentic golden-local: {words}");
+        return EXIT_ERRORS;
+    }
     if let Err(words) = crate::smoke::preflight(egress, &wanted).await {
         let _ = writeln!(err, "agentic golden-local: {words}");
         return EXIT_ERRORS;
@@ -150,6 +183,21 @@ pub async fn golden_local(
         "agentic golden-local: scratch project: {}",
         root.display()
     );
+    if let Some(seed) = &seed {
+        match seed_test_rows(&places, identity.as_ref(), &root, template, seed) {
+            Ok(n) => {
+                let table = read_seed(seed).map(|s| s.table).unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "agentic golden-local: seeded {n} test rows into table {table} of the scratch copy"
+                );
+            }
+            Err(words) => {
+                let _ = writeln!(err, "agentic golden-local: {words}");
+                return EXIT_ERRORS;
+            }
+        }
+    }
     let layout = places.base.project(&id);
     let raw = (var(RAW_OPTION).as_deref() == Some("1"))
         .then(|| Arc::new(FileRawStream::for_project(layout.clone(), id)));
@@ -209,7 +257,7 @@ pub async fn golden_local(
             );
         }
     }
-    checklist(out, &root, &account, &model);
+    checklist(out, &root, &account, &model, seed.is_some());
     if finished {
         return EXIT_OK;
     }
@@ -309,7 +357,7 @@ fn newest_run(layout: &am_domain::RuntimeLayout, workflow: &str) -> Option<(Stri
 
 /// What the owner checks (docs/3.13-golden-local-checklist.md), with the
 /// scratch project's path.
-fn checklist(out: &mut dyn Write, root: &Path, account: &str, model: &str) {
+fn checklist(out: &mut dyn Write, root: &Path, account: &str, model: &str, seeded: bool) {
     let project = root.display();
     let _ = writeln!(
         out,
@@ -324,6 +372,12 @@ fn checklist(out: &mut dyn Write, root: &Path, account: &str, model: &str) {
     ] {
         let _ = writeln!(out, "{line}");
     }
+    if seeded {
+        let _ = writeln!(
+            out,
+            "  [ ] the scratch copy's table holds the seeded test rows (tainted, Import); the sample never does"
+        );
+    }
     let _ = writeln!(out, "Scratch project: {project}");
     let _ = writeln!(out, "  agentic status --project {project}");
     let _ = writeln!(out, "  agentic gate --project {project}");
@@ -335,4 +389,250 @@ fn checklist(out: &mut dyn Write, root: &Path, account: &str, model: &str) {
         out,
         "Send back the lines of docs/3.13-golden-local-checklist.md section 5."
     );
+}
+
+/// A seed file, checked: its table and its rows (row id, data as JSON
+/// object text).
+struct SeedFile {
+    table: String,
+    rows: Vec<(uuid::Uuid, String)>,
+}
+
+/// Reads and checks the seed file at `path` (story 4.21): JSON holding a
+/// `table` id and a non-empty `rows` array, each row a UUID `row_id` (each
+/// once) and `data` a JSON object within the store's row caps. Every row is
+/// checked here, before any is written. The words name the file or a row
+/// id, never a row's data.
+fn read_seed(path: &Path) -> Result<SeedFile, String> {
+    let shown = path.display();
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        format!("cannot read the seed file {shown}: {e}. Nothing was made or sent.")
+    })?;
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+        format!(
+            "the seed file {shown} is not JSON (line {}, column {}). Nothing was made or sent.",
+            e.line(),
+            e.column()
+        )
+    })?;
+    let Some(table) = value
+        .get("table")
+        .and_then(|t| t.as_str())
+        .filter(|t| !t.is_empty())
+    else {
+        return Err(format!(
+            "the seed file {shown} names no `table`. Nothing was made or sent."
+        ));
+    };
+    let Some(listed) = value
+        .get("rows")
+        .and_then(|r| r.as_array())
+        .filter(|r| !r.is_empty())
+    else {
+        return Err(format!(
+            "the seed file {shown} holds no `rows` (a non-empty array of {{\"row_id\", \"data\"}}). Nothing was made or sent."
+        ));
+    };
+    let mut rows: Vec<(uuid::Uuid, String)> = Vec::with_capacity(listed.len());
+    for (n, row) in listed.iter().enumerate() {
+        let Some(id) = row.get("row_id").and_then(|i| i.as_str()) else {
+            return Err(format!(
+                "row {} of the seed file {shown} has no `row_id`. Nothing was made or sent.",
+                n + 1
+            ));
+        };
+        let Ok(row_id) = uuid::Uuid::parse_str(id) else {
+            return Err(format!(
+                "row id `{id}` in the seed file {shown} is not a UUID. Nothing was made or sent."
+            ));
+        };
+        if rows.iter().any(|(r, _)| *r == row_id) {
+            return Err(format!(
+                "row id `{id}` appears twice in the seed file {shown}. Nothing was made or sent."
+            ));
+        }
+        let Some(data) = row.get("data").and_then(|d| d.as_object()) else {
+            return Err(format!(
+                "row `{id}` in the seed file {shown} has `data` that is not a JSON object of columns. Nothing was made or sent."
+            ));
+        };
+        let data_json = serde_json::Value::Object(data.clone()).to_string();
+        if data_json.len() > am_store::ROW_MAX_BYTES || data.len() > am_store::ROW_MAX_COLUMNS {
+            return Err(format!(
+                "row `{id}` in the seed file {shown} is over a row's caps ({} bytes, {} columns). Nothing was made or sent.",
+                am_store::ROW_MAX_BYTES,
+                am_store::ROW_MAX_COLUMNS
+            ));
+        }
+        rows.push((row_id, data_json));
+    }
+    Ok(SeedFile {
+        table: table.to_string(),
+        rows,
+    })
+}
+
+/// Whether `path` (made or not) lies inside the folder `dir`, both taken
+/// as their real paths: the nearest existing ancestor of `path` is
+/// resolved and the rest joined back.
+fn lies_inside(path: &Path, dir: &Path) -> bool {
+    let Ok(dir) = dir.canonicalize() else {
+        return false;
+    };
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(_) => return true,
+        }
+    };
+    let mut rest = Vec::new();
+    let mut at = absolute.as_path();
+    loop {
+        if let Ok(real) = at.canonicalize() {
+            let mut real = real;
+            for part in rest.iter().rev() {
+                real.push(part);
+            }
+            return real.starts_with(&dir);
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                at = parent;
+            }
+            // No ancestor resolves (a `..` part, say): refused, never
+            // judged by the raw path (review round 2, fail closed).
+            _ => return true,
+        }
+    }
+}
+
+/// Story 4.21 (DR-275; AD-21's named Import call site): writes the seed
+/// file's test rows into the table of the scratch project at `root`, and
+/// returns how many. Refused in words, with nothing made, opened or
+/// written, when `root` or its runtime store (`places`' state db for the
+/// project) lies inside the repository or `template`, when the file is
+/// missing or bad, or when the project has no such table. Each row is an
+/// insert through the store's import row command under
+/// `Actor::Import { source: "golden-local test rows" }`, tainted at rest.
+pub fn seed_test_rows(
+    places: &Places,
+    identity: &dyn ProjectIdentity,
+    root: &Path,
+    template: &Path,
+    seed: &Path,
+) -> Result<usize, String> {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // Also the repository the template lies in, as found on disk (the
+    // nearest ancestor holding `.git`), whatever checkout built this binary.
+    let checkout = template.canonicalize().ok().and_then(|t| {
+        t.ancestors()
+            .find(|a| a.join(".git").exists())
+            .map(Path::to_path_buf)
+    });
+    let mut forbidden = vec![
+        (template, "the template"),
+        (repo.as_path(), "the repository"),
+    ];
+    if let Some(checkout) = &checkout {
+        forbidden.push((checkout.as_path(), "the repository"));
+    }
+    for (inside, what) in forbidden.iter().copied() {
+        if lies_inside(root, inside) {
+            return Err(format!(
+                "the project {} lies inside {what}; test rows are seeded only into a scratch copy outside the repository and the template. Nothing was written.",
+                root.display()
+            ));
+        }
+    }
+    let file = read_seed(seed)?;
+    let id = am_config::read_company(root)
+        .map_err(|e| format!("cannot read the project {}: {e}", root.display()))?
+        .project_id
+        .ok_or_else(|| {
+            format!(
+                "the project {} has no project_id, so it is no scratch copy golden-local made. Nothing was written.",
+                root.display()
+            )
+        })?;
+    let layout = places.base.project(&id);
+    let db = layout.state_db();
+    for (inside, what) in forbidden.iter().copied() {
+        if lies_inside(&db, inside) {
+            return Err(format!(
+                "the project's runtime store {} would lie inside {what}; test rows are seeded only into a scratch copy's own runtime store. Nothing was written.",
+                db.display()
+            ));
+        }
+    }
+    let loaded = am_config::load_in(root, am_config::LoadOptions::project(None))
+        .map_err(|e| format!("cannot read the project {}: {e}", root.display()))?;
+    let snapshot = loaded.snapshot.as_ref().ok_or_else(|| {
+        format!(
+            "the project {} does not load; `agentic validate --project {}` shows why. Nothing was written.",
+            root.display(),
+            root.display()
+        )
+    })?;
+    if !snapshot.tables().contains_key(&file.table) {
+        return Err(format!(
+            "the seed file {} names the table `{}`, which the scratch project does not declare. Nothing was written.",
+            seed.display(),
+            file.table
+        ));
+    }
+    let req = crate::runtime::OpenRequest {
+        root: root.to_path_buf(),
+        confirm_move: false,
+        take_over: false,
+    };
+    let opened = crate::runtime::open_project(places, identity, &req, &mut crate::run::NoQuestion)
+        .map_err(|e| format!("cannot open the scratch project {}: {e}", root.display()))?;
+    let writer = opened.store.writer();
+    let actor = am_domain::Actor::Import {
+        source: SEED_SOURCE.into(),
+    };
+    let mut written = 0;
+    for (row_id, data_json) in file.rows {
+        writer
+            .apply_row_import(
+                actor.clone(),
+                am_store::RowImport {
+                    table_id: file.table.clone(),
+                    row_id,
+                    data_json,
+                },
+            )
+            .map_err(|e| {
+                format!(
+                    "cannot seed row `{row_id}` into the scratch copy's table `{}` ({written} written): {e}",
+                    file.table
+                )
+            })?;
+        written += 1;
+    }
+    drop(opened);
+    Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    /// Story 4.21 (review round 2): a path none of whose ancestors resolves
+    /// (a `..` past a missing folder) is taken as inside, never judged by
+    /// its raw text, so seeding fails closed; an existing folder outside is
+    /// outside, and one inside is inside.
+    #[test]
+    fn a_path_that_does_not_resolve_is_taken_as_inside() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+
+        assert!(super::lies_inside(&dir.path().join("missing/.."), &repo));
+        assert!(!super::lies_inside(&elsewhere.join("new"), &repo));
+        assert!(super::lies_inside(&repo.join("a/b"), &repo));
+    }
 }

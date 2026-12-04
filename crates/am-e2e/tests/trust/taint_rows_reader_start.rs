@@ -428,3 +428,59 @@ async fn a_row_that_moves_again_fails_the_step_in_words() {
     assert!(!reason.contains(MOVED), "no row data: {reason}");
     assert_eq!(only_row(&p.db, TABLE).version, 3);
 }
+
+/// Story 4.21 (review): a plan of one step `read` on `model` that reads
+/// its declared table (no slot rows), dated by `clock`.
+fn declared_plan(model: Arc<FakeLlm>, clock: Arc<Racing>) -> am_engine::run::RunPlan {
+    am_engine::run::RunPlan {
+        clock,
+        ..plan(vec![writing(step("read", model))])
+    }
+}
+
+/// Story 4.21 (review), R7 for a declared table: the row moves between the
+/// read of the step's declared table and its start; the engine reads the
+/// table again and starts once, naming the current image (version 2).
+#[tokio::test]
+async fn a_declared_row_that_moves_before_the_start_is_read_again_once() {
+    let p = project();
+    let row = written(&p).await;
+    let mover = Mover::start(&p);
+    let clock = Racing::new(mover, &row.row_id, 1);
+    let model = texts(&["read it"]);
+
+    let outcome = run(&p, &declared_plan(model.clone(), clock.clone())).await;
+
+    assert_eq!(outcome.status, "succeeded", "{outcome:?}");
+    let j = journal(&p.db);
+    let attempts = j.attempts("read");
+    assert_eq!(attempts.len(), 1, "one attempt: {attempts:#?}");
+    let edges: Vec<String> = j
+        .inputs_of(&attempts[0].id)
+        .into_iter()
+        .filter(|i| i.kind == "row")
+        .map(|i| i.label)
+        .collect();
+    assert_eq!(edges, vec![format!("row:{TABLE}/{}@2", row.row_id)]);
+    assert_eq!(model.requests().len(), 1, "one model call");
+}
+
+/// Story 4.21 (review), R7 for a declared table, two moves: the step fails
+/// before it starts in words naming the table and the row, after two
+/// tries; no model call, no row data in the words.
+#[tokio::test]
+async fn a_declared_row_that_moves_again_fails_the_step_in_words() {
+    let p = project();
+    let row = written(&p).await;
+    let mover = Mover::start(&p);
+    let clock = Racing::new(mover, &row.row_id, 2);
+    let model = texts(&["never"]);
+
+    let outcome = run(&p, &declared_plan(model.clone(), clock.clone())).await;
+
+    failed_before_start(&p, &outcome, &model);
+    assert_eq!(clock.readings.load(Ordering::SeqCst), 2, "two tries");
+    let reason = outcome.reason.clone().unwrap_or_default();
+    assert!(reason.contains(TABLE), "names the table: {reason}");
+    assert!(reason.contains(&row.row_id), "names the row: {reason}");
+}

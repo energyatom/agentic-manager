@@ -4132,3 +4132,181 @@ fn the_delivered_version_reader_has_one_caller_the_hand_off_input_assembly() {
         );
     }
 }
+
+// Epic 4 story 21 (AD-21: the later Import write path has its one named
+// call site; matrix row 12): the store's import row command
+// `apply_row_import` stands in shipped code only in `crates/am-store/src/`
+// (its definition and its own `#[cfg(test)]` items) and in
+// `crates/am-app/src/golden_local.rs`, golden-local's seeding of its
+// scratch copy. Whole-file shipped text with whitespace around `.` and `::`
+// normalised and line breaks joined; an alias of `RowImport` (`use … as`,
+// `type`) fails anywhere in `crates/`, as the row command's types do. Tests,
+// comments and literals are not shipped code. Written before the rule.
+
+/// The allowed sites of the import rule, tests that call it, and a comment
+/// and a literal that name it.
+fn import_files() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "crates/am-store/src/lib.rs",
+            "impl Writer {\n    pub fn apply_row_import(&self, actor: Actor, import: RowImport) -> Result<(), StoreError> {\n        self.send(actor, Command::RowImport(import))\n    }\n}\n",
+        ),
+        (
+            "crates/am-store/src/rows.rs",
+            "pub struct RowImport {\n    pub table_id: String,\n}\n#[cfg(test)]\nmod tests {\n    fn t(w: &crate::Writer, a: Actor, x: RowImport) {\n        let _ = w.apply_row_import(a, x);\n    }\n}\n",
+        ),
+        (
+            "crates/am-app/src/golden_local.rs",
+            "fn seed(w: &am_store::Writer, a: Actor, x: am_store::RowImport) -> Result<(), String> {\n    w.apply_row_import(a, x).map_err(|e| e.to_string())\n}\n",
+        ),
+        (
+            "crates/am-store/tests/row_import.rs",
+            "fn t(w: &am_store::Writer, a: Actor, x: am_store::RowImport) {\n    let _ = w.apply_row_import(a, x);\n}\n",
+        ),
+        (
+            "crates/am-app/tests/golden_local.rs",
+            "fn t(w: &am_store::Writer, a: Actor, x: am_store::RowImport) {\n    let _ = w.apply_row_import(a, x);\n}\n",
+        ),
+        (
+            "crates/am-app/src/cli.rs",
+            "// golden-local seeds its scratch copy through apply_row_import.\nconst WHY: &str = \"apply_row_import( is golden_local.rs's alone\";\npub use crate::golden_local::{golden_local, seed_test_rows};\n",
+        ),
+        (
+            "crates/am-app/tests/golden_seed.rs",
+            "use am_app::cli::seed_test_rows;\nfn t() { let _ = seed_test_rows; }\n",
+        ),
+    ]
+}
+
+/// A tree holding [`import_files`], with each of `files` added or put in
+/// place of the file at the same path.
+fn import_tree(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut all = import_files();
+    for (file, _) in files {
+        all.retain(|(f, _)| f != file);
+    }
+    for (file, text) in all.iter().chain(files.iter()) {
+        common::write(tmp.path(), file, text);
+    }
+    tmp
+}
+
+/// Matrix row 12: the allowed sites, tests, comments and literals pass.
+/// Each planted form fails, naming the file, a line that holds the token,
+/// and the token: a call in the engine's driver, in am-server and in
+/// am-app's `run.rs`; a call split over lines and spaced around `.`; the
+/// method by path with spaces around `::`; an `as` alias and a `type` alias
+/// of `RowImport`; and (review round 2) another command naming
+/// golden-local's seeding function `seed_test_rows`, which stands only in
+/// `golden_local.rs` and its re-export in `cli.rs`.
+#[test]
+fn the_import_row_command_is_named_only_by_the_store_and_golden_local() {
+    let tmp = import_tree(&[]);
+    let out = deps_at(tmp.path());
+    assert!(
+        out.status.success(),
+        "the allowed sites, tests, comments and literals pass: {}",
+        stderr(&out)
+    );
+
+    let call = "fn seed(w: &am_store::Writer, a: Actor, x: am_store::RowImport) {\n    let _ = w.apply_row_import(a, x);\n}\n";
+    for (what, file, source, token) in [
+        (
+            "the engine's driver",
+            "crates/am-engine/src/run.rs",
+            call,
+            "apply_row_import",
+        ),
+        (
+            "am-server",
+            "crates/am-server/src/routes.rs",
+            call,
+            "apply_row_import",
+        ),
+        (
+            "am-app's run",
+            "crates/am-app/src/run.rs",
+            call,
+            "apply_row_import",
+        ),
+        (
+            "split over lines and spaced",
+            "crates/am-app/src/smoke.rs",
+            "fn seed(w: &Writer, a: Actor, x: RowImport) {\n    let _ = w\n        . apply_row_import (a, x);\n}\n",
+            "apply_row_import",
+        ),
+        (
+            "by path, spaces around ::",
+            "crates/am-engine/src/gate.rs",
+            "fn seed(w: &Writer, a: Actor, x: RowImport) {\n    let _ = Writer :: apply_row_import(&w, a, x);\n}\n",
+            "apply_row_import",
+        ),
+        (
+            "an `as` alias of RowImport",
+            "crates/am-app/src/runtime.rs",
+            "use am_store::RowImport as Seed;\nfn keep(_s: &Seed) {}\n",
+            "RowImport",
+        ),
+        (
+            "a `type` alias of RowImport",
+            "crates/am-engine/src/lib.rs",
+            "pub type Seed = am_store::RowImport;\n",
+            "RowImport",
+        ),
+        (
+            "another command calling the seeding function",
+            "crates/am-app/src/run.rs",
+            "fn seed(p: &Places, i: &dyn ProjectIdentity, r: &Path, t: &Path, f: &Path) {\n    let _ = crate::cli::seed_test_rows(p, i, r, t, f);\n}\n",
+            "seed_test_rows",
+        ),
+    ] {
+        let tmp = import_tree(&[(file, source)]);
+        let out = deps_at(tmp.path());
+        let err = stderr(&out);
+        assert!(!out.status.success(), "{what}: must fail: {err}");
+        let lines = lines_holding(source, &[token]);
+        assert!(
+            lines.iter().any(|n| err.contains(&format!("{file}:{n}"))),
+            "{what}: names {file} at a line holding `{token}` ({lines:?}): {err}"
+        );
+        assert!(err.contains(token), "{what}: names `{token}`: {err}");
+        for (allowed, _) in import_files() {
+            assert!(
+                !err.contains(&format!("{allowed}:")),
+                "{what}: an allowed site is not a finding ({allowed}): {err}"
+            );
+        }
+    }
+}
+
+/// Matrix row 12 on the shipped tree: am-store defines `apply_row_import`,
+/// golden-local's `golden_local.rs` calls it, and no other shipped file
+/// outside `crates/am-store/src/` names it.
+#[test]
+fn the_shipped_tree_names_the_import_command_only_in_the_store_and_golden_local() {
+    let sources = shipped_sources();
+    let naming: Vec<&String> = sources
+        .iter()
+        .filter(|(_, code)| code.contains("apply_row_import"))
+        .map(|(rel, _)| rel)
+        .collect();
+    assert!(
+        naming
+            .iter()
+            .any(|rel| rel.starts_with("crates/am-store/src/")),
+        "am-store defines apply_row_import: {naming:?}"
+    );
+    assert!(
+        naming
+            .iter()
+            .any(|rel| *rel == "crates/am-app/src/golden_local.rs"),
+        "golden_local.rs seeds through apply_row_import: {naming:?}"
+    );
+    for rel in &naming {
+        assert!(
+            rel.starts_with("crates/am-store/src/") || *rel == "crates/am-app/src/golden_local.rs",
+            "{rel} names apply_row_import"
+        );
+    }
+}

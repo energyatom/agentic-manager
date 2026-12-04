@@ -165,8 +165,9 @@ async fn a_call_repeated_within_one_branch_writes_once() {
 /// F26 (row 21): `first` writes one row; two branches each update it at
 /// version 1: exactly one lands (the row gains one version, two
 /// after-images in all); the other's call fails with the stale-version
-/// error as an untrusted tool result (`tool:table_write`) naming the row,
-/// which taints that branch alone.
+/// error as an untrusted tool result (`tool:table_write`) naming the row.
+/// Since story 4.21 each branch reads the shared row through its declared
+/// table at its start, so both branches are tainted.
 #[tokio::test]
 async fn two_branches_updating_one_row_at_one_version_one_lands_and_the_other_gets_a_stale_version_as_untrusted()
  {
@@ -209,7 +210,18 @@ async fn two_branches_updating_one_row_at_one_version_one_lands_and_the_other_ge
         match call.status.as_str() {
             "succeeded" => {
                 landed += 1;
-                assert_eq!(br.taint, Taint::Clean, "{seat}: the winner stays clean");
+                // Story 4.21 (superseded expectation): each branch reads the
+                // shared row through its declared table at its start, so
+                // the winner is tainted too (was: it stays clean).
+                assert_eq!(
+                    br.taint,
+                    Taint::Tainted,
+                    "{seat}: the winner read the shared row"
+                );
+                assert!(
+                    j.inputs_of(&br.id).iter().any(|i| i.kind == "row"),
+                    "{seat}: it read the row through its declared table"
+                );
             }
             "failed" => {
                 assert_eq!(br.taint, Taint::Tainted, "{seat}: the error taints it");

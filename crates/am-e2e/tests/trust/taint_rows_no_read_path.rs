@@ -21,11 +21,19 @@
 //!
 //! None of them fills `row_inputs`, so no later request holds a canary in
 //! any system, instruction, trusted, untrusted, tool-result or
-//! engine-result part (nor anywhere in its debug form): none at all in B's
-//! or C's requests, and in A's later turns only in A's own replayed
+//! engine-result part (nor anywhere in its debug form): none at all in C's
+//! requests, and in A's later turns only in A's own replayed
 //! `Part::ToolCall` arguments (the model's own words). Every engine result
-//! holds only the row id, the version and its word. B's and C's journaled
-//! inputs are only the kinds of stories 3.3 and 3.4; none names a row.
+//! holds only the row id, the version and its word. C's journaled inputs
+//! are only the kinds of stories 3.3 and 3.4; none names a row.
+//!
+//! Story 4.21 (AD-36, *Declared-table rows*; superseded expectations): a
+//! step reads its declared table's rows at its start, the second read path,
+//! fenced and tainting like the slot. B declares `entries`, so B reads A's
+//! two rows there: each canary reaches B only inside its own row's fence
+//! (`row:entries/<id>@1`), B journals one `row` edge per row and is
+//! tainted. A started on an empty table and C declares none, so neither
+//! reads a row.
 //!
 //! Then a later step that names both rows in its slot gets each canary only
 //! inside its own row's fence, is tainted, and journals one `row` edge per
@@ -265,10 +273,26 @@ async fn no_row_content_reaches_a_later_model_request() {
             "{who}: A's own calls are replayed to A (the control)"
         );
 
+        // Story 4.21 (superseded: was no canary anywhere in B's requests):
+        // B reads its declared table at its start, so each canary reaches B
+        // only inside its own row's fence, never trusted, never system.
         let b = ran.b.requests();
         assert_eq!(b.len(), 2, "{who}: B's two turns");
         for (n, request) in b.iter().enumerate() {
-            assert_no_canary(&format!("{who}: B's request {n}"), request);
+            for canary in CANARIES {
+                let holders = carriers(request, canary);
+                assert_eq!(holders.len(), 1, "{who}: B's request {n}: `{canary}`");
+                assert!(
+                    matches!(&holders[0], Part::Untrusted(d) if d.label().starts_with(&format!("row:{TABLE}/")) && d.label().ends_with("@1")),
+                    "{who}: B's request {n}: `{canary}` only in its row's fence: {:?}",
+                    holders[0]
+                );
+            }
+            for instruction in &request.system {
+                for canary in CANARIES {
+                    assert!(!instruction.text().contains(canary), "{who}: B system");
+                }
+            }
             assert_engine_values_only(&format!("{who}: B's request {n}"), request, &rows);
         }
         assert_eq!(
@@ -286,11 +310,12 @@ async fn no_row_content_reaches_a_later_model_request() {
 
 /// Row 43 (owner condition a, at run time; since 3.6c, for steps that fill
 /// no `row_inputs`): no such step's journaled input names a row. Every
-/// input of every attempt of B and C is one of the kinds of stories 3.3
-/// and 3.4, from a step run of this run or a plan input, names no
-/// after-image (`from_row`), and none is labelled with a row's or a
-/// table's id. B, which read only a clean producer's output and its own
-/// engine result, stays clean.
+/// input of C is one of the kinds of stories 3.3 and 3.4, from a step run
+/// of this run or a plan input, names no after-image (`from_row`), and none
+/// is labelled with a row's or a table's id. Story 4.21 (superseded: B's
+/// inputs named no row, and B stayed clean after a clean producer): B
+/// declares `entries`, so besides those kinds it journals exactly one `row`
+/// edge per row of the table, naming its after-image, and is tainted.
 #[tokio::test]
 async fn no_step_input_names_a_row() {
     for tainted_writer in [false, true] {
@@ -307,7 +332,29 @@ async fn no_step_input_names_a_row() {
 
         for key in ["revise", "close"] {
             let attempt = j.attempt(key, 1);
-            for input in j.inputs_of(&attempt.id) {
+            let (row_edges, others): (Vec<_>, Vec<_>) = j
+                .inputs_of(&attempt.id)
+                .into_iter()
+                .partition(|i| i.kind == "row");
+            if key == "revise" {
+                let mut labels: Vec<String> = row_edges.iter().map(|i| i.label.clone()).collect();
+                labels.sort();
+                let mut expected: Vec<String> = rows
+                    .iter()
+                    .map(|r| format!("row:{TABLE}/{}@1", r.row_id))
+                    .collect();
+                expected.sort();
+                assert_eq!(labels, expected, "{who}: {key}: one edge per row");
+                assert!(
+                    row_edges.iter().all(|i| i.from_row.is_some()
+                        && i.from_step_run.is_none()
+                        && i.from_item.is_none()),
+                    "{who}: {key}: {row_edges:#?}"
+                );
+            } else {
+                assert!(row_edges.is_empty(), "{who}: {key}: {row_edges:#?}");
+            }
+            for input in others {
                 assert!(
                     INPUT_KINDS.contains(&input.kind.as_str()),
                     "{who}: {key}: {input:?}"
@@ -325,15 +372,10 @@ async fn no_step_input_names_a_row() {
                 }
             }
         }
+        // Story 4.21 (superseded: was `Clean` after a clean producer): B
+        // reads its declared table's rows, so it is tainted either way.
         let revise = j.attempt("revise", 1);
-        let expected = if tainted_writer {
-            // A tainted producer's output reaches B fenced (AD-10): B is
-            // tainted by A's words, never by a row.
-            Taint::Tainted
-        } else {
-            Taint::Clean
-        };
-        assert_eq!(revise.taint, expected, "{who}: {revise:?}");
+        assert_eq!(revise.taint, Taint::Tainted, "{who}: {revise:?}");
     }
 }
 
@@ -344,8 +386,8 @@ async fn no_step_input_names_a_row() {
 /// labelled `row:entries/<id>@<version>`; no system, instruction, trusted,
 /// tool-result or engine-result part holds one. `read` is tainted, with one
 /// `row` edge per row, in the order named, naming the row's current
-/// after-image and carrying at least its taint; A's, B's and C's inputs
-/// still name no row.
+/// after-image and carrying at least its taint; A's and C's inputs still
+/// name no row, and B's name only its declared table's rows (story 4.21).
 #[tokio::test]
 async fn the_slot_is_the_one_read_path_and_it_fences_and_taints() {
     for tainted_writer in [false, true] {
@@ -423,6 +465,15 @@ async fn the_slot_is_the_one_read_path_and_it_fences_and_taints() {
         for key in ["collect", "revise", "close"] {
             let attempt = j.attempt(key, 1);
             for input in j.inputs_of(&attempt.id) {
+                if key == "revise" && input.kind == "row" {
+                    // Story 4.21: B's declared table, read at its start.
+                    assert!(
+                        input.label.starts_with(&format!("row:{TABLE}/"))
+                            && input.from_row.is_some(),
+                        "{who}: {key}: {input:?}"
+                    );
+                    continue;
+                }
                 assert!(
                     input.kind != "row" && input.from_row.is_none(),
                     "{who}: {key}: {input:?}"

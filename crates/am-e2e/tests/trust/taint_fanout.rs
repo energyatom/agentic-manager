@@ -97,7 +97,8 @@ async fn a_tainted_branch_output_is_fenced_and_taints_the_fan_in_while_clean_bra
 /// T2 (AD-10, AD-21): a tainted branch writes its step's declared table
 /// (the row and its after-image carry taint 1) and its write to another
 /// table is refused and audited with the taint; a clean branch's row stays
-/// clean; no row lands in the other table.
+/// clean unless that branch read the tainted row through its declared table
+/// (story 4.21); no row lands in the other table.
 #[tokio::test]
 async fn a_tainted_branch_writes_only_the_declared_table_and_its_rows_are_tainted_at_rest() {
     let p = project();
@@ -126,6 +127,19 @@ async fn a_tainted_branch_writes_only_the_declared_table_and_its_rows_are_tainte
     let j = journal(&p.db);
     let tainted = branch_row(&j, FOUR[0]);
     assert_eq!(tainted.taint, Taint::Tainted);
+    // Story 4.21 (superseded expectation): a branch reads its declared
+    // table's rows at its start, so the other branch is clean only when it
+    // started before any row was written (it journals no `row` edge);
+    // otherwise it read the tainted branch's row, is tainted, and its own
+    // row carries that taint (AD-10: taint never launders).
+    let other = branch_row(&j, FOUR[1]);
+    let read_rows = j.inputs_of(&other.id).iter().any(|i| i.kind == "row");
+    let expected = if read_rows {
+        Taint::Tainted
+    } else {
+        Taint::Clean
+    };
+    assert_eq!(other.taint, expected, "{other:?}");
     for row in &rows {
         let data = data_of(&row.data);
         let history = history_of(&p.db, TABLE, &row.row_id);
@@ -134,14 +148,13 @@ async fn a_tainted_branch_writes_only_the_declared_table_and_its_rows_are_tainte
             assert!(history.iter().all(|h| h.taint == Taint::Tainted));
             assert_eq!(history[0].step_run_id.as_deref(), Some(tainted.id.as_str()));
         } else {
-            assert_eq!(row.taint, Taint::Clean, "the clean branch's row");
+            assert_eq!(row.taint, expected, "the other branch's row");
         }
     }
     assert!(rows_of(&p.db, OTHER_TABLE).is_empty(), "nothing escapes");
     let refusals = j.entries("toolgate.refused");
     assert_eq!(refusals.len(), 1, "{refusals:#?}");
     assert!(refusals[0].to_string().contains(FOUR[0]), "{}", refusals[0]);
-    assert_eq!(branch_row(&j, FOUR[1]).taint, Taint::Clean);
 }
 
 /// T3 (owner Q3): under `continue` at a quorum of 1, `seat-two` fails with

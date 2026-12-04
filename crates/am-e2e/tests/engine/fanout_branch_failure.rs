@@ -303,6 +303,66 @@ async fn continue_runs_the_fan_in_with_the_finished_branches_and_names_the_missi
     assert_eq!(branch_attempts(&j, SEATS[1]).len(), 1);
 }
 
+/// Story 4.21 (review round 2; AD-36 *Declared-table rows*, AD-10): a
+/// fan-in that declares its own team's table and is started by Continue
+/// (`running` with no start yet) is a fresh attempt, not a resumed one: it
+/// lists and reads the table's current rows at its start, fenced, and is
+/// tainted, never starting silently without them.
+#[tokio::test(start_paused = true)]
+async fn a_fan_in_started_by_continue_reads_its_declared_tables_rows() {
+    let p = project();
+    let filler = am_engine::run::StepPlan {
+        limits: am_engine::run::Limits {
+            iterations: 3,
+            tool_calls: 3,
+            ..am_engine::run::Limits::default()
+        },
+        ..writing(step(
+            "fill",
+            Arc::new(FakeLlm::new(vec![
+                ScriptedTurn::text("recording").tool_call(
+                    "table_write",
+                    &insert(serde_json::json!({ "ref": "seeded" })).to_string(),
+                ),
+                ScriptedTurn::text("recorded"),
+            ])),
+        ))
+    };
+    let filled = run(&p, &plan(vec![filler])).await;
+    assert_eq!(filled.status, "succeeded", "{filled:?}");
+    let seeded = only_row(&p.db, TABLE);
+
+    let two = fails();
+    let (mut plan, _) = asking(two, answers(GATHERED));
+    let gather = plan
+        .steps
+        .iter_mut()
+        .find(|s| s.key == FAN_IN)
+        .expect("the fan-in step");
+    *gather = writing(gather.clone());
+    let waiting = run(&p, &plan).await;
+    let item = waiting.item.clone().unwrap();
+
+    answer(&p.store, &item, QuestionChoice::ContinueWithFinished);
+    let outcome = go_on(&p, &waiting.run_id, &plan).await.unwrap();
+
+    assert_eq!(outcome.status, "succeeded", "{outcome:?}");
+    let j = journal(&p.db);
+    let g = gather_row(&j);
+    let rows: Vec<String> = j
+        .inputs_of(&g.id)
+        .into_iter()
+        .filter(|i| i.kind == "row")
+        .map(|i| i.label)
+        .collect();
+    assert_eq!(
+        rows,
+        vec![format!("row:{TABLE}/{}@{}", seeded.row_id, seeded.version)],
+        "the fan-in reads its table's row at its start"
+    );
+    assert_eq!(g.taint, am_domain::Taint::Tainted);
+}
+
 /// F11 (row 13): Fail: the fan-in and the run end `failed`; no branch and
 /// no fan-in model call follows the answer.
 #[tokio::test(start_paused = true)]

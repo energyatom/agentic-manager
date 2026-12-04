@@ -30,9 +30,154 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use am_domain::UntrustedData;
-use am_domain::rows::RowInput;
+use am_domain::rows::{DeclaredTable, RowInput};
+use am_domain::{UntrustedContent, UntrustedData};
 use am_store::{Reader, StepInput, StoreError};
+
+/// The most row text an attempt reads (story 4.21; owner, 2026-12-04):
+/// 1 MiB, the stored `data` bytes over every row the attempt reads. Over
+/// it the step fails before it starts, in words naming the limit and the
+/// table; no row is ever cut. There is no row-count cap.
+pub const ROW_TEXT_MAX_BYTES: usize = 1 << 20;
+
+/// The bound in the words a refusal shows.
+const BOUND_WORDS: &str = "1 MiB (1,048,576 bytes)";
+
+/// Story 4.21 (AD-36, *Declared-table rows*): the rows of the step's
+/// declared `table` it reads at this attempt's start, after the rows
+/// `named` by its plan (a row named there is not read twice).
+///
+/// - A fresh attempt (`journaled` is `None`) lists the table's current
+///   rows, in creation order, as ids and byte sizes only; before any row's
+///   content is loaded, the bytes of the listed rows it will read (those
+///   not in `named`) are summed, and over [`ROW_TEXT_MAX_BYTES`] the answer
+///   is `Ok(Err)` in words naming the limit and the table, holding no row
+///   data. `named` (the slot's rows, a hand-off's delivered rows) only
+///   excludes duplicates; [`within_bound`] checks the total after reading.
+/// - A resumed attempt reads exactly the rows it journaled (story 3.9, R5):
+///   the rows of its `row` edges labelled `row:<table>/…`, in journal
+///   order, never a fresh listing.
+///
+/// The caller decides whether the table is within the seat's team grant.
+pub fn declared_rows(
+    reader: &Reader,
+    table: &DeclaredTable,
+    named: &[RowInput],
+    journaled: Option<&[StepInput]>,
+) -> Result<Result<Vec<RowInput>, String>, StoreError> {
+    let is_named = |id: &uuid::Uuid| {
+        named
+            .iter()
+            .any(|n| n.table_id == table.id && n.row_id == *id)
+    };
+    let mut rows = Vec::new();
+    if let Some(inputs) = journaled {
+        let prefix = format!("row:{}/", table.id);
+        for input in inputs.iter().filter(|i| i.kind == "row") {
+            let Some(rest) = input.label.strip_prefix(&prefix) else {
+                continue;
+            };
+            let id = rest.split('@').next().unwrap_or_default();
+            let Ok(row_id) = uuid::Uuid::parse_str(id) else {
+                return Ok(Err(format!(
+                    "it read a row of table `{}` at its start, and the journal's edge `{}` names no row id",
+                    table.id, input.label
+                )));
+            };
+            if !is_named(&row_id) && !rows.iter().any(|r: &RowInput| r.row_id == row_id) {
+                rows.push(RowInput {
+                    table_id: table.id.clone(),
+                    row_id,
+                });
+            }
+        }
+        return Ok(Ok(rows));
+    }
+    let mut bytes: i64 = 0;
+    let listed = reader.table_row_refs(&table.id)?;
+    for r in &listed {
+        let Ok(row_id) = uuid::Uuid::parse_str(&r.row_id) else {
+            return Ok(Err(format!(
+                "table `{}` holds a row whose id `{}` is not a row id",
+                table.id, r.row_id
+            )));
+        };
+        if is_named(&row_id) {
+            continue;
+        }
+        bytes += r.bytes;
+        rows.push(RowInput {
+            table_id: table.id.clone(),
+            row_id,
+        });
+    }
+    if usize::try_from(bytes).map_or(true, |b| b > ROW_TEXT_MAX_BYTES) {
+        return Ok(Err(over_bound(&table.id, bytes)));
+    }
+    Ok(Ok(rows))
+}
+
+/// Story 4.21: the rows `inputs` already read (`row` edges, such as a
+/// hand-off's delivered rows), by table and row id, so the declared table's
+/// read does not read one twice. Ids only, from the edges' labels.
+pub fn rows_already_read(inputs: &[StepInput]) -> Vec<RowInput> {
+    inputs
+        .iter()
+        .filter(|i| i.kind == "row")
+        .filter_map(|i| {
+            let named = i.label.strip_prefix("row:")?;
+            let (at, _) = named.rsplit_once('@')?;
+            let (table, id) = at.rsplit_once('/')?;
+            let row_id = uuid::Uuid::parse_str(id).ok()?;
+            Some(RowInput {
+                table_id: table.to_string(),
+                row_id,
+            })
+        })
+        .collect()
+}
+
+/// Story 4.21: `Err(words)` when the text of `reads` passes
+/// [`ROW_TEXT_MAX_BYTES`] in all (it covers rows named by the plan in any
+/// table, after they are read); the words name the limit and the tables
+/// read, never any row's data.
+pub fn within_bound(reads: &[RowRead]) -> Result<(), String> {
+    let mut bytes: usize = 0;
+    let mut tables: Vec<&str> = Vec::new();
+    for read in reads {
+        if let UntrustedContent::Text(text) = read.part.content() {
+            bytes = bytes.saturating_add(text.len());
+        }
+        let table = read
+            .part
+            .label()
+            .strip_prefix("row:")
+            .and_then(|rest| rest.split('/').next())
+            .unwrap_or_default();
+        if !tables.contains(&table) {
+            tables.push(table);
+        }
+    }
+    if bytes <= ROW_TEXT_MAX_BYTES {
+        return Ok(());
+    }
+    let named = tables
+        .iter()
+        .map(|t| format!("`{t}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "it reads {bytes} bytes of row text from table {named}, over the limit of {BOUND_WORDS} of row text an attempt reads; no row is cut, so the step does not start (read fewer rows, or move rows out of the table)"
+    ))
+}
+
+/// The words of a declared table's rows past the bound: the limit and the
+/// table, with the listed size only.
+fn over_bound(table: &str, bytes: i64) -> String {
+    format!(
+        "it reads {bytes} bytes of row text from table `{table}`, over the limit of {BOUND_WORDS} of row text an attempt reads; no row is cut, so the step does not start (read fewer rows, or move rows out of the table)"
+    )
+}
 
 /// One row read: the edge to journal with the attempt's start, and the
 /// fenced part that carries the row's data.
@@ -292,16 +437,21 @@ mod tests {
         /// Writes `row` of `entries` at version 1, its data text exactly
         /// `data`, by hand: its after-image first, then the row.
         fn put(&self, row: &str, data: &str, taint: i64) {
+            self.put_in(TABLE, row, data, taint);
+        }
+
+        /// As [`Rig::put`], into `table`.
+        fn put_in(&self, table: &str, row: &str, data: &str, taint: i64) {
             let at = "2026-11-25T10:00:00.000Z";
             let c = Connection::open(&self.db).unwrap();
             c.execute(
                 "INSERT INTO row_history (table_id, row_id, version, data, taint, actor, op, created_at) VALUES (?1, ?2, 1, ?3, ?4, ?5, 'insert', ?6)",
-                params![TABLE, row, data, taint, PERSON, at],
+                params![table, row, data, taint, PERSON, at],
             )
             .unwrap();
             c.execute(
                 "INSERT INTO table_rows (table_id, row_id, data, version, taint, created_at, updated_at) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?5)",
-                params![TABLE, row, data, taint, at],
+                params![table, row, data, taint, at],
             )
             .unwrap();
         }
@@ -344,6 +494,94 @@ mod tests {
             }
             out
         }
+    }
+
+    /// Story 4.21 (review): a resumed attempt's declared-table rows are
+    /// exactly the rows of its journaled `row` edges of that table, in
+    /// journal order, never a row added since nor a row of another table,
+    /// and never a row already named; a fresh attempt lists the table now.
+    #[test]
+    fn a_resumed_attempt_reads_its_journaled_declared_rows_only() {
+        let r = rig();
+        let later = Uuid::now_v7().to_string();
+        r.put(&later, &json!({ "ref": "later" }).to_string(), 0);
+        let table = am_domain::rows::DeclaredTable {
+            id: TABLE.into(),
+            team: "core".into(),
+            columns: vec![],
+        };
+        let edge = |t: &str, row: &str| StepInput {
+            kind: "row".into(),
+            from_step_run: None,
+            from_item: None,
+            from_row: Some(1),
+            label: format!("row:{t}/{row}@1"),
+            taint: Taint::Tainted,
+        };
+        let journaled = vec![
+            edge(TABLE, &r.fine),
+            edge(OTHER_TABLE, &Uuid::now_v7().to_string()),
+            edge(TABLE, &r.dirty),
+        ];
+        let named = vec![input(TABLE, &r.dirty)];
+        let reader = r.store.reader().unwrap();
+
+        let resumed = super::declared_rows(&reader, &table, &named, Some(&journaled))
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed, vec![input(TABLE, &r.fine)]);
+
+        let fresh = super::declared_rows(&reader, &table, &named, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh, vec![input(TABLE, &r.fine), input(TABLE, &later)]);
+    }
+
+    /// Story 4.21 (review round 1): before any row is loaded, only the
+    /// declared-table rows the attempt will read count towards the 1 MiB
+    /// bound; rows it reads otherwise (named by the plan, a hand-off's
+    /// delivered rows) only exclude duplicates and are counted after the
+    /// read. Past the bound, the words name the limit and the table, never
+    /// a row's data.
+    #[test]
+    fn only_the_declared_rows_it_reads_count_before_the_read() {
+        let r = rig();
+        let half = "x".repeat(super::ROW_TEXT_MAX_BYTES / 2 + 1);
+        let other = Uuid::now_v7().to_string();
+        r.put_in(OTHER_TABLE, &other, &json!({ "t": half }).to_string(), 0);
+        let big = Uuid::now_v7().to_string();
+        r.put(&big, &json!({ "t": half }).to_string(), 0);
+        let table = am_domain::rows::DeclaredTable {
+            id: TABLE.into(),
+            team: "core".into(),
+            columns: vec![],
+        };
+        let reader = r.store.reader().unwrap();
+
+        let named = vec![input(OTHER_TABLE, &other)];
+        let got = super::declared_rows(&reader, &table, &named, None)
+            .unwrap()
+            .expect("the named row of another table is not counted here");
+        assert_eq!(
+            got,
+            vec![
+                input(TABLE, &r.dirty),
+                input(TABLE, &r.fine),
+                input(TABLE, &big)
+            ]
+        );
+
+        r.put(
+            &Uuid::now_v7().to_string(),
+            &json!({ "t": half }).to_string(),
+            0,
+        );
+        let words = super::declared_rows(&reader, &table, &[], None)
+            .unwrap()
+            .expect_err("the declared rows alone pass the bound");
+        assert!(words.contains("1,048,576 bytes"), "{words}");
+        assert!(words.contains("`entries`"), "{words}");
+        assert!(!words.contains("xxxx"), "no row data");
     }
 
     fn input(table: &str, row: &str) -> RowInput {

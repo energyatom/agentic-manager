@@ -278,6 +278,11 @@ path = "tests/trust/taint_rows_reader_fence.rs"
 name = "taint_rows_reader_start"
 path = "tests/trust/taint_rows_reader_start.rs"
 
+# Story 4.21: a step reads its declared table's rows (AD-10, AD-36, AD-43).
+[[test]]
+name = "taint_rows_declared_read"
+path = "tests/trust/taint_rows_declared_read.rs"
+
 [[test]]
 name = "taint_documents_untrusted_markdown"
 path = "tests/trust/taint_documents_untrusted_markdown.rs"
@@ -368,6 +373,12 @@ path = "tests/trust/capabilities_write_documents.rs"
 [[test]]
 name = "context_overflow"
 path = "tests/engine/context_overflow.rs"
+
+# Story 4.21: declared-table rows within 1 MiB but past the window pause
+# with story 3.10's Question; nothing is cut.
+[[test]]
+name = "declared_rows_window"
+path = "tests/engine/declared_rows_window.rs"
 
 [[test]]
 name = "resume_question_answer"

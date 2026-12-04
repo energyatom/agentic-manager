@@ -65,6 +65,14 @@
 //! fenced, never trusted. [`Reader::row_snapshot`] is the row's current
 //! after-image, the one content reader the engine names.
 //!
+//! Epic 4 story 21, "A step reads its declared table's rows" (AD-10,
+//! AD-21's Import write path, AD-36): [`Writer::apply_row_import`] (not a
+//! [`WriteCommand`]) inserts one row under an `Actor::Import`, tainted at
+//! rest, with an after-image holding no run provenance; only `agentic
+//! golden-local`'s test-row seeding calls it outside this crate (`cargo
+//! xtask check-deps`). [`Reader::table_row_refs`] lists a table's current
+//! rows as ids and byte sizes, never their data.
+//!
 //! Epic 3 story 21, "Document versions and Draft items" (AD-10, AD-28,
 //! AD-29, AD-35, AD-43; migration 0012): an attempt journals the document
 //! it versions when it starts; its success
@@ -142,7 +150,8 @@ pub use prompt::{CallPurpose, NewPromptPart, PromptKind, PromptPartRow, PromptSl
 pub use resume::{JOURNAL_ENTRY_LIMIT, ResumeRow, TurnReply, TurnReplyRow, UntrustedText};
 pub use review::{NewReview, OverdueReview, ReviewOutcome, VerdictRow};
 pub use rows::{
-    ROW_MAX_BYTES, ROW_MAX_COLUMNS, RowHistoryRecord, RowReceipt, RowRecord, RowSnapshot,
+    ROW_MAX_BYTES, ROW_MAX_COLUMNS, RowHistoryRecord, RowImport, RowReceipt, RowRecord, RowRef,
+    RowSnapshot,
 };
 pub use stop::{StopBy, StopCall};
 pub use stop_request::{StopRequest, take_stop_request, write_stop_request};
@@ -1351,6 +1360,9 @@ pub(crate) enum Command {
     /// A seat's row write, which only [`Writer::apply_row_write`] sends
     /// (story 3.6: no `WriteCommand` writes a row).
     Row(RowWrite),
+    /// An import of one row (story 4.21), which only
+    /// [`Writer::apply_row_import`] sends.
+    RowImport(rows::RowImport),
     /// A seat's document write, which only [`Writer::apply_document_write`]
     /// sends (story 3.20).
     Document(DocumentWrite),
@@ -1567,6 +1579,15 @@ impl Writer {
         self.send(actor, Command::Row(write))
     }
 
+    /// The import row command (story 4.21; AD-21's Import write path,
+    /// AD-10, AD-25): inserts one row under an `Actor::Import` only, tainted
+    /// at rest, with its after-image (version 1, no run provenance) and a
+    /// `row.written` entry holding no data. A refusal's words hold no row
+    /// data, and nothing is written. See `rows`.
+    pub fn apply_row_import(&self, actor: Actor, import: RowImport) -> Result<(), StoreError> {
+        self.send(actor, Command::RowImport(import))
+    }
+
     /// The one document command (story 3.20; AD-8, AD-10, AD-24, AD-25,
     /// AD-29), not a [`WriteCommand`]. `actor` must be the attempt's own
     /// `Actor::Seat`, the attempt `running`, the call at (`step_run_id`,
@@ -1661,6 +1682,9 @@ impl Store {
                         Command::Write(cmd) => apply(&mut conn, &actor, cmd),
                         Command::Resolve(resolve) => apply_resolve(&mut conn, &actor, resolve),
                         Command::Row(write) => rows::apply_row_write(&mut conn, &actor, write),
+                        Command::RowImport(import) => {
+                            rows::apply_row_import(&mut conn, &actor, import)
+                        }
                         Command::Document(write) => {
                             documents::apply_document_write(&mut conn, &actor, write)
                         }

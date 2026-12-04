@@ -333,6 +333,12 @@ fn the_command_and_the_recipes_exist() {
         local.contains("golden-local") && local.contains(&folder) && local.contains(flow),
         "`just golden-local` runs the command on the sample's flow: {local}"
     );
+    // Story 4.21 (DR-275): it seeds the scratch copy's table with the
+    // labelled test rows of the fixture, named here, never in `crates/`.
+    assert!(
+        local.contains("--seed-rows fixtures/golden-local/rows.json"),
+        "`just golden-local` passes the seed rows: {local}"
+    );
     let coverage = recipe(&just, "coverage").join("\n");
     assert!(coverage.contains("llvm-cov"), "{coverage}");
     let check = just.lines().find(|l| l.starts_with("check:")).unwrap();
@@ -441,6 +447,12 @@ fn the_checklist_names_the_command_and_its_variables() {
     assert!(
         !text.contains("is not in the `justfile` yet"),
         "the recipe exists now"
+    );
+    // Story 4.21: the checklist says the scratch copy's table holds seeded
+    // test rows (tainted, Import) and the sample never does.
+    assert!(
+        text.contains("test rows"),
+        "the checklist names the seeded test rows"
     );
 }
 
