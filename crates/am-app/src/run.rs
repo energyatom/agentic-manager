@@ -948,7 +948,8 @@ pub(crate) async fn plan_of(
     };
     // Story 3.10 (AD-31): the reserved local links' windows, read before
     // each try, with the pinned snapshot's declared windows.
-    let windows = providers.windows(snapshot.capabilities());
+    // Story 4.20: with this Mac's `local_windows`, read with the pinned file.
+    let windows = providers.windows(snapshot.capabilities(), &accounts.loaded.accounts);
     Ok(Planned {
         plan: RunPlan {
             windows,

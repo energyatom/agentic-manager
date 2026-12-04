@@ -599,6 +599,7 @@ async fn no_network_or_keychain_is_wired_on_the_runs_path() {
         }],
         tools: vec![],
         max_output_tokens: 16,
+        context_window: None,
     };
     let sent = provider
         .stream(

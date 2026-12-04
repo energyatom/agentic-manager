@@ -39,6 +39,7 @@ fn request(model: &str) -> ChatRequest {
         }],
         tools: Vec::new(),
         max_output_tokens: 64,
+        context_window: None,
     }
 }
 
@@ -84,7 +85,10 @@ async fn the_reserved_local_accounts_name_themselves_as_the_caller() {
             "http://127.0.0.1:1234/v1/chat/completions",
         ),
         (
-            OpenAiCompatProvider::ollama,
+            // Story 4.20: runs reach `local-ollama` through its native
+            // adapter (tests/ollama_native.rs); the compatible adapter at
+            // Ollama's `/v1` endpoint still names the Account it is given.
+            |e| OpenAiCompatProvider::new(e, "local-ollama", "http://127.0.0.1:11434/v1"),
             "local-ollama",
             "http://127.0.0.1:11434/v1/chat/completions",
         ),

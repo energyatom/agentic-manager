@@ -43,6 +43,7 @@ fn request() -> ChatRequest {
         }],
         tools: Vec::new(),
         max_output_tokens: 64,
+        context_window: None,
     }
 }
 
@@ -346,7 +347,11 @@ async fn anthropic_thinking_is_read_apart() {
 #[tokio::test]
 async fn a_thinking_models_usage_counts_its_thinking_as_output() {
     let ollama = |egress: Arc<FakeEgress>| -> Box<dyn LlmProvider> {
-        Box::new(OpenAiCompatProvider::ollama(egress))
+        Box::new(OpenAiCompatProvider::new(
+            egress,
+            "local-ollama",
+            "http://127.0.0.1:11434/v1",
+        ))
     };
     let (out, _) = replayed("/chat/completions", "ollama/chat_thinking.sse", ollama).await;
     assert!(out.reasoning_chars > 0);

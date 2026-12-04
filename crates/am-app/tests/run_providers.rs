@@ -53,15 +53,17 @@ use sha2::{Digest, Sha256};
 #[path = "../../am-e2e/tests/trust/support/egress.rs"]
 mod net_rig;
 
-const OLLAMA_CHAT: &str = "http://127.0.0.1:11434/v1/chat/completions";
+/// Story 4.20 (AD-31): `local-ollama` runs through Ollama's native chat API.
+const OLLAMA_CHAT: &str = "http://127.0.0.1:11434/api/chat";
 const LMSTUDIO_CHAT: &str = "http://127.0.0.1:1234/v1/chat/completions";
 const KEYLESS: &str = "llama";
 const KEYLESS_URL: &str = "http://127.0.0.1:8080/v1";
 const KEYLESS_CHAT: &str = "http://127.0.0.1:8080/v1/chat/completions";
 const MOVED_URL: &str = "http://127.0.0.1:8081/v1";
 const MOVED_CHAT: &str = "http://127.0.0.1:8081/v1/chat/completions";
-/// The answer of `ollama/chat_thinking.sse` (the owner's capture).
-const ANSWER: &str = "one\ntwo\nthree";
+/// The answer of `ollama/chat_native_plain.ndjson` (the manager's live
+/// capture, story 4.20).
+const ANSWER: &str = "OK";
 /// Keys typed at the keyed adds (canaries; FakeSecretStore only).
 const ANTHROPIC_CANARY: &str = "sk-ant-run-providers-canary-41c7";
 const OPENAI_CANARY: &str = "sk-run-providers-openai-canary-55aa";
@@ -463,10 +465,16 @@ fn maker_on(client: Arc<dyn EgressClient>, handed: &Arc<Handed>) -> RunEgress {
     )
 }
 
-/// A FakeEgress that replays the owner's Ollama capture for `url`.
+/// A FakeEgress that replays the owner's Ollama capture for `url`: the
+/// native NDJSON for Ollama's own chat API (story 4.20), the compatible SSE
+/// for any other endpoint.
 fn replaying(url: &str) -> Arc<FakeEgress> {
     let fake = FakeEgress::new();
-    fake.replay(url, "ollama/chat_thinking.sse");
+    if url == OLLAMA_CHAT {
+        fake.replay(url, "ollama/chat_native_plain.ndjson");
+    } else {
+        fake.replay(url, "ollama/chat_thinking.sse");
+    }
     fake
 }
 
@@ -531,6 +539,22 @@ async fn a_reserved_local_account_runs_through_am_net() {
     let steps = reader.steps(&run_id).unwrap();
     assert_eq!(steps.len(), 1);
     assert_eq!(steps[0].status, "succeeded");
+    // Story 4.20 (AD-31, DR-244): `num_ctx` is the window the call row
+    // journals: the model is loaded at 32,768 and checked at 32,768.
+    let calls = reader.calls_for_step(&steps[0].id).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].context_window, Some(32768));
+    // Review round 1: the native reply's counts settle the call and
+    // its ledger entry, as a compatible reply's do.
+    assert!(calls[0].settled);
+    assert_eq!(
+        (calls[0].input_tokens, calls[0].output_tokens),
+        (Some(13), Some(105))
+    );
+    let ledger = reader.ledger_for_run(&run_id).unwrap();
+    assert_eq!(ledger.len(), 1);
+    assert_eq!(ledger[0].state, "settled");
+    assert!(body.contains("\"num_ctx\":32768"), "{body}");
     assert_eq!(steps[0].output.as_deref(), Some(ANSWER), "the answer only");
     let row = reader.run(&run_id).unwrap().unwrap();
     assert_eq!(
@@ -1299,4 +1323,213 @@ async fn a_gate_continuation_on_a_run_from_before_the_pin_skips_the_moved_check(
     );
     let row = env.reader(&root).run(&run_id).unwrap().expect("the run");
     assert_eq!(row.status, "succeeded", "{}", ran.all());
+}
+
+/// Story 4.20 (AD-31, D4; owner, 2026-12-04): with `qwen3.5:4b` not loaded,
+/// the run reads its maximum (`/api/show`, 262,144), loads it at the
+/// Accounts file's `local_windows` value for `local-ollama` (16,384) with
+/// `options.num_ctx`, reads the window Ollama reports (review round 1:
+/// here 12,288, not the size asked for), and the one `/api/chat` call sends
+/// that window, the one its call row journals.
+#[tokio::test]
+async fn a_cold_ollama_model_loads_and_runs_at_the_local_window() {
+    let env = env();
+    let file = env.places.user.accounts_file();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &file,
+        "schema_version: 2\naccounts: []\nlocal_windows:\n  local-ollama: 16384\n",
+    )
+    .unwrap();
+    let root = env.project("cold");
+    let calls = replaying(OLLAMA_CHAT);
+    let cold = Arc::new(ColdOllama::new(calls.clone()).reporting(12288));
+    let handed = Arc::new(Handed::default());
+
+    let ran = env
+        .run(&root, "hello", maker_on(cold.clone(), &handed))
+        .await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let (run_id, status) = ran.run_line();
+    assert_eq!(status, "succeeded", "{}", ran.all());
+    let loads = cold.loads.lock().unwrap().clone();
+    assert_eq!(
+        loads,
+        vec![r#"{"model":"qwen3.5:4b","options":{"num_ctx":16384}}"#.to_string()]
+    );
+    let requests = calls.requests();
+    assert_eq!(requests.len(), 1, "{:?}", urls(&calls));
+    let sent = String::from_utf8_lossy(&requests[0].body);
+    assert!(sent.contains("\"num_ctx\":12288"), "{sent}");
+    let reader = env.reader(&root);
+    let steps = reader.steps(&run_id).unwrap();
+    let rows = reader.calls_for_step(&steps[0].id).unwrap();
+    assert_eq!(rows[0].context_window, Some(12288));
+    assert_eq!(
+        rows[0].context_source,
+        Some(am_domain::local::WindowSource::LoadedOnDemand)
+    );
+}
+
+/// Story 4.20 (D7): the same step on `local-lmstudio` sends the compatible
+/// body, with no `num_ctx` and no `options`, though the engine checked it.
+#[tokio::test]
+async fn an_lm_studio_call_sends_no_window() {
+    let env = env();
+    let root = env.project("lmstudio");
+    write(
+        &root,
+        "seats/alpha.md",
+        &seat_on("Alpha", "local-lmstudio", "google/gemma-4-e4b"),
+    );
+    let fake = replaying(LMSTUDIO_CHAT);
+    let handed = Arc::new(Handed::default());
+
+    let ran = env.run(&root, "hello", maker(fake.clone(), &handed)).await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 1, "{:?}", urls(&fake));
+    assert_eq!(requests[0].url, LMSTUDIO_CHAT);
+    let body = String::from_utf8_lossy(&requests[0].body);
+    assert!(
+        !body.contains("num_ctx") && !body.contains("\"options\""),
+        "{body}"
+    );
+    let (run_id, _) = ran.run_line();
+    let reader = env.reader(&root);
+    let steps = reader.steps(&run_id).unwrap();
+    let rows = reader.calls_for_step(&steps[0].id).unwrap();
+    assert_eq!(rows[0].context_window, Some(32768), "it was checked");
+}
+
+/// A Mac whose Ollama lists `qwen3.5:4b`, not loaded until a 2xx load,
+/// then loaded at the `num_ctx` the load asked for; `/api/show` gives its
+/// maximum (262,144). Every other request goes to `calls`.
+struct ColdOllama {
+    calls: Arc<FakeEgress>,
+    discovery: Arc<FakeEgress>,
+    loaded_at: Mutex<Option<u64>>,
+    /// Each load request's body.
+    loads: Mutex<Vec<String>>,
+    /// The window `/api/ps` reports once loaded, else the size asked for.
+    report: Option<u64>,
+}
+
+impl ColdOllama {
+    fn new(calls: Arc<FakeEgress>) -> ColdOllama {
+        let discovery = FakeEgress::new();
+        discovery.replay("http://127.0.0.1:11434/api/tags", "ollama/tags.json");
+        discovery.replay(
+            "http://127.0.0.1:11434/api/show",
+            "ollama/show_model_info.json",
+        );
+        discovery.replay(
+            "http://127.0.0.1:11434/api/generate",
+            "ollama/generate_load.json",
+        );
+        discovery.replay(
+            "http://127.0.0.1:1234/api/v1/models",
+            "lmstudio/models_loaded.json",
+        );
+        ColdOllama {
+            calls,
+            discovery,
+            loaded_at: Mutex::new(None),
+            loads: Mutex::new(Vec::new()),
+            report: None,
+        }
+    }
+
+    /// Reports `window` once loaded, whatever the load asked for.
+    fn reporting(mut self, window: u64) -> ColdOllama {
+        self.report = Some(window);
+        self
+    }
+}
+
+impl EgressClient for ColdOllama {
+    fn send(&self, request: HttpRequest) -> BoxFuture<Result<HttpResponse, EgressError>> {
+        let url = request.url.clone();
+        if url == "http://127.0.0.1:11434/api/ps" {
+            let body = match *self.loaded_at.lock().unwrap() {
+                Some(n) => format!(
+                    r#"{{"models":[{{"name":"qwen3.5:4b","model":"qwen3.5:4b","context_length":{n}}}]}}"#
+                ),
+                None => r#"{"models":[]}"#.to_string(),
+            };
+            let fake = FakeEgress::new();
+            fake.respond(&url, am_testkit::FakeResponse::json(200, &body));
+            return Box::pin(async move { fake.send(request).await });
+        }
+        if url == "http://127.0.0.1:11434/api/generate" {
+            let body = String::from_utf8_lossy(&request.body).into_owned();
+            let asked = body
+                .split("\"num_ctx\":")
+                .nth(1)
+                .and_then(|rest| rest.split(['}', ',']).next())
+                .and_then(|n| n.parse().ok());
+            *self.loaded_at.lock().unwrap() = self.report.or(asked);
+            self.loads.lock().unwrap().push(body);
+        }
+        if am_testkit::DISCOVERY_PATHS.iter().any(|p| url.ends_with(p)) {
+            self.discovery.send(request)
+        } else {
+            self.calls.send(request)
+        }
+    }
+}
+
+/// Review round 1: a prompt over the window `local-ollama` reports
+/// (a model loaded at 4,096) pauses the run with a Question, and no
+/// `/api/chat` request is made: nothing is sent and nothing is cut.
+#[tokio::test]
+async fn a_prompt_over_the_ollama_window_pauses_and_sends_nothing() {
+    let env = env();
+    let root = env.project("over");
+    let mut body = String::from("Answer briefly.\n");
+    while body.len() < 20_000 {
+        body.push_str("Keep every answer short and plain, one idea a line.\n");
+    }
+    write(
+        &root,
+        "seats/alpha.md",
+        &format!(
+            "---\nschema_version: 2\nname: Alpha\nrole: Writer\nteam: core\nmodel:\n  account: local-ollama\n  model: qwen3.5:4b\n---\n{body}"
+        ),
+    );
+    let calls = replaying(OLLAMA_CHAT);
+    let discovery = FakeEgress::new();
+    discovery.replay("http://127.0.0.1:11434/api/tags", "ollama/tags.json");
+    discovery.respond(
+        "http://127.0.0.1:11434/api/ps",
+        am_testkit::FakeResponse::json(
+            200,
+            r#"{"models":[{"name":"qwen3.5:4b","model":"qwen3.5:4b","context_length":4096}]}"#,
+        ),
+    );
+    let client = Arc::new(am_testkit::Discovering {
+        calls: calls.clone(),
+        discovery,
+    });
+    let handed = Arc::new(Handed::default());
+
+    let ran = env.run(&root, "hello", maker_on(client, &handed)).await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let (run_id, status) = ran.run_line();
+    assert_eq!(status, "waiting_human", "{}", ran.all());
+    assert!(
+        calls.requests().is_empty(),
+        "no /api/chat request: {:?}",
+        urls(&calls)
+    );
+    let items = env.reader(&root).inbox_items(&run_id).unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|i| i.kind == am_domain::InboxKind::Question && i.body.contains("4,096")),
+        "{items:#?}"
+    );
 }

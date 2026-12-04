@@ -80,6 +80,7 @@ fn request(model: &str, prompt: &str) -> ChatRequest {
         }],
         tools: vec![tool("lookup_word", "word"), tool("count_letters", "text")],
         max_output_tokens: 256,
+        context_window: None,
     }
 }
 
@@ -630,7 +631,8 @@ async fn a_run_request_carries_its_seat() {
     for (seat, want) in [(Some("alpha"), Some("alpha".to_string())), (None, None)] {
         let egress = FakeEgress::new();
         egress.replay("/chat/completions", "ollama/chat_thinking.sse");
-        let mut provider = OpenAiCompatProvider::ollama(egress.clone());
+        let mut provider =
+            OpenAiCompatProvider::new(egress.clone(), "local-ollama", "http://127.0.0.1:11434/v1");
         if let Some(seat) = seat {
             provider = provider.with_seat(seat);
         }

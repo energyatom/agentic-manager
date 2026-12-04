@@ -55,6 +55,7 @@ fn request(model: &str) -> ChatRequest {
         }],
         tools: Vec::new(),
         max_output_tokens: 256,
+        context_window: None,
     }
 }
 
@@ -375,7 +376,9 @@ async fn compatible_and_local_endpoints_send_max_tokens_and_never_retry() {
     }
     for provider in [
         |e: &Arc<FakeEgress>| OpenAiCompatProvider::lm_studio(e.clone()),
-        |e: &Arc<FakeEgress>| OpenAiCompatProvider::ollama(e.clone()),
+        |e: &Arc<FakeEgress>| {
+            OpenAiCompatProvider::new(e.clone(), "local-ollama", "http://127.0.0.1:11434/v1")
+        },
     ] {
         let egress = FakeEgress::new();
         egress.respond("/chat/completions", refusal(FORWARD));

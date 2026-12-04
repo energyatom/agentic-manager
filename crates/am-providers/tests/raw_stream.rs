@@ -82,6 +82,7 @@ fn request() -> ChatRequest {
         }],
         tools: Vec::new(),
         max_output_tokens: 256,
+        context_window: None,
     }
 }
 

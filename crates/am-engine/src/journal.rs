@@ -193,6 +193,7 @@ pub async fn drive_run(
             }],
             tools: vec![],
             max_output_tokens: wf.max_output_tokens,
+            context_window: None,
         };
         let call_id = new_id();
         let week = am_domain::week::budget_week(

@@ -106,7 +106,7 @@ use am_engine::TokenSignal;
 use am_providers::anthropic::ANTHROPIC_HOST;
 use am_providers::local;
 use am_providers::openai_compat::{OPENAI_BASE_URL, OPENAI_HOST};
-use am_providers::{AnthropicProvider, OpenAiCompatProvider};
+use am_providers::{AnthropicProvider, OllamaNativeProvider, OpenAiCompatProvider};
 use tokio_util::sync::CancellationToken;
 
 mod change;
@@ -1846,6 +1846,7 @@ async fn test_call(
         }],
         tools: Vec::new(),
         max_output_tokens: limit,
+        context_window: None,
     };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut call = provider.stream(
@@ -2153,18 +2154,21 @@ async fn test_local(
             call
         }
     };
-    let provider = if id == LOCAL_LMSTUDIO {
-        OpenAiCompatProvider::lm_studio(egress)
+    // Story 4.20 (AD-31): `local-ollama` through Ollama's native chat API,
+    // with no window (no `num_ctx`: nothing was checked); LM Studio through
+    // the compatible one, unchanged.
+    let (provider, api): (Box<dyn LlmProvider>, &str) = if id == LOCAL_LMSTUDIO {
+        (Box::new(OpenAiCompatProvider::lm_studio(egress)), "/v1")
     } else {
-        OpenAiCompatProvider::ollama(egress)
+        (Box::new(OllamaNativeProvider::local(egress)), "/api")
     };
     let show = shown.thinking;
-    match test_call(&provider, &model, LOCAL_TEST_TOKENS, shown, out).await {
+    match test_call(provider.as_ref(), &model, LOCAL_TEST_TOKENS, shown, out).await {
         Ok(reply) => {
             after_reply(&reply, &model, LOCAL_TEST_TOKENS, show, out)?;
             let _ = writeln!(
                 out,
-                "agentic: the Account '{id}' answered from {endpoint}/v1 (model {model}, {}); it is a local Account, so no credential was sent",
+                "agentic: the Account '{id}' answered from {endpoint}{api} (model {model}, {}); it is a local Account, so no credential was sent",
                 tokens_words(&reply)
             );
             Ok(())

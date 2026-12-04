@@ -59,7 +59,7 @@ pub(crate) const COMPANY_KEYS: &[&str] = &[
 
 /// The top-level keys of this Mac's user Accounts file (`accounts.yaml`), in schema order: the loader's allow-list
 /// and the writer's canonical order (story 1.8).
-pub(crate) const ACCOUNTS_KEYS: &[&str] = &["schema_version", "accounts"];
+pub(crate) const ACCOUNTS_KEYS: &[&str] = &["schema_version", "accounts", "local_windows"];
 
 /// The top-level keys of `models/prices.yaml`, in schema order: the loader's allow-list
 /// and the writer's canonical order (story 1.8).
@@ -490,6 +490,65 @@ pub(crate) fn company(
         hats,
         default_model,
     })
+}
+
+/// The largest `local_windows` value (16 Mi tokens), as the window reads
+/// keep (`am_providers::local::MAX_CONTEXT`).
+const MAX_LOCAL_WINDOW: i64 = 16_777_216;
+
+/// The user Accounts file's `local_windows` map (story 4.20; AD-31 as
+/// amended 2026-12-04): each key a built-in local Account id, each value a
+/// whole number of tokens from 1 to [`MAX_LOCAL_WINDOW`]; any other key or
+/// value is an Error at its line and sets nothing.
+pub(crate) fn local_windows(rep: &mut Report, root: &Node) -> BTreeMap<String, u32> {
+    let mut out = BTreeMap::new();
+    let Some(node) = root
+        .as_map()
+        .and_then(|m| m.iter().find(|(k, _)| k.name == "local_windows"))
+        .map(|(_, v)| v)
+    else {
+        return out;
+    };
+    let Some(map) = node.as_map() else {
+        if node.kind != Kind::Null {
+            rep.error(
+                node.line,
+                format!("'local_windows' is {}; it must be key: value pairs", node.type_name()),
+                "write `local_windows:` then one line per built-in local Account, such as `  local-ollama: 32768`",
+            );
+        }
+        return out;
+    };
+    for (key, value) in map {
+        if !RESERVED_ACCOUNTS.contains(&key.name.as_str()) {
+            rep.error(
+                key.line,
+                format!(
+                    "'{}' in local_windows is not a built-in local Account; only {} may be set here",
+                    key.name,
+                    RESERVED_ACCOUNTS.join(" and ")
+                ),
+                "remove this line; local_windows sets only the built-in local Accounts' windows",
+            );
+            continue;
+        }
+        match value.kind {
+            Kind::Int(n) if (1..=MAX_LOCAL_WINDOW).contains(&n) => {
+                if let Ok(n) = u32::try_from(n) {
+                    out.insert(key.name.clone(), n);
+                }
+            }
+            _ => rep.error(
+                value.line,
+                format!(
+                    "the local_windows value of '{}' is not a whole number of tokens from 1 to {MAX_LOCAL_WINDOW}",
+                    key.name
+                ),
+                format!("write `{}: 32768` (a number of tokens)", key.name),
+            ),
+        }
+    }
+    out
 }
 
 /// The user Accounts file (`<app data dir>/accounts.yaml`, AD-17).

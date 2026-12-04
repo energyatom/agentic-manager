@@ -29,7 +29,9 @@ const CANARY: &str = "REASONING-CANARY-7f3a";
 /// The fixture's answer: the first step's output, handed on to the second.
 const ANSWER: &str = "The answer is 4.";
 
-const OLLAMA_CHAT: &str = "http://127.0.0.1:11434/v1/chat/completions";
+/// Story 4.20 (AD-31): `local-ollama` calls go to Ollama's native chat API;
+/// the compatible captures are replayed re-written as its NDJSON.
+const OLLAMA_CHAT: &str = "http://127.0.0.1:11434/api/chat";
 
 /// A project written here: one seat on the reserved Ollama Account, and the
 /// workflow `twice` of two steps on it, the second taking the first's
@@ -87,7 +89,7 @@ async fn reasoning_is_nowhere_at_rest_or_in_a_later_prompt() {
     let root = project(tmp.path());
 
     let fake = FakeEgress::new();
-    fake.replay(OLLAMA_CHAT, "openai_compat/reasoning_canary.sse");
+    fake.replay_as_native(OLLAMA_CHAT, "openai_compat/reasoning_canary.sse");
     // Story 3.10 (manager-approved, fixture only): the window read goes to
     // a recorded Ollama with `qwen3.5:4b` loaded; `fake` sees the calls.
     let egress = am_testkit::Discovering::loaded(fake.clone());

@@ -808,12 +808,17 @@ async fn test_of_a_local_account_streams_a_reply_with_no_credential() {
         (
             "local-ollama",
             "qwen3.5:4b",
-            "http://127.0.0.1:11434/v1",
+            // Story 4.20: Ollama's native chat API.
+            "http://127.0.0.1:11434/api",
             OLL_CHAT,
         ),
     ] {
         let wire = LocalWire::new();
-        wire.on(chat, Answer::sse("openai_compat/c1_count_stream.sse"));
+        if chat == OLL_CHAT {
+            wire.on(chat, Answer::native("openai_compat/c1_count_stream.sse"));
+        } else {
+            wire.on(chat, Answer::sse("openai_compat/c1_count_stream.sse"));
+        }
 
         let ran = on_wire(&home, &keychain, &wire, &["test", id, "--model", model]).await;
 
@@ -933,7 +938,10 @@ async fn test_of_a_local_account_without_a_model_uses_the_one_loaded() {
     assert!(ran.calls.is_empty(), "{:?}", ran.calls);
 
     let wire = LocalWire::both_running();
-    wire.on(OLL_CHAT, Answer::sse("openai_compat/c1_count_stream.sse"));
+    wire.on(
+        OLL_CHAT,
+        Answer::native("openai_compat/c1_count_stream.sse"),
+    );
     let ran = on_wire(&home, &keychain, &wire, &["test", "local-ollama"]).await;
     assert_eq!(ran.code, 0, "ollama, one loaded: {}", ran.all());
     assert_eq!(
@@ -1263,7 +1271,10 @@ async fn test_of_ollama_without_a_model_never_picks_an_embedding_model() {
     let wire = LocalWire::new();
     wire.on(OLL_TAGS, Answer::fixture(OLL_TAGS_EMBEDDING));
     wire.on(OLL_PS, ollama_loaded(&[EMBED], 2048));
-    wire.on(OLL_CHAT, Answer::sse("openai_compat/c1_count_stream.sse"));
+    wire.on(
+        OLL_CHAT,
+        Answer::native("openai_compat/c1_count_stream.sse"),
+    );
 
     let ran = on_wire(&home, &keychain, &wire, &["test", "local-ollama"]).await;
 
@@ -1279,7 +1290,10 @@ async fn test_of_ollama_without_a_model_never_picks_an_embedding_model() {
     let wire = LocalWire::new();
     wire.on(OLL_TAGS, Answer::fixture(OLL_TAGS_EMBEDDING));
     wire.on(OLL_PS, ollama_loaded(&[EMBED, "qwen3.5:4b"], 32768));
-    wire.on(OLL_CHAT, Answer::sse("openai_compat/c1_count_stream.sse"));
+    wire.on(
+        OLL_CHAT,
+        Answer::native("openai_compat/c1_count_stream.sse"),
+    );
 
     let ran = on_wire(&home, &keychain, &wire, &["test", "local-ollama"]).await;
 
@@ -1450,7 +1464,10 @@ async fn test_of_a_local_account_on_the_apps_own_port_is_refused_before_discover
         for args in [vec!["test", id, "--model", "m"], vec!["test", id]] {
             let wire = LocalWire::both_running();
             wire.on(LMS_CHAT, Answer::sse("openai_compat/c1_count_stream.sse"));
-            wire.on(OLL_CHAT, Answer::sse("openai_compat/c1_count_stream.sse"));
+            wire.on(
+                OLL_CHAT,
+                Answer::native("openai_compat/c1_count_stream.sse"),
+            );
 
             let ran = on_wire(&home, &keychain, &wire, &args).await;
 
@@ -1544,7 +1561,7 @@ async fn test_of_a_thinking_model_shows_only_its_answer() {
     let home = home();
     let keychain = FakeSecretStore::new();
     let wire = LocalWire::new();
-    wire.on(OLL_CHAT, Answer::sse("ollama/chat_thinking.sse"));
+    wire.on(OLL_CHAT, Answer::native("ollama/chat_thinking.sse"));
 
     let ran = on_wire(
         &home,
@@ -1557,7 +1574,9 @@ async fn test_of_a_thinking_model_shows_only_its_answer() {
     assert_eq!(ran.code, 0, "{}", ran.all());
     assert_eq!(sorted_hops(&ran), [post(OLL_CHAT)]);
     let body = String::from_utf8_lossy(&ran.hops[0].body).into_owned();
-    assert!(body.contains("\"max_tokens\":2048"), "{body}");
+    // Story 4.20: the native reply budget; no window, as nothing was checked.
+    assert!(body.contains("\"num_predict\":2048"), "{body}");
+    assert!(!body.contains("num_ctx"), "{body}");
     assert_eq!(
         reply_lines(&ran.out),
         ["one", "two", "three"],
@@ -1568,7 +1587,7 @@ async fn test_of_a_thinking_model_shows_only_its_answer() {
     let note = line_of(&ran.out, THOUGHT_FIRST);
     let answered = line_of(
         &ran.out,
-        "answered from http://127.0.0.1:11434/v1 (model qwen3.5:4b",
+        "answered from http://127.0.0.1:11434/api (model qwen3.5:4b",
     );
     assert!(three < note && note < answered, "order: {}", ran.out);
     assert!(
@@ -1615,7 +1634,7 @@ async fn show_thinking_prints_the_thinking_apart_on_stderr() {
     let home = home();
     let keychain = FakeSecretStore::new();
     let wire = LocalWire::new();
-    wire.on(OLL_CHAT, Answer::sse("ollama/chat_thinking.sse"));
+    wire.on(OLL_CHAT, Answer::native("ollama/chat_thinking.sse"));
 
     let ran = on_wire(
         &home,
@@ -1660,10 +1679,7 @@ data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
 data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":9,\"total_tokens\":14}}\n\n\
 data: [DONE]\n\n";
     let wire = LocalWire::new();
-    wire.on(
-        OLL_CHAT,
-        Answer::body(200, "text/event-stream", sse.as_bytes()),
-    );
+    wire.on(OLL_CHAT, Answer::native_body(sse));
     let ran = on_wire(
         &home,
         &keychain,
@@ -1692,7 +1708,7 @@ async fn test_cut_while_thinking_says_so() {
     let home = home();
     let keychain = FakeSecretStore::new();
     let wire = LocalWire::new();
-    wire.on(OLL_CHAT, Answer::sse("ollama/chat_thinking_cut.sse"));
+    wire.on(OLL_CHAT, Answer::native("ollama/chat_thinking_cut.sse"));
 
     let ran = on_wire(
         &home,
@@ -1722,7 +1738,7 @@ async fn show_thinking_cut_refusal_does_not_say_not_shown() {
     let home = home();
     let keychain = FakeSecretStore::new();
     let wire = LocalWire::new();
-    wire.on(OLL_CHAT, Answer::sse("ollama/chat_thinking_cut.sse"));
+    wire.on(OLL_CHAT, Answer::native("ollama/chat_thinking_cut.sse"));
 
     let ran = on_wire(
         &home,
@@ -1766,10 +1782,7 @@ data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
 data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":9,\"total_tokens\":14}}\n\n\
 data: [DONE]\n\n";
     let wire = LocalWire::new();
-    wire.on(
-        OLL_CHAT,
-        Answer::body(200, "text/event-stream", sse.as_bytes()),
-    );
+    wire.on(OLL_CHAT, Answer::native_body(sse));
 
     let ran = on_wire(
         &home,
@@ -1818,7 +1831,10 @@ async fn test_of_a_leaked_think_tag_shows_only_the_answer() {
     let home = home();
     let keychain = FakeSecretStore::new();
     let wire = LocalWire::new();
-    wire.on(OLL_CHAT, Answer::sse("ollama/chat_thinking_tag_leak.sse"));
+    wire.on(
+        OLL_CHAT,
+        Answer::native("ollama/chat_thinking_tag_leak.sse"),
+    );
     let ran = on_wire(
         &home,
         &keychain,
@@ -1854,10 +1870,7 @@ async fn test_of_a_think_tag_with_nothing_after_it_fails_in_words() {
         "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1795000000,\"model\":\"qwen3.5:4b\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"draft</think>\\n\"},\"finish_reason\":\"stop\"}]}\n\n",
         "data: [DONE]\n\n"
     );
-    wire.on(
-        OLL_CHAT,
-        Answer::body(200, "text/event-stream", body.as_bytes()),
-    );
+    wire.on(OLL_CHAT, Answer::native_body(body));
     let ran = on_wire(
         &home,
         &keychain,
@@ -1885,7 +1898,7 @@ async fn test_of_a_second_stray_think_tag_shows_only_the_answer() {
     let wire = LocalWire::new();
     wire.on(
         OLL_CHAT,
-        Answer::sse("ollama/chat_thinking_tag_leak_twice.sse"),
+        Answer::native("ollama/chat_thinking_tag_leak_twice.sse"),
     );
     let ran = on_wire(
         &home,

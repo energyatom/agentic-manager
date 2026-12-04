@@ -48,6 +48,11 @@
 //! two files, so the binary never holds the probe. Both take a test runner,
 //! so `ToolRunner` may also stand in their signatures and in that of
 //! `run.rs`'s `tooling_for`, which builds the gate over it.
+//!
+//! Story 4.20 (AD-31, owner 2026-12-04) adds the checked window: its one
+//! constructor, `CheckedWindow::engine_checked`, is named only in am-domain's
+//! `llm.rs` (its definition) and am-engine's `run.rs` (the window check), so
+//! no provider adapter, am-app or other engine module can make one.
 
 use std::path::Path;
 
@@ -75,7 +80,7 @@ struct Seam {
     why: &'static str,
 }
 
-const SEAMS: [Seam; 12] = [
+const SEAMS: [Seam; 13] = [
     Seam {
         name: "with_seams",
         homes: &["crates/am-net/src/"],
@@ -183,6 +188,13 @@ const SEAMS: [Seam; 12] = [
         definition: None,
         also: &[],
         why: "names admit, ToolGate's admission of a call, outside ToolGate and the engine's driver (crates/am-engine/src/run.rs), which alone admits a call with its step's facts and its journaled place (story 3.6, review round 1, R3; AD-11)",
+    },
+    Seam {
+        name: "engine_checked",
+        homes: &["crates/am-domain/src/llm.rs", "crates/am-engine/src/run.rs"],
+        definition: None,
+        also: &[],
+        why: "names am_domain::CheckedWindow::engine_checked outside its definition and the engine's window check (crates/am-engine/src/run.rs), the one place a call's checked window is made; an adapter only copies it into num_ctx and never raises, lowers or fills it (story 4.20, AD-31, owner 2026-12-04)",
     },
 ];
 

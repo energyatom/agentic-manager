@@ -460,6 +460,7 @@ impl Run<'_> {
                 messages,
                 tools: Vec::new(),
                 max_output_tokens: reviewer.max_output_tokens,
+                context_window: None,
             };
             let tried = self
                 .try_chain(

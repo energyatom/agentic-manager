@@ -49,6 +49,7 @@ fn request(model: &str) -> ChatRequest {
         messages: vec![],
         tools: vec![],
         max_output_tokens: 64,
+        context_window: None,
     }
 }
 

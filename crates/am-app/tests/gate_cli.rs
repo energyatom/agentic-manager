@@ -3315,12 +3315,13 @@ async fn a_choice_not_offered_or_unknown_is_refused_in_words() {
     }
 }
 
-/// Review round 2 (owner, 2026-12-02): an Ollama model loaded at 32,768
-/// (`/api/ps`) whose own `num_ctx` is not set (here `/api/show` gives none)
-/// would reload at 4,096, so a prompt between 4,096 and 32,768 is never sent:
-/// the step waits with a Question naming 4,096.
+/// Story 4.20 (AD-31 as amended 2026-12-04, DR-244; lifts 3.10's review
+/// round 2 lowering): an Ollama model loaded at 131,072 (`/api/ps`) whose
+/// own `num_ctx` is not set (no `/api/show` answer) is checked at its loaded
+/// window, so a prompt between 4,096 and 131,072 is sent, carrying that
+/// window (its call sends it as `num_ctx`), with no Question.
 #[tokio::test]
-async fn an_ollama_prompt_past_its_reload_window_is_never_sent() {
+async fn an_ollama_prompt_past_4096_is_sent_at_its_loaded_window() {
     let env = env();
     let root = overflow::project(&env);
     let mut body = String::from("Answer briefly.\n");
@@ -3339,8 +3340,7 @@ async fn an_ollama_prompt_past_its_reload_window_is_never_sent() {
         "workflows/oll.yaml",
         "schema_version: 2\nname: Oll\nteam: core\nsteps:\n  - id: only\n    seat: oll\n    instruction: Count from one to three.\n    max_tokens: 100\n",
     );
-    // Ollama with the model loaded at 131,072 and no `/api/show` answer:
-    // its reload window is not known, so 4,096.
+    // Ollama with the model loaded at 131,072 and no `/api/show` answer.
     let egress = am_testkit::FakeEgress::new();
     egress.replay("http://127.0.0.1:11434/api/tags", "ollama/tags.json");
     egress.replay(
@@ -3357,14 +3357,20 @@ async fn an_ollama_prompt_past_its_reload_window_is_never_sent() {
     )
     .await;
     assert_eq!(ran.code, 0, "{}", ran.all());
-    assert!(ran.out.contains("waiting_human"), "{}", ran.all());
-    assert_eq!(oll.calls(), 0, "never sent unchecked");
-    let q = env
-        .items(&root)
-        .into_iter()
-        .find(|i| i.kind == InboxKind::Question)
-        .expect("a Question");
-    assert!(q.body.contains("4,096"), "{}", q.body);
+    assert!(ran.out.contains("succeeded"), "{}", ran.all());
+    assert_eq!(oll.calls(), 1, "sent once");
+    assert_eq!(
+        oll.requests()[0]
+            .context_window
+            .map(am_domain::CheckedWindow::tokens),
+        Some(131_072)
+    );
+    assert!(
+        !env.items(&root)
+            .into_iter()
+            .any(|i| i.kind == InboxKind::Question),
+        "no Question"
+    );
 }
 
 // ------------------------------------------------------------ story 3.11

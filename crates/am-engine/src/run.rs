@@ -2853,6 +2853,7 @@ impl Run<'_> {
                     CallPurpose::Turn => offered.clone(),
                 },
                 max_output_tokens: step.max_output_tokens,
+                context_window: None,
             };
             // Story 3.8 (AD-8, AD-9, AD-19): the turn's tries, through the
             // seat's links; each reserved (story 3.7) before it is sent.
@@ -3690,8 +3691,10 @@ impl Run<'_> {
                 self.close_pending(&mut pending, "it was not tried again")?;
                 return Ok(Tried::OutOfTime);
             }
+            // Story 4.20: no window unless this link's check below sets it.
             let mut request = ChatRequest {
                 model: link.model.clone(),
+                context_window: None,
                 ..turn.request.clone()
             };
             // Q5 (DR-231): a link's file check runs before its reservation;
@@ -3819,6 +3822,12 @@ impl Run<'_> {
                             )?;
                             return Ok(Tried::Ended(end));
                         }
+                        // Story 4.20 (AD-31, DR-244): the window this
+                        // request was checked against goes with it, made
+                        // here alone; an adapter that sends one (Ollama's
+                        // `num_ctx`) only copies it.
+                        request.context_window =
+                            Some(am_domain::CheckedWindow::engine_checked(window.tokens));
                         checked = Some(CallWindow {
                             tokens: window.tokens,
                             source: window.source,

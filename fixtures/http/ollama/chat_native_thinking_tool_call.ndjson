@@ -1,0 +1,41 @@
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":"The"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" user"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" wants"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" me"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" to"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" use"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" the"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" \""},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":"add"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":"\""},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" tool"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" to"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" add"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" 2"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" and"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" 3"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":"."},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" This"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" is"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" a"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" straightforward"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" request"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" -"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" I"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" need"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" to"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" call"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" the"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" add"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" function"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" with"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" a"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":"="},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":"2"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" and"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":" b"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":"="},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":"3"},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":"."},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":"","tool_calls":[{"id":"call_qab197a9","function":{"index":0,"name":"add","arguments":{"a":2,"b":3}}}]},"done":false}
+{"model":"qwen3.5:4b","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop","prompt_eval_count":287,"eval_count":78}

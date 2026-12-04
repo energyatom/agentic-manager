@@ -89,9 +89,9 @@ pub use content::{
 pub use host::{HostPattern, HostPatternError};
 pub use inbox::{Decision, InboxKind, QuestionChoice, StepStatus};
 pub use llm::{
-    ChatOutcome, ChatRequest, ErrorClass, EventSink, LlmProvider, Message, ModelCapabilities,
-    OutputLimitField, Part, ProviderError, RawStreamSink, Role, StopReason, StreamEvent, ToolCall,
-    ToolSpec, Usage,
+    ChatOutcome, ChatRequest, CheckedWindow, ErrorClass, EventSink, LlmProvider, Message,
+    ModelCapabilities, OutputLimitField, Part, ProviderError, RawStreamSink, Role, StopReason,
+    StreamEvent, ToolCall, ToolSpec, Usage,
 };
 pub use local::{
     ContextWindows, DEFAULT_CONTEXT_WINDOW, KnownWindow, LocalHealth, LocalModel, LocalModelKind,

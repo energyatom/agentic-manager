@@ -40,7 +40,7 @@ use am_domain::{
     EventSink, LlmProvider, ModelCapabilities, OutputLimitField, ProviderError, RawStreamSink,
     SecretError, SecretStore, SecretString,
 };
-use am_providers::OpenAiCompatProvider;
+use am_providers::{OllamaNativeProvider, OpenAiCompatProvider};
 use am_store::RunDestination;
 
 use crate::egress::{ProjectDirectory, StoreAuditSink};
@@ -117,13 +117,20 @@ pub fn fixed_with_discovery(
 
 impl RunProviders {
     /// Story 3.10: the window reader of a run on these providers and the
-    /// pinned snapshot's capabilities; `None` for [`fixed`]'s.
-    pub(crate) fn windows(&self, capabilities: &Capabilities) -> Option<Arc<dyn ContextWindows>> {
+    /// pinned snapshot's capabilities, with this Mac's `local_windows`
+    /// (story 4.20); `None` for [`fixed`]'s.
+    pub(crate) fn windows(
+        &self,
+        capabilities: &Capabilities,
+        accounts: &am_config::UserAccounts,
+    ) -> Option<Arc<dyn ContextWindows>> {
         let egress = match self {
             RunProviders::Fixed(_) => return None,
             RunProviders::FixedChecked(_, egress) | RunProviders::Wired(egress, _) => egress,
         };
-        Some(Arc::new(LocalWindows::new(egress.clone(), capabilities)))
+        Some(Arc::new(
+            LocalWindows::new(egress.clone(), capabilities).with_local_windows(accounts),
+        ))
     }
 }
 
@@ -136,6 +143,8 @@ impl RunProviders {
 pub struct LocalWindows {
     egress: Arc<dyn EgressClient>,
     declared: BTreeMap<(String, String), u32>,
+    /// Story 4.20: the Accounts file's `local_windows`, by built-in id.
+    local: BTreeMap<String, u32>,
 }
 
 impl LocalWindows {
@@ -152,7 +161,22 @@ impl LocalWindows {
                 }
             }
         }
-        LocalWindows { egress, declared }
+        LocalWindows {
+            egress,
+            declared,
+            local: BTreeMap::new(),
+        }
+    }
+
+    /// Story 4.20 (AD-31): the window a model that is not loaded is loaded
+    /// at, per built-in local Account, from this Mac's Accounts file.
+    pub fn with_local_windows(mut self, accounts: &am_config::UserAccounts) -> LocalWindows {
+        for id in [LOCAL_LMSTUDIO, LOCAL_OLLAMA] {
+            if let Some(w) = accounts.local_window(id) {
+                self.local.insert(id.to_string(), w);
+            }
+        }
+        self
     }
 }
 
@@ -163,12 +187,14 @@ impl ContextWindows for LocalWindows {
             .declared
             .get(&(account.clone(), model.clone()))
             .copied();
+        let local = self.local.get(&account).copied();
         Box::pin(async move {
-            am_providers::local::context_window(
+            am_providers::local::context_window_at(
                 egress,
                 &account,
                 &model,
                 declared,
+                local,
                 am_providers::local::Limits::default(),
             )
             .await
@@ -302,27 +328,46 @@ pub(crate) async fn wired_step(
     let id = model.account.as_str();
     let (provider, destination) = match place {
         Place::Reserved => {
-            let (adapter, server) = match id {
-                LOCAL_LMSTUDIO => (OpenAiCompatProvider::lm_studio(client.clone()), "lmstudio"),
-                LOCAL_OLLAMA => (OpenAiCompatProvider::ollama(client.clone()), "ollama"),
+            let Some(endpoint) = reserved_local_account(id) else {
+                return Err(format!(
+                    "'{id}' is not a reserved local Account. {not_done}"
+                ));
+            };
+            // Story 3.26: a reserved local Account only (never a listed one)
+            // gets the raw-stream sink. Story 4.20 (AD-31, DR-244):
+            // `local-ollama` goes through Ollama's native chat API, sending
+            // the engine's checked window as `num_ctx`; LM Studio keeps the
+            // compatible adapter, unchanged.
+            let (adapter, server): (Arc<dyn LlmProvider>, &str) = match id {
+                LOCAL_LMSTUDIO => {
+                    let adapter = OpenAiCompatProvider::lm_studio(client.clone());
+                    let adapter = match raw_stream {
+                        Some(sink) => adapter.with_raw_stream(sink.clone()),
+                        None => adapter,
+                    };
+                    (
+                        Arc::new(
+                            output_limit_policy(id, project_caps).apply(adapter.with_seat(seat)),
+                        ),
+                        "lmstudio",
+                    )
+                }
+                LOCAL_OLLAMA => {
+                    let adapter = OllamaNativeProvider::local(client.clone()).with_seat(seat);
+                    let adapter = match raw_stream {
+                        Some(sink) => adapter.with_raw_stream(sink.clone()),
+                        None => adapter,
+                    };
+                    (Arc::new(adapter), "ollama")
+                }
                 other => {
                     return Err(format!(
                         "'{other}' is not a reserved local Account. {not_done}"
                     ));
                 }
             };
-            let Some(endpoint) = reserved_local_account(id) else {
-                return Err(format!(
-                    "'{id}' is not a reserved local Account. {not_done}"
-                ));
-            };
-            // Story 3.26: a reserved local Account only (never a listed one).
-            let adapter = match raw_stream {
-                Some(sink) => adapter.with_raw_stream(sink.clone()),
-                None => adapter,
-            };
             (
-                output_limit_policy(id, project_caps).apply(adapter.with_seat(seat)),
+                adapter,
                 RunDestination {
                     account_id: id.to_string(),
                     provider: server.to_string(),
@@ -356,10 +401,12 @@ pub(crate) async fn wired_step(
                 ));
             }
             (
-                output_limit_policy(&account.provider, project_caps).apply(
-                    OpenAiCompatProvider::new(client.clone(), id, endpoint.call_base())
-                        .with_seat(seat),
-                ),
+                Arc::new(
+                    output_limit_policy(&account.provider, project_caps).apply(
+                        OpenAiCompatProvider::new(client.clone(), id, endpoint.call_base())
+                            .with_seat(seat),
+                    ),
+                ) as Arc<dyn LlmProvider>,
                 RunDestination {
                     account_id: id.to_string(),
                     provider: account.provider.clone(),
@@ -372,7 +419,7 @@ pub(crate) async fn wired_step(
         }
     };
     let words = LocalWords {
-        inner: Arc::new(provider),
+        inner: provider,
         account: id.to_string(),
         host: destination.host.clone(),
         port: destination.port,

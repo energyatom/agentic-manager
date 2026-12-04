@@ -214,7 +214,17 @@ impl FakeEgress {
             },
         );
     }
-    /// Every request the code under test asked to send.
+    /// Story 4.20: answer requests whose URL contains `url_part` with the
+    /// recorded compatible stream `fixtures/http/<fixture_rel>` re-written as
+    /// Ollama's native NDJSON ([`ollama_native_from_sse`], derived), in one
+    /// chunk, status 200.
+    pub fn replay_as_native(&self, url_part: &str, fixture_rel: &str) {
+        self.respond(
+            url_part,
+            native_response(&ollama_native_recorded(fixture_rel)),
+        );
+    }
+
     pub fn requests(&self) -> Vec<HttpRequest> {
         self.requests.lock().unwrap().clone()
     }
@@ -365,6 +375,122 @@ impl EgressClient for Discovering {
             self.calls.send(request)
         }
     }
+}
+
+/// Story 4.20 (AD-31): an OpenAI-compatible SSE stream (the owner's
+/// Ollama captures under `fixtures/http/ollama/*.sse`, or a test's own) as
+/// Ollama's native `/api/chat` NDJSON, **derived**, not captured: each
+/// delta's `reasoning` (or `reasoning_content`) becomes a `message.thinking`
+/// line and its `content` a `message.content` line, in order; tool-call
+/// fragments are joined by `index` into one whole call each (`arguments` a
+/// JSON object), after the text; the last line is `done: true` with the
+/// `finish_reason` as `done_reason` (`tool_calls` becomes `stop`, as Ollama
+/// says) and the usage as `prompt_eval_count` and `eval_count`, when the
+/// stream gave them. The live native captures are `ollama/chat_native_*`.
+pub fn ollama_native_from_sse(sse: &[u8]) -> Vec<u8> {
+    use serde_json::{Value, json};
+    let text = String::from_utf8_lossy(sse).replace("\r\n", "\n");
+    let mut model = Value::Null;
+    let mut lines: Vec<Value> = Vec::new();
+    let mut calls: Vec<(u64, String, String, String)> = Vec::new();
+    let mut finish: Option<String> = None;
+    let mut usage: Option<(u64, u64)> = None;
+    for data in text.lines().filter_map(|l| l.strip_prefix("data:")) {
+        let Ok(v) = serde_json::from_str::<Value>(data.trim()) else {
+            continue;
+        };
+        if let Some(m) = v.get("model") {
+            model = m.clone();
+        }
+        if let (Some(i), Some(o)) = (
+            v["usage"]["prompt_tokens"].as_u64(),
+            v["usage"]["completion_tokens"].as_u64(),
+        ) {
+            usage = Some((i, o));
+        }
+        let Some(choice) = v["choices"].get(0) else {
+            continue;
+        };
+        let delta = &choice["delta"];
+        let thinking = ["reasoning_content", "reasoning"]
+            .iter()
+            .find_map(|f| delta[*f].as_str().filter(|r| !r.is_empty()));
+        if let Some(r) = thinking {
+            lines.push(json!({"model": model, "message": {"role": "assistant", "content": "", "thinking": r}, "done": false}));
+        }
+        if let Some(c) = delta["content"].as_str().filter(|c| !c.is_empty()) {
+            lines.push(json!({"model": model, "message": {"role": "assistant", "content": c}, "done": false}));
+        }
+        for c in delta["tool_calls"].as_array().into_iter().flatten() {
+            let index = c["index"].as_u64().unwrap_or(0);
+            let at = match calls.iter().position(|k| k.0 == index) {
+                Some(at) => at,
+                None => {
+                    calls.push((index, String::new(), String::new(), String::new()));
+                    calls.len() - 1
+                }
+            };
+            let call = &mut calls[at];
+            if let Some(id) = c["id"]
+                .as_str()
+                .filter(|id| call.1.is_empty() && !id.is_empty())
+            {
+                call.1 = id.to_string();
+            }
+            if let Some(name) = c["function"]["name"].as_str() {
+                call.2.push_str(name);
+            }
+            if let Some(args) = c["function"]["arguments"].as_str() {
+                call.3.push_str(args);
+            }
+        }
+        if let Some(f) = choice["finish_reason"].as_str() {
+            finish = Some(f.to_string());
+        }
+    }
+    for (index, id, name, args) in calls {
+        let arguments: Value = serde_json::from_str(&args).unwrap_or_else(|_| json!({}));
+        lines.push(
+            json!({"model": model, "message": {"role": "assistant", "content": "", "tool_calls": [
+            {"id": id, "function": {"index": index, "name": name, "arguments": arguments}}
+        ]}, "done": false}),
+        );
+    }
+    let mut last =
+        json!({"model": model, "message": {"role": "assistant", "content": ""}, "done": true});
+    if let Some(f) = finish {
+        last["done_reason"] = json!(if f == "tool_calls" {
+            "stop".to_string()
+        } else {
+            f
+        });
+    }
+    if let Some((i, o)) = usage {
+        last["prompt_eval_count"] = json!(i);
+        last["eval_count"] = json!(o);
+    }
+    lines.push(last);
+    lines
+        .iter()
+        .map(|l| format!("{l}\n"))
+        .collect::<String>()
+        .into_bytes()
+}
+
+/// A 200 NDJSON response holding `body` in one chunk (story 4.20).
+pub fn native_response(body: &[u8]) -> FakeResponse {
+    FakeResponse {
+        status: 200,
+        headers: vec![("content-type".into(), "application/x-ndjson".into())],
+        chunks: vec![body.to_vec()],
+        chunk_delay: Duration::from_millis(0),
+        hang_after: false,
+    }
+}
+
+/// [`ollama_native_from_sse`] of the recorded file `fixtures/http/<rel>`.
+pub fn ollama_native_recorded(rel: &str) -> Vec<u8> {
+    ollama_native_from_sse(&recorded(rel))
 }
 
 // ---------------------------------------------------------------- llm

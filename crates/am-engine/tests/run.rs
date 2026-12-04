@@ -151,6 +151,7 @@ fn request_of(step: &StepPlan) -> ChatRequest {
         }],
         tools: vec![],
         max_output_tokens: step.max_output_tokens,
+        context_window: None,
     }
 }
 

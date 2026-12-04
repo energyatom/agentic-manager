@@ -44,8 +44,8 @@ pub const OLL_TAGS: &str = "http://127.0.0.1:11434/api/tags";
 pub const OLL_PS: &str = "http://127.0.0.1:11434/api/ps";
 /// The compatible adapter's call to LM Studio.
 pub const LMS_CHAT: &str = "http://127.0.0.1:1234/v1/chat/completions";
-/// The compatible adapter's call to Ollama.
-pub const OLL_CHAT: &str = "http://127.0.0.1:11434/v1/chat/completions";
+/// `local-ollama`'s call: Ollama's native chat API (story 4.20, AD-31).
+pub const OLL_CHAT: &str = "http://127.0.0.1:11434/api/chat";
 /// How reqwest words a connection to a port where nothing listens.
 pub const REFUSED: &str = "error sending request: client error (Connect): tcp connect error: Connection refused (os error 61)";
 
@@ -103,6 +103,26 @@ impl Answer {
     /// A recorded stream under `fixtures/http/`, 200, as SSE.
     pub fn sse(rel: &str) -> Answer {
         Answer::body(200, "text/event-stream", &am_testkit::recorded(rel))
+    }
+
+    /// Story 4.20: a recorded compatible stream under `fixtures/http/`,
+    /// 200, as Ollama's native NDJSON (`am_testkit::ollama_native_from_sse`,
+    /// derived).
+    pub fn native(rel: &str) -> Answer {
+        Answer::body(
+            200,
+            "application/x-ndjson",
+            &am_testkit::ollama_native_recorded(rel),
+        )
+    }
+
+    /// Story 4.20: a test's own compatible stream, as native NDJSON.
+    pub fn native_body(sse: &str) -> Answer {
+        Answer::body(
+            200,
+            "application/x-ndjson",
+            &am_testkit::ollama_native_from_sse(sse.as_bytes()),
+        )
     }
 
     pub fn redirect(status: u16, location: &str) -> Answer {

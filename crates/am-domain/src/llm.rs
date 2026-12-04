@@ -76,6 +76,29 @@ pub struct Message {
     pub parts: Vec<Part>,
 }
 
+/// The context window a call was checked against (epic 4 story 20; AD-31
+/// as amended 2026-12-04): made only by am-engine's window check, from the
+/// window it counted the request against. Its one constructor,
+/// [`CheckedWindow::engine_checked`], is named nowhere else in shipped code
+/// (`cargo xtask seam-guard`), and it offers no arithmetic, so an adapter
+/// can only copy it (Ollama's `options.num_ctx`): never raise, lower or
+/// fill it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckedWindow(u32);
+
+impl CheckedWindow {
+    /// The window am-engine checked the request against. am-engine's
+    /// driver and tests only.
+    pub fn engine_checked(tokens: u32) -> CheckedWindow {
+        CheckedWindow(tokens)
+    }
+
+    /// The window, in tokens.
+    pub fn tokens(self) -> u32 {
+        self.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatRequest {
     pub model: String,
@@ -83,6 +106,9 @@ pub struct ChatRequest {
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
     pub max_output_tokens: u32,
+    /// The window the engine checked this request against, for the link it
+    /// goes to; `None` when nothing was checked (story 4.20, AD-31).
+    pub context_window: Option<CheckedWindow>,
 }
 
 impl ChatRequest {

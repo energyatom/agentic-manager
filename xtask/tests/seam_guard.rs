@@ -1111,3 +1111,47 @@ fn the_repository_builds_gates_only_in_the_engines_driver() {
     assert!(found.is_empty(), "{found:#?}");
     clean("the repository", &root);
 }
+
+/// Story 4.20 (AD-31, owner Q2): `am_domain::CheckedWindow::engine_checked`
+/// makes the window a call was checked against; only am-domain's `llm.rs`
+/// (its definition) and am-engine's driver (`run.rs`) may name it, so no
+/// provider adapter can make, raise or lower one. Tests may name it.
+#[test]
+fn a_checked_window_made_outside_the_engine_fails() {
+    let definition = "pub struct CheckedWindow(u32);\nimpl CheckedWindow {\n    pub fn engine_checked(tokens: u32) -> CheckedWindow {\n        CheckedWindow(tokens)\n    }\n}\n";
+    let engine = "pub fn check(t: u32) -> am_domain::CheckedWindow {\n    am_domain::CheckedWindow::engine_checked(t)\n}\n";
+    for (file, source) in [
+        (
+            "crates/am-providers/src/ollama_native.rs",
+            "pub fn raise(t: u32) -> am_domain::CheckedWindow {\n    am_domain::CheckedWindow::engine_checked(t * 2)\n}\n",
+        ),
+        (
+            "crates/am-app/src/providers.rs",
+            "pub fn fill() -> am_domain::CheckedWindow {\n    am_domain::CheckedWindow::engine_checked(32768)\n}\n",
+        ),
+        (
+            "crates/am-engine/src/review.rs",
+            "pub fn other() -> am_domain::CheckedWindow {\n    am_domain::CheckedWindow::engine_checked(1)\n}\n",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "crates/am-domain/src/llm.rs", definition);
+        write(tmp.path(), "crates/am-engine/src/run.rs", engine);
+        write(tmp.path(), file, source);
+        let out = guard(tmp.path());
+        let err = stderr(&out);
+        assert!(!out.status.success(), "{file}: must fail: {err}");
+        assert!(err.contains(file), "{file}: names the file: {err}");
+        assert!(err.contains("engine_checked"), "{file}: names it: {err}");
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    write(tmp.path(), "crates/am-domain/src/llm.rs", definition);
+    write(tmp.path(), "crates/am-engine/src/run.rs", engine);
+    write(
+        tmp.path(),
+        "crates/am-providers/tests/ollama_native.rs",
+        "fn w() -> am_domain::CheckedWindow {\n    am_domain::CheckedWindow::engine_checked(4096)\n}\n",
+    );
+    let out = guard(tmp.path());
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+}
