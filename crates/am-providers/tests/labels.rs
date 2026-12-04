@@ -70,6 +70,7 @@ fn request(label: &str) -> ChatRequest {
         }],
         tools: vec![],
         max_output_tokens: 64,
+        context_window: am_domain::CheckedWindow::no_window_checked(),
     }
 }
 
@@ -144,6 +145,7 @@ fn a_file_fence_label_is_one_line_with_every_field_hardened() {
         }],
         tools: vec![],
         max_output_tokens: 64,
+        context_window: am_domain::CheckedWindow::no_window_checked(),
     };
     let egress = FakeEgress::new();
     let anthropic = AnthropicProvider::new(egress.clone(), "test-anthropic");
@@ -230,6 +232,7 @@ fn an_engine_result_renders_as_a_tool_result_outside_any_fence() {
         ],
         tools: vec![],
         max_output_tokens: 64,
+        context_window: am_domain::CheckedWindow::no_window_checked(),
     };
     let egress = FakeEgress::new();
     let anthropic = AnthropicProvider::new(egress.clone(), "test-anthropic")

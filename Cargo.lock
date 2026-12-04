@@ -302,6 +302,7 @@ dependencies = [
  "am-domain",
  "am-net",
  "jiff 1.0.0",
+ "serde_json",
  "tokio",
 ]
 

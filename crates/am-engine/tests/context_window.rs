@@ -895,3 +895,191 @@ async fn a_loaded_window_keeps_the_reply_budget() {
         .unwrap();
     assert_eq!(o.output_tokens, 4000);
 }
+
+// ------------------------------------------------------------------ story 4.20 (AD-31, DR-244)
+
+/// The window the provider was handed on its `n`th request, as tokens.
+fn handed(provider: &Scripted, n: usize) -> Option<u32> {
+    provider.seen()[n].request.context_window.tokens()
+}
+
+/// Story 4.20 (owner Q2): the engine hands the provider the window it checked
+/// the request against (`ChatRequest::context_window`), the same window the
+/// call row journals; a model loaded at 32,768 is checked and sent at
+/// 32,768 (before 4.20, a prompt of 10,000 tokens paused at 4,096).
+#[tokio::test(start_paused = true)]
+async fn the_checked_window_is_handed_to_the_provider() {
+    let p = project();
+    let ollama = Scripted::new("local-ollama", vec![ok("done")]);
+    let mut s = lm_step(&ollama, vec![]);
+    s.inputs = vec![big_input(10_000)];
+    let w = Windows::new().set(
+        "local-ollama",
+        "model-0",
+        vec![known(32768, WindowSource::Loaded)],
+    );
+    let plan = with_windows(plan(vec![s], limits_with(Zero)), &w);
+    let outcome = run(&p, &plan).await;
+    assert_eq!(outcome.status, "succeeded", "{outcome:?}");
+    let j = journal(&p.db, &outcome.run_id);
+    assert_eq!(j.calls[0].context_window, Some(32768));
+    assert_eq!(handed(&ollama, 0), Some(32768));
+}
+
+/// Owner Q2: a link that is not checked is handed no window, and a window checked
+/// for one link never carries over to the next: link 0's 4,096 is not on
+/// link 1's request (a cloud link), nor on a plan with no port.
+#[tokio::test(start_paused = true)]
+async fn a_window_is_handed_only_for_the_link_it_was_checked_on() {
+    let p = project();
+    let zero = Scripted::new("local-ollama", vec![http(500)]);
+    let cloud = Scripted::new("cloud", vec![ok("done")]);
+    let w = Windows::new().set(
+        "local-ollama",
+        "model-0",
+        vec![known(4096, WindowSource::Loaded)],
+    );
+    let s = lm_step(
+        &zero,
+        vec![link(&cloud, "model-1", "Cloud › model-1", local())],
+    );
+    let checked = with_windows(plan(vec![s], limits_with(Zero)), &w);
+    let outcome = run(&p, &checked).await;
+    assert_eq!(outcome.status, "succeeded", "{outcome:?}");
+    assert!(zero.calls() >= 1);
+    for n in 0..zero.calls() {
+        assert_eq!(handed(&zero, n), Some(4096), "try {n} on link 0");
+    }
+    assert_eq!(cloud.calls(), 1);
+    assert_eq!(handed(&cloud, 0), None, "never carried to the next link");
+
+    let p = project();
+    let plain = Scripted::new("local-ollama", vec![ok("done")]);
+    let unchecked = plan(vec![lm_step(&plain, vec![])], limits_with(Zero));
+    let outcome = run(&p, &unchecked).await;
+    assert_eq!(outcome.status, "succeeded", "{outcome:?}");
+    assert_eq!(handed(&plain, 0), None, "no port: no window");
+}
+
+/// D5 (owner, 2026-12-04): a model with no known maximum is sent 4,096
+/// (source `default`) with the reply budget halved to 2,048, and a prompt of
+/// about 1,400 tokens fits at that fallback and is sent, handed 4,096.
+#[tokio::test(start_paused = true)]
+async fn a_prompt_of_about_1400_tokens_fits_the_4096_fallback() {
+    let p = project();
+    let ollama = Scripted::new("local-ollama", vec![ok("done")]);
+    let mut s = lm_step(&ollama, vec![]);
+    s.max_output_tokens = 8192;
+    s.inputs = vec![big_input(1_400)];
+    let prompt = prompt_tokens(&{
+        let probe = Scripted::new("x", vec![ok("done")]);
+        let q = project();
+        let mut t = lm_step(&probe, vec![]);
+        t.inputs = vec![big_input(1_400)];
+        run(&q, &plan(vec![t], limits_with(Zero))).await;
+        probe.seen()[0].request.clone()
+    });
+    assert!(
+        (1_300..=1_500).contains(&prompt),
+        "about 1,400 tokens: {prompt}"
+    );
+    let w = Windows::new().set(
+        "local-ollama",
+        "model-0",
+        vec![WindowRead::Known(KnownWindow {
+            tokens: 4096,
+            source: WindowSource::Default,
+            warning: Some(default_warning()),
+        })],
+    );
+    let checked = with_windows(plan(vec![s], limits_with(Zero)), &w);
+    let outcome = run(&p, &checked).await;
+    assert_eq!(outcome.status, "succeeded", "{outcome:?}");
+    assert_eq!(ollama.calls(), 1);
+    let sent = &ollama.seen()[0].request;
+    assert_eq!(sent.max_output_tokens, 2048);
+    assert_eq!(handed(&ollama, 0), Some(4096));
+    let j = journal(&p.db, &outcome.run_id);
+    assert_eq!(j.calls[0].context_window, Some(4096));
+    assert_eq!(j.ledger[0].max_output_tokens, Some(2048));
+}
+
+// ------------------------------------------------------------------ story 4.20, review round 2: one call's check
+
+fn one_request(text_tokens: usize, max_output_tokens: u32) -> am_domain::ChatRequest {
+    am_domain::ChatRequest {
+        model: "model-0".into(),
+        system: Vec::new(),
+        messages: vec![am_domain::Message {
+            role: am_domain::Role::User,
+            parts: vec![am_domain::Part::Instruction(
+                am_domain::Instruction::authored(big_text(text_tokens)),
+            )],
+        }],
+        tools: Vec::new(),
+        max_output_tokens,
+        context_window: am_domain::CheckedWindow::no_window_checked(),
+    }
+}
+
+/// `window::checked_request` (`agentic accounts test local-ollama`): a read
+/// window is set as it is, with the budget kept and no warning; a capped one
+/// halves the budget and says so; a request past the window, a refused
+/// read and a link that is not checked are refused in words, never sent.
+#[tokio::test]
+async fn one_calls_check_sets_halves_or_refuses() {
+    use am_engine::window::checked_request;
+    let read = Windows::new().set(
+        "local-ollama",
+        "model-0",
+        vec![known(32768, WindowSource::Loaded)],
+    );
+    let (req, warning) = checked_request(read.as_ref(), "local-ollama", one_request(100, 4000))
+        .await
+        .unwrap();
+    assert_eq!(req.context_window.tokens(), Some(32768));
+    assert_eq!(req.max_output_tokens, 4000);
+    assert_eq!(warning, None);
+
+    let capped = Windows::new().set(
+        "local-ollama",
+        "model-0",
+        vec![capped(WindowSource::Default)],
+    );
+    let (req, warning) = checked_request(capped.as_ref(), "local-ollama", one_request(100, 4000))
+        .await
+        .unwrap();
+    assert_eq!(req.context_window.tokens(), Some(4096));
+    assert_eq!(req.max_output_tokens, 2048);
+    let warning = warning.expect("the capped window and the lowered budget are said");
+    assert!(
+        warning.contains("2,048") && warning.contains("lowered"),
+        "{warning}"
+    );
+
+    let small = Windows::new().set(
+        "local-ollama",
+        "model-0",
+        vec![known(4096, WindowSource::Loaded)],
+    );
+    let over = checked_request(small.as_ref(), "local-ollama", one_request(5_000, 256)).await;
+    assert!(
+        matches!(&over, Err(w) if w.contains("nothing was sent") && w.contains("4,096")),
+        "{over:?}"
+    );
+
+    let refused = Windows::new().set(
+        "local-ollama",
+        "model-0",
+        vec![WindowRead::Refused("not readable; nothing was sent".into())],
+    );
+    let got = checked_request(refused.as_ref(), "local-ollama", one_request(10, 64)).await;
+    assert_eq!(got.err().as_deref(), Some("not readable; nothing was sent"));
+
+    let unchecked = Windows::new();
+    let got = checked_request(unchecked.as_ref(), "local-ollama", one_request(10, 64)).await;
+    assert!(
+        matches!(&got, Err(w) if w.contains("not checked") && w.contains("nothing was sent")),
+        "{got:?}"
+    );
+}

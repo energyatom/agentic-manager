@@ -2853,6 +2853,7 @@ impl Run<'_> {
                     CallPurpose::Turn => offered.clone(),
                 },
                 max_output_tokens: step.max_output_tokens,
+                context_window: am_domain::CheckedWindow::no_window_checked(),
             };
             // Story 3.8 (AD-8, AD-9, AD-19): the turn's tries, through the
             // seat's links; each reserved (story 3.7) before it is sent.
@@ -3690,8 +3691,10 @@ impl Run<'_> {
                 self.close_pending(&mut pending, "it was not tried again")?;
                 return Ok(Tried::OutOfTime);
             }
+            // Story 4.20: no window unless this link's check below sets it.
             let mut request = ChatRequest {
                 model: link.model.clone(),
+                context_window: am_domain::CheckedWindow::no_window_checked(),
                 ..turn.request.clone()
             };
             // Q5 (DR-231): a link's file check runs before its reservation;
@@ -3772,35 +3775,13 @@ impl Run<'_> {
                         }
                     }
                     WindowRead::Known(mut window) => {
-                        // Review round 2 (owner, 2026-12-02): a window
-                        // capped at 4,096 (or the default) is no read
-                        // window, so the reply budget is at most half of it,
-                        // said with the warning; a step's smaller budget and
-                        // a read window are kept as they are.
-                        let capped = matches!(
-                            window.source,
-                            WindowSource::Provider
-                                | WindowSource::Capabilities
-                                | WindowSource::Default
-                        );
-                        let half = window.tokens / 2;
-                        if capped && request.max_output_tokens > half {
-                            let note = format!(
-                                "its reply budget was lowered from {} to {} tokens, half of the {}-token window",
-                                thousands(u64::from(request.max_output_tokens)),
-                                thousands(u64::from(half)),
-                                thousands(u64::from(window.tokens))
-                            );
-                            request.max_output_tokens = half;
-                            window.warning = Some(match window.warning.take() {
-                                Some(w) => format!("{w}; {note}"),
-                                None => note,
-                            });
-                        }
+                        // Review round 2 (owner, 2026-12-02): a capped
+                        // window halves the reply budget, said with the
+                        // warning (`window::halve_for_capped`).
+                        crate::window::halve_for_capped(&mut window, &mut request);
                         // Review round 1, S1: with the render overhead and
                         // a 25% margin, for the window check only.
-                        let counted = crate::count::window_tokens(&request);
-                        let needs = counted.saturating_add(u64::from(request.max_output_tokens));
+                        let (counted, needs) = crate::window::needs(&request);
                         if needs > u64::from(window.tokens) {
                             self.close_pending(&mut pending, "it was not tried again")?;
                             let end = self.overflow(
@@ -3819,6 +3800,12 @@ impl Run<'_> {
                             )?;
                             return Ok(Tried::Ended(end));
                         }
+                        // Story 4.20 (AD-31, DR-244): the window this
+                        // request was checked against goes with it, made
+                        // here alone; an adapter that sends one (Ollama's
+                        // `num_ctx`) only copies it.
+                        request.context_window =
+                            am_domain::CheckedWindow::engine_checked(window.tokens);
                         checked = Some(CallWindow {
                             tokens: window.tokens,
                             source: window.source,

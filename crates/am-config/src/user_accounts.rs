@@ -9,12 +9,23 @@
 //!   refused, and `secret_ref`, when present, must equal the id. Story 2.3's
 //!   provider and `base_url` rules apply unchanged. A missing file is an
 //!   empty list with no finding (the first add on a Mac).
+//! - `local_windows` (epic 4 story 20; AD-31 as amended 2026-12-04, owner):
+//!   a separate top-level map, not an Account entry, so AD-17's refusal of
+//!   a reserved id as an entry is unchanged. Its one key is `local-ollama`
+//!   (review round 2, owner 2026-12-04; `local-lmstudio` is refused, as its
+//!   window is set in LM Studio itself), its value a whole number of
+//!   tokens; it sets the window a model that is not loaded is loaded at
+//!   (capped at the model's maximum when read).
+//!   Not privilege-widening (AD-15; for story 4.17's exhaustive match;
+//!   owner, 2026-12-04): it sizes a local model's context, adding no host,
+//!   tool, spend ceiling or file access.
 //! - [`key_ref`] is the one predicate every key reader uses: the Keychain
 //!   entry an Account's key is read from, which is only ever its own id,
 //!   and only when `secret_ref` names it; [`key_state`] says whether the
 //!   entry has the line at all (story 2.10: an entry without it is keyless).
 //! - The writer of the file is [`crate::ConfigWriter::for_user_accounts`].
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::finding::{Finding, Report};
@@ -31,12 +42,24 @@ pub const LEGACY_ACCOUNTS_FILE: &str = "models/accounts.yaml";
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UserAccounts {
     accounts: Vec<Account>,
+    /// `local_windows`: `local-ollama` to its window, in
+    /// tokens (story 4.20).
+    local_windows: BTreeMap<String, u32>,
 }
 
 impl UserAccounts {
     /// The list holding `accounts`.
     pub fn new(accounts: Vec<Account>) -> UserAccounts {
-        UserAccounts { accounts }
+        UserAccounts {
+            accounts,
+            local_windows: BTreeMap::new(),
+        }
+    }
+
+    /// The window `local_windows` sets for the built-in local Account `id`
+    /// (story 4.20), if any.
+    pub fn local_window(&self, id: &str) -> Option<u32> {
+        self.local_windows.get(id).copied()
     }
 
     /// Every Account's id, in file order.
@@ -136,10 +159,12 @@ pub fn load(path: &Path) -> LoadedAccounts {
 pub fn load_bytes(label: &str, bytes: &[u8]) -> LoadedAccounts {
     let mut rep = Report::new(label);
     let mut accounts = Vec::new();
+    let mut local_windows = BTreeMap::new();
     match std::str::from_utf8(bytes) {
         Ok(text) => {
             if let Some(node) = kinds::yaml(&mut rep, text, 0) {
                 accounts = kinds::accounts(&mut rep, &node);
+                local_windows = kinds::local_windows(&mut rep, &node);
             }
         }
         Err(_) => rep.error(1, "the file is not UTF-8 text", "save the file as UTF-8"),
@@ -153,7 +178,10 @@ pub fn load_bytes(label: &str, bytes: &[u8]) -> LoadedAccounts {
     findings.dedup();
     LoadedAccounts {
         findings,
-        accounts: UserAccounts::new(accounts),
+        accounts: UserAccounts {
+            accounts,
+            local_windows,
+        },
     }
 }
 
@@ -234,7 +262,11 @@ const SCHEMA_FIELDS: &[&str] = &[
     "description",
     "base_url",
     "secret_ref",
+    "local_windows",
 ];
 
 /// Words of the app's own messages that a file may also hold.
-const FIXED_WORDS: &[&str] = &["localhost"];
+/// Story 4.20, review round 2: `window` and `studio` are in the file as
+/// part of `local_windows` and `local-lmstudio`, and in the words that
+/// refuse an LM Studio window.
+const FIXED_WORDS: &[&str] = &["localhost", "window", "studio"];

@@ -34,7 +34,9 @@ use am_testkit::{FakeEgress, FakeProjectIdentity, FakeTerminal};
 const CLOCK: &str = "2026-11-30T09:00:00Z";
 
 /// Ollama's chat endpoint, the one URL a run on `local-ollama` calls.
-const OLLAMA_CHAT: &str = "http://127.0.0.1:11434/v1/chat/completions";
+/// Story 4.20 (AD-31): `local-ollama` calls go to Ollama's native chat API;
+/// the compatible captures are replayed re-written as its NDJSON.
+const OLLAMA_CHAT: &str = "http://127.0.0.1:11434/api/chat";
 
 /// The canary the derived fixture's reasoning holds, and its answer never.
 const CANARY: &str = "REASONING-CANARY-7f3a";
@@ -163,7 +165,7 @@ async fn a_thinking_model_answers_and_its_reasoning_is_nowhere() {
     // The owner's capture.
     let root = env.project("thinking");
     let fake = FakeEgress::new();
-    fake.replay(OLLAMA_CHAT, "ollama/chat_thinking.sse");
+    fake.replay_as_native(OLLAMA_CHAT, "ollama/chat_thinking.sse");
     let ran = env.run(&root, "hello", fake.clone()).await;
     assert_eq!(ran.code, 0, "out: {}\nerr: {}", ran.out, ran.err);
     assert!(ran.out.contains(" succeeded"), "{}", ran.out);
@@ -212,7 +214,7 @@ async fn a_thinking_model_answers_and_its_reasoning_is_nowhere() {
     // The canary.
     let root = env.project("canary");
     let fake = FakeEgress::new();
-    fake.replay(OLLAMA_CHAT, "openai_compat/reasoning_canary.sse");
+    fake.replay_as_native(OLLAMA_CHAT, "openai_compat/reasoning_canary.sse");
     let ran = env.run(&root, "hello", fake.clone()).await;
     assert_eq!(ran.code, 0, "out: {}\nerr: {}", ran.out, ran.err);
     let reader = Reader::open(&env.layout(&root).state_db()).unwrap();
@@ -240,7 +242,7 @@ async fn a_reply_cut_while_thinking_fails_the_run_in_words() {
     let env = env();
     let root = env.project("cut");
     let fake = FakeEgress::new();
-    fake.replay(OLLAMA_CHAT, "ollama/chat_thinking_cut.sse");
+    fake.replay_as_native(OLLAMA_CHAT, "ollama/chat_thinking_cut.sse");
     let ran = env.run(&root, "cut", fake.clone()).await;
 
     assert_eq!(ran.code, 1, "out: {}\nerr: {}", ran.out, ran.err);
@@ -253,7 +255,9 @@ async fn a_reply_cut_while_thinking_fails_the_run_in_words() {
     let requests = fake.requests();
     assert_eq!(requests.len(), 1, "no retry, no switch: {requests:?}");
     let body = String::from_utf8_lossy(&requests[0].body).into_owned();
-    assert!(body.contains("\"max_tokens\":64"), "{body}");
+    // Story 4.20: the native reply budget, with the checked window.
+    assert!(body.contains("\"num_predict\":64"), "{body}");
+    assert!(body.contains("\"num_ctx\":32768"), "{body}");
     let reader = Reader::open(&env.layout(&root).state_db()).unwrap();
     let runs = reader.runs().unwrap();
     assert_eq!(runs[0].status, "failed");
@@ -278,7 +282,7 @@ async fn a_leaked_think_tag_is_kept_out_of_the_output_and_later_prompts() {
     let env = env();
     let root = env.project("leak");
     let fake = FakeEgress::new();
-    fake.replay(OLLAMA_CHAT, LEAK);
+    fake.replay_as_native(OLLAMA_CHAT, LEAK);
     let ran = env.run(&root, "hello", fake.clone()).await;
     assert_eq!(ran.code, 0, "out: {}\nerr: {}", ran.out, ran.err);
     let reader = Reader::open(&env.layout(&root).state_db()).unwrap();
@@ -307,7 +311,7 @@ async fn a_leaked_think_tag_is_kept_out_of_the_output_and_later_prompts() {
     )
     .unwrap();
     let fake = FakeEgress::new();
-    fake.replay(OLLAMA_CHAT, LEAK);
+    fake.replay_as_native(OLLAMA_CHAT, LEAK);
     let ran = env.run(&root, "twice", fake.clone()).await;
     assert_eq!(ran.code, 0, "out: {}\nerr: {}", ran.out, ran.err);
     let requests = fake.requests();
@@ -332,16 +336,15 @@ async fn a_think_tag_with_nothing_after_it_fails_the_run_in_words() {
     let fake = FakeEgress::new();
     fake.respond(
         OLLAMA_CHAT,
-        am_testkit::FakeResponse::sse(
+        am_testkit::native_response(&am_testkit::ollama_native_from_sse(
             concat!(
                 "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1795000000,\"model\":\"qwen3.5:4b\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning\":\"plan\"},\"finish_reason\":null}]}\n\n",
                 "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1795000000,\"model\":\"qwen3.5:4b\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"draft</think>\\n\"},\"finish_reason\":\"stop\"}]}\n\n",
                 "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1795000000,\"model\":\"qwen3.5:4b\",\"choices\":[],\"usage\":{\"prompt_tokens\":27,\"completion_tokens\":9,\"total_tokens\":36}}\n\n",
                 "data: [DONE]\n\n"
             )
-            .as_bytes()
-            .to_vec(),
-        ),
+            .as_bytes(),
+        )),
     );
     let ran = env.run(&root, "hello", fake.clone()).await;
     assert_eq!(ran.code, 1, "out: {}\nerr: {}", ran.out, ran.err);
@@ -361,7 +364,7 @@ async fn a_second_stray_think_tag_is_kept_out_of_the_step_output() {
     let env = env();
     let root = env.project("twice");
     let fake = FakeEgress::new();
-    fake.replay(OLLAMA_CHAT, "ollama/chat_thinking_tag_leak_twice.sse");
+    fake.replay_as_native(OLLAMA_CHAT, "ollama/chat_thinking_tag_leak_twice.sse");
     let ran = env.run(&root, "hello", fake.clone()).await;
     assert_eq!(ran.code, 0, "out: {}\nerr: {}", ran.out, ran.err);
     let reader = Reader::open(&env.layout(&root).state_db()).unwrap();

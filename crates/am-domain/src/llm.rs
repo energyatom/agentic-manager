@@ -76,6 +76,38 @@ pub struct Message {
     pub parts: Vec<Part>,
 }
 
+/// The context window a call was checked against (epic 4 story 20; AD-31
+/// as amended 2026-12-04), or none. Owner, 2026-12-04: "once am-engine sets
+/// the window it can't be cleared or changed by a provider". Its value is
+/// private and read only through [`CheckedWindow::tokens`]; it has no
+/// `Default`, setter or arithmetic. Its two makers are named only where
+/// `cargo xtask seam-guard` allows: [`CheckedWindow::engine_checked`] in
+/// am-engine's window check, [`CheckedWindow::no_window_checked`] in the code that
+/// builds requests (am-domain, am-engine, am-app's Account test and spike).
+/// So an adapter can only copy the window it was handed (Ollama's
+/// `options.num_ctx`): never clear, raise, lower, fill or replace it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckedWindow(Option<u32>);
+
+impl CheckedWindow {
+    /// The window am-engine checked the request against. am-engine's
+    /// window check and tests only.
+    pub fn engine_checked(tokens: u32) -> CheckedWindow {
+        CheckedWindow(Some(tokens))
+    }
+
+    /// No window was checked for this request. Request builders and tests
+    /// only; never a provider.
+    pub fn no_window_checked() -> CheckedWindow {
+        CheckedWindow(None)
+    }
+
+    /// The window, in tokens; `None` when none was checked.
+    pub fn tokens(self) -> Option<u32> {
+        self.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatRequest {
     pub model: String,
@@ -83,6 +115,9 @@ pub struct ChatRequest {
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
     pub max_output_tokens: u32,
+    /// The window the engine checked this request against, for the link it
+    /// goes to, or [`CheckedWindow::no_window_checked`] (story 4.20, AD-31).
+    pub context_window: CheckedWindow,
 }
 
 impl ChatRequest {

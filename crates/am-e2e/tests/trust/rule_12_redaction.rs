@@ -51,7 +51,7 @@ use am_domain::{
     Instruction, LlmProvider, Message, Part, ProviderError, Role, RuntimeLayout, SecretString,
     Terminal,
 };
-use am_providers::{AnthropicProvider, OpenAiCompatProvider};
+use am_providers::{AnthropicProvider, OllamaNativeProvider, OpenAiCompatProvider};
 use am_store::WriteCommand;
 use am_testkit::{CollectEvents, FakeEgress, FakeResponse, FakeSecretStore, FakeTerminal};
 use net::{Directory, endpoint, keyed, post};
@@ -142,6 +142,7 @@ fn request() -> ChatRequest {
         }],
         tools: Vec::new(),
         max_output_tokens: 64,
+        context_window: am_domain::CheckedWindow::no_window_checked(),
     }
 }
 
@@ -149,9 +150,15 @@ fn request() -> ChatRequest {
 /// with `body` (plain text) to every call.
 async fn error_bodies(status: u16, body: &str) -> Vec<(&'static str, String)> {
     let mut kept = Vec::new();
-    for which in ["anthropic", "openai-compatible"] {
+    // Story 4.20 (review round 1): `local-ollama`'s native adapter too.
+    for which in ["anthropic", "openai-compatible", "ollama-native"] {
         let egress = FakeEgress::new();
-        let provider: Box<dyn LlmProvider> = if which == "anthropic" {
+        let provider: Box<dyn LlmProvider> = if which == "ollama-native" {
+            egress.respond("/api/chat", FakeResponse::json(status, body));
+            Box::new(OllamaNativeProvider::local(
+                egress.clone() as Arc<dyn EgressClient>
+            ))
+        } else if which == "anthropic" {
             egress.respond("/v1/messages", FakeResponse::json(status, body));
             Box::new(AnthropicProvider::new(
                 egress.clone() as Arc<dyn EgressClient>,
@@ -165,10 +172,16 @@ async fn error_bodies(status: u16, body: &str) -> Vec<(&'static str, String)> {
                 "http://127.0.0.1:8080/v1",
             ))
         };
+        // Story 4.20, review round 2: `local-ollama` is called only with
+        // the engine's checked window.
+        let mut req = request();
+        if which == "ollama-native" {
+            req.context_window = am_domain::CheckedWindow::engine_checked(4096);
+        }
         let outcome = tokio::time::timeout(
             Duration::from_secs(10),
             provider.stream(
-                request(),
+                req,
                 Arc::new(NeverCancel),
                 Arc::new(CollectEvents::default()),
             ),

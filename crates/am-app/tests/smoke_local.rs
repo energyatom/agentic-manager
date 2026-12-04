@@ -61,7 +61,9 @@ use am_testkit::{
 };
 
 const CLOCK: &str = "2026-12-01T09:00:00Z";
-const OLLAMA_CHAT: &str = "/v1/chat/completions";
+/// Story 4.20 (AD-31): `local-ollama` calls go to Ollama's native chat API;
+/// the compatible captures are replayed re-written as its NDJSON.
+const OLLAMA_CHAT: &str = "/api/chat";
 const RAW_OPTION: &str = "AGENTIC_SMOKE_RAW_STREAM";
 /// The fixture's one table id: the stem of the one file under its `tables/`.
 fn table() -> String {
@@ -237,7 +239,7 @@ impl Env {
     /// go through [`Keyed`].
     async fn wired(&self, stream: &str, var: Vars) -> (Ran, Arc<FakeEgress>) {
         let egress = ollama_up("ollama/tags.json");
-        egress.replay(OLLAMA_CHAT, stream);
+        egress.replay_as_native(OLLAMA_CHAT, stream);
         self.wired_on(&egress, var).await
     }
 
@@ -625,10 +627,7 @@ async fn with_the_raw_option_on_an_odd_reply_is_saved_as_one_untrusted_file() {
         header.starts_with('{') && header.ends_with('}') && header.contains("\"untrusted\":true"),
         "first line is a JSON header marking it untrusted: {header}"
     );
-    assert!(
-        text.contains("chatcmpl-fixture-ollama-thinking-tag-leak"),
-        "the response bytes"
-    );
+    assert!(text.contains("\"done_reason\""), "the response bytes");
     assert!(text.contains("</think>"));
     assert!(!text.contains(HEADER_CANARY), "no credential");
     assert!(!text.contains("Write exactly one row"), "no request words");
@@ -659,9 +658,9 @@ async fn with_the_raw_option_on_an_empty_answer_is_saved() {
     let egress = ollama_up("ollama/tags.json");
     egress.respond(
         OLLAMA_CHAT,
-        am_testkit::FakeResponse::sse(
-            b"data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_vec(),
-        ),
+        am_testkit::native_response(&am_testkit::ollama_native_from_sse(
+            b"data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )),
     );
 
     let (ran, _) = env.wired_on(&egress, vars(&[(RAW_OPTION, "1")])).await;
@@ -713,7 +712,11 @@ fn thinking_project(env: &Env, id: Option<&str>) -> PathBuf {
 /// raw-stream sink. Returns the exit code.
 async fn run_hello(env: &Env, root: &Path, chat_url_part: &str, sink: &Arc<Recorder>) -> i32 {
     let egress = FakeEgress::new();
-    egress.replay(chat_url_part, LEAK);
+    if chat_url_part == OLLAMA_CHAT {
+        egress.replay_as_native(chat_url_part, LEAK);
+    } else {
+        egress.replay(chat_url_part, LEAK);
+    }
     // Story 3.10 (manager-approved, fixture only): the window read goes to
     // a recorded Ollama with the seat's model loaded.
     let egress = am_testkit::Discovering::loaded(egress);
@@ -757,7 +760,7 @@ async fn the_run_context_sink_reaches_a_reserved_account_in_the_smoke_project() 
     let root = thinking_project(&env, Some(SMOKE_PROJECT_ID));
     let sink = Arc::new(Recorder::default());
 
-    run_hello(&env, &root, "/chat/completions", &sink).await;
+    run_hello(&env, &root, OLLAMA_CHAT, &sink).await;
 
     let calls = sink.calls();
     assert_eq!(calls.len(), 1, "{} calls", calls.len());
@@ -773,7 +776,7 @@ async fn another_project_never_reaches_the_sink() {
     let root = thinking_project(&env, None);
     let sink = Arc::new(Recorder::default());
 
-    run_hello(&env, &root, "/chat/completions", &sink).await;
+    run_hello(&env, &root, OLLAMA_CHAT, &sink).await;
 
     assert!(sink.calls().is_empty(), "{:?}", sink.calls().len());
 }
@@ -1107,7 +1110,7 @@ async fn the_gate_continuation_and_the_queued_start_it_makes_reach_the_sink() {
     // The owner approves the first at the gate; the queued one then starts on
     // the binary's factory, whose chat endpoint leaks a thinking tag.
     let egress = FakeEgress::new();
-    egress.replay("chat/completions", LEAK);
+    egress.replay_as_native(OLLAMA_CHAT, LEAK);
     // Story 3.10 (manager-approved, fixture only): the window read goes to
     // a recorded Ollama with the seat's model loaded.
     let egress = am_testkit::Discovering::loaded(egress);

@@ -35,6 +35,24 @@
 //!
 //! No network. Written before the chain exists (tester, 2026-12-01; second
 //! round the same day).
+//!
+//! Epic 4 story 20 (AD-31 as amended 2026-12-04, DR-244) changes the chain
+//! for `local-ollama` only, whose calls now send `num_ctx`: a loaded model
+//! is checked at its reported window as it is (3.10's lowering to the
+//! model's own `num_ctx` else 4,096 is lifted, no `/api/show` read); a model
+//! that is not loaded gets the default window, 32,768 unless the Accounts
+//! file's `local_windows` sets another, capped by its maximum from
+//! `/api/show` (read before the load), and is loaded with exactly
+//! `{"model":…,"options":{"num_ctx":<that window>}}`; the window Ollama then
+//! reports is used. No maximum: 4,096, source `default` (so the engine
+//! halves the reply budget). An impossible load: that same window, source
+//! `provider`. LM Studio is unchanged.
+//!
+//! ```text
+//! am_providers::local::{context_window_at, DEFAULT_LOCAL_WINDOW}   // 32_768
+//! context_window_at(egress, account, model, declared: Option<u32>,
+//!     local_window: Option<u32>, limits) -> WindowRead
+//! ```
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,7 +62,10 @@ use std::time::Duration;
 use am_domain::local::{DEFAULT_CONTEXT_WINDOW, KnownWindow, WindowRead, WindowSource};
 use am_domain::net::Caller;
 use am_domain::{BoxFuture, EgressClient, EgressError, HttpMethod, HttpRequest, HttpResponse};
-use am_providers::local::{LM_STUDIO_LOAD, Limits, OLLAMA_GENERATE, OLLAMA_SHOW, context_window};
+use am_providers::local::{
+    DEFAULT_LOCAL_WINDOW, LM_STUDIO_LOAD, Limits, OLLAMA_GENERATE, OLLAMA_SHOW, context_window,
+    context_window_at,
+};
 use am_testkit::{FakeEgress, FakeResponse};
 use serde_json::{Value, json};
 
@@ -213,7 +234,7 @@ fn assert_reserved_and_bare(requests: &[HttpRequest], account: &str, model: &str
             "{}",
             line(r)
         );
-        if !r.body.is_empty() {
+        if !r.body.is_empty() && r.url != OLL_GENERATE {
             let body: Value = serde_json::from_slice(&r.body).unwrap();
             assert_eq!(
                 body,
@@ -223,6 +244,43 @@ fn assert_reserved_and_bare(requests: &[HttpRequest], account: &str, model: &str
             );
         }
     }
+}
+
+/// Story 4.20: Ollama's load asks for exactly the model and one window.
+fn assert_ollama_loads_at(requests: &[HttpRequest], model: &str, window: u32) {
+    let loads: Vec<Value> = requests
+        .iter()
+        .filter(|r| r.url == OLL_GENERATE)
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert_eq!(
+        loads,
+        vec![json!({ "model": model, "options": { "num_ctx": window } })],
+        "one load, the model and num_ctx only"
+    );
+}
+
+/// An `/api/ps` answer with `qwen3.5:4b` loaded at `window`.
+fn ps_at(window: u32) -> FakeResponse {
+    FakeResponse::json(
+        200,
+        &json!({"models": [{"name": QWEN_OLL, "model": QWEN_OLL, "context_length": window}]})
+            .to_string(),
+    )
+}
+
+/// Ollama not loaded, `/api/show` answering `show`, the load answered 200;
+/// once loaded, `/api/ps` reports `loaded_at`.
+fn ollama_cold(show: &str, loaded_at: u32) -> Arc<Phased> {
+    let before = ollama(
+        "ollama/ps_empty.json",
+        Some(recorded(200, "ollama/generate_load.json")),
+        Some(show),
+    );
+    let after = FakeEgress::new();
+    after.replay(OLL_TAGS, "ollama/tags.json");
+    after.respond(OLL_PS, ps_at(loaded_at));
+    Phased::new(before, after)
 }
 
 /// A capped or default window's warning (D13): one line naming the model,
@@ -244,6 +302,7 @@ fn assert_warned(k: &KnownWindow, model: &str, account: &str) {
 #[test]
 fn the_constants_and_the_source_words() {
     assert_eq!(DEFAULT_CONTEXT_WINDOW, 4_096);
+    assert_eq!(DEFAULT_LOCAL_WINDOW, 32_768);
     assert_eq!(LM_STUDIO_LOAD, "/api/v1/models/load");
     assert_eq!(OLLAMA_GENERATE, "/api/generate");
     assert_eq!(OLLAMA_SHOW, "/api/show");
@@ -295,13 +354,11 @@ async fn lm_studio_loaded_window_by_instance_id() {
     assert_eq!((k.tokens, k.source), (32768, WindowSource::Loaded));
 }
 
-/// Row 4, source (1), Ollama: `/api/tags`, then `/api/ps`, then (review
-/// round 2) `/api/show` for its num_ctx; no load and no further
-/// `/api/show`.
+/// Row 4, source (1), Ollama: `/api/tags`, then `/api/ps`; story 4.20: the
+/// reported window is used as it is, with no `/api/show` read and no load.
 #[tokio::test]
 async fn ollama_loaded_window_is_source_one() {
-    // Review round 2 (owner, 2026-12-02): the model's own num_ctx (32768)
-    // is read too (`/api/show`); its reload window holds the reported one.
+    // Story 4.20: the reported window as it is; `/api/show` is not read.
     let egress = ollama(
         "ollama/ps_loaded.json",
         Some(recorded(200, "ollama/generate_load.json")),
@@ -318,11 +375,7 @@ async fn ollama_loaded_window_is_source_one() {
     );
     assert_eq!(
         lines(&egress.requests()),
-        vec![
-            format!("GET {OLL_TAGS}"),
-            format!("GET {OLL_PS}"),
-            format!("POST {OLL_SHOW}")
-        ]
+        vec![format!("GET {OLL_TAGS}"), format!("GET {OLL_PS}")]
     );
 }
 
@@ -373,24 +426,13 @@ async fn lm_studio_loads_on_demand_then_reads_the_loaded_window() {
     assert!(k.tokens < 262_144);
 }
 
-/// Owner test 1, Ollama: not loaded: one `POST /api/generate` with exactly
-/// `{"model":"qwen3.5:4b"}` (the documented load: no prompt, no
-/// keep_alive, no options), then `/api/ps` again, then (review round 2)
-/// `/api/show` for the num_ctx it would reload at.
+/// Owner test 1, Ollama, as story 4.20 restates it: not loaded:
+/// `/api/show` first (its maximum, 262,144), then one `POST /api/generate`
+/// with exactly `{"model":"qwen3.5:4b","options":{"num_ctx":32768}}` (the
+/// default, below the maximum), then `/api/ps` again; its window is used.
 #[tokio::test]
 async fn ollama_loads_on_demand_then_reads_the_loaded_window() {
-    let before = ollama(
-        "ollama/ps_empty.json",
-        Some(recorded(200, "ollama/generate_load.json")),
-        Some("ollama/show_model_info.json"),
-    );
-    // Review round 2: the loaded model's num_ctx (32768) is read too.
-    let after = ollama(
-        "ollama/ps_loaded.json",
-        None,
-        Some("ollama/show_num_ctx_32k.json"),
-    );
-    let egress = Phased::new(before, after);
+    let egress = ollama_cold("ollama/show_model_info.json", 32768);
     let k = known(
         &read_on(egress.clone(), OLL, QWEN_OLL, None).await,
         "on demand",
@@ -408,13 +450,14 @@ async fn ollama_loads_on_demand_then_reads_the_loaded_window() {
         vec![
             format!("GET {OLL_TAGS}"),
             format!("GET {OLL_PS}"),
+            format!("POST {OLL_SHOW}"),
             format!("POST {OLL_GENERATE}"),
             format!("GET {OLL_TAGS}"),
             format!("GET {OLL_PS}"),
-            format!("POST {OLL_SHOW}"),
         ]
     );
     assert_reserved_and_bare(&egress.requests(), OLL, QWEN_OLL);
+    assert_ollama_loads_at(&egress.requests(), QWEN_OLL, 32768);
 }
 
 /// Only a chat model the server lists is ever loaded: a model it does not
@@ -483,11 +526,15 @@ async fn lm_studio_load_impossible_caps_the_maximum_at_4096() {
     );
 }
 
-/// Owner test 2, Ollama: the load answers 404 (not pulled): `/api/show`'s
-/// length capped at 4,096, with the warning; `num_ctx` too.
+/// Story 4.20, Ollama: the load answers 404: the window it was to load at
+/// (the default 32,768 capped by `/api/show`'s maximum) is used, source
+/// `provider`, with the warning; never the full maximum.
 #[tokio::test]
-async fn ollama_load_impossible_caps_the_maximum_at_4096() {
-    for show in ["ollama/show_model_info.json", "ollama/show_num_ctx.json"] {
+async fn ollama_load_impossible_uses_the_default_capped_by_its_maximum() {
+    for (show, want) in [
+        ("ollama/show_model_info.json", 32768u32),
+        ("ollama/show_num_ctx.json", 8192),
+    ] {
         let egress = ollama(
             "ollama/ps_empty.json",
             Some(recorded(404, "ollama/generate_not_found.json")),
@@ -496,10 +543,13 @@ async fn ollama_load_impossible_caps_the_maximum_at_4096() {
         let k = known(&read(&egress, OLL, QWEN_OLL, None).await, show);
         assert_eq!(
             (k.tokens, k.source),
-            (4096, WindowSource::Provider),
+            (want, WindowSource::Provider),
             "{show}"
         );
-        assert_warned(&k, QWEN_OLL, OLL);
+        let w = k.warning.expect("an impossible load warns");
+        assert!(w.contains(QWEN_OLL) && w.contains(OLL), "{w}");
+        assert!(w.contains("could not be loaded"), "{w}");
+        assert_ollama_loads_at(&egress.requests(), QWEN_OLL, want);
     }
 }
 
@@ -609,11 +659,14 @@ async fn a_failed_load_never_reads_as_the_maximum() {
     ] {
         for declared in [None, Some(262_144), Some(65_536)] {
             let k = known(&read(&egress, account, model, declared).await, account);
-            assert!(
-                k.tokens <= DEFAULT_CONTEXT_WINDOW,
-                "{account} {declared:?}: {k:?}"
-            );
-            assert!(10_000 > k.tokens, "a 10,000-token prompt does not fit");
+            assert!(k.tokens < 262_144, "{account} {declared:?}: {k:?}");
+            if account == LMS {
+                assert!(k.tokens <= DEFAULT_CONTEXT_WINDOW, "{declared:?}: {k:?}");
+                assert!(10_000 > k.tokens, "a 10,000-token prompt does not fit");
+            } else {
+                // Story 4.20: Ollama is sent this window as `num_ctx`.
+                assert_eq!(k.tokens, DEFAULT_LOCAL_WINDOW, "{declared:?}");
+            }
             assert!(k.warning.is_some());
         }
     }
@@ -832,57 +885,212 @@ async fn several_loaded_instances_use_the_smallest_window() {
 
 // ------------------------------------------------------------------ review round 2 (owner, 2026-12-02)
 
-/// Round 2: Ollama's prompts are checked against the smaller of its
-/// reported (`/api/ps`) window and the window it would reload at: the
-/// model's own `num_ctx` (`/api/show` parameters) when it sets one, else
-/// 4,096. ps 32k and no `num_ctx` → 4,096; ps 32k and `num_ctx 8192` →
-/// 8,192; each read asks `/api/show` with exactly `{"model":…}`.
+/// Story 4.20 (lifts round 2's lowering for `local-ollama`): a loaded model
+/// is checked at its reported window whatever its own `num_ctx`, with no
+/// warning and no `/api/show` read: the call sends that window.
 #[tokio::test]
-async fn ollama_is_checked_at_the_smaller_of_ps_and_its_reload_window() {
-    for (show, want) in [
-        ("ollama/show_model_info.json", 4096u32),
-        ("ollama/show_no_context.json", 4096),
-        ("ollama/show_num_ctx.json", 8192),
+async fn ollama_is_checked_at_its_loaded_window() {
+    for show in [
+        "ollama/show_model_info.json",
+        "ollama/show_no_context.json",
+        "ollama/show_num_ctx.json",
     ] {
         let egress = ollama("ollama/ps_loaded.json", None, Some(show));
         let k = known(&read(&egress, OLL, QWEN_OLL, None).await, show);
-        assert_eq!((k.tokens, k.source), (want, WindowSource::Loaded), "{show}");
         assert_eq!(
-            lines(&egress.requests()),
-            vec![
-                format!("GET {OLL_TAGS}"),
-                format!("GET {OLL_PS}"),
-                format!("POST {OLL_SHOW}"),
-            ],
+            k,
+            KnownWindow {
+                tokens: 32768,
+                source: WindowSource::Loaded,
+                warning: None
+            },
             "{show}"
         );
-        assert_reserved_and_bare(&egress.requests(), OLL, QWEN_OLL);
-        let w = k.warning.expect("a lowered window warns");
-        let reload = if want == 4096 { "4,096" } else { "8,192" };
-        assert!(w.contains("32,768") && w.contains(reload), "{w}");
+        assert_eq!(
+            lines(&egress.requests()),
+            vec![format!("GET {OLL_TAGS}"), format!("GET {OLL_PS}")],
+            "{show}"
+        );
     }
-    // `/api/show` not answering: the reload window is not known: 4,096.
     let egress = ollama("ollama/ps_loaded.json", None, None);
     let k = known(&read(&egress, OLL, QWEN_OLL, None).await, "no show");
-    assert_eq!((k.tokens, k.source), (4096, WindowSource::Loaded));
+    assert_eq!((k.tokens, k.source), (32768, WindowSource::Loaded));
 }
 
-/// Round 2: a `num_ctx` larger than the reported window keeps the reported
-/// one (the smaller), with no warning.
+/// Story 4.20 (D4): a model that is not loaded loads at the default window
+/// (32,768, or the `local_windows` value) capped by its maximum, never the
+/// full maximum by default: maximum 262,144 → 32,768; 8,192 → 8,192; a
+/// `local_windows` value of 65,536 → 65,536, of 16,384 → 16,384, of 200,000
+/// with a maximum of 131,072 → 131,072.
 #[tokio::test]
-async fn ollama_keeps_its_reported_window_when_num_ctx_is_larger() {
-    let egress = ollama("ollama/ps_loaded.json", None, None);
-    egress.respond(
-        OLL_SHOW,
-        FakeResponse::json(200, r#"{"parameters":"num_ctx 65536","model_info":{}}"#),
+async fn an_unloaded_model_loads_at_the_default_capped_by_its_maximum() {
+    for (show, local, want) in [
+        ("ollama/show_model_info.json", None, 32768u32),
+        ("ollama/show_num_ctx.json", None, 8192),
+        ("ollama/show_model_info.json", Some(65536u32), 65536),
+        ("ollama/show_model_info.json", Some(16384), 16384),
+        ("ollama/show_num_ctx_128k.json", Some(200_000), 131_072),
+    ] {
+        let egress = ollama_cold(show, want);
+        let read = context_window_at(
+            egress.clone(),
+            OLL,
+            QWEN_OLL,
+            None,
+            local,
+            Limits::default(),
+        )
+        .await;
+        let k = known(&read, show);
+        assert_eq!(
+            (k.tokens, k.source, k.warning.clone()),
+            (want, WindowSource::LoadedOnDemand, None),
+            "{show} {local:?}"
+        );
+        assert_ollama_loads_at(&egress.requests(), QWEN_OLL, want);
+    }
+}
+
+/// D3: the window Ollama reports after the load is the one used (and sent),
+/// even when it differs from the one asked for.
+#[tokio::test]
+async fn the_window_ollama_reports_after_loading_is_used() {
+    let egress = ollama_cold("ollama/show_model_info.json", 16384);
+    let k = known(
+        &read_on(egress.clone(), OLL, QWEN_OLL, None).await,
+        "reported",
     );
-    let k = known(&read(&egress, OLL, QWEN_OLL, None).await, "larger");
-    assert_eq!(
-        k,
-        KnownWindow {
-            tokens: 32768,
-            source: WindowSource::Loaded,
-            warning: None
+    assert_eq!((k.tokens, k.source), (16384, WindowSource::LoadedOnDemand));
+    assert_ollama_loads_at(&egress.requests(), QWEN_OLL, 32768);
+}
+
+/// D5: no maximum in `/api/show`: loaded at 4,096, read as the default
+/// source (so the engine halves the reply budget), with the warning.
+#[tokio::test]
+async fn no_maximum_loads_at_4096_as_the_default() {
+    let egress = ollama_cold("ollama/show_no_context.json", 4096);
+    let read = context_window_at(
+        egress.clone(),
+        OLL,
+        QWEN_OLL,
+        None,
+        Some(65536),
+        Limits::default(),
+    )
+    .await;
+    let k = known(&read, "no maximum");
+    assert_eq!((k.tokens, k.source), (4096, WindowSource::Default));
+    assert_warned(&k, QWEN_OLL, OLL);
+    assert_ollama_loads_at(&egress.requests(), QWEN_OLL, 4096);
+}
+
+/// In v1 only `local-ollama`'s `local_windows` value has an effect: LM
+/// Studio's read and load are unchanged by one.
+#[tokio::test]
+async fn a_local_window_does_not_change_lm_studio() {
+    let plain = lm_studio(
+        "lmstudio/models_none_loaded.json",
+        Some(FakeResponse::json(500, "{}")),
+    );
+    let set = lm_studio(
+        "lmstudio/models_none_loaded.json",
+        Some(FakeResponse::json(500, "{}")),
+    );
+    let a = read(&plain, LMS, QWEN_LMS, None).await;
+    let b = context_window_at(
+        set.clone() as Arc<dyn EgressClient>,
+        LMS,
+        QWEN_LMS,
+        None,
+        Some(65536),
+        Limits::default(),
+    )
+    .await;
+    assert_eq!(a, b);
+    let bodies =
+        |e: &FakeEgress| -> Vec<Vec<u8>> { e.requests().into_iter().map(|r| r.body).collect() };
+    assert_eq!(bodies(&plain), bodies(&set));
+}
+
+/// Review round 1: an impossible load with a `local_windows` value
+/// uses that value (capped by the maximum), and the load asked for it.
+#[tokio::test]
+async fn an_impossible_load_uses_the_local_window() {
+    let egress = ollama(
+        "ollama/ps_empty.json",
+        Some(recorded(404, "ollama/generate_not_found.json")),
+        Some("ollama/show_model_info.json"),
+    );
+    let read = context_window_at(
+        egress.clone() as Arc<dyn EgressClient>,
+        OLL,
+        QWEN_OLL,
+        None,
+        Some(16384),
+        Limits::default(),
+    )
+    .await;
+    let k = known(&read, "local window");
+    assert_eq!((k.tokens, k.source), (16384, WindowSource::Provider));
+    assert_ollama_loads_at(&egress.requests(), QWEN_OLL, 16384);
+}
+
+/// Review round 1: `/api/show` not answering on a cold model is told
+/// apart from one that gives no maximum: the words say its information
+/// could not be read and `local_windows` was not used.
+#[tokio::test]
+async fn a_failed_show_is_named_in_the_words() {
+    let before = ollama(
+        "ollama/ps_empty.json",
+        Some(recorded(200, "ollama/generate_load.json")),
+        None,
+    );
+    before.respond(OLL_SHOW, FakeResponse::json(500, "{}"));
+    let after = FakeEgress::new();
+    after.replay(OLL_TAGS, "ollama/tags.json");
+    after.respond(OLL_PS, ps_at(4096));
+    let egress = Phased::new(before, after);
+    let read = context_window_at(
+        egress.clone(),
+        OLL,
+        QWEN_OLL,
+        None,
+        Some(65536),
+        Limits::default(),
+    )
+    .await;
+    let k = known(&read, "show failed");
+    assert_eq!((k.tokens, k.source), (4096, WindowSource::Default));
+    let w = k.warning.unwrap();
+    assert!(
+        w.contains("could not be read") && w.contains("local_windows"),
+        "{w}"
+    );
+    assert_ollama_loads_at(&egress.requests(), QWEN_OLL, 4096);
+
+    let egress = ollama_cold("ollama/show_no_context.json", 4096);
+    let k = known(&read_on(egress, OLL, QWEN_OLL, None).await, "no maximum");
+    let w = k.warning.unwrap();
+    assert!(
+        w.contains("reports no maximum") && !w.contains("could not be read"),
+        "{w}"
+    );
+}
+
+/// Review round 2: an Ollama that answers its list but not which models are
+/// loaded is not called "not answering": the refusal says it answers and
+/// why, and asks for no start.
+#[tokio::test]
+async fn a_server_that_answered_is_not_called_not_answering() {
+    let egress = FakeEgress::new();
+    egress.replay(OLL_TAGS, "ollama/tags.json");
+    egress.respond(OLL_PS, FakeResponse::json(500, "{}"));
+    match read(&egress, OLL, QWEN_OLL, None).await {
+        WindowRead::Refused(words) => {
+            assert!(words.starts_with("`local-ollama` answers, but"), "{words}");
+            assert!(!words.contains("is not answering"), "{words}");
+            assert!(words.contains("nothing was sent"), "{words}");
         }
-    );
+        other => panic!("refused, not {other:?}"),
+    }
 }

@@ -28,6 +28,7 @@ fn request(part: Part) -> ChatRequest {
         }],
         tools: vec![],
         max_output_tokens: 64,
+        context_window: am_domain::CheckedWindow::no_window_checked(),
     }
 }
 

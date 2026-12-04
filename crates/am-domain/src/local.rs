@@ -90,13 +90,16 @@ pub enum WindowSource {
     /// The model was not loaded; the server was asked to load it, then
     /// reported this window.
     LoadedOnDemand,
-    /// The load was impossible: the provider's per-model maximum, capped at
-    /// [`DEFAULT_CONTEXT_WINDOW`].
+    /// The load was impossible. LM Studio: its per-model maximum, capped at
+    /// [`DEFAULT_CONTEXT_WINDOW`]. Ollama (story 4.20): the window it was to
+    /// be loaded at (its default window, at most its maximum), which its
+    /// call sends as `num_ctx`.
     Provider,
     /// No provider maximum: `models/capabilities.yaml` `context_window`,
     /// capped at [`DEFAULT_CONTEXT_WINDOW`].
     Capabilities,
-    /// Nothing known: [`DEFAULT_CONTEXT_WINDOW`].
+    /// Nothing known: [`DEFAULT_CONTEXT_WINDOW`] (Ollama, story 4.20: also a
+    /// model with no maximum, loaded at it).
     Default,
 }
 
@@ -130,13 +133,13 @@ impl WindowSource {
         match self {
             WindowSource::Loaded => "its loaded window",
             WindowSource::LoadedOnDemand => "its window once loaded for this step",
-            WindowSource::Provider => "4,096 at most, as it could not be loaded",
+            WindowSource::Provider => {
+                "a capped window as it could not be loaded (on LM Studio its maximum, 4,096 at most; on Ollama its default window, at most its maximum)"
+            }
             WindowSource::Capabilities => {
                 "your models/capabilities.yaml, capped at 4,096, as it could not be loaded"
             }
-            WindowSource::Default => {
-                "the default of 4,096 tokens, as its real window is not known; it could not be loaded"
-            }
+            WindowSource::Default => "the default of 4,096 tokens, as its real window is not known",
         }
     }
 }
