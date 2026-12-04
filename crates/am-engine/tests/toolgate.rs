@@ -309,7 +309,7 @@ async fn duplicate_manifest_ids_are_refused() {
             hand_off: HandOff::Next,
             limits: Limits::default(),
             model: "example-local".into(),
-            max_output_tokens: 64,
+            max_output_tokens: Some(64),
             provider: llm,
             prompt: am_engine::prompt::StepPrompt::default(),
             output_schema: None,

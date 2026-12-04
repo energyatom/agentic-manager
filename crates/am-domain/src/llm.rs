@@ -318,6 +318,12 @@ impl ProviderError {
 /// are `UntrustedData`: a sink only stores them and nothing reads them back.
 pub trait RawStreamSink: Send + Sync {
     fn odd(&self, account: &str, run_id: &str, step_id: &str, bytes: &[u8]);
+    /// Story 3.13: the one project (its id text) this sink was made for, if
+    /// any; a run hands its adapters only a sink made for its own project
+    /// (or the smoke project's). `None` by default.
+    fn project(&self) -> Option<String> {
+        None
+    }
 }
 
 pub trait LlmProvider: Send + Sync {

@@ -510,14 +510,24 @@ impl RawStreamSink for ScopedRawStream {
 }
 
 /// The sink a run of the project `id` may hand its reserved local Accounts'
-/// adapters (story 3.26): `sink`, scoped to the project's journal, only for
-/// the smoke project.
+/// adapters (story 3.26): `sink`, scoped to the project's journal: a sink
+/// bound to a project (story 3.13, golden-local's scratch project) only for
+/// that project, an unbound one only for the smoke project.
 pub(crate) fn raw_stream_for(
     sink: &Option<Arc<dyn RawStreamSink>>,
     id: &am_domain::ProjectId,
     layout: &am_domain::RuntimeLayout,
 ) -> Option<Arc<dyn RawStreamSink>> {
     sink.clone()
-        .filter(|_| id.to_string() == crate::smoke::SMOKE_PROJECT_ID)
+        .filter(|sink| {
+            // Decided by the sink's own binding alone (story 3.13, Opus
+            // review round 1): a sink made for a project serves only that
+            // project; an unbound one only the smoke project.
+            let id = id.to_string();
+            match sink.project() {
+                Some(own) => own == id,
+                None => id == crate::smoke::SMOKE_PROJECT_ID,
+            }
+        })
         .map(|sink| scoped_raw_stream(sink, layout.state_db()))
 }

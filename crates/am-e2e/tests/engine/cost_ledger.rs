@@ -76,7 +76,7 @@ fn eur_money() -> RunMoney {
 fn priced(key: &str, provider: Arc<dyn LlmProvider>) -> StepPlan {
     StepPlan {
         price: Some(cloud()),
-        max_output_tokens: 4_096,
+        max_output_tokens: Some(4_096),
         ..step(key, provider)
     }
 }
@@ -946,7 +946,7 @@ async fn a_step_without_a_price_is_refused_before_any_row() {
 async fn a_large_reservation_is_never_refused() {
     let p = project();
     let large = StepPlan {
-        max_output_tokens: 2_000_000,
+        max_output_tokens: Some(2_000_000),
         ..priced("draft", texts(&["done"]))
     };
 

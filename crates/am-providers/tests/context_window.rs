@@ -336,7 +336,8 @@ async fn lm_studio_loaded_window_is_source_one() {
         KnownWindow {
             tokens: 32768,
             source: WindowSource::Loaded,
-            warning: None
+            warning: None,
+            thinks: false,
         }
     );
     assert_eq!(lines(&egress.requests()), vec![format!("GET {LMS_MODELS}")]);
@@ -370,7 +371,9 @@ async fn ollama_loaded_window_is_source_one() {
         KnownWindow {
             tokens: 32768,
             source: WindowSource::Loaded,
-            warning: None
+            warning: None,
+            // Story 3.13: the fixture's `/api/tags` lists `thinking`.
+            thinks: true,
         }
     );
     assert_eq!(
@@ -442,7 +445,9 @@ async fn ollama_loads_on_demand_then_reads_the_loaded_window() {
         KnownWindow {
             tokens: 32768,
             source: WindowSource::LoadedOnDemand,
-            warning: None
+            warning: None,
+            // Story 3.13: the fixture's `/api/tags` lists `thinking`.
+            thinks: true,
         }
     );
     assert_eq!(
@@ -902,7 +907,9 @@ async fn ollama_is_checked_at_its_loaded_window() {
             KnownWindow {
                 tokens: 32768,
                 source: WindowSource::Loaded,
-                warning: None
+                warning: None,
+                // Story 3.13: the fixture's `/api/tags` lists `thinking`.
+                thinks: true,
             },
             "{show}"
         );

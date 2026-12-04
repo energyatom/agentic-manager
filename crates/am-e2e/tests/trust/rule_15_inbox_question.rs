@@ -49,6 +49,7 @@ impl ContextWindows for Small {
                 tokens: 4096,
                 source: WindowSource::Loaded,
                 warning: None,
+                thinks: false,
             })
         })
     }

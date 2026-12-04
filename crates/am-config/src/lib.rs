@@ -106,7 +106,7 @@ pub use writer::FailPoint;
 pub use writer::{
     ConfigCreate, ConfigEdit, ConfigIdentityAssign, ConfigWriter, EditOp, ReconcileReport,
     WriteError, canonical_bytes, config_files, create_project_from_template, seed_project_id,
-    sha256_hex,
+    set_every_seat_model, sha256_hex,
 };
 
 use finding::Report;

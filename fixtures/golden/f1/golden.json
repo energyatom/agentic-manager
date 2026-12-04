@@ -1,0 +1,4 @@
+{
+  "about": "Story 3.13: the golden Company A run. The sample's report flow (fixtures/templates/sample.json names it) runs from the reference sample, unchanged, to its end on one FakeLlm script per seat that has a model (scripts/); D1-Head's review returns once, then approves; the Owner's gate is answered by a scripted `agentic gate`. snapshot.txt is the expected result, edited by hand and never by the test; its variant sections hold the expected lines of the three variants. Read by crates/am-e2e/tests/golden/, which spells none of the sample's ids (AD-23).",
+  "clock": "2026-11-25T09:00:00Z"
+}

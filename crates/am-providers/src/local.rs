@@ -581,6 +581,11 @@ pub async fn context_window_at(
         .iter()
         .find(|m| m.id == model || m.instance_id.as_deref() == Some(model))
         .cloned();
+    // Story 3.13 (AD-31, owner 2026-12-04): whether the listing says the
+    // model thinks, carried on every window read of it: the helpers below
+    // build each read with `thinks: false`, and this sets it at the end.
+    let thinks = listed.as_ref().is_some_and(|m| m.thinks == Some(true));
+    let read = async {
     // Story 4.20: Ollama's maximum, once read before a load.
     let mut ollama_maximum_read: Option<Option<u32>> = None;
     let mut show_answered = false;
@@ -651,6 +656,7 @@ pub async fn context_window_at(
                 thousands(u64::from(tokens)),
                 thousands(u64::from(max)),
             )),
+            thinks: false,
         });
     }
     let why = format!("it could not be loaded ({why}), the server reports no maximum for it");
@@ -665,7 +671,14 @@ pub async fn context_window_at(
                  the model in the server, then run the step again",
                 thousands(u64::from(DEFAULT_CONTEXT_WINDOW)),
             )),
+            thinks: false,
         }),
+    }
+    }
+    .await;
+    match read {
+        WindowRead::Known(window) => WindowRead::Known(KnownWindow { thinks, ..window }),
+        other => other,
     }
 }
 
@@ -698,6 +711,7 @@ fn unknown_maximum_loaded(say: &Say, tokens: u32, answered: bool) -> WindowRead 
             thousands(u64::from(DEFAULT_CONTEXT_WINDOW)),
             thousands(u64::from(tokens)),
         )),
+        thinks: false,
     })
 }
 
@@ -718,6 +732,7 @@ fn loaded(say: &Say, tokens: u32, source: WindowSource, declared: Option<u32>) -
         tokens,
         source,
         warning,
+        thinks: false,
     })
 }
 
@@ -736,6 +751,7 @@ fn capped_declared(say: &Say, declared: u32, why: &str) -> WindowRead {
             thousands(u64::from(declared)),
             thousands(u64::from(tokens)),
         )),
+        thinks: false,
     })
 }
 

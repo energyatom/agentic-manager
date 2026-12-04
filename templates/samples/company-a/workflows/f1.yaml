@@ -50,4 +50,5 @@ steps:
         max_returns: 2
   - id: approve
     seat: owner
+    gate: review
     instruction: Approve, edit, return with a note or reject report-r1.

@@ -929,6 +929,15 @@ pub enum WriteCommand {
     MarkSent {
         call_id: String,
     },
+    /// Story 3.13 (AD-8, AD-24): the names of the tools ToolGate offered
+    /// an attempt, journaled append-only in `attempt_tools`. Recording the
+    /// same name again is no error and adds nothing (insert-or-ignore); an
+    /// unknown step run is refused. Audited `attempt.tools_offered` (the
+    /// names only).
+    RecordOfferedTools {
+        step_run_id: String,
+        tools: Vec<String>,
+    },
     /// The run's final status; stamps its `finished_at`. Story 3.18: the same
     /// status again is `no change`; another status on a finished run, or an
     /// unknown run, is refused in words. Refused while a
@@ -1050,6 +1059,16 @@ impl WriteCommand {
             | WriteCommand::RaiseReviewItem { .. }
             | WriteCommand::ExpireReview { .. }
             | WriteCommand::MarkSent { .. } => return None,
+            WriteCommand::RecordOfferedTools { step_run_id, tools } => {
+                let mut names = tools.clone();
+                names.sort();
+                names.dedup();
+                (
+                    "attempt.tools_offered".into(),
+                    step_run_id.clone(),
+                    Some(json!({"tools": names})),
+                )
+            }
             WriteCommand::RecordToolCall {
                 tool_call_id,
                 step_run_id,
@@ -2648,6 +2667,15 @@ pub(crate) fn execute(
             failure,
         } => {
             built = Some(review::expire(tx, actor, item_id, at, failure, &now)?);
+        }
+        WriteCommand::RecordOfferedTools { step_run_id, tools } => {
+            step_of(tx, step_run_id)?;
+            for tool in tools {
+                tx.execute(
+                    "INSERT OR IGNORE INTO attempt_tools (step_run_id, tool, created_at) VALUES (?1, ?2, ?3)",
+                    params![step_run_id, tool, now],
+                )?;
+            }
         }
         WriteCommand::MarkSent { call_id } => {
             // Audited `model_call.sent` in the same transaction (AGENTS.md:
@@ -5124,6 +5152,20 @@ impl Reader {
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Story 3.13: the names of the tools offered to an attempt, in name
+    /// order; empty when none were recorded (or the attempt is unknown).
+    pub fn offered_tools(&self, step_run_id: &str) -> Result<Vec<String>, StoreError> {
+        let mut st = self
+            .conn
+            .prepare("SELECT tool FROM attempt_tools WHERE step_run_id = ?1 ORDER BY tool")?;
+        let rows = st.query_map(params![step_run_id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     /// Story 3.5: the parts of an attempt's prompt and of its repair call,

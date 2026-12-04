@@ -1054,7 +1054,8 @@ fn migration_0022_adds_columns_and_tables_and_keeps_every_existing_trigger() {
 #[test]
 fn schema_is_version_22() {
     // Story 3.16b adds 0023 (held document versions).
-    assert_eq!(SCHEMA_VERSION, 23);
+    // Story 3.13 adds 0024 (offered tools per attempt).
+    assert_eq!(SCHEMA_VERSION, 24);
     assert_eq!(StepStatus::WaitingReview.as_str(), "waiting_review");
     assert!(StepStatus::ALL.contains(&StepStatus::WaitingReview));
 }

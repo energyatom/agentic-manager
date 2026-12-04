@@ -123,9 +123,6 @@ const RUN_USAGE: &str = "usage: agentic run <workflow> [--project <folder>]  (--
 const STATUS_USAGE: &str =
     "usage: agentic status [--project <folder>]  (--project defaults to the current folder)";
 
-/// A step's output limit when it names no `max_tokens`.
-const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 4096;
-
 /// The outcome of a run that waits for a person (story 3.3).
 const WAITING: &str = "waiting_human";
 
@@ -602,6 +599,53 @@ fn schema_of(
     Ok(Some(OutputSchema::new(id.clone(), schema.clone(), repair)))
 }
 
+/// Story 3.13: the extra rows a step reads in a test-support build (the
+/// golden run's tainted-row variant, `agentic run` passing no row inputs
+/// until epic 4); always none in the binary.
+fn extra_row_inputs(step: &str) -> Vec<am_domain::rows::RowInput> {
+    #[cfg(feature = "test-support")]
+    {
+        testing::rows_for(step)
+    }
+    #[cfg(not(feature = "test-support"))]
+    {
+        let _ = step;
+        Vec::new()
+    }
+}
+
+/// Story 3.13 (test-support only, never in the binary): a seam that adds
+/// rows a step reads at its start, for the run inside one future. It can
+/// only add an untrusted input (which taints the step); it never clears a
+/// taint.
+#[cfg(feature = "test-support")]
+pub mod testing {
+    use am_domain::rows::RowInput;
+
+    tokio::task_local! {
+        static ROWS: Vec<(String, RowInput)>;
+    }
+
+    /// Runs `fut` with `rows` (a step key and a row it reads) added to the
+    /// plans `agentic run` builds inside it.
+    pub async fn with_row_inputs<F: std::future::Future>(
+        rows: Vec<(String, RowInput)>,
+        fut: F,
+    ) -> F::Output {
+        ROWS.scope(rows, fut).await
+    }
+
+    pub(crate) fn rows_for(step: &str) -> Vec<RowInput> {
+        ROWS.try_with(|rows| {
+            rows.iter()
+                .filter(|(key, _)| key == step)
+                .map(|(_, row)| row.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+}
+
 /// The engine's plan for `workflow`, built from `snapshot` only: per step,
 /// the seat's instructions as the system part, the step's instruction, the
 /// seat's model and the step's output limit, on the provider the factory
@@ -734,7 +778,8 @@ pub(crate) async fn plan_of(
                     limits,
                     model: String::new(),
                     display: String::new(),
-                    max_output_tokens: step.max_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
+                    // Story 3.13 (AD-31): `None` lets am-engine choose.
+                    max_output_tokens: step.max_tokens,
                     provider: Arc::new(NoModelAtGate),
                     fallbacks: Vec::new(),
                     // A gate makes no model call and assembles nothing.
@@ -882,7 +927,8 @@ pub(crate) async fn plan_of(
                 limits,
                 model: model.model.clone(),
                 display,
-                max_output_tokens: step.max_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
+                // Story 3.13 (AD-31): `None` lets am-engine choose.
+                max_output_tokens: step.max_tokens,
                 provider,
                 fallbacks,
                 prompt: prompt_of(snapshot, seat),
@@ -893,8 +939,9 @@ pub(crate) async fn plan_of(
                 // Story 3.21 (AD-29): the one document the step versions.
                 document: step.document.clone(),
                 // Story 3.22: no config key names rows a step reads yet (3.15
-                // and 7.2 fill the slot).
-                row_inputs: Vec::new(),
+                // and 7.2 fill the slot). Story 3.13: a test-support build
+                // may add rows for the golden run's tainted-row variant.
+                row_inputs: extra_row_inputs(&step.id),
                 price: Some(price),
             });
         }
@@ -987,8 +1034,14 @@ pub(crate) async fn plan_of(
 
 /// Story 3.16 (D4): the fixed review instruction an AI reviewer is given
 /// after its seat's own instruction slots, before its one payload part;
-/// also its one repair, asked after an unclear reply (C4).
-const REVIEW_INSTRUCTION: &str = "Review the hand-off below. Reply with exactly one JSON object and nothing else: {\"verdict\": \"approve\" | \"return\" | \"reject\", \"note\": \"...\"}. A note is required with return and reject: say what must change, or why it is rejected. Add \"branch\": \"<key>\" only to return one branch, with a branch key listed below.";
+/// also its one repair, asked after an unclear reply (C4). Story 3.13
+/// (owner, 2026-12-04): this one is for a producer that is not a fan-in,
+/// so it offers no `branch` key, which the verdict grammar refuses there.
+const REVIEW_INSTRUCTION: &str = "Review the hand-off below. Reply with exactly one JSON object and nothing else: {\"verdict\": \"approve\" | \"return\" | \"reject\", \"note\": \"...\"}. A note is required with return and reject: say what must change, or why it is rejected.";
+
+/// The review instruction for a fan-in producer (its step declares
+/// `join:`): it may return one branch, by a branch key listed below.
+const FAN_IN_REVIEW_INSTRUCTION: &str = "Review the hand-off below. Reply with exactly one JSON object and nothing else: {\"verdict\": \"approve\" | \"return\" | \"reject\", \"note\": \"...\"}. A note is required with return and reject: say what must change, or why it is rejected. Add \"branch\": \"<key>\" only to return one branch, with a branch key listed below.";
 
 /// Whether the reviewer seat `seat` is a person: no model of its own and no
 /// company default model to fall back on, or a Human seat (as `plan_of`
@@ -1025,7 +1078,13 @@ fn reviews_of(
             steps.push(am_config::Step {
                 id: review_key(&step.id),
                 seat: Some(r.seat.clone()),
-                instruction: REVIEW_INSTRUCTION.to_string(),
+                // Story 3.13: `branch` is offered only on a fan-in.
+                instruction: if step.join.is_some() {
+                    FAN_IN_REVIEW_INSTRUCTION
+                } else {
+                    REVIEW_INSTRUCTION
+                }
+                .to_string(),
                 description: None,
                 output_schema: None,
                 max_tokens: None,

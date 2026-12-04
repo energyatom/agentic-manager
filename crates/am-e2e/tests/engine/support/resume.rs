@@ -91,7 +91,7 @@ pub fn eur_money() -> RunMoney {
 pub fn priced(step: StepPlan) -> StepPlan {
     StepPlan {
         price: Some(cloud()),
-        max_output_tokens: 1_024,
+        max_output_tokens: Some(1_024),
         ..step
     }
 }

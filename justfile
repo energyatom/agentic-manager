@@ -88,7 +88,7 @@ validate:
     #!/usr/bin/env bash
     set -euo pipefail
     cargo build -q -p am-app --bin agentic
-    for project in fixtures/projects/valid*/ fixtures/projects/anatomy/ fixtures/projects/one-step/ fixtures/projects/hand-offs/ fixtures/projects/prompt-parts/ fixtures/projects/rows-documents/ fixtures/projects/costs/ fixtures/projects/thinking-local/ fixtures/projects/smoke-local/ fixtures/projects/resume/ fixtures/projects/cross-teams/ fixtures/projects/review-gates/ templates/departments/*/ templates/roles/*/ templates/samples/*/; do
+    for project in fixtures/projects/valid*/ fixtures/projects/anatomy/ fixtures/projects/one-step/ fixtures/projects/hand-offs/ fixtures/projects/prompt-parts/ fixtures/projects/rows-documents/ fixtures/projects/costs/ fixtures/projects/thinking-local/ fixtures/projects/smoke-local/ fixtures/projects/review-local/ fixtures/projects/resume/ fixtures/projects/cross-teams/ fixtures/projects/review-gates/ templates/departments/*/ templates/roles/*/ templates/samples/*/; do
         "$CARGO_TARGET_DIR/debug/agentic" validate --template "$project"
     done
 
@@ -120,6 +120,26 @@ install-hooks:
 smoke-local:
     cargo build -q -p am-app --bin agentic
     "$CARGO_TARGET_DIR/debug/agentic" smoke-local
+
+# Story 3.13: the golden run alone: the sample's real F1 on FakeLlm, its
+# snapshot and its three variants (`just check` runs it too, with every test).
+golden:
+    cargo nextest run -p am-e2e --test golden_so_far
+
+# Story 3.13: the owner's golden run of the sample's F1 on a real local model
+# (Ollama, qwen3.5:4b by default), in a scratch copy of the sample made
+# outside the repository; the sample is never edited. Run by the owner in a
+# real terminal; never by `check` or in CI. See
+# docs/3.13-golden-local-checklist.md for its variables and checklist.
+golden-local:
+    cargo build -q -p am-app --bin agentic
+    "$CARGO_TARGET_DIR/debug/agentic" golden-local templates/samples/company-a f1
+
+# Story 3.13 (DR-112): line coverage of the tests, the gate CI's Linux job
+# applies (80% of the lines of am-engine and am-store). Needs cargo-llvm-cov
+# 0.9.2 and the llvm-tools-preview component; not part of `check`.
+coverage:
+    cargo llvm-cov nextest --workspace --exclude am-desktop --ignore-filename-regex '(crates/am-(api|app|config|connectors|desktop|domain|e2e|extract|glob|mcp|net|providers|render|secrets|server|services|testkit|tools)/|xtask/|/tests/)' --fail-under-lines 80
 
 # Story 2.5 (owner Q5, AD-17): the canary leak scan over real folders, never
 # run by `check`. The value comes only through stdin, for example

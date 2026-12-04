@@ -459,7 +459,9 @@ impl Run<'_> {
                 system: assembled.system.clone(),
                 messages,
                 tools: Vec::new(),
-                max_output_tokens: reviewer.max_output_tokens,
+                max_output_tokens: reviewer
+                    .max_output_tokens
+                    .unwrap_or(crate::run::DEFAULT_MAX_OUTPUT_TOKENS),
                 context_window: am_domain::CheckedWindow::no_window_checked(),
             };
             let tried = self
@@ -485,11 +487,13 @@ impl Run<'_> {
                     call_id,
                     turn: Ok(out),
                     timed_out: false,
+                    ..
                 } => (call_id, out),
                 Tried::Answer {
                     call_id,
                     turn,
                     timed_out,
+                    ..
                 } => {
                     let usage = turn.ok().and_then(|o| o.usage);
                     let settle = Some(CallSettlement { call_id, usage });

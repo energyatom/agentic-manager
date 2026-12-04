@@ -1321,7 +1321,8 @@ fn migration_0023_recreates_the_two_triggers_and_keeps_every_other() {
 /// The schema is version 23.
 #[test]
 fn schema_is_version_23() {
-    assert_eq!(SCHEMA_VERSION, 23);
+    // Story 3.13 adds 0024 (offered tools per attempt).
+    assert_eq!(SCHEMA_VERSION, 24);
 }
 
 // ------------------------------------------------------------ review fixes

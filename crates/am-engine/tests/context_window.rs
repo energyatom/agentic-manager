@@ -85,6 +85,7 @@ fn known(tokens: u32, source: WindowSource) -> WindowRead {
         tokens,
         source,
         warning: None,
+        thinks: false,
     })
 }
 
@@ -197,6 +198,7 @@ async fn every_source_is_journaled_on_the_call() {
                 tokens: 4096,
                 source: WindowSource::Provider,
                 warning: Some(default_warning()),
+                thinks: false,
             }),
             WindowSource::Provider,
             Some(default_warning()),
@@ -206,6 +208,7 @@ async fn every_source_is_journaled_on_the_call() {
                 tokens: 4096,
                 source: WindowSource::Capabilities,
                 warning: Some(default_warning()),
+                thinks: false,
             }),
             WindowSource::Capabilities,
             Some(default_warning()),
@@ -215,6 +218,7 @@ async fn every_source_is_journaled_on_the_call() {
                 tokens: 4096,
                 source: WindowSource::Default,
                 warning: Some(default_warning()),
+                thinks: false,
             }),
             WindowSource::Default,
             Some(default_warning()),
@@ -379,6 +383,7 @@ async fn a_default_window_overflow_says_the_real_window_is_not_known() {
             tokens: 4096,
             source: WindowSource::Default,
             warning: Some(default_warning()),
+            thinks: false,
         })],
     );
     let plan = with_windows(plan(vec![s], limits_with(Zero)), &w);
@@ -408,6 +413,7 @@ async fn a_prompt_between_4096_and_the_maximum_is_never_sent_unchecked() {
             tokens: 4096,
             source: WindowSource::Provider,
             warning: Some(default_warning()),
+            thinks: false,
         })],
     );
     let plan = with_windows(plan(vec![s], limits_with(Zero)), &w);
@@ -743,6 +749,7 @@ async fn an_overflowing_capped_read_keeps_its_warning() {
             tokens: 4096,
             source: WindowSource::Default,
             warning: Some(default_warning()),
+            thinks: false,
         })],
     );
     let plan = with_windows(plan(vec![s], limits_with(Zero)), &w);
@@ -821,6 +828,7 @@ fn capped(source: WindowSource) -> WindowRead {
         tokens: 4096,
         source,
         warning: Some(default_warning()),
+        thinks: false,
     })
 }
 
@@ -838,7 +846,7 @@ async fn a_capped_window_lowers_the_reply_budget_to_half() {
         let p = project();
         let zero = Scripted::new("local-lmstudio", vec![ok("done")]);
         let mut s = lm_step(&zero, vec![]);
-        s.max_output_tokens = 4000;
+        s.max_output_tokens = Some(4000);
         let w = Windows::new().set("local-lmstudio", "model-0", vec![capped(source)]);
         let plan = with_windows(plan(vec![s], limits_with(Zero)), &w);
         let outcome = run(&p, &plan).await;
@@ -878,7 +886,7 @@ async fn a_loaded_window_keeps_the_reply_budget() {
     let p = project();
     let zero = Scripted::new("local-lmstudio", vec![ok("never")]);
     let mut s = lm_step(&zero, vec![]);
-    s.max_output_tokens = 4000;
+    s.max_output_tokens = Some(4000);
     let w = Windows::new().set(
         "local-lmstudio",
         "model-0",
@@ -969,7 +977,7 @@ async fn a_prompt_of_about_1400_tokens_fits_the_4096_fallback() {
     let p = project();
     let ollama = Scripted::new("local-ollama", vec![ok("done")]);
     let mut s = lm_step(&ollama, vec![]);
-    s.max_output_tokens = 8192;
+    s.max_output_tokens = Some(8192);
     s.inputs = vec![big_input(1_400)];
     let prompt = prompt_tokens(&{
         let probe = Scripted::new("x", vec![ok("done")]);
@@ -990,6 +998,7 @@ async fn a_prompt_of_about_1400_tokens_fits_the_4096_fallback() {
             tokens: 4096,
             source: WindowSource::Default,
             warning: Some(default_warning()),
+            thinks: false,
         })],
     );
     let checked = with_windows(plan(vec![s], limits_with(Zero)), &w);
@@ -1082,4 +1091,203 @@ async fn one_calls_check_sets_halves_or_refuses() {
         matches!(&got, Err(w) if w.contains("not checked") && w.contains("nothing was sent")),
         "{got:?}"
     );
+}
+
+// ------------------------------------------------------------------ story 3.13, thinking reply budget (AD-31)
+
+/// Story 3.13 golden-local fix (owner, 2026-12-04, verbatim: "for local
+/// Accounts only, when the model reports thinking and the step sets no
+/// reply budget, the default reply budget is half the window. Cloud models
+/// are unchanged."): a read window whose listing says the model thinks.
+fn thinking(tokens: u32, source: WindowSource) -> WindowRead {
+    WindowRead::Known(KnownWindow {
+        tokens,
+        source,
+        warning: None,
+        thinks: true,
+    })
+}
+
+/// The rig's step with no `max_tokens` of its own.
+fn unset(provider: &Arc<Scripted>) -> StepPlan {
+    StepPlan {
+        max_output_tokens: None,
+        ..lm_step(provider, vec![])
+    }
+}
+
+/// A thinking local model on a step with no budget is sent half its
+/// window (16,384 at 32,768), and the reservation journals it.
+#[tokio::test(start_paused = true)]
+async fn a_thinking_local_model_with_no_step_budget_gets_half_the_window() {
+    let p = project();
+    let ollama = Scripted::new("local-ollama", vec![ok("done")]);
+    let w = Windows::new().set(
+        "local-ollama",
+        "model-0",
+        vec![thinking(32768, WindowSource::Loaded)],
+    );
+    let plan = with_windows(plan(vec![unset(&ollama)], limits_with(Zero)), &w);
+    let outcome = run(&p, &plan).await;
+    assert_eq!(outcome.status, "succeeded", "{outcome:?}");
+    assert_eq!(ollama.seen()[0].request.max_output_tokens, 16384);
+    let j = journal(&p.db, &outcome.run_id);
+    assert_eq!(j.ledger[0].max_output_tokens, Some(16384));
+    assert_eq!(j.calls[0].context_window, Some(32768));
+    // Review round 1: the call row says why its budget is what it is.
+    let warning = j.calls[0].context_warning.clone().unwrap();
+    assert!(
+        warning.contains("16,384") && warning.contains("thinks"),
+        "{warning}"
+    );
+}
+
+/// Review round 1: a cut-off on the engine's budget names the budget sent
+/// (16,384) and says the step sets no `max_tokens`, never 4,096.
+#[tokio::test(start_paused = true)]
+async fn a_cut_off_names_the_half_window_budget_it_was_sent_with() {
+    let p = project();
+    let cut = Act::Reply {
+        text: "partial".into(),
+        tool: None,
+        usage: None,
+        stop: am_domain::StopReason::MaxTokens,
+    };
+    let ollama = Scripted::new("local-ollama", vec![cut]);
+    let w = Windows::new().set(
+        "local-ollama",
+        "model-0",
+        vec![thinking(32768, WindowSource::Loaded)],
+    );
+    let plan = with_windows(plan(vec![unset(&ollama)], limits_with(Zero)), &w);
+    let outcome = run(&p, &plan).await;
+    assert_eq!(outcome.status, "failed", "{outcome:?}");
+    let reason = outcome.reason.clone().unwrap();
+    assert!(reason.contains("reply budget of 16384 tokens"), "{reason}");
+    assert!(reason.contains("sets no `max_tokens`"), "{reason}");
+    assert!(!reason.contains("4096"), "{reason}");
+}
+
+/// A step's own budget is kept on a thinking model.
+#[tokio::test(start_paused = true)]
+async fn a_step_budget_is_kept_on_a_thinking_model() {
+    let p = project();
+    let ollama = Scripted::new("local-ollama", vec![ok("done")]);
+    let mut s = unset(&ollama);
+    s.max_output_tokens = Some(1000);
+    let w = Windows::new().set(
+        "local-ollama",
+        "model-0",
+        vec![thinking(32768, WindowSource::Loaded)],
+    );
+    let plan = with_windows(plan(vec![s], limits_with(Zero)), &w);
+    let outcome = run(&p, &plan).await;
+    assert_eq!(outcome.status, "succeeded", "{outcome:?}");
+    assert_eq!(ollama.seen()[0].request.max_output_tokens, 1000);
+}
+
+/// A local model that does not report thinking keeps the 4,096 default.
+#[tokio::test(start_paused = true)]
+async fn a_non_thinking_local_model_keeps_the_default_budget() {
+    let p = project();
+    let ollama = Scripted::new("local-ollama", vec![ok("done")]);
+    let w = Windows::new().set(
+        "local-ollama",
+        "model-0",
+        vec![known(32768, WindowSource::Loaded)],
+    );
+    let plan = with_windows(plan(vec![unset(&ollama)], limits_with(Zero)), &w);
+    let outcome = run(&p, &plan).await;
+    assert_eq!(outcome.status, "succeeded", "{outcome:?}");
+    assert_eq!(
+        ollama.seen()[0].request.max_output_tokens,
+        am_engine::run::DEFAULT_MAX_OUTPUT_TOKENS
+    );
+    assert_eq!(am_engine::run::DEFAULT_MAX_OUTPUT_TOKENS, 4096);
+}
+
+/// A cloud call is unchanged: with a window port (its link `NotChecked`)
+/// its request equals, byte for byte, the request of the same step on a
+/// plan with no port, and asks for the 4,096 default.
+#[tokio::test(start_paused = true)]
+async fn a_cloud_call_is_unchanged_byte_for_byte() {
+    let mut sent = Vec::new();
+    for with_port in [false, true] {
+        let p = project();
+        let cloud = Scripted::new("cloud", vec![ok("done")]);
+        let base = plan(vec![unset(&cloud)], limits_with(Zero));
+        let plan = if with_port {
+            // Even a thinking answer for some other model changes nothing.
+            let w = Windows::new().set(
+                "local-ollama",
+                "model-0",
+                vec![thinking(32768, WindowSource::Loaded)],
+            );
+            with_windows(base, &w)
+        } else {
+            RunPlan {
+                windows: None,
+                ..base
+            }
+        };
+        let outcome = run(&p, &plan).await;
+        assert_eq!(outcome.status, "succeeded", "{outcome:?}");
+        sent.push(cloud.seen()[0].request.clone());
+    }
+    assert_eq!(sent[0], sent[1]);
+    assert_eq!(format!("{:?}", sent[0]), format!("{:?}", sent[1]));
+    assert_eq!(sent[0].max_output_tokens, 4096);
+    assert_eq!(sent[0].context_window.tokens(), None);
+}
+
+/// On a capped window the thinking rule (which runs before 3.10's
+/// halving) gives half of it: the 4,096 default window gives 2,048.
+#[tokio::test(start_paused = true)]
+async fn a_thinking_model_on_a_capped_window_gets_half_of_it() {
+    let p = project();
+    let ollama = Scripted::new("local-ollama", vec![ok("done")]);
+    let w = Windows::new().set(
+        "local-ollama",
+        "model-0",
+        vec![WindowRead::Known(KnownWindow {
+            tokens: 4096,
+            source: WindowSource::Default,
+            warning: Some(default_warning()),
+            thinks: true,
+        })],
+    );
+    let plan = with_windows(plan(vec![unset(&ollama)], limits_with(Zero)), &w);
+    let outcome = run(&p, &plan).await;
+    assert_eq!(outcome.status, "succeeded", "{outcome:?}");
+    assert_eq!(ollama.seen()[0].request.max_output_tokens, 2048);
+}
+
+/// 3.10's overflow check still holds with the larger budget: a plan input
+/// of about 16,000 tokens (about 20,000 as the check counts it, with its
+/// overhead and 25% margin) fits a 32,768 window with 4,096 to reply, but
+/// not with half the window, so the thinking model's step pauses with its
+/// Question and nothing is sent.
+#[tokio::test(start_paused = true)]
+async fn the_overflow_check_holds_with_the_half_window_budget() {
+    for (thinks, expect, calls) in [(false, "succeeded", 1), (true, "waiting_human", 0)] {
+        let p = project();
+        let ollama = Scripted::new("local-ollama", vec![ok("done")]);
+        let mut s = unset(&ollama);
+        s.inputs = vec![big_input(16_000)];
+        let read = if thinks {
+            thinking(32768, WindowSource::Loaded)
+        } else {
+            known(32768, WindowSource::Loaded)
+        };
+        let w = Windows::new().set("local-ollama", "model-0", vec![read]);
+        let plan = with_windows(plan(vec![s], limits_with(Zero)), &w);
+        let outcome = run(&p, &plan).await;
+        assert_eq!(outcome.status, expect, "thinks {thinks}: {outcome:?}");
+        assert_eq!(ollama.calls(), calls, "thinks {thinks}");
+        if thinks {
+            let j = journal(&p.db, &outcome.run_id);
+            assert!(j.calls.is_empty(), "nothing sent: {:#?}", j.calls);
+            question(&j);
+        }
+    }
 }

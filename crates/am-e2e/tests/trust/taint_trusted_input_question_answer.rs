@@ -48,6 +48,7 @@ impl ContextWindows for Windows {
                 tokens,
                 source: WindowSource::Loaded,
                 warning: None,
+                thinks: false,
             })
         })
     }

@@ -912,7 +912,8 @@ fn schema_is_version_20() {
     // Story 3.15 adds 0021 (hand-off deliveries).
     // Story 3.16 adds 0022 (review gates); story 3.16b adds 0023 (held
     // document versions).
-    assert_eq!(SCHEMA_VERSION, 23);
+    // Story 3.13 adds 0024 (offered tools per attempt).
+    assert_eq!(SCHEMA_VERSION, 24);
     assert_eq!(
         QuestionChoice::ContinueWithFinished.as_str(),
         "continue_with_finished"

@@ -1,0 +1,373 @@
+# golden_so_far (epic 3 story 13, after story 3.24): the expected snapshot of the sample's report
+# flow run to its end, written by hand and never by the test (it writes its actual snapshots under
+# CARGO_TARGET_TMPDIR). Normalised: ids are <id-N> by first appearance, instants <time>, the config
+# hash and validate's snapshot prefix <config>, the temporary copies <sample>. Each prompt part's
+# byte count and the first 12 hex digits of its text's sha256 (`printf '%s' "<text>" | shasum -a 256
+# | cut -c1-12`); the `request` lines are what the model was sent, part by part, as the FakeLlm
+# router saw it. Lines starting with # and blank lines are not compared.
+#
+# Story 3.13: the real flow, as the reference sample holds it (its last step now declares
+# `gate: review`, DR-137), runs from `agentic run` to the Owner's gate; D1-Head's review returns
+# the first draft once (a third d2-head turn), then accepts the second; `agentic gate <item>`
+# answers the tainted Review with its id typed back, and the run ends succeeded. Each attempt's
+# offered tools are journaled (`offered tools [...]`, Reader::offered_tools): only table_write and
+# write_document, and each equals what the router saw offered. Taken from a real run of the flow
+# (with the offered-tools lines set by hand from the router's `offered` lines, the store command
+# not existing yet) and checked by hand against the plan's matrix.
+#
+# The variant sections at the end are compared only by their own tests: `variant failed-branch`
+# (one branch seat's script faults: the fan-in asks a Question, the run waits), `variant kill`
+# (killed during a branch call, resumed, gate answered) and `variant tainted-row` (a fixture-tainted
+# row read by the first step through am-app's test-support seam: written by hand from the kill
+# run's lines, with the first step, its delivery and its Draft tainted).
+
+validate: exit 0
+validate: agentic validate: <sample>: 0 errors, 0 warnings (snapshot <config>)
+run: exit 0
+run: asked local-lmstudio gpt-oss-20b 14
+run: out agentic: seat d2-head: D2-Head's fallback openai › gpt-5-mini is left out of this run: the seat `d2-head` runs on the Account `openai`, which is not one of this Mac's Accounts, so whether its calls cost money cannot be known and they cannot be reserved (AD-9); add the Account with `agentic accounts add`, or choose another Account in seats/d2-head.md
+run: out agentic: seat d1-e1: D1-E1's fallback anthropic › claude-haiku-5-5 is left out of this run: the seat `d1-e1` runs on the Account `anthropic`, which is not one of this Mac's Accounts, so whether its calls cost money cannot be known and they cannot be reserved (AD-9); add the Account with `agentic accounts add`, or choose another Account in seats/d1-e1.md
+run: out agentic: seat d1-e3: D1-E3's fallback openai › gpt-5-mini is left out of this run: the seat `d1-e3` runs on the Account `openai`, which is not one of this Mac's Accounts, so whether its calls cost money cannot be known and they cannot be reserved (AD-9); add the Account with `agentic accounts add`, or choose another Account in seats/d1-e3.md
+run: out agentic: seat d1-head: D1-Head's fallback anthropic › claude-sonnet-5-5 is left out of this run: the seat `d1-head` runs on the Account `anthropic`, which is not one of this Mac's Accounts, so whether its calls cost money cannot be known and they cannot be reserved (AD-9); add the Account with `agentic accounts add`, or choose another Account in seats/d1-head.md
+run: out run <id-1> waiting_human
+run: out Review item <id-2> waits for you in the Inbox
+run: out Decide it on this terminal with `agentic gate <id-2>` (add `--project <folder>` outside the project's folder)
+gate: exit 0
+gate: out run <id-1> succeeded
+run <id-1>: workflow f1, status succeeded, config <config>
+verdict of run <id-1>: return return 1 taint 1 note Lead with the decision the Owner needs and cite each point's document.
+verdict of run <id-1>: approve return 0 taint 1 note -
+delivery of run <id-1>: from step produce `handoff:d2/f1/produce@1` taint 0 to branches
+delivery of run <id-1>: from step consolidate `handoff:d2/f1/consolidate@1` taint 1 to report
+delivery of run <id-1>: from step report `handoff:d2/f1/report@1` taint 1 to approve
+delivery of run <id-1>: from step report `handoff:d2/f1/report@2` taint 1 to approve
+step produce: attempt 1 <id-3> succeeded, taint 0, branch -
+step produce: offered tools [table_write, write_document]
+step produce: input (none)
+step produce: prompt call 0 part 1 role instruction `Role instructions` taint 0 bytes 291 sha256 98227892505b
+step produce: prompt call 0 part 2 goal instruction `Goal` taint 0 bytes 112 sha256 dcc58d634cc1
+step produce: prompt call 0 part 3 backstory instruction `Backstory` taint 0 bytes 123 sha256 f2650eb407eb
+step produce: prompt call 0 part 4 skill instruction `skill:plain-report` taint 0 bytes 341 sha256 d73e32b06c2e
+step produce: prompt call 0 part 5 step instruction `Step instruction` taint 0 bytes 232 sha256 f987abcdcefa
+step produce: model call 1 <id-4> turn settled, tokens 1200/90
+step produce: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot 1323f85eb009
+step produce: tool call (none)
+step produce: output Document A is written from the processed rows of Table T1, naming the item_id of each row it uses.
+step produce: item draft <id-5> open taint 0: Draft: document-a version 1
+step produce: row (none)
+step produce: script d2-head turn 1 served, offered [table_write, write_document]
+step produce: request d2-head turn 1 system 1 instruction bytes 291 sha256 98227892505b
+step produce: request d2-head turn 1 system 2 instruction bytes 112 sha256 dcc58d634cc1
+step produce: request d2-head turn 1 system 3 instruction bytes 123 sha256 f2650eb407eb
+step produce: request d2-head turn 1 system 4 instruction bytes 341 sha256 d73e32b06c2e
+step produce: request d2-head turn 1 user 1.1 instruction bytes 232 sha256 f987abcdcefa
+step branches: attempt 1 <id-6> succeeded, taint 1, branch d1-e1
+step branches: offered tools []
+step branches: input handoff from - `handoff:d2/f1/produce@1` taint 1
+step branches: prompt call 0 part 1 role instruction `Role instructions` taint 0 bytes 312 sha256 aa90867db745
+step branches: prompt call 0 part 2 goal instruction `Goal` taint 0 bytes 90 sha256 b3f2b31afa53
+step branches: prompt call 0 part 3 backstory instruction `Backstory` taint 0 bytes 93 sha256 f2a779e0c242
+step branches: prompt call 0 part 4 skill instruction `skill:structured-review` taint 0 bytes 406 sha256 a585b0ac0e3e
+step branches: prompt call 0 part 5 step instruction `Step instruction` taint 0 bytes 75 sha256 e4100a473a83
+step branches: prompt call 0 part 6 untrusted untrusted `handoff:d2/f1/produce@1` taint 1 bytes 0 sha256 -
+step branches: model call 1 <id-7> turn settled, tokens 800/60
+step branches: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot 1323f85eb009
+step branches: tool call (none)
+step branches: output D1-E1's review: findings, risks, required actions and confidence, each citing its part of Document A.
+step branches: item (none)
+step branches: row (none)
+step branches: script d1-e1 turn 1 served, offered []
+step branches: request d1-e1 turn 1 system 1 instruction bytes 312 sha256 aa90867db745
+step branches: request d1-e1 turn 1 system 2 instruction bytes 90 sha256 b3f2b31afa53
+step branches: request d1-e1 turn 1 system 3 instruction bytes 93 sha256 f2a779e0c242
+step branches: request d1-e1 turn 1 system 4 instruction bytes 406 sha256 a585b0ac0e3e
+step branches: request d1-e1 turn 1 user 1.1 instruction bytes 75 sha256 e4100a473a83
+step branches: request d1-e1 turn 1 user 1.2 untrusted `handoff:d2/f1/produce@1` bytes 98 sha256 5e3d5955913a
+step branches: script d1-e2 turn 1 served, offered []
+step branches: request d1-e2 turn 1 system 1 instruction bytes 341 sha256 968c4ee63982
+step branches: request d1-e2 turn 1 system 2 instruction bytes 90 sha256 b3f2b31afa53
+step branches: request d1-e2 turn 1 system 3 instruction bytes 99 sha256 c6291a619b1f
+step branches: request d1-e2 turn 1 system 4 instruction bytes 406 sha256 a585b0ac0e3e
+step branches: request d1-e2 turn 1 user 1.1 instruction bytes 75 sha256 e4100a473a83
+step branches: request d1-e2 turn 1 user 1.2 untrusted `handoff:d2/f1/produce@1` bytes 98 sha256 5e3d5955913a
+step branches: script d1-e3 turn 1 served, offered []
+step branches: request d1-e3 turn 1 system 1 instruction bytes 347 sha256 3ca13e3f7114
+step branches: request d1-e3 turn 1 system 2 instruction bytes 90 sha256 b3f2b31afa53
+step branches: request d1-e3 turn 1 system 3 instruction bytes 80 sha256 8b2058ac267c
+step branches: request d1-e3 turn 1 system 4 instruction bytes 406 sha256 a585b0ac0e3e
+step branches: request d1-e3 turn 1 user 1.1 instruction bytes 75 sha256 e4100a473a83
+step branches: request d1-e3 turn 1 user 1.2 untrusted `handoff:d2/f1/produce@1` bytes 98 sha256 5e3d5955913a
+step branches: attempt 1 <id-8> succeeded, taint 1, branch d1-e2
+step branches: offered tools []
+step branches: input handoff from - `handoff:d2/f1/produce@1` taint 1
+step branches: prompt call 0 part 1 role instruction `Role instructions` taint 0 bytes 341 sha256 968c4ee63982
+step branches: prompt call 0 part 2 goal instruction `Goal` taint 0 bytes 90 sha256 b3f2b31afa53
+step branches: prompt call 0 part 3 backstory instruction `Backstory` taint 0 bytes 99 sha256 c6291a619b1f
+step branches: prompt call 0 part 4 skill instruction `skill:structured-review` taint 0 bytes 406 sha256 a585b0ac0e3e
+step branches: prompt call 0 part 5 step instruction `Step instruction` taint 0 bytes 75 sha256 e4100a473a83
+step branches: prompt call 0 part 6 untrusted untrusted `handoff:d2/f1/produce@1` taint 1 bytes 0 sha256 -
+step branches: model call 1 <id-9> turn settled, tokens 820/62
+step branches: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot 1323f85eb009
+step branches: tool call (none)
+step branches: output D1-E2's review: every figure in Document A checked twice; findings, risks, required actions and confidence.
+step branches: item (none)
+step branches: row (none)
+step branches: attempt 1 <id-10> succeeded, taint 1, branch d1-e3
+step branches: offered tools []
+step branches: input handoff from - `handoff:d2/f1/produce@1` taint 1
+step branches: prompt call 0 part 1 role instruction `Role instructions` taint 0 bytes 347 sha256 3ca13e3f7114
+step branches: prompt call 0 part 2 goal instruction `Goal` taint 0 bytes 90 sha256 b3f2b31afa53
+step branches: prompt call 0 part 3 backstory instruction `Backstory` taint 0 bytes 80 sha256 8b2058ac267c
+step branches: prompt call 0 part 4 skill instruction `skill:structured-review` taint 0 bytes 406 sha256 a585b0ac0e3e
+step branches: prompt call 0 part 5 step instruction `Step instruction` taint 0 bytes 75 sha256 e4100a473a83
+step branches: prompt call 0 part 6 untrusted untrusted `handoff:d2/f1/produce@1` taint 1 bytes 0 sha256 -
+step branches: model call 1 <id-11> turn settled, tokens 810/58
+step branches: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot 1323f85eb009
+step branches: tool call (none)
+step branches: output D1-E3's review: findings, risks, required actions and confidence, with the risks first.
+step branches: item (none)
+step branches: row (none)
+step consolidate: attempt 1 <id-12> succeeded, taint 1, branch -
+step consolidate: offered tools [write_document]
+step consolidate: input branch_output from <id-6> `branch:d1-e1` taint 1
+step consolidate: input branch_output from <id-8> `branch:d1-e2` taint 1
+step consolidate: input branch_output from <id-10> `branch:d1-e3` taint 1
+step consolidate: prompt call 0 part 1 role instruction `Role instructions` taint 0 bytes 385 sha256 79eb56fd7aa8
+step consolidate: prompt call 0 part 2 goal instruction `Goal` taint 0 bytes 143 sha256 691bc3829440
+step consolidate: prompt call 0 part 3 backstory instruction `Backstory` taint 0 bytes 132 sha256 fcbedef2101c
+step consolidate: prompt call 0 part 4 step instruction `Step instruction` taint 0 bytes 135 sha256 2b2339c5df21
+step consolidate: prompt call 0 part 5 untrusted untrusted `branch:d1-e1` taint 1 bytes 0 sha256 -
+step consolidate: prompt call 0 part 6 untrusted untrusted `branch:d1-e2` taint 1 bytes 0 sha256 -
+step consolidate: prompt call 0 part 7 untrusted untrusted `branch:d1-e3` taint 1 bytes 0 sha256 -
+step consolidate: model call 1 <id-13> turn settled, tokens 900/70
+step consolidate: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot 1323f85eb009
+step consolidate: tool call (none)
+step consolidate: output D1's opinion has one labelled section per branch and says where the branches disagree.
+step consolidate: item draft <id-14> open taint 1: Draft: d1-opinion version 1
+step consolidate: row (none)
+step consolidate: script d1-head turn 1 served, offered [write_document]
+step consolidate: request d1-head turn 1 system 1 instruction bytes 385 sha256 79eb56fd7aa8
+step consolidate: request d1-head turn 1 system 2 instruction bytes 143 sha256 691bc3829440
+step consolidate: request d1-head turn 1 system 3 instruction bytes 132 sha256 fcbedef2101c
+step consolidate: request d1-head turn 1 user 1.1 instruction bytes 135 sha256 2b2339c5df21
+step consolidate: request d1-head turn 1 user 1.2 untrusted `branch:d1-e1` bytes 101 sha256 02487268cde0
+step consolidate: request d1-head turn 1 user 1.3 untrusted `branch:d1-e2` bytes 107 sha256 a11e9cd8bb96
+step consolidate: request d1-head turn 1 user 1.4 untrusted `branch:d1-e3` bytes 87 sha256 f5ff3ecc28ba
+step report: attempt 1 <id-15> looped_back, taint 1, branch -
+step report: offered tools [write_document]
+step report: input handoff from - `handoff:d2/f1/consolidate@1` taint 1
+step report: prompt call 0 part 1 role instruction `Role instructions` taint 0 bytes 291 sha256 98227892505b
+step report: prompt call 0 part 2 goal instruction `Goal` taint 0 bytes 112 sha256 dcc58d634cc1
+step report: prompt call 0 part 3 backstory instruction `Backstory` taint 0 bytes 123 sha256 f2650eb407eb
+step report: prompt call 0 part 4 skill instruction `skill:plain-report` taint 0 bytes 341 sha256 d73e32b06c2e
+step report: prompt call 0 part 5 step instruction `Step instruction` taint 0 bytes 107 sha256 60da325e3a22
+step report: prompt call 0 part 6 untrusted untrusted `handoff:d2/f1/consolidate@1` taint 1 bytes 0 sha256 -
+step report: model call 1 <id-16> turn settled, tokens 1100/110
+step report: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot 1323f85eb009
+step report: tool call (none)
+step report: output The draft of Report R1 leads with the decision the Owner needs, then lists each point with the document it comes from.
+step report: item (none)
+step report: row (none)
+step report: script d2-head turn 2 served, offered [write_document]
+step report: request d2-head turn 2 system 1 instruction bytes 291 sha256 98227892505b
+step report: request d2-head turn 2 system 2 instruction bytes 112 sha256 dcc58d634cc1
+step report: request d2-head turn 2 system 3 instruction bytes 123 sha256 f2650eb407eb
+step report: request d2-head turn 2 system 4 instruction bytes 341 sha256 d73e32b06c2e
+step report: request d2-head turn 2 user 1.1 instruction bytes 107 sha256 60da325e3a22
+step report: request d2-head turn 2 user 1.2 untrusted `handoff:d2/f1/consolidate@1` bytes 86 sha256 68b5a78abb6d
+step report: script d2-head turn 3 served, offered [write_document]
+step report: request d2-head turn 3 system 1 instruction bytes 291 sha256 98227892505b
+step report: request d2-head turn 3 system 2 instruction bytes 112 sha256 dcc58d634cc1
+step report: request d2-head turn 3 system 3 instruction bytes 123 sha256 f2650eb407eb
+step report: request d2-head turn 3 system 4 instruction bytes 341 sha256 d73e32b06c2e
+step report: request d2-head turn 3 user 1.1 instruction bytes 107 sha256 60da325e3a22
+step report: request d2-head turn 3 user 1.2 untrusted `handoff:d2/f1/consolidate@1` bytes 86 sha256 68b5a78abb6d
+step report: request d2-head turn 3 user 1.3 untrusted `review-note:report@1` bytes 70 sha256 348874120eff
+step report.review: attempt 1 <id-17> succeeded, taint 1, branch -
+step report.review: offered tools []
+step report.review: input handoff from - `handoff:d2/f1/report@1` taint 1
+step report.review: prompt call 0 part 1 role instruction `Role instructions` taint 0 bytes 385 sha256 79eb56fd7aa8
+step report.review: prompt call 0 part 2 goal instruction `Goal` taint 0 bytes 143 sha256 691bc3829440
+step report.review: prompt call 0 part 3 backstory instruction `Backstory` taint 0 bytes 132 sha256 fcbedef2101c
+step report.review: prompt call 0 part 4 step instruction `Step instruction` taint 0 bytes 228 sha256 a8effbe05144
+step report.review: prompt call 0 part 5 untrusted untrusted `handoff:d2/f1/report@1` taint 1 bytes 0 sha256 -
+step report.review: model call 1 <id-18> turn settled, tokens 700/30
+step report.review: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot 1323f85eb009
+step report.review: tool call (none)
+step report.review: output {"verdict":"return","note":"Lead with the decision the Owner needs and cite each point's document."}
+step report.review: item (none)
+step report.review: row (none)
+step report.review: script d1-head turn 2 served, offered []
+step report.review: request d1-head turn 2 system 1 instruction bytes 385 sha256 79eb56fd7aa8
+step report.review: request d1-head turn 2 system 2 instruction bytes 143 sha256 691bc3829440
+step report.review: request d1-head turn 2 system 3 instruction bytes 132 sha256 fcbedef2101c
+step report.review: request d1-head turn 2 user 1.1 instruction bytes 228 sha256 a8effbe05144
+step report.review: request d1-head turn 2 user 1.2 untrusted `handoff:d2/f1/report@1` bytes 118 sha256 9de9ab2b8ea7
+step report.review: script d1-head turn 3 served, offered []
+step report.review: request d1-head turn 3 system 1 instruction bytes 385 sha256 79eb56fd7aa8
+step report.review: request d1-head turn 3 system 2 instruction bytes 143 sha256 691bc3829440
+step report.review: request d1-head turn 3 system 3 instruction bytes 132 sha256 fcbedef2101c
+step report.review: request d1-head turn 3 user 1.1 instruction bytes 228 sha256 a8effbe05144
+step report.review: request d1-head turn 3 user 1.2 untrusted `handoff:d2/f1/report@2` bytes 111 sha256 4e46cb2e8128
+step report: attempt 2 <id-19> succeeded, taint 1, branch -
+step report: offered tools [write_document]
+step report: input review_note from - `review-note:report@1` taint 1
+step report: input handoff from - `handoff:d2/f1/consolidate@1` taint 1
+step report: prompt call 0 part 1 role instruction `Role instructions` taint 0 bytes 291 sha256 98227892505b
+step report: prompt call 0 part 2 goal instruction `Goal` taint 0 bytes 112 sha256 dcc58d634cc1
+step report: prompt call 0 part 3 backstory instruction `Backstory` taint 0 bytes 123 sha256 f2650eb407eb
+step report: prompt call 0 part 4 skill instruction `skill:plain-report` taint 0 bytes 341 sha256 d73e32b06c2e
+step report: prompt call 0 part 5 step instruction `Step instruction` taint 0 bytes 107 sha256 60da325e3a22
+step report: prompt call 0 part 6 untrusted untrusted `handoff:d2/f1/consolidate@1` taint 1 bytes 0 sha256 -
+step report: prompt call 0 part 7 untrusted untrusted `review-note:report@1` taint 1 bytes 0 sha256 -
+step report: model call 1 <id-20> turn settled, tokens 1150/105
+step report: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot 1323f85eb009
+step report: tool call (none)
+step report: output Report R1, second draft: the decision the Owner needs first, then each point citing Document A or D1's opinion.
+step report: item draft <id-21> open taint 1: Draft: report-r1 version 2
+step report: row (none)
+step report.review: attempt 2 <id-22> succeeded, taint 1, branch -
+step report.review: offered tools []
+step report.review: input handoff from - `handoff:d2/f1/report@2` taint 1
+step report.review: prompt call 0 part 1 role instruction `Role instructions` taint 0 bytes 385 sha256 79eb56fd7aa8
+step report.review: prompt call 0 part 2 goal instruction `Goal` taint 0 bytes 143 sha256 691bc3829440
+step report.review: prompt call 0 part 3 backstory instruction `Backstory` taint 0 bytes 132 sha256 fcbedef2101c
+step report.review: prompt call 0 part 4 step instruction `Step instruction` taint 0 bytes 228 sha256 a8effbe05144
+step report.review: prompt call 0 part 5 untrusted untrusted `handoff:d2/f1/report@2` taint 1 bytes 0 sha256 -
+step report.review: model call 1 <id-23> turn settled, tokens 720/12
+step report.review: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot 1323f85eb009
+step report.review: tool call (none)
+step report.review: output {"verdict":"approve"}
+step report.review: item (none)
+step report.review: row (none)
+step approve: attempt 1 <id-24> succeeded, taint 1, branch -
+step approve: offered tools []
+step approve: input handoff from - `handoff:d2/f1/report@2` taint 1
+step approve: model call (none)
+step approve: tool call (none)
+step approve: output (none)
+step approve: item review <id-2> resolved taint 1: Review before step approve goes on
+step approve: row (none)
+rows table-t1: (none)
+document document-a: v1 <id-25> review unreviewed taint 0 step produce attempt 1 bytes 98 sha256 5e3d5955913a
+document d1-opinion: v1 <id-26> review unreviewed taint 1 step consolidate attempt 1 bytes 86 sha256 68b5a78abb6d
+document report-r1: v1 <id-27> review returned taint 1 step report attempt 1 bytes 118 sha256 -
+document report-r1: v2 <id-28> review approved taint 1 step report attempt 2 bytes 111 sha256 4e46cb2e8128
+ledger step branches seat d1-e1: calls 1, reserved INR 0 USD 0, settled INR 0 USD 0
+ledger step branches seat d1-e2: calls 1, reserved INR 0 USD 0, settled INR 0 USD 0
+ledger step branches seat d1-e3: calls 1, reserved INR 0 USD 0, settled INR 0 USD 0
+ledger step consolidate seat d1-head: calls 1, reserved INR 0 USD 0, settled INR 0 USD 0
+ledger step produce seat d2-head: calls 1, reserved INR 0 USD 0, settled INR 0 USD 0
+ledger step report seat d2-head: calls 2, reserved INR 0 USD 0, settled INR 0 USD 0
+ledger step report.review seat d1-head: calls 2, reserved INR 0 USD 0, settled INR 0 USD 0
+inbox: draft <id-5> open step produce taint 0: Draft: document-a version 1
+inbox: draft <id-14> open step consolidate taint 1: Draft: d1-opinion version 1
+inbox: draft <id-21> open step report taint 1: Draft: report-r1 version 2
+inbox: review <id-2> resolved step approve taint 1: Review before step approve goes on
+script d1-e1: served 1 of 1
+script d1-e2: served 1 of 1
+script d1-e3: served 1 of 1
+script d1-head: served 3 of 3
+script d2-head: served 3 of 3
+lineage: exit 0
+lineage: target document_version <id-28>
+lineage 1: step produce attempt 1 branch - seat d2-head department d2 status succeeded taint false
+lineage 1: models [golden-router gpt-oss-20b local] tokens 1200/90 cost USD 0 company 0 repairs 0 review of -
+lineage 1: version <id-25> document-a v1 review unreviewed taint false bytes 98
+lineage 2: step branches attempt 1 branch d1-e1 seat d1-e1 department d1 status succeeded taint true
+lineage 2: models [golden-router gpt-oss-20b local] tokens 800/60 cost USD 0 company 0 repairs 0 review of -
+lineage 2: input handoff `handoff:d2/f1/produce@1` taint true from <id-3> delivery <id-29>
+lineage 3: step branches attempt 1 branch d1-e2 seat d1-e2 department d1 status succeeded taint true
+lineage 3: models [golden-router gpt-oss-20b local] tokens 820/62 cost USD 0 company 0 repairs 0 review of -
+lineage 3: input handoff `handoff:d2/f1/produce@1` taint true from <id-3> delivery <id-29>
+lineage 4: step branches attempt 1 branch d1-e3 seat d1-e3 department d1 status succeeded taint true
+lineage 4: models [golden-router gpt-oss-20b local] tokens 810/58 cost USD 0 company 0 repairs 0 review of -
+lineage 4: input handoff `handoff:d2/f1/produce@1` taint true from <id-3> delivery <id-29>
+lineage 5: step consolidate attempt 1 branch - seat d1-head department d1 status succeeded taint true
+lineage 5: models [golden-router gpt-oss-20b local] tokens 900/70 cost USD 0 company 0 repairs 0 review of -
+lineage 5: version <id-26> d1-opinion v1 review unreviewed taint true bytes 86
+lineage 5: input branch_output `branch:d1-e1` taint true from <id-6> delivery -
+lineage 5: input branch_output `branch:d1-e2` taint true from <id-8> delivery -
+lineage 5: input branch_output `branch:d1-e3` taint true from <id-10> delivery -
+lineage 6: step report attempt 1 branch - seat d2-head department d2 status looped_back taint true
+lineage 6: models [golden-router gpt-oss-20b local] tokens 1100/110 cost USD 0 company 0 repairs 0 review of -
+lineage 6: version <id-27> report-r1 v1 review returned taint true bytes 118
+lineage 6: input handoff `handoff:d2/f1/consolidate@1` taint true from <id-12> delivery <id-30>
+lineage 6: verdict return return 1 by Seat d1-head (step report.review) taint true note Lead with the decision the Owner needs and cite each point's document.
+lineage 7: step report.review attempt 1 branch - seat d1-head department d1 status succeeded taint true
+lineage 7: models [golden-router gpt-oss-20b local] tokens 700/30 cost USD 0 company 0 repairs 0 review of <id-15>
+lineage 7: input handoff `handoff:d2/f1/report@1` taint true from <id-15> delivery <id-31>
+lineage 8: step report attempt 2 branch - seat d2-head department d2 status succeeded taint true
+lineage 8: models [golden-router gpt-oss-20b local] tokens 1150/105 cost USD 0 company 0 repairs 0 review of -
+lineage 8: version <id-28> report-r1 v2 review approved taint true bytes 111
+lineage 8: input review_note `review-note:report@1` taint true from <id-17> delivery -
+lineage 8: input handoff `handoff:d2/f1/consolidate@1` taint true from <id-12> delivery <id-30>
+lineage 8: verdict approve return 0 by Seat d1-head (step report.review) taint true note -
+lineage 9: step report.review attempt 2 branch - seat d1-head department d1 status succeeded taint true
+lineage 9: models [golden-router gpt-oss-20b local] tokens 720/12 cost USD 0 company 0 repairs 0 review of <id-19>
+lineage 9: input handoff `handoff:d2/f1/report@2` taint true from <id-19> delivery <id-32>
+
+# Variant failed-branch (matrix row "Failed branch"): the second branch seat's script holds no
+# turn, so its call is refused; the fan-in asks (a Question in the Inbox) and the run waits.
+variant failed-branch: run exit 0
+variant failed-branch: run status running
+variant failed-branch: step produce attempt 1 branch - succeeded taint 0
+variant failed-branch: step branches attempt 1 branch d1-e1 succeeded taint 1
+variant failed-branch: step branches attempt 1 branch d1-e2 failed taint 1
+variant failed-branch: step branches attempt 1 branch d1-e3 succeeded taint 1
+variant failed-branch: step consolidate attempt 1 branch - waiting_human taint 0
+variant failed-branch: step report attempt 1 branch - queued taint 0
+variant failed-branch: step approve attempt 1 branch - queued taint 0
+variant failed-branch: delivery from step produce taint 0
+variant failed-branch: item draft open step produce taint 0
+variant failed-branch: item question open step consolidate taint 0
+
+# Variant kill (matrix row "Kill mid-fan-out"): killed during the run's second model call (a branch
+# call), resumed with `agentic resume`, the gate answered; one call lost on the fan-out step.
+variant kill: resume exit 0
+variant kill: gate exit 0
+variant kill: run status succeeded
+variant kill: resumed, lost 1 call(s)
+variant kill: step produce attempt 1 branch - succeeded taint 0
+variant kill: step branches attempt 1 branch d1-e1 succeeded taint 1
+variant kill: step branches attempt 1 branch d1-e2 succeeded taint 1
+variant kill: step branches attempt 1 branch d1-e3 succeeded taint 1
+variant kill: step consolidate attempt 1 branch - succeeded taint 1
+variant kill: step report attempt 1 branch - looped_back taint 1
+variant kill: step report.review attempt 1 branch - succeeded taint 1
+variant kill: step report attempt 2 branch - succeeded taint 1
+variant kill: step report.review attempt 2 branch - succeeded taint 1
+variant kill: step approve attempt 1 branch - succeeded taint 1
+variant kill: lost calls of step branches: 1
+variant kill: delivery from step produce taint 0
+variant kill: delivery from step consolidate taint 1
+variant kill: delivery from step report taint 1
+variant kill: delivery from step report taint 1
+variant kill: item draft open step produce taint 0
+variant kill: item draft open step consolidate taint 1
+variant kill: item draft open step report taint 1
+variant kill: item review resolved step approve taint 1
+
+# Variant tainted-row (matrix row "Tainted row"): a fixture-tainted row read by the first step;
+# every attempt, delivery and Draft of the run is tainted (the baseline's first step is clean).
+variant tainted-row: run exit 0
+variant tainted-row: gate exit 0
+variant tainted-row: run status succeeded
+variant tainted-row: step produce attempt 1 branch - succeeded taint 1
+variant tainted-row: step branches attempt 1 branch d1-e1 succeeded taint 1
+variant tainted-row: step branches attempt 1 branch d1-e2 succeeded taint 1
+variant tainted-row: step branches attempt 1 branch d1-e3 succeeded taint 1
+variant tainted-row: step consolidate attempt 1 branch - succeeded taint 1
+variant tainted-row: step report attempt 1 branch - looped_back taint 1
+variant tainted-row: step report.review attempt 1 branch - succeeded taint 1
+variant tainted-row: step report attempt 2 branch - succeeded taint 1
+variant tainted-row: step report.review attempt 2 branch - succeeded taint 1
+variant tainted-row: step approve attempt 1 branch - succeeded taint 1
+variant tainted-row: delivery from step produce taint 1
+variant tainted-row: delivery from step consolidate taint 1
+variant tainted-row: delivery from step report taint 1
+variant tainted-row: delivery from step report taint 1
+variant tainted-row: item draft open step produce taint 1
+variant tainted-row: item draft open step consolidate taint 1
+variant tainted-row: item draft open step report taint 1
+variant tainted-row: item review resolved step approve taint 1

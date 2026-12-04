@@ -94,7 +94,7 @@ fn step(
         hand_off: HandOff::Next,
         limits: Limits::default(),
         model: model.into(),
-        max_output_tokens,
+        max_output_tokens: Some(max_output_tokens),
         provider,
         prompt: am_engine::prompt::StepPrompt::default(),
         output_schema: None,
@@ -150,7 +150,9 @@ fn request_of(step: &StepPlan) -> ChatRequest {
             parts: vec![Part::Instruction(step.instruction.clone())],
         }],
         tools: vec![],
-        max_output_tokens: step.max_output_tokens,
+        max_output_tokens: step
+            .max_output_tokens
+            .unwrap_or(am_engine::run::DEFAULT_MAX_OUTPUT_TOKENS),
         context_window: am_domain::CheckedWindow::no_window_checked(),
     }
 }

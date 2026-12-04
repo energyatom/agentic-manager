@@ -79,6 +79,7 @@ fn loaded(tokens: u32) -> WindowRead {
         tokens,
         source: WindowSource::Loaded,
         warning: None,
+        thinks: false,
     })
 }
 

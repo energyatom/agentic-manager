@@ -2110,6 +2110,143 @@ pub fn create_project_from_template(template: &Path, dest: &Path, id: &str) -> R
     built
 }
 
+/// Story 3.13 (owner, 2026-12-03: one local model is set in a
+/// scratch copy, never in the reference sample): points every model seat
+/// of the project at `root` at `account`'s `model` and drops its
+/// `fallback:` list. Only a seat file whose frontmatter holds a top-level
+/// `model:` changes; its `model:` block is replaced and its `fallback:`
+/// block removed, every other byte (the body included) kept. Each file is
+/// replaced atomically (a temporary file beside it, then a rename). Only
+/// before the project's first open: a folder holding the open marker, or
+/// one that is not a project, is refused in words with nothing written.
+/// Returns the ids of the model seats, sorted.
+pub fn set_every_seat_model(
+    root: &Path,
+    account: &str,
+    model: &str,
+) -> Result<Vec<String>, String> {
+    if !root.join("company.yaml").is_file() {
+        return Err(format!(
+            "{} is not a project folder (it has no company.yaml)",
+            root.display()
+        ));
+    }
+    if root.join(am_domain::runtime::OPEN_MARKER).exists() {
+        return Err(format!(
+            "{} has been opened already; a seat model is set this way only before the first open",
+            root.display()
+        ));
+    }
+    let account = yaml_scalar(account, "Account")?;
+    let model = yaml_scalar(model, "model")?;
+    let seats = root.join("seats");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&seats)
+        .map_err(|e| format!("{}: {e}", seats.display()))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "md"))
+        .collect();
+    files.sort();
+    let mut changes = Vec::new();
+    for file in &files {
+        let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let Some(after) = with_seat_model(&text, &account, &model)
+            .map_err(|e| format!("{}: {e}", file.display()))?
+        else {
+            continue;
+        };
+        let id = file
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        changes.push((id, file.clone(), text, after));
+    }
+    let mut ids = Vec::new();
+    for (id, file, before, after) in changes {
+        if before != after {
+            let name = file
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let tmp = file.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
+            let done = std::fs::write(&tmp, after).and_then(|_| std::fs::rename(&tmp, &file));
+            if done.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            done.map_err(|e| format!("{}: {e}", file.display()))?;
+        }
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+/// `value` as a YAML scalar: plain when it holds only safe characters,
+/// else double-quoted; one with a control character is refused.
+fn yaml_scalar(value: &str, what: &str) -> Result<String, String> {
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return Err(format!(
+            "the {what} name '{}' is empty or holds a control character",
+            value.escape_debug()
+        ));
+    }
+    let plain = value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/'))
+        || (value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/' | ':'))
+            && value
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            && !value.ends_with(':'));
+    if plain {
+        Ok(value.to_string())
+    } else {
+        serde_json::to_string(value).map_err(|e| e.to_string())
+    }
+}
+
+/// A seat file's text with its top-level `model:` block replaced and its
+/// `fallback:` block removed; `None` for a seat with no `model:` (a Human
+/// seat). The body after the frontmatter is kept byte for byte.
+fn with_seat_model(text: &str, account: &str, model: &str) -> Result<Option<String>, String> {
+    let rest = text
+        .strip_prefix("---\n")
+        .ok_or("a seat file opens with a `---` line")?;
+    let end = rest
+        .find("\n---\n")
+        .or_else(|| rest.strip_suffix("\n---").map(|r| r.len()))
+        .ok_or("its frontmatter has no closing `---` line")?;
+    let (front, tail) = rest.split_at(end + 1);
+    let top = |l: &str, key: &str| {
+        l.strip_prefix(key)
+            .is_some_and(|r| r.trim_start_matches([' ', '\t']).starts_with(':'))
+    };
+    let nested = |l: &str| l.starts_with([' ', '\t', '-', '#']) || l.trim().is_empty();
+    if !front.split_inclusive('\n').any(|l| top(l, "model")) {
+        return Ok(None);
+    }
+    let mut out = String::from("---\n");
+    let mut skipping = false;
+    for l in front.split_inclusive('\n') {
+        if skipping && nested(l) && !l.starts_with("---") {
+            continue;
+        }
+        skipping = false;
+        if top(l, "model") {
+            out.push_str(&format!("model:\n  account: {account}\n  model: {model}\n"));
+            skipping = true;
+        } else if top(l, "fallback") {
+            skipping = true;
+        } else {
+            out.push_str(l);
+        }
+    }
+    out.push_str(tail);
+    Ok(Some(out))
+}
+
 /// Copies a folder tree by streams (never `fs::copy`: clonefile fails under
 /// cloud folders).
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {

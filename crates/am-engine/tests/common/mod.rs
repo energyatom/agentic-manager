@@ -479,7 +479,7 @@ pub fn step_on(
         limits: Limits::default(),
         model: "model-0".into(),
         display: "Link Zero".into(),
-        max_output_tokens: 256,
+        max_output_tokens: Some(256),
         provider: provider.clone(),
         fallbacks,
         prompt: am_engine::prompt::StepPrompt::default(),

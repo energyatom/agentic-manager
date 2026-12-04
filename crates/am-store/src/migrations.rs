@@ -56,6 +56,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0021_hand_offs.sql"),
     include_str!("../migrations/0022_review_gates.sql"),
     include_str!("../migrations/0023_document_hold.sql"),
+    include_str!("../migrations/0024_offered_tools.sql"),
 ];
 
 /// The schema version this binary knows.

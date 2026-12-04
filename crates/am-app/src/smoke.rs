@@ -275,7 +275,7 @@ fn smoke_id() -> am_domain::ProjectId {
 /// The fixture's own default Account answers on loopback and reports its
 /// default model with tools, or why not, in words naming what to start and
 /// the models seen. Only the fixed discovery GETs to 127.0.0.1 are sent.
-async fn preflight(
+pub(crate) async fn preflight(
     egress: Arc<dyn EgressClient>,
     wanted: &am_config::ModelRef,
 ) -> Result<(), String> {

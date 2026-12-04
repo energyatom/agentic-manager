@@ -9,6 +9,11 @@
       "step": "report",
       "text": "The draft of Report R1 leads with the decision the Owner needs, then lists each point with the document it comes from.",
       "usage": [1100, 110]
+    },
+    {
+      "step": "report",
+      "text": "Report R1, second draft: the decision the Owner needs first, then each point citing Document A or D1's opinion.",
+      "usage": [1150, 105]
     }
   ]
 }

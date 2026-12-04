@@ -1,0 +1,17 @@
+schema_version: 2
+name: Review Local
+description: A synthetic project for the live review check (story 3.13, owner 2026-12-04). One seat writes a short document, and a seat of another team reviews it before it moves, on a local thinking model.
+timezone: UTC
+currency: EUR
+default_model:
+  account: local-ollama
+  model: qwen3.5:4b
+teams:
+  - id: makers
+    name: Makers
+    description: Writes the note.
+  - id: checkers
+    name: Checkers
+    description: Reviews the makers' note and receives it.
+    accepts:
+      - makers/note

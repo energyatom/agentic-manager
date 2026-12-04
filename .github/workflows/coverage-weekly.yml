@@ -1,0 +1,51 @@
+# Story 3.13 (DR-273; owner, 2026-12-04): a weekly backstop for the per-PR
+# coverage job in ci.yml, which runs its gate only when am-engine, am-store or
+# ci.yml change. This run measures main with every crate's tests and no change
+# filter, so coverage lost through a test change elsewhere is caught within a
+# week. Same gate: 80% of the lines of am-engine and am-store (their src/).
+# Actions are pinned by commit SHA and the token is read-only.
+name: coverage-weekly
+
+on:
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR: target
+  RUST_TOOLCHAIN: "1.100.0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_TIMEOUT: "60"
+  RUSTUP_MAX_RETRIES: "10"
+
+jobs:
+  coverage:
+    name: Weekly coverage on main (80% lines, am-engine and am-store)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Free runner disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+          df -h /
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: main
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: bash .github/retry.sh rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component llvm-tools-preview
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: cargo-nextest@0.9.152,cargo-llvm-cov@0.9.2
+      - name: Fetch crates (retried)
+        run: bash .github/retry.sh cargo fetch --locked
+      - name: Line-coverage gate, 80% on am-engine and am-store
+        run: >-
+          cargo llvm-cov nextest --workspace --exclude am-desktop
+          --ignore-filename-regex '(crates/am-(api|app|config|connectors|desktop|domain|e2e|extract|glob|mcp|net|providers|render|secrets|server|services|testkit|tools)/|xtask/|/tests/)'
+          --fail-under-lines 80
