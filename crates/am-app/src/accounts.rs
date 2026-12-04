@@ -111,6 +111,7 @@ use tokio_util::sync::CancellationToken;
 
 mod change;
 mod migrate;
+mod probe;
 
 use crate::cli::{EXIT_ERRORS, EXIT_OK, EXIT_USAGE};
 use crate::key_use::{self, Refused};
@@ -135,7 +136,7 @@ pub(crate) const OPENAI_COMPATIBLE_PROVIDER: &str = OPENAI_COMPATIBLE;
 const PROVIDERS: &str =
     "`--provider anthropic`, `--provider openai` or `--provider openai-compatible`";
 
-const USAGE: &str = "usage: agentic accounts add <id> --provider anthropic|openai|openai-compatible [--base-url <url>] [--name <text>] [--no-key]\n       agentic accounts change <id> [--provider anthropic|openai|openai-compatible] [--base-url <url>] [--no-key]\n       agentic accounts remove <id> [--force]\n       agentic accounts list\n       agentic accounts test <id> [--model <model>] [--show-thinking]\n       agentic accounts migrate --project <path> [--as <old>=<new>]... [--dry-run | --rollback]\n       (Accounts belong to this Mac: no command but migrate takes a project;\n        migrate moves a project's old models/accounts.yaml to this Mac's Accounts, --as names a clashing id anew, --dry-run only shows what it would do, --rollback puts the file back from its backup;\n        --base-url is for openai-compatible only: https://<host>[/path], or http://127.0.0.1:<port>[/path] for a server on this Mac;\n        change confirms an Account again: a new address of the same provider keeps its key, a new provider (or an Account with no confirmation) asks for a new key and deletes the old one;\n        --no-key adds or confirms an openai-compatible Account at http://127.0.0.1:<port> with no key: its calls stay on this Mac and carry no credential;\n        list shows the local Accounts local-lmstudio (LM Studio, 127.0.0.1:1234) and local-ollama (Ollama, 127.0.0.1:11434) first, with their health, models and loaded context windows, asking only those two servers;\n        test calls them too, with no key, and without --model uses the one model the server has loaded;\n        --model is required for an openai or openai-compatible Account;\n        a local Account (local-lmstudio, local-ollama, or a keyless one at http://127.0.0.1:<port>) gets 2048 output tokens, any other 64; a model's thinking is kept apart from its reply, and --show-thinking prints it on stderr;\n        --force removes even while a project this Mac knows cannot be reached, never while a reference names the Account)";
+const USAGE: &str = "usage: agentic accounts add <id> --provider anthropic|openai|openai-compatible [--base-url <url>] [--name <text>] [--no-key]\n       agentic accounts change <id> [--provider anthropic|openai|openai-compatible] [--base-url <url>] [--no-key]\n       agentic accounts remove <id> [--force]\n       agentic accounts list\n       agentic accounts test <id> [--model <model>] [--show-thinking]\n       agentic accounts migrate --project <path> [--as <old>=<new>]... [--dry-run | --rollback]\n       agentic accounts probe <account> <model> [--project <folder>]\n       agentic accounts chips [--project <folder>]\n       (Accounts belong to this Mac: no command but migrate, probe and chips take a project;\n        probe tests one model on an Account on this Mac with one tool call and one JSON reply, and stores the result in the project (--project, default the current folder); a cloud Account is not probed before epic 4 story 18;\n        chips shows the Tools, Structured output, Context and Cost chips of every model the project names, known from the shipped model list or models/capabilities.yaml, or tested by a passing probe;\n        migrate moves a project's old models/accounts.yaml to this Mac's Accounts, --as names a clashing id anew, --dry-run only shows what it would do, --rollback puts the file back from its backup;\n        --base-url is for openai-compatible only: https://<host>[/path], or http://127.0.0.1:<port>[/path] for a server on this Mac;\n        change confirms an Account again: a new address of the same provider keeps its key, a new provider (or an Account with no confirmation) asks for a new key and deletes the old one;\n        --no-key adds or confirms an openai-compatible Account at http://127.0.0.1:<port> with no key: its calls stay on this Mac and carry no credential;\n        list shows the local Accounts local-lmstudio (LM Studio, 127.0.0.1:1234) and local-ollama (Ollama, 127.0.0.1:11434) first, with their health, models and loaded context windows, asking only those two servers;\n        test calls them too, with no key, and without --model uses the one model the server has loaded;\n        --model is required for an openai or openai-compatible Account;\n        a local Account (local-lmstudio, local-ollama, or a keyless one at http://127.0.0.1:<port>) gets 2048 output tokens, any other 64; a model's thinking is kept apart from its reply, and --show-thinking prints it on stderr;\n        --force removes even while a project this Mac knows cannot be reached, never while a reference names the Account)";
 
 /// Builds the egress client over a directory, reporting blocks to a sink.
 pub type EgressFactory = Arc<
@@ -188,16 +189,29 @@ enum Command {
     },
     /// Story 2.13: `migrate --project <path> …`.
     Migrate(migrate::Migrate),
+    /// Story 2.7: `probe <account> <model> [--project <folder>]`.
+    Probe {
+        id: String,
+        model: String,
+        project: String,
+    },
+    /// Story 2.7: `chips [--project <folder>]`.
+    Chips {
+        project: String,
+    },
 }
 
 fn parse(args: &[String]) -> Result<Command, String> {
     let Some(verb) = args.first().map(String::as_str) else {
-        return Err("accounts needs `add`, `change`, `remove`, `list`, `test` or `migrate`".into());
+        return Err(
+            "accounts needs `add`, `change`, `remove`, `list`, `test`, `migrate`, `probe` or `chips`"
+                .into(),
+        );
     };
     if verb == "migrate" {
         return migrate::parse(&args[1..]).map(Command::Migrate);
     }
-    if !["add", "change", "remove", "list", "test"].contains(&verb) {
+    if !["add", "change", "remove", "list", "test", "probe", "chips"].contains(&verb) {
         return Err(format!("unknown accounts command `{verb}`"));
     }
     let mut positional: Vec<String> = Vec::new();
@@ -235,6 +249,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
             ("--provider", "change") => "--provider",
             ("--base-url", "change") => "--base-url",
             ("--model", "test") => "--model",
+            ("--project", "probe" | "chips") => "--project",
             ("--project", _) => {
                 return Err(format!(
                     "`accounts {verb}` takes no --project: Accounts belong to this Mac, not to a project"
@@ -291,6 +306,26 @@ fn parse(args: &[String]) -> Result<Command, String> {
             model: flags.remove("--model"),
             show_thinking,
         },
+        "probe" => {
+            let [id, model] = positional.as_slice() else {
+                return Err(
+                    "accounts probe needs the Account's id and the model, and nothing more".into(),
+                );
+            };
+            Command::Probe {
+                id: id.clone(),
+                model: model.clone(),
+                project: flags.remove("--project").unwrap_or_else(|| ".".into()),
+            }
+        }
+        "chips" => {
+            if !positional.is_empty() {
+                return Err("accounts chips takes no Account id or model".into());
+            }
+            Command::Chips {
+                project: flags.remove("--project").unwrap_or_else(|| ".".into()),
+            }
+        }
         _ => {
             if !positional.is_empty() {
                 return Err("accounts list takes no Account id".into());
@@ -384,6 +419,10 @@ async fn run_accounts(
             test(&ctx, &id, model, shown, out).await
         }
         Command::Migrate(m) => migrate::run(ctx, m, out),
+        Command::Probe { id, model, project } => {
+            probe::probe(&ctx, &id, &model, std::path::Path::new(&project), out).await
+        }
+        Command::Chips { project } => probe::chips(&ctx, std::path::Path::new(&project), out),
     };
     match done {
         Ok(()) => EXIT_OK,
@@ -1610,6 +1649,22 @@ fn after_reply(
 }
 
 const TEST_PROMPT: &str = "Count from one to three in words, one word per line, and nothing else.";
+
+/// Story 2.7: the probe's two fixed prompts (plan Design Notes), authored
+/// here because am-engine authors no `Instruction` (AD-10; plan change 1).
+pub(crate) fn probe_prompts() -> am_engine::probe::ProbePrompts {
+    am_engine::probe::ProbePrompts {
+        tool_call: Instruction::authored(format!(
+            "Add 2 and 3, then report the total by calling the tool {}. Do not answer in text.",
+            am_engine::probe::TOOL_NAME
+        )),
+        schema_output: Instruction::authored(format!(
+            "Reply with only a JSON object, with no other text, that matches this JSON schema: {}. Use the colour blue and the count 3.",
+            am_engine::probe::OUTPUT_SCHEMA
+        )),
+        unchecked: am_domain::CheckedWindow::no_window_checked(),
+    }
+}
 
 /// `test`'s refusal of an Account the key-use check refused.
 fn refused_words(

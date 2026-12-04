@@ -133,6 +133,11 @@ pub struct ModelCapability {
     /// already lets the seat call, adding no host, tool, spend ceiling or
     /// file access.
     pub output_limit_field: Option<am_domain::OutputLimitField>,
+    /// Whether the model can answer with JSON matching a schema (story 2.7,
+    /// the Structured output chip). Not privilege-widening (AD-15; for story
+    /// 4.17's exhaustive match): it is a known fact shown on a chip, and adds
+    /// no host, tool, spend ceiling or file access.
+    pub structured_output: Option<bool>,
 }
 
 /// `tools.yaml`: built-in tool settings, search and MCP servers. (Its

@@ -186,6 +186,9 @@ impl SeenHop {
 #[derive(Default)]
 pub struct LocalWire {
     answers: Mutex<HashMap<String, Answer>>,
+    /// Story 2.7: answers a URL gives one per hop, in order, before its
+    /// [`LocalWire::on`] answer (or a refused connection) takes over.
+    queues: Mutex<HashMap<String, VecDeque<Answer>>>,
     hops: Mutex<Vec<SeenHop>>,
 }
 
@@ -207,6 +210,18 @@ impl LocalWire {
 
     pub fn on(&self, url: &str, answer: Answer) {
         self.answers.lock().unwrap().insert(url.into(), answer);
+    }
+
+    /// Story 2.7: `url` answers each of `answers` in turn, one per hop
+    /// (two chat calls get two answers); once they are used up, the URL
+    /// answers as [`LocalWire::on`] scripted it, or refuses the connection.
+    pub fn on_each(&self, url: &str, answers: Vec<Answer>) {
+        self.queues
+            .lock()
+            .unwrap()
+            .entry(url.into())
+            .or_default()
+            .extend(answers);
     }
 
     /// Story 4.20, review round 2: `local-ollama`'s chat answered with
@@ -249,13 +264,20 @@ impl Transport for LocalWire {
             headers,
             body: hop.body.clone(),
         });
-        let answer = self
-            .answers
+        let queued = self
+            .queues
             .lock()
             .unwrap()
-            .get(&hop.url)
-            .cloned()
-            .unwrap_or_else(Answer::refused);
+            .get_mut(&hop.url)
+            .and_then(VecDeque::pop_front);
+        let answer = queued.unwrap_or_else(|| {
+            self.answers
+                .lock()
+                .unwrap()
+                .get(&hop.url)
+                .cloned()
+                .unwrap_or_else(Answer::refused)
+        });
         Box::pin(async move {
             match answer {
                 Answer::Fails(words) => Err(EgressError::Network(words)),

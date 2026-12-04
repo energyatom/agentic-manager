@@ -1,20 +1,60 @@
 schema_version: 2
 models:
+  - provider: lmstudio
+    model: gpt-oss-20b
+    tools: true
+    structured_output: true
+    context_window: 131072
+  - provider: ollama
+    model: qwen2.5:7b-instruct
+    tools: true
+    structured_output: true
+    context_window: 32768
   - provider: openai
     model: o1
     output_limit_field: max_completion_tokens
+    tools: true
+    structured_output: true
+    context_window: 200000
   - provider: openai
     model: o3
     output_limit_field: max_completion_tokens
+    tools: true
+    structured_output: true
+    context_window: 200000
   - provider: openai
     model: o4-mini
     output_limit_field: max_completion_tokens
+    tools: true
+    structured_output: true
+    context_window: 200000
   - provider: openai
     model: gpt-5
     output_limit_field: max_completion_tokens
+    tools: true
+    structured_output: true
+    context_window: 400000
   - provider: openai
     model: gpt-5-mini
     output_limit_field: max_completion_tokens
+    tools: true
+    structured_output: true
+    context_window: 400000
   - provider: openai
     model: gpt-5-nano
     output_limit_field: max_completion_tokens
+    tools: true
+    structured_output: true
+    context_window: 400000
+  - provider: anthropic
+    model: claude-opus-5-5
+    tools: true
+    structured_output: true
+  - provider: anthropic
+    model: claude-sonnet-5-5
+    tools: true
+    structured_output: true
+  - provider: anthropic
+    model: claude-haiku-5-5
+    tools: true
+    structured_output: true

@@ -383,7 +383,8 @@ pub fn resolve_seat(seat: &SeatInput, facts: &RouteFacts) -> SeatRoute {
     route
 }
 
-fn cost_of(choice: &ModelChoice, facts: &RouteFacts) -> Cost {
+/// What `choice` costs, as the picker and the Cost chip (story 2.7) show it.
+pub fn cost_of(choice: &ModelChoice, facts: &RouteFacts) -> Cost {
     if reserved(&choice.account) {
         return Cost::Local;
     }

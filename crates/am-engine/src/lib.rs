@@ -28,6 +28,7 @@ pub mod journal;
 pub mod limits;
 pub mod lineage;
 mod parts;
+pub mod probe;
 pub mod prompt;
 pub mod resume;
 pub mod review;

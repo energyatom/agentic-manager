@@ -103,12 +103,13 @@ fn names(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| s.to_string()).collect()
 }
 
-/// The schema is version 24 (migration 0024 is the offered tools).
+/// The schema is version 25 (migration 0024 is the offered tools; story 2.7
+/// adds 0025, the capability probes).
 #[test]
-fn schema_is_version_24() {
-    assert_eq!(SCHEMA_VERSION, 24);
+fn schema_is_version_25() {
+    assert_eq!(SCHEMA_VERSION, 25);
     let r = rig();
-    assert_eq!(r.reader().schema_version().unwrap(), 24);
+    assert_eq!(r.reader().schema_version().unwrap(), 25);
 }
 
 /// An attempt's offered tools read back in name order, whatever order they

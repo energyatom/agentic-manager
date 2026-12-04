@@ -63,7 +63,7 @@ pub(crate) fn seat_input(seat: &Seat) -> SeatInput {
 
 /// The provider a capabilities or price entry names for `account`: the
 /// reserved two by their server, others by their file entry.
-fn provider_of<'a>(account: &str, accounts: &'a LoadedAccounts) -> Option<&'a str> {
+pub(crate) fn provider_of<'a>(account: &str, accounts: &'a LoadedAccounts) -> Option<&'a str> {
     match account {
         LOCAL_LMSTUDIO => Some("lmstudio"),
         LOCAL_OLLAMA => Some("ollama"),

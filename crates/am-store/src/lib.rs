@@ -108,6 +108,7 @@ pub mod legacy;
 mod lineage;
 mod migrations;
 mod overflow;
+mod probes;
 pub mod project;
 mod prompt;
 mod resume;
@@ -131,6 +132,7 @@ pub use lineage::{
 };
 pub use migrations::{AppliedMigration, OpenReport, PRE_MIGRATION_KEPT, SCHEMA_VERSION};
 pub use overflow::{CallWindow, NewOverflow, OverflowRow};
+pub use probes::ProbeRow;
 use project::ProjectLock;
 pub use project::{
     HolderRole, LockHolder, lock_holder, lock_is_held, mark_holder, open_runtime,
@@ -955,6 +957,20 @@ pub enum WriteCommand {
         kind: String,
         next_fire: String,
     },
+    /// Story 2.7 (AD-31, AD-35): one capability probe of an Account and
+    /// model, at the writer's time, with `passed` set when both parts
+    /// passed. `destination` is the Account's `<provider> <base_url>` then;
+    /// `why` is the app's own words, never model text. Audited
+    /// `capability.probed`, target `<account> › <model>`, args `passed`,
+    /// `tool_call` and `schema_output` (no words, no content).
+    RecordProbe {
+        account_id: String,
+        model: String,
+        destination: String,
+        tool_call_passed: bool,
+        schema_output_passed: bool,
+        why: Option<String>,
+    },
     /// An audit-only entry (refusals, blocked egress). `target` names what
     /// was acted on (ids, root and relative path), never content; `hash` is
     /// the content's sha256 hex when relevant (as `AuditEvent::hash`);
@@ -1185,6 +1201,24 @@ impl WriteCommand {
                     "scheduled_for": scheduled_for,
                 })),
             ),
+            WriteCommand::RecordProbe {
+                account_id,
+                model,
+                tool_call_passed,
+                schema_output_passed,
+                ..
+            } => {
+                let part = |p: bool| if p { "passed" } else { "failed" };
+                (
+                    "capability.probed".into(),
+                    format!("{account_id} › {model}"),
+                    Some(json!({
+                        "passed": (tool_call_passed & schema_output_passed).to_string(),
+                        "schema_output": part(*schema_output_passed),
+                        "tool_call": part(*tool_call_passed),
+                    })),
+                )
+            }
             WriteCommand::BeginConfigIntent { .. }
             | WriteCommand::CommitConfigEntry { .. }
             | WriteCommand::DropConfigIntent { .. }
@@ -2713,6 +2747,25 @@ pub(crate) fn execute(
             tx.execute(
                 "UPDATE triggers SET last_fired = ?2, next_fire = ?3 WHERE id = ?1",
                 params![trigger_id, scheduled_for, next_fire],
+            )?;
+        }
+        WriteCommand::RecordProbe {
+            account_id,
+            model,
+            destination,
+            tool_call_passed,
+            schema_output_passed,
+            why,
+        } => {
+            probes::insert(
+                tx,
+                account_id,
+                model,
+                destination,
+                *tool_call_passed,
+                *schema_output_passed,
+                why,
+                &now,
             )?;
         }
         WriteCommand::Audit { .. } => {}
