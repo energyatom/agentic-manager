@@ -10,6 +10,7 @@
 # Retired 2026-12-03 (owner, epic 3 end-of-epic check; moved to epic-triggers-budgets-safety-floor, never reused here): 15 -> 4.20. The sweep (8) no longer waits on 15, so this epic can close without waiting on 3.13.
 
 # 2026-12-05 owner decision (golden-local run 2): 8 (sweep) noted in place: it takes DR-291, F1's `report` instruction names document-a and d1-opinion while the step receives only consolidate's hand-off; id, after, covers, hitl, risk and order unchanged.
+# 2026-12-05 owner decision (second, verbatim in Notes): DR-291 moved from 8 (sweep) to epic 4 story 22; 8's id, after, covers, hitl, risk and order unchanged.
 next_id = 16
 
 [[entry]]
@@ -159,7 +160,7 @@ risk = "high"
 id = 8
 type = "story"
 title = "Refactor sweep"
-description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner. Noted 2026-12-05 (owner, verbatim in this epic's Notes: \"The report step's instruction/input mismatch goes to Sofia for the 2.8 sweep.\"): the sweep takes DR-291, F1's `report` step instruction names document-a and d1-opinion but the step receives only consolidate's hand-off (document:d1-opinion); reconcile instruction and inputs in templates/samples/company-a (a sample config change, no crates/ nouns), and send any change to the reference-company spec to Sofia rather than editing it."
+description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner. Noted 2026-12-05, then moved the same day (owner, verbatim in this epic's Notes: \"Move the report step's input fix into 4.22.\"): DR-291, F1's `report` instruction/input mismatch, is no longer in this sweep; epic 4 story 22 makes the fix."
 verify = "`just check` and CI on main are green, including the rule_09 and rule_12 suites, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
 after = [1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14]
