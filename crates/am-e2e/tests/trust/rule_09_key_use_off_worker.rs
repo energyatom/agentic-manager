@@ -169,15 +169,44 @@ fn user_version(path: &Path) -> i64 {
 
 // ------------------------------------------------------------- row 41
 
+/// Ticks the writer waits for, after the wait under test began, before it
+/// releases `user.lock`; the tests ask for at least ten.
+const HOLD_TICKS: usize = 12;
+/// The writer's absolute ceiling on holding the lock. Below the check's own
+/// `LOCK_WAIT` (10 s): a check that stalls the worker gets the lock after
+/// this hold, answers, and the test then fails on its ticks.
+const HOLD_CEILING: Duration = Duration::from_secs(5);
+
+/// The writer's hold: a rendezvous with the runtime, not a wall-clock
+/// guess. It returns once the ticker has advanced `HOLD_TICKS` times since
+/// the instant in `began` (set on the runtime just before the wait under
+/// test starts), or at `HOLD_CEILING`. A ticker the wait stalls never
+/// advances, so only the ceiling ends the hold and the tick count fails;
+/// a loaded machine only makes the hold longer.
+fn hold_until_ticked(ticks: &Mutex<Vec<Instant>>, began: &Mutex<Option<Instant>>) {
+    let deadline = Instant::now() + HOLD_CEILING;
+    while Instant::now() < deadline {
+        let from = *began.lock().unwrap();
+        if let Some(from) = from {
+            let after = ticks.lock().unwrap().iter().filter(|t| **t >= from).count();
+            if after >= HOLD_TICKS {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Row 41 (DR-086, ticket verify): a writer holds `user.lock` and the
 /// Accounts file holds bytes its History does not (a write in flight), so
 /// the check for the keyless `lab` waits for the lock. On a current-thread
 /// runtime, a ticker task on the same runtime keeps ticking (at least ten
 /// 10 ms ticks, never a gap of 100 ms) while `send` waits; when the writer
-/// puts the file back and releases the lock after 300 ms, `send` checks
+/// puts the file back and releases the lock (once the ticker has advanced
+/// twelve times since `send` began, or at a 5 s ceiling), `send` checks
 /// again and lets the request through to 127.0.0.1:8080 with no
-/// credential, as today. Today the wait `thread::sleep`s on the worker, so
-/// the ticker stalls for the whole wait.
+/// credential, as today. A wait that `thread::sleep`s on the worker stalls
+/// the ticker, so the writer holds to the ceiling and the ticks fail.
 #[test]
 fn key_use_does_not_block_the_runtime_while_the_lock_is_held() {
     let tmp = tempfile::tempdir().unwrap();
@@ -190,15 +219,22 @@ fn key_use_does_not_block_the_runtime_while_the_lock_is_held() {
     let file = places.user.accounts_file();
     let original = std::fs::read(&file).unwrap();
 
-    // The writer: takes the lock, writes the file, waits, puts it back and
+    // The writer: takes the lock, writes the file, holds until the ticker
+    // has advanced since `send` began (or the ceiling), puts it back and
     // releases the lock.
+    let ticks = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    let began: Arc<Mutex<Option<Instant>>> = Arc::default();
+    let released: Arc<Mutex<Option<Instant>>> = Arc::default();
     let barrier = Arc::new(Barrier::new(2));
     let writer = {
-        let (barrier, layout, file, original) = (
+        let (barrier, layout, file, original, ticks, began, released) = (
             barrier.clone(),
             places.user.clone(),
             file.clone(),
             original.clone(),
+            ticks.clone(),
+            began.clone(),
+            released.clone(),
         );
         std::thread::spawn(move || {
             let guard = UserStore::locked(&layout, Duration::from_secs(10)).unwrap();
@@ -206,8 +242,9 @@ fn key_use_does_not_block_the_runtime_while_the_lock_is_held() {
             in_flight.extend_from_slice(b"# a write in flight\n");
             std::fs::write(&file, &in_flight).unwrap();
             barrier.wait();
-            std::thread::sleep(Duration::from_millis(300));
+            hold_until_ticked(&ticks, &began);
             std::fs::write(&file, &original).unwrap();
+            *released.lock().unwrap() = Some(Instant::now());
             drop(guard);
         })
     };
@@ -219,7 +256,6 @@ fn key_use_does_not_block_the_runtime_while_the_lock_is_held() {
         .unwrap();
     let (egress, transport, audit) = client(&places, &keychain);
     let (result, ticks, started, ended) = rt.block_on(async {
-        let ticks = Arc::new(Mutex::new(Vec::<Instant>::new()));
         let ticker = {
             let ticks = ticks.clone();
             tokio::spawn(async move {
@@ -232,6 +268,7 @@ fn key_use_does_not_block_the_runtime_while_the_lock_is_held() {
         // Let the ticker start before the send.
         tokio::time::sleep(Duration::from_millis(20)).await;
         let started = Instant::now();
+        *began.lock().unwrap() = Some(started);
         let result = tokio::time::timeout(
             Duration::from_secs(15),
             egress.send(post(account("lab"), LAB_COMPLETIONS)),
@@ -244,11 +281,16 @@ fn key_use_does_not_block_the_runtime_while_the_lock_is_held() {
         (result, ticks, started, ended)
     });
     writer.join().unwrap();
+    let released = released
+        .lock()
+        .unwrap()
+        .expect("the writer released the lock");
 
     let waited = ended - started;
     assert!(
-        waited >= Duration::from_millis(200),
-        "send waited for the lock ({waited:?})"
+        ended >= released,
+        "send waited for the lock: it answered {:?} before the writer released it",
+        released.saturating_duration_since(ended)
     );
     let during: Vec<Instant> = ticks
         .iter()
@@ -496,11 +538,14 @@ async fn the_pre_migration_backup_opens_with_every_account_on_this_mac() {
 /// Review round 1, W4 (S4, C5; DR-086): the Key-use check `agentic run`
 /// makes while it plans (`plan_of`, for each keyless Account a step runs
 /// on) waits for a held `user.lock` off the async worker too. A writer
-/// holds the lock with a write in flight for 600 ms; `agentic run` on a
-/// step on the keyless `lab` runs on a current-thread runtime beside a
-/// ticker task, which keeps ticking (at least ten 10 ms ticks) while the
-/// lock is held. Today `plan_of` calls the check on the worker, which
-/// `thread::sleep`s, so the ticker stalls until the lock is released.
+/// holds the lock with a write in flight; `agentic run` on a step on the
+/// keyless `lab` runs on a current-thread runtime beside a ticker task,
+/// which keeps ticking (at least ten 10 ms ticks after the run began) while
+/// the lock is held. The writer releases once the ticker has advanced
+/// twelve times since the run began, or at a 5 s ceiling: everything the
+/// run does before the check is synchronous on the worker, so those ticks
+/// fall while the check waits. A `plan_of` that calls the check on the
+/// worker, which `thread::sleep`s, stalls the ticker until the release.
 ///
 /// How the run ends is not this test's point: when the writer puts the
 /// file back, the run either succeeds or is refused because the Accounts
@@ -585,14 +630,18 @@ fn plan_of_key_use_does_not_block_the_runtime_while_the_lock_is_held() {
     let file = places.user.accounts_file();
     let original = std::fs::read(&file).unwrap();
     let held: Arc<Mutex<Option<(Instant, Instant)>>> = Arc::default();
+    let ticks = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    let began: Arc<Mutex<Option<Instant>>> = Arc::default();
     let barrier = Arc::new(Barrier::new(2));
     let writer = {
-        let (barrier, layout, file, original, held) = (
+        let (barrier, layout, file, original, held, ticks, began) = (
             barrier.clone(),
             places.user.clone(),
             file.clone(),
             original.clone(),
             held.clone(),
+            ticks.clone(),
+            began.clone(),
         );
         std::thread::spawn(move || {
             let guard = UserStore::locked(&layout, Duration::from_secs(10)).unwrap();
@@ -601,7 +650,7 @@ fn plan_of_key_use_does_not_block_the_runtime_while_the_lock_is_held() {
             std::fs::write(&file, &in_flight).unwrap();
             let from = Instant::now();
             barrier.wait();
-            std::thread::sleep(Duration::from_millis(600));
+            hold_until_ticked(&ticks, &began);
             std::fs::write(&file, &original).unwrap();
             let until = Instant::now();
             drop(guard);
@@ -614,8 +663,7 @@ fn plan_of_key_use_does_not_block_the_runtime_while_the_lock_is_held() {
         .enable_all()
         .build()
         .unwrap();
-    let (code, said, ticks) = rt.block_on(async {
-        let ticks = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    let (code, said, ticks, run_began) = rt.block_on(async {
         let ticker = {
             let ticks = ticks.clone();
             tokio::spawn(async move {
@@ -626,24 +674,27 @@ fn plan_of_key_use_does_not_block_the_runtime_while_the_lock_is_held() {
             })
         };
         tokio::time::sleep(Duration::from_millis(20)).await;
+        let run_began = Instant::now();
+        *began.lock().unwrap() = Some(run_began);
         let (code, said) = tokio::time::timeout(Duration::from_secs(15), run_once(&places, &fake))
             .await
             .expect("the run ends once the lock is released");
         ticker.abort();
         let ticks = ticks.lock().unwrap().clone();
-        (code, said, ticks)
+        (code, said, ticks, run_began)
     });
     writer.join().unwrap();
     let (from, until) = held.lock().unwrap().expect("the writer held the lock");
+    assert!(run_began >= from, "the run began while the lock was held");
 
     // The run's planning waited for the lock (it did not finish first).
     assert!(
         code == 0 || said.contains("this Mac's Accounts file changed while the run was planned"),
         "the run ends as today: exit {code}: {said}"
     );
-    // While the lock was held (after the run had 100 ms to reach the
-    // check), the runtime kept ticking.
-    let window_start = from + Duration::from_millis(100);
+    // While the lock was held after the run began, the runtime kept
+    // ticking.
+    let window_start = run_began;
     let during = ticks
         .iter()
         .filter(|t| **t >= window_start && **t <= until)
