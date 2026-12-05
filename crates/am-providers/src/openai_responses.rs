@@ -29,7 +29,7 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use crate::common::{
-    drive_sse, file_label, render_engine_result, render_trusted, render_untrusted_text,
+    drive_sse, file_label, render_engine_result, render_trusted, render_untrusted_data,
     send_cancellable, stream_error_words,
 };
 
@@ -82,7 +82,7 @@ pub fn request_body(req: &ChatRequest) -> Result<Value, ProviderError> {
                         Part::Untrusted(d) => match d.content() {
                             UntrustedContent::Text(t) => content.push(json!({
                                 "type": "input_text",
-                                "text": render_untrusted_text(d.label(), t),
+                                "text": render_untrusted_data(d, t),
                             })),
                             UntrustedContent::File(f) => {
                                 let refuse = || {
@@ -121,7 +121,7 @@ pub fn request_body(req: &ChatRequest) -> Result<Value, ProviderError> {
                                             .map_err(|_| refuse())?;
                                         content.push(json!({
                                             "type": "input_text",
-                                            "text": render_untrusted_text(d.label(), &text),
+                                            "text": render_untrusted_data(d, &text),
                                         }))
                                     }
                                     FileKind::Image | FileKind::Other => return Err(refuse()),
@@ -133,7 +133,7 @@ pub fn request_body(req: &ChatRequest) -> Result<Value, ProviderError> {
                             content: d,
                         } => {
                             let text = match d.content() {
-                                UntrustedContent::Text(t) => render_untrusted_text(d.label(), t),
+                                UntrustedContent::Text(t) => render_untrusted_data(d, t),
                                 UntrustedContent::File(f) => {
                                     return Err(ProviderError::unsupported(
                                         &f.name,

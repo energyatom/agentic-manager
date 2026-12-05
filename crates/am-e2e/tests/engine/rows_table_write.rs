@@ -291,6 +291,15 @@ async fn an_unknown_row_is_a_tool_error_without_its_id() {
         let words = text_of(data);
         assert!(words.contains("a row this table does not hold"), "{words}");
         assert!(!words.contains(id), "the id is not echoed: {words}");
+        // Fix after 4.21 (owner, 2026-12-04): the words say where a row id
+        // comes from and show its bare form, whether the id is no UUID or
+        // a UUID the table does not hold.
+        assert!(words.contains("a row this step was shown"), "{words}");
+        assert!(words.contains("an earlier result of this tool"), "{words}");
+        assert!(
+            words.contains("xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"),
+            "{words}"
+        );
     }
     let j = journal(&p.db);
     let attempt = j.attempt("collect", 1);

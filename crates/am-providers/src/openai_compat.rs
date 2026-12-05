@@ -59,7 +59,7 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use crate::common::{
-    drive_sse_tapped, file_label, render_engine_result, render_trusted, render_untrusted_text,
+    drive_sse_tapped, file_label, render_engine_result, render_trusted, render_untrusted_data,
     send_cancellable,
 };
 
@@ -241,37 +241,60 @@ impl OpenAiCompatProvider {
                             Part::Instruction(i) => {
                                 content.push(json!({"type": "text", "text": i.text()}))
                             }
-                            Part::Trusted(t) => content.push(
-                                json!({"type": "text", "text": render_trusted(t)}),
-                            ),
+                            Part::Trusted(t) => {
+                                content.push(json!({"type": "text", "text": render_trusted(t)}))
+                            }
                             Part::Untrusted(d) => match d.content() {
                                 UntrustedContent::Text(t) => content.push(
-                                    json!({"type": "text", "text": render_untrusted_text(d.label(), t)}),
+                                    json!({"type": "text", "text": render_untrusted_data(d, t)}),
                                 ),
                                 UntrustedContent::File(f) => {
-                                    content.push(json!({"type": "text", "text": file_label(d.label(), f)}));
+                                    content.push(
+                                        json!({"type": "text", "text": file_label(d.label(), f)}),
+                                    );
                                     match f.kind() {
-                                        FileKind::Image if self.capabilities(&req.model).reads_images && IMAGE_TYPES.contains(&f.media_type.as_str()) => {
-                                            let b64 = base64::engine::general_purpose::STANDARD.encode(&f.bytes);
+                                        FileKind::Image
+                                            if self.capabilities(&req.model).reads_images
+                                                && IMAGE_TYPES.contains(&f.media_type.as_str()) =>
+                                        {
+                                            let b64 = base64::engine::general_purpose::STANDARD
+                                                .encode(&f.bytes);
                                             content.push(json!({"type": "image_url", "image_url": {"url": format!("data:{};base64,{}", f.media_type, b64)}}));
                                         }
                                         FileKind::Text => {
-                                            let text = String::from_utf8(f.bytes.clone()).map_err(|_| {
-                                                ProviderError::unsupported(&f.name, &f.media_type, &req.model)
-                                            })?;
-                                            content.push(json!({"type": "text", "text": render_untrusted_text(d.label(), &text)}));
+                                            let text = String::from_utf8(f.bytes.clone()).map_err(
+                                                |_| {
+                                                    ProviderError::unsupported(
+                                                        &f.name,
+                                                        &f.media_type,
+                                                        &req.model,
+                                                    )
+                                                },
+                                            )?;
+                                            content.push(json!({"type": "text", "text": render_untrusted_data(d, &text)}));
                                         }
                                         _ => {
-                                            return Err(ProviderError::unsupported(&f.name, &f.media_type, &req.model));
+                                            return Err(ProviderError::unsupported(
+                                                &f.name,
+                                                &f.media_type,
+                                                &req.model,
+                                            ));
                                         }
                                     }
                                 }
                             },
-                            Part::ToolResult { call_id, content: d } => {
+                            Part::ToolResult {
+                                call_id,
+                                content: d,
+                            } => {
                                 let text = match d.content() {
-                                    UntrustedContent::Text(t) => render_untrusted_text(d.label(), t),
+                                    UntrustedContent::Text(t) => render_untrusted_data(d, t),
                                     UntrustedContent::File(f) => {
-                                        return Err(ProviderError::unsupported(&f.name, &f.media_type, &req.model));
+                                        return Err(ProviderError::unsupported(
+                                            &f.name,
+                                            &f.media_type,
+                                            &req.model,
+                                        ));
                                     }
                                 };
                                 tool_msgs.push(json!({"role": "tool", "tool_call_id": call_id, "content": text}));

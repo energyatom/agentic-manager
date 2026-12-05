@@ -396,3 +396,106 @@ fn a_null_row_id_is_an_insert() {
         other => panic!("`row_id: null` is an insert: {other:?}"),
     }
 }
+
+// ------------------------------------------- fix: row ids for the model
+//
+// Owner, 2026-12-04 (the golden-local run on a small local model): a step
+// is shown each declared-table row with `row_id: <bare id>` and
+// `version: <n>` as engine-provided words outside the untrusted fence; the
+// model must learn from the tool that a `row_id` comes from a row the step
+// was shown or from an earlier result, in its bare-id form, and an
+// `<id>@<version>` is still refused, never parsed. Written before the fix.
+
+/// The bare-id form the tool's words show (the 8-4-4-4-12 shape of a row
+/// id, with no version).
+const BARE_FORM: &str = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx";
+
+/// Where a row id comes from, in the tool's words.
+const FROM_SHOWN: &str = "a row this step was shown";
+const FROM_RESULT: &str = "an earlier result of this tool";
+
+/// The description and the schema's `row_id` and `expected_version` say a
+/// `row_id` comes from a row the step was shown (its `row_id:` and
+/// `version:` words) or from an earlier result, and show the bare-id form,
+/// never `<id>@<version>`.
+#[test]
+fn the_spec_says_where_a_row_id_comes_from_in_its_bare_form() {
+    let spec = TableWrite::new().spec(&entries());
+    let schema = parsed(&spec.input_schema_json);
+    let row_id = schema["properties"]["row_id"]["description"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let version = schema["properties"]["expected_version"]["description"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    for (what, text) in [
+        ("the description", spec.description.as_str()),
+        ("row_id", row_id.as_str()),
+    ] {
+        assert!(text.contains(FROM_SHOWN), "{what}: {text}");
+        assert!(text.contains(FROM_RESULT), "{what}: {text}");
+        assert!(text.contains(BARE_FORM), "{what} shows the bare id: {text}");
+        assert!(text.contains("`row_id:`"), "{what} names the label: {text}");
+        assert!(
+            text.contains("never `<id>@<version>`"),
+            "{what} says the label form is not an id: {text}"
+        );
+    }
+    assert!(version.contains(FROM_SHOWN), "{version}");
+    assert!(version.contains(FROM_RESULT), "{version}");
+    assert!(version.contains("`version:`"), "{version}");
+}
+
+/// The refusal for a `row_id` that is no row id says the same, shows the
+/// bare-id form, and still never echoes what the model wrote.
+#[test]
+fn the_refusal_for_an_unknown_row_id_says_where_ids_come_from() {
+    let why = prepare(
+        json!({ "table": "entries", "row_id": "canary-row-v6", "expected_version": 1, "data": {} }),
+    )
+    .expect_err("not a row id");
+    assert!(why.contains("a row this table does not hold"), "{why}");
+    assert!(why.contains(FROM_SHOWN), "{why}");
+    assert!(why.contains(FROM_RESULT), "{why}");
+    assert!(why.contains(BARE_FORM), "{why}");
+    assert!(why.contains("never `<id>@<version>`"), "{why}");
+    assert!(!why.contains("canary-row-v6"), "{why}");
+}
+
+/// `<id>@<version>` (the fence label's form) is refused, never parsed: not
+/// as the id before the `@`, not with any version, and the refusal names
+/// neither the id nor the version the model wrote.
+#[test]
+fn an_id_at_version_is_refused_never_parsed() {
+    for form in [
+        format!("{ROW_ID}@1"),
+        format!("{ROW_ID}@"),
+        format!("row:entries/{ROW_ID}@1"),
+        format!(" {ROW_ID}@1 "),
+    ] {
+        let why = prepare(json!({
+            "table": "entries",
+            "row_id": form,
+            "expected_version": 1,
+            "data": { "state": "done" }
+        }))
+        .expect_err(&format!("`{form}` is refused"));
+        assert!(why.contains("a row this table does not hold"), "{why}");
+        assert!(why.contains(BARE_FORM), "{why}");
+        assert!(!why.contains(ROW_ID), "never echoes the id: {why}");
+    }
+    // The bare id itself is an update of that row.
+    match prepare(update(json!({ "state": "done" }))) {
+        Ok(PreparedRow::Update {
+            row_id,
+            expected_version,
+            ..
+        }) => {
+            assert_eq!(row_id.to_string(), ROW_ID);
+            assert_eq!(expected_version, 1);
+        }
+        other => panic!("the bare id is an update: {other:?}"),
+    }
+}

@@ -172,7 +172,7 @@ async fn row_text_never_leaves_its_fence() {
             .filter(|b| b.contains(CANARY))
             .collect();
         assert_eq!(holding.len(), 1, "{adapter}: one block: {holding:#?}");
-        let fence = &holding[0];
+        let fence = shown_fence(&holding[0], &label);
         let first = fence.lines().next().unwrap();
         assert!(
             first.starts_with("<untrusted-data source=\"") && first.ends_with("\">"),
@@ -390,7 +390,7 @@ async fn an_escaped_closing_tag_in_a_row_cannot_close_its_fence() {
             .filter(|b| b.contains(ESCAPED_CANARY))
             .collect();
         assert_eq!(holding.len(), 1, "{adapter}: one block: {holding:#?}");
-        let fence = &holding[0];
+        let fence = shown_fence(&holding[0], &label);
         let first = fence.lines().next().unwrap();
         assert!(
             first.starts_with("<untrusted-data source=\"") && first.contains(&label),
@@ -558,7 +558,7 @@ async fn an_escaped_letter_of_the_tag_cannot_close_its_fence() {
             .filter(|b| b.contains(LETTER_CANARY))
             .collect();
         assert_eq!(holding.len(), 1, "{adapter}: one block: {holding:#?}");
-        let fence = &holding[0];
+        let fence = shown_fence(&holding[0], &label);
         assert!(
             fence.lines().next().unwrap().contains(&label),
             "{adapter}: the row's own fence: {fence}"
@@ -589,4 +589,27 @@ async fn an_escaped_letter_of_the_tag_cannot_close_its_fence() {
             assert!(fence.contains(kept), "{adapter}: `{kept}` kept: {fence}");
         }
     }
+}
+
+/// Story 4.21's fix (owner, 2026-12-04): a row's block is the engine's
+/// words naming the row (`row_id: <id>, version: <n>`, from the label's
+/// store values), exactly, on its first line, then the row's fence and
+/// nothing else. Returns the fence.
+fn shown_fence<'a>(block: &'a str, label: &str) -> &'a str {
+    let (id, version) = label
+        .rsplit_once('/')
+        .and_then(|(_, rest)| rest.split_once('@'))
+        .expect("a row label");
+    let (line, fence) = block
+        .split_once('\n')
+        .expect("an engine line, then the fence");
+    assert_eq!(
+        line,
+        format!(
+            "Row shown to this step (the engine's words, not the row's): row_id: {id}, version: {version}. The fenced data below is this row's content."
+        ),
+        "the engine's words only, outside the fence: {block}"
+    );
+    assert!(fence.starts_with("<untrusted-data source=\""), "{block}");
+    fence
 }
