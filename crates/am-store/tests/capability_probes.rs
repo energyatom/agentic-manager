@@ -153,9 +153,10 @@ fn latest(r: &Rig, account: &str, model: &str) -> Option<ProbeRow> {
 /// story 2.9 adds 0026, the file probes, so it now reads 26).
 #[test]
 fn schema_is_version_25_with_capability_probes() {
-    assert_eq!(SCHEMA_VERSION, 26);
+    // Story 4.22 adds 0027 (what a review is shown).
+    assert_eq!(SCHEMA_VERSION, 27);
     let r = rig();
-    assert_eq!(r.reader().schema_version().unwrap(), 26);
+    assert_eq!(r.reader().schema_version().unwrap(), 27);
     assert_eq!(r.count("SELECT count(*) FROM capability_probes"), 0);
 }
 
@@ -393,9 +394,10 @@ fn latest_file(r: &Rig, account: &str, model: &str, chip: &str) -> Option<FilePr
 /// Migration 0026: the file probe table exists and is empty.
 #[test]
 fn schema_is_version_26_with_file_probes() {
-    assert_eq!(SCHEMA_VERSION, 26);
+    // Story 4.22 adds 0027 (what a review is shown).
+    assert_eq!(SCHEMA_VERSION, 27);
     let r = rig();
-    assert_eq!(r.reader().schema_version().unwrap(), 26);
+    assert_eq!(r.reader().schema_version().unwrap(), 27);
     assert_eq!(r.count("SELECT count(*) FROM capability_file_probes"), 0);
     assert!(r.reader().latest_file_probes().unwrap().is_empty());
 }

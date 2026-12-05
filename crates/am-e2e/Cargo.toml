@@ -283,6 +283,25 @@ path = "tests/trust/taint_rows_reader_start.rs"
 name = "taint_rows_declared_read"
 path = "tests/trust/taint_rows_declared_read.rs"
 
+# Story 4.22: a reviewer sees the producing step's inputs (AD-42, AD-36,
+# AD-10, AD-43): the shown inputs, the reviewer's reach, their taint, and
+# the golden flow's report instruction and review.
+[[test]]
+name = "review_shown_inputs"
+path = "tests/engine/review_shown_inputs.rs"
+
+[[test]]
+name = "review_reach"
+path = "tests/engine/review_reach.rs"
+
+[[test]]
+name = "taint_review_inputs"
+path = "tests/trust/taint_review_inputs.rs"
+
+[[test]]
+name = "f1_report_inputs"
+path = "tests/golden/f1_report_inputs.rs"
+
 [[test]]
 name = "taint_documents_untrusted_markdown"
 path = "tests/trust/taint_documents_untrusted_markdown.rs"

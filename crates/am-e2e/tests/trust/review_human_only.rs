@@ -116,10 +116,19 @@ fn reviewed_with(
     base.reviews = vec![ReviewPlan {
         from_step: from.into(),
         seat: seat.into(),
+        // Story 4.22 (AD-42 "Reviewer's reach"): the reviewer's team and
+        // what it may read, as am-app builds them from the snapshot (team
+        // `side` owns no table or document here).
+        team: OTHER_TEAM.into(),
         person,
         max_returns: max,
         timeout,
         reviewer: ai.map(|p| reviewer_plan(from, p)),
+        reach: am_engine::review_inputs::Reach {
+            seat: seat.into(),
+            team: OTHER_TEAM.into(),
+            tables: Default::default(),
+        },
     }];
     base
 }

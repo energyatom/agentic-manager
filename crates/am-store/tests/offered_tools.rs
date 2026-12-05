@@ -107,9 +107,10 @@ fn names(list: &[&str]) -> Vec<String> {
 /// adds 0025, the capability probes; story 2.9 adds 0026, the file probes).
 #[test]
 fn schema_is_version_25() {
-    assert_eq!(SCHEMA_VERSION, 26);
+    // Story 4.22 adds 0027 (what a review is shown).
+    assert_eq!(SCHEMA_VERSION, 27);
     let r = rig();
-    assert_eq!(r.reader().schema_version().unwrap(), 26);
+    assert_eq!(r.reader().schema_version().unwrap(), 27);
 }
 
 /// An attempt's offered tools read back in name order, whatever order they

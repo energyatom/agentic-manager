@@ -866,6 +866,31 @@ pub enum WriteCommand {
         now: String,
         failure: NewInboxItem,
     },
+    /// Story 4.22 (AD-42 "Reviewer sees the producing step's inputs",
+    /// AD-43): what a review was shown, keyed by its review step run (AI)
+    /// or its Review item (a person): the producing attempt whose own edges
+    /// were shown (an attempt of the reviewed step), the kinds (`handoff`,
+    /// `rows`, `documents`) and the bytes of payload plus inputs. Never
+    /// text, never a copy of the edges. Idempotent when its values match;
+    /// refused when they differ. The verdict copies it. Only
+    /// `System(engine)` sends it. Audited `review.shown`.
+    RecordReviewShown {
+        review_step_run_id: Option<String>,
+        item_id: Option<String>,
+        producer_step_run_id: String,
+        kinds: Vec<String>,
+        bytes: i64,
+    },
+    /// Story 4.22 (AD-42 "Reviewer's reach", the 1 MiB bound): the held
+    /// attempt's gate fails before any review step or Review item: the
+    /// hold ends `failed`, the producer and the run fail, `failure` (a
+    /// Failure item) is raised. Never an approve or a return, never
+    /// counted. Refused once the hold has ended or a review began. Only
+    /// `System(engine)` sends it. Audited `review.refused`.
+    FailReview {
+        producer_step_run_id: String,
+        failure: NewInboxItem,
+    },
     /// Story 3.8 (owner Q6, `agentic stop`): a `queued` run is `cancelled`
     /// and finished; it never starts. Any other run is refused. Audited
     /// `run.cancelled`.
@@ -1087,6 +1112,8 @@ impl WriteCommand {
             | WriteCommand::CommitReview { .. }
             | WriteCommand::RaiseReviewItem { .. }
             | WriteCommand::ExpireReview { .. }
+            | WriteCommand::RecordReviewShown { .. }
+            | WriteCommand::FailReview { .. }
             | WriteCommand::MarkSent { .. } => return None,
             WriteCommand::RecordOfferedTools { step_run_id, tools } => {
                 let mut names = tools.clone();
@@ -2735,6 +2762,40 @@ pub(crate) fn execute(
         } => {
             built = Some(review::expire(tx, actor, item_id, at, failure, &now)?);
         }
+        WriteCommand::RecordReviewShown {
+            review_step_run_id,
+            item_id,
+            producer_step_run_id,
+            kinds,
+            bytes,
+        } => {
+            let (entries, again) = review::record_shown(
+                tx,
+                actor,
+                &review::ShownRecord {
+                    review_step: review_step_run_id.as_deref(),
+                    item: item_id.as_deref(),
+                    producer: producer_step_run_id,
+                    kinds,
+                    bytes: *bytes,
+                },
+                &now,
+            )?;
+            no_change = again;
+            built = Some(entries);
+        }
+        WriteCommand::FailReview {
+            producer_step_run_id,
+            failure,
+        } => {
+            built = Some(review::fail_review(
+                tx,
+                actor,
+                producer_step_run_id,
+                failure,
+                &now,
+            )?);
+        }
         WriteCommand::RecordOfferedTools { step_run_id, tools } => {
             step_of(tx, step_run_id)?;
             for tool in tools {
@@ -3648,6 +3709,13 @@ fn check_attempt_prompt(
                     "carries text, and a row's text stays on its after-image (AD-43: never stored twice)",
                 );
             }
+        } else if part.kind == PromptKind::Untrusted
+            && part.label.starts_with(review::SHOWN_PREFIX)
+            && review::producer_of(tx, step_run_id)?.is_some()
+        {
+            // Story 4.22 (AD-42, AD-43): an input of the producing attempt
+            // a review is shown, checked against the producer's own edges
+            // by `review::check_prompt`; the review journals no copy.
         } else if matches!(part.kind, PromptKind::Trusted | PromptKind::Untrusted) {
             // The input's journaled taint decides the kind: a clean input is
             // a trusted part, a tainted one is fenced (AD-10).

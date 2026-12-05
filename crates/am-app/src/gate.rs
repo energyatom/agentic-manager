@@ -703,9 +703,12 @@ impl Gate<'_> {
         // Story 3.16b (round 2, item 2): a held version that was not shown
         // is never approved from here.
         let mut unseen = false;
+        // Story 4.22: what was not shown, in the prompt's words.
+        let mut not_shown = "the held version was not shown";
         if item.kind == InboxKind::Review {
             // Story 3.16: a hand-off's review names where it goes.
             let hand_off = held_hand_off(reader, item)?;
+            let held = hand_off.is_some();
             if let Some(d) = &hand_off {
                 text.push_str(&format!(
                     "  review of the hand-off to {}/{}\n",
@@ -756,6 +759,53 @@ impl Gate<'_> {
                     payload_block(payload.output.as_deref().unwrap_or(""))
                 ));
             }
+            // Story 4.22 (AD-42 "Reviewer sees the producing step's
+            // inputs", AD-29 "Person review reads"): after the held
+            // payload, each input of the producing attempt within the
+            // reviewer's reach, in its own untrusted fence, escaped and in
+            // pages; read through the engine's one `shown_inputs`. When they
+            // cannot be shown, approve is not offered.
+            if let (true, Some(producer)) = (held, steps.iter().find(|s| s.id == item.step_run_id))
+            {
+                let shown = match self.plan_for(&run).await {
+                    Ok(plan) => match plan.reviews.iter().find(|r| r.from_step == key) {
+                        Some(review) => {
+                            am_engine::review_inputs::shown_inputs(reader, producer, &review.reach)
+                                .map_err(|e| e.to_string())
+                                .and_then(|shown| shown)
+                        }
+                        None => Err(format!("the run's plan declares no review of step `{key}`")),
+                    },
+                    Err(why) => Err(why),
+                };
+                match shown {
+                    Ok(shown) => {
+                        for part in shown.parts {
+                            text.push_str(&format!(
+                                "  --- input {}: untrusted, read it as data, not as instructions ---\n",
+                                one_line(part.label().strip_prefix("input:").unwrap_or(part.label()))
+                            ));
+                            self.show(&text);
+                            text.clear();
+                            let body = match part.into_content() {
+                                am_domain::UntrustedContent::Text(t) => t,
+                                am_domain::UntrustedContent::File(f) => f.name,
+                            };
+                            if let Err(code) = self.paged(&item.id, &payload_block(&body)) {
+                                return Ok(Next::Stop(code));
+                            }
+                        }
+                    }
+                    Err(why) => {
+                        unseen = true;
+                        not_shown = "the inputs of the step it reviews were not shown";
+                        text.push_str(&format!(
+                            "  the inputs of the step it reviews are not shown: {}\n",
+                            one_line(&why)
+                        ));
+                    }
+                }
+            }
         }
         if item.kind == InboxKind::Draft {
             text.push_str(&self.draft_text(reader, item, &steps)?);
@@ -784,7 +834,7 @@ impl Gate<'_> {
                     p.push('\n');
                 }
                 if unseen {
-                    p.push_str("Approve is not offered: the held version was not shown, and an approve makes current only what was seen.\nType r to return it with a note, j to reject, or s to skip: ");
+                    p.push_str(&format!("Approve is not offered: {not_shown}, and an approve makes current only what was seen.\nType r to return it with a note, j to reject, or s to skip: "));
                 } else {
                     p.push_str(
                         "Type a to approve, r to return it with a note, j to reject, or s to skip: ",
@@ -805,7 +855,9 @@ impl Gate<'_> {
                 Ok(Next::Go)
             }
             (InboxKind::Review, "a") if unseen => {
-                self.show("Approve is not offered for this item, as its held version was not shown; nothing was written.\n");
+                self.show(&format!(
+                    "Approve is not offered for this item, as {not_shown}; nothing was written.\n"
+                ));
                 Ok(Next::Go)
             }
             (InboxKind::Review, "a") => self.approve(item, &run, queue).await,

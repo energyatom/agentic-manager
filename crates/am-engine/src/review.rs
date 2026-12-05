@@ -32,6 +32,7 @@ use am_store::{
 };
 
 use crate::prompt::{self, Slots};
+use crate::review_inputs::{self, Shown};
 use crate::run::{
     Progress, ReviewPlan, Run, StepEnd, StepPlan, Tried, Turn, duration_words, engine,
     tool_calls_json,
@@ -203,6 +204,17 @@ impl Run<'_> {
                 )?;
                 return Ok(StepEnd::Failed);
             }
+            // Story 4.22: an item raised before its shown record was
+            // written (a kill between the two commits) gets it now, so its
+            // verdict copies what the person is shown.
+            if let Some(plan) = plan
+                && !self.read()?.review_shown_recorded(&item.id)?
+            {
+                let payload = self.review_payload(&d)?.map_or(0, |(_, _, bytes)| bytes);
+                if let Ok(shown) = self.shown_for(producer, plan, payload)? {
+                    self.record_item_shown(&item.id, producer, &shown, payload)?;
+                }
+            }
             progress.item = Some(item.id);
             return Ok(StepEnd::Waiting);
         }
@@ -214,8 +226,18 @@ impl Run<'_> {
         };
         let review_id = match review_id {
             Some(id) => id,
-            None if plan.person => return self.raise_review_item(producer, plan, &d, progress),
             None => {
+                // Story 4.22 (AD-42): the producer's inputs within the
+                // reviewer's reach and the 1 MiB bound, checked before any
+                // review step or item; a refusal fails the gate here.
+                let payload = self.review_payload(&d)?.map_or(0, |(_, _, bytes)| bytes);
+                let shown = match self.shown_for(producer, plan, payload)? {
+                    Ok(shown) => shown,
+                    Err((_, why)) => return self.refuse_review(producer, plan, &why, progress),
+                };
+                if plan.person {
+                    return self.raise_review_item(producer, plan, &d, (&shown, payload), progress);
+                }
                 let id = new_id();
                 self.exec(
                     engine(),
@@ -258,19 +280,96 @@ impl Run<'_> {
             .await
     }
 
-    /// A person reviewer's one Review item on `producer` (AD-28).
+    /// Story 4.22 (AD-42 *Reviewer sees the producing step's inputs* and
+    /// *Reviewer's reach*): what the review of `producer` is shown besides
+    /// its payload of `payload` bytes, or the refusal's code (`reach`,
+    /// `payload`, `size`) and words (store and config ids only, never an
+    /// input's text).
+    fn shown_for(
+        &self,
+        producer: &StepRow,
+        plan: &ReviewPlan,
+        payload: usize,
+    ) -> Result<Result<Shown, (&'static str, String)>, StoreError> {
+        let shown = {
+            let reader = self.read()?;
+            if let Some(why) = review_inputs::out_of_reach(&reader, producer, &plan.reach)? {
+                return Ok(Err(("reach", why)));
+            }
+            match review_inputs::shown_inputs(&reader, producer, &plan.reach)? {
+                Ok(shown) => shown,
+                Err(why) => {
+                    return Ok(Err((
+                        "payload",
+                        format!("it could not read an input of the step it reviews: {why}"),
+                    )));
+                }
+            }
+        };
+        if let Some(why) = review_inputs::over_bound(&producer.step_key, payload, shown.bytes) {
+            return Ok(Err(("size", why)));
+        }
+        Ok(Ok(shown))
+    }
+
+    /// Story 4.22: the review of `producer` is refused before it begins
+    /// (out of the reviewer's reach, or over the 1 MiB bound): the gate
+    /// fails with one Failure item in the engine's words; never an approve
+    /// or a return, never counted.
+    fn refuse_review(
+        &self,
+        producer: &StepRow,
+        plan: &ReviewPlan,
+        why: &str,
+        progress: &mut Progress,
+    ) -> Result<StepEnd, StoreError> {
+        let step = &producer.step_key;
+        let item = NewInboxItem {
+            id: new_id(),
+            kind: InboxKind::Failure,
+            payload: Some(producer.id.clone()),
+            taint: Taint::Clean,
+            title: format!("The review of step {step} was refused"),
+            body: format!(
+                "Seat `{}` cannot review the hand-off of step `{step}` (step run {}): {why}. The hand-off was not delivered and the run failed.",
+                plan.seat, producer.id
+            ),
+            max_returns: None,
+        };
+        progress.reason = Some(format!("the review of step `{step}` was refused: {why}"));
+        progress.finishing = Some("failed");
+        progress.item = Some(item.id.clone());
+        self.exec(
+            engine(),
+            WriteCommand::FailReview {
+                producer_step_run_id: producer.id.clone(),
+                failure: item,
+            },
+        )?;
+        Ok(StepEnd::Failed)
+    }
+
+    /// A person reviewer's one Review item on `producer` (AD-28); story
+    /// 4.22: raised `Tainted` when an input is shown, and what it is shown
+    /// recorded right after.
     fn raise_review_item(
         &self,
         producer: &StepRow,
         plan: &ReviewPlan,
         d: &DeliveryRow,
+        (shown, payload): (&Shown, usize),
         progress: &mut Progress,
     ) -> Result<StepEnd, StoreError> {
+        let taint = if shown.parts.is_empty() {
+            producer.taint
+        } else {
+            producer.taint.raise(Taint::Tainted)
+        };
         let item = NewInboxItem {
             id: new_id(),
             kind: InboxKind::Review,
             payload: Some(producer.id.clone()),
-            taint: producer.taint,
+            taint,
             title: format!("Review the hand-off of step {}", producer.step_key),
             body: format!(
                 "Step `{}` (attempt {}) hands its work on as `{}`, and seat `{}` reviews it before it is delivered. Approve releases it; Return runs the step again with your note (at most {} times); Reject fails the run.",
@@ -286,8 +385,29 @@ impl Run<'_> {
                 item,
             },
         )?;
+        self.record_item_shown(&item_id, producer, shown, payload)?;
         progress.item = Some(item_id);
         Ok(StepEnd::Waiting)
+    }
+
+    /// Story 4.22: what the person's Review item `item_id` is shown.
+    fn record_item_shown(
+        &self,
+        item_id: &str,
+        producer: &StepRow,
+        shown: &Shown,
+        payload: usize,
+    ) -> Result<(), StoreError> {
+        self.exec(
+            engine(),
+            WriteCommand::RecordReviewShown {
+                review_step_run_id: None,
+                item_id: Some(item_id.to_string()),
+                producer_step_run_id: producer.id.clone(),
+                kinds: shown.kind_names(),
+                bytes: (payload + shown.bytes) as i64,
+            },
+        )
     }
 
     /// The AI review attempt `row` of `producer`: started (or resumed) with
@@ -304,7 +424,7 @@ impl Run<'_> {
         (keys, lines): (Option<Vec<String>>, Vec<(String, Instruction)>),
         progress: &mut Progress,
     ) -> Result<StepEnd, StoreError> {
-        let (input, part) = match self.review_payload(d)? {
+        let (input, part, payload) = match self.review_payload(d)? {
             Ok(read) => read,
             Err(why) => {
                 let why = format!("it could not read its payload: {why}");
@@ -314,11 +434,27 @@ impl Run<'_> {
                 return self.review_failed(row, None, &why, failed, progress);
             }
         };
-        let taint = input.taint;
-        let (trusted, fenced) = match part {
+        // Story 4.22 (AD-42): the producing attempt's own inputs, each in
+        // its own fence after the payload; showing any taints the review.
+        let shown = match self.shown_for(producer, plan, payload)? {
+            Ok(shown) => shown,
+            Err((code, why)) => {
+                let failed = ReviewOutcome::Failed { code: code.into() };
+                return self.review_failed(row, None, &why, failed, progress);
+            }
+        };
+        let taint = if shown.parts.is_empty() {
+            input.taint
+        } else {
+            input.taint.raise(Taint::Tainted)
+        };
+        let (trusted, mut fenced) = match part {
             p @ Part::Trusted(_) => (vec![p], vec![]),
             p => (vec![], vec![p]),
         };
+        let kinds = shown.kind_names();
+        let shown_bytes = (payload + shown.bytes) as i64;
+        fenced.extend(shown.parts.into_iter().map(Part::Untrusted));
         let assembled = prompt::with_missing(
             prompt::assemble(
                 Slots {
@@ -334,6 +470,18 @@ impl Run<'_> {
             lines,
         );
         if row.started_at.is_none() {
+            // Story 4.22: what the review is shown, recorded before it
+            // starts (the verdict copies it).
+            self.exec(
+                engine(),
+                WriteCommand::RecordReviewShown {
+                    review_step_run_id: Some(row.id.clone()),
+                    item_id: None,
+                    producer_step_run_id: producer.id.clone(),
+                    kinds,
+                    bytes: shown_bytes,
+                },
+            )?;
             // D4, D6: the reviewer's seat, writing nothing, its one input.
             self.exec(
                 engine(),

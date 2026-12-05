@@ -32,6 +32,7 @@ pub mod probe;
 pub mod prompt;
 pub mod resume;
 pub mod review;
+pub mod review_inputs;
 pub(crate) mod row_inputs;
 pub mod row_writer;
 pub mod run;

@@ -89,6 +89,14 @@ pub struct VerdictRow {
     /// Story 3.16b (AD-42): the document version the reviewer was shown,
     /// the held delivery's; `None` for any other payload.
     pub version_id: Option<String>,
+    /// Story 4.22 (AD-42 "Reviewer sees the producing step's inputs"):
+    /// the producing attempt whose own edges the reviewer was shown, the
+    /// kinds shown (sorted, joined by `,`; empty when none) and the bytes
+    /// of payload plus inputs, copied from the review's shown record;
+    /// `None` when it recorded none.
+    pub shown_attempt: Option<String>,
+    pub shown_kinds: Option<String>,
+    pub shown_bytes: Option<i64>,
 }
 
 /// A person reviewer's open Review item past its due time (Q3): journal
@@ -386,14 +394,219 @@ pub(crate) fn check_prompt(
         )
         .optional()?;
     for part in prompt {
-        if part.kind != crate::PromptKind::Instruction && Some(&part.label) != label.as_ref() {
+        if part.kind == crate::PromptKind::Instruction || Some(&part.label) == label.as_ref() {
+            continue;
+        }
+        // Story 4.22 (AD-42, AD-10, AD-43): an input of the producing
+        // attempt shown after the payload is fenced untrusted data, named
+        // `input:<edge label>` after one of the producer's own edges of the
+        // shown kinds, and carries no text.
+        let shown = match part.label.strip_prefix(SHOWN_PREFIX) {
+            Some(edge) if part.kind == crate::PromptKind::Untrusted && part.text.is_none() => {
+                tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM step_inputs i JOIN step_runs r ON r.review_of = i.step_run_id
+                      WHERE r.id = ?1 AND i.label = ?2
+                        AND i.kind IN ('step_output', 'branch_output', 'handoff', 'row'))",
+                    params![step_run_id, edge],
+                    |r| r.get::<_, bool>(0),
+                )?
+            }
+            _ => false,
+        };
+        if !shown {
             return Err(refused(format!(
-                "the prompt part `{}` is not an instruction or the reviewed payload, and a review's prompt holds nothing else (D4)",
+                "the prompt part `{}` is not an instruction, the reviewed payload or a fenced input of the producing attempt, and a review's prompt holds nothing else (D4, AD-42)",
                 part.label
             )));
         }
     }
     Ok(())
+}
+
+/// Story 4.22: the label prefix of an input a review is shown.
+pub(crate) const SHOWN_PREFIX: &str = "input:";
+
+/// The kinds a review's shown record may name.
+const SHOWN_KINDS: [&str; 3] = ["documents", "handoff", "rows"];
+
+/// [`crate::WriteCommand::RecordReviewShown`]'s fields.
+pub(crate) struct ShownRecord<'a> {
+    pub review_step: Option<&'a str>,
+    pub item: Option<&'a str>,
+    pub producer: &'a str,
+    pub kinds: &'a [String],
+    pub bytes: i64,
+}
+
+/// What a review's shown record holds: the producing attempt, the kinds
+/// joined and the bytes.
+type Shown = (String, String, i64);
+
+/// The shown record of the review step run `review_step` or the Review
+/// item `item`, if one was recorded.
+fn shown_of(
+    tx: &Transaction,
+    review_step: Option<&str>,
+    item: Option<&str>,
+) -> Result<Option<Shown>, StoreError> {
+    Ok(tx
+        .query_row(
+            "SELECT producer_step_run_id, kinds, bytes FROM review_shown
+              WHERE (?1 IS NOT NULL AND review_step_run_id = ?1) OR (?2 IS NOT NULL AND item_id = ?2)",
+            params![review_step, item],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?)
+}
+
+/// `RecordReviewShown` (story 4.22; AD-42, AD-43): what one review was
+/// shown, once, by its review step run or its Review item. The `bool` is
+/// true when the same record was there already (nothing written).
+pub(crate) fn record_shown(
+    tx: &Transaction,
+    actor: &Actor,
+    r: &ShownRecord,
+    now: &str,
+) -> Result<(Vec<Entry>, bool), StoreError> {
+    crate::fanout::engine_only(actor, "records what a review was shown")?;
+    let reviewed: Option<String> = match (r.review_step, r.item) {
+        (Some(step), None) => producer_of(tx, step)?,
+        (None, Some(item)) => tx
+            .query_row(
+                "SELECT step_run_id FROM inbox_items WHERE id = ?1 AND kind = 'review' AND review_delivery IS NOT NULL",
+                params![item],
+                |row| row.get(0),
+            )
+            .optional()?,
+        _ => {
+            return Err(refused(
+                "a review's shown record is keyed by its review step run or by its Review item, exactly one".into(),
+            ));
+        }
+    };
+    let key = r.review_step.or(r.item).unwrap_or_default();
+    let Some(reviewed) = reviewed else {
+        return Err(refused(format!(
+            "`{key}` is no hand-off review's step run or Review item"
+        )));
+    };
+    let mut kinds: Vec<&str> = Vec::new();
+    for k in r.kinds {
+        let Some(known) = SHOWN_KINDS.iter().find(|s| **s == k.as_str()) else {
+            return Err(refused(format!(
+                "a review is shown inputs of the kinds {}, and `{k}` is none of them",
+                SHOWN_KINDS.join(", ")
+            )));
+        };
+        kinds.push(known);
+    }
+    kinds.sort_unstable();
+    kinds.dedup();
+    let kinds = kinds.join(",");
+    if r.bytes < 0 {
+        return Err(refused("a review's shown bytes are never negative".into()));
+    }
+    // AD-10: a person shown any input reviews on a tainted item.
+    if let Some(item) = r.item
+        && !kinds.is_empty()
+    {
+        let tainted: bool = tx.query_row(
+            "SELECT taint = 1 FROM inbox_items WHERE id = ?1",
+            params![item],
+            |row| row.get(0),
+        )?;
+        if !tainted {
+            return Err(refused(format!(
+                "Review item {item} is clean, and a person shown an input of the step it reviews reviews on a tainted item (AD-10)"
+            )));
+        }
+    }
+    if r.bytes > 1_048_576 {
+        return Err(refused(format!(
+            "a review is shown at most 1 MiB (1,048,576 bytes), not {} bytes",
+            r.bytes
+        )));
+    }
+    let reviewed = crate::step_of(tx, &reviewed)?;
+    let producer = crate::step_of(tx, r.producer)?;
+    let same_step: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM step_runs WHERE id = ?1 AND branch_key = '' AND review_of IS NULL)",
+        params![producer.id],
+        |row| row.get(0),
+    )?;
+    if producer.run_id != reviewed.run_id || producer.step_key != reviewed.step_key || !same_step {
+        return Err(refused(format!(
+            "step run {} is no attempt of step `{}`, which the review reviews",
+            producer.id, reviewed.step_key
+        )));
+    }
+    let again = match shown_of(tx, r.review_step, r.item)? {
+        Some((attempt, had, bytes))
+            if attempt == producer.id && had == kinds && bytes == r.bytes =>
+        {
+            true
+        }
+        Some(_) => {
+            return Err(refused(format!(
+                "the review `{key}` recorded what it was shown already, and differently"
+            )));
+        }
+        None => false,
+    };
+    let entry = (
+        "review.shown".into(),
+        key.to_string(),
+        Some(json!({
+            "bytes": r.bytes,
+            "item": r.item,
+            "kinds": kinds,
+            "producer": producer.id,
+            "review_step_run_id": r.review_step,
+        })),
+    );
+    if again {
+        return Ok((vec![entry], true));
+    }
+    tx.execute(
+        "INSERT INTO review_shown (review_step_run_id, item_id, producer_step_run_id, kinds, bytes, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![r.review_step, r.item, producer.id, kinds, r.bytes, now],
+    )?;
+    Ok((vec![entry], false))
+}
+
+/// `FailReview` (story 4.22; AD-42 "Reviewer's reach", the 1 MiB bound):
+/// the held attempt's gate fails before any review step or Review item,
+/// through the one failure end ([`fail_gate`]); no verdict, nothing
+/// counted.
+pub(crate) fn fail_review(
+    tx: &Transaction,
+    actor: &Actor,
+    producer_id: &str,
+    failure: &NewInboxItem,
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
+    crate::fanout::engine_only(actor, "fails a review gate before its review")?;
+    let producer = crate::step_of(tx, producer_id)?;
+    let (held, pin) = waiting(tx, &producer)?;
+    let begun: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM step_runs WHERE review_of = ?1)
+             OR EXISTS (SELECT 1 FROM inbox_items WHERE review_delivery = ?2)",
+        params![producer_id, held.id],
+        |r| r.get(0),
+    )?;
+    if begun {
+        return Err(refused(format!(
+            "the review of step run {producer_id} has begun, so it ends by its verdict"
+        )));
+    }
+    end_hold(tx, &held.id, "failed", now)?;
+    let mut entries = vec![(
+        "review.refused".into(),
+        producer_id.to_string(),
+        Some(json!({"delivery": held.id, "producer": producer_id, "seat": pin.seat})),
+    )];
+    entries.extend(fail_gate(tx, &producer, failure, Taint::Clean, now)?);
+    Ok(entries)
 }
 
 /// The returns of the gate on `step_key` of `run_id` so far (D9): every
@@ -449,8 +662,13 @@ struct Verdict<'a> {
 fn insert_verdict(tx: &Transaction, v: &Verdict, now: &str) -> Result<String, StoreError> {
     let id = crate::new_id();
     let actor = serde_json::to_string(v.actor).map_err(|e| StoreError::Invalid(e.to_string()))?;
+    // Story 4.22: the verdict copies its review's shown record.
+    let (shown_attempt, shown_kinds, shown_bytes) = match shown_of(tx, v.review_step, v.item)? {
+        Some((a, k, b)) => (Some(a), Some(k), Some(b)),
+        None => (None, None, None),
+    };
     tx.execute(
-        "INSERT INTO review_verdicts (id, run_id, producer_step_run_id, review_step_run_id, item_id, delivery_id, verdict, code, note, branch, actor, taint, return_no, created_at, version_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        "INSERT INTO review_verdicts (id, run_id, producer_step_run_id, review_step_run_id, item_id, delivery_id, verdict, code, note, branch, actor, taint, return_no, created_at, version_id, shown_attempt, shown_kinds, shown_bytes) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
         params![
             id,
             v.producer.run_id,
@@ -466,7 +684,10 @@ fn insert_verdict(tx: &Transaction, v: &Verdict, now: &str) -> Result<String, St
             flag(v.taint),
             v.return_no,
             now,
-            v.delivery.version
+            v.delivery.version,
+            shown_attempt,
+            shown_kinds,
+            shown_bytes
         ],
     )?;
     Ok(id)
@@ -673,6 +894,42 @@ fn unshown(
     }))
 }
 
+/// Story 4.22: the code of the verdict an approve becomes when its
+/// reviewer was shown another attempt's inputs.
+const UNSHOWN_INPUTS: &str = "unshown_inputs";
+
+/// Story 4.22 (AD-42 "Approve makes current what was seen"): a verdict
+/// (any verdict) whose review recorded the inputs of another attempt than
+/// the held delivery's producer fails the gate: the Failure item that
+/// fails it instead; `None` when the record names the producer, or there
+/// is none.
+fn unshown_inputs(
+    tx: &Transaction,
+    producer: &StepState,
+    review_step: Option<&str>,
+    item: Option<&str>,
+    verdict: &str,
+) -> Result<Option<NewInboxItem>, StoreError> {
+    let Some((attempt, _, _)) = shown_of(tx, review_step, item)? else {
+        return Ok(None);
+    };
+    if attempt == producer.id {
+        return Ok(None);
+    }
+    Ok(Some(NewInboxItem {
+        id: crate::new_id(),
+        kind: InboxKind::Failure,
+        payload: Some(producer.id.clone()),
+        taint: Taint::Clean,
+        title: "A reviewed hand-off was not shown its own inputs".into(),
+        body: format!(
+            "The review of step `{}` (attempt {}) was shown the inputs of step run {attempt}, not of the attempt it reviews, so its `{verdict}` counts for nothing, nothing is made current and the gate fails (AD-42).",
+            producer.step_key, producer.attempt
+        ),
+        max_returns: None,
+    }))
+}
+
 /// [`crate::WriteCommand::CommitReview`]'s fields.
 pub(crate) struct Commit<'a> {
     pub review_id: &'a str,
@@ -700,9 +957,11 @@ pub(crate) fn commit(
     let review = crate::step_of(tx, c.review_id)?;
     // Review round 1, item 7: a review that could not read its payload
     // never started (no call was made), and fails its gate from `queued`.
+    // Story 4.22: or that a resume found out of the reviewer's reach or
+    // over the 1 MiB bound (codes `reach`, `size`).
     let unread = c.settle.is_none()
         && review.status == StepStatus::Queued
-        && matches!(c.outcome, ReviewOutcome::Failed { code } if code == "payload");
+        && matches!(c.outcome, ReviewOutcome::Failed { code } if matches!(code.as_str(), "payload" | "reach" | "size"));
     if !unread {
         crate::require(&review, &[StepStatus::Running], "commits its verdict")?;
     }
@@ -804,11 +1063,16 @@ pub(crate) fn commit(
         }
         _ => {}
     }
-    let unshown = unshown(tx, &producer, &held, verdict)?;
-    let (verdict, end, code) = match unshown {
-        Some(_) => ("failed", "failed", Some(UNSHOWN)),
+    let unshown = match unshown(tx, &producer, &held, verdict)? {
+        Some(item) => Some((item, UNSHOWN)),
+        None => unshown_inputs(tx, &producer, Some(c.review_id), None, verdict)?
+            .map(|item| (item, UNSHOWN_INPUTS)),
+    };
+    let (verdict, end, code) = match &unshown {
+        Some((_, why)) => ("failed", "failed", Some(*why)),
         None => (verdict, end, code),
     };
+    let unshown = unshown.map(|(item, _)| item);
     let mut entries = Vec::new();
     if let Some(s) = c.settle {
         crate::call_of_step(tx, &s.call_id, c.review_id)?;
@@ -1197,11 +1461,16 @@ pub(crate) fn apply_person(
         }
         _ => {}
     }
-    let unshown = unshown(tx, &producer, &held, verdict)?;
-    let (verdict, end, code) = match unshown {
-        Some(_) => ("failed", "failed", Some(UNSHOWN)),
+    let unshown = match unshown(tx, &producer, &held, verdict)? {
+        Some(item) => Some((item, UNSHOWN)),
+        None => unshown_inputs(tx, &producer, None, Some(item_id), verdict)?
+            .map(|item| (item, UNSHOWN_INPUTS)),
+    };
+    let (verdict, end, code) = match &unshown {
+        Some((_, why)) => ("failed", "failed", Some(*why)),
         None => (verdict, end, None),
     };
+    let unshown = unshown.map(|(item, _)| item);
     let verdict_id = insert_verdict(
         tx,
         &Verdict {
@@ -1299,7 +1568,7 @@ fn reject_failure(
     }
 }
 
-const VERDICT_COLUMNS: &str = "id, run_id, producer_step_run_id, review_step_run_id, item_id, delivery_id, verdict, code, note, branch, actor, taint, return_no, created_at, version_id";
+const VERDICT_COLUMNS: &str = "id, run_id, producer_step_run_id, review_step_run_id, item_id, delivery_id, verdict, code, note, branch, actor, taint, return_no, created_at, version_id, shown_attempt, shown_kinds, shown_bytes";
 
 fn verdict_row(r: &rusqlite::Row) -> rusqlite::Result<VerdictRow> {
     let actor: String = r.get(10)?;
@@ -1322,6 +1591,9 @@ fn verdict_row(r: &rusqlite::Row) -> rusqlite::Result<VerdictRow> {
         return_no: r.get(12)?,
         created_at: r.get(13)?,
         version_id: r.get(14)?,
+        shown_attempt: r.get(15)?,
+        shown_kinds: r.get(16)?,
+        shown_bytes: r.get(17)?,
     })
 }
 
@@ -1343,6 +1615,16 @@ impl Reader {
         )?;
         let keys = st.query_map(params![producer], |r| r.get(0))?;
         Ok(keys.collect::<Result<_, _>>()?)
+    }
+
+    /// Story 4.22: whether the review step run or Review item `key` has
+    /// its shown record (the producing attempt, kinds and bytes).
+    pub fn review_shown_recorded(&self, key: &str) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM review_shown WHERE review_step_run_id = ?1 OR item_id = ?1)",
+            params![key],
+            |r| r.get(0),
+        )?)
     }
 
     /// Story 3.16: the verdicts of a run, oldest first.

@@ -665,8 +665,11 @@ async fn the_ai_verdicts_audit_entry_names_seat_run_and_step() {
 
 /// E8 (D4, D6): the reviewer's journaled prompt holds only its instruction
 /// parts and exactly one payload part (the held delivery's label): no
-/// lineage (the producer's own `step:` input), no loop-back, branch or
-/// note part; its request offers no tool and carries the payload once.
+/// loop-back, branch or note part; its request offers no tool and carries
+/// the payload once. Story 4.22 (AD-42 as amended 2026-12-05, superseded
+/// expectation): the producer's own `step:` input is now shown after the
+/// payload, fenced as `input:step:…` with no text journaled, and nothing
+/// else of its lineage.
 #[tokio::test]
 async fn the_ai_reviewers_journal_prompt_holds_only_its_instructions_and_the_payload() {
     let p = project();
@@ -704,8 +707,11 @@ async fn the_ai_reviewers_journal_prompt_holds_only_its_instructions_and_the_pay
         .iter()
         .filter(|p| matches!(p.slot, PromptSlot::Trusted | PromptSlot::Untrusted))
         .collect();
-    assert_eq!(payload.len(), 1, "{parts:#?}");
+    assert_eq!(payload.len(), 2, "{parts:#?}");
     assert_eq!(payload[0].label, d.label);
+    assert_eq!(payload[1].label, format!("input:step:{BEFORE}@1"));
+    assert_eq!(payload[1].kind, am_store::PromptKind::Untrusted);
+    assert_eq!(payload[1].text, None, "no shown text journaled");
     for part in &parts {
         assert!(
             matches!(
@@ -739,13 +745,18 @@ async fn the_ai_reviewers_journal_prompt_holds_only_its_instructions_and_the_pay
     assert_eq!(requests.len(), 1);
     assert!(requests[0].tools.is_empty(), "no tool offered");
     assert!(offered(&requests[0]).is_empty());
-    assert!(carriers(&requests[0], "canary-lineage").is_empty());
+    let lineage = carriers(&requests[0], "canary-lineage");
+    assert_eq!(lineage.len(), 1, "{lineage:#?}");
+    assert!(
+        matches!(&lineage[0], Part::Untrusted(u) if u.label() == format!("input:step:{BEFORE}@1")),
+        "only inside its input fence: {lineage:#?}"
+    );
     assert_eq!(carriers(&requests[0], "canary-draft-one").len(), 1);
     let user: Vec<Part> = user_parts(&requests[0])
         .into_iter()
         .filter(|p| matches!(p, Part::Trusted(_) | Part::Untrusted(_)))
         .collect();
-    assert_eq!(user.len(), 1, "{user:#?}");
+    assert_eq!(user.len(), 2, "{user:#?}");
 }
 
 /// A run of `first`, the fan-out `spread` over the three seats on

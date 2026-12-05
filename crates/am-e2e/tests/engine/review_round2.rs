@@ -75,9 +75,21 @@ fn request_text(request: &ChatRequest) -> String {
     format!("{request:?}")
 }
 
-/// The branch keys of [`fanout::SEATS`] a request names.
+/// The branch keys of [`fanout::SEATS`] a request's instructions name
+/// (its system parts and its instruction parts, where a branch-key line
+/// stands). Story 4.22 (superseded expectation): the fan-in's branch
+/// outputs are now shown to the reviewer, fenced as `input:branch:<seat>`,
+/// so the seats' names appear in fenced data too; a key is offered only by
+/// an instruction.
 fn keys_named(request: &ChatRequest) -> Vec<&'static str> {
-    let text = request_text(request);
+    let mut text: String = request.system.iter().map(|i| i.text()).collect();
+    for m in &request.messages {
+        for p in &m.parts {
+            if let am_domain::Part::Instruction(i) = p {
+                text.push_str(i.text());
+            }
+        }
+    }
     fanout::SEATS
         .iter()
         .copied()

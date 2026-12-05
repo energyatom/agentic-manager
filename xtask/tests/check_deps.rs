@@ -2963,10 +2963,14 @@ fn the_read_sites_items_stand_only_in_the_engines_driver() {
 
     let site = "crates/am-engine/src/row_inputs.rs";
     let driver_file = "crates/am-engine/src/run.rs";
+    // Story 4.22 (rewritten): `fn shown_inputs` of the review's input
+    // reader also reads the producer's rows through `read_rows`; inside it
+    // only (checked by the story's own shipped-tree test).
+    let review_inputs = "crates/am-engine/src/review_inputs.rs";
     let sources = shipped_sources();
     let elsewhere: Vec<(&String, &str)> = sources
         .iter()
-        .filter(|(rel, _)| rel != site && rel != driver_file)
+        .filter(|(rel, _)| rel != site && rel != driver_file && rel != review_inputs)
         .flat_map(|(rel, code)| {
             ["read_rows", "RowRead"]
                 .into_iter()
@@ -4309,4 +4313,200 @@ fn the_shipped_tree_names_the_import_command_only_in_the_store_and_golden_local(
             "{rel} names apply_row_import"
         );
     }
+}
+
+// Epic 4 story 22 (AD-42 *Reviewer sees the producing step's inputs*,
+// AD-29, AD-43; the plan's check-deps named callers): one engine function,
+// `shown_inputs`, reads what a review is shown, and its two callers are the
+// AI review assembly and `agentic gate`'s review display.
+//
+// - `shown_inputs` stands in shipped code only in
+//   `crates/am-engine/src/review_inputs.rs` (its definition),
+//   `crates/am-engine/src/review.rs` and `crates/am-app/src/gate.rs`;
+// - `read_rows` / `RowRead` are also allowed inside `fn shown_inputs` (the
+//   rows the producer read, at their recorded images), and nowhere else in
+//   `review_inputs.rs`;
+// - `hand_off_input`, now a free function keeping its name and still the
+//   one `delivered_document_text` caller, is named only in `run.rs` and
+//   `review_inputs.rs`.
+//
+// The named-document read site and its rules come with epic 7 story 2
+// (owner, 2026-12-05).
+//
+// Each finding names `file:line:` and the token. Tests, comments and
+// literals are not shipped code. Written before the rules (tester,
+// 2026-12-05).
+
+const REVIEW_INPUTS_SITE: &str = "use crate::{row_inputs, run};\npub fn shown_inputs(reader: &am_store::Reader, producer: &am_store::StepRow, reach: &Reach) -> Result<Result<Shown, String>, am_store::StoreError> {\n    let mut shown = Shown::of(producer);\n    for d in held_into(reader, producer)? {\n        let mut inputs = run::Inputs::empty();\n        if run::hand_off_input(reader, &d, &mut inputs)? {\n            return Ok(Err(inputs.refused.unwrap_or_default()));\n        }\n        shown.hand_offs(inputs);\n    }\n    match row_inputs::read_rows(reader, &rows_of(reader, producer, reach)?)? {\n        Ok(reads) => {\n            for read in reads {\n                shown.push(read.part);\n            }\n        }\n        Err(why) => return Ok(Err(why)),\n    }\n    Ok(Ok(shown))\n}\n";
+
+const RUN_WITH_SHOWN: &str = "use crate::row_inputs;\nfn inputs_of(reader: &am_store::Reader, step: &StepPlan) -> Result<(), am_store::StoreError> {\n    match row_inputs::read_rows(reader, &step.row_inputs)? {\n        Ok(reads) => {\n            for read in reads {\n                add(read.input, Part::from(read.part));\n            }\n        }\n        Err(why) => refuse(why),\n    }\n    Ok(())\n}\npub(crate) fn hand_off_input(reader: &am_store::Reader, d: &am_store::DeliveryRow, inputs: &mut Inputs) -> Result<bool, am_store::StoreError> {\n    let text = reader.delivered_document_text(&d.id)?;\n    inputs.fence(text);\n    Ok(false)\n}\n";
+
+const REVIEW_CALLS_SHOWN: &str = "fn drive_review(reader: &am_store::Reader, producer: &am_store::StepRow, plan: &ReviewPlan) -> Result<(), am_store::StoreError> {\n    match crate::review_inputs::shown_inputs(reader, producer, &plan.reach)? {\n        Ok(shown) => assemble(shown),\n        Err(why) => fail_review(why),\n    }\n    Ok(())\n}\n";
+
+const GATE_CALLS_SHOWN: &str = "impl Gate {\n    fn decide(&mut self, reader: &am_store::Reader, producer: &am_store::StepRow, reach: &am_engine::review_inputs::Reach) -> Result<(), String> {\n        match am_engine::review_inputs::shown_inputs(reader, producer, reach) {\n            Ok(Ok(shown)) => self.show_inputs(shown),\n            _ => self.unseen(),\n        }\n        Ok(())\n    }\n}\n";
+
+const STORE_DOCUMENTS: &str = "impl Reader {\n    pub fn delivered_document_text(&self, d: &str) -> Result<Option<String>, StoreError> {\n        self.delivered(d)\n    }\n}\n";
+
+/// The allowed tree of story 4.22's rules, with a test, a comment and a
+/// literal naming every token.
+fn shown_files() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("crates/am-engine/src/row_inputs.rs", ROW_INPUTS),
+        ("crates/am-engine/src/review_inputs.rs", REVIEW_INPUTS_SITE),
+        ("crates/am-engine/src/run.rs", RUN_WITH_SHOWN),
+        ("crates/am-engine/src/review.rs", REVIEW_CALLS_SHOWN),
+        ("crates/am-app/src/gate.rs", GATE_CALLS_SHOWN),
+        ("crates/am-store/src/documents.rs", STORE_DOCUMENTS),
+        (
+            "crates/am-engine/tests/review_inputs.rs",
+            "use am_engine::review_inputs::shown_inputs;\nfn t(r: &am_store::Reader, p: &am_store::StepRow, reach: &Reach) {\n    let _ = shown_inputs(r, p, reach);\n}\n",
+        ),
+        (
+            "crates/am-engine/src/cancel.rs",
+            "// shown_inputs and hand_off_input stay at their sites.\nconst WHY: &str = \"shown_inputs( hand_off_input(\";\n",
+        ),
+    ]
+}
+
+/// `check-deps` on [`shown_files`] with `(file, source)` planted fails
+/// with a finding naming `file:<line>:` of a line holding `token`, and the
+/// token; no other allowed site is a finding.
+fn shown_refused(what: &str, file: &str, source: &str, token: &str) {
+    let tmp = tempfile::tempdir().unwrap();
+    for (f, text) in shown_files().iter().filter(|(f, _)| *f != file) {
+        common::write(tmp.path(), f, text);
+    }
+    common::write(tmp.path(), file, source);
+    let out = deps_at(tmp.path());
+    let err = stderr(&out);
+    assert!(!out.status.success(), "{what}: must fail: {err}");
+    let lines = lines_holding(source, &[token]);
+    assert!(!lines.is_empty(), "{what}: the source holds {token}");
+    assert!(
+        err.lines().any(|finding| {
+            lines
+                .iter()
+                .any(|n| finding.contains(&format!("{file}:{n}:")))
+                && names_token(finding, token)
+        }),
+        "{what}: a finding names {file} at a line holding {token} ({lines:?}) and `{token}`: {err}"
+    );
+    for (allowed, _) in shown_files() {
+        if allowed != file {
+            assert!(
+                !err.contains(&format!("{allowed}:")),
+                "{what}: an allowed site is not a finding ({allowed}): {err}"
+            );
+        }
+    }
+}
+
+/// Story 4.22: the allowed tree passes; each planted form fails, naming
+/// the file, the line and the token.
+#[test]
+fn the_shown_inputs_readers_stand_only_at_their_sites() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (f, text) in shown_files() {
+        common::write(tmp.path(), f, text);
+    }
+    let out = deps_at(tmp.path());
+    assert!(
+        out.status.success(),
+        "shown_inputs at its three sites, read_rows inside fn shown_inputs, hand_off_input in run.rs and review_inputs.rs, a test, a comment and a literal pass: {}",
+        stderr(&out)
+    );
+
+    let review_inputs = |extra: &str| format!("{REVIEW_INPUTS_SITE}{extra}");
+    let run = |extra: &str| format!("{RUN_WITH_SHOWN}{extra}");
+    for (what, file, source, token) in [
+        (
+            "shown_inputs called in am-server",
+            "crates/am-server/src/inbox.rs",
+            "fn peek(r: &am_store::Reader, p: &am_store::StepRow, reach: &Reach) -> bool {\n    am_engine::review_inputs::shown_inputs(r, p, reach).is_ok()\n}\n".to_string(),
+            "shown_inputs",
+        ),
+        (
+            "shown_inputs called in the engine's driver",
+            "crates/am-engine/src/run.rs",
+            run("fn peek(r: &am_store::Reader, p: &am_store::StepRow, reach: &Reach) -> bool {\n    crate::review_inputs::shown_inputs(r, p, reach).is_ok()\n}\n"),
+            "shown_inputs",
+        ),
+        (
+            "shown_inputs called in am-app's run",
+            "crates/am-app/src/run.rs",
+            "fn peek(r: &am_store::Reader, p: &am_store::StepRow, reach: &Reach) -> bool {\n    am_engine::review_inputs::shown_inputs(r, p, reach).is_ok()\n}\n".to_string(),
+            "shown_inputs",
+        ),
+        (
+            "read_rows in review_inputs.rs outside fn shown_inputs",
+            "crates/am-engine/src/review_inputs.rs",
+            review_inputs("fn rows_again(r: &am_store::Reader, rows: &[RowInput]) -> bool {\n    row_inputs::read_rows(r, rows).is_ok()\n}\n"),
+            "read_rows",
+        ),
+        (
+            "hand_off_input named in the review driver",
+            "crates/am-engine/src/review.rs",
+            format!("{REVIEW_CALLS_SHOWN}fn payload(r: &am_store::Reader, d: &am_store::DeliveryRow, i: &mut Inputs) -> bool {{\n    crate::run::hand_off_input(r, d, i).unwrap_or(true)\n}}\n"),
+            "hand_off_input",
+        ),
+        (
+            "hand_off_input named in agentic gate",
+            "crates/am-app/src/gate.rs",
+            format!("{GATE_CALLS_SHOWN}fn payload(r: &am_store::Reader, d: &am_store::DeliveryRow, i: &mut Inputs) -> bool {{\n    am_engine::run::hand_off_input(r, d, i).unwrap_or(true)\n}}\n"),
+            "hand_off_input",
+        ),
+    ] {
+        shown_refused(what, file, &source, token);
+    }
+}
+
+/// Story 4.22 on the shipped tree: `review_inputs.rs` defines
+/// `shown_inputs`; each token stands only at its sites (`read_rows` of
+/// `review_inputs.rs` inside `fn shown_inputs`); `cargo xtask check-deps`
+/// passes on the real workspace.
+#[test]
+fn the_shipped_tree_names_the_shown_inputs_readers_only_at_their_sites() {
+    let review_inputs = "crates/am-engine/src/review_inputs.rs";
+    let driver = "crates/am-engine/src/run.rs";
+    let site = shipped_code(review_inputs);
+    let shown = body_of(&site, "shown_inputs").expect("review_inputs.rs defines shown_inputs");
+    assert_eq!(
+        site.matches("read_rows").count(),
+        shown.matches("read_rows").count(),
+        "every read_rows of review_inputs.rs is in fn shown_inputs"
+    );
+    let sources = shipped_sources();
+    let allowed: [(&str, &[&str]); 2] = [
+        (
+            "shown_inputs",
+            &[
+                review_inputs,
+                "crates/am-engine/src/review.rs",
+                "crates/am-app/src/gate.rs",
+            ],
+        ),
+        ("hand_off_input", &[driver, review_inputs]),
+    ];
+    for (token, sites) in allowed {
+        let naming: Vec<&String> = sources
+            .iter()
+            .filter(|(_, code)| names_token(code, token))
+            .map(|(rel, _)| rel)
+            .collect();
+        for rel in &naming {
+            assert!(sites.contains(&rel.as_str()), "{rel} names {token}");
+        }
+        for s in sites.iter().copied() {
+            assert!(
+                naming.iter().any(|rel| rel.as_str() == s),
+                "{s} names {token}: {naming:?}"
+            );
+        }
+    }
+    let out = xtask(&["check-deps"]);
+    assert!(
+        out.status.success(),
+        "the real workspace passes: {}",
+        stderr(&out)
+    );
 }

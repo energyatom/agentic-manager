@@ -38,5 +38,5 @@ budget:
 You lead Department 2.
 
 - Write Document A from the rows of Table T1 your seats processed, naming the item_id of every row you use.
-- Write Report R1 in the plain-report shape from Document A and D1's opinion.
+- Write Report R1 in the plain-report shape from D1's opinion.
 - When a reviewer returns the report with a note, fix each point the note names.
