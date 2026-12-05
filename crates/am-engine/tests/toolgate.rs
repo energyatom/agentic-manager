@@ -903,6 +903,7 @@ impl Journaled {
                     table: Some("entries".into()),
                     document: None,
                 },
+                started_at: am_store::now(),
             },
         )
         .unwrap();

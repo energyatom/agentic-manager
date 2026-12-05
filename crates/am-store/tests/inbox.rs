@@ -107,6 +107,7 @@ fn rig() -> Rig {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         },
     )
     .unwrap();
@@ -229,6 +230,7 @@ impl Rig {
                     table: None,
                     document: None,
                 },
+                started_at: am_store::now(),
             },
         )
         .unwrap();
@@ -523,6 +525,7 @@ fn nothing_leaves_waiting_human() {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         },
     )
     .unwrap();
@@ -572,6 +575,7 @@ fn nothing_leaves_waiting_human() {
                     table: None,
                     document: None,
                 },
+                started_at: am_store::now(),
             },
         ),
         (
@@ -661,6 +665,7 @@ fn the_writer_refuses_an_edge_ad_8_does_not_have() {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         },
         WriteCommand::FinishStep {
             step_run_id: r.draft.clone(),
@@ -823,6 +828,7 @@ fn an_input_from_an_unfinished_producer_is_refused() {
             table: None,
             document: None,
         },
+        started_at: am_store::now(),
     };
     // A queued producer.
     assert!(
@@ -849,6 +855,7 @@ fn an_input_from_an_unfinished_producer_is_refused() {
                     table: None,
                     document: None,
                 },
+                started_at: am_store::now(),
             },
         )
         .unwrap();
@@ -893,6 +900,7 @@ fn an_input_from_an_unfinished_producer_is_refused() {
                     table: None,
                     document: None,
                 },
+                started_at: am_store::now(),
             },
         )
         .unwrap();
@@ -921,6 +929,7 @@ fn a_loop_back_never_crosses_a_waiting_step() {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         },
     )
     .unwrap();
@@ -987,6 +996,7 @@ fn the_reservation_audit_carries_the_taint() {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         },
     )
     .unwrap();
@@ -1059,6 +1069,7 @@ fn start(r: &Rig, id: &str) -> Result<(), StoreError> {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         },
     )
 }
@@ -1163,6 +1174,7 @@ fn nothing_starts_or_pauses_on_a_finished_run() {
                     table: None,
                     document: None,
                 },
+                started_at: am_store::now(),
             },
         ),
         ("PauseStep", r.pause(&new_id())),
@@ -1202,6 +1214,7 @@ fn nothing_starts_or_pauses_while_another_step_waits() {
                     table: None,
                     document: None,
                 },
+                started_at: am_store::now(),
             },
         ),
         (
@@ -1311,6 +1324,7 @@ fn an_inputs_kind_decides_its_producer_and_taint() {
                     table: None,
                     document: None,
                 },
+                started_at: am_store::now(),
             },
         )
         .unwrap();
@@ -1369,6 +1383,7 @@ fn an_inputs_kind_decides_its_producer_and_taint() {
                     table: None,
                     document: None,
                 },
+                started_at: am_store::now(),
             },
         );
         assert!(refused.is_err(), "{what}");

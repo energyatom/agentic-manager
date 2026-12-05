@@ -439,8 +439,8 @@ fn fake(turn: ScriptedTurn) -> Arc<FakeLlm> {
     Arc::new(FakeLlm::new(vec![turn]))
 }
 
-/// One turn per step: the seat's instructions as the system instruction,
-/// the step's instruction as the one user part, the seat's model, the
+/// One turn per step: the seat's instructions as the system instruction
+/// (then the Today line, story 4.23), the step's instruction as the one user part, the seat's model, the
 /// step's output limit and no tools.
 fn assert_request(
     request: &ChatRequest,
@@ -450,8 +450,15 @@ fn assert_request(
     max_output_tokens: u32,
 ) {
     assert_eq!(request.model, model);
-    assert_eq!(request.system.len(), 1, "{:?}", request.system);
+    // Story 4.23 (AD-27 Today line): the seat's instructions, then the
+    // engine's one Today line at the run's clock, last.
+    assert_eq!(request.system.len(), 2, "{:?}", request.system);
     assert_eq!(request.system[0].text().trim(), system.trim());
+    let today = request.system[1].text();
+    assert!(
+        today.starts_with("Today is 2026-11-25 (") && today.ends_with(")."),
+        "{today}"
+    );
     assert_eq!(request.messages.len(), 1, "{:?}", request.messages);
     let Message { role, parts } = &request.messages[0];
     assert_eq!(*role, Role::User);
@@ -869,8 +876,16 @@ async fn two_steps_run_in_order_each_with_its_own_seat_and_model() {
     );
     // In order: the second step started after the first finished (the
     // store's timestamps sort as text).
+    // Story 4.23 (AD-27 *Today line*): `started_at` is the run's clock
+    // (FakeClock here), so the order is read on the writer's clock, as
+    // `finished_at` is (`Reader::start_write_of`).
+    let second_start = env
+        .reader(&root)
+        .start_write_of(&steps[1].id)
+        .unwrap()
+        .unwrap();
     assert!(
-        steps[0].finished_at.as_deref().unwrap() <= steps[1].started_at.as_deref().unwrap(),
+        steps[0].finished_at.as_deref().unwrap() <= second_start.as_str(),
         "{steps:?}"
     );
     let calls = env.calls(&root, &id);

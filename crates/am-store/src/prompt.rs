@@ -39,8 +39,11 @@ impl CallPurpose {
     }
 }
 
-/// A part's place in the prompt. The first twelve are AD-27's order;
+/// A part's place in the prompt. The first thirteen are AD-27's order;
 /// `Reply` and `Repair` are used only by a repair call's own parts.
+/// `Today` (story 4.23) is the engine's one date line, the last system
+/// part: an instruction labelled [`am_domain::today::TODAY_LABEL`], held
+/// once, whose text the writer rebuilds from the attempt's `started_at`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PromptSlot {
     Role,
@@ -52,6 +55,7 @@ pub enum PromptSlot {
     Memory,
     ReferenceFiles,
     SavedLinks,
+    Today,
     Step,
     Trusted,
     Untrusted,
@@ -72,6 +76,7 @@ impl PromptSlot {
             PromptSlot::Memory => "memory",
             PromptSlot::ReferenceFiles => "reference_files",
             PromptSlot::SavedLinks => "saved_links",
+            PromptSlot::Today => "today",
             PromptSlot::Step => "step",
             PromptSlot::Trusted => "trusted",
             PromptSlot::Untrusted => "untrusted",
@@ -91,6 +96,7 @@ impl PromptSlot {
             "memory" => PromptSlot::Memory,
             "reference_files" => PromptSlot::ReferenceFiles,
             "saved_links" => PromptSlot::SavedLinks,
+            "today" => PromptSlot::Today,
             "step" => PromptSlot::Step,
             "trusted" => PromptSlot::Trusted,
             "untrusted" => PromptSlot::Untrusted,

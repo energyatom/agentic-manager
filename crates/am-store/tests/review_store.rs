@@ -412,6 +412,7 @@ impl Rig {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         })
     }
 
@@ -737,6 +738,7 @@ impl Rig {
                 table: None,
                 document: Some("standby-note".into()),
             },
+            started_at: am_store::now(),
         })
         .unwrap();
         let call = self.reserve(&doc, TEAM_LEFT);
@@ -958,6 +960,11 @@ fn migration_0022_adds_columns_and_tables_and_keeps_every_existing_trigger() {
         let kept = after_tables
             .get(name)
             .unwrap_or_else(|| panic!("table {name} is kept"));
+        // Story 4.23: the later migration 0028 rebuilds `prompt_parts` (its
+        // slot CHECK gains `today`); 0022 itself rebuilds nothing.
+        if name == "prompt_parts" {
+            continue;
+        }
         assert_eq!(kept.1, *root, "{name} keeps its root page: not rebuilt");
     }
     let after_indexes = objects(&conn, "index");
@@ -976,6 +983,10 @@ fn migration_0022_adds_columns_and_tables_and_keeps_every_existing_trigger() {
             .get(name)
             .unwrap_or_else(|| panic!("index {name} is kept"));
         assert_eq!(&kept.0, sql, "index {name} keeps its SQL");
+        // Story 4.23: rebuilt with its table by the later migration 0028.
+        if name.starts_with("sqlite_autoindex_prompt_parts") {
+            continue;
+        }
         assert_eq!(kept.1, *root, "index {name} keeps its root page");
     }
     assert!(after_tables.contains_key("review_verdicts"));
@@ -1058,7 +1069,7 @@ fn schema_is_version_22() {
     // Story 2.7 adds 0025 (capability probes).
     // Story 2.9 adds 0026 (file probes).
     // Story 4.22 adds 0027 (what a review is shown).
-    assert_eq!(SCHEMA_VERSION, 27);
+    assert_eq!(SCHEMA_VERSION, 28);
     assert_eq!(StepStatus::WaitingReview.as_str(), "waiting_review");
     assert!(StepStatus::ALL.contains(&StepStatus::WaitingReview));
 }

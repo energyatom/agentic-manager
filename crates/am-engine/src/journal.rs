@@ -176,6 +176,10 @@ pub async fn drive_run(
                         table: None,
                         document: None,
                     },
+                    // Story 4.23: the spike has no clock of its own, so its
+                    // attempt starts at the writer's clock, as before; its
+                    // prompt is empty, so it carries no Today line.
+                    started_at: am_store::now(),
                 },
             )?;
         }

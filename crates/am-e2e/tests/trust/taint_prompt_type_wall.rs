@@ -244,6 +244,7 @@ async fn no_instruction_row_is_ever_tainted_and_no_untrusted_row_is_clean() {
                         table: None,
                         document: None,
                     },
+                    started_at: am_store::now(),
                 },
             )
             .expect_err(what);

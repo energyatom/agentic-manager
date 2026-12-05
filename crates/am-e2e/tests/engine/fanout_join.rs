@@ -66,8 +66,18 @@ async fn the_fan_in_starts_after_all_three_branches_and_reads_them_labelled_in_d
         .map(|s| branch_row(&j, s).finished_at.unwrap())
         .max()
         .unwrap();
+    // Story 4.23 (AD-27 *Today line*): `started_at` is the run's clock
+    // (FakeClock here), so the order is read on the writer's clock, as
+    // `finished_at` is (`Reader::start_write_of`).
+    let gather_start = p
+        .store
+        .reader()
+        .unwrap()
+        .start_write_of(&gather.id)
+        .unwrap()
+        .unwrap();
     assert!(
-        gather.started_at.clone().unwrap() >= last_branch_end,
+        gather_start >= last_branch_end,
         "the fan-in started after the last branch finished: {:#?}",
         j.steps
     );

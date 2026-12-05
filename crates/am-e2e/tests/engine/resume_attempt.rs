@@ -551,6 +551,7 @@ async fn a_failed_step_with_the_run_unfinished_finishes_it_failed() {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         },
     )
     .unwrap();

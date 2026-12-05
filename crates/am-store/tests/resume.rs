@@ -163,6 +163,7 @@ impl Rig {
                 table: table.map(str::to_string),
                 document: None,
             },
+            started_at: am_store::now(),
         })
         .unwrap();
     }

@@ -463,6 +463,7 @@ impl Rig {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         })
     }
 
@@ -477,6 +478,7 @@ impl Rig {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         })
         .unwrap_or_else(|e| panic!("start {step} as {seat}: {e}"));
     }
@@ -916,7 +918,7 @@ fn schema_is_version_20() {
     // Story 2.7 adds 0025 (capability probes).
     // Story 2.9 adds 0026 (file probes).
     // Story 4.22 adds 0027 (what a review is shown).
-    assert_eq!(SCHEMA_VERSION, 27);
+    assert_eq!(SCHEMA_VERSION, 28);
     assert_eq!(
         QuestionChoice::ContinueWithFinished.as_str(),
         "continue_with_finished"
@@ -1656,6 +1658,7 @@ fn a_continue_answer_lets_only_a_never_started_fan_in_journal_its_writes() {
             table: None,
             document: Some("summary-note".into()),
         },
+        started_at: am_store::now(),
     })
     .unwrap();
     let g = r.step(&fan.gather.id);
@@ -1681,6 +1684,7 @@ fn a_continue_answer_lets_only_a_never_started_fan_in_journal_its_writes() {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         }),
         "a second start",
     );
@@ -2087,6 +2091,7 @@ fn stop_run_closes_an_open_or_answered_unapplied_fan_in_question_run_cancelled()
                     table: None,
                     document: None,
                 },
+                started_at: am_store::now(),
             }),
             "a start after the stop",
         );
@@ -2775,6 +2780,7 @@ fn a_branch_attempt_journals_only_its_own_seat_as_its_writes_seat() {
                     table: None,
                     document: None,
                 },
+                started_at: am_store::now(),
             }),
             &format!("branch {} started as {other:?}", SEATS[0]),
         );

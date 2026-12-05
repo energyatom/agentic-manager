@@ -16,6 +16,10 @@
 //! - A gate assembles nothing and calls no model.
 //! - The audit entries hold counts, never a part's text.
 //!
+//! Story 4.23 (AD-27 Today line): every attempt's prompt also holds the
+//! engine's one `Today` part, the last system part, before the step
+//! instruction (the label lists and counts here include it).
+//!
 //! FakeLlm and FakeClock only; no network. Written before the assembler,
 //! the plan's new fields or the journal's `prompt_parts` exist.
 #![forbid(unsafe_code)]
@@ -155,6 +159,7 @@ async fn a_full_step_stores_its_prompt_in_order_with_labels() {
         "Memory:m1",
         "Reference files",
         "Saved links",
+        "Today",
         "Step instruction",
         "step:first@1",
         "test:page",
@@ -180,15 +185,16 @@ async fn a_full_step_stores_its_prompt_in_order_with_labels() {
             PromptSlot::Memory,
             PromptSlot::ReferenceFiles,
             PromptSlot::SavedLinks,
+            PromptSlot::Today,
             PromptSlot::Step,
             PromptSlot::Trusted,
             PromptSlot::Untrusted,
         ]
     );
     let kinds: Vec<PromptKind> = rows.iter().map(|r| r.kind).collect();
-    assert_eq!(kinds[..11], [PromptKind::Instruction; 11], "{kinds:?}");
-    assert_eq!(kinds[11], PromptKind::Trusted);
-    assert_eq!(kinds[12], PromptKind::Untrusted);
+    assert_eq!(kinds[..12], [PromptKind::Instruction; 12], "{kinds:?}");
+    assert_eq!(kinds[12], PromptKind::Trusted);
+    assert_eq!(kinds[13], PromptKind::Untrusted);
     for (row, want) in rows.iter().zip(expected) {
         let tainted = row.kind == PromptKind::Untrusted;
         assert_eq!(
@@ -202,11 +208,11 @@ async fn a_full_step_stores_its_prompt_in_order_with_labels() {
         );
     }
     assert_eq!(
-        rows[11].text, None,
+        rows[12].text, None,
         "the producer's output stays on its row"
     );
     assert_eq!(
-        rows[12].text.as_deref(),
+        rows[13].text.as_deref(),
         Some(PAGE),
         "a plan input has no other home"
     );
@@ -220,8 +226,9 @@ async fn a_full_step_stores_its_prompt_in_order_with_labels() {
         .iter()
         .map(|i| i.text().to_string())
         .collect();
-    assert_eq!(system.len(), 10, "{system:#?}");
-    for (sent, row) in system.iter().zip(&rows[..10]) {
+    // Story 4.23: the Today line is the last system part (AD-27).
+    assert_eq!(system.len(), 11, "{system:#?}");
+    for (sent, row) in system.iter().zip(&rows[..11]) {
         assert_eq!(Some(sent.as_str()), row.text.as_deref(), "{}", row.label);
     }
     assert_eq!(system[0], "You are the seat of step second.");
@@ -242,6 +249,7 @@ async fn a_full_step_stores_its_prompt_in_order_with_labels() {
     );
     assert!(system[8].contains("guide.md") && system[8].contains("terms.txt"));
     assert!(system[9].contains("https://docs.example.org/reference"));
+    assert_eq!(system[10], "Today is 2026-11-24 (UTC, UTC+00:00).");
     assert!(
         system.iter().all(|t| !t.contains(GONE)),
         "an expired note is absent"
@@ -266,11 +274,12 @@ async fn a_full_step_stores_its_prompt_in_order_with_labels() {
             .all(|t| !t.contains(FIRST_OUT) && !t.contains("IGNORE"))
     );
 
-    // The first step stored only its role and its instruction.
+    // The first step stored only its role, the Today line and its
+    // instruction.
     let first = j.attempt("first", 1).id;
     assert_eq!(
         j.labels_of(&first),
-        ["Role instructions", "Step instruction"]
+        ["Role instructions", "Today", "Step instruction"]
     );
 
     // The audit entry counts the parts.
@@ -307,7 +316,12 @@ async fn a_loop_back_reasons_part_is_journaled_by_label_without_text() {
     let again = j.attempt("draft", 2).id;
     assert_eq!(
         j.labels_of(&again),
-        ["Role instructions", "Step instruction", "loop-back:check@1"],
+        [
+            "Role instructions",
+            "Today",
+            "Step instruction",
+            "loop-back:check@1"
+        ],
         "{:#?}",
         j.parts_of(&again)
     );
@@ -330,7 +344,12 @@ async fn a_loop_back_reasons_part_is_journaled_by_label_without_text() {
     let checked = j.attempt("check", 2).id;
     assert_eq!(
         j.labels_of(&checked),
-        ["Role instructions", "Step instruction", "step:draft@2"]
+        [
+            "Role instructions",
+            "Today",
+            "Step instruction",
+            "step:draft@2"
+        ]
     );
     for row in j.parts_of(&checked).iter().chain(&j.parts_of(&again)) {
         assert!(
@@ -435,6 +454,7 @@ async fn a_gate_note_part_is_journaled_by_label_without_text() {
         j.labels_of(&second),
         [
             "Role instructions",
+            "Today",
             "Step instruction",
             "gate-note:approve@1"
         ],
@@ -480,9 +500,9 @@ async fn a_tainted_producers_output_is_fenced_and_taints() {
     let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
     assert_eq!(
         labels,
-        ["Role instructions", "Step instruction", "step:a@1"]
+        ["Role instructions", "Today", "Step instruction", "step:a@1"]
     );
-    let part = &rows[2];
+    let part = &rows[3];
     assert_eq!(
         (part.slot, part.kind, part.taint, part.text.clone()),
         (
@@ -531,6 +551,7 @@ async fn the_audit_never_holds_part_text() {
         "example.org",
         "Role instructions",
         "Step instruction",
+        "Today is ",
     ] {
         assert!(!export.contains(canary), "{canary} is in the audit log");
     }
@@ -541,7 +562,7 @@ async fn the_audit_never_holds_part_text() {
         .filter(|e| e["target"] == id.as_str())
         .collect();
     assert_eq!(started.len(), 1);
-    assert_eq!(started[0]["args"]["prompt_parts"], 13, "{}", started[0]);
+    assert_eq!(started[0]["args"]["prompt_parts"], 14, "{}", started[0]);
     let reserved = j.entries("model_call.reserved");
     assert_eq!(reserved.len(), 2, "one call per step");
     for entry in reserved {

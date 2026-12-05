@@ -86,6 +86,7 @@ impl Rig {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         })
         .unwrap();
         step
@@ -108,9 +109,9 @@ fn names(list: &[&str]) -> Vec<String> {
 #[test]
 fn schema_is_version_25() {
     // Story 4.22 adds 0027 (what a review is shown).
-    assert_eq!(SCHEMA_VERSION, 27);
+    assert_eq!(SCHEMA_VERSION, 28);
     let r = rig();
-    assert_eq!(r.reader().schema_version().unwrap(), 27);
+    assert_eq!(r.reader().schema_version().unwrap(), 28);
 }
 
 /// An attempt's offered tools read back in name order, whatever order they

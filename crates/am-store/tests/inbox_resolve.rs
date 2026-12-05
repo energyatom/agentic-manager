@@ -236,6 +236,7 @@ fn failed() -> Rig {
             table: None,
             document: None,
         },
+        started_at: am_store::now(),
     })
     .unwrap();
     r.exec(WriteCommand::FailWithItem {
@@ -396,6 +397,7 @@ impl Rig {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         })
         .unwrap();
         self.exec(WriteCommand::ReserveCall {
@@ -811,6 +813,7 @@ fn the_note_is_stored_once() {
             table: None,
             document: None,
         },
+        started_at: am_store::now(),
     })
     .unwrap();
 
@@ -1181,6 +1184,7 @@ fn a_gate_note_input_needs_a_human_return() {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         });
         assert!(refused.is_err(), "a gate_note input {what}");
         assert_eq!(r.state(), before, "{what}");
@@ -1200,6 +1204,7 @@ fn a_gate_note_input_needs_a_human_return() {
             table: None,
             document: None,
         },
+        started_at: am_store::now(),
     })
     .expect("the attempt starts with the apply's gate note");
     assert_eq!(r.latest("draft").status, "running");
@@ -1247,6 +1252,7 @@ fn no_system_command_changes_an_open_items_status() {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         },
         WriteCommand::FinishStep {
             step_run_id: gate.clone(),
@@ -1290,6 +1296,7 @@ fn no_system_command_changes_an_open_items_status() {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         },
         WriteCommand::StartStep {
             step_run_id: publish,

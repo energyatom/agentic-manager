@@ -361,6 +361,7 @@ impl Rig {
                 table: None,
                 document: Some(DOC.into()),
             },
+            started_at: am_store::now(),
         })?;
         let call = self.reserve(&id, TEAM_LEFT);
         let version = new_id();
@@ -481,6 +482,7 @@ impl Rig {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         })
         .unwrap_or_else(|e| panic!("start the review attempt: {e}"));
         id
@@ -774,6 +776,7 @@ fn an_awaiting_version_is_not_handed_off() {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         }),
         "a receiving step reading an awaiting version",
     );
@@ -821,6 +824,7 @@ fn an_awaiting_version_is_not_handed_off() {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         }),
         "a receiving step reading a returned version",
     );
@@ -1280,6 +1284,11 @@ fn migration_0023_recreates_the_two_triggers_and_keeps_every_other() {
         let kept = after_tables
             .get(name)
             .unwrap_or_else(|| panic!("table {name} is kept"));
+        // Story 4.23: the later migration 0028 rebuilds `prompt_parts` (its
+        // slot CHECK gains `today`); 0023 itself rebuilds nothing.
+        if name == "prompt_parts" {
+            continue;
+        }
         assert_eq!(kept.1, *root, "{name} keeps its root page: not rebuilt");
     }
     let after_indexes = objects(&conn, "index");
@@ -1288,6 +1297,10 @@ fn migration_0023_recreates_the_two_triggers_and_keeps_every_other() {
             .get(name)
             .unwrap_or_else(|| panic!("index {name} is kept"));
         assert_eq!(&kept.0, sql, "index {name} keeps its SQL");
+        // Story 4.23: rebuilt with its table by the later migration 0028.
+        if name.starts_with("sqlite_autoindex_prompt_parts") {
+            continue;
+        }
         assert_eq!(kept.1, *root, "index {name} keeps its root page");
     }
     assert!(
@@ -1325,7 +1338,7 @@ fn schema_is_version_23() {
     // Story 2.7 adds 0025 (capability probes).
     // Story 2.9 adds 0026 (file probes).
     // Story 4.22 adds 0027 (what a review is shown).
-    assert_eq!(SCHEMA_VERSION, 27);
+    assert_eq!(SCHEMA_VERSION, 28);
 }
 
 // ------------------------------------------------------------ review fixes
@@ -1375,6 +1388,7 @@ fn a_reviewed_document_producer_refused_at_its_commit_fails() {
             table: None,
             document: None,
         },
+        started_at: am_store::now(),
     })
     .unwrap_or_else(|e| panic!("start tail: {e}"));
     let call = r.reserve(&tail, TEAM_LEFT);
@@ -1432,6 +1446,7 @@ fn a_reviewed_document_producer_refused_at_its_commit_fails() {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         }),
         "a later step after a failed producer",
     );
@@ -1514,6 +1529,7 @@ fn refused_at_commit(r: &Rig) -> (Made, Made) {
             table: None,
             document: None,
         },
+        started_at: am_store::now(),
     })
     .unwrap_or_else(|e| panic!("start tail: {e}"));
     let call = r.reserve(&tail, TEAM_LEFT);

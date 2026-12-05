@@ -455,6 +455,49 @@ impl Run<'_> {
         let kinds = shown.kind_names();
         let shown_bytes = (payload + shown.bytes) as i64;
         fenced.extend(shown.parts.into_iter().map(Part::Untrusted));
+        // Story 4.23 (AD-27 Today line): a fresh review reads its start
+        // once from the run's clock; a resumed one re-assembles at its
+        // journaled `started_at`, with a Today line only when its journaled
+        // prompt holds one, and is checked part by part (DR-159).
+        let fresh = row.started_at.is_none();
+        let (started_at, journaled) = if fresh {
+            (self.attempt_start(), None)
+        } else {
+            let Some(at) = row
+                .started_at
+                .as_deref()
+                .and_then(|t| t.parse::<jiff::Timestamp>().ok())
+            else {
+                let failed = ReviewOutcome::Failed {
+                    code: "resume".into(),
+                };
+                let why = "it was resumed, and its start time is not journaled, so the prompt it was sent cannot be rebuilt and nothing was sent again";
+                return self.review_failed(row, None, why, failed, progress);
+            };
+            let journaled: Vec<am_store::PromptPartRow> = self
+                .read()?
+                .prompt_parts(&row.id)?
+                .into_iter()
+                .filter(|p| p.call_seq == 0)
+                .collect();
+            (at, Some(journaled))
+        };
+        let today = if journaled
+            .as_deref()
+            .is_none_or(crate::resume::journaled_today)
+        {
+            match self.today_at(started_at) {
+                Ok(line) => Some(line),
+                Err(why) => {
+                    let failed = ReviewOutcome::Failed {
+                        code: if fresh { "today" } else { "resume" }.into(),
+                    };
+                    return self.review_failed(row, None, &why, failed, progress);
+                }
+            }
+        } else {
+            None
+        };
         let assembled = prompt::with_missing(
             prompt::assemble(
                 Slots {
@@ -464,12 +507,21 @@ impl Run<'_> {
                     trusted,
                     produced_untrusted: fenced,
                     plan_inputs: Vec::new(),
+                    today,
                 },
-                self.plan.clock.now(),
+                started_at,
             ),
             lines,
         );
-        if row.started_at.is_none() {
+        if let Some(journaled) = &journaled
+            && let Some(why) = crate::resume::prompt_differs(&assembled.parts, journaled)
+        {
+            let failed = ReviewOutcome::Failed {
+                code: "resume".into(),
+            };
+            return self.review_failed(row, None, &why, failed, progress);
+        }
+        if fresh {
             // Story 4.22: what the review is shown, recorded before it
             // starts (the verdict copies it).
             self.exec(
@@ -495,6 +547,7 @@ impl Run<'_> {
                         table: None,
                         document: None,
                     },
+                    started_at,
                 },
             )?;
         }

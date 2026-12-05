@@ -272,6 +272,7 @@ impl Rig {
             taint,
             prompt,
             writes,
+            started_at: am_store::now(),
         })?;
         Ok(Attempt {
             run: run.clone(),

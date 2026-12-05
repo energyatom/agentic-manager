@@ -389,6 +389,7 @@ fn a_resolution_is_audited_as_you_reviewer_without_the_note() {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         },
     )
     .unwrap();

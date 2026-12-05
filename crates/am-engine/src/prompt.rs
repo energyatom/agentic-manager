@@ -6,7 +6,9 @@
 //!
 //! - system parts: role instructions, goal, backstory, each attached skill,
 //!   CEO goals, unexpired guidance notes, memory notes, reference files,
-//!   saved links;
+//!   saved links, and last the engine's Today line (story 4.23: one
+//!   instruction labelled `Today`, built by am-domain from the attempt's
+//!   start and the company zone);
 //! - the user message: the step instruction, then the trusted inputs (a
 //!   clean step's output, loop-back reasons, a gate note), then the fenced
 //!   untrusted data.
@@ -32,6 +34,7 @@
 //! text where it has no other home (config and plan-input text; an input
 //! from the journal keeps its text on its producer's row, AD-43).
 
+use am_domain::today::TODAY_LABEL;
 use am_domain::{Instruction, Part, Taint, UntrustedContent, UntrustedData};
 use am_store::{NewPromptPart, PromptKind, PromptSlot};
 
@@ -209,12 +212,17 @@ pub struct Slots {
     pub produced_untrusted: Vec<Part>,
     /// Slot 12: the plan's own untrusted inputs, after the produced ones.
     pub plan_inputs: Vec<UntrustedData>,
+    /// Story 4.23 (AD-27 Today line): the attempt's one date line, built
+    /// by [`am_domain::today::today_line`] from its start; the last system
+    /// part, after the saved links. `None`: no part (an attempt journaled
+    /// before the slot existed, re-assembled on resume).
+    pub today: Option<Instruction>,
 }
 
 /// A step attempt's request parts and the journal's records of them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Assembled {
-    /// The request's system parts (slots 1 to 9).
+    /// The request's system parts (slots 1 to 9, then the Today line).
     pub system: Vec<Instruction>,
     /// The request's first user message (slots 10 to 12).
     pub user: Vec<Part>,
@@ -244,6 +252,7 @@ pub fn assemble(slots: Slots, now: jiff::Timestamp) -> Assembled {
         trusted,
         produced_untrusted,
         plan_inputs,
+        today,
     } = slots;
     let mut system: Vec<Instruction> = Vec::new();
     let mut parts: Vec<NewPromptPart> = Vec::new();
@@ -289,6 +298,12 @@ pub fn assemble(slots: Slots, now: jiff::Timestamp) -> Assembled {
     }
     if let Some(links) = prompt.saved_links {
         put(PromptSlot::SavedLinks, SAVED_LINKS, links);
+    }
+    // The Today line is the line alone, with no heading: kept whole, never
+    // through the empty-body filter.
+    if let Some(line) = today {
+        parts.push(instruction_record(PromptSlot::Today, TODAY_LABEL, &line));
+        system.push(line);
     }
 
     let mut user: Vec<Part> = Vec::new();

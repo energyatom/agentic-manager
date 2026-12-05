@@ -57,6 +57,7 @@ pub mod runtime;
 pub mod secrets;
 pub mod terminal;
 pub mod text;
+pub mod today;
 pub mod tool_manifest;
 pub mod week;
 pub mod workspace;

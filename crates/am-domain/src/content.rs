@@ -152,6 +152,11 @@ impl Instruction {
     pub fn text(&self) -> &str {
         &self.0
     }
+    /// Story 4.23: the Today line's constructor (`crate::today`), the one
+    /// am-domain caller, builds its fixed wording here without `authored`.
+    pub(crate) fn fixed(text: String) -> Self {
+        Instruction(text)
+    }
 }
 
 /// A file attached to a model call, sent to the provider unchanged (AD-30, AD-31).

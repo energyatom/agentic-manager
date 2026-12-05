@@ -6,7 +6,7 @@
 //!   `repair`). It runs behind AD-7's pre-migration copy, keeps every row
 //!   of every table value for value, marks every old call a `turn` and
 //!   gives no old attempt any part.
-//! - `WriteCommand::StartAttempt { prompt, .. }` journals the assembled
+//! - `WriteCommand::StartAttempt { prompt, .., started_at: am_store::now() }` journals the assembled
 //!   parts in the transaction that starts the attempt; the writer checks
 //!   AD-27's slot order, that a slot holds only its kind, that no
 //!   instruction or trusted row is tainted and no untrusted row is clean,
@@ -566,6 +566,7 @@ impl Rig {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         })
         .unwrap();
         self.reserve(&self.a, "call-a", 1, CallPurpose::Turn, vec![])
@@ -600,6 +601,7 @@ impl Rig {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         })
     }
 

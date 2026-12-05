@@ -126,6 +126,7 @@ fn slots(prompt: StepPrompt) -> Slots {
         trusted: trusted(),
         produced_untrusted: produced(),
         plan_inputs: plan_inputs(),
+        today: None,
     }
 }
 
@@ -298,6 +299,7 @@ fn empty_slots_make_no_part() {
         trusted: vec![],
         produced_untrusted: vec![],
         plan_inputs: vec![],
+        today: None,
     };
 
     let a = assemble(none.clone(), at(T));
@@ -357,6 +359,7 @@ fn nothing_is_truncated() {
             trusted: vec![],
             produced_untrusted: vec![],
             plan_inputs: vec![UntrustedData::text("test:big", page.clone())],
+            today: None,
         },
         at(T),
     );
@@ -463,6 +466,7 @@ fn slots_with(prompt: StepPrompt) -> Slots {
         trusted: vec![],
         produced_untrusted: vec![],
         plan_inputs: vec![],
+        today: None,
     }
 }
 
@@ -592,6 +596,7 @@ fn a_part_whose_body_is_empty_after_trimming_is_skipped() {
         trusted: vec![],
         produced_untrusted: vec![],
         plan_inputs: vec![],
+        today: None,
     };
 
     let skipped = assemble(
@@ -631,4 +636,75 @@ fn a_part_whose_body_is_empty_after_trimming_is_skipped() {
         labelled("Goal", "  keep it plain \n"),
         "not trimmed"
     );
+}
+
+/// Story 4.23 (AD-27 Today line, amended 2026-12-05): the `today` slot is
+/// the last system part, after the saved links and before the step
+/// instruction; its record is slot `today`, kind instruction, label
+/// `Today`, clean, with the line as its text. The line has no heading and
+/// is kept whole (the empty-body filter does not apply to it). With no
+/// role and no seat slot it is still a system part. With `None` there is
+/// no part.
+#[test]
+fn the_today_line_is_the_last_system_part() {
+    let line = am_domain::today::today_line(
+        at("2026-12-05T06:30:00Z"),
+        &jiff::tz::TimeZone::get("Asia/Kolkata").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        line.text(),
+        "Today is 2026-12-05 (Asia/Kolkata, UTC+05:30)."
+    );
+
+    let a = assemble(
+        Slots {
+            today: Some(line.clone()),
+            ..slots(forward())
+        },
+        at(T),
+    );
+    let without = assemble(slots(forward()), at(T));
+    assert_eq!(a.system.len(), without.system.len() + 1);
+    assert_eq!(a.system.last(), Some(&line));
+    assert_eq!(a.system[..a.system.len() - 1], without.system[..]);
+    assert_eq!(a.user, without.user, "the user message is unchanged");
+    let at_today = a
+        .parts
+        .iter()
+        .position(|p| p.slot == PromptSlot::Today)
+        .expect("a today record");
+    assert_eq!(
+        a.parts[at_today],
+        NewPromptPart {
+            slot: PromptSlot::Today,
+            kind: PromptKind::Instruction,
+            label: "Today".into(),
+            taint: Taint::Clean,
+            text: Some(line.text().to_string()),
+        }
+    );
+    assert_eq!(a.parts[at_today - 1].slot, PromptSlot::SavedLinks);
+    assert_eq!(a.parts[at_today + 1].slot, PromptSlot::Step);
+    assert_eq!(
+        a.parts.iter().filter(|p| p.label == "Today").count(),
+        1,
+        "one Today part"
+    );
+
+    // No role and no seat slot: the line is still the one system part.
+    let bare_step = assemble(
+        Slots {
+            role: vec![],
+            prompt: StepPrompt::default(),
+            step: bare("step text"),
+            trusted: vec![],
+            produced_untrusted: vec![],
+            plan_inputs: vec![],
+            today: Some(line.clone()),
+        },
+        at(T),
+    );
+    assert_eq!(bare_step.system, [line]);
+    assert_eq!(labels(&bare_step.parts), ["Today", "Step instruction"]);
 }

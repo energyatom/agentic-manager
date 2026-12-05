@@ -244,6 +244,7 @@ fn seed_failure(store: &Store) -> String {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         },
     )
     .unwrap();

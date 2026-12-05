@@ -231,6 +231,7 @@ impl Rig {
                 table: None,
                 document: document.map(str::to_string),
             },
+            started_at: am_store::now(),
         })
     }
 
@@ -423,7 +424,7 @@ impl Rig {
 
 #[test]
 fn migration_0027_is_the_schema() {
-    assert_eq!(SCHEMA_VERSION, 27);
+    assert_eq!(SCHEMA_VERSION, 28);
 }
 
 // ------------------------------------------------------------ the record

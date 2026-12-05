@@ -208,6 +208,7 @@ impl Rig {
                 table: None,
                 document: document.map(str::to_string),
             },
+            started_at: am_store::now(),
         })
         .unwrap();
         Attempt {

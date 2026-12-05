@@ -344,6 +344,7 @@ impl Rig {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         })
     }
 
@@ -718,6 +719,7 @@ impl Rig {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         })
         .unwrap_or_else(|e| panic!("start the fan-in: {e}"));
         self.succeed(&gather);

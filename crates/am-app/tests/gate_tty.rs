@@ -610,6 +610,7 @@ fn item_by_system(e: &Env, kind: am_domain::InboxKind) -> String {
                     table: None,
                     document: None,
                 },
+                started_at: am_store::now(),
             },
         )
         .unwrap();

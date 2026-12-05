@@ -298,6 +298,17 @@ path = "tests/engine/review_reach.rs"
 name = "taint_review_inputs"
 path = "tests/trust/taint_review_inputs.rs"
 
+# Story 4.23: every step is told today's date (AD-27 Today line): one
+# engine-built instruction per attempt, its journal row, its resume, and
+# its wall against forged dates in untrusted text.
+[[test]]
+name = "today_line"
+path = "tests/engine/today_line.rs"
+
+[[test]]
+name = "taint_today_line"
+path = "tests/trust/taint_today_line.rs"
+
 [[test]]
 name = "f1_report_inputs"
 path = "tests/golden/f1_report_inputs.rs"
