@@ -117,6 +117,13 @@
 //!   review display `fn decide`;
 //! - no file makes an alias of `DocumentWriter`, and no file outside
 //!   am-domain imports `am_domain::documents::*`.
+//!
+//! Story 4.22, "A reviewer sees the producing step's inputs" (AD-42,
+//! AD-29, AD-43): `shown_inputs` stands only in am-engine's
+//! `review_inputs` module and its two callers (the review driver and
+//! `agentic gate`); `read_rows` stands there only inside `fn
+//! shown_inputs`, which names no way out of a fence (T3); the hand-off
+//! input assembly `hand_off_input` only in the driver and that module.
 
 use crate::Failure;
 use crate::forbid::{string_literals, strip_comments_and_strings, unterminated_finding};
@@ -296,6 +303,18 @@ const ROW_DRIVER: &str = "crates/am-engine/src/run.rs";
 /// the read site `pub(crate)` (T2), and the accessors that take a part's
 /// text out of its `UntrustedData`, which `fn inputs_of` never names (T3).
 const ENGINE_LIB: &str = "crates/am-engine/src/lib.rs";
+
+/// Story 4.22 (AD-42 *Reviewer sees the producing step's inputs*, AD-29,
+/// AD-43): the one reader of what a review is shown, and its two callers.
+const SHOWN_READER: &str = "shown_inputs";
+const SHOWN_SITE: &str = "crates/am-engine/src/review_inputs.rs";
+const SHOWN_CALLERS: [&str; 2] = [
+    "crates/am-engine/src/review.rs",
+    "crates/am-app/src/gate.rs",
+];
+/// The hand-off input assembly, a free function of the driver since story
+/// 4.22, named only there and in [`SHOWN_SITE`].
+const HAND_OFF_INPUT: &str = "hand_off_input";
 const FENCE_EXITS: [&str; 2] = ["content", "into_content"];
 
 /// The one SQLite library, and the one crate that may depend on it.
@@ -802,6 +821,7 @@ fn call_site_findings(root: &Path) -> Vec<String> {
         findings.extend(verdict_findings(&source.name, &code));
         findings.extend(record_findings(&source.name, &code));
         findings.extend(read_path_findings(&source.name, &code, &source.text));
+        findings.extend(shown_findings(&source.name, &code));
         findings.extend(expose_findings(&source.name, &code));
         findings.extend(redaction_findings(&source.name, &code));
         findings.extend(redaction_check_findings(&source.name, &code));
@@ -874,10 +894,14 @@ fn read_path_findings(name: &str, code: &str, text: &str) -> Vec<String> {
             }
         }
     }
-    let inputs = if name == ROW_DRIVER {
-        fn_body(code, "inputs_of")
+    // Story 4.22: `fn shown_inputs` also reads the producer's rows, at the
+    // images its edges name, under the same rules as `fn inputs_of`.
+    let (inputs, home) = if name == ROW_DRIVER {
+        (fn_body(code, "inputs_of"), "inputs_of")
+    } else if name == SHOWN_SITE {
+        (fn_body(code, SHOWN_READER), SHOWN_READER)
     } else {
-        None
+        (None, "inputs_of")
     };
     let mut named: BTreeSet<(usize, &str)> = BTreeSet::new();
     for token in READ_ITEMS {
@@ -890,7 +914,7 @@ fn read_path_findings(name: &str, code: &str, text: &str) -> Vec<String> {
     }
     for (line, token) in named {
         findings.push(format!(
-            "{name}:{line}: names {token}, an item of am-engine's row_inputs module, whose reads carry a row's text; it stands in shipped code only in that module and in the engine's driver, its run module, inside fn inputs_of, where read_rows is only called (story 3.22, review triage rounds 1 and 2, R1 and T2: one read path, fenced and tainting; AD-10, AD-43)"
+            "{name}:{line}: names {token}, an item of am-engine's row_inputs module, whose reads carry a row's text; it stands in shipped code only in that module, in the engine's driver, its run module, inside fn inputs_of, and in its review_inputs module inside fn shown_inputs, where read_rows is only called (story 3.22, review triage rounds 1 and 2, R1 and T2: one read path, fenced and tainting; story 4.22; AD-10, AD-43)"
         ));
     }
     let Some((from, to)) = inputs else {
@@ -919,9 +943,49 @@ fn read_path_findings(name: &str, code: &str, text: &str) -> Vec<String> {
     }
     for (line, token) in exits {
         findings.push(format!(
-            "{name}:{line}: names {token} inside fn inputs_of, a way to take a part's text out of its UntrustedData; there a row's text stays fenced, so fn inputs_of names no content, into_content, write! or Debug placeholder (story 3.22, review triage round 2, T3; AD-10)"
+            "{name}:{line}: names {token} inside fn {home}, a way to take a part's text out of its UntrustedData; there a row's text stays fenced, so fn {home} names no content, into_content, write! or Debug placeholder (story 3.22, review triage round 2, T3; story 4.22; AD-10)"
         ));
     }
+    findings
+}
+
+/// Story 4.22 (AD-42 *Reviewer sees the producing step's inputs*, AD-29,
+/// AD-43): [`SHOWN_READER`] stands in shipped code only in [`SHOWN_SITE`]
+/// and its two callers ([`SHOWN_CALLERS`]: the AI review's assembly and
+/// `agentic gate`'s review display); [`HAND_OFF_INPUT`] only in the
+/// driver ([`ROW_DRIVER`]) and [`SHOWN_SITE`]. Neither is renamed. Each
+/// finding names its line and the token.
+fn shown_findings(name: &str, code: &str) -> Vec<String> {
+    let mut findings: Vec<String> = alias_lines(code, &[SHOWN_READER, HAND_OFF_INPUT])
+        .into_iter()
+    .map(|(line, token)| {
+        format!(
+            "{name}:{line}: makes an alias of {token} (`type` or `use … as`); a reader of what a step or a review is shown is named as itself, so check-deps sees every use of it (story 4.22; AD-10, AD-42)"
+        )
+    })
+    .collect();
+    let mut flag = |token: &str, allowed: &dyn Fn(usize) -> bool, why: &str| {
+        let lines: BTreeSet<usize> = token_offsets(code, token)
+            .into_iter()
+            .filter(|at| !allowed(*at))
+            .map(|at| line_at(code, at))
+            .collect();
+        for line in lines {
+            findings.push(format!(
+                "{name}:{line}: names {token}; {why} (story 4.22; AD-10, AD-42, AD-43)"
+            ));
+        }
+    };
+    flag(
+        SHOWN_READER,
+        &|_| name == SHOWN_SITE || SHOWN_CALLERS.contains(&name),
+        "what a review is shown is read by am-engine's review_inputs module alone, for the AI review's assembly (review.rs) and agentic gate's review display (gate.rs)",
+    );
+    flag(
+        HAND_OFF_INPUT,
+        &|_| name == ROW_DRIVER || name == SHOWN_SITE,
+        "the hand-off input assembly is named only in the engine's driver (run.rs) and its review_inputs module",
+    );
     findings
 }
 
@@ -1740,7 +1804,7 @@ pub fn run(metadata: Option<&Path>, root: &Path) -> Result<String, Failure> {
     let calls = call_site_findings(root);
     match check(&doc) {
         Ok(summary) if calls.is_empty() => Ok(format!(
-            "{summary}; only am-engine builds a TrustedInput, and Instruction::authored is called only at its listed sites (AD-10); only the two command handlers name the Inbox resolve and HumanActor outside am-domain and am-store (AD-15); only ToolGate calls the row-writer port and builds an engine result, only the engine's port implementation names the store's row command, only golden-local's test-row seeding names the store's import row command outside am-store, and its seeding function only there and in its re-export, and outside am-store only the engine's row_inputs module reads a row, through one row_snapshot call in read_rows, for the engine's driver's inputs_of alone (AD-10, AD-21, AD-43); SecretString::expose_secret is named only in AD-17's files, the redaction layer's helpers only in am-domain, its checks only in their sink and check files, its writer and terminal only where they are used, with no alias or re-export, and SecretString::derived only in am-net (AD-17)"
+            "{summary}; only am-engine builds a TrustedInput, and Instruction::authored is called only at its listed sites (AD-10); only the two command handlers name the Inbox resolve and HumanActor outside am-domain and am-store (AD-15); only ToolGate calls the row-writer port and builds an engine result, only the engine's port implementation names the store's row command, only golden-local's test-row seeding names the store's import row command outside am-store, and its seeding function only there and in its re-export, and outside am-store only the engine's row_inputs module reads a row, through one row_snapshot call in read_rows, for the engine's driver's inputs_of and the review's shown_inputs alone, and what a review is shown is read only by shown_inputs for the review assembly and agentic gate (AD-10, AD-21, AD-42, AD-43); SecretString::expose_secret is named only in AD-17's files, the redaction layer's helpers only in am-domain, its checks only in their sink and check files, its writer and terminal only where they are used, with no alias or re-export, and SecretString::derived only in am-net (AD-17)"
         )),
         Ok(_) => Err(Failure::Findings(calls)),
         Err(Failure::Findings(mut findings)) => {

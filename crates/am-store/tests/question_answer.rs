@@ -323,7 +323,8 @@ fn schema_is_version_18_and_left_reason_has_window() {
     // Story 3.13 adds 0024 (offered tools per attempt).
     // Story 2.7 adds 0025 (capability probes).
     // Story 2.9 adds 0026 (file probes).
-    assert_eq!(SCHEMA_VERSION, 26);
+    // Story 4.22 adds 0027 (what a review is shown).
+    assert_eq!(SCHEMA_VERSION, 27);
     assert_eq!(LeftReason::Window.as_str(), "window");
     assert_eq!(QuestionChoice::SplitInput.as_str(), "split_input");
     assert_eq!(QuestionChoice::UseFallback.as_str(), "use_fallback");

@@ -15,7 +15,8 @@
 //!
 //! ```text
 //! RunPlan.reviews: Vec<ReviewPlan>
-//! ReviewPlan { from_step, seat, person, max_returns, timeout: Option<Duration>, reviewer: Option<StepPlan> }
+//! ReviewPlan { from_step, seat, team, person, max_returns, timeout: Option<Duration>,
+//!              reviewer: Option<StepPlan>, reach: Reach }     // team, reach: story 4.22
 //! NewHandOff.review: Option<NewReview>
 //! NewReview { seat, team, person, max_returns, timeout_ms: Option<i64> }
 //! DeliveryRow.review: Option<String>
@@ -35,6 +36,7 @@ use am_domain::{
     BoxFuture, CancelSignal, ChatOutcome, ChatRequest, EventSink, Instruction, LlmProvider,
     ModelCapabilities, ProviderError,
 };
+use am_engine::review_inputs::Reach;
 use am_engine::run::{HandOffPlan, ReviewPlan, RunPlan, StepPlan};
 use am_store::{DeliveryRow, HandOffPayload, NewReview, Reader, VerdictRow};
 use am_testkit::{FakeLlm, ScriptedTurn};
@@ -108,7 +110,20 @@ pub fn reviewer_step(from: &str, provider: Arc<dyn LlmProvider>) -> StepPlan {
     }
 }
 
-/// An AI review of `from` by [`CHECKER`] on `provider`.
+/// Story 4.22 (AD-42 "Reviewer's reach"): what the seat `seat` of team
+/// `team` may read, as am-app builds it from the run's pinned snapshot:
+/// the tables named.
+pub fn reach(seat: &str, team: &str, tables: &[&str]) -> Reach {
+    Reach {
+        seat: seat.into(),
+        team: team.into(),
+        tables: tables.iter().map(|t| t.to_string()).collect(),
+    }
+}
+
+/// An AI review of `from` by [`CHECKER`] on `provider`. Its reach is
+/// what team [`OTHER_TEAM`] owns: the table [`OTHER_TABLE`] (no grant to
+/// [`TABLE`]).
 pub fn ai_review(
     from: &str,
     provider: Arc<dyn LlmProvider>,
@@ -118,22 +133,27 @@ pub fn ai_review(
     ReviewPlan {
         from_step: from.into(),
         seat: CHECKER.into(),
+        team: OTHER_TEAM.into(),
         person: false,
         max_returns,
         timeout,
         reviewer: Some(reviewer_step(from, provider)),
+        reach: reach(CHECKER, OTHER_TEAM, &[OTHER_TABLE]),
     }
 }
 
-/// A person's review of `from` (seat [`PERSON`], team [`TEAM`]).
+/// A person's review of `from` (seat [`PERSON`], team [`TEAM`]). Its
+/// reach is what team [`TEAM`] owns: the table [`TABLE`].
 pub fn person_review(from: &str, max_returns: u32, timeout: Option<Duration>) -> ReviewPlan {
     ReviewPlan {
         from_step: from.into(),
         seat: PERSON.into(),
+        team: TEAM.into(),
         person: true,
         max_returns,
         timeout,
         reviewer: None,
+        reach: reach(PERSON, TEAM, &[TABLE]),
     }
 }
 
@@ -141,11 +161,7 @@ pub fn person_review(from: &str, max_returns: u32, timeout: Option<Duration>) ->
 pub fn declared(review: &ReviewPlan) -> NewReview {
     NewReview {
         seat: review.seat.clone(),
-        team: if review.person {
-            TEAM.into()
-        } else {
-            OTHER_TEAM.into()
-        },
+        team: review.team.clone(),
         person: review.person,
         max_returns: review.max_returns,
         timeout_ms: review.timeout.map(|t| t.as_millis() as i64),

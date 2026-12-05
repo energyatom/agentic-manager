@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::entities::{Company, PayloadDecl, ReviewDecl, Seat, Step, Workflow};
+use crate::entities::{Company, PayloadDecl, ReviewDecl, Seat, Step, Table, Workflow};
 use crate::finding::Report;
 use crate::refs::HandOffLine;
 
@@ -19,6 +19,7 @@ pub(crate) fn check(
     lines: &[HandOffLine],
     company: Option<&Company>,
     seats: &BTreeMap<String, Seat>,
+    tables: &BTreeMap<String, Table>,
     workflows: &BTreeMap<String, Workflow>,
     reports: &mut BTreeMap<String, Report>,
 ) {
@@ -52,6 +53,7 @@ pub(crate) fn check(
         let entry = format!("{}/{}", w.team, w.id);
         if let Some(r) = &h.review {
             review(rep, at, r, step, w, seats, &teams);
+            reach(rep, at, r, step, seats, tables);
             // Story 3.16b (AD-42 "Approve makes current what was seen").
             if let (PayloadDecl::Output, Some(doc)) = (&h.payload, &step.document) {
                 rep.error(
@@ -256,6 +258,43 @@ fn review(
             ),
         );
     }
+}
+
+/// Story 4.22 (AD-42 "Reviewer's reach", owner 2026-12-05): a reviewer
+/// is shown the rows its producer read from its declared table only when
+/// the reviewer's team owns the table or the table's `grants:` lists it;
+/// otherwise the gate fails at run time, so validate warns at the review's
+/// `seat:` line.
+fn reach(
+    rep: &mut Report,
+    at: &HandOffLine,
+    r: &ReviewDecl,
+    step: &Step,
+    seats: &BTreeMap<String, Seat>,
+    tables: &BTreeMap<String, Table>,
+) {
+    let (Some(reviewer), Some(table)) = (
+        seats.get(&r.seat),
+        step.table.as_ref().and_then(|t| tables.get(t)),
+    ) else {
+        return;
+    };
+    let team = &reviewer.team;
+    if *team == table.team || table.grants.contains(team) {
+        return;
+    }
+    let seat_line = at.review_seat_line.unwrap_or(r.line as u32);
+    rep.warning(
+        seat_line,
+        format!(
+            "the review of the hand-off of step '{}' is by seat '{}' of team '{team}', which holds no grant to the step's table '{}' (of team '{}'), so the gate fails when the step has read rows of it: a reviewer is shown only what it may read",
+            step.id, r.seat, table.id, table.team
+        ),
+        format!(
+            "add `- {team}` under `grants:` in tables/{}.yaml, or name a reviewer of team '{}'",
+            table.id, table.team
+        ),
+    );
 }
 
 /// The sending workflow and the step's index, by the file and step id.

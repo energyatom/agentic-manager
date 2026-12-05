@@ -936,6 +936,7 @@ impl Loader {
             &self.refs.hand_off_lines,
             self.company.as_ref(),
             &self.seats,
+            &self.tables,
             &self.workflows,
             &mut self.reports,
         );

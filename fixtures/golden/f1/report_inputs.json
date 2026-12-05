@@ -1,0 +1,7 @@
+{
+  "about": "Story 4.22 (DR-291): the ids the report step of the golden flow receives. Its instruction may name only these and the document it writes itself. Read by crates/am-e2e/tests/golden/f1_report_inputs.rs.",
+  "workflow": "f1",
+  "step": "report",
+  "receives": ["document:d1-opinion"],
+  "last_verdict": "approve"
+}

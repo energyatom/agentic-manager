@@ -1164,6 +1164,12 @@ fn the_binary_dispatches_golden_local_and_refuses_a_pipe() {
 // first step then reads them through its declared table. Never into the
 // template, the repository or another command's project. Matrix rows 10,
 // 11 and 12 (the `run` part). Written before `--seed-rows` exists.
+//
+// Story 4.22 (AD-36 *Test marking in metadata*, amended 2026-12-05;
+// DR-291): the rows no longer carry the marking in their content (it
+// misled a model reading them); it lives only in the Import actor's
+// source. The fixture-label checks below are rewritten to assert the
+// marking is absent from every field, in the file and in the scratch data.
 
 /// The source every seeded row's after-image names (plan, Boundaries).
 const SEED_SOURCE: &str = "golden-local test rows";
@@ -1327,52 +1333,102 @@ impl LlmProvider for Producer {
     }
 }
 
-/// The fixture: three rows of the sample's table, each clearly labelled a
-/// test row in its key (`item_id`) and its `text`, at the status the first
-/// step moves on (`processed`), with fixed UUIDv7 ids and only the table's
-/// columns.
+/// The three fixed UUIDv7 row ids the fixture keeps (story 4.21's ids).
+const SEED_IDS: [&str; 3] = [
+    "0193a6f0-1c00-7000-8000-000000000001",
+    "0193a6f0-1c00-7000-8000-000000000002",
+    "0193a6f0-1c00-7000-8000-000000000003",
+];
+
+/// Story 4.22 (AD-36 *Test marking in metadata*, amended 2026-12-05;
+/// matrix row 11; DR-291): the marking that a row is a test row lives only
+/// in its after-image's actor, never in its content. Every string of
+/// `value` (keys and values, at any depth), lower-cased, holding a marking
+/// word.
+fn marking_in(value: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut check = |text: &str| {
+        let lower = text.to_lowercase();
+        for word in ["golden-local", "test row", "test", "seed"] {
+            if lower.contains(word) {
+                out.push(format!("`{word}` in {text:?}"));
+            }
+        }
+    };
+    let mut stack = vec![value];
+    while let Some(v) = stack.pop() {
+        match v {
+            serde_json::Value::String(t) => check(t),
+            serde_json::Value::Array(a) => stack.extend(a.iter()),
+            serde_json::Value::Object(o) => {
+                for (k, v) in o {
+                    check(k);
+                    stack.push(v);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The text of the fixture's first row (data that must never reach an
+/// error's words, an audit entry or a trusted part).
+fn first_row_text() -> String {
+    seed().rows[0].1["text"]
+        .as_str()
+        .expect("a text")
+        .to_string()
+}
+
+/// Matrix row 11 (story 4.22, rewritten from 4.21's labelled-rows test):
+/// three rows of the sample's table with the same fixed UUIDv7 ids, at the
+/// status the first step moves on (`processed`), with a `received` time
+/// and only the table's columns; their key (`item_id`) and `text` read as
+/// ordinary sample work. No key or value of any row holds `golden-local`,
+/// `test` or `seed`: the marking lives only in the Import actor's source.
 #[test]
-fn the_seed_fixture_holds_three_labelled_test_rows_of_the_sample_table() {
+fn the_seed_fixture_holds_three_plain_sample_rows_of_the_sample_table() {
     let seed = seed();
     let sample = sample_json();
     assert_eq!(seed.table, sample_table());
-    assert_eq!(seed.rows.len(), 3);
+    assert_eq!(
+        seed.rows
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        SEED_IDS,
+        "the same three row ids"
+    );
     let columns: BTreeSet<String> = sample["table"]["columns"]
         .as_array()
         .unwrap()
         .iter()
         .map(|c| c.as_str().unwrap().to_string())
         .collect();
-    let ids: BTreeSet<&String> = seed.rows.iter().map(|(id, _)| id).collect();
-    assert_eq!(ids.len(), 3, "distinct row ids");
+    let key = sample["table"]["key"].as_str().unwrap();
     for (id, data) in &seed.rows {
-        assert_eq!(id.len(), 36, "{id}");
         assert_eq!(id.as_bytes()[14], b'7', "a UUIDv7: {id}");
         let object = data.as_object().expect("data is an object");
-        for key in object.keys() {
-            assert!(columns.contains(key), "`{key}` is a column of the table");
+        for k in object.keys() {
+            assert!(columns.contains(k), "`{k}` is a column of the table");
         }
-        let key = sample["table"]["key"].as_str().unwrap();
-        assert!(
-            data[key]
-                .as_str()
-                .unwrap()
-                .contains("golden-local test row"),
-            "{data}"
-        );
-        assert!(
-            data["text"]
-                .as_str()
-                .unwrap()
-                .starts_with("golden-local test row"),
-            "{data}"
-        );
+        assert!(!data[key].as_str().unwrap().trim().is_empty(), "{data}");
+        assert!(!data["text"].as_str().unwrap().trim().is_empty(), "{data}");
         assert_eq!(data["status"], "processed");
         data["received"]
             .as_str()
             .unwrap()
             .parse::<jiff::Timestamp>()
             .expect("RFC 3339");
+        let marks = marking_in(data);
+        assert!(marks.is_empty(), "row {id} carries the marking: {marks:?}");
+    }
+    let file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(seed_fixture()).unwrap()).unwrap();
+    for row in file["rows"].as_array().unwrap() {
+        let marks = marking_in(row);
+        assert!(marks.is_empty(), "no field of the file's rows: {marks:?}");
     }
 }
 
@@ -1388,6 +1444,7 @@ fn the_seed_fixture_holds_three_labelled_test_rows_of_the_sample_table() {
 async fn seed_rows_writes_the_files_rows_into_the_scratch_copy_only() {
     let env = env();
     let before = hashes(&sample());
+    let status_before = templates_status();
     let seed = seed();
     let producer = Producer::new(&seed);
     let term = env.owner_at_the_gate();
@@ -1456,6 +1513,10 @@ async fn seed_rows_writes_the_files_rows_into_the_scratch_copy_only() {
         );
         let stored: serde_json::Value = serde_json::from_str(&first.data).unwrap();
         assert_eq!(&stored, data, "the file's data");
+        // Story 4.22 (matrix row 11): the scratch copy's data carries no
+        // marking; only the actor names the test rows.
+        let marks = marking_in(&stored);
+        assert!(marks.is_empty(), "row {id}'s scratch data: {marks:?}");
         if n == 0 {
             assert_eq!(images.len(), 2, "the first step updated the seeded row");
             let now: serde_json::Value = serde_json::from_str(&images[1].data).unwrap();
@@ -1478,7 +1539,8 @@ async fn seed_rows_writes_the_files_rows_into_the_scratch_copy_only() {
         .iter()
         .flat_map(|m| m.parts.iter())
         .collect();
-    for (id, _) in &seed.rows {
+    for (id, data) in &seed.rows {
+        let row_text = data["text"].as_str().unwrap();
         let label = format!("row:{}/{id}@1", seed.table);
         let fenced: Vec<String> = parts
             .iter()
@@ -1491,20 +1553,17 @@ async fn seed_rows_writes_the_files_rows_into_the_scratch_copy_only() {
             })
             .collect();
         assert_eq!(fenced.len(), 1, "one fence `{label}`: {parts:#?}");
-        assert!(fenced[0].contains("golden-local test row"), "{}", fenced[0]);
-    }
-    for p in &parts {
-        if let Part::Trusted(t) = p {
-            assert!(!t.text().contains("golden-local test row"), "never trusted");
+        assert!(fenced[0].contains(row_text), "{}", fenced[0]);
+        for p in &parts {
+            if let Part::Trusted(t) = p {
+                assert!(!t.text().contains(row_text), "never trusted");
+            }
         }
+        assert!(
+            request.system.iter().all(|i| !i.text().contains(row_text)),
+            "never system"
+        );
     }
-    assert!(
-        request
-            .system
-            .iter()
-            .all(|i| !i.text().contains("golden-local test row")),
-        "never system"
-    );
 
     let producer_step = sample_json()["report_flow"]["producer"]
         .as_str()
@@ -1535,17 +1594,24 @@ async fn seed_rows_writes_the_files_rows_into_the_scratch_copy_only() {
     assert_ne!(statuses[1], "succeeded", "{statuses:?}");
 
     assert_eq!(hashes(&sample()), before, "the sample is unchanged");
+    // Story 4.22: the run leaves `git status --short templates/` as it
+    // found it (a story's own uncommitted sample edit is not the run's).
+    assert_eq!(
+        templates_status(),
+        status_before,
+        "the run changed templates/"
+    );
+}
+
+/// `git status --short templates/`, as printed.
+fn templates_status() -> String {
     let git = std::process::Command::new("git")
         .args(["status", "--short", "templates/"])
         .current_dir(am_testkit::repo_root())
         .output()
         .expect("git runs");
     assert!(git.status.success());
-    assert!(
-        git.stdout.is_empty(),
-        "{}",
-        String::from_utf8_lossy(&git.stdout)
-    );
+    String::from_utf8_lossy(&git.stdout).into_owned()
 }
 
 /// Matrix row 11: a missing seed file, one that is not JSON, one with no
@@ -1578,7 +1644,7 @@ async fn a_missing_or_bad_seed_file_is_refused_and_no_row_is_written() {
             "a row id that is not a UUID",
             "seed.json",
             Some(
-                serde_json::json!({ "table": table, "rows": [good, { "row_id": "not-a-uuid", "data": { "item_id": "golden-local test row 9", "status": "processed" } }] })
+                serde_json::json!({ "table": table, "rows": [good, { "row_id": "not-a-uuid", "data": { "item_id": "item-1009", "text": "A customer asks about order item-1009.", "status": "processed" } }] })
                     .to_string(),
             ),
             "not-a-uuid",
@@ -1587,7 +1653,7 @@ async fn a_missing_or_bad_seed_file_is_refused_and_no_row_is_written() {
             "data that is not an object",
             "seed.json",
             Some(
-                serde_json::json!({ "table": table, "rows": [good, { "row_id": "0193a6f0-1c00-7000-8000-000000000009", "data": ["golden-local test row 9"] }] })
+                serde_json::json!({ "table": table, "rows": [good, { "row_id": "0193a6f0-1c00-7000-8000-000000000009", "data": ["item-1009"] }] })
                     .to_string(),
             ),
             "0193a6f0-1c00-7000-8000-000000000009",
@@ -1625,11 +1691,13 @@ async fn a_missing_or_bad_seed_file_is_refused_and_no_row_is_written() {
 
         assert_ne!(ran.code, 0, "{what}: {}", ran.all());
         assert!(ran.err.contains(names), "{what}: names `{names}`: {}", ran.all());
-        assert!(
-            !ran.all().contains("golden-local test row"),
-            "{what}: no row data in the words: {}",
-            ran.all()
-        );
+        for data in [first_row_text(), "item-1009".to_string()] {
+            assert!(
+                !ran.all().contains(&data),
+                "{what}: no row data in the words: {}",
+                ran.all()
+            );
+        }
         assert_eq!(model.calls(), 0, "{what}: no model call");
         assert_eq!(env.scratch_rows(&table), 0, "{what}: no row written");
         assert_eq!(env.scratch_rows(missing_table), 0, "{what}");
@@ -1678,7 +1746,7 @@ fn seeding_is_refused_inside_the_repo_or_the_template() {
         let words =
             seed_test_rows(&places, &identity, &at, &sample(), &seed_fixture()).expect_err(what);
         assert!(!words.is_empty(), "{what}");
-        assert!(!words.contains("golden-local test row"), "{what}: {words}");
+        assert!(!words.contains(&first_row_text()), "{what}: {words}");
     }
     assert!(!in_template.exists());
     assert!(!in_repo.exists());
@@ -1721,7 +1789,7 @@ fn seeding_is_refused_inside_another_checkout_of_the_template() {
     let words = seed_test_rows(&env.places, &identity, &root, &template, &seed_fixture())
         .expect_err("a root inside the template's checkout is refused");
     assert!(words.contains("the repository"), "{words}");
-    assert!(!words.contains("golden-local test row"), "{words}");
+    assert!(!words.contains(&first_row_text()), "{words}");
     assert!(
         !env.places.base.project(&id).state_db().exists(),
         "nothing was opened"

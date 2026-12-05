@@ -99,10 +99,18 @@ fn reviewed(mut base: RunPlan, from: &str, checker: Arc<dyn LlmProvider>, max: u
     base.reviews = vec![ReviewPlan {
         from_step: from.into(),
         seat: CHECKER.into(),
+        // Story 4.22 (AD-42 "Reviewer's reach"): the reviewer's team and
+        // what it may read (team `side` owns the table `others`).
+        team: OTHER_TEAM.into(),
         person: false,
         max_returns: max,
         timeout: None,
         reviewer: Some(reviewer_plan(from, checker)),
+        reach: am_engine::review_inputs::Reach {
+            seat: CHECKER.into(),
+            team: OTHER_TEAM.into(),
+            tables: [OTHER_TABLE.to_string()].into_iter().collect(),
+        },
     }];
     base
 }

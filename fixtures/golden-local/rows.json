@@ -4,27 +4,27 @@
     {
       "row_id": "0193a6f0-1c00-7000-8000-000000000001",
       "data": {
-        "item_id": "golden-local test row 1",
+        "item_id": "item-1001",
         "received": "2026-12-01T09:00:00Z",
-        "text": "golden-local test row 1: a customer asks when the delayed delivery will arrive.",
+        "text": "A customer asks when the delayed delivery will arrive.",
         "status": "processed"
       }
     },
     {
       "row_id": "0193a6f0-1c00-7000-8000-000000000002",
       "data": {
-        "item_id": "golden-local test row 2",
+        "item_id": "item-1002",
         "received": "2026-12-01T09:05:00Z",
-        "text": "golden-local test row 2: an invoice total does not match the order.",
+        "text": "An invoice total does not match the order.",
         "status": "processed"
       }
     },
     {
       "row_id": "0193a6f0-1c00-7000-8000-000000000003",
       "data": {
-        "item_id": "golden-local test row 3",
+        "item_id": "item-1003",
         "received": "2026-12-01T09:10:00Z",
-        "text": "golden-local test row 3: a supplier asks to move next week's meeting.",
+        "text": "A supplier asks to move next week's meeting.",
         "status": "processed"
       }
     }

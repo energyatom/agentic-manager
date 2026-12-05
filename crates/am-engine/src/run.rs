@@ -404,6 +404,12 @@ pub struct ReviewPlan {
     pub max_returns: u32,
     pub timeout: Option<Duration>,
     pub reviewer: Option<StepPlan>,
+    /// Story 4.22 (AD-42 "Reviewer's reach"): the reviewer seat's team.
+    pub team: String,
+    /// Story 4.22: what the reviewer seat may read (its team's tables and
+    /// the tables granted to its team), from the run's pinned snapshot;
+    /// the producer's rows are shown only within it.
+    pub reach: crate::review_inputs::Reach,
 }
 
 /// Story 3.15 (AD-41): the receiving side of a plan: its workflow's team
@@ -1100,6 +1106,98 @@ pub async fn start_queued(
     run.drive_to_outcome(Progress::default()).await.map(Some)
 }
 
+/// Story 3.15 (AD-10, AD-27, AD-41, AD-43; owner Q1, Q2): the delivery
+/// `d` read as one `handoff` input labelled with its own label: an
+/// `output` payload is a `TrustedInput` only from an untainted producer
+/// (its committed taint, as the delivery holds it), a document version is
+/// fenced text, and rows are a `handoff` edge and one fenced `row` part
+/// each, read as the delivery pinned them. `Ok(true)` when it cannot be
+/// read: `inputs.refused` says why. Story 3.16: also the AI reviewer's one
+/// read of a held delivery ([`Run::review_payload`]); story 4.22: and of a
+/// producer's received hand-off a review is shown
+/// (`review_inputs::shown_inputs`). The one `delivered_document_text`
+/// caller (`cargo xtask check-deps`).
+pub(crate) fn hand_off_input(
+    reader: &Reader,
+    d: &am_store::DeliveryRow,
+    inputs: &mut Inputs,
+) -> Result<bool, StoreError> {
+    let edge = |taint: Taint| StepInput {
+        kind: "handoff".into(),
+        from_step_run: None,
+        from_item: None,
+        from_row: None,
+        label: d.label.clone(),
+        taint,
+    };
+    match d.payload_kind.as_str() {
+        "output" => {
+            let producer = d.payload_step_run.clone().unwrap_or_default();
+            let text = reader
+                .steps(&d.from_run)?
+                .into_iter()
+                .find(|r| r.id == producer)
+                .and_then(|r| r.output)
+                .unwrap_or_default();
+            let part = TrustedInput::from_step_output(d.label.clone(), text, d.taint);
+            inputs.add(edge(d.taint), part);
+        }
+        "document" => {
+            // AD-29 as amended (owner, 2026-12-02): only this hand-off
+            // input assembly reads a delivered version's text; it goes
+            // through unparsed into the fenced slot, tainting the
+            // reader, within the 1 MiB a version holds.
+            let version = d.payload_document_version.clone().unwrap_or_default();
+            let Some(text) = reader.delivered_document_text(&d.id)? else {
+                inputs.refused = Some(format!(
+                    "it reads the document version {version} a hand-off carried, and the journal holds no text for it"
+                ));
+                return Ok(true);
+            };
+            let text = match delivered_text_within_limit(text, &version) {
+                Ok(text) => text,
+                Err(words) => {
+                    inputs.refused = Some(words);
+                    return Ok(true);
+                }
+            };
+            inputs.add(
+                edge(Taint::Tainted),
+                Part::from(UntrustedData::text(d.label.clone(), text)),
+            );
+        }
+        _ => {
+            let table = d.payload_table.clone().unwrap_or_default();
+            let rows = reader.delivered_rows(&d.id)?;
+            // The edge's own part names the rows that follow, by their
+            // ids only; each row's text is its own `row` part (AD-43:
+            // never stored twice).
+            let reads = match row_inputs::read_delivered(reader, &table, &rows)? {
+                Ok(reads) => reads,
+                Err(why) => {
+                    inputs.refused = Some(why);
+                    return Ok(true);
+                }
+            };
+            let named: Vec<&str> = reads.iter().map(|r| r.input.label.as_str()).collect();
+            inputs.add(
+                edge(Taint::Tainted),
+                Part::from(UntrustedData::text(
+                    d.label.clone(),
+                    format!(
+                        "The rows of table {table} this hand-off carries, as they were when it was sent: {}",
+                        named.join(", ")
+                    ),
+                )),
+            );
+            for read in reads {
+                inputs.add(read.input, Part::from(read.part));
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Story 3.15 (owner answer A, 2026-12-02: "the 1 MiB limit applies"): a
 /// delivered version's text as it is, or words when it is over the bytes a
 /// version may hold; never cut.
@@ -1724,7 +1822,7 @@ pub(crate) struct Inputs {
 }
 
 impl Inputs {
-    fn empty() -> Inputs {
+    pub(crate) fn empty() -> Inputs {
         Inputs {
             rows: Vec::new(),
             trusted: Vec::new(),
@@ -2487,7 +2585,7 @@ impl Run<'_> {
     pub(crate) fn review_payload(
         &self,
         d: &am_store::DeliveryRow,
-    ) -> Result<Result<(StepInput, Part), String>, StoreError> {
+    ) -> Result<Result<(StepInput, Part, usize), String>, StoreError> {
         let mut inputs = Inputs::empty();
         if self.hand_off_input(d, &mut inputs)? {
             return Ok(Err(inputs.refused.unwrap_or_default()));
@@ -2511,8 +2609,18 @@ impl Run<'_> {
             ))];
         }
         let part = inputs.trusted.into_iter().chain(inputs.fenced).next();
+        // Story 4.22: the payload's text bytes, counted toward the 1 MiB a
+        // review is shown.
+        let bytes = match &part {
+            Some(Part::Trusted(t)) => t.text().len(),
+            Some(Part::Untrusted(u)) => match u.content() {
+                am_domain::UntrustedContent::Text(t) => t.len(),
+                am_domain::UntrustedContent::File(_) => 0,
+            },
+            _ => 0,
+        };
         match (inputs.rows.into_iter().next(), part) {
-            (Some(row), Some(part)) => Ok(Ok((row, part))),
+            (Some(row), Some(part)) => Ok(Ok((row, part, bytes))),
             _ => Ok(Err(format!("the hand-off {} carries nothing", d.label))),
         }
     }
@@ -2530,81 +2638,7 @@ impl Run<'_> {
         d: &am_store::DeliveryRow,
         inputs: &mut Inputs,
     ) -> Result<bool, StoreError> {
-        let reader = self.read()?;
-        let edge = |taint: Taint| StepInput {
-            kind: "handoff".into(),
-            from_step_run: None,
-            from_item: None,
-            from_row: None,
-            label: d.label.clone(),
-            taint,
-        };
-        match d.payload_kind.as_str() {
-            "output" => {
-                let producer = d.payload_step_run.clone().unwrap_or_default();
-                let text = reader
-                    .steps(&d.from_run)?
-                    .into_iter()
-                    .find(|r| r.id == producer)
-                    .and_then(|r| r.output)
-                    .unwrap_or_default();
-                let part = TrustedInput::from_step_output(d.label.clone(), text, d.taint);
-                inputs.add(edge(d.taint), part);
-            }
-            "document" => {
-                // AD-29 as amended (owner, 2026-12-02): only this hand-off
-                // input assembly reads a delivered version's text; it goes
-                // through unparsed into the fenced slot, tainting the
-                // reader, within the 1 MiB a version holds.
-                let version = d.payload_document_version.clone().unwrap_or_default();
-                let Some(text) = reader.delivered_document_text(&d.id)? else {
-                    inputs.refused = Some(format!(
-                        "it reads the document version {version} a hand-off carried, and the journal holds no text for it"
-                    ));
-                    return Ok(true);
-                };
-                let text = match delivered_text_within_limit(text, &version) {
-                    Ok(text) => text,
-                    Err(words) => {
-                        inputs.refused = Some(words);
-                        return Ok(true);
-                    }
-                };
-                inputs.add(
-                    edge(Taint::Tainted),
-                    Part::from(UntrustedData::text(d.label.clone(), text)),
-                );
-            }
-            _ => {
-                let table = d.payload_table.clone().unwrap_or_default();
-                let rows = reader.delivered_rows(&d.id)?;
-                // The edge's own part names the rows that follow, by their
-                // ids only; each row's text is its own `row` part (AD-43:
-                // never stored twice).
-                let reads = match row_inputs::read_delivered(&reader, &table, &rows)? {
-                    Ok(reads) => reads,
-                    Err(why) => {
-                        inputs.refused = Some(why);
-                        return Ok(true);
-                    }
-                };
-                let named: Vec<&str> = reads.iter().map(|r| r.input.label.as_str()).collect();
-                inputs.add(
-                    edge(Taint::Tainted),
-                    Part::from(UntrustedData::text(
-                        d.label.clone(),
-                        format!(
-                            "The rows of table {table} this hand-off carries, as they were when it was sent: {}",
-                            named.join(", ")
-                        ),
-                    )),
-                );
-                for read in reads {
-                    inputs.add(read.input, Part::from(read.part));
-                }
-            }
-        }
-        Ok(false)
+        hand_off_input(&*self.read()?, d, inputs)
     }
 
     fn previous_output(
