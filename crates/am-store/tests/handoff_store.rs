@@ -326,6 +326,7 @@ impl Rig {
                 table: table.map(str::to_string),
                 document: document.map(str::to_string),
             },
+            started_at: am_store::now(),
         })
     }
 
@@ -826,7 +827,7 @@ fn schema_is_version_21() {
     // Story 2.7 adds 0025 (capability probes).
     // Story 2.9 adds 0026 (file probes).
     // Story 4.22 adds 0027 (what a review is shown).
-    assert_eq!(SCHEMA_VERSION, 27);
+    assert_eq!(SCHEMA_VERSION, 28);
 }
 
 // ------------------------------------------------------------ the delivery row (S2 to S7)

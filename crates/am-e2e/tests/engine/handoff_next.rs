@@ -57,9 +57,14 @@ async fn steps_run_in_order_each_as_attempt_one() {
         vec![(0, Some("a out")), (1, Some("b out")), (2, Some("c out"))]
     );
     // In order: each step started after the one before it finished.
+    // Story 4.23 (AD-27 *Today line*): `started_at` is the run's clock
+    // (FakeClock here), so the order is read on the writer's clock, as
+    // `finished_at` is (`Reader::start_write_of`).
+    let reader = p.store.reader().unwrap();
     for pair in j.steps.windows(2) {
+        let start = reader.start_write_of(&pair[1].id).unwrap().unwrap();
         assert!(
-            pair[0].finished_at.as_deref().unwrap() <= pair[1].started_at.as_deref().unwrap(),
+            pair[0].finished_at.as_deref().unwrap() <= start.as_str(),
             "{pair:#?}"
         );
     }

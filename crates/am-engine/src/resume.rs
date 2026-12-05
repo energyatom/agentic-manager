@@ -270,13 +270,16 @@ async fn resume_on(
             })
             .map(|q| (q.created_at.clone(), q.resolved_at.clone()))
             .collect();
-        let Some(started) = s.started_at.as_deref() else {
+        // Story 4.23: measured from the start's writer-clock time, the
+        // clock every other time here is written on (`started_at` is now
+        // the engine's instant, AD-27 *Today line*).
+        let Some(started) = reader.start_write_of(&s.id)? else {
             used.insert(s.id.clone(), Duration::ZERO);
             continue;
         };
         used.insert(
             s.id.clone(),
-            used_time(started, last.as_deref(), &writes, &asks, &waits),
+            used_time(&started, last.as_deref(), &writes, &asks, &waits),
         );
     }
     let calls = reader.calls_for_run(run_id)?;
@@ -418,9 +421,20 @@ async fn resume_on(
     })
 }
 
+/// Story 4.23: whether an attempt's journaled prompt (`call_seq` 0) holds
+/// a Today line, so its re-assembly on resume includes one.
+pub(crate) fn journaled_today(journaled: &[PromptPartRow]) -> bool {
+    journaled
+        .iter()
+        .any(|p| p.call_seq == 0 && p.slot == am_store::PromptSlot::Today)
+}
+
 /// Words saying why the prompt re-assembled at an attempt's start is not
 /// the one the journal holds for it (DR-159); `None` when it is.
-fn prompt_differs(assembled: &[NewPromptPart], journaled: &[PromptPartRow]) -> Option<String> {
+pub(crate) fn prompt_differs(
+    assembled: &[NewPromptPart],
+    journaled: &[PromptPartRow],
+) -> Option<String> {
     if assembled.len() != journaled.len() {
         return Some(format!(
             "its prompt, assembled again from the pinned config at its start, has {} parts, and the journal holds {}; the prompt it was sent cannot be rebuilt, so nothing was sent again",
@@ -799,22 +813,6 @@ impl Run<'_> {
         else {
             return fail("its start time is not journaled".into(), progress);
         };
-        // DR-159: the prompt re-assembled at the attempt's journaled start,
-        // checked part by part against what the journal says it was sent.
-        let assembled = prompt::with_missing(
-            prompt::assemble(
-                Slots {
-                    role: step.system.clone(),
-                    prompt: step.prompt.clone(),
-                    step: step.instruction.clone(),
-                    trusted: inputs.trusted,
-                    produced_untrusted: inputs.fenced,
-                    plan_inputs: step.inputs.clone(),
-                },
-                started,
-            ),
-            inputs.missing,
-        );
         let links = links_of(step)?;
         let (rebuilt, journaled) = {
             let reader = self.read()?;
@@ -830,6 +828,33 @@ impl Run<'_> {
             Ok(rebuilt) => rebuilt,
             Err(why) => return fail(why, progress),
         };
+        // Story 4.23 (AD-27 Today line): the attempt's line at its
+        // journaled start, only when its journaled prompt holds one (an
+        // attempt journaled before the slot re-assembles as it was sent).
+        let today = match journaled_today(&journaled)
+            .then(|| self.today_at(started))
+            .transpose()
+        {
+            Ok(today) => today,
+            Err(why) => return fail(why, progress),
+        };
+        // DR-159: the prompt re-assembled at the attempt's journaled start,
+        // checked part by part against what the journal says it was sent.
+        let assembled = prompt::with_missing(
+            prompt::assemble(
+                Slots {
+                    role: step.system.clone(),
+                    prompt: step.prompt.clone(),
+                    step: step.instruction.clone(),
+                    trusted: inputs.trusted,
+                    produced_untrusted: inputs.fenced,
+                    plan_inputs: step.inputs.clone(),
+                    today,
+                },
+                started,
+            ),
+            inputs.missing,
+        );
         if let Some(why) = prompt_differs(&assembled.parts, &journaled) {
             return fail(why, progress);
         }

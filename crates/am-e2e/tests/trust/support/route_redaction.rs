@@ -98,6 +98,7 @@ pub fn plant(rig: &Rig) -> Planted {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         },
     )
     .unwrap();

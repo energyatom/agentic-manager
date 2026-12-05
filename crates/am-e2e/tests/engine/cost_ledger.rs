@@ -1007,6 +1007,7 @@ fn written_run(db: &std::path::Path, rate: Rate, usage: Usage) -> String {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         },
     )
     .unwrap();

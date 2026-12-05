@@ -578,6 +578,7 @@ async fn an_inbox_event_carries_only_the_id_and_status() {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         },
     )
     .unwrap();
@@ -829,6 +830,7 @@ fn failed_run(rig: &Rig) -> String {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         },
     )
     .unwrap();
@@ -977,6 +979,7 @@ fn stuck(rig: &Rig, how: Stuck) -> String {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         },
     )
     .unwrap();

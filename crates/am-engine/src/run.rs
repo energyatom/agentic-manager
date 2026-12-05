@@ -152,6 +152,7 @@ use am_domain::documents::DocumentTool;
 use am_domain::local::{ContextWindows, KnownWindow, WindowRead, WindowSource, thousands};
 use am_domain::money::{CallPrice, Rate};
 use am_domain::rows::{DeclaredTable, RowInput, RowTool};
+use am_domain::today::today_line;
 use am_domain::{
     Actor, AuditEvent, AuditSink, ChatOutcome, ChatRequest, Clock, EventSink, InboxKind,
     Instruction, LlmProvider, Message, Part, ProviderError, QuestionChoice, Role, StepStatus,
@@ -1503,11 +1504,9 @@ pub async fn continue_run(
         if let Some(o) = question
             && !run_failed
         {
-            let started = reader
-                .steps(run_id)?
-                .into_iter()
-                .find(|s| s.id == o.step_run_id)
-                .and_then(|s| s.started_at);
+            // Story 4.23: the start on the writer's clock, as the
+            // Question's `created_at` is (`started_at` is the engine's).
+            let started = reader.start_write_of(&o.step_run_id)?;
             let used = crate::resume::between(started.as_deref(), Some(&o.created_at));
             resuming = Some(BTreeMap::from([(o.step_run_id.clone(), used)]));
         }
@@ -2699,6 +2698,29 @@ impl Run<'_> {
         }
     }
 
+    /// Story 4.23 (AD-27 Today line): an attempt's start, read once from
+    /// the run's clock and cut to milliseconds (the journal's precision),
+    /// so the instant the prompt is assembled at is exactly the one
+    /// `StartAttempt` journals as `started_at`.
+    pub(crate) fn attempt_start(&self) -> jiff::Timestamp {
+        let read = self.plan.clock.now();
+        jiff::Timestamp::from_millisecond(read.as_millisecond()).unwrap_or(read)
+    }
+
+    /// Story 4.23 (AD-27 Today line): the attempt's one date line, at its
+    /// start `at` in the company zone from the pinned snapshot, built by
+    /// am-domain's one constructor. A zone with no IANA name is an error in
+    /// words naming it, never a fallback.
+    pub(crate) fn today_at(&self, at: jiff::Timestamp) -> Result<Instruction, String> {
+        let zone = &self.plan.money.timezone;
+        today_line(at, zone).map_err(|e| {
+            format!(
+                "{e} (the run's zone is UTC{} at this attempt's start, with no name)",
+                zone.to_offset(at)
+            )
+        })
+    }
+
     /// Step `i`'s attempt `row` does not start: the run stops with one
     /// Failure item in the engine's words (`why`), never an input's text,
     /// and the attempt stays queued.
@@ -2775,6 +2797,13 @@ impl Run<'_> {
             // in AD-27's order, and the journal's record of each, read at the
             // attempt's start (the clock once per try). Story 3.14: a
             // fan-in's missing-branch lines follow the step instruction.
+            // Story 4.23 (AD-27 Today line): that one instant is also the
+            // Today line's and the attempt's journaled `started_at`.
+            let started_at = self.attempt_start();
+            let today = match self.today_at(started_at) {
+                Ok(line) => line,
+                Err(why) => return self.fail_before_start(step, row, &why, progress),
+            };
             let assembled = prompt::with_missing(
                 prompt::assemble(
                     Slots {
@@ -2784,8 +2813,9 @@ impl Run<'_> {
                         trusted,
                         produced_untrusted: fenced,
                         plan_inputs: step.inputs.clone(),
+                        today: Some(today),
                     },
-                    self.plan.clock.now(),
+                    started_at,
                 ),
                 missing,
             );
@@ -2808,6 +2838,7 @@ impl Run<'_> {
                         table: step.table.as_ref().map(|t| t.id.clone()),
                         document: step.document.clone(),
                     },
+                    started_at,
                 },
             );
             match started {
@@ -5794,6 +5825,7 @@ mod tests {
                     table: None,
                     document: Some(NOTE.into()),
                 },
+                started_at: am_store::now(),
             },
         )
         .unwrap();

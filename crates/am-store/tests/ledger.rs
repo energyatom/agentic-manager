@@ -188,6 +188,7 @@ impl Rig {
                 table: None,
                 document: document.map(str::to_string),
             },
+            started_at: am_store::now(),
         })
         .unwrap();
         Attempt {
@@ -1995,6 +1996,7 @@ fn a_seated_attempt_never_reserves_without_a_team() {
             table: None,
             document: None,
         },
+        started_at: am_store::now(),
     })
     .unwrap();
     let unseated = Attempt {

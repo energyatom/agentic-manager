@@ -80,6 +80,7 @@ fn tainted_first_step(dir: &std::path::Path, steps: &[&str]) -> (Store, String, 
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         },
     )
     .unwrap();
@@ -171,6 +172,7 @@ fn no_command_clears_a_step_or_item_taint() {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         },
     );
     assert!(again.is_err(), "a finished attempt does not start again");

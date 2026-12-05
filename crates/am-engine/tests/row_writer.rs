@@ -83,6 +83,7 @@ fn rig() -> Rig {
                 table: Some(TABLE.into()),
                 document: None,
             },
+            started_at: am_store::now(),
         },
     )
     .unwrap();

@@ -722,6 +722,8 @@ async fn the_ai_reviewers_journal_prompt_holds_only_its_instructions_and_the_pay
                     | PromptSlot::Skill
                     | PromptSlot::Guidance
                     | PromptSlot::Memory
+                    // Story 4.23 (AD-27 *Today line*): the engine's date line.
+                    | PromptSlot::Today
                     | PromptSlot::Step
                     | PromptSlot::Trusted
                     | PromptSlot::Untrusted

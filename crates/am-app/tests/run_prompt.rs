@@ -177,7 +177,10 @@ async fn plan_of_builds_the_seat_parts_from_the_prompt_parts_fixture() {
         .iter()
         .map(|i| i.text().to_string())
         .collect();
-    assert_eq!(system.len(), 6, "{system:#?}");
+    // Story 4.23 (AD-27 Today line): the engine's Today line is the last
+    // system part, at the run's clock in the company zone (UTC).
+    assert_eq!(system.len(), 7, "{system:#?}");
+    assert_eq!(system[6], "Today is 2026-11-25 (UTC, UTC+00:00).");
     assert_eq!(
         system[0].trim(),
         "Answer in one short line.",
@@ -230,6 +233,7 @@ async fn plan_of_builds_the_seat_parts_from_the_prompt_parts_fixture() {
             "skill:brief",
             "Reference files",
             "Saved links",
+            "Today",
             "Step instruction"
         ]
     );

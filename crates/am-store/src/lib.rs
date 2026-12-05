@@ -398,6 +398,13 @@ pub enum WriteCommand {
         taint: Taint,
         prompt: Vec<NewPromptPart>,
         writes: AttemptWrites,
+        /// Story 4.23 (AD-27 Today line): the attempt's start, read once
+        /// from the run's clock by the engine (milliseconds). The writer
+        /// stores it as the attempt's `started_at` (it stamps none of its
+        /// own) and accepts a `today` part only when its text is exactly
+        /// [`am_domain::today::today_line`] for this instant in the zone
+        /// the text names.
+        started_at: jiff::Timestamp,
     },
     /// Journal the call and reserve its spend, before the call is made (AD-8, AD-9).
     /// The step must be `running`. `taint` raises the attempt's taint in the
@@ -2011,7 +2018,7 @@ pub(crate) fn execute(
                     "refused: there is no step run {step_run_id}; nothing was written"
                 )));
             }
-            start_attempt(tx, step_run_id, &[], Taint::Clean, &[], None, &now)?;
+            start_attempt(tx, step_run_id, &[], Taint::Clean, &[], None, None, &now)?;
             built = Some(vec![(
                 "step.started".into(),
                 step_run_id.clone(),
@@ -2024,6 +2031,7 @@ pub(crate) fn execute(
             taint,
             prompt,
             writes,
+            started_at,
         } => {
             built = Some(vec![start_attempt(
                 tx,
@@ -2032,6 +2040,7 @@ pub(crate) fn execute(
                 *taint,
                 prompt,
                 Some(writes),
+                Some(*started_at),
                 &now,
             )?]);
         }
@@ -2315,6 +2324,7 @@ pub(crate) fn execute(
                     inputs,
                     *taint,
                     &[],
+                    None,
                     None,
                     &now,
                 )?);
@@ -3496,6 +3506,10 @@ fn no_step_waits(tx: &rusqlite::Transaction, run_id: &str) -> Result<(), StoreEr
 /// input already journaled for it (a loop-back target's `loop_back` input).
 /// Story 3.6: `writes`, when given, is journaled on the attempt (a gate's
 /// start and `StartStep` journal none); story 3.21: its document too.
+/// Story 4.23: `started_at`, when given (a `StartAttempt`'s, the engine's
+/// clock), is the attempt's `started_at` and the instant its Today part is
+/// checked against; otherwise the writer's `now` is.
+#[allow(clippy::too_many_arguments)]
 fn start_attempt(
     tx: &rusqlite::Transaction,
     step_run_id: &str,
@@ -3503,6 +3517,7 @@ fn start_attempt(
     taint: Taint,
     prompt: &[NewPromptPart],
     writes: Option<&AttemptWrites>,
+    started_at: Option<jiff::Timestamp>,
     now: &str,
 ) -> Result<Entry, StoreError> {
     if let Some(writes) = writes {
@@ -3545,7 +3560,9 @@ fn start_attempt(
     }
     // Story 3.5: the prompt's own checks, after the inputs it names are
     // journaled; an untrusted part raises the attempt's taint.
-    let taint = check_attempt_prompt(tx, step_run_id, prompt, taint)?;
+    let taint = check_attempt_prompt(tx, step_run_id, prompt, taint, started_at)?;
+    let started = started_at.map(ts);
+    let started = started.as_deref().unwrap_or(now);
     // The writes are journaled by the one update that takes the attempt
     // from `queued` to `running` (review R6: a trigger refuses any other);
     // a blank seat is none (review R7: the spike's workflow runs no seat).
@@ -3555,8 +3572,8 @@ fn start_attempt(
     let table = writes.and_then(|w| w.table.as_deref());
     let document = writes.and_then(|w| w.document.as_deref());
     tx.execute(
-        "UPDATE step_runs SET status = 'running', taint = MAX(taint, ?3), started_at = COALESCE(started_at, ?2), updated_at = ?2, seat = ?4, writes_table = ?5, writes_document = ?6 WHERE id = ?1",
-        params![step_run_id, now, flag(taint), seat, table, document],
+        "UPDATE step_runs SET status = 'running', taint = MAX(taint, ?3), started_at = COALESCE(started_at, ?7), updated_at = ?2, seat = ?4, writes_table = ?5, writes_document = ?6 WHERE id = ?1",
+        params![step_run_id, now, flag(taint), seat, table, document, started],
     )?;
     insert_parts(tx, step_run_id, 0, prompt, now)?;
     Ok((
@@ -3606,6 +3623,57 @@ fn check_writes(writes: &AttemptWrites) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Story 4.23 (AD-27 Today line): the rules for a `today` part, the
+/// `n`th of its attempt; the error is the reason, for the caller's
+/// refusal. Its label is exactly `Today`, it is a clean instruction held
+/// once, and its text is exactly the am-domain constructor's line for the
+/// attempt's start in the zone the text names (rebuilt and compared, so no
+/// other date or free text passes).
+fn check_today_part(
+    part: &NewPromptPart,
+    n: usize,
+    started_at: Option<jiff::Timestamp>,
+) -> Result<(), String> {
+    use am_domain::today::{TODAY_LABEL, today_line, zone_of_line};
+    if part.label != TODAY_LABEL {
+        return Err(format!(
+            "is in the today slot, whose one part is labelled exactly `{TODAY_LABEL}`"
+        ));
+    }
+    if n > 1 {
+        return Err("is a second today line, and an attempt is told today's date once".into());
+    }
+    if part.kind != PromptKind::Instruction || part.taint.is_tainted() {
+        return Err(
+            "is the today line, which is only a clean instruction the engine builds".into(),
+        );
+    }
+    let Some(at) = started_at else {
+        return Err(
+            "is a today line on a start with no instant of its own to check it against".into(),
+        );
+    };
+    let wrong = || {
+        Err(format!(
+            "is not the today line for the attempt's start ({}) in the zone it names",
+            ts(at)
+        ))
+    };
+    let Some(text) = part.text.as_deref() else {
+        return wrong();
+    };
+    let Some(name) = zone_of_line(text) else {
+        return wrong();
+    };
+    let Ok(zone) = jiff::tz::TimeZone::get(name) else {
+        return wrong();
+    };
+    match today_line(at, &zone) {
+        Ok(line) if line.text() == text => Ok(()),
+        _ => wrong(),
+    }
+}
+
 /// Story 3.14 (R4): the label prefix of a fan-in's missing-branch line
 /// (`missing:branch:<seat>`).
 const MISSING_PREFIX: &str = "missing:";
@@ -3618,11 +3686,13 @@ fn check_attempt_prompt(
     step_run_id: &str,
     prompt: &[NewPromptPart],
     taint: Taint,
+    started_at: Option<jiff::Timestamp>,
 ) -> Result<Taint, StoreError> {
     let mut attempt = taint;
     let mut last: Option<PromptSlot> = None;
     let mut seen: Vec<(PromptSlot, &str)> = Vec::new();
     let mut steps = 0;
+    let mut todays = 0;
     for part in prompt {
         let label = &part.label;
         let refuse = |why: &str| {
@@ -3632,6 +3702,20 @@ fn check_attempt_prompt(
         };
         if label.trim().is_empty() {
             return refuse("has no label, and every part is named (AD-27)");
+        }
+        // Story 4.23 (AD-27 Today line): the one date line, checked before
+        // the generic rules so every refusal names it.
+        if part.slot == PromptSlot::Today {
+            todays += 1;
+            if let Err(why) = check_today_part(part, todays, started_at) {
+                return refuse(&why);
+            }
+        } else if label == am_domain::today::TODAY_LABEL {
+            return refuse(&format!(
+                "is labelled `{}` in the `{}` slot, and only the today slot's one date line carries that label",
+                am_domain::today::TODAY_LABEL,
+                part.slot.as_str()
+            ));
         }
         if seen.contains(&(part.slot, label.as_str())) {
             return refuse(&format!(
@@ -3659,6 +3743,11 @@ fn check_attempt_prompt(
         }
         if let Some(prev) = last {
             if part.slot < prev {
+                if prev == PromptSlot::Today {
+                    return refuse(
+                        "is out of AD-27's order: it follows the today line, which is the last system part",
+                    );
+                }
                 return refuse("is out of AD-27's order");
             }
             if part.slot == prev && !part.slot.repeats() && !missing_line {
@@ -6020,6 +6109,7 @@ mod tests {
                     table: None,
                     document: Some("summary-note".into()),
                 },
+                started_at: crate::now(),
             },
         )
         .unwrap();

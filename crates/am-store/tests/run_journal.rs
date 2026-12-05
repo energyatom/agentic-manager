@@ -657,6 +657,7 @@ fn migration_0007_keeps_every_row_as_attempt_one_untainted() {
                     table: None,
                     document: None,
                 },
+                started_at: am_store::now(),
             },
         )
         .unwrap();
@@ -692,6 +693,7 @@ fn run_step(store: &Store, id: &str, call: &str, output: &str) {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         },
     )
     .unwrap();
@@ -771,6 +773,7 @@ fn a_loop_back_keeps_the_old_attempt_and_queues_new_ones() {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         },
     )
     .unwrap();
@@ -938,6 +941,7 @@ fn the_loop_back_input_is_journaled_by_the_loop_back() {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         },
     )
     .unwrap();

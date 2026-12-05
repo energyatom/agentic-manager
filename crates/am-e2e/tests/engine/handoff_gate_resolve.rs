@@ -655,6 +655,7 @@ async fn continue_refuses_a_step_left_running() {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         },
     )
     .unwrap();

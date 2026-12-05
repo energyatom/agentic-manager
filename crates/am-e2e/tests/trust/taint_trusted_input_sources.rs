@@ -215,6 +215,7 @@ fn spike_run_after_a(db: &Path, store: &Store, taint: Taint) -> String {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         },
     )
     .unwrap();

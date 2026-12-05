@@ -142,9 +142,19 @@ fn plan(steps: Vec<StepPlan>) -> RunPlan {
 /// The one request a step makes: its system instructions, its instruction
 /// as the only user part, its model and output limit, and no tools.
 fn request_of(step: &StepPlan) -> ChatRequest {
+    // Story 4.23 (AD-27 *Today line*): the engine's date line is the last
+    // system part, from the plan's FakeClock in its zone (UTC here).
+    let mut system = step.system.clone();
+    system.push(
+        am_domain::today::today_line(
+            "2026-11-24T10:00:00Z".parse().unwrap(),
+            &jiff::tz::TimeZone::get("UTC").unwrap(),
+        )
+        .unwrap(),
+    );
     ChatRequest {
         model: step.model.clone(),
-        system: step.system.clone(),
+        system,
         messages: vec![Message {
             role: Role::User,
             parts: vec![Part::Instruction(step.instruction.clone())],

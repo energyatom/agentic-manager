@@ -260,6 +260,7 @@ impl Rig {
                 table: None,
                 document: document.map(str::to_string),
             },
+            started_at: am_store::now(),
         })
         .unwrap();
     }
@@ -1007,6 +1008,7 @@ fn a_stopped_run_is_final() {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         })
         .is_err(),
         "it never starts"

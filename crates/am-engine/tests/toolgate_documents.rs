@@ -575,6 +575,7 @@ fn store_with_an_issued_call(dir: &tempfile::TempDir) -> (Store, String, String,
                 table: None,
                 document: Some(DOCUMENT.into()),
             },
+            started_at: am_store::now(),
         },
     )
     .unwrap();

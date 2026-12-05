@@ -958,10 +958,12 @@ pub(crate) fn commit(
     // Review round 1, item 7: a review that could not read its payload
     // never started (no call was made), and fails its gate from `queued`.
     // Story 4.22: or that a resume found out of the reviewer's reach or
-    // over the 1 MiB bound (codes `reach`, `size`).
+    // over the 1 MiB bound (codes `reach`, `size`). Story 4.23: or whose
+    // Today line could not be built (the company zone has no IANA name,
+    // code `today`).
     let unread = c.settle.is_none()
         && review.status == StepStatus::Queued
-        && matches!(c.outcome, ReviewOutcome::Failed { code } if matches!(code.as_str(), "payload" | "reach" | "size"));
+        && matches!(c.outcome, ReviewOutcome::Failed { code } if matches!(code.as_str(), "payload" | "reach" | "size" | "today"));
     if !unread {
         crate::require(&review, &[StepStatus::Running], "commits its verdict")?;
     }

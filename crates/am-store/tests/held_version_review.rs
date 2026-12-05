@@ -279,6 +279,7 @@ impl Rig {
                 table: None,
                 document: Some(DOC.into()),
             },
+            started_at: am_store::now(),
         })
         .unwrap_or_else(|e| panic!("start {key}: {e}"));
         let call = self.reserve(&id, TEAM_LEFT);
@@ -397,6 +398,7 @@ impl Rig {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         })
         .unwrap_or_else(|e| panic!("start the review attempt: {e}"));
         id
@@ -728,6 +730,7 @@ fn the_verdict_records_the_shown_version_and_that_version_is_made_current() {
             table: None,
             document: None,
         },
+        started_at: am_store::now(),
     })
     .unwrap();
     let call = r.reserve(&id, TEAM_LEFT);
@@ -860,6 +863,7 @@ impl Rig {
                 table: Some(TABLE.into()),
                 document: Some(DOC.into()),
             },
+            started_at: am_store::now(),
         })
         .unwrap_or_else(|e| panic!("start produce: {e}"));
         let tool_call = new_id();

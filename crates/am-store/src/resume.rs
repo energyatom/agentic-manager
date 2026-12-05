@@ -436,7 +436,9 @@ impl Reader {
     pub fn write_times_of(&self, step_run_id: &str) -> Result<Vec<String>, StoreError> {
         let mut st = self.conn.prepare(
             "SELECT t FROM (
-                 SELECT started_at AS t FROM step_runs WHERE id = ?1
+                 SELECT COALESCE(
+                     (SELECT MIN(created_at) FROM prompt_parts WHERE step_run_id = ?1 AND call_seq = 0),
+                     (SELECT started_at FROM step_runs WHERE id = ?1)) AS t
                  UNION ALL SELECT updated_at FROM step_runs WHERE id = ?1
                  UNION ALL SELECT created_at FROM model_calls WHERE step_run_id = ?1
                  UNION ALL SELECT settled_at FROM model_calls WHERE step_run_id = ?1
@@ -446,6 +448,25 @@ impl Reader {
         )?;
         let rows = st.query_map(params![step_run_id], |r| r.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Story 4.23 (AD-27 *Today line*, AD-8): when the attempt
+    /// `step_run_id` started on the writer's clock: its
+    /// prompt's journal time (its `call_seq` 0 parts are written by
+    /// the start's own transaction, at the writer's time), else its
+    /// `started_at` (an attempt journaled with no prompt). Since 4.23 `started_at`
+    /// is the engine's instant (the run's `Clock`), so the wall clock an
+    /// attempt has used is measured from this instead, on the one clock
+    /// every other journal time of the attempt is written on. The two are
+    /// the same clock in a shipped build. `None` for an unknown attempt.
+    pub fn start_write_of(&self, step_run_id: &str) -> Result<Option<String>, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(
+                 (SELECT MIN(created_at) FROM prompt_parts WHERE step_run_id = ?1 AND call_seq = 0),
+                 (SELECT started_at FROM step_runs WHERE id = ?1))",
+            params![step_run_id],
+            |r| r.get(0),
+        )?)
     }
 
     /// When the attempt `step_run_id` last wrote to the journal: the latest

@@ -478,6 +478,7 @@ fn tainted_waiting(env: &Env, root: &Path, output: &str) -> (String, String) {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         },
     )
     .unwrap();
@@ -630,6 +631,7 @@ fn failed_run(env: &Env, root: &Path) -> (String, String) {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         },
     )
     .unwrap();
@@ -1861,6 +1863,7 @@ fn stuck_run(env: &Env, root: &Path, how: Stuck) -> (String, String) {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         },
     )
     .unwrap();
@@ -2569,6 +2572,7 @@ async fn titles_and_bodies_are_shown_escaped() {
                 table: None,
                 document: None,
             },
+            started_at: am_store::now(),
         },
     )
     .unwrap();
