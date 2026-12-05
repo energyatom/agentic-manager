@@ -36,6 +36,15 @@ const MAX_DATA_BYTES: usize = 64 * 1024;
 /// The words of a `row_id` that names no row the table holds.
 const NO_SUCH_ROW: &str = "a row this table does not hold";
 
+/// Where a `row_id` comes from, and its form (story 4.21's fix, owner
+/// 2026-12-04): a row the step was shown carries the engine's `row_id:` and
+/// `version:` words outside its fence, and a result of this tool names the
+/// row it wrote. Fixed words: never a value the model wrote.
+const WHERE_IDS: &str = "a `row_id` comes from a row this step was shown (the `row_id:` beside it) or from an earlier result of this tool, and is the bare id, in the form xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx, never `<id>@<version>`";
+
+/// Where an `expected_version` comes from.
+const WHERE_VERSIONS: &str = "the row's newest version you have: from an earlier result of this tool that wrote the row, else from a row this step was shown (the `version:` beside it)";
+
 /// am-tools' `table_write`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TableWrite;
@@ -75,12 +84,12 @@ impl RowTool for TableWrite {
                 },
                 "row_id": {
                     "type": "string",
-                    "description": "Only for an update: the id of the row, as an earlier result of this tool gave it.",
+                    "description": format!("Only for an update: the id of the row; {WHERE_IDS}."),
                 },
                 "expected_version": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Only for an update: the row's version, as an earlier result of this tool gave it.",
+                    "description": format!("Only for an update: {WHERE_VERSIONS}, a whole number from 1."),
                 },
             },
             "required": ["table", "data"],
@@ -93,7 +102,7 @@ impl RowTool for TableWrite {
         ToolSpec {
             name: NAME.to_string(),
             description: format!(
-                "Writes one row of the table `{}`: an insert with `table` and `data`, or an update of a row with `table`, `row_id`, `expected_version` and the columns to change in `data`. Required columns on an insert: {required}. The result gives the row's id and its new version.",
+                "Writes one row of the table `{}`: an insert with `table` and `data`, or an update of a row with `table`, `row_id`, `expected_version` and the columns to change in `data`. To update a row, {WHERE_IDS}; `expected_version` is {WHERE_VERSIONS}. Required columns on an insert: {required}. The result gives the row's id and its new version.",
                 table.id
             ),
             input_schema_json: schema.to_string(),
@@ -176,7 +185,7 @@ impl RowTool for TableWrite {
             .and_then(|s| s.parse().ok())
             .ok_or_else(|| {
                 format!(
-                    "`row_id` is not the id of a row of the table `{}` (an earlier result of this tool gives it), so it names {NO_SUCH_ROW}",
+                    "`row_id` is not the id of a row of the table `{}`, so it names {NO_SUCH_ROW}; {WHERE_IDS}",
                     table.id
                 )
             })?;
@@ -185,7 +194,9 @@ impl RowTool for TableWrite {
             .and_then(Value::as_i64)
             .filter(|v| *v >= 1)
             .ok_or_else(|| {
-                "an update needs `expected_version`, the row's version as an earlier result of this tool gave it (a whole number from 1)".to_string()
+                format!(
+                    "an update needs `expected_version`, {WHERE_VERSIONS} (a whole number from 1)"
+                )
             })?;
         Ok(PreparedRow::Update {
             row_id,

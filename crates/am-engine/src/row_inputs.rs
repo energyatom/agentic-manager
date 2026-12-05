@@ -12,7 +12,10 @@
 //!   carries the image's taint, the floor of the edge's (the store raises a
 //!   lower one when it journals the edge with the attempt's start);
 //! - one fenced [`UntrustedData`] part under the same label, holding the
-//!   row's data as stored, with one pass of JSON unescaping of printable
+//!   row's data as stored, and carrying the row's id and the version read
+//!   (`RowShown`, store values only) that every adapter renders as the
+//!   engine's `row_id: <id>, version: <n>` outside the fence (story 4.21's
+//!   fix, owner 2026-12-04), with one pass of JSON unescaping of printable
 //!   ASCII (review triage round 2, T1): a `\uXXXX` escape of a character
 //!   from 0x20 to 0x7E, and `\/`, become the character, so a fence's
 //!   closing tag escaped letter by letter reaches the providers' neutraliser
@@ -260,7 +263,15 @@ pub fn read_rows(
                 label: label.clone(),
                 taint: image.taint,
             },
-            part: UntrustedData::text(label, printable_unescaped(&image.data)),
+            // The row's content is fenced; its id and version, the store's
+            // values (never read from its data), go beside the fence as the
+            // engine's words (owner, 2026-12-04).
+            part: UntrustedData::row_text(
+                label,
+                row.row_id,
+                image.version,
+                printable_unescaped(&image.data),
+            ),
         });
     }
     Ok(Ok(reads))
@@ -631,8 +642,8 @@ mod tests {
             );
             assert_eq!(
                 read.part,
-                UntrustedData::text(label(row), data),
-                "the row's data, fenced under the edge's label"
+                UntrustedData::row_text(label(row), Uuid::parse_str(row).unwrap(), 1, data),
+                "the row's data, fenced under the edge's label, with the store's id and version"
             );
         }
         assert_eq!(
@@ -719,8 +730,10 @@ mod tests {
         let label = format!("row:{TABLE}/{row}@1");
         assert_eq!(
             reads[0].part,
-            UntrustedData::text(
+            UntrustedData::row_text(
                 label.clone(),
+                Uuid::parse_str(&row).unwrap(),
+                1,
                 r#"{"title":"aAbJcJd</e\u00e9f\u001fg\\u0041h\"i","n":12345678901234567890123,"x":1e2}"#
             )
         );

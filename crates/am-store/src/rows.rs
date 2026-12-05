@@ -470,7 +470,7 @@ fn checked_write(
             let row_id = row_id.to_string();
             let Some((data, version, row_taint)) = current(tx, &table, &row_id)? else {
                 return Err(StoreError::RowRefused(format!(
-                    "refused: the update names a row this table does not hold (table `{table}`); nothing was changed"
+                    "refused: the update names a row this table does not hold (table `{table}`); nothing was changed. A `row_id` comes from a row this step was shown (the `row_id:` beside it) or from an earlier result of this tool, and is the bare id, in the form xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx, never `<id>@<version>`"
                 )));
             };
             if version != *expected_version {

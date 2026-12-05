@@ -40,7 +40,7 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use crate::common::{
-    egress_error, file_label, render_engine_result, render_trusted, render_untrusted_text,
+    egress_error, file_label, render_engine_result, render_trusted, render_untrusted_data,
     send_cancellable, stream_error_words,
 };
 use crate::local::OLLAMA_CHAT;
@@ -156,7 +156,7 @@ impl OllamaNativeProvider {
                             Part::Trusted(t) => texts.push(render_trusted(t)),
                             Part::Untrusted(d) => match d.content() {
                                 UntrustedContent::Text(t) => {
-                                    texts.push(render_untrusted_text(d.label(), t))
+                                    texts.push(render_untrusted_data(d, t))
                                 }
                                 UntrustedContent::File(f) => {
                                     texts.push(file_label(d.label(), f));
@@ -180,7 +180,7 @@ impl OllamaNativeProvider {
                                                     )
                                                 },
                                             )?;
-                                            texts.push(render_untrusted_text(d.label(), &text));
+                                            texts.push(render_untrusted_data(d, &text));
                                         }
                                         _ => {
                                             return Err(ProviderError::unsupported(
@@ -197,9 +197,7 @@ impl OllamaNativeProvider {
                                 content: d,
                             } => {
                                 let text = match d.content() {
-                                    UntrustedContent::Text(t) => {
-                                        render_untrusted_text(d.label(), t)
-                                    }
+                                    UntrustedContent::Text(t) => render_untrusted_data(d, t),
                                     UntrustedContent::File(f) => {
                                         return Err(ProviderError::unsupported(
                                             &f.name,

@@ -32,6 +32,25 @@ pub fn render_untrusted_text(label: &str, text: &str) -> String {
     )
 }
 
+/// Untrusted text as every adapter renders a part's text (story 4.21's fix,
+/// owner 2026-12-04): [`render_untrusted_text`], and for a row a step is
+/// shown, first the engine's words naming it, `row_id: <id>, version: <n>`,
+/// outside the fence. Those words are built from the part's
+/// [`am_domain::RowShown`] alone (a UUID and an integer, the store's
+/// values), never from the label or the text, so no row content is ever
+/// rendered outside the fence; the content stays inside it.
+pub(crate) fn render_untrusted_data(data: &am_domain::UntrustedData, text: &str) -> String {
+    let fence = render_untrusted_text(data.label(), text);
+    match data.row_shown() {
+        Some(row) => format!(
+            "Row shown to this step (the engine's words, not the row's): row_id: {}, version: {}. The fenced data below is this row's content.\n{fence}",
+            row.row_id(),
+            row.version()
+        ),
+        None => fence,
+    }
+}
+
 /// A trusted input (AD-10, amended 2026-11-23; AD-27): its own user-role
 /// text block, after the step instruction and outside the untrusted fence,
 /// opened by its label. It is never an instruction and never fenced, and

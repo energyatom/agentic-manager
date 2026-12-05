@@ -223,12 +223,65 @@ pub enum UntrustedContent {
     File(FilePart),
 }
 
+/// The engine's own words beside a row a step is shown (story 4.21's fix,
+/// owner 2026-12-04; AD-10): the row's id and the version that was read,
+/// which every adapter renders as `row_id: <id>, version: <n>` outside the
+/// untrusted fence, just before it, so a model can name the row in a
+/// `table_write` update. Only the row's content is fenced.
+///
+/// It holds a [`uuid::Uuid`] and an `i64` and nothing else: no text, label
+/// or row data can reach it, so nothing a row holds is ever rendered
+/// outside the fence. Its fields are private; it is built only with the
+/// part it describes, by [`UntrustedData::row_text`], and it never makes
+/// the part trusted: the part stays `UntrustedData` and taints its reader.
+///
+/// ```
+/// use am_domain::UntrustedData;
+/// let id = uuid::Uuid::now_v7();
+/// let part = UntrustedData::row_text("row:t/x@2", id, 2, "{\"a\":1}");
+/// let shown = part.row_shown().expect("a row part");
+/// assert_eq!((shown.row_id(), shown.version()), (id, 2));
+/// assert!(UntrustedData::text("row:t/x@2", "{}").row_shown().is_none());
+/// ```
+///
+/// Never from text (the id is a UUID, not a string a row could hold):
+///
+/// ```compile_fail
+/// let _p = am_domain::UntrustedData::row_text("row:t/x@1", "row_id: forged", 1, "{}");
+/// ```
+///
+/// and no struct literal:
+///
+/// ```compile_fail
+/// let _r = am_domain::RowShown { row_id: uuid::Uuid::nil(), version: 1 };
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowShown {
+    row_id: uuid::Uuid,
+    version: i64,
+}
+
+impl RowShown {
+    /// The row's id, as the store holds it.
+    pub fn row_id(&self) -> uuid::Uuid {
+        self.row_id
+    }
+
+    /// The version of the row that was read.
+    pub fn version(&self) -> i64 {
+        self.version
+    }
+}
+
 /// Untrusted content with its source label (e.g. `file:docs/report.pdf@<sha256>`,
 /// `mcp:server/tool`). It renders only inside a labelled fence in the user role.
+/// A row a step is shown also carries [`RowShown`], the engine's id and
+/// version for it, rendered outside the fence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UntrustedData {
     label: String,
     content: UntrustedContent,
+    row: Option<RowShown>,
 }
 
 impl UntrustedData {
@@ -236,13 +289,34 @@ impl UntrustedData {
         UntrustedData {
             label: label.into(),
             content: UntrustedContent::Text(text.into()),
+            row: None,
         }
     }
     pub fn file(label: impl Into<String>, file: FilePart) -> Self {
         UntrustedData {
             label: label.into(),
             content: UntrustedContent::File(file),
+            row: None,
         }
+    }
+    /// A row's content, fenced like any untrusted text, with the engine's
+    /// id and version for it ([`RowShown`]) from the store's values.
+    pub fn row_text(
+        label: impl Into<String>,
+        row_id: uuid::Uuid,
+        version: i64,
+        text: impl Into<String>,
+    ) -> Self {
+        UntrustedData {
+            label: label.into(),
+            content: UntrustedContent::Text(text.into()),
+            row: Some(RowShown { row_id, version }),
+        }
+    }
+    /// The engine's id and version of the row this part holds, if it is a
+    /// row a step is shown.
+    pub fn row_shown(&self) -> Option<RowShown> {
+        self.row
     }
     pub fn label(&self) -> &str {
         &self.label
