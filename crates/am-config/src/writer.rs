@@ -2125,6 +2125,28 @@ pub fn set_every_seat_model(
     account: &str,
     model: &str,
 ) -> Result<Vec<String>, String> {
+    set_models(root, None, account, model)
+}
+
+/// [`set_every_seat_model`] for the seats named in `seats` alone (owner,
+/// 2026-12-07: a reviewer's own model in a scratch copy), under the same
+/// rules. A name with no seat file, or a seat with no `model:`, is not among
+/// the ids returned.
+pub fn set_seat_models(
+    root: &Path,
+    seats: &[String],
+    account: &str,
+    model: &str,
+) -> Result<Vec<String>, String> {
+    set_models(root, Some(seats), account, model)
+}
+
+fn set_models(
+    root: &Path,
+    only: Option<&[String]>,
+    account: &str,
+    model: &str,
+) -> Result<Vec<String>, String> {
     if !root.join("company.yaml").is_file() {
         return Err(format!(
             "{} is not a project folder (it has no company.yaml)",
@@ -2145,6 +2167,12 @@ pub fn set_every_seat_model(
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "md"))
+        .filter(|p| {
+            only.is_none_or(|only| {
+                p.file_stem()
+                    .is_some_and(|s| only.iter().any(|id| s == id.as_str()))
+            })
+        })
         .collect();
     files.sort();
     let mut changes = Vec::new();
@@ -2177,6 +2205,8 @@ pub fn set_every_seat_model(
         }
         ids.push(id);
     }
+    // By id, not by file name: `a-2.md` sorts before `a.md`.
+    ids.sort();
     Ok(ids)
 }
 

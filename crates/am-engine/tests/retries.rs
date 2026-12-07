@@ -625,3 +625,59 @@ async fn a_stop_during_the_backoff_claims_no_retry() {
     );
     assert_settled_once(&p.db, &outcome.run_id);
 }
+
+// ------------------------------------------------------------------ local memory words
+
+/// Owner, 2026-12-07: a `local-ollama` call answered HTTP 500 may be a model
+/// too big for memory.
+const MEMORY: &str = "the model may not fit in this computer's memory; try a smaller model";
+
+/// A `local-ollama` 500 on every try: the Failure item, the step's reason
+/// and the left try's run-log line keep the status and say the model may not
+/// fit; the server's body is in none of them.
+#[tokio::test(start_paused = true)]
+async fn a_local_ollama_500_says_the_model_may_not_fit_in_memory() {
+    let p = project();
+    let zero = Scripted::new(
+        "local-ollama",
+        vec![http_body(500, "{\"error\":\"oom-body-text-9d1e\"}")],
+    );
+    let plan = plan(vec![step(&zero, vec![])], limits_with(Zero));
+
+    let outcome = run(&p, &plan).await;
+
+    assert_eq!(outcome.status, "failed", "{outcome:?}");
+    let j = journal(&p.db, &outcome.run_id);
+    let item = j.failure();
+    let reason = outcome.reason.clone().unwrap();
+    let line = j.calls[2].left_words.clone().unwrap();
+    for words in [&item.body, &reason, &line] {
+        assert!(words.contains("HTTP 500"), "{words}");
+        assert!(words.contains(MEMORY), "{words}");
+        assert!(!words.contains("oom-body-text-9d1e"), "{words}");
+    }
+}
+
+/// Only `local-ollama` and only HTTP 500: LM Studio's and a cloud
+/// Account's 500, and Ollama's other statuses, keep their words.
+#[tokio::test(start_paused = true)]
+async fn no_other_account_or_status_says_the_model_may_not_fit() {
+    for (account, status) in [
+        ("local-lmstudio", 500),
+        ("cloud-a", 500),
+        ("local-ollama", 503),
+        ("local-ollama", 400),
+    ] {
+        let p = project();
+        let zero = Scripted::new(account, vec![http(status)]);
+        let plan = plan(vec![step(&zero, vec![])], limits_with(Zero));
+
+        let outcome = run(&p, &plan).await;
+
+        assert_eq!(outcome.status, "failed", "{account} {status}");
+        let j = journal(&p.db, &outcome.run_id);
+        let words = format!("{} {}", j.failure().body, outcome.reason.unwrap());
+        assert!(words.contains(&format!("HTTP {status}")), "{words}");
+        assert!(!words.contains("memory"), "{account} {status}: {words}");
+    }
+}

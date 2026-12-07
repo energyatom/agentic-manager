@@ -3,7 +3,8 @@
 //! DR-234): the repo scans of `agentic golden-local` and the coverage gate.
 //!
 //! - No CI workflow runs golden-local or names either of its variables
-//!   (`AGENTIC_GOLDEN_MODEL`, `AGENTIC_GOLDEN_ACCOUNT`) or the raw-stream
+//!   (`AGENTIC_GOLDEN_MODEL`, `AGENTIC_GOLDEN_ACCOUNT`,
+//!   `AGENTIC_GOLDEN_REVIEWER_MODEL`) or the raw-stream
 //!   switch (`AGENTIC_GOLDEN_RAW_STREAM`); the owner runs it.
 //! - The switch is read only in `crates/am-app/src/golden_local.rs` (and
 //!   named in the owner's checklist); no UI, API route, config field or flag
@@ -29,6 +30,7 @@ use std::path::{Path, PathBuf};
 const RAW_SWITCH: &str = "AGENTIC_GOLDEN_RAW_STREAM";
 const MODEL_VAR: &str = "AGENTIC_GOLDEN_MODEL";
 const ACCOUNT_VAR: &str = "AGENTIC_GOLDEN_ACCOUNT";
+const REVIEWER_VAR: &str = "AGENTIC_GOLDEN_REVIEWER_MODEL";
 const GOLDEN_LOCAL_RS: &str = "crates/am-app/src/golden_local.rs";
 const CHECKLIST: &str = "docs/3.13-golden-local-checklist.md";
 
@@ -180,6 +182,7 @@ fn no_workflow_names_golden_local_or_its_variables() {
         RAW_SWITCH,
         MODEL_VAR,
         ACCOUNT_VAR,
+        REVIEWER_VAR,
     ] {
         assert_eq!(
             holding(files(".github"), needle),
@@ -208,7 +211,7 @@ fn the_raw_switch_is_read_only_in_golden_local_rs() {
 /// the crate sources.
 #[test]
 fn the_model_variables_are_read_only_in_golden_local_rs() {
-    for var in [MODEL_VAR, ACCOUNT_VAR] {
+    for var in [MODEL_VAR, ACCOUNT_VAR, REVIEWER_VAR] {
         let named: Vec<String> = holding(files("crates"), var)
             .into_iter()
             .filter(|f| f.contains("/src/"))
@@ -437,7 +440,13 @@ const COVERAGE_JOB_NAME: &str = "Linux coverage gate (80% lines, am-engine and a
 #[test]
 fn the_checklist_names_the_command_and_its_variables() {
     let text = read(CHECKLIST);
-    for word in ["just golden-local", MODEL_VAR, ACCOUNT_VAR, RAW_SWITCH] {
+    for word in [
+        "just golden-local",
+        MODEL_VAR,
+        ACCOUNT_VAR,
+        REVIEWER_VAR,
+        RAW_SWITCH,
+    ] {
         assert!(text.contains(word), "the checklist names {word}");
     }
     assert!(

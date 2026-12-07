@@ -437,6 +437,16 @@ impl ProviderError {
         }
     }
 
+    /// The words a `local-ollama` call answered HTTP 500 also says (owner,
+    /// 2026-12-07): Ollama answers 500 when a model runs out of memory.
+    /// Fixed words, nothing of the server's body; `None` for every other
+    /// Account, status and error.
+    pub fn memory_words(&self, account: &str) -> Option<&'static str> {
+        let oom = matches!(self, ProviderError::Http { status: 500, .. })
+            && account == crate::net::LOCAL_OLLAMA;
+        oom.then_some("the model may not fit in this computer's memory; try a smaller model")
+    }
+
     /// The worded refusal for a file the model cannot read (AD-30).
     pub fn unsupported(file_name: &str, media_type: &str, model: &str) -> ProviderError {
         ProviderError::Unsupported {

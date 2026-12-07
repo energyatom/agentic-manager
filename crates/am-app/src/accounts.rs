@@ -2313,10 +2313,14 @@ async fn test_local(
                 &format!(": it refused the connection, timed out or sent nothing ({cause})"),
             ))
         }
-        Err(e) => refuse(format!(
-            "the test call of the Account '{id}' (model {model}) failed: {}",
-            one_line(&format!("{e}{}", blocks.words()))
-        )),
+        Err(e) => {
+            let memory = e.memory_words(id).map(|w| format!(" ({w})"));
+            refuse(format!(
+                "the test call of the Account '{id}' (model {model}) failed{}: {}",
+                memory.unwrap_or_default(),
+                one_line(&format!("{e}{}", blocks.words()))
+            ))
+        }
     }
 }
 
