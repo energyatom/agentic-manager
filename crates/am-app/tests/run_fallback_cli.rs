@@ -465,3 +465,35 @@ async fn a_fallback_on_an_unknown_account_is_left_out_with_its_reason() {
         "never the 4.18 wording: {note}"
     );
 }
+
+/// Owner, 2026-12-07: the words of a `local-ollama` HTTP 500 (the model may
+/// not fit in memory) reach `agentic run`'s output and the Failure item, and
+/// the server's body reaches neither.
+#[tokio::test(start_paused = true)]
+async fn a_local_ollama_500_says_may_not_fit_in_run_output_and_the_failure_item() {
+    const CANARY: &str = "cli-oom-body-canary-2f7b";
+    const MEMORY: &str = "the model may not fit in this computer's memory; try a smaller model";
+    let env = env();
+    let root = env.project();
+    let lm = Scripted::new("local-lmstudio", vec![http(400)]);
+    let ol = Scripted::new(
+        "local-ollama",
+        vec![http_body(500, &format!("{{\"error\":\"{CANARY}\"}}"))],
+    );
+
+    let ran = env.run(&root, "hello", &lm, &ol, limits_with(Zero)).await;
+
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    let (run_id, _) = ran.run_line();
+    assert!(ran.err.contains("HTTP 500"), "{}", ran.all());
+    assert!(ran.err.contains(MEMORY), "{}", ran.all());
+    let items = env.items(&root, &run_id);
+    let failure = items
+        .iter()
+        .find(|i| i.kind == InboxKind::Failure)
+        .expect("a Failure item");
+    assert!(failure.body.contains("HTTP 500"), "{}", failure.body);
+    assert!(failure.body.contains(MEMORY), "{}", failure.body);
+    assert!(!ran.all().contains(CANARY), "{}", ran.all());
+    assert!(!failure.body.contains(CANARY), "{}", failure.body);
+}

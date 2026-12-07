@@ -2065,3 +2065,37 @@ async fn test_of_local_ollama_uses_this_macs_local_window() {
         ran.out
     );
 }
+
+/// Owner, 2026-12-07: `test local-ollama` answered HTTP 500 also says the
+/// model may not fit in memory; LM Studio's 500 does not.
+#[tokio::test]
+async fn test_of_local_ollama_answered_500_says_the_model_may_not_fit() {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    for (id, says) in [("local-ollama", true), ("local-lmstudio", false)] {
+        let wire = LocalWire::new();
+        if says {
+            wire.on_ollama_chat(Answer::json(500, "{}"));
+        } else {
+            wire.on(LMS_CHAT, Answer::json(500, "{}"));
+        }
+
+        let ran = on_wire(
+            &home,
+            &keychain,
+            &wire,
+            &["test", id, "--model", "qwen3.5:4b"],
+        )
+        .await;
+
+        assert_eq!(ran.code, 1, "{id}: {}", ran.all());
+        assert!(ran.err.contains("HTTP 500"), "{id}: {}", ran.all());
+        assert_eq!(
+            ran.err
+                .contains("the model may not fit in this computer's memory; try a smaller model"),
+            says,
+            "{id}: {}",
+            ran.all()
+        );
+    }
+}

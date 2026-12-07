@@ -38,7 +38,8 @@
 //! Variables: `AGENTIC_GOLDEN_MODEL` (default `qwen3.5:4b`) on the reserved
 //! Account `local-ollama` (`AGENTIC_GOLDEN_ACCOUNT` may name
 //! `local-lmstudio`; anything else is refused); `AGENTIC_GOLDEN_RAW_STREAM=1`
-//! saves odd local replies. The sample's folder and flow are read from
+//! saves odd local replies; `AGENTIC_GOLDEN_REVIEWER_MODEL` (owner,
+//! 2026-12-07) names the model of the workflow's reviewer seats. The sample's folder and flow are read from
 //! `fixtures/templates/sample.json` (AD-23).
 //!
 //! No network, no real model, no Keychain. Written before the command
@@ -75,6 +76,8 @@ const OLLAMA_CHAT: &str = "/api/chat";
 const RAW_SWITCH: &str = "AGENTIC_GOLDEN_RAW_STREAM";
 const MODEL_VAR: &str = "AGENTIC_GOLDEN_MODEL";
 const ACCOUNT_VAR: &str = "AGENTIC_GOLDEN_ACCOUNT";
+const REVIEWER_VAR: &str = "AGENTIC_GOLDEN_REVIEWER_MODEL";
+const BIG_MODEL: &str = "qwen3.8:27b";
 const DEFAULT_MODEL: &str = "qwen3.5:4b";
 const OLLAMA: &str = "local-ollama";
 const SCRATCH_LINE: &str = "agentic golden-local: scratch project: ";
@@ -700,6 +703,245 @@ async fn the_model_variable_picks_another_local_model() {
     for (account, m) in model.asked.lock().unwrap().iter() {
         assert_eq!((account.as_str(), m.as_str()), (OLLAMA, "qwen3.8:27b"));
     }
+}
+
+/// The seats named in a `review:` of `workflow`'s hand-offs in the sample.
+fn reviewers(workflow: &str) -> BTreeSet<String> {
+    sample_snapshot().workflows()[workflow]
+        .steps
+        .iter()
+        .filter_map(|s| s.handoff.as_ref()?.review.as_ref())
+        .map(|r| r.seat.clone())
+        .collect()
+}
+
+fn sample_snapshot() -> am_config::ConfigSnapshot {
+    let dir = sample();
+    am_config::load_in(&dir, am_config::LoadOptions::template(&dir))
+        .unwrap()
+        .snapshot
+        .clone()
+        .unwrap()
+}
+
+/// Owner, 2026-12-07: `AGENTIC_GOLDEN_REVIEWER_MODEL` sets that model on the
+/// flow's reviewer seats in the scratch copy only; every other model seat
+/// keeps the workers' model. Both are on the same reserved Account, the
+/// review is called on the reviewer's model, the output and the checklist
+/// name both, a reviewer seat's other work is said, and the sample is
+/// byte-identical.
+#[tokio::test]
+async fn the_reviewer_model_is_set_on_the_reviewer_seats_only() {
+    let env = env();
+    let before = hashes(&sample());
+    let model = Model::new();
+    let term = env.owner_at_the_gate();
+    let ctx = env.context(
+        &term,
+        fixed(model.providers()),
+        ollama_up("ollama/tags.json"),
+        vars(&[(REVIEWER_VAR, BIG_MODEL)]),
+    );
+
+    let ran = env.golden(ctx).await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert_eq!(hashes(&sample()), before, "the sample is unchanged");
+    let reviewing = reviewers(&flow());
+    assert!(!reviewing.is_empty(), "setup: the flow has a review");
+    let snapshot = am_config::load(&ran.scratch()).unwrap().snapshot.unwrap();
+    let (mut workers, mut set) = (0, 0);
+    for (seat, s) in snapshot.seats() {
+        let Some(m) = &s.model else { continue };
+        let wanted = if reviewing.contains(seat) {
+            set += 1;
+            BIG_MODEL
+        } else {
+            workers += 1;
+            DEFAULT_MODEL
+        };
+        assert_eq!(
+            (m.account.as_str(), m.model.as_str()),
+            (OLLAMA, wanted),
+            "{seat}"
+        );
+        assert!(s.fallback.is_empty(), "{seat}");
+    }
+    assert!(set == reviewing.len() && workers > 0);
+    for (account, _) in model.asked.lock().unwrap().iter() {
+        assert_eq!(account, OLLAMA);
+    }
+
+    // The review's calls and every call of a reviewer seat's own step ran on
+    // the reviewer's model, every other call on the workers'.
+    let steps_of = sample_snapshot().workflows()[&flow()].steps.clone();
+    let reader = Reader::open(&env.layout(&ran.scratch()).state_db()).unwrap();
+    let run = reader.runs().unwrap().remove(0);
+    let (mut reviews, mut on_workers) = (0, 0);
+    for row in reader.steps(&run.id).unwrap() {
+        let review = row.step_key.ends_with(".review");
+        let own = steps_of
+            .iter()
+            .find(|s| s.id == row.step_key)
+            .and_then(|s| s.seat.as_ref())
+            .is_some_and(|seat| reviewing.contains(seat));
+        for call in reader.calls_for_step(&row.id).unwrap() {
+            let wanted = if review || own {
+                reviews += usize::from(review);
+                BIG_MODEL
+            } else {
+                on_workers += 1;
+                DEFAULT_MODEL
+            };
+            assert_eq!(call.model.as_deref(), Some(wanted), "{}", row.step_key);
+        }
+    }
+    assert!(reviews > 0 && on_workers > 0, "both models were called");
+
+    let line = ran
+        .out
+        .lines()
+        .find(|l| l.starts_with("agentic golden-local: reviewer model "))
+        .unwrap_or_else(|| panic!("no reviewer line: {}", ran.all()));
+    for seat in &reviewing {
+        assert!(line.contains(seat.as_str()), "{line}");
+    }
+    assert!(
+        line.contains(BIG_MODEL) && line.contains(DEFAULT_MODEL),
+        "{line}"
+    );
+    // The seats' other steps in the flow are named.
+    let others: Vec<String> = sample_snapshot().workflows()[&flow()]
+        .steps
+        .iter()
+        .filter(|s| s.seat.as_ref().is_some_and(|x| reviewing.contains(x)))
+        .map(|s| s.id.clone())
+        .collect();
+    assert!(!others.is_empty(), "setup: a reviewer also does other work");
+    assert!(line.contains("whole seat"), "{line}");
+    for step in &others {
+        assert!(line.contains(step.as_str()), "{line}");
+    }
+    let header = ran
+        .out
+        .lines()
+        .find(|l| l.contains("owner's checklist"))
+        .unwrap();
+    assert!(
+        header.contains(DEFAULT_MODEL) && header.contains(&format!("reviewer {BIG_MODEL}")),
+        "{header}"
+    );
+}
+
+/// An empty `AGENTIC_GOLDEN_REVIEWER_MODEL` is as unset: one model, no
+/// reviewer line.
+#[tokio::test]
+async fn an_empty_reviewer_model_is_as_unset() {
+    let env = env();
+    let model = Model::new();
+    let term = env.owner_at_the_gate();
+    let ctx = env.context(
+        &term,
+        fixed(model.providers()),
+        ollama_up("ollama/tags.json"),
+        vars(&[(REVIEWER_VAR, "")]),
+    );
+
+    let ran = env.golden(ctx).await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert!(!ran.all().contains("reviewer model"), "{}", ran.all());
+    for (_, m) in model.asked.lock().unwrap().iter() {
+        assert_eq!(m, DEFAULT_MODEL);
+    }
+}
+
+/// The preflight checks both models and says which one the server lacks (or
+/// holds without tools); nothing is made or called.
+#[tokio::test]
+async fn a_missing_reviewer_or_worker_model_is_named() {
+    for (vars_set, missing, variable) in [
+        (
+            vec![(REVIEWER_VAR, "absent-model:70b")],
+            "absent-model:70b",
+            REVIEWER_VAR,
+        ),
+        (
+            vec![(REVIEWER_VAR, "no-tools:7b")],
+            "no-tools:7b",
+            REVIEWER_VAR,
+        ),
+        (
+            vec![
+                (MODEL_VAR, "absent-model:70b"),
+                (REVIEWER_VAR, DEFAULT_MODEL),
+            ],
+            "absent-model:70b",
+            MODEL_VAR,
+        ),
+    ] {
+        let env = env();
+        let egress = FakeEgress::new();
+        egress.respond(
+            "/api/tags",
+            am_testkit::FakeResponse::json(
+                200,
+                r#"{"models":[{"name":"qwen3.5:4b","model":"qwen3.5:4b","capabilities":["completion","tools"]},{"name":"no-tools:7b","model":"no-tools:7b","capabilities":["completion"]}]}"#,
+            ),
+        );
+        egress.replay("/api/ps", "ollama/ps_empty.json");
+        let model = Model::new();
+        let term = FakeTerminal::new();
+        let ctx = env.context(&term, fixed(model.providers()), egress, vars(&vars_set));
+
+        let ran = env.golden(ctx).await;
+
+        assert_eq!(ran.code, 1, "{}", ran.all());
+        assert!(
+            ran.err
+                .contains(&format!("does not report the model {missing} with tools")),
+            "{}",
+            ran.all()
+        );
+        assert!(ran.err.contains(variable), "{}", ran.all());
+        assert_eq!(model.calls(), 0);
+        assert!(made(&env.scratch).is_empty(), "nothing was made");
+    }
+}
+
+/// The reviewer model on a workflow whose hand-offs name no reviewer with a
+/// model is refused, never silently ignored; nothing is made or asked.
+#[tokio::test]
+async fn a_reviewer_model_with_no_reviewer_seat_is_refused() {
+    let env = env();
+    let plain = sample_snapshot()
+        .workflows()
+        .keys()
+        .find(|w| reviewers(w).is_empty())
+        .cloned()
+        .expect("setup: a workflow with no review");
+    let egress = ollama_up("ollama/tags.json");
+    let model = Model::new();
+    let term = FakeTerminal::new();
+    let ctx = env.context(
+        &term,
+        fixed(model.providers()),
+        egress.clone(),
+        vars(&[(REVIEWER_VAR, BIG_MODEL)]),
+    );
+    let args = vec![sample().to_string_lossy().into_owned(), plain];
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+
+    let code = golden_local(&args, ctx, &mut out, &mut err).await;
+
+    let err = String::from_utf8(err).unwrap();
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains(REVIEWER_VAR) && err.contains("review"),
+        "{err}"
+    );
+    assert!(egress.requests().is_empty());
+    assert!(made(&env.scratch).is_empty());
 }
 
 /// `AGENTIC_GOLDEN_ACCOUNT` names an Account other than the two reserved

@@ -8,7 +8,8 @@
 //! into a new scratch project under the OS temp dir (never inside the
 //! repository or the template), with a fresh UUIDv7 `project_id`, sets the
 //! one local model on every model seat of the copy through am-config (its
-//! fallbacks dropped), then drives the existing `run` and `gate` entry
+//! fallbacks dropped; the workflow's reviewer seats may get another, below),
+//! then drives the existing `run` and `gate` entry
 //! points in this process. It adds no provider path, host or egress route,
 //! never opens the key store and never runs in CI.
 //!
@@ -18,6 +19,12 @@
 //! is refused), and the developer-only [`RAW_OPTION`] (`1`) hands the run a
 //! [`FileRawStream`] made for the scratch project alone, which saves the raw
 //! response of an odd local reply (DR-234).
+//!
+//! Owner, 2026-12-07: [`REVIEWER_VAR`] names another model, on the same
+//! Account, for the seats named in a `review:` of the workflow's hand-offs.
+//! It is set on the whole seat in the scratch copy, so the seat's other steps
+//! run on it too; every other model seat keeps the workers' model. The
+//! preflight checks both.
 //!
 //! Story 4.21 (DR-275; AD-21's named Import call site, AD-23, AD-36):
 //! `--seed-rows <file>` writes the file's test rows into the freshly made
@@ -52,6 +59,8 @@ const DEFAULT_ACCOUNT: &str = "local-ollama";
 const ACCOUNTS: [&str; 2] = ["local-ollama", "local-lmstudio"];
 /// The variable naming the model.
 const MODEL_VAR: &str = "AGENTIC_GOLDEN_MODEL";
+/// The variable naming the model of the workflow's reviewer seats.
+const REVIEWER_VAR: &str = "AGENTIC_GOLDEN_REVIEWER_MODEL";
 /// The variable naming the reserved local Account.
 const ACCOUNT_VAR: &str = "AGENTIC_GOLDEN_ACCOUNT";
 /// The developer-only variable that turns the raw stream on (`1`).
@@ -150,13 +159,20 @@ pub async fn golden_local(
     let model = var(MODEL_VAR)
         .filter(|m| !m.is_empty())
         .unwrap_or_else(|| DEFAULT_MODEL.to_string());
-    let wanted = am_config::ModelRef {
-        account: account.clone(),
-        model: model.clone(),
-    };
+    let reviewer_model = var(REVIEWER_VAR).filter(|m| !m.is_empty());
     let template = Path::new(template);
-    if let Err(words) = check_template(template, workflow) {
-        let _ = writeln!(err, "agentic golden-local: {words}");
+    let reviewing = match check_template(template, workflow) {
+        Ok(reviewing) => reviewing,
+        Err(words) => {
+            let _ = writeln!(err, "agentic golden-local: {words}");
+            return EXIT_ERRORS;
+        }
+    };
+    if reviewer_model.is_some() && reviewing.is_empty() {
+        let _ = writeln!(
+            err,
+            "agentic golden-local: {REVIEWER_VAR} is set, but no hand-off of the workflow `{workflow}` has a `review:` by a seat with a model, so no seat would run on it; unset it. Nothing was made or sent."
+        );
         return EXIT_ERRORS;
     }
     // Story 4.21: the seed file is read and every row checked before
@@ -167,11 +183,28 @@ pub async fn golden_local(
         let _ = writeln!(err, "agentic golden-local: {words}");
         return EXIT_ERRORS;
     }
-    if let Err(words) = crate::smoke::preflight(egress, &wanted).await {
-        let _ = writeln!(err, "agentic golden-local: {words}");
-        return EXIT_ERRORS;
+    let mut wanted = vec![(MODEL_VAR, &model)];
+    if let Some(other) = reviewer_model.as_ref().filter(|m| **m != model) {
+        wanted.push((REVIEWER_VAR, other));
     }
-    let (root, id) = match make_scratch(template, scratch_base, &account, &model) {
+    for (variable, name) in wanted {
+        let wanted = am_config::ModelRef {
+            account: account.clone(),
+            model: name.clone(),
+        };
+        if let Err(words) = crate::smoke::preflight(egress.clone(), &wanted).await {
+            // With two models, the words say which one is meant.
+            let which = match (&reviewer_model, variable) {
+                (None, _) => String::new(),
+                (Some(_), REVIEWER_VAR) => format!("the reviewer model ({REVIEWER_VAR}): "),
+                (Some(_), _) => format!("the workers' model ({MODEL_VAR}): "),
+            };
+            let _ = writeln!(err, "agentic golden-local: {which}{words}");
+            return EXIT_ERRORS;
+        }
+    }
+    let reviewer = reviewer_model.as_deref().map(|m| (reviewing.as_slice(), m));
+    let (root, id) = match make_scratch(template, scratch_base, &account, &model, reviewer) {
         Ok(made) => made,
         Err(words) => {
             let _ = writeln!(err, "agentic golden-local: {words}");
@@ -183,6 +216,9 @@ pub async fn golden_local(
         "agentic golden-local: scratch project: {}",
         root.display()
     );
+    if let Some(reviewer_model) = &reviewer_model {
+        let _ = writeln!(out, "{}", reviewer_line(&reviewing, reviewer_model, &model));
+    }
     if let Some(seed) = &seed {
         match seed_test_rows(&places, identity.as_ref(), &root, template, seed) {
             Ok(n) => {
@@ -257,7 +293,11 @@ pub async fn golden_local(
             );
         }
     }
-    checklist(out, &root, &account, &model, seed.is_some());
+    let models = match &reviewer_model {
+        Some(reviewer) => format!("workers {model}, reviewer {reviewer}"),
+        None => model.clone(),
+    };
+    checklist(out, &root, &account, &models, seed.is_some());
     if finished {
         return EXIT_OK;
     }
@@ -270,8 +310,39 @@ pub async fn golden_local(
     EXIT_ERRORS
 }
 
-/// The template folder loads as a template and holds `workflow`.
-fn check_template(template: &Path, workflow: &str) -> Result<(), String> {
+/// A seat named in a `review:` of the workflow's hand-offs that has a model.
+struct Reviewing {
+    seat: String,
+    /// The workflow's steps the seat runs itself.
+    steps: Vec<String>,
+}
+
+/// The line that says which seats run on the reviewer's model: the whole
+/// seat does, so a reviewer's own steps are named.
+fn reviewer_line(reviewing: &[Reviewing], reviewer_model: &str, model: &str) -> String {
+    let seats: Vec<String> = reviewing
+        .iter()
+        .map(|r| {
+            if r.steps.is_empty() {
+                r.seat.clone()
+            } else {
+                format!(
+                    "{} (the whole seat: its own steps {} run on it too)",
+                    r.seat,
+                    r.steps.join(", ")
+                )
+            }
+        })
+        .collect();
+    format!(
+        "agentic golden-local: reviewer model {reviewer_model} on seat {}; every other model seat runs {model}",
+        seats.join(", ")
+    )
+}
+
+/// The template folder loads as a template and holds `workflow`; returns the
+/// workflow's reviewer seats that have a model, each once, by id.
+fn check_template(template: &Path, workflow: &str) -> Result<Vec<Reviewing>, String> {
     if !template.join("company.yaml").is_file() {
         return Err(format!(
             "{} is not a template folder (it has no company.yaml). Nothing was made or sent.",
@@ -287,8 +358,28 @@ fn check_template(template: &Path, workflow: &str) -> Result<(), String> {
             template.display()
         )
     })?;
-    if snapshot.workflows().contains_key(workflow) {
-        return Ok(());
+    if let Some(found) = snapshot.workflows().get(workflow) {
+        let seats: std::collections::BTreeSet<&String> = found
+            .steps
+            .iter()
+            .filter_map(|s| s.handoff.as_ref()?.review.as_ref())
+            .map(|r| &r.seat)
+            .filter(|id| snapshot.seats().get(*id).is_some_and(|s| s.model.is_some()))
+            .collect();
+        return Ok(seats
+            .into_iter()
+            .map(|seat| Reviewing {
+                seat: seat.clone(),
+                steps: found
+                    .steps
+                    .iter()
+                    .filter(|s| s.seat.as_ref() == Some(seat) || s.seats.contains(seat))
+                    // A gate calls no model.
+                    .filter(|s| s.gate.is_none())
+                    .map(|s| s.id.clone())
+                    .collect(),
+            })
+            .collect());
     }
     let known: Vec<&str> = snapshot.workflows().keys().map(String::as_str).collect();
     Err(format!(
@@ -301,12 +392,14 @@ fn check_template(template: &Path, workflow: &str) -> Result<(), String> {
 /// A new scratch project: a fresh folder under `base` (the OS temp dir by
 /// default; never inside the repository or the template), copied from
 /// `template` with a fresh UUIDv7 id, every model seat set to `account`'s
-/// `model` with no fallback.
+/// `model` with no fallback, and then each of `reviewer`'s seats to its
+/// model.
 fn make_scratch(
     template: &Path,
     base: Option<PathBuf>,
     account: &str,
     model: &str,
+    reviewer: Option<(&[Reviewing], &str)>,
 ) -> Result<(PathBuf, ProjectId), String> {
     let base = base.unwrap_or_else(std::env::temp_dir);
     std::fs::create_dir_all(&base).map_err(|e| format!("{}: {e}", base.display()))?;
@@ -329,12 +422,23 @@ fn make_scratch(
     let root = base.join(format!("agentic-golden-local-{id}"));
     am_config::create_project_from_template(template, &root, &id.to_string())
         .map_err(|e| format!("cannot make the scratch project: {e}"))?;
-    am_config::set_every_seat_model(&root, account, model).map_err(|e| {
+    let cannot = |e: String| {
         format!(
             "cannot set the model in the scratch project {}: {e}",
             root.display()
         )
-    })?;
+    };
+    am_config::set_every_seat_model(&root, account, model).map_err(cannot)?;
+    if let Some((reviewing, reviewer_model)) = reviewer {
+        let seats: Vec<String> = reviewing.iter().map(|r| r.seat.clone()).collect();
+        let set =
+            am_config::set_seat_models(&root, &seats, account, reviewer_model).map_err(cannot)?;
+        if set != seats {
+            return Err(cannot(format!(
+                "the reviewer model reached {set:?}, not every reviewer seat {seats:?}"
+            )));
+        }
+    }
     Ok((root, id))
 }
 
@@ -356,12 +460,12 @@ fn newest_run(layout: &am_domain::RuntimeLayout, workflow: &str) -> Option<(Stri
 }
 
 /// What the owner checks (docs/3.13-golden-local-checklist.md), with the
-/// scratch project's path.
-fn checklist(out: &mut dyn Write, root: &Path, account: &str, model: &str, seeded: bool) {
+/// scratch project's path; `models` names the model, or both.
+fn checklist(out: &mut dyn Write, root: &Path, account: &str, models: &str, seeded: bool) {
     let project = root.display();
     let _ = writeln!(
         out,
-        "\nagentic golden-local: owner's checklist ({account}, {model})"
+        "\nagentic golden-local: owner's checklist ({account}, {models})"
     );
     for line in [
         "  [ ] every step schema-valid after at most one repair",

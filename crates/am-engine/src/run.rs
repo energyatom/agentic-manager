@@ -4164,11 +4164,15 @@ impl Run<'_> {
                             kind = TryKind::Retry;
                             continue;
                         }
-                        let verb = if tries < MAX_TRIES {
+                        let mut verb = if tries < MAX_TRIES {
                             format!("{}, and no time was left to retry it", failed.verb)
                         } else {
                             format!("{} {MAX_TRIES} times", failed.verb)
                         };
+                        // Owner, 2026-12-07: said where the link is left.
+                        if let Some(words) = e.memory_words(&link.account) {
+                            verb.push_str(&format!(" ({words})"));
+                        }
                         (
                             None,
                             Leaving {

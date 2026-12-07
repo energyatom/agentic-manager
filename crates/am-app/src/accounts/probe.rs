@@ -419,9 +419,11 @@ fn not_judged(
             None => format!("the local model server of the Account '{id}' is not answering{how}"),
         };
     }
+    let memory = e.memory_words(id).map(|w| format!(" ({w})"));
     format!(
-        "the probe of the Account '{id}' (model {}) got no answer to judge: {}; nothing was stored{}",
+        "the probe of the Account '{id}' (model {}) got no answer to judge{}: {}; nothing was stored{}",
         one_line(model),
+        memory.unwrap_or_default(),
         one_line(&e.to_string()),
         block_words(blocks)
     )

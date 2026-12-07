@@ -895,6 +895,31 @@ async fn a_local_ollama_probe_goes_through_api_chat() {
     am_store::testing::set_writer_clock(None);
 }
 
+/// Owner, 2026-12-07: a `local-ollama` probe answered HTTP 500 also says
+/// the model may not fit in memory; nothing is stored.
+#[tokio::test]
+async fn a_local_ollama_probe_answered_500_says_the_model_may_not_fit() {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    let root = project(&home, false);
+    let wire = LocalWire::new();
+    wire.on(OLL_TAGS, Answer::fixture(OLL_TAGS_FIXTURE));
+    wire.on(OLL_PS, Answer::fixture(OLL_PS_LOADED));
+    wire.on(OLL_CHAT, Answer::json(500, "{}"));
+
+    let w = probe(&home, &keychain, &wire, &root, "local-ollama", "qwen3.5:4b").await;
+
+    assert_eq!(w.code, 1, "{}", w.all());
+    assert!(w.err.contains("HTTP 500"), "{}", w.all());
+    assert!(
+        w.err
+            .contains("the model may not fit in this computer's memory; try a smaller model"),
+        "{}",
+        w.all()
+    );
+    assert!(probes(&home, &root).is_empty(), "nothing stored");
+}
+
 // ---------------------------------------------------------------- probe, keyless
 
 /// A keyless loopback Account goes through Key use and the compatible

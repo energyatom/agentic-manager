@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use am_config::{ConfigSnapshot, LoadOptions, ModelRef, set_every_seat_model};
+use am_config::{ConfigSnapshot, LoadOptions, ModelRef, set_every_seat_model, set_seat_models};
 
 const ACCOUNT: &str = "local-ollama";
 const MODEL: &str = "qwen3.5:4b";
@@ -217,4 +217,70 @@ fn a_folder_that_is_not_a_project_is_refused() {
     assert!(refused.is_err(), "{refused:?}");
     assert!(!refused.unwrap_err().is_empty());
     assert!(!root.exists(), "nothing was made");
+}
+
+/// Owner, 2026-12-07 (golden-local's reviewer model): only the named model
+/// seats are set; every other file is byte for byte as it was. A named seat
+/// with no model, or no such seat, is not among those returned.
+#[test]
+fn only_the_named_model_seats_are_set() {
+    let (_dir, root) = copy();
+    let snap = snapshot(&root);
+    let named = snap
+        .seats()
+        .iter()
+        .find(|(_, s)| s.model.is_some())
+        .map(|(id, _)| id.clone())
+        .unwrap();
+    let human = snap
+        .seats()
+        .iter()
+        .find(|(_, s)| s.model.is_none())
+        .map(|(id, _)| id.clone())
+        .unwrap();
+    let before = files(&root);
+
+    let changed = set_seat_models(
+        &root,
+        &[named.clone(), human, "no-such-seat".into()],
+        ACCOUNT,
+        "qwen3.8:27b",
+    )
+    .unwrap();
+
+    assert_eq!(changed, vec![named.clone()]);
+    let after = files(&root);
+    let rel = format!("seats/{named}.md");
+    for (path, bytes) in &before {
+        if *path == rel {
+            assert_ne!(&after[path], bytes);
+        } else {
+            assert_eq!(&after[path], bytes, "{path} is untouched");
+        }
+    }
+    assert_eq!(after.len(), before.len());
+    let seat = snapshot(&root).seats()[&named].clone();
+    assert_eq!(
+        seat.model,
+        Some(ModelRef {
+            account: ACCOUNT.into(),
+            model: "qwen3.8:27b".into()
+        })
+    );
+    assert!(seat.fallback.is_empty());
+}
+
+/// Review round 1: the ids come back in id order, as the function says, also
+/// where one id extends another with a hyphen (file-path order differs).
+#[test]
+fn the_ids_returned_are_in_id_order() {
+    let (_dir, root) = copy();
+    let seat = "---\nschema_version: 2\nmodel:\n  account: a\n  model: m\n---\nBody.\n";
+    for id in ["zz", "zz-2"] {
+        std::fs::write(root.join(format!("seats/{id}.md")), seat).unwrap();
+    }
+
+    let changed = set_seat_models(&root, &["zz".into(), "zz-2".into()], ACCOUNT, MODEL).unwrap();
+
+    assert_eq!(changed, vec!["zz".to_string(), "zz-2".to_string()]);
 }
