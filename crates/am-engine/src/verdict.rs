@@ -4,8 +4,11 @@
 //! match; every other reply is [`Reading::Unclear`] with its reason:
 //!
 //! 1. no tool call, a normal end of turn, at most [`REPLY_MAX_BYTES`];
-//! 2. trimmed of ASCII SP, HT, LF and CR, the text starts with `{` and ends
-//!    with `}`;
+//! 2. the text goes through the one structured-output reader
+//!    ([`crate::structured::read`], story 4.24, AD-36 amended 2026-12-07):
+//!    the bare object, or exactly one fenced block with nothing around it;
+//!    a refused reply is `Shape`. The returned text, trimmed of ASCII SP,
+//!    HT, LF and CR, starts with `{` and ends with `}`;
 //! 3. it is exactly one JSON object (RFC 8259, the whole text);
 //! 4. its keys are within `verdict`, `note` and `branch`, each once
 //!    (a duplicate is found, never last-wins);
@@ -23,6 +26,8 @@ use std::collections::BTreeMap;
 
 use am_domain::StopReason;
 use serde_json::value::RawValue;
+
+use crate::structured;
 
 /// The longest reply read, in bytes, before trimming.
 pub const REPLY_MAX_BYTES: usize = 8192;
@@ -133,7 +138,10 @@ fn read_clear(reply: &ReviewReply, branch_keys: Option<&[String]>) -> Result<Ver
     if reply.text.len() > REPLY_MAX_BYTES {
         return Err(Unclear::Size);
     }
-    let t = reply.text.trim_matches([' ', '\t', '\n', '\r']);
+    // Story 4.24 (AD-36 amended 2026-12-07): the one structured-output
+    // reader, after the size check; what it refuses is `Shape`, as before.
+    let text = structured::read(&reply.text).map_err(|_| Unclear::Shape)?;
+    let t = text.trim_matches(structured::WHITESPACE);
     if !(t.len() >= 2 && t.starts_with('{') && t.ends_with('}')) {
         return Err(Unclear::Shape);
     }

@@ -124,6 +124,14 @@
 //! `agentic gate`); `read_rows` stands there only inside `fn
 //! shown_inputs`, which names no way out of a fence (T3); the hand-off
 //! input assembly `hand_off_input` only in the driver and that module.
+//!
+//! Story 4.24, "One reader for structured outputs" (AD-36 amended
+//! 2026-12-07, AD-42): in am-engine's shipped code every JSON parse
+//! (`from_str`, `from_slice`, `from_reader`, `Deserializer`,
+//! `StreamDeserializer`, `from_string`, `deserialize`, `parse::<…Value…>`) stands
+//! inside a listed `(file, fn)` site ([`STRUCTURED_SITES`]); the reply
+//! sites among them call `structured::read(` in their body; and no file
+//! renames `serde_json` or glob-imports it.
 
 use crate::Failure;
 use crate::forbid::{string_literals, strip_comments_and_strings, unterminated_finding};
@@ -827,8 +835,164 @@ fn call_site_findings(root: &Path) -> Vec<String> {
         findings.extend(redaction_check_findings(&source.name, &code));
         findings.extend(route_redaction_findings(&source.name, &code, &tests));
         findings.extend(derived_findings(&source.name, &code));
+        findings.extend(structured_findings(&source.name, &code, &tests));
     }
     findings
+}
+
+/// Story 4.24: where am-engine's shipped code holds its JSON parses.
+const STRUCTURED_HOME: &str = "crates/am-engine/src/";
+
+/// Story 4.24 (AD-36 amended 2026-12-07, AD-42): the listed parse sites,
+/// `(file, fn, reply)`. A reply site parses a model's reply text and must
+/// call the one structured-output reader, `structured::read(`, in its
+/// body; the others parse no reply text (tool-call arguments, the probe's
+/// own schema constant, journaled tool calls, a cron pattern). The rule
+/// trusts a non-reply site by name: such a fn must never be handed a
+/// model's reply text; one that comes to read it becomes a reply site
+/// (round-2 review note).
+const STRUCTURED_SITES: [(&str, &str, bool); 10] = [
+    ("crates/am-engine/src/schema.rs", "check", true),
+    ("crates/am-engine/src/verdict.rs", "read_clear", true),
+    ("crates/am-engine/src/run.rs", "reasons_in", true),
+    ("crates/am-engine/src/schema.rs", "check_arguments", false),
+    ("crates/am-engine/src/probe.rs", "judge_tool_call", false),
+    ("crates/am-engine/src/probe.rs", "probe_schema", false),
+    ("crates/am-engine/src/resume.rs", "calls_in", false),
+    ("crates/am-engine/src/toolgate.rs", "binding", false),
+    (
+        "crates/am-engine/src/toolgate.rs",
+        "document_binding",
+        false,
+    ),
+    ("crates/am-engine/src/scheduler.rs", "next_after", false),
+];
+
+/// A byte span of `code`: a function body's braces.
+type Span = (usize, usize);
+
+/// The parse tokens of [`structured_findings`].
+/// Review fix: also serde_json's other entry points (its `Deserializer`
+/// and `StreamDeserializer`, `RawValue::from_string`, and a direct
+/// `deserialize` call).
+const PARSE_TOKENS: [&str; 7] = [
+    "from_str",
+    "from_slice",
+    "from_reader",
+    "Deserializer",
+    "StreamDeserializer",
+    "from_string",
+    "deserialize",
+];
+
+/// Story 4.24 (AD-36 amended 2026-12-07, AD-42): in
+/// [`STRUCTURED_HOME`]'s shipped code (not `#[cfg(test)]` items), every
+/// [`PARSE_TOKENS`] token and every `parse::<…>` whose type names `Value`
+/// stands inside a listed site of its own file ([`STRUCTURED_SITES`]);
+/// each reply site present calls `structured::read(` in its body; `use
+/// serde_json as …` and a `serde_json::*` glob fail. Each finding names
+/// its line.
+fn structured_findings(name: &str, code: &str, tests: &[(usize, usize)]) -> Vec<String> {
+    if !name.starts_with(STRUCTURED_HOME) {
+        return Vec::new();
+    }
+    let sites: Vec<(&str, bool, Option<Span>)> = STRUCTURED_SITES
+        .iter()
+        .filter(|(file, ..)| *file == name)
+        .map(|(_, function, reply)| (*function, *reply, fn_body(code, function)))
+        .collect();
+    let listed = |at: usize| {
+        sites
+            .iter()
+            .any(|(_, _, body)| body.is_some_and(|(from, to)| (from..to).contains(&at)))
+    };
+    let shipped = |at: usize| !in_ranges(tests, line_at(code, at));
+    let mut parses: BTreeSet<(usize, String)> = BTreeSet::new();
+    for token in PARSE_TOKENS {
+        for at in token_offsets(code, token) {
+            if shipped(at) && !listed(at) {
+                parses.insert((line_at(code, at), token.to_string()));
+            }
+        }
+    }
+    for at in token_offsets(code, "parse") {
+        let Some(rest) = code[at + "parse".len()..].trim_start().strip_prefix("::") else {
+            continue;
+        };
+        let Some(rest) = rest.trim_start().strip_prefix('<') else {
+            continue;
+        };
+        let ty = &rest[..rest.find('>').unwrap_or(rest.len())];
+        if !token_offsets(ty, "Value").is_empty() && shipped(at) && !listed(at) {
+            parses.insert((line_at(code, at), "parse::<Value>".to_string()));
+        }
+    }
+    let mut findings: Vec<String> = parses
+        .into_iter()
+        .map(|(line, token)| {
+            format!(
+                "{name}:{line}: names {token}, a JSON parse outside the listed sites; in am-engine a model's reply is parsed only after the one structured-output reader, structured::read, at the sites xtask/src/deps.rs lists (story 4.24; AD-36 amended 2026-12-07, AD-42)"
+            )
+        })
+        .collect();
+    for (function, reply, body) in &sites {
+        let Some((from, to)) = body else {
+            continue;
+        };
+        if !reply || calls_reader(&code[*from..*to]) {
+            continue;
+        }
+        findings.push(format!(
+            "{name}:{}: fn {function} parses a model's reply without calling structured::read( first; every schema-validated model output goes through the one structured-output reader before any parse (story 4.24; AD-36 amended 2026-12-07, AD-42)",
+            line_at(code, *from)
+        ));
+    }
+    let mut renamed: BTreeSet<usize> = BTreeSet::new();
+    for at in token_offsets(code, "serde_json") {
+        let rest = code[at + "serde_json".len()..].trim_start();
+        let alias = rest
+            .strip_prefix("as")
+            .is_some_and(|after| !after.chars().next().is_some_and(is_word));
+        // A glob, or a group holding a glob or `self as …`.
+        let glob = rest.strip_prefix("::").is_some_and(|after| {
+            let after = after.trim_start();
+            after.starts_with('*')
+                || after.strip_prefix('{').is_some_and(|group| {
+                    let group = &group[..group.find('}').unwrap_or(group.len())];
+                    group.contains('*')
+                        || token_offsets(group, "self").into_iter().any(|at| {
+                            group[at + "self".len()..]
+                                .trim_start()
+                                .strip_prefix("as")
+                                .is_some_and(|a| !a.chars().next().is_some_and(is_word))
+                        })
+                })
+        });
+        if (alias || glob) && shipped(at) {
+            renamed.insert(line_at(code, at));
+        }
+    }
+    findings.extend(renamed.into_iter().map(|line| {
+        format!(
+            "{name}:{line}: renames serde_json (`use serde_json as …`, `serde_json::{{self as …}}`) or glob-imports it (`serde_json::*`); am-engine names serde_json as itself, so check-deps sees every JSON parse (story 4.24; AD-36 amended 2026-12-07)"
+        )
+    }));
+    findings
+}
+
+/// Whether `body` calls `structured::read(` (spaces around `::` and
+/// before `(` allowed; comments and literals are blanked already).
+fn calls_reader(body: &str) -> bool {
+    token_offsets(body, "structured").into_iter().any(|at| {
+        body[at + "structured".len()..]
+            .trim_start()
+            .strip_prefix("::")
+            .map(str::trim_start)
+            .and_then(|rest| rest.strip_prefix("read"))
+            .is_some_and(|rest| {
+                !rest.chars().next().is_some_and(is_word) && rest.trim_start().starts_with('(')
+            })
+    })
 }
 
 /// Story 3.22, review triage round 1, R1 (AD-10, AD-43): [`READ_ITEMS`]
@@ -1804,7 +1968,7 @@ pub fn run(metadata: Option<&Path>, root: &Path) -> Result<String, Failure> {
     let calls = call_site_findings(root);
     match check(&doc) {
         Ok(summary) if calls.is_empty() => Ok(format!(
-            "{summary}; only am-engine builds a TrustedInput, and Instruction::authored is called only at its listed sites (AD-10); only the two command handlers name the Inbox resolve and HumanActor outside am-domain and am-store (AD-15); only ToolGate calls the row-writer port and builds an engine result, only the engine's port implementation names the store's row command, only golden-local's test-row seeding names the store's import row command outside am-store, and its seeding function only there and in its re-export, and outside am-store only the engine's row_inputs module reads a row, through one row_snapshot call in read_rows, for the engine's driver's inputs_of and the review's shown_inputs alone, and what a review is shown is read only by shown_inputs for the review assembly and agentic gate (AD-10, AD-21, AD-42, AD-43); SecretString::expose_secret is named only in AD-17's files, the redaction layer's helpers only in am-domain, its checks only in their sink and check files, its writer and terminal only where they are used, with no alias or re-export, and SecretString::derived only in am-net (AD-17)"
+            "{summary}; only am-engine builds a TrustedInput, and Instruction::authored is called only at its listed sites (AD-10); only the two command handlers name the Inbox resolve and HumanActor outside am-domain and am-store (AD-15); only ToolGate calls the row-writer port and builds an engine result, only the engine's port implementation names the store's row command, only golden-local's test-row seeding names the store's import row command outside am-store, and its seeding function only there and in its re-export, and outside am-store only the engine's row_inputs module reads a row, through one row_snapshot call in read_rows, for the engine's driver's inputs_of and the review's shown_inputs alone, and what a review is shown is read only by shown_inputs for the review assembly and agentic gate (AD-10, AD-21, AD-42, AD-43); SecretString::expose_secret is named only in AD-17's files, the redaction layer's helpers only in am-domain, its checks only in their sink and check files, its writer and terminal only where they are used, with no alias or re-export, and SecretString::derived only in am-net (AD-17); am-engine parses JSON only at its listed sites, its reply sites through structured::read (AD-36)"
         )),
         Ok(_) => Err(Failure::Findings(calls)),
         Err(Failure::Findings(mut findings)) => {

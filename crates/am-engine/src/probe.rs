@@ -289,7 +289,13 @@ fn judge_tool_call(reply: &ChatOutcome, limit: u32) -> Part {
     if serde_json::from_str::<serde_json::Value>(call.arguments_json.trim()).is_err() {
         return Part::Failed(format!("the arguments of {TOOL_NAME} are not JSON"));
     }
-    match checked(TOOL_SCHEMA, &call.arguments_json) {
+    // Arguments are a provider's structured field, not reply text: strict,
+    // never through the structured-output reader (story 4.24).
+    let checked = probe_schema(TOOL_SCHEMA).and_then(|compiled| {
+        schema::check_arguments(&compiled, &call.arguments_json)
+            .map_err(|findings| schema::words(&findings))
+    });
+    match checked {
         Ok(()) => Part::Passed,
         Err(words) => Part::Failed(format!(
             "the arguments of {TOOL_NAME} do not match its schema: {words}"
@@ -301,16 +307,21 @@ fn judge_schema_output(reply: &ChatOutcome, limit: u32) -> Part {
     if let Some(words) = thinking_words(reply, limit) {
         return Part::Failed(words);
     }
-    match checked(OUTPUT_SCHEMA, &reply.text) {
-        Ok(()) => Part::Passed,
+    // Story 4.24 (AD-36 amended 2026-12-07, AD-31): the reply goes through
+    // the one structured-output reader, inside `schema::check`.
+    let checked = probe_schema(OUTPUT_SCHEMA).and_then(|compiled| {
+        schema::check(&compiled, &reply.text).map_err(|findings| schema::words(&findings))
+    });
+    match checked {
+        Ok(_) => Part::Passed,
         Err(words) => Part::Failed(format!("the reply does not match the schema: {words}")),
     }
 }
 
-/// `text` against the fixed schema `schema_json`, in schema words.
-fn checked(schema_json: &str, text: &str) -> Result<(), String> {
+/// The probe's own fixed schema `schema_json` (a constant, not reply
+/// text), compiled, or why it cannot be used.
+fn probe_schema(schema_json: &str) -> Result<schema::Compiled, String> {
     let value: serde_json::Value = serde_json::from_str(schema_json)
         .map_err(|_| "the probe's schema is not JSON".to_string())?;
-    let compiled = schema::compile("probe", &value).map_err(|e| e.to_string())?;
-    schema::check(&compiled, text).map_err(|findings| schema::words(&findings))
+    schema::compile("probe", &value).map_err(|e| e.to_string())
 }

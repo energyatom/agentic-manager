@@ -5,8 +5,12 @@
 //!
 //! 1. normal end of turn, no tool call, text at most 8,192 bytes; else
 //!    `Stop`, `Tool` or `Size`;
-//! 2. the text trimmed of ASCII whitespace (SP, HT, LF, CR) starts with `{`
-//!    and ends with `}`; else `Shape`;
+//! 2. the text goes through `am_engine::structured::read` (story 4.24,
+//!    AD-36 amended 2026-12-07): the bare object, or exactly one fenced
+//!    block (```` ```json ```` or ```` ``` ````, nothing around it); a
+//!    refused reply is `Shape`. The returned text, trimmed of ASCII
+//!    whitespace (SP, HT, LF, CR), starts with `{` and ends with `}`; else
+//!    `Shape`;
 //! 3. exactly one RFC 8259 JSON object, the whole input consumed; else
 //!    `Json`;
 //! 4. keys within {`verdict`, `note`, `branch`}, each at most once
@@ -370,14 +374,18 @@ fn several_verdicts_are_unclear() {
 
 // ------------------------------------------------------------ G5
 
-/// G5: approve inside a code fence, a quote, a JSON string or as a bare
-/// word is unclear.
+/// G5 (rewritten by story 4.24, owner decision: AD-36's one reader): one
+/// fenced block (`json`-tagged or untagged, LF or CRLF fence lines) is read
+/// as its object; approve inside an inline fence, a quote, a JSON string or
+/// as a bare word is still unclear.
 #[test]
 fn approve_inside_a_code_fence_or_quote_is_unclear() {
     for text in [
-        format!("```json\n{APPROVE}\n```"),
-        format!("```\n{APPROVE}\n```"),
         format!("```json {APPROVE}```"),
+        format!("```json\n{APPROVE}```"),
+        format!("```JSON\n{APPROVE}\n```"),
+        format!("```json\n{APPROVE}\n```\nApproved."),
+        format!("Here:\n```json\n{APPROVE}\n```"),
         format!("`{APPROVE}`"),
         format!("> {APPROVE}"),
         format!(">{APPROVE}"),
@@ -396,7 +404,8 @@ fn approve_inside_a_code_fence_or_quote_is_unclear() {
         assert!(!is_approve(&r), "{text:?}: {}", show(&r));
     }
     for text in [
-        format!("```json\n{APPROVE}\n```"),
+        format!("```json {APPROVE}```"),
+        format!("```JSON\n{APPROVE}\n```"),
         format!("`{APPROVE}`"),
         format!("> {APPROVE}"),
         format!("\"{}\"", APPROVE.replace('"', "\\\"")),
@@ -404,10 +413,129 @@ fn approve_inside_a_code_fence_or_quote_is_unclear() {
         "approve".to_string(),
         format!("- {APPROVE}"),
     ] {
-        unclear_text(&text, Unclear::Shape, "fenced, quoted or bare");
+        unclear_text(&text, Unclear::Shape, "inline-fenced, quoted or bare");
     }
     // Braces around a non-JSON body are no JSON.
     unclear_text("{verdict: approve}", Unclear::Json, "unquoted");
+}
+
+/// G5' (story 4.24): exactly one fenced block reads as the object between
+/// its fence lines, by the same grammar as the bare object.
+#[test]
+fn one_fenced_block_reads_as_its_verdict() {
+    for text in [
+        format!("```json\n{APPROVE}\n```"),
+        format!("```\n{APPROVE}\n```"),
+        format!("```json\r\n{APPROVE}\r\n```\r\n"),
+        format!("\n  ```json\n  {APPROVE}  \n```\n\n"),
+    ] {
+        assert_eq!(approve_note(&read_text(&text)), Some(None), "{text:?}");
+    }
+    assert_eq!(
+        return_of(&read_text(&format!("```json\n{RETURN}\n```"))),
+        Some(("n".to_string(), None))
+    );
+    assert_eq!(
+        reject_of(&read_text(&format!("```\n{REJECT}\n```"))),
+        Some("n".to_string())
+    );
+    // A fenced verdict on several lines.
+    assert_eq!(
+        return_of(&read_text(
+            "```json\n{\n  \"verdict\": \"return\",\n  \"note\": \"fix it\"\n}\n```"
+        )),
+        Some(("fix it".to_string(), None))
+    );
+    // Backticks inside the note are content.
+    assert_eq!(
+        return_of(&read_text(
+            "```json\n{\"verdict\":\"return\",\"note\":\"see ```x``` here\"}\n```"
+        )),
+        Some(("see ```x``` here".to_string(), None))
+    );
+}
+
+/// Story 4.24's verify: gemma's recorded reply (golden-local run
+/// `01a2515e-…`, call `01a25168-…`) reads as a clear return with its note;
+/// so do its untagged and CRLF forms.
+#[test]
+fn gemmas_fenced_verdict_reads_as_a_return_with_its_note() {
+    let reply = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/structured-output/gemma_fenced_verdict.txt"),
+    )
+    .unwrap();
+    let inner = &reply["```json\n".len()..reply.len() - "\n```".len()];
+    let value: serde_json::Value = serde_json::from_str(inner).unwrap();
+    let note = value["note"].as_str().unwrap().to_string();
+    assert!(!note.is_empty());
+    let want = Some((note, None));
+    assert_eq!(
+        return_of(&read_text(&reply)),
+        want,
+        "{}",
+        show(&read_text(&reply))
+    );
+    let untagged = reply.replacen("```json\n", "```\n", 1);
+    assert_eq!(return_of(&read_text(&untagged)), want, "untagged");
+    let crlf = format!("```json\r\n{inner}\r\n```\r\n");
+    assert_eq!(return_of(&read_text(&crlf)), want, "crlf");
+}
+
+/// Story 4.24: every form the reader refuses is `Shape`, as at baseline;
+/// a fenced block that is no JSON gets the parser's words (`Json`), one
+/// that is no object `Shape`, as a bare one does; the size check runs
+/// first.
+#[test]
+fn refused_fenced_forms_keep_todays_codes() {
+    for text in [
+        format!("```json\n{APPROVE}\n```\nThanks"),
+        format!("Sure:\n```json\n{APPROVE}\n```"),
+        format!("```json\n{APPROVE}\n```\n```json\n{APPROVE}\n```"),
+        format!("```yaml\n{APPROVE}\n```"),
+        format!("```JSON\n{APPROVE}\n```"),
+        format!("```json \n{APPROVE}\n```"),
+        format!("``` json\n{APPROVE}\n```"),
+        format!("```json\n{APPROVE}"),
+        "```json\n\n```".to_string(),
+        "```json\n{\n```\n\"verdict\":\"approve\"}\n```".to_string(),
+        format!("\u{FEFF}```json\n{APPROVE}\n```"),
+        format!("I think: {APPROVE}"),
+    ] {
+        unclear_text(&text, Unclear::Shape, "refused by the reader");
+    }
+    unclear_text(
+        "```json\n{verdict: approve}\n```",
+        Unclear::Json,
+        "fenced non-JSON",
+    );
+    unclear_text("```json\napprove\n```", Unclear::Shape, "fenced word");
+    unclear_text(
+        "```json\n{\"verdict\":\"Approve\"}\n```",
+        Unclear::Verdict,
+        "fenced case variant",
+    );
+    let big = format!(
+        "```json\n{{\"verdict\":\"approve\",\"note\":\"{}\"}}\n```",
+        "x".repeat(REPLY_MAX_BYTES)
+    );
+    unclear_text(&big, Unclear::Size, "fenced oversize");
+    unclear_as(
+        &reply_with(&format!("```json\n{APPROVE}\n```"), StopReason::EndTurn, 1),
+        None,
+        Unclear::Tool,
+        "fenced beside a tool call",
+    );
+    unclear_as(
+        &reply_with(
+            &format!("```json\n{APPROVE}\n```"),
+            StopReason::MaxTokens,
+            0,
+        ),
+        None,
+        Unclear::Stop,
+        "fenced and cut",
+    );
 }
 
 // ------------------------------------------------------------ G6
@@ -850,7 +978,9 @@ fn corpus() -> Vec<ReviewReply> {
         r#"{"verdict":"APPROVE"}"#,
         r#"Sure! {"verdict":"approve"} Thanks"#,
         r#"{"verdict":"approve","verdict":"approve"}"#,
-        "```json\n{\"verdict\":\"approve\"}\n```",
+        // Story 4.24: an inline fence stays unclear (a fenced block on its
+        // own lines now reads as its object).
+        "```json {\"verdict\":\"approve\"}```",
         r#"{"verdict":"\u0061pprove"}"#,
         "{\"verdict\":\"\u{0430}pprove\"}",
         r#"{'verdict':'approve'}"#,
