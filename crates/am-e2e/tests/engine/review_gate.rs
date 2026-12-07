@@ -333,9 +333,12 @@ fn unclear_cases() -> Vec<UnclearCase> {
             || ScriptedTurn::text(r#"{"verdict":"approve","verdict":"return"}"#),
             Some("keys"),
         ),
+        // Story 4.24 (AD-36 amended 2026-12-07): exactly one fenced block
+        // now reads as its object, so the fenced case is one the reader
+        // refuses (a tag other than `json`).
         (
             "fenced approve",
-            || ScriptedTurn::text("```json\n{\"verdict\":\"approve\"}\n```"),
+            || ScriptedTurn::text("```JSON\n{\"verdict\":\"approve\"}\n```"),
             Some("shape"),
         ),
         (

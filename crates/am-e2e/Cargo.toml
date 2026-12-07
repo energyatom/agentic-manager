@@ -653,6 +653,16 @@ path = "tests/trust/rule_12_route_redaction_events.rs"
 name = "rule_12_route_redaction_inbox_refusal"
 path = "tests/trust/rule_12_route_redaction_inbox_refusal.rs"
 
+# Story 4.24: one reader for structured outputs, accepting one fenced block
+# (AD-36 amended 2026-12-07, AD-42).
+[[test]]
+name = "structured_output"
+path = "tests/engine/structured_output.rs"
+
+[[test]]
+name = "taint_structured_output"
+path = "tests/trust/taint_structured_output.rs"
+
 [dev-dependencies]
 # Story 3.13: the tainted-row golden variant's seam
 # (`am_app::run::testing::with_row_inputs`), compiled only under the feature.

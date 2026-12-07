@@ -9,7 +9,13 @@
 //!   most 5 findings, each at most 200 characters with hidden characters
 //!   escaped; the rest are counted.
 //! - **Not JSON** is its own finding ("its final message is not JSON"); the
-//!   engine strips no code fence and fixes no quote.
+//!   engine fixes no quote. Story 4.24 (AD-36 amended 2026-12-07): the
+//!   message first goes through `am_engine::structured::read`, so exactly
+//!   one fenced block (```` ```json ```` or ```` ``` ````, nothing around
+//!   it) is checked as its content, and `check` returns the text the
+//!   reader returned (a bare message unchanged); every form the reader
+//!   refuses is "its final message is not JSON". Only SP, HT, LF and CR
+//!   are trimmed. Tool-call arguments stay strict (`check_arguments`).
 //! - **No fetch, no read.** A `$ref` that is not local, a pattern the
 //!   linear-time engine refuses (look-around, a back-reference) and an
 //!   unknown `type` fail `compile`, in words that name the schema's id;
@@ -25,7 +31,7 @@
 use std::io::ErrorKind;
 use std::net::TcpListener;
 
-use am_engine::schema::{check, compile, words};
+use am_engine::schema::{check, check_arguments, compile, words};
 use serde_json::{Value, json};
 
 fn line_schema() -> Value {
@@ -44,7 +50,7 @@ fn line_schema() -> Value {
 fn worded(schema: &Value, message: &str) -> String {
     let compiled = compile("line", schema).unwrap_or_else(|e| panic!("compiles: {e}"));
     match check(&compiled, message) {
-        Ok(()) => panic!("{message} should not match {schema}"),
+        Ok(_) => panic!("{message} should not match {schema}"),
         Err(findings) => {
             assert!(!findings.is_empty(), "a failure has a finding");
             words(&findings)
@@ -126,9 +132,24 @@ fn not_json_is_worded() {
     let compiled = compile("line", &line_schema()).unwrap();
     for message in [
         "Here is the answer: it works",
-        "```json\n{\"line\":\"hello\"}\n```",
         "{\"line\": \"hello\"",
         "",
+        // Story 4.24: what the reader refuses, and what it passes on that
+        // the parser refuses, keep these words.
+        "```json\n{\"line\":\"hello\"}\n```\nHere is the answer",
+        "Here is the answer:\n```json\n{\"line\":\"hello\"}\n```",
+        "```json\n{\"line\":\"hello\"}\n```\n```json\n{\"line\":\"hello\"}\n```",
+        "```yaml\n{\"line\":\"hello\"}\n```",
+        "```JSON\n{\"line\":\"hello\"}\n```",
+        "```json \n{\"line\":\"hello\"}\n```",
+        "``` json\n{\"line\":\"hello\"}\n```",
+        "```json\n{\"line\":\"hello\"}",
+        "```json\n\n```",
+        "```json\n{\n```\n\"line\":\"hello\"}\n```",
+        "\u{FEFF}```json\n{\"line\":\"hello\"}\n```",
+        "Here is the answer: {\"line\":\"hello\"}",
+        "```json {\"line\":\"hello\"}```",
+        "```json\nHere is the answer hello\n```",
     ] {
         let findings = check(&compiled, message).expect_err(message);
         let text = words(&findings);
@@ -355,4 +376,93 @@ fn a_very_long_list_of_findings_is_counted_as_at_least() {
             .any(|w| w.parse::<u64>().is_ok_and(|n| n >= 900)),
         "a count of the rest: {text}"
     );
+}
+
+// ------------------------------------------------------------ story 4.24
+
+const FENCED: &str = "```json\n{\"line\":\"hello\"}\n```";
+const INNER: &str = "{\"line\":\"hello\"}";
+
+/// Row "Fenced" (AD-36 amended 2026-12-07): one fenced block passes, and
+/// `check` returns the reader's text: the JSON between the fence lines,
+/// without the fence; untagged and CRLF forms too.
+#[test]
+fn a_fenced_message_passes_and_check_returns_its_json() {
+    let compiled = compile("line", &line_schema()).unwrap();
+    for message in [
+        FENCED.to_string(),
+        format!("```\n{INNER}\n```"),
+        format!("```json\r\n{INNER}\r\n```\r\n"),
+        format!("\n ```json\n  {INNER}\n```\n\n"),
+    ] {
+        assert_eq!(
+            check(&compiled, &message),
+            Ok(INNER.to_string()),
+            "{message:?}"
+        );
+    }
+}
+
+/// Row "Bare": a bare message is returned exactly as written, its
+/// whitespace too (stored as written, `schema_repair.rs` row 16).
+#[test]
+fn a_bare_message_is_returned_unchanged() {
+    let compiled = compile("line", &line_schema()).unwrap();
+    for message in [
+        INNER,
+        "  {\"line\": \"hello\"}\n\n",
+        "\t{\"line\":\"x\"}\r\n",
+    ] {
+        assert_eq!(check(&compiled, message), Ok(message.to_string()));
+    }
+}
+
+/// A fenced block that is JSON but does not match is worded from the
+/// schema, as a bare one is (the reader only unwraps).
+#[test]
+fn a_fenced_mismatch_is_worded_from_the_schema() {
+    let text = worded(&line_schema(), "```json\n{\"line\": 7}\n```");
+    assert!(text.contains("line"), "{text}");
+    assert!(text.contains("string"), "{text}");
+    assert!(!text.contains("not JSON"), "{text}");
+}
+
+/// Boundaries: whitespace is only SP, HT, LF and CR; `check` no longer
+/// trims other Unicode spaces (a no-break space, an em space, a line
+/// separator, a byte-order mark around the object is "not JSON").
+#[test]
+fn only_four_whitespace_characters_are_trimmed() {
+    let compiled = compile("line", &line_schema()).unwrap();
+    for pad in [
+        "\u{00A0}", "\u{2003}", "\u{2028}", "\u{3000}", "\u{FEFF}", "\u{000B}", "\u{000C}",
+        "\u{0085}",
+    ] {
+        for message in [format!("{pad}{INNER}"), format!("{INNER}{pad}")] {
+            let findings = check(&compiled, &message).expect_err(&message);
+            assert!(
+                words(&findings).contains("its final message is not JSON"),
+                "{message:?}: {}",
+                words(&findings)
+            );
+        }
+    }
+}
+
+/// Tool-call arguments are a provider's structured field, not reply text:
+/// `check_arguments` is strict JSON (today's behaviour), never through the
+/// reader, so fenced arguments fail; plain ones pass or fail on the schema.
+#[test]
+fn tool_call_arguments_stay_strict() {
+    let compiled = compile("line", &line_schema()).unwrap();
+    assert_eq!(check_arguments(&compiled, INNER), Ok(()));
+    assert_eq!(check_arguments(&compiled, " {\"line\":\"x\"}\n"), Ok(()));
+    assert!(check_arguments(&compiled, "{\"line\":7}").is_err());
+    for args in [
+        FENCED.to_string(),
+        format!("```\n{INNER}\n```"),
+        format!("```json\r\n{INNER}\r\n```"),
+        "not json".to_string(),
+    ] {
+        assert!(check_arguments(&compiled, &args).is_err(), "{args:?}");
+    }
 }

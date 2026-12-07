@@ -721,12 +721,17 @@ impl Run<'_> {
             };
             let unclear = match verdict::read(&reply, keys.as_deref()) {
                 Reading::Clear(v) => {
+                    // Story 4.24 (AD-36 amended 2026-12-07): the review's
+                    // output is the reader's text (a fenced verdict without
+                    // its fence); the reader is pure, so this is what the
+                    // grammar read.
+                    let output = crate::structured::read(&out.text).unwrap_or(out.text);
                     return self.commit_review(
                         producer,
                         plan,
                         row,
                         settle,
-                        out.text,
+                        output,
                         outcome_of(v),
                         progress,
                     );

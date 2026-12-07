@@ -226,6 +226,63 @@ async fn a_schema_miss_fails_in_schema_words() {
     }
 }
 
+/// Story 4.24 (AD-36 amended 2026-12-07, AD-31): the schema part reads
+/// the reply through the one structured-output reader, so exactly one
+/// fenced block (tagged or untagged, LF or CRLF) passes.
+#[tokio::test]
+async fn a_fenced_schema_reply_passes() {
+    for reply in [
+        format!("```json\n{GOOD_JSON}\n```"),
+        format!("```\n{GOOD_JSON}\n```"),
+        format!("```json\r\n{GOOD_JSON}\r\n```\r\n"),
+    ] {
+        let llm = FakeLlm::new(vec![tool_ok(), ScriptedTurn::text(reply.as_str())]);
+        let out = run(&llm).await.unwrap();
+        assert_eq!(out.schema_output, Part::Passed, "{reply:?}");
+        assert!(out.passed(), "{reply:?}");
+    }
+}
+
+/// Story 4.24: what the reader refuses still fails the schema part with
+/// the "not JSON" finding, never the reply's text.
+#[tokio::test]
+async fn a_refused_fenced_schema_reply_fails_as_not_json() {
+    for reply in [
+        format!("```json\n{GOOD_JSON}\n```\nREPLY-CANARY"),
+        format!("REPLY-CANARY\n```json\n{GOOD_JSON}\n```"),
+        format!("```yaml\n{GOOD_JSON}\n```"),
+        format!("```JSON\n{GOOD_JSON}\n```"),
+        format!("```json\n{GOOD_JSON}\n```\n```json\n{GOOD_JSON}\n```"),
+    ] {
+        let llm = FakeLlm::new(vec![tool_ok(), ScriptedTurn::text(reply.as_str())]);
+        let out = run(&llm).await.unwrap();
+        let words = failed(&out.schema_output);
+        assert!(words.contains("not JSON"), "{reply:?}: {words}");
+        assert!(!words.contains("REPLY-CANARY"), "{words}");
+    }
+}
+
+/// Story 4.24: tool-call arguments are a provider's structured field, not
+/// reply text; they never go through the reader, so fenced arguments still
+/// fail the tool part (and the schema part is untouched).
+#[tokio::test]
+async fn fenced_tool_arguments_still_fail() {
+    for args in [
+        "```json\n{\"total\":5}\n```",
+        "```\n{\"total\":5}\n```",
+        "```json\r\n{\"total\":5}\r\n```",
+    ] {
+        let llm = FakeLlm::new(vec![
+            ScriptedTurn::text("").tool_call(TOOL_NAME, args),
+            json_ok(),
+        ]);
+        let out = run(&llm).await.unwrap();
+        let words = failed(&out.tool_call);
+        assert!(words.contains("not JSON"), "{args:?}: {words}");
+        assert_eq!(out.schema_output, Part::Passed, "{args:?}");
+    }
+}
+
 /// Row "HTTP 4xx from server": the server refusing the tool call is a
 /// failed part, worded by the app; its body is never kept.
 #[tokio::test]

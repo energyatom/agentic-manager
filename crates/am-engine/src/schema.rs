@@ -21,9 +21,13 @@
 //!   does not allow", unnamed. [`words`] shows at most five findings of at
 //!   most 200 characters each, hidden characters escaped, and counts the
 //!   rest.
-//! - **Nothing is repaired here.** The message is trimmed and parsed; a
-//!   code fence or a stray quote is a finding, not something the engine
-//!   fixes (no silent conversion).
+//! - **Nothing is repaired here.** The message goes through the one
+//!   structured-output reader (story 4.24, AD-36 amended 2026-12-07): the
+//!   bare value, or exactly one fenced block whose content is then
+//!   checked; every other form is "not JSON". The text is trimmed of SP,
+//!   HT, LF and CR only, and parsed; a stray quote is a finding, not
+//!   something the engine fixes (no silent conversion). Tool-call
+//!   arguments ([`check_arguments`]) stay strict, outside the reader.
 
 use am_domain::Instruction;
 use jsonschema::PatternOptions;
@@ -94,15 +98,42 @@ pub fn compile(schema_id: &str, schema: &Value) -> Result<Compiled, SchemaError>
         })
 }
 
-/// Checks a final `message` against the schema: trimmed, parsed as JSON,
-/// validated. `Err` holds each failure as a [`Finding`].
-pub fn check(compiled: &Compiled, message: &str) -> Result<(), Vec<Finding>> {
-    let Ok(value) = serde_json::from_str::<Value>(message.trim()) else {
-        return Err(vec![Finding("its final message is not JSON".into())]);
+/// Checks a final `message` against the schema: read through the one
+/// structured-output reader ([`crate::structured::read`]; a refused form
+/// is "its final message is not JSON"), trimmed of SP, HT, LF and CR,
+/// parsed as JSON, validated. `Ok` holds the reader's text (a bare message
+/// unchanged, a fenced block's content without its fence), which is what
+/// is stored and passed on. `Err` holds each failure as a [`Finding`].
+pub fn check(compiled: &Compiled, message: &str) -> Result<String, Vec<Finding>> {
+    let Ok(text) = crate::structured::read(message) else {
+        return Err(vec![not_json()]);
     };
+    let Ok(value) = serde_json::from_str::<Value>(text.trim_matches(crate::structured::WHITESPACE))
+    else {
+        return Err(vec![not_json()]);
+    };
+    validate(compiled, &value).map(|()| text)
+}
+
+/// Checks a tool call's arguments against the schema. They are a
+/// provider's structured field, not reply text, so they never go through
+/// the reader: strict JSON, trimmed and parsed as they are.
+pub fn check_arguments(compiled: &Compiled, arguments: &str) -> Result<(), Vec<Finding>> {
+    let Ok(value) = serde_json::from_str::<Value>(arguments.trim()) else {
+        return Err(vec![not_json()]);
+    };
+    validate(compiled, &value)
+}
+
+fn not_json() -> Finding {
+    Finding("its final message is not JSON".into())
+}
+
+/// `value` against the compiled schema, each failure a [`Finding`].
+fn validate(compiled: &Compiled, value: &Value) -> Result<(), Vec<Finding>> {
     let findings: Vec<Finding> = compiled
         .validator
-        .iter_errors(&value)
+        .iter_errors(value)
         .take(READ_AT_MOST)
         .map(|e| Finding(finding_of(&e)))
         .collect();

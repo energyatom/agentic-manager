@@ -1764,13 +1764,18 @@ fn latest(rows: &[StepRow]) -> BTreeMap<&str, &StepRow> {
 }
 
 /// The reasons a loop-back step's final message lists: its JSON object's
-/// `field`, a list of strings. Anything else is refused in words.
+/// `field`, a list of strings, read through the one structured-output
+/// reader (story 4.24, AD-36 amended 2026-12-07). Anything else is
+/// refused in words.
 fn reasons_in(output: &str, field: &str) -> Result<Vec<String>, String> {
     let shape = format!(
         "it declares `loop_back`, so its final message must be a JSON object whose `{field}` field is a list of strings (an empty list moves on)"
     );
-    let value: serde_json::Value = serde_json::from_str(output.trim())
-        .map_err(|_| format!("{shape}; its final message is not JSON"))?;
+    let not_json = || format!("{shape}; its final message is not JSON");
+    let text = crate::structured::read(output).map_err(|_| not_json())?;
+    let value: serde_json::Value =
+        serde_json::from_str(text.trim_matches(crate::structured::WHITESPACE))
+            .map_err(|_| not_json())?;
     let Some(object) = value.as_object() else {
         return Err(format!("{shape}; its final message is not a JSON object"));
     };
@@ -3068,7 +3073,7 @@ impl Run<'_> {
                 let usage = turn.as_ref().ok().and_then(|out| out.usage);
                 return self.fail(step, row, Some((call_id, usage)), why, progress);
             }
-            let Ok(out) = turn else {
+            let Ok(mut out) = turn else {
                 unreachable!("failure_of names every provider error");
             };
             if !out.tool_calls.is_empty() {
@@ -3100,10 +3105,23 @@ impl Run<'_> {
                 // Story 3.5 (AD-36): the final message is checked against
                 // the step's schema before anything reads it (a loop-back's
                 // reasons included).
-                if let (Some(declared), Some(Some(compiled))) =
-                    (&step.output_schema, self.schemas.get(i))
-                    && let Err(findings) = schema::check(compiled, &out.text)
-                {
+                // Story 4.24 (AD-36 amended 2026-12-07): a passing message
+                // is the reader's text from here on (stored, handed on).
+                let checked = match (&step.output_schema, self.schemas.get(i)) {
+                    (Some(declared), Some(Some(compiled))) => {
+                        Some((declared, schema::check(compiled, &out.text)))
+                    }
+                    _ => None,
+                };
+                let checked = match checked {
+                    Some((_, Ok(json))) => {
+                        out.text = json;
+                        None
+                    }
+                    Some((declared, Err(findings))) => Some((declared, findings)),
+                    None => None,
+                };
+                if let Some((declared, findings)) = checked {
                     let words = schema::words(&findings);
                     let settle = CallSettlement {
                         call_id: call_id.clone(),
@@ -4374,6 +4392,10 @@ impl Run<'_> {
         let HandOff::LoopBack { to, field, max } = &step.hand_off else {
             return self.succeed(step, row, call_id, out, carry, progress);
         };
+        // Story 4.24 (AD-36 amended 2026-12-07): the reasons are read
+        // through the reader; a step with no output schema keeps its final
+        // message as written (with one, the schema check already stored the
+        // reader's text).
         let reasons = match reasons_in(&out.text, field) {
             Ok(reasons) => reasons,
             Err(why) => return self.fail(step, row, Some((call_id, out.usage)), why, progress),

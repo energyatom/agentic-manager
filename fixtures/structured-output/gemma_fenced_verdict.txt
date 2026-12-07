@@ -1,0 +1,3 @@
+```json
+{"verdict": "return", "note": "The finding 'before week-end processing' in the Executive Summary is not supported by the provided branch reports (D1-E1, D1-E2, D1-E3)."}
+```
