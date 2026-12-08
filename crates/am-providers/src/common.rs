@@ -227,13 +227,19 @@ pub(crate) fn stream_error_words(words: Option<&str>) -> String {
 }
 
 /// Owner, 2026-12-08: the error of an `error` line in Ollama's stream, in
-/// Ollama's words made safe where they enter: one line with no ANSI escape,
-/// control or hidden character (`am_domain::text::shown_line`), redacted,
-/// then cut to `OLLAMA_WORDS_MAX` characters (the redaction before the
-/// cut, so a secret spanning the cut leaves no piece). With no words left,
-/// the plain stream error.
+/// Ollama's words made safe where they enter: redacted as they came (so
+/// cleaning, which drops the character after an ESC, cannot cut a key's
+/// first letter off and hide its shape; review round 1), one line with no
+/// ANSI escape, control or hidden character (`am_domain::text::shown_line`),
+/// redacted again (a key split by a hidden character is whole now), then
+/// cut to `OLLAMA_WORDS_MAX` characters (the redaction before the cut, so a
+/// secret spanning the cut leaves no piece). With no words left, the plain
+/// stream error.
 pub(crate) fn ollama_error(words: Option<&str>) -> ProviderError {
-    let line = words.map(|w| am_domain::redaction::redact(&am_domain::text::shown_line(w)));
+    let line = words.map(|w| {
+        let raw = am_domain::redaction::redact(w);
+        am_domain::redaction::redact(&am_domain::text::shown_line(&raw))
+    });
     match line.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
         Some(line) => ProviderError::ollama_said(&am_domain::text::cut_chars(
             line,

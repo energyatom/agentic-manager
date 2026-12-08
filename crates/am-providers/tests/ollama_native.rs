@@ -910,3 +910,34 @@ async fn ollama_words_are_redacted_cleaned_and_cut_where_they_enter() {
         carried.chars().count()
     );
 }
+
+/// Review round 1 (low): cleaning drops the character after ESC (and the
+/// final byte of `ESC [`), which could cut the first letter off a key shape
+/// so that the rest no longer looks like a key. The raw words are redacted
+/// before they are cleaned, so no piece of an unregistered key is shown.
+#[tokio::test]
+async fn a_key_shape_right_after_an_escape_is_redacted() {
+    const AFTER_ESC: &str = "sk-ant-api03-afteresc0-0123456789abcdefABCDEF";
+    const AFTER_CSI: &str = "sk-ant-api03-aftercsi0-0123456789abcdefABCDEF";
+    let text = format!("one \u{1b}{AFTER_ESC} two \u{1b}[{AFTER_CSI} three");
+    let line = json!({ "error": text });
+    let egress = FakeEgress::new();
+    egress.respond(CHAT, FakeResponse::json(200, &format!("{line}\n")));
+    let got = OllamaNativeProvider::local(egress.clone())
+        .stream(
+            request(Some(4096)),
+            Cancel::new(),
+            Arc::new(CollectEvents::default()),
+        )
+        .await;
+    let Err(e) = got else {
+        panic!("a stream error, not {got:?}")
+    };
+    let said = e.ollama_words("local-ollama").expect("Ollama's words");
+    for words in [&said, &e.to_string()] {
+        for leaked in ["afteresc0", "aftercsi0", "0123456789abcdef"] {
+            assert!(!words.contains(leaked), "{leaked} leaked: {words}");
+        }
+        assert!(words.contains("one") && words.contains("three"), "{words}");
+    }
+}

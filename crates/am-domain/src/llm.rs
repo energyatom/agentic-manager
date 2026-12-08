@@ -431,7 +431,10 @@ const OLLAMA_SAID: &str = "Ollama said: ";
 
 /// The most characters of Ollama's words a person is shown: 200, so that
 /// the left try's run-log line, which the store keeps to 300 characters,
-/// still holds the model's name, the words and what happened next.
+/// usually still holds the model's name, the words and what happened next.
+/// With full-length words and long model names it can still be cut, losing
+/// its closing quote and ending (DR-298); the step reason and the Failure
+/// item keep them.
 pub const OLLAMA_WORDS_MAX: usize = 200;
 
 impl ProviderError {
