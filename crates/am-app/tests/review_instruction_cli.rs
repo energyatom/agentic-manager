@@ -194,6 +194,40 @@ async fn each_review_request_holds_the_general_line() {
     }
 }
 
+/// The two sentences on what a reviewer may ask for (owner, 2026-12-08;
+/// AD-42 *Reviewer instruction*), exactly as approved.
+const SUPPORTED_SENTENCES: &str = "Supported means stated in the inputs shown; never ask for outside records, access or checks. Return only for faults the author can fix by rewriting.";
+
+/// A review call of `workflow` and its repair carry the two sentences
+/// directly after the general line.
+async fn holds_the_supported_sentences(workflow: &str) {
+    let expected = format!("{GENERAL_LINE} {SUPPORTED_SENTENCES}");
+    let asked = reviewed(workflow).await;
+    assert!(
+        instructions(&asked[0])
+            .iter()
+            .any(|i| i.contains(&expected)),
+        "{workflow}: the review call holds the two sentences: {:?}",
+        instructions(&asked[0])
+    );
+    let repair = last_instruction(&asked[1]);
+    assert!(
+        repair.contains(&expected),
+        "{workflow}: the repair call holds the two sentences: {repair}"
+    );
+}
+
+/// Written before the sentences exist (2026-12-08).
+#[tokio::test]
+async fn a_single_step_review_and_its_repair_hold_the_supported_sentences() {
+    holds_the_supported_sentences("stepped").await;
+}
+
+#[tokio::test]
+async fn a_fan_in_review_and_its_repair_hold_the_supported_sentences() {
+    holds_the_supported_sentences("gathered").await;
+}
+
 /// Every `const <NAME>INSTRUCTION…: &str = "…";` in shipped code under
 /// `crates/*/src/`, as (file, name, text).
 fn instruction_constants() -> Vec<(String, String, String)> {
