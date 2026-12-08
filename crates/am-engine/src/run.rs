@@ -4302,11 +4302,21 @@ impl Run<'_> {
                             }
                             _ => Answer::Answered,
                         });
+                        // Owner, 2026-12-08 (DR-131 narrowed): a
+                        // `local-ollama` stream error also says what Ollama
+                        // said, for a person only; the audit keeps the
+                        // fixed words.
+                        let mut verb = failed.verb;
+                        if let Some(said) = e.ollama_words(&link.account) {
+                            verb = format!(
+                                "failed (its stream reported an error; Ollama said: \"{said}\")"
+                            );
+                        }
                         (
                             None,
                             Leaving {
                                 reason: LeftReason::Error,
-                                verb: failed.verb,
+                                verb,
                                 audit: failed.audit,
                                 class: failed.class,
                             },

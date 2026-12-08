@@ -92,9 +92,9 @@ pub use host::{HostPattern, HostPatternError};
 pub use inbox::{Decision, InboxKind, QuestionChoice, StepStatus};
 pub use llm::{
     ChatOutcome, ChatRequest, CheckedWindow, ErrorClass, EventSink, FileEstimate, FileInputs,
-    FileLimits, FileMeasure, LlmProvider, Message, ModelCapabilities, OutputLimitField, Part,
-    ProviderError, RawStreamSink, Role, StopReason, StreamEvent, ToolCall, ToolSpec, Usage,
-    check_files,
+    FileLimits, FileMeasure, LlmProvider, Message, ModelCapabilities, OLLAMA_WORDS_MAX,
+    OutputLimitField, Part, ProviderError, RawStreamSink, Role, StopReason, StreamEvent, ToolCall,
+    ToolSpec, Usage, check_files,
 };
 pub use local::{
     ContextWindows, DEFAULT_CONTEXT_WINDOW, KnownWindow, LocalHealth, LocalModel, LocalModelKind,

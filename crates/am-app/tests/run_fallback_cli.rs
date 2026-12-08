@@ -500,3 +500,38 @@ async fn a_local_ollama_500_says_may_not_fit_in_run_output_and_the_failure_item(
     assert!(!ran.all().contains(CANARY), "{}", ran.all());
     assert!(!failure.body.contains(CANARY), "{}", failure.body);
 }
+
+/// Owner, 2026-12-08: Ollama's own words for a stream error (its tool-call
+/// parser failed) reach `agentic run`'s output and the Failure item, as
+/// Ollama's; the audit log keeps the fixed words. (Their redaction where
+/// they enter is am-providers' `tests/ollama_native.rs`.)
+#[tokio::test(start_paused = true)]
+async fn an_ollama_stream_error_shows_its_words_in_run_output_and_the_failure_item() {
+    const SAID: &str = "error parsing tool call: raw='{'name':'tool-x'";
+    let env = env();
+    let root = env.project();
+    let lm = Scripted::new("local-lmstudio", vec![http(400)]);
+    let words = match am_domain::ProviderError::ollama_said(
+        "error parsing tool call: raw='{'name':'tool-x'', err=unexpected end of JSON input",
+    ) {
+        am_domain::ProviderError::Protocol(m) => m,
+        other => panic!("{other:?}"),
+    };
+    let ol = Scripted::new("local-ollama", vec![Act::Protocol(words)]);
+
+    let ran = env.run(&root, "hello", &lm, &ol, limits_with(Zero)).await;
+
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    let (run_id, _) = ran.run_line();
+    assert!(ran.err.contains("Ollama said: \""), "{}", ran.all());
+    assert!(ran.err.contains(SAID), "{}", ran.all());
+    let items = env.items(&root, &run_id);
+    let failure = items
+        .iter()
+        .find(|i| i.kind == InboxKind::Failure)
+        .expect("a Failure item");
+    assert!(failure.body.contains(SAID), "{}", failure.body);
+    let audit = env.audit(&root);
+    assert!(!audit.contains("tool-x"), "{audit}");
+    assert!(!audit.contains("parsing tool call"), "{audit}");
+}

@@ -40,8 +40,8 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use crate::common::{
-    egress_error, file_label, render_engine_result, render_trusted, render_untrusted_data,
-    send_cancellable, stream_error_words,
+    egress_error, file_label, ollama_error, render_engine_result, render_trusted,
+    render_untrusted_data, send_cancellable,
 };
 use crate::local::OLLAMA_CHAT;
 use crate::openai_compat::{IMAGE_TYPES, RAW_STREAM_CAP, is_odd, saw_tag, split_thinking};
@@ -324,7 +324,9 @@ fn on_line(
         let words = err
             .as_str()
             .or_else(|| err.get("message").and_then(Value::as_str));
-        return Err(ProviderError::Protocol(stream_error_words(words)));
+        // Owner, 2026-12-08: worded as Ollama's, so the engine can show
+        // them to a person (`ProviderError::ollama_words`).
+        return Err(ollama_error(words));
     }
     let message = &v["message"];
     if let Some(r) = message["thinking"].as_str().filter(|r| !r.is_empty()) {

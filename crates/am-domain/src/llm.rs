@@ -425,6 +425,18 @@ pub enum ErrorClass {
 /// The HTTP statuses that are transient (story 3.8 Design Notes).
 const TRANSIENT_STATUSES: [u16; 8] = [408, 425, 429, 500, 502, 503, 504, 529];
 
+/// How a stream error in Ollama's own words begins (made only by
+/// [`ProviderError::ollama_said`]).
+const OLLAMA_SAID: &str = "Ollama said: ";
+
+/// The most characters of Ollama's words a person is shown: 200, so that
+/// the left try's run-log line, which the store keeps to 300 characters,
+/// usually still holds the model's name, the words and what happened next.
+/// With full-length words and long model names it can still be cut, losing
+/// its closing quote and ending (DR-298); the step reason and the Failure
+/// item keep them.
+pub const OLLAMA_WORDS_MAX: usize = 200;
+
 impl ProviderError {
     /// The one place the error classes are listed (story 3.8).
     pub fn class(&self) -> ErrorClass {
@@ -445,6 +457,33 @@ impl ProviderError {
         let oom = matches!(self, ProviderError::Http { status: 500, .. })
             && account == crate::net::LOCAL_OLLAMA;
         oom.then_some("the model may not fit in this computer's memory; try a smaller model")
+    }
+
+    /// The stream error of an `error` line in Ollama's NDJSON stream, in
+    /// Ollama's words. `words` are already made safe where they entered
+    /// (am-providers' `ollama_error`: one line, redacted, cut); only the
+    /// Ollama adapter makes it, and [`ProviderError::ollama_words`] reads it.
+    pub fn ollama_said(words: &str) -> ProviderError {
+        ProviderError::Protocol(format!("{OLLAMA_SAID}{words}"))
+    }
+
+    /// What Ollama's stream said, as a person reads it (owner, 2026-12-08;
+    /// DR-131 narrowed for this one case): only for a `local-ollama` stream
+    /// error made by [`ProviderError::ollama_said`]; `None` for every other
+    /// Account and error, and when no words are left. The text is untrusted
+    /// and only shown to a person. It was redacted where it entered; here it
+    /// is made one line again ([`crate::text::shown_line`]) and cut to
+    /// [`OLLAMA_WORDS_MAX`] characters, so no other maker can widen it.
+    pub fn ollama_words(&self, account: &str) -> Option<String> {
+        let ProviderError::Protocol(words) = self else {
+            return None;
+        };
+        if account != crate::net::LOCAL_OLLAMA {
+            return None;
+        }
+        let said = words.strip_prefix(OLLAMA_SAID)?;
+        let line = crate::text::cut_chars(&crate::text::shown_line(said), OLLAMA_WORDS_MAX);
+        (!line.is_empty()).then_some(line)
     }
 
     /// The worded refusal for a file the model cannot read (AD-30).
@@ -511,4 +550,29 @@ pub trait LlmProvider: Send + Sync {
         cancel: Arc<dyn CancelSignal>,
         sink: Arc<dyn EventSink>,
     ) -> BoxFuture<Result<ChatOutcome, ProviderError>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only a `local-ollama` error made by `ollama_said`, and not one with
+    /// no words once cleaned.
+    #[test]
+    fn ollama_words_only_for_its_own_error() {
+        let said = ProviderError::ollama_said("bad \u{200B}call");
+        assert_eq!(
+            said.ollama_words(crate::net::LOCAL_OLLAMA).as_deref(),
+            Some("bad call")
+        );
+        assert_eq!(said.ollama_words("local-lmstudio"), None);
+        let plain = ProviderError::Protocol("bad call".into());
+        assert_eq!(plain.ollama_words(crate::net::LOCAL_OLLAMA), None);
+        let blank = ProviderError::ollama_said("\u{1b}[0m \n\u{202E}");
+        assert_eq!(blank.ollama_words(crate::net::LOCAL_OLLAMA), None);
+        let long = ProviderError::ollama_said(&"é".repeat(OLLAMA_WORDS_MAX + 5));
+        let shown = long.ollama_words(crate::net::LOCAL_OLLAMA).unwrap();
+        assert_eq!(shown.chars().count(), OLLAMA_WORDS_MAX + 1);
+        assert!(shown.ends_with('…'));
+    }
 }
