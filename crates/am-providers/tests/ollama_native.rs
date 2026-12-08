@@ -790,3 +790,123 @@ fn lm_studios_body_is_pinned() {
         r#"{"max_tokens":256,"messages":[{"content":"Answer briefly.","role":"system"},{"content":[{"text":"Say OK.","type":"text"}],"role":"user"}],"model":"qwen3.5:4b","stream":true,"stream_options":{"include_usage":true}}"#
     );
 }
+
+// ------------------------------------------------------------------ Ollama's own words
+
+/// Owner, 2026-12-08: Ollama answers 200 and reports its tool-call parser's
+/// failure as an `error` line in the stream. The adapter words it as
+/// Ollama's, so the engine can show it to a person for `local-ollama` only:
+/// redacted, on one line, a double quote shown as a single one.
+#[tokio::test]
+async fn an_error_line_is_worded_as_ollamas() {
+    let line = json!({
+        "error": "error parsing tool call: raw='{\"name\":\"tool-x\",\"arguments\":{\"text\":\"abc', err=unexpected end of JSON input"
+    });
+    let egress = FakeEgress::new();
+    egress.respond(CHAT, FakeResponse::json(200, &format!("{line}\n")));
+    let got = OllamaNativeProvider::local(egress.clone())
+        .stream(
+            request(Some(4096)),
+            Cancel::new(),
+            Arc::new(CollectEvents::default()),
+        )
+        .await;
+    let Err(e) = got else {
+        panic!("a stream error, not {got:?}")
+    };
+    assert!(matches!(e, ProviderError::Protocol(_)), "{e:?}");
+    assert_eq!(
+        e.ollama_words("local-ollama").as_deref(),
+        Some(
+            "error parsing tool call: raw='{'name':'tool-x','arguments':{'text':'abc', err=unexpected end of JSON input"
+        )
+    );
+    for other in ["local-lmstudio", "cloud-a"] {
+        assert_eq!(e.ollama_words(other), None, "{other}");
+    }
+}
+
+/// An adapter refusal is the adapter's words, never Ollama's: the request
+/// with no window and an error line with no words show nothing as said.
+#[tokio::test]
+async fn only_an_error_line_with_words_is_ollamas() {
+    let refused = OllamaNativeProvider::local(FakeEgress::new())
+        .request_body(&request(None))
+        .unwrap_err();
+    assert_eq!(refused.ollama_words("local-ollama"), None, "{refused:?}");
+
+    let egress = FakeEgress::new();
+    egress.respond(CHAT, FakeResponse::json(200, "{\"error\":{}}\n"));
+    let got = OllamaNativeProvider::local(egress.clone())
+        .stream(
+            request(Some(4096)),
+            Cancel::new(),
+            Arc::new(CollectEvents::default()),
+        )
+        .await;
+    let Err(e) = got else {
+        panic!("a stream error, not {got:?}")
+    };
+    assert_eq!(e.ollama_words("local-ollama"), None, "{e:?}");
+}
+
+/// Owner, 2026-12-08: the words are made safe where they enter, in the
+/// adapter: redacted (a registered canary and a key shape), on one line
+/// without ANSI escapes, control or hidden characters, and cut to 200
+/// characters, the redaction before the cut, so a secret that spans the cut
+/// leaves no piece of itself. The error itself carries only those words.
+#[tokio::test]
+async fn ollama_words_are_redacted_cleaned_and_cut_where_they_enter() {
+    const CANARY: &str = "canary-ollama-adapter-4d2b8e61f07a";
+    const SHAPED: &str = "sk-ant-api03-ollamaadapter-0123456789abcdefABCDEF";
+    am_domain::redaction::register(CANARY);
+    let head = format!(
+        "\u{1b}[31mbad\u{1b}[0m line\nsecond\r\nthird\u{202E}rev\u{200B}zw\u{7}bell key {SHAPED} "
+    );
+    // Cleaned and not yet redacted the head is this long; the canary then
+    // starts 8 characters before the cut at 200, so a cut made before the
+    // redaction would leave its first 8 characters, too few to redact.
+    let cleaned = "bad line second thirdrevzwbell key ".len() + SHAPED.len() + 1;
+    let text = format!(
+        "{head}{}{CANARY} {} END-MARK-77",
+        "p".repeat(192 - cleaned),
+        "t".repeat(1000)
+    );
+    let line = json!({ "error": text });
+    let egress = FakeEgress::new();
+    egress.respond(CHAT, FakeResponse::json(200, &format!("{line}\n")));
+    let got = OllamaNativeProvider::local(egress.clone())
+        .stream(
+            request(Some(4096)),
+            Cancel::new(),
+            Arc::new(CollectEvents::default()),
+        )
+        .await;
+    let Err(e) = got else {
+        panic!("a stream error, not {got:?}")
+    };
+    let said = e.ollama_words("local-ollama").expect("Ollama's words");
+    // Everything the error carries, as `agentic accounts test` prints it.
+    let carried = e.to_string();
+    for words in [&said, &carried] {
+        assert!(words.contains("bad line second third"), "{words}");
+        assert!(words.contains("[redacted]"), "{words}");
+        for leaked in [CANARY, &CANARY[..8], SHAPED, "ollamaadapter"] {
+            assert!(!words.contains(leaked), "{leaked} leaked: {words}");
+        }
+        assert!(!words.contains("[31m") && !words.contains("[0m"), "{words}");
+        for c in words.chars() {
+            assert!(!c.is_control(), "{:04X} in {words}", u32::from(c));
+            assert!(!am_domain::text::is_hidden(c), "{:04X}", u32::from(c));
+        }
+        assert!(!words.contains("END-MARK-77"), "cut: {words}");
+        assert!(!words.contains('"'), "{words}");
+    }
+    assert!(said.chars().count() <= 201, "{}", said.chars().count());
+    assert!(said.chars().count() >= 150, "{}", said.chars().count());
+    assert!(
+        carried.chars().count() <= 260,
+        "{}",
+        carried.chars().count()
+    );
+}
