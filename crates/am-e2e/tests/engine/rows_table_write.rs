@@ -317,7 +317,7 @@ async fn an_unknown_row_is_a_tool_error_without_its_id() {
 /// wrong type, a required column missing) is a `failed` tool call whose
 /// untrusted result is worded from the table's columns and types, never
 /// the model's values; the one key it repeats is the undeclared column's
-/// name (owner, 2026-12-08); nothing is written.
+/// name, cut to 15 characters (owner, 2026-12-08); nothing is written.
 #[tokio::test]
 async fn a_bad_row_is_a_tool_error_in_words() {
     const KEY: &str = "column_canary_41aa";
@@ -340,7 +340,7 @@ async fn a_bad_row_is_a_tool_error_in_words() {
     assert!(rows_of(&p.db, TABLE).is_empty());
     let requests = model.requests();
     for (n, words_from_columns) in [
-        (1, vec![KEY, "ref", "title"]),
+        (1, vec![&KEY[..15], "ref", "title"]),
         (2, vec!["amount", "number"]),
         (3, vec!["ref"]),
     ] {
@@ -352,7 +352,8 @@ async fn a_bad_row_is_a_tool_error_in_words() {
             assert!(words.contains(w), "request {n} names `{w}`: {words}");
         }
         assert!(!words.contains(VALUE), "{words}");
-        assert_eq!(words.contains(KEY), n == 1, "{words}");
+        assert!(!words.contains(&KEY[..16]), "{words}");
+        assert_eq!(words.contains(&KEY[..15]), n == 1, "{words}");
     }
     let j = journal(&p.db);
     let attempt = j.attempt("collect", 1);

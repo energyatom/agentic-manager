@@ -10,9 +10,9 @@
 //! every refusal is worded from the table's schema (column ids, types, a
 //! status column's values), never from a key or value the model chose, with
 //! one exception (owner, 2026-12-08): the refusal for a column the table
-//! does not declare repeats its name, cleaned, redacted and cut
-//! ([`shown_name`]). ToolGate hands every refusal to the model as untrusted
-//! data.
+//! does not declare repeats its name, only when it is plain and then cut
+//! short ([`shown_name`]). ToolGate hands every refusal to the model as
+//! untrusted data.
 //!
 //! The data is checked by hand against the declared columns (no cleaning,
 //! no normalising, no status transitions): `data` is a JSON object; every
@@ -27,9 +27,7 @@
 //! re-serialised.
 
 use am_domain::ToolSpec;
-use am_domain::redaction::{MARKER, redact};
 use am_domain::rows::{ColumnKind, ColumnSpec, DeclaredTable, PreparedRow, RowTool};
-use am_domain::text::is_hidden;
 use serde_json::{Map, Value, json};
 
 /// The tool's id (AD-11's built-in table).
@@ -39,8 +37,9 @@ pub const NAME: &str = "table_write";
 /// row.
 const MAX_DATA_BYTES: usize = 64 * 1024;
 
-/// The most characters of an undeclared column's name a refusal repeats.
-const MAX_NAME_CHARS: usize = 64;
+/// The most characters of an undeclared column's name a refusal repeats:
+/// under the 16 a piece of a registered secret needs (AD-17).
+const MAX_NAME_CHARS: usize = 15;
 
 /// The most undeclared columns a refusal names; the rest are counted.
 const MAX_NAMES: usize = 5;
@@ -245,29 +244,27 @@ fn column_ids(table: &DeclaredTable) -> String {
 }
 
 /// An undeclared column's name, the model's own text, as a refusal repeats
-/// it: no control or hidden character, newline or backtick, at most
-/// [`MAX_NAME_CHARS`] characters, and only the redaction mark when it holds
-/// a key (AD-17).
-fn shown_name(key: &str) -> String {
-    let stripped: String = key
-        .chars()
-        .filter(|c| *c != '`' && !c.is_control() && !is_hidden(*c))
-        .collect();
-    // Checked as written and as stripped (stripping can join a split key,
-    // or a line to a key), and before the cut. The whole name goes: a key
-    // split by a stripped character would otherwise leave its tail.
-    if redact(key) != key || redact(&stripped) != stripped {
-        return format!("`{MARKER}`");
+/// it: only when every character is an ASCII letter, digit, `_` or `-`, and
+/// then its first [`MAX_NAME_CHARS`], marked when cut. `None` for any other
+/// name, which is never stripped, joined or repeated in part.
+fn shown_name(key: &str) -> Option<String> {
+    let plain = !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !plain {
+        return None;
     }
-    if stripped.trim().is_empty() {
-        return "a name with nothing to show".to_string();
-    }
-    let cut: String = stripped.chars().take(MAX_NAME_CHARS).collect();
-    format!("`{cut}`")
+    Some(match key.get(..MAX_NAME_CHARS) {
+        Some(start) if start.len() < key.len() => {
+            format!("`{start}` (cut to its first {MAX_NAME_CHARS} characters)")
+        }
+        _ => format!("`{key}`"),
+    })
 }
 
 /// The refusal for the keys of `data` that are no column of `table`, if
-/// there are any.
+/// there are any. It always lists the table's columns.
 fn undeclared(columns: &Map<String, Value>, table: &DeclaredTable) -> Option<String> {
     let unknown: Vec<&String> = columns
         .keys()
@@ -276,30 +273,39 @@ fn undeclared(columns: &Map<String, Value>, table: &DeclaredTable) -> Option<Str
     if unknown.is_empty() {
         return None;
     }
-    let mut names: Vec<String> = unknown
-        .iter()
-        .take(MAX_NAMES)
-        .map(|key| shown_name(key))
-        .collect();
-    if unknown.len() > MAX_NAMES {
-        names.push(format!("and {} more", unknown.len() - MAX_NAMES));
+    let mut names: Vec<String> = unknown.iter().filter_map(|key| shown_name(key)).collect();
+    let hidden = unknown.len() - names.len();
+    if names.len() > MAX_NAMES {
+        let more = names.len() - MAX_NAMES;
+        names.truncate(MAX_NAMES);
+        names.push(format!("and {more} more"));
     }
     let what = if unknown.len() == 1 {
         "a column"
     } else {
         "columns"
     };
-    Some(format!(
-        "`data` names {what} the table `{}` does not declare: {}; its columns are: {}",
-        table.id,
-        names.join(", "),
-        column_ids(table)
-    ))
+    let mut why = format!(
+        "`data` names {what} the table `{}` does not declare",
+        table.id
+    );
+    if !names.is_empty() {
+        why.push_str(&format!(": {}", names.join(", ")));
+    }
+    match hidden {
+        0 => {}
+        1 => why.push_str("; one name is not shown because it is not a plain column name"),
+        n => why.push_str(&format!(
+            "; {n} names are not shown because they are not plain column names"
+        )),
+    }
+    why.push_str(&format!("; its columns are: {}", column_ids(table)));
+    Some(why)
 }
 
 /// Every key a declared column and every value of its column's type; a
 /// required column never `null`. Words from the table's schema, and an
-/// undeclared column's cleaned name.
+/// undeclared column's name as [`shown_name`] allows.
 fn check_columns(columns: &Map<String, Value>, table: &DeclaredTable) -> Result<(), String> {
     if let Some(why) = undeclared(columns, table) {
         return Err(why);

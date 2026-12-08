@@ -9,7 +9,7 @@
 //! - A bad row is refused in words built from the table's schema (column
 //!   ids, types, a status column's values), never from the model's values
 //!   or keys, but one (owner, 2026-12-08): the name of a column the table
-//!   does not declare, cleaned and bounded: not an object, an undeclared column, a wrong type, a missing
+//!   does not declare, only when it is plain and cut short: not an object, an undeclared column, a wrong type, a missing
 //!   required column on insert, a required column set to `null`, a status
 //!   value outside its values, data over 64 KiB, and a `row_id` that is not
 //!   a UUID.
@@ -513,8 +513,22 @@ fn an_id_at_version_is_refused_never_parsed() {
 /// `entries`' columns, as declared (not in alphabetical order).
 const COLUMNS: &str = "ref, title, amount, count, done, due, at, link, state, extra";
 
-/// The most characters of a model-written column name a refusal repeats.
-const NAME_CAP: usize = 64;
+/// The most characters of a model-written column name a refusal repeats:
+/// one under the 16 a piece of a registered secret needs.
+const NAME_CAP: usize = 15;
+
+/// What follows a name that was cut.
+const CUT: &str = "(cut to its first 15 characters)";
+
+/// What stands for one name that is not plain.
+const NOT_SHOWN: &str = "one name is not shown because it is not a plain column name";
+
+/// The refusal for one update naming the one column `name`.
+fn unknown_name(name: &str) -> String {
+    let mut data = Map::new();
+    data.insert(name.to_string(), json!(1));
+    unknown(Value::Object(data))
+}
 
 fn unknown(data: Value) -> String {
     prepare(update(data)).expect_err("an undeclared column")
@@ -556,6 +570,10 @@ fn a_refusal_for_an_unknown_column_names_it_and_lists_the_columns() {
         );
         assert!(why.contains("`entries`"), "{why}");
     }
+    let why = unknown(json!({ "reason": "canary-value-v2" }));
+    assert!(why.contains("does not declare: `reason`;"), "{why}");
+    assert!(why.contains(COLUMNS), "{why}");
+    assert!(!why.contains("canary-value-v2"), "{why}");
     // Every unknown one, though a declared column beside them is bad too.
     let why = unknown(json!({ "colour": "x", "amount": "lots", "shade": 2 }));
     assert!(why.contains("`colour`"), "{why}");
@@ -563,22 +581,22 @@ fn a_refusal_for_an_unknown_column_names_it_and_lists_the_columns() {
     assert!(why.contains(COLUMNS), "{why}");
 }
 
-/// The echoed name is bounded in length, and so is the number of names.
+/// A name of 16 characters or more is cut to its first 15 and marked as
+/// cut; one of 15 is whole and unmarked; the number of names is bounded.
 #[test]
-fn an_echoed_column_name_is_bounded() {
-    let mut data = Map::new();
-    data.insert("z".repeat(5000), json!(1));
-    let why = unknown(Value::Object(data));
-    assert!(why.contains(&"z".repeat(NAME_CAP)), "{why}");
-    assert!(!why.contains(&"z".repeat(NAME_CAP + 1)), "{why}");
-    assert!(why.len() < 1000, "{} bytes", why.len());
+fn an_echoed_column_name_is_cut_to_fifteen_characters() {
+    let why = unknown_name("Ab_-0123456789c");
+    assert!(why.contains("`Ab_-0123456789c`"), "{why}");
+    assert!(!why.contains(CUT), "{why}");
 
-    // Cut by characters, never inside one.
-    let mut data = Map::new();
-    data.insert("é".repeat(500), json!(1));
-    let why = unknown(Value::Object(data));
-    assert!(why.contains(&"é".repeat(NAME_CAP)), "{why}");
-    assert!(!why.contains(&"é".repeat(NAME_CAP + 1)), "{why}");
+    for name in ["abcdefghijklmnop".to_string(), "z".repeat(5000)] {
+        let why = unknown_name(&name);
+        let kept = &name[..NAME_CAP];
+        assert!(why.contains(&format!("`{kept}` {CUT}")), "{why}");
+        assert!(!why.contains(&name[..NAME_CAP + 1]), "{why}");
+        assert!(why.contains(COLUMNS), "{why}");
+        assert!(why.len() < 1000, "{} bytes", why.len());
+    }
 
     let many: Map<String, Value> = (0..200)
         .map(|n| (format!("unknown_{n:03}"), json!(1)))
@@ -586,60 +604,59 @@ fn an_echoed_column_name_is_bounded() {
     let why = unknown(Value::Object(many));
     assert_eq!(why.matches("unknown_").count(), 5, "{why}");
     assert!(why.contains("and 195 more"), "{why}");
+    assert!(why.contains(COLUMNS), "{why}");
     assert!(why.len() < 1000, "{} bytes", why.len());
 }
 
-/// Control and hidden characters, newlines and backticks are stripped from
-/// an echoed name, so it cannot close its own quotes or start a line.
+/// A name with any other character is never stripped, joined or repeated
+/// in part: the words say it is not shown, and still list the columns.
 #[test]
-fn an_echoed_column_name_is_stripped() {
-    let name = "co`lo\nur\r\t\u{1b}[31m\u{202e}\u{2028}\u{200b}\u{0}`";
-    let mut data = Map::new();
-    data.insert(name.to_string(), json!(1));
-    let why = unknown(Value::Object(data));
-    assert!(why.contains("`colour[31m`"), "{why:?}");
-    assert!(
-        !why.chars()
-            .any(|c| c.is_control() || am_domain::text::is_hidden(c)),
-        "{why:?}"
-    );
+fn a_name_that_is_not_plain_is_not_repeated_in_any_part() {
+    for gap in [
+        "`", "\n", " ", "\r", "\t", "\u{1b}", "\u{202e}", "\u{200b}", "\u{0}", ".", "/", "é",
+    ] {
+        let why = unknown_name(&format!("zqx{gap}wvk"));
+        assert!(why.contains(NOT_SHOWN), "{gap:?}: {why}");
+        assert!(
+            !why.contains("zqx") && !why.contains("wvk"),
+            "{gap:?}: {why:?}"
+        );
+        assert!(why.contains(COLUMNS), "{why}");
+        assert!(!why.contains('\n'), "{why:?}");
+    }
+    let why = unknown_name("");
+    assert!(why.contains(NOT_SHOWN), "{why}");
 
-    // A name with nothing left to show.
-    let why = unknown(json!({ "`\n`": 1 }));
-    assert!(why.contains("a name with nothing to show"), "{why}");
+    // A plain name beside them is still named; several are counted.
+    let why = unknown(json!({ "reason": 1, "zqx wvk": 2 }));
+    assert!(why.contains("`reason`"), "{why}");
+    assert!(why.contains(NOT_SHOWN), "{why}");
+    assert!(!why.contains("zqx"), "{why}");
+    let why = unknown(json!({ "zqx wvk": 1, "wvk zqx": 2 }));
+    assert!(
+        why.contains("2 names are not shown because they are not plain column names"),
+        "{why}"
+    );
+    assert!(!why.contains("zqx") && !why.contains("wvk"), "{why}");
     assert!(why.contains(COLUMNS), "{why}");
 }
 
-/// A key-shaped name is redacted, whole or split by stripped characters,
-/// and one longer than the cap is redacted before it is cut.
+/// A key-shaped name never appears past 15 characters, and one split by
+/// another character does not appear at all.
 #[test]
-fn an_echoed_column_name_is_redacted() {
-    // Canaries, assembled so no key-shaped text stands in this file.
-    let whole = ["sk-ant-", "api03-canaryColumn-0123456789abcdef"].concat();
-    let split = ["sk-", "`ant-\n", "api03-canaryColumn-0123456789abcdef"].concat();
-    let after_a_line = ["note\n", &whole].concat();
-    let long = format!("{}{}", "p ".repeat(20), whole);
-    for name in [&whole, &split, &after_a_line, &long] {
-        let mut data = Map::new();
-        data.insert(name.clone(), json!(1));
-        let why = unknown(Value::Object(data));
-        assert!(!why.contains("canaryColumn"), "{why}");
-        assert!(!why.contains("sk-ant"), "{why}");
-        assert!(why.contains(COLUMNS), "{why}");
+fn a_key_shaped_name_never_appears_past_fifteen_characters() {
+    // A canary, assembled so no key-shaped text stands in this file.
+    let key = ["sk-ant-", "api03-canaryColumn-0123456789abcdef"].concat();
+    let why = unknown_name(&key);
+    for window in key.as_bytes().windows(NAME_CAP + 1) {
+        let piece = std::str::from_utf8(window).unwrap();
+        assert!(!why.contains(piece), "{piece}: {why}");
     }
-    let mut data = Map::new();
-    data.insert(whole.clone(), json!(1));
-    let why = unknown(Value::Object(data));
-    assert!(why.contains(am_domain::redaction::MARKER), "{why}");
+    assert!(why.contains(COLUMNS), "{why}");
 
-    // Split past the point where the key's shape is already known: no tail
-    // of it is repeated either.
-    for gap in ["`", "\n", "\u{200b}"] {
-        let name = [&whole[..24], gap, "tailCanary9876543210"].concat();
-        let mut data = Map::new();
-        data.insert(name, json!(1));
-        let why = unknown(Value::Object(data));
-        assert!(!why.contains("tailCanary"), "{why}");
-        assert!(why.contains(am_domain::redaction::MARKER), "{why}");
+    for gap in ["`", "\n", " "] {
+        let why = unknown_name(&[&key[..10], gap, &key[10..]].concat());
+        assert!(why.contains(NOT_SHOWN), "{why}");
+        assert!(!why.contains("sk-ant") && !why.contains("canary"), "{why}");
     }
 }
