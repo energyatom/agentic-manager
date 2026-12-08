@@ -209,7 +209,7 @@ step report.review: prompt call 0 part 1 role instruction `Role instructions` ta
 step report.review: prompt call 0 part 2 goal instruction `Goal` taint 0 bytes 143 sha256 691bc3829440
 step report.review: prompt call 0 part 3 backstory instruction `Backstory` taint 0 bytes 132 sha256 fcbedef2101c
 step report.review: prompt call 0 part 4 today instruction `Today` taint 0 bytes 46 sha256 5bffe28b57cf
-step report.review: prompt call 0 part 5 step instruction `Step instruction` taint 0 bytes 418 sha256 62c7bd0f7e59
+step report.review: prompt call 0 part 5 step instruction `Step instruction` taint 0 bytes 567 sha256 0d9d2539d8ef
 step report.review: prompt call 0 part 6 untrusted untrusted `handoff:d2/f1/report@1` taint 1 bytes 0 sha256 -
 step report.review: prompt call 0 part 7 untrusted untrusted `input:handoff:d2/f1/consolidate@1` taint 1 bytes 0 sha256 -
 step report.review: model call 1 <id-18> turn settled, tokens 700/30
@@ -223,7 +223,7 @@ step report.review: request d1-head turn 2 system 1 instruction bytes 385 sha256
 step report.review: request d1-head turn 2 system 2 instruction bytes 143 sha256 691bc3829440
 step report.review: request d1-head turn 2 system 3 instruction bytes 132 sha256 fcbedef2101c
 step report.review: request d1-head turn 2 system 4 instruction bytes 46 sha256 5bffe28b57cf
-step report.review: request d1-head turn 2 user 1.1 instruction bytes 418 sha256 62c7bd0f7e59
+step report.review: request d1-head turn 2 user 1.1 instruction bytes 567 sha256 0d9d2539d8ef
 step report.review: request d1-head turn 2 user 1.2 untrusted `handoff:d2/f1/report@1` bytes 118 sha256 9de9ab2b8ea7
 step report.review: request d1-head turn 2 user 1.3 untrusted `input:handoff:d2/f1/consolidate@1` bytes 86 sha256 68b5a78abb6d
 step report.review: script d1-head turn 3 served, offered []
@@ -231,7 +231,7 @@ step report.review: request d1-head turn 3 system 1 instruction bytes 385 sha256
 step report.review: request d1-head turn 3 system 2 instruction bytes 143 sha256 691bc3829440
 step report.review: request d1-head turn 3 system 3 instruction bytes 132 sha256 fcbedef2101c
 step report.review: request d1-head turn 3 system 4 instruction bytes 46 sha256 5bffe28b57cf
-step report.review: request d1-head turn 3 user 1.1 instruction bytes 418 sha256 62c7bd0f7e59
+step report.review: request d1-head turn 3 user 1.1 instruction bytes 567 sha256 0d9d2539d8ef
 step report.review: request d1-head turn 3 user 1.2 untrusted `handoff:d2/f1/report@2` bytes 111 sha256 4e46cb2e8128
 step report.review: request d1-head turn 3 user 1.3 untrusted `input:handoff:d2/f1/consolidate@1` bytes 86 sha256 68b5a78abb6d
 step report: attempt 2 <id-19> succeeded, taint 1, branch -
@@ -259,7 +259,7 @@ step report.review: prompt call 0 part 1 role instruction `Role instructions` ta
 step report.review: prompt call 0 part 2 goal instruction `Goal` taint 0 bytes 143 sha256 691bc3829440
 step report.review: prompt call 0 part 3 backstory instruction `Backstory` taint 0 bytes 132 sha256 fcbedef2101c
 step report.review: prompt call 0 part 4 today instruction `Today` taint 0 bytes 46 sha256 5bffe28b57cf
-step report.review: prompt call 0 part 5 step instruction `Step instruction` taint 0 bytes 418 sha256 62c7bd0f7e59
+step report.review: prompt call 0 part 5 step instruction `Step instruction` taint 0 bytes 567 sha256 0d9d2539d8ef
 step report.review: prompt call 0 part 6 untrusted untrusted `handoff:d2/f1/report@2` taint 1 bytes 0 sha256 -
 step report.review: prompt call 0 part 7 untrusted untrusted `input:handoff:d2/f1/consolidate@1` taint 1 bytes 0 sha256 -
 step report.review: model call 1 <id-23> turn settled, tokens 720/12
