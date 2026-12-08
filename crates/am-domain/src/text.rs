@@ -66,9 +66,81 @@ pub fn escape_hidden(text: &str) -> (String, usize) {
     (out, hidden)
 }
 
+/// `text` on one line for a person (owner, 2026-12-08: a server's words
+/// shown in a step's reason): ANSI escape sequences (CSI, OSC and
+/// two-character ones, also the one-byte CSI) removed, every whitespace
+/// character a space and runs of them one, every other control or hidden
+/// character ([`is_hidden`]) removed, and `"` shown as `'`.
+pub fn shown_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut space = false;
+    while let Some(c) = chars.next() {
+        let csi = match c {
+            '\u{1b}' => match chars.next() {
+                Some('[') => true,
+                Some(']') => {
+                    // OSC: to BEL or ESC \.
+                    while let Some(o) = chars.next() {
+                        if o == '\u{7}' || (o == '\u{1b}' && chars.next_if_eq(&'\\').is_some()) {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            },
+            '\u{9b}' => true,
+            _ => false,
+        };
+        if csi {
+            // Parameters and intermediates, then one final byte.
+            for p in chars.by_ref() {
+                if ('\u{40}'..='\u{7e}').contains(&p) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if c.is_whitespace() {
+            space = true;
+            continue;
+        }
+        if c.is_control() || is_hidden(c) {
+            continue;
+        }
+        if space && !out.is_empty() {
+            out.push(' ');
+        }
+        space = false;
+        out.push(if c == '"' { '\'' } else { c });
+    }
+    out
+}
+
+/// `text` cut to `max` characters (on a char boundary), with `…` added
+/// when it was cut; the trimmed text otherwise.
+pub fn cut_chars(text: &str, max: usize) -> String {
+    let text = text.trim();
+    let mut out: String = text.chars().take(max).collect();
+    if text.chars().nth(max).is_some() {
+        out.push('…');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Owner, 2026-12-08: every escape form a terminal acts on is removed
+    /// whole, not left as `[31m` or `]0;title` text.
+    #[test]
+    fn a_shown_line_holds_no_escape_sequence() {
+        let text =
+            "a\u{1b}[1;31mb\u{1b}]0;title\u{7}c\u{1b}]8;;x\u{1b}\\d\u{9b}2Je\u{1b}Mf \t\n g\"h";
+        assert_eq!(shown_line(text), "abcdef g'h");
+    }
 
     #[test]
     fn the_table_holds_what_a_terminal_would_not_show() {
