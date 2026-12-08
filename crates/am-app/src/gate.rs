@@ -1605,6 +1605,7 @@ pub(crate) async fn pinned_plan(
     // Story 2.6: the same factory and plan as `agentic run`.
     let accounts = PinnedAccounts::read(planning.places);
     let wiring = RunWiring {
+        call_limits: accounts.loaded.accounts.call_limits(),
         places: planning.places.clone(),
         root: root.to_path_buf(),
         writer: opened.store.writer(),

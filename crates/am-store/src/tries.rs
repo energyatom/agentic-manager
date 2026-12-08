@@ -147,17 +147,53 @@ pub(crate) fn no_active_run(tx: &Transaction, workflow: &str) -> Result<(), Stor
     }
 }
 
+/// The engine's words as the journal keeps them: one bounded line.
+fn kept(words: &str) -> String {
+    words
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_WORDS)
+        .collect()
+}
+
+/// [`crate::WriteCommand::CallCut`]: which limit ended a call, audited; and
+/// the run-log line of one that has none, while it is open.
+pub(crate) fn call_cut(
+    tx: &Transaction,
+    call_id: &str,
+    words: &str,
+    line: Option<&str>,
+) -> Result<crate::Entry, StoreError> {
+    let known: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM model_calls WHERE id = ?1)",
+        params![call_id],
+        |r| r.get(0),
+    )?;
+    if !known {
+        return Err(StoreError::Invalid(format!(
+            "refused: there is no model call {call_id}; nothing was written"
+        )));
+    }
+    if let Some(line) = line {
+        tx.execute(
+            "UPDATE model_calls SET left_words = ?2 WHERE id = ?1 AND settled = 0 AND left_words IS NULL",
+            params![call_id, kept(line)],
+        )?;
+    }
+    Ok((
+        "model_call.cut_off".into(),
+        call_id.to_string(),
+        Some(json!({"words": kept(words)})),
+    ))
+}
+
 /// [`crate::WriteCommand::LeftWords`]: a left try's run-log line, once.
 pub(crate) fn left_words(
     tx: &Transaction,
     call_id: &str,
     words: &str,
 ) -> Result<crate::Entry, StoreError> {
-    let words: String = words
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(MAX_WORDS)
-        .collect();
+    let words = kept(words);
     let n = tx.execute(
         "UPDATE model_calls SET left_words = ?2 WHERE id = ?1 AND left_reason IS NOT NULL AND left_words IS NULL",
         params![call_id, words],

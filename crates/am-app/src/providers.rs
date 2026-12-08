@@ -31,6 +31,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use am_config::{Capabilities, KeyState, ModelRef};
 use am_domain::local::{ContextWindows, WindowRead};
@@ -75,6 +76,9 @@ pub struct RunWiring {
     /// Story 3.26: the raw-stream sink for this run (smoke project only),
     /// already scoped to the project's journal.
     pub(crate) raw_stream: Option<Arc<dyn RawStreamSink>>,
+    /// Story 4.25 (AD-19): the local Accounts' call limits from the
+    /// Accounts file the run pinned, for the egress client's idle limit.
+    pub(crate) call_limits: BTreeMap<String, Duration>,
 }
 
 /// One run's providers.
@@ -206,7 +210,8 @@ impl ContextWindows for LocalWindows {
 /// directory, [`NoKeyInRuns`] and the project's audit sink.
 pub fn wired_providers(egress: RunEgress) -> ProvidersFactory {
     Arc::new(move |wiring: &RunWiring| {
-        let directory = ProjectDirectory::open(&wiring.root, &wiring.places)?;
+        let directory = ProjectDirectory::open(&wiring.root, &wiring.places)?
+            .with_call_limits(wiring.call_limits.clone());
         let client = egress(
             Arc::new(directory),
             Arc::new(NoKeyInRuns),

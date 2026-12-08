@@ -128,7 +128,7 @@ fn outcome_of(v: Verdict) -> ReviewOutcome {
 
 impl Run<'_> {
     /// The review the plan declares on the hand-off from `step`.
-    fn review_of(&self, step: &str) -> Option<&ReviewPlan> {
+    pub(crate) fn review_of(&self, step: &str) -> Option<&ReviewPlan> {
         self.plan.reviews.iter().find(|r| r.from_step == step)
     }
 
@@ -607,9 +607,15 @@ impl Run<'_> {
             .output_schema
             .as_ref()
             .map_or(&reviewer.instruction, |s| &s.repair);
+        // Story 4.25: no timeout says only that time ran out. (A declared
+        // `timeout` that is the shorter is named by `review_failed`.)
+        let ran_out = format!(
+            "its wall_clock cap of {} (limits.wall_clock) ran out",
+            duration_words(reviewer.limits.wall_clock)
+        );
         loop {
             if tokio::time::Instant::now() >= deadline {
-                return self.review_failed(row, None, "its time ran out", TIMED_OUT, progress);
+                return self.review_failed(row, None, &ran_out, TIMED_OUT, progress);
             }
             let (purpose, own_parts, messages) = match &repair {
                 None => (CallPurpose::Turn, Vec::new(), vec![first.clone()]),
@@ -699,14 +705,14 @@ impl Run<'_> {
                     let usage = turn.ok().and_then(|o| o.usage);
                     let settle = Some(CallSettlement { call_id, usage });
                     let (why, outcome) = if timed_out {
-                        ("its time ran out", TIMED_OUT)
+                        (ran_out.as_str(), TIMED_OUT)
                     } else {
                         ("the model call failed", model_failed())
                     };
                     return self.review_failed(row, settle, why, outcome, progress);
                 }
                 Tried::OutOfTime => {
-                    return self.review_failed(row, None, "its time ran out", TIMED_OUT, progress);
+                    return self.review_failed(row, None, &ran_out, TIMED_OUT, progress);
                 }
                 Tried::Ended(end) => return Ok(end),
             };

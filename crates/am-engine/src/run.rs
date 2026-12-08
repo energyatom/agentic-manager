@@ -107,8 +107,9 @@
 //! row), then reserves the try at the link's price (DR-179). A transient
 //! error retries on the link with full-jitter backoff, at most three tries
 //! per link per turn, honouring `Retry-After` up to 60 s; an error, a
-//! per-call timeout (180 s, or less when the wall clock has less left) or a
-//! refusal switches to the next link, written as the left try's run-log
+//! per-call timeout (the link's Account's limit, [`RunPlan::call_limits`],
+//! story 4.25; the wall clock when that is sooner or equal) or a refusal
+//! switches to the next link, written as the left try's run-log
 //! line (`left_words`) and one `model.fallback_used` entry. A cancel or the
 //! wall clock never retries or switches, and no switch is made while the
 //! request holds a file part (Q5). When no link is left the step fails with
@@ -185,9 +186,21 @@ const CANCEL_GRACE: Duration = Duration::from_secs(5);
 /// reservation and dropped.
 pub const STOP_GRACE: Duration = Duration::from_millis(500);
 
-/// Story 3.8 (DR-077): the per-call limit, or less when the step's wall
-/// clock has less left.
+/// Story 3.8 (DR-077), 4.25 (AD-19 *Per-call limit*): the longest one model
+/// call may take on an Account [`RunPlan::call_limits`] does not name: a
+/// cloud Account, which takes no other value.
 const PER_CALL_LIMIT: Duration = Duration::from_secs(180);
+
+/// A call limit as its words give it: "20 minutes", "90 seconds".
+fn call_limit_words(d: Duration) -> String {
+    let s = d.as_secs();
+    let (n, unit) = if s.is_multiple_of(60) {
+        (s / 60, "minute")
+    } else {
+        (s, "second")
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
 
 /// Story 3.8 (owner Q2): the most tries on one link in one turn.
 pub(crate) const MAX_TRIES: u32 = 3;
@@ -390,6 +403,10 @@ pub struct RunPlan {
     /// Story 3.16 (AD-42): the review of each reviewed hand-off, by its
     /// sending step. The store pins the reviewer with the run (AD-16).
     pub reviews: Vec<ReviewPlan>,
+    /// Story 4.25 (AD-19 *Per-call limit*): each local Account to the
+    /// longest one model call on it may take, from the Accounts file the run
+    /// pinned. An Account not named here has 180 s.
+    pub call_limits: BTreeMap<String, Duration>,
 }
 
 /// Story 3.16 (AD-42, D3 to D7): a hand-off's review. `reviewer` is the AI
@@ -3346,10 +3363,43 @@ impl Run<'_> {
         Ok(turns.len() as u32)
     }
 
+    /// The call limit of `link`'s Account (story 4.25).
+    fn call_limit(&self, link: &ModelLink) -> Duration {
+        self.plan
+            .call_limits
+            .get(&link.account)
+            .copied()
+            .unwrap_or(PER_CALL_LIMIT)
+    }
+
+    /// Story 4.25: the step's own time limit as words name it: an AI
+    /// review's `timeout` when that is what bounds it, else the seat's
+    /// wall clock.
+    fn own_limit(&self, step: &StepPlan, row: &StepRow) -> String {
+        let wall = step.limits.wall_clock;
+        let whose = if crate::review::is_review(row) {
+            let timeout = row
+                .step_key
+                .strip_suffix(".review")
+                .and_then(|key| self.review_of(key))
+                .and_then(|r| r.timeout);
+            if let Some(t) = timeout.filter(|t| *t <= wall) {
+                return format!("the review's timeout of {}", duration_words(t));
+            }
+            "reviewer"
+        } else {
+            "step"
+        };
+        format!(
+            "the {whose}'s wall_clock cap of {} (limits.wall_clock)",
+            duration_words(wall)
+        )
+    }
+
     /// One model call on `link`, cancelled through its own child token at
-    /// its per-call limit (180 s, or the wall-clock `deadline` when that is
-    /// sooner; the run's token is untouched). A reply ready at the limit
-    /// loses to it.
+    /// its Account's limit, or at `deadline` (the step's own limit) when
+    /// that is sooner or the same; the run's token is untouched. A reply
+    /// ready at the limit loses to it.
     async fn call_within(
         &self,
         link: &ModelLink,
@@ -3357,7 +3407,7 @@ impl Run<'_> {
         deadline: tokio::time::Instant,
     ) -> Call {
         let child = self.cancel.child_token();
-        let limit = (tokio::time::Instant::now() + PER_CALL_LIMIT).min(deadline);
+        let limit = (tokio::time::Instant::now() + self.call_limit(link)).min(deadline);
         let stream = link.provider.stream(
             request,
             TokenSignal::signal(child.clone()),
@@ -4085,6 +4135,15 @@ impl Run<'_> {
             let (usage, leaving) = match ended {
                 Call::WallClock(answer) => {
                     pass.record(Answer::Cancelled);
+                    let limit = self.own_limit(step, row);
+                    self.exec(
+                        engine(),
+                        WriteCommand::CallCut {
+                            call_id: call_id.clone(),
+                            line: Some(format!("{} was cut off at {limit}.", link.display)),
+                            words: limit,
+                        },
+                    )?;
                     return Ok(Tried::Answer {
                         call_id,
                         turn: answer,
@@ -4094,12 +4153,24 @@ impl Run<'_> {
                 }
                 Call::TimedOut(usage) => {
                     pass.record(Answer::TimedOut);
+                    let words = format!(
+                        "timed out at this Account's call limit of {}",
+                        call_limit_words(self.call_limit(link))
+                    );
+                    self.exec(
+                        engine(),
+                        WriteCommand::CallCut {
+                            call_id: call_id.clone(),
+                            words: words.clone(),
+                            line: None,
+                        },
+                    )?;
                     (
                         usage,
                         Leaving {
                             reason: LeftReason::Timeout,
-                            verb: "timed out".into(),
-                            audit: format!("no answer within {}", duration_words(PER_CALL_LIMIT)),
+                            verb: words.clone(),
+                            audit: words,
                             class: Class::Timeout,
                         },
                     )
@@ -5565,6 +5636,7 @@ mod tests {
             hand_offs: vec![],
             receiving: Default::default(),
             reviews: vec![],
+            call_limits: Default::default(),
             stopped_by: Actor::Human {
                 person: "owner".into(),
                 hat: "Owner".into(),
@@ -5619,6 +5691,7 @@ mod tests {
             hand_offs: vec![],
             receiving: Default::default(),
             reviews: vec![],
+            call_limits: Default::default(),
             stopped_by: Actor::Human {
                 person: "owner".into(),
                 hat: "Owner".into(),

@@ -28,7 +28,8 @@
 //! scheme, host or port; bodies are capped; a hop whose head does not
 //! arrive, or whose body goes idle, past its caller kind's time limit
 //! ([`Limits`]: a seat both, an Account idle only, an MCP server neither)
-//! is given up; keys
+//! is given up (an Account on 127.0.0.1 whose directory names a longer call
+//! limit may be silent that long, AD-19); keys
 //! are read from the `SecretStore` here and nowhere else, and stay a
 //! `SecretString` until the transport builds a sensitive header.
 //! Every refusal and every cut is audited as `egress.blocked`, actor
@@ -992,6 +993,20 @@ impl Inner {
         }
     }
 
+    /// How long a body from `target` may be silent: the caller kind's
+    /// limit, raised (never lowered) to a local Account's call limit for a
+    /// reply from this Mac (AD-19 *Per-call limit*).
+    fn idle_limit(&self, caller: &Caller, target: &Target) -> Option<Duration> {
+        let idle = self.limits.timeouts(caller).idle?;
+        let call = match caller {
+            Caller::Account { account, .. } if target.host == "127.0.0.1" => {
+                self.directory.account_idle_limit(account)
+            }
+            _ => None,
+        };
+        Some(call.map_or(idle, |call| call.max(idle)))
+    }
+
     /// The response with its body capped: past the cap it is cut with
     /// `TooLarge`, and the cut is audited.
     fn capped(
@@ -1013,7 +1028,7 @@ impl Inner {
             self.audit.record(event);
             return Err(EgressError::TooLarge(max));
         }
-        let idle = self.limits.timeouts(caller).idle;
+        let idle = self.idle_limit(caller, target);
         let idle_event = self.block_event(
             Some(caller),
             Some(target),

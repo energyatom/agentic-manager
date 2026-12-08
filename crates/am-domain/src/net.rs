@@ -168,6 +168,12 @@ pub trait EgressDirectory: Send + Sync {
     fn own_ports(&self) -> Vec<u16> {
         Vec::new()
     }
+    /// A local Account's call limit (AD-19 *Per-call limit*): the client
+    /// waits at least this long on a silent reply from this Mac instead of
+    /// its Account idle limit. `None` (the default): that limit stands.
+    fn account_idle_limit(&self, _account: &str) -> Option<std::time::Duration> {
+        None
+    }
 }
 
 /// A response body read chunk by chunk. Dropping it aborts the transfer.

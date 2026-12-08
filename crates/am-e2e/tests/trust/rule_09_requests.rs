@@ -410,6 +410,41 @@ async fn an_accounts_call_has_no_head_timeout_but_an_idle_timeout() {
     assert_last_block(&rig, &[("account", LOCAL_OLLAMA)], "account idle timeout");
 }
 
+/// Story 4.25 (AD-19 *Per-call limit*): a local Account's idle limit is
+/// raised to its call limit, so six silent minutes under a ten-minute limit
+/// are not cut; it still ends at ten. A cloud Account keeps 300 s whatever
+/// the directory says, and no Account's limit is lowered.
+#[tokio::test(start_paused = true)]
+async fn a_local_accounts_idle_limit_is_raised_to_its_call_limit() {
+    let secs = std::time::Duration::from_secs;
+    let directory = Directory::standard()
+        .idle_limit(LOCAL_OLLAMA, secs(600))
+        .idle_limit(LOCAL_LMSTUDIO, secs(30))
+        .idle_limit(ANTHROPIC, secs(3600));
+    let rig = Rig::with(directory, roomy());
+    // Silent for how long before the body is cut, up to an hour.
+    let silent_until_cut = async |caller: &str, url: &str| {
+        rig.transport.on(url, Reply::stalling(&[b"first"]));
+        let resp = allowed(rig.send(post(account(caller), url)).await, caller);
+        assert_eq!(resp.body.next().await.unwrap().unwrap(), b"first".to_vec());
+        let began = tokio::time::Instant::now();
+        let err = tokio::time::timeout(secs(3600), resp.body.next())
+            .await
+            .expect("cut within the hour")
+            .expect("an error, not the end")
+            .expect_err("timed out");
+        assert!(err.to_string().contains("timed out"), "worded: {err}");
+        began.elapsed().as_secs()
+    };
+
+    let local = silent_until_cut(LOCAL_OLLAMA, "http://127.0.0.1:11434/v1/chat/completions").await;
+    assert_eq!(local, 600, "not cut at six minutes, cut at the call limit");
+    let short = silent_until_cut(LOCAL_LMSTUDIO, "http://127.0.0.1:1234/v1/chat/completions").await;
+    assert_eq!(short, 300, "a shorter call limit lowers nothing");
+    let cloud = silent_until_cut(ANTHROPIC, "https://api.anthropic.com/v1/messages").await;
+    assert_eq!(cloud, 300, "only a 127.0.0.1 target is raised");
+}
+
 /// An MCP request has no head and no idle timeout from am-net: a long tool
 /// call and a quiet server-to-client stream are not cut.
 #[tokio::test]

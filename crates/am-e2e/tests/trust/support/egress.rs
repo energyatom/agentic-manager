@@ -77,6 +77,8 @@ pub struct Directory {
     /// The app's own serving port, as the project's runtime folder records
     /// it (story 2.2 review): refused to every Account and MCP server.
     own_port: Option<u16>,
+    /// Story 4.25: an Account's idle limit, where the directory sets one.
+    idle: HashMap<String, Duration>,
 }
 
 impl Directory {
@@ -113,6 +115,11 @@ impl Directory {
         self
     }
 
+    pub fn idle_limit(mut self, id: &str, limit: Duration) -> Directory {
+        self.idle.insert(id.into(), limit);
+        self
+    }
+
     pub fn own_port(mut self, port: u16) -> Directory {
         self.own_port = Some(port);
         self
@@ -133,6 +140,10 @@ impl EgressDirectory for Directory {
 
     fn mcp_endpoint(&self, server: &str) -> Option<Endpoint> {
         self.mcp.get(server).cloned()
+    }
+
+    fn account_idle_limit(&self, account: &str) -> Option<Duration> {
+        self.idle.get(account).copied()
     }
 
     fn own_ports(&self) -> Vec<u16> {

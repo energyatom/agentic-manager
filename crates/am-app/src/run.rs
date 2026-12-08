@@ -1031,6 +1031,7 @@ pub(crate) async fn plan_of(
                     .unwrap_or_default(),
             },
             reviews,
+            call_limits: accounts.loaded.accounts.call_limits(),
         },
         notes,
     })
@@ -1604,6 +1605,7 @@ async fn next_queued(
     no_pinned_owner_child(&snapshot)?;
     let accounts = PinnedAccounts::read(places);
     let wiring = RunWiring {
+        call_limits: accounts.loaded.accounts.call_limits(),
         places: places.clone(),
         root: root.to_path_buf(),
         writer: store.writer(),
@@ -1688,6 +1690,7 @@ async fn start(
     let raw_stream =
         crate::providers::raw_stream_for(&ctx.raw_stream, &opened.project_id, &opened.layout);
     let wiring = RunWiring {
+        call_limits: accounts.loaded.accounts.call_limits(),
         places: ctx.places.clone(),
         root: root.clone(),
         writer: opened.store.writer(),
