@@ -1498,6 +1498,9 @@ pub async fn continue_run(
             now: plan.config_hash.clone(),
         });
     }
+    // Story 4.25 (AD-19): a gate-waiting run too, before its decision is
+    // applied.
+    same_accounts_file(&reader, &run, plan)?;
     let decided = ready_to_go_on(&reader, run_id)?;
     let run_uuid = uuid::Uuid::parse_str(run_id)
         .map_err(|e| StoreError::Invalid(format!("the run id {run_id} is not a UUID: {e}")))?;
@@ -1546,6 +1549,27 @@ pub async fn continue_run(
         branch: false,
     };
     run.drive_to_outcome(progress).await
+}
+
+/// AD-15 *Key use* (DR-092), AD-19 *Per-call limit*: a run goes on only on
+/// the Accounts file it pinned. One that journaled destinations with no file
+/// pinned "none"; one with neither has nothing to compare.
+pub(crate) fn same_accounts_file(
+    reader: &Reader,
+    run: &am_store::RunRow,
+    plan: &RunPlan,
+) -> Result<(), RunError> {
+    if run.accounts_sha256 == plan.accounts_sha256
+        || (run.accounts_sha256.is_none() && reader.run_destinations(&run.id)?.is_empty())
+    {
+        return Ok(());
+    }
+    Err(RunError::NotContinuable(format!(
+        "this Mac's Accounts file is not the one run {} pinned: the run pinned {}, and the file now gives {}; a run goes on only to the Accounts it started with (AD-15), so nothing was written. Put the Accounts back as they were, or `agentic stop` cancels the run",
+        run.id,
+        run.accounts_sha256.as_deref().unwrap_or("none"),
+        plan.accounts_sha256.as_deref().unwrap_or("no file")
+    )))
 }
 
 /// Story 3.4 (review R2): whether the run `run_id` stopped cleanly enough

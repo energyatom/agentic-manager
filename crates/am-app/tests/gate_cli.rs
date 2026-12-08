@@ -1816,6 +1816,19 @@ fn the_servers_pin_check_is_agentic_gates_check_5() {
         check.current_snapshot().is_err(),
         "an outside change fails closed"
     );
+    // Story 4.25: and this Mac's Accounts file as it is now.
+    assert_eq!(check.accounts_sha256(), Ok(None), "no file");
+    let file = env.places.user.accounts_file();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "schema_version: 2\naccounts: []\n").unwrap();
+    let first = check.accounts_sha256().unwrap().expect("the file's hash");
+    assert_eq!(first.len(), 64, "{first}");
+    std::fs::write(
+        &file,
+        "schema_version: 2\naccounts: []\ncall_timeouts:\n  local-ollama: 20m\n",
+    )
+    .unwrap();
+    assert_ne!(check.accounts_sha256(), Ok(Some(first)));
     drop(opened);
 }
 

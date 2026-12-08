@@ -304,3 +304,25 @@ async fn the_binarys_factory_gives_am_net_the_local_limits() {
     }
     assert_eq!(directory.account_idle_limit("nobody"), None);
 }
+
+/// Review round 1: a value the file holds for a local Account that is
+/// refused is said at run start, with what applies instead.
+#[tokio::test]
+async fn a_refused_call_timeout_is_said_at_run_start() {
+    let env = env();
+    env.accounts("  local-lmstudio: 2h\n");
+    let root = env.project();
+    let lm = Scripted::new("local-lmstudio", vec![ok("done")]);
+    let ol = Scripted::new("local-ollama", vec![ok("never")]);
+
+    let ran = env.run(&root, "hello", &[&lm, &ol]).await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let all = ran.all();
+    assert!(
+        all.contains("call_timeouts value of 'local-lmstudio'")
+            && all.contains("30 seconds to 60 minutes")
+            && all.contains("the default of 10 minutes applies"),
+        "{all}"
+    );
+}

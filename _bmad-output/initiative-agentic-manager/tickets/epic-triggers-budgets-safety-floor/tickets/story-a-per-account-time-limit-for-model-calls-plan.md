@@ -125,13 +125,49 @@ Rewritten older assertions (the bare "timed out" words): `am-engine/tests/fallba
 
 ### Not covered, for the manager
 
-- `am_config::is_widening` does not exist until 4.17: verify (8) is shown as no confirmation and no refusal, plus DR-298.
+- `am_config::is_widening` does not exist until 4.17: verify (8) is shown as no confirmation and no refusal, plus DR-300.
 - An Undo of an Account remove or key change is refused by the existing writer guard, so "an Undo of it restores both" cannot happen today.
 - The fan-in join's own "timed out" words are unchanged: the join's `timeout` is not a model call's limit. A branch ended by its limit names it in its run-log line and audit entry.
 
 ## Plan Change Log
 
 ## Review Triage Log
+
+### Round 1 (manager, 2026-12-08)
+
+- medium, patch: a gate-waiting run continued on an edited Accounts file (only `resume` compared the pinned hash). Closed on `agentic gate` (approve, return, every answer that goes on), the server's resolve route, `continue_run`, and for a run that started with no Accounts file.
+- low (2), patch: a refused `call_timeouts` value is said at run start.
+- low (4), register: DR-301.
+- low (3), owner: AD-19 calls an Ollama Account added by URL local; the code requires `openai-compatible`. No change.
+- (5), left: test gaps.
+
+#### Red run (round 1)
+
+2026-12-08, before any `src/` change of this round:
+
+```text
+cargo nextest run -p am-app --test run_providers
+  FAIL a_gate_continuation_refuses_an_edited_call_timeouts   (run ... succeeded: it continued)
+  FAIL a_gate_continuation_refuses_an_accounts_file_made_since   (run ... succeeded)
+  FAIL an_answer_that_goes_on_refuses_an_edited_accounts_file   (run ... failed: it continued)
+  18 tests run: 15 passed, 3 failed
+cargo nextest run -p am-app --test call_limit_cli
+  FAIL a_refused_call_timeout_is_said_at_run_start      6 tests run: 5 passed, 1 failed
+cargo nextest run -p am-e2e --test call_limit_review
+  FAIL a_gate_waiting_run_does_not_continue_on_another_accounts_file   (continue_run answered waiting_human)
+cargo nextest run -p am-app --test gate_cli
+  error[E0599]: no method named `accounts_sha256` found for `Arc<dyn PinCheck>`   (x3)
+cargo nextest run -p am-e2e --test rule_15_inbox
+  error[E0407]: method `accounts_sha256` is not a member of trait `PinCheck`
+cargo nextest run -p am-app --test resume_cli
+  17 tests run: 17 passed
+```
+
+`an_edited_call_timeouts_holds_the_interrupted_run` (resume_cli) passed before the fix: `resume` already held the run.
+
+After the fix, `golden_locals_own_gate_goes_on_on_the_pinned_accounts_file` was added as a confirmation (no red run: it guards what must not break).
+
+What the pin check now also holds: any byte change of the Accounts file (`local_windows`, an added or changed Account, a comment) stops approve, return, Use fallback, Continue and Retry of a waiting run until the file is put back. Reject, dismiss, Split input, Fail run and `agentic stop` are unchanged. A run that started with no file holds once a file exists. A hand edit of the file also leaves every listed Account unconfirmed (2.12), so such a run is refused in those words first.
 
 ## Verification
 
@@ -145,4 +181,5 @@ Rewritten older assertions (the bare "timed out" words): `am-engine/tests/fallba
 - **Review:** none in this run (pinned); the manager dispatches it.
 - **Follow-up review recommended:** true. Unreviewed: the egress idle limit, the new writer command and the Accounts-file edits.
 - **Verification:** `just check` exit 0 (nextest 3,334 passed, 8 skipped); `just golden` exit 0 (17 passed). `/verify`: build PASS, lint PASS, tests TOO_BROAD (378 test files selected, over its 300 limit).
+- **Round 1 fixes:** `just check` exit 0 (nextest 3,342 passed, 8 skipped); `just golden` exit 0 (17 passed); `/verify` as before.
 - **Residual risks:** those under "Not covered, for the manager".

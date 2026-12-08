@@ -1002,6 +1002,11 @@ impl Gate<'_> {
                 "the Account `{moved}` moved since the run started; nothing was sent. The run goes on only to the destinations it started with (AD-15 *Key use*). {KEPT}; reject the item, or start the workflow again"
             ));
         }
+        // Story 4.25: and only on the Accounts file it pinned, as `agentic
+        // resume` does.
+        if let Some(why) = other_accounts_file(run, &journaled, &plan, KEPT) {
+            return Err(why);
+        }
         match am_engine::run::ready_to_go_on(&reader, &run.id) {
             Ok(_) => Ok(plan),
             Err(e) => Err(format!("{e}. {KEPT}")),
@@ -1628,6 +1633,29 @@ pub(crate) async fn pinned_plan(
     )
     .await?
     .plan)
+}
+
+/// AD-15 *Key use*, AD-19 *Per-call limit* (story 4.25): why `run` may not
+/// go on: this Mac's Accounts file is not the one it pinned. A run that
+/// journaled destinations with no file pinned "none", so a file made since
+/// is a change too; a run with neither (made before the pin) has nothing to
+/// compare. `kept` says what the refusal leaves as it was.
+pub(crate) fn other_accounts_file(
+    run: &RunRow,
+    journaled: &[am_store::RunDestination],
+    plan: &RunPlan,
+    kept: &str,
+) -> Option<String> {
+    let pinned = run.accounts_sha256.as_deref();
+    let now = plan.accounts_sha256.as_deref();
+    if (pinned.is_none() && journaled.is_empty()) || pinned == now {
+        return None;
+    }
+    Some(format!(
+        "this Mac's Accounts file is not the one the run pinned: the run pinned {}, and the file now gives {}; a run goes on only to the Accounts it started with (AD-15). {kept}; put the Accounts back as they were, or `agentic stop` cancels the run",
+        pinned.unwrap_or("none"),
+        now.unwrap_or("no file")
+    ))
 }
 
 /// The first Account the continuation would call whose destination is not

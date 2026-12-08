@@ -1034,7 +1034,29 @@ pub(crate) async fn plan_of(
             call_limits: accounts.loaded.accounts.call_limits(),
         },
         notes,
+        file_notes: refused_call_limits(&accounts.loaded),
     })
+}
+
+/// Story 4.25, review round 1: a `call_timeouts` value this Mac's Accounts
+/// file holds and the loader refused, said before the run with what applies
+/// instead (the loader's words never repeat the value).
+fn refused_call_limits(loaded: &am_config::user_accounts::LoadedAccounts) -> Vec<String> {
+    loaded
+        .findings
+        .iter()
+        .filter(|f| {
+            f.severity == am_config::Severity::Error
+                && (f.message.contains("call_timeouts value of")
+                    || f.message.starts_with("'call_timeouts' is"))
+        })
+        .map(|f| {
+            format!(
+                "this Mac's Accounts file, line {}: {}; the default of 10 minutes applies",
+                f.line, f.message
+            )
+        })
+        .collect()
 }
 
 /// Story 3.16 (D4): the fixed review instruction an AI reviewer is given
@@ -1244,6 +1266,8 @@ impl PinnedAccounts {
 pub(crate) struct Planned {
     pub(crate) plan: RunPlan,
     pub(crate) notes: Vec<(String, String)>,
+    /// Story 4.25: what the Accounts file holds that does not apply.
+    pub(crate) file_notes: Vec<String>,
 }
 
 /// Story 3.8 (owner Q4, review R8): one fallback link through the seat
@@ -1612,7 +1636,11 @@ async fn next_queued(
         raw_stream: raw_stream.clone(),
     };
     let providers = factory(&wiring).map_err(|e| format!("{e}. {QUEUED_KEPT}"))?;
-    let Planned { plan, notes } = plan_of(
+    let Planned {
+        plan,
+        notes,
+        file_notes,
+    } = plan_of(
         &snapshot,
         &accounts,
         places,
@@ -1623,6 +1651,9 @@ async fn next_queued(
         QUEUED_KEPT,
     )
     .await?;
+    for words in &file_notes {
+        let _ = writeln!(out, "agentic: {words}");
+    }
     for (seat, words) in &notes {
         let _ = writeln!(out, "agentic: seat {seat}: {words}");
     }
@@ -1697,7 +1728,11 @@ async fn start(
         raw_stream: raw_stream.clone(),
     };
     let providers = (ctx.providers)(&wiring).map_err(|e| format!("{e}. {NOT_STARTED}"))?;
-    let Planned { plan, notes } = plan_of(
+    let Planned {
+        plan,
+        notes,
+        file_notes,
+    } = plan_of(
         &snapshot,
         &accounts,
         &ctx.places,
@@ -1708,6 +1743,9 @@ async fn start(
         NOT_STARTED,
     )
     .await?;
+    for words in &file_notes {
+        let _ = writeln!(out, "agentic: {words}");
+    }
     for (seat, words) in &notes {
         let _ = writeln!(out, "agentic: seat {seat}: {words}");
     }

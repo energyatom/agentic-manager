@@ -234,13 +234,7 @@ async fn resume_on(
         });
     }
     // AD-15 *Key use* (DR-092): only on the Accounts file the run pinned.
-    if run.accounts_sha256.is_some() && run.accounts_sha256 != plan.accounts_sha256 {
-        return Err(RunError::NotContinuable(format!(
-            "this Mac's Accounts file is not the one run {run_id} pinned: the run pinned {}, and the file now gives {}; a run goes on only to the Accounts it started with (AD-15), so nothing was written. Put the Accounts back as they were, or `agentic stop` cancels the run",
-            run.accounts_sha256.as_deref().unwrap_or("none"),
-            plan.accounts_sha256.as_deref().unwrap_or("no file")
-        )));
-    }
+    crate::run::same_accounts_file(&reader, &run, plan)?;
     if !reader.interrupted_runs()?.iter().any(|r| r.id == run_id) {
         return Err(RunError::NotContinuable(format!(
             "run {run_id} was not interrupted: it waits for a person at an open Inbox item, and it goes on when that item is decided; nothing was changed"

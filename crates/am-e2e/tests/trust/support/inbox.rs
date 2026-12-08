@@ -43,12 +43,20 @@ pub const OTHER: &str = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554
 /// The project's config as the server's pin check sees it (R1): the hash
 /// of the snapshot its files give now, or why no run may go on on it (an
 /// outside change, a pending config migration, a config error) in words.
-pub struct FakePin(Mutex<Result<String, String>>);
+pub struct FakePin(
+    Mutex<Result<String, String>>,
+    /// Story 4.25: this Mac's Accounts file's hash.
+    Mutex<Option<String>>,
+);
 
 impl FakePin {
     /// A config whose snapshot hash is `now`.
     pub fn new(now: &str) -> Arc<FakePin> {
-        Arc::new(FakePin(Mutex::new(Ok(now.to_string()))))
+        Arc::new(FakePin(Mutex::new(Ok(now.to_string())), Mutex::new(None)))
+    }
+
+    pub fn set_accounts(&self, sha256: Option<&str>) {
+        *self.1.lock().unwrap() = sha256.map(str::to_string);
     }
 
     pub fn set(&self, now: Result<String, String>) {
@@ -59,6 +67,10 @@ impl FakePin {
 impl PinCheck for FakePin {
     fn current_snapshot(&self) -> Result<String, String> {
         self.0.lock().unwrap().clone()
+    }
+
+    fn accounts_sha256(&self) -> Result<Option<String>, String> {
+        Ok(self.1.lock().unwrap().clone())
     }
 }
 

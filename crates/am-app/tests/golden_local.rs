@@ -2089,3 +2089,66 @@ async fn agentic_run_never_seeds() {
         "`agentic run` writes no test rows"
     );
 }
+
+/// Story 4.25, review round 1: golden-local's own gate, asked on the
+/// terminal, goes on on the binary's factory: its run and its gate read the
+/// same Accounts file, so the pin check lets the approve through.
+#[tokio::test]
+async fn golden_locals_own_gate_goes_on_on_the_pinned_accounts_file() {
+    let env = env();
+    let template = env._dir.path().join("template");
+    for (rel, text) in [
+        (
+            "company.yaml",
+            "schema_version: 2\nname: Gated\ntimezone: UTC\ncurrency: EUR\nteams:\n  - id: core\n    name: Core team\n",
+        ),
+        (
+            "seats/alpha.md",
+            "---\nschema_version: 2\nname: Alpha\nrole: Writer\nteam: core\nmodel:\n  account: local-ollama\n  model: qwen3.5:4b\n---\nAnswer briefly.\n",
+        ),
+        (
+            "seats/owner.md",
+            "---\nschema_version: 2\nname: Owner\nrole: Human seat\nteam: core\ndescription: The person who approves the work.\n---\nA person fills this seat.\n",
+        ),
+        (
+            "workflows/gated.yaml",
+            "schema_version: 2\nname: Gated\nteam: core\nsteps:\n  - id: draft\n    seat: alpha\n    instruction: Write the first version.\n  - id: approve\n    seat: owner\n    instruction: Approve or return the version.\n    gate: review\n  - id: publish\n    seat: alpha\n    instruction: Prepare the approved version.\n",
+        ),
+    ] {
+        let path = template.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let calls = FakeEgress::new();
+    calls.replay_as_native(OLLAMA_CHAT, CLEAN);
+    let egress = am_testkit::Discovering::loaded(calls);
+    let maker = Arc::new(
+        move |_d: Arc<dyn EgressDirectory>, _s: Arc<dyn SecretStore>, _a: Arc<dyn AuditSink>| {
+            egress.clone() as Arc<dyn EgressClient>
+        },
+    );
+    let ctx = env.context(
+        &env.owner_at_the_gate(),
+        wired_providers(maker),
+        ollama_up("ollama/tags.json"),
+        vars(&[]),
+    );
+    let args = vec![template.to_string_lossy().into_owned(), "gated".to_string()];
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+
+    let code = golden_local(&args, ctx, &mut out, &mut err).await;
+
+    let all = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out),
+        String::from_utf8_lossy(&err)
+    );
+    assert_eq!(code, 0, "{all}");
+    assert!(!all.contains("Accounts file is not"), "{all}");
+    let root = scratch_project(&env.scratch).expect("the scratch project");
+    let runs = Reader::open(&env.layout(&root).state_db())
+        .unwrap()
+        .runs()
+        .unwrap();
+    assert_eq!(runs[0].status, "succeeded", "{all}");
+}

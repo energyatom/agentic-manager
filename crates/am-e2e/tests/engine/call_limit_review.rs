@@ -183,3 +183,37 @@ async fn a_branchs_cut_call_names_the_limit_in_the_run_log_and_the_audit() {
         assert!(audit(&p.db).contains(named), "{limit}");
     }
 }
+
+/// Review round 1 (AD-19): the engine itself goes on from a gate only on the
+/// Accounts file the run pinned, with `resume`'s words.
+#[tokio::test]
+async fn a_gate_waiting_run_does_not_continue_on_another_accounts_file() {
+    let p = project();
+    let pinned = |sha: &str| RunPlan {
+        accounts_sha256: Some(sha.repeat(64)),
+        ..plan(vec![
+            step("draft", drafts()),
+            gate("approve", drafts()),
+            step("publish", drafts()),
+        ])
+    };
+    let (out, _) = drive(&p, &pinned("a")).await;
+    assert_eq!(out.status, "waiting_human", "{out:?}");
+
+    let refused = am_engine::run::continue_run(
+        &p.store,
+        &out.run_id,
+        &pinned("b"),
+        CancellationToken::new(),
+    )
+    .await
+    .expect_err("another Accounts file");
+
+    let words = refused.to_string();
+    assert!(
+        words.contains("this Mac's Accounts file is not the one run")
+            && words.contains(&"a".repeat(64))
+            && words.contains(&"b".repeat(64)),
+        "{words}"
+    );
+}
