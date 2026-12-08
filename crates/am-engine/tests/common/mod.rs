@@ -558,6 +558,7 @@ pub fn plan_of(workflow: &str, steps: Vec<StepPlan>, limits: Arc<ExecLimits>) ->
         destinations: Vec::new(),
         limits,
         reviews: vec![],
+        call_limits: Default::default(),
     }
 }
 

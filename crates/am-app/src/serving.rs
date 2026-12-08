@@ -83,6 +83,10 @@ impl am_server::PinCheck for ProjectPin {
         current_snapshot(&self.places, &self.root, &self.root, history, KEPT)
             .map(|snapshot| snapshot.hash().to_string())
     }
+
+    fn accounts_sha256(&self) -> Result<Option<String>, String> {
+        Ok(crate::prices::this_macs_accounts(&self.places).1)
+    }
 }
 
 /// Refuses the start when a folder the server keeps state in, or anything

@@ -164,8 +164,9 @@ async fn an_error_switches_to_the_fallback_and_is_audited() {
 
 /// Row 5: link 0 hangs past the per-call limit (180 s, the wall clock being
 /// 600 s): the try is cancelled at 180 s and settles at its reservation;
-/// the switch is not retried; the run-log line is "<from> timed out; used
-/// fallback <to>."; one entry with `reason: timeout`.
+/// the switch is not retried; the run-log line names the limit (story 4.25:
+/// "<from> timed out at this Account's call limit of 3 minutes; used fallback
+/// <to>."); one entry with `reason: timeout`.
 #[tokio::test(start_paused = true)]
 async fn timeout_switches_with_the_run_log_line() {
     let p = project();
@@ -197,7 +198,9 @@ async fn timeout_switches_with_the_run_log_line() {
     assert_eq!(left.left_reason, Some(LeftReason::Timeout));
     assert_eq!(
         left.left_words.as_deref(),
-        Some("Link Zero timed out; used fallback qwen3-14b.")
+        Some(
+            "Link Zero timed out at this Account's call limit of 3 minutes; used fallback qwen3-14b."
+        )
     );
     let entry = j.entry_of(&left.id);
     assert_eq!(

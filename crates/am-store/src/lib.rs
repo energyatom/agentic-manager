@@ -485,6 +485,16 @@ pub enum WriteCommand {
         call_id: String,
         words: String,
     },
+    /// Story 4.25: a time limit ended this call. Audited
+    /// `model_call.cut_off` with `words`, the engine's naming of the limit
+    /// and its configured length, never a body. `line`, for a call the
+    /// step's own clock ended (it has no left reason), becomes its run-log
+    /// line while the call is open and has none.
+    CallCut {
+        call_id: String,
+        words: String,
+        line: Option<String>,
+    },
     /// A call that never settled (crash): marked lost, settled at the
     /// reservation in both currencies, `settled_at` stamped. Story 3.8:
     /// `left` as for [`WriteCommand::SettleCall`]. Story 3.18: a call already
@@ -1100,6 +1110,7 @@ impl WriteCommand {
             | WriteCommand::ApplyAnswer { .. }
             | WriteCommand::QueueRun { .. }
             | WriteCommand::LeftWords { .. }
+            | WriteCommand::CallCut { .. }
             | WriteCommand::StartQueuedRun { .. }
             | WriteCommand::StartQueuedBranchedRun { .. }
             | WriteCommand::DeliverHandOff { .. }
@@ -2172,6 +2183,13 @@ pub(crate) fn execute(
         }
         WriteCommand::LeftWords { call_id, words } => {
             built = Some(vec![tries::left_words(tx, call_id, words)?]);
+        }
+        WriteCommand::CallCut {
+            call_id,
+            words,
+            line,
+        } => {
+            built = Some(vec![tries::call_cut(tx, call_id, words, line.as_deref())?]);
         }
         WriteCommand::MarkLost { call_id, left } => {
             // Only an open call is marked lost; a settled or lost call is a

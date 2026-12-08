@@ -663,6 +663,12 @@ path = "tests/engine/structured_output.rs"
 name = "taint_structured_output"
 path = "tests/trust/taint_structured_output.rs"
 
+# Story 4.25: a model call ends at its Account's limit, the step's wall
+# clock or the review's timeout, each named (AD-19, AD-42).
+[[test]]
+name = "call_limit_review"
+path = "tests/engine/call_limit_review.rs"
+
 [dev-dependencies]
 # Story 3.13: the tainted-row golden variant's seam
 # (`am_app::run::testing::with_row_inputs`), compiled only under the feature.

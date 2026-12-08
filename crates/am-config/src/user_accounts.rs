@@ -19,6 +19,14 @@
 //!   Not privilege-widening (AD-15; for story 4.17's exhaustive match;
 //!   owner, 2026-12-04): it sizes a local model's context, adding no host,
 //!   tool, spend ceiling or file access.
+//! - `call_timeouts` (epic 4 story 25; AD-19 *Per-call limit*, AD-31 *Call
+//!   time limits*): a second top-level map, of local Accounts only (the two
+//!   built-in ids, or a listed keyless `openai-compatible` Account at
+//!   `http://127.0.0.1:<port>`), each to a call limit from 30 seconds to 60
+//!   minutes; without an entry a local Account has [`LOCAL_CALL_LIMIT`].
+//!   Not privilege-widening (AD-15; for story 4.17's exhaustive match): it
+//!   sets how long this Mac waits for its own model server, adding no host,
+//!   tool, spend ceiling or file access.
 //! - [`key_ref`] is the one predicate every key reader uses: the Keychain
 //!   entry an Account's key is read from, which is only ever its own id,
 //!   and only when `secret_ref` names it; [`key_state`] says whether the
@@ -27,6 +35,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 use crate::finding::{Finding, Report};
 use crate::{Account, checks, kinds};
@@ -38,6 +47,28 @@ pub const USER_ACCOUNTS_FILE: &str = "accounts.yaml";
 /// project, never read as Accounts (AD-17).
 pub const LEGACY_ACCOUNTS_FILE: &str = "models/accounts.yaml";
 
+/// A local Account's call limit when `call_timeouts` sets none (story 4.25).
+pub const LOCAL_CALL_LIMIT: Duration = Duration::from_secs(600);
+
+/// Whether an Account entry stays on this Mac with no key: an
+/// `openai-compatible` endpoint at `http://127.0.0.1:<port>`. One with a key
+/// is not local.
+pub(crate) fn local_entry(provider: &str, base_url: Option<&str>, key: KeyState) -> bool {
+    key == KeyState::None
+        && provider == "openai-compatible"
+        && base_url.is_some_and(|u| crate::compatible_base_url(u).is_ok_and(|u| u.loopback))
+}
+
+/// Whether `id` is a local Account (story 4.25): a built-in local id, or a
+/// local entry of `accounts`.
+pub(crate) fn is_local(accounts: &[Account], id: &str) -> bool {
+    crate::refs::RESERVED_ACCOUNTS.contains(&id)
+        || accounts
+            .iter()
+            .find(|a| a.id == id)
+            .is_some_and(|a| local_entry(&a.provider, a.base_url.as_deref(), key_state(a)))
+}
+
 /// The Accounts of this Mac, in file order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UserAccounts {
@@ -45,6 +76,8 @@ pub struct UserAccounts {
     /// `local_windows`: `local-ollama` to its window, in
     /// tokens (story 4.20).
     local_windows: BTreeMap<String, u32>,
+    /// `call_timeouts`: a local Account to its call limit (story 4.25).
+    call_timeouts: BTreeMap<String, Duration>,
 }
 
 impl UserAccounts {
@@ -53,6 +86,7 @@ impl UserAccounts {
         UserAccounts {
             accounts,
             local_windows: BTreeMap::new(),
+            call_timeouts: BTreeMap::new(),
         }
     }
 
@@ -60,6 +94,28 @@ impl UserAccounts {
     /// (story 4.20), if any.
     pub fn local_window(&self, id: &str) -> Option<u32> {
         self.local_windows.get(id).copied()
+    }
+
+    /// The longest one model call on the local Account `id` may take
+    /// (story 4.25): what `call_timeouts` sets, or [`LOCAL_CALL_LIMIT`];
+    /// `None` when `id` is not a local Account.
+    pub fn call_limit(&self, id: &str) -> Option<Duration> {
+        is_local(&self.accounts, id).then(|| {
+            self.call_timeouts
+                .get(id)
+                .copied()
+                .unwrap_or(LOCAL_CALL_LIMIT)
+        })
+    }
+
+    /// Every local Account, the built-in two included, with its call limit.
+    pub fn call_limits(&self) -> BTreeMap<String, Duration> {
+        crate::refs::RESERVED_ACCOUNTS
+            .iter()
+            .map(|id| id.to_string())
+            .chain(self.ids())
+            .filter_map(|id| self.call_limit(&id).map(|limit| (id, limit)))
+            .collect()
     }
 
     /// Every Account's id, in file order.
@@ -160,11 +216,13 @@ pub fn load_bytes(label: &str, bytes: &[u8]) -> LoadedAccounts {
     let mut rep = Report::new(label);
     let mut accounts = Vec::new();
     let mut local_windows = BTreeMap::new();
+    let mut call_timeouts = BTreeMap::new();
     match std::str::from_utf8(bytes) {
         Ok(text) => {
             if let Some(node) = kinds::yaml(&mut rep, text, 0) {
                 accounts = kinds::accounts(&mut rep, &node);
                 local_windows = kinds::local_windows(&mut rep, &node);
+                call_timeouts = kinds::call_timeouts(&mut rep, &node, &accounts);
             }
         }
         Err(_) => rep.error(1, "the file is not UTF-8 text", "save the file as UTF-8"),
@@ -181,6 +239,7 @@ pub fn load_bytes(label: &str, bytes: &[u8]) -> LoadedAccounts {
         accounts: UserAccounts {
             accounts,
             local_windows,
+            call_timeouts,
         },
     }
 }
@@ -263,10 +322,12 @@ const SCHEMA_FIELDS: &[&str] = &[
     "base_url",
     "secret_ref",
     "local_windows",
+    "call_timeouts",
 ];
 
 /// Words of the app's own messages that a file may also hold.
 /// Story 4.20, review round 2: `window` and `studio` are in the file as
 /// part of `local_windows` and `local-lmstudio`, and in the words that
 /// refuse an LM Studio window.
-const FIXED_WORDS: &[&str] = &["localhost", "window", "studio"];
+/// Story 4.25: `seconds` and `minutes` for the call limit's words.
+const FIXED_WORDS: &[&str] = &["localhost", "window", "studio", "seconds", "minutes"];

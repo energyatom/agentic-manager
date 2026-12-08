@@ -28,6 +28,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 use am_domain::net::{AccountStamp, EgressDirectory, Endpoint, reserved_local_account};
 use am_domain::{AuditEvent, AuditSink, HostPattern};
@@ -46,6 +47,9 @@ pub struct ProjectDirectory {
     places: Places,
     /// The ports the app's own servers listen on.
     own_ports: Vec<u16>,
+    /// Story 4.25: the local Accounts' call limits a run pinned; empty
+    /// outside a run, where the client's own idle limit stands.
+    call_limits: BTreeMap<String, Duration>,
 }
 
 impl ProjectDirectory {
@@ -118,7 +122,15 @@ impl ProjectDirectory {
             mcp: BTreeMap::new(),
             places: places.clone(),
             own_ports,
+            call_limits: BTreeMap::new(),
         }
+    }
+
+    /// The directory of a run whose pinned Accounts file gives `limits`
+    /// (AD-19 *Per-call limit*).
+    pub fn with_call_limits(mut self, limits: BTreeMap<String, Duration>) -> ProjectDirectory {
+        self.call_limits = limits;
+        self
     }
 
     /// The Account's answer now: its endpoint, stamp and whether it has a
@@ -140,6 +152,10 @@ impl ProjectDirectory {
 }
 
 impl EgressDirectory for ProjectDirectory {
+    fn account_idle_limit(&self, account: &str) -> Option<Duration> {
+        self.call_limits.get(account).copied()
+    }
+
     fn seat_hosts(&self, seat: &str) -> Option<Vec<HostPattern>> {
         self.seats.get(seat).cloned()
     }

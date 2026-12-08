@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use am_domain::capability::{
     self, AccountKind, BUILTIN_PROVIDER, Capability, FOLDER_WRITE_TOOL, LEGACY_FOLDER_ACCESS_KEY,
@@ -16,7 +17,7 @@ use am_domain::workspace::Access;
 use crate::checks;
 use crate::cron;
 use crate::entities::*;
-use crate::fields::{Fields, Text, fields, unique};
+use crate::fields::{Fields, Text, fields, parse_duration, unique};
 use crate::finding::Report;
 use crate::node::{self, Kind, Node};
 use crate::refs::{HostTarget, RESERVED_ACCOUNTS, RefKind, Refs, StepWrites, Tree};
@@ -59,7 +60,12 @@ pub(crate) const COMPANY_KEYS: &[&str] = &[
 
 /// The top-level keys of this Mac's user Accounts file (`accounts.yaml`), in schema order: the loader's allow-list
 /// and the writer's canonical order (story 1.8).
-pub(crate) const ACCOUNTS_KEYS: &[&str] = &["schema_version", "accounts", "local_windows"];
+pub(crate) const ACCOUNTS_KEYS: &[&str] = &[
+    "schema_version",
+    "accounts",
+    "local_windows",
+    "call_timeouts",
+];
 
 /// The top-level keys of `models/prices.yaml`, in schema order: the loader's allow-list
 /// and the writer's canonical order (story 1.8).
@@ -560,6 +566,78 @@ pub(crate) fn local_windows(rep: &mut Report, root: &Node) -> BTreeMap<String, u
                     key.name
                 ),
                 format!("write `{}: 32768` (a number of tokens)", key.name),
+            ),
+        }
+    }
+    out
+}
+
+/// The shortest and longest `call_timeouts` value (story 4.25; AD-19).
+const CALL_LIMIT_RANGE: std::ops::RangeInclusive<u64> = 30..=3600;
+
+/// The user Accounts file's `call_timeouts` map (story 4.25; AD-19
+/// *Per-call limit*, AD-31 *Call time limits*): a local Account's id to the
+/// longest one model call on it may take, written as a step's `wall_clock`
+/// is, from 30 seconds to 60 minutes. `accounts` is the file's own list.
+/// Any other key or value is an Error at its line and sets nothing; a key
+/// that names no listed or built-in Account is never repeated (AD-17).
+pub(crate) fn call_timeouts(
+    rep: &mut Report,
+    root: &Node,
+    accounts: &[Account],
+) -> BTreeMap<String, Duration> {
+    let mut out = BTreeMap::new();
+    let Some(node) = root
+        .as_map()
+        .and_then(|m| m.iter().find(|(k, _)| k.name == "call_timeouts"))
+        .map(|(_, v)| v)
+    else {
+        return out;
+    };
+    let Some(map) = node.as_map() else {
+        if node.kind != Kind::Null {
+            rep.error(
+                node.line,
+                format!("'call_timeouts' is {}; it must be key: value pairs", node.type_name()),
+                "write `call_timeouts:` then one line per local Account, such as `  local-ollama: 20m`",
+            );
+        }
+        return out;
+    };
+    for (key, value) in map {
+        let id = key.name.as_str();
+        if !crate::user_accounts::is_local(accounts, id) {
+            if accounts.iter().any(|a| a.id == id) {
+                rep.error(
+                    key.line,
+                    format!(
+                        "'{id}' in call_timeouts is not a local Account, so its call limit cannot be set"
+                    ),
+                    "remove this line; only local-lmstudio, local-ollama or a keyless Account at http://127.0.0.1:<port> takes one",
+                );
+            } else {
+                rep.error(
+                    key.line,
+                    "a key in call_timeouts is not the id of a local Account",
+                    "remove this line, or use local-lmstudio, local-ollama or the id of a keyless Account at http://127.0.0.1:<port>",
+                );
+            }
+            continue;
+        }
+        let limit = match &value.kind {
+            Kind::Str(text) => parse_duration(text),
+            _ => None,
+        };
+        match limit {
+            Some(d) if d.subsec_nanos() == 0 && CALL_LIMIT_RANGE.contains(&d.as_secs()) => {
+                out.insert(id.to_string(), d);
+            }
+            _ => rep.error(
+                value.line,
+                format!(
+                    "the call_timeouts value of '{id}' is not a time from 30 seconds to 60 minutes"
+                ),
+                format!("write `{id}: 20m` (a whole number then s, m or h)"),
             ),
         }
     }

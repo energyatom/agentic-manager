@@ -52,6 +52,12 @@ use crate::state::AppState;
 /// config error), in words.
 pub trait PinCheck: Send + Sync {
     fn current_snapshot(&self) -> Result<String, String>;
+    /// The sha256 of this Mac's Accounts file as it is now, `None` when
+    /// there is none (AD-15 *Key use*, AD-19). A run that pinned another is
+    /// not decided on. The default (no file) refuses every pinned run.
+    fn accounts_sha256(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
 }
 
 /// An item as the API shows it: who resolved it in words, never the note.
@@ -334,6 +340,27 @@ fn ready_to_go_on(
             ))));
         }
         Ok(_) => {}
+    }
+    // Story 4.25: and the Accounts file the run pinned, as `agentic gate`
+    // checks; a run with no pin and no destinations has none to compare.
+    if run.accounts_sha256.is_some() || !reader.run_destinations(&run.id)?.is_empty() {
+        match pin.accounts_sha256() {
+            Ok(now) if now == run.accounts_sha256 => {}
+            Ok(now) => {
+                return Ok(Err(Refusal::ConfigChanged(format!(
+                    "This Mac's Accounts file is not the one run {} pinned: the run pinned {}, and the file now gives {}. A run goes on only to the Accounts it started with (AD-15). Nothing was written. Put the Accounts back as they were, or `agentic stop` cancels the run.",
+                    run.id,
+                    run.accounts_sha256.as_deref().unwrap_or("none"),
+                    now.as_deref().unwrap_or("no file")
+                ))));
+            }
+            Err(why) => {
+                return Ok(Err(Refusal::ConfigChanged(format!(
+                    "This Mac's Accounts file cannot be checked against the one run {} pinned: {why}. Nothing was written.",
+                    run.id
+                ))));
+            }
+        }
     }
     match am_engine::run::ready_to_go_on(reader, &item.run_id) {
         Ok(_) => Ok(Ok(())),

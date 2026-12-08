@@ -23,7 +23,7 @@ use am_engine::run::RunError;
 use am_store::RunRow;
 
 use crate::cli::{EXIT_ERRORS, EXIT_OK};
-use crate::gate::{Going, Planning, moved_destination, pinned_plan};
+use crate::gate::{Going, Planning, moved_destination, other_accounts_file, pinned_plan};
 use crate::run::{NoQuestion, RunContext, parse, report_outcome, start_queued_after, usage};
 use crate::runtime::{OpenRequest, Opened};
 
@@ -260,18 +260,14 @@ async fn resume_one(
     .await?;
     // AD-15 *Key use* (DR-092): only on the Accounts file the run pinned,
     // and only to the destinations it journaled.
-    if run.accounts_sha256.is_some() && run.accounts_sha256 != plan.accounts_sha256 {
-        return Err(format!(
-            "this Mac's Accounts file is not the one the run pinned: the run pinned {}, and the file now gives {}; a run goes on only to the Accounts it started with (AD-15). {KEPT}; put the Accounts back as they were, or `agentic stop` cancels the run",
-            run.accounts_sha256.as_deref().unwrap_or("none"),
-            plan.accounts_sha256.as_deref().unwrap_or("no file")
-        ));
-    }
     let journaled = opened
         .store
         .reader()
         .and_then(|r| r.run_destinations(&run.id))
         .map_err(|e| format!("{e}. {KEPT}"))?;
+    if let Some(why) = other_accounts_file(run, &journaled, &plan, KEPT) {
+        return Err(why);
+    }
     if (run.accounts_sha256.is_some() || !journaled.is_empty())
         && let Some(moved) = moved_destination(&journaled, &plan.destinations)
     {

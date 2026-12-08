@@ -13,7 +13,7 @@
 //! ```text
 //! RunContext { .., limits: Arc<am_engine::limits::ExecLimits> }   // one registry per process
 //! `agentic status`: under each attempt, each left try's run-log line
-//!     ("<from> timed out; used fallback <to>.", "<display> failed (HTTP 503);
+//!     ("<from> timed out at this Account's call limit of 10 minutes; used fallback <to>.", "<display> failed (HTTP 503);
 //!     retried in 1 s (try 2 of 3).")
 //! ```
 //!
@@ -107,7 +107,7 @@ impl Env {
             ),
             (
                 "workflows/hello.yaml",
-                "schema_version: 2\nname: Hello\nteam: core\nsteps:\n  - id: only\n    seat: alpha\n    instruction: Count from one to three.\n",
+                "schema_version: 2\nname: Hello\nteam: core\nsteps:\n  - id: only\n    seat: alpha\n    instruction: Count from one to three.\n    limits: { wall_clock: 30m }\n",
             ),
             (
                 "workflows/solo.yaml",
@@ -226,8 +226,9 @@ fn block_of(status: &str, run: &str) -> Vec<String> {
     out
 }
 
-/// AC 1: link 0 times out (paused time, past 180 s): the run succeeds on
-/// link 1; `agentic status` shows "<link 0> timed out; used fallback
+/// AC 1: link 0 times out (paused time, past its local Account's 10 minutes,
+/// story 4.25): the run succeeds on link 1; `agentic status` shows "<link 0>
+/// timed out at this Account's call limit of 10 minutes; used fallback
 /// <link 1>." under the attempt; the project's audit log holds one
 /// `model.fallback_used` entry (the engine's, on the seat, `switched`) and
 /// its chain verifies; two ledger entries, one per link, each at its own
@@ -248,7 +249,9 @@ async fn a_timeout_switches_to_the_fallback_and_status_shows_the_line() {
     let shown = env.status(&root);
     assert_eq!(shown.code, 0, "{}", shown.all());
     let block = block_of(&shown.out, &run_id);
-    let want = format!("{LM_STUDIO} timed out; used fallback {OLLAMA}.");
+    let want = format!(
+        "{LM_STUDIO} timed out at this Account's call limit of 10 minutes; used fallback {OLLAMA}."
+    );
     let at_attempt = block
         .iter()
         .position(|l| l.trim_start().starts_with("only  attempt 1"))

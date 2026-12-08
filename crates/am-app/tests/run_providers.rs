@@ -1533,3 +1533,172 @@ async fn a_prompt_over_the_ollama_window_pauses_and_sends_nothing() {
         "{items:#?}"
     );
 }
+
+// ------------------------------------- story 4.25, review round 1
+
+/// The words `agentic resume` and `agentic gate` hold a run with when this
+/// Mac's Accounts file is not the one it pinned.
+const NOT_THE_PINNED_FILE: &str = "this Mac's Accounts file is not the one the run pinned";
+
+impl Env {
+    /// A project whose `gated` workflow writes on `account`, waits at a
+    /// person's gate, then calls it again.
+    fn gated_on(&self, account: &str) -> PathBuf {
+        let root = self.project("gated");
+        write(
+            &root,
+            "seats/alpha.md",
+            &seat_on("Alpha", account, "qwen3.5:4b"),
+        );
+        write(
+            &root,
+            "seats/owner.md",
+            "---\nschema_version: 2\nname: Owner\nrole: Human seat\nteam: core\ndescription: The person who approves the work.\n---\nA person fills this seat.\n",
+        );
+        write(
+            &root,
+            "workflows/gated.yaml",
+            "schema_version: 2\nname: Gated\nteam: core\nsteps:\n  - id: draft\n    seat: alpha\n    instruction: Write the first version.\n  - id: approve\n    seat: owner\n    instruction: Approve or return the version.\n    gate: review\n  - id: publish\n    seat: alpha\n    instruction: Prepare the approved version.\n",
+        );
+        root
+    }
+
+    /// The item of `ran`'s run, which waits for a person.
+    fn waiting_item(&self, root: &Path, ran: &Ran) -> (String, String) {
+        assert_eq!(ran.code, 0, "setup: the run waits: {}", ran.all());
+        let (run_id, status) = ran.run_line();
+        assert_eq!(status, "waiting_human", "{}", ran.all());
+        let item = self.reader(root).inbox_items(&run_id).unwrap()[0]
+            .id
+            .clone();
+        (run_id, item)
+    }
+
+    /// `ran` refused the decision on `item`: both pins named, the item open,
+    /// no decision written.
+    fn assert_held(&self, root: &Path, ran: &Ran, item: &str, pins: &[&str]) {
+        assert_eq!(ran.code, 1, "{}", ran.all());
+        assert!(ran.all().contains(NOT_THE_PINNED_FILE), "{}", ran.all());
+        for pin in pins {
+            assert!(ran.all().contains(pin), "names {pin}: {}", ran.all());
+        }
+        assert!(ran.all().contains("`agentic stop`"), "{}", ran.all());
+        let row = self.reader(root).inbox_item(item).unwrap().unwrap();
+        assert_eq!(row.status, "open", "the item stays open");
+        assert!(
+            !self
+                .audit(root)
+                .iter()
+                .any(|l| l.contains("\"action\":\"inbox.resolved\"")),
+            "no decision is written"
+        );
+    }
+}
+
+/// AD-19 (amended 2026-12-07): a `call_timeouts` edit changes the pinned
+/// file's hash, so a gate-waiting run does not continue, by approve or by
+/// return, until the file is put back. The seat is on a reserved Account: a
+/// listed one is already refused, as not confirmed, after a hand edit.
+#[tokio::test]
+async fn a_gate_continuation_refuses_an_edited_call_timeouts() {
+    let env = env();
+    write_accounts(&env.places, "");
+    let root = env.gated_on("local-ollama");
+    let fake = replaying(OLLAMA_CHAT);
+    let handed = Arc::new(Handed::default());
+    let ran = env.run(&root, "gated", maker(fake.clone(), &handed)).await;
+    let (run_id, item) = env.waiting_item(&root, &ran);
+    let pinned = env.accounts_sha256();
+    write_accounts(&env.places, "call_timeouts:\n  local-ollama: 20m\n");
+    let edited = env.accounts_sha256();
+
+    for choice in ["a", "r"] {
+        let term = FakeTerminal::new();
+        term.line(choice);
+        let ran = env.gate(&root, &term, maker(fake.clone(), &handed)).await;
+        env.assert_held(&root, &ran, &item, &[&pinned, &edited]);
+        assert_eq!(urls(&fake), vec![OLLAMA_CHAT.to_string()], "{choice}");
+    }
+
+    write_accounts(&env.places, "");
+    let term = FakeTerminal::new();
+    term.line("a");
+    let ran = env.gate(&root, &term, maker(fake.clone(), &handed)).await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let row = env.reader(&root).run(&run_id).unwrap().expect("the run");
+    assert_eq!(row.status, "succeeded", "{}", ran.all());
+}
+
+/// A run that started with no Accounts file pinned that: a file made since
+/// (here only to set a call limit) is a change too.
+#[tokio::test]
+async fn a_gate_continuation_refuses_an_accounts_file_made_since() {
+    let env = env();
+    let root = env.gated_on("local-ollama");
+    let fake = replaying(OLLAMA_CHAT);
+    let handed = Arc::new(Handed::default());
+    let ran = env.run(&root, "gated", maker(fake.clone(), &handed)).await;
+    let (_, item) = env.waiting_item(&root, &ran);
+    write_accounts(&env.places, "call_timeouts:\n  local-ollama: 20m\n");
+
+    let term = FakeTerminal::new();
+    term.line("a");
+    let ran = env.gate(&root, &term, maker(fake.clone(), &handed)).await;
+
+    env.assert_held(&root, &ran, &item, &["none", &env.accounts_sha256()]);
+    assert_eq!(urls(&fake), vec![OLLAMA_CHAT.to_string()]);
+}
+
+fn write_accounts(places: &Places, rest: &str) {
+    let file = places.user.accounts_file();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, format!("schema_version: 2\naccounts: []\n{rest}")).unwrap();
+}
+
+/// A Question's answer that goes on with the run (Use fallback) is held the
+/// same way.
+#[tokio::test]
+async fn an_answer_that_goes_on_refuses_an_edited_accounts_file() {
+    let env = env();
+    let root = env.project("over");
+    let mut body = String::from("Answer briefly.\n");
+    while body.len() < 20_000 {
+        body.push_str("Keep every answer short and plain, one idea a line.\n");
+    }
+    write(
+        &root,
+        "seats/alpha.md",
+        &format!(
+            "---\nschema_version: 2\nname: Alpha\nrole: Writer\nteam: core\nmodel:\n  account: local-ollama\n  model: qwen3.5:4b\nfallback:\n  - account: local-ollama\n    model: qwen3.5:9b\n---\n{body}"
+        ),
+    );
+    let calls = replaying(OLLAMA_CHAT);
+    let discovery = FakeEgress::new();
+    discovery.replay("http://127.0.0.1:11434/api/tags", "ollama/tags.json");
+    discovery.respond(
+        "http://127.0.0.1:11434/api/ps",
+        am_testkit::FakeResponse::json(
+            200,
+            r#"{"models":[{"name":"qwen3.5:4b","model":"qwen3.5:4b","context_length":4096}]}"#,
+        ),
+    );
+    let client = Arc::new(am_testkit::Discovering {
+        calls: calls.clone(),
+        discovery,
+    });
+    let handed = Arc::new(Handed::default());
+    let ran = env
+        .run(&root, "hello", maker_on(client.clone(), &handed))
+        .await;
+    let (_, item) = env.waiting_item(&root, &ran);
+    write_accounts(&env.places, "call_timeouts:\n  local-ollama: 20m\n");
+
+    let term = FakeTerminal::new();
+    for line in ["answer", "f", ""] {
+        term.line(line);
+    }
+    let ran = env.gate(&root, &term, maker_on(client, &handed)).await;
+
+    env.assert_held(&root, &ran, &item, &["none", &env.accounts_sha256()]);
+    assert!(calls.requests().is_empty(), "{:?}", urls(&calls));
+}

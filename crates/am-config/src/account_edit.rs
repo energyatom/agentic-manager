@@ -78,6 +78,8 @@ pub struct AccountsFile {
     /// Whether each item of `accounts:` has a `secret_ref` key, in file
     /// order (story 2.10).
     secret_refs: Vec<bool>,
+    /// The keys of `call_timeouts`, in file order (story 4.25).
+    call_timeouts: Vec<String>,
 }
 
 impl AccountsFile {
@@ -149,6 +151,7 @@ pub fn accounts_file(app_data: &Path) -> AccountsFile {
         errors: Vec::new(),
         base_urls: Vec::new(),
         secret_refs: Vec::new(),
+        call_timeouts: Vec::new(),
     };
     let bytes = match std::fs::read(app_data.join(USER_ACCOUNTS_FILE)) {
         Ok(b) => b,
@@ -173,6 +176,10 @@ pub fn accounts_file(app_data: &Path) -> AccountsFile {
             return out;
         }
     };
+    out.call_timeouts = at(&doc.tree, "call_timeouts")
+        .and_then(Node::as_map)
+        .map(|map| map.iter().map(|(k, _)| k.name.clone()).collect())
+        .unwrap_or_default();
     let mut spans = Vec::new();
     match at(&doc.tree, "accounts").map(|n| &n.kind) {
         None | Some(Kind::Null) => {}
@@ -343,16 +350,32 @@ pub fn add_account_edit(
     }
 }
 
+/// The op that drops the `call_timeouts` entry of `id` (story 4.25: an
+/// Account that is no longer local takes none), the map with it when it was
+/// the only one; `None` when there is no such entry.
+fn drop_call_timeout(file: &AccountsFile, id: &str) -> Option<EditOp> {
+    if !file.call_timeouts.iter().any(|k| k == id) {
+        return None;
+    }
+    let mut path = vec!["call_timeouts".to_string()];
+    if file.call_timeouts.len() > 1 {
+        path.push(id.to_string());
+    }
+    Some(EditOp::Remove { path })
+}
+
 /// The edit that removes the Account `id` from `file` (by its number in
-/// the list `file` saw, so it is applied with `file.sha256`); `None` when no
-/// item has that id.
+/// the list `file` saw, so it is applied with `file.sha256`), with its
+/// `call_timeouts` entry; `None` when no item has that id.
 pub fn remove_account_edit(file: &AccountsFile, id: &str) -> Option<ConfigEdit> {
     let index = file.ids.iter().position(|i| i.as_deref() == Some(id))?;
+    let mut ops = vec![EditOp::Remove {
+        path: vec!["accounts".into(), index.to_string()],
+    }];
+    ops.extend(drop_call_timeout(file, id));
     Some(ConfigEdit {
         file: USER_ACCOUNTS_FILE.into(),
-        ops: vec![EditOp::Remove {
-            path: vec!["accounts".into(), index.to_string()],
-        }],
+        ops,
         body: None,
     })
 }
@@ -364,7 +387,8 @@ pub fn remove_account_edit(file: &AccountsFile, id: &str) -> Option<ConfigEdit> 
 /// `base_url` the item holds is removed. Story 2.10: `key` is the key state
 /// to write: `Stored` sets `secret_ref: <id>` on an item without the line,
 /// `None` removes the line; an item already in that state keeps it as it
-/// is. `None` when no item has that id.
+/// is. Story 4.25: a change that makes the Account no longer local drops
+/// its `call_timeouts` entry. `None` when no item has that id.
 pub fn change_account_edit(
     file: &AccountsFile,
     id: &str,
@@ -400,6 +424,9 @@ pub fn change_account_edit(
             path: at("secret_ref"),
         }),
         _ => {}
+    }
+    if !crate::user_accounts::local_entry(provider, base_url, key) {
+        ops.extend(drop_call_timeout(file, id));
     }
     Some(ConfigEdit {
         file: USER_ACCOUNTS_FILE.into(),

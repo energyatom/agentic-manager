@@ -1124,6 +1124,146 @@ async fn a_changed_accounts_file_holds_the_run() {
     assert!(env.reader(&root).resumes(&r1).unwrap().is_empty());
 }
 
+// ------------------------------------------- story 4.25, verify (7)
+
+/// Story 4.25 (AD-19 *Per-call limit*): a `call_timeouts` edit after the run
+/// was killed in its call holds the run: nothing is sent or written. The
+/// hand edit also leaves the listed Account unconfirmed, which is refused
+/// first, in those words.
+#[tokio::test]
+async fn an_edited_call_timeouts_holds_the_interrupted_run() {
+    use am_app::cli::{AccountsContext, RunEgress, accounts};
+    use am_domain::net::EgressDirectory;
+    use am_domain::{AuditSink, EgressClient, SecretStore};
+    use am_testkit::{FakeEgress, FakeResponse, FakeSecretStore};
+
+    let env = env();
+    let keychain = FakeSecretStore::new();
+    let accounts_cmd = |args: Vec<&'static str>, typed: Vec<&'static str>| {
+        let places = env.places.clone();
+        let keychain = keychain.clone();
+        async move {
+            let term = FakeTerminal::new();
+            for t in typed {
+                term.line(t);
+            }
+            let factory: am_app::accounts::EgressFactory =
+                Arc::new(|_d: Arc<dyn EgressDirectory>, _a: Arc<dyn AuditSink>| {
+                    FakeEgress::new() as Arc<dyn EgressClient>
+                });
+            let ctx = AccountsContext {
+                places,
+                identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+                terminal: Box::new(term),
+                secrets: keychain,
+                egress: factory,
+            };
+            let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = accounts(&argv, ctx, &mut out, &mut err).await;
+            assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        }
+    };
+    accounts_cmd(
+        vec![
+            "add",
+            "llama",
+            "--provider",
+            "openai-compatible",
+            "--base-url",
+            "http://127.0.0.1:8080/v1",
+            "--no-key",
+        ],
+        vec!["llama"],
+    )
+    .await;
+    let root = env.dir.path().join("projects").join("keyless");
+    for (rel, text) in [
+        (
+            "company.yaml",
+            "schema_version: 2\nname: Keyless\ntimezone: UTC\ncurrency: EUR\nteams:\n  - id: core\n    name: Core team\n",
+        ),
+        (
+            "seats/alpha.md",
+            "---\nschema_version: 2\nname: Alpha\nrole: Writer\nteam: core\nmodel:\n  account: llama\n  model: small\n---\nAnswer in one line.\n",
+        ),
+        (
+            "workflows/once.yaml",
+            "schema_version: 2\nname: Once\nteam: core\nsteps:\n  - id: answer\n    seat: alpha\n    instruction: Say hello.\n",
+        ),
+    ] {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let root = root.canonicalize().unwrap();
+    let egress = FakeEgress::new();
+    egress.respond("127.0.0.1:8080", FakeResponse::json(200, "{}").hanging());
+    let maker: RunEgress = {
+        let egress = egress.clone();
+        Arc::new(
+            move |_d: Arc<dyn EgressDirectory>,
+                  _s: Arc<dyn SecretStore>,
+                  _a: Arc<dyn AuditSink>| { egress.clone() as Arc<dyn EgressClient> },
+        )
+    };
+    let ctx = |maker: &RunEgress| RunContext {
+        places: env.places.clone(),
+        identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+        terminal: Box::new(FakeTerminal::new()),
+        providers: am_app::cli::wired_providers(maker.clone()),
+        clock: am_testkit::FakeClock::at(CLOCK),
+        limits: ExecLimits::new(),
+        raw_stream: None,
+    };
+    {
+        let mut argv = vec!["once".to_string()];
+        argv.extend(project_args(&root));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let running = run(&argv, ctx(&maker), &mut out, &mut err);
+        tokio::select! {
+            code = running => panic!("the run ended ({code}): {}", String::from_utf8_lossy(&err)),
+            _ = async {
+                while egress.requests().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
+        }
+    }
+    let r1 = env.interrupted(&root);
+    let pinned = env
+        .run_row(&root, &r1)
+        .accounts_sha256
+        .expect("the run pinned the Accounts file");
+    let file = env.places.user.accounts_file();
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("{text}call_timeouts:\n  llama: 20m\n")).unwrap();
+    let now = {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(
+            std::fs::read(env.places.user.accounts_file()).unwrap(),
+        ))
+    };
+    assert_ne!(pinned, now);
+    let sent = egress.requests().len();
+    let calls_before = env.reader(&root).calls_for_run(&r1).unwrap();
+
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = am_app::cli::resume(&project_args(&root), ctx(&maker), &mut out, &mut err).await;
+    let all = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out),
+        String::from_utf8_lossy(&err)
+    );
+
+    assert_eq!(code, 1, "{all}");
+    assert!(all.contains("accounts.yaml was changed on disk"), "{all}");
+    assert!(all.contains("the run stays interrupted"), "{all}");
+    assert_eq!(egress.requests().len(), sent, "nothing sent");
+    assert_eq!(env.reader(&root).calls_for_run(&r1).unwrap(), calls_before);
+    assert!(env.reader(&root).resumes(&r1).unwrap().is_empty());
+}
+
 // ------------------------------------------------------------ row 26
 
 struct NoPrompt;

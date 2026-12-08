@@ -99,7 +99,8 @@ pub use migrate::{MigrationOffer, accept_migrations, migration_offers};
 pub use session::{ConfigEvent, ConfigSession, ReloadError, SessionError};
 pub use snapshot::ConfigSnapshot;
 pub use user_accounts::{
-    KeyState, LEGACY_ACCOUNTS_FILE, USER_ACCOUNTS_FILE, UserAccounts, key_ref, key_state,
+    KeyState, LEGACY_ACCOUNTS_FILE, LOCAL_CALL_LIMIT, USER_ACCOUNTS_FILE, UserAccounts, key_ref,
+    key_state,
 };
 #[cfg(feature = "test-support")]
 pub use writer::FailPoint;

@@ -908,6 +908,44 @@ async fn an_api_resolve_on_a_config_other_than_the_pin_is_refused() {
     assert_eq!(r.status, 200, "{}", r.text());
 }
 
+/// Story 4.25 (AD-19 *Per-call limit*, AD-15 *Key use*): while this Mac's
+/// Accounts file is not the one the run pinned, an API approve or return is
+/// 409 and nothing is written; with the file put back, approve goes through.
+#[tokio::test]
+async fn an_api_resolve_on_an_accounts_file_other_than_the_pin_is_refused() {
+    let pin = FakePin::new(PINNED);
+    pin.set_accounts(Some(OTHER));
+    let rig = with_pin(Some(pin.clone())).await;
+    let run = waiting(
+        &rig,
+        &RunPlan {
+            accounts_sha256: Some(PINNED.into()),
+            ..gated(texts(&[DRAFT_1]))
+        },
+    )
+    .await;
+    let item = run.item.clone().unwrap();
+    let s = rig.sign_in().await;
+    let before = journal(&db(&rig));
+
+    for now in [Some(OTHER), None] {
+        pin.set_accounts(now);
+        for body in [APPROVE.to_string(), return_with(NOTE)] {
+            let r = resolve(&rig, &s, &item, &body).await;
+            let e = envelope(&r, 409, "config-changed");
+            let words = format!("{} {}", e.message, e.fix.unwrap_or_default());
+            assert!(words.contains("Accounts file"), "{words}");
+            assert!(words.contains(&PINNED[..12]), "{words}");
+            unchanged(&before, &rig);
+            assert_untouched(&rig, &item);
+        }
+    }
+
+    pin.set_accounts(Some(PINNED));
+    let r = resolve(&rig, &s, &item, APPROVE).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+}
+
 /// R1: a server given no way to check the config (no `PinCheck`) fails
 /// approve and return closed (409 `config-changed`, nothing written);
 /// reject still works.
