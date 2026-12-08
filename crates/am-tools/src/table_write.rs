@@ -8,7 +8,11 @@
 //! row takes. Everything here is built from config ids, types and fixed
 //! words: the spec names the table and its columns with their types, and
 //! every refusal is worded from the table's schema (column ids, types, a
-//! status column's values), never from a key or value the model chose.
+//! status column's values), never from a key or value the model chose, with
+//! one exception (owner, 2026-12-08): the refusal for a column the table
+//! does not declare repeats its name, cleaned, redacted and cut
+//! ([`shown_name`]). ToolGate hands every refusal to the model as untrusted
+//! data.
 //!
 //! The data is checked by hand against the declared columns (no cleaning,
 //! no normalising, no status transitions): `data` is a JSON object; every
@@ -23,7 +27,9 @@
 //! re-serialised.
 
 use am_domain::ToolSpec;
+use am_domain::redaction::{MARKER, redact};
 use am_domain::rows::{ColumnKind, ColumnSpec, DeclaredTable, PreparedRow, RowTool};
+use am_domain::text::is_hidden;
 use serde_json::{Map, Value, json};
 
 /// The tool's id (AD-11's built-in table).
@@ -32,6 +38,12 @@ pub const NAME: &str = "table_write";
 /// The most bytes a call's `data` may hold: 64 KiB, the store's cap on a
 /// row.
 const MAX_DATA_BYTES: usize = 64 * 1024;
+
+/// The most characters of an undeclared column's name a refusal repeats.
+const MAX_NAME_CHARS: usize = 64;
+
+/// The most undeclared columns a refusal names; the rest are counted.
+const MAX_NAMES: usize = 5;
 
 /// The words of a `row_id` that names no row the table holds.
 const NO_SUCH_ROW: &str = "a row this table does not hold";
@@ -102,8 +114,9 @@ impl RowTool for TableWrite {
         ToolSpec {
             name: NAME.to_string(),
             description: format!(
-                "Writes one row of the table `{}`: an insert with `table` and `data`, or an update of a row with `table`, `row_id`, `expected_version` and the columns to change in `data`. To update a row, {WHERE_IDS}; `expected_version` is {WHERE_VERSIONS}. Required columns on an insert: {required}. The result gives the row's id and its new version.",
-                table.id
+                "Writes one row of the table `{}`: an insert with `table` and `data`, or an update of a row with `table`, `row_id`, `expected_version` and the columns to change in `data`. Its columns, in this order: {}. No other key is accepted in `data`. To update a row, {WHERE_IDS}; `expected_version` is {WHERE_VERSIONS}. Required columns on an insert: {required}. The result gives the row's id and its new version.",
+                table.id,
+                column_ids(table)
             ),
             input_schema_json: schema.to_string(),
         }
@@ -231,16 +244,70 @@ fn column_ids(table: &DeclaredTable) -> String {
         .join(", ")
 }
 
+/// An undeclared column's name, the model's own text, as a refusal repeats
+/// it: no control or hidden character, newline or backtick, at most
+/// [`MAX_NAME_CHARS`] characters, and only the redaction mark when it holds
+/// a key (AD-17).
+fn shown_name(key: &str) -> String {
+    let stripped: String = key
+        .chars()
+        .filter(|c| *c != '`' && !c.is_control() && !is_hidden(*c))
+        .collect();
+    // Checked as written and as stripped (stripping can join a split key,
+    // or a line to a key), and before the cut. The whole name goes: a key
+    // split by a stripped character would otherwise leave its tail.
+    if redact(key) != key || redact(&stripped) != stripped {
+        return format!("`{MARKER}`");
+    }
+    if stripped.trim().is_empty() {
+        return "a name with nothing to show".to_string();
+    }
+    let cut: String = stripped.chars().take(MAX_NAME_CHARS).collect();
+    format!("`{cut}`")
+}
+
+/// The refusal for the keys of `data` that are no column of `table`, if
+/// there are any.
+fn undeclared(columns: &Map<String, Value>, table: &DeclaredTable) -> Option<String> {
+    let unknown: Vec<&String> = columns
+        .keys()
+        .filter(|key| table.columns.iter().all(|c| &c.id != *key))
+        .collect();
+    if unknown.is_empty() {
+        return None;
+    }
+    let mut names: Vec<String> = unknown
+        .iter()
+        .take(MAX_NAMES)
+        .map(|key| shown_name(key))
+        .collect();
+    if unknown.len() > MAX_NAMES {
+        names.push(format!("and {} more", unknown.len() - MAX_NAMES));
+    }
+    let what = if unknown.len() == 1 {
+        "a column"
+    } else {
+        "columns"
+    };
+    Some(format!(
+        "`data` names {what} the table `{}` does not declare: {}; its columns are: {}",
+        table.id,
+        names.join(", "),
+        column_ids(table)
+    ))
+}
+
 /// Every key a declared column and every value of its column's type; a
-/// required column never `null`. Words from the table's schema only.
+/// required column never `null`. Words from the table's schema, and an
+/// undeclared column's cleaned name.
 fn check_columns(columns: &Map<String, Value>, table: &DeclaredTable) -> Result<(), String> {
+    if let Some(why) = undeclared(columns, table) {
+        return Err(why);
+    }
     for (key, value) in columns {
+        // Every key is a column, or `undeclared` refused the call.
         let Some(column) = table.columns.iter().find(|c| &c.id == key) else {
-            return Err(format!(
-                "`data` names a column the table `{}` does not declare; its columns are: {}",
-                table.id,
-                column_ids(table)
-            ));
+            continue;
         };
         if value.is_null() {
             if column.required {

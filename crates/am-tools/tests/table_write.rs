@@ -7,8 +7,9 @@
 //!
 //! - The spec names the table and every column with its type.
 //! - A bad row is refused in words built from the table's schema (column
-//!   ids, types, a status column's values), never from the model's keys or
-//!   values: not an object, an undeclared column, a wrong type, a missing
+//!   ids, types, a status column's values), never from the model's values
+//!   or keys, but one (owner, 2026-12-08): the name of a column the table
+//!   does not declare, cleaned and bounded: not an object, an undeclared column, a wrong type, a missing
 //!   required column on insert, a required column set to `null`, a status
 //!   value outside its values, data over 64 KiB, and a `row_id` that is not
 //!   a UUID.
@@ -18,7 +19,7 @@
 
 use am_domain::rows::{ColumnKind, ColumnSpec, DeclaredTable, PreparedRow, RowTool};
 use am_tools::table_write::TableWrite;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 const ROW_ID: &str = "0192f0c4-9a3e-7c2b-8d4e-1f2a3b4c5d6e";
 
@@ -245,11 +246,12 @@ fn bad_rows_are_refused_in_words_from_the_columns() {
 
 /// Rows 14 and 22 (no model words in refusals): every refusal above, made
 /// with canary keys and values, holds none of them; a `row_id` canary is
-/// not echoed; and the words of an oversized row stay short.
+/// not echoed; and the words of an oversized row stay short. The one
+/// exception (owner, 2026-12-08), an undeclared column's name, has its own
+/// tests below; its value is still never echoed.
 #[test]
 fn refusals_never_echo_the_models_keys_or_values() {
-    const CANARIES: [&str; 8] = [
-        "canary_key_k1",
+    const CANARIES: [&str; 7] = [
         "canary-value-v2",
         "canary-state-v3",
         "canary-text-v4",
@@ -259,7 +261,7 @@ fn refusals_never_echo_the_models_keys_or_values() {
         "canary-big-v8",
     ];
     let cases = [
-        insert(json!({ "ref": "r-1", "canary_key_k1": "x" })),
+        insert(json!({ "ref": "r-1", "colour": "canary-value-v2" })),
         insert(json!({ "ref": "r-1", "amount": "canary-value-v2" })),
         insert(json!({ "ref": "r-1", "state": "canary-state-v3" })),
         insert(json!("canary-text-v4")),
@@ -267,7 +269,7 @@ fn refusals_never_echo_the_models_keys_or_values() {
         json!({ "table": "entries", "row_id": "canary-row-v6", "expected_version": 1, "data": { "title": "x" } }),
         json!({ "table": "entries", "canary_arg_k7": "x", "data": { "count": "canary-value-v2" } }),
         insert(json!({ "ref": "r-1", "title": format!("canary-big-v8{}", "y".repeat(70 * 1024)) })),
-        update(json!({ "ref": null, "canary_key_k1": "canary-value-v2" })),
+        update(json!({ "ref": null, "colour": "canary-value-v2" })),
     ];
     for args in cases {
         let why = prepare(args.clone()).expect_err(&format!("refused: {args}"));
@@ -497,5 +499,147 @@ fn an_id_at_version_is_refused_never_parsed() {
             assert_eq!(expected_version, 1);
         }
         other => panic!("the bare id is an update: {other:?}"),
+    }
+}
+
+// ------------------------------------------ fix: the columns, by name
+//
+// Owner, 2026-12-08 (the golden-local run on a small local model, which
+// wrote a column its table does not declare and then lost turns): the
+// tool's description lists the table's actual columns, and a refusal for
+// an unknown column names it and lists the valid columns. No column is
+// added. Written before the fix.
+
+/// `entries`' columns, as declared (not in alphabetical order).
+const COLUMNS: &str = "ref, title, amount, count, done, due, at, link, state, extra";
+
+/// The most characters of a model-written column name a refusal repeats.
+const NAME_CAP: usize = 64;
+
+fn unknown(data: Value) -> String {
+    prepare(update(data)).expect_err("an undeclared column")
+}
+
+/// The description lists every column, in declared order, and says no
+/// other key is accepted in `data`; another table lists its own.
+#[test]
+fn the_description_lists_the_tables_columns_in_declared_order() {
+    let words = TableWrite::new().spec(&entries()).description;
+    assert!(
+        words.contains(&format!("Its columns, in this order: {COLUMNS}.")),
+        "{words}"
+    );
+    assert!(
+        words.contains("No other key is accepted in `data`."),
+        "{words}"
+    );
+    let other = TableWrite::new().spec(&others()).description;
+    assert!(
+        other.contains("Its columns, in this order: ref."),
+        "{other}"
+    );
+}
+
+/// A refusal for an unknown column names it, or each of them, and lists the
+/// valid columns, on an insert and on an update.
+#[test]
+fn a_refusal_for_an_unknown_column_names_it_and_lists_the_columns() {
+    for args in [
+        insert(json!({ "ref": "r-1", "colour": "x" })),
+        update(json!({ "colour": "x" })),
+    ] {
+        let why = prepare(args).expect_err("an undeclared column");
+        assert!(why.contains("`colour`"), "{why}");
+        assert!(
+            why.contains(&format!("its columns are: {COLUMNS}")),
+            "{why}"
+        );
+        assert!(why.contains("`entries`"), "{why}");
+    }
+    // Every unknown one, though a declared column beside them is bad too.
+    let why = unknown(json!({ "colour": "x", "amount": "lots", "shade": 2 }));
+    assert!(why.contains("`colour`"), "{why}");
+    assert!(why.contains("`shade`"), "{why}");
+    assert!(why.contains(COLUMNS), "{why}");
+}
+
+/// The echoed name is bounded in length, and so is the number of names.
+#[test]
+fn an_echoed_column_name_is_bounded() {
+    let mut data = Map::new();
+    data.insert("z".repeat(5000), json!(1));
+    let why = unknown(Value::Object(data));
+    assert!(why.contains(&"z".repeat(NAME_CAP)), "{why}");
+    assert!(!why.contains(&"z".repeat(NAME_CAP + 1)), "{why}");
+    assert!(why.len() < 1000, "{} bytes", why.len());
+
+    // Cut by characters, never inside one.
+    let mut data = Map::new();
+    data.insert("é".repeat(500), json!(1));
+    let why = unknown(Value::Object(data));
+    assert!(why.contains(&"é".repeat(NAME_CAP)), "{why}");
+    assert!(!why.contains(&"é".repeat(NAME_CAP + 1)), "{why}");
+
+    let many: Map<String, Value> = (0..200)
+        .map(|n| (format!("unknown_{n:03}"), json!(1)))
+        .collect();
+    let why = unknown(Value::Object(many));
+    assert_eq!(why.matches("unknown_").count(), 5, "{why}");
+    assert!(why.contains("and 195 more"), "{why}");
+    assert!(why.len() < 1000, "{} bytes", why.len());
+}
+
+/// Control and hidden characters, newlines and backticks are stripped from
+/// an echoed name, so it cannot close its own quotes or start a line.
+#[test]
+fn an_echoed_column_name_is_stripped() {
+    let name = "co`lo\nur\r\t\u{1b}[31m\u{202e}\u{2028}\u{200b}\u{0}`";
+    let mut data = Map::new();
+    data.insert(name.to_string(), json!(1));
+    let why = unknown(Value::Object(data));
+    assert!(why.contains("`colour[31m`"), "{why:?}");
+    assert!(
+        !why.chars()
+            .any(|c| c.is_control() || am_domain::text::is_hidden(c)),
+        "{why:?}"
+    );
+
+    // A name with nothing left to show.
+    let why = unknown(json!({ "`\n`": 1 }));
+    assert!(why.contains("a name with nothing to show"), "{why}");
+    assert!(why.contains(COLUMNS), "{why}");
+}
+
+/// A key-shaped name is redacted, whole or split by stripped characters,
+/// and one longer than the cap is redacted before it is cut.
+#[test]
+fn an_echoed_column_name_is_redacted() {
+    // Canaries, assembled so no key-shaped text stands in this file.
+    let whole = ["sk-ant-", "api03-canaryColumn-0123456789abcdef"].concat();
+    let split = ["sk-", "`ant-\n", "api03-canaryColumn-0123456789abcdef"].concat();
+    let after_a_line = ["note\n", &whole].concat();
+    let long = format!("{}{}", "p ".repeat(20), whole);
+    for name in [&whole, &split, &after_a_line, &long] {
+        let mut data = Map::new();
+        data.insert(name.clone(), json!(1));
+        let why = unknown(Value::Object(data));
+        assert!(!why.contains("canaryColumn"), "{why}");
+        assert!(!why.contains("sk-ant"), "{why}");
+        assert!(why.contains(COLUMNS), "{why}");
+    }
+    let mut data = Map::new();
+    data.insert(whole.clone(), json!(1));
+    let why = unknown(Value::Object(data));
+    assert!(why.contains(am_domain::redaction::MARKER), "{why}");
+
+    // Split past the point where the key's shape is already known: no tail
+    // of it is repeated either.
+    for gap in ["`", "\n", "\u{200b}"] {
+        let name = [&whole[..24], gap, "tailCanary9876543210"].concat();
+        let mut data = Map::new();
+        data.insert(name, json!(1));
+        let why = unknown(Value::Object(data));
+        assert!(!why.contains("tailCanary"), "{why}");
+        assert!(why.contains(am_domain::redaction::MARKER), "{why}");
     }
 }

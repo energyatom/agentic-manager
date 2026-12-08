@@ -25,9 +25,11 @@ use std::sync::{Arc, Mutex};
 
 use am_domain::rows::{RowStatus, RowTool, RowWritten};
 use am_domain::{Actor, EngineResult, Taint};
-use am_engine::run::{RunOutcome, RunPlan, StepPlan, run_plan};
+use am_engine::run::{Limits, RunOutcome, RunPlan, StepPlan, run_plan};
 use am_store::{RowHistoryRecord, RowRecord};
+use am_testkit::{FakeLlm, ScriptedTurn};
 use am_tools::table_write::TableWrite;
+use am_tools::write_document::WriteDocument;
 use serde_json::{Value, json};
 use support::*;
 use tokio_util::sync::CancellationToken;
@@ -314,7 +316,8 @@ async fn an_unknown_row_is_a_tool_error_without_its_id() {
 /// Row 14: a bad row (a column the table does not declare, a value of the
 /// wrong type, a required column missing) is a `failed` tool call whose
 /// untrusted result is worded from the table's columns and types, never
-/// the model's keys or values; nothing is written.
+/// the model's values; the one key it repeats is the undeclared column's
+/// name (owner, 2026-12-08); nothing is written.
 #[tokio::test]
 async fn a_bad_row_is_a_tool_error_in_words() {
     const KEY: &str = "column_canary_41aa";
@@ -337,7 +340,7 @@ async fn a_bad_row_is_a_tool_error_in_words() {
     assert!(rows_of(&p.db, TABLE).is_empty());
     let requests = model.requests();
     for (n, words_from_columns) in [
-        (1, vec!["ref", "title"]),
+        (1, vec![KEY, "ref", "title"]),
         (2, vec!["amount", "number"]),
         (3, vec!["ref"]),
     ] {
@@ -348,7 +351,8 @@ async fn a_bad_row_is_a_tool_error_in_words() {
         for w in words_from_columns {
             assert!(words.contains(w), "request {n} names `{w}`: {words}");
         }
-        assert!(!words.contains(KEY) && !words.contains(VALUE), "{words}");
+        assert!(!words.contains(VALUE), "{words}");
+        assert_eq!(words.contains(KEY), n == 1, "{words}");
     }
     let j = journal(&p.db);
     let attempt = j.attempt("collect", 1);
@@ -358,6 +362,125 @@ async fn a_bad_row_is_a_tool_error_in_words() {
         .map(|t| t.status)
         .collect();
     assert_eq!(statuses, ["failed", "failed", "failed"]);
+}
+
+/// The golden-local run of 2026-12-08, replayed on FakeLlm (owner): a step
+/// saves its document, updates three rows, then writes a column its table
+/// does not declare. The refusal it reads names that column and lists the
+/// valid ones, so the model's next turn can end the step, within its 8
+/// turns. Nothing is written by the refused call.
+#[tokio::test]
+async fn a_replayed_unknown_column_is_recovered_from_in_one_turn() {
+    const COLUMNS: &str = "ref, title, amount, count, done, state, extra";
+    let p = project();
+    let seed = Arc::new(FakeLlm::new(vec![
+        ScriptedTurn::text("recording").tool_call(
+            "table_write",
+            &insert(json!({"ref": "r-1", "state": "new"})).to_string(),
+        ),
+        ScriptedTurn::text("recording").tool_call(
+            "table_write",
+            &insert(json!({"ref": "r-2", "state": "new"})).to_string(),
+        ),
+        ScriptedTurn::text("recording").tool_call(
+            "table_write",
+            &insert(json!({"ref": "r-3", "state": "new"})).to_string(),
+        ),
+        ScriptedTurn::text("done"),
+    ]));
+    let outcome = run(&p, &plan(vec![writing(step("seed", seed))])).await;
+    assert_eq!(outcome.status, "succeeded", "{outcome:?}");
+    let ids: Vec<String> = rows_of(&p.db, TABLE)
+        .into_iter()
+        .map(|r| r.row_id)
+        .collect();
+    assert_eq!(ids.len(), 3);
+
+    let moved = |id: &str| {
+        ScriptedTurn::text("recording").tool_call(
+            "table_write",
+            &update(id, 1, json!({"state": "done"})).to_string(),
+        )
+    };
+    let model = Arc::new(FakeLlm::new(vec![
+        ScriptedTurn::text("recording").tool_call(
+            "write_document",
+            &json!({"document": DOCUMENT, "markdown": "# Summary\n"}).to_string(),
+        ),
+        moved(&ids[0]),
+        moved(&ids[1]),
+        moved(&ids[2]),
+        ScriptedTurn::text("recording").tool_call(
+            "table_write",
+            &update(&ids[1], 1, json!({"reason": "needs more work"})).to_string(),
+        ),
+        ScriptedTurn::text("done"),
+    ]));
+    let mut grants = tables_on();
+    grants.insert("write_document".into());
+    let replayed = StepPlan {
+        grants,
+        limits: Limits {
+            iterations: 8,
+            ..Limits::default()
+        },
+        ..documenting(writing(step("collect", model.clone())), DOCUMENT)
+    };
+    let plan = RunPlan {
+        document_tool: Some(Arc::new(WriteDocument::new())),
+        ..plan(vec![replayed])
+    };
+
+    let outcome = run(&p, &plan).await;
+
+    assert_eq!(outcome.status, "succeeded", "{outcome:?}");
+    let requests = model.requests();
+    assert_eq!(
+        requests.len(),
+        6,
+        "one turn after the refusal ends the step"
+    );
+    let results = tool_results(&requests[5]);
+    let (_, data) = results.last().expect("an untrusted tool result");
+    assert_eq!(data.label(), WRITE_LABEL);
+    let words = text_of(data);
+    assert!(words.contains("`reason`"), "{words}");
+    assert!(
+        words.contains(&format!("its columns are: {COLUMNS}")),
+        "{words}"
+    );
+    assert!(!words.contains("needs more work"), "{words}");
+    let offered = requests[0]
+        .tools
+        .iter()
+        .find(|t| t.name == "table_write")
+        .expect("table_write is offered");
+    assert!(
+        offered
+            .description
+            .contains(&format!("Its columns, in this order: {COLUMNS}.")),
+        "{}",
+        offered.description
+    );
+    let j = journal(&p.db);
+    let attempt = j.attempt("collect", 1);
+    let statuses: Vec<String> = j
+        .tool_calls_of(&attempt.id)
+        .into_iter()
+        .map(|t| t.status)
+        .collect();
+    assert_eq!(
+        statuses,
+        ["succeeded", "succeeded", "succeeded", "succeeded", "failed"]
+    );
+    let rows = rows_of(&p.db, TABLE);
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        assert_eq!(row.version, 2, "{row:?}");
+        let data: Value = serde_json::from_str(&row.data).unwrap();
+        assert!(data.get("reason").is_none(), "{data}");
+        assert_eq!(data["state"], "done", "{data}");
+    }
 }
 
 /// Row 21: rows written before the step fails stay; their after-images
