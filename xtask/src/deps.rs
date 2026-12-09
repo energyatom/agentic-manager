@@ -1124,21 +1124,20 @@ fn read_path_findings(name: &str, code: &str, text: &str) -> Vec<String> {
             exits.insert((line_at(code, at), token));
         }
     }
-    for at in token_offsets(code, "write")
-        .into_iter()
-        .filter(|at| (from..to).contains(at) && code[at + 5..].trim_start().starts_with('!'))
-    {
-        exits.insert((line_at(code, at), "write!"));
+    for (at, form) in write_macros(code) {
+        if (from..to).contains(&at) {
+            exits.insert((line_at(code, at), form));
+        }
     }
     let lines = line_at(code, from)..=line_at(code, to);
     for (line, literal) in string_literals(text) {
-        if lines.contains(&line) && (literal.contains(":?}") || literal.contains(":#?}")) {
+        if lines.contains(&line) && debug_placeholder(&literal) {
             exits.insert((line, "{:?}"));
         }
     }
     for (line, token) in exits {
         findings.push(format!(
-            "{name}:{line}: names {token} inside fn {home}, a way to take a part's text out of its UntrustedData; there a row's text stays fenced, so fn {home} names no content, into_content, write! or Debug placeholder (story 3.22, review triage round 2, T3; story 4.22; AD-10)"
+            "{name}:{line}: names {token} inside fn {home}, a way to take a part's text out of its UntrustedData; there a row's text stays fenced, so fn {home} names no content, into_content, write!, writeln! or Debug placeholder (story 3.22, review triage round 2, T3; story 4.22; AD-10)"
         ));
     }
     findings
@@ -1148,7 +1147,11 @@ fn read_path_findings(name: &str, code: &str, text: &str) -> Vec<String> {
 /// `fn shown_inputs` (which [`read_path_findings`] checks), a fence exit
 /// ([`FENCE_EXITS`], `write!`, or a `Debug` placeholder in a string) stands
 /// only as one `.into_content()` method call inside `fn fenced_as`; two
-/// such calls there are each a finding. Each finding names its line and
+/// such calls there are each a finding. The rule checks that `fn
+/// fenced_as` makes exactly one `.into_content()` call, not that the text
+/// is fenced again after it (that stays a review check). Review round 1 of
+/// PR #131: `writeln!` counts like `write!`, and any `Debug` placeholder
+/// ([`debug_placeholder`]) like `{:?}`. Each finding names its line and
 /// the exact form.
 fn fence_helper_findings(
     name: &str,
@@ -1187,17 +1190,16 @@ fn fence_helper_findings(
             exits.insert((line_at(code, at), token));
         }
     }
-    for at in token_offsets(code, "write")
-        .into_iter()
-        .filter(|at| checked(*at) && code[at + 5..].trim_start().starts_with('!'))
-    {
-        exits.insert((line_at(code, at), "write!"));
+    for (at, form) in write_macros(code) {
+        if checked(at) {
+            exits.insert((line_at(code, at), form));
+        }
     }
     let shown_lines = shown.map(|(from, to)| line_at(code, from)..=line_at(code, to));
     for (line, literal) in string_literals(text) {
         let skipped =
             shown_lines.as_ref().is_some_and(|l| l.contains(&line)) || in_ranges(tests, line);
-        if !skipped && (literal.contains(":?}") || literal.contains(":#?}")) {
+        if !skipped && debug_placeholder(&literal) {
             exits.insert((line, "{:?}"));
         }
     }
@@ -1205,10 +1207,63 @@ fn fence_helper_findings(
         .into_iter()
         .map(|(line, token)| {
             format!(
-                "{name}:{line}: names {token}, a way to take a part's text out of its UntrustedData; in am-engine's review_inputs module a part's text leaves its fence only by the one .into_content() call inside fn {FENCE_HELPER}, which fences it again, so fn {FENCE_HELPER}, fn hand_off_fences and the module's other shipped code name no other content, into_content, write! or Debug placeholder (DR-292, 2.8 sweep; story 3.22's T3; AD-10)"
+                "{name}:{line}: names {token}, a way to take a part's text out of its UntrustedData; in am-engine's review_inputs module a part's text leaves its fence only by the one .into_content() call inside fn {FENCE_HELPER}, which fences it again, so fn {FENCE_HELPER}, fn hand_off_fences and the module's other shipped code name no other content, into_content, write!, writeln! or Debug placeholder (DR-292, 2.8 sweep; story 3.22's T3; AD-10)"
             )
         })
         .collect()
+}
+
+/// The `write!` and `writeln!` macro calls of `code`: each offset and the
+/// form (review round 1 of PR #131: `writeln!` too).
+fn write_macros(code: &str) -> Vec<(usize, &'static str)> {
+    let mut out = Vec::new();
+    for form in ["write", "writeln"] {
+        for at in token_offsets(code, form) {
+            if code[at + form.len()..].trim_start().starts_with('!') {
+                out.push((
+                    at,
+                    if form == "write" {
+                        "write!"
+                    } else {
+                        "writeln!"
+                    },
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Whether a string literal holds a `Debug` placeholder: a `{…}` (not an
+/// escaped `{{`) whose format spec, after its `:`, ends in `?`, with any
+/// argument name, fill, alignment, flag, width, precision or hex form
+/// (`{:?}`, `{:#?}`, `{:1?}`, `{:x?}`, `{:<5?}`, `{u:>1?}`; review round 1
+/// of PR #131).
+fn debug_placeholder(literal: &str) -> bool {
+    let chars: Vec<char> = literal.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '{' {
+            if chars.get(i + 1) == Some(&'{') {
+                i += 2;
+                continue;
+            }
+            let Some(len) = chars[i + 1..].iter().position(|c| *c == '}') else {
+                return false;
+            };
+            let inner: String = chars[i + 1..i + 1 + len].iter().collect();
+            if inner
+                .split_once(':')
+                .is_some_and(|(_, spec)| spec.ends_with('?'))
+            {
+                return true;
+            }
+            i += len + 2;
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
 
 /// DR-309 (2.8 sweep; AD-10, AD-43): `UntrustedData::row_text` stands in

@@ -4760,3 +4760,88 @@ fn the_shipped_tree_names_row_text_only_in_the_row_reading_modules() {
         }
     }
 }
+
+// ------------------------------------- 2.8 refactor sweep, PR-A, review round 1
+//
+// Lows of review round 1 (#131): T3 reads any `Debug` placeholder as a
+// fence exit, not only `{:?}` and `{:#?}` (a width, fill, flag, hex or
+// named argument: `{:1?}`, `{:x?}`, `{:<5?}`, `{u:>1?}`), and `writeln!`
+// like `write!`, in `fn shown_inputs` and in the review_inputs fence
+// helpers alike. Written first.
+
+/// `check-deps` on [`shown_files`] with `review_inputs.rs` replaced by
+/// `source` fails, naming `review_inputs.rs:<line>` of a line holding
+/// `marker` and the exact `token`.
+fn exit_refused(what: &str, source: &str, marker: &str, token: &str) {
+    let file = "crates/am-engine/src/review_inputs.rs";
+    let tmp = tempfile::tempdir().unwrap();
+    for (f, text) in shown_files().iter().filter(|(f, _)| *f != file) {
+        common::write(tmp.path(), f, text);
+    }
+    common::write(tmp.path(), file, source);
+    let out = deps_at(tmp.path());
+    let err = stderr(&out);
+    assert!(!out.status.success(), "{what}: must fail: {err}");
+    let lines = lines_holding(source, &[marker]);
+    assert!(!lines.is_empty(), "{what}: the source holds {marker}");
+    assert!(
+        err.lines().any(|finding| {
+            lines
+                .iter()
+                .any(|n| finding.contains(&format!("{file}:{n}:")))
+                && names_token(finding, token)
+        }),
+        "{what}: a finding names {file} at a line holding {marker} ({lines:?}) and `{token}`: {err}"
+    );
+}
+
+#[test]
+fn every_debug_placeholder_and_writeln_is_a_fence_exit() {
+    let with = |anchor: &str, line: &str| {
+        let base = review_inputs_with_fences();
+        let planted = base.replace(anchor, &format!("{anchor}            {line}\n"));
+        assert_ne!(planted, base, "the plant lands");
+        planted
+    };
+    let homes = [
+        (
+            "fn shown_inputs",
+            "    let mut shown = Shown::of(producer);\n",
+        ),
+        ("fn fenced_as", "            let row = u.row_shown();\n"),
+        ("fn hand_off_fences", "        .map(|part| {\n"),
+    ];
+    // Each sample runs; the misses are listed together.
+    let mut missed = Vec::new();
+    let mut check = |what: String, source: String, marker: &str, token: &str| {
+        let caught = std::panic::catch_unwind(|| exit_refused(&what, &source, marker, token));
+        if caught.is_err() {
+            missed.push(what);
+        }
+    };
+    for (home, anchor) in homes {
+        for form in ["{:1?}", "{:x?}", "{:<5?}", "{u:>1?}", "{:#x?}"] {
+            let line = format!("let shown = std::fmt::format(format_args!(\"{form}\", u));");
+            check(
+                format!("{form} in {home}"),
+                with(anchor, &line),
+                form,
+                "{:?}",
+            );
+        }
+        check(
+            format!("writeln! in {home}"),
+            with(anchor, "let _ = writeln!(sink, \"{}\", 1);"),
+            "writeln!",
+            "writeln!",
+        );
+    }
+    assert!(missed.is_empty(), "not refused: {missed:?}");
+    // The shipped tree still passes (no allow-list is widened).
+    let out = xtask(&["check-deps"]);
+    assert!(
+        out.status.success(),
+        "the real workspace passes: {}",
+        stderr(&out)
+    );
+}
