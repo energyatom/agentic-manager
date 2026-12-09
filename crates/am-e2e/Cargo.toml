@@ -294,6 +294,12 @@ path = "tests/engine/review_shown_inputs.rs"
 name = "review_reach"
 path = "tests/engine/review_reach.rs"
 
+# Owner 2026-12-09 (AD-27 Fence line; AD-42 reviewer instruction and the
+# author's instruction): a FakeLlm replay of the golden-local case.
+[[test]]
+name = "review_fence_replay"
+path = "tests/engine/review_fence_replay.rs"
+
 [[test]]
 name = "taint_review_inputs"
 path = "tests/trust/taint_review_inputs.rs"

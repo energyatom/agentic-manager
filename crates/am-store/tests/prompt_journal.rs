@@ -1509,6 +1509,75 @@ fn the_writer_refuses_a_prompt_without_exactly_one_step_part() {
     assert!(r.reader().prompt_parts(&r.b).unwrap().is_empty());
 }
 
+/// Owner, 2026-12-09 (AD-27 *Fence line*, AD-42): the author's instruction
+/// and the fence line are step-slot lines after the step instruction; the
+/// fence line is the slot's last part; a second fence line, a fence line
+/// before the step instruction, or any step-slot line after the fence line
+/// is refused in words naming it.
+#[test]
+fn the_fence_line_ends_the_step_slot() {
+    let r = rig();
+    let fence = instruction(PromptSlot::Step, am_store::FENCE_LABEL, "fixed line");
+    let author = instruction(PromptSlot::Step, am_store::AUTHOR_LABEL, "heading\n\nask");
+    let missing = instruction(
+        PromptSlot::Step,
+        "missing:branch:x",
+        "branch:x gave no output",
+    );
+    let before = r.state();
+    for (what, prompt, label) in [
+        (
+            "a fence line before the step instruction",
+            vec![fence.clone(), step_part()],
+            am_store::FENCE_LABEL,
+        ),
+        (
+            "two fence lines",
+            vec![step_part(), fence.clone(), fence.clone()],
+            am_store::FENCE_LABEL,
+        ),
+        (
+            "an author's instruction after the fence line",
+            vec![step_part(), fence.clone(), author.clone()],
+            am_store::AUTHOR_LABEL,
+        ),
+        (
+            "a missing-branch line after the fence line",
+            vec![step_part(), fence.clone(), missing.clone()],
+            "missing:branch:x",
+        ),
+    ] {
+        let refused = r
+            .try_start_b(vec![], Taint::Clean, prompt)
+            .expect_err(what)
+            .to_string();
+        assert!(refused.contains("refused"), "{what}: {refused}");
+        assert!(refused.contains(label), "{what}: {refused}");
+        assert_eq!(r.state(), before, "{what}: nothing was written");
+    }
+    r.start_b(
+        vec![],
+        Taint::Clean,
+        vec![step_part(), missing, author, fence],
+    );
+    let labels: Vec<String> = r
+        .reader()
+        .prompt_parts(&r.b)
+        .unwrap()
+        .into_iter()
+        .map(|p| p.label)
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "Step instruction",
+            "missing:branch:x",
+            am_store::AUTHOR_LABEL,
+            am_store::FENCE_LABEL
+        ]
+    );
+}
+
 /// R2: a part has a label. An empty one (or one of spaces only) is refused,
 /// in words, in an attempt's prompt and in a repair call's.
 #[test]
