@@ -9,9 +9,11 @@
 //!   saved links, and last the engine's Today line (story 4.23: one
 //!   instruction labelled `Today`, built by am-domain from the attempt's
 //!   start and the company zone);
-//! - the user message: the step instruction, then the trusted inputs (a
-//!   clean step's output, loop-back reasons, a gate note), then the fenced
-//!   untrusted data.
+//! - the user message: the step instruction, then the step slot's other
+//!   engine lines (a fan-in's missing-branch lines, a reviewer's branch-key
+//!   lines and the author's instruction, then AD-27's fence line, last),
+//!   then the trusted inputs (a clean step's output, loop-back reasons, a
+//!   gate note), then the fenced untrusted data.
 //!
 //! Slots fill in any order and come out in this one. Nothing is cut,
 //! summarised or limited here (the overflow pause is story 3.10), and an
@@ -50,6 +52,11 @@ pub const REFERENCE_FILES: &str = "Reference files";
 pub const SAVED_LINKS: &str = "Saved links";
 /// The label of the step instruction.
 pub const STEP: &str = "Step instruction";
+/// The label of AD-27's fence line (owner, 2026-12-09).
+pub const FENCE: &str = am_store::FENCE_LABEL;
+/// The label of the producing step's instruction a reviewer is shown
+/// (AD-42, owner, 2026-12-09).
+pub const AUTHOR: &str = am_store::AUTHOR_LABEL;
 
 /// The label of an attached skill: `skill:<id>`.
 pub fn skill_label(id: &str) -> String {
@@ -137,6 +144,12 @@ pub struct StepPrompt {
     memory: Vec<IdText>,
     reference_files: Option<Instruction>,
     saved_links: Option<Instruction>,
+    /// AD-42 (2026-12-09): an AI review step's view of the producing
+    /// step's instruction, headed; in the step slot.
+    author: Option<Instruction>,
+    /// AD-27 *Fence line* (2026-12-09): the one fixed line every step
+    /// attempt carries, last in the step slot.
+    fence: Option<Instruction>,
 }
 
 impl StepPrompt {
@@ -192,6 +205,22 @@ impl StepPrompt {
 
     pub fn with_saved_links(mut self, links: Instruction) -> Self {
         self.saved_links = Some(links);
+        self
+    }
+
+    /// AD-42 (2026-12-09): the producing step's instruction an AI review
+    /// step is shown, after its review instruction (and any branch-key
+    /// line) and before the fence line and the payload.
+    pub fn with_author_instruction(mut self, author: Instruction) -> Self {
+        self.author = Some(author);
+        self
+    }
+
+    /// AD-27 *Fence line* (2026-12-09): the fixed line placed last in the
+    /// step slot, after the step instruction and every other engine line,
+    /// before the inputs.
+    pub fn with_fence(mut self, fence: Instruction) -> Self {
+        self.fence = Some(fence);
         self
     }
 }
@@ -309,6 +338,15 @@ pub fn assemble(slots: Slots, now: jiff::Timestamp) -> Assembled {
     let mut user: Vec<Part> = Vec::new();
     parts.push(instruction_record(PromptSlot::Step, STEP, &step));
     user.push(Part::Instruction(step));
+    // The step slot's own lines (AD-27, AD-42, 2026-12-09): the author's
+    // instruction, then the fence line last; [`with_missing`] puts its
+    // lines between the step instruction and these.
+    for (label, line) in [(AUTHOR, prompt.author), (FENCE, prompt.fence)] {
+        if let Some(line) = line {
+            parts.push(instruction_record(PromptSlot::Step, label, &line));
+            user.push(Part::Instruction(line));
+        }
+    }
     for part in trusted {
         parts.push(input_record(&part, PromptSlot::Trusted, false));
         user.push(part);
@@ -333,7 +371,8 @@ pub fn assemble(slots: Slots, now: jiff::Timestamp) -> Assembled {
 /// story 3.16, a reviewer's branch-key lines), am-app's fixed
 /// `Instruction`s, placed in the step slot right after the
 /// step instruction (in the request and in the journal's records), each
-/// with its own label. The engine places them; it authors none.
+/// with its own label, so before the author's instruction and the fence
+/// line (AD-27, AD-42, 2026-12-09). The engine places them; it authors none.
 pub fn with_missing(mut assembled: Assembled, missing: Vec<(String, Instruction)>) -> Assembled {
     if missing.is_empty() {
         return assembled;

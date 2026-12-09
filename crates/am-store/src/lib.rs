@@ -3696,6 +3696,14 @@ fn check_today_part(
 /// (`missing:branch:<seat>`).
 const MISSING_PREFIX: &str = "missing:";
 
+/// AD-27 *Fence line* (owner, 2026-12-09): the label of the one fixed line
+/// every step attempt carries, last in its step slot.
+pub const FENCE_LABEL: &str = "Fence line";
+
+/// AD-42 (owner, 2026-12-09): the label of the producing step's
+/// instruction an AI review step is shown, in its step slot.
+pub const AUTHOR_LABEL: &str = "Author's instruction";
+
 /// Story 3.5 (AD-27, AD-10): the checks on an attempt's own prompt (a
 /// `StartAttempt`'s); returns the attempt's taint, raised by an untrusted
 /// part. Each refusal names the offending part's label.
@@ -3711,6 +3719,7 @@ fn check_attempt_prompt(
     let mut seen: Vec<(PromptSlot, &str)> = Vec::new();
     let mut steps = 0;
     let mut todays = 0;
+    let mut fenced = false;
     for part in prompt {
         let label = &part.label;
         let refuse = |why: &str| {
@@ -3748,8 +3757,19 @@ fn check_attempt_prompt(
         // them only.
         // Story 3.16, review round 2 (item 5a): so do a reviewer's
         // branch-key lines, labelled `branch-key:<key>`.
+        // Owner, 2026-12-09 (AD-27 *Fence line*, AD-42): the author's
+        // instruction and the fence line are step-slot lines too; nothing
+        // in the step slot follows the fence line.
+        let fence = part.slot == PromptSlot::Step && label == FENCE_LABEL;
+        let engine_line = part.slot == PromptSlot::Step && (fence || label == AUTHOR_LABEL);
+        if part.slot == PromptSlot::Step && fenced {
+            return refuse("follows the fence line, which is the step slot's last part");
+        }
+        fenced |= fence;
         let missing_line = part.slot == PromptSlot::Step
-            && (label.starts_with(MISSING_PREFIX) || label.starts_with("branch-key:"));
+            && (label.starts_with(MISSING_PREFIX)
+                || label.starts_with("branch-key:")
+                || engine_line);
         if missing_line && last != Some(PromptSlot::Step) {
             return refuse("is a missing-branch line, which follows the step instruction");
         }
