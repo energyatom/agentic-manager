@@ -21,8 +21,7 @@
 //! - [`LocalAccountsOnly`]: a directory answering the reserved local
 //!   Accounts only, with the app's own ports (story 2.4): the one client
 //!   of local discovery (`agentic accounts list`) and of a reserved
-//!   Account's `agentic accounts test`, and of the spike's `local-context`
-//!   command. Its client reaches nothing but `127.0.0.1:1234` and
+//!   Account's `agentic accounts test`. Its client reaches nothing but `127.0.0.1:1234` and
 //!   `127.0.0.1:11434`, and refuses either one while the app's own server
 //!   listens there, before any hop.
 

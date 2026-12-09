@@ -628,11 +628,15 @@ impl Run<'_> {
             parts: assembled.user,
         };
         // The repair asks again: the reviewer's output schema's repair
-        // instruction (am-app's), else its review instruction.
+        // instruction (am-app's), else the review's own repair words
+        // (am-app's; 2.8 sweep, DR-304: the author's instruction is then in
+        // the first message, above), else its review instruction.
         let again = reviewer
             .output_schema
             .as_ref()
-            .map_or(&reviewer.instruction, |s| &s.repair);
+            .map(|s| &s.repair)
+            .or(plan.repair.as_ref())
+            .unwrap_or(&reviewer.instruction);
         // Story 4.25: no timeout says only that time ran out. (A declared
         // `timeout` that is the shorter is named by `review_failed`.)
         let ran_out = format!(
