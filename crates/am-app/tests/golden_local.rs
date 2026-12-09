@@ -700,6 +700,37 @@ async fn an_escalated_review_waits_for_the_owner_and_says_how_to_answer_it() {
     only_loopback(&egress);
 }
 
+/// Review round 1 of story 4.26, item 2: only an escalated Review item
+/// gets the waiting words. When the owner skips the sample flow's own gate
+/// (a plain Review item, no escalation), golden-local ends as before this
+/// story: "the run did not succeed", exit 1. Written before the fix.
+#[tokio::test]
+async fn a_skipped_plain_gate_still_says_the_run_did_not_succeed() {
+    let env = env();
+    let model = Model::new();
+    let egress = ollama_up("ollama/tags.json");
+    let term = FakeTerminal::new();
+    for _ in 0..200 {
+        term.line("s");
+    }
+    let ctx = env.context(
+        &term,
+        fixed(model.providers()),
+        egress.clone(),
+        vars(&[("CI", "")]),
+    );
+
+    let ran = env.golden(ctx).await;
+
+    let said = ran.all();
+    assert_eq!(ran.code, 1, "{said}");
+    assert!(said.contains("the run did not succeed"), "{said}");
+    assert!(
+        !said.contains("the run is waiting for your Review item"),
+        "{said}"
+    );
+}
+
 /// Story 3.13 golden-local fix (owner, 2026-12-04; AD-31), end to end
 /// through am-app's plan and the window read on the recorded Ollama
 /// listing (`qwen3.5:4b` lists `thinking`, loaded at 32,768): the sample

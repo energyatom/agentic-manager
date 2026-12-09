@@ -184,6 +184,8 @@ impl Run<'_> {
         let plan = self.review_of(&producer.step_key);
         if let Some(item) = item {
             // Q3: a person's item past its due time is expired lazily.
+            // Story 4.26, review round 1: an item an AI review escalated to
+            // has no due time, so the store never lists it overdue.
             let now = am_store::ts(self.plan.clock.now());
             let overdue = self.read()?.overdue_reviews(&now)?;
             if let Some(o) = overdue.into_iter().find(|o| o.item_id == item.id) {
@@ -903,6 +905,26 @@ impl Run<'_> {
         progress.open_step = None;
         if approved {
             self.deliver_from(&producer.id);
+        }
+        // Review round 1, item 4: the store fails the gate instead of
+        // escalating when the review was shown another attempt's inputs,
+        // and makes no Review item; the run then waits on nothing.
+        let raised = match (&item, escalates) {
+            (Some(item), true) => self.read()?.inbox_item(&item.id)?.is_some(),
+            _ => false,
+        };
+        if escalates && !raised {
+            let failure = self
+                .read()?
+                .inbox_items(self.run_id)?
+                .into_iter()
+                .rfind(|i| i.kind == InboxKind::Failure && i.step_run_id == producer.id);
+            progress.reason = Some(format!(
+                "the review of step `{step}` was not shown the inputs of the attempt it reviews, so the gate failed"
+            ));
+            progress.finishing = Some("failed");
+            progress.item = failure.map(|f| f.id);
+            return Ok(StepEnd::Failed);
         }
         if let (Some(item), true) = (&item, escalates) {
             // What the person is shown: the held payload and the same

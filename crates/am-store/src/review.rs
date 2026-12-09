@@ -1409,8 +1409,12 @@ fn in_time(
     producer: &StepState,
     now: &str,
 ) -> Result<(), StoreError> {
-    let Some(timeout) =
-        pin_of(tx, &producer.run_id, &producer.step_key)?.and_then(|p| p.timeout_ms)
+    // Story 4.26, review round 1 (manager default): on a gate an AI
+    // reviews, a Review item exists only after the escalation, and the AI
+    // review's timeout never bounds the person's decision on it.
+    let Some(timeout) = pin_of(tx, &producer.run_id, &producer.step_key)?
+        .filter(|p| p.person)
+        .and_then(|p| p.timeout_ms)
     else {
         return Ok(());
     };
@@ -1483,6 +1487,14 @@ pub(crate) fn expire(
         )));
     }
     let (held, pin) = waiting(tx, &producer)?;
+    // Story 4.26, review round 1: an item an AI review escalated to has no
+    // due time; the AI review's timeout bounds only the AI's own review.
+    if !pin.person {
+        return Err(refused(format!(
+            "Inbox item {item_id} is the person's on the escalated review of step `{}`, which has no due time, so it never expires",
+            producer.step_key
+        )));
+    }
     let Some(timeout) = pin.timeout_ms else {
         return Err(refused(format!(
             "the review of step `{}` has no timeout, so its item never expires",
@@ -1890,7 +1902,7 @@ impl Reader {
         let found: Option<Found> = self
             .conn
             .query_row(
-                "SELECT i.kind, i.status, i.closed, i.expired_at, i.created_at, h.review_timeout_ms, v.id, v.review
+                "SELECT i.kind, i.status, i.closed, i.expired_at, i.created_at, CASE WHEN h.review_person = 1 THEN h.review_timeout_ms END, v.id, v.review
                    FROM inbox_items i
                    JOIN handoff_deliveries d ON d.id = i.review_delivery AND d.review = 'held'
                    JOIN step_runs p ON p.id = i.step_run_id
@@ -1929,6 +1941,8 @@ impl Reader {
 
     /// Story 3.16 (Q3): the open person Review items of hand-offs whose due
     /// time (made + the pinned timeout) is at or before `now`, oldest first.
+    /// Story 4.26, review round 1: never an item an AI review escalated to
+    /// (it has no due time).
     pub fn overdue_reviews(&self, now: &str) -> Result<Vec<OverdueReview>, StoreError> {
         let now: jiff::Timestamp = now
             .parse()
@@ -1940,6 +1954,7 @@ impl Reader {
                JOIN run_hand_offs h ON h.run_id = p.run_id AND h.from_step = p.step_key
               WHERE i.review_delivery IS NOT NULL AND i.status = 'open' AND i.closed IS NULL
                 AND i.expired_at IS NULL AND h.review_timeout_ms IS NOT NULL
+                AND h.review_person = 1
               ORDER BY i.created_at, i.rowid",
         )?;
         let rows: Vec<(String, String, String, String, String, i64)> = st

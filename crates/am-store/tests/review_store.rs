@@ -3147,3 +3147,155 @@ fn migration_0029_rebuilds_review_verdicts_and_keeps_every_other_trigger() {
         "{table}"
     );
 }
+
+// ------------------------------------------------------------ story 4.26, review round 1
+
+/// Review round 1, item 1 (manager default, 2026-12-09; the AD is silent):
+/// the AI review's `timeout` bounds the AI's own review, never the
+/// person's decision on the item it escalated to. The escalated item has
+/// no due time: it is not listed overdue, `ExpireReview` is refused, and a
+/// day past the timeout the person's approve is still taken and applied,
+/// with no `timed_out` verdict. A plain person reviewer's item with the
+/// same timeout is still overdue. Written before the fix.
+#[test]
+fn escalation_the_item_has_no_due_time_and_never_expires() {
+    let r = rig();
+    let (held, item) = escalate(&r, FLOW_ONE, 1);
+    let person = r.held_into_step(FLOW_TWO, person_review(2, Some(TEN_MINUTES)), Taint::Clean);
+    let pi = r.raise_item(&person, 2);
+    let created = r.item(&item).created_at;
+    let a_day = plus_ms(&created, 86_400_000);
+
+    let overdue: Vec<String> = r
+        .reader()
+        .overdue_reviews(&a_day)
+        .unwrap()
+        .into_iter()
+        .map(|o| o.item_id)
+        .collect();
+    assert!(!overdue.contains(&item), "{overdue:?}");
+    assert!(
+        overdue.contains(&pi),
+        "a plain person item keeps its timeout: {overdue:?}"
+    );
+    let before = r.state();
+    refused(
+        r.exec(WriteCommand::ExpireReview {
+            item_id: item.clone(),
+            now: a_day.clone(),
+            failure: failure(&held.producer, Taint::Clean),
+        }),
+        "an escalated item never expires",
+    );
+    assert_eq!(r.state(), before);
+
+    let later = parse_ts(&a_day);
+    am_store::testing::set_writer_clock(Some(Box::new(move || later)));
+    resolve_as_person(&r, &item, Decision::Approve, None);
+    r.exec(WriteCommand::ApplyResolution {
+        item_id: item.clone(),
+        past_max: None,
+    })
+    .unwrap();
+    assert_eq!(r.step(&held.producer).status, "succeeded");
+    let v = r.verdicts(&held.run);
+    assert!(v.iter().all(|v| v.verdict != "timed_out"), "{v:#?}");
+    assert_eq!(v.last().unwrap().verdict, "approve");
+    // The plain person item is past its due time: refused, as before.
+    assert!(
+        r.store
+            .writer()
+            .resolve_inbox_item(reviewer_hat(), &pi, Decision::Approve, None)
+            .is_err()
+    );
+}
+
+/// Review round 1, item 3: after an escalation, an AI verdict on a later
+/// attempt of the gate (written raw, every other rule met) is refused by
+/// `review_verdicts_no_ai_after_escalation` itself, in its own words.
+#[test]
+fn escalation_a_raw_ai_verdict_on_a_later_attempt_is_refused_by_its_trigger() {
+    let r = rig();
+    let (held, item) = escalate(&r, FLOW_ONE, 0);
+    resolve_as_person(&r, &item, Decision::Return, Some("Once more."));
+    r.exec(WriteCommand::ApplyResolution {
+        item_id: item,
+        past_max: None,
+    })
+    .unwrap();
+    let later = r.rerun(&held);
+    let p = r.step(&later.producer);
+    let c = r.raw();
+    let review = new_id();
+    c.execute(
+        "INSERT INTO step_runs (id, run_id, step_key, seq, attempt, status, taint, updated_at, branch_key, review_of) VALUES (?1, ?2, 'produce.review', ?3, ?4, 'queued', 0, '2026-12-09T10:00:00.000Z', '', ?5)",
+        params![review, later.run, p.seq, p.attempt, later.producer],
+    )
+    .unwrap();
+    c.execute(
+        "UPDATE step_runs SET status = 'running', seat = ?2, started_at = '2026-12-09T10:00:00.000Z' WHERE id = ?1",
+        params![review, REVIEWER],
+    )
+    .unwrap();
+    let actor = serde_json::to_string(&Actor::Seat {
+        seat: REVIEWER.into(),
+        run: Uuid::parse_str(&later.run).unwrap(),
+        step: "produce.review".into(),
+    })
+    .unwrap();
+    let words = aborted_with(
+        c.execute(
+            "INSERT INTO review_verdicts (id, run_id, producer_step_run_id, review_step_run_id, item_id, delivery_id, verdict, code, note, branch, actor, taint, return_no, created_at, version_id) VALUES ('forged-later-ai', ?1, ?2, ?3, NULL, ?4, 'approve', NULL, NULL, NULL, ?5, 0, 0, '2026-12-09T10:00:00.000Z', NULL)",
+            params![later.run, later.producer, review, later.delivery.id, actor],
+        ),
+        "an AI verdict on a later attempt after the escalation",
+    );
+    assert!(
+        words.contains("a gate that escalated to a person takes no AI verdict"),
+        "{words}"
+    );
+}
+
+/// Review round 1, item 4: an escalating return whose review was shown
+/// another attempt's inputs counts for nothing: the gate fails with the
+/// store's `unshown_inputs` Failure item, and the escalation's Review item
+/// is never made (the engine must not wait on it).
+#[test]
+fn escalation_an_unshown_escalating_return_fails_and_makes_no_review_item() {
+    let r = rig();
+    // Attempt 2's review is shown attempt 1's inputs (a record naming
+    // another attempt of the step), then returns past max_returns 1.
+    let one = r.held_into_step("flow-unshown", ai_review(1), Taint::Clean);
+    let rv = r.review(&one);
+    r.commit(&rv, ret("first"), None).unwrap();
+    let two = r.rerun(&one);
+    let rv2 = r.start_review(&two.producer).unwrap();
+    r.exec(WriteCommand::RecordReviewShown {
+        review_step_run_id: Some(rv2.clone()),
+        item_id: None,
+        producer_step_run_id: one.producer.clone(),
+        kinds: vec!["handoff".into()],
+        bytes: 10,
+    })
+    .unwrap();
+    let d = r.delivery(&two.delivery.id);
+    r.start_id(
+        &rv2,
+        REVIEWER,
+        Taint::Clean,
+        vec![handoff_input(&d.label, d.taint)],
+    )
+    .unwrap();
+    let item = review_item(&two.producer, 1, Taint::Tainted);
+    let id = item.id.clone();
+    r.commit(&rv2, ret("second"), Some(item)).unwrap();
+
+    assert!(
+        r.reader().inbox_item(&id).unwrap().is_none(),
+        "no Review item"
+    );
+    assert_eq!(r.run_row(&one.run).status, "failed");
+    let v = r.verdicts(&one.run);
+    assert_eq!(v.last().unwrap().code.as_deref(), Some("unshown_inputs"));
+    assert!(!r.reader().review_escalated(&one.run, "produce").unwrap());
+}

@@ -369,3 +369,88 @@ async fn a_timeout_at_the_limit_still_fails_the_gate() {
         "timed_out"
     );
 }
+
+// ------------------------------------------------------------ review round 1
+
+const TEN_MINUTES: Duration = Duration::from_secs(600);
+
+fn writer_clock(at: jiff::Timestamp) {
+    am_store::testing::set_writer_clock(Some(Box::new(move || at)));
+}
+
+fn after(minutes: i64) -> jiff::Timestamp {
+    CLOCK
+        .parse::<jiff::Timestamp>()
+        .unwrap()
+        .checked_add(jiff::SignedDuration::from_mins(minutes))
+        .unwrap()
+}
+
+/// Review round 1, item 1 (manager default, 2026-12-09; the AD is
+/// silent): the AI review's `timeout` (10 minutes) bounds only the AI's
+/// own review. The escalated item has no due time: past 10 minutes and a
+/// day later the drive still waits at it, `expire_overdue` expires
+/// nothing, and the person's approve is taken and moves the run on, with
+/// no `timed_out` verdict. Written before the fix.
+#[tokio::test]
+async fn the_ai_reviews_timeout_never_bounds_the_persons_escalated_item() {
+    writer_clock(after(0));
+    let p = project();
+    let clock = am_testkit::FakeClock::at(CLOCK);
+    let checker = says_in_turn(&[
+        returned(ABOUT_THE_INPUT[0]),
+        returned(ABOUT_THE_INPUT[1]),
+        returned(ABOUT_THE_INPUT[2]),
+    ]);
+    let plan = RunPlan {
+        clock: clock.clone(),
+        ..gated_flow(drafts(), ai_review(PRODUCER, checker, 2, Some(TEN_MINUTES)))
+    };
+    let waiting = drive(&p.store, &plan).await;
+    assert_eq!(waiting.status, "waiting_human", "{waiting:?}");
+    let item = waiting.item.clone().expect("the escalation item");
+
+    for minutes in [11, 24 * 60 + 1] {
+        clock.set(&am_store::ts(after(minutes)));
+        writer_clock(after(minutes));
+        let again = go_on(&p.store, &waiting.run_id, &plan).await;
+        assert_eq!(again.status, "waiting_human", "{minutes} min: {again:?}");
+        assert_eq!(again.item.as_deref(), Some(item.as_str()));
+        let expired =
+            am_engine::review::expire_overdue(&p.store, &am_store::ts(after(minutes))).unwrap();
+        assert!(expired.is_empty(), "{minutes} min: {expired:?}");
+    }
+    resolve(&p.store, &item, Decision::Approve, None);
+    let out = go_on(&p.store, &waiting.run_id, &plan).await;
+
+    assert_eq!(out.status, "waiting_human", "at the gate: {out:?}");
+    let j = journal(&p.db);
+    assert_eq!(j.attempt(PRODUCER, 3).status, "succeeded");
+    assert_eq!(j.attempt(GATE, 1).status, "waiting_human");
+    assert!(failures(&j).is_empty(), "{:#?}", j.items);
+    let v = verdicts(&p.db, &waiting.run_id);
+    assert!(v.iter().all(|v| v.verdict != "timed_out"), "{v:#?}");
+}
+
+/// Review round 1, item 1, the reverse: a plain person reviewer's item
+/// with the same 10-minute timeout still expires past it.
+#[tokio::test]
+async fn a_plain_person_items_timeout_still_expires_it() {
+    writer_clock(after(0));
+    let p = project();
+    let clock = am_testkit::FakeClock::at(CLOCK);
+    let plan = RunPlan {
+        clock: clock.clone(),
+        ..gated_flow(drafts(), person_review(PRODUCER, 2, Some(TEN_MINUTES)))
+    };
+    let waiting = drive(&p.store, &plan).await;
+    assert_eq!(waiting.status, "waiting_human", "{waiting:?}");
+
+    clock.set(&am_store::ts(after(11)));
+    writer_clock(after(11));
+    let out = go_on(&p.store, &waiting.run_id, &plan).await;
+
+    assert_eq!(out.status, "failed", "{out:?}");
+    let v = verdicts(&p.db, &waiting.run_id);
+    assert_eq!(v.last().unwrap().verdict, "timed_out");
+}

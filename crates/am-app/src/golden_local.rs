@@ -483,15 +483,29 @@ fn open_review_item(reader: &am_store::Reader, run_id: &str) -> Option<String> {
         .map(|i| i.id)
 }
 
-/// Story 4.26: the open Review item the newest run of `workflow` waits at,
-/// while that run is still running.
+/// Story 4.26: the open Review item an escalated AI review of the newest
+/// run of `workflow` waits at, while that run is still running. Review
+/// round 1: only an escalated one; any other open item (a plain gate's)
+/// keeps the "did not succeed" ending.
 fn waiting_review_item(layout: &am_domain::RuntimeLayout, workflow: &str) -> Option<String> {
     let (run, status, _) = newest_run(layout, workflow)?;
     if status != "running" {
         return None;
     }
     let reader = am_store::Reader::open(&layout.state_db()).ok()?;
-    open_review_item(&reader, &run)
+    let steps = reader.steps(&run).ok()?;
+    reader
+        .inbox_items(&run)
+        .ok()?
+        .into_iter()
+        .filter(|i| i.kind == am_domain::InboxKind::Review && i.status == "open")
+        .find(|i| {
+            steps
+                .iter()
+                .find(|s| s.id == i.step_run_id)
+                .is_some_and(|s| reader.review_escalated(&run, &s.step_key).unwrap_or(false))
+        })
+        .map(|i| i.id)
 }
 
 /// What the owner checks (docs/3.13-golden-local-checklist.md), with the

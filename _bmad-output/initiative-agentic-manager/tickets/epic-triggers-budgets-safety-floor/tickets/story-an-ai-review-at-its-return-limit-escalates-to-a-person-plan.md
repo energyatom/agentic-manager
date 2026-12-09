@@ -99,6 +99,24 @@ deferred: []
 - Also updated for the new behaviour after the full run: `review_round2` item 4 and `structured_output` (an unclear past `max_returns` 0 escalates instead of failing).
 - web/src does not exist (web/ has no Inbox UI), so nothing to show there.
 
+### Review round 1 red run
+
+2026-12-09, on 26ddd78 with only test files changed (no src edit):
+
+- Item 1 (escalated item has no due time; manager default): `review_store::escalation_the_item_has_no_due_time_and_never_expires` fails (the escalated item is listed overdue); `review_escalation::the_ai_reviews_timeout_never_bounds_the_persons_escalated_item` fails (past 10 minutes the drive expires the item and fails the run). `a_plain_person_items_timeout_still_expires_it` passes (pins today's behaviour).
+- Item 2 (golden-local waiting words only for an escalated item): `golden_local::a_skipped_plain_gate_still_says_the_run_did_not_succeed` fails (exit 0 and the waiting words on F1's plain `approve` gate).
+- Item 3: `review_store::escalation_a_raw_ai_verdict_on_a_later_attempt_is_refused_by_its_trigger` passes on the current schema and matches the trigger's own words; mutation check: with `review_verdicts_no_ai_after_escalation` deleted from 0029 it fails (migration restored after).
+- Item 4: `review_store::escalation_an_unshown_escalating_return_fails_and_makes_no_review_item` passes (pins that the store makes no Review item and fails the gate). The engine path is not reachable from an engine test: the engine records the review's shown record from the same producing attempt it commits, and the record never changes, so a mismatch needs a forged record mid-run; the engine fix (re-read the item before waiting) is guarded by the store test.
+
+### Review round 1 fixes
+
+1. An escalated item has no due time: `in_time` ignores the timeout on an AI pin, `overdue_reviews` lists only person-pin items, `expire` refuses an escalated item, and the gate-only reader's due check applies only to a person pin. The engine's lazy expiry follows (it reads `overdue_reviews`). A plain person reviewer's item keeps its timeout.
+2. golden-local prints the waiting words and exits 0 only when the open Review item is on a gate whose AI review escalated (`review_escalated`); any other open item keeps "the run did not succeed", exit 1.
+3. Store test for the `review_verdicts_no_ai_after_escalation` trigger's own words; the mutation check fails it.
+4. `commit_review` re-reads the escalation item after the commit; when the store failed the gate instead (unshown inputs), the step ends Failed naming the store's Failure item, never Waiting on an item that does not exist.
+
+`just check` exit 0 and `just golden` 17/17 after the fixes.
+
 ## Plan Change Log
 
 ## Review Triage Log
