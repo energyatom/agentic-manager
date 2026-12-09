@@ -194,6 +194,96 @@ class Hook(unittest.TestCase):
         runs = self.gate_runs()
         self.assertEqual(runs, [(self.main, SHARED)])
 
+    # Documents-only commits in a linked worktree with --no-verify (AGENTS.md
+    # "Documents-only worktrees"): the git pre-commit hook honours the flag, so
+    # this hook does too, but only when every changed path is a document.
+    def dirty(self, *rel, delete=False):
+        for r in rel:
+            path = os.path.join(self.wt, r)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write("x\n")
+
+    def clean_wt(self):
+        subprocess.run(["git", "-C", self.wt, "reset", "-q", "--hard"], check=True)
+        subprocess.run(["git", "-C", self.wt, "clean", "-qfd"], check=True)
+
+    def wt_case(self, *rel):
+        self.clean_wt()
+        self.dirty(*rel)
+
+    def test_docs_only_no_verify_in_a_worktree_is_not_gated(self):
+        self.wt_case("docs/a.md", "_bmad-output/x/b.md")
+        self.assert_not_gated("git -C %s commit --no-verify -m x" % self.wt)
+        self.assert_not_gated("git -C %s commit -n -m x" % self.wt)
+
+    def test_short_flag_clusters_with_n_are_no_verify(self):
+        self.wt_case("docs/a.md")
+        self.assert_not_gated("git -C %s commit -nm msg" % self.wt)
+        self.assert_not_gated("git -C %s commit -anm msg" % self.wt)
+
+    def test_the_message_is_not_read_as_a_flag(self):
+        self.wt_case("docs/a.md")
+        self.assert_gated("git -C %s commit -m -n" % self.wt, where=self.wt)
+        self.assert_gated("git -C %s commit -m '--no-verify'" % self.wt, where=self.wt)
+
+    def test_docs_only_without_no_verify_is_gated(self):
+        self.wt_case("docs/a.md")
+        self.assert_gated("git -C %s commit -m x" % self.wt, where=self.wt)
+
+    def test_one_code_file_anywhere_gates(self):
+        self.wt_case("docs/a.md", "crates/am-x/src/lib.rs")
+        self.assert_gated("git -C %s commit --no-verify -m x" % self.wt, where=self.wt)
+        self.wt_case("docs/a.md", ".claude/hooks/x.py")
+        self.assert_gated("git -C %s commit --no-verify -m x" % self.wt, where=self.wt)
+
+    def test_lookalike_prefixes_gate(self):
+        self.wt_case("docs-other/a.md")
+        self.assert_gated("git -C %s commit --no-verify -m x" % self.wt, where=self.wt)
+        self.wt_case("_bmad-output-x/a.md")
+        self.assert_gated("git -C %s commit --no-verify -m x" % self.wt, where=self.wt)
+
+    def test_add_then_commit_in_one_command_reads_the_unstaged_state(self):
+        self.wt_case("docs/a.md")
+        self.assert_not_gated("git -C %s add -A && git -C %s commit --no-verify -m x" % (self.wt, self.wt))
+        self.wt_case("docs/a.md", "src.rs")
+        self.assert_gated("git -C %s add -A && git -C %s commit --no-verify -m x" % (self.wt, self.wt),
+                          where=self.wt)
+
+    def test_main_checkout_with_no_verify_is_gated(self):
+        self.assert_gated("git commit --no-verify -m x")
+        self.assert_gated("git -C %s commit -n -m x" % self.main)
+
+    def test_empty_status_is_gated(self):
+        self.clean_wt()
+        self.assert_gated("git -C %s commit --no-verify -m x" % self.wt, where=self.wt)
+
+    def test_two_commits_one_without_no_verify_is_gated(self):
+        self.wt_case("docs/a.md")
+        self.assert_gated("git -C %s commit --no-verify -m a && git -C %s commit -m b" % (self.wt, self.wt),
+                          where=self.wt)
+
+    def test_tracked_docs_deleted_or_renamed_to_code_gates(self):
+        self.clean_wt()
+        self.dirty("docs/a.md")
+        subprocess.run(["git", "-C", self.wt, "add", "docs/a.md"], check=True)
+        git("commit", "-q", "-m", "d", cwd=self.wt)
+        try:
+            os.rename(os.path.join(self.wt, "docs/a.md"), os.path.join(self.wt, "a.md"))
+            subprocess.run(["git", "-C", self.wt, "add", "-A"], check=True)
+            self.assert_gated("git -C %s commit --no-verify -m x" % self.wt, where=self.wt)
+        finally:
+            subprocess.run(["git", "-C", self.wt, "reset", "-q", "--hard", "HEAD~1"], check=True)
+
+    def test_odd_paths_gate(self):
+        self.wt_case("docs/we ird\"q.md")
+        self.assert_gated("git -C %s commit --no-verify -m x" % self.wt, where=self.wt)
+
+    def test_a_docs_only_worktree_commit_still_builds_into_its_own_target_when_gated(self):
+        self.wt_case("docs/a.md")
+        self.run_hook("git -C %s commit -m x" % self.wt)
+        self.assertEqual(self.gate_runs()[0][1], os.path.join(os.path.realpath(self.wt), "target"))
+
     def test_unreadable_payload_blocks(self):
         env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ.get("PATH", ""),
                    FAKE_JUST_LOG=self.log)

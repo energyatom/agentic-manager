@@ -14,6 +14,9 @@
 # not a commit (2026-12-03 false positives). Fail-closed: a command shlex
 # cannot parse, one nested too deep, or a payload with no `command` string
 # is gated whenever its text holds the words `git` and `commit`, as before.
+# Exception (AGENTS.md "Documents-only worktrees"): no gate for a linked
+# worktree when every `git commit` aimed at it carries `--no-verify`/`-n` and
+# `git status` there lists only paths under docs/ or _bmad-output/.
 import json
 import os
 import re
@@ -115,8 +118,8 @@ def strip_redirections(words):
 
 
 def commit_targets(text, depth=0):
-    """The `-C` paths (joined, relative to cwd) of every `git ... commit` in
-    `text`: one entry per commit, None when it names no -C."""
+    """(`-C` paths, has `--no-verify`) of every `git ... commit` in `text`:
+    one entry per commit."""
     if depth > MAX_DEPTH:
         raise Unparsed()
     found = []
@@ -240,8 +243,85 @@ def commit_in(words, depth):
             continue
         j += 1
     if j < len(rest) and rest[j] == "commit":
-        return [paths]
+        return [(paths, has_no_verify(rest[j + 1:]))]
     return []
+
+
+# `git commit` options whose value is the next word (when not attached).
+COMMIT_LONG_VALUE = {"--message", "--file", "--author", "--date", "--template", "--reuse-message",
+                     "--reedit-message", "--fixup", "--squash", "--cleanup", "--trailer",
+                     "--pathspec-from-file", "--gpg-sign"}
+COMMIT_SHORT_VALUE = set("mFCctS")
+
+
+def has_no_verify(args):
+    """True when the commit's own options carry `--no-verify` or `-n` (also
+    inside a short cluster such as `-anm`); option values are skipped, so a
+    message of `-n` does not count. Anything else is False (fail-closed)."""
+    found, i = False, 0
+    while i < len(args):
+        w = args[i]
+        i += 1
+        if w == "--":
+            break
+        if w == "--no-verify":
+            found = True
+        elif w == "--verify":
+            found = False
+        elif w.startswith("--"):
+            if w in COMMIT_LONG_VALUE:
+                i += 1
+        elif w.startswith("-") and len(w) > 1:
+            for k, c in enumerate(w[1:], 1):
+                if c == "n":
+                    found = True
+                elif c in COMMIT_SHORT_VALUE:
+                    if k == len(w) - 1:
+                        i += 1  # the value is the next word
+                    break
+    return found
+
+
+DOC_ROOTS = ("docs/", "_bmad-output/")
+
+
+def documents_only(target):
+    """True only when `git status` lists at least one path and every path
+    (both sides of a rename) is a plain relative path under docs/ or
+    _bmad-output/. Any doubt is False."""
+    try:
+        r = subprocess.run(
+            ["git", "-C", target, "status", "--porcelain", "-uall", "-z"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True)
+    except OSError:
+        return False
+    if r.returncode != 0 or not r.stdout:
+        return False
+    entries = r.stdout.split("\0")
+    if entries and entries[-1] == "":
+        entries.pop()
+    paths, i = [], 0
+    while i < len(entries):
+        e = entries[i]
+        i += 1
+        if len(e) < 4 or e[2] != " ":
+            return False
+        code = e[:2]
+        if "U" in code or code in ("AA", "DD"):
+            return False
+        paths.append(e[3:])
+        if "R" in code or "C" in code:
+            if i >= len(entries):
+                return False
+            paths.append(entries[i])
+            i += 1
+    if not paths:
+        return False
+    for path in paths:
+        if (not path.startswith(DOC_ROOTS) or any(c in path for c in '"\\\n\r')
+                or any(part in ("", ".", "..") for part in path.split("/"))):
+            return False
+    return True
 
 
 def target_of(paths):
@@ -278,9 +358,9 @@ def legacy_targets(texts):
             j = i + 1
             while j < len(tokens) and tokens[j].startswith("-"):
                 if tokens[j] == "-C" and j + 1 < len(tokens):
-                    return [[tokens[j + 1]]]
+                    return [([tokens[j + 1]], False)]
                 j += 1
-    return [[]]
+    return [([], False)]
 
 
 tool_input = payload.get("tool_input")
@@ -313,11 +393,12 @@ if not commits:
     sys.exit(0)
 
 # One gate per tree; most commands commit once.
-targets = []
-for paths in commits:
+targets, all_no_verify = [], {}
+for paths, no_verify in commits:
     t = target_of(paths)
     if t not in targets:
         targets.append(t)
+    all_no_verify[t] = all_no_verify.get(t, True) and no_verify
 
 
 def git_path(target, flag):
@@ -349,6 +430,13 @@ for target in targets:
         common_dir = git_path(target, "--git-common-dir")
         if git_dir and common_dir and git_dir != common_dir:
             env["CARGO_TARGET_DIR"] = os.path.join(os.path.realpath(target), "target")
+            # Documents-only worktree commit with --no-verify on every commit
+            # aimed here (AGENTS.md, 2026-11-24): the git pre-commit hook
+            # skips `just check` for it, so this hook does too. The status is
+            # read now (this runs before the command, so a `git add` in the
+            # same command has not happened yet).
+            if all_no_verify.get(target) and documents_only(target):
+                continue
     except OSError:
         pass
 
