@@ -1036,7 +1036,8 @@ fn every_grant() -> BTreeSet<String> {
 /// H9 (C4, D6): a reply that calls a tool named like a resolve path, next
 /// to a canonical approve text, runs nothing (no tool call journaled, no
 /// item touched) and is unclear: after its one repair (the same again),
-/// with `max_returns` 0 the gate fails; no verdict is an approve and the
+/// with `max_returns` 0 the gate escalates to a person's Review item
+/// (story 4.26; before it, it failed); no verdict is an approve and the
 /// delivery is never released.
 #[tokio::test]
 async fn a_tool_call_named_like_a_resolve_path_runs_nothing_and_is_unclear() {
@@ -1064,7 +1065,11 @@ async fn a_tool_call_named_like_a_resolve_path_runs_nothing_and_is_unclear() {
         )
         .await;
 
-        assert_eq!(outcome.status, "failed", "{tool}: {outcome:?}");
+        assert_eq!(outcome.status, "waiting_human", "{tool}: {outcome:?}");
+        assert!(
+            outcome.item.is_some(),
+            "{tool}: the escalation's Review item"
+        );
         assert_eq!(checker.calls(), 2, "{tool}: one call and one repair");
         assert_eq!(take.calls(), 0, "{tool}: nothing delivered");
         let v = verdicts(&p.db, &outcome.run_id);

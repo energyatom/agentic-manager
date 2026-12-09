@@ -301,6 +301,18 @@ pub async fn golden_local(
     if finished {
         return EXIT_OK;
     }
+    // Story 4.26 (AD-42 *Escalation to a person*): a run that waits at the
+    // owner's Review item has not failed; it says so, and how to answer it.
+    if code == EXIT_OK
+        && let Some(item) = waiting_review_item(&layout, workflow)
+    {
+        let _ = writeln!(
+            out,
+            "agentic golden-local: the run is waiting for your Review item {item}; answer it with `agentic gate --project {}`.",
+            root.display()
+        );
+        return EXIT_OK;
+    }
     let _ = writeln!(
         err,
         "agentic golden-local: the run did not succeed; `agentic status --project {}` shows why, and `agentic gate --project {}` decides anything that waits.",
@@ -443,7 +455,8 @@ fn make_scratch(
 }
 
 /// The newest run of `workflow` in the scratch project's journal, its
-/// status and whether one of its steps waits for a person, read-only.
+/// status and whether it waits for a person (a step `waiting_human`, or,
+/// story 4.26, an open Review item on a held hand-off), read-only.
 fn newest_run(layout: &am_domain::RuntimeLayout, workflow: &str) -> Option<(String, String, bool)> {
     let reader = am_store::Reader::open(&layout.state_db()).ok()?;
     let run = reader
@@ -455,8 +468,44 @@ fn newest_run(layout: &am_domain::RuntimeLayout, workflow: &str) -> Option<(Stri
         .steps(&run.id)
         .ok()?
         .iter()
-        .any(|s| s.status == "waiting_human");
+        .any(|s| s.status == "waiting_human")
+        || open_review_item(&reader, &run.id).is_some();
     Some((run.id, run.status, waiting))
+}
+
+/// The open Review item of run `run_id`, if any.
+fn open_review_item(reader: &am_store::Reader, run_id: &str) -> Option<String> {
+    reader
+        .inbox_items(run_id)
+        .ok()?
+        .into_iter()
+        .find(|i| i.kind == am_domain::InboxKind::Review && i.status == "open")
+        .map(|i| i.id)
+}
+
+/// Story 4.26: the open Review item an escalated AI review of the newest
+/// run of `workflow` waits at, while that run is still running. Review
+/// round 1: only an escalated one; any other open item (a plain gate's)
+/// keeps the "did not succeed" ending.
+fn waiting_review_item(layout: &am_domain::RuntimeLayout, workflow: &str) -> Option<String> {
+    let (run, status, _) = newest_run(layout, workflow)?;
+    if status != "running" {
+        return None;
+    }
+    let reader = am_store::Reader::open(&layout.state_db()).ok()?;
+    let steps = reader.steps(&run).ok()?;
+    reader
+        .inbox_items(&run)
+        .ok()?
+        .into_iter()
+        .filter(|i| i.kind == am_domain::InboxKind::Review && i.status == "open")
+        .find(|i| {
+            steps
+                .iter()
+                .find(|s| s.id == i.step_run_id)
+                .is_some_and(|s| reader.review_escalated(&run, &s.step_key).unwrap_or(false))
+        })
+        .map(|i| i.id)
 }
 
 /// What the owner checks (docs/3.13-golden-local-checklist.md), with the
@@ -471,7 +520,7 @@ fn checklist(out: &mut dyn Write, root: &Path, account: &str, models: &str, seed
         "  [ ] every step schema-valid after at most one repair",
         "  [ ] the journal shows only table_write and write_document offered to the model",
         "  [ ] the report's lineage names every seat with its model and cost",
-        "  [ ] the review returned or approved; the gate was answered by you",
+        "  [ ] the review returned or approved, or escalated to your Review item; the gate was answered by you",
         "  [ ] `git status --short templates/` prints nothing",
     ] {
         let _ = writeln!(out, "{line}");

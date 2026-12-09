@@ -31,7 +31,7 @@
 //! `note-required`, `confirm-required` (Decision 6), `config-changed` and
 //! `not-continuable` (review round 1).
 
-use am_api::{InboxItemDetailDto, InboxItemDto, ResolutionDto, ResolveBody};
+use am_api::{InboxItemDetailDto, InboxItemDto, ResolutionDto, ResolveBody, ReviewNoteDto};
 use am_domain::{Decision, HumanActor, InboxKind, QuestionChoice, REVIEWER_HAT, StepStatus};
 use am_store::{InboxItemRow, Reader, StoreError};
 use axum::body::Bytes;
@@ -116,18 +116,31 @@ pub(crate) async fn one(State(state): State<AppState>, Path(id): Path<String>) -
                 .and_then(|s| s.output),
             None => None,
         };
-        Ok(Some((item, payload)))
+        // Story 4.26: an escalated Review item's AI notes (none on any other).
+        let notes = r.escalation_notes(&item.id)?;
+        Ok(Some((item, payload, notes)))
     })
     .await;
     match found {
-        Ok(Some((item, payload))) => {
+        Ok(Some((item, payload, notes))) => {
             let note = item.note.clone();
+            let review_notes = notes
+                .into_iter()
+                .map(|n| ReviewNoteDto {
+                    return_no: n.return_no,
+                    attempt: n.attempt,
+                    verdict: n.verdict,
+                    note: n.note,
+                    code: n.code,
+                })
+                .collect();
             redacted::json(
                 StatusCode::OK,
                 &InboxItemDetailDto {
                     item: item_dto(item),
                     payload,
                     note,
+                    review_notes,
                 },
             )
         }

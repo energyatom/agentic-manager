@@ -228,8 +228,8 @@ async fn the_reviewer_is_offered_only_the_branch_keys_the_join_counted() {
 
 /// Item 4 (money; C4 `size`, round 1 item 15): the reviewer's reply (and
 /// its repair) is longer than `JOURNAL_ENTRY_LIMIT`. The result is
-/// `unclear` with code `size` (past `max_returns` 0: the gate fails with
-/// one Failure item), no store error, both calls settled once and none
+/// `unclear` with code `size` (past `max_returns` 0: story 4.26, the gate
+/// escalates to one Review item, no Failure item), no store error, both calls settled once and none
 /// sent again; the review's journaled output is a hash or nothing, never
 /// the full reply.
 #[tokio::test]
@@ -246,7 +246,8 @@ async fn a_reply_over_the_journal_limit_is_unclear_size_and_never_journaled_whol
         .await
         .unwrap_or_else(|e| panic!("the drive returns an outcome, never a store error: {e}"));
 
-    assert_eq!(out.status, "failed", "{out:?}");
+    assert_eq!(out.status, "waiting_human", "{out:?}");
+    assert!(out.item.is_some(), "the escalation's Review item: {out:?}");
     let v = verdicts(&p.db, &out.run_id);
     assert_eq!(v.len(), 1, "{v:#?}");
     assert_eq!(v[0].verdict, "unclear");
@@ -266,7 +267,7 @@ async fn a_reply_over_the_journal_limit_is_unclear_size_and_never_journaled_whol
         }
     }
     let failures = failures(&j);
-    assert_eq!(failures.len(), 1, "{:#?}", j.items);
+    assert!(failures.is_empty(), "{:#?}", j.items);
 }
 
 // ------------------------------------------------------------ item 5a

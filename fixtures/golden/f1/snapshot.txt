@@ -36,6 +36,13 @@
 # line, the `Author's instruction` part: the fixed heading and report's 92-byte instruction (bytes 158,
 # sha256 6c715d90719e). Nothing else moved: no verdict, delivery, taint, token, ledger or offered-tool
 # line changed.
+#
+# Story 4.26 (owner 2026-12-09; AD-42 reviewer instruction, AD-42 Escalation to a person),
+# re-pinned by hand after reading the compare's diff line by line: report.review's instruction
+# gains the sentence "A fault in the inputs shown is not a reason to return the author's work;
+# return only for what the author wrote." (one space and 111 bytes), so it goes from 804 bytes
+# (001bf155dcc3) to 916 bytes (a9798d7f7d31) in its prompt part and in both requests. The review
+# here returns once within max_returns 2, so no escalation line appears. Nothing else moved.
 
 validate: exit 0
 validate: agentic validate: <sample>: 0 errors, 0 warnings (snapshot <config>)
@@ -232,7 +239,7 @@ step report.review: prompt call 0 part 1 role instruction `Role instructions` ta
 step report.review: prompt call 0 part 2 goal instruction `Goal` taint 0 bytes 143 sha256 691bc3829440
 step report.review: prompt call 0 part 3 backstory instruction `Backstory` taint 0 bytes 132 sha256 fcbedef2101c
 step report.review: prompt call 0 part 4 today instruction `Today` taint 0 bytes 46 sha256 5bffe28b57cf
-step report.review: prompt call 0 part 5 step instruction `Step instruction` taint 0 bytes 804 sha256 001bf155dcc3
+step report.review: prompt call 0 part 5 step instruction `Step instruction` taint 0 bytes 916 sha256 a9798d7f7d31
 step report.review: prompt call 0 part 6 step instruction `Author's instruction` taint 0 bytes 158 sha256 6c715d90719e
 step report.review: prompt call 0 part 7 step instruction `Fence line` taint 0 bytes 200 sha256 e625eda33911
 step report.review: prompt call 0 part 8 untrusted untrusted `handoff:d2/f1/report@1` taint 1 bytes 0 sha256 -
@@ -248,7 +255,7 @@ step report.review: request d1-head turn 2 system 1 instruction bytes 385 sha256
 step report.review: request d1-head turn 2 system 2 instruction bytes 143 sha256 691bc3829440
 step report.review: request d1-head turn 2 system 3 instruction bytes 132 sha256 fcbedef2101c
 step report.review: request d1-head turn 2 system 4 instruction bytes 46 sha256 5bffe28b57cf
-step report.review: request d1-head turn 2 user 1.1 instruction bytes 804 sha256 001bf155dcc3
+step report.review: request d1-head turn 2 user 1.1 instruction bytes 916 sha256 a9798d7f7d31
 step report.review: request d1-head turn 2 user 1.2 instruction bytes 158 sha256 6c715d90719e
 step report.review: request d1-head turn 2 user 1.3 instruction bytes 200 sha256 e625eda33911
 step report.review: request d1-head turn 2 user 1.4 untrusted `handoff:d2/f1/report@1` bytes 118 sha256 9de9ab2b8ea7
@@ -258,7 +265,7 @@ step report.review: request d1-head turn 3 system 1 instruction bytes 385 sha256
 step report.review: request d1-head turn 3 system 2 instruction bytes 143 sha256 691bc3829440
 step report.review: request d1-head turn 3 system 3 instruction bytes 132 sha256 fcbedef2101c
 step report.review: request d1-head turn 3 system 4 instruction bytes 46 sha256 5bffe28b57cf
-step report.review: request d1-head turn 3 user 1.1 instruction bytes 804 sha256 001bf155dcc3
+step report.review: request d1-head turn 3 user 1.1 instruction bytes 916 sha256 a9798d7f7d31
 step report.review: request d1-head turn 3 user 1.2 instruction bytes 158 sha256 6c715d90719e
 step report.review: request d1-head turn 3 user 1.3 instruction bytes 200 sha256 e625eda33911
 step report.review: request d1-head turn 3 user 1.4 untrusted `handoff:d2/f1/report@2` bytes 111 sha256 4e46cb2e8128
@@ -289,7 +296,7 @@ step report.review: prompt call 0 part 1 role instruction `Role instructions` ta
 step report.review: prompt call 0 part 2 goal instruction `Goal` taint 0 bytes 143 sha256 691bc3829440
 step report.review: prompt call 0 part 3 backstory instruction `Backstory` taint 0 bytes 132 sha256 fcbedef2101c
 step report.review: prompt call 0 part 4 today instruction `Today` taint 0 bytes 46 sha256 5bffe28b57cf
-step report.review: prompt call 0 part 5 step instruction `Step instruction` taint 0 bytes 804 sha256 001bf155dcc3
+step report.review: prompt call 0 part 5 step instruction `Step instruction` taint 0 bytes 916 sha256 a9798d7f7d31
 step report.review: prompt call 0 part 6 step instruction `Author's instruction` taint 0 bytes 158 sha256 6c715d90719e
 step report.review: prompt call 0 part 7 step instruction `Fence line` taint 0 bytes 200 sha256 e625eda33911
 step report.review: prompt call 0 part 8 untrusted untrusted `handoff:d2/f1/report@2` taint 1 bytes 0 sha256 -

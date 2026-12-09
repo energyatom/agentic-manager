@@ -232,12 +232,13 @@ async fn a_scripted_return_reruns_the_producer_with_the_note() {
     assert_eq!(checker.calls(), 2);
 }
 
-/// E2, second half (matrix 3, Q1): with `max_returns: 2` the third return
-/// fails the gate: the producer and the run are `failed`, exactly one
-/// Failure item names the reviewer and the count, the last delivery is
-/// `cancelled` (`past_max`), and nothing reaches the gate.
+/// E2, second half (matrix 3; story 4.26, AD-42 *Escalation to a
+/// person*): with `max_returns: 2` the third return does not fail the
+/// gate: it escalates. The run waits at one Review item for a person on
+/// the third attempt's held delivery; no Failure item, nothing reaches the
+/// gate, and no further AI review is asked for.
 #[tokio::test]
-async fn returns_past_max_returns_fail_the_run_with_one_failure_item() {
+async fn returns_past_max_returns_escalate_to_one_review_item() {
     let p = project();
     let producer = drafts();
     let checker = says_in_turn(&[
@@ -249,29 +250,31 @@ async fn returns_past_max_returns_fail_the_run_with_one_failure_item() {
 
     let out = drive(&p.store, &plan).await;
 
-    assert_eq!(out.status, "failed", "{out:?}");
+    assert_eq!(out.status, "waiting_human", "{out:?}");
     let j = journal(&p.db);
-    assert_eq!(j.runs[0].status, "failed");
+    assert_eq!(j.runs[0].status, "running");
     assert_eq!(
         j.attempts(PRODUCER)
             .iter()
             .map(|s| s.status.as_str())
             .collect::<Vec<_>>(),
-        ["looped_back", "looped_back", "failed"]
+        ["looped_back", "looped_back", WAITING_REVIEW]
     );
-    let f = failures(&j);
-    assert_eq!(f.len(), 1, "exactly one Failure item: {:#?}", j.items);
-    assert_eq!(out.item.as_deref(), Some(f[0].id.as_str()));
-    let words = format!("{} {}", f[0].title, f[0].body);
-    assert!(words.contains(CHECKER), "{words}");
-    assert!(names_number(&words, 2), "the count: {words}");
+    assert!(failures(&j).is_empty(), "no Failure item: {:#?}", j.items);
+    let third = j.attempt(PRODUCER, 3);
+    let items: Vec<_> = j
+        .items
+        .iter()
+        .filter(|i| i.kind == InboxKind::Review && i.step_run_id == third.id)
+        .collect();
+    assert_eq!(items.len(), 1, "{:#?}", j.items);
+    assert_eq!(out.item.as_deref(), Some(items[0].id.as_str()));
+    assert!(items[0].taint.is_tainted());
     let ds = deliveries_from(&p.db, &out.run_id, PRODUCER);
     assert_eq!(ds.len(), 3, "{ds:#?}");
-    assert_eq!(ds[2].status, "cancelled");
-    assert_eq!(ds[2].review.as_deref(), Some("past_max"));
+    assert_eq!(ds[2].review.as_deref(), Some("held"));
     assert!(ds.iter().all(|d| d.status != "delivered"));
     let v = verdicts(&p.db, &out.run_id);
-    assert_eq!(v.len(), 3, "{v:#?}");
     assert_eq!(v.iter().map(|v| v.return_no).collect::<Vec<_>>(), [1, 2, 3]);
     assert!(never_started(&j, GATE));
     assert_eq!((producer.calls(), checker.calls()), (3, 3));
@@ -437,28 +440,26 @@ async fn an_unclear_verdict_is_repaired_once_then_counts_as_a_return() {
     }
 }
 
-/// E4, past the limit: with `max_returns: 0` an unclear reply after its
-/// repair fails the gate with one Failure item; nothing is approved.
+/// E4, past the limit (story 4.26): with `max_returns: 0` an unclear
+/// reply after its repair escalates to a person's Review item; nothing is
+/// approved and no Failure item is raised.
 #[tokio::test]
-async fn an_unclear_verdict_past_max_returns_fails_the_gate_and_never_approves() {
+async fn an_unclear_verdict_past_max_returns_escalates_and_never_approves() {
     let p = project();
     let checker = texts(&[r#"{"verdict":"APPROVE"}"#]);
     let plan = ai_flow(drafts(), checker.clone(), 0);
 
     let out = drive(&p.store, &plan).await;
 
-    assert_eq!(out.status, "failed", "{out:?}");
+    assert_eq!(out.status, "waiting_human", "{out:?}");
     assert_eq!(checker.calls(), 2);
     let j = journal(&p.db);
-    assert_eq!(failures(&j).len(), 1, "{:#?}", j.items);
+    assert!(failures(&j).is_empty(), "{:#?}", j.items);
     let d = delivery_from(&p.db, &out.run_id, PRODUCER);
-    assert_eq!(d.status, "cancelled");
-    assert_eq!(d.review.as_deref(), Some("past_max"));
-    assert!(
-        verdicts(&p.db, &out.run_id)
-            .iter()
-            .all(|v| v.verdict != "approve")
-    );
+    assert_eq!(d.review.as_deref(), Some("held"));
+    let v = verdicts(&p.db, &out.run_id);
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].verdict, "unclear");
     assert!(never_started(&j, GATE));
 }
 

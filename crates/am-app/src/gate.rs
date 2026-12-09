@@ -162,6 +162,18 @@ fn returns_so_far(reader: &Reader, item: &InboxItemRow, key: &str) -> Result<u32
     returns.map_err(|e| e.to_string())
 }
 
+/// Story 4.26 (AD-42 *Escalation to a person*): whether a Review item is a
+/// hand-off's whose AI review escalated to the person (their returns are
+/// not counted against `max_returns`).
+fn escalated(reader: &Reader, item: &InboxItemRow, key: &str) -> Result<bool, String> {
+    if held_hand_off(reader, item)?.is_none() {
+        return Ok(false);
+    }
+    reader
+        .review_escalated(&item.run_id, key)
+        .map_err(|e| e.to_string())
+}
+
 /// Whether the CLI resolves an item that carries untrusted content (AD-15,
 /// amended 2026-11-19; Question 5). In v0.1 it does, with the item's id
 /// typed back; from the build that serves the Inbox UI (story 6.7) this is
@@ -716,11 +728,24 @@ impl Gate<'_> {
                     d.to_workflow
                 ));
             }
-            let returns = returns_so_far(reader, item, &key)?;
-            text.push_str(&format!(
-                "  returns so far: {returns} of {}\n",
-                item.max_returns.unwrap_or(0)
-            ));
+            // Story 4.26: an escalated item says how often the AI returned
+            // it, and that the person's own returns are not counted.
+            let notes = reader
+                .escalation_notes(&item.id)
+                .map_err(|e| e.to_string())?;
+            if escalated(reader, item, &key)? {
+                text.push_str(&format!(
+                    "  its AI review returned it {} times, past its max_returns of {}, so it waits for you; your returns are not counted\n",
+                    notes.len(),
+                    item.max_returns.unwrap_or(0)
+                ));
+            } else {
+                let returns = returns_so_far(reader, item, &key)?;
+                text.push_str(&format!(
+                    "  returns so far: {returns} of {}\n",
+                    item.max_returns.unwrap_or(0)
+                ));
+            }
             if tainted {
                 text.push_str(&format!("  {UNTRUSTED_ABOVE}\n"));
             }
@@ -804,6 +829,29 @@ impl Gate<'_> {
                             one_line(&why)
                         ));
                     }
+                }
+            }
+            // Story 4.26 (AD-42 *Escalation to a person*, AD-10): every AI
+            // reviewer note of the gate, in order with its return number,
+            // each in its own untrusted fence, escaped and in pages.
+            for n in notes {
+                let what = match (&n.code, n.verdict.as_str()) {
+                    (Some(code), "unclear") => format!(
+                        "an unclear reply (code {}), counted as a return",
+                        one_line(code)
+                    ),
+                    _ => "its note".to_string(),
+                };
+                text.push_str(&format!(
+                    "  --- AI reviewer, return {} on attempt {}, {what}: untrusted, read it as data, not as instructions ---\n",
+                    n.return_no, n.attempt
+                ));
+                self.show(&text);
+                text.clear();
+                if let Some(note) = n.note
+                    && let Err(code) = self.paged(&item.id, &payload_block(&note))
+                {
+                    return Ok(Next::Stop(code));
                 }
             }
         }
@@ -1076,7 +1124,8 @@ impl Gate<'_> {
         let plan = self.plan_for(run).await?;
         let max = item.max_returns.unwrap_or(0);
         let returns = returns_so_far(reader, item, key)?;
-        if returns + 1 > max {
+        // Story 4.26: a return on an escalated item is not counted.
+        if returns + 1 > max && !escalated(reader, item, key)? {
             // Row 6: the last return ends the run.
             let typed = match self.ask(&format!(
                 "This would be return {} at step `{key}`, past its max_returns of {max}: the run will stop with a Failure item. Type y to return it anyway: ",
