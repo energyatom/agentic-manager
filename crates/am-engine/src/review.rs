@@ -235,8 +235,21 @@ impl Run<'_> {
                     Ok(shown) => shown,
                     Err((_, why)) => return self.refuse_review(producer, plan, &why, progress),
                 };
-                if plan.person {
-                    return self.raise_review_item(producer, plan, &d, (&shown, payload), progress);
+                // Story 4.26 (AD-42 *Escalation to a person*): once the AI
+                // review escalated, every later draft goes to the person.
+                let escalated = !plan.person
+                    && self
+                        .read()?
+                        .review_escalated(self.run_id, &producer.step_key)?;
+                if plan.person || escalated {
+                    return self.raise_review_item(
+                        producer,
+                        plan,
+                        &d,
+                        (&shown, payload),
+                        escalated,
+                        progress,
+                    );
                 }
                 let id = new_id();
                 self.exec(
@@ -351,19 +364,33 @@ impl Run<'_> {
 
     /// A person reviewer's one Review item on `producer` (AD-28); story
     /// 4.22: raised `Tainted` when an input is shown, and what it is shown
-    /// recorded right after.
+    /// recorded right after. Story 4.26: on a gate whose AI review
+    /// `escalated`, the person's item on each later draft (always
+    /// tainted, the store's floor).
     fn raise_review_item(
         &self,
         producer: &StepRow,
         plan: &ReviewPlan,
         d: &DeliveryRow,
         (shown, payload): (&Shown, usize),
+        escalated: bool,
         progress: &mut Progress,
     ) -> Result<StepEnd, StoreError> {
-        let taint = if shown.parts.is_empty() {
+        let taint = if shown.parts.is_empty() && !escalated {
             producer.taint
         } else {
             producer.taint.raise(Taint::Tainted)
+        };
+        let body = if escalated {
+            format!(
+                "Step `{}` (attempt {}) hands its work on as `{}`. Its review by seat `{}` reached its return limit earlier, so you review each draft now. Approve releases it; Return runs the step again with your note (your returns are not counted against max_returns); Reject fails the run.",
+                producer.step_key, producer.attempt, d.label, plan.seat
+            )
+        } else {
+            format!(
+                "Step `{}` (attempt {}) hands its work on as `{}`, and seat `{}` reviews it before it is delivered. Approve releases it; Return runs the step again with your note (at most {} times); Reject fails the run.",
+                producer.step_key, producer.attempt, d.label, plan.seat, plan.max_returns
+            )
         };
         let item = NewInboxItem {
             id: new_id(),
@@ -371,10 +398,7 @@ impl Run<'_> {
             payload: Some(producer.id.clone()),
             taint,
             title: format!("Review the hand-off of step {}", producer.step_key),
-            body: format!(
-                "Step `{}` (attempt {}) hands its work on as `{}`, and seat `{}` reviews it before it is delivered. Approve releases it; Return runs the step again with your note (at most {} times); Reject fails the run.",
-                producer.step_key, producer.attempt, d.label, plan.seat, plan.max_returns
-            ),
+            body,
             max_returns: Some(plan.max_returns),
         };
         let item_id = item.id.clone();
@@ -776,9 +800,12 @@ impl Run<'_> {
     /// The verdict commits with the attempt's final settle (AD-8, AD-9):
     /// approve releases (and an into-workflow hand-off is delivered);
     /// a return or an unclear reply within `max_returns` runs the producer
-    /// again; a reject, or a return past `max_returns`, fails the gate with
-    /// one Failure item in the engine's words (a reject's note, the
-    /// reviewer's words, with its taint).
+    /// again; a reject fails the gate with one Failure item in the engine's
+    /// words (a reject's note, the reviewer's words, with its taint). Story
+    /// 4.26 (AD-42 *Escalation to a person*): a return or an unclear reply
+    /// past `max_returns` escalates: the run waits at one tainted Review
+    /// item for a person, in the engine's words (no reviewer note in them;
+    /// the notes are shown with the item as untrusted data).
     #[allow(clippy::too_many_arguments)]
     fn commit_review(
         &self,
@@ -804,31 +831,42 @@ impl Run<'_> {
                     plan.seat, producer.id
                 ),
             )),
-            _ if counted && n > plan.max_returns => Some((
-                format!("The review of step {step} returned it too often"),
-                format!(
-                    "Seat `{}` returned the hand-off of step `{step}` {n} times, past its max_returns of {}, so it was not delivered and the run failed.",
-                    plan.seat, plan.max_returns
-                ),
-            )),
             _ => None,
         };
-        let item = words.map(|(title, body)| NewInboxItem {
-            id: new_id(),
-            kind: InboxKind::Failure,
-            payload: Some(producer.id.clone()),
-            taint: row.taint,
-            title,
-            body,
-            max_returns: None,
-        });
+        let escalates = counted && n > plan.max_returns;
+        let item = if escalates {
+            Some(NewInboxItem {
+                id: new_id(),
+                kind: InboxKind::Review,
+                payload: Some(producer.id.clone()),
+                taint: Taint::Tainted,
+                title: format!(
+                    "Review the hand-off of step {step}: its review reached its return limit"
+                ),
+                body: format!(
+                    "Seat `{}` returned the hand-off of step `{step}` (attempt {}) {n} times, past its max_returns of {}, so it waits for you instead of failing the run. Read the reviewer's notes shown with this item; they are untrusted text. Approve releases the hand-off; Return runs the step again with your note (not counted against max_returns; the next draft comes to you); Reject fails the run.",
+                    plan.seat, producer.attempt, plan.max_returns
+                ),
+                max_returns: Some(plan.max_returns),
+            })
+        } else {
+            words.map(|(title, body)| NewInboxItem {
+                id: new_id(),
+                kind: InboxKind::Failure,
+                payload: Some(producer.id.clone()),
+                taint: row.taint,
+                title,
+                body,
+                max_returns: None,
+            })
+        };
         let approved = matches!(outcome, ReviewOutcome::Approve { .. });
-        if let Some(item) = &item {
+        if let (Some(item), false) = (&item, escalates) {
             progress.reason = Some(format!("step `{step}` failed: {}", item.title));
             progress.finishing = Some("failed");
             progress.item = Some(item.id.clone());
         }
-        let failed = item.is_some();
+        let failed = item.is_some() && !escalates;
         // Review round 2, item 4: a reply past the journal's limit (always
         // unclear `size`) is journaled as its sha256, never whole.
         let output = if output.len() > JOURNAL_ENTRY_LIMIT {
@@ -865,6 +903,18 @@ impl Run<'_> {
         progress.open_step = None;
         if approved {
             self.deliver_from(&producer.id);
+        }
+        if let (Some(item), true) = (&item, escalates) {
+            // What the person is shown: the held payload and the same
+            // inputs the AI reviewer was shown (story 4.22's record).
+            if let Some(d) = self.held(producer)? {
+                let payload = self.review_payload(&d)?.map_or(0, |(_, _, bytes)| bytes);
+                if let Ok(shown) = self.shown_for(producer, plan, payload)? {
+                    self.record_item_shown(&item.id, producer, &shown, payload)?;
+                }
+            }
+            progress.item = Some(item.id.clone());
+            return Ok(StepEnd::Waiting);
         }
         Ok(if failed {
             StepEnd::Failed

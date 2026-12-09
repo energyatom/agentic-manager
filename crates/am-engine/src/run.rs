@@ -2392,8 +2392,11 @@ impl Run<'_> {
         if !notes.is_empty() {
             let verdicts = self.read()?.verdicts_of_run(self.run_id)?;
             for input in notes {
+                // Story 4.26: an AI verdict's (a person's return on an
+                // escalated gate is a `gate_note`, never a review note).
                 let found = verdicts.iter().find(|v| {
                     v.verdict == "return"
+                        && v.review_step_run_id.is_some()
                         && rows.iter().any(|r| {
                             r.id == v.producer_step_run_id
                                 && input.label

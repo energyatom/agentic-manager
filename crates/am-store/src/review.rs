@@ -99,6 +99,20 @@ pub struct VerdictRow {
     pub shown_bytes: Option<i64>,
 }
 
+/// Story 4.26 (AD-42 *Escalation to a person*): one AI reviewer's return
+/// shown on the escalated Review item: its return number, the producing
+/// attempt it returned, `return` or `unclear`, the note (untrusted model
+/// text; none on an unclear one) and the unclear code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EscalationNote {
+    pub return_no: i64,
+    pub attempt: i64,
+    pub verdict: String,
+    pub note: Option<String>,
+    pub code: Option<String>,
+    pub taint: Taint,
+}
+
 /// A person reviewer's open Review item past its due time (Q3): journal
 /// values and config ids only.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +179,26 @@ fn pin_of(tx: &Transaction, run_id: &str, step_key: &str) -> Result<Option<Pin>,
             },
         )
         .optional()?)
+}
+
+/// Story 4.26 (AD-42 *Escalation to a person*): the gate on `step_key` of
+/// `run_id` escalated, derived from the journal, never stored: an AI
+/// return or unclear verdict of it numbered past the pinned
+/// `review_max_returns`. Only an escalation journals one (past the limit,
+/// an AI return raises the person's Review item in the same transaction);
+/// migration 0029's triggers read the same words.
+const ESCALATED: &str = "SELECT EXISTS (SELECT 1 FROM review_verdicts v
+      JOIN step_runs p ON p.id = v.producer_step_run_id
+      JOIN run_hand_offs h ON h.run_id = v.run_id AND h.from_step = p.step_key AND h.review_seat IS NOT NULL
+     WHERE v.run_id = ?1 AND p.step_key = ?2 AND v.review_step_run_id IS NOT NULL
+       AND v.verdict IN ('return', 'unclear') AND v.return_no > h.review_max_returns)";
+
+fn escalated(
+    conn: &rusqlite::Connection,
+    run_id: &str,
+    step_key: &str,
+) -> Result<bool, StoreError> {
+    Ok(conn.query_row(ESCALATED, params![run_id, step_key], |r| r.get(0))?)
 }
 
 /// Whether a success of the attempt `step_run_id` is held (plan decision 2): an attempt
@@ -288,6 +322,12 @@ pub(crate) fn start(
     if pin.person {
         return Err(refused(format!(
             "step `{}` is reviewed by a person, whose Review item no review step resolves (C1)",
+            producer.step_key
+        )));
+    }
+    if escalated(tx, &producer.run_id, &producer.step_key)? {
+        return Err(refused(format!(
+            "the review of step `{}` escalated to a person, so no AI review of it starts (AD-42)",
             producer.step_key
         )));
     }
@@ -615,6 +655,16 @@ fn returns(tx: &Transaction, run_id: &str, step_key: &str) -> Result<i64, StoreE
     Ok(tx.query_row(
         "SELECT COUNT(*) FROM review_verdicts v JOIN step_runs p ON p.id = v.producer_step_run_id
           WHERE v.run_id = ?1 AND p.step_key = ?2 AND v.verdict IN ('return', 'unclear')",
+        params![run_id, step_key],
+        |r| r.get(0),
+    )?)
+}
+
+/// Story 4.26: a person's returns on the gate's Review items so far.
+fn person_returns(tx: &Transaction, run_id: &str, step_key: &str) -> Result<i64, StoreError> {
+    Ok(tx.query_row(
+        "SELECT COUNT(*) FROM review_verdicts v JOIN step_runs p ON p.id = v.producer_step_run_id
+          WHERE v.run_id = ?1 AND p.step_key = ?2 AND v.item_id IS NOT NULL AND v.verdict = 'return'",
         params![run_id, step_key],
         |r| r.get(0),
     )?)
@@ -975,6 +1025,12 @@ pub(crate) fn commit(
             producer.step_key
         )));
     }
+    if escalated(tx, &producer.run_id, &producer.step_key)? {
+        return Err(refused(format!(
+            "the review of step `{}` escalated to a person, so no AI verdict of it is taken (AD-42)",
+            producer.step_key
+        )));
+    }
     if unread {
         // It starts and fails here as the pinned reviewer (AD-24): the seat
         // comes from the run's pinned review, never from the command.
@@ -1003,7 +1059,9 @@ pub(crate) fn commit(
     {
         return Err(crate::resume::over_limit("the review's output", out.len()));
     }
-    // Validate the outcome before anything is written.
+    // Validate the outcome before anything is written. Story 4.26: a
+    // return (or unclear) past `max_returns` escalates to a person instead
+    // of failing the gate.
     let n = returns(tx, &producer.run_id, &producer.step_key)? + 1;
     let past = n > pin.max_returns;
     let (verdict, end, return_no, fails, note, code, branch) = match c.outcome {
@@ -1016,12 +1074,11 @@ pub(crate) fn commit(
             if let Some(b) = branch {
                 check_branch(tx, &producer, b)?;
             }
-            let end = if past { "past_max" } else { "returned" };
             (
                 "return",
-                end,
+                "returned",
                 n,
-                past,
+                false,
                 Some(note.as_str()),
                 None,
                 branch.as_deref(),
@@ -1029,8 +1086,15 @@ pub(crate) fn commit(
         }
         ReviewOutcome::Unclear { code } => {
             check_code(code)?;
-            let end = if past { "past_max" } else { "unclear" };
-            ("unclear", end, n, past, None, Some(code.as_str()), None)
+            (
+                "unclear",
+                "unclear",
+                n,
+                false,
+                None,
+                Some(code.as_str()),
+                None,
+            )
         }
         ReviewOutcome::Reject { note } => {
             check_note(Some(note), true)?;
@@ -1050,14 +1114,25 @@ pub(crate) fn commit(
             ("failed", "failed", 0, true, None, Some(code.as_str()), None)
         }
     };
-    match (fails, c.item) {
-        (true, None) => {
+    let escalates = return_no > 0 && past;
+    match (fails, escalates, c.item) {
+        (true, _, None) => {
             return Err(refused(format!(
                 "the verdict `{verdict}` (return {n} of at most {}) fails the gate with a Failure item, and none was given",
                 pin.max_returns
             )));
         }
-        (false, Some(_)) => {
+        (false, true, Some(item))
+            if item.kind == InboxKind::Review
+                && item.payload.as_deref() == Some(producer.id.as_str())
+                && item.max_returns.map(i64::from) == Some(pin.max_returns) => {}
+        (false, true, _) => {
+            return Err(refused(format!(
+                "the verdict `{verdict}` (return {n} of at most {}) escalates to a person with a Review item of its producing attempt, with the pinned max_returns (AD-42)",
+                pin.max_returns
+            )));
+        }
+        (false, false, Some(_)) => {
             return Err(refused(format!(
                 "the verdict `{verdict}` (return {n} of at most {}) does not fail the gate, so it raises no item",
                 pin.max_returns
@@ -1075,6 +1150,10 @@ pub(crate) fn commit(
         None => (verdict, end, code),
     };
     let unshown = unshown.map(|(item, _)| item);
+    // A verdict that counts for nothing (unshown) fails the gate; it never
+    // escalates.
+    let escalation = c.item.filter(|_| escalates && unshown.is_none());
+    let failure = if escalates { None } else { c.item };
     let mut entries = Vec::new();
     if let Some(s) = c.settle {
         crate::call_of_step(tx, &s.call_id, c.review_id)?;
@@ -1130,9 +1209,29 @@ pub(crate) fn commit(
         },
         now,
     )?;
-    let took_over = end_hold(tx, &held.id, end, now)?;
+    // An escalation keeps the hold: the person's decision ends it.
+    let took_over = if escalation.is_some() {
+        Vec::new()
+    } else {
+        end_hold(tx, &held.id, end, now)?
+    };
     let mut effect = json!({});
-    if let Some(item) = c.item.or(unshown.as_ref()) {
+    if let Some(item) = escalation {
+        let raised = insert_review_item(tx, &producer, &held, &pin, item, Taint::Tainted, now)?;
+        effect = json!({"escalated": item.id});
+        entries.extend(raised);
+        entries.push((
+            "review.escalated".into(),
+            item.id.clone(),
+            Some(json!({
+                "delivery": held.id,
+                "max_returns": pin.max_returns,
+                "producer": producer.id,
+                "return_no": return_no,
+                "seat": seat,
+            })),
+        ));
+    } else if let Some(item) = failure.or(unshown.as_ref()) {
         entries.extend(fail_gate(tx, &producer, item, taint, now)?);
     } else if verdict == "approve" {
         entries.extend(end_producer(tx, &producer.id, "succeeded", now)?);
@@ -1192,7 +1291,10 @@ pub(crate) fn raise_item(
     crate::fanout::engine_only(actor, "raises a review's Inbox item")?;
     let producer = crate::step_of(tx, producer_id)?;
     let (held, pin) = waiting(tx, &producer)?;
-    if !pin.person {
+    // Story 4.26: once an AI review escalated, every later draft of the
+    // gate goes to the person, on a tainted item.
+    let escalated = !pin.person && escalated(tx, &producer.run_id, &producer.step_key)?;
+    if !pin.person && !escalated {
         return Err(refused(format!(
             "step `{}` is reviewed by a seat, whose verdict is no Inbox item (AD-28)",
             producer.step_key
@@ -1216,13 +1318,37 @@ pub(crate) fn raise_item(
             "step run {producer_id} has its Review item already"
         )));
     }
-    let taint = item.taint.raise(producer.taint).raise(held.taint);
+    let floor = if escalated {
+        Taint::Tainted
+    } else {
+        Taint::Clean
+    };
+    insert_review_item(tx, &producer, &held, &pin, item, floor, now)
+}
+
+/// The hand-off Review item `item` on the held `producer`, naming its
+/// delivery, with the pinned `max_returns` and at least `floor`, the
+/// producer's and the delivery's taint.
+fn insert_review_item(
+    tx: &Transaction,
+    producer: &StepState,
+    held: &Held,
+    pin: &Pin,
+    item: &NewInboxItem,
+    floor: Taint,
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
+    let taint = item
+        .taint
+        .raise(floor)
+        .raise(producer.taint)
+        .raise(held.taint);
     tx.execute(
         "INSERT INTO inbox_items (id, kind, status, run_id, step_run_id, payload, taint, title, body, created_at, max_returns, review_delivery) VALUES (?1, 'review', 'open', ?2, ?3, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             item.id,
             producer.run_id,
-            producer_id,
+            producer.id,
             flag(taint),
             item.title,
             item.body,
@@ -1235,12 +1361,12 @@ pub(crate) fn raise_item(
         (
             "inbox.created".into(),
             item.id.clone(),
-            Some(json!({"kind": "review", "step_run_id": producer_id, "taint": flag(taint)})),
+            Some(json!({"kind": "review", "step_run_id": producer.id, "taint": flag(taint)})),
         ),
         (
             "review.item".into(),
             item.id.clone(),
-            Some(json!({"delivery": held.id, "producer": producer_id, "seat": pin.seat})),
+            Some(json!({"delivery": held.id, "producer": producer.id, "seat": pin.seat})),
         ),
     ])
 }
@@ -1431,12 +1557,22 @@ pub(crate) fn apply_person(
     let resolved = item.resolved_at.as_deref().unwrap_or(now);
     in_time(tx, item_id, &item.created_at, &producer, resolved)?;
     let (held, pin) = waiting(tx, &producer)?;
-    let n = returns(tx, &producer.run_id, &producer.step_key)? + 1;
+    // Story 4.26: on a gate that escalated to the person, the person's
+    // returns are numbered on their own and never counted against
+    // `max_returns`.
+    let escalated = !pin.person && escalated(tx, &producer.run_id, &producer.step_key)?;
+    let n = if escalated {
+        person_returns(tx, &producer.run_id, &producer.step_key)? + 1
+    } else {
+        returns(tx, &producer.run_id, &producer.step_key)? + 1
+    };
     let reject = decision == am_domain::Decision::Reject;
     let (verdict, end, return_no, fails) = match decision {
         am_domain::Decision::Approve => ("approve", "approved", 0, false),
         am_domain::Decision::Reject => ("reject", "rejected", 0, true),
-        am_domain::Decision::Return if n > pin.max_returns => ("return", "past_max", n, true),
+        am_domain::Decision::Return if !escalated && n > pin.max_returns => {
+            ("return", "past_max", n, true)
+        }
         am_domain::Decision::Return => ("return", "returned", n, false),
         other => {
             return Err(refused(format!(
@@ -1509,7 +1645,8 @@ pub(crate) fn apply_person(
             entries.extend(fail_gate(tx, &producer, failure, item.taint, now)?);
         }
         (am_domain::Decision::Reject, given) => {
-            let failure = reject_failure(given, &producer, &pin.seat, item.note.as_deref());
+            let failure =
+                reject_failure(given, &producer, &pin.seat, escalated, item.note.as_deref());
             entries.extend(fail_gate(tx, &producer, &failure, item.taint, now)?);
         }
         (_, Some(failure)) => entries.extend(fail_gate(tx, &producer, failure, item.taint, now)?),
@@ -1545,6 +1682,7 @@ fn reject_failure(
     given: Option<&NewInboxItem>,
     producer: &StepState,
     seat: &str,
+    escalated: bool,
     note: Option<&str>,
 ) -> NewInboxItem {
     let base = given.map(|g| g.body.clone()).unwrap_or_else(|| {
@@ -1553,9 +1691,17 @@ fn reject_failure(
             producer.step_key, producer.attempt
         )
     });
-    let said = match note {
-        Some(n) => format!("Reviewer `{seat}` rejected it: {n}"),
-        None => format!("Reviewer `{seat}` rejected it."),
+    // Story 4.26: on an escalated gate the person rejected it, not the
+    // AI reviewer `seat`.
+    let said = match (escalated, note) {
+        (true, Some(n)) => {
+            format!("You rejected it after reviewer `{seat}` returned it past its limit: {n}")
+        }
+        (true, None) => {
+            format!("You rejected it after reviewer `{seat}` returned it past its limit.")
+        }
+        (false, Some(n)) => format!("Reviewer `{seat}` rejected it: {n}"),
+        (false, None) => format!("Reviewer `{seat}` rejected it."),
     };
     NewInboxItem {
         id: given.map(|g| g.id.clone()).unwrap_or_else(crate::new_id),
@@ -1648,6 +1794,54 @@ impl Reader {
             |r| r.get(0),
         )?;
         Ok(u32::try_from(n).unwrap_or(u32::MAX))
+    }
+
+    /// Story 4.26 (AD-42 *Escalation to a person*): whether the review gate
+    /// on `step_key` of `run_id` escalated to a person (derived from the
+    /// journal, never stored).
+    pub fn review_escalated(&self, run_id: &str, step_key: &str) -> Result<bool, StoreError> {
+        escalated(&self.conn, run_id, step_key)
+    }
+
+    /// Story 4.26 (AD-42, AD-10): the AI reviewer's notes a person sees on
+    /// the escalated Review item `item_id`: every AI return or unclear
+    /// verdict of its gate, oldest first, with its return number and the
+    /// attempt it returned. Untrusted model text, for display as data
+    /// only. Empty for any other item.
+    pub fn escalation_notes(&self, item_id: &str) -> Result<Vec<EscalationNote>, StoreError> {
+        let gate: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT p.run_id, p.step_key FROM inbox_items i JOIN step_runs p ON p.id = i.step_run_id
+                  WHERE i.id = ?1 AND i.review_delivery IS NOT NULL",
+                params![item_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((run_id, step_key)) = gate else {
+            return Ok(Vec::new());
+        };
+        if !escalated(&self.conn, &run_id, &step_key)? {
+            return Ok(Vec::new());
+        }
+        let mut st = self.conn.prepare(
+            "SELECT v.return_no, p.attempt, v.verdict, v.note, v.code, v.taint
+               FROM review_verdicts v JOIN step_runs p ON p.id = v.producer_step_run_id
+              WHERE v.run_id = ?1 AND p.step_key = ?2 AND v.review_step_run_id IS NOT NULL
+                AND v.verdict IN ('return', 'unclear')
+              ORDER BY v.return_no, v.created_at, v.rowid",
+        )?;
+        let rows = st.query_map(params![run_id, step_key], |r| {
+            Ok(EscalationNote {
+                return_no: r.get(0)?,
+                attempt: r.get(1)?,
+                verdict: r.get(2)?,
+                note: r.get(3)?,
+                code: r.get(4)?,
+                taint: taint_of(r.get(5)?),
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Story 3.16 (D3): the review step run of a producing attempt, if any.

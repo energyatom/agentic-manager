@@ -300,6 +300,16 @@ path = "tests/engine/review_reach.rs"
 name = "review_fence_replay"
 path = "tests/engine/review_fence_replay.rs"
 
+# Story 4.26 (AD-42 Escalation to a person): an AI review at its return
+# limit escalates to a person's Review item.
+[[test]]
+name = "review_escalation"
+path = "tests/engine/review_escalation.rs"
+
+[[test]]
+name = "review_escalation_human_only"
+path = "tests/trust/review_escalation_human_only.rs"
+
 [[test]]
 name = "taint_review_inputs"
 path = "tests/trust/taint_review_inputs.rs"

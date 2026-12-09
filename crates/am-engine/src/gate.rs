@@ -152,12 +152,16 @@ pub(crate) fn apply_resolution_with(
             let max = item.max_returns.unwrap_or(0);
             // Story 3.16 (D9): a hand-off's Review item counts on its review
             // gate's returns, this one included.
-            let returns = if crate::review::holds(reader, &item.run_id, &gate.id)? {
+            let held = crate::review::holds(reader, &item.run_id, &gate.id)?;
+            let returns = if held {
                 reader.returns_of_gate(&item.run_id, &gate.step_key)? + 1
             } else {
                 reader.returns_at(&item.run_id, &gate.step_key)?
             };
-            if returns > max {
+            // Story 4.26 (AD-42 *Escalation to a person*): a person's return
+            // on a gate whose AI review escalated is never counted.
+            let escalated = held && reader.review_escalated(&item.run_id, &gate.step_key)?;
+            if returns > max && !escalated {
                 let failure = NewInboxItem {
                     id: new_id(),
                     kind: InboxKind::Failure,

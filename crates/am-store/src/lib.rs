@@ -148,7 +148,7 @@ pub use project::{
 };
 pub use prompt::{CallPurpose, NewPromptPart, PromptKind, PromptPartRow, PromptSlot};
 pub use resume::{JOURNAL_ENTRY_LIMIT, ResumeRow, TurnReply, TurnReplyRow, UntrustedText};
-pub use review::{NewReview, OverdueReview, ReviewOutcome, VerdictRow};
+pub use review::{EscalationNote, NewReview, OverdueReview, ReviewOutcome, VerdictRow};
 pub use rows::{
     ROW_MAX_BYTES, ROW_MAX_COLUMNS, RowHistoryRecord, RowImport, RowReceipt, RowRecord, RowRef,
     RowSnapshot,
@@ -852,11 +852,16 @@ pub enum WriteCommand {
     /// delivery released and the producer `succeeded`. Return or Unclear
     /// within the pinned `max_returns` (recounted here): the delivery
     /// superseded, the producer `looped_back`, its next attempt queued (a
-    /// return's note as one `review_note` input). Past it, Reject,
-    /// TimedOut, Failed: the producer and the run `failed`, the delivery
-    /// cancelled, and `item` (a Failure) created. `item` is required
-    /// exactly then. Nothing in it names an Inbox item to resolve (C1).
-    /// Only `System(engine)` sends it. Audited `review.verdict`.
+    /// return's note as one `review_note` input). Past it (story 4.26,
+    /// AD-42 *Escalation to a person*): the gate escalates, the delivery
+    /// stays held, the producer stays `waiting_review`, and `item` (a
+    /// Review item of the producer with the pinned `max_returns`, made
+    /// tainted) is raised for a person, audited `review.escalated`; no AI
+    /// review of the gate starts or commits after it. Reject, TimedOut,
+    /// Failed: the producer and the run `failed`, the delivery cancelled,
+    /// and `item` (a Failure) created. `item` is required exactly in those
+    /// two cases. Nothing in it names an Inbox item to resolve (C1). Only
+    /// `System(engine)` sends it. Audited `review.verdict`.
     CommitReview {
         review_step_run_id: String,
         settle: Option<CallSettlement>,
@@ -867,7 +872,9 @@ pub enum WriteCommand {
     /// Story 3.16 (AD-28, Q3): a person reviewer's one Review item on the
     /// held attempt, naming its delivery, with the pinned `max_returns`;
     /// resolved only by [`Writer::resolve_inbox_item`] and applied by
-    /// `ApplyResolution`. Only `System(engine)` sends it. Audited
+    /// `ApplyResolution`. Story 4.26: on a gate an AI reviews, only once
+    /// that gate escalated (every later draft goes to the person), the
+    /// item made tainted. Only `System(engine)` sends it. Audited
     /// `inbox.created` and `review.item`.
     RaiseReviewItem {
         producer_step_run_id: String,

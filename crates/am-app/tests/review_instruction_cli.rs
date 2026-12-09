@@ -231,6 +231,40 @@ async fn a_fan_in_review_and_its_repair_hold_the_supported_sentences() {
     holds_the_supported_sentences("gathered").await;
 }
 
+/// AD-42 *Reviewer instruction*, amended again 2026-12-09 (owner,
+/// verbatim: "Add the sentence ("a fault in the inputs shown is not a
+/// reason to return the author's work; return only for what the author
+/// wrote"), tests first."; story 4.26).
+const INPUTS_FAULT_SENTENCE: &str = "A fault in the inputs shown is not a reason to return the author's work; return only for what the author wrote.";
+
+/// A review call of `workflow` and its repair carry the owner's sentence.
+async fn holds_the_inputs_fault_sentence(workflow: &str) {
+    let asked = reviewed(workflow).await;
+    assert!(
+        instructions(&asked[0])
+            .iter()
+            .any(|i| i.contains(INPUTS_FAULT_SENTENCE)),
+        "{workflow}: the review call holds the sentence: {:?}",
+        instructions(&asked[0])
+    );
+    let repair = last_instruction(&asked[1]);
+    assert!(
+        repair.contains(INPUTS_FAULT_SENTENCE),
+        "{workflow}: the repair call holds the sentence: {repair}"
+    );
+}
+
+/// Written before the sentence exists (2026-12-09, story 4.26).
+#[tokio::test]
+async fn a_single_step_review_and_its_repair_hold_the_inputs_fault_sentence() {
+    holds_the_inputs_fault_sentence("stepped").await;
+}
+
+#[tokio::test]
+async fn a_fan_in_review_and_its_repair_hold_the_inputs_fault_sentence() {
+    holds_the_inputs_fault_sentence("gathered").await;
+}
+
 // ------------------------------------------------------------ 2026-12-09
 //
 // AD-42 as amended 2026-12-09: an AI review step is given the producing

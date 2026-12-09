@@ -424,7 +424,7 @@ impl Rig {
 
 #[test]
 fn migration_0027_is_the_schema() {
-    assert_eq!(SCHEMA_VERSION, 28);
+    assert_eq!(SCHEMA_VERSION, 29);
 }
 
 // ------------------------------------------------------------ the record

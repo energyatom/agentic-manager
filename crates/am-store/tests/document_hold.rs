@@ -951,7 +951,8 @@ fn return_and_fail_keep_the_version_in_history_marked() {
             true,
             "failed",
         ),
-        ("return past max", 0, ret("again"), true, "failed"),
+        // Story 4.26: a return past max escalates to a person and keeps
+        // the version awaiting review (`review_escalation`'s engine tests).
     ];
     for (i, (what, max, outcome, fails, state)) in cases.into_iter().enumerate() {
         let made = r.held(&format!("flow-case-{i}"), ai_review(max));
@@ -1003,7 +1004,8 @@ fn return_and_fail_keep_the_version_in_history_marked() {
         assert!(r.drafts(&made.run).is_empty());
         assert_eq!(r.text(&made.version), None);
     }
-    assert_eq!(r.versions_count(), 9, "every version stays in history");
+    // Eight: story 4.26 dropped the "return past max" case (it escalates).
+    assert_eq!(r.versions_count(), 8, "every version stays in history");
 }
 
 /// Triggers: no version is ever deleted (by any state); its review state
@@ -1286,19 +1288,25 @@ fn migration_0023_recreates_the_two_triggers_and_keeps_every_other() {
             .unwrap_or_else(|| panic!("table {name} is kept"));
         // Story 4.23: the later migration 0028 rebuilds `prompt_parts` (its
         // slot CHECK gains `today`); 0023 itself rebuilds nothing.
-        if name == "prompt_parts" {
+        // Story 4.26: the later migration 0029 rebuilds `review_verdicts`.
+        if name == "prompt_parts" || name == "review_verdicts" {
             continue;
         }
         assert_eq!(kept.1, *root, "{name} keeps its root page: not rebuilt");
     }
     let after_indexes = objects(&conn, "index");
     for (name, (sql, root)) in &before_indexes {
+        // Story 4.26: rebuilt with its table by the later migration 0029
+        // (its two column UNIQUEs become partial unique indexes).
+        if name.starts_with("sqlite_autoindex_review_verdicts") {
+            continue;
+        }
         let kept = after_indexes
             .get(name)
             .unwrap_or_else(|| panic!("index {name} is kept"));
         assert_eq!(&kept.0, sql, "index {name} keeps its SQL");
         // Story 4.23: rebuilt with its table by the later migration 0028.
-        if name.starts_with("sqlite_autoindex_prompt_parts") {
+        if name.starts_with("sqlite_autoindex_prompt_parts") || name == "review_verdicts_by_run" {
             continue;
         }
         assert_eq!(kept.1, *root, "index {name} keeps its root page");
@@ -1338,7 +1346,7 @@ fn schema_is_version_23() {
     // Story 2.7 adds 0025 (capability probes).
     // Story 2.9 adds 0026 (file probes).
     // Story 4.22 adds 0027 (what a review is shown).
-    assert_eq!(SCHEMA_VERSION, 28);
+    assert_eq!(SCHEMA_VERSION, 29);
 }
 
 // ------------------------------------------------------------ review fixes

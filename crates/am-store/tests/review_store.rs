@@ -1069,7 +1069,7 @@ fn schema_is_version_22() {
     // Story 2.7 adds 0025 (capability probes).
     // Story 2.9 adds 0026 (file probes).
     // Story 4.22 adds 0027 (what a review is shown).
-    assert_eq!(SCHEMA_VERSION, 28);
+    assert_eq!(SCHEMA_VERSION, 29);
     assert_eq!(StepStatus::WaitingReview.as_str(), "waiting_review");
     assert!(StepStatus::ALL.contains(&StepStatus::WaitingReview));
 }
@@ -1551,10 +1551,11 @@ fn return_supersedes_the_delivery_loops_back_and_queues_the_next_attempt_with_th
     assert_audit_has_no_words(&r);
 }
 
-/// S6 (DR-126, D9): the return count is recounted from `review_verdicts`
-/// inside the verdict's transaction: within `max_returns` an item is
-/// refused; past it, a return with no Failure item is refused; each
-/// refusal writes nothing.
+/// S6 (D9, recounted; story 4.26, AD-42 *Escalation to a person*): the
+/// return count is recounted inside the verdict's transaction: within
+/// `max_returns` an item is refused; past it, an AI return escalates, so
+/// a return with no item, or with a Failure item, is refused, and only a
+/// Review item for the person is taken; each refusal writes nothing.
 #[test]
 fn the_return_count_is_recounted_in_the_transaction_and_a_disagreeing_past_max_is_refused() {
     let r = rig();
@@ -1571,6 +1572,15 @@ fn the_return_count_is_recounted_in_the_transaction_and_a_disagreeing_past_max_i
         ),
         "a Failure item on the first return of max 1",
     );
+    refused(
+        r.commit_with(
+            &review,
+            &call,
+            ret("n"),
+            Some(review_item(&held.producer, 1, Taint::Tainted)),
+        ),
+        "a Review item on the first return of max 1",
+    );
     assert_eq!(r.state(), before, "nothing written");
     r.commit_with(&review, &call, ret("n"), None).unwrap();
     assert_eq!(r.reader().returns_of_gate(&held.run, "produce").unwrap(), 1);
@@ -1581,34 +1591,33 @@ fn the_return_count_is_recounted_in_the_transaction_and_a_disagreeing_past_max_i
     for (what, outcome) in [("return", ret("n")), ("unclear", unclear())] {
         let before = r.state();
         refused(
-            r.commit_with(&review2, &call2, outcome, None),
-            &format!("a {what} past max with no Failure item"),
+            r.commit_with(&review2, &call2, outcome.clone(), None),
+            &format!("a {what} past max with no item"),
+        );
+        refused(
+            r.commit_with(
+                &review2,
+                &call2,
+                outcome,
+                Some(failure(&second.producer, Taint::Clean)),
+            ),
+            &format!("a {what} past max with a Failure item: it escalates instead"),
         );
         assert_eq!(r.state(), before, "{what}: nothing written");
     }
-    let wrong_kind = NewInboxItem {
-        kind: InboxKind::Review,
-        max_returns: Some(1),
-        ..failure(&second.producer, Taint::Clean)
-    };
-    let before = r.state();
-    refused(
-        r.commit_with(&review2, &call2, ret("n"), Some(wrong_kind)),
-        "a past-max item that is not a Failure",
-    );
-    assert_eq!(r.state(), before);
     r.commit_with(
         &review2,
         &call2,
         ret("n"),
-        Some(failure(&second.producer, Taint::Clean)),
+        Some(review_item(&second.producer, 1, Taint::Tainted)),
     )
     .unwrap();
-    assert_eq!(r.run_row(&held.run).status, "failed");
+    assert_eq!(r.run_row(&held.run).status, "running");
     assert_eq!(
         r.delivery(&second.delivery.id).review.as_deref(),
-        Some("past_max")
+        Some("held")
     );
+    assert!(r.reader().review_escalated(&held.run, "produce").unwrap());
     // max_returns 0: the first return is already past.
     let zero = r.held_into_step(FLOW_TWO, ai_review(0), Taint::Clean);
     let zr = r.review(&zero);
@@ -1623,14 +1632,16 @@ fn the_return_count_is_recounted_in_the_transaction_and_a_disagreeing_past_max_i
         &zr,
         &zc,
         ret("n"),
-        Some(failure(&zero.producer, Taint::Clean)),
+        Some(review_item(&zero.producer, 0, Taint::Tainted)),
     )
     .unwrap();
-    assert_eq!(r.run_row(&zero.run).status, "failed");
+    assert_eq!(r.run_row(&zero.run).status, "running");
+    assert_eq!(r.step(&zero.producer).status, "waiting_review");
 }
 
-/// S7 (owner Q1 (a): "past the return limit, the gate fails with a Failure
-/// item"): past max, reject, timeout and an infrastructure failure each
+/// S7 (owner Q1 (a); story 4.26: an AI return past the limit escalates
+/// instead, see `escalation_*` below): reject, timeout and an
+/// infrastructure failure each
 /// fail the producer and the run with exactly one Failure item and cancel
 /// the delivery with `review` naming why; nothing is delivered. Each needs
 /// its item.
@@ -1656,8 +1667,6 @@ fn past_max_reject_timeout_and_unclear_fail_the_run_with_one_failure_item_and_ca
             "failed",
             "failed",
         ),
-        ("unclear past max", 0, unclear(), "past_max", "unclear"),
-        ("return past max", 0, ret("n"), "past_max", "return"),
     ];
     for (i, (what, max, outcome, review_word, verdict_word)) in cases.into_iter().enumerate() {
         let held = r.held_into_step(&format!("flow-case-{i}"), ai_review(max), Taint::Clean);
@@ -2038,7 +2047,9 @@ fn only_system_engine_sends_review_commands_and_none_names_an_inbox_item() {
         (ret("n"), 2, false),
         (reject("n"), 2, true),
         (ReviewOutcome::TimedOut, 2, true),
-        (unclear(), 0, true),
+        // Story 4.26: an unclear reply past max escalates (no Failure
+        // item); within it, it runs the producer again.
+        (unclear(), 1, false),
     ]
     .into_iter()
     .enumerate()
@@ -2732,4 +2743,407 @@ fn a_held_delivery_never_reaches_a_receiving_run_or_step_after_a_return_reject_o
     });
     assert!(r.reader().run(&child).unwrap().is_none());
     assert_eq!(r.delivery(&rj.delivery.id).status, "cancelled");
+}
+
+// ------------------------------------------------------------ story 4.26: escalation to a person
+
+// Story 4.26 (AD-42 *Escalation to a person*, amended 2026-12-09; AD-7,
+// AD-10, AD-15, AD-28, AD-29): an AI reviewer's return past `max_returns`
+// does not fail the gate. Its verdict is journaled and, in the same
+// transaction, one Human-only Review item is raised on the held delivery;
+// the person's verdict is a second row on the same producing attempt
+// (migration 0029 relaxes the one-verdict rule for this case only).
+// Written before the escalation exists (2026-12-09).
+
+/// The note of the AI reviewer's `n`th return (planted canary: never in
+/// the audit).
+fn ai_note(n: usize) -> String {
+    format!("The input's figure disagrees with its source ({n}). {CANARY}")
+}
+
+/// A held `produce` of a fresh run, reviewed by the AI with `max`, returned
+/// `max` times within the limit, then once more past it with the
+/// escalation's Review item: the held attempt that escalated and the item.
+fn escalate(r: &Rig, workflow: &str, max: u32) -> (Held, String) {
+    let mut held = r.held_into_step(workflow, ai_review(max), Taint::Clean);
+    for n in 1..=max as usize {
+        let rv = r.review(&held);
+        r.commit(&rv, ret(&ai_note(n)), None)
+            .unwrap_or_else(|e| panic!("return {n}: {e}"));
+        held = r.rerun(&held);
+    }
+    let rv = r.review(&held);
+    let item = review_item(&held.producer, max, Taint::Clean);
+    let id = item.id.clone();
+    r.commit(&rv, ret(&ai_note(max as usize + 1)), Some(item))
+        .unwrap_or_else(|e| panic!("the escalating return: {e}"));
+    (held, id)
+}
+
+fn review_delivery_of(r: &Rig, item: &str) -> Option<String> {
+    r.ro()
+        .query_row(
+            "SELECT review_delivery FROM inbox_items WHERE id = ?1",
+            params![item],
+            |x| x.get(0),
+        )
+        .unwrap()
+}
+
+fn resolve_as_person(r: &Rig, item: &str, decision: Decision, note: Option<&str>) {
+    r.store
+        .writer()
+        .resolve_inbox_item(reviewer_hat(), item, decision, note.map(str::to_string))
+        .unwrap_or_else(|e| panic!("{decision:?} on {item}: {e}"));
+}
+
+/// Verify (1): past `max_returns` the AI's return is journaled (its
+/// number past the limit, its seat actor), no Failure item is raised, the
+/// run is not failed, the producer stays `waiting_review` and its delivery
+/// held, and exactly one Review item names that delivery, tainted
+/// whatever the review's taint, with the pinned `max_returns`.
+#[test]
+fn escalation_raises_one_review_item_and_keeps_the_hold() {
+    let r = rig();
+    let (held, item) = escalate(&r, FLOW_ONE, 2);
+
+    let run = r.run_row(&held.run);
+    assert_eq!(run.status, "running", "{run:#?}");
+    assert!(run.finished_at.is_none());
+    assert_eq!(r.step(&held.producer).status, "waiting_review");
+    let d = r.delivery(&held.delivery.id);
+    assert_eq!(
+        (d.status.as_str(), d.review.as_deref()),
+        ("pending", Some("held"))
+    );
+    let items = r.items(&held.run);
+    assert_eq!(items.len(), 1, "one item, no Failure: {items:#?}");
+    let it = &items[0];
+    assert_eq!(it.id, item);
+    assert_eq!(it.kind, InboxKind::Review);
+    assert_eq!(it.status, "open");
+    assert_eq!(it.taint, Taint::Tainted, "an escalation item is tainted");
+    assert_eq!(it.max_returns, Some(2));
+    assert_eq!(it.step_run_id, held.producer);
+    assert_eq!(it.payload.as_deref(), Some(held.producer.as_str()));
+    assert_eq!(
+        review_delivery_of(&r, &item),
+        Some(held.delivery.id.clone())
+    );
+    let v = r.verdicts(&held.run);
+    assert_eq!(
+        v.iter()
+            .map(|v| (v.verdict.as_str(), v.return_no))
+            .collect::<Vec<_>>(),
+        [("return", 1), ("return", 2), ("return", 3)]
+    );
+    assert!(matches!(v[2].actor, Actor::Seat { .. }), "{:?}", v[2].actor);
+    assert_eq!(v[2].producer_step_run_id, held.producer);
+    assert!(r.reader().review_escalated(&held.run, "produce").unwrap());
+    assert_eq!(r.entries("review.escalated").len(), 1);
+    assert_audit_has_no_words(&r);
+    assert_eq!(r.reader().verify_audit_chain().unwrap(), None);
+}
+
+/// Verify (1), unclear: with `max_returns: 0` an unclear reply after its
+/// repair escalates too (it counts as a return).
+#[test]
+fn escalation_an_unclear_verdict_past_max_escalates() {
+    let r = rig();
+    let held = r.held_into_step(FLOW_ONE, ai_review(0), Taint::Clean);
+    let rv = r.review(&held);
+    let item = review_item(&held.producer, 0, Taint::Clean);
+    r.commit(&rv, unclear(), Some(item.clone())).unwrap();
+    assert_eq!(r.step(&held.producer).status, "waiting_review");
+    assert_eq!(r.item(&item.id).kind, InboxKind::Review);
+    assert_eq!(r.run_row(&held.run).status, "running");
+    let v = r.verdicts(&held.run);
+    assert_eq!(v.len(), 1);
+    assert_eq!((v[0].verdict.as_str(), v[0].return_no), ("unclear", 1));
+}
+
+/// Verify (2): the escalation's notes are every AI return of the gate in
+/// order, each with its return number and the attempt it returned; an
+/// unclear one names its code and carries no note. Any other item has
+/// none.
+#[test]
+fn escalation_notes_are_every_ai_return_in_order() {
+    let r = rig();
+    let mut held = r.held_into_step(FLOW_ONE, ai_review(1), Taint::Clean);
+    let rv = r.review(&held);
+    r.commit(&rv, unclear(), None).unwrap();
+    held = r.rerun(&held);
+    let rv = r.review(&held);
+    let item = review_item(&held.producer, 1, Taint::Clean);
+    r.commit(&rv, ret(&ai_note(2)), Some(item.clone())).unwrap();
+
+    let notes = r.reader().escalation_notes(&item.id).unwrap();
+    assert_eq!(notes.len(), 2, "{notes:#?}");
+    assert_eq!(
+        (
+            notes[0].return_no,
+            notes[0].attempt,
+            notes[0].verdict.as_str()
+        ),
+        (1, 1, "unclear")
+    );
+    assert_eq!(notes[0].note, None);
+    assert_eq!(notes[0].code.as_deref(), Some("shape"));
+    assert_eq!(
+        (
+            notes[1].return_no,
+            notes[1].attempt,
+            notes[1].verdict.as_str()
+        ),
+        (2, 2, "return")
+    );
+    assert_eq!(notes[1].note.as_deref(), Some(ai_note(2).as_str()));
+
+    let person = r.held_into_step(FLOW_TWO, person_review(2, None), Taint::Clean);
+    let pi = r.raise_item(&person, 2);
+    assert!(r.reader().escalation_notes(&pi).unwrap().is_empty());
+    assert!(!r.reader().review_escalated(&person.run, "produce").unwrap());
+}
+
+/// Verify (3), (5): the person approves the escalated item: a second
+/// verdict on the same producing attempt and delivery, with the committed
+/// Human resolver; the hand-off is released and the producer succeeds.
+#[test]
+fn escalation_a_persons_approve_is_its_own_verdict_and_releases() {
+    let r = rig();
+    let (held, item) = escalate(&r, FLOW_ONE, 1);
+    resolve_as_person(&r, &item, Decision::Approve, None);
+    r.exec(WriteCommand::ApplyResolution {
+        item_id: item.clone(),
+        past_max: None,
+    })
+    .unwrap();
+    assert_eq!(r.step(&held.producer).status, "succeeded");
+    assert_eq!(
+        r.delivery(&held.delivery.id).review.as_deref(),
+        Some("approved")
+    );
+    let v: Vec<VerdictRow> = r
+        .verdicts(&held.run)
+        .into_iter()
+        .filter(|v| v.producer_step_run_id == held.producer)
+        .collect();
+    assert_eq!(v.len(), 2, "{v:#?}");
+    assert_eq!(v[0].verdict, "return");
+    assert!(v[0].review_step_run_id.is_some());
+    assert_eq!(v[1].verdict, "approve");
+    assert_eq!(v[1].actor, you_reviewer());
+    assert_eq!(v[1].item_id.as_deref(), Some(item.as_str()));
+    assert_eq!(v[1].delivery_id, v[0].delivery_id);
+    assert_eq!(v[1].taint, Taint::Tainted);
+}
+
+/// Verify (3): the person's return on the escalated item loops the
+/// producer back with the person's `gate_note` (clean), is not counted
+/// against `max_returns` (no Failure item), and the next draft goes to a
+/// Review item for the person: no AI review of it starts.
+#[test]
+fn escalation_a_persons_return_is_not_counted_and_the_next_draft_goes_to_the_person() {
+    let r = rig();
+    let (held, item) = escalate(&r, FLOW_ONE, 1);
+    resolve_as_person(
+        &r,
+        &item,
+        Decision::Return,
+        Some("Fix the second paragraph."),
+    );
+    let before_items = r.items(&held.run).len();
+    refused(
+        r.exec(WriteCommand::ApplyResolution {
+            item_id: item.clone(),
+            past_max: Some(failure(&held.producer, Taint::Tainted)),
+        }),
+        "a person's return on an escalated item raises no Failure item",
+    );
+    r.exec(WriteCommand::ApplyResolution {
+        item_id: item.clone(),
+        past_max: None,
+    })
+    .unwrap();
+    assert_eq!(r.items(&held.run).len(), before_items);
+    assert_eq!(r.step(&held.producer).status, "looped_back");
+    let v = r.verdicts(&held.run);
+    let last = v.last().unwrap();
+    assert_eq!(
+        (last.verdict.as_str(), last.return_no, last.actor.clone()),
+        ("return", 1, you_reviewer())
+    );
+    let next = r.latest(&held.run, "produce");
+    assert_eq!(next.status, "queued");
+    let inputs = r.reader().step_inputs(&next.id).unwrap();
+    assert_eq!(inputs.len(), 1, "{inputs:#?}");
+    assert_eq!(inputs[0].kind, "gate_note");
+    assert_eq!(inputs[0].taint, Taint::Clean);
+
+    let again = r.rerun(&held);
+    let before = r.state();
+    refused(
+        r.start_review(&again.producer).map(|_| ()),
+        "an AI review after the escalation",
+    );
+    assert_eq!(r.state(), before);
+    let second = r.raise_item(&again, 1);
+    assert_eq!(r.item(&second).taint, Taint::Tainted);
+    resolve_as_person(&r, &second, Decision::Return, Some("Once more."));
+    r.exec(WriteCommand::ApplyResolution {
+        item_id: second,
+        past_max: None,
+    })
+    .unwrap();
+    assert_eq!(r.run_row(&held.run).status, "running", "still not counted");
+    assert_eq!(r.verdicts(&held.run).last().unwrap().return_no, 2);
+}
+
+/// Verify (3): the person's reject fails the hand-off with one Failure item.
+#[test]
+fn escalation_a_persons_reject_raises_the_failure_item() {
+    let r = rig();
+    let (held, item) = escalate(&r, FLOW_ONE, 0);
+    resolve_as_person(&r, &item, Decision::Reject, Some("Not usable."));
+    r.exec(WriteCommand::ApplyResolution {
+        item_id: item.clone(),
+        past_max: Some(failure(&held.producer, Taint::Tainted)),
+    })
+    .unwrap();
+    assert_eq!(r.run_row(&held.run).status, "failed");
+    assert_eq!(r.step(&held.producer).status, "failed");
+    let failures: Vec<_> = r
+        .items(&held.run)
+        .into_iter()
+        .filter(|i| i.kind == InboxKind::Failure)
+        .collect();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(
+        r.delivery(&held.delivery.id).review.as_deref(),
+        Some("rejected")
+    );
+}
+
+/// Verify (1), (5) at the writer and in the schema: before an escalation
+/// no Review item is raised on an AI gate; after it, no AI review starts
+/// or commits, and a verdict row an AI would add (or a third row on the
+/// attempt) is refused by the database itself.
+#[test]
+fn escalation_no_ai_verdict_after_it_and_no_item_before_it() {
+    let r = rig();
+    let held = r.held_into_step(FLOW_ONE, ai_review(1), Taint::Clean);
+    let before = r.state();
+    refused(
+        r.exec(WriteCommand::RaiseReviewItem {
+            producer_step_run_id: held.producer.clone(),
+            item: review_item(&held.producer, 1, Taint::Tainted),
+        }),
+        "a Review item on an AI gate that did not escalate",
+    );
+    assert_eq!(r.state(), before);
+    let c = r.raw();
+    aborted_with(
+        c.execute(
+            "INSERT INTO inbox_items (id, kind, status, run_id, step_run_id, payload, taint, title, body, created_at, max_returns, review_delivery) VALUES ('forged-item', 'review', 'open', ?1, ?2, ?2, 1, 't', 'b', '2026-12-09T10:00:00.000Z', 1, ?3)",
+            params![held.run, held.producer, held.delivery.id],
+        ),
+        "a raw Review item on an AI gate that did not escalate",
+    );
+    drop(c);
+
+    let (held, item) = escalate(&r, FLOW_TWO, 0);
+    let v = r.verdicts(&held.run);
+    let ai = v.last().unwrap().clone();
+    let c = r.raw();
+    c.execute(
+        "CREATE TEMP TABLE copy AS SELECT * FROM review_verdicts WHERE id = ?1",
+        params![ai.id],
+    )
+    .unwrap();
+    c.execute(
+        "UPDATE temp.copy SET id = 'forged-ai', verdict = 'approve', return_no = 0",
+        [],
+    )
+    .unwrap();
+    aborted_with(
+        c.execute("INSERT INTO review_verdicts SELECT * FROM temp.copy", []),
+        "a second AI verdict on the attempt after the escalation",
+    );
+    drop(c);
+    resolve_as_person(&r, &item, Decision::Approve, None);
+    r.exec(WriteCommand::ApplyResolution {
+        item_id: item.clone(),
+        past_max: None,
+    })
+    .unwrap();
+    let person = r.verdicts(&held.run).last().unwrap().clone();
+    let c = r.raw();
+    c.execute(
+        "CREATE TEMP TABLE copy2 AS SELECT * FROM review_verdicts WHERE id = ?1",
+        params![person.id],
+    )
+    .unwrap();
+    c.execute("UPDATE temp.copy2 SET id = 'forged-third'", [])
+        .unwrap();
+    aborted_with(
+        c.execute("INSERT INTO review_verdicts SELECT * FROM temp.copy2", []),
+        "a third verdict on the attempt",
+    );
+}
+
+/// AD-7: a version-28 database migrates to 29 with `review_verdicts`
+/// rebuilt (same columns), every trigger of version 28 that is not on
+/// `review_verdicts` kept byte for byte, and those on it made again.
+#[test]
+fn migration_0029_rebuilds_review_verdicts_and_keeps_every_other_trigger() {
+    assert_eq!(SCHEMA_VERSION, 29);
+    let dir = tempfile::tempdir().unwrap();
+    let rt = layout(dir.path()).dir().to_path_buf();
+    std::fs::create_dir(&rt).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&rt, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = layout(dir.path()).state_db();
+    am_store::testing::database_at_version(&path, 28).unwrap();
+    let (before_triggers, before_columns) = {
+        let c = Connection::open(&path).unwrap();
+        (objects(&c, "trigger"), columns(&c, "review_verdicts"))
+    };
+    let (store, report) = am_store::open_runtime(&layout(dir.path()), "test-mac".into()).unwrap();
+    assert!(
+        report
+            .applied
+            .iter()
+            .any(|m| (m.from, m.to) == (28, 29) && m.backup.is_some()),
+        "28 to 29 after AD-7's copy: {report:?}"
+    );
+    drop(store);
+    let c = Connection::open(&path).unwrap();
+    assert_eq!(user_version(&c), 29);
+    assert_eq!(columns(&c, "review_verdicts"), before_columns);
+    let after = objects(&c, "trigger");
+    for (name, (sql, _)) in &before_triggers {
+        let (now, _) = after
+            .get(name)
+            .unwrap_or_else(|| panic!("trigger {name} kept"));
+        let on_verdicts = sql
+            .as_deref()
+            .is_some_and(|s| s.contains("ON review_verdicts"));
+        if !on_verdicts {
+            assert_eq!(now, sql, "trigger {name} byte for byte");
+        }
+    }
+    let table: String = c
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'review_verdicts'",
+            [],
+            |x| x.get(0),
+        )
+        .unwrap();
+    assert!(
+        !table.contains("producer_step_run_id TEXT NOT NULL UNIQUE"),
+        "{table}"
+    );
 }

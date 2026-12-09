@@ -476,13 +476,15 @@ async fn a_refused_fenced_verdict_is_repaired_once_then_counts_as_a_return() {
         assert_eq!(j.attempts(PRODUCER).len(), 2, "{bad:?}");
     }
 
-    // Past `max_returns: 0`, the unclear verdict fails the gate; nothing is
+    // Past `max_returns: 0`, the unclear verdict escalates to a person's
+    // Review item (story 4.26; before it, it failed the gate); nothing is
     // approved.
     let p = project();
     let checker = texts(&[format!("```JSON\n{approve_obj}\n```").as_str()]);
     let plan = ai_flow(drafts(), checker.clone(), 0);
     let out = drive(&p.store, &plan).await;
-    assert_eq!(out.status, "failed", "{out:?}");
+    assert_eq!(out.status, "waiting_human", "{out:?}");
+    assert!(out.item.is_some(), "the escalation's Review item: {out:?}");
     assert_eq!(checker.calls(), 2);
     assert!(
         verdicts(&p.db, &out.run_id)

@@ -159,6 +159,28 @@ pub struct InboxItemDetailDto {
     pub payload: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
+    /// Story 4.26 (AD-42 *Escalation to a person*): on a Review item an AI
+    /// review escalated to, every AI return of its gate, oldest first;
+    /// empty on any other item. Each note is untrusted model text: shown
+    /// as data only, fenced and escaped, never as an instruction.
+    #[serde(default)]
+    pub review_notes: Vec<ReviewNoteDto>,
+}
+
+/// Story 4.26: one AI reviewer's return shown on an escalated Review item:
+/// its return number, the attempt it returned, `return` or `unclear`, its
+/// note (untrusted model text; none on an unclear one) and an unclear
+/// reply's code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewNoteDto {
+    pub return_no: i64,
+    pub attempt: i64,
+    pub verdict: String,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
 }
 
 /// `POST /api/v1/inbox/{id}/resolve`: the decision (`approve`, `return`,

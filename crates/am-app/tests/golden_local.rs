@@ -362,6 +362,29 @@ impl Model {
         })
     }
 
+    /// A model whose every review returns the work (story 4.26: the
+    /// reviewer returns past its `max_returns`, so the gate escalates).
+    fn returning() -> Arc<Model> {
+        Arc::new(Model {
+            work: FakeLlm::new(
+                (0..40)
+                    .map(|_| ScriptedTurn::text("Done: the section is written.").usage(400, 20))
+                    .collect(),
+            ),
+            review: FakeLlm::new(
+                (0..10)
+                    .map(|_| {
+                        ScriptedTurn::text(
+                            "{\"verdict\":\"return\",\"note\":\"The input's figure looks wrong.\"}",
+                        )
+                        .usage(300, 8)
+                    })
+                    .collect(),
+            ),
+            asked: Mutex::new(Vec::new()),
+        })
+    }
+
     fn calls(&self) -> usize {
         self.work.calls() + self.review.calls()
     }
@@ -615,6 +638,66 @@ async fn golden_local_copies_the_sample_runs_it_and_leaves_the_sample_unchanged(
     assert!(!said.contains("section 6"), "{said}");
     only_loopback(&egress);
     assert!(model.calls() > 0);
+}
+
+/// Story 4.26 (AD-42 *Escalation to a person*; verify (7)): when the
+/// review returns past its `max_returns`, golden-local asks the owner the
+/// escalated Review item on the terminal; when the owner leaves it open,
+/// the closing words say plainly that the run waits for the owner's Review
+/// item (named by its id) and how to answer it, never "the run did not
+/// succeed". Waiting is not a failure: the exit code is 0.
+#[tokio::test]
+async fn an_escalated_review_waits_for_the_owner_and_says_how_to_answer_it() {
+    let env = env();
+    let model = Model::returning();
+    let egress = ollama_up("ollama/tags.json");
+    // The owner skips whatever is asked (golden-local asks again while the
+    // run waits, at most its own number of times; a page asks for Return).
+    let term = FakeTerminal::new();
+    for _ in 0..200 {
+        term.line("s");
+    }
+    let ctx = env.context(
+        &term,
+        fixed(model.providers()),
+        egress.clone(),
+        vars(&[("CI", "")]),
+    );
+
+    let ran = env.golden(ctx).await;
+
+    let said = ran.all();
+    assert_eq!(ran.code, 0, "{said}");
+    let root = ran.scratch();
+    let reader = Reader::open(&env.layout(&root).state_db()).unwrap();
+    let run = reader
+        .runs()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.workflow == flow())
+        .unwrap();
+    assert_eq!(run.status, "running", "{said}");
+    let item = reader
+        .open_items()
+        .unwrap()
+        .into_iter()
+        .find(|i| i.kind.as_str() == "review")
+        .expect("the escalated Review item");
+    assert!(term.reads() >= 1, "the owner was asked: {said}");
+    assert!(term.shown().contains(&item.id), "{}", term.shown());
+    assert!(!said.contains("did not succeed"), "{said}");
+    assert!(
+        said.contains(&format!(
+            "the run is waiting for your Review item {}",
+            item.id
+        )),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!("agentic gate --project {}", root.display())),
+        "{said}"
+    );
+    only_loopback(&egress);
 }
 
 /// Story 3.13 golden-local fix (owner, 2026-12-04; AD-31), end to end
