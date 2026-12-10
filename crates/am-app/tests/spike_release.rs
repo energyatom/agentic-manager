@@ -77,3 +77,32 @@ fn the_binarys_usage_no_longer_lists_spike_c1_or_c4() {
     // The spike's other commands stay.
     assert!(text.contains("c7"), "{text}");
 }
+
+/// DR-219, retired in the 2.8 refactor sweep (PR-A): `agentic spike
+/// local-context` printed LM Studio's model list unparsed and unbounded;
+/// `agentic accounts list` supersedes it. The usage lines name it no more,
+/// and the command answers as an unknown spike command, with the usage
+/// and exit 2, before any network use. Written first: the usage is
+/// checked before the command runs, so the red run opens no socket.
+#[test]
+fn spike_local_context_is_retired_and_refused_as_unknown() {
+    let (code, text) = agentic(&["no-such-command"]);
+    assert_ne!(code, 0, "{text}");
+    assert!(
+        !text.contains("local-context"),
+        "the usage lists the retired command: {text}"
+    );
+    let (code, text) = agentic(&["spike", "no-such-spike"]);
+    assert_eq!(code, 2, "{text}");
+    assert!(
+        !text.contains("local-context"),
+        "the spike usage lists the retired command: {text}"
+    );
+    let unknown = text;
+    let (code, text) = agentic(&["spike", "local-context"]);
+    assert_eq!(code, 2, "refused as an unknown spike command: {text}");
+    assert_eq!(text, unknown, "the same answer as an unknown spike command");
+    assert!(!text.contains("LM Studio"), "{text}");
+    // The spike's other commands stay.
+    assert!(text.contains("c3") && text.contains("c7"), "{text}");
+}

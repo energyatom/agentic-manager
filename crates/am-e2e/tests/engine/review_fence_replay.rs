@@ -414,7 +414,8 @@ async fn the_reviewer_is_shown_the_authors_instruction_headed_before_the_payload
         }
     }
     // The repair sends the first message again whole, and asks with the
-    // review instruction again.
+    // review instruction again; since the 2.8 sweep (DR-304) its words for
+    // the author's instruction say it stands in the first message, above.
     let repair = &r.review[1];
     assert_eq!(step_slot(repair), slot);
     assert_eq!(
@@ -424,7 +425,13 @@ async fn the_reviewer_is_shown_the_authors_instruction_headed_before_the_payload
     let last = repair.messages.last().unwrap();
     assert_eq!(last.role, Role::User);
     match &last.parts[..] {
-        [Part::Instruction(i)] => assert_eq!(i.text(), slot[0]),
+        [Part::Instruction(i)] => assert_eq!(
+            i.text(),
+            slot[0].replace(
+                "the author's instruction, given below,",
+                "the author's instruction, given in the first message above,"
+            )
+        ),
         other => panic!("the repair asks with the review instruction: {other:?}"),
     }
     // No producer asks with an author's instruction.

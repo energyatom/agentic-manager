@@ -129,6 +129,7 @@ fn reviewed_with(
             team: OTHER_TEAM.into(),
             tables: Default::default(),
         },
+        repair: None,
     }];
     base
 }
