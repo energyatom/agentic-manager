@@ -139,6 +139,7 @@ pub fn ai_review(
         timeout,
         reviewer: Some(reviewer_step(from, provider)),
         reach: reach(CHECKER, OTHER_TEAM, &[OTHER_TABLE]),
+        repair: None,
     }
 }
 
@@ -154,6 +155,7 @@ pub fn person_review(from: &str, max_returns: u32, timeout: Option<Duration>) ->
         timeout,
         reviewer: None,
         reach: reach(PERSON, TEAM, &[TABLE]),
+        repair: None,
     }
 }
 

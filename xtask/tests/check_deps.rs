@@ -4510,3 +4510,338 @@ fn the_shipped_tree_names_the_shown_inputs_readers_only_at_their_sites() {
         stderr(&out)
     );
 }
+
+// ------------------------------------------------- 2.8 refactor sweep, PR-A
+//
+// DR-292 (2.8 sweep, owner-approved 2026-12-09): T3's fence-exit rule also
+// covers the helpers of am-engine's `review_inputs` module that take a
+// part's text out and wrap it again as `UntrustedData`: `fn fenced_as`
+// and `fn hand_off_fences`. In that module a fence exit (`content`,
+// `into_content`, `write!` or a `Debug` placeholder) stands only as the
+// one `.into_content()` method call inside `fn fenced_as`, whose text is
+// fenced again at once; `fn hand_off_fences` names none. Written first.
+
+/// `fn fenced_as` and `fn hand_off_fences` as the module holds them: one
+/// `.into_content()`, re-fenced; the hand-off helper takes nothing out.
+const FENCE_HELPERS: &str = "fn fenced_as(label: &str, part: Part) -> Result<(UntrustedData, usize), String> {\n    match part {\n        Part::Untrusted(u) => {\n            let row = u.row_shown();\n            match u.into_content() {\n                UntrustedContent::Text(text) => {\n                    let n = text.len();\n                    let part = match row {\n                        Some(r) => UntrustedData::row_text(label, r.row_id(), r.version(), text),\n                        None => UntrustedData::text(label, text),\n                    };\n                    Ok((part, n))\n                }\n                UntrustedContent::File(_) => Err(format!(\"the input {label} is not text\")),\n            }\n        }\n        _ => Err(format!(\"the input {label} is not text\")),\n    }\n}\nfn hand_off_fences(parts: Vec<Part>) -> Result<Vec<(UntrustedData, usize)>, String> {\n    parts\n        .into_iter()\n        .map(|part| {\n            let label = match &part {\n                Part::Untrusted(u) => u.label().to_string(),\n                _ => String::new(),\n            };\n            fenced_as(&label, part)\n        })\n        .collect()\n}\n";
+
+/// `review_inputs.rs` of [`shown_files`] with its two fence helpers.
+fn review_inputs_with_fences() -> String {
+    format!("{REVIEW_INPUTS_SITE}{FENCE_HELPERS}")
+}
+
+#[test]
+fn the_review_inputs_fence_helpers_name_no_way_out_of_the_fence() {
+    // The allowed tree, with the helpers, passes.
+    let tmp = tempfile::tempdir().unwrap();
+    for (f, text) in shown_files() {
+        common::write(tmp.path(), f, text);
+    }
+    common::write(
+        tmp.path(),
+        "crates/am-engine/src/review_inputs.rs",
+        &review_inputs_with_fences(),
+    );
+    let out = deps_at(tmp.path());
+    assert!(
+        out.status.success(),
+        "fenced_as with its one into_content, re-fenced, and hand_off_fences pass: {}",
+        stderr(&out)
+    );
+
+    let in_fenced_as = |line: &str| {
+        let planted = review_inputs_with_fences().replace(
+            "            let row = u.row_shown();\n",
+            &format!("            let row = u.row_shown();\n            {line}\n"),
+        );
+        assert_ne!(planted, review_inputs_with_fences(), "the plant lands");
+        planted
+    };
+    let in_hand_off = |line: &str| {
+        let planted = review_inputs_with_fences().replace(
+            "        .map(|part| {\n",
+            &format!("        .map(|part| {{\n            {line}\n"),
+        );
+        assert_ne!(planted, review_inputs_with_fences(), "the plant lands");
+        planted
+    };
+    for (what, source, token) in [
+        (
+            "fenced_as borrows the part's content",
+            in_fenced_as("let peek = u.content().clone();"),
+            "content",
+        ),
+        (
+            "fenced_as takes the content out twice",
+            in_fenced_as("let again = u.clone().into_content();"),
+            "into_content",
+        ),
+        (
+            "fenced_as writes the part into a sink",
+            in_fenced_as("let _ = write!(sink, \"{}\", label);"),
+            "write!",
+        ),
+        (
+            "fenced_as shows the part through Debug",
+            in_fenced_as("let shown = std::fmt::format(format_args!(\"{:?}\", u));"),
+            "{:?}",
+        ),
+        (
+            "hand_off_fences takes the content out",
+            in_hand_off("let text = part.clone().into_content();"),
+            "into_content",
+        ),
+        (
+            "hand_off_fences borrows the content",
+            in_hand_off("let text = part.content().clone();"),
+            "content",
+        ),
+        (
+            "hand_off_fences writes the part into a sink",
+            in_hand_off("let _ = write!(sink, \"{}\", 1);"),
+            "write!",
+        ),
+        (
+            "hand_off_fences shows the part through Debug",
+            in_hand_off("let shown = std::fmt::format(format_args!(\"{:?}\", part));"),
+            "{:?}",
+        ),
+    ] {
+        shown_refused(
+            what,
+            "crates/am-engine/src/review_inputs.rs",
+            &source,
+            token,
+        );
+    }
+}
+
+/// DR-292 on the shipped tree: `review_inputs.rs` names `into_content`
+/// once, inside `fn fenced_as`, and `fn hand_off_fences` names no fence
+/// exit; `cargo xtask check-deps` passes on the real workspace.
+#[test]
+fn the_shipped_review_inputs_takes_text_out_only_in_fenced_as() {
+    let site = shipped_code("crates/am-engine/src/review_inputs.rs");
+    let fenced = body_of(&site, "fenced_as").expect("review_inputs.rs defines fenced_as");
+    let hand_off =
+        body_of(&site, "hand_off_fences").expect("review_inputs.rs defines hand_off_fences");
+    assert_eq!(site.matches("into_content").count(), 1, "one into_content");
+    assert_eq!(fenced.matches(".into_content()").count(), 1, "in fenced_as");
+    for token in ["content", "into_content", "write!", "{:?}"] {
+        assert!(
+            !names_token(hand_off, token),
+            "hand_off_fences names {token}"
+        );
+    }
+    let out = xtask(&["check-deps"]);
+    assert!(
+        out.status.success(),
+        "the real workspace passes: {}",
+        stderr(&out)
+    );
+}
+
+// New guard of the 2.8 sweep, PR-A (DR-309; owner approved the 2.8 scope
+// 2026-12-09): `UntrustedData::row_text`, the constructor that keeps a
+// row's engine id and version outside its fence, is named in shipped code
+// only in am-domain (its definition) and in am-engine's two row-reading
+// modules, `row_inputs.rs` and `review_inputs.rs`; tests (`crates/*/tests/`
+// and `#[cfg(test)]` items), comments and literals are exempt. Matched as
+// a token, so a function value or a path call through an alias is seen.
+// Written first.
+
+const DOMAIN_ROW_TEXT: &str = "pub struct UntrustedData;\nimpl UntrustedData {\n    pub fn row_text(label: String, row_id: uuid::Uuid, version: i64, text: String) -> UntrustedData {\n        let _ = (label, row_id, version, text);\n        UntrustedData\n    }\n}\n";
+
+const ROW_INPUTS_ROW_TEXT: &str = "use am_domain::UntrustedData;\nfn part_of(label: String, id: uuid::Uuid, version: i64, text: String) -> UntrustedData {\n    UntrustedData::row_text(label, id, version, text)\n}\n";
+
+/// The allowed tree of the `row_text` rule, with a test file, a
+/// `#[cfg(test)]` item of another shipped file, a comment and a literal.
+fn row_text_files() -> Vec<(&'static str, String)> {
+    vec![
+        ("crates/am-domain/src/content.rs", DOMAIN_ROW_TEXT.to_string()),
+        ("crates/am-engine/src/row_inputs.rs", ROW_INPUTS_ROW_TEXT.to_string()),
+        ("crates/am-engine/src/review_inputs.rs", FENCE_HELPERS.to_string()),
+        (
+            "crates/am-engine/tests/rows.rs",
+            "use am_domain::UntrustedData;\nfn t() {\n    let _ = UntrustedData::row_text(String::new(), uuid::Uuid::nil(), 1, String::new());\n}\n".to_string(),
+        ),
+        (
+            "crates/am-engine/src/toolgate.rs",
+            "pub fn gate() {}\n#[cfg(test)]\nmod tests {\n    use am_domain::UntrustedData;\n    fn t() {\n        let _ = UntrustedData::row_text(String::new(), uuid::Uuid::nil(), 1, String::new());\n    }\n}\n".to_string(),
+        ),
+        (
+            "crates/am-engine/src/cancel.rs",
+            "// row_text stays in the row-reading modules.\nconst WHY: &str = \"UntrustedData::row_text(\";\n".to_string(),
+        ),
+    ]
+}
+
+fn row_text_refused(what: &str, file: &str, source: &str) {
+    let tmp = tempfile::tempdir().unwrap();
+    for (f, text) in row_text_files().iter().filter(|(f, _)| *f != file) {
+        common::write(tmp.path(), f, text);
+    }
+    common::write(tmp.path(), file, source);
+    let out = deps_at(tmp.path());
+    let err = stderr(&out);
+    assert!(!out.status.success(), "{what}: must fail: {err}");
+    let lines = lines_holding(source, &["row_text"]);
+    assert!(!lines.is_empty(), "{what}: the source holds row_text");
+    assert!(
+        err.lines().any(|finding| {
+            lines
+                .iter()
+                .any(|n| finding.contains(&format!("{file}:{n}:")))
+                && names_token(finding, "row_text")
+        }),
+        "{what}: a finding names {file} at a line holding row_text ({lines:?}): {err}"
+    );
+    for (allowed, _) in row_text_files() {
+        if allowed != file {
+            assert!(
+                !err.contains(&format!("{allowed}:")),
+                "{what}: an allowed site is not a finding ({allowed}): {err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn untrusted_row_text_is_built_only_in_the_row_reading_modules() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (f, text) in row_text_files() {
+        common::write(tmp.path(), f, &text);
+    }
+    let out = deps_at(tmp.path());
+    assert!(
+        out.status.success(),
+        "row_text in am-domain, row_inputs.rs, review_inputs.rs, a test, a cfg(test) item, a comment and a literal pass: {}",
+        stderr(&out)
+    );
+
+    let call = "use am_domain::UntrustedData;\nfn forged(text: String) -> UntrustedData {\n    UntrustedData::row_text(String::new(), uuid::Uuid::nil(), 1, text)\n}\n";
+    for (what, file, source) in [
+        ("called in the engine's driver", "crates/am-engine/src/run.rs", call.to_string()),
+        ("called in the review driver", "crates/am-engine/src/review.rs", call.to_string()),
+        ("called in agentic gate", "crates/am-app/src/gate.rs", call.to_string()),
+        ("called in a connector", "crates/am-connectors/src/lib.rs", call.to_string()),
+        (
+            "taken as a function value",
+            "crates/am-engine/src/toolgate.rs",
+            "use am_domain::UntrustedData;\npub fn gate() {\n    let make = UntrustedData::row_text;\n    let _ = make;\n}\n".to_string(),
+        ),
+        (
+            "called through an alias of the type",
+            "crates/am-server/src/inbox.rs",
+            "use am_domain::UntrustedData as Fenced;\nfn forged(text: String) -> Fenced {\n    Fenced::row_text(String::new(), uuid::Uuid::nil(), 1, text)\n}\n".to_string(),
+        ),
+        (
+            "called by a split path",
+            "crates/am-engine/src/run.rs",
+            "fn forged(text: String) -> am_domain::UntrustedData {\n    am_domain::UntrustedData::\n        row_text(String::new(), uuid::Uuid::nil(), 1, text)\n}\n".to_string(),
+        ),
+    ] {
+        row_text_refused(what, file, &source);
+    }
+}
+
+/// The shipped tree names `row_text` only at its sites (am-domain's
+/// `content.rs`, am-engine's `row_inputs.rs` and `review_inputs.rs`).
+#[test]
+fn the_shipped_tree_names_row_text_only_in_the_row_reading_modules() {
+    let sites = [
+        "crates/am-domain/src/content.rs",
+        "crates/am-engine/src/row_inputs.rs",
+        "crates/am-engine/src/review_inputs.rs",
+    ];
+    for (rel, code) in shipped_sources() {
+        if names_token(&code, "row_text") {
+            assert!(sites.contains(&rel.as_str()), "{rel} names row_text");
+        }
+    }
+}
+
+// ------------------------------------- 2.8 refactor sweep, PR-A, review round 1
+//
+// Lows of review round 1 (#131): T3 reads any `Debug` placeholder as a
+// fence exit, not only `{:?}` and `{:#?}` (a width, fill, flag, hex or
+// named argument: `{:1?}`, `{:x?}`, `{:<5?}`, `{u:>1?}`), and `writeln!`
+// like `write!`, in `fn shown_inputs` and in the review_inputs fence
+// helpers alike. Written first.
+
+/// `check-deps` on [`shown_files`] with `review_inputs.rs` replaced by
+/// `source` fails, naming `review_inputs.rs:<line>` of a line holding
+/// `marker` and the exact `token`.
+fn exit_refused(what: &str, source: &str, marker: &str, token: &str) {
+    let file = "crates/am-engine/src/review_inputs.rs";
+    let tmp = tempfile::tempdir().unwrap();
+    for (f, text) in shown_files().iter().filter(|(f, _)| *f != file) {
+        common::write(tmp.path(), f, text);
+    }
+    common::write(tmp.path(), file, source);
+    let out = deps_at(tmp.path());
+    let err = stderr(&out);
+    assert!(!out.status.success(), "{what}: must fail: {err}");
+    let lines = lines_holding(source, &[marker]);
+    assert!(!lines.is_empty(), "{what}: the source holds {marker}");
+    assert!(
+        err.lines().any(|finding| {
+            lines
+                .iter()
+                .any(|n| finding.contains(&format!("{file}:{n}:")))
+                && names_token(finding, token)
+        }),
+        "{what}: a finding names {file} at a line holding {marker} ({lines:?}) and `{token}`: {err}"
+    );
+}
+
+#[test]
+fn every_debug_placeholder_and_writeln_is_a_fence_exit() {
+    let with = |anchor: &str, line: &str| {
+        let base = review_inputs_with_fences();
+        let planted = base.replace(anchor, &format!("{anchor}            {line}\n"));
+        assert_ne!(planted, base, "the plant lands");
+        planted
+    };
+    let homes = [
+        (
+            "fn shown_inputs",
+            "    let mut shown = Shown::of(producer);\n",
+        ),
+        ("fn fenced_as", "            let row = u.row_shown();\n"),
+        ("fn hand_off_fences", "        .map(|part| {\n"),
+    ];
+    // Each sample runs; the misses are listed together.
+    let mut missed = Vec::new();
+    let mut check = |what: String, source: String, marker: &str, token: &str| {
+        let caught = std::panic::catch_unwind(|| exit_refused(&what, &source, marker, token));
+        if caught.is_err() {
+            missed.push(what);
+        }
+    };
+    for (home, anchor) in homes {
+        for form in ["{:1?}", "{:x?}", "{:<5?}", "{u:>1?}", "{:#x?}"] {
+            let line = format!("let shown = std::fmt::format(format_args!(\"{form}\", u));");
+            check(
+                format!("{form} in {home}"),
+                with(anchor, &line),
+                form,
+                "{:?}",
+            );
+        }
+        check(
+            format!("writeln! in {home}"),
+            with(anchor, "let _ = writeln!(sink, \"{}\", 1);"),
+            "writeln!",
+            "writeln!",
+        );
+    }
+    assert!(missed.is_empty(), "not refused: {missed:?}");
+    // The shipped tree still passes (no allow-list is widened).
+    let out = xtask(&["check-deps"]);
+    assert!(
+        out.status.success(),
+        "the real workspace passes: {}",
+        stderr(&out)
+    );
+}

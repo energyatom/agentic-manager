@@ -428,6 +428,10 @@ pub struct ReviewPlan {
     /// the tables granted to its team), from the run's pinned snapshot;
     /// the producer's rows are shown only within it.
     pub reach: crate::review_inputs::Reach,
+    /// 2.8 sweep (DR-304): am-app's words for an AI review's one repair,
+    /// asked in a later message, when its reviewer has no output schema;
+    /// `None` asks the review instruction again.
+    pub repair: Option<Instruction>,
 }
 
 /// Story 3.15 (AD-41): the receiving side of a plan: its workflow's team
