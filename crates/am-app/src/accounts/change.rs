@@ -310,15 +310,19 @@ pub(super) fn change(
     no_owner_child(&scan, "change", NOT_CHANGED)?;
     before_story_18(&scan, id, &old, &new_provider, &endpoint, NOT_CHANGED)?;
 
-    // The sentence.
+    // The sentence. A key-state repair keeps its endpoint and says so.
+    let same_endpoint = old.scheme == endpoint.scheme
+        && old.host == endpoint.host
+        && old.port == endpoint.port.to_string();
+    let target = if same_endpoint { "same" } else { "new" };
     let how = if address && old.key == KeyState::None {
         format!(
-            "The provider stays {new_provider} and the Account stays keyless: its calls to the new endpoint, {}, carry no credential. No key is asked for, and no Keychain entry is read or changed.",
+            "The provider stays {new_provider} and the Account stays keyless: its calls to the {target} endpoint, {}, carry no credential. No key is asked for, and no Keychain entry is read or changed.",
             endpoint.base_url
         )
     } else if address {
         format!(
-            "The provider stays {new_provider}: the key stored under '{id_shown}' in this Mac's Keychain will now be sent to the new endpoint, {}. No key is asked for, and the Keychain entry is not read or changed.",
+            "The provider stays {new_provider}: the key stored under '{id_shown}' in this Mac's Keychain will now be sent to the {target} endpoint, {}. No key is asked for, and the Keychain entry is not read or changed.",
             endpoint.base_url
         )
     } else {

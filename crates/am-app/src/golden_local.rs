@@ -177,12 +177,14 @@ pub async fn golden_local(
     }
     // Story 4.21: the seed file is read and every row checked before
     // anything is made.
-    if let Some(seed) = &seed
-        && let Err(words) = read_seed(seed)
-    {
-        let _ = writeln!(err, "agentic golden-local: {words}");
-        return EXIT_ERRORS;
-    }
+    let seed_table = match seed.as_deref().map(read_seed) {
+        Some(Err(words)) => {
+            let _ = writeln!(err, "agentic golden-local: {words}");
+            return EXIT_ERRORS;
+        }
+        Some(Ok(file)) => Some(file.table),
+        None => None,
+    };
     let mut wanted = vec![(MODEL_VAR, &model)];
     if let Some(other) = reviewer_model.as_ref().filter(|m| **m != model) {
         wanted.push((REVIEWER_VAR, other));
@@ -222,7 +224,8 @@ pub async fn golden_local(
     if let Some(seed) = &seed {
         match seed_test_rows(&places, identity.as_ref(), &root, template, seed) {
             Ok(n) => {
-                let table = read_seed(seed).map(|s| s.table).unwrap_or_default();
+                // The table read when the file was checked (no second read).
+                let table = seed_table.clone().unwrap_or_default();
                 let _ = writeln!(
                     out,
                     "agentic golden-local: seeded {n} test rows into table {table} of the scratch copy"
@@ -308,7 +311,7 @@ pub async fn golden_local(
     {
         let _ = writeln!(
             out,
-            "agentic golden-local: the run is waiting for your Review item {item}; answer it with `agentic gate --project {}`.",
+            "agentic golden-local: the run is waiting for your Review item {item}, which was skipped until the answer loop ended; answer it with `agentic gate --project {}`.",
             root.display()
         );
         return EXIT_OK;

@@ -919,9 +919,15 @@ impl Run<'_> {
                 .inbox_items(self.run_id)?
                 .into_iter()
                 .rfind(|i| i.kind == InboxKind::Failure && i.step_run_id == producer.id);
-            progress.reason = Some(format!(
-                "the review of step `{step}` was not shown the inputs of the attempt it reviews, so the gate failed"
-            ));
+            // DR-307: the store drops the escalation for either of two causes
+            // (the review was shown another attempt's inputs, or not the
+            // held version); its Failure item's own words name the one.
+            progress.reason = Some(match &failure {
+                Some(f) => f.body.clone(),
+                None => format!(
+                    "the review of step `{step}` was dropped by the store, so the gate failed"
+                ),
+            });
             progress.finishing = Some("failed");
             progress.item = failure.map(|f| f.id);
             return Ok(StepEnd::Failed);
