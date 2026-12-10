@@ -1172,7 +1172,7 @@ impl Transport for ReqwestTransport {
             let mut resp = builder
                 .send()
                 .await
-                .map_err(|e| EgressError::Network(e.without_url().to_string()))?;
+                .map_err(|e| EgressError::Network(network_words(e)))?;
             let status = resp.status().as_u16();
             let headers = resp
                 .headers()
@@ -1202,9 +1202,7 @@ impl Transport for ReqwestTransport {
                         }
                         Ok(None) => return,
                         Err(e) => {
-                            let _ = tx
-                                .send(Err(EgressError::Network(e.without_url().to_string())))
-                                .await;
+                            let _ = tx.send(Err(EgressError::Network(network_words(e)))).await;
                             return;
                         }
                     }
@@ -1247,6 +1245,21 @@ pub async fn read_all(body: &dyn BodyChunks) -> Result<Vec<u8>, EgressError> {
         out.extend_from_slice(&chunk?);
     }
     Ok(out)
+}
+
+/// A transport failure's words: reqwest's own and then each cause in its
+/// chain (the stored URL is dropped; a refused connection names itself).
+fn network_words(e: reqwest::Error) -> String {
+    use std::error::Error;
+    let e = e.without_url();
+    let mut words = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        words.push_str(": ");
+        words.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    words
 }
 
 #[cfg(test)]
@@ -1470,6 +1483,34 @@ mod tests {
         assert_eq!(
             check_address("x", 443, &["8.8.8.8".parse().unwrap()]),
             Ok("8.8.8.8:443".parse().unwrap())
+        );
+    }
+
+    /// DR-222: a refused connection's words carry the cause, not only
+    /// reqwest's top-level "error sending request" (a closed loopback port,
+    /// nothing leaves this Mac).
+    #[tokio::test]
+    async fn a_refused_connection_says_connection_refused() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        // am-net is where a client may be built; this one only reaches loopback.
+        #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+        let client = reqwest::Client::new();
+        let err = client
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .unwrap_err();
+        let words = network_words(err);
+        assert!(
+            words.to_lowercase().contains("connection refused"),
+            "{words}"
+        );
+        assert!(
+            !words.contains("127.0.0.1"),
+            "no address in the words: {words}"
         );
     }
 }

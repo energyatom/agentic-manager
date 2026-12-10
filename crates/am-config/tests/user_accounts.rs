@@ -231,6 +231,11 @@ fn the_secret_ref_fix_never_tells_a_keyed_account_to_drop_the_line() {
     let f = at_line(&found, USER_ACCOUNTS_FILE, 5, "secret_ref");
     assert_eq!(f.severity, Severity::Error);
     assert!(f.fix.contains("secret_ref: cloud"), "{f:?}");
+    // DR-196: a keyless Account's way back is `change`, not that line.
+    assert!(
+        f.fix.contains("keyless") && f.fix.contains("agentic accounts change cloud"),
+        "{f:?}"
+    );
     assert!(
         !f.fix.to_lowercase().contains("remove"),
         "the fix never says to remove the line: {f:?}"

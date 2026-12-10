@@ -693,6 +693,11 @@ async fn an_escalated_review_waits_for_the_owner_and_says_how_to_answer_it() {
         )),
         "{said}"
     );
+    // DR-307: it says the owner skipped the item until the loop ended.
+    assert!(
+        said.contains("skipped") && said.contains("answer loop"),
+        "{said}"
+    );
     assert!(
         said.contains(&format!("agentic gate --project {}", root.display())),
         "{said}"

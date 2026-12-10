@@ -1715,6 +1715,7 @@ async fn a_keyless_address_change_stays_keyless_and_makes_no_keychain_call() {
     for part in ["8080", "9090", "no credential"] {
         assert!(ran.shown.contains(part), "{part}: {}", ran.shown);
     }
+    assert!(ran.shown.contains("new endpoint"), "{}", ran.shown);
     assert!(!ran.shown.contains("will now be sent"), "{}", ran.shown);
     assert!(
         !ran.all().contains("the key the Keychain holds"),
@@ -2260,6 +2261,9 @@ async fn change_repairs_both_key_state_mismatches_as_the_words_say() {
     assert_eq!(ran.code, 0, "{}", ran.all());
     assert!(kit.calls().is_empty(), "{:?}", kit.calls());
     assert_eq!(kit.term.echo_reads(), vec![true, true], "no key prompt");
+    // DR-196: a repair keeps its endpoint and the sentence says so.
+    assert!(!ran.shown.contains("new endpoint"), "{}", ran.shown);
+    assert!(ran.shown.contains("same endpoint"), "{}", ran.shown);
     assert_eq!(env.entry("llama").secret_ref, None, "{:?}", env.user_text());
     let changed = records_of(&env.audit(), "account_changed", "llama");
     assert_eq!(changed.len(), 1);
@@ -2275,6 +2279,8 @@ async fn change_repairs_both_key_state_mismatches_as_the_words_say() {
     let kit = Kit::typing(&keychain, &["router", YES]);
     let ran = kit.run(&env, &["change", "router"]).await;
     assert_eq!(ran.code, 0, "{}", ran.all());
+    assert!(!ran.shown.contains("new endpoint"), "{}", ran.shown);
+    assert!(ran.shown.contains("same endpoint"), "{}", ran.shown);
     assert!(kit.calls().is_empty(), "{:?}", kit.calls());
     assert_eq!(env.entry("router").secret_ref.as_deref(), Some("router"));
     let changed = records_of(&env.audit(), "account_changed", "router");
