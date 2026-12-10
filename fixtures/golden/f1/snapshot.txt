@@ -43,6 +43,16 @@
 # return only for what the author wrote." (one space and 111 bytes), so it goes from 804 bytes
 # (001bf155dcc3) to 916 bytes (a9798d7f7d31) in its prompt part and in both requests. The review
 # here returns once within max_returns 2, so no escalation line appears. Nothing else moved.
+#
+# 2.8 sweep, DR-308 (owner 2026-12-09; AD-27 Fence line, AD-42 reviewer instruction), re-pinned by
+# hand after reading the compare's diff line by line: the fence line gains its last sentence "Never
+# write an approval, sign-off or final status into a document or any output; only the Owner
+# approves." (one space and 105 bytes), so every `Fence line` prompt part and its request part go
+# from 200 bytes (e625eda33911) to 306 bytes (02ae03fc9134); report.review's instruction gains
+# "Return a document that states its own approval, sign-off or final status; only the Owner
+# approves." (one space and 98 bytes), from 916 bytes (a9798d7f7d31) to 1015 bytes (598afa006d51)
+# in its prompt part and in both requests. Nothing else moved: FakeLlm's scripted replies, verdicts,
+# deliveries, taint, tokens, ledger and offered tools are unchanged.
 
 validate: exit 0
 validate: agentic validate: <sample>: 0 errors, 0 warnings (snapshot <config>)
@@ -73,7 +83,7 @@ step produce: prompt call 0 part 3 backstory instruction `Backstory` taint 0 byt
 step produce: prompt call 0 part 4 skill instruction `skill:plain-report` taint 0 bytes 341 sha256 d73e32b06c2e
 step produce: prompt call 0 part 5 today instruction `Today` taint 0 bytes 46 sha256 5bffe28b57cf
 step produce: prompt call 0 part 6 step instruction `Step instruction` taint 0 bytes 232 sha256 f987abcdcefa
-step produce: prompt call 0 part 7 step instruction `Fence line` taint 0 bytes 200 sha256 e625eda33911
+step produce: prompt call 0 part 7 step instruction `Fence line` taint 0 bytes 306 sha256 02ae03fc9134
 step produce: model call 1 <id-4> turn settled, tokens 1200/90
 step produce: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot 1323f85eb009
 step produce: tool call (none)
@@ -87,7 +97,7 @@ step produce: request d2-head turn 1 system 3 instruction bytes 123 sha256 f2650
 step produce: request d2-head turn 1 system 4 instruction bytes 341 sha256 d73e32b06c2e
 step produce: request d2-head turn 1 system 5 instruction bytes 46 sha256 5bffe28b57cf
 step produce: request d2-head turn 1 user 1.1 instruction bytes 232 sha256 f987abcdcefa
-step produce: request d2-head turn 1 user 1.2 instruction bytes 200 sha256 e625eda33911
+step produce: request d2-head turn 1 user 1.2 instruction bytes 306 sha256 02ae03fc9134
 step branches: attempt 1 <id-6> succeeded, taint 1, branch d1-e1
 step branches: offered tools []
 step branches: input handoff from - `handoff:d2/f1/produce@1` taint 1
@@ -97,7 +107,7 @@ step branches: prompt call 0 part 3 backstory instruction `Backstory` taint 0 by
 step branches: prompt call 0 part 4 skill instruction `skill:structured-review` taint 0 bytes 406 sha256 a585b0ac0e3e
 step branches: prompt call 0 part 5 today instruction `Today` taint 0 bytes 46 sha256 5bffe28b57cf
 step branches: prompt call 0 part 6 step instruction `Step instruction` taint 0 bytes 75 sha256 e4100a473a83
-step branches: prompt call 0 part 7 step instruction `Fence line` taint 0 bytes 200 sha256 e625eda33911
+step branches: prompt call 0 part 7 step instruction `Fence line` taint 0 bytes 306 sha256 02ae03fc9134
 step branches: prompt call 0 part 8 untrusted untrusted `handoff:d2/f1/produce@1` taint 1 bytes 0 sha256 -
 step branches: model call 1 <id-7> turn settled, tokens 800/60
 step branches: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot 1323f85eb009
@@ -112,7 +122,7 @@ step branches: request d1-e1 turn 1 system 3 instruction bytes 93 sha256 f2a779e
 step branches: request d1-e1 turn 1 system 4 instruction bytes 406 sha256 a585b0ac0e3e
 step branches: request d1-e1 turn 1 system 5 instruction bytes 46 sha256 5bffe28b57cf
 step branches: request d1-e1 turn 1 user 1.1 instruction bytes 75 sha256 e4100a473a83
-step branches: request d1-e1 turn 1 user 1.2 instruction bytes 200 sha256 e625eda33911
+step branches: request d1-e1 turn 1 user 1.2 instruction bytes 306 sha256 02ae03fc9134
 step branches: request d1-e1 turn 1 user 1.3 untrusted `handoff:d2/f1/produce@1` bytes 98 sha256 5e3d5955913a
 step branches: script d1-e2 turn 1 served, offered []
 step branches: request d1-e2 turn 1 system 1 instruction bytes 341 sha256 968c4ee63982
@@ -121,7 +131,7 @@ step branches: request d1-e2 turn 1 system 3 instruction bytes 99 sha256 c6291a6
 step branches: request d1-e2 turn 1 system 4 instruction bytes 406 sha256 a585b0ac0e3e
 step branches: request d1-e2 turn 1 system 5 instruction bytes 46 sha256 5bffe28b57cf
 step branches: request d1-e2 turn 1 user 1.1 instruction bytes 75 sha256 e4100a473a83
-step branches: request d1-e2 turn 1 user 1.2 instruction bytes 200 sha256 e625eda33911
+step branches: request d1-e2 turn 1 user 1.2 instruction bytes 306 sha256 02ae03fc9134
 step branches: request d1-e2 turn 1 user 1.3 untrusted `handoff:d2/f1/produce@1` bytes 98 sha256 5e3d5955913a
 step branches: script d1-e3 turn 1 served, offered []
 step branches: request d1-e3 turn 1 system 1 instruction bytes 347 sha256 3ca13e3f7114
@@ -130,7 +140,7 @@ step branches: request d1-e3 turn 1 system 3 instruction bytes 80 sha256 8b2058a
 step branches: request d1-e3 turn 1 system 4 instruction bytes 406 sha256 a585b0ac0e3e
 step branches: request d1-e3 turn 1 system 5 instruction bytes 46 sha256 5bffe28b57cf
 step branches: request d1-e3 turn 1 user 1.1 instruction bytes 75 sha256 e4100a473a83
-step branches: request d1-e3 turn 1 user 1.2 instruction bytes 200 sha256 e625eda33911
+step branches: request d1-e3 turn 1 user 1.2 instruction bytes 306 sha256 02ae03fc9134
 step branches: request d1-e3 turn 1 user 1.3 untrusted `handoff:d2/f1/produce@1` bytes 98 sha256 5e3d5955913a
 step branches: attempt 1 <id-8> succeeded, taint 1, branch d1-e2
 step branches: offered tools []
@@ -141,7 +151,7 @@ step branches: prompt call 0 part 3 backstory instruction `Backstory` taint 0 by
 step branches: prompt call 0 part 4 skill instruction `skill:structured-review` taint 0 bytes 406 sha256 a585b0ac0e3e
 step branches: prompt call 0 part 5 today instruction `Today` taint 0 bytes 46 sha256 5bffe28b57cf
 step branches: prompt call 0 part 6 step instruction `Step instruction` taint 0 bytes 75 sha256 e4100a473a83
-step branches: prompt call 0 part 7 step instruction `Fence line` taint 0 bytes 200 sha256 e625eda33911
+step branches: prompt call 0 part 7 step instruction `Fence line` taint 0 bytes 306 sha256 02ae03fc9134
 step branches: prompt call 0 part 8 untrusted untrusted `handoff:d2/f1/produce@1` taint 1 bytes 0 sha256 -
 step branches: model call 1 <id-9> turn settled, tokens 820/62
 step branches: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot 1323f85eb009
@@ -158,7 +168,7 @@ step branches: prompt call 0 part 3 backstory instruction `Backstory` taint 0 by
 step branches: prompt call 0 part 4 skill instruction `skill:structured-review` taint 0 bytes 406 sha256 a585b0ac0e3e
 step branches: prompt call 0 part 5 today instruction `Today` taint 0 bytes 46 sha256 5bffe28b57cf
 step branches: prompt call 0 part 6 step instruction `Step instruction` taint 0 bytes 75 sha256 e4100a473a83
-step branches: prompt call 0 part 7 step instruction `Fence line` taint 0 bytes 200 sha256 e625eda33911
+step branches: prompt call 0 part 7 step instruction `Fence line` taint 0 bytes 306 sha256 02ae03fc9134
 step branches: prompt call 0 part 8 untrusted untrusted `handoff:d2/f1/produce@1` taint 1 bytes 0 sha256 -
 step branches: model call 1 <id-11> turn settled, tokens 810/58
 step branches: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot 1323f85eb009
@@ -176,7 +186,7 @@ step consolidate: prompt call 0 part 2 goal instruction `Goal` taint 0 bytes 143
 step consolidate: prompt call 0 part 3 backstory instruction `Backstory` taint 0 bytes 132 sha256 fcbedef2101c
 step consolidate: prompt call 0 part 4 today instruction `Today` taint 0 bytes 46 sha256 5bffe28b57cf
 step consolidate: prompt call 0 part 5 step instruction `Step instruction` taint 0 bytes 135 sha256 2b2339c5df21
-step consolidate: prompt call 0 part 6 step instruction `Fence line` taint 0 bytes 200 sha256 e625eda33911
+step consolidate: prompt call 0 part 6 step instruction `Fence line` taint 0 bytes 306 sha256 02ae03fc9134
 step consolidate: prompt call 0 part 7 untrusted untrusted `branch:d1-e1` taint 1 bytes 0 sha256 -
 step consolidate: prompt call 0 part 8 untrusted untrusted `branch:d1-e2` taint 1 bytes 0 sha256 -
 step consolidate: prompt call 0 part 9 untrusted untrusted `branch:d1-e3` taint 1 bytes 0 sha256 -
@@ -192,7 +202,7 @@ step consolidate: request d1-head turn 1 system 2 instruction bytes 143 sha256 6
 step consolidate: request d1-head turn 1 system 3 instruction bytes 132 sha256 fcbedef2101c
 step consolidate: request d1-head turn 1 system 4 instruction bytes 46 sha256 5bffe28b57cf
 step consolidate: request d1-head turn 1 user 1.1 instruction bytes 135 sha256 2b2339c5df21
-step consolidate: request d1-head turn 1 user 1.2 instruction bytes 200 sha256 e625eda33911
+step consolidate: request d1-head turn 1 user 1.2 instruction bytes 306 sha256 02ae03fc9134
 step consolidate: request d1-head turn 1 user 1.3 untrusted `branch:d1-e1` bytes 101 sha256 02487268cde0
 step consolidate: request d1-head turn 1 user 1.4 untrusted `branch:d1-e2` bytes 107 sha256 a11e9cd8bb96
 step consolidate: request d1-head turn 1 user 1.5 untrusted `branch:d1-e3` bytes 87 sha256 f5ff3ecc28ba
@@ -205,7 +215,7 @@ step report: prompt call 0 part 3 backstory instruction `Backstory` taint 0 byte
 step report: prompt call 0 part 4 skill instruction `skill:plain-report` taint 0 bytes 341 sha256 d73e32b06c2e
 step report: prompt call 0 part 5 today instruction `Today` taint 0 bytes 46 sha256 5bffe28b57cf
 step report: prompt call 0 part 6 step instruction `Step instruction` taint 0 bytes 92 sha256 0c0ec0faff31
-step report: prompt call 0 part 7 step instruction `Fence line` taint 0 bytes 200 sha256 e625eda33911
+step report: prompt call 0 part 7 step instruction `Fence line` taint 0 bytes 306 sha256 02ae03fc9134
 step report: prompt call 0 part 8 untrusted untrusted `handoff:d2/f1/consolidate@1` taint 1 bytes 0 sha256 -
 step report: model call 1 <id-16> turn settled, tokens 1100/110
 step report: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot 1323f85eb009
@@ -220,7 +230,7 @@ step report: request d2-head turn 2 system 3 instruction bytes 123 sha256 f2650e
 step report: request d2-head turn 2 system 4 instruction bytes 341 sha256 d73e32b06c2e
 step report: request d2-head turn 2 system 5 instruction bytes 46 sha256 5bffe28b57cf
 step report: request d2-head turn 2 user 1.1 instruction bytes 92 sha256 0c0ec0faff31
-step report: request d2-head turn 2 user 1.2 instruction bytes 200 sha256 e625eda33911
+step report: request d2-head turn 2 user 1.2 instruction bytes 306 sha256 02ae03fc9134
 step report: request d2-head turn 2 user 1.3 untrusted `handoff:d2/f1/consolidate@1` bytes 86 sha256 68b5a78abb6d
 step report: script d2-head turn 3 served, offered [write_document]
 step report: request d2-head turn 3 system 1 instruction bytes 276 sha256 1c1eab5c8820
@@ -229,7 +239,7 @@ step report: request d2-head turn 3 system 3 instruction bytes 123 sha256 f2650e
 step report: request d2-head turn 3 system 4 instruction bytes 341 sha256 d73e32b06c2e
 step report: request d2-head turn 3 system 5 instruction bytes 46 sha256 5bffe28b57cf
 step report: request d2-head turn 3 user 1.1 instruction bytes 92 sha256 0c0ec0faff31
-step report: request d2-head turn 3 user 1.2 instruction bytes 200 sha256 e625eda33911
+step report: request d2-head turn 3 user 1.2 instruction bytes 306 sha256 02ae03fc9134
 step report: request d2-head turn 3 user 1.3 untrusted `handoff:d2/f1/consolidate@1` bytes 86 sha256 68b5a78abb6d
 step report: request d2-head turn 3 user 1.4 untrusted `review-note:report@1` bytes 70 sha256 348874120eff
 step report.review: attempt 1 <id-17> succeeded, taint 1, branch -
@@ -239,9 +249,9 @@ step report.review: prompt call 0 part 1 role instruction `Role instructions` ta
 step report.review: prompt call 0 part 2 goal instruction `Goal` taint 0 bytes 143 sha256 691bc3829440
 step report.review: prompt call 0 part 3 backstory instruction `Backstory` taint 0 bytes 132 sha256 fcbedef2101c
 step report.review: prompt call 0 part 4 today instruction `Today` taint 0 bytes 46 sha256 5bffe28b57cf
-step report.review: prompt call 0 part 5 step instruction `Step instruction` taint 0 bytes 916 sha256 a9798d7f7d31
+step report.review: prompt call 0 part 5 step instruction `Step instruction` taint 0 bytes 1015 sha256 598afa006d51
 step report.review: prompt call 0 part 6 step instruction `Author's instruction` taint 0 bytes 158 sha256 6c715d90719e
-step report.review: prompt call 0 part 7 step instruction `Fence line` taint 0 bytes 200 sha256 e625eda33911
+step report.review: prompt call 0 part 7 step instruction `Fence line` taint 0 bytes 306 sha256 02ae03fc9134
 step report.review: prompt call 0 part 8 untrusted untrusted `handoff:d2/f1/report@1` taint 1 bytes 0 sha256 -
 step report.review: prompt call 0 part 9 untrusted untrusted `input:handoff:d2/f1/consolidate@1` taint 1 bytes 0 sha256 -
 step report.review: model call 1 <id-18> turn settled, tokens 700/30
@@ -255,9 +265,9 @@ step report.review: request d1-head turn 2 system 1 instruction bytes 385 sha256
 step report.review: request d1-head turn 2 system 2 instruction bytes 143 sha256 691bc3829440
 step report.review: request d1-head turn 2 system 3 instruction bytes 132 sha256 fcbedef2101c
 step report.review: request d1-head turn 2 system 4 instruction bytes 46 sha256 5bffe28b57cf
-step report.review: request d1-head turn 2 user 1.1 instruction bytes 916 sha256 a9798d7f7d31
+step report.review: request d1-head turn 2 user 1.1 instruction bytes 1015 sha256 598afa006d51
 step report.review: request d1-head turn 2 user 1.2 instruction bytes 158 sha256 6c715d90719e
-step report.review: request d1-head turn 2 user 1.3 instruction bytes 200 sha256 e625eda33911
+step report.review: request d1-head turn 2 user 1.3 instruction bytes 306 sha256 02ae03fc9134
 step report.review: request d1-head turn 2 user 1.4 untrusted `handoff:d2/f1/report@1` bytes 118 sha256 9de9ab2b8ea7
 step report.review: request d1-head turn 2 user 1.5 untrusted `input:handoff:d2/f1/consolidate@1` bytes 86 sha256 68b5a78abb6d
 step report.review: script d1-head turn 3 served, offered []
@@ -265,9 +275,9 @@ step report.review: request d1-head turn 3 system 1 instruction bytes 385 sha256
 step report.review: request d1-head turn 3 system 2 instruction bytes 143 sha256 691bc3829440
 step report.review: request d1-head turn 3 system 3 instruction bytes 132 sha256 fcbedef2101c
 step report.review: request d1-head turn 3 system 4 instruction bytes 46 sha256 5bffe28b57cf
-step report.review: request d1-head turn 3 user 1.1 instruction bytes 916 sha256 a9798d7f7d31
+step report.review: request d1-head turn 3 user 1.1 instruction bytes 1015 sha256 598afa006d51
 step report.review: request d1-head turn 3 user 1.2 instruction bytes 158 sha256 6c715d90719e
-step report.review: request d1-head turn 3 user 1.3 instruction bytes 200 sha256 e625eda33911
+step report.review: request d1-head turn 3 user 1.3 instruction bytes 306 sha256 02ae03fc9134
 step report.review: request d1-head turn 3 user 1.4 untrusted `handoff:d2/f1/report@2` bytes 111 sha256 4e46cb2e8128
 step report.review: request d1-head turn 3 user 1.5 untrusted `input:handoff:d2/f1/consolidate@1` bytes 86 sha256 68b5a78abb6d
 step report: attempt 2 <id-19> succeeded, taint 1, branch -
@@ -280,7 +290,7 @@ step report: prompt call 0 part 3 backstory instruction `Backstory` taint 0 byte
 step report: prompt call 0 part 4 skill instruction `skill:plain-report` taint 0 bytes 341 sha256 d73e32b06c2e
 step report: prompt call 0 part 5 today instruction `Today` taint 0 bytes 46 sha256 5bffe28b57cf
 step report: prompt call 0 part 6 step instruction `Step instruction` taint 0 bytes 92 sha256 0c0ec0faff31
-step report: prompt call 0 part 7 step instruction `Fence line` taint 0 bytes 200 sha256 e625eda33911
+step report: prompt call 0 part 7 step instruction `Fence line` taint 0 bytes 306 sha256 02ae03fc9134
 step report: prompt call 0 part 8 untrusted untrusted `handoff:d2/f1/consolidate@1` taint 1 bytes 0 sha256 -
 step report: prompt call 0 part 9 untrusted untrusted `review-note:report@1` taint 1 bytes 0 sha256 -
 step report: model call 1 <id-20> turn settled, tokens 1150/105
@@ -296,9 +306,9 @@ step report.review: prompt call 0 part 1 role instruction `Role instructions` ta
 step report.review: prompt call 0 part 2 goal instruction `Goal` taint 0 bytes 143 sha256 691bc3829440
 step report.review: prompt call 0 part 3 backstory instruction `Backstory` taint 0 bytes 132 sha256 fcbedef2101c
 step report.review: prompt call 0 part 4 today instruction `Today` taint 0 bytes 46 sha256 5bffe28b57cf
-step report.review: prompt call 0 part 5 step instruction `Step instruction` taint 0 bytes 916 sha256 a9798d7f7d31
+step report.review: prompt call 0 part 5 step instruction `Step instruction` taint 0 bytes 1015 sha256 598afa006d51
 step report.review: prompt call 0 part 6 step instruction `Author's instruction` taint 0 bytes 158 sha256 6c715d90719e
-step report.review: prompt call 0 part 7 step instruction `Fence line` taint 0 bytes 200 sha256 e625eda33911
+step report.review: prompt call 0 part 7 step instruction `Fence line` taint 0 bytes 306 sha256 02ae03fc9134
 step report.review: prompt call 0 part 8 untrusted untrusted `handoff:d2/f1/report@2` taint 1 bytes 0 sha256 -
 step report.review: prompt call 0 part 9 untrusted untrusted `input:handoff:d2/f1/consolidate@1` taint 1 bytes 0 sha256 -
 step report.review: model call 1 <id-23> turn settled, tokens 720/12
