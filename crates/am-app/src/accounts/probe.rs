@@ -520,6 +520,7 @@ pub(super) fn chips(
     }
     let mut seen = std::collections::BTreeSet::new();
     pairs.retain(|c| seen.insert((c.account.clone(), c.model.clone())));
+    let zone = display_zone();
     for pair in &pairs {
         let model_facts = crate::routing::provider_of(&pair.account, &loaded)
             .and_then(|p| am_config::merged_capability(p, &pair.model, snapshot.capabilities()))
@@ -531,7 +532,7 @@ pub(super) fn chips(
             .find(|p| p.account_id == pair.account && p.model == pair.model)
             .map(|p| ProbeFact {
                 passed: p.passed,
-                date: local_date(&p.probed_at),
+                date: local_date(&p.probed_at, &zone),
                 destination: p.destination.clone(),
             });
         let cost = am_domain::routing::cost_of(pair, &facts);
@@ -556,7 +557,7 @@ pub(super) fn chips(
                 Some(FileProbeFact {
                     chip: FileChip::parse(&p.chip)?,
                     passed: p.passed,
-                    date: local_date(&p.probed_at),
+                    date: local_date(&p.probed_at, &zone),
                     destination: p.destination.clone(),
                 })
             })
@@ -568,14 +569,20 @@ pub(super) fn chips(
     Ok(())
 }
 
-/// A stored UTC time's date in this Mac's time zone (the system zone, as
-/// the owner reads the day); the stored text's date if it does not parse.
-fn local_date(at: &str) -> String {
+/// The zone dates are shown in: this Mac's system zone, as the owner reads
+/// the day (a test may fix it).
+fn display_zone() -> jiff::tz::TimeZone {
+    #[cfg(feature = "test-support")]
+    if let Some(zone) = crate::runtime::testing::display_zone_override() {
+        return zone;
+    }
+    jiff::tz::TimeZone::system()
+}
+
+/// A stored UTC time's date in `zone`; the stored text's date if it does
+/// not parse.
+fn local_date(at: &str, zone: &jiff::tz::TimeZone) -> String {
     at.parse::<jiff::Timestamp>()
-        .map(|t| {
-            t.to_zoned_datetime(jiff::tz::TimeZone::system())
-                .date()
-                .to_string()
-        })
+        .map(|t| t.to_zoned_datetime(zone.clone()).date().to_string())
         .unwrap_or_else(|_| at.chars().take(10).collect())
 }
