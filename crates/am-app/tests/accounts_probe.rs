@@ -69,6 +69,10 @@ const ROUTER_CANARY: &str = "canary-probe-router-2b6f-PRBR";
 fn writer_clock() {
     let at: jiff::Timestamp = format!("{DATE}T10:00:00Z").parse().unwrap();
     am_store::testing::set_writer_clock(Some(Box::new(move || at)));
+    // The shown date is the day in the system zone; fix it to UTC so the
+    // asserted date does not move with the machine's zone (this binary's
+    // tests all read dates in UTC, so it is never cleared).
+    am_app::runtime::testing::display_zone(Some("UTC"));
 }
 
 /// A copy of `thinking-local` under the HOME's folder, with the seat

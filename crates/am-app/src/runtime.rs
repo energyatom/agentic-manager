@@ -1356,6 +1356,23 @@ pub mod testing {
 
     static FAIL: Mutex<Option<FailPoint>> = Mutex::new(None);
 
+    /// The time zone `accounts chips` shows dates in, when a test fixes it
+    /// (a name such as `UTC`); `None` is this Mac's system zone.
+    static DISPLAY_ZONE: Mutex<Option<String>> = Mutex::new(None);
+
+    /// Fixes the zone `accounts chips` reads dates in, so a test's date
+    /// does not depend on the machine's zone; `None` clears it.
+    pub fn display_zone(name: Option<&str>) {
+        if let Ok(mut z) = DISPLAY_ZONE.lock() {
+            *z = name.map(str::to_string);
+        }
+    }
+
+    pub(crate) fn display_zone_override() -> Option<jiff::tz::TimeZone> {
+        let name = DISPLAY_ZONE.lock().ok()?.clone()?;
+        jiff::tz::TimeZone::get(&name).ok()
+    }
+
     pub fn fail_at(point: Option<FailPoint>) {
         if let Ok(mut f) = FAIL.lock() {
             *f = point;

@@ -738,7 +738,10 @@ pub(crate) fn accounts(rep: &mut Report, root: &Node) -> Vec<Account> {
                     "secret_ref names another Keychain entry than the Account's own id '{}'; a key is only ever read from the entry named by the Account's id",
                     id.value
                 ),
-                format!("write `secret_ref: {}`", id.value),
+                format!(
+                    "for an Account with a key, write `secret_ref: {0}`; for a keyless Account, run `agentic accounts change {0}`, which confirms it keyless again",
+                    id.value
+                ),
             );
         }
         if let Some(id) = &id {
