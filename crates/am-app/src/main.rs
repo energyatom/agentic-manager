@@ -33,8 +33,10 @@
 //! - `agentic spike c3 --db PATH [--cron EXPR] [--tz ZONE]` (sleep/wake demo)
 //! - `agentic spike c7` (Keychain store, read, refused overwrite and delete
 //!   of a fresh canary, inside am-secrets: `am_secrets::self_test`)
-//! - `agentic spike local-context` (LM Studio's loaded context length;
-//!   `agentic accounts list` shows it parsed since story 2.4)
+//!
+//! `agentic spike local-context`, which printed LM Studio's model list
+//! unparsed, was retired in the 2.8 refactor sweep (DR-219): `agentic
+//! accounts list` shows the loaded context length parsed since story 2.4.
 //!
 //! The spike's `c1` and `c4`, which read the Keychain entry
 //! `spike-anthropic` and called a provider with no configured Account, left
@@ -48,7 +50,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use am_app::spike;
-use am_domain::{Caller, HttpRequest};
 
 struct Args(Vec<String>);
 
@@ -163,16 +164,15 @@ async fn main() {
         Some("spike") => match argv.get(1).map(String::as_str) {
             Some("c3") => c3(&args).await,
             Some("c7") => c7(),
-            Some("local-context") => local_context().await,
             _ => {
-                warn("usage: agentic spike c3|c7|local-context");
+                warn("usage: agentic spike c3|c7");
                 std::process::exit(2);
             }
         },
         Some("--version") => say(&format!("agentic {}", env!("CARGO_PKG_VERSION"))),
         _ => {
             warn(
-                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic resume | agentic status | agentic lineage <id> | agentic gate [<item id>] | agentic smoke-local | agentic golden-local <template> <workflow> | agentic stop | agentic spike c3|c7|local-context",
+                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic resume | agentic status | agentic lineage <id> | agentic gate [<item id>] | agentic smoke-local | agentic golden-local <template> <workflow> | agentic stop | agentic spike c3|c7",
             );
             std::process::exit(2);
         }
@@ -777,17 +777,6 @@ async fn c3(args: &Args) {
     }
 }
 
-/// Blocks are printed: the spike's commands have no project store.
-struct PrintAudit;
-impl am_domain::AuditSink for PrintAudit {
-    fn record(&self, e: am_domain::AuditEvent) {
-        warn(&format!(
-            "audit {} {} {} {:?}",
-            e.action, e.target, e.outcome, e.args
-        ));
-    }
-}
-
 /// The spike's criterion 7 through `am_secrets::self_test` (story 2.5,
 /// row 25): the round trip runs inside am-secrets, so this binary opens no
 /// Keychain value.
@@ -799,35 +788,4 @@ fn c7() {
         )),
         Err(e) => fail(&format!("C7: FAIL: {e}")),
     }
-}
-
-async fn local_context() {
-    use am_domain::EgressClient;
-    let lmstudio = am_domain::net::reserved_local_account(am_domain::net::LOCAL_LMSTUDIO)
-        .map(|e| e.to_string())
-        .unwrap_or_default();
-    // The reserved local Account `local-lmstudio` only (AD-12, AD-31),
-    // never on one of the app's own ports (story 2.4).
-    let places = am_app::runtime::Places::from_env().unwrap_or_else(|e| fail(&e.to_string()));
-    let egress = am_net::NetEgress::new(
-        Arc::new(am_app::egress::LocalAccountsOnly::for_this_mac(&places)),
-        am_app::keychain(),
-        Arc::new(PrintAudit),
-    );
-    let resp = egress
-        .send(HttpRequest {
-            caller: Some(Caller::Account {
-                account: am_domain::net::LOCAL_LMSTUDIO.into(),
-                seat: None,
-            }),
-            ..HttpRequest::get(format!("{lmstudio}/api/v1/models"))
-        })
-        .await
-        .unwrap_or_else(|e| fail(&format!("LM Studio not reachable: {e}")));
-    let body = am_net::read_all(resp.body.as_ref())
-        .await
-        .unwrap_or_else(|e| fail(&e.to_string()));
-    // Story 2.4, review round 2 (V9): whatever answers on the port is
-    // untrusted, so every hidden character is escaped before the terminal.
-    say(&am_domain::text::escape_hidden(&String::from_utf8_lossy(&body)).0);
 }

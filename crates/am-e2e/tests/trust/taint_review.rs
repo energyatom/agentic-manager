@@ -111,6 +111,7 @@ fn reviewed(mut base: RunPlan, from: &str, checker: Arc<dyn LlmProvider>, max: u
             team: OTHER_TEAM.into(),
             tables: [OTHER_TABLE.to_string()].into_iter().collect(),
         },
+        repair: None,
     }];
     base
 }

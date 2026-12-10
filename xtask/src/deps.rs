@@ -132,6 +132,19 @@
 //! inside a listed `(file, fn)` site ([`STRUCTURED_SITES`]); the reply
 //! sites among them call `structured::read(` in their body; and no file
 //! renames `serde_json` or glob-imports it.
+//!
+//! The 2.8 refactor sweep, PR-A (owner approved the scope 2026-12-09):
+//!
+//! - DR-292: T3 covers all of am-engine's `review_inputs` module
+//!   ([`SHOWN_SITE`]), so its helpers `fn fenced_as` and `fn
+//!   hand_off_fences` too: there a fence exit ([`FENCE_EXITS`], `write!` or
+//!   a `Debug` placeholder) stands only as the one `.into_content()` method
+//!   call inside `fn fenced_as` ([`FENCE_HELPER`]), whose text is fenced
+//!   again at once; `#[cfg(test)]` items are exempt.
+//! - DR-309: `UntrustedData::row_text` ([`ROW_TEXT`]), which keeps a row's
+//!   engine id and version outside its fence, is named in shipped code only
+//!   in am-domain and in am-engine's two row-reading modules
+//!   ([`ROW_TEXT_SITES`]); `#[cfg(test)]` items are exempt.
 
 use crate::Failure;
 use crate::forbid::{string_literals, strip_comments_and_strings, unterminated_finding};
@@ -324,6 +337,17 @@ const SHOWN_CALLERS: [&str; 2] = [
 /// 4.22, named only there and in [`SHOWN_SITE`].
 const HAND_OFF_INPUT: &str = "hand_off_input";
 const FENCE_EXITS: [&str; 2] = ["content", "into_content"];
+
+/// DR-292 (2.8 sweep): the one function of [`SHOWN_SITE`] that takes a
+/// part's text out of its `UntrustedData`, by one `.into_content()` call,
+/// and fences it again.
+const FENCE_HELPER: &str = "fenced_as";
+
+/// DR-309 (2.8 sweep): the constructor of a row's fenced text, and where
+/// shipped code may name it besides am-domain ([`ROW_TEXT_HOME`]).
+const ROW_TEXT: &str = "row_text";
+const ROW_TEXT_HOME: &str = "crates/am-domain/src/";
+const ROW_TEXT_SITES: [&str; 2] = [ROW_READ_SITE, SHOWN_SITE];
 
 /// The one SQLite library, and the one crate that may depend on it.
 const SQLITE: &str = "rusqlite";
@@ -830,6 +854,13 @@ fn call_site_findings(root: &Path) -> Vec<String> {
         findings.extend(record_findings(&source.name, &code));
         findings.extend(read_path_findings(&source.name, &code, &source.text));
         findings.extend(shown_findings(&source.name, &code));
+        findings.extend(fence_helper_findings(
+            &source.name,
+            &code,
+            &source.text,
+            &tests,
+        ));
+        findings.extend(row_text_findings(&source.name, &code, &tests));
         findings.extend(expose_findings(&source.name, &code));
         findings.extend(redaction_findings(&source.name, &code));
         findings.extend(redaction_check_findings(&source.name, &code));
@@ -1093,24 +1124,169 @@ fn read_path_findings(name: &str, code: &str, text: &str) -> Vec<String> {
             exits.insert((line_at(code, at), token));
         }
     }
-    for at in token_offsets(code, "write")
-        .into_iter()
-        .filter(|at| (from..to).contains(at) && code[at + 5..].trim_start().starts_with('!'))
-    {
-        exits.insert((line_at(code, at), "write!"));
+    for (at, form) in write_macros(code) {
+        if (from..to).contains(&at) {
+            exits.insert((line_at(code, at), form));
+        }
     }
     let lines = line_at(code, from)..=line_at(code, to);
     for (line, literal) in string_literals(text) {
-        if lines.contains(&line) && (literal.contains(":?}") || literal.contains(":#?}")) {
+        if lines.contains(&line) && debug_placeholder(&literal) {
             exits.insert((line, "{:?}"));
         }
     }
     for (line, token) in exits {
         findings.push(format!(
-            "{name}:{line}: names {token} inside fn {home}, a way to take a part's text out of its UntrustedData; there a row's text stays fenced, so fn {home} names no content, into_content, write! or Debug placeholder (story 3.22, review triage round 2, T3; story 4.22; AD-10)"
+            "{name}:{line}: names {token} inside fn {home}, a way to take a part's text out of its UntrustedData; there a row's text stays fenced, so fn {home} names no content, into_content, write!, writeln! or Debug placeholder (story 3.22, review triage round 2, T3; story 4.22; AD-10)"
         ));
     }
     findings
+}
+
+/// DR-292 (2.8 sweep; AD-10): in [`SHOWN_SITE`]'s shipped code outside
+/// `fn shown_inputs` (which [`read_path_findings`] checks), a fence exit
+/// ([`FENCE_EXITS`], `write!`, or a `Debug` placeholder in a string) stands
+/// only as one `.into_content()` method call inside `fn fenced_as`; two
+/// such calls there are each a finding. The rule checks that `fn
+/// fenced_as` makes exactly one `.into_content()` call, not that the text
+/// is fenced again after it (that stays a review check). Review round 1 of
+/// PR #131: `writeln!` counts like `write!`, and any `Debug` placeholder
+/// ([`debug_placeholder`]) like `{:?}`. Each finding names its line and
+/// the exact form.
+fn fence_helper_findings(
+    name: &str,
+    code: &str,
+    text: &str,
+    tests: &[(usize, usize)],
+) -> Vec<String> {
+    if name != SHOWN_SITE {
+        return Vec::new();
+    }
+    let within =
+        |span: Option<Span>, at: usize| span.is_some_and(|(from, to)| (from..to).contains(&at));
+    let shown = fn_body(code, SHOWN_READER);
+    let fenced = fn_body(code, FENCE_HELPER);
+    let checked = |at: usize| !within(shown, at) && !in_ranges(tests, line_at(code, at));
+    let the_one = |at: usize| {
+        within(fenced, at)
+            && before(code, at) == Before::Dot
+            && code[at + "into_content".len()..]
+                .trim_start()
+                .starts_with('(')
+    };
+    let calls = token_offsets(code, "into_content")
+        .into_iter()
+        .filter(|at| checked(*at) && the_one(*at))
+        .count();
+    let mut exits: BTreeSet<(usize, &str)> = BTreeSet::new();
+    for token in FENCE_EXITS {
+        for at in token_offsets(code, token)
+            .into_iter()
+            .filter(|at| checked(*at))
+        {
+            if token == "into_content" && calls == 1 && the_one(at) {
+                continue;
+            }
+            exits.insert((line_at(code, at), token));
+        }
+    }
+    for (at, form) in write_macros(code) {
+        if checked(at) {
+            exits.insert((line_at(code, at), form));
+        }
+    }
+    let shown_lines = shown.map(|(from, to)| line_at(code, from)..=line_at(code, to));
+    for (line, literal) in string_literals(text) {
+        let skipped =
+            shown_lines.as_ref().is_some_and(|l| l.contains(&line)) || in_ranges(tests, line);
+        if !skipped && debug_placeholder(&literal) {
+            exits.insert((line, "{:?}"));
+        }
+    }
+    exits
+        .into_iter()
+        .map(|(line, token)| {
+            format!(
+                "{name}:{line}: names {token}, a way to take a part's text out of its UntrustedData; in am-engine's review_inputs module a part's text leaves its fence only by the one .into_content() call inside fn {FENCE_HELPER}, which fences it again, so fn {FENCE_HELPER}, fn hand_off_fences and the module's other shipped code name no other content, into_content, write!, writeln! or Debug placeholder (DR-292, 2.8 sweep; story 3.22's T3; AD-10)"
+            )
+        })
+        .collect()
+}
+
+/// The `write!` and `writeln!` macro calls of `code`: each offset and the
+/// form (review round 1 of PR #131: `writeln!` too).
+fn write_macros(code: &str) -> Vec<(usize, &'static str)> {
+    let mut out = Vec::new();
+    for form in ["write", "writeln"] {
+        for at in token_offsets(code, form) {
+            if code[at + form.len()..].trim_start().starts_with('!') {
+                out.push((
+                    at,
+                    if form == "write" {
+                        "write!"
+                    } else {
+                        "writeln!"
+                    },
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Whether a string literal holds a `Debug` placeholder: a `{…}` (not an
+/// escaped `{{`) whose format spec, after its `:`, ends in `?`, with any
+/// argument name, fill, alignment, flag, width, precision or hex form
+/// (`{:?}`, `{:#?}`, `{:1?}`, `{:x?}`, `{:<5?}`, `{u:>1?}`; review round 1
+/// of PR #131).
+fn debug_placeholder(literal: &str) -> bool {
+    let chars: Vec<char> = literal.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '{' {
+            if chars.get(i + 1) == Some(&'{') {
+                i += 2;
+                continue;
+            }
+            let Some(len) = chars[i + 1..].iter().position(|c| *c == '}') else {
+                return false;
+            };
+            let inner: String = chars[i + 1..i + 1 + len].iter().collect();
+            if inner
+                .split_once(':')
+                .is_some_and(|(_, spec)| spec.ends_with('?'))
+            {
+                return true;
+            }
+            i += len + 2;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// DR-309 (2.8 sweep; AD-10, AD-43): `UntrustedData::row_text` stands in
+/// shipped code only in [`ROW_TEXT_HOME`] and [`ROW_TEXT_SITES`];
+/// `#[cfg(test)]` items are exempt. Matched as a token, so a function
+/// value, a split path or a call through an alias of the type is seen.
+fn row_text_findings(name: &str, code: &str, tests: &[(usize, usize)]) -> Vec<String> {
+    if name.starts_with(ROW_TEXT_HOME) || ROW_TEXT_SITES.contains(&name) {
+        return Vec::new();
+    }
+    let lines: BTreeSet<usize> = token_offsets(code, ROW_TEXT)
+        .into_iter()
+        .map(|at| line_at(code, at))
+        .filter(|line| !in_ranges(tests, *line))
+        .collect();
+    lines
+        .into_iter()
+        .map(|line| {
+            format!(
+                "{name}:{line}: names {ROW_TEXT}, UntrustedData's constructor of a row's fenced text with its engine id and version; it stands in shipped code only in am-domain and in am-engine's two row-reading modules, {ROW_READ_SITE} and {SHOWN_SITE} (DR-309, 2.8 sweep; AD-10, AD-43)"
+            )
+        })
+        .collect()
 }
 
 /// Story 4.22 (AD-42 *Reviewer sees the producing step's inputs*, AD-29,
@@ -1968,7 +2144,7 @@ pub fn run(metadata: Option<&Path>, root: &Path) -> Result<String, Failure> {
     let calls = call_site_findings(root);
     match check(&doc) {
         Ok(summary) if calls.is_empty() => Ok(format!(
-            "{summary}; only am-engine builds a TrustedInput, and Instruction::authored is called only at its listed sites (AD-10); only the two command handlers name the Inbox resolve and HumanActor outside am-domain and am-store (AD-15); only ToolGate calls the row-writer port and builds an engine result, only the engine's port implementation names the store's row command, only golden-local's test-row seeding names the store's import row command outside am-store, and its seeding function only there and in its re-export, and outside am-store only the engine's row_inputs module reads a row, through one row_snapshot call in read_rows, for the engine's driver's inputs_of and the review's shown_inputs alone, and what a review is shown is read only by shown_inputs for the review assembly and agentic gate (AD-10, AD-21, AD-42, AD-43); SecretString::expose_secret is named only in AD-17's files, the redaction layer's helpers only in am-domain, its checks only in their sink and check files, its writer and terminal only where they are used, with no alias or re-export, and SecretString::derived only in am-net (AD-17); am-engine parses JSON only at its listed sites, its reply sites through structured::read (AD-36)"
+            "{summary}; only am-engine builds a TrustedInput, and Instruction::authored is called only at its listed sites (AD-10); only the two command handlers name the Inbox resolve and HumanActor outside am-domain and am-store (AD-15); only ToolGate calls the row-writer port and builds an engine result, only the engine's port implementation names the store's row command, only golden-local's test-row seeding names the store's import row command outside am-store, and its seeding function only there and in its re-export, and outside am-store only the engine's row_inputs module reads a row, through one row_snapshot call in read_rows, for the engine's driver's inputs_of and the review's shown_inputs alone, and what a review is shown is read only by shown_inputs for the review assembly and agentic gate (AD-10, AD-21, AD-42, AD-43); SecretString::expose_secret is named only in AD-17's files, the redaction layer's helpers only in am-domain, its checks only in their sink and check files, its writer and terminal only where they are used, with no alias or re-export, and SecretString::derived only in am-net (AD-17); am-engine parses JSON only at its listed sites, its reply sites through structured::read (AD-36); in am-engine's review_inputs module a part's text leaves its fence only in fn fenced_as (DR-292), and UntrustedData::row_text is built only in am-domain and the engine's two row-reading modules (DR-309)"
         )),
         Ok(_) => Err(Failure::Findings(calls)),
         Err(Failure::Findings(mut findings)) => {

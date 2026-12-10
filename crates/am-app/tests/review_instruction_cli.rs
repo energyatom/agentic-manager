@@ -138,9 +138,11 @@ async fn a_single_step_review_and_its_repair_never_offer_branch() {
             assert!(!i.contains("branch"), "request {n} offers branch: {i}");
         }
     }
-    // The root cause: the repair repeats the review instruction.
+    // The root cause: the repair repeats the review instruction (since the
+    // 2.8 sweep, DR-304, with the author's instruction placed above it).
     let review = parts_text(&asked[0].messages[0]).join("\n");
-    assert!(review.contains(&last_instruction(&asked[1])), "{review}");
+    let repeated = last_instruction(&asked[1]).replace(AUTHOR_ABOVE, AUTHOR_BELOW);
+    assert!(review.contains(&repeated), "{review}");
     // The repair asks with the same verdict format, minus `branch`.
     let repair = last_instruction(&asked[1]);
     assert!(repair.contains("\"verdict\""), "{repair}");
@@ -212,7 +214,10 @@ async fn holds_the_supported_sentences(workflow: &str) {
         "{workflow}: the review call holds the two sentences: {:?}",
         instructions(&asked[0])
     );
+    // 2.8 sweep, DR-304: in the repair the author's instruction is in the
+    // first message, above it, and the repair says so.
     let repair = last_instruction(&asked[1]);
+    let expected = expected.replace(AUTHOR_BELOW, AUTHOR_ABOVE);
     assert!(
         repair.contains(&expected),
         "{workflow}: the repair call holds the two sentences: {repair}"
@@ -431,4 +436,87 @@ fn no_instruction_constant_names_the_fixture_or_a_sample_noun() {
             );
         }
     }
+}
+
+// ------------------------------------------------- 2.8 refactor sweep, PR-A
+//
+// DR-304, its test and wording parts (owner approved the 2.8 scope,
+// 2026-12-09): a fan-in review's step slot holds the branch-key lines
+// before the author's instruction, then the fence line, then the payload;
+// and the repair turn, a later message, no longer says the author's
+// instruction is "given below" when it stands in the first message above.
+// Written first.
+
+/// The words of the review instructions that point at the author's part,
+/// and the repair's words for the same part (2.8 sweep, DR-304).
+const AUTHOR_BELOW: &str = "the author's instruction, given below,";
+const AUTHOR_ABOVE: &str = "the author's instruction, given in the first message above,";
+
+/// am-app's line for each branch key a fan-in review may name.
+const BRANCH_KEY_LINE: &str = "A return may name the branch key `";
+
+#[tokio::test]
+async fn a_fan_in_reviews_authors_instruction_follows_its_branch_key_lines() {
+    let asked = reviewed("gathered").await;
+    let expected = format!(
+        "{AUTHOR_HEADING}\n\n{}",
+        producer_instruction("gathered", "gather")
+    );
+    for (n, r) in asked.iter().enumerate() {
+        let slot = step_slot(r);
+        let keys: Vec<usize> = slot
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.starts_with(BRANCH_KEY_LINE))
+            .map(|(k, _)| k)
+            .collect();
+        assert!(!keys.is_empty(), "{n}: the branch-key lines: {slot:?}");
+        let author = slot
+            .iter()
+            .position(|i| *i == expected)
+            .unwrap_or_else(|| panic!("{n}: the author's part: {slot:?}"));
+        assert!(
+            keys.iter().all(|k| *k < author),
+            "{n}: the author's part follows every branch-key line: {slot:?}"
+        );
+        assert_eq!(author + 1, slot.len() - 1, "{n}: then the fence: {slot:?}");
+        assert_eq!(slot.last().map(String::as_str), Some(FENCE_LINE), "{n}");
+        // The payload follows the step slot.
+        let after = r.messages[0].parts.get(slot.len());
+        assert!(
+            after.is_some_and(|p| !matches!(p, Part::Instruction(_))),
+            "{n}: the payload follows the fence line: {after:?}"
+        );
+    }
+}
+
+/// The repair turn of `workflow`'s review never says the author's
+/// instruction is given below, and says where it is.
+async fn the_repair_points_above(workflow: &str) {
+    let asked = reviewed(workflow).await;
+    let first = parts_text(&asked[1].messages[0]).join("\n");
+    assert!(first.contains(AUTHOR_HEADING), "{workflow}: {first}");
+    let repair = last_instruction(&asked[1]);
+    assert!(
+        !repair.contains("given below"),
+        "{workflow}: the repair says given below: {repair}"
+    );
+    assert!(
+        repair.contains(&format!(
+            "Judge against {AUTHOR_ABOVE} and the inputs shown;"
+        )),
+        "{workflow}: the repair points above: {repair}"
+    );
+    // The first message keeps the review instruction's own words.
+    assert!(first.contains(AUTHOR_BELOW), "{workflow}: {first}");
+}
+
+#[tokio::test]
+async fn a_single_step_reviews_repair_points_above_for_the_authors_instruction() {
+    the_repair_points_above("stepped").await;
+}
+
+#[tokio::test]
+async fn a_fan_in_reviews_repair_points_above_for_the_authors_instruction() {
+    the_repair_points_above("gathered").await;
 }
