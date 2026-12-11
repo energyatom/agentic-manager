@@ -309,13 +309,24 @@ hitl = false
 risk = "medium"
 
 [[entry]]
+id = 29
+type = "story"
+title = "The UI cannot approve a held document version yet"
+description = "Owner, 2026-12-11 (verbatim in this epic's Notes): \"DR-315: before the v0.1 gate, the UI resolve route refuses to approve a Review item that holds a document version (\\\"approve in the terminal for now\\\"), tests first, as a small story before 4.13. In 6.7 the screen shows the held text via the gate-only reader, and approval must name the shown version id; a mismatch is refused.\" Settles DR-315's interim part (docs/deferred-register.md); story 6.7 settles the rest. Today `GET /api/v1/inbox/{id}` returns, as the payload of a held-version Review item (an escalated one included, story 26), the producing attempt's final message, while `POST /api/v1/inbox/{id}/resolve` (UI class, `crates/am-server/src/inbox.rs`) can approve it and so make current a version the person was never shown. This story follows arch AD-42 (amended 2026-12-11, Approving a held version in the UI) and AD-29 (Person review reads, UI reads): what an approval makes current is the version the person was shown, and until 6.7 only `agentic gate` approves a held-version item. The resolve route refuses `decision: approve` on a Review item whose payload is a held (`awaiting_review`) document version with AD-14's envelope, words that include \"approve in the terminal for now\", and changes nothing, as the route's other refusals do (no decision recorded, no audit entry, item and run unchanged). Return and reject on such an item, and approve on a Review item with no held version, go through as today. `agentic gate` is unchanged and still approves. No new reader of a held version's text is added (AD-29), and no department nouns go in crates/."
+verify = "Written first, failing, with the red run logged: (1) an approve through the UI-class resolve route on a Review item holding an `awaiting_review` document version, and on an escalated one, is refused in AD-14's envelope with words that include \"approve in the terminal for now\"; afterwards the item is still open, no verdict or audit entry was written, the version is still `awaiting_review` and not current, and the run is unchanged; (2) a return and a reject on such an item still go through as before (return loops back with the note, reject raises the Failure item); (3) an approve through the same route on a Review item with no held version (an output payload) still releases the hand-off; (4) `agentic gate` still approves a held-version item and makes the shown version current; (5) the refusal is not audited, as the route's other refusals are not, and `just golden` passes unchanged."
+covers = ["R34"]
+after = [28, "3.4", "3.16"]
+hitl = false
+risk = "high"
+
+[[entry]]
 id = 12
 type = "story"
 title = "Refactor sweep"
 description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner."
 verify = "`just check` and CI on main are green, including the rule_08, rule_10, rule_11 and rule_14 suites, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
-after = [21, 22, 23, 24, 25, 26, 1, 2, 3, 4, 5, 6, 16, 7, 8, 9, 10, 11, 14, 15, 17, 18, 19, 20, 27, 28]
+after = [21, 22, 23, 24, 25, 26, 1, 2, 3, 4, 5, 6, 16, 7, 8, 9, 10, 11, 14, 15, 17, 18, 19, 20, 27, 28, 29]
 hitl = false
 risk = "low"
 
