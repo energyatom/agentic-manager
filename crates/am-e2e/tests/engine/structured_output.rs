@@ -302,7 +302,7 @@ async fn a_refused_loop_back_reply_fails_in_todays_words() {
             outcome.reason.clone().unwrap_or_default(),
             j.items
                 .iter()
-                .map(|i| format!("{} {}", i.title, i.body))
+                .map(|i| format!("{} {}", i.title, i.body.words()))
                 .collect::<Vec<_>>()
                 .join(" ")
         );
@@ -342,7 +342,7 @@ async fn each_refused_form_gets_one_repair_and_stays_refused() {
             outcome.reason.clone().unwrap_or_default(),
             j.items
                 .iter()
-                .map(|i| format!("{} {}", i.title, i.body))
+                .map(|i| format!("{} {}", i.title, i.body.words()))
                 .collect::<Vec<_>>()
                 .join(" ")
         );

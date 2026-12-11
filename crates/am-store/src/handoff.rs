@@ -994,7 +994,7 @@ fn insert_failure(
     now: &str,
 ) -> Result<(), StoreError> {
     tx.execute(
-        "INSERT INTO inbox_items (id, kind, status, run_id, step_run_id, payload, taint, title, body, created_at) VALUES (?1, 'failure', 'open', ?2, ?3, NULL, ?4, ?5, ?6, ?7)",
+        "INSERT INTO inbox_items (id, kind, status, run_id, step_run_id, payload, taint, title, body, created_at, body_untrusted) VALUES (?1, 'failure', 'open', ?2, ?3, NULL, ?4, ?5, ?6, ?7, 1)",
         params![item, run_id, step_run_id, flag(taint), title, body, now],
     )?;
     Ok(())

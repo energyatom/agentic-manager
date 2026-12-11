@@ -198,7 +198,7 @@ async fn a_write_then_a_finish_leaves_one_version_from_the_call() {
     assert_eq!(drafts[0].status, "open");
     assert_eq!(drafts[0].taint, Taint::Clean);
     assert_eq!(drafts[0].payload.as_deref(), Some(attempt.id.as_str()));
-    let words = format!("{}\n{}", drafts[0].title, drafts[0].body);
+    let words = format!("{}\n{}", drafts[0].title, drafts[0].body.words());
     assert!(
         !words.contains("canary-m1-4a7"),
         "engine words only: {words}"

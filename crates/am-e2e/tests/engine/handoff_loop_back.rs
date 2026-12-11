@@ -220,18 +220,22 @@ async fn looping_past_the_maximum_fails_with_one_failure_item() {
     assert_eq!(item.status, "open");
     assert_eq!(item.run_id, j.runs[0].id);
     assert_eq!(item.step_run_id, last.id);
-    assert!(item.body.contains("check"), "names the step: {}", item.body);
     assert!(
-        names_number(&item.body, 2),
+        item.body.words().contains("check"),
+        "names the step: {}",
+        item.body.words()
+    );
+    assert!(
+        names_number(item.body.words(), 2),
         "names the maximum: {}",
-        item.body
+        item.body.words()
     );
     assert!(
-        item.body.contains(&last.id),
+        item.body.words().contains(&last.id),
         "points at the attempt: {}",
-        item.body
+        item.body.words()
     );
-    for text in [&item.title, &item.body] {
+    for text in [item.title.as_str(), item.body.words()] {
         assert!(!text.contains("says the model"), "no model text: {text}");
     }
     assert_eq!(
@@ -243,7 +247,7 @@ async fn looping_past_the_maximum_fails_with_one_failure_item() {
     assert_eq!(created.len(), 1, "{:#?}", j.audit);
     assert_eq!(created[0]["target"], item.id.as_str());
     assert_eq!(created[0]["args"]["kind"], "failure");
-    assert!(!created[0].to_string().contains(&item.body));
+    assert!(!created[0].to_string().contains(item.body.words()));
 }
 
 /// Row 6: `max: 0` fails on the first ask, with one Failure item, and
@@ -273,7 +277,11 @@ async fn a_maximum_of_zero_fails_on_the_first_ask() {
     assert_eq!(j.items.len(), 1, "{:#?}", j.items);
     assert_eq!(j.items[0].kind, InboxKind::Failure);
     assert_eq!(j.items[0].step_run_id, j.attempt("check", 1).id);
-    assert!(names_number(&j.items[0].body, 0), "{}", j.items[0].body);
+    assert!(
+        names_number(j.items[0].body.words(), 0),
+        "{}",
+        j.items[0].body.words()
+    );
 }
 
 /// Row 7: a step that declares `loop_back` whose final message is not a
@@ -438,9 +446,9 @@ async fn the_loop_back_count_comes_from_the_journal() {
     assert_eq!(looped, 2);
     assert_eq!(fresh.items.len(), 1);
     assert!(
-        names_number(&fresh.items[0].body, 2),
+        names_number(fresh.items[0].body.words(), 2),
         "{}",
-        fresh.items[0].body
+        fresh.items[0].body.words()
     );
 }
 

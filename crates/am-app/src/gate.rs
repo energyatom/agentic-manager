@@ -709,7 +709,7 @@ impl Gate<'_> {
             run.id,
             run.workflow,
             one_line(&item.title),
-            one_line(&item.body)
+            one_line(item.body.words())
         );
         let tainted = item.taint.is_tainted();
         // Story 3.16b (round 2, item 2): a held version that was not shown

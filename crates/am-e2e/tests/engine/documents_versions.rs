@@ -97,7 +97,7 @@ async fn a_document_step_leaves_one_version_and_one_draft() {
     assert_eq!(draft.step_run_id, attempt.id);
     assert_eq!(draft.payload.as_deref(), Some(attempt.id.as_str()));
     assert_eq!(draft.taint, Taint::Clean);
-    let words = format!("{}\n{}", draft.title, draft.body);
+    let words = format!("{}\n{}", draft.title, draft.body.words());
     assert!(words.contains(DOCUMENT), "{words}");
     assert!(holds_version(&words, 1), "{words}");
     assert!(
@@ -162,7 +162,7 @@ async fn a_second_run_adds_version_two() {
             .iter()
             .find(|d| d.payload.as_deref() == Some(v.step_run_id.as_str()))
             .unwrap_or_else(|| panic!("the Draft of version {}", v.version));
-        for words in [&draft.title, &draft.body] {
+        for words in [draft.title.as_str(), draft.body.words()] {
             assert!(
                 holds_version(words, v.version) && !holds_version(words, other),
                 "the Draft of version {} names it: {words}",

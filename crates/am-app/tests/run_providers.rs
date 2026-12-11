@@ -1083,7 +1083,11 @@ async fn a_stopped_local_server_retries_then_switches_then_fails() {
     let items = reader.inbox_items(&run_id).unwrap();
     assert_eq!(items.len(), 1, "{items:#?}");
     assert_eq!(items[0].kind, am_domain::InboxKind::Failure);
-    assert!(items[0].body.contains("Re-run step"), "{}", items[0].body);
+    assert!(
+        items[0].body.words().contains("Re-run step"),
+        "{}",
+        items[0].body.words()
+    );
     assert!(handed.calls().is_empty(), "{:?}", handed.calls());
 }
 
@@ -1529,7 +1533,7 @@ async fn a_prompt_over_the_ollama_window_pauses_and_sends_nothing() {
     assert!(
         items
             .iter()
-            .any(|i| i.kind == am_domain::InboxKind::Question && i.body.contains("4,096")),
+            .any(|i| i.kind == am_domain::InboxKind::Question && i.body.words().contains("4,096")),
         "{items:#?}"
     );
 }

@@ -426,15 +426,53 @@ pub(crate) fn check_prompt(
     step_run_id: &str,
     prompt: &[crate::NewPromptPart],
 ) -> Result<(), StoreError> {
-    let label: Option<String> = tx
+    let held: Option<(String, String)> = tx
         .query_row(
-            "SELECT label FROM review_inputs WHERE step_run_id = ?1",
+            "SELECT label, delivery_id FROM review_inputs WHERE step_run_id = ?1",
             params![step_run_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
+    let label = held.as_ref().map(|(l, _)| l.clone());
+    // Story 4.28 (DR-294; AD-10, AD-43): a held rows payload is shown one
+    // fenced part per row, labelled after the row's held after-image.
+    let mut rows: Vec<(String, bool)> = Vec::new();
+    if let Some((_, delivery)) = &held {
+        let mut st =
+            tx.prepare("SELECT seq FROM handoff_rows WHERE delivery_id = ?1 ORDER BY seq")?;
+        let seqs: Vec<i64> = st
+            .query_map(params![delivery], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        for seq in seqs {
+            if let Some((row, _)) = crate::rows::image_label(tx, seq)? {
+                rows.push((row, false));
+            }
+        }
+    }
     for part in prompt {
         if part.kind == crate::PromptKind::Instruction || Some(&part.label) == label.as_ref() {
+            continue;
+        }
+        if part.label.starts_with(ROW_PREFIX) {
+            let Some(held_row) = rows.iter_mut().find(|(l, _)| *l == part.label) else {
+                return Err(refused(format!(
+                    "the prompt part `{}` names a row the held hand-off does not carry, and a review is shown only the held rows (AD-42, AD-43)",
+                    part.label
+                )));
+            };
+            if part.kind != crate::PromptKind::Untrusted || part.text.is_some() {
+                return Err(refused(format!(
+                    "the prompt part `{}` is a held row, which is fenced untrusted data with no text (its text stays on its after-image; AD-10, AD-43)",
+                    part.label
+                )));
+            }
+            if held_row.1 {
+                return Err(refused(format!(
+                    "the prompt part `{}` repeats a held row, and a review is shown each held row once (AD-42)",
+                    part.label
+                )));
+            }
+            held_row.1 = true;
             continue;
         }
         // Story 4.22 (AD-42, AD-10, AD-43): an input of the producing
@@ -460,11 +498,22 @@ pub(crate) fn check_prompt(
             )));
         }
     }
+    if !prompt.is_empty()
+        && let Some((missing, _)) = rows.iter().find(|(_, shown)| !shown)
+    {
+        return Err(refused(format!(
+            "the held row `{missing}` is not a part of the review's prompt, and a review is shown every held row (AD-42, AD-43)"
+        )));
+    }
     Ok(())
 }
 
 /// Story 4.22: the label prefix of an input a review is shown.
 pub(crate) const SHOWN_PREFIX: &str = "input:";
+
+/// Story 4.28 (DR-294): the label prefix of a held row a review is shown
+/// (`row:<table>/<row id>@<version>`).
+pub(crate) const ROW_PREFIX: &str = "row:";
 
 /// The kinds a review's shown record may name.
 const SHOWN_KINDS: [&str; 3] = ["documents", "handoff", "rows"];
@@ -623,27 +672,65 @@ pub(crate) fn fail_review(
     actor: &Actor,
     producer_id: &str,
     failure: &NewInboxItem,
+    item_id: Option<&str>,
     now: &str,
 ) -> Result<Vec<Entry>, StoreError> {
     crate::fanout::engine_only(actor, "fails a review gate before its review")?;
     let producer = crate::step_of(tx, producer_id)?;
     let (held, pin) = waiting(tx, &producer)?;
-    let begun: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM step_runs WHERE review_of = ?1)
-             OR EXISTS (SELECT 1 FROM inbox_items WHERE review_delivery = ?2)",
-        params![producer_id, held.id],
-        |r| r.get(0),
-    )?;
-    if begun {
-        return Err(refused(format!(
-            "the review of step run {producer_id} has begun, so it ends by its verdict"
-        )));
+    match item_id {
+        None => {
+            let begun: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM step_runs WHERE review_of = ?1)
+                     OR EXISTS (SELECT 1 FROM inbox_items WHERE review_delivery = ?2)",
+                params![producer_id, held.id],
+                |r| r.get(0),
+            )?;
+            if begun {
+                return Err(refused(format!(
+                    "the review of step run {producer_id} has begun, so it ends by its verdict"
+                )));
+            }
+        }
+        // Story 4.28 (DR-293; AD-42, AD-43): the held delivery's open Review
+        // item whose shown record could not be written; the item stays as
+        // it is, and its hold ending refuses its resolve.
+        Some(item) => {
+            let open: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM inbox_items
+                  WHERE id = ?1 AND kind = 'review' AND status = 'open' AND closed IS NULL
+                    AND review_delivery = ?2 AND step_run_id = ?3)",
+                params![item, held.id, producer_id],
+                |r| r.get(0),
+            )?;
+            if !open {
+                return Err(refused(format!(
+                    "item {item} is not the open Review item of the hand-off step run {producer_id} holds"
+                )));
+            }
+            let decided: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM review_shown WHERE item_id = ?1)
+                     OR EXISTS (SELECT 1 FROM review_verdicts WHERE item_id = ?1)
+                     OR EXISTS (SELECT 1 FROM step_runs WHERE review_of = ?2 AND status IN ('queued', 'running'))",
+                params![item, producer_id],
+                |r| r.get(0),
+            )?;
+            if decided {
+                return Err(refused(format!(
+                    "the Review item {item} has what it was shown recorded, a verdict or a review step under way, so it ends by its verdict"
+                )));
+            }
+        }
     }
     end_hold(tx, &held.id, "failed", now)?;
+    let mut detail = json!({"delivery": held.id, "producer": producer_id, "seat": pin.seat});
+    if let Some(item) = item_id {
+        detail["item"] = json!(item);
+    }
     let mut entries = vec![(
         "review.refused".into(),
         producer_id.to_string(),
-        Some(json!({"delivery": held.id, "producer": producer_id, "seat": pin.seat})),
+        Some(detail),
     )];
     entries.extend(fail_gate(tx, &producer, failure, Taint::Clean, now)?);
     Ok(entries)
@@ -1344,7 +1431,7 @@ fn insert_review_item(
         .raise(producer.taint)
         .raise(held.taint);
     tx.execute(
-        "INSERT INTO inbox_items (id, kind, status, run_id, step_run_id, payload, taint, title, body, created_at, max_returns, review_delivery) VALUES (?1, 'review', 'open', ?2, ?3, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO inbox_items (id, kind, status, run_id, step_run_id, payload, taint, title, body, created_at, max_returns, review_delivery, body_untrusted) VALUES (?1, 'review', 'open', ?2, ?3, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)",
         params![
             item.id,
             producer.run_id,

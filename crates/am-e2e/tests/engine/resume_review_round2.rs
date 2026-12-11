@@ -376,7 +376,9 @@ async fn a_second_resume_does_not_count_the_first_resumes_down_time() {
     );
     let failure = failures(&db);
     assert!(
-        failure.iter().any(|f| f.body.contains("wall_clock")),
+        failure
+            .iter()
+            .any(|f| f.body.words().contains("wall_clock")),
         "{failure:#?}"
     );
 }
@@ -708,7 +710,8 @@ fn chained(zero: Arc<Brain>, display: &str, one: Arc<Brain>) -> RunPlan {
 fn switched(r: &Reader) -> bool {
     calls_of_step(r, "draft").iter().any(|c| {
         c.left_words
-            .as_deref()
+            .as_ref()
+            .map(am_store::person_words)
             .is_some_and(|w| w.contains("used fallback"))
     })
 }
@@ -740,7 +743,8 @@ async fn where_a_resume_goes_on_comes_from_the_columns_not_the_words() {
     assert_eq!(left.left_reason, Some(am_store::LeftReason::Transient));
     assert!(
         left.left_words
-            .as_deref()
+            .as_ref()
+            .map(am_store::person_words)
             .is_some_and(|w| w.contains("retried") && w.contains("used fallback")),
         "{left:?}"
     );
@@ -845,7 +849,9 @@ async fn a_redone_write_past_the_wall_clock_commits_no_row() {
     assert_eq!(tools[0].status, "failed", "{tools:#?}");
     let failure = failures(&db);
     assert!(
-        failure.iter().any(|f| f.body.contains("wall_clock")),
+        failure
+            .iter()
+            .any(|f| f.body.words().contains("wall_clock")),
         "{failure:#?}"
     );
 }

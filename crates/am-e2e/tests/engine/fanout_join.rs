@@ -258,15 +258,15 @@ async fn all_branches_hung_the_timeout_fails_the_run_under_fail_naming_the_missi
         assert_eq!(failures[0].step_run_id, g.id, "{what}: on the fan-in");
         for seat in SEATS {
             assert!(
-                failures[0].body.contains(&format!("branch:{seat}")),
+                failures[0].body.words().contains(&format!("branch:{seat}")),
                 "{what}: {}",
-                failures[0].body
+                failures[0].body.words()
             );
         }
         assert!(
-            failures[0].body.contains("timed out"),
+            failures[0].body.words().contains("timed out"),
             "{what}: {}",
-            failures[0].body
+            failures[0].body.words()
         );
         assert_eq!(outcome.item.as_deref(), Some(failures[0].id.as_str()));
         assert_nothing_open(&p.db, &outcome.run_id);
@@ -321,9 +321,13 @@ async fn all_branches_hung_the_timeout_raises_a_question_under_ask_naming_the_mi
     assert_eq!(q.status, "open");
     assert_eq!(q.choices, fan_in_choices());
     for seat in SEATS {
-        assert!(q.body.contains(&format!("branch:{seat}")), "{}", q.body);
+        assert!(
+            q.body.words().contains(&format!("branch:{seat}")),
+            "{}",
+            q.body.words()
+        );
     }
-    assert!(q.body.contains("timed out"), "{}", q.body);
+    assert!(q.body.words().contains("timed out"), "{}", q.body.words());
     assert_eq!(outcome.item.as_deref(), Some(q.id.as_str()));
     assert_eq!(j.runs[0].status, "running", "the run waits on a person");
     assert_nothing_open(&p.db, &outcome.run_id);
@@ -369,11 +373,19 @@ async fn a_quorum_that_can_no_longer_be_met_fails_the_run_under_continue() {
         .collect();
     assert_eq!(failures.len(), 1, "{:#?}", j.items);
     assert!(
-        failures[0].body.contains("the quorum can no longer be met"),
+        failures[0]
+            .body
+            .words()
+            .contains("the quorum can no longer be met"),
         "{}",
-        failures[0].body
+        failures[0].body.words()
     );
-    assert!(failures[0].body.contains(&format!("branch:{}", SEATS[1])));
+    assert!(
+        failures[0]
+            .body
+            .words()
+            .contains(&format!("branch:{}", SEATS[1]))
+    );
     assert_eq!(gather_row(&j).status, "failed");
     assert_nothing_open(&p.db, &outcome.run_id);
 }
@@ -442,15 +454,15 @@ async fn the_engine_reaching_the_deadline_before_the_writer_waits_and_ends_the_r
     assert_eq!(failures.len(), 1, "{:#?}", j.items);
     for seat in SEATS {
         assert!(
-            failures[0].body.contains(&format!("branch:{seat}")),
+            failures[0].body.words().contains(&format!("branch:{seat}")),
             "{seat}: {}",
-            failures[0].body
+            failures[0].body.words()
         );
     }
     assert!(
-        failures[0].body.contains("timed out"),
+        failures[0].body.words().contains("timed out"),
         "{}",
-        failures[0].body
+        failures[0].body.words()
     );
     assert_nothing_open(&p.db, &outcome.run_id);
 }
