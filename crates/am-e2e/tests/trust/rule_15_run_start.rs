@@ -325,23 +325,47 @@ async fn agentic_run_records_origin_manual_and_queues_behind_the_active_run() {
 
 /// The fixture copied and opened once with no run, and am-app's driver on
 /// it, its seat's model hanging.
-fn bare_driver(cli: &Cli) -> (PathBuf, PathBuf, Arc<Store>, Arc<dyn RunDriver>) {
+fn bare_driver(
+    cli: &Cli,
+) -> (
+    PathBuf,
+    PathBuf,
+    Arc<Store>,
+    Arc<dyn RunDriver>,
+    Arc<am_testkit::FakeLlm>,
+) {
     let root = cli.copy_of("scheduled");
     cli.open_once(&root);
     let db = cli.db(&root);
     let store = Arc::new(Store::open(&db).unwrap());
+    let llm = hanging();
     let ctx = RunContext {
         places: cli.places.clone(),
         identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
         terminal: Box::new(FakeTerminal::new()),
-        providers: am_app::cli::fixed(local(hanging())),
+        providers: am_app::cli::fixed(local(llm.clone())),
         clock: FakeClock::at(CLOCK),
         limits: am_engine::limits::ExecLimits::new(),
         raw_stream: None,
     };
     let driver: Arc<dyn RunDriver> =
         am_app::serve_driver::ServeDriver::new(ctx, root.clone(), store.clone());
-    (root, db, store, driver)
+    (root, db, store, driver, llm)
+}
+
+/// The driven run's one model call is in flight: every transition before
+/// it (its reservation and `sent` entry) committed before the call (AD-8),
+/// and the hanging call writes nothing more, so the journal holds still
+/// from here until the run is cancelled.
+async fn until_in_flight(llm: &am_testkit::FakeLlm) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while llm.calls() < 1 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the driven run never made its model call"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
 }
 
 fn manual(workflow: &str, key: &str) -> am_domain::RunStartRequest {
@@ -365,7 +389,7 @@ fn keys(db: &Path) -> i64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_serve_drivers_stop_cancels_its_run_and_refuses_every_later_start() {
     let cli = cli();
-    let (_root, db, _store, driver) = bare_driver(&cli);
+    let (_root, db, _store, driver, _llm) = bare_driver(&cli);
     let started = driver.start(manual(WORKFLOW, "key-a")).await.unwrap();
     let am_domain::RunStarted::Started { run_id } = started else {
         panic!("{started:?}");
@@ -415,7 +439,7 @@ async fn the_serve_drivers_stop_cancels_its_run_and_refuses_every_later_start() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_start_leaves_no_key_and_a_key_names_one_workflow() {
     let cli = cli();
-    let (root, db, _store, driver) = bare_driver(&cli);
+    let (root, db, _store, driver, llm) = bare_driver(&cli);
     // Refused while planning: the workflow's seat is no longer known.
     let wf = root.join("workflows/hello.yaml");
     let text = std::fs::read_to_string(&wf).unwrap();
@@ -430,6 +454,10 @@ async fn a_refused_start_leaves_no_key_and_a_key_names_one_workflow() {
         panic!("{started:?}");
     };
     assert_eq!(keys(&db), 1);
+    // The run just started is driven in its own task: compare only once it
+    // holds still (CI flake 2026-12-12: its reservation and `sent` entries
+    // landed between the two reads).
+    until_in_flight(&llm).await;
 
     let before = journal(&db);
     let other = driver
@@ -453,7 +481,7 @@ async fn a_refused_start_leaves_no_key_and_a_key_names_one_workflow() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bad_idempotency_key_starts_nothing_and_writes_nothing() {
     let cli = cli();
-    let (_root, db, _store, driver) = bare_driver(&cli);
+    let (_root, db, _store, driver, _llm) = bare_driver(&cli);
     let before = journal(&db);
     for key in [String::new(), "k".repeat(201), "bad\u{7}key".to_string()] {
         let refused = driver.start(manual(WORKFLOW, &key)).await.unwrap_err();
