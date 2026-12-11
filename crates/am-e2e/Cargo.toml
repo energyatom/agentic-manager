@@ -551,6 +551,11 @@ path = "tests/trust/taint_fanout.rs"
 name = "rule_15_inbox_fan_in"
 path = "tests/trust/rule_15_inbox_fan_in.rs"
 
+# Story 4.29 (DR-315): the UI resolve route does not approve a held version.
+[[test]]
+name = "rule_15_inbox_held_version"
+path = "tests/trust/rule_15_inbox_held_version.rs"
+
 # Story 3.15: cross-department hand-offs (tests/engine/support/handoff.rs).
 [[test]]
 name = "handoff_cross_delivery"
