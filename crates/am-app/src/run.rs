@@ -2960,10 +2960,12 @@ fn ask_the_server(
         );
         return Held::Done(EXIT_ERRORS);
     }
+    // The words name `agentic serve` on every platform: off macOS the start
+    // time cannot be read yet (AD-47), and the refusal still says whose.
     if let Err(why) = crate::stop_watch::started_by(holder.pid, &holder.started_at) {
         let _ = writeln!(
             err,
-            "agentic: {holder}: {why}; it is not asked to stop, and nothing was stopped"
+            "agentic: `agentic serve` ({holder}): {why}; it is not asked to stop, and nothing was stopped"
         );
         return Held::Done(EXIT_ERRORS);
     }
