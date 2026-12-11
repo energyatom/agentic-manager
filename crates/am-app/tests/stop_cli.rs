@@ -1420,6 +1420,33 @@ async fn stop_never_signals_agentic_serve_and_says_what_waits() {
         "{words}"
     );
     assert!(
+        words.contains(&format!("run {run_id} waits on item {item}")),
+        "{words}"
+    );
+    if !cfg!(target_os = "macos") {
+        // AD-47: off macOS the server's start time cannot be read yet, so it
+        // is refused in words and no request is written.
+        assert!(
+            words.contains("not supported on this platform yet")
+                && words.contains("nothing was stopped"),
+            "{words}"
+        );
+        assert!(!env.layout(&root).stop_request(pid).exists(), "{words}");
+    } else {
+        serve_was_asked(&words);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(holder.sigterms(), 0, "the server is never signalled");
+    assert!(holder.child.is_alive());
+    assert_eq!(env.run_row(&root, &run_id).status, "running");
+    assert_eq!(env.item(&root, &item).closed, None);
+    holder.kill();
+}
+
+/// C12 on macOS: the server was asked through the stop request alone, and
+/// this holder never takes it.
+fn serve_was_asked(words: &str) {
+    assert!(
         words.contains("no signal")
             && words.contains(
                 "to stop the runs it drives at their next safe point and to start nothing until it restarts"
@@ -1430,16 +1457,6 @@ async fn stop_never_signals_agentic_serve_and_says_what_waits() {
         words.contains("it has not taken the request yet"),
         "{words}"
     );
-    assert!(
-        words.contains(&format!("run {run_id} waits on item {item}")),
-        "{words}"
-    );
-    std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(holder.sigterms(), 0, "the server is never signalled");
-    assert!(holder.child.is_alive());
-    assert_eq!(env.run_row(&root, &run_id).status, "running");
-    assert_eq!(env.item(&root, &item).closed, None);
-    holder.kill();
 }
 
 /// Story 4.1 (AD-20, RULE-11): `agentic stop` with `agentic serve` holding
@@ -1457,6 +1474,23 @@ async fn stop_writes_the_request_for_agentic_serve_and_sends_no_signal() {
 
     let stopped = env.stop(&root);
 
+    if !cfg!(target_os = "macos") {
+        // AD-47: off macOS no request is written (the server's start time
+        // cannot be read yet); refused in words, never a signal.
+        assert_eq!(stopped.code, 1, "{}", stopped.all());
+        assert!(
+            stopped.all().contains("not supported on this platform yet"),
+            "{}",
+            stopped.all()
+        );
+        assert!(!layout.stop_request(pid).exists(), "{}", stopped.all());
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(holder.sigterms(), 0, "the server is never signalled");
+        assert!(holder.child.is_alive());
+        assert_eq!(env.run_row(&root, &run_id).status, "running");
+        holder.kill();
+        return;
+    }
     let request = std::fs::read_to_string(layout.stop_request(pid))
         .unwrap_or_else(|e| panic!("the stop request: {e}\n{}", stopped.all()));
     assert!(request.contains(&pid.to_string()), "{request}");
