@@ -300,6 +300,12 @@ path = "tests/engine/review_reach.rs"
 name = "review_fence_replay"
 path = "tests/engine/review_fence_replay.rs"
 
+# 2.8 sweep, DR-308 (AD-27 Fence line, AD-42 Reviewer instruction): a
+# producer's claimed approval is returned and the note reaches the author.
+[[test]]
+name = "review_approval_claim"
+path = "tests/engine/review_approval_claim.rs"
+
 # Story 4.26 (AD-42 Escalation to a person): an AI review at its return
 # limit escalates to a person's Review item.
 [[test]]
