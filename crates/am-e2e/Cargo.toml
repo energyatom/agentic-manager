@@ -691,6 +691,38 @@ path = "tests/trust/taint_structured_output.rs"
 name = "call_limit_review"
 path = "tests/engine/call_limit_review.rs"
 
+[[test]]
+name = "schedule_fire"
+path = "tests/engine/schedule_fire.rs"
+
+[[test]]
+name = "schedule_identity"
+path = "tests/engine/schedule_identity.rs"
+
+[[test]]
+name = "schedule_interrupted"
+path = "tests/engine/schedule_interrupted.rs"
+
+[[test]]
+name = "schedule_loop_work"
+path = "tests/engine/schedule_loop_work.rs"
+
+[[test]]
+name = "schedule_words"
+path = "tests/engine/schedule_words.rs"
+
+[[test]]
+name = "schedule_actor_system"
+path = "tests/trust/schedule_actor_system.rs"
+
+[[test]]
+name = "schedule_route"
+path = "tests/trust/schedule_route.rs"
+
+[[test]]
+name = "rule_15_run_start"
+path = "tests/trust/rule_15_run_start.rs"
+
 [dev-dependencies]
 # Story 3.13: the tainted-row golden variant's seam
 # (`am_app::run::testing::with_row_inputs`), compiled only under the feature.

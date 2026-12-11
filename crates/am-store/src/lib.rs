@@ -122,6 +122,7 @@ mod prompt;
 mod resume;
 mod review;
 mod rows;
+mod schedule;
 mod stop;
 mod stop_request;
 mod tries;
@@ -153,8 +154,14 @@ pub use rows::{
     ROW_MAX_BYTES, ROW_MAX_COLUMNS, RowHistoryRecord, RowImport, RowReceipt, RowRecord, RowRef,
     RowSnapshot,
 };
+pub use schedule::{
+    ACTIVE, DueBranch, DueJoin, ORIGIN_SCHEDULED, PAUSED_INVALID, PAUSED_OWNER, ScheduleRow,
+    valid_start_key,
+};
 pub use stop::{StopBy, StopCall};
-pub use stop_request::{StopRequest, take_stop_request, write_stop_request};
+pub use stop_request::{
+    StopRequest, take_serve_stop_request, take_stop_request, write_stop_request,
+};
 pub use tries::{Left, LeftReason, TryKind};
 
 /// The project store's `application_id` (story 2.12, AD-7): stamped on
@@ -291,6 +298,12 @@ pub enum StoreError {
     },
     #[error("no pending config intent {0}")]
     NoConfigIntent(String),
+    /// Story 4.1 (AD-19, DR-239): a scheduled create while the workflow has
+    /// the unfinished run `run` (active or queued); nothing was written.
+    #[error(
+        "refused: the workflow `{workflow}` has the unfinished run {run}, so a scheduled fire starts no run (AD-19); nothing was written"
+    )]
+    WorkflowBusy { workflow: String, run: String },
 }
 
 impl StoreError {
@@ -1015,6 +1028,65 @@ pub enum WriteCommand {
         kind: String,
         next_fire: String,
     },
+    /// Story 4.1 (AD-18): the schedule at (`workflow`, `index`) takes this
+    /// cron, zone, catch-up and next fire in place, keeping its id and state;
+    /// a new one is inserted as `trigger_id`, `paused:owner` (owner answer
+    /// 1). Audited `trigger.synced`.
+    SyncTrigger {
+        trigger_id: String,
+        workflow: String,
+        index: u32,
+        cron: String,
+        tz: String,
+        catch_up: String,
+        next_fire: Option<String>,
+    },
+    /// Story 4.1: the app pauses a schedule whose workflow or cron left the
+    /// valid config (`reason` `invalid-config`); System only. Audited
+    /// `trigger.paused`.
+    PauseTrigger {
+        trigger_id: String,
+        reason: String,
+    },
+    /// Story 4.1: a schedule no longer in its loaded workflow: its row and
+    /// its fires go. Audited `trigger.removed`.
+    RemoveTrigger {
+        trigger_id: String,
+    },
+    /// Story 4.1 (AD-8, AD-15): a person resumes a schedule: `active`, its
+    /// next fire `next_fire`. Refused, with nothing written, for anyone but
+    /// a person. Audited `trigger.resumed`.
+    ResumeTrigger {
+        trigger_id: String,
+        next_fire: String,
+    },
+    /// Story 4.1 (DR-239): a fire that started nothing, its next fire moved
+    /// on; audited `trigger.skipped` naming the blocking run, or the reason.
+    SkipFire {
+        trigger_id: String,
+        scheduled_for: String,
+        next_fire: String,
+        blocking_run: Option<String>,
+        reason: String,
+    },
+    /// Story 4.1 (DR-241, AD-28): the one Failure item of a schedule whose
+    /// fire was skipped for the interrupted run `run_id`, on that run's
+    /// latest started step run; a second for the same pair is refused.
+    /// System only.
+    ScheduleNotice {
+        trigger_id: String,
+        run_id: String,
+        item: NewInboxItem,
+    },
+    /// Story 4.1 (owner answer 5): a person's run start's idempotency key
+    /// names `run_id` of `workflow`, recorded once that run exists (a
+    /// refused start leaves no key); a key recorded already is refused.
+    /// Audited `run.start_key` (the key's sha256 only).
+    ClaimRunStartKey {
+        key: String,
+        workflow: String,
+        run_id: String,
+    },
     /// Story 2.7 (AD-31, AD-35): one capability probe of an Account and
     /// model, at the writer's time, with `passed` set when both parts
     /// passed. `destination` is the Account's `<provider> <base_url>` then;
@@ -1139,7 +1211,14 @@ impl WriteCommand {
             | WriteCommand::ExpireReview { .. }
             | WriteCommand::RecordReviewShown { .. }
             | WriteCommand::FailReview { .. }
-            | WriteCommand::MarkSent { .. } => return None,
+            | WriteCommand::MarkSent { .. }
+            | WriteCommand::SyncTrigger { .. }
+            | WriteCommand::PauseTrigger { .. }
+            | WriteCommand::RemoveTrigger { .. }
+            | WriteCommand::ResumeTrigger { .. }
+            | WriteCommand::SkipFire { .. }
+            | WriteCommand::ScheduleNotice { .. }
+            | WriteCommand::ClaimRunStartKey { .. } => return None,
             WriteCommand::RecordOfferedTools { step_run_id, tools } => {
                 let mut names = tools.clone();
                 names.sort();
@@ -1769,6 +1848,17 @@ impl Store {
         self.writer.clone()
     }
 
+    /// Story 4.1: another handle on this store's one writer thread and
+    /// database (the serve process's scheduler loop and run driver share
+    /// the store it opened). The project's lock is released only once every
+    /// handle (and every [`Writer`]) is dropped.
+    pub fn handle(&self) -> Store {
+        Store {
+            path: self.path.clone(),
+            writer: self.writer.clone(),
+        }
+    }
+
     /// A new read-only connection.
     pub fn reader(&self) -> Result<Reader, StoreError> {
         Reader::open(&self.path)
@@ -2008,6 +2098,11 @@ pub(crate) fn execute(
             branches,
             hand_offs,
         } => {
+            // Story 4.1 (AD-19, DR-239): a scheduled fire starts no run
+            // while the workflow has any unfinished run, queued included.
+            if origin == schedule::ORIGIN_SCHEDULED {
+                schedule::no_unfinished_run(tx, workflow)?;
+            }
             // Story 3.8, review R1 (AD-19): one active run per workflow.
             tries::no_active_run(tx, workflow)?;
             tx.execute(
@@ -2877,6 +2972,63 @@ pub(crate) fn execute(
                 "UPDATE triggers SET last_fired = ?2, next_fire = ?3 WHERE id = ?1",
                 params![trigger_id, scheduled_for, next_fire],
             )?;
+        }
+        WriteCommand::SyncTrigger {
+            trigger_id,
+            workflow,
+            index,
+            cron,
+            tz,
+            catch_up,
+            next_fire,
+        } => {
+            built = Some(vec![schedule::sync(
+                tx, trigger_id, workflow, *index, cron, tz, catch_up, next_fire,
+            )?]);
+        }
+        WriteCommand::PauseTrigger { trigger_id, reason } => {
+            built = Some(vec![schedule::pause(tx, actor, trigger_id, reason)?]);
+        }
+        WriteCommand::RemoveTrigger { trigger_id } => {
+            built = Some(vec![schedule::remove(tx, trigger_id)?]);
+        }
+        WriteCommand::ResumeTrigger {
+            trigger_id,
+            next_fire,
+        } => {
+            built = Some(vec![schedule::resume(tx, actor, trigger_id, next_fire)?]);
+        }
+        WriteCommand::SkipFire {
+            trigger_id,
+            scheduled_for,
+            next_fire,
+            blocking_run,
+            reason,
+        } => {
+            built = Some(vec![schedule::skip(
+                tx,
+                trigger_id,
+                scheduled_for,
+                next_fire,
+                blocking_run,
+                reason,
+            )?]);
+        }
+        WriteCommand::ScheduleNotice {
+            trigger_id,
+            run_id,
+            item,
+        } => {
+            built = Some(schedule::notice(tx, actor, trigger_id, run_id, item, &now)?);
+        }
+        WriteCommand::ClaimRunStartKey {
+            key,
+            workflow,
+            run_id,
+        } => {
+            built = Some(vec![schedule::claim_key(
+                tx, actor, key, workflow, run_id, &now,
+            )?]);
         }
         WriteCommand::RecordProbe {
             account_id,

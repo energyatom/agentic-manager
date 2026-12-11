@@ -1,0 +1,574 @@
+//! Epic 4 story 1, what the loop drives besides fires (ticket verify (7),
+//! (8), (9); plan matrix rows "DR-252", "DR-264", "DR-261/262" and "Stop
+//! request"; owner answer (2); AD-8, AD-18, AD-19, AD-20, AD-40, AD-41,
+//! AD-42):
+//!
+//! - DR-252: a fan-in waiting for its branches whose process ended is
+//!   decided by the loop once its persisted join deadline passed, by the
+//!   same rules the driving process uses, with no `agentic resume`; the
+//!   loop records the join outcome only (no model is called); a run this
+//!   process drives is left to its driver.
+//! - DR-264: a person reviewer's overdue Review item is expired by the
+//!   loop at its `timeout` (the gate fails with a Failure item), with no
+//!   `agentic gate`, `agentic resume` or driving process.
+//! - DR-261, DR-262: a queued hand-off run is started by the loop whether
+//!   its sending process ended, its sending run waits on a person, or the
+//!   delivery was still pending when the sender was killed.
+//! - Stop: a stop request for this process (the serve holder) is taken by
+//!   the loop, which cancels every run it drives and from then on starts
+//!   nothing until a restart: a due fire is skipped (audited, advanced,
+//!   never caught up) and a queued run stays queued.
+//!
+//! API pinned in `support/schedule.rs`. FakeClock and FakeLlm only.
+//! Written before the loop exists (tester, 2026-12-12).
+#![forbid(unsafe_code)]
+
+#[path = "support/mod.rs"]
+mod support;
+
+#[path = "support/resume.rs"]
+mod resume_rig;
+
+#[path = "support/fanout.rs"]
+mod fanout;
+
+#[path = "support/handoff.rs"]
+mod handoff;
+
+#[path = "support/review.rs"]
+mod review;
+
+#[path = "support/schedule.rs"]
+mod schedule;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use am_domain::{InboxKind, RuntimeLayout};
+use am_engine::run::{BranchFailure, JoinPlan, JoinWait, RunPlan};
+use am_engine::scheduler::StopWatch;
+use am_store::{HandOffPayload, Reader, StopRequest, WriteCommand};
+use am_testkit::{FakeClock, FakeLlm};
+use fanout::*;
+use handoff::{
+    RECV_WF, SENDER, TAKEN, TAKER, kill_on, receiver_runs, receiving, sending_to_workflow,
+};
+use review::{drafts, failures, gated_flow, person_review, verdicts};
+use schedule::*;
+use support::*;
+
+/// No schedule at all: the loop does only its other work.
+fn no_schedules() -> Config {
+    Config::valid(vec![])
+}
+
+fn at(t: jiff::Timestamp) -> Arc<FakeClock> {
+    FakeClock::at(&am_store::ts(t))
+}
+
+// ------------------------------------------------------------ DR-252
+
+/// The three-branch run of `fanout_resume_kill` F19, every branch hanging,
+/// the fan-in waiting; `join` decides.
+fn hanging_three(join: JoinPlan, gather: Arc<FakeLlm>) -> RunPlan {
+    let branches = SEATS.iter().map(|seat| branch(seat, hangs())).collect();
+    fan_plan(branches, 4, Some((join, fan_in(gather))))
+}
+
+/// Whether every branch runs with its call sent and the fan-in waits.
+fn all_in_flight(reader: &Reader) -> bool {
+    let Some(run) = reader.runs().unwrap().into_iter().next() else {
+        return false;
+    };
+    let steps = reader.steps(&run.id).unwrap();
+    let calls = reader.calls_for_run(&run.id).unwrap();
+    steps
+        .iter()
+        .any(|s| s.step_key == FAN_IN && s.status == "waiting_branches")
+        && steps.iter().filter(|s| s.step_key == FAN).count() == 3
+        && steps.iter().filter(|s| s.step_key == FAN).all(|b| {
+            b.status == "running"
+                && calls
+                    .iter()
+                    .any(|c| c.step_run_id == b.id && c.sent.as_deref() == Some("yes"))
+        })
+}
+
+/// Killed with every branch in flight; returns the run and the persisted
+/// deadline.
+async fn killed_at_the_join(
+    db: &Path,
+    join: JoinPlan,
+    gather: Arc<FakeLlm>,
+) -> (String, jiff::Timestamp) {
+    let run = resume_rig::kill_when(db, &hanging_three(join, gather), None, all_in_flight).await;
+    let deadline = gather_row(&journal(db))
+        .join_deadline
+        .expect("the deadline was persisted before the kill")
+        .parse()
+        .unwrap();
+    (run, deadline)
+}
+
+/// The time the item `item` was expired, if it was.
+fn expired_at(db: &Path, item: &str) -> Option<String> {
+    let c = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap();
+    c.query_row(
+        "SELECT expired_at FROM inbox_items WHERE id = ?1",
+        [item],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// Both the loop's clock and the writer's at `t`.
+fn clocks_at(t: jiff::Timestamp) -> Arc<FakeClock> {
+    am_store::testing::set_writer_clock(Some(Box::new(move || t)));
+    at(t)
+}
+
+/// Verify (7), policy `fail`: before the deadline the loop leaves the
+/// waiting fan-in alone; past it, with no `agentic resume`, the loop
+/// decides the join: every branch `cancelled_at_join`, the fan-in and the
+/// run `failed` with one Failure item "timed out"; no model is called and
+/// the driver is never asked to start or resume anything.
+#[tokio::test(start_paused = true)]
+async fn a_fan_in_whose_process_ended_is_decided_by_the_loop_at_its_persisted_deadline() {
+    let s = shared();
+    let gather = answers(GATHERED);
+    let (run, deadline) = killed_at_the_join(&s.db, all(&SEATS), gather.clone()).await;
+    let driver = FakeDriver::new(&s.db);
+    let config = no_schedules();
+
+    let clock = clocks_at(deadline - jiff::SignedDuration::from_secs(5));
+    let mut l = schedule_loop(&s.store, &clock, driver.clone(), &config);
+    tick(&mut l).await;
+    assert_eq!(
+        gather_row(&journal(&s.db)).status,
+        "waiting_branches",
+        "not yet"
+    );
+
+    let clock = clocks_at(deadline + jiff::SignedDuration::from_secs(1));
+    let mut l = schedule_loop(&s.store, &clock, driver.clone(), &config);
+    tick(&mut l).await;
+
+    let j = journal(&s.db);
+    for seat in SEATS {
+        assert_eq!(
+            branch_row(&j, seat).ended_reason.as_deref(),
+            Some("cancelled_at_join"),
+            "{seat}"
+        );
+    }
+    assert_eq!(gather_row(&j).status, "failed");
+    let r = Reader::open(&s.db).unwrap().run(&run).unwrap().unwrap();
+    assert_eq!(r.status, "failed");
+    let failure: Vec<_> = j
+        .items
+        .iter()
+        .filter(|i| i.kind == InboxKind::Failure)
+        .collect();
+    assert_eq!(failure.len(), 1, "{:#?}", j.items);
+    assert!(failure[0].body.contains("timed out"), "{}", failure[0].body);
+    assert_eq!(gather.calls(), 0);
+    assert!(driver.calls().is_empty(), "{:?}", driver.calls());
+}
+
+/// Whether two branches succeeded while the fan-in still waits (the
+/// process dies before it commits the join).
+fn quorum_met_uncommitted(reader: &Reader) -> bool {
+    let Some(run) = reader.runs().unwrap().into_iter().next() else {
+        return false;
+    };
+    let steps = reader.steps(&run.id).unwrap();
+    steps
+        .iter()
+        .any(|s| s.step_key == FAN_IN && s.status == "waiting_branches")
+        && steps
+            .iter()
+            .filter(|s| s.step_key == FAN && s.status == "succeeded")
+            .count()
+            == 2
+}
+
+/// Verify (7), policy `continue`, quorum met (plan owner, 2026-12-12: test
+/// realigned to the plan's "same `decide` rules"): quorum 2 of 3, two
+/// branches succeeded and the third in flight when the process died before
+/// it committed the join. Past the deadline the loop commits the join
+/// outcome only (Meet): the fan-in leaves `waiting_branches` (`queued`),
+/// the unfinished branch is `cancelled_at_join`; the fan-in's own call
+/// waits for a person's `agentic resume`, so its model is never called, the
+/// run stays unfinished and the driver is never asked anything.
+#[tokio::test(start_paused = true)]
+async fn under_continue_a_met_quorum_is_committed_by_the_loop_and_the_fan_in_waits_for_a_person() {
+    let s = shared();
+    let gather = answers(GATHERED);
+    let branches = vec![
+        branch(SEATS[0], answers(&says(SEATS[0]))),
+        branch(SEATS[1], answers(&says(SEATS[1]))),
+        branch(SEATS[2], hangs()),
+    ];
+    let join = join_of(&SEATS, JoinWait::Quorum, 2, BranchFailure::Continue);
+    let plan = fan_plan(branches, 4, Some((join, fan_in(gather.clone()))));
+    let run = resume_rig::kill_when(&s.db, &plan, None, quorum_met_uncommitted).await;
+    let deadline: jiff::Timestamp = gather_row(&journal(&s.db))
+        .join_deadline
+        .expect("the deadline was persisted before the kill")
+        .parse()
+        .unwrap();
+    let clock = clocks_at(deadline + jiff::SignedDuration::from_mins(10));
+    let driver = FakeDriver::new(&s.db);
+    let mut l = schedule_loop(&s.store, &clock, driver.clone(), &no_schedules());
+
+    tick(&mut l).await;
+    tick(&mut l).await;
+
+    let j = journal(&s.db);
+    assert_eq!(gather_row(&j).status, "queued", "{:#?}", j.shape());
+    for seat in &SEATS[..2] {
+        assert_eq!(branch_row(&j, seat).status, "succeeded", "{seat}");
+    }
+    assert_eq!(
+        branch_row(&j, SEATS[2]).ended_reason.as_deref(),
+        Some("cancelled_at_join")
+    );
+    assert_eq!(gather.calls(), 0, "the fan-in's call waits for a person");
+    let r = Reader::open(&s.db).unwrap().run(&run).unwrap().unwrap();
+    assert!(r.finished_at.is_none(), "{r:?}");
+    assert!(driver.calls().is_empty(), "{:?}", driver.calls());
+}
+
+/// Verify (7), policy `continue`, every branch still in flight past the
+/// deadline (plan owner, 2026-12-12: test realigned to the plan's "same
+/// `decide` rules", story 3.14 D6): the loop commits `decide`'s outcome,
+/// Fail "timed out": every branch `cancelled_at_join`, the fan-in and the
+/// run `failed` with one Failure item; no model is called and the driver
+/// is never asked anything.
+#[tokio::test(start_paused = true)]
+async fn under_continue_with_every_branch_unfinished_the_loop_commits_the_timed_out_failure() {
+    let s = shared();
+    let gather = answers(GATHERED);
+    let join = join_of(&SEATS, JoinWait::All, 3, BranchFailure::Continue);
+    let (run, deadline) = killed_at_the_join(&s.db, join, gather.clone()).await;
+    let clock = clocks_at(deadline + jiff::SignedDuration::from_mins(10));
+    let driver = FakeDriver::new(&s.db);
+    let mut l = schedule_loop(&s.store, &clock, driver.clone(), &no_schedules());
+
+    tick(&mut l).await;
+    tick(&mut l).await;
+
+    let j = journal(&s.db);
+    assert_eq!(gather_row(&j).status, "failed", "{:#?}", j.shape());
+    for seat in SEATS {
+        assert_eq!(
+            branch_row(&j, seat).ended_reason.as_deref(),
+            Some("cancelled_at_join")
+        );
+    }
+    let r = Reader::open(&s.db).unwrap().run(&run).unwrap().unwrap();
+    assert_eq!(r.status, "failed");
+    let failure: Vec<_> = j
+        .items
+        .iter()
+        .filter(|i| i.kind == InboxKind::Failure)
+        .collect();
+    assert_eq!(failure.len(), 1, "{:#?}", j.items);
+    assert!(failure[0].body.contains("timed out"), "{}", failure[0].body);
+    assert_eq!(gather.calls(), 0);
+    assert!(driver.calls().is_empty(), "{:?}", driver.calls());
+}
+
+/// A run this process drives is its driver's: past the deadline the loop
+/// leaves its fan-in waiting.
+#[tokio::test(start_paused = true)]
+async fn a_fan_in_of_a_run_this_process_drives_is_left_to_its_driver() {
+    let s = shared();
+    let (run, deadline) = killed_at_the_join(&s.db, all(&SEATS), answers(GATHERED)).await;
+    let clock = clocks_at(deadline + jiff::SignedDuration::from_hours(1));
+    let driver = FakeDriver::new(&s.db);
+    driver.claim(&run);
+    let mut l = schedule_loop(&s.store, &clock, driver.clone(), &no_schedules());
+
+    tick(&mut l).await;
+
+    assert_eq!(gather_row(&journal(&s.db)).status, "waiting_branches");
+}
+
+// ------------------------------------------------------------ DR-264
+
+/// Verify (8): a person's review with a 10-minute timeout waits; no
+/// process drives the run. At 5 minutes the loop expires nothing; at 11
+/// it expires the item: the gate fails (`timed_out`), one Failure item,
+/// the run `failed`; the driver is never asked anything.
+#[tokio::test]
+async fn an_overdue_person_review_is_expired_by_the_loop_at_its_timeout() {
+    let start: jiff::Timestamp = CLOCK.parse().unwrap();
+    am_store::testing::set_writer_clock(Some(Box::new(move || start)));
+    let s = shared();
+    let plan = RunPlan {
+        clock: FakeClock::at(CLOCK),
+        ..gated_flow(
+            drafts(),
+            person_review(review::PRODUCER, 2, Some(Duration::from_secs(600))),
+        )
+    };
+    let waiting = handoff::drive(&s.store, &plan).await;
+    assert_eq!(waiting.status, "waiting_human", "{waiting:?}");
+    let item = waiting.item.clone().expect("the Review item");
+    let driver = FakeDriver::new(&s.db);
+
+    let clock = clocks_at(start + jiff::SignedDuration::from_mins(5));
+    let mut l = schedule_loop(&s.store, &clock, driver.clone(), &no_schedules());
+    tick(&mut l).await;
+    let r = Reader::open(&s.db).unwrap();
+    assert_eq!(r.inbox_item(&item).unwrap().unwrap().status, "open");
+    drop(r);
+
+    let clock = clocks_at(start + jiff::SignedDuration::from_mins(11));
+    let mut l = schedule_loop(&s.store, &clock, driver.clone(), &no_schedules());
+    tick(&mut l).await;
+
+    // Plan owner, 2026-12-12 (test realigned to the plan's "Failure item
+    // as today"): today's expiry sets `expired_at` at the timeout and
+    // leaves the item unresolved.
+    let r = Reader::open(&s.db).unwrap();
+    assert_eq!(
+        expired_at(&s.db, &item).as_deref(),
+        Some("2026-11-24T10:11:00.000Z")
+    );
+    let row = r.inbox_item(&item).unwrap().unwrap();
+    assert_ne!(row.status, "resolved", "{row:?}");
+    assert_eq!(r.run(&waiting.run_id).unwrap().unwrap().status, "failed");
+    drop(r);
+    assert_eq!(failures(&journal(&s.db)).len(), 1);
+    let v = verdicts(&s.db, &waiting.run_id);
+    assert_eq!(v.last().unwrap().verdict, "timed_out", "{v:#?}");
+    assert!(driver.calls().is_empty(), "{:?}", driver.calls());
+}
+
+// ------------------------------------------------------------ DR-261, DR-262
+
+/// The receiving workflow's plan the driver starts a queued run on.
+fn receiver_driver(db: &Path) -> Arc<FakeDriver> {
+    FakeDriver::new(db).with(receiving(vec![step(TAKER, texts(&[TAKEN]))]))
+}
+
+/// Verify (9), DR-261: the sending run ended (succeeded; its process is
+/// gone) and left one queued run of the receiving workflow; the loop
+/// starts it through the driver and it runs.
+#[tokio::test]
+async fn a_queued_hand_off_run_whose_sender_ended_is_started_by_the_loop() {
+    let s = shared();
+    let sent = handoff::drive(
+        &s.store,
+        &sending_to_workflow(step(SENDER, texts(&["sent"])), None, HandOffPayload::Output),
+    )
+    .await;
+    assert_eq!(sent.status, "succeeded");
+    assert_eq!(receiver_runs(&s.db)[0].status, "queued");
+    let driver = receiver_driver(&s.db);
+    let mut l = schedule_loop(
+        &s.store,
+        &FakeClock::at(CLOCK),
+        driver.clone(),
+        &no_schedules(),
+    );
+
+    tick(&mut l).await;
+    driver.settle();
+
+    assert_eq!(driver.calls(), vec![format!("queued:{RECV_WF}")]);
+    let got = receiver_runs(&s.db);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].status, "succeeded", "{got:#?}");
+    tick(&mut l).await;
+    assert_eq!(driver.calls().len(), 1, "nothing left to start");
+}
+
+/// Verify (9), DR-262: the sending run waits on a person at a gate after
+/// its sending step; its queued receiving run is started by the loop all
+/// the same, and the sender keeps waiting.
+#[tokio::test]
+async fn a_queued_hand_off_run_whose_sender_waits_on_a_person_is_started_by_the_loop() {
+    let s = shared();
+    let sent = handoff::drive(
+        &s.store,
+        &sending_to_workflow(
+            step(SENDER, texts(&["sent"])),
+            Some(gate("after", never())),
+            HandOffPayload::Output,
+        ),
+    )
+    .await;
+    assert_eq!(sent.status, "waiting_human");
+    let driver = receiver_driver(&s.db);
+    let mut l = schedule_loop(
+        &s.store,
+        &FakeClock::at(CLOCK),
+        driver.clone(),
+        &no_schedules(),
+    );
+
+    tick(&mut l).await;
+    driver.settle();
+
+    assert_eq!(receiver_runs(&s.db)[0].status, "succeeded");
+    let r = Reader::open(&s.db).unwrap();
+    assert_eq!(r.run(&sent.run_id).unwrap().unwrap().status, "running");
+    assert!(
+        r.inbox_item(sent.item.as_deref().unwrap())
+            .unwrap()
+            .unwrap()
+            .status
+            == "open"
+    );
+}
+
+/// DR-261: the sender was killed after its sending commit and before the
+/// delivery: the loop delivers it (once), then starts the queued run.
+#[tokio::test]
+async fn a_pending_delivery_of_a_killed_sender_is_delivered_and_started_by_the_loop() {
+    let s = shared();
+    let plan = sending_to_workflow(
+        step(SENDER, texts(&["sent"])),
+        Some(step("after", hangs())),
+        HandOffPayload::Output,
+    );
+    kill_on(&s.db, &plan, |r| !r.pending_hand_offs().unwrap().is_empty()).await;
+    assert!(receiver_runs(&s.db).is_empty());
+    let driver = receiver_driver(&s.db);
+    let mut l = schedule_loop(
+        &s.store,
+        &FakeClock::at(CLOCK),
+        driver.clone(),
+        &no_schedules(),
+    );
+
+    tick(&mut l).await;
+    driver.settle();
+
+    let got = receiver_runs(&s.db);
+    assert_eq!(got.len(), 1, "{got:#?}");
+    assert_eq!(got[0].status, "succeeded");
+    assert!(
+        Reader::open(&s.db)
+            .unwrap()
+            .pending_hand_offs()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+// ------------------------------------------------------------ stop
+
+/// The serve holder's start time in its lock record.
+const STARTED: &str = "2026-12-14T11:00:00.000Z";
+
+/// A runtime folder with a lock file (the stop request's owner check reads
+/// it).
+fn runtime(dir: &Path) -> RuntimeLayout {
+    let rt = dir.join("rt");
+    std::fs::create_dir_all(&rt).unwrap();
+    let layout = RuntimeLayout::at(rt);
+    std::fs::write(layout.lock(), b"").unwrap();
+    layout
+}
+
+/// Matrix "Stop request": `agentic stop` against the serve holder writes
+/// the stop request for this process; the loop takes it, cancels the run it
+/// drives at a safe point, and then starts nothing: the next due fire is
+/// skipped (audited, its next fire moved on, never caught up) and a queued
+/// run stays queued. A new loop (a restart) is not held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_request_cancels_the_driven_run_and_holds_the_loop_until_restart() {
+    let s = shared();
+    let layout = runtime(s.dir.path());
+    let clock = FakeClock::at(MONDAY);
+    let config = Config::valid(vec![spec(WF, 0, TUESDAY_8)]);
+    let driver = FakeDriver::new(&s.db).with(one_step(hanging()));
+    let watch = || StopWatch {
+        layout: layout.clone(),
+        pid: std::process::id(),
+        started_at: STARTED.into(),
+    };
+    let mut l = watched_loop(&s.store, &clock, driver.clone(), &config, watch());
+    tick(&mut l).await;
+    let id = entry(&s.db, WF, 0).id;
+    resume_trigger(&s.store, &id, MONDAY);
+    clock.set("2026-12-15T08:00:00Z");
+    tick(&mut l).await;
+    let run = runs_of(&s.db, WF)[0].id.clone();
+    let queued = am_store::new_id();
+    s.store
+        .writer()
+        .exec(
+            owner(),
+            WriteCommand::QueueRun {
+                run_id: queued.clone(),
+                workflow: WF.into(),
+                origin: "manual".into(),
+            },
+        )
+        .unwrap();
+
+    am_store::write_stop_request(
+        &layout,
+        &StopRequest {
+            pid: std::process::id(),
+            started_at: STARTED.into(),
+            runs: vec![run.clone()],
+            nonce: "nonce-test-1".into(),
+        },
+    )
+    .unwrap();
+    clock.set("2026-12-15T08:00:02Z");
+    tick(&mut l).await;
+    driver.settle();
+
+    assert!(l.held(), "the loop holds after the stop");
+    assert!(driver.calls().contains(&"cancel_all".to_string()));
+    let r = Reader::open(&s.db).unwrap();
+    assert_eq!(r.run(&run).unwrap().unwrap().status, "cancelled");
+    drop(r);
+
+    clock.set("2026-12-22T08:00:00Z");
+    tick(&mut l).await;
+    clock.set("2026-12-22T09:00:00Z");
+    tick(&mut l).await;
+    let starts: Vec<String> = driver
+        .calls()
+        .into_iter()
+        .filter(|c| c.starts_with("start:") || c.starts_with("queued:"))
+        .collect();
+    assert_eq!(
+        starts,
+        vec![format!("start:{WF}")],
+        "nothing started in the hold"
+    );
+    assert_eq!(
+        Reader::open(&s.db)
+            .unwrap()
+            .run(&queued)
+            .unwrap()
+            .unwrap()
+            .status,
+        "queued"
+    );
+    assert!(
+        skips(&s.db).iter().any(|e| e["target"] == id.as_str()),
+        "the held fire is audited"
+    );
+    assert_eq!(entry(&s.db, WF, 0).next_fire.as_deref(), Some(THIRD_FIRE));
+
+    // A restart: a new loop is not held and, past the next fire time,
+    // starts the queued run (no catch-up of the held fire).
+    let driver2 = FakeDriver::new(&s.db).with(one_step(texts(&["done"])));
+    let mut fresh = watched_loop(&s.store, &clock, driver2.clone(), &config, watch());
+    tick(&mut fresh).await;
+    driver2.settle();
+    assert!(!fresh.held());
+    assert_eq!(driver2.calls(), vec![format!("queued:{WF}")]);
+}

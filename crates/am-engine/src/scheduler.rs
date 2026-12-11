@@ -13,10 +13,17 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use am_domain::{Actor, Clock};
-use am_store::{Reader, StoreError, TriggerRow, WriteCommand, Writer, ts};
+use am_domain::{
+    Actor, Clock, InboxKind, RunDriver, RunStartRequest, RunStarted, RuntimeLayout, Taint,
+};
+use am_store::{
+    ACTIVE, NewInboxItem, PAUSED_INVALID, Reader, ScheduleRow, Store, StoreError, TriggerRow,
+    WriteCommand, Writer, new_id, ts,
+};
 use jiff::Timestamp;
 use tokio_util::sync::CancellationToken;
+
+use crate::schedule_words::describe;
 
 /// The longest the loop sleeps between ticks (AD-18).
 pub const MAX_TICK: Duration = Duration::from_secs(30);
@@ -33,6 +40,9 @@ pub enum ScheduleError {
     Store(#[from] StoreError),
     #[error("{0}")]
     Time(String),
+    /// Story 4.1: no schedule has this id.
+    #[error("there is no schedule {0}; `agentic schedules list` shows each one with its id")]
+    NoSchedule(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +58,15 @@ impl CatchUp {
             "skip" => CatchUp::Skip,
             "all" => CatchUp::All,
             _ => CatchUp::Once,
+        }
+    }
+
+    /// The word the store keeps.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CatchUp::Once => "once",
+            CatchUp::Skip => "skip",
+            CatchUp::All => "all",
         }
     }
 }
@@ -307,6 +326,509 @@ impl Scheduler {
                 _ = tokio::time::sleep(sleep) => {}
             }
         }
+    }
+}
+
+// ------------------------------------------------------------------ the loop
+//
+// Epic 4 story 1 (AD-8, AD-18, AD-19, AD-20, AD-40, AD-41, AD-42; owner
+// answers 2026-12-12): the loop `agentic serve` runs over the project's
+// triggers table. Each tick it takes a stop request for this process, syncs
+// the `schedule:` triggers of the config into the table, fires the due ones
+// through the run-driving port, and drives what a running process would
+// otherwise wait for: overdue person reviews, due fan-in deadlines of runs
+// nobody drives, pending hand-offs and the oldest queued run of each idle
+// workflow. It never takes a person's decision: it starts runs (as
+// `System(scheduler)`) and records outcomes the engine's rules give.
+
+/// One `schedule:` trigger of the config: its workflow, its index in that
+/// workflow's `triggers:` list, its cron, its zone (the company's unless
+/// the trigger names one) and its catch-up policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleSpec {
+    pub workflow: String,
+    pub index: u32,
+    pub cron: String,
+    pub timezone: String,
+    pub catch_up: CatchUp,
+}
+
+/// The config's schedules as the loop reads them at each tick: the
+/// triggers of a valid snapshot, or `Invalid` when there is no valid
+/// snapshot (every row is then paused `invalid-config`, none removed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduleConfig {
+    Valid(Vec<ScheduleSpec>),
+    Invalid,
+}
+
+/// Where the loop reads the config, at each tick.
+pub type ConfigSource = Arc<dyn Fn() -> ScheduleConfig + Send + Sync>;
+
+/// The stop request the loop watches for (AD-20): the serve holder's
+/// runtime folder, pid and lock-record start time.
+#[derive(Debug, Clone)]
+pub struct StopWatch {
+    pub layout: RuntimeLayout,
+    pub pid: u32,
+    pub started_at: String,
+}
+
+/// What the loop is built from.
+pub struct LoopParts {
+    pub clock: Arc<dyn Clock>,
+    pub store: Arc<Store>,
+    pub driver: Arc<dyn RunDriver>,
+    pub config: ConfigSource,
+    pub stop: Option<StopWatch>,
+}
+
+/// One schedule as `agentic schedules list` and the API show it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleEntry {
+    pub id: String,
+    pub workflow: String,
+    pub index: u32,
+    pub cron: String,
+    pub timezone: String,
+    pub catch_up: CatchUp,
+    pub words: String,
+    /// `active`, `paused:owner` or `paused:invalid-config`.
+    pub state: String,
+    pub next_fire: Option<String>,
+    pub last_fired: Option<String>,
+    /// How to resume it, while it is paused.
+    pub resume: Option<String>,
+}
+
+fn entry_of(row: ScheduleRow) -> ScheduleEntry {
+    let catch_up = CatchUp::parse(&row.catch_up);
+    let resume = row
+        .state
+        .starts_with("paused")
+        .then(|| format!("agentic schedules resume {}", row.id));
+    ScheduleEntry {
+        words: describe(&row.cron, catch_up),
+        id: row.id,
+        workflow: row.workflow,
+        index: row.index,
+        cron: row.cron,
+        timezone: row.tz,
+        catch_up,
+        state: row.state,
+        next_fire: row.next_fire,
+        last_fired: row.last_fired,
+        resume,
+    }
+}
+
+/// Every schedule, by workflow, then index, with its words.
+pub fn list(reader: &Reader) -> Result<Vec<ScheduleEntry>, ScheduleError> {
+    Ok(reader.schedules()?.into_iter().map(entry_of).collect())
+}
+
+/// The resume of the schedule `trigger_id` by `by` at `now`: `active`, its
+/// next fire computed from `now` (the paused time is not caught up). Only a
+/// person's is taken: the writer refuses any other actor, with nothing
+/// written.
+pub fn resume_trigger(
+    store: &Store,
+    by: Actor,
+    trigger_id: &str,
+    now: Timestamp,
+) -> Result<(), ScheduleError> {
+    let Some(row) = store.reader()?.trigger(trigger_id)? else {
+        return Err(ScheduleError::NoSchedule(trigger_id.to_string()));
+    };
+    let next = next_after(&row.cron, &row.tz, now)?;
+    store.writer().exec(
+        by,
+        WriteCommand::ResumeTrigger {
+            trigger_id: trigger_id.to_string(),
+            next_fire: ts(next),
+        },
+    )?;
+    Ok(())
+}
+
+/// The scheduler loop of a project (see the section's notes).
+pub struct ScheduleLoop {
+    parts: LoopParts,
+    /// A stop request was taken: nothing starts until a restart.
+    held: bool,
+    /// The config last synced into the triggers table: an unchanged config
+    /// is not synced again.
+    synced: Option<ScheduleConfig>,
+    /// What was logged already, so a failure that repeats every tick is
+    /// logged once.
+    warned: std::collections::HashSet<String>,
+}
+
+/// How often `run` ticks: the stop request is polled at least this often.
+pub const LOOP_TICK: Duration = Duration::from_secs(1);
+
+impl ScheduleLoop {
+    pub fn new(parts: LoopParts) -> ScheduleLoop {
+        ScheduleLoop {
+            parts,
+            held: false,
+            synced: None,
+            warned: std::collections::HashSet::new(),
+        }
+    }
+
+    /// Whether a stop request was taken: the loop starts nothing until the
+    /// process restarts.
+    pub fn held(&self) -> bool {
+        self.held
+    }
+
+    fn exec(&self, cmd: WriteCommand) -> Result<(), StoreError> {
+        self.parts.store.writer().exec(sched_actor(), cmd)
+    }
+
+    /// One tick (see the section's notes). Each phase runs whatever the
+    /// others did: a phase's error is logged (once while it repeats) and the
+    /// tick goes on; the first error is returned.
+    pub async fn tick(&mut self) -> Result<(), ScheduleError> {
+        self.take_stop();
+        let now = self.parts.clock.now();
+        let mut first: Option<ScheduleError> = None;
+        let sync = self.sync(now).await;
+        self.note("sync", sync, &mut first);
+        let fire = self.fire(now).await;
+        self.note("fire", fire, &mut first);
+        if !self.held {
+            let at = ts(now);
+            // DR-264: a person's review past its due time.
+            let expired = crate::review::expire_overdue(&self.parts.store, &at)
+                .map(|_| ())
+                .map_err(ScheduleError::from);
+            self.note("reviews", expired, &mut first);
+            // DR-252: a due fan-in deadline of a run nobody drives.
+            let joins = crate::fanout::decide_due_joins(
+                &self.parts.store,
+                &at,
+                &self.parts.driver.driving(),
+            )
+            .map(|_| ())
+            .map_err(ScheduleError::from);
+            self.note("joins", joins, &mut first);
+            // DR-261, DR-262: pending hand-offs, then each idle workflow's
+            // oldest queued run.
+            let delivered = crate::handoff::deliver_pending(&self.parts.store)
+                .map(|_| ())
+                .map_err(ScheduleError::from);
+            self.note("hand-offs", delivered, &mut first);
+            let queued = self.start_queued().await;
+            self.note("queued", queued, &mut first);
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    /// Logs a phase's error once while it repeats; keeps the first.
+    fn note(
+        &mut self,
+        phase: &str,
+        done: Result<(), ScheduleError>,
+        first: &mut Option<ScheduleError>,
+    ) {
+        if let Err(e) = done {
+            self.warn_once(format!("the scheduler's {phase} failed: {e}"));
+            first.get_or_insert(e);
+        }
+    }
+
+    fn warn_once(&mut self, words: String) {
+        if self.warned.insert(words.clone()) {
+            tracing::warn!("{words}");
+        }
+    }
+
+    /// The loop of `agentic serve`: a tick every [`LOOP_TICK`] until its
+    /// task is aborted; a tick's error is logged and the loop goes on.
+    pub async fn run(mut self) {
+        loop {
+            // Each phase's error was logged by the tick.
+            let _ = self.tick().await;
+            tokio::time::sleep(LOOP_TICK).await;
+        }
+    }
+
+    /// AD-20: a stop request for this process cancels every run it drives
+    /// and holds the loop until a restart.
+    fn take_stop(&mut self) {
+        if self.held {
+            return;
+        }
+        let Some(w) = &self.parts.stop else {
+            return;
+        };
+        if am_store::take_serve_stop_request(&w.layout, w.pid, &w.started_at).is_some() {
+            tracing::warn!(
+                "agentic stop: every run this server drives is stopped at its next safe point, and nothing starts until the server restarts"
+            );
+            self.parts.driver.cancel_all();
+            self.held = true;
+        }
+    }
+
+    /// The config's schedules into the triggers table (AD-18).
+    async fn sync(&mut self, now: Timestamp) -> Result<(), ScheduleError> {
+        // The config source reads the disk: off the async worker.
+        let source = self.parts.config.clone();
+        let config = tokio::task::spawn_blocking(move || source())
+            .await
+            .map_err(|e| ScheduleError::Time(format!("the config read failed: {e}")))?;
+        if self.synced.as_ref() == Some(&config) {
+            return Ok(());
+        }
+        self.sync_config(&config, now)?;
+        self.synced = Some(config);
+        Ok(())
+    }
+
+    fn sync_config(&self, config: &ScheduleConfig, now: Timestamp) -> Result<(), ScheduleError> {
+        let rows = self.parts.store.reader()?.schedules()?;
+        let specs = match config {
+            ScheduleConfig::Invalid => {
+                for row in rows.iter().filter(|r| r.state != PAUSED_INVALID) {
+                    self.pause_invalid(&row.id)?;
+                }
+                return Ok(());
+            }
+            ScheduleConfig::Valid(specs) => specs,
+        };
+        for spec in specs {
+            let next = next_after(&spec.cron, &spec.timezone, now);
+            let row = rows
+                .iter()
+                .find(|r| r.workflow == spec.workflow && r.index == spec.index);
+            let changed = row.is_none_or(|r| {
+                r.cron != spec.cron || r.tz != spec.timezone || r.catch_up != spec.catch_up.as_str()
+            });
+            if changed {
+                self.exec(WriteCommand::SyncTrigger {
+                    trigger_id: row.map_or_else(new_id, |r| r.id.clone()),
+                    workflow: spec.workflow.clone(),
+                    index: spec.index,
+                    cron: spec.cron.clone(),
+                    tz: spec.timezone.clone(),
+                    catch_up: spec.catch_up.as_str().into(),
+                    next_fire: next.as_ref().ok().map(|n| ts(*n)),
+                })?;
+            }
+            if let Err(e) = &next {
+                let id = self.id_of(&spec.workflow, spec.index)?;
+                if let Some(id) = id {
+                    let state = self.parts.store.reader()?.trigger(&id)?.map(|t| t.state);
+                    if state.as_deref() != Some(PAUSED_INVALID) {
+                        tracing::warn!(trigger = %id, "the schedule's cron cannot be computed: {e}");
+                        self.pause_invalid(&id)?;
+                    }
+                }
+            }
+        }
+        for row in &rows {
+            let kept = specs
+                .iter()
+                .any(|s| s.workflow == row.workflow && s.index == row.index);
+            if !kept {
+                self.exec(WriteCommand::RemoveTrigger {
+                    trigger_id: row.id.clone(),
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn id_of(&self, workflow: &str, index: u32) -> Result<Option<String>, ScheduleError> {
+        Ok(self
+            .parts
+            .store
+            .reader()?
+            .schedules()?
+            .into_iter()
+            .find(|r| r.workflow == workflow && r.index == index)
+            .map(|r| r.id))
+    }
+
+    fn pause_invalid(&self, id: &str) -> Result<(), ScheduleError> {
+        self.exec(WriteCommand::PauseTrigger {
+            trigger_id: id.to_string(),
+            reason: "invalid-config".into(),
+        })?;
+        Ok(())
+    }
+
+    /// Fires every due active schedule (AD-18's catch-up policy); while
+    /// held, a due fire is skipped and never caught up.
+    async fn fire(&self, now: Timestamp) -> Result<(), ScheduleError> {
+        let rows = self.parts.store.reader()?.schedules()?;
+        for row in rows.into_iter().filter(|r| r.state == ACTIVE) {
+            let Some(next) = row.next_fire.as_deref() else {
+                continue;
+            };
+            let Ok(next) = next.parse::<Timestamp>() else {
+                tracing::warn!(trigger = %row.id, "the schedule's next fire `{next}` is not a time");
+                continue;
+            };
+            let policy = CatchUp::parse(&row.catch_up);
+            let (fires, new_next) = match due(&row.cron, &row.tz, policy, next, now) {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::warn!(trigger = %row.id, "the schedule's next fire cannot be computed: {e}");
+                    continue;
+                }
+            };
+            if fires.is_empty() {
+                if new_next != next {
+                    // Catch-up `skip`: the missed times start nothing.
+                    self.skip(&row, next, new_next, None, "catch_up_skip")?;
+                }
+                continue;
+            }
+            for (at, kind) in fires {
+                if self.held {
+                    self.skip(&row, at, new_next, None, "stopped")?;
+                    continue;
+                }
+                let started = self
+                    .parts
+                    .driver
+                    .start(RunStartRequest::Scheduled {
+                        workflow: row.workflow.clone(),
+                        trigger_id: row.id.clone(),
+                    })
+                    .await;
+                match started {
+                    Ok(RunStarted::Started { run_id } | RunStarted::Queued { run_id }) => {
+                        tracing::info!(trigger = %row.id, run = %run_id, "a schedule fired a run");
+                        self.exec(WriteCommand::RecordFire {
+                            trigger_id: row.id.clone(),
+                            scheduled_for: ts(at),
+                            kind: kind.as_str().into(),
+                            next_fire: ts(new_next),
+                        })?;
+                    }
+                    Ok(RunStarted::Busy { blocking_run }) => {
+                        self.skip(&row, at, new_next, Some(&blocking_run), "unfinished_run")?;
+                        self.notice(&row, at, &blocking_run)?;
+                    }
+                    Err(e) if e.is_stopped() => {
+                        self.skip(&row, at, new_next, None, "stopped")?;
+                    }
+                    Err(e) => {
+                        tracing::warn!(trigger = %row.id, "a scheduled fire did not start its run: {e}");
+                        self.skip(&row, at, new_next, None, "not_started")?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A fire that started nothing: audited and logged, its next fire on.
+    fn skip(
+        &self,
+        row: &ScheduleRow,
+        at: Timestamp,
+        new_next: Timestamp,
+        blocking_run: Option<&str>,
+        reason: &str,
+    ) -> Result<(), ScheduleError> {
+        tracing::info!(
+            trigger = %row.id,
+            workflow = %row.workflow,
+            blocking_run = blocking_run.unwrap_or("none"),
+            reason,
+            "a scheduled fire was skipped"
+        );
+        self.exec(WriteCommand::SkipFire {
+            trigger_id: row.id.clone(),
+            scheduled_for: ts(at),
+            next_fire: ts(new_next),
+            blocking_run: blocking_run.map(str::to_string),
+            reason: reason.into(),
+        })?;
+        Ok(())
+    }
+
+    /// DR-241 (owner answer 3): a fire skipped because the workflow's run
+    /// is interrupted (unfinished, not queued, waiting on nobody, driven by
+    /// no one here) raises one Failure item per (schedule, run). It never
+    /// moves the run on.
+    fn notice(&self, row: &ScheduleRow, at: Timestamp, run: &str) -> Result<(), ScheduleError> {
+        if self.parts.driver.driving().iter().any(|d| d == run) {
+            return Ok(());
+        }
+        let reader = self.parts.store.reader()?;
+        if !reader.interrupted_runs()?.iter().any(|r| r.id == run)
+            || reader.schedule_notice(&row.id, run)?.is_some()
+        {
+            return Ok(());
+        }
+        if !reader.has_started_step(run)? {
+            tracing::warn!(trigger = %row.id, run = %run, "the interrupted run has no started step to attach a notice to; the skip is logged only");
+            return Ok(());
+        }
+        drop(reader);
+        let words = describe(&row.cron, CatchUp::parse(&row.catch_up));
+        let item = NewInboxItem {
+            id: new_id(),
+            kind: InboxKind::Failure,
+            payload: None,
+            taint: Taint::Clean,
+            title: format!("A schedule of {} started no run", row.workflow),
+            body: format!(
+                "The schedule {} of workflow `{}` ({words}) did not start a run at {}: the workflow's run {run} was interrupted (its process stopped before it ended), and a schedule never resumes a run. Run `agentic resume` to go on with run {run}, or `agentic stop` to stop it. `agentic stop` stops everything, and its release command undoes that.",
+                row.id,
+                row.workflow,
+                ts(at)
+            ),
+            max_returns: None,
+        };
+        self.exec(WriteCommand::ScheduleNotice {
+            trigger_id: row.id.clone(),
+            run_id: run.to_string(),
+            item,
+        })?;
+        Ok(())
+    }
+
+    /// DR-261, DR-262 (AD-19): each workflow with a queued run and no
+    /// active run starts its oldest queued run through the driver.
+    async fn start_queued(&mut self) -> Result<(), ScheduleError> {
+        let reader = self.parts.store.reader()?;
+        let mut workflows: Vec<String> = Vec::new();
+        for run in reader.runs()?.into_iter().rev() {
+            if run.status == "queued" && !workflows.contains(&run.workflow) {
+                workflows.push(run.workflow);
+            }
+        }
+        let mut idle: Vec<(String, String)> = Vec::new();
+        for w in workflows {
+            if reader.active_run(&w)?.is_none()
+                && let Some(oldest) = reader.queued_runs(&w)?.into_iter().next()
+            {
+                idle.push((w, oldest.id));
+            }
+        }
+        drop(reader);
+        for (workflow, oldest) in idle {
+            match self.parts.driver.start_queued(workflow.clone()).await {
+                Ok(Some(run)) => {
+                    tracing::info!(workflow = %workflow, run = %run, "a queued run started")
+                }
+                Ok(None) => {}
+                // Once per (run, reason): the run stays queued and is tried
+                // again next tick.
+                Err(e) => self.warn_once(format!(
+                    "the queued run {oldest} of `{workflow}` did not start: {e}"
+                )),
+            }
+        }
+        Ok(())
     }
 }
 

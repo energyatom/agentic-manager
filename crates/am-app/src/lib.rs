@@ -45,6 +45,8 @@ pub mod resume;
 pub mod routing;
 pub mod run;
 pub mod runtime;
+pub mod schedules;
+pub mod serve_driver;
 pub mod serving;
 pub mod smoke;
 mod spend;

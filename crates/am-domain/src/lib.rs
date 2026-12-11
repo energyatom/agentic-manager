@@ -53,6 +53,7 @@ pub mod net;
 pub mod redaction;
 pub mod routing;
 pub mod rows;
+pub mod run_driver;
 pub mod runtime;
 pub mod secrets;
 pub mod terminal;
@@ -105,6 +106,7 @@ pub use net::{
     AuthRef, AuthScheme, BodyChunks, Caller, EgressClient, EgressDirectory, EgressError, Endpoint,
     HttpMethod, HttpRequest, HttpResponse, reserved_local_account,
 };
+pub use run_driver::{DRIVER_STOPPED, RunDriver, RunDriverError, RunStartRequest, RunStarted};
 pub use runtime::{
     IdentityError, MacId, ProjectId, ProjectIdentity, RootIdentity, RuntimeBase, RuntimeLayout,
     VolumeState,

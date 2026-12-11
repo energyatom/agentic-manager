@@ -924,6 +924,137 @@ impl Run<'_> {
     }
 }
 
+/// Story 4.1 (DR-252; AD-8, AD-18, AD-40): every fan-in waiting for its
+/// branches whose persisted join deadline passed at `now`, in a run no
+/// process drives (`driving` names those this one does), is decided by
+/// [`decide`] with the deadline passed, from the committed rows, and its
+/// outcome committed as `System(engine)` with the words [`Run::commit_join`]
+/// uses: the join outcome only. The unfinished branches are cut at the join
+/// (their calls lost at their reservation, as a kill leaves them); nothing
+/// more runs: the fan-in's own work waits for a person's `agentic resume`.
+/// The fan-in step runs it decided.
+pub fn decide_due_joins(
+    store: &am_store::Store,
+    now: &str,
+    driving: &[String],
+) -> Result<Vec<String>, StoreError> {
+    let mut decided = Vec::new();
+    for due in store.reader()?.due_joins(now)? {
+        if driving.contains(&due.run_id) {
+            continue;
+        }
+        let policy = match due.on_branch_failure.as_str() {
+            "continue" => BranchFailure::Continue,
+            "ask" => BranchFailure::Ask,
+            _ => BranchFailure::Fail,
+        };
+        let parse = |b: &am_store::DueBranch| StepStatus::parse(&b.status);
+        let open = |b: &am_store::DueBranch| {
+            matches!(parse(b), Some(StepStatus::Queued | StepStatus::Running))
+        };
+        let mut counts = Counts {
+            succeeded: 0,
+            failed: 0,
+            unfinished: 0,
+        };
+        for b in &due.branches {
+            match parse(b) {
+                Some(StepStatus::Succeeded) => counts.succeeded += 1,
+                Some(StepStatus::Queued | StepStatus::Running) => counts.unfinished += 1,
+                _ => counts.failed += 1,
+            }
+        }
+        let decision = decide(counts, due.need, policy, true, due.asked);
+        let cancel: Vec<BranchCancel> = due
+            .branches
+            .iter()
+            .filter(|b| open(b))
+            .map(|b| BranchCancel {
+                step_run_id: b.step_run_id.clone(),
+                call: None,
+            })
+            .collect();
+        let timeout = matches!(decision, Decision::Fail("timed out") | Decision::Ask);
+        let words = due
+            .branches
+            .iter()
+            .filter_map(|b| {
+                if open(b) {
+                    Some((
+                        b.seat.as_str(),
+                        if timeout { "timed out" } else { "cancelled" },
+                    ))
+                } else if parse(b) == Some(StepStatus::Succeeded) {
+                    None
+                } else {
+                    Some((
+                        b.seat.as_str(),
+                        match b.cancel_reason.as_deref() {
+                            Some("timed_out") => "timed out",
+                            Some("cancelled_at_quorum") => "cancelled at quorum",
+                            Some(_) => "cancelled",
+                            None => "failed",
+                        },
+                    ))
+                }
+            })
+            .map(|(seat, why)| format!("branch:{seat} ({why})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let fan_in = due.fan_in_step_run_id.clone();
+        let command = match decision {
+            Decision::Wait => continue,
+            Decision::Meet => WriteCommand::MeetJoin {
+                fan_in_step_run_id: fan_in.clone(),
+                cancel,
+            },
+            Decision::Fail(why) => WriteCommand::EndJoin {
+                fan_in_step_run_id: fan_in.clone(),
+                outcome: JoinEnd::Fail {
+                    item: NewInboxItem {
+                        id: new_id(),
+                        kind: InboxKind::Failure,
+                        payload: None,
+                        taint: Taint::Clean,
+                        title: format!("The fan-in {} cannot start", due.fan_in_key),
+                        body: format!(
+                            "The fan-in `{}` of step `{}` cannot start: {why}. Missing: {words}. So the run failed.",
+                            due.fan_in_key, due.fan_out_key
+                        ),
+                        max_returns: None,
+                    },
+                },
+                cancel,
+            },
+            Decision::Ask => WriteCommand::EndJoin {
+                fan_in_step_run_id: fan_in.clone(),
+                outcome: JoinEnd::Ask {
+                    item: NewInboxItem {
+                        id: new_id(),
+                        kind: InboxKind::Question,
+                        payload: None,
+                        taint: Taint::Clean,
+                        title: format!("Some branches of {} did not finish", due.fan_out_key),
+                        body: format!(
+                            "The fan-in `{}` of step `{}` waits for you. Missing: {words}. Continue with the finished branches, Retry the branches that did not succeed (once), or Fail the run.",
+                            due.fan_in_key, due.fan_out_key
+                        ),
+                        max_returns: None,
+                    },
+                },
+                cancel,
+            },
+        };
+        match store.writer().exec(engine(), command) {
+            Ok(()) => decided.push(fan_in),
+            Err(e) => {
+                tracing::warn!(run = %due.run_id, fan_in = %fan_in, "a due join was not decided: {e}")
+            }
+        }
+    }
+    Ok(decided)
+}
+
 /// `branch:<seat>` labels, joined.
 fn labels<'s>(seats: impl Iterator<Item = &'s str>) -> String {
     seats

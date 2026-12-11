@@ -134,7 +134,7 @@ const QUEUED: &str = "queued";
 pub(crate) const CANCELLED: &str = "cancelled";
 
 /// What started a run made by `agentic run`.
-const ORIGIN_MANUAL: &str = "manual";
+pub(crate) const ORIGIN_MANUAL: &str = "manual";
 
 /// What a refused `run` did not do.
 const NOT_STARTED: &str = "No run was started";
@@ -1651,6 +1651,48 @@ pub(crate) async fn start_queued_after(
     started
 }
 
+/// Checks 5 to 9 on the project `root` the process holds through `store`:
+/// no outside change, the snapshot, no owner child, then the plan of
+/// `workflow`; `not_done` ends the refusal's words. Story 4.1: the serve
+/// driver's starts build their plan here too.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn planned_on(
+    store: &am_store::Store,
+    places: &Places,
+    root: &Path,
+    project: &Path,
+    factory: &ProvidersFactory,
+    clock: &Arc<dyn Clock>,
+    limits: &Arc<ExecLimits>,
+    raw_stream: &Option<Arc<dyn am_domain::RawStreamSink>>,
+    workflow: &str,
+    not_done: &str,
+) -> Result<Planned, String> {
+    no_outside_change(root, store, not_done)?;
+    let snapshot = snapshot_of(places, root, project, not_done)?;
+    no_pinned_owner_child(&snapshot)?;
+    let accounts = PinnedAccounts::read(places);
+    let wiring = RunWiring {
+        call_limits: accounts.loaded.accounts.call_limits(),
+        places: places.clone(),
+        root: root.to_path_buf(),
+        writer: store.writer(),
+        raw_stream: raw_stream.clone(),
+    };
+    let providers = factory(&wiring).map_err(|e| format!("{e}. {not_done}"))?;
+    plan_of(
+        &snapshot,
+        &accounts,
+        places,
+        workflow,
+        &providers,
+        clock.clone(),
+        limits.clone(),
+        not_done,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn next_queued(
     store: &am_store::Store,
@@ -1679,30 +1721,20 @@ async fn next_queued(
     }
     drop(reader);
     // The queued run re-checks the config when it starts (owner Q6).
-    no_outside_change(root, store, QUEUED_KEPT)?;
-    let snapshot = snapshot_of(places, root, project, QUEUED_KEPT)?;
-    no_pinned_owner_child(&snapshot)?;
-    let accounts = PinnedAccounts::read(places);
-    let wiring = RunWiring {
-        call_limits: accounts.loaded.accounts.call_limits(),
-        places: places.clone(),
-        root: root.to_path_buf(),
-        writer: store.writer(),
-        raw_stream: raw_stream.clone(),
-    };
-    let providers = factory(&wiring).map_err(|e| format!("{e}. {QUEUED_KEPT}"))?;
     let Planned {
         plan,
         notes,
         file_notes,
-    } = plan_of(
-        &snapshot,
-        &accounts,
+    } = planned_on(
+        store,
         places,
+        root,
+        project,
+        factory,
+        clock,
+        limits,
+        raw_stream,
         workflow,
-        &providers,
-        clock.clone(),
-        limits.clone(),
         QUEUED_KEPT,
     )
     .await?;
@@ -2789,22 +2821,16 @@ fn ask_the_holder(
         );
         return Held::Done(EXIT_ERRORS);
     }
-    // D12: `agentic serve` runs no workflow in this version and is never
-    // signalled. Review R3: known from its lock record's mark (or its
-    // command), so its start and end (no `serving/<pid>` yet, or no more)
-    // are covered too.
+    // D12, story 4.1 (AD-20, RULE-11): `agentic serve` is never signalled.
+    // Review R3: known from its lock record's mark (or its command), so its
+    // start and end (no `serving/<pid>` yet, or no more) are covered too.
+    // It is asked through the stop request alone, which its scheduler loop
+    // takes (at least once a second): it cancels every run it drives and
+    // starts nothing until it restarts.
     let serving = ctx.places.user.serving_dir().join(holder.pid.to_string());
     let serve_command = holder.command.split_whitespace().nth(1) == Some("serve");
     if holder.role.as_deref() == Some("serve") || serve_command || serving.exists() {
-        let waits = what_waits(layout, &runs);
-        let _ = writeln!(
-            err,
-            "agentic: `agentic serve` (process {}) holds {}; it runs no workflow in this version, so nothing is running there, but {} cannot be cancelled while the server holds the project: stop the server, then `agentic stop`",
-            holder.pid,
-            project.display(),
-            waits
-        );
-        return Held::Done(EXIT_ERRORS);
+        return ask_the_server(project, layout, &holder, &runs, out, err);
     }
     // Review R2: only `agentic run`, `resume` or `gate` that marked itself
     // stoppable (its stop watcher in place) is asked; any other holder is
@@ -2907,6 +2933,103 @@ fn ask_the_holder(
         return Held::Done(EXIT_ERRORS);
     }
     Held::Ended { stopped }
+}
+
+/// Story 4.1: how long `agentic stop` waits for `agentic serve`'s loop to
+/// take its request (the loop polls it at least once a second).
+const SERVE_TAKES: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Story 4.1 (AD-20): `agentic stop` against `agentic serve`: the stop
+/// request written for the server (no signal), then its take awaited.
+/// What the server does not drive (a run waiting on a person, a queued run)
+/// is not stopped here and is named.
+fn ask_the_server(
+    project: &Path,
+    layout: &am_domain::RuntimeLayout,
+    holder: &am_store::LockHolder,
+    runs: &[RunRow],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Held {
+    let last = am_store::lock_holder(layout);
+    if !am_store::lock_is_held(layout) || last.as_ref() != Some(holder) {
+        let _ = writeln!(
+            err,
+            "agentic: the holder of {} changed while it was checked ({holder}), so it is not asked to stop; nothing was stopped. Run `agentic stop` again",
+            project.display()
+        );
+        return Held::Done(EXIT_ERRORS);
+    }
+    if let Err(why) = crate::stop_watch::started_by(holder.pid, &holder.started_at) {
+        let _ = writeln!(
+            err,
+            "agentic: {holder}: {why}; it is not asked to stop, and nothing was stopped"
+        );
+        return Held::Done(EXIT_ERRORS);
+    }
+    let request = am_store::StopRequest {
+        pid: holder.pid,
+        started_at: holder.started_at.clone(),
+        runs: runs
+            .iter()
+            .filter(|r| r.status != QUEUED)
+            .map(|r| r.id.clone())
+            .collect(),
+        nonce: am_store::new_id(),
+    };
+    let path = match am_store::write_stop_request(layout, &request) {
+        Ok(path) => path,
+        Err(e) => {
+            let _ = writeln!(
+                err,
+                "agentic: the stop request for `agentic serve` (process {}) cannot be written ({e}); nothing was stopped",
+                holder.pid
+            );
+            return Held::Done(EXIT_ERRORS);
+        }
+    };
+    let asked = format!(
+        "`agentic serve` (process {}) holds {}; it was asked, with stop request {} and no signal, to stop the runs it drives at their next safe point and to start nothing until it restarts",
+        holder.pid,
+        project.display(),
+        request.nonce
+    );
+    let started = std::time::Instant::now();
+    while path.exists() && started.elapsed() < SERVE_TAKES {
+        std::thread::sleep(HOLDER_POLL);
+    }
+    if path.exists() {
+        // Left in place: it names this server's process and start time,
+        // and it is taken at most once.
+        let _ = writeln!(
+            err,
+            "agentic: {asked}; it has not taken the request yet, so nothing is known to be stopped ({})",
+            what_waits(layout, runs)
+        );
+        return Held::Done(EXIT_ERRORS);
+    }
+    let _ = writeln!(out, "agentic: {asked}; it took the request");
+    // The runs it drove end at their next safe point; what is unfinished
+    // a second later is named as not yet ended, without saying which
+    // (still stopping, or not driven by the server): the request was taken.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let left: Vec<RunRow> = am_store::Reader::open(&layout.state_db())
+        .ok()
+        .map(|reader| {
+            runs.iter()
+                .filter_map(|r| reader.run(&r.id).ok().flatten())
+                .filter(|row| !ended(&row.status))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !left.is_empty() {
+        let _ = writeln!(
+            out,
+            "agentic: not yet ended ({}): still stopping, or not driven by the server; a run the server does not drive is stopped by stopping the server, then `agentic stop`",
+            what_waits(layout, &left)
+        );
+    }
+    Held::Done(EXIT_OK)
 }
 
 /// D12's words for what waits in the project: each run that waits on an

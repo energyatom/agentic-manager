@@ -424,7 +424,8 @@ impl Rig {
 
 #[test]
 fn migration_0027_is_the_schema() {
-    assert_eq!(SCHEMA_VERSION, 29);
+    // Story 4.1 adds 0030 (schedules).
+    assert_eq!(SCHEMA_VERSION, 30);
 }
 
 // ------------------------------------------------------------ the record

@@ -1,0 +1,12 @@
+schema_version: 2
+name: Hello
+team: core
+description: One step that asks for one line, every Tuesday at 08:00.
+triggers:
+  - schedule:
+      cron: "0 8 * * 2"
+      catch_up: once
+steps:
+  - id: greet
+    seat: alpha
+    instruction: Say hello in one line.

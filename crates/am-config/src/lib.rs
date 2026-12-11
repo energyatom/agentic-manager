@@ -1041,6 +1041,15 @@ pub enum CompanyRefusal {
     BadProjectId { line: u32, value: String },
 }
 
+/// Story 4.1: every top-level file and folder of a project the loader
+/// reads (relative to the project root), so a caller can tell a change
+/// without reading the files.
+pub fn config_entries() -> Vec<&'static str> {
+    let mut all = vec!["company.yaml", "tools.yaml", "models", "skills"];
+    all.extend(FOLDERS.iter().map(|(d, _)| *d));
+    all
+}
+
 /// True when `root` holds any config file or folder of a project.
 fn has_config(root: &Path) -> bool {
     let files = ["company.yaml", "tools.yaml"];

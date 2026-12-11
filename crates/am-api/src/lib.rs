@@ -55,6 +55,46 @@ pub struct RunDto {
     pub finished_at: Option<String>,
 }
 
+/// Story 4.1 (owner answer 5): `POST /api/v1/runs`'s body: the workflow to
+/// start and the caller's idempotency key (the same key again names the run
+/// it started).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunStartBody {
+    pub workflow: String,
+    pub idempotency_key: String,
+}
+
+/// Story 4.1: the run a start created: `running`, or `queued` behind the
+/// workflow's active run (AD-19).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunStartDto {
+    pub run_id: String,
+    pub status: String,
+}
+
+/// Story 4.1 (AD-18): one schedule (`GET /api/v1/schedules`), as `agentic
+/// schedules list` shows it; `resume` is how to resume it while paused.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleDto {
+    pub id: String,
+    pub workflow: String,
+    pub index: u32,
+    pub cron: String,
+    pub timezone: String,
+    pub words: String,
+    /// `active`, `paused:owner` or `paused:invalid-config`.
+    pub state: String,
+    #[serde(default)]
+    pub next_fire: Option<String>,
+    #[serde(default)]
+    pub last_fired: Option<String>,
+    #[serde(default)]
+    pub resume: Option<String>,
+}
+
 /// One step of a run, in its order (`seq`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
