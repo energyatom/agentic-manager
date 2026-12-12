@@ -8,7 +8,9 @@
 # the effective CARGO_TARGET_DIR is the shared one (inline prefix, `export`,
 # `--target-dir`, else the inherited environment; unset counts as shared because
 # the justfile defaults to it). check_before_commit.py sets its own target in a
-# linked worktree, so it never reaches here. Unparseable text without a build
+# linked worktree, so it never reaches here. The builders' one worktree dir
+# (~/cargo-target/agentic-worktrees, DR-326) is not shared, so it is allowed;
+# `~` and `$HOME` are expanded before the comparison. Unparseable text without a build
 # tool token is allowed; with one, outside the main checkout, it is blocked.
 import json
 import os
@@ -70,6 +72,11 @@ def is_shared(value, cwd):
         return True  # unset: the repo's justfile default is the shared dir
     base = cwd or os.getcwd()
     value = os.path.expanduser(value).replace("${PWD}", base).replace("$PWD", base)
+    # `$HOME/...` names the same dir as `~/...` (DR-326: builders export
+    # $HOME/cargo-target/agentic-worktrees; the shared dir by $HOME stays blocked).
+    home = os.environ.get("HOME")
+    if home:
+        value = value.replace("${HOME}", home).replace("$HOME", home)
     shared = shared_paths()
     if "$" in value:
         return any(p in value for p in shared)

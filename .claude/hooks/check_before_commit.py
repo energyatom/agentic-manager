@@ -17,6 +17,9 @@
 # Exception (AGENTS.md "Documents-only worktrees"): no gate for a linked
 # worktree when every `git commit` aimed at it carries `--no-verify`/`-n` and
 # `git status` there lists only paths under docs/ or _bmad-output/.
+# In a linked worktree the gate builds into the one worktree dir named in
+# .claude/worktree-target-dir (DR-326); a missing, unreadable or shared one
+# blocks the commit. The main checkout keeps the inherited environment.
 import json
 import os
 import re
@@ -413,6 +416,47 @@ def git_path(target, flag):
     return os.path.realpath(os.path.join(target, r.stdout.strip()))
 
 
+# DR-326 (owner, 2026-12-12): the one build dir of every linked worktree's
+# gate, named in .claude/worktree-target-dir (one line; a leading `~/` is
+# $HOME), the file .githooks/pre-commit reads too. It must never be the main
+# checkout's shared dir: the fixed default, the justfile's fallback or the
+# CARGO_TARGET_DIR this hook inherits.
+WORKTREE_CONFIG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                               "worktree-target-dir")
+SHARED_DIRS = ("~/cargo-target/agentic-manager", "~/Library/Caches/agentic-manager/target")
+
+
+def worktree_target_dir():
+    """(dir, None), or (None, why it is refused)."""
+    try:
+        with open(WORKTREE_CONFIG) as f:
+            value = f.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return None, "cannot read " + WORKTREE_CONFIG
+    if not value:
+        return None, WORKTREE_CONFIG + " is empty"
+    if "\n" in value or "\r" in value:
+        return None, WORKTREE_CONFIG + " holds more than one line"
+    if value == "~" or value.startswith("~/"):
+        home = os.environ.get("HOME")
+        if not home:
+            return None, "HOME is not set, so " + WORKTREE_CONFIG + " cannot be read"
+        value = home + value[1:]
+    if not os.path.isabs(value):
+        return None, WORKTREE_CONFIG + " does not name an absolute path"
+    if any(part in (".", "..") for part in value.split("/")):
+        return None, WORKTREE_CONFIG + " holds a '.' or '..' part"
+    shared = {os.path.realpath(os.path.expanduser(p)) for p in SHARED_DIRS}
+    inherited = os.environ.get("CARGO_TARGET_DIR")
+    if inherited:
+        shared.add(os.path.realpath(inherited))
+    if os.path.realpath(value) in shared:
+        return None, WORKTREE_CONFIG + " names the shared target dir " + os.path.realpath(value)
+    if os.path.realpath(value) == "/":
+        return None, WORKTREE_CONFIG + " names the root folder"
+    return value, None
+
+
 for target in targets:
     if not os.path.isdir(target):
         block("cannot enter " + target + " to run 'just check'.")
@@ -421,24 +465,31 @@ for target in targets:
     # 2026-12-01): a linked git worktree must never build a copy of the
     # workspace against the shared CARGO_TARGET_DIR (on 2026-12-01 a
     # `git -C <worktree> commit` did, and left stale xtask artifacts).
-    # Manager's call: still run the gate there, but with that worktree's own
-    # <worktree>/target, overriding any inherited value. The main checkout
-    # keeps the inherited environment. If git cannot answer, behave as before.
+    # Manager's call: still run the gate there, overriding any inherited
+    # value; since DR-326 (owner, 2026-12-12) with the one worktree dir that
+    # .claude/worktree-target-dir names, shared by every builder worktree
+    # (one builder at a time). The main checkout keeps the inherited
+    # environment. If git cannot answer, behave as before.
     env = dict(os.environ)
     try:
         git_dir = git_path(target, "--git-dir")
         common_dir = git_path(target, "--git-common-dir")
-        if git_dir and common_dir and git_dir != common_dir:
-            env["CARGO_TARGET_DIR"] = os.path.join(os.path.realpath(target), "target")
-            # Documents-only worktree commit with --no-verify on every commit
-            # aimed here (AGENTS.md, 2026-11-24): the git pre-commit hook
-            # skips `just check` for it, so this hook does too. The status is
-            # read now (this runs before the command, so a `git add` in the
-            # same command has not happened yet).
-            if all_no_verify.get(target) and documents_only(target):
-                continue
+        linked = bool(git_dir and common_dir and git_dir != common_dir)
     except OSError:
-        pass
+        linked = False
+    if linked:
+        # Documents-only worktree commit with --no-verify on every commit
+        # aimed here (AGENTS.md, 2026-11-24): the git pre-commit hook skips
+        # `just check` for it, so this hook does too. The status is read now
+        # (this runs before the command, so a `git add` in the same command
+        # has not happened yet).
+        if all_no_verify.get(target) and documents_only(target):
+            continue
+        wtd, why = worktree_target_dir()
+        if why:
+            block("this commit's gate would build the worktree " + target + " but " + why +
+                  " (DR-326: one worktree build dir, never the shared one). Commit refused.")
+        env["CARGO_TARGET_DIR"] = wtd
 
     try:
         r = subprocess.run(
