@@ -175,8 +175,8 @@ pub(crate) async fn start(
         Err(e) if e.is_stopped() => envelope::error(
             StatusCode::CONFLICT,
             "server-stopped",
-            "`agentic stop` stopped this server: it starts nothing until it restarts. Nothing was started.",
-            Some("Restart `agentic serve`, then start the run again."),
+            "Stop everything holds (`agentic stop`), so this start was refused. Nothing was started.",
+            Some("Release it with `agentic stop --release`, then start the run again."),
         ),
         Err(e) => {
             tracing::warn!("a run start over the API was refused: {e}");

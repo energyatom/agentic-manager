@@ -1731,16 +1731,38 @@ async fn next_queued(
     out: &mut dyn Write,
 ) -> Result<Option<RunOutcome>, String> {
     let reader = store.reader().map_err(|e| e.to_string())?;
-    if reader
+    let oldest = reader
         .queued_runs(workflow)
         .map_err(|e| e.to_string())?
-        .is_empty()
-        || reader
-            .active_run(workflow)
-            .map_err(|e| e.to_string())?
-            .is_some()
+        .into_iter()
+        .next();
+    let Some(oldest) = oldest else {
+        return Ok(None);
+    };
+    if reader
+        .active_run(workflow)
+        .map_err(|e| e.to_string())?
+        .is_some()
     {
         return Ok(None);
+    }
+    // Story 4.4 (AD-20; defaults (1) and the build detail, pending owner):
+    // while Stop everything holds, only a person's queued run (`manual`)
+    // starts when the run ahead of it ends; a hand-off's (or any other)
+    // stays queued until `agentic stop --release`.
+    if reader.global_stop().map_err(|e| e.to_string())?.is_some() {
+        let origin = reader
+            .run_origin(&oldest.id)
+            .map_err(|e| e.to_string())?
+            .map(|o| o.origin);
+        if origin.as_deref() != Some(ORIGIN_MANUAL) {
+            let _ = writeln!(
+                out,
+                "agentic: run {} of workflow `{workflow}` stays queued: Stop everything holds, so it starts only after `agentic stop --release`",
+                oldest.id
+            );
+            return Ok(None);
+        }
     }
     drop(reader);
     // The queued run re-checks the config when it starts (owner Q6).
@@ -2577,6 +2599,10 @@ fn status_redacted(
             return EXIT_ERRORS;
         }
     };
+    // Story 4.4 (R6): while Stop everything holds, the first line says so.
+    if let Some(line) = crate::stop_hold::held_line(places, &project) {
+        let _ = writeln!(out, "{line}");
+    }
     // Story 4.1, Q8 addendum: a line per open notice (the app's title;
     // `agentic gate` shows its detail), with or without runs.
     for n in &notices {
@@ -2761,7 +2787,7 @@ pub fn stop(args: &[String], ctx: StopContext, out: &mut dyn Write, err: &mut dy
                 return EXIT_ERRORS;
             }
         };
-    let mut stopped = false;
+    let mut stopped = 0;
     if let Some(layout) = &layout
         && am_store::lock_is_held(layout)
     {
@@ -2773,12 +2799,29 @@ pub fn stop(args: &[String], ctx: StopContext, out: &mut dyn Write, err: &mut dy
     stop_directly(&ctx, &project, stopped, &mut out, &mut err)
 }
 
+/// Story 4.4: the words of what Stop everything stopped (R6: "it reports
+/// what it stopped in words").
+pub(crate) fn everything_stopped_words(runs: usize, schedules: u32) -> String {
+    let plural = |n: usize, one: &str| {
+        if n == 1 {
+            format!("1 {one}")
+        } else {
+            format!("{n} {one}s")
+        }
+    };
+    format!(
+        "agentic: Stopped {} and paused {}; nothing starts on its own until `agentic stop --release` (a run you start yourself runs, only that run)",
+        plural(runs, "running workflow"),
+        plural(usize::try_from(schedules).unwrap_or(usize::MAX), "schedule")
+    )
+}
+
 /// What asking the live holder came to.
 enum Held {
     /// It ended (or held nothing to stop and let go): go on directly;
-    /// `stopped` when it cancelled a run (review R9: then "nothing is
+    /// `stopped` counts the runs it cancelled (review R9: then "nothing is
     /// running" is never said).
-    Ended { stopped: bool },
+    Ended { stopped: usize },
     /// The command ends with this code.
     Done(i32),
 }
@@ -2807,9 +2850,29 @@ fn ask_the_holder(
         }
     };
     // D9: never a signal when nothing is running, waiting or queued.
+    // Story 4.4: `agentic serve` is still asked (it persists Stop
+    // everything); any other holder keeps the store, so the flag cannot be
+    // set while it holds: said, exit 1.
     if runs.is_empty() {
-        let _ = writeln!(out, "{}", nothing_running(project));
-        return Held::Done(EXIT_OK);
+        let serve = am_store::lock_holder(layout).is_some_and(|h| {
+            h.role.as_deref() == Some("serve")
+                || h.command.split_whitespace().nth(1) == Some("serve")
+                || ctx
+                    .places
+                    .user
+                    .serving_dir()
+                    .join(h.pid.to_string())
+                    .exists()
+        });
+        if !serve {
+            let _ = writeln!(out, "{}", nothing_running(project));
+            let _ = writeln!(
+                err,
+                "agentic: Stop everything was not set: another process holds {} (nothing of it was running, so it was not asked to stop), and the stop flag is written only through the project's store. Run `agentic stop` again once it has ended",
+                project.display()
+            );
+            return Held::Done(EXIT_ERRORS);
+        }
     }
     // The record, read twice the same (a holder that changes under us is
     // never signalled).
@@ -2962,7 +3025,7 @@ fn ask_the_holder(
     // Single-use: a request the holder did not take is never left for a
     // later process.
     let _ = std::fs::remove_file(&request_path);
-    let mut stopped = false;
+    let mut stopped = 0;
     if let Ok(reader) = am_store::Reader::open(&layout.state_db()) {
         for id in &active {
             if reader
@@ -2973,7 +3036,7 @@ fn ask_the_holder(
             {
                 let _ = writeln!(out, "run {id} cancelled");
                 started_hand_offs(&layout.state_db(), id, out, err);
-                stopped = true;
+                stopped += 1;
             }
         }
     }
@@ -3049,7 +3112,7 @@ fn ask_the_server(
         }
     };
     let asked = format!(
-        "`agentic serve` (process {}) holds {}; it was asked, with stop request {} and no signal, to stop the runs it drives at their next safe point and to start nothing until it restarts",
+        "`agentic serve` (process {}) holds {}; it was asked, with stop request {} and no signal, to stop the runs it drives at their next safe point and to start nothing on its own until `agentic stop --release`",
         holder.pid,
         project.display(),
         request.nonce
@@ -3073,6 +3136,34 @@ fn ask_the_server(
     // a second later is named as not yet ended, without saying which
     // (still stopping, or not driven by the server): the request was taken.
     std::thread::sleep(std::time::Duration::from_secs(1));
+    // Story 4.4: what it stopped, in words: the runs now cancelled, and the
+    // schedules its persisted flag paused (the flag names this request's
+    // nonce; else it was not written, and the server holds until it
+    // restarts).
+    if let Ok(reader) = am_store::Reader::open(&layout.state_db()) {
+        let cancelled = runs
+            .iter()
+            .filter(|r| r.status != QUEUED)
+            .filter(|r| {
+                reader
+                    .run(&r.id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|row| row.status == CANCELLED)
+            })
+            .count();
+        match reader.global_stop() {
+            Ok(Some(flag)) if flag.nonce.as_deref() == Some(request.nonce.as_str()) => {
+                let _ = writeln!(out, "{}", everything_stopped_words(cancelled, flag.paused));
+            }
+            _ => {
+                let _ = writeln!(
+                    err,
+                    "agentic: the server took the request, and its stop flag is not written yet (it holds until it restarts); run `agentic status` to see whether everything is stopped"
+                );
+            }
+        }
+    }
     let left: Vec<RunRow> = am_store::Reader::open(&layout.state_db())
         .ok()
         .map(|reader| {
@@ -3126,7 +3217,7 @@ fn what_waits(layout: &am_domain::RuntimeLayout, runs: &[RunRow]) -> String {
 fn stop_directly(
     ctx: &StopContext,
     project: &Path,
-    already_stopped: bool,
+    already_stopped: usize,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
@@ -3151,6 +3242,29 @@ fn stop_directly(
             return EXIT_ERRORS;
         }
     };
+    // Story 4.4 (R6, AD-20): Stop everything is persisted first, as the
+    // owner, so nothing starts on its own from here on, a restart included:
+    // the flag set and every active schedule paused with reason stop.
+    let mut code = EXIT_OK;
+    let paused = match opened
+        .store
+        .writer()
+        .exec(
+            owner(),
+            am_store::WriteCommand::SetGlobalStop { nonce: None },
+        )
+        .and_then(|()| opened.store.reader()?.global_stop())
+    {
+        Ok(flag) => flag.map_or(0, |f| f.paused),
+        Err(e) => {
+            let _ = writeln!(
+                err,
+                "agentic: Stop everything could not be persisted ({e}); the runs are still stopped below"
+            );
+            code = EXIT_ERRORS;
+            0
+        }
+    };
     let runs = match opened.store.reader().and_then(|r| r.unfinished_runs()) {
         Ok(runs) => runs,
         Err(e) => {
@@ -3160,14 +3274,17 @@ fn stop_directly(
     };
     if runs.is_empty() {
         // Review R9: never said after a run was stopped.
-        if !already_stopped {
+        if already_stopped == 0 {
             let _ = writeln!(out, "{}", nothing_running(project));
         }
-        return EXIT_OK;
+        if code == EXIT_OK {
+            let _ = writeln!(out, "{}", everything_stopped_words(already_stopped, paused));
+        }
+        return code;
     }
     let (queued, stopping): (Vec<RunRow>, Vec<RunRow>) =
         runs.into_iter().partition(|r| r.status == QUEUED);
-    let mut code = EXIT_OK;
+    let mut cancelled = already_stopped;
     // Interrupted (a dead holder's, Q1) and waiting runs: one person's stop
     // each, nothing sent.
     for run in &stopping {
@@ -3182,6 +3299,7 @@ fn stop_directly(
         ) {
             Ok(()) => {
                 let _ = writeln!(out, "run {} cancelled", run.id);
+                cancelled += 1;
                 let closed = opened
                     .store
                     .reader()
@@ -3214,6 +3332,7 @@ fn stop_directly(
             }
         }
     }
+    let _ = writeln!(out, "{}", everything_stopped_words(cancelled, paused));
     code
 }
 

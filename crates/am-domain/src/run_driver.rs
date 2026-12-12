@@ -46,10 +46,10 @@ impl std::fmt::Display for RunDriverError {
 
 impl std::error::Error for RunDriverError {}
 
-/// The words that open a start refused because `agentic stop` stopped the
-/// process that drives runs (AD-20): it starts nothing until it restarts.
-pub const DRIVER_STOPPED: &str =
-    "`agentic stop` stopped this server: it starts nothing until it restarts";
+/// The words that open a start refused because Stop everything holds
+/// (AD-20; story 4.4: the persisted flag, until a person releases it): no
+/// run starts on its own.
+pub const DRIVER_STOPPED: &str = "Stop everything holds (`agentic stop`): no run starts on its own until `agentic stop --release`";
 
 impl RunDriverError {
     /// The refusal of a start after the stop.
@@ -73,6 +73,8 @@ pub trait RunDriver: Send + Sync {
     fn start_queued(&self, workflow: String) -> BoxFuture<Result<Option<String>, RunDriverError>>;
     /// The ids of the runs this process drives now.
     fn driving(&self) -> Vec<String>;
-    /// The stop: every driven run cancelled through its token.
+    /// The stop: every driven run cancelled through its token. Story 4.4:
+    /// a run started after it (a person's, during the hold) is driven on a
+    /// fresh token, which a later stop cancels too.
     fn cancel_all(&self);
 }

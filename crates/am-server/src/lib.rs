@@ -44,6 +44,7 @@ mod routes;
 mod runs;
 mod secret;
 mod state;
+mod stop;
 
 use std::net::SocketAddr;
 use std::time::Duration;

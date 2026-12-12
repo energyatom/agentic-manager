@@ -1,0 +1,224 @@
+//! Stop everything holds across restarts (epic 4 story 4; R6; AD-8, AD-20
+//! as amended 2026-12-12, owner verbatim: "a manual start runs only that
+//! run and never clears the global stop; releasing Stop everything needs
+//! its own explicit command"), migration 0036.
+//!
+//! - [`set`] is `WriteCommand::SetGlobalStop`: a person's alone. The flag
+//!   row is written (kept when it holds already: its first time stays),
+//!   every `active` schedule moves to `paused:stop` (audited
+//!   `trigger.paused` with reason stop) and the set is audited `stop.set`.
+//! - [`release`] is `WriteCommand::ReleaseGlobalStop`: a person's alone,
+//!   refused while nothing holds. Each fire that fell due during the hold
+//!   (the engine names them, with their next fire computed from now) is
+//!   skipped and logged `trigger.skipped` with reason `stopped`, never
+//!   caught up; no schedule is resumed; the flag row goes; audited
+//!   `stop.released`.
+//! - [`refuse_unless_a_persons`]: while the flag holds, the writer creates,
+//!   queues or starts only a person's (`manual`) run; every other origin
+//!   (scheduled, catch-up, triggered, hand-off) is refused in words.
+
+use am_domain::Actor;
+use rusqlite::{OptionalExtension, Transaction, params};
+use serde_json::json;
+
+use crate::{Entry, Reader, StoreError};
+
+/// The state of a schedule Stop everything paused.
+pub const PAUSED_STOP: &str = "paused:stop";
+
+/// The origin of a person's run (the one start that runs while the flag
+/// holds).
+const MANUAL: &str = "manual";
+
+/// The persisted global stop flag, while it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalStop {
+    /// When Stop everything was first set (UTC).
+    pub set_at: String,
+    /// The person who set it, as the actor's JSON.
+    pub set_by: String,
+    /// The stop request's nonce when it came through `agentic serve`.
+    pub nonce: Option<String>,
+    /// How many schedules the last set paused with reason stop.
+    pub paused: u32,
+}
+
+/// One fire that fell due during the hold, skipped at the release: the
+/// schedule, the fire time missed and its next fire (after the release).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldFire {
+    pub trigger_id: String,
+    pub scheduled_for: String,
+    pub next_fire: String,
+}
+
+fn refused(why: String) -> StoreError {
+    StoreError::Invalid(format!("refused: {why}; nothing was written"))
+}
+
+fn person_only(actor: &Actor, what: &str) -> Result<(), StoreError> {
+    if matches!(actor, Actor::Human { .. }) {
+        return Ok(());
+    }
+    Err(refused(format!(
+        "only a person {what} Stop everything (AD-20); {} cannot",
+        actor.describe()
+    )))
+}
+
+/// Whether the flag holds, in the writer's transaction.
+pub(crate) fn holds(tx: &Transaction) -> Result<bool, StoreError> {
+    Ok(tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM global_stop WHERE id = 1)",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// While the flag holds, only a person's run (`manual`) is created, queued
+/// or started; `origin` names the run's.
+pub(crate) fn refuse_unless_a_persons(tx: &Transaction, origin: &str) -> Result<(), StoreError> {
+    if origin == MANUAL || !holds(tx)? {
+        return Ok(());
+    }
+    Err(refused(format!(
+        "Stop everything holds (`agentic stop`), so a run of origin `{origin}` does not start: while it holds only a person's own start runs, until `agentic stop --release`"
+    )))
+}
+
+/// The queued run `run_id`'s origin, for [`refuse_unless_a_persons`].
+pub(crate) fn origin_of(tx: &Transaction, run_id: &str) -> Result<String, StoreError> {
+    Ok(tx
+        .query_row(
+            "SELECT origin FROM runs WHERE id = ?1",
+            params![run_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .unwrap_or_default())
+}
+
+/// [`crate::WriteCommand::SetGlobalStop`].
+pub(crate) fn set(
+    tx: &Transaction,
+    actor: &Actor,
+    nonce: &Option<String>,
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
+    person_only(actor, "sets")?;
+    let by = serde_json::to_string(actor).map_err(|e| StoreError::Invalid(e.to_string()))?;
+    let already = holds(tx)?;
+    let active: Vec<String> = {
+        let mut st = tx.prepare("SELECT id FROM triggers WHERE state = 'active' ORDER BY rowid")?;
+        st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
+    };
+    let mut entries: Vec<Entry> = Vec::new();
+    for id in &active {
+        tx.execute(
+            "UPDATE triggers SET state = ?2 WHERE id = ?1 AND state = 'active'",
+            params![id, PAUSED_STOP],
+        )?;
+        entries.push((
+            "trigger.paused".into(),
+            id.clone(),
+            Some(json!({"reason": "stop"})),
+        ));
+    }
+    let paused = i64::try_from(active.len()).unwrap_or(i64::MAX);
+    tx.execute(
+        "INSERT INTO global_stop (id, set_at, set_by, nonce, paused) VALUES (1, ?1, ?2, ?3, ?4)
+         ON CONFLICT (id) DO UPDATE SET set_by = excluded.set_by, nonce = excluded.nonce, paused = excluded.paused",
+        params![now, by, nonce, paused],
+    )?;
+    entries.push((
+        "stop.set".into(),
+        "global".into(),
+        Some(json!({
+            "already_set": already,
+            "nonce": nonce,
+            "paused_schedules": paused,
+        })),
+    ));
+    Ok(entries)
+}
+
+/// [`crate::WriteCommand::ReleaseGlobalStop`].
+pub(crate) fn release(
+    tx: &Transaction,
+    actor: &Actor,
+    skipped: &[HeldFire],
+) -> Result<Vec<Entry>, StoreError> {
+    person_only(actor, "releases")?;
+    let set_at: Option<String> = tx
+        .query_row("SELECT set_at FROM global_stop WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let Some(set_at) = set_at else {
+        return Err(refused(
+            "Stop everything is not set, so there is nothing to release".into(),
+        ));
+    };
+    let mut entries: Vec<Entry> = Vec::new();
+    for f in skipped {
+        for (what, t) in [
+            ("missed fire", &f.scheduled_for),
+            ("next fire", &f.next_fire),
+        ] {
+            if t.parse::<jiff::Timestamp>().is_err() {
+                return Err(refused(format!("the {what} `{t}` is not a UTC time")));
+            }
+        }
+        let n = tx.execute(
+            "UPDATE triggers SET next_fire = ?2 WHERE id = ?1 AND state = 'active'",
+            params![f.trigger_id, f.next_fire],
+        )?;
+        if n != 1 {
+            return Err(refused(format!(
+                "the schedule {} is not an active schedule, so no held fire of it is skipped",
+                f.trigger_id
+            )));
+        }
+        entries.push((
+            "trigger.skipped".into(),
+            f.trigger_id.clone(),
+            Some(json!({
+                "blocking_run": null,
+                "next_fire": f.next_fire,
+                "reason": "stopped",
+                "scheduled_for": f.scheduled_for,
+            })),
+        ));
+    }
+    tx.execute("DELETE FROM global_stop WHERE id = 1", [])?;
+    entries.push((
+        "stop.released".into(),
+        "global".into(),
+        Some(json!({
+            "set_at": set_at,
+            "skipped_fires": skipped.len(),
+        })),
+    ));
+    Ok(entries)
+}
+
+impl Reader {
+    /// The global stop flag, while Stop everything holds.
+    pub fn global_stop(&self) -> Result<Option<GlobalStop>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT set_at, set_by, nonce, paused FROM global_stop WHERE id = 1",
+                [],
+                |r| {
+                    Ok(GlobalStop {
+                        set_at: r.get(0)?,
+                        set_by: r.get(1)?,
+                        nonce: r.get(2)?,
+                        paused: u32::try_from(r.get::<_, i64>(3)?).unwrap_or(u32::MAX),
+                    })
+                },
+            )
+            .optional()?)
+    }
+}
