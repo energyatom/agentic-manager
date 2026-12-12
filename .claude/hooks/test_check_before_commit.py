@@ -1,8 +1,12 @@
 # Run with: python3 -I .claude/hooks/test_check_before_commit.py
 # Runs check_before_commit.py as a subprocess with a fake `just` first on
 # PATH: the fake records where it ran and with which CARGO_TARGET_DIR, and
-# exits with FAKE_JUST_RC. "Gated" means the hook ran `just check`; only git
+# exits with FAKE_JUST_RC. With FAKE_LOCK set it also records whether that
+# lock file is held while it runs. The git pre-commit hook is run the same
+# way. "Gated" means the hook ran `just check`; only git
 # is used for real (a scratch repo and worktree), never cargo.
+import contextlib
+import fcntl
 import json
 import os
 import shutil
@@ -13,11 +17,27 @@ import unittest
 
 HOOK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "check_before_commit.py")
 CONFIG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "worktree-target-dir")
+PRE_COMMIT = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(HOOK))), ".githooks", "pre-commit")
+GATE_LOCK = os.path.join(os.path.dirname(HOOK), "gate_lock.py")
+BUSY = "another gate is running in the shared worktree dir; retry when it ends"
 SHARED = "/shared-target/agentic-manager"
 WORKTREE_DIR = "~/cargo-target/agentic-worktrees"
 
 FAKE_JUST = """#!/bin/sh
 printf '%s|%s\\n' "$PWD" "${CARGO_TARGET_DIR:-}" >> "$FAKE_JUST_LOG"
+if [ -n "${FAKE_LOCK:-}" ]; then
+    "$FAKE_PYTHON" -I -c 'import fcntl,sys
+f = open(sys.argv[1])
+try:
+    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    print("free")
+except BlockingIOError:
+    print("held")' "$FAKE_LOCK" > "$FAKE_JUST_LOG.lock"
+fi
+if [ -n "${FAKE_LINGER:-}" ]; then
+    sleep 20 >/dev/null 2>&1 &
+    echo $! > "$FAKE_LINGER"
+fi
 exit "${FAKE_JUST_RC:-0}"
 """
 
@@ -54,10 +74,11 @@ class Hook(unittest.TestCase):
         cls.tmp.cleanup()
 
     def setUp(self):
-        if os.path.exists(self.log):
-            os.remove(self.log)
+        for path in (self.log, self.log + ".lock"):
+            if os.path.exists(path):
+                os.remove(path)
 
-    def run_hook(self, tool_input, rc=0, cwd=None, hook=HOOK, full=False):
+    def hook_env(self, rc=0, extra=None):
         env = {k: v for k, v in os.environ.items() if k != "CARGO_TARGET_DIR"}
         env["CARGO_TARGET_DIR"] = SHARED
         env["HOME"] = self.home
@@ -65,6 +86,12 @@ class Hook(unittest.TestCase):
         env["PATH"] = self.bin + os.pathsep + env.get("PATH", "/usr/bin:/bin")
         env["FAKE_JUST_LOG"] = self.log
         env["FAKE_JUST_RC"] = str(rc)
+        env["FAKE_PYTHON"] = sys.executable
+        env.update(extra or {})
+        return env
+
+    def run_hook(self, tool_input, rc=0, cwd=None, hook=HOOK, full=False, extra=None):
+        env = self.hook_env(rc, extra)
         if isinstance(tool_input, str):
             tool_input = {"command": tool_input}
         p = {"cwd": cwd or self.main, "tool_input": tool_input}
@@ -79,6 +106,8 @@ class Hook(unittest.TestCase):
         os.makedirs(os.path.join(root, ".claude", "hooks"), exist_ok=True)
         hook = os.path.join(root, ".claude", "hooks", "check_before_commit.py")
         shutil.copy(HOOK, hook)
+        if os.path.exists(GATE_LOCK):
+            shutil.copy(GATE_LOCK, os.path.join(os.path.dirname(hook), "gate_lock.py"))
         conf = os.path.join(root, ".claude", "worktree-target-dir")
         if os.path.exists(conf):
             os.remove(conf)
@@ -262,9 +291,152 @@ class Hook(unittest.TestCase):
 
     def test_a_good_config_copy_builds_into_it(self):
         self.setUp()
-        hook = self.hook_with_config("good", "  /somewhere/else/wt-target  \n")
+        other = os.path.join(self.t, "somewhere", "else", "wt-target")
+        hook = self.hook_with_config("good", "  %s  \n" % other)
         self.assertEqual(self.run_hook("git -C %s commit -m x" % self.wt, hook=hook), 0)
-        self.assertEqual([r[1] for r in self.gate_runs()], ["/somewhere/else/wt-target"])
+        self.assertEqual([r[1] for r in self.gate_runs()], [other])
+
+    # The worktree dir's gate lock: one gate at a time, the next one is
+    # refused at once, never made to wait; the lock file sits beside the dir.
+    def lock_path(self):
+        return os.path.realpath(self.worktree_dir()) + ".lock"
+
+    @contextlib.contextmanager
+    def lock_held(self):
+        os.makedirs(os.path.dirname(self.lock_path()), exist_ok=True)
+        with open(self.lock_path(), "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+
+    def assert_lock_free(self):
+        with self.lock_held():
+            pass
+
+    @contextlib.contextmanager
+    def lock_path_is_a_folder(self):
+        if os.path.isfile(self.lock_path()):
+            os.remove(self.lock_path())
+        os.makedirs(self.lock_path())
+        try:
+            yield
+        finally:
+            os.rmdir(self.lock_path())
+
+    def worktree_commit(self, **kw):
+        return self.run_hook("git -C %s commit -m x" % self.wt, full=True, **kw)
+
+    def lock_seen_by_just(self):
+        with open(self.log + ".lock") as f:
+            return f.read().strip()
+
+    def test_a_held_lock_refuses_the_worktree_commit_at_once(self):
+        with self.lock_held():
+            rc, err = self.worktree_commit()
+        self.assertEqual(rc, 2, err)
+        self.assertIn(BUSY, err)
+        self.assertEqual(self.gate_runs(), [])
+
+    def test_the_lock_is_held_during_the_run_and_free_after_it(self):
+        for just_rc, hook_rc in ((0, 0), (1, 2)):
+            self.setUp()
+            rc, err = self.worktree_commit(rc=just_rc, extra={"FAKE_LOCK": self.lock_path()})
+            self.assertEqual(rc, hook_rc, err)
+            self.assertEqual(self.lock_seen_by_just(), "held")
+            self.assert_lock_free()
+
+    def test_a_process_left_behind_by_the_gate_does_not_keep_the_lock(self):
+        pid_file = os.path.join(self.t, "linger.pid")
+        rc, err = self.worktree_commit(extra={"FAKE_LINGER": pid_file})
+        with open(pid_file) as f:
+            pid = int(f.read())
+        try:
+            self.assertEqual(rc, 0, err)
+            self.assert_lock_free()
+        finally:
+            os.kill(pid, 9)
+
+    def test_a_lock_that_cannot_be_made_refuses(self):
+        with self.lock_path_is_a_folder():
+            rc, err = self.worktree_commit()
+        self.assertEqual(rc, 2, err)
+        self.assertIn("cannot lock", err)
+        self.assertEqual(self.gate_runs(), [])
+
+    def test_a_missing_lock_helper_refuses(self):
+        hook = self.hook_with_config("no-helper", WORKTREE_DIR)
+        os.remove(os.path.join(os.path.dirname(hook), "gate_lock.py"))
+        rc, err = self.worktree_commit(hook=hook)
+        self.assertEqual(rc, 2, err)
+        self.assertIn("cannot lock", err)
+        self.assertEqual(self.gate_runs(), [])
+
+    def test_the_main_checkout_takes_no_lock(self):
+        with self.lock_held():
+            self.assertEqual(self.run_hook("git commit -m x"), 0)
+        self.assertEqual(self.gate_runs(), [(self.main, SHARED)])
+        os.remove(self.lock_path())
+        self.assertEqual(self.run_hook("git commit -m x"), 0)
+        self.assertFalse(os.path.exists(self.lock_path()))
+
+    # The git pre-commit hook, run from a copy of its tree.
+    def pre_commit(self, cwd, rc=0, extra=None, helper=True):
+        root = os.path.join(self.t, "git-hook" if helper else "git-hook-no-helper")
+        os.makedirs(os.path.join(root, ".githooks"), exist_ok=True)
+        os.makedirs(os.path.join(root, ".claude", "hooks"), exist_ok=True)
+        shutil.copy(PRE_COMMIT, os.path.join(root, ".githooks", "pre-commit"))
+        if helper and os.path.exists(GATE_LOCK):
+            shutil.copy(GATE_LOCK, os.path.join(root, ".claude", "hooks", "gate_lock.py"))
+        shutil.copy(CONFIG, os.path.join(root, ".claude", "worktree-target-dir"))
+        r = subprocess.run(["/bin/sh", os.path.join(root, ".githooks", "pre-commit")], cwd=cwd,
+                           env=self.hook_env(rc, extra), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           universal_newlines=True)
+        return r.returncode, r.stderr
+
+    def test_pre_commit_holds_the_lock_and_releases_it(self):
+        for just_rc, hook_rc in ((0, 0), (3, 1), (75, 1)):
+            self.setUp()
+            rc, err = self.pre_commit(self.wt, rc=just_rc, extra={"FAKE_LOCK": self.lock_path()})
+            self.assertEqual(rc, hook_rc, err)
+            self.assertEqual(self.gate_runs(), [(self.wt, self.worktree_dir())])
+            self.assertEqual(self.lock_seen_by_just(), "held")
+            self.assertEqual("is red" in err, just_rc != 0, err)
+            self.assert_lock_free()
+
+    def test_pre_commit_refuses_a_held_lock(self):
+        with self.lock_held():
+            rc, err = self.pre_commit(self.wt)
+        self.assertEqual(rc, 1, err)
+        self.assertIn(BUSY, err)
+        self.assertNotIn("is red", err)
+        self.assertEqual(self.gate_runs(), [])
+
+    def test_pre_commit_refuses_when_it_cannot_lock(self):
+        with self.lock_path_is_a_folder():
+            rc, err = self.pre_commit(self.wt)
+        self.assertEqual(rc, 1, err)
+        self.assertIn("cannot lock", err)
+        rc, err = self.pre_commit(self.wt, helper=False)
+        self.assertEqual(rc, 1, err)
+        self.assertIn("cannot lock", err)
+        self.assertEqual(self.gate_runs(), [])
+
+    def test_pre_commit_refuses_without_python3(self):
+        tools = os.path.join(self.t, "tools-no-python")
+        if not os.path.isdir(tools):
+            os.makedirs(tools)
+            for name in ("git", "grep", "sed", "dirname"):
+                os.symlink(shutil.which(name), os.path.join(tools, name))
+            shutil.copy(os.path.join(self.bin, "just"), os.path.join(tools, "just"))
+        rc, err = self.pre_commit(self.wt, extra={"PATH": tools})
+        self.assertEqual(rc, 1, err)
+        self.assertIn("python3", err)
+        self.assertEqual(self.gate_runs(), [])
+
+    def test_pre_commit_in_the_main_checkout_takes_no_lock(self):
+        with self.lock_held():
+            rc, err = self.pre_commit(self.main)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.gate_runs(), [(self.main, SHARED)])
 
     def test_docs_only_no_verify_needs_no_config(self):
         self.wt_case("docs/a.md")

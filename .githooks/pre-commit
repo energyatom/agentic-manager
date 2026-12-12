@@ -21,7 +21,12 @@ fi
 # .claude/hooks/check_before_commit.py reads too. A missing, empty, unreadable
 # or shared one refuses the commit. The main checkout keeps the inherited
 # value. If git cannot answer, behave as before.
+# That worktree gate runs under .claude/hooks/gate_lock.py, which holds a lock
+# on the dir for the whole run; a held lock, or one that cannot be taken,
+# refuses the commit at once.
 conf="$(dirname "$0")/../.claude/worktree-target-dir"
+helper="$(dirname "$0")/../.claude/hooks/gate_lock.py"
+lock_dir=""
 refuse() {
     echo "pre-commit: $1 (DR-326: one worktree build dir, never the shared one); commit refused." >&2
     exit 1
@@ -59,8 +64,22 @@ if [ -n "$gd" ] && [ -n "$cd_" ] && [ "$gd" != "$cd_" ]; then
     done
     CARGO_TARGET_DIR="$wtd"
     export CARGO_TARGET_DIR
+    lock_dir="$wtd"
 fi
-if ! just check; then
+rc=0
+if [ -n "$lock_dir" ]; then
+    command -v python3 >/dev/null 2>&1 || refuse "python3 is not available, so the worktree target dir cannot be locked"
+    [ -f "$helper" ] || refuse "cannot lock the worktree target dir: $helper is missing"
+    python3 -I "$helper" "$lock_dir" just check || rc=$?
+    # 74 and 75: no lock, nothing ran; the helper has said why.
+    if [ "$rc" -eq 74 ] || [ "$rc" -eq 75 ]; then
+        echo "pre-commit: commit refused." >&2
+        exit 1
+    fi
+else
+    just check || rc=$?
+fi
+if [ "$rc" -ne 0 ]; then
     echo "pre-commit: 'just check' is red; commit refused. Fix it and commit again." >&2
     exit 1
 fi

@@ -51,12 +51,16 @@ fn run_claude_hook(bin: &Path, command: &str) -> Output {
 }
 
 fn run_claude_hook_raw(bin: &Path, payload: &str) -> Output {
+    // A scratch HOME: the hooks lock the worktree dir under HOME, and these
+    // tests run inside a gate that already holds the real one.
+    let home = tempfile::tempdir().unwrap();
     let mut child = Command::new(repo_root().join(CLAUDE_HOOK))
         .env("PATH", path_with(bin))
         .env("CLAUDE_PROJECT_DIR", repo_root())
         // A gate run inside a linked worktree exports the worktree dir; the
         // hook refuses a worktree dir equal to the inherited one.
         .env("CARGO_TARGET_DIR", "/shared/cache")
+        .env("HOME", home.path())
         .current_dir(repo_root())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -296,14 +300,18 @@ fn git_pre_commit_uses_the_one_worktree_dir_in_a_linked_worktree() {
     assert_eq!(git_hook_target_dir_seen_in(&main, &home), "/shared/cache");
 }
 
-/// A copy of the git pre-commit hook in `root/.githooks/` whose
-/// `root/.claude/worktree-target-dir` holds `config` (None: no file).
+/// A copy of the git pre-commit hook in `root/.githooks/`, with its lock
+/// helper, whose `root/.claude/worktree-target-dir` holds `config` (None: no
+/// file).
 fn git_hook_copy(root: &Path, config: Option<&str>) -> std::path::PathBuf {
     let text = std::fs::read_to_string(repo_root().join(GIT_HOOK)).unwrap();
     write(root, ".githooks/pre-commit", &text);
     let hook = root.join(".githooks/pre-commit");
     let status = Command::new("chmod").arg("+x").arg(&hook).status().unwrap();
     assert!(status.success());
+    let helper = ".claude/hooks/gate_lock.py";
+    let text = std::fs::read_to_string(repo_root().join(helper)).unwrap();
+    write(root, helper, &text);
     if let Some(config) = config {
         write(root, ".claude/worktree-target-dir", config);
     }
@@ -359,15 +367,17 @@ fn git_pre_commit_uses_a_good_config_copy() {
     let scratch = tempfile::tempdir().unwrap();
     let (_main, linked) = scratch_repo_with_linked_worktree(scratch.path());
     let home = scratch.path().join("home");
+    // The lock file is made beside the dir, so it must be a writable place.
+    let other = scratch.path().join("else/wt-target").display().to_string();
     let hook = git_hook_copy(
         &scratch.path().join("hook-good"),
-        Some("  /somewhere/else/wt-target  \n"),
+        Some(&format!("  {other}  \n")),
     );
     let bin = stub_just(0);
     let out = run_git_hook_at(&hook, &linked, &home, bin.path());
     assert!(out.status.success(), "{}", stderr(&out));
     let seen = std::fs::read_to_string(bin.path().join("target_dir")).unwrap();
-    assert_eq!(seen, "/somewhere/else/wt-target");
+    assert_eq!(seen, other);
 }
 
 #[test]
@@ -403,9 +413,11 @@ fn claude_settings_register_the_hook_for_bash_and_the_terminal() {
 }
 
 fn run_git_hook(bin: &Path) -> Output {
+    let home = tempfile::tempdir().unwrap();
     Command::new(repo_root().join(GIT_HOOK))
         .env("PATH", path_with(bin))
         .env("CARGO_TARGET_DIR", "/shared/cache")
+        .env("HOME", home.path())
         .current_dir(repo_root())
         .output()
         .expect("the git pre-commit hook exists and is executable")

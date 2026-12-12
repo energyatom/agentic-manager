@@ -20,6 +20,10 @@
 # In a linked worktree the gate builds into the one worktree dir named in
 # .claude/worktree-target-dir (DR-326); a missing, unreadable or shared one
 # blocks the commit. The main checkout keeps the inherited environment.
+# That worktree gate holds gate_lock.py's lock on the dir for the whole run;
+# a held lock, or one that cannot be taken, blocks the commit at once.
+import contextlib
+import importlib.util
 import json
 import os
 import re
@@ -457,6 +461,17 @@ def worktree_target_dir():
     return value, None
 
 
+def load_gate_lock():
+    """gate_lock.py beside this file; loaded by path, as `-I` keeps this
+    folder off sys.path."""
+    sys.dont_write_bytecode = True
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gate_lock.py")
+    spec = importlib.util.spec_from_file_location("gate_lock", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 for target in targets:
     if not os.path.isdir(target):
         block("cannot enter " + target + " to run 'just check'.")
@@ -471,6 +486,7 @@ for target in targets:
     # (one builder at a time). The main checkout keeps the inherited
     # environment. If git cannot answer, behave as before.
     env = dict(os.environ)
+    lock = contextlib.nullcontext()  # the main checkout takes no lock
     try:
         git_dir = git_path(target, "--git-dir")
         common_dir = git_path(target, "--git-common-dir")
@@ -490,6 +506,16 @@ for target in targets:
             block("this commit's gate would build the worktree " + target + " but " + why +
                   " (DR-326: one worktree build dir, never the shared one). Commit refused.")
         env["CARGO_TARGET_DIR"] = wtd
+        # Any error must block: an uncaught one would exit 1, which lets the
+        # command run.
+        try:
+            lock = load_gate_lock().held(wtd)
+            lock.__enter__()
+        except Exception as e:
+            reason = str(e)
+            if not reason.startswith(("another gate", "cannot lock")):
+                reason = "cannot lock the worktree target dir: " + reason
+            block(reason + ". Commit refused.")
 
     try:
         r = subprocess.run(
@@ -502,6 +528,8 @@ for target in targets:
         )
     except OSError:
         block("'just' is not installed, so 'just check' cannot prove this commit green.")
+    finally:
+        lock.__exit__(None, None, None)
     if r.returncode != 0:
         sys.stderr.write("\n".join(r.stdout.splitlines()[-40:]) + "\n")
         block("'just check' is red in " + target + ". Fix it before committing (story 1.2 build hook).")
