@@ -122,9 +122,21 @@ fn the_project_store_check_is_not_fooled_by_a_first_migration() {
     }
 }
 
+/// Failure bound only: the test fails, never passes, when a step below does
+/// not happen within it. No assertion measures how long anything took.
+const SIGNAL_BOUND: Duration = Duration::from_secs(120);
+
 /// Deterministic form of the race: a reader holds a read transaction while
-/// the first migration starts, and lets go within the busy timeout. The
-/// migration waits for it instead of failing at once with "database is locked".
+/// the first migration starts, and lets go only when the test says so. The
+/// migration waits for it instead of failing at once with "database is
+/// locked", and does not finish while the reader holds on.
+///
+/// No sleep and no deadline decide the outcome. The test knows the migrating
+/// open is blocked on the reader because a probe connection (no busy wait)
+/// is refused a new read lock: SQLite takes its PENDING lock, which turns new
+/// readers away, only while the journal-mode switch waits for the existing
+/// reader to finish. The reader is released after that, and the open's
+/// result is awaited on a channel.
 #[test]
 fn a_first_migration_waits_for_a_reader_that_lets_go() {
     let tmp = tempfile::tempdir().unwrap();
@@ -134,14 +146,47 @@ fn a_first_migration_waits_for_a_reader_that_lets_go() {
     reader
         .execute_batch("BEGIN; SELECT count(*) FROM sqlite_master;")
         .unwrap();
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
-        reader.execute_batch("COMMIT").unwrap();
-    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let opener = {
+        let path = path.clone();
+        std::thread::spawn(move || {
+            let r = am_store::Store::open(&path).map(drop);
+            let _ = tx.send(r);
+        })
+    };
+    // Wait, on the lock state itself, until the open is blocked on the reader.
+    let probe = rusqlite::Connection::open(&path).unwrap();
+    probe.busy_timeout(Duration::ZERO).unwrap();
     let started = Instant::now();
-    am_store::Store::open(&path).expect("the first migration waits for the reader");
-    assert!(started.elapsed() < Duration::from_secs(4));
-    release.join().unwrap();
+    loop {
+        assert!(
+            started.elapsed() < SIGNAL_BOUND,
+            "the migrating open never blocked on the reader"
+        );
+        if let Ok(r) = rx.try_recv() {
+            panic!("the first migration ran while a reader held the file: {r:?}");
+        }
+        if probe
+            .query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .is_err()
+        {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    drop(probe);
+    // Blocked: it has not finished, and cannot until the reader lets go.
+    assert!(
+        rx.try_recv().is_err(),
+        "the first migration ran while a reader held the file"
+    );
+    reader.execute_batch("COMMIT").unwrap();
+    rx.recv_timeout(SIGNAL_BOUND)
+        .expect("the first migration finished once the reader let go")
+        .expect("the first migration waits for the reader");
+    opener.join().unwrap();
 }
 
 /// The same in WAL mode: another connection holds the write lock across the
