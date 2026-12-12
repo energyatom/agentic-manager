@@ -60,8 +60,9 @@ pub const FIRST_DRAFT: &str = "The first draft: canary-draft-one.";
 pub const SECOND_DRAFT: &str = "The second draft: canary-draft-two.";
 pub const THIRD_DRAFT: &str = "The third draft: canary-draft-three.";
 /// The fixed review instruction am-app authors (D4); here authored by the
-/// test as am-app would.
-pub const REVIEW_INSTRUCTION: &str = "Review the hand-off below. Reply with one JSON object: {\"verdict\": \"approve\" | \"return\" | \"reject\", \"note\": \"...\"}";
+/// test as am-app would. Story 4.30: it says nothing is "below", as the
+/// rigs send it again as the repair, which the store refuses otherwise.
+pub const REVIEW_INSTRUCTION: &str = "Review the held hand-off. Reply with one JSON object: {\"verdict\": \"approve\" | \"return\" | \"reject\", \"note\": \"...\"}";
 
 /// The review step's key of producer `from` (D3).
 pub fn review_key(from: &str) -> String {

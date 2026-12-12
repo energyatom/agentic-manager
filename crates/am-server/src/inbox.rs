@@ -31,7 +31,7 @@
 //! the terminal for now" until story 6.7 shows the held text here.
 //!
 //! Every refusal is AD-14's envelope and changes nothing: `not-found`,
-//! `no-project`, `run-cancelled` (story 3.11), `item-resolved`, `not-waiting`, `decision-not-allowed`,
+//! `no-project`, `run-cancelled` (story 3.11), `review-refused` (story 4.30), `item-resolved`, `not-waiting`, `decision-not-allowed`,
 //! `note-required`, `confirm-required` (Decision 6), `config-changed` and
 //! `not-continuable` (review round 1).
 //!
@@ -102,7 +102,13 @@ pub(crate) fn item_dto(item: InboxItemRow) -> InboxItemDto {
             .map(|c| c.as_str().to_string())
             .collect(),
         choice: item.choice.map(|c| c.as_str().to_string()),
-        closed: item.closed.map(|_| "runCancelled".to_string()),
+        closed: item.closed.map(|c| {
+            if c == am_store::CLOSED_REVIEW_REFUSED {
+                "reviewRefused".to_string()
+            } else {
+                "runCancelled".to_string()
+            }
+        }),
     }
 }
 
@@ -169,6 +175,8 @@ enum Refusal {
     NotFound,
     /// Story 3.11: closed by a person's stop of its run.
     RunCancelled,
+    /// Story 4.30: the leftover Review item of a refused review, closed.
+    ReviewRefused,
     Resolved,
     NotWaiting,
     NotAllowed(String),
@@ -183,10 +191,20 @@ enum Refusal {
 }
 
 impl Refusal {
+    /// Why the closed value `closed` refuses a decision.
+    fn closed(closed: &str) -> Refusal {
+        if closed == am_store::CLOSED_REVIEW_REFUSED {
+            Refusal::ReviewRefused
+        } else {
+            Refusal::RunCancelled
+        }
+    }
+
     fn response(self) -> Response {
         match self {
             Refusal::NotFound => envelope::not_found(),
             Refusal::RunCancelled => envelope::run_cancelled(),
+            Refusal::ReviewRefused => envelope::review_refused(),
             Refusal::Resolved => envelope::item_resolved(),
             Refusal::NotWaiting => envelope::not_waiting(),
             // Story 3.27 (plan R4): words that may hold stored text are
@@ -234,8 +252,8 @@ fn check(
     body: &ResolveBody,
 ) -> Result<(Decision, Option<QuestionChoice>), Refusal> {
     // Story 3.11 (D13): a closed item is never decided.
-    if item.closed.is_some() {
-        return Err(Refusal::RunCancelled);
+    if let Some(closed) = &item.closed {
+        return Err(Refusal::closed(closed));
     }
     if item.status == "resolved" {
         return Err(Refusal::Resolved);
@@ -256,6 +274,19 @@ fn check(
             "`decision` is one of approve, return, reject, answer, dismiss, leave_stopped or raise_once.".into(),
         ));
     };
+    // Story 4.30: `dismiss` closes the Review item a refused review left
+    // behind, deciding nothing; the store checks it again.
+    if item.kind == InboxKind::Review
+        && decision == Decision::Dismiss
+        && reader.review_refused_leftover(&item.id).unwrap_or(false)
+    {
+        return match body.note {
+            None => Ok((decision, None)),
+            Some(_) => Err(Refusal::Bad(
+                "Closing this Review item carries no note. Nothing was written.".into(),
+            )),
+        };
+    }
     if let Some(story) = later_story(item.kind) {
         return Err(Refusal::NotAllowed(format!(
             "A {} item is resolved from story {story} on, not in this version.",
@@ -546,7 +577,9 @@ pub(crate) async fn resolve(
                 // store refused the note in its own words.
                 let now = reader.inbox_item(&id)?;
                 return match (now, e) {
-                    (Some(now), _) if now.closed.is_some() => Ok(Err(Refusal::RunCancelled)),
+                    (Some(now), _) if now.closed.is_some() => Ok(Err(Refusal::closed(
+                        now.closed.as_deref().unwrap_or_default(),
+                    ))),
                     (Some(now), _) if now.status == "resolved" => Ok(Err(Refusal::Resolved)),
                     (_, StoreError::Invalid(words)) if choice.is_some() => {
                         Ok(Err(Refusal::NoteInvalid(words)))
@@ -556,24 +589,31 @@ pub(crate) async fn resolve(
                 };
             }
             // Recorded: from here the answer is 200 whatever fails (S6).
+            // Story 4.30: a `dismiss` of a Review item only closes it; it
+            // is not decided, and there is nothing to apply.
+            let closes = item.kind == InboxKind::Review && decision == Decision::Dismiss;
             let mut fallback = item_dto(item.clone());
-            fallback.status = "resolved".into();
-            fallback.decision = Some(decision.as_str().to_string());
-            fallback.choice = choice.map(|c| c.as_str().to_string());
-            fallback.resolved_by = Some("You (Reviewer)".into());
+            if closes {
+                fallback.closed = Some("reviewRefused".into());
+            } else {
+                fallback.status = "resolved".into();
+                fallback.decision = Some(decision.as_str().to_string());
+                fallback.choice = choice.map(|c| c.as_str().to_string());
+                fallback.resolved_by = Some("You (Reviewer)".into());
+            }
             *after_commit
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ResolutionDto {
                 item: fallback,
                 run: run_dto(run_before),
-                applied: false,
+                applied: closes,
             });
             // The engine applies the decision as System(engine); the server
             // runs no model step (Question 1). The decision is recorded
             // whatever the apply does: a failed apply is `applied: false`
             // (R2), and the run waits for `agentic resume` (story 3.9).
             let mut applied = true;
-            if (item.kind == InboxKind::Review || choice.is_some())
+            if ((item.kind == InboxKind::Review && !closes) || choice.is_some())
                 && let Err(e) = am_engine::gate::apply_resolution(&writer, &reader, &id)
             {
                 tracing::warn!(error = %e, "a recorded decision could not be applied");
@@ -1331,5 +1371,149 @@ mod tests {
                 r.assert_one_resolution(winner, &case);
             }
         }
+    }
+
+    /// Epic 4 story 30 (matrix row 10): the resolve route's `dismiss` of the
+    /// Review item a refusal left behind closes it (`reviewRefused`); no
+    /// other decision does, and a second one is refused as closed.
+    #[tokio::test]
+    async fn story_4_30_dismiss_closes_a_leftover_review_item() {
+        let rig = rig();
+        let (state, item) = leftover(&rig);
+        let (status, body) = post(&state, &item, Decision::Approve).await;
+        assert_ne!(status, 200, "{body}");
+        let (status, body) = post(&state, &item, Decision::Dismiss).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["item"]["closed"], "reviewRefused", "{body}");
+        assert_eq!(body["item"]["status"], "open", "{body}");
+        assert_eq!(body["item"]["decision"], Value::Null, "{body}");
+        let (status, body) = post(&state, &item, Decision::Dismiss).await;
+        assert_eq!((status, code(&body)), (409, "review-refused"), "{body}");
+    }
+
+    /// A second run in `rig`'s store whose hand-off's person review was
+    /// refused after its item was raised: the state and the item.
+    fn leftover(rig: &Rig) -> (AppState, String) {
+        let w = rig.store.writer();
+        let run = new_id();
+        w.exec(
+            engine(),
+            WriteCommand::CreateRun {
+                run_id: run.clone(),
+                workflow: "wf-sender".into(),
+                origin: "manual".into(),
+                steps: vec!["make".into(), "tail".into()],
+                config_hash: Some(PINNED.into()),
+                accounts_sha256: None,
+                destinations: Vec::new(),
+                branches: vec![],
+                hand_offs: vec![am_store::NewHandOff {
+                    from_step: "make".into(),
+                    from_team: "team-left".into(),
+                    to_teams: vec!["team-right".into()],
+                    to_workflow: "wf-inbound".into(),
+                    to_step: None,
+                    payload: am_store::HandOffPayload::Output,
+                    review: Some(am_store::NewReview {
+                        seat: "seat-person".into(),
+                        team: "team-right".into(),
+                        person: true,
+                        max_returns: 2,
+                        timeout_ms: None,
+                    }),
+                }],
+            },
+        )
+        .unwrap();
+        let make = rig.store.reader().unwrap().steps(&run).unwrap()[0]
+            .id
+            .clone();
+        w.exec(
+            engine(),
+            WriteCommand::StartAttempt {
+                step_run_id: make.clone(),
+                inputs: vec![],
+                taint: Taint::Clean,
+                prompt: vec![],
+                writes: AttemptWrites {
+                    seat: "seat".into(),
+                    table: None,
+                    document: None,
+                },
+                started_at: am_store::now(),
+            },
+        )
+        .unwrap();
+        let call = new_id();
+        w.exec(
+            engine(),
+            WriteCommand::ReserveCall {
+                step_run_id: make.clone(),
+                call_id: call.clone(),
+                call_seq: 1,
+                price: am_domain::money::CallPrice::local(),
+                rate: am_domain::money::Rate::none("EUR"),
+                counted_input_tokens: 0,
+                max_output_tokens: 0,
+                week: "2026-11-23".into(),
+                team: "core".into(),
+                taint: Taint::Clean,
+                purpose: CallPurpose::Turn,
+                prompt: vec![],
+                account: "test-account".into(),
+                model: "test-model".into(),
+                turn: 1,
+                try_kind: am_store::TryKind::First,
+                window: None,
+                caps: am_store::CallCaps::none("2026-11".into()),
+            },
+        )
+        .unwrap();
+        w.exec(
+            engine(),
+            WriteCommand::SettleAndFinishStep {
+                call_id: call,
+                usage: None,
+                step_run_id: make.clone(),
+                status: "succeeded".into(),
+                output: Some("the output to hand on".into()),
+            },
+        )
+        .unwrap();
+        let item = new_id();
+        w.exec(
+            engine(),
+            WriteCommand::RaiseReviewItem {
+                producer_step_run_id: make.clone(),
+                item: NewInboxItem {
+                    id: item.clone(),
+                    kind: InboxKind::Review,
+                    payload: Some(make.clone()),
+                    taint: Taint::Clean,
+                    title: "Review the hand-off of step make".into(),
+                    body: "Step `make` hands its output on after your review.".into(),
+                    max_returns: Some(2),
+                },
+            },
+        )
+        .unwrap();
+        w.exec(
+            engine(),
+            WriteCommand::FailReview {
+                producer_step_run_id: make.clone(),
+                failure: NewInboxItem {
+                    id: new_id(),
+                    kind: InboxKind::Failure,
+                    payload: Some(make),
+                    taint: Taint::Clean,
+                    title: "The review of step make was refused".into(),
+                    body: "The hand-off was not delivered and the run failed.".into(),
+                    max_returns: None,
+                },
+                item_id: Some(item.clone()),
+            },
+        )
+        .unwrap();
+        (rig.state.clone(), item)
     }
 }

@@ -108,10 +108,15 @@ const PAYLOAD_PREFIX: &str = "  | ";
 /// How many lines of a held version one page shows (story 3.16b).
 const PAGE_LINES: usize = 40;
 
-/// Story 3.11 (plan D13, AD-28 as amended): why an item its run's stop
-/// closed is not decided.
-pub(crate) fn closed_words(id: &str) -> String {
-    format!("item {id} was closed: its run was cancelled by `agentic stop`; it cannot be decided")
+/// Story 3.11 (plan D13, AD-28 as amended): why a closed item is not
+/// decided: its run's stop, or (story 4.30) a refused review.
+pub(crate) fn closed_words(id: &str, closed: &str) -> String {
+    let why = if closed == am_store::CLOSED_REVIEW_REFUSED {
+        "its review was refused and the run failed"
+    } else {
+        "its run was cancelled by `agentic stop`"
+    };
+    format!("item {id} was closed: {why}; it cannot be decided")
 }
 
 /// How often a continued run looks for a Ctrl-C on the terminal (R10).
@@ -750,7 +755,11 @@ impl Gate<'_> {
         if let Some(id) = only {
             return match reader.inbox_item(id).map_err(|e| e.to_string())? {
                 // Story 3.11 (D13): a closed item is never decided.
-                Some(item) if item.closed.is_some() => Err(closed_words(&item.id)),
+                Some(InboxItemRow {
+                    id,
+                    closed: Some(closed),
+                    ..
+                }) => Err(closed_words(&id, &closed)),
                 Some(item) if item.status == "open" => Ok(VecDeque::from([item.id])),
                 Some(item) => Err(format!(
                     "Inbox item {id} is resolved already ({} by {}); nothing was written",
@@ -823,6 +832,16 @@ impl Gate<'_> {
             one_line(&item.title),
             one_line(item.body.words())
         );
+        // Story 4.30 (DR-293): the Review item a refused review left behind
+        // takes no verdict; it is shown with its words and only closed.
+        if item.kind == InboxKind::Review
+            && reader
+                .review_refused_leftover(&item.id)
+                .map_err(|e| e.to_string())?
+        {
+            self.show(&text);
+            return self.close_leftover(item);
+        }
         let tainted = item.taint.is_tainted();
         // Story 3.16b (round 2, item 2): a held version that was not shown
         // is never approved from here.
@@ -1435,6 +1454,36 @@ impl Gate<'_> {
         self.show(
             "Left stopped by You (Owner): its step keeps waiting and the schedules it paused stay paused until you resume them (`agentic schedules resume <id>`).\n",
         );
+        Ok(Next::Go)
+    }
+
+    /// Story 4.30 (AD-28): `d` closes the Review item a refused review left
+    /// behind, deciding nothing; only the person's command closes it.
+    fn close_leftover(&mut self, item: &InboxItemRow) -> Result<Next, String> {
+        if !cli_may_resolve(item) {
+            self.show("Decide this item in the app's Inbox; it is skipped.\n");
+            return Ok(Next::Go);
+        }
+        let choice = match self.ask(
+            "  Its review was refused and the run failed (the Failure item says why), so it takes no verdict.\nType d to close it, or s to skip: ",
+        ) {
+            Ok(line) => line.trim().to_string(),
+            Err(code) => return Ok(Next::Stop(code)),
+        };
+        match choice.as_str() {
+            "s" => self.show("Skipped; nothing was written.\n"),
+            "d" => {
+                if self.interrupted() {
+                    return Ok(Next::Stop(EXIT_ERRORS));
+                }
+                self.record(item, Decision::Dismiss, None)?;
+                self.show("Closed by You (Reviewer); nothing was decided.\n");
+            }
+            other => self.show(&format!(
+                "`{}` is not one of the choices; nothing was written.\n",
+                neutralised(other)
+            )),
+        }
         Ok(Next::Go)
     }
 

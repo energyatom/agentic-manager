@@ -254,7 +254,9 @@ pub struct InboxItemDto {
     #[serde(default)]
     pub choice: Option<String>,
     /// Story 3.11 (AD-28 as amended, plan D13): `runCancelled` once a
-    /// person's stop closed the item; it can never be decided then.
+    /// person's stop closed the item; story 4.30: `reviewRefused` once a
+    /// person closed the Review item a refused review left behind. It can
+    /// never be decided then.
     #[serde(default)]
     pub closed: Option<String>,
 }

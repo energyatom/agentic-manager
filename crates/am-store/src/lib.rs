@@ -4552,6 +4552,12 @@ fn check_repair(
                     prompt[0].label
                 )));
             }
+            // Story 4.30: a review's repair words point at the first message.
+            review::check_repair_words(
+                tx,
+                step_run_id,
+                prompt[1].text.as_deref().unwrap_or_default(),
+            )?;
             // Story 3.8: a retry or fallback of the repair turn is another
             // try of the same turn, not a second repair.
             let (total, open, repairs): (i64, i64, i64) = tx.query_row(
@@ -4933,6 +4939,25 @@ fn resolve_item(
             item.resolved_at.as_deref().unwrap_or("?")
         )));
     }
+    // Story 4.30 (DR-293): the Review item a refused review left behind
+    // takes no verdict; a person's dismiss closes it, deciding nothing.
+    if item.kind == InboxKind::Review
+        && r.decision == Decision::Dismiss
+        && review::is_leftover(tx, &item.id)?
+    {
+        check_note(r.decision, r.note.as_deref())?;
+        let by = serde_json::to_string(actor).map_err(|e| StoreError::Invalid(e.to_string()))?;
+        review::close_leftover(tx, &item.id, &by, now)?;
+        return Ok((
+            "inbox.closed".into(),
+            item.id.clone(),
+            Some(json!({
+                "closed": CLOSED_REVIEW_REFUSED,
+                "item": item.id,
+                "kind": item.kind.as_str(),
+            })),
+        ));
+    }
     // Story 4.3: a Budget ask is answered through its own handlers.
     if item.kind == InboxKind::BudgetAsk {
         if r.note.is_some() {
@@ -5216,12 +5241,21 @@ fn apply_resolution(
     }
 }
 
+/// Story 4.30: the closed value of a Review item a refused review left
+/// behind (`run_cancelled` is a stop's, story 3.11).
+pub const CLOSED_REVIEW_REFUSED: &str = "review_refused";
+
 /// Story 3.11 (AD-28 as amended): why a closed item cannot be decided,
 /// answered or applied; `None` for an item that was never closed.
 pub(crate) fn closed_words(item: &InboxItemRow) -> Option<String> {
-    item.closed.as_ref().map(|_| {
+    item.closed.as_deref().map(|closed| {
+        let why = if closed == CLOSED_REVIEW_REFUSED {
+            "its review was refused and the run failed"
+        } else {
+            "its run was cancelled by a person's stop (`agentic stop`)"
+        };
         format!(
-            "Inbox item {} was closed: its run was cancelled by a person's stop (`agentic stop`), so it can never be decided, answered or applied",
+            "Inbox item {} was closed: {why}, so it can never be decided, answered or applied",
             item.id
         )
     })
@@ -5547,7 +5581,7 @@ impl InboxItemRow {
 /// Owner answer (5), 2026-12-12: a Budget ask whose branch its join
 /// cancelled reads "(branch cancelled)" after its title; the stored words
 /// never change (0008), so the label is added as the item is read.
-const ITEM_COLUMNS: &str = "id, kind, status, run_id, step_run_id, payload, taint, CASE WHEN kind = 'budget_ask' AND EXISTS (SELECT 1 FROM step_runs s WHERE s.id = inbox_items.step_run_id AND s.ended_reason = 'cancelled_at_join') THEN title || ' (branch cancelled)' ELSE title END, body, created_at, resolved_at, resolved_by, decision, note, max_returns, choices, choice, closed, closed_at, closed_by, body_untrusted";
+const ITEM_COLUMNS: &str = "id, kind, status, run_id, step_run_id, payload, taint, CASE WHEN kind = 'budget_ask' AND EXISTS (SELECT 1 FROM step_runs s WHERE s.id = inbox_items.step_run_id AND s.ended_reason = 'cancelled_at_join') THEN title || ' (branch cancelled)' ELSE title END, body, created_at, resolved_at, resolved_by, decision, note, max_returns, choices, choice, COALESCE(closed, closed_refused), COALESCE(closed_at, closed_refused_at), COALESCE(closed_by, closed_refused_by), body_untrusted";
 
 /// An item row as SQLite holds it, before its kind and decision are read.
 struct RawItem {
@@ -6211,7 +6245,7 @@ impl Reader {
     pub fn open_items(&self) -> Result<Vec<InboxItemRow>, StoreError> {
         items_where(
             &self.conn,
-            "status = 'open' AND closed IS NULL AND expired_at IS NULL",
+            "status = 'open' AND closed IS NULL AND closed_refused IS NULL AND expired_at IS NULL",
             None,
             "created_at, rowid",
         )
