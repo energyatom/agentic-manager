@@ -300,6 +300,20 @@ fn both_hooks_refuse_to_build_on_a_low_disk() {
     assert!(calls(bin.path()).is_empty(), "nothing was built");
 }
 
+/// Git silently skips a hook that is not executable, and the tests above run
+/// copies they make executable themselves.
+#[test]
+fn the_hooks_are_executable() {
+    use std::os::unix::fs::PermissionsExt as _;
+    for hook in [CLAUDE_HOOK, GIT_HOOK] {
+        let mode = std::fs::metadata(repo_root().join(hook))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(mode & 0o111, 0, "{hook} is executable");
+    }
+}
+
 #[test]
 fn the_git_hooks_default_target_dir_is_the_justfiles() {
     let justfile = std::fs::read_to_string(repo_root().join("justfile")).unwrap();

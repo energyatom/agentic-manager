@@ -103,12 +103,12 @@ class Hook(unittest.TestCase):
         env.update(extra or {})
         return env
 
-    def run_hook(self, tool_input, rc=0, cwd=None, hook=None, full=False, extra=None):
+    def run_hook(self, tool_input, rc=0, cwd=None, hook=None, full=False, extra=None, tool="Bash"):
         hook = hook or self.tree("default", self.repo_config)
         env = self.hook_env(rc, extra)
         if isinstance(tool_input, str):
             tool_input = {"command": tool_input}
-        p = {"cwd": cwd or self.wt, "tool_input": tool_input}
+        p = {"tool_name": tool, "cwd": cwd or self.wt, "tool_input": tool_input}
         r = subprocess.run([sys.executable, "-I", hook], input=json.dumps(p), env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
         return (r.returncode, r.stderr) if full else r.returncode
@@ -583,6 +583,42 @@ class Hook(unittest.TestCase):
         spec.loader.exec_module(module)
         self.assertEqual(module.LIMIT, 50 * 10**9)
         self.assertIsInstance(module.free_bytes(os.path.join(self.t, "not", "made", "yet")), int)
+
+    # The terminal tool's shell has its own folder, not the payload's cwd.
+    def test_a_terminal_commit_needs_an_absolute_dash_c(self):
+        terminal = "mcp__terminal__run_in_terminal"
+        for command in ("git commit -m x", "git commit --no-verify -m x", "git -C . commit -m x"):
+            self.setUp()
+            rc, err = self.run_hook(command, full=True, tool=terminal)
+            self.assertEqual(rc, 2, "%r: %s" % (command, err))
+            self.assertIn("cannot tell", err)
+            self.assertEqual(self.gate_runs(), [])
+        self.setUp()
+        self.assertEqual(self.run_hook("git -C %s commit -m x" % self.wt, tool=terminal), 0)
+        self.assertEqual(len(self.gate_runs()), 1)
+
+    def test_a_substitution_hiding_the_folder_or_subcommand_is_refused(self):
+        m = self.main
+        for command in ("git -C $(echo %s) commit --no-verify -m x" % m,
+                        "git -C `echo %s` commit --no-verify -m x" % m,
+                        "git -C $(pwd) commit -m x",
+                        "git -C %s $(echo commit) --no-verify -m x" % m,
+                        "git -C %s $'commit' --no-verify -m x" % m,
+                        "git -C %s \"$(echo commit)\" -m x" % m,
+                        "git $SUB -m x # commit",
+                        "git -C %s -c a=$(echo b) commit -m x" % m,
+                        "echo commit | xargs git"):
+            self.assert_refused(command, "cannot tell", cwd=m)
+        self.assert_not_gated("git --version && echo commit")
+        self.assert_not_gated("git -C \"$(pwd)\" log --grep commit")
+
+    def test_other_folder_changes_cannot_be_placed(self):
+        for command in ("chdir %s && git commit --no-verify -m x",
+                        "env -iC %s git commit -m x",
+                        "env --chdir %s git commit -m x",
+                        "source %s/go.sh && git commit -m x",
+                        ". %s/go.sh && git commit -m x"):
+            self.assert_refused(command % self.main, "cannot tell")
 
     # Fail closed: nothing exits 1, which would let the command run.
     def test_gate_output_that_is_not_utf8_blocks(self):

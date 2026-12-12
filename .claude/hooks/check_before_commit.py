@@ -20,7 +20,8 @@
 # Everything this hook sees is an agent, so it only ever builds in a linked
 # worktree (owner, 2026-12-13): a commit in the main checkout, or one it cannot
 # place (unreadable command, `cd` without an absolute `git -C`, `--git-dir`,
-# `GIT_DIR=`), is refused and nothing is built.
+# `GIT_DIR=`, a substitution in place of git's folder or subcommand, a terminal
+# tool commit without an absolute `git -C`), is refused and nothing is built.
 # The gate builds into the one worktree dir named in .claude/worktree-target-dir
 # (DR-326); a missing, unreadable or shared one blocks the commit. It holds
 # gate_lock.py's lock on that dir for the whole run; a held lock, one that
@@ -84,10 +85,13 @@ GIT_VALUE_OPTIONS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--c
 ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 MAX_DEPTH = 6
 # What makes a commit's checkout unreadable from the command text.
-FOLDER_CHANGES = {"cd", "pushd", "popd"}
+FOLDER_CHANGES = {"cd", "chdir", "pushd", "popd", "source", "."}
 GIT_REDIRECTS = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"}
 moved = []  # not empty: the command changes folder
 redirected = []  # not empty: the command points git at another repository
+hidden = []  # not empty: a git command whose subcommand cannot be read
+# git options that answer by themselves, with no subcommand.
+GIT_ANSWERS = {"--version", "-v", "--help", "-h", "--exec-path", "--html-path", "--man-path", "--info-path"}
 
 
 def tokens_of(text):
@@ -231,8 +235,12 @@ def commit_in(words, depth):
             while i < len(words) and words[i].startswith("-"):
                 opt = words[i]
                 i += 1
-                if name == "env" and opt.startswith(("-C", "--chdir")):
+                if name == "env" and (opt.startswith("--chdir")
+                                      or (not opt.startswith("--") and "C" in opt)):
                     moved.append(opt)
+                    # The folder is the next word, unless attached.
+                    if opt == "--chdir" or (opt != "-C" and opt.endswith("C")):
+                        i += 1
                 # Options with a value of their own.
                 if name in ("sudo", "nice", "xargs", "env", "timeout") and opt in (
                         "-u", "-g", "-n", "-I", "-L", "-P", "-s", "-E", "-d", "-a", "-C", "-S", "-k", "-s"):
@@ -284,6 +292,12 @@ def commit_in(words, depth):
             j += 2
             continue
         j += 1
+    if j < len(rest):
+        if "$" in rest[j] or "`" in rest[j]:
+            hidden.append(rest[j])
+    elif not (rest and all(w in GIT_ANSWERS for w in rest)):
+        # A substitution split off the subcommand (or an option's value).
+        hidden.append(cmd)
     if j < len(rest) and rest[j] == "commit":
         return [(paths, has_no_verify(rest[j + 1:]))]
     return []
@@ -400,6 +414,8 @@ if isinstance(command, str):
         if words_match(command):
             block(UNPLACED)
         commits = []
+    if hidden and words_match(command):
+        block(UNPLACED)
 else:
     strings = []
 
@@ -423,9 +439,12 @@ else:
 if not commits:
     sys.exit(0)
 
+# Only the Bash tool runs in the payload's cwd; the terminal tool's shell is
+# wherever its tab was left.
+cwd_known = payload.get("tool_name") == "Bash"
 for paths, _ in commits:
     absolute = any(os.path.isabs(p) for p in paths)
-    if redirected or (moved and not absolute) or any("$" in p or "`" in p for p in paths):
+    if redirected or ((moved or not cwd_known) and not absolute) or any("$" in p or "`" in p for p in paths):
         block(UNPLACED)
 
 # One gate per tree; most commands commit once.
