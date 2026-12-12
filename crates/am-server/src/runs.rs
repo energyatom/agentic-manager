@@ -192,6 +192,100 @@ pub(crate) async fn start(
     }
 }
 
+fn schedule_dto(e: am_engine::scheduler::ScheduleEntry) -> ScheduleDto {
+    ScheduleDto {
+        id: e.id,
+        workflow: e.workflow,
+        index: e.index,
+        cron: e.cron,
+        timezone: e.timezone,
+        words: e.words,
+        state: e.state,
+        next_fire: e.next_fire,
+        last_fired: e.last_fired,
+        resume: e.resume,
+    }
+}
+
+/// `POST /api/v1/schedules/{id}/pause` (story 4.3; AD-8, AD-15): the
+/// owner pauses one `active` schedule (`paused:owner`); the answer is the
+/// schedule as it is now.
+pub(crate) async fn pause_schedule(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    change_schedule(state, id, None).await
+}
+
+/// `POST /api/v1/schedules/{id}/resume` (story 4.3; AD-8, AD-15): the
+/// owner resumes one paused schedule (`active`, its next fire from the
+/// server's now); an `active` one is refused. A schedule paused at its
+/// budget is not resumed with the CLI token (nothing written): any program
+/// running as the owner can read that token, and `agentic schedules
+/// resume` checks the terminal and the owner's children first.
+pub(crate) async fn resume_schedule(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    authed: Option<Extension<Authed>>,
+) -> Response {
+    let token = matches!(authed, Some(Extension(Authed::Token)));
+    change_schedule(state, id, Some(token)).await
+}
+
+/// `resume` is `Some(by the CLI token)` for a resume, `None` for a pause.
+async fn change_schedule(state: AppState, id: String, resume: Option<bool>) -> Response {
+    use am_engine::scheduler::{ScheduleError, list, pause_trigger_with, resume_trigger_with};
+    let (Some(db), Some(writer)) = (state.project_db(), state.project_writer()) else {
+        return envelope::no_project();
+    };
+    let now = state.now();
+    let done = tokio::task::spawn_blocking(move || {
+        let owner = Actor::Human {
+            person: "owner".into(),
+            hat: "Owner".into(),
+        };
+        let reader = Reader::open(&db)?;
+        if let Some(by_token) = resume {
+            if by_token
+                && reader
+                    .trigger(&id)?
+                    .is_some_and(|t| t.state == "paused:budget")
+            {
+                return Err(ScheduleError::Refused(format!(
+                    "the schedule {id} is paused at its budget, and a schedule paused at its budget is not resumed with the CLI token: resume it in the app, or stop `agentic serve` first and run `agentic schedules resume {id}` on a terminal; nothing was written"
+                )));
+            }
+            resume_trigger_with(&reader, &writer, owner, &id, now)?;
+        } else {
+            pause_trigger_with(&reader, &writer, owner, &id)?;
+        }
+        Ok::<_, ScheduleError>(list(&reader)?.into_iter().find(|e| e.id == id))
+    })
+    .await;
+    match done {
+        Ok(Ok(Some(entry))) => redacted::json(StatusCode::OK, &schedule_dto(entry)),
+        Ok(Ok(None)) => envelope::not_found(),
+        Ok(Err(ScheduleError::NoSchedule(_))) => envelope::not_found(),
+        Ok(Err(ScheduleError::Refused(words))) => envelope::error(
+            StatusCode::CONFLICT,
+            "schedule-not-changed",
+            &redacted::text(&words),
+            Some("`GET /api/v1/schedules` shows each schedule's state."),
+        ),
+        Ok(Err(ScheduleError::Store(am_store::StoreError::Invalid(words)))) => envelope::error(
+            StatusCode::CONFLICT,
+            "schedule-not-changed",
+            &redacted::text(&words),
+            None,
+        ),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "a schedule could not be changed");
+            envelope::internal()
+        }
+        Err(_) => envelope::internal(),
+    }
+}
+
 /// `GET /api/v1/schedules` (story 4.1): every schedule, by workflow, then
 /// index, with its words.
 pub(crate) async fn schedules(State(state): State<AppState>) -> Response {

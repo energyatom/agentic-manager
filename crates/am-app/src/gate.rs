@@ -498,14 +498,68 @@ fn urgency(kind: InboxKind) -> u8 {
     }
 }
 
+/// Story 4.3: a Budget ask's words on where its cap is raised: once in the
+/// app, or in the config file and key of the breach's scope.
+fn raise_words(reader: &Reader, item: &InboxItemRow, run: &RunRow) -> Result<String, String> {
+    use am_store::CapScope;
+    let breach = reader
+        .budget_breaches(&item.run_id)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|b| b.item_id == item.id);
+    let Some(b) = breach else {
+        return Ok("  Raise it once in the app.\n".into());
+    };
+    let seat =
+        |key: &str| format!("seats/{}.md", one_line(&b.scope_key)) + &format!(" (`budget.{key}`)");
+    let workflow = |key: &str| {
+        let wf = match CapScope::parse(&b.scope) {
+            Some(CapScope::WorkflowWeek | CapScope::WorkflowMonth) => b.scope_key.clone(),
+            _ => run.workflow.clone(),
+        };
+        format!("workflows/{}.yaml (`caps.{key}`)", one_line(&wf))
+    };
+    let cap = match CapScope::parse(&b.scope) {
+        Some(CapScope::SeatRun) => Some(seat("per_run")),
+        Some(CapScope::SeatWeek) => Some(seat("per_week")),
+        Some(CapScope::SeatMonth) => Some(seat("per_month")),
+        Some(CapScope::Run) => Some(workflow(if run_is_manual(reader, &item.run_id) {
+            "per_run"
+        } else {
+            "per_run` or `caps.scheduled_per_run"
+        })),
+        Some(CapScope::WorkflowWeek) => Some(workflow("per_week")),
+        Some(CapScope::WorkflowMonth) => Some(workflow("per_month")),
+        Some(CapScope::CompanyWeek) => Some("company.yaml (`budget.per_week`)".to_string()),
+        Some(CapScope::Step | CapScope::Call) | None => None,
+    };
+    Ok(match cap {
+        Some(place) => format!("  Raise it once in the app, or raise the cap in {place}.\n"),
+        None => "  Raise it once in the app; this cap has no config key yet.\n".to_string(),
+    })
+}
+
+/// Whether the run was started by hand (its cap is `caps.per_run` alone).
+fn run_is_manual(reader: &Reader, run_id: &str) -> bool {
+    reader
+        .run_origin(run_id)
+        .ok()
+        .flatten()
+        .is_none_or(|o| o.origin == "manual")
+}
+
 /// The story a kind's decisions arrive with (Question 3).
 fn later_story(kind: InboxKind) -> Option<&'static str> {
     match kind {
         InboxKind::Approval => Some("4.8"),
-        InboxKind::BudgetAsk => Some("4.3"),
         InboxKind::Proposal => Some("4.10"),
-        // Story 3.21 (owner Q8): a Draft is dismissed, as a Failure is.
-        InboxKind::Review | InboxKind::Question | InboxKind::Failure | InboxKind::Draft => None,
+        // Story 3.21 (owner Q8): a Draft is dismissed, as a Failure is;
+        // story 4.3: a Budget ask is left stopped here, raised in the app.
+        InboxKind::Review
+        | InboxKind::Question
+        | InboxKind::Failure
+        | InboxKind::Draft
+        | InboxKind::BudgetAsk => None,
     }
 }
 
@@ -911,6 +965,10 @@ impl Gate<'_> {
         if item.kind == InboxKind::Draft {
             text.push_str(&self.draft_text(reader, item, &steps)?);
         }
+        // Story 4.3: where the cap a Budget ask stopped at can be raised.
+        if item.kind == InboxKind::BudgetAsk {
+            text.push_str(&raise_words(reader, item, &run)?);
+        }
         // Story 3.10 (decision 1): a Question's offered choices, with their keys.
         for choice in &item.choices {
             text.push_str(&format!("  {}  {}\n", choice_key(*choice), choice.label()));
@@ -944,6 +1002,8 @@ impl Gate<'_> {
                 p
             }
             InboxKind::Question => "Type answer to answer it, or s to skip: ".to_string(),
+            // Story 4.3: Raise once is the app's alone (no CLI path).
+            InboxKind::BudgetAsk => "Type l to leave it stopped, or s to skip: ".to_string(),
             _ => "Type d to dismiss it, or s to skip: ".to_string(),
         };
         let choice = match self.ask(&prompt) {
@@ -969,6 +1029,7 @@ impl Gate<'_> {
             }
             (InboxKind::Question, "answer") => self.answer(item, &key),
             (InboxKind::Failure | InboxKind::Draft, "d") => self.dismiss(item),
+            (InboxKind::BudgetAsk, "l") => self.leave_stopped(item),
             // Story 3.21 (owner Q8): a Draft is only dismissed.
             (InboxKind::Draft, "a" | "r" | "j" | "answer") => {
                 self.show(
@@ -1352,6 +1413,24 @@ impl Gate<'_> {
                 }
             }
         }
+    }
+
+    /// Story 4.3 (AD-8, AD-15): `l` on a Budget ask: left stopped, through
+    /// the store's Human-only command; its attempts keep waiting and its
+    /// paused schedules stay paused.
+    fn leave_stopped(&mut self, item: &InboxItemRow) -> Result<Next, String> {
+        if self.interrupted() {
+            return Ok(Next::Stop(EXIT_ERRORS));
+        }
+        self.opened
+            .store
+            .writer()
+            .leave_stopped(HumanActor::new("owner", "Owner"), &item.id)
+            .map_err(|e| format!("the decision was not recorded: {e}"))?;
+        self.show(
+            "Left stopped by You (Owner): its step keeps waiting and the schedules it paused stay paused until you resume them (`agentic schedules resume <id>`).\n",
+        );
+        Ok(Next::Go)
     }
 
     /// `d`: a Failure or (story 3.21) a Draft is dismissed; nothing else

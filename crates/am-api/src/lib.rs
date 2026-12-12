@@ -283,11 +283,15 @@ pub struct ReviewNoteDto {
 }
 
 /// `POST /api/v1/inbox/{id}/resolve`: the decision (`approve`, `return`,
-/// `reject`, `answer`, `dismiss`), the note a return or an answer needs
+/// `reject`, `answer`, `dismiss`, and since story 4.3 a Budget ask's
+/// `leave_stopped` and `raise_once`), the note a return or an answer needs
 /// (optional on a Question that offers choices, story 3.10), its `choice`,
-/// and for approving a tainted Review the item's id typed back
-/// (`confirmItemId`, owner condition 2).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// for approving a tainted Review the item's id typed back
+/// (`confirmItemId`, owner condition 2), and Raise once's new cap
+/// (`raiseToMicro`, company-currency micro-units) with, on its second call,
+/// the single-use token the server sent on the asking session's WebSocket
+/// (`confirmToken`). `Debug` never shows the token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ResolveBody {
     pub decision: String,
@@ -299,7 +303,67 @@ pub struct ResolveBody {
     /// on a Question that offers choices, refused on anything else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choice: Option<String>,
+    /// Story 4.3: the cap Raise once raises to, for the breach's scope and
+    /// period only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raise_to_micro: Option<i64>,
+    /// Story 4.3: Raise once's confirmation, on its second call only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_token: Option<String>,
 }
+
+impl std::fmt::Debug for ResolveBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolveBody")
+            .field("decision", &self.decision)
+            .field("note", &self.note.as_ref().map(|_| "<note>"))
+            .field("confirm_item_id", &self.confirm_item_id)
+            .field("choice", &self.choice)
+            .field("raise_to_micro", &self.raise_to_micro)
+            .field(
+                "confirm_token",
+                &self.confirm_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+/// Story 4.3: Raise once's first call was accepted: the server sent its
+/// confirm token on the asking session's live WebSocket; nothing was
+/// written. The same request with the token, before `expiresAt`, records
+/// the raise.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmIssuedDto {
+    pub request_id: String,
+    pub expires_at: String,
+}
+
+/// Story 4.3: the private `confirm.token` frame's data, sent on one
+/// session's own WebSocket only (never in the shared event log). `Debug`
+/// never shows the token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmTokenDto {
+    pub request_id: String,
+    pub item_id: String,
+    pub token: String,
+    pub expires_at: String,
+}
+
+impl std::fmt::Debug for ConfirmTokenDto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfirmTokenDto")
+            .field("request_id", &self.request_id)
+            .field("item_id", &self.item_id)
+            .field("token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// Story 4.3: the private frame's kind.
+pub const FRAME_CONFIRM_TOKEN: &str = "confirm.token";
 
 /// A resolve's answer: the resolved item and its run as they are after the
 /// server applied the decision. `applied` is `false` when the decision was

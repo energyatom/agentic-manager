@@ -132,8 +132,8 @@ pub mod user;
 
 pub use audit::{ChainBreak, ChainOk, ConfigNote, verify_jsonl};
 pub use budget::{
-    BreachKind, BudgetAlert, BudgetBreachRow, BudgetLine, Budgets, CallCaps, CapBreach, CapScope,
-    PAUSED_BUDGET, SeatCaps, WorkflowCaps,
+    BreachKind, BudgetAlert, BudgetBreachRow, BudgetLine, BudgetRaiseRow, Budgets, CallCaps,
+    CapBreach, CapScope, PAUSED_BUDGET, SeatCaps, WorkflowCaps,
 };
 pub use config_history::StoreConfigHistory;
 pub use documents::{
@@ -146,7 +146,9 @@ pub use lineage::{
     LineageCall, LineageDelivery, LineageInput, LineageStep, LineageTarget, LineageVersion,
 };
 pub use migrations::{AppliedMigration, OpenReport, PRE_MIGRATION_KEPT, SCHEMA_VERSION};
-pub use notice::{NOTICE_CONFIG_INVALID, NOTICE_SCHEDULE_INVALID, NewNotice, NoticeRow};
+pub use notice::{
+    NOTICE_BUDGET_ALERT, NOTICE_CONFIG_INVALID, NOTICE_SCHEDULE_INVALID, NewNotice, NoticeRow,
+};
 pub use overflow::{CallWindow, NewOverflow, OverflowRow};
 pub use probes::{FileProbe, FileProbeRow, ProbeRow};
 use project::ProjectLock;
@@ -505,6 +507,20 @@ pub enum WriteCommand {
     /// goes `paused:budget`, audited `trigger.paused` with reason budget.
     /// Only an `Actor::System` sends it.
     PauseForBudget {
+        step_run_id: String,
+        breach: CapBreach,
+        item: NewInboxItem,
+    },
+    /// Story 4.3 (owner decision (a); AD-8, AD-9, AD-28): the engine's stop
+    /// of a `running` attempt that waited at its budget once (it holds a
+    /// `budget_breaches` row whose Budget ask a person answered) and whose
+    /// reservation a cap refused again: nothing is called, the attempt
+    /// `failed` with its Failure `item`, and the affected `active`
+    /// schedules go `paused:budget`; audited `budget.breached` with
+    /// `"again": true`. Never a second Budget ask. Only an `Actor::System`
+    /// sends it; refused, with nothing written, without that row or while
+    /// the ask is open.
+    StopAtBudgetAgain {
         step_run_id: String,
         breach: CapBreach,
         item: NewInboxItem,
@@ -1128,6 +1144,13 @@ pub enum WriteCommand {
         trigger_id: String,
         next_fire: String,
     },
+    /// Story 4.3 (AD-8, AD-15): a person pauses an `active` schedule
+    /// (`paused:owner`). Refused, with nothing written, for anyone but a
+    /// person and for a schedule that is not active. Audited
+    /// `trigger.paused` with reason owner.
+    OwnerPauseTrigger {
+        trigger_id: String,
+    },
     /// Story 4.1 (DR-239): a fire that started nothing, its next fire moved
     /// on; audited `trigger.skipped` naming the blocking run, or the reason.
     SkipFire {
@@ -1204,6 +1227,16 @@ pub enum WriteCommand {
         outcome: String,
         hash: Option<String>,
         args: BTreeMap<String, String>,
+    },
+    /// Story 4.3 (AD-15, AD-25): the server refused a state-changing
+    /// request: its method, its route (the path template, never the path
+    /// a client sent) and the refusal's code; never a header value. Audit
+    /// only (`api.refused`, outcome `refused`), from the server alone
+    /// (`Actor::System`).
+    RecordRefusal {
+        method: String,
+        path: String,
+        code: String,
     },
     /// Config History (AD-16, story 1.8, see [`StoreConfigHistory`]): the
     /// intent row, committed before the file is written. `id` becomes the
@@ -1304,6 +1337,8 @@ impl WriteCommand {
             | WriteCommand::PauseTrigger { .. }
             | WriteCommand::RemoveTrigger { .. }
             | WriteCommand::ResumeTrigger { .. }
+            | WriteCommand::OwnerPauseTrigger { .. }
+            | WriteCommand::RecordRefusal { .. }
             | WriteCommand::SkipFire { .. }
             | WriteCommand::ScheduleNotice { .. }
             | WriteCommand::ClaimRunStartKey { .. }
@@ -1356,6 +1391,7 @@ impl WriteCommand {
             // and with the amounts the writer computed (story 3.7).
             WriteCommand::ReserveCall { .. }
             | WriteCommand::PauseForBudget { .. }
+            | WriteCommand::StopAtBudgetAgain { .. }
             | WriteCommand::ReserveAssistantCall { .. }
             | WriteCommand::SettleAssistantCall { .. }
             | WriteCommand::SettleCall { .. }
@@ -1594,6 +1630,9 @@ pub(crate) enum Command {
     /// A person's answer to a choice Question, which only
     /// [`Writer::answer_question`] sends (story 3.10).
     Answer(overflow::Answer),
+    /// A person's answer to a Budget ask, which only
+    /// [`Writer::leave_stopped`] and [`Writer::raise_once`] send (story 4.3).
+    Budget(budget::BudgetAnswer),
 }
 
 /// A person's decision on an Inbox item, as [`Writer::resolve_inbox_item`]
@@ -1800,6 +1839,61 @@ impl Writer {
         )
     }
 
+    /// Story 4.3 (AD-8, AD-15, AD-28): a person leaves a Budget ask's
+    /// attempts stopped: the item `resolved` with `leave_stopped`; every
+    /// attempt it holds stays `waiting_human` and every schedule it paused
+    /// stays `paused:budget`; one `inbox.resolved` entry as the person.
+    /// Refused, with nothing written, for an item that is not an open
+    /// Budget ask.
+    /// Its actor is a person by type:
+    ///
+    /// ```compile_fail
+    /// # fn f(w: am_store::Writer) -> Result<(), am_store::StoreError> {
+    /// w.leave_stopped(am_domain::Actor::System { component: "engine".into() }, "i")
+    /// # }
+    /// ```
+    pub fn leave_stopped(&self, by: HumanActor, item_id: &str) -> Result<(), StoreError> {
+        self.send(
+            Actor::from(by),
+            Command::Budget(budget::BudgetAnswer::Leave {
+                item_id: item_id.to_string(),
+            }),
+        )
+    }
+
+    /// Story 4.3 (AD-8, AD-9, AD-15, AD-28; RULE-11): a person raises the
+    /// cap a Budget ask stopped at, once, to `raise_to_micro` (company
+    /// micro-units, the breach's currency), for the breach's exact scope,
+    /// key and period only. In one transaction: one `budget_raises` row,
+    /// every attempt linked to the ask that still waits `running` (AD-8's
+    /// Human edge), the item `resolved` with `raise_once`; audited
+    /// `budget.raised` and `inbox.resolved` as the person. Refused, with
+    /// nothing written: an amount at or under the cap or under what the
+    /// stopped call needs (spend plus its reservation), the call scope, a
+    /// cap that could not be checked, a second raise of the item, an item
+    /// that is not an open Budget ask.
+    /// Its actor is a person by type:
+    ///
+    /// ```compile_fail
+    /// # fn f(w: am_store::Writer) -> Result<(), am_store::StoreError> {
+    /// w.raise_once(am_domain::Actor::System { component: "engine".into() }, "i", 1)
+    /// # }
+    /// ```
+    pub fn raise_once(
+        &self,
+        by: HumanActor,
+        item_id: &str,
+        raise_to_micro: i64,
+    ) -> Result<(), StoreError> {
+        self.send(
+            Actor::from(by),
+            Command::Budget(budget::BudgetAnswer::Raise {
+                item_id: item_id.to_string(),
+                raise_to_micro,
+            }),
+        )
+    }
+
     pub fn apply_row_write(&self, actor: Actor, write: RowWrite) -> Result<(), StoreError> {
         self.send(actor, Command::Row(write))
     }
@@ -1916,6 +2010,7 @@ impl Store {
                         Command::Answer(answer) => {
                             overflow::apply_answer(&mut conn, &actor, answer)
                         }
+                        Command::Budget(answer) => budget::apply_answer(&mut conn, &actor, answer),
                     };
                     let _ = reply.send(r);
                 }
@@ -2137,6 +2232,7 @@ pub(crate) fn execute(
             | WriteCommand::SettleAndFinishDocumentStep { .. }
             | WriteCommand::PauseForOverflow { .. }
             | WriteCommand::PauseForBudget { .. }
+            | WriteCommand::StopAtBudgetAgain { .. }
     ) && !matches!(actor, Actor::System { .. })
     {
         return Err(StoreError::Invalid(format!(
@@ -2370,6 +2466,7 @@ pub(crate) fn execute(
             )];
             entries.extend(budget::record_alerts(
                 tx,
+                actor,
                 &passed,
                 &rate.currency,
                 Some(&run_id),
@@ -2383,6 +2480,20 @@ pub(crate) fn execute(
             item,
         } => {
             built = Some(budget::pause(tx, actor, step_run_id, breach, item, &now)?);
+        }
+        WriteCommand::StopAtBudgetAgain {
+            step_run_id,
+            breach,
+            item,
+        } => {
+            built = Some(budget::stop_again(
+                tx,
+                actor,
+                step_run_id,
+                breach,
+                item,
+                &now,
+            )?);
         }
         WriteCommand::ReserveAssistantCall {
             call_id,
@@ -3155,6 +3266,22 @@ pub(crate) fn execute(
         } => {
             built = Some(vec![schedule::resume(tx, actor, trigger_id, next_fire)?]);
         }
+        WriteCommand::OwnerPauseTrigger { trigger_id } => {
+            built = Some(vec![schedule::owner_pause(tx, actor, trigger_id)?]);
+        }
+        WriteCommand::RecordRefusal { method, path, code } => {
+            if !matches!(actor, Actor::System { component } if component == "server") {
+                return Err(StoreError::Invalid(format!(
+                    "refused: only the app's server records a refused request (AD-25); {} cannot, and nothing was written",
+                    actor.describe()
+                )));
+            }
+            built = Some(vec![(
+                "api.refused".into(),
+                path.clone(),
+                Some(json!({"code": code, "method": method, "route": path})),
+            )]);
+        }
         WriteCommand::SkipFire {
             trigger_id,
             scheduled_for,
@@ -3266,6 +3393,7 @@ pub(crate) fn execute(
     }
     let outcome = match cmd {
         WriteCommand::Audit { outcome, .. } => outcome.clone(),
+        WriteCommand::RecordRefusal { .. } => "refused".to_string(),
         _ if no_change => OUTCOME_NO_CHANGE.to_string(),
         _ => "ok".to_string(),
     };
@@ -4710,10 +4838,13 @@ fn check_note(decision: Decision, note: Option<&str>) -> Result<(), StoreError> 
 fn resolved_from(kind: InboxKind) -> Option<&'static str> {
     match kind {
         InboxKind::Approval => Some("4.8"),
-        InboxKind::BudgetAsk => Some("4.3"),
         InboxKind::Proposal => Some("4.10"),
         // Story 3.21 (owner Q8): a Draft is dismissed, by a person only.
-        InboxKind::Review | InboxKind::Question | InboxKind::Failure | InboxKind::Draft => None,
+        InboxKind::Review
+        | InboxKind::Question
+        | InboxKind::Failure
+        | InboxKind::Draft
+        | InboxKind::BudgetAsk => None,
     }
 }
 
@@ -4764,6 +4895,26 @@ fn resolve_item(
             resolver_words(item.resolved_by.as_deref()),
             item.resolved_at.as_deref().unwrap_or("?")
         )));
+    }
+    // Story 4.3: a Budget ask is answered through its own handlers.
+    if item.kind == InboxKind::BudgetAsk {
+        if r.note.is_some() {
+            return Err(StoreError::Invalid(format!(
+                "refused: a Budget ask's answer carries no note; Inbox item {} stays open and nothing was written",
+                item.id
+            )));
+        }
+        return match r.decision {
+            Decision::LeaveStopped => budget::leave(tx, actor, &item.id, now),
+            Decision::RaiseOnce => Err(StoreError::Invalid(format!(
+                "refused: Raise once carries its amount and its confirmation, so it is not a plain resolve: raise it once in the app; Inbox item {} stays open and nothing was written",
+                item.id
+            ))),
+            other => Err(StoreError::Invalid(format!(
+                "refused: a Budget ask takes leave_stopped or raise_once, not `{}`; nothing was written",
+                other.as_str()
+            ))),
+        };
     }
     if let Some(story) = resolved_from(item.kind) {
         return Err(StoreError::Invalid(format!(
@@ -5019,10 +5170,12 @@ fn apply_resolution(
                 }
             }
         }
-        Decision::Answer | Decision::Dismiss => refuse(format!(
-            "a Review item is not decided `{}`",
-            decision.as_str()
-        )),
+        Decision::Answer | Decision::Dismiss | Decision::LeaveStopped | Decision::RaiseOnce => {
+            refuse(format!(
+                "a Review item is not decided `{}`",
+                decision.as_str()
+            ))
+        }
     }
 }
 
