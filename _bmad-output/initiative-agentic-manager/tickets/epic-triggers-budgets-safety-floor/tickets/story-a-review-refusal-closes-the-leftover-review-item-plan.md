@@ -3,7 +3,7 @@ title: 'A review refusal closes the leftover Review item, and the repair turn na
 type: feature
 ticket: '30'
 created: '2026-12-13'
-status: in-progress
+status: done
 baseline_revision: '31b5241'
 route: full
 route_source: auto
@@ -11,7 +11,7 @@ risk: high
 review: quick
 review_source: pinned
 lenses_ran: []
-review_loop_iteration: 0
+review_loop_iteration: 2
 followup_review_recommended: false
 context:
   - '{project-root}/AGENTS.md'
@@ -128,9 +128,19 @@ The only edit under `src/` was a test added to `am-server/src/inbox.rs`'s `mod t
 - Low, recorded: the server's watcher compares an item's `status` only, so
   a close sends no `inbox.updated` event; the web page is still the spike.
 
+### Round 2 (one fresh Sonnet reviewer; the last)
+
+- Nothing at medium or above.
+
 ## Verification
 
 - `just check`
 - `just golden`
 
 ## Auto Run Result
+
+PR #153, not merged. `just check`: 3615 passed, 8 skipped. `just golden`:
+17 of 17. golden-local not run. Story and review fix: 60161c9, 8618e5a.
+The owner questions are in the PR body. `story/4-4` also adds a migration
+numbered 0036: whichever merges second renumbers to 0037 and moves the
+schema version pins.
