@@ -269,3 +269,14 @@ FAIL rule_11_budget_status status_prints_each_cap_and_each_alert_from_the_ledger
 - Verification: `just check` (3,596 passed after round 1, rerun after round 2) and `just golden` (17/17) are green.
 - followup_review_recommended: false. The owner's two-round limit is reached, and round 2 patched no high.
 - Residual risks: owner questions (1)-(4) and (6)-(8) in the Design Notes are open, plus a CLI-token resume of a `paused:owner` schedule (allowed by the ticket's CLI class until 9.6).
+
+## CI fix (Linux), 2026-12-12
+
+- Linux CI failed `rule_11_budget_ask_owner_child` because the child's descriptors were `[0, 1, 2, 3, 142]`. There were two causes:
+  - (1) **A real leak in the harness's spawn.** A descriptor the test process inherited without close-on-exec (from the CI runner or a jobserver) passed on to the child. Rust's own descriptors are close-on-exec, so this only shows up with an inherited one.
+  - (2) **A test artefact.** `open_fds` dropped the *highest* number as the listing's own descriptor. That holds on macOS, but on Linux the listing (`/proc/self/fd`) takes the lowest free number (3).
+- **Red run on macOS:** `/bin/sh -c 'exec 7</dev/null; exec cargo nextest run -p am-e2e --test rule_11_budget_ask_owner_child'` failed with `left: [0, 1, 2, 3]`, `right: [0, 1, 2]` (fd 7 had been inherited).
+- **Fix 1:** `run_child` now starts the child through `/bin/bash -c`. Bash closes every descriptor above 2 that it holds, then runs `exec /usr/bin/env -i PATH HOME <marker> <test binary> …`. It is bash and not `/bin/sh` because dash takes only one-digit descriptors in a redirection.
+- **Fix 2:** `open_fds` excludes the listing's own descriptor by number, found by opening and closing a probe first.
+- **Result:** the same command with inherited fds 7, 9 and 142 now passes, and so does the plain run. No assertion changed: the child must still see exactly 0, 1 and 2, and exactly PATH, HOME and the marker.
+- **For epic 9 (product code):** `am-mcp`'s stdio spawn has the same property: a non-close-on-exec descriptor the app inherited would reach an MCP server.

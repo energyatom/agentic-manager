@@ -5,7 +5,9 @@
 //! The parent re-executes the test binary (`std::env::current_exe()`) on
 //! the one test named, `--exact`, with the environment cleared except
 //! `PATH`, `HOME` and the marker [`MARKER`] (whose value is the
-//! [`ChildPlan`] as JSON), stdin, stdout and stderr null, and its working
+//! [`ChildPlan`] as JSON), every inherited descriptor above 2 closed (the
+//! spawn goes through `/bin/bash`, see [`run_child`]), stdin, stdout and
+//! stderr null, and its working
 //! folder `RuntimeLayout::mcp_workspace("fixture")` (where a real MCP
 //! server's cwd is). The child writes what it found and what the server
 //! answered to the plan's result file and exits 0.
@@ -83,8 +85,20 @@ pub fn child_plan() -> Option<ChildPlan> {
 /// for it; returns its report.
 pub fn run_child(test: &str, plan: &ChildPlan, cwd: &Path) -> ChildReport {
     std::fs::create_dir_all(cwd).unwrap();
-    let mut cmd = Command::new(std::env::current_exe().unwrap());
-    cmd.args([test, "--exact", "--nocapture", "--test-threads=1"])
+    // Inherited descriptors are closed in the spawn (CI fix, 2026-12-12):
+    // Rust opens its own descriptors close-on-exec, but a descriptor this
+    // process inherited without that flag (a test runner's or a make
+    // jobserver's, as on the Linux CI runner) would pass to the child. The
+    // child is started through `/bin/bash` (not `/bin/sh`: dash, Linux's
+    // `sh`, takes only one-digit descriptors in a redirection), which
+    // closes every descriptor above 2 that it holds, then `exec`s the test
+    // binary, so the child starts with 0, 1 and 2 only. Std only: no `pre_exec` (unsafe is
+    // forbidden) and no new dependency.
+    let mut cmd = Command::new("/bin/bash");
+    cmd.arg("-c")
+        .arg(CLOSE_AND_EXEC)
+        .arg(std::env::current_exe().unwrap())
+        .args([test, "--exact", "--nocapture", "--test-threads=1"])
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("HOME", std::env::var("HOME").unwrap_or_default())
@@ -110,8 +124,25 @@ pub fn run_child(test: &str, plan: &ChildPlan, cwd: &Path) -> ChildReport {
     serde_json::from_str(&text).unwrap()
 }
 
-/// The descriptors open now, the listing's own left out.
+/// The shell step of [`run_child`]: close every descriptor above 2 that
+/// the shell holds (the names `/dev/fd` lists; one that `ls` itself used
+/// is already gone and closing it is harmless), then become the program
+/// in `$0` with the arguments in `$@`, through `env -i` with only the
+/// three variables the child is given (a shell adds its own, such as `PWD`
+/// and `SHLVL`, to what it runs).
+const CLOSE_AND_EXEC: &str = r#"for fd in $(ls /dev/fd); do if [ "$fd" -gt 2 ]; then eval "exec $fd>&-"; fi; done; exec /usr/bin/env -i "PATH=$PATH" "HOME=$HOME" "AM_TEST_OWNER_CHILD=$AM_TEST_OWNER_CHILD" "$0" "$@""#;
+
+/// The descriptors open now, the listing's own left out. The listing's
+/// descriptor is the lowest free number when `/dev/fd` is opened (the
+/// child is single-threaded and opens nothing meanwhile), found by opening
+/// and closing a probe first: on macOS that is the highest open number, on
+/// Linux (`/proc/self/fd`) it is usually 3, so the number is excluded, not
+/// the highest entry.
 pub fn open_fds() -> Vec<u32> {
+    use std::os::fd::AsRawFd;
+    let probe = std::fs::File::open("/dev/null").expect("a probe descriptor");
+    let listing = u32::try_from(probe.as_raw_fd()).expect("a descriptor number");
+    drop(probe);
     let mut fds: Vec<u32> = std::fs::read_dir("/dev/fd")
         .map(|rd| {
             rd.flatten()
@@ -119,11 +150,8 @@ pub fn open_fds() -> Vec<u32> {
                 .collect()
         })
         .unwrap_or_default();
+    fds.retain(|f| *f != listing);
     fds.sort_unstable();
-    // The highest one is the listing's own directory descriptor.
-    if fds.iter().any(|f| *f > 2) {
-        fds.pop();
-    }
     fds
 }
 
