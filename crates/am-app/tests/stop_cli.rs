@@ -35,9 +35,10 @@
 //!     `run <id> cancelled` and `item <id> closed: run cancelled`; exit 0
 //!     nothing at all: "agentic: nothing is running in <project>: no run is
 //!     running, waiting, queued or interrupted", exit 0
-//!     `agentic serve` holding: never signalled; "agentic: `agentic serve`
-//!     (process N) holds <project>; … cannot be cancelled while the server
-//!     holds the project: stop the server, then `agentic stop`", exit 1
+//!     `agentic serve` holding: never signalled; story 4.1: asked through
+//!     the stop request alone to stop the runs it drives and start nothing
+//!     until it restarts; exit 1 only while it has not taken the request (a
+//!     run still unfinished once it took it is named "not yet ended", exit 0)
 //!     another Mac, or a record that cannot be read: no signal, worded, exit 1
 //!     `agentic stop extra`: a usage line, exit 2
 //! a stopped `agentic run` / `resume`: `run <id> cancelled` and "stopped at
@@ -1394,10 +1395,14 @@ async fn a_dead_holders_run_is_cancelled_directly_under_the_lock() {
 
 // ------------------------------------------------------------ C12, row 23
 
-/// C12 (row 23, D12): `agentic serve` holds the project (its
-/// `serving/<pid>` record written) while a run waits: `agentic stop` never
-/// signals it, says the server runs no workflow and what waits and how to
-/// cancel it, and exits 1; the server is still alive and the run waits.
+/// C12 (row 23, D12; story 4.1, plan owner 2026-12-12: an older test this
+/// story changes, realigned to the plan's Always section): `agentic serve`
+/// holds the project (its `serving/<pid>` record written) while a run
+/// waits: `agentic stop` never signals it; it asks the server, through the
+/// stop request alone, to stop the runs it drives and start nothing until
+/// it restarts, says so and what waits, and exits 1 while the request is
+/// not taken (this holder never takes it); the server is still alive and
+/// the run waits.
 #[tokio::test]
 async fn stop_never_signals_agentic_serve_and_says_what_waits() {
     let env = env();
@@ -1415,23 +1420,89 @@ async fn stop_never_signals_agentic_serve_and_says_what_waits() {
         "{words}"
     );
     assert!(
-        words.contains("it runs no workflow in this version"),
-        "{words}"
-    );
-    assert!(
         words.contains(&format!("run {run_id} waits on item {item}")),
         "{words}"
     );
-    assert!(
-        words.contains("cannot be cancelled while the server holds the project")
-            && words.contains("stop the server, then `agentic stop`"),
-        "{words}"
-    );
+    if !cfg!(target_os = "macos") {
+        // AD-47: off macOS the server's start time cannot be read yet, so it
+        // is refused in words and no request is written.
+        assert!(
+            words.contains("not supported on this platform yet")
+                && words.contains("nothing was stopped"),
+            "{words}"
+        );
+        assert!(!env.layout(&root).stop_request(pid).exists(), "{words}");
+    } else {
+        serve_was_asked(&words);
+    }
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(holder.sigterms(), 0, "the server is never signalled");
     assert!(holder.child.is_alive());
     assert_eq!(env.run_row(&root, &run_id).status, "running");
     assert_eq!(env.item(&root, &item).closed, None);
+    holder.kill();
+}
+
+/// C12 on macOS: the server was asked through the stop request alone, and
+/// this holder never takes it.
+fn serve_was_asked(words: &str) {
+    assert!(
+        words.contains("no signal")
+            && words.contains(
+                "to stop the runs it drives at their next safe point and to start nothing until it restarts"
+            ),
+        "{words}"
+    );
+    assert!(
+        words.contains("it has not taken the request yet"),
+        "{words}"
+    );
+}
+
+/// Story 4.1 (AD-20, RULE-11): `agentic stop` with `agentic serve` holding
+/// writes the stop request for the server's process and start time, the
+/// one its scheduler loop takes, and sends no signal.
+#[tokio::test]
+async fn stop_writes_the_request_for_agentic_serve_and_sends_no_signal() {
+    let env = env();
+    let root = env.copy_of("hand-offs");
+    let (run_id, _item) = waiting(&env, &root, &texts(&[DRAFT_1])).await;
+    let mut holder = env.child(&root, "hold-serve");
+    let pid = holder.pid();
+    let layout = env.layout(&root);
+    let record = am_store::lock_holder(&layout).expect("the server's lock record");
+
+    let stopped = env.stop(&root);
+
+    if !cfg!(target_os = "macos") {
+        // AD-47: off macOS no request is written (the server's start time
+        // cannot be read yet); refused in words, never a signal.
+        assert_eq!(stopped.code, 1, "{}", stopped.all());
+        assert!(
+            stopped.all().contains("not supported on this platform yet"),
+            "{}",
+            stopped.all()
+        );
+        assert!(!layout.stop_request(pid).exists(), "{}", stopped.all());
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(holder.sigterms(), 0, "the server is never signalled");
+        assert!(holder.child.is_alive());
+        assert_eq!(env.run_row(&root, &run_id).status, "running");
+        holder.kill();
+        return;
+    }
+    let request = std::fs::read_to_string(layout.stop_request(pid))
+        .unwrap_or_else(|e| panic!("the stop request: {e}\n{}", stopped.all()));
+    assert!(request.contains(&pid.to_string()), "{request}");
+    assert!(request.contains(&record.started_at), "{request}");
+    assert!(request.contains(&run_id), "{request}");
+    assert!(
+        am_store::take_serve_stop_request(&layout, pid, &record.started_at).is_some(),
+        "the server's loop takes it"
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(holder.sigterms(), 0, "the server is never signalled");
+    assert!(holder.child.is_alive());
     holder.kill();
 }
 

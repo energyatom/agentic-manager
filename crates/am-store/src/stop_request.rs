@@ -121,6 +121,40 @@ pub fn take_stop_request(
     started_at: &str,
     run: &str,
 ) -> Option<String> {
+    take_if(layout, pid, started_at, &|runs| {
+        runs.iter().any(|r| r == run)
+    })
+}
+
+/// Story 4.1 (AD-20): the serve holder's take. `agentic stop` against
+/// `agentic serve` asks it to stop every run it drives and to start nothing
+/// more until it restarts, so the request is taken whatever runs it names;
+/// every other check is [`take_stop_request`]'s.
+#[cfg(unix)]
+pub fn take_serve_stop_request(
+    layout: &RuntimeLayout,
+    pid: u32,
+    started_at: &str,
+) -> Option<String> {
+    take_if(layout, pid, started_at, &|_| true)
+}
+
+#[cfg(not(unix))]
+pub fn take_serve_stop_request(
+    _layout: &RuntimeLayout,
+    _pid: u32,
+    _started_at: &str,
+) -> Option<String> {
+    None
+}
+
+#[cfg(unix)]
+fn take_if(
+    layout: &RuntimeLayout,
+    pid: u32,
+    started_at: &str,
+    names: &dyn Fn(&[String]) -> bool,
+) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     let path = layout.stop_request(pid);
     let taken = layout
@@ -144,8 +178,7 @@ pub fn take_stop_request(
             return None;
         }
         let req = StopRequest::parse(&std::fs::read_to_string(&taken).ok()?)?;
-        (req.pid == pid && req.started_at == started_at && req.runs.iter().any(|r| r == run))
-            .then_some(req.nonce)
+        (req.pid == pid && req.started_at == started_at && names(&req.runs)).then_some(req.nonce)
     })();
     let _ = std::fs::remove_file(&taken);
     accepted

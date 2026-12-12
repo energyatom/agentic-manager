@@ -577,6 +577,16 @@ pub enum RunError {
     /// unsettled) or has finished; nothing was written.
     #[error("{0}")]
     NotContinuable(String),
+    /// Story 4.1 (AD-19, DR-239): a scheduled start while the workflow has
+    /// the unfinished run `blocking_run`; the writer refused the create and
+    /// nothing was written.
+    #[error(
+        "the workflow `{workflow}` has the unfinished run {blocking_run}, so the scheduled fire started no run; nothing was written"
+    )]
+    Busy {
+        workflow: String,
+        blocking_run: String,
+    },
 }
 
 pub(crate) fn engine() -> Actor {
@@ -771,7 +781,38 @@ pub async fn run_plan(
     let commits = Commits::new(None);
     let exec = commits.exec(store);
     let tooling = tooling_for(store, plan, None, &commits)?;
-    run_on(store, &exec, started_by, origin, plan, cancel, tooling).await
+    run_on(
+        store, &exec, started_by, origin, plan, cancel, tooling, None,
+    )
+    .await
+}
+
+/// Story 4.1: [`run_plan`] creating (or queueing) the run as `run_id`, a
+/// fresh UUIDv7 the caller chose, so a driver that starts the run in a task
+/// of its own knows the row to wait for (and a run start's idempotency key
+/// can name it before it exists).
+pub async fn run_plan_as(
+    store: &Store,
+    started_by: Actor,
+    origin: &str,
+    plan: &RunPlan,
+    cancel: CancellationToken,
+    run_id: String,
+) -> Result<RunOutcome, RunError> {
+    let commits = Commits::new(None);
+    let exec = commits.exec(store);
+    let tooling = tooling_for(store, plan, None, &commits)?;
+    run_on(
+        store,
+        &exec,
+        started_by,
+        origin,
+        plan,
+        cancel,
+        tooling,
+        Some(run_id),
+    )
+    .await
 }
 
 /// [`run_plan`] with a tool runner: tests only (story 3.3, owner condition
@@ -790,7 +831,10 @@ pub async fn run_plan_with_tools(
     let commits = Commits::new(None);
     let exec = commits.exec(store);
     let tooling = tooling_for(store, plan, Some(tools), &commits)?;
-    run_on(store, &exec, started_by, origin, plan, cancel, tooling).await
+    run_on(
+        store, &exec, started_by, origin, plan, cancel, tooling, None,
+    )
+    .await
 }
 
 /// Story 3.9 (tests only): [`run_plan`], or with a runner
@@ -809,7 +853,10 @@ pub async fn run_plan_probed(
     let commits = Commits::new(Some(probe));
     let exec = commits.exec(store);
     let tooling = tooling_for(store, plan, tools, &commits)?;
-    run_on(store, &exec, started_by, origin, plan, cancel, tooling).await
+    run_on(
+        store, &exec, started_by, origin, plan, cancel, tooling, None,
+    )
+    .await
 }
 
 /// A run's tools: the shipped ToolGate, or (tests only) one over `tools`'
@@ -871,7 +918,9 @@ pub(crate) fn tooling_for(
 }
 
 /// [`run_plan`], with every write command executed by `exec` (the seam for
-/// the tests of a store that fails a command) and the tools (a ToolGate).
+/// the tests of a store that fails a command) and the tools (a ToolGate);
+/// the run's id is `run_id` when given (story 4.1), else a new one.
+#[allow(clippy::too_many_arguments)]
 async fn run_on(
     store: &Store,
     exec: Exec<'_>,
@@ -880,6 +929,7 @@ async fn run_on(
     plan: &RunPlan,
     cancel: CancellationToken,
     tools: Tooling,
+    run_id: Option<String>,
 ) -> Result<RunOutcome, RunError> {
     if plan.steps.is_empty() {
         return Err(RunError::NoSteps(plan.workflow.clone()));
@@ -890,7 +940,7 @@ async fn run_on(
     check_prices(plan)?;
     // Story 3.5: every step's schema is compiled before any row is written.
     let schemas = compile_schemas(plan)?;
-    let run_id = new_id();
+    let run_id = run_id.unwrap_or_else(new_id);
     // A tool call acts as `Actor::Seat` of this run, named by its UUID: an
     // id that does not parse is an error, never a made-up UUID (review P13).
     let run_uuid = uuid::Uuid::parse_str(&run_id)
@@ -928,12 +978,15 @@ async fn run_on(
             )?;
             return Err(RunError::UnshownReview { step, document });
         }
-        // Review R1: nor ahead of a run already queued.
+        // Review R1: nor ahead of a run already queued. Story 4.1 (AD-19,
+        // DR-239): a scheduled start never queues; the writer refuses its
+        // create while the workflow has any unfinished run.
+        let scheduled = origin == am_store::ORIGIN_SCHEDULED;
         let reader = store.reader()?;
         let busy = reader.active_run(&plan.workflow)?.is_some()
             || !reader.queued_runs(&plan.workflow)?.is_empty();
         drop(reader);
-        if busy {
+        if busy && !scheduled {
             exec(
                 started_by,
                 WriteCommand::QueueRun {
@@ -949,7 +1002,7 @@ async fn run_on(
                 item: None,
             });
         }
-        exec(
+        let created = exec(
             started_by,
             WriteCommand::CreateRun {
                 run_id: run_id.clone(),
@@ -965,7 +1018,16 @@ async fn run_on(
                 // Story 3.15 (D6): the declared hand-offs, pinned with the run.
                 hand_offs: hand_offs_of(plan),
             },
-        )?;
+        );
+        match created {
+            Err(StoreError::WorkflowBusy { workflow, run }) => {
+                return Err(RunError::Busy {
+                    workflow,
+                    blocking_run: run,
+                });
+            }
+            other => other?,
+        }
     }
     let run = Run {
         exec,
@@ -5850,6 +5912,7 @@ mod tests {
             plan,
             CancellationToken::new(),
             tooling_for(store, plan, None, &Commits::new(None)).unwrap(),
+            None,
         )
         .await
     }
@@ -6056,6 +6119,7 @@ mod tests {
             plan,
             CancellationToken::new(),
             tooling_for(store, plan, None, &Commits::new(None)).unwrap(),
+            None,
         )
         .await
         .unwrap();

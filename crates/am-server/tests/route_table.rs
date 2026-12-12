@@ -7,7 +7,9 @@
 //! `pair` exchanges; the UI-class fixture route exists only when a test
 //! builds the router with `router_with_fixture`. Written first. Story 3.4
 //! adds the Inbox: `inbox` and `inbox/{id}` (CLI class, reads) and
-//! `inbox/{id}/resolve` (UI class, POST).
+//! `inbox/{id}/resolve` (UI class, POST). Story 4.1 adds the run start
+//! `POST runs` (CLI class, changes state) and `schedules` (CLI class, a
+//! read); its Q8 addendum adds `notices` (CLI class, a read).
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
@@ -40,6 +42,13 @@ fn expected() -> Vec<RouteSpec> {
         spec("POST", "/api/v1/pair", RouteClass::Exchange, true),
         spec("GET", "/api/v1/health", RouteClass::CliClass, false),
         spec("GET", "/api/v1/runs", RouteClass::CliClass, false),
+        // Story 4.1 (owner answer 5): the run start, a CLI-class Human
+        // route with an idempotency key, changes state.
+        spec("POST", "/api/v1/runs", RouteClass::CliClass, true),
+        // Story 4.1 (R1): the schedules, read back in words.
+        spec("GET", "/api/v1/schedules", RouteClass::CliClass, false),
+        // Story 4.1 Q8 addendum: open notices (not tied to a run), a read.
+        spec("GET", "/api/v1/notices", RouteClass::CliClass, false),
         spec("GET", "/api/v1/runs/{id}", RouteClass::CliClass, false),
         spec("GET", "/api/v1/events", RouteClass::CliClass, false),
         // Story 3.17: the lineage of an output, computed from the journal.
@@ -207,7 +216,30 @@ async fn no_state_changing_route_accepts_get_or_head() {
         }
     }
     let (port, auth) = start().await;
-    for s in all.iter().filter(|s| s.changes_state) {
+    // Story 4.1 (plan owner, 2026-12-12: test realigned to the pinned route
+    // table): `POST /api/v1/runs` shares its path with the read route `GET
+    // /api/v1/runs`, so GET and HEAD on that path are the read route's and
+    // are checked by the read routes' rules; every other change route's
+    // path still answers 405.
+    let read_paths: Vec<&str> = all
+        .iter()
+        .filter(|s| !s.changes_state && s.method == "GET")
+        .map(|s| s.path.as_str())
+        .collect();
+    let shared: Vec<&str> = all
+        .iter()
+        .filter(|s| s.changes_state && read_paths.contains(&s.path.as_str()))
+        .map(|s| s.path.as_str())
+        .collect();
+    assert_eq!(
+        shared,
+        vec!["/api/v1/runs"],
+        "only the run start shares a path"
+    );
+    for s in all
+        .iter()
+        .filter(|s| s.changes_state && !read_paths.contains(&s.path.as_str()))
+    {
         let path = concrete(&s.path);
         let r = send(port, "GET", &path, &auth, "").await;
         assert_eq!(r.status, 405, "GET {path}:\n{}\n{}", r.head, r.body);

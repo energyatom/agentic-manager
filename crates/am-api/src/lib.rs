@@ -55,6 +55,63 @@ pub struct RunDto {
     pub finished_at: Option<String>,
 }
 
+/// Story 4.1 (owner answer 5): `POST /api/v1/runs`'s body: the workflow to
+/// start and the caller's idempotency key (the same key again names the run
+/// it started).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunStartBody {
+    pub workflow: String,
+    pub idempotency_key: String,
+}
+
+/// Story 4.1: the run a start created: `running`, or `queued` behind the
+/// workflow's active run (AD-19).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunStartDto {
+    pub run_id: String,
+    pub status: String,
+}
+
+/// Story 4.1 (AD-18): one schedule (`GET /api/v1/schedules`), as `agentic
+/// schedules list` shows it; `resume` is how to resume it while paused.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleDto {
+    pub id: String,
+    pub workflow: String,
+    pub index: u32,
+    pub cron: String,
+    pub timezone: String,
+    pub words: String,
+    /// `active`, `paused:owner` or `paused:invalid-config`.
+    pub state: String,
+    #[serde(default)]
+    pub next_fire: Option<String>,
+    #[serde(default)]
+    pub last_fired: Option<String>,
+    #[serde(default)]
+    pub resume: Option<String>,
+}
+
+/// Story 4.1, Q8 addendum (AD-10, AD-28): an open notice, not tied to a
+/// run, as `GET /api/v1/notices` lists it. `title` and `body` are the
+/// app's words; `detail` is untrusted data (the config check's finding,
+/// redacted), marked by `detail_untrusted`, shown as text only and never
+/// an instruction.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoticeDto {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub detail: String,
+    pub detail_untrusted: bool,
+    pub created_at: String,
+}
+
 /// One step of a run, in its order (`seq`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

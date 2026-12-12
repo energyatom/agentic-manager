@@ -1122,6 +1122,14 @@ async fn an_owner_child_moves_decisions_to_the_app() {
         );
         if inbox {
             assert!(ran.err.contains("Inbox"), "{what}: {}", ran.all());
+        } else {
+            // Owner answer (4), PR 138: a config with an error points to
+            // `agentic status`, which shows notices about paused schedules.
+            assert!(
+                ran.err.contains("`agentic status`"),
+                "{what}: {}",
+                ran.all()
+            );
         }
         assert_eq!(t.reads(), 0, "{what}");
         env.assert_open(&root, &item);

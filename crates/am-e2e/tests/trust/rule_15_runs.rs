@@ -90,8 +90,11 @@ async fn an_unknown_run_id_is_not_found() {
     envelope(&r, 404, "not-found");
 }
 
-/// The run routes only read: a POST, PUT or DELETE to them is 405 and the
-/// run is unchanged.
+/// The run routes only read, but for the run start: a PUT or DELETE to
+/// `/runs`, and a POST, PUT or DELETE to `/runs/{id}`, is 405 and the run
+/// is unchanged. Story 4.1 (owner answer 5) declares `POST /api/v1/runs`,
+/// the CLI-class run start (`rule_15_run_start`), so POST to `/runs` is no
+/// longer 405 (rewritten by the 4.1 tester, 2026-12-12).
 #[tokio::test]
 async fn the_run_routes_only_read() {
     let rig = Rig::with_project().await;
@@ -101,6 +104,9 @@ async fn the_run_routes_only_read() {
     h.push(("Origin", rig.origin()));
     for m in ["POST", "PUT", "DELETE"] {
         for path in [RUNS.to_string(), format!("{RUNS}/{run}")] {
+            if m == "POST" && path == RUNS {
+                continue;
+            }
             envelope(
                 &rig.send(m, &path, &h, "{}").await,
                 405,
