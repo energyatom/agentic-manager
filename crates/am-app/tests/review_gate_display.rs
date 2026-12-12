@@ -605,3 +605,52 @@ async fn the_gate_pauses_once_per_screen() {
         "every line reaches the terminal across pages"
     );
 }
+
+// ------------------------------------------------------------ story 4.29
+
+/// The decision prompt of an untainted hand-off Review (`gate.rs`).
+const DECIDE: &str = "Type a to approve, r to return it with a note, j to reject, or s to skip: ";
+
+/// Story 4.29, verify (4) (AD-42 *Approving a held version in the UI*):
+/// until epic 6 story 7 only `agentic gate` approves a held version, and
+/// it still does: the version it showed becomes current and the hand-off
+/// is released. DR-317 on the way: an empty line at the decision prompt
+/// asks it again, and the `a` after it still approves.
+#[tokio::test]
+async fn agentic_gate_still_approves_a_held_version_and_makes_it_current() {
+    let env = env();
+    let root = documented(&env);
+    let (run, item) = env.held(&root, &format!("A short held note {BODY}.")).await;
+    let t = FakeTerminal::new();
+    t.line("");
+    t.line("a");
+    if item.taint.is_tainted() {
+        t.line(&item.id);
+    }
+
+    let ran = env
+        .gate(&root, &t, providers(texts(&["Taken."]), texts(&["Taken."])))
+        .await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let shown = t.shown();
+    assert_eq!(
+        shown.matches(DECIDE).count(),
+        2,
+        "the prompt, then once more for the empty line:\n{shown}"
+    );
+    let reader = env.reader(&root);
+    let row = reader.inbox_item(&item.id).unwrap().unwrap();
+    assert_eq!(row.status, "resolved");
+    assert_eq!(row.decision, Some(am_domain::Decision::Approve));
+    let versions = reader.document_versions(DOC).unwrap();
+    assert_eq!(versions[0].review, "approved", "{versions:#?}");
+    assert_eq!(reader.latest_document_version(DOC).unwrap(), Some(1));
+    let delivered: Vec<Option<String>> = reader
+        .deliveries_of_run(&run.id)
+        .unwrap()
+        .into_iter()
+        .map(|d| d.review)
+        .collect();
+    assert_eq!(delivered, vec![Some("approved".to_string())]);
+}
