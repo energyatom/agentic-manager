@@ -183,7 +183,7 @@ async fn a_closed_item_is_refused_over_the_api_with_run_cancelled() {
         for words in [
             DRAFT_1,
             row.title.as_str(),
-            row.body.as_str(),
+            row.body.words(),
             "run_cancelled",
         ] {
             assert!(!text.contains(words), "an event holds no text: {text}");

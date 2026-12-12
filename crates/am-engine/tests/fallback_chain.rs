@@ -151,7 +151,7 @@ async fn an_error_switches_to_the_fallback_and_is_audited() {
     assert_switch_lines(&j, 1);
     assert_eq!(j.calls[0].left_reason, Some(LeftReason::Error));
     assert_eq!(
-        j.calls[0].left_words.as_deref(),
+        j.calls[0].left_words.as_ref().map(am_store::person_words),
         Some("Link Zero failed (HTTP 400); used fallback LM Studio › gpt-oss-20b.")
     );
     assert_eq!(j.calls[1].try_kind, Some(TryKind::Fallback));
@@ -197,7 +197,7 @@ async fn timeout_switches_with_the_run_log_line() {
     let left = &j.calls[0];
     assert_eq!(left.left_reason, Some(LeftReason::Timeout));
     assert_eq!(
-        left.left_words.as_deref(),
+        left.left_words.as_ref().map(am_store::person_words),
         Some(
             "Link Zero timed out at this Account's call limit of 3 minutes; used fallback qwen3-14b."
         )
@@ -241,9 +241,9 @@ async fn the_per_call_limit_never_outlasts_the_wall_clock() {
     assert_eq!(one.calls(), 0, "no switch at the wall clock");
     let j = journal(&p.db, &outcome.run_id);
     assert!(
-        j.failure().body.contains("wall_clock"),
+        j.failure().body.words().contains("wall_clock"),
         "{}",
-        j.failure().body
+        j.failure().body.words()
     );
     assert!(switches(&p.db).is_empty());
     assert_settled_once(&p.db, &outcome.run_id);
@@ -276,7 +276,7 @@ async fn refusal_switches_and_its_usage_settles() {
     let left = &j.calls[0];
     assert_eq!(left.left_reason, Some(LeftReason::Refusal));
     assert_eq!(
-        left.left_words.as_deref(),
+        left.left_words.as_ref().map(am_store::person_words),
         Some("Link Zero refused; used fallback Link One.")
     );
     assert_eq!(
@@ -343,14 +343,18 @@ async fn failing_fallback_fails_with_a_failure_item_naming_the_next_action() {
     assert_eq!(j.run.status, "failed");
     let item = j.failure();
     for named in ["Link One", "Link Two", "spent"] {
-        assert!(item.body.contains(named), "names {named}: {}", item.body);
+        assert!(
+            item.body.words().contains(named),
+            "names {named}: {}",
+            item.body.words()
+        );
     }
     assert!(
-        item.body.contains("Re-run step")
-            || item.body.contains("Check the Account in Accounts")
-            || item.body.contains("Choose another fallback"),
+        item.body.words().contains("Re-run step")
+            || item.body.words().contains("Check the Account in Accounts")
+            || item.body.words().contains("Choose another fallback"),
         "a next action: {}",
-        item.body
+        item.body.words()
     );
     assert_eq!(outcome.item.as_deref(), Some(item.id.as_str()));
     assert_settled_once(&p.db, &outcome.run_id);
@@ -438,7 +442,11 @@ async fn file_part_refuses_the_switch() {
     assert_eq!(one.calls(), 0, "no switch with a file part");
     assert!(switches(&p.db).is_empty());
     let j = journal(&p.db, &outcome.run_id);
-    assert!(j.failure().body.contains("file"), "{}", j.failure().body);
+    assert!(
+        j.failure().body.words().contains("file"),
+        "{}",
+        j.failure().body.words()
+    );
     assert_settled_once(&p.db, &outcome.run_id);
 }
 
@@ -616,9 +624,9 @@ async fn no_try_or_fallback_starts_past_the_iterations_cap() {
     assert_eq!((zero.calls(), one.calls()), (1, 0));
     let j = journal(&p.db, &outcome.run_id);
     assert!(
-        j.failure().body.contains("iterations"),
+        j.failure().body.words().contains("iterations"),
         "{}",
-        j.failure().body
+        j.failure().body.words()
     );
     assert_settled_once(&p.db, &outcome.run_id);
 }
@@ -715,9 +723,13 @@ async fn provider_body_canary_reaches_no_words() {
     assert_eq!(outcome.status, "failed", "{outcome:?}");
     let j = journal(&p.db, &outcome.run_id);
     let mut words = vec![outcome.reason.clone().unwrap_or_default()];
-    words.push(j.failure().body.clone());
+    words.push(j.failure().body.words().to_string());
     words.push(j.failure().title.clone());
-    words.extend(j.calls.iter().filter_map(|c| c.left_words.clone()));
+    words.extend(j.calls.iter().filter_map(|c| {
+        c.left_words
+            .as_ref()
+            .map(|w| am_store::person_words(w).to_string())
+    }));
     words.extend(j.steps.iter().filter_map(|s| s.output.clone()));
     words.push(j.audit.clone());
     for w in &words {
@@ -751,7 +763,13 @@ async fn provider_body_canary_reaches_no_words() {
     assert!(!j.audit.contains(CANARY));
     assert!(!j.audit.contains("model crashed"));
     for c in &j.calls {
-        assert!(!c.left_words.clone().unwrap_or_default().contains(CANARY));
+        assert!(
+            !c.left_words
+                .as_ref()
+                .map(|w| am_store::person_words(w).to_string())
+                .unwrap_or_default()
+                .contains(CANARY)
+        );
     }
 }
 
@@ -904,7 +922,7 @@ async fn a_later_turn_failure_names_every_link_of_the_attempt() {
     assert_eq!(outcome.status, "failed", "{outcome:?}");
     assert_eq!((zero.calls(), one.calls()), (1, 2));
     let j = journal(&p.db, &outcome.run_id);
-    let body = &j.failure().body;
+    let body = &j.failure().body.words();
     assert!(
         body.contains("Link Zero") && body.contains("Link One"),
         "names every link tried: {body}"

@@ -69,14 +69,14 @@ fn said(db: &Path, run: &str) -> (Vec<String>, String) {
         .calls_for_run(run)
         .unwrap()
         .into_iter()
-        .filter_map(|c| c.left_words)
+        .filter_map(|c| c.left_words.map(|w| am_store::person_words(&w).to_string()))
         .collect();
     let failures = reader
         .inbox_items(run)
         .unwrap()
         .into_iter()
         .filter(|i| i.kind == InboxKind::Failure)
-        .map(|i| i.body)
+        .map(|i| i.body.words().to_string())
         .collect::<Vec<_>>()
         .join("\n");
     (lines, failures)

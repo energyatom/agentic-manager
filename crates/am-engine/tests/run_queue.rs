@@ -214,7 +214,7 @@ async fn queued_run_rechecks_config_and_caps_when_it_starts() {
     let j = journal(&p.db, &r2.run_id);
     assert_eq!(j.run.config_hash.as_deref(), Some(HASH2));
     assert_eq!(j.steps.len(), 1, "the steps of the plan it started on");
-    let body = &j.failure().body;
+    let body = &j.failure().body.words();
     assert!(
         body.contains("wall_clock") && names_number(body, 1),
         "{body}"

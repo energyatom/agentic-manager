@@ -344,7 +344,7 @@ async fn payload_plus_inputs_over_one_mib_fail_the_gate_before_any_review() {
         );
         let f = failures(&j);
         assert_eq!(f.len(), 1, "{:#?}", j.items);
-        let words = format!("{} {}", f[0].title, f[0].body);
+        let words = format!("{} {}", f[0].title, f[0].body.words());
         assert!(words.contains("1 MiB (1,048,576 bytes)"), "{words}");
         assert!(names_total(&words, total), "the total: {words}");
         assert!(
@@ -426,7 +426,7 @@ async fn rows_plus_payload_over_one_mib_fail_the_gate_for_ai_and_person() {
         );
         let f = failures(&j);
         assert_eq!(f.len(), 1, "{:#?}", j.items);
-        let words = format!("{} {}", f[0].title, f[0].body);
+        let words = format!("{} {}", f[0].title, f[0].body.words());
         assert!(words.contains("1 MiB (1,048,576 bytes)"), "{words}");
         assert!(!words.contains("canary-big-row"), "{words}");
     }
@@ -735,7 +735,7 @@ async fn an_input_edge_with_no_output_fails_the_review_naming_it() {
     );
     let f = failures(&j);
     assert_eq!(f.len(), 1, "{:#?}", j.items);
-    let failure = format!("{} {}", f[0].title, f[0].body);
+    let failure = format!("{} {}", f[0].title, f[0].body.words());
     assert!(
         failure.contains(&edge),
         "the Failure item names the input: {failure}"
@@ -746,4 +746,217 @@ async fn an_input_edge_with_no_output_fails_the_review_naming_it() {
             .all(|v| v.verdict != "approve" && v.verdict != "return"),
         "neither an approve nor a return"
     );
+}
+
+// ------------------------------------------------------------ story 4.28 (DR-293)
+
+/// The open Review item on an attempt of [`PRODUCER`] in `run`.
+fn review_item_of(db: &std::path::Path, run: &str) -> am_store::InboxItemRow {
+    let found: Vec<am_store::InboxItemRow> = Reader::open(db)
+        .unwrap()
+        .inbox_items(run)
+        .unwrap()
+        .into_iter()
+        .filter(|i| i.kind == InboxKind::Review)
+        .collect();
+    assert_eq!(found.len(), 1, "one Review item: {found:#?}");
+    found.into_iter().next().unwrap()
+}
+
+/// The earlier step's output, gone behind the engine (the rig of
+/// `an_input_edge_with_no_output_fails_the_review_naming_it`).
+fn drop_before_output(db: &std::path::Path) {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    conn.execute(
+        "UPDATE step_runs SET output = NULL WHERE step_key = ?1",
+        rusqlite::params![BEFORE],
+    )
+    .unwrap();
+}
+
+/// The failure end story 4.28 pins for a shown-input refusal after a
+/// Review item exists (DR-293): the run is `failed`; exactly one Failure
+/// item, whose words name the refused input; the held delivery's hold
+/// ended `failed`; the old Review item is still there, and a person's
+/// approve of it is refused; no verdict is the item's, and no shown record
+/// was written for it.
+fn assert_failed_naming(
+    db: &std::path::Path,
+    store: &Store,
+    out: &am_engine::run::RunOutcome,
+    item: &str,
+    edge: &str,
+) {
+    assert_eq!(out.status, "failed", "{out:?}");
+    let j = journal(db);
+    let f = failures(&j);
+    assert_eq!(f.len(), 1, "one Failure item: {:#?}", j.items);
+    let words = format!("{} {}", f[0].title, f[0].body.words());
+    assert!(
+        words.contains(edge),
+        "the Failure item names the input: {words}"
+    );
+    assert!(
+        out.reason.as_deref().is_some_and(|r| r.contains(edge)),
+        "the run's reason names it: {out:?}"
+    );
+    assert_eq!(
+        j.runs.iter().find(|r| r.id == out.run_id).unwrap().status,
+        "failed"
+    );
+    let held = deliveries_from(db, &out.run_id, PRODUCER)
+        .into_iter()
+        .last()
+        .expect("the held delivery");
+    assert_eq!(
+        held.review.as_deref(),
+        Some("failed"),
+        "the hold ended failed: {held:#?}"
+    );
+    assert_ne!(held.status, "delivered", "{held:#?}");
+    assert!(
+        j.items
+            .iter()
+            .any(|i| i.id == item && i.kind == InboxKind::Review),
+        "the old Review item stays as it was: {:#?}",
+        j.items
+    );
+    assert!(
+        store
+            .writer()
+            .resolve_inbox_item(person(), item, Decision::Approve, None)
+            .is_err(),
+        "approving the old Review item is refused (its hold ended)"
+    );
+    let v = run_verdicts(db);
+    assert!(
+        v.iter().all(|v| v.item_id.as_deref() != Some(item)),
+        "no verdict of the item: {v:#?}"
+    );
+    assert!(
+        v.iter().all(|v| v.verdict != "approve"),
+        "nothing approved: {v:#?}"
+    );
+    assert!(
+        !Reader::open(db)
+            .unwrap()
+            .review_shown_recorded(item)
+            .unwrap(),
+        "no shown record for the item"
+    );
+}
+
+/// Story 4.28 matrix M1 (DR-293; AD-42, AD-43): a person's Review item is
+/// raised and the run is killed before its shown record; on the resumed
+/// drive the shown check refuses (the producer's `step_output` edge's
+/// output is gone). The refusal is never dropped: the gate fails closed
+/// with words naming the input (see [`assert_failed_naming`]).
+#[tokio::test]
+async fn a_resumed_review_item_whose_shown_check_refuses_fails_the_gate_in_words() {
+    let p = project();
+    let plan = flow_with_before(
+        texts(&[BEFORE_SAYS]),
+        step(PRODUCER, texts(&[FIRST_DRAFT])),
+        person_review_reaching(PRODUCER, &[TABLE]),
+    );
+    let run = kill_on(&p.db, &plan, |r: &Reader| {
+        r.runs().unwrap().iter().any(|run| {
+            r.inbox_items(&run.id)
+                .unwrap()
+                .iter()
+                .any(|i| i.kind == InboxKind::Review)
+        })
+    })
+    .await;
+    let item = review_item_of(&p.db, &run);
+    assert!(
+        !Reader::open(&p.db)
+            .unwrap()
+            .review_shown_recorded(&item.id)
+            .unwrap(),
+        "killed before the record"
+    );
+    let edge = format!("step:{BEFORE}@1");
+    drop_before_output(&p.db);
+
+    let out = go_on(&p.store, &run, &plan).await;
+
+    assert_failed_naming(&p.db, &p.store, &out, &item.id, &edge);
+}
+
+/// A reviewer model that, on its `on`-th call, drops the earlier step's
+/// output behind the engine (after the review step started and recorded
+/// what it was shown), then plays its `FakeLlm`'s next turn.
+struct DropsBeforeOn {
+    db: std::path::PathBuf,
+    llm: std::sync::Arc<am_testkit::FakeLlm>,
+    on: usize,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl am_domain::LlmProvider for DropsBeforeOn {
+    fn account_id(&self) -> String {
+        "drops-before".into()
+    }
+    fn capabilities(&self, model: &str) -> am_domain::ModelCapabilities {
+        self.llm.capabilities(model)
+    }
+    fn check_file_parts(
+        &self,
+        request: &am_domain::ChatRequest,
+    ) -> Result<(), am_domain::ProviderError> {
+        self.llm.check_file_parts(request)
+    }
+    fn stream(
+        &self,
+        request: am_domain::ChatRequest,
+        cancel: std::sync::Arc<dyn am_domain::CancelSignal>,
+        sink: std::sync::Arc<dyn am_domain::EventSink>,
+    ) -> am_domain::BoxFuture<Result<am_domain::ChatOutcome, am_domain::ProviderError>> {
+        let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if n == self.on {
+            drop_before_output(&self.db);
+        }
+        self.llm.stream(request, cancel, sink)
+    }
+}
+
+/// Story 4.28 matrix M2 (DR-293; AD-42 *Escalation to a person*, AD-43):
+/// an AI review escalates (its second return passes `max_returns: 1`) and
+/// the shown check refuses when the escalated item's record is written
+/// (the producer's `step_output` edge lost its output during the second
+/// review call). Same failure end as M1: the gate fails closed with the
+/// words, never waiting on an item whose record was dropped.
+#[tokio::test]
+async fn an_escalation_whose_shown_check_refuses_fails_the_gate_in_words() {
+    let p = project();
+    let checker = std::sync::Arc::new(DropsBeforeOn {
+        db: p.db.clone(),
+        llm: says_in_turn(&[returned(NOTE), returned(NOTE)]),
+        on: 2,
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let plan = flow_with_before(
+        texts(&[BEFORE_SAYS, BEFORE_SAYS]),
+        step(PRODUCER, texts(&[FIRST_DRAFT, SECOND_DRAFT])),
+        same_team_review(PRODUCER, checker.clone(), 1),
+    );
+
+    let out = drive(&p.store, &plan).await;
+
+    assert_eq!(
+        checker.calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "two AI reviews, then the escalation"
+    );
+    let item = review_item_of(&p.db, &out.run_id);
+    let j = journal(&p.db);
+    let last = j.attempts(PRODUCER).into_iter().last().unwrap();
+    assert_eq!(last.attempt, 2, "{:#?}", j.shape());
+    let edge = shown_edges(&j, &last.id)
+        .into_iter()
+        .map(|e| e.label)
+        .find(|l| l.starts_with(&format!("step:{BEFORE}@")))
+        .expect("the producer read the earlier output");
+    assert_failed_naming(&p.db, &p.store, &out, &item.id, &edge);
 }

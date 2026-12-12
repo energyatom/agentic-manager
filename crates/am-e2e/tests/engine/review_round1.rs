@@ -313,7 +313,7 @@ async fn a_reviewer_context_overflow_fails_the_gate_with_an_overflow_failure() {
         "the Failure item names the producer's attempt"
     );
     assert_eq!(out.item.as_deref(), Some(f[0].id.as_str()));
-    let words = format!("{}\n{}", f[0].title, f[0].body);
+    let words = format!("{}\n{}", f[0].title, f[0].body.words());
     assert!(words.contains("review"), "{words}");
     assert!(words.contains(PRODUCER), "{words}");
     assert!(words.contains("window"), "says it overflowed: {words}");

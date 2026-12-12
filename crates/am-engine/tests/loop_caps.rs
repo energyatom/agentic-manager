@@ -203,16 +203,20 @@ fn assert_failure_item(r: &Rows, cap: &str, value: u64) {
     assert_eq!(item.kind, InboxKind::Failure);
     assert_eq!(item.status, "open");
     assert_eq!(item.step_run_id, r.step.id);
-    assert!(item.body.contains(cap), "names the cap: {}", item.body);
     assert!(
-        names_number(&item.body, value),
-        "names {value}: {}",
-        item.body
+        item.body.words().contains(cap),
+        "names the cap: {}",
+        item.body.words()
     );
     assert!(
-        !item.body.contains("let me look"),
+        names_number(item.body.words(), value),
+        "names {value}: {}",
+        item.body.words()
+    );
+    assert!(
+        !item.body.words().contains("let me look"),
         "no model text: {}",
-        item.body
+        item.body.words()
     );
 }
 
@@ -1301,7 +1305,7 @@ async fn a_tool_call_in_the_repair_reply_fails_the_step_with_the_schema_failure(
         "{} {} {}",
         outcome.reason.clone().unwrap_or_default(),
         r.items[0].title,
-        r.items[0].body
+        r.items[0].body.words()
     );
     assert!(
         r.items[0].title.contains("output schema"),
@@ -1357,7 +1361,7 @@ async fn a_provider_error_on_the_repair_fails_the_step_and_settles_its_reservati
         "{outcome:?}"
     );
     assert_eq!(r.items.len(), 1, "a Failure item: {:#?}", r.items);
-    let words = format!("{reason} {} {}", r.items[0].title, r.items[0].body);
+    let words = format!("{reason} {} {}", r.items[0].title, r.items[0].body.words());
     assert!(!words.contains("the stream broke"), "DR-131: {words}");
 }
 
@@ -1433,7 +1437,11 @@ async fn an_invalid_reply_at_the_passed_deadline_fails_as_a_schema_failure() {
     let item = &r.items[0];
     assert!(item.title.contains("output schema"), "{}", item.title);
     for word in ["output schema", "`line`", "no time left", "repair"] {
-        assert!(item.body.contains(word), "`{word}`: {}", item.body);
+        assert!(
+            item.body.words().contains(word),
+            "`{word}`: {}",
+            item.body.words()
+        );
     }
     assert!(
         outcome
@@ -1443,7 +1451,11 @@ async fn an_invalid_reply_at_the_passed_deadline_fails_as_a_schema_failure() {
             .contains("output schema"),
         "{outcome:?}"
     );
-    assert!(!item.body.contains("not json at all"), "{}", item.body);
+    assert!(
+        !item.body.words().contains("not json at all"),
+        "{}",
+        item.body.words()
+    );
 }
 
 // ------------------------------------------------------- review round 2
@@ -1595,10 +1607,18 @@ async fn the_repairs_own_invalid_reply_at_the_deadline_says_the_repair_did_not_f
     let item = &r.items[0];
     assert!(item.title.contains("output schema"), "{}", item.title);
     assert!(
-        item.body.contains("one repair did not fix it"),
+        item.body.words().contains("one repair did not fix it"),
         "{}",
-        item.body
+        item.body.words()
     );
-    assert!(!item.body.contains("no time left"), "{}", item.body);
-    assert!(!item.body.contains("still not json"), "{}", item.body);
+    assert!(
+        !item.body.words().contains("no time left"),
+        "{}",
+        item.body.words()
+    );
+    assert!(
+        !item.body.words().contains("still not json"),
+        "{}",
+        item.body.words()
+    );
 }

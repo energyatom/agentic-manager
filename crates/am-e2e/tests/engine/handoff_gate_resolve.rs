@@ -412,16 +412,24 @@ async fn past_max_returns_the_gate_fails_with_one_failure_item() {
     assert_eq!(failure.status, "open");
     assert_eq!(outcome.item.as_deref(), Some(failure.id.as_str()));
     for word in ["approve", "max_returns"] {
-        assert!(failure.body.contains(word), "{word}: {}", failure.body);
+        assert!(
+            failure.body.words().contains(word),
+            "{word}: {}",
+            failure.body.words()
+        );
     }
-    assert!(names_number(&failure.body, 2), "{}", failure.body);
     assert!(
-        failure.body.contains(&item),
+        names_number(failure.body.words(), 2),
+        "{}",
+        failure.body.words()
+    );
+    assert!(
+        failure.body.words().contains(&item),
         "names the Review item {item}: {}",
-        failure.body
+        failure.body.words()
     );
     for note in notes {
-        assert!(!failure.title.contains(note) && !failure.body.contains(note));
+        assert!(!failure.title.contains(note) && !failure.body.words().contains(note));
     }
     assert_eq!(j.runs[0].status, "failed");
     assert_eq!(j.attempts("draft").len(), 3);

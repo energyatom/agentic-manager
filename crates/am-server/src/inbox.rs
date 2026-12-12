@@ -79,7 +79,8 @@ pub(crate) fn item_dto(item: InboxItemRow) -> InboxItemDto {
         step_run_id: item.step_run_id,
         taint: item.taint.is_tainted(),
         title: item.title,
-        body: item.body,
+        // Story 4.28 (DR-299): the words a person reads, display only.
+        body: item.body.words().to_string(),
         created_at: item.created_at,
         max_returns: item.max_returns,
         decision: item.decision.map(|d| d.as_str().to_string()),

@@ -300,7 +300,11 @@ async fn a_deadline_that_passed_while_no_process_ran_applies_the_timeout_policy_
         .iter()
         .find(|i| i.kind == am_domain::InboxKind::Failure)
         .expect("one Failure item");
-    assert!(failure.body.contains("timed out"), "{}", failure.body);
+    assert!(
+        failure.body.words().contains("timed out"),
+        "{}",
+        failure.body.words()
+    );
     assert_ledger_reconciles(&p.db, &run);
 }
 

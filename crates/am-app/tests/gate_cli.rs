@@ -685,7 +685,7 @@ async fn it_lists_the_waiting_review_with_its_payload() {
         "approve",
         "attempt 1",
         row.title.as_str(),
-        row.body.as_str(),
+        row.body.words(),
         "0 of 2",
         DRAFT_1,
     ] {
@@ -901,7 +901,7 @@ async fn returning_past_max_returns_fails_with_one_failure_item() {
         .filter(|i| i.run_id == run && i.kind == InboxKind::Failure)
         .collect();
     assert_eq!(failures.len(), 1, "{failures:#?}");
-    let body = &failures[0].body;
+    let body = &failures[0].body.words();
     assert!(
         body.contains("approve") && body.contains("max_returns"),
         "{body}"
@@ -3072,12 +3072,22 @@ async fn an_overflow_waits_and_use_fallback_through_gate_goes_on() {
         .filter(|i| i.kind == InboxKind::Question)
         .collect();
     assert_eq!(q.len(), 1, "{items:#?}");
-    assert!(q[0].body.contains("32,768"), "{}", q[0].body);
-    assert!(q[0].body.contains("31,000"), "{}", q[0].body);
     assert!(
-        q[0].body.contains("Nothing was sent and nothing was cut"),
+        q[0].body.words().contains("32,768"),
         "{}",
+        q[0].body.words()
+    );
+    assert!(
+        q[0].body.words().contains("31,000"),
+        "{}",
+        q[0].body.words()
+    );
+    assert!(
         q[0].body
+            .words()
+            .contains("Nothing was sent and nothing was cut"),
+        "{}",
+        q[0].body.words()
     );
     assert!(
         ran.all().contains(&q[0].id),
@@ -3216,7 +3226,11 @@ async fn an_overflow_on_a_default_window_keeps_its_warning() {
         .into_iter()
         .filter(|i| i.kind == InboxKind::Question)
         .collect();
-    assert!(q[0].body.contains("not known"), "{}", q[0].body);
+    assert!(
+        q[0].body.words().contains("not known"),
+        "{}",
+        q[0].body.words()
+    );
 }
 
 use am_domain::QuestionChoice;

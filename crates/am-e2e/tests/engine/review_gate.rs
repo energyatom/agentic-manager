@@ -300,7 +300,7 @@ async fn reject_ends_the_hand_off_with_a_failure_item_naming_the_reviewer() {
     assert_eq!(j.attempt(PRODUCER, 1).status, "failed");
     let f = failures(&j);
     assert_eq!(f.len(), 1, "{:#?}", j.items);
-    let words = format!("{} {}", f[0].title, f[0].body);
+    let words = format!("{} {}", f[0].title, f[0].body.words());
     assert!(words.contains(CHECKER), "{words}");
     assert!(words.contains(note), "{words}");
     let d = delivery_from(&p.db, &out.run_id, PRODUCER);

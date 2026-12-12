@@ -115,11 +115,11 @@ async fn transient_503_retries_to_the_maximum_with_jittered_backoff() {
     );
     // The run-log lines (Design Notes), kept as each left try's words.
     assert_eq!(
-        j.calls[0].left_words.as_deref(),
+        j.calls[0].left_words.as_ref().map(am_store::person_words),
         Some("Link Zero failed (HTTP 503); retried in 1 s (try 2 of 3).")
     );
     assert_eq!(
-        j.calls[1].left_words.as_deref(),
+        j.calls[1].left_words.as_ref().map(am_store::person_words),
         Some("Link Zero failed (HTTP 503); retried in 2 s (try 3 of 3).")
     );
     for failed in &j.calls[..2] {
@@ -192,16 +192,28 @@ async fn transient_past_the_maximum_fails_with_a_failure_item() {
     assert_eq!(item.status, "open");
     assert_eq!(item.step_run_id, j.steps[0].id);
     assert_eq!(outcome.item.as_deref(), Some(item.id.as_str()));
-    assert!(item.body.contains("HTTP 503"), "{}", item.body);
     assert!(
-        item.body.contains("three times") || names_number(&item.body, 3),
+        item.body.words().contains("HTTP 503"),
         "{}",
-        item.body
+        item.body.words()
     );
-    assert!(item.body.contains("Re-run step"), "{}", item.body);
-    assert!(item.body.contains("fallback"), "{}", item.body);
+    assert!(
+        item.body.words().contains("three times") || names_number(item.body.words(), 3),
+        "{}",
+        item.body.words()
+    );
+    assert!(
+        item.body.words().contains("Re-run step"),
+        "{}",
+        item.body.words()
+    );
+    assert!(
+        item.body.words().contains("fallback"),
+        "{}",
+        item.body.words()
+    );
     let reason = outcome.reason.clone().unwrap();
-    for words in [&item.body, &item.title, &reason] {
+    for words in [&item.body.words().to_string(), &item.title, &reason] {
         assert!(!words.contains("overloaded-body-text-2b7c"), "{words}");
     }
     assert_settled_once(&p.db, &outcome.run_id);
@@ -307,9 +319,9 @@ async fn retry_after_never_waits_past_the_wall_clock() {
     assert!(Instant::now() - t0 < Duration::from_secs(1), "no idle wait");
     let j = journal(&p.db, &outcome.run_id);
     assert!(
-        j.failure().body.contains("no time was left"),
+        j.failure().body.words().contains("no time was left"),
         "{}",
-        j.failure().body
+        j.failure().body.words()
     );
     assert_settled_once(&p.db, &outcome.run_id);
 }
@@ -419,9 +431,9 @@ async fn every_try_counts_against_the_caps_and_none_starts_past_one() {
         "the spend roll-up counts every try"
     );
     assert!(
-        j.failure().body.contains("wall_clock"),
+        j.failure().body.words().contains("wall_clock"),
         "{}",
-        j.failure().body
+        j.failure().body.words()
     );
     assert_settled_once(&p.db, &outcome.run_id);
 }
@@ -524,7 +536,11 @@ async fn a_stop_answered_with_an_error_is_a_stop_not_a_switch() {
         assert!(switches(&p.db).is_empty(), "{case}");
         let j = journal(&p.db, &outcome.run_id);
         for c in &j.calls {
-            let words = c.left_words.clone().unwrap_or_default();
+            let words = c
+                .left_words
+                .as_ref()
+                .map(|w| am_store::person_words(w).to_string())
+                .unwrap_or_default();
             assert!(!words.contains("used fallback"), "{case}: {words}");
         }
         assert!(
@@ -618,7 +634,11 @@ async fn a_stop_during_the_backoff_claims_no_retry() {
     assert_eq!(zero.calls(), 1, "no retry was sent");
     let j = journal(&p.db, &outcome.run_id);
     assert_eq!(j.calls.len(), 1);
-    let words = j.calls[0].left_words.clone().unwrap_or_default();
+    let words = j.calls[0]
+        .left_words
+        .as_ref()
+        .map(|w| am_store::person_words(w).to_string())
+        .unwrap_or_default();
     assert!(
         !words.contains("retried in"),
         "no retry was sent, so none is claimed: {words}"
@@ -650,8 +670,12 @@ async fn a_local_ollama_500_says_the_model_may_not_fit_in_memory() {
     let j = journal(&p.db, &outcome.run_id);
     let item = j.failure();
     let reason = outcome.reason.clone().unwrap();
-    let line = j.calls[2].left_words.clone().unwrap();
-    for words in [&item.body, &reason, &line] {
+    let line = j.calls[2]
+        .left_words
+        .as_ref()
+        .map(|w| am_store::person_words(w).to_string())
+        .unwrap();
+    for words in [&item.body.words().to_string(), &reason, &line] {
         assert!(words.contains("HTTP 500"), "{words}");
         assert!(words.contains(MEMORY), "{words}");
         assert!(!words.contains("oom-body-text-9d1e"), "{words}");
@@ -676,7 +700,7 @@ async fn no_other_account_or_status_says_the_model_may_not_fit() {
 
         assert_eq!(outcome.status, "failed", "{account} {status}");
         let j = journal(&p.db, &outcome.run_id);
-        let words = format!("{} {}", j.failure().body, outcome.reason.unwrap());
+        let words = format!("{} {}", j.failure().body.words(), outcome.reason.unwrap());
         assert!(words.contains(&format!("HTTP {status}")), "{words}");
         assert!(!words.contains("memory"), "{account} {status}: {words}");
     }

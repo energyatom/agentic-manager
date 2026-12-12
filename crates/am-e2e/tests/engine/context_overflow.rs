@@ -320,11 +320,15 @@ async fn a_fallback_that_does_not_fit_either_fails_the_step() {
         .filter(|i| i.kind == InboxKind::Failure)
         .collect();
     assert_eq!(failures.len(), 1);
-    assert!(failures[0].body.contains("4,096"), "{}", failures[0].body);
     assert!(
-        failures[0].body.contains("answered"),
+        failures[0].body.words().contains("4,096"),
         "{}",
-        failures[0].body
+        failures[0].body.words()
+    );
+    assert!(
+        failures[0].body.words().contains("answered"),
+        "{}",
+        failures[0].body.words()
     );
     assert!(j.calls.is_empty());
 }
@@ -517,7 +521,7 @@ async fn canaries_stay_where_they_belong() {
     let waiting = r.start().await;
     let item = waiting.item.clone().unwrap();
     let q = r.reader().inbox_item(&item).unwrap().unwrap();
-    assert!(!q.title.contains(INPUT_CANARY) && !q.body.contains(INPUT_CANARY));
+    assert!(!q.title.contains(INPUT_CANARY) && !q.body.words().contains(INPUT_CANARY));
     r.answer(&item, QuestionChoice::UseFallback, Some(NOTE_CANARY));
     r.go_on(&waiting.run_id).await.unwrap();
     let j = journal(&r.p.db);
@@ -525,7 +529,7 @@ async fn canaries_stay_where_they_belong() {
     assert!(!audit.contains(INPUT_CANARY));
     assert!(!audit.contains(NOTE_CANARY));
     for i in &j.items {
-        assert!(!i.title.contains(NOTE_CANARY) && !i.body.contains(NOTE_CANARY));
+        assert!(!i.title.contains(NOTE_CANARY) && !i.body.words().contains(NOTE_CANARY));
     }
     for inputs in j.inputs.values() {
         assert!(inputs.iter().all(|i| !i.label.contains(NOTE_CANARY)));
