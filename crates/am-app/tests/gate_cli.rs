@@ -685,7 +685,7 @@ async fn it_lists_the_waiting_review_with_its_payload() {
         "approve",
         "attempt 1",
         row.title.as_str(),
-        row.body.as_str(),
+        row.body.words(),
         "0 of 2",
         DRAFT_1,
     ] {
@@ -901,7 +901,7 @@ async fn returning_past_max_returns_fails_with_one_failure_item() {
         .filter(|i| i.run_id == run && i.kind == InboxKind::Failure)
         .collect();
     assert_eq!(failures.len(), 1, "{failures:#?}");
-    let body = &failures[0].body;
+    let body = &failures[0].body.words();
     assert!(
         body.contains("approve") && body.contains("max_returns"),
         "{body}"
@@ -3072,12 +3072,22 @@ async fn an_overflow_waits_and_use_fallback_through_gate_goes_on() {
         .filter(|i| i.kind == InboxKind::Question)
         .collect();
     assert_eq!(q.len(), 1, "{items:#?}");
-    assert!(q[0].body.contains("32,768"), "{}", q[0].body);
-    assert!(q[0].body.contains("31,000"), "{}", q[0].body);
     assert!(
-        q[0].body.contains("Nothing was sent and nothing was cut"),
+        q[0].body.words().contains("32,768"),
         "{}",
+        q[0].body.words()
+    );
+    assert!(
+        q[0].body.words().contains("31,000"),
+        "{}",
+        q[0].body.words()
+    );
+    assert!(
         q[0].body
+            .words()
+            .contains("Nothing was sent and nothing was cut"),
+        "{}",
+        q[0].body.words()
     );
     assert!(
         ran.all().contains(&q[0].id),
@@ -3216,7 +3226,11 @@ async fn an_overflow_on_a_default_window_keeps_its_warning() {
         .into_iter()
         .filter(|i| i.kind == InboxKind::Question)
         .collect();
-    assert!(q[0].body.contains("not known"), "{}", q[0].body);
+    assert!(
+        q[0].body.words().contains("not known"),
+        "{}",
+        q[0].body.words()
+    );
 }
 
 use am_domain::QuestionChoice;
@@ -3542,4 +3556,107 @@ async fn gate_does_not_list_a_closed_item_and_refuses_it_by_id() {
             .any(|l| l.contains(&closed)),
         "no decision on the closed item"
     );
+}
+
+// ------------------------------------------------------------ DR-317
+
+/// The decision prompt of an untainted Review.
+const DECIDE: &str = "Type a to approve, r to return it with a note, j to reject, or s to skip: ";
+
+/// Story 4.29, DR-317 (owner, 2026-12-11): an empty line at a gate prompt
+/// asks that same prompt again, once per empty line; the item is not
+/// skipped and the session does not move on to the next item. A real
+/// answer after the empty lines still works: `a` approves, and only then
+/// is the next item (a Failure, shown after Reviews) shown.
+#[tokio::test]
+async fn an_empty_line_re_asks_the_same_prompt_and_a_real_answer_still_works() {
+    let env = env();
+    let root = env.copy_of("hand-offs");
+    let (_, failure) = failed_run(&env, &root);
+    let llm = texts(&[DRAFT_1, "prepared"]);
+    let (run, item) = waiting(&env, &root, "gated", &llm).await;
+    let t = FakeTerminal::new();
+    t.line("");
+    t.line("");
+    t.line("a");
+    t.line("s");
+
+    let ran = env.gate(&root, &[], &t, llm.clone()).await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let shown = t.shown();
+    assert_eq!(
+        shown.matches(DECIDE).count(),
+        3,
+        "the prompt, then once per empty line:\n{shown}"
+    );
+    assert_eq!(
+        shown.matches(&format!("Review item {item}")).count(),
+        1,
+        "the item is shown once, not cycled through again:\n{shown}"
+    );
+    let approved = shown.find("Approved by You (Reviewer)").expect("approved");
+    let next = shown
+        .find(&format!("Failure item {failure}"))
+        .expect("the Failure is shown");
+    assert!(
+        approved < next,
+        "the next item comes only after the answer:\n{shown}"
+    );
+    assert_eq!(env.item(&root, &item).decision, Some(Decision::Approve));
+    assert_eq!(env.run_status(&root, &run), "succeeded");
+    env.assert_open(&root, &failure);
+}
+
+/// DR-317: an empty line, then the end of input, leaves the item on its
+/// prompt: the prompt is asked again, the next item is never shown, and
+/// nothing is written.
+#[tokio::test]
+async fn an_empty_line_never_moves_on_to_the_next_item() {
+    let env = env();
+    let root = env.copy_of("hand-offs");
+    let (_, failure) = failed_run(&env, &root);
+    let llm = texts(&[DRAFT_1, "prepared"]);
+    let (_, item) = waiting(&env, &root, "gated", &llm).await;
+    let t = FakeTerminal::new();
+    t.line("");
+
+    let _ = env.gate(&root, &[], &t, llm.clone()).await;
+
+    let shown = t.shown();
+    assert_eq!(shown.matches(DECIDE).count(), 2, "{shown}");
+    assert!(
+        !shown.contains(&failure),
+        "the next item is not shown on an empty line:\n{shown}"
+    );
+    env.assert_open(&root, &item);
+    env.assert_open(&root, &failure);
+    assert!(env.resolved_entries(&root).is_empty());
+}
+
+/// DR-317 at a follow-up prompt: after `j`, an empty line asks "Type
+/// reject" again instead of giving up on the item, and `reject` then
+/// rejects it.
+#[tokio::test]
+async fn an_empty_line_at_a_follow_up_prompt_re_asks_it() {
+    let env = env();
+    let root = env.copy_of("hand-offs");
+    let llm = texts(&[DRAFT_1]);
+    let (run, item) = waiting(&env, &root, "gated", &llm).await;
+    let t = FakeTerminal::new();
+    t.line("j");
+    t.line("");
+    t.line("reject");
+
+    let ran = env.gate(&root, &[], &t, llm.clone()).await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let shown = t.shown();
+    assert_eq!(
+        shown.matches("Type reject to reject it").count(),
+        2,
+        "{shown}"
+    );
+    assert_eq!(env.item(&root, &item).decision, Some(Decision::Reject));
+    assert_eq!(env.run_status(&root, &run), "failed");
 }

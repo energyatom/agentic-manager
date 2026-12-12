@@ -89,7 +89,7 @@ async fn a_fire_skipped_for_an_interrupted_run_raises_one_notice_and_resumes_not
     let n = &items[0];
     assert_eq!(n.status, "open");
     assert_eq!(n.step_run_id, draft.id, "on the run's latest step run");
-    let words = format!("{}\n{}", n.title, n.body);
+    let words = format!("{}\n{}", n.title, n.body.words());
     for want in [
         "Every Tuesday at 08:00",
         run.as_str(),

@@ -172,7 +172,11 @@ async fn a_fan_in_whose_process_ended_is_decided_by_the_loop_at_its_persisted_de
         .filter(|i| i.kind == InboxKind::Failure)
         .collect();
     assert_eq!(failure.len(), 1, "{:#?}", j.items);
-    assert!(failure[0].body.contains("timed out"), "{}", failure[0].body);
+    assert!(
+        failure[0].body.words().contains("timed out"),
+        "{}",
+        failure[0].body.words()
+    );
     assert_eq!(gather.calls(), 0);
     assert!(driver.calls().is_empty(), "{:?}", driver.calls());
 }
@@ -276,7 +280,11 @@ async fn under_continue_with_every_branch_unfinished_the_loop_commits_the_timed_
         .filter(|i| i.kind == InboxKind::Failure)
         .collect();
     assert_eq!(failure.len(), 1, "{:#?}", j.items);
-    assert!(failure[0].body.contains("timed out"), "{}", failure[0].body);
+    assert!(
+        failure[0].body.words().contains("timed out"),
+        "{}",
+        failure[0].body.words()
+    );
     assert_eq!(gather.calls(), 0);
     assert!(driver.calls().is_empty(), "{:?}", driver.calls());
 }

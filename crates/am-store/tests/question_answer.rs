@@ -325,8 +325,8 @@ fn schema_is_version_18_and_left_reason_has_window() {
     // Story 2.7 adds 0025 (capability probes).
     // Story 2.9 adds 0026 (file probes).
     // Story 4.22 adds 0027 (what a review is shown).
-    // Story 4.1 adds 0030 (schedules).
-    assert_eq!(SCHEMA_VERSION, 30);
+    // Story 4.28 adds 0030 (untrusted words); story 4.1 adds 0031 (schedules).
+    assert_eq!(SCHEMA_VERSION, 31);
     assert_eq!(LeftReason::Window.as_str(), "window");
     assert_eq!(QuestionChoice::SplitInput.as_str(), "split_input");
     assert_eq!(QuestionChoice::UseFallback.as_str(), "use_fallback");

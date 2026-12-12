@@ -72,8 +72,12 @@ async fn an_ollama_stream_error_shows_its_words_to_a_person() {
     let j = journal(&p.db, &outcome.run_id);
     let item = j.failure();
     let reason = outcome.reason.clone().unwrap();
-    let line = j.calls[0].left_words.clone().unwrap();
-    for words in [&item.body, &reason, &line] {
+    let line = j.calls[0]
+        .left_words
+        .as_ref()
+        .map(|w| am_store::person_words(w).to_string())
+        .unwrap();
+    for words in [&item.body.words().to_string(), &reason, &line] {
         assert!(words.contains(LEAD), "{words}");
         assert_eq!(said_part(words), shown(PARSER), "{words}");
     }
@@ -100,8 +104,12 @@ async fn ollama_words_are_shown_on_one_cut_line() {
     assert_eq!(outcome.status, "failed", "{outcome:?}");
     let j = journal(&p.db, &outcome.run_id);
     let reason = outcome.reason.clone().unwrap();
-    let line = j.calls[0].left_words.clone().unwrap();
-    for words in [&j.failure().body, &reason, &line] {
+    let line = j.calls[0]
+        .left_words
+        .as_ref()
+        .map(|w| am_store::person_words(w).to_string())
+        .unwrap();
+    for words in [&j.failure().body.words().to_string(), &reason, &line] {
         let said = said_part(words);
         assert!(
             said.starts_with("bad line second thirdrevzwbell t"),
@@ -138,7 +146,11 @@ async fn the_switch_entry_keeps_its_fixed_words() {
 
     assert_eq!(outcome.status, "succeeded", "{outcome:?}");
     let j = journal(&p.db, &outcome.run_id);
-    let line = j.calls_on("local-ollama")[0].left_words.clone().unwrap();
+    let line = j.calls_on("local-ollama")[0]
+        .left_words
+        .as_ref()
+        .map(|w| am_store::person_words(w).to_string())
+        .unwrap();
     assert_eq!(said_part(&line), shown(PARSER), "{line}");
     assert!(line.ends_with("used fallback Link One."), "{line}");
     let all = switches(&p.db);
@@ -175,8 +187,12 @@ async fn no_other_account_or_error_shows_server_words() {
         assert_eq!(outcome.status, "failed", "{account}");
         let j = journal(&p.db, &outcome.run_id);
         let reason = outcome.reason.clone().unwrap();
-        let line = j.calls[0].left_words.clone().unwrap();
-        for words in [&j.failure().body, &reason, &line] {
+        let line = j.calls[0]
+            .left_words
+            .as_ref()
+            .map(|w| am_store::person_words(w).to_string())
+            .unwrap();
+        for words in [&j.failure().body.words().to_string(), &reason, &line] {
             assert!(
                 words.contains("failed (its stream reported an error)"),
                 "{account}: {words}"
@@ -186,4 +202,63 @@ async fn no_other_account_or_error_shows_server_words() {
             }
         }
     }
+}
+
+// ------------------------------------------------------------ story 4.28 (DR-299)
+
+/// Story 4.28 matrix M9 (DR-299, owner 2026-12-11; AD-10): a `local-ollama`
+/// stream error fails the step with no fallback. The provider's words are
+/// stored marked untrusted at rest — the raw columns
+/// `model_calls.left_words_untrusted` and the Failure item's
+/// `inbox_items.body_untrusted` are 1 — and handed out typed:
+/// `CallRow.left_words` is `Some(UntrustedData)` labelled
+/// `model_call:<call id>`, the Failure item's body is
+/// `ItemBody::Untrusted(UntrustedData)` labelled `inbox:<item id>`. What a
+/// person reads (`person_words`, `ItemBody::words`) is the same words as
+/// before: Ollama's, cut and quoted as `said_part` shows them.
+#[tokio::test(start_paused = true)]
+async fn ollama_words_are_stored_and_handed_out_as_untrusted_data() {
+    let p = project();
+    let zero = Scripted::new("local-ollama", vec![ollama_said(PARSER)]);
+    let plan = plan(vec![step(&zero, vec![])], limits_with(Zero));
+
+    let outcome = run(&p, &plan).await;
+
+    assert_eq!(outcome.status, "failed", "{outcome:?}");
+    let j = journal(&p.db, &outcome.run_id);
+    let call = &j.calls[0];
+    let left = call.left_words.as_ref().expect("the left try's words");
+    assert_eq!(left.label(), format!("model_call:{}", call.id));
+    assert!(left.row_shown().is_none());
+    let line = am_store::person_words(left);
+    assert!(line.contains(LEAD), "{line}");
+    assert_eq!(said_part(line), shown(PARSER), "{line}");
+
+    let item = j.failure();
+    let body = match &item.body {
+        am_store::ItemBody::Untrusted(d) => d,
+        other => panic!("a Failure item's words are untrusted data: {other:?}"),
+    };
+    assert_eq!(body.label(), format!("inbox:{}", item.id));
+    assert_eq!(item.body.untrusted(), Some(body));
+    assert_eq!(item.body.words(), am_store::person_words(body));
+    assert_eq!(said_part(item.body.words()), shown(PARSER));
+
+    let conn = rusqlite::Connection::open(&p.db).unwrap();
+    let call_mark: i64 = conn
+        .query_row(
+            "SELECT left_words_untrusted FROM model_calls WHERE id = ?1",
+            rusqlite::params![call.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(call_mark, 1, "the call's words are marked at rest");
+    let item_mark: i64 = conn
+        .query_row(
+            "SELECT body_untrusted FROM inbox_items WHERE id = ?1",
+            rusqlite::params![item.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(item_mark, 1, "the Failure item's words are marked at rest");
 }

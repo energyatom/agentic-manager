@@ -1038,7 +1038,7 @@ fn a_persons_reject_raises_one_failure_item_naming_the_reviewer_and_the_note() {
     assert_eq!(r.run_row(&held.run).status, "failed");
     let f = the_failures(&r, &held.run);
     assert_eq!(f.len(), 1, "exactly one Failure item: {f:#?}");
-    let words = format!("{}\n{}", f[0].title, f[0].body);
+    let words = format!("{}\n{}", f[0].title, f[0].body.words());
     assert!(words.contains(PERSON), "names the reviewer seat: {words}");
     assert!(words.contains(note), "carries the note: {words}");
     assert_eq!(
@@ -1318,7 +1318,7 @@ fn a_persons_reject_without_a_note_raises_one_failure_item_naming_the_reviewer()
     assert_eq!(r.run_row(&held.run).status, "failed");
     let f = the_failures(&r, &held.run);
     assert_eq!(f.len(), 1, "exactly one Failure item: {f:#?}");
-    let words = format!("{}\n{}", f[0].title, f[0].body);
+    let words = format!("{}\n{}", f[0].title, f[0].body.words());
     assert!(words.contains(PERSON), "names the reviewer seat: {words}");
     assert_eq!(
         f[0].taint,

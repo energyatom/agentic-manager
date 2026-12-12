@@ -258,7 +258,7 @@ async fn a_stop_at_a_gate_keeps_the_items_taint_kind_and_text() {
     let text = closed[0].to_string();
     assert!(text.contains(&item_id), "{text}");
     assert!(text.contains("run_cancelled"), "{text}");
-    for words in [DRAFT, was.title.as_str(), was.body.as_str(), POISON] {
+    for words in [DRAFT, was.title.as_str(), was.body.words(), POISON] {
         assert!(!text.contains(words), "the audit holds no text: {text}");
     }
     assert_eq!(

@@ -827,8 +827,8 @@ fn schema_is_version_21() {
     // Story 2.7 adds 0025 (capability probes).
     // Story 2.9 adds 0026 (file probes).
     // Story 4.22 adds 0027 (what a review is shown).
-    // Story 4.1 adds 0030 (schedules).
-    assert_eq!(SCHEMA_VERSION, 30);
+    // Story 4.28 adds 0030 (untrusted words); story 4.1 adds 0031 (schedules).
+    assert_eq!(SCHEMA_VERSION, 31);
 }
 
 // ------------------------------------------------------------ the delivery row (S2 to S7)
@@ -2186,7 +2186,7 @@ fn refuse_delivery_cancels_the_queued_run_marks_refused_and_raises_one_failure_i
     assert_eq!(items.len(), 1, "{items:#?}");
     assert_eq!(items[0].id, item);
     assert_eq!(items[0].kind, InboxKind::Failure);
-    let words = format!("{} {}", items[0].title, items[0].body);
+    let words = format!("{} {}", items[0].title, items[0].body.words());
     assert!(words.contains(TEAM_LEFT), "{words}");
     assert!(words.contains(FLOW_ONE), "{words}");
     assert!(
@@ -2355,7 +2355,7 @@ fn assert_refused_delivery(r: &Rig, run: &str, step: &str, reason: &str) {
         1,
         "one Failure item on the attempt: {items:#?}"
     );
-    let words = format!("{} {}", items[0].title, items[0].body);
+    let words = format!("{} {}", items[0].title, items[0].body.words());
     assert!(!words.contains(CANARY), "{words}");
     let refusals: Vec<Value> = r
         .entries("handoff.refused")
@@ -2727,7 +2727,7 @@ fn refuse_queued_run_cancels_it_with_a_failure_item_on_the_declaring_step() {
     assert_eq!(items[0].id, item);
     assert_eq!(items[0].kind, InboxKind::Failure);
     assert_eq!(items[0].step_run_id, r.latest(&queued, "produce").id);
-    assert!(format!("{} {}", items[0].title, items[0].body).contains(TEAM_RIGHT));
+    assert!(format!("{} {}", items[0].title, items[0].body.words()).contains(TEAM_RIGHT));
     assert_eq!(r.entries("handoff.refused").len(), 1);
     // Not queued any more: refused.
     refused(
@@ -3179,7 +3179,11 @@ fn a_re_run_after_a_person_stopped_its_child_is_refused_receiver_cancelled() {
         .into_iter()
         .find(|i| i.kind == InboxKind::Failure && i.step_run_id == again)
         .expect("a Failure item");
-    assert!(item.body.contains("stopped"), "{}", item.body);
+    assert!(
+        item.body.words().contains("stopped"),
+        "{}",
+        item.body.words()
+    );
 }
 
 /// Round 2, item 4: a re-pointed child's origin names the delivery it

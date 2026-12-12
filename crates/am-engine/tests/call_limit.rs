@@ -94,16 +94,16 @@ async fn each_link_ends_at_its_own_accounts_limit_and_says_so() {
     );
     let j = journal(&p.db, &outcome.run_id);
     assert_eq!(
-        j.calls[0].left_words.as_deref(),
+        j.calls[0].left_words.as_ref().map(am_store::person_words),
         Some(
             "Link Zero timed out at this Account's call limit of 10 minutes; used fallback Link One."
         )
     );
     assert_eq!(
-        j.calls[1].left_words.as_deref(),
+        j.calls[1].left_words.as_ref().map(am_store::person_words),
         Some("Link One timed out at this Account's call limit of 3 minutes; no fallback was left.")
     );
-    let body = &j.failure().body;
+    let body = &j.failure().body.words();
     assert!(
         body.contains("Link Zero timed out at this Account's call limit of 10 minutes")
             && body.contains("Link One timed out at this Account's call limit of 3 minutes"),
@@ -144,11 +144,11 @@ async fn a_set_limit_ends_the_call_at_it() {
         );
         let j = journal(&p.db, &outcome.run_id);
         assert!(
-            j.failure().body.contains(&format!(
+            j.failure().body.words().contains(&format!(
                 "timed out at this Account's call limit of {words}"
             )),
             "{}",
-            j.failure().body
+            j.failure().body.words()
         );
     }
 }
@@ -185,14 +185,21 @@ async fn the_steps_wall_clock_wins_a_tie_and_a_shorter_clock() {
         assert_eq!(one.calls(), 0, "no switch at the wall clock");
         let j = journal(&p.db, &outcome.run_id);
         let named = format!("wall_clock cap of {shown} (limits.wall_clock)");
-        assert!(j.failure().body.contains(&named), "{}", j.failure().body);
         assert!(
-            !j.failure().body.contains("call limit"),
+            j.failure().body.words().contains(&named),
             "{}",
-            j.failure().body
+            j.failure().body.words()
+        );
+        assert!(
+            !j.failure().body.words().contains("call limit"),
+            "{}",
+            j.failure().body.words()
         );
         assert_eq!(
-            j.calls[0].left_words,
+            j.calls[0]
+                .left_words
+                .as_ref()
+                .map(|w| am_store::person_words(w).to_string()),
             Some(format!("Link Zero was cut off at the step's {named}."))
         );
         let cut = cut_entries(&j);

@@ -1143,7 +1143,7 @@ fn stop_run_cancels_a_waiting_run_and_closes_its_item_run_cancelled() {
     assert_eq!(after.resolved_at, None);
     assert_eq!(after.kind, InboxKind::Review);
     assert_eq!(after.title, before.title);
-    assert_eq!(after.body, before.body);
+    assert_eq!(after.body.words(), before.body.words());
     assert_eq!(after.taint, Taint::Tainted);
     assert_nothing_open(&r, &run);
     let closed = r.entries("inbox.closed");

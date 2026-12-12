@@ -107,7 +107,7 @@ async fn the_note_is_trusted_input_and_taint_never_clears() {
     let j = journal(&p.db);
     let q = j.items.iter().find(|i| i.id == item).unwrap();
     assert_eq!(q.taint, Taint::Tainted);
-    assert!(!q.body.contains(POISON) && !q.title.contains(POISON));
+    assert!(!q.body.words().contains(POISON) && !q.title.contains(POISON));
     answer(&p, &item);
     let o = continue_run(&p.store, &w.run_id, &plan, CancellationToken::new())
         .await

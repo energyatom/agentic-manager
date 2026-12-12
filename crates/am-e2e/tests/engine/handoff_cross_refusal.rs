@@ -135,8 +135,8 @@ async fn a_queued_hand_off_run_whose_accepts_entry_was_removed_is_refused_with_a
     assert_eq!(items.len(), 1, "{items:#?}");
     assert_eq!(items[0].id, item);
     assert_eq!(items[0].kind, InboxKind::Failure);
-    assert!(items[0].body.contains(TEAM), "{:?}", items[0]);
-    assert!(items[0].body.contains(SEND_WF), "{:?}", items[0]);
+    assert!(items[0].body.words().contains(TEAM), "{:?}", items[0]);
+    assert!(items[0].body.words().contains(SEND_WF), "{:?}", items[0]);
     let j = journal(&p.db);
     let refused = j.entries("handoff.refused");
     assert_eq!(refused.len(), before + 1, "{:#?}", j.audit);

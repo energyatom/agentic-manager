@@ -947,7 +947,7 @@ fn the_unshown_approve_failure_names_the_payload_kind() {
                 .filter(|i| i.kind == InboxKind::Failure)
                 .collect();
             assert_eq!(failures.len(), 1, "{what}: one Failure item: {failures:#?}");
-            format!("{}\n{}", failures[0].title, failures[0].body)
+            format!("{}\n{}", failures[0].title, failures[0].body.words())
         };
 
         // Rows.

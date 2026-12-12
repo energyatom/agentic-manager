@@ -1911,6 +1911,10 @@ fn reasons_text(reasons: &[String]) -> String {
         .join("\n")
 }
 
+/// Story 4.28 (DR-294): a held delivery as an AI reviewer reads it: its
+/// `handoff` input, its parts in order and their text bytes.
+pub(crate) type ReviewPayload = (StepInput, Vec<Part>, usize);
+
 /// A step attempt's inputs: the rows its start journals (the previous
 /// step's output, then the plan's inputs; a loop-back target's reasons are
 /// journaled already, by the loop-back) and the request's parts (trusted
@@ -2693,48 +2697,46 @@ impl Run<'_> {
 
     /// Story 3.16 (D5, owner Q5): the payload of the held delivery `d` an AI
     /// reviewer reads, through the one hand-off input assembly: its
-    /// `handoff` input and its one part (a rows payload's edge part and its
-    /// rows, fenced as one part under the delivery's label). `Err` in words
-    /// when it cannot be read.
+    /// `handoff` input, its parts and their text bytes. Story 4.28 (DR-294):
+    /// a rows payload is its edge part, then each row's own fenced part as
+    /// the assembly made it (its id and version outside the fence). `Err`
+    /// in words when it cannot be read.
     pub(crate) fn review_payload(
         &self,
         d: &am_store::DeliveryRow,
-    ) -> Result<Result<(StepInput, Part, usize), String>, StoreError> {
+    ) -> Result<Result<ReviewPayload, String>, StoreError> {
         let mut inputs = Inputs::empty();
         if self.hand_off_input(d, &mut inputs)? {
             return Ok(Err(inputs.refused.unwrap_or_default()));
         }
         if inputs.fenced.len() > 1 {
-            let mut text = Vec::new();
             for part in &inputs.fenced {
                 // Review round 2, item 5c: a part that is not text is
                 // refused (the gate fails, code `payload`), never dropped.
                 let Part::Untrusted(u) = part else {
                     return Ok(Err(format!("the hand-off {} is not text", d.label)));
                 };
-                let am_domain::UntrustedContent::Text(t) = u.content() else {
+                let am_domain::UntrustedContent::Text(_) = u.content() else {
                     return Ok(Err(format!("the hand-off {} is not text", d.label)));
                 };
-                text.push(format!("{}:\n{t}", u.label()));
             }
-            inputs.fenced = vec![Part::from(UntrustedData::text(
-                d.label.clone(),
-                text.join("\n\n"),
-            ))];
         }
-        let part = inputs.trusted.into_iter().chain(inputs.fenced).next();
+        let parts: Vec<Part> = inputs.trusted.into_iter().chain(inputs.fenced).collect();
         // Story 4.22: the payload's text bytes, counted toward the 1 MiB a
         // review is shown.
-        let bytes = match &part {
-            Some(Part::Trusted(t)) => t.text().len(),
-            Some(Part::Untrusted(u)) => match u.content() {
-                am_domain::UntrustedContent::Text(t) => t.len(),
-                am_domain::UntrustedContent::File(_) => 0,
-            },
-            _ => 0,
-        };
-        match (inputs.rows.into_iter().next(), part) {
-            (Some(row), Some(part)) => Ok(Ok((row, part, bytes))),
+        let bytes = parts
+            .iter()
+            .map(|part| match part {
+                Part::Trusted(t) => t.text().len(),
+                Part::Untrusted(u) => match u.content() {
+                    am_domain::UntrustedContent::Text(t) => t.len(),
+                    am_domain::UntrustedContent::File(_) => 0,
+                },
+                _ => 0,
+            })
+            .sum();
+        match inputs.rows.into_iter().next() {
+            Some(row) if !parts.is_empty() => Ok(Ok((row, parts, bytes))),
             _ => Ok(Err(format!("the hand-off {} carries nothing", d.label))),
         }
     }
@@ -6159,7 +6161,7 @@ mod tests {
             items[0].payload.as_deref(),
             Some(ours[0].step_run_id.as_str())
         );
-        for words in [&items[0].title, &items[0].body] {
+        for words in [items[0].title.as_str(), items[0].body.words()] {
             assert!(words.contains("version 3"), "{words}");
             for stale in ["version 1", "version 2"] {
                 assert!(!words.contains(stale), "{words}");
@@ -6197,7 +6199,11 @@ mod tests {
             "{items:#?}"
         );
         assert_eq!(outcome.item.as_deref(), Some(items[0].id.as_str()));
-        assert!(items[0].body.contains(NOTE), "{}", items[0].body);
+        assert!(
+            items[0].body.words().contains(NOTE),
+            "{}",
+            items[0].body.words()
+        );
         let step = &reader.steps(&outcome.run_id).unwrap()[0];
         assert_eq!(step.status, "failed");
         assert_eq!(step.output, None);

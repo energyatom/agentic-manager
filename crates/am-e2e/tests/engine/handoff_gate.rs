@@ -81,8 +81,8 @@ async fn a_gate_waits_with_one_review_item_and_no_model_call() {
     assert_eq!(item.step_run_id, approve.id);
     assert_eq!(item.payload.as_deref(), Some(draft.id.as_str()));
     assert_eq!(item.taint, Taint::Clean);
-    assert!(!item.title.trim().is_empty() && !item.body.trim().is_empty());
-    for text in [&item.title, &item.body] {
+    assert!(!item.title.trim().is_empty() && !item.body.words().trim().is_empty());
+    for text in [item.title.as_str(), item.body.words()] {
         assert!(
             !text.contains("the version to approve"),
             "an item's words are the engine's, never model text: {text}"
@@ -101,7 +101,10 @@ async fn a_gate_waits_with_one_review_item_and_no_model_call() {
     assert_eq!(e["args"]["kind"], "review");
     assert_eq!(e["args"]["step_run_id"], approve.id.as_str());
     assert!(audited_clean(&e["args"]["taint"]), "{e}");
-    assert!(!e.to_string().contains(&item.body), "never the body: {e}");
+    assert!(
+        !e.to_string().contains(item.body.words()),
+        "never the body: {e}"
+    );
     assert_eq!(
         p.store.reader().unwrap().verify_audit_chain().unwrap(),
         None

@@ -266,7 +266,7 @@ async fn a_second_invalid_message_fails_with_a_failure_item_in_words() {
     assert_eq!(item.kind, am_domain::InboxKind::Failure);
     assert_eq!(item.step_run_id, row.id);
     assert_eq!(outcome.item.as_deref(), Some(item.id.as_str()));
-    let words = format!("{} {}", item.title, item.body);
+    let words = format!("{} {}", item.title, item.body.words());
     for word in ["write", "line", "string"] {
         assert!(words.contains(word), "`{word}` in the item: {words}");
     }
@@ -329,7 +329,7 @@ async fn no_turn_left_means_no_repair() {
         "{} {} {}",
         outcome.reason.clone().unwrap_or_default(),
         j.items[0].title,
-        j.items[0].body
+        j.items[0].body.words()
     );
     for word in ["output schema", "iterations", "repair"] {
         assert!(words.contains(word), "`{word}`: {words}");

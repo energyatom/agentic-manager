@@ -44,7 +44,7 @@ fn holds_nowhere(p: &Project, out: &RunOutcome, canary: &str) {
     let j = journal(&p.db);
     for item in &j.items {
         assert!(
-            !item.title.contains(canary) && !item.body.contains(canary),
+            !item.title.contains(canary) && !item.body.words().contains(canary),
             "no input text in an item: {item:#?}"
         );
     }
@@ -65,7 +65,7 @@ fn failure_words(p: &Project) -> String {
     let j = journal(&p.db);
     let f = failures(&j);
     assert_eq!(f.len(), 1, "exactly one Failure item: {:#?}", j.items);
-    format!("{} {}", f[0].title, f[0].body)
+    format!("{} {}", f[0].title, f[0].body.words())
 }
 
 /// The run of a producer declaring [`TABLE`] (one row in it) reviewed by

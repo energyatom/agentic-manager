@@ -26,6 +26,10 @@
 //! Use fallback leaves it ready for `agentic resume`). Use fallback is
 //! checked as an approve is (R1, R2) before anything is written.
 //!
+//! Story 4.29 (DR-315; AD-42, AD-29): an approve of a Review item that holds
+//! a document version is refused `decision-not-allowed` with "approve in
+//! the terminal for now" until story 6.7 shows the held text here.
+//!
 //! Every refusal is AD-14's envelope and changes nothing: `not-found`,
 //! `no-project`, `run-cancelled` (story 3.11), `item-resolved`, `not-waiting`, `decision-not-allowed`,
 //! `note-required`, `confirm-required` (Decision 6), `config-changed` and
@@ -75,7 +79,8 @@ pub(crate) fn item_dto(item: InboxItemRow) -> InboxItemDto {
         step_run_id: item.step_run_id,
         taint: item.taint.is_tainted(),
         title: item.title,
-        body: item.body,
+        // Story 4.28 (DR-299): the words a person reads, display only.
+        body: item.body.words().to_string(),
         created_at: item.created_at,
         max_returns: item.max_returns,
         decision: item.decision.map(|d| d.as_str().to_string()),
@@ -266,6 +271,20 @@ fn check(
         }
         _ => {}
     }
+    // Story 4.29 (DR-315; AD-42 *Approving a held version in the UI*, AD-29
+    // *UI reads*): the UI never reads a held version until story 6.7, and an
+    // approve makes current only what was shown, so only `agentic gate`
+    // approves one for now. Ahead of the confirm and waiting checks, so its
+    // words win over theirs.
+    if item.kind == InboxKind::Review
+        && decision == Decision::Approve
+        && holds_a_version(reader, item)
+    {
+        return Err(Refusal::NotAllowed(format!(
+            "This Review item holds a document version awaiting review, which this app does not show yet, and an approve makes current only the version you were shown (AD-42), so approve in the terminal for now: `agentic gate {}`, which can also return or reject it. Nothing was written.",
+            item.id
+        )));
+    }
     // Owner condition 2: the API is no way around the typed id.
     if item.kind == InboxKind::Review
         && decision == Decision::Approve
@@ -285,6 +304,32 @@ fn check(
         }
     }
     Ok((decision, None))
+}
+
+/// Story 4.29: whether a Review item holds a document version: its hand-off
+/// delivery is held with a document payload, or the step run it names (or
+/// its payload) has a version `awaiting_review`. Ids and states only, never
+/// a version's text (AD-29). A read that fails counts as holding one (fail
+/// closed: the approve is refused, in the held words, though no version was
+/// established).
+fn holds_a_version(reader: &Reader, item: &InboxItemRow) -> bool {
+    let held_delivery = match reader.deliveries_of_run(&item.run_id) {
+        Ok(ds) => ds.into_iter().any(|d| {
+            d.from_step_run == item.step_run_id
+                && d.review.as_deref() == Some("held")
+                && (d.payload_document.is_some() || d.payload_document_version.is_some())
+        }),
+        Err(_) => return true,
+    };
+    if held_delivery {
+        return true;
+    }
+    std::iter::once(&item.step_run_id)
+        .chain(item.payload.as_ref())
+        .any(|step_run| match reader.document_version_of(step_run) {
+            Ok(v) => v.is_some_and(|v| v.review == "awaiting_review"),
+            Err(_) => true,
+        })
 }
 
 /// Story 3.10 (decision 1, D11): the checks on an answer to a Question that offers

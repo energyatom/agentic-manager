@@ -267,7 +267,10 @@ fn left_is_set_once_at_settlement() {
 
     let c = r.call(&run, &failed);
     assert_eq!(c.left_reason, Some(LeftReason::Transient));
-    assert_eq!(c.left_words.as_deref(), Some(RETRY_WORDS));
+    assert_eq!(
+        c.left_words.as_ref().map(am_store::person_words),
+        Some(RETRY_WORDS)
+    );
     let s = r.call(&run, &served);
     assert_eq!((s.left_reason, s.left_words), (None, None));
     for set in ["left_reason = 'error'", "left_words = 'other words'"] {
@@ -397,6 +400,209 @@ fn version_14_migrates_to_15_with_old_rows_null() {
     assert_eq!(call.try_kind, None);
     assert_eq!(call.left_reason, None);
     assert_eq!(call.left_words, None);
+}
+
+// ------------------------------------------------------------ migration 0030
+
+/// The schema version before story 4.28's migration 0030.
+const BEFORE_UNTRUSTED_WORDS: i64 = 29;
+
+/// The words of call `c1` and item `i1` as a schema-29 database holds them.
+const OLD_LEFT_WORDS: &str = "Link Zero failed (its stream reported an error; Ollama said: 'bad').";
+const OLD_FAILURE_BODY: &str = "Link Zero failed. Re-run step a.";
+const OLD_QUESTION_BODY: &str = "Step b needs a bigger window.";
+
+/// A schema-29 database in the runtime folder of `root`, made by hand: a
+/// left try with its words (`c1`), a served try (`c2`), an open Failure
+/// item (`i1`) and a resolved Question item (`i2`).
+fn database_at_29(root: &Path) -> PathBuf {
+    let rt = layout(root).dir().to_path_buf();
+    std::fs::create_dir(&rt).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&rt, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = layout(root).state_db();
+    am_store::testing::database_at_version(&path, BEFORE_UNTRUSTED_WORDS).unwrap();
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            r#"
+INSERT INTO runs (id, workflow, origin, status, created_at, updated_at, config_hash)
+  VALUES ('r1', 'wf', 'manual', 'running', '2026-12-10T09:00:00.000Z', '2026-12-10T09:00:00.000Z', 'h');
+INSERT INTO step_runs (id, run_id, step_key, seq, attempt, status, output, taint, updated_at)
+  VALUES ('s1', 'r1', 'a', 0, 1, 'queued', NULL, 0, '2026-12-10T09:00:00.000Z');
+INSERT INTO step_runs (id, run_id, step_key, seq, attempt, status, output, taint, updated_at)
+  VALUES ('s2', 'r1', 'b', 1, 1, 'queued', NULL, 0, '2026-12-10T09:00:00.000Z');
+UPDATE step_runs SET status = 'running', started_at = '2026-12-10T09:00:01.000Z',
+  updated_at = '2026-12-10T09:00:01.000Z' WHERE id IN ('s1', 's2');
+INSERT INTO model_calls (id, step_run_id, call_seq, status, settled, input_tokens, output_tokens, created_at, purpose, account, model, turn, try_kind, left_reason, left_words, settled_at)
+  VALUES ('c1', 's1', 1, 'settled', 1, 12, 0, '2026-12-10T09:00:02.000Z', 'turn', 'local-ollama', 'm', 1, 'first', 'error', 'Link Zero failed (its stream reported an error; Ollama said: ''bad'').', '2026-12-10T09:00:03.000Z');
+INSERT INTO model_calls (id, step_run_id, call_seq, status, settled, input_tokens, output_tokens, created_at, purpose, account, model, turn, try_kind, settled_at)
+  VALUES ('c2', 's2', 1, 'settled', 1, 12, 3, '2026-12-10T09:00:02.000Z', 'turn', 'local-ollama', 'm', 1, 'first', '2026-12-10T09:00:03.000Z');
+INSERT INTO inbox_items (id, kind, status, run_id, step_run_id, payload, taint, title, body, created_at)
+  VALUES ('i1', 'failure', 'open', 'r1', 's1', 's1', 0, 'Step a failed', 'Link Zero failed. Re-run step a.', '2026-12-10T09:00:04.000Z');
+INSERT INTO inbox_items (id, kind, status, run_id, step_run_id, payload, taint, title, body, created_at)
+  VALUES ('i2', 'question', 'open', 'r1', 's2', 's2', 0, 'Step b asks', 'Step b needs a bigger window.', '2026-12-10T09:00:04.000Z');
+UPDATE inbox_items SET status = 'resolved', decision = 'answer', note = 'use the fallback', resolved_by = '{"Human":{"person":"owner","hat":"Owner"}}', resolved_at = '2026-12-10T09:00:05.000Z' WHERE id = 'i2';
+            "#,
+        )
+        .unwrap();
+    path
+}
+
+/// Story 4.28 matrix M10 (DR-299, owner 2026-12-11; AD-7, AD-10): a
+/// schema-29 database with a `left_words` row and open and resolved Inbox
+/// items opens at 30 behind AD-7's pre-migration copy (still at 29). The
+/// migration is additive: every old row reads marked untrusted through the
+/// column defaults (`left_words_untrusted = 1`, `body_untrusted = 1`, the
+/// Question too), no old value changed, and the reader hands the words out
+/// typed (`CallRow.left_words` as `UntrustedData` labelled
+/// `model_call:<id>`, `InboxItemRow.body` as `ItemBody::Untrusted` labelled
+/// `inbox:<id>`) with the same words a person reads. Lowering either mark
+/// by SQL aborts.
+#[test]
+fn migration_0030_marks_every_old_word_untrusted_and_changes_no_value() {
+    assert_eq!(SCHEMA_VERSION, 31);
+    let dir = tempfile::tempdir().unwrap();
+    let path = database_at_29(dir.path());
+
+    let (store, report) = am_store::open_runtime(&layout(dir.path()), "test-mac".into()).unwrap();
+
+    let step = report
+        .applied
+        .iter()
+        .find(|m| (m.from, m.to) == (BEFORE_UNTRUSTED_WORDS, BEFORE_UNTRUSTED_WORDS + 1))
+        .unwrap_or_else(|| panic!("29 → 30 is applied: {report:?}"));
+    let backup = step.backup.clone().expect("AD-7's pre-migration copy");
+    assert!(backup.is_file(), "{}", backup.display());
+    assert_eq!(
+        user_version(&Connection::open(&backup).unwrap()),
+        BEFORE_UNTRUSTED_WORDS
+    );
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(user_version(&conn), SCHEMA_VERSION);
+
+    // Raw: the marks are the defaults, the old values are as they were.
+    let calls: Vec<(String, Option<String>, i64)> = conn
+        .prepare("SELECT id, left_words, left_words_untrusted FROM model_calls ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        calls,
+        vec![
+            ("c1".to_string(), Some(OLD_LEFT_WORDS.to_string()), 1),
+            ("c2".to_string(), None, 1),
+        ]
+    );
+    let items: Vec<(String, String, String, i64)> = conn
+        .prepare("SELECT id, status, body, body_untrusted FROM inbox_items ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        items,
+        vec![
+            (
+                "i1".to_string(),
+                "open".to_string(),
+                OLD_FAILURE_BODY.to_string(),
+                1
+            ),
+            (
+                "i2".to_string(),
+                "resolved".to_string(),
+                OLD_QUESTION_BODY.to_string(),
+                1
+            ),
+        ]
+    );
+
+    // Typed: the reader hands the words out as untrusted data.
+    let reader = store.reader().unwrap();
+    let c1 = reader
+        .calls_for_run("r1")
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == "c1")
+        .unwrap();
+    let words = c1.left_words.as_ref().expect("c1's words");
+    assert_eq!(words.label(), "model_call:c1");
+    assert_eq!(am_store::person_words(words), OLD_LEFT_WORDS);
+    for (id, body) in [("i1", OLD_FAILURE_BODY), ("i2", OLD_QUESTION_BODY)] {
+        let item = reader.inbox_item(id).unwrap().unwrap();
+        match &item.body {
+            am_store::ItemBody::Untrusted(d) => {
+                assert_eq!(d.label(), format!("inbox:{id}"));
+                assert_eq!(am_store::person_words(d), body);
+            }
+            other => panic!("{id}: an old item reads untrusted: {other:?}"),
+        }
+        assert_eq!(item.body.words(), body, "{id}: the same words");
+        assert!(item.body.untrusted().is_some());
+    }
+
+    // Lowering either mark by SQL aborts.
+    for (sql, what) in [
+        (
+            "UPDATE model_calls SET left_words_untrusted = 0 WHERE id = 'c1'",
+            "a call's mark",
+        ),
+        (
+            "UPDATE inbox_items SET body_untrusted = 0 WHERE id = 'i1'",
+            "an open item's mark",
+        ),
+        (
+            "UPDATE inbox_items SET body_untrusted = 0 WHERE id = 'i2'",
+            "a resolved item's mark",
+        ),
+    ] {
+        assert!(conn.execute(sql, []).is_err(), "lowering {what} aborts");
+    }
+    let marks: i64 = conn
+        .query_row(
+            "SELECT (SELECT SUM(left_words_untrusted) FROM model_calls) + (SELECT SUM(body_untrusted) FROM inbox_items)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(marks, 4, "every mark still raised");
+}
+
+/// Story 4.28 (DR-299): a try left after the migration is written with its
+/// mark raised and read back as untrusted data labelled `model_call:<id>`,
+/// its words unchanged; a served try has no words.
+#[test]
+fn a_new_left_try_is_marked_untrusted() {
+    let r = rig();
+    let (run, step) = r.attempt("wf");
+    let failed = r.reserve(&step, "local-ollama", "m", 1, TryKind::First);
+    r.exec(WriteCommand::SettleCall {
+        call_id: failed.clone(),
+        usage: None,
+        left: left(LeftReason::Transient, RETRY_WORDS),
+        reply: None,
+    })
+    .unwrap();
+    let c = r.call(&run, &failed);
+    let words = c.left_words.as_ref().expect("its words");
+    assert_eq!(words.label(), format!("model_call:{failed}"));
+    assert_eq!(am_store::person_words(words), RETRY_WORDS);
+    let mark: i64 = r
+        .raw()
+        .query_row(
+            "SELECT left_words_untrusted FROM model_calls WHERE id = ?1",
+            params![failed],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(mark, 1);
 }
 
 // --------------------------------------------------------------- queued

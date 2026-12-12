@@ -562,7 +562,11 @@ async fn a_stop_during_a_retry_backoff_cancels_without_another_try() {
     let j = assert_stopped(&p, &outcome, "work");
     let call = the_call(&j);
     assert_at_reservation(&j, call);
-    let words = call.left_words.clone().unwrap_or_default();
+    let words = call
+        .left_words
+        .as_ref()
+        .map(|w| am_store::person_words(w).to_string())
+        .unwrap_or_default();
     assert!(!words.contains("retried in"), "{words}");
     assert_settled_once(&p.db, &outcome.run_id);
 }
@@ -601,7 +605,11 @@ async fn a_stop_before_a_fallback_never_switches() {
     assert!(switches(&p.db).is_empty(), "no model.fallback_used");
     let j = assert_stopped(&p, &outcome, "work");
     for c in &j.calls {
-        let words = c.left_words.clone().unwrap_or_default();
+        let words = c
+            .left_words
+            .as_ref()
+            .map(|w| am_store::person_words(w).to_string())
+            .unwrap_or_default();
         assert!(!words.contains("used fallback"), "{words}");
     }
     assert_settled_once(&p.db, &outcome.run_id);

@@ -424,8 +424,8 @@ impl Rig {
 
 #[test]
 fn migration_0027_is_the_schema() {
-    // Story 4.1 adds 0030 (schedules).
-    assert_eq!(SCHEMA_VERSION, 30);
+    // Story 4.28 adds 0030 (untrusted words); story 4.1 adds 0031 (schedules).
+    assert_eq!(SCHEMA_VERSION, 31);
 }
 
 // ------------------------------------------------------------ the record
@@ -651,6 +651,7 @@ fn fail_review_ends_the_hold_before_any_review() {
         let cmd = || WriteCommand::FailReview {
             producer_step_run_id: held.producer.clone(),
             failure: failure(&held.producer),
+            item_id: None,
         };
         assert!(
             r.store.writer().exec(owner(), cmd()).is_err(),

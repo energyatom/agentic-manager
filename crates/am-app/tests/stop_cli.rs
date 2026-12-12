@@ -662,7 +662,7 @@ fn assert_cancelled_at_its_gate(env: &Env, root: &Path, run: &str, before: &Inbo
     assert!(by.contains("owner"), "closed by the person: {by}");
     assert_eq!(item.kind, before.kind);
     assert_eq!(item.title, before.title);
-    assert_eq!(item.body, before.body);
+    assert_eq!(item.body.words(), before.body.words());
     assert_eq!(item.taint, before.taint);
     assert_eq!(item.payload, before.payload);
     assert_eq!(item.status, before.status, "a close is no resolution");

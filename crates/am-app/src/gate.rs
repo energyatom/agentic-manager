@@ -48,10 +48,11 @@
 //! return (past `max_returns` a warning first, confirmed by `y`; then the
 //! note), `j` reject (confirmed by typing `reject`), `d` dismiss (a
 //! Failure or a Draft; a Draft takes nothing else, story 3.21, owner Q8),
-//! `answer` (a Question; then the answer), `s` skip. An empty
-//! line, anything else, Ctrl-C, the end of input or the time limit writes
-//! nothing for that item; Ctrl-C, the end of input and the limit also end
-//! the command (exit 1). `Terminal::interrupted` is asked just before each
+//! `answer` (a Question; then the answer), `s` skip. An empty line asks the
+//! same prompt again (story 4.29, DR-317), except at a page pause (Return:
+//! the next page) and the optional note (Return: none). Anything else,
+//! Ctrl-C, the end of input or the time limit writes nothing for that item;
+//! Ctrl-C, the end of input and the limit also end the command (exit 1). `Terminal::interrupted` is asked just before each
 //! write.
 //!
 //! A decision is recorded as You (Reviewer) through the store's one
@@ -539,11 +540,25 @@ impl Gate<'_> {
         self.ctx.terminal.show(text);
     }
 
+    /// One answer to `prompt`: story 4.29 (DR-317, owner 2026-12-11), an
+    /// empty line answers nothing, so the same prompt is asked again, once
+    /// per empty line; the item is never skipped or left for the next one.
+    /// Only prompts where Return has its own stated meaning (the next page,
+    /// no note) read with [`Gate::ask_once`].
+    fn ask(&mut self, prompt: &str) -> Result<String, i32> {
+        loop {
+            let line = self.ask_once(prompt)?;
+            if !line.trim().is_empty() {
+                return Ok(line);
+            }
+        }
+    }
+
     /// One typed line, within the idle limit; `Err` is the code the command
     /// ends with, after saying why. What was typed ahead of the prompt is
     /// dropped first (review R9), and only a line ended by Return answers
     /// (R11: a partial line then the end of input is `Closed`).
-    fn ask(&mut self, prompt: &str) -> Result<String, i32> {
+    fn ask_once(&mut self, prompt: &str) -> Result<String, i32> {
         // Story 3.11 review R2: a stop asked before this prompt ends the
         // command, with nothing written.
         if self.watcher.token().is_cancelled() {
@@ -709,7 +724,7 @@ impl Gate<'_> {
             run.id,
             run.workflow,
             one_line(&item.title),
-            one_line(&item.body)
+            one_line(item.body.words())
         );
         let tainted = item.taint.is_tainted();
         // Story 3.16b (round 2, item 2): a held version that was not shown
@@ -923,10 +938,6 @@ impl Gate<'_> {
                 );
                 Ok(Next::Go)
             }
-            (_, "") => {
-                self.show("An empty line decides nothing; nothing was written.\n");
-                Ok(Next::Go)
-            }
             (_, other) => {
                 self.show(&format!(
                     "`{}` is not one of the choices; nothing was written.\n",
@@ -948,7 +959,7 @@ impl Gate<'_> {
             self.show(&format!("{}\n", page.join("\n")));
             let shown = n * PAGE_LINES + page.len();
             if shown < total {
-                let more = self.ask(&format!(
+                let more = self.ask_once(&format!(
                     "  -- {shown} of {total} lines shown; press Return for the next page, or type q to stop reading --\n"
                 ))?;
                 if more.trim() == "q" {
@@ -1382,7 +1393,7 @@ impl Gate<'_> {
             ));
             return Ok(Next::Go);
         }
-        let note = match self.ask(&format!(
+        let note = match self.ask_once(&format!(
             "Type a note for the step (one line, at most {} characters), or press Return for none: ",
             am_store::NOTE_MAX_CHARS
         )) {

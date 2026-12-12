@@ -103,7 +103,7 @@ async fn hostile_markdown_is_stored_as_is_and_nothing_is_fetched() {
         .find(|i| i.kind == InboxKind::Draft)
         .expect("a Draft item")
         .clone();
-    for words in [&draft.title, &draft.body] {
+    for words in [draft.title.as_str(), draft.body.words()] {
         assert!(words.contains(DOCUMENT), "the engine's words: {words}");
         for piece in ["<script", "onclick", TRACKER, "raw html", "\u{7}", "\u{1b}"] {
             assert!(!words.contains(piece), "no Markdown in `{words}`");

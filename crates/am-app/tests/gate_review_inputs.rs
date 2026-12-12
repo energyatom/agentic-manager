@@ -431,12 +431,12 @@ async fn a_reviewer_of_another_team_without_a_grant_fails_the_gate() {
         .filter(|i| i.kind == InboxKind::Failure)
         .collect();
     assert_eq!(failures.len(), 1, "{items:#?}");
-    let words = format!("{} {}", failures[0].title, failures[0].body);
+    let words = format!("{} {}", failures[0].title, failures[0].body.words());
     for needed in [TABLE, "checker", "right", "grant"] {
         assert!(words.contains(needed), "names `{needed}`: {words}");
     }
     for i in &items {
-        assert!(!i.title.contains(ROW_CANARY) && !i.body.contains(ROW_CANARY));
+        assert!(!i.title.contains(ROW_CANARY) && !i.body.words().contains(ROW_CANARY));
     }
     assert!(!ran.all().contains(ROW_CANARY), "{}", ran.all());
     let mut audit = Vec::new();

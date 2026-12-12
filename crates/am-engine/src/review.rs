@@ -213,8 +213,13 @@ impl Run<'_> {
                 && !self.read()?.review_shown_recorded(&item.id)?
             {
                 let payload = self.review_payload(&d)?.map_or(0, |(_, _, bytes)| bytes);
-                if let Ok(shown) = self.shown_for(producer, plan, payload)? {
-                    self.record_item_shown(&item.id, producer, &shown, payload)?;
+                // Story 4.28 (DR-293): a refusal is never dropped; the gate
+                // fails in words, naming what could not be shown.
+                match self.shown_for(producer, plan, payload)? {
+                    Ok(shown) => self.record_item_shown(&item.id, producer, &shown, payload)?,
+                    Err((_, why)) => {
+                        return self.refuse_review(producer, plan, &why, Some(&item.id), progress);
+                    }
                 }
             }
             progress.item = Some(item.id);
@@ -235,7 +240,9 @@ impl Run<'_> {
                 let payload = self.review_payload(&d)?.map_or(0, |(_, _, bytes)| bytes);
                 let shown = match self.shown_for(producer, plan, payload)? {
                     Ok(shown) => shown,
-                    Err((_, why)) => return self.refuse_review(producer, plan, &why, progress),
+                    Err((_, why)) => {
+                        return self.refuse_review(producer, plan, &why, None, progress);
+                    }
                 };
                 // Story 4.26 (AD-42 *Escalation to a person*): once the AI
                 // review escalated, every later draft goes to the person.
@@ -330,12 +337,15 @@ impl Run<'_> {
     /// Story 4.22: the review of `producer` is refused before it begins
     /// (out of the reviewer's reach, or over the 1 MiB bound): the gate
     /// fails with one Failure item in the engine's words; never an approve
-    /// or a return, never counted.
+    /// or a return, never counted. Story 4.28 (DR-293): also after its
+    /// Review item `item` was raised, when what it is shown cannot be
+    /// recorded; the item stays as it is and its hold ends.
     fn refuse_review(
         &self,
         producer: &StepRow,
         plan: &ReviewPlan,
         why: &str,
+        item_id: Option<&str>,
         progress: &mut Progress,
     ) -> Result<StepEnd, StoreError> {
         let step = &producer.step_key;
@@ -359,6 +369,7 @@ impl Run<'_> {
             WriteCommand::FailReview {
                 producer_step_run_id: producer.id.clone(),
                 failure: item,
+                item_id: item_id.map(str::to_string),
             },
         )?;
         Ok(StepEnd::Failed)
@@ -450,7 +461,7 @@ impl Run<'_> {
         (keys, lines): (Option<Vec<String>>, Vec<(String, Instruction)>),
         progress: &mut Progress,
     ) -> Result<StepEnd, StoreError> {
-        let (input, part, payload) = match self.review_payload(d)? {
+        let (input, parts, payload) = match self.review_payload(d)? {
             Ok(read) => read,
             Err(why) => {
                 let why = format!("it could not read its payload: {why}");
@@ -474,9 +485,12 @@ impl Run<'_> {
         } else {
             input.taint.raise(Taint::Tainted)
         };
-        let (trusted, mut fenced) = match part {
-            p @ Part::Trusted(_) => (vec![p], vec![]),
-            p => (vec![], vec![p]),
+        // Story 4.28 (DR-294): a lone trusted payload goes in the trusted
+        // slot; anything else (a rows payload's edge and each row's own
+        // part, in order) is fenced.
+        let (trusted, mut fenced) = match parts.as_slice() {
+            [Part::Trusted(_)] => (parts, vec![]),
+            _ => (vec![], parts),
         };
         let kinds = shown.kind_names();
         let shown_bytes = (payload + shown.bytes) as i64;
@@ -926,14 +940,17 @@ impl Run<'_> {
             // DR-307: the store drops the escalation for either of two causes
             // (the review was shown another attempt's inputs, or not the
             // held version); its Failure item's own words name the one.
-            progress.reason = Some(match &failure {
-                Some(f) => f.body.clone(),
-                None => format!(
-                    "the review of step `{step}` was dropped by the store, so the gate failed"
-                ),
-            });
+            // DR-313: the store raises its Failure item in the transaction
+            // that drops the escalation, so one is always there.
+            let Some(failure) = failure else {
+                return Err(invalid(format!(
+                    "the store dropped the escalation of the review of step `{step}` (step run {}) and raised no Failure item",
+                    producer.id
+                )));
+            };
+            progress.reason = Some(failure.body.words().to_string());
             progress.finishing = Some("failed");
-            progress.item = failure.map(|f| f.id);
+            progress.item = Some(failure.id);
             return Ok(StepEnd::Failed);
         }
         if let (Some(item), true) = (&item, escalates) {
@@ -941,8 +958,13 @@ impl Run<'_> {
             // inputs the AI reviewer was shown (story 4.22's record).
             if let Some(d) = self.held(producer)? {
                 let payload = self.review_payload(&d)?.map_or(0, |(_, _, bytes)| bytes);
-                if let Ok(shown) = self.shown_for(producer, plan, payload)? {
-                    self.record_item_shown(&item.id, producer, &shown, payload)?;
+                // Story 4.28 (DR-293): a refusal fails the gate in words,
+                // never leaving the person an item with no record.
+                match self.shown_for(producer, plan, payload)? {
+                    Ok(shown) => self.record_item_shown(&item.id, producer, &shown, payload)?,
+                    Err((_, why)) => {
+                        return self.refuse_review(producer, plan, &why, Some(&item.id), progress);
+                    }
                 }
             }
             progress.item = Some(item.id.clone());
