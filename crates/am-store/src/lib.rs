@@ -126,6 +126,7 @@ mod review;
 mod rows;
 mod schedule;
 mod stop;
+mod stop_flag;
 mod stop_request;
 mod tries;
 pub mod user;
@@ -168,6 +169,7 @@ pub use schedule::{
     valid_start_key,
 };
 pub use stop::{StopBy, StopCall};
+pub use stop_flag::{GlobalStop, HeldFire, PAUSED_STOP};
 pub use stop_request::{
     StopRequest, take_serve_stop_request, take_stop_request, write_stop_request,
 };
@@ -1151,6 +1153,24 @@ pub enum WriteCommand {
     OwnerPauseTrigger {
         trigger_id: String,
     },
+    /// Story 4.4 (R6; AD-20 as amended 2026-12-12): a person sets Stop
+    /// everything: the persisted global stop flag (kept across restarts),
+    /// every `active` schedule `paused:stop` (each audited
+    /// `trigger.paused` with reason stop), audited `stop.set` with the
+    /// stop request's nonce when it came through `agentic serve`. Refused,
+    /// with nothing written, for anyone but a person.
+    SetGlobalStop {
+        nonce: Option<String>,
+    },
+    /// Story 4.4: a person releases Stop everything (`agentic stop
+    /// --release`): the flag cleared, no schedule resumed, each fire in
+    /// `skipped` (one that fell due during the hold, its next fire computed
+    /// from now by the engine) skipped and logged `trigger.skipped` with
+    /// reason `stopped`; audited `stop.released`. Refused, with nothing
+    /// written, for anyone but a person and while nothing holds.
+    ReleaseGlobalStop {
+        skipped: Vec<HeldFire>,
+    },
     /// Story 4.1 (DR-239): a fire that started nothing, its next fire moved
     /// on; audited `trigger.skipped` naming the blocking run, or the reason.
     SkipFire {
@@ -1338,6 +1358,8 @@ impl WriteCommand {
             | WriteCommand::RemoveTrigger { .. }
             | WriteCommand::ResumeTrigger { .. }
             | WriteCommand::OwnerPauseTrigger { .. }
+            | WriteCommand::SetGlobalStop { .. }
+            | WriteCommand::ReleaseGlobalStop { .. }
             | WriteCommand::RecordRefusal { .. }
             | WriteCommand::SkipFire { .. }
             | WriteCommand::ScheduleNotice { .. }
@@ -2289,6 +2311,9 @@ pub(crate) fn execute(
             branches,
             hand_offs,
         } => {
+            // Story 4.4 (AD-20): while Stop everything holds, only a
+            // person's run is created.
+            stop_flag::refuse_unless_a_persons(tx, origin)?;
             // Story 4.1 (AD-19, DR-239): a scheduled fire starts no run
             // while the workflow has any unfinished run, queued included.
             if origin == schedule::ORIGIN_SCHEDULED {
@@ -2879,6 +2904,8 @@ pub(crate) fn execute(
             workflow,
             origin,
         } => {
+            // Story 4.4 (AD-20): only a person's run is queued in the hold.
+            stop_flag::refuse_unless_a_persons(tx, origin)?;
             built = Some(vec![tries::queue_run(tx, run_id, workflow, origin, &now)?]);
         }
         WriteCommand::StartQueuedRun {
@@ -2889,6 +2916,9 @@ pub(crate) fn execute(
             destinations,
             hand_offs,
         } => {
+            // Story 4.4 (AD-20): in the hold, a queued run that is not a
+            // person's stays queued.
+            stop_flag::refuse_unless_a_persons(tx, &stop_flag::origin_of(tx, run_id)?)?;
             built = Some(vec![tries::start_queued(
                 tx,
                 run_id,
@@ -2910,6 +2940,7 @@ pub(crate) fn execute(
             destinations,
             hand_offs,
         } => {
+            stop_flag::refuse_unless_a_persons(tx, &stop_flag::origin_of(tx, run_id)?)?;
             built = Some(vec![tries::start_queued(
                 tx,
                 run_id,
@@ -3268,6 +3299,12 @@ pub(crate) fn execute(
         }
         WriteCommand::OwnerPauseTrigger { trigger_id } => {
             built = Some(vec![schedule::owner_pause(tx, actor, trigger_id)?]);
+        }
+        WriteCommand::SetGlobalStop { nonce } => {
+            built = Some(stop_flag::set(tx, actor, nonce, &now)?);
+        }
+        WriteCommand::ReleaseGlobalStop { skipped } => {
+            built = Some(stop_flag::release(tx, actor, skipped)?);
         }
         WriteCommand::RecordRefusal { method, path, code } => {
             if !matches!(actor, Actor::System { component } if component == "server") {

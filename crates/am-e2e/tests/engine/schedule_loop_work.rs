@@ -45,7 +45,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use am_domain::{InboxKind, RuntimeLayout};
+use am_domain::{Clock, InboxKind, RuntimeLayout};
 use am_engine::run::{BranchFailure, JoinPlan, JoinWait, RunPlan};
 use am_engine::scheduler::StopWatch;
 use am_store::{HandOffPayload, Reader, StopRequest, WriteCommand};
@@ -486,12 +486,15 @@ fn runtime(dir: &Path) -> RuntimeLayout {
 }
 
 /// Matrix "Stop request": `agentic stop` against the serve holder writes
-/// the stop request for this process; the loop takes it, cancels the run it
-/// drives at a safe point, and then starts nothing: the next due fire is
-/// skipped (audited, its next fire moved on, never caught up) and a queued
-/// run stays queued. A new loop (a restart) is not held.
+/// the stop request for this process; the loop takes it, persists the
+/// global stop flag as the owner (story 4.4, AD-20: with the request's
+/// nonce), pauses the schedule with reason stop, cancels the run it drives
+/// at a safe point, and then starts nothing: a schedule resumed in the hold
+/// has its due fire skipped (audited, its next fire moved on, never caught
+/// up) and a queued run stays queued. Story 4.4: a new loop (a restart) is
+/// still held; only the owner's release lets the queued run start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stop_request_cancels_the_driven_run_and_holds_the_loop_until_restart() {
+async fn a_stop_request_cancels_the_driven_run_and_holds_the_loop_until_release() {
     let s = shared();
     let layout = runtime(s.dir.path());
     let clock = FakeClock::at(MONDAY);
@@ -501,6 +504,7 @@ async fn a_stop_request_cancels_the_driven_run_and_holds_the_loop_until_restart(
         layout: layout.clone(),
         pid: std::process::id(),
         started_at: STARTED.into(),
+        owner: owner(),
     };
     let mut l = watched_loop(&s.store, &clock, driver.clone(), &config, watch());
     tick(&mut l).await;
@@ -540,7 +544,15 @@ async fn a_stop_request_cancels_the_driven_run_and_holds_the_loop_until_restart(
     assert!(driver.calls().contains(&"cancel_all".to_string()));
     let r = Reader::open(&s.db).unwrap();
     assert_eq!(r.run(&run).unwrap().unwrap().status, "cancelled");
+    // Story 4.4: the flag is persisted as the owner, with the nonce, and
+    // the schedule is paused with reason stop.
+    let flag = r.global_stop().unwrap().expect("the flag is persisted");
+    assert_eq!(flag.nonce.as_deref(), Some("nonce-test-1"));
+    assert!(flag.set_by.contains("human"), "{}", flag.set_by);
+    assert_eq!(r.trigger(&id).unwrap().unwrap().state, "paused:stop");
     drop(r);
+    // A person resumes the schedule in the hold: shown active, still held.
+    resume_trigger(&s.store, &id, "2026-12-15T08:00:02Z");
 
     clock.set("2026-12-22T08:00:00Z");
     tick(&mut l).await;
@@ -571,10 +583,16 @@ async fn a_stop_request_cancels_the_driven_run_and_holds_the_loop_until_restart(
     );
     assert_eq!(entry(&s.db, WF, 0).next_fire.as_deref(), Some(THIRD_FIRE));
 
-    // A restart: a new loop is not held and, past the next fire time,
-    // starts the queued run (no catch-up of the held fire).
+    // Story 4.4: a restart is still held: nothing starts.
     let driver2 = FakeDriver::new(&s.db).with(one_step(texts(&["done"])));
     let mut fresh = watched_loop(&s.store, &clock, driver2.clone(), &config, watch());
+    tick(&mut fresh).await;
+    driver2.settle();
+    assert!(fresh.held(), "the flag holds across a restart");
+    assert!(driver2.calls().is_empty(), "{:?}", driver2.calls());
+    // The owner's release: the loop then starts the queued run (no
+    // catch-up of the held fire).
+    am_engine::scheduler::release_stop(&s.store, owner(), clock.now()).unwrap();
     tick(&mut fresh).await;
     driver2.settle();
     assert!(!fresh.held());

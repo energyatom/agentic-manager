@@ -1,0 +1,196 @@
+//! Stop everything holds across restarts (epic 4 story 4; R6; AD-8,
+//! AD-15, AD-20 as amended 2026-12-12, owner verbatim: "a manual start runs
+//! only that run and never clears the global stop; releasing Stop
+//! everything needs its own explicit command"; the name `agentic stop
+//! --release` is the owner's, 2026-12-12).
+//!
+//! - [`release`]: `agentic stop --release [--project <folder>]`, a person's
+//!   CLI-class decision, checked in order: an interactive terminal (nothing
+//!   read, the project not opened), no enabled child that runs as the owner
+//!   (a config with an error fails closed), the project not held by
+//!   `agentic serve` (whose release is the app's, like a schedule resume),
+//!   the flag set, then the person types `release`; then the engine's
+//!   `release_stop` as the owner: the flag cleared, no schedule resumed,
+//!   each fire that fell due during the hold skipped and logged.
+//! - [`held_line`]: `agentic status`'s first line while the flag holds.
+
+use std::io::Write;
+use std::path::Path;
+use std::sync::Arc;
+
+use am_domain::{Clock, ProjectIdentity, Terminal};
+
+use crate::cli::{EXIT_ERRORS, EXIT_OK};
+use crate::runtime::Places;
+
+/// The usage line of `agentic stop --release`.
+const RELEASE_USAGE: &str = "usage: agentic stop --release [--project <folder>]";
+
+/// The word the person types to release.
+const CONFIRM: &str = "release";
+
+/// What `agentic stop --release` runs with.
+pub struct ReleaseContext {
+    pub places: Places,
+    pub identity: Arc<dyn ProjectIdentity>,
+    pub terminal: Box<dyn Terminal>,
+    pub clock: Arc<dyn Clock>,
+}
+
+/// `agentic status`'s line while Stop everything holds, else `None` (also
+/// when the store cannot be read: `status` says that itself).
+pub(crate) fn held_line(places: &Places, project: &Path) -> Option<String> {
+    let db = crate::lineage::database(places, project).ok()?;
+    let flag = am_store::Reader::open(&db).ok()?.global_stop().ok()??;
+    Some(format!(
+        "agentic: everything is stopped (Stop everything since {}): nothing starts on its own, and a run you start yourself runs only that run. To release it, run `agentic stop --release`",
+        flag.set_at
+    ))
+}
+
+/// `agentic stop --release [--project <folder>]`, called through
+/// [`crate::cli::release`], which wraps `out` and `err` in the redaction
+/// layer (AD-17). Returns 0 (released), 1 (a refusal, in words, nothing
+/// written) or 2 (usage).
+pub(crate) fn release_redacted(
+    args: &[String],
+    mut ctx: ReleaseContext,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let project = match crate::run::parse(args) {
+        Ok((positional, project)) if positional.is_empty() => project,
+        Ok(_) => {
+            return crate::run::usage(
+                err,
+                RELEASE_USAGE,
+                "`agentic stop --release` takes no argument but --project",
+            );
+        }
+        Err(why) => return crate::run::usage(err, RELEASE_USAGE, &why),
+    };
+    match released(&project, &mut ctx, out) {
+        Ok(words) => {
+            let _ = writeln!(out, "agentic: {words}");
+            EXIT_OK
+        }
+        Err(words) => {
+            let _ = writeln!(err, "agentic: {words}");
+            EXIT_ERRORS
+        }
+    }
+}
+
+fn released(
+    project: &Path,
+    ctx: &mut ReleaseContext,
+    out: &mut dyn Write,
+) -> Result<String, String> {
+    if !ctx.terminal.interactive() {
+        return Err(
+            "`agentic stop --release` runs only in an interactive terminal: stdin and stdout must both be a terminal, not a pipe, a file or another program, because releasing Stop everything is your decision alone. Nothing was read and the project was not opened; run the command yourself in a terminal".into(),
+        );
+    }
+    if !project.is_dir() {
+        return Err(format!(
+            "the project folder {} does not exist. Nothing was released",
+            project.display()
+        ));
+    }
+    let found = am_config::owner_children(project);
+    if !found.enabled.is_empty() {
+        return Err(format!(
+            "`agentic stop --release` changes nothing from the command line while {}: a program that runs as you could type here. Release it in the app instead, or remove or disable that first. Nothing was released",
+            found.enabled.join("; ")
+        ));
+    }
+    if !found.broken.is_empty() {
+        return Err(format!(
+            "{} {}, so `agentic stop --release` cannot tell whether the project enables a program that runs as you, and changes nothing from the command line. Nothing was released; run `agentic validate {}` to see each error with its fix",
+            found.broken.join(", "),
+            if found.broken.len() == 1 {
+                "has an error"
+            } else {
+                "have errors"
+            },
+            project.display()
+        ));
+    }
+    let held = || {
+        crate::runtime::find_runtime(&ctx.places, project)
+            .ok()
+            .is_some_and(|layout| am_store::lock_is_held(&layout))
+    };
+    let serve_words = || {
+        format!(
+            "the project {} is open in another process (`agentic serve` holds it while it runs), so `agentic stop --release` refuses: stop `agentic serve` first, or release it in the app while it serves. Nothing was released",
+            project.display()
+        )
+    };
+    if held() {
+        return Err(serve_words());
+    }
+    let req = crate::runtime::OpenRequest {
+        root: project.to_path_buf(),
+        confirm_move: false,
+        take_over: false,
+    };
+    let opened = match crate::runtime::open_project(
+        &ctx.places,
+        ctx.identity.as_ref(),
+        &req,
+        &mut crate::run::NoQuestion,
+    ) {
+        Ok(opened) => opened,
+        Err(_) if held() => return Err(serve_words()),
+        Err(e) => {
+            return Err(format!(
+                "cannot open the project {}: {e}. Nothing was released",
+                project.display()
+            ));
+        }
+    };
+    let flag = opened
+        .store
+        .reader()
+        .and_then(|r| r.global_stop())
+        .map_err(|e| format!("the stop flag cannot be read: {e}. Nothing was released"))?;
+    let Some(flag) = flag else {
+        return Err(format!(
+            "Stop everything is not set in {}, so there is nothing to release. Nothing was written",
+            project.display()
+        ));
+    };
+    let _ = writeln!(
+        out,
+        "agentic: Stop everything holds {} (since {}). Releasing it lets schedules you resumed, queued runs and hand-off runs start on their own again; it resumes no paused schedule (each resumes on its own with `agentic schedules resume <id>`), and a fire missed during the stop is skipped, not caught up.",
+        project.display(),
+        flag.set_at
+    );
+    ctx.terminal.discard_typed_ahead();
+    ctx.terminal
+        .show(&format!("Type `{CONFIRM}` to release Stop everything: "));
+    let typed = ctx
+        .terminal
+        .read_line(None)
+        .map_err(|e| format!("nothing was typed ({e}). Nothing was released"))?;
+    if typed.trim() != CONFIRM {
+        return Err(format!(
+            "you did not type `{CONFIRM}`, so Stop everything still holds. Nothing was released"
+        ));
+    }
+    let owner = am_domain::Actor::Human {
+        person: "owner".into(),
+        hat: "Owner".into(),
+    };
+    let skipped = am_engine::scheduler::release_stop(&opened.store, owner, ctx.clock.now())
+        .map_err(|e| format!("{e}"))?;
+    let fires = match skipped {
+        0 => "no fire was missed".to_string(),
+        1 => "1 fire missed during the stop was skipped and logged, not caught up".to_string(),
+        n => format!("{n} fires missed during the stop were skipped and logged, not caught up"),
+    };
+    Ok(format!(
+        "Stop everything released: {fires}; no schedule was resumed (`agentic schedules list` shows each one)"
+    ))
+}

@@ -157,6 +157,10 @@ const KNOWN: &[&str] = &[
     "CommitConfigEntry",
     "DropConfigIntent",
     "ReconcileConfigIntent",
+    // Story 4.4: Stop everything, set and released by a person only; the
+    // release resumes no schedule (rule_11_stop_flag).
+    "SetGlobalStop",
+    "ReleaseGlobalStop",
 ];
 
 /// A new writer command fails here until it is classified (does it resume

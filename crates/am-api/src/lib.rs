@@ -74,6 +74,18 @@ pub struct RunStartDto {
     pub status: String,
 }
 
+/// Story 4.4 (R6, AD-20): what `POST /api/v1/stop` stopped, or what
+/// `POST /api/v1/stop/release` released: whether Stop everything holds now
+/// and the words.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopDto {
+    pub held: bool,
+    pub stopped_runs: u32,
+    pub paused_schedules: u32,
+    pub words: String,
+}
+
 /// Story 4.1 (AD-18): one schedule (`GET /api/v1/schedules`), as `agentic
 /// schedules list` shows it; `resume` is how to resume it while paused.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

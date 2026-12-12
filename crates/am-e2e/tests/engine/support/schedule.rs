@@ -34,7 +34,8 @@
 //!       // Clone; Invalid = no valid snapshot, with the loader's problems (Q8 addendum)
 //!   struct ConfigProblem { file: String, message: String }      // Debug, Clone, PartialEq, Eq
 //!   type ConfigSource = Arc<dyn Fn() -> ScheduleConfig + Send + Sync>;  // read each tick
-//!   struct StopWatch { layout: RuntimeLayout, pid: u32, started_at: String }
+//!   struct StopWatch { layout: RuntimeLayout, pid: u32, started_at: String,
+//!                      owner: Actor /* story 4.4: the actor the taken stop is persisted as */ }
 //!   struct LoopParts { clock: Arc<dyn Clock>, store: Arc<Store>, driver: Arc<dyn RunDriver>,
 //!                      config: ConfigSource, stop: Option<StopWatch>,
 //!                      project: PathBuf /* story 4.3 (DR-323): the project folder as shown */ }

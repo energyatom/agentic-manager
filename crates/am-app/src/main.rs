@@ -28,8 +28,10 @@
 //!   interrupted run, then starts the queued runs; only in a terminal; exit
 //!   0, 1 failed or held, 2 usage)
 //! - `agentic stop [--project <folder>]` (story 3.8: cancels the project's
-//!   queued runs, and since story 3.9 its interrupted runs; exit 0, 1
-//!   refused, 2 usage)
+//!   queued runs, and since story 3.9 its interrupted runs; story 4.4:
+//!   persists Stop everything; exit 0, 1 refused, 2 usage) and `agentic
+//!   stop --release [--project <folder>]` (story 4.4: a person releases it,
+//!   on a terminal only)
 //! - `agentic spike c3 --db PATH [--cron EXPR] [--tz ZONE]` (sleep/wake demo)
 //! - `agentic spike c7` (Keychain store, read, refused overwrite and delete
 //!   of a fresh canary, inside am-secrets: `am_secrets::self_test`)
@@ -173,6 +175,16 @@ async fn app_main() {
             let code = golden_local(&argv[1..]).await;
             std::process::exit(code);
         }
+        Some("stop") if argv[1..].iter().any(|a| a == "--release") => {
+            // Story 4.4: `agentic stop --release` (owner's name, 2026-12-12).
+            let rest: Vec<String> = argv[1..]
+                .iter()
+                .filter(|a| *a != "--release")
+                .cloned()
+                .collect();
+            let code = release(&rest);
+            std::process::exit(code);
+        }
         Some("stop") => {
             let code = stop(&argv[1..]);
             std::process::exit(code);
@@ -195,7 +207,7 @@ async fn app_main() {
         Some("--version") => say(&format!("agentic {}", env!("CARGO_PKG_VERSION"))),
         _ => {
             warn(
-                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic resume | agentic status | agentic lineage <id> | agentic gate [<item id>] | agentic smoke-local | agentic golden-local <template> <workflow> | agentic stop | agentic schedules list|pause <id>|resume <id> | agentic spike c3|c7",
+                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic resume | agentic status | agentic lineage <id> | agentic gate [<item id>] | agentic smoke-local | agentic golden-local <template> <workflow> | agentic stop [--release] | agentic schedules list|pause <id>|resume <id> | agentic spike c3|c7",
             );
             std::process::exit(2);
         }
@@ -402,6 +414,27 @@ fn stop(args: &[String]) -> i32 {
     };
     let ctx = StopContext { places, identity };
     am_app::cli::stop(args, ctx, &mut std::io::stdout(), &mut std::io::stderr())
+}
+
+/// `agentic stop --release [--project <folder>]` (story 4.4; AD-20 as
+/// amended 2026-12-12): the person's release of Stop everything, on the
+/// owner's real terminal only.
+fn release(args: &[String]) -> i32 {
+    let am_app::cli::OwnerSide {
+        places,
+        identity,
+        terminal,
+    } = match owner_side() {
+        Ok(owner) => owner,
+        Err(code) => return code,
+    };
+    let ctx = am_app::cli::ReleaseContext {
+        places,
+        identity,
+        terminal,
+        clock: am_app::cli::system_clock(),
+    };
+    am_app::cli::release(args, ctx, &mut std::io::stdout(), &mut std::io::stderr())
 }
 
 /// The egress client of a run (story 2.6): am-net's one client over the
@@ -617,12 +650,26 @@ async fn serve(args: &Args) -> i32 {
             root.clone(),
             store.clone(),
         );
+        // Story 4.4 (R6, AD-20): a restart with Stop everything set stays
+        // stopped, and says so.
+        if let Ok(Some(flag)) = store.reader().and_then(|r| r.global_stop()) {
+            say(&format!(
+                "agentic: everything is stopped (Stop everything since {}): this server starts nothing on its own until `agentic stop --release`; a run you start yourself runs, only that run",
+                flag.set_at
+            ));
+        }
         let stop = am_store::lock_holder(&o.layout)
             .filter(|h| h.pid == std::process::id())
             .map(|h| am_engine::scheduler::StopWatch {
                 layout: o.layout.clone(),
                 pid: h.pid,
                 started_at: h.started_at,
+                // Story 4.4: a taken stop request (owner-only, fresh,
+                // single-use, naming this process) is the owner's.
+                owner: am_domain::Actor::Human {
+                    person: "owner".into(),
+                    hat: "Owner".into(),
+                },
             });
         schedules = Some(am_engine::scheduler::ScheduleLoop::new(
             am_engine::scheduler::LoopParts {
