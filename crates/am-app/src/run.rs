@@ -2584,6 +2584,7 @@ fn status_redacted(
     }
     if runs.is_empty() {
         let _ = writeln!(out, "agentic: no runs in {} yet", project.display());
+        cap_section(places, &project, out, err);
         return EXIT_OK;
     }
     for lines in &runs {
@@ -2673,7 +2674,29 @@ fn status_redacted(
     for line in crate::spend::section(&spend) {
         let _ = writeln!(out, "{line}");
     }
+    cap_section(places, &project, out, err);
     EXIT_OK
+}
+
+/// Story 4.2 (AD-9; RULE-11): a line per configured cap (settled and
+/// reserved against it) and per 80% alert, from the project's current
+/// config; a config that does not load is one line on `err` (the exit
+/// stays 0).
+fn cap_section(places: &Places, project: &Path, out: &mut dyn Write, err: &mut dyn Write) {
+    let db = match crate::runtime::find_runtime(places, project) {
+        Ok(layout) => layout.state_db(),
+        Err(_) => return,
+    };
+    match crate::budgets::status_lines(project, &db) {
+        Ok(lines) => {
+            for line in lines {
+                let _ = writeln!(out, "{line}");
+            }
+        }
+        Err(line) => {
+            let _ = writeln!(err, "{line}");
+        }
+    }
 }
 
 const STOP_USAGE: &str =

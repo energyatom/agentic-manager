@@ -339,7 +339,16 @@ pub struct RunMoney {
     pub rate: Rate,
     pub timezone: jiff::tz::TimeZone,
     pub week_start: jiff::civil::Weekday,
+    /// Story 4.2 (AD-9, RULE-11): every configured cap, from the pinned
+    /// snapshot; each reservation is checked against its call's caps in the
+    /// writer's one transaction.
+    pub budgets: am_store::Budgets,
 }
+
+pub use am_store::{
+    BreachKind, BudgetAlert, BudgetLine, Budgets, CallCaps, CapBreach, CapScope, SeatCaps,
+    WorkflowCaps,
+};
 
 pub use crate::fanout::{
     BranchFailure, FanOutPlan, JoinPlan, JoinWait, MissingNote, MissingReason,
@@ -3910,8 +3919,15 @@ impl Run<'_> {
             let journaled = self.read()?.prompt_parts(&row.id)?;
             prompt.retain(|p| !journaled.iter().any(|j| j.label == p.label));
         }
-        let week =
-            am_domain::week::budget_week(self.plan.clock.now(), &money.timezone, money.week_start);
+        let now = self.plan.clock.now();
+        let week = am_domain::week::budget_week(now, &money.timezone, money.week_start);
+        // Story 4.2 (AD-9): the caps of this call's workflow, seat and
+        // company, in the month the run's clock is in (company time).
+        let caps = money.budgets.call_caps(
+            &self.plan.workflow,
+            &step.seat,
+            am_domain::week::budget_month(now, &money.timezone),
+        );
         Ok(WriteCommand::ReserveCall {
             step_run_id: row.id.clone(),
             call_id: call_id.to_string(),
@@ -3930,6 +3946,7 @@ impl Run<'_> {
             turn: turn.number,
             try_kind,
             window,
+            caps,
         })
     }
 
@@ -4128,16 +4145,6 @@ impl Run<'_> {
                 }
                 slot = limits.acquire(&link.account, local) => slot,
             };
-            // The retry is sent now: its run-log line says so (R9).
-            if let Some(p) = pending.take() {
-                self.exec(
-                    engine(),
-                    WriteCommand::LeftWords {
-                        call_id: p.call_id,
-                        words: format!("{}; {}.", p.failed, p.retry),
-                    },
-                )?;
-            }
             let call_id = new_id();
             let made = self.read()?.calls_for_step(&row.id)?.len() as i64;
             // Story 3.9 (R2): the first try of a resumed turn is the re-send
@@ -4147,7 +4154,7 @@ impl Run<'_> {
                 _ => engine(),
             };
             made_here += 1;
-            self.exec(
+            let reserved = self.exec(
                 by,
                 self.reservation(
                     step,
@@ -4160,7 +4167,34 @@ impl Run<'_> {
                     kind,
                     checked,
                 )?,
-            )?;
+            );
+            // Story 4.2 (AD-9, DR-240, RULE-11): a cap refused this try's
+            // reservation, with nothing written: the try is not made, no
+            // other try follows, and the step waits with its Budget ask.
+            if let Err(StoreError::OverCap(breach)) = reserved {
+                drop(slot);
+                pass.record(Answer::Cancelled);
+                self.close_pending(&mut pending, "it was not tried again: a cap stopped it")?;
+                let end = self.budget_pause(step, row, &breach, &turn, progress)?;
+                return Ok(Tried::Ended(end));
+            }
+            // Review round 2: any other refusal closes the pending try's
+            // run-log line before the error returns.
+            if let Err(e) = reserved {
+                drop(slot);
+                self.close_pending(&mut pending, "it was not tried again")?;
+                return Err(e);
+            }
+            // The retry is sent now: its run-log line says so (R9).
+            if let Some(p) = pending.take() {
+                self.exec(
+                    engine(),
+                    WriteCommand::LeftWords {
+                        call_id: p.call_id,
+                        words: format!("{}; {}.", p.failed, p.retry),
+                    },
+                )?;
+            }
             // Story 3.11 (D5, owner Q2): a stop that landed after the
             // reservation and before the sent mark releases the call: the
             // journal proves it was never sent.
@@ -5061,6 +5095,90 @@ impl Run<'_> {
         Ok(StepEnd::Waiting)
     }
 
+    /// Story 4.2 (AD-8, AD-9, AD-28; RULE-11): a cap refused the step's
+    /// next reservation, so nothing was called: after a stop, the stop
+    /// (no item); else the attempt waits (`waiting_human`) with one Budget
+    /// ask naming the scope, its cap, the spend already settled or reserved
+    /// and the reservation, and the affected schedules pause (budget). A
+    /// branch and a review step wait the same way.
+    fn budget_pause(
+        &self,
+        step: &StepPlan,
+        row: &StepRow,
+        breach: &am_store::CapBreach,
+        turn: &Turn<'_>,
+        progress: &mut Progress,
+    ) -> Result<StepEnd, StoreError> {
+        if self.cancel.is_cancelled() {
+            return self.stop(None, progress);
+        }
+        let cur = &breach.currency;
+        let units = am_domain::money::units;
+        let mut body = match &breach.kind {
+            am_store::BreachKind::Over => format!(
+                "Step `{}` stopped before its next model call: the {} is {cur} {}, {cur} {} is already settled or reserved there, and this call would reserve {cur} {} more.",
+                step.key,
+                breach.cap_words(),
+                units(breach.cap_micro),
+                units(breach.spend_micro),
+                units(breach.reservation_micro)
+            ),
+            am_store::BreachKind::Unchecked(why) => format!(
+                "Step `{}` stopped before its next model call: the {} of {cur} {} cannot be checked ({why}), and this call would reserve {cur} {}.",
+                step.key,
+                breach.cap_words(),
+                units(breach.cap_micro),
+                units(breach.reservation_micro)
+            ),
+        };
+        // Owner answer (3), 2026-12-12: usage above a reservation settles as
+        // reported, so spend may already be past the cap; say by how much.
+        if breach.kind == am_store::BreachKind::Over && breach.spend_micro > breach.cap_micro {
+            body.push_str(&format!(
+                " Spend is already {cur} {} over the cap.",
+                units(breach.spend_micro.saturating_sub(breach.cap_micro))
+            ));
+        }
+        body.push_str(" Nothing was called.");
+        // Owner answer (8), 2026-12-12.
+        body.push_str(" A cap of 0 refuses paid calls and allows free ones.");
+        body.push_str(if breach.scope == am_store::CapScope::CompanyWeek {
+            " Every active schedule is paused (budget) until you decide."
+        } else {
+            " The active schedules of the workflows this cap covers are paused (budget) until you decide."
+        });
+        if turn.carry.is_tainted() {
+            body.push_str(" This step has read untrusted content.");
+        }
+        let item = NewInboxItem {
+            id: new_id(),
+            kind: InboxKind::BudgetAsk,
+            payload: None,
+            taint: turn.carry,
+            title: format!("Step {} stopped at its budget", step.key),
+            body,
+            max_returns: None,
+        };
+        self.exec(
+            engine(),
+            WriteCommand::PauseForBudget {
+                step_run_id: row.id.clone(),
+                breach: breach.clone(),
+                item,
+            },
+        )?;
+        // The ask it waits on: its own, or the run's open one it joined.
+        let item_id = self
+            .read()?
+            .budget_breaches(self.run_id)?
+            .into_iter()
+            .find(|b| b.step_run_id == row.id)
+            .map(|b| b.item_id);
+        progress.open_step = None;
+        progress.item = item_id;
+        Ok(StepEnd::Waiting)
+    }
+
     /// A gate step (AD-36): no model call. It moves from `queued` to
     /// `waiting_human` with its inputs and one Review item whose payload is
     /// the previous step's attempt, in one transaction. No model output
@@ -5727,6 +5845,7 @@ mod tests {
             rate: Rate::none("EUR"),
             timezone: jiff::tz::TimeZone::UTC,
             week_start: jiff::civil::Weekday::Monday,
+            budgets: am_store::Budgets::default(),
         }
     }
 
@@ -6039,6 +6158,7 @@ mod tests {
             engine.clone(),
             WriteCommand::ReserveCall {
                 window: None,
+                caps: am_store::CallCaps::none("2026-11".into()),
                 step_run_id: step.clone(),
                 call_id: call.clone(),
                 call_seq: 1,

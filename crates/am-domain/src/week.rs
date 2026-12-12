@@ -53,3 +53,16 @@ pub fn budget_week(at: Timestamp, tz: &TimeZone, week_start: Weekday) -> BudgetW
         .unwrap_or(local);
     BudgetWeek { start }
 }
+
+/// Story 4.2 (AD-9): the company-local budget month `at` falls in, as
+/// `YYYY-MM`, in `tz` (company time).
+///
+/// ```
+/// use am_domain::week::budget_month;
+/// use jiff::tz::TimeZone;
+/// assert_eq!(budget_month("2026-11-30T23:59:59Z".parse().unwrap(), &TimeZone::UTC), "2026-11");
+/// ```
+pub fn budget_month(at: Timestamp, tz: &TimeZone) -> String {
+    let local = at.to_zoned_datetime(tz.clone()).date();
+    format!("{:04}-{:02}", local.year(), local.month())
+}

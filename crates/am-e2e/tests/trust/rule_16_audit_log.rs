@@ -116,6 +116,7 @@ fn populated(root: &Path) -> Store {
             turn: 1,
             try_kind: am_store::TryKind::First,
             window: None,
+            caps: am_store::CallCaps::none("2026-11".to_string()),
         },
     )
     .unwrap();
@@ -413,6 +414,7 @@ fn a_resolution_is_audited_as_you_reviewer_without_the_note() {
             turn: 1,
             try_kind: am_store::TryKind::First,
             window: None,
+            caps: am_store::CallCaps::none("2026-11".to_string()),
         },
     )
     .unwrap();

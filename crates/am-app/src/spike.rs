@@ -85,6 +85,8 @@ pub fn spike_workflow(steps: usize) -> LinearWorkflow {
             rate: usd_rate("spike-2026-11-19"),
             timezone: jiff::tz::TimeZone::system(),
             week_start: jiff::civil::Weekday::Monday,
+            // Story 4.2: the spike has no company and no cap.
+            budgets: am_store::Budgets::default(),
         },
         system: Instruction::authored("You are a step in a test workflow."),
         step_prompt: spike_step_prompt,

@@ -51,6 +51,7 @@ fn wf() -> LinearWorkflow {
             },
             timezone: jiff::tz::TimeZone::UTC,
             week_start: jiff::civil::Weekday::Monday,
+            budgets: Default::default(),
         },
         system: Instruction::authored("You are a step in a test workflow."),
         step_prompt,

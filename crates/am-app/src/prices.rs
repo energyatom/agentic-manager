@@ -218,11 +218,72 @@ pub(crate) fn run_money(
         },
         timezone,
         week_start,
+        budgets: budgets(snapshot),
     })
 }
 
+/// Story 4.2 (AD-9, RULE-11): every cap the snapshot declares: the company
+/// week, each workflow's `caps:` and each seat's `budget:` with the
+/// workflows that use the seat (a step's `seat`, a fan-out's `seats`, a
+/// hand-off review's `seat`).
+pub(crate) fn budgets(snapshot: &ConfigSnapshot) -> am_store::Budgets {
+    let mut uses: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
+    for (id, wf) in snapshot.workflows() {
+        for step in &wf.steps {
+            let seats = step.seat.iter().chain(step.seats.iter()).chain(
+                step.handoff
+                    .iter()
+                    .filter_map(|h| h.review.as_ref().map(|r| &r.seat)),
+            );
+            for seat in seats {
+                let list = uses.entry(seat.as_str()).or_default();
+                if !list.contains(id) {
+                    list.push(id.clone());
+                }
+            }
+        }
+    }
+    am_store::Budgets {
+        company_week: snapshot.company().budget.as_ref().and_then(|b| b.per_week),
+        workflows: snapshot
+            .workflows()
+            .iter()
+            .filter_map(|(id, wf)| {
+                wf.caps.as_ref().map(|c| {
+                    (
+                        id.clone(),
+                        am_store::WorkflowCaps {
+                            per_run: c.per_run,
+                            scheduled_per_run: c.scheduled_per_run,
+                            per_week: c.per_week,
+                            per_month: c.per_month,
+                        },
+                    )
+                })
+            })
+            .collect(),
+        seats: snapshot
+            .seats()
+            .iter()
+            .filter_map(|(id, seat)| {
+                seat.budget.as_ref().map(|b| {
+                    (
+                        id.clone(),
+                        am_store::SeatCaps {
+                            per_run: b.per_run,
+                            per_week: b.per_week,
+                            per_month: b.per_month,
+                            workflows: uses.get(id.as_str()).cloned().unwrap_or_default(),
+                        },
+                    )
+                })
+            })
+            .collect(),
+    }
+}
+
 /// `company.yaml`'s `week_start` word as a weekday.
-fn weekday(word: &str) -> Option<Weekday> {
+pub(crate) fn weekday(word: &str) -> Option<Weekday> {
     Some(match word {
         "monday" => Weekday::Monday,
         "tuesday" => Weekday::Tuesday,

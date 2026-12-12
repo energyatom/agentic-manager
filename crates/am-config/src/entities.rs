@@ -30,6 +30,20 @@ pub struct Company {
     /// `model:` resolves to it and runs on it. An Account this Mac lacks is
     /// a warning, as for a seat's model.
     pub default_model: Option<ModelRef>,
+    /// Story 4.2 (AD-9): the company's caps, in company-currency
+    /// micro-units; `None` (no `budget:`) is no cap. Raising (or removing)
+    /// a cap is privilege-widening for story 4.17's classifier.
+    pub budget: Option<CompanyBudget>,
+}
+
+/// Story 4.2 (AD-9): `company.yaml`'s `budget:`, in company-currency
+/// micro-units. Raising `per_week` (or removing it) is privilege-widening
+/// for story 4.17's classifier.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CompanyBudget {
+    /// The company week cap: every seat, workflow and Assistant call of
+    /// the budget week counts toward it.
+    pub per_week: Option<i64>,
 }
 
 /// A team (department) in `company.yaml`.
@@ -335,6 +349,10 @@ pub struct ModelRef {
 pub struct Budget {
     pub per_run: Option<i64>,
     pub per_week: Option<i64>,
+    /// Story 4.2 (AD-9): the seat's cap per company-local month. Raising
+    /// it (or removing it) is privilege-widening for story 4.17's
+    /// classifier.
+    pub per_month: Option<i64>,
 }
 
 /// `workflows/<id>.yaml`.

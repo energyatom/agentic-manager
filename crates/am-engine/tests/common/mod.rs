@@ -553,6 +553,7 @@ pub fn plan_of(workflow: &str, steps: Vec<StepPlan>, limits: Arc<ExecLimits>) ->
             rate: eur(),
             timezone: jiff::tz::TimeZone::UTC,
             week_start: jiff::civil::Weekday::Monday,
+            budgets: Default::default(),
         },
         accounts_sha256: None,
         destinations: Vec::new(),

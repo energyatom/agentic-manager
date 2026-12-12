@@ -128,6 +128,7 @@ fn no_command_clears_a_step_or_item_taint() {
             turn: 1,
             try_kind: am_store::TryKind::First,
             window: None,
+            caps: am_store::CallCaps::none("2026-11".to_string()),
         },
     )
     .unwrap();

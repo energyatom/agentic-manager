@@ -73,6 +73,7 @@ pub fn eur() -> RunMoney {
         },
         timezone: jiff::tz::TimeZone::UTC,
         week_start: jiff::civil::Weekday::Monday,
+        budgets: Default::default(),
     }
 }
 

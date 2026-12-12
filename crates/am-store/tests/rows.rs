@@ -368,6 +368,7 @@ impl Rig {
             turn: seq,
             try_kind: am_store::TryKind::First,
             window: None,
+            caps: am_store::CallCaps::none("2026-11".to_string()),
         })
         .unwrap();
         call
@@ -1710,6 +1711,7 @@ fn a_tainted_attempts_row_stores_its_taint() {
         turn: 1,
         try_kind: am_store::TryKind::First,
         window: None,
+        caps: am_store::CallCaps::none("2026-11".to_string()),
     })
     .unwrap();
     assert_eq!(r.step(&raised.id).taint, Taint::Tainted, "committed");

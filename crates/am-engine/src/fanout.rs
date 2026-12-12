@@ -243,6 +243,9 @@ pub(crate) enum FanState {
 /// How one branch's future ended.
 struct BranchDone {
     seat: usize,
+    /// The branch attempt it ran (story 4.2: a wait is accepted only at
+    /// that attempt's budget breach).
+    step_run_id: String,
     ended: Result<StepEnd, StoreError>,
     open_step: Option<String>,
 }
@@ -463,6 +466,9 @@ impl Run<'_> {
         let mut interrupted = false;
         let mut refusals = 0u32;
         loop {
+            // Story 4.2: every unfinished branch waits at its budget (none
+            // queued or running), so nothing runs until a person decides.
+            let mut all_wait = false;
             let rows = self.steps()?;
             let latest = latest_branches(&rows, &fan.step);
             let row_of = |k: usize| -> Result<StepRow, StoreError> {
@@ -493,14 +499,25 @@ impl Run<'_> {
                         failed: 0,
                         unfinished: 0,
                     };
+                    let (mut live, mut waiting) = (0u32, 0u32);
                     for k in 0..fan.branches.len() {
                         let r = row_of(k)?;
                         match status_of(&r) {
                             Some(StepStatus::Succeeded) => c.succeeded += 1,
-                            Some(StepStatus::Queued | StepStatus::Running) => c.unfinished += 1,
+                            Some(StepStatus::Queued | StepStatus::Running) => {
+                                c.unfinished += 1;
+                                live += 1;
+                            }
+                            // Story 4.2 (AD-9, AD-40): a branch a cap paused
+                            // is unfinished, never started again here.
+                            Some(StepStatus::WaitingHuman) => {
+                                c.unfinished += 1;
+                                waiting += 1;
+                            }
                             _ => c.failed += 1,
                         }
                     }
+                    all_wait = live == 0 && waiting > 0;
                     c
                 };
                 let decision = match &fan.join {
@@ -516,15 +533,25 @@ impl Run<'_> {
                     None => Decision::Wait,
                 };
                 if decision != Decision::Wait {
+                    // Story 4.2: a branch waiting at its budget is cancelled
+                    // by the join too.
                     let open: Vec<usize> = (0..fan.branches.len())
-                        .filter(|k| row_of(*k).is_ok_and(|r| unfinished(&r)))
+                        .filter(|k| {
+                            row_of(*k).is_ok_and(|r| {
+                                unfinished(&r) || status_of(&r) == Some(StepStatus::WaitingHuman)
+                            })
+                        })
                         .collect();
                     // Cancel the ones still running; their futures return
                     // at a safe point with their call.
                     let running: Vec<usize> = open
                         .iter()
                         .copied()
-                        .filter(|k| started[*k] && !stopped.contains_key(k))
+                        .filter(|k| {
+                            started[*k]
+                                && !stopped.contains_key(k)
+                                && row_of(*k).is_ok_and(|r| unfinished(&r))
+                        })
                         .collect();
                     if !running.is_empty() && !futures.is_empty() {
                         cancelling = true;
@@ -583,6 +610,7 @@ impl Run<'_> {
                                 .await;
                             BranchDone {
                                 seat: k,
+                                step_run_id: row.id.clone(),
                                 ended,
                                 open_step: branch_progress.open_step,
                             }
@@ -594,6 +622,12 @@ impl Run<'_> {
                 if self.cancel.is_cancelled() || cancelling {
                     cancelling = false;
                     continue;
+                }
+                // Story 4.2 (AD-9): the branches that are left wait at their
+                // budget; the run waits (the scheduler's due join, DR-252,
+                // decides at the deadline).
+                if all_wait {
+                    return Ok(StepEnd::Waiting);
                 }
                 // Nothing runs and nothing is decided: wait for the deadline.
                 match (wake, &deadline) {
@@ -646,13 +680,28 @@ impl Run<'_> {
                         stopped.insert(done.seat, None);
                     }
                     Ok(StepEnd::Moved | StepEnd::Failed) => {}
-                    Ok(StepEnd::Waiting | StepEnd::Cancelled) => {
-                        return Err(StoreError::Invalid(format!(
-                            "branch {} of step `{}` stopped where a branch never waits",
-                            fan.branches[done.seat].seat, fan.step
-                        )));
-                    }
-                    Err(e) => {
+                    // Story 4.2: a branch waits only at its budget (its
+                    // attempt holds a `budget_breaches` row); it stays
+                    // `waiting_human` and the join counts it unfinished.
+                    // Review round 2: any other end, or a failed read, is
+                    // an error that drains the other branches below.
+                    ended => {
+                        let waits_at_budget = match &ended {
+                            Ok(StepEnd::Waiting) => self.read().and_then(|r| {
+                                r.budget_breaches(self.run_id)
+                                    .map(|b| b.iter().any(|b| b.step_run_id == done.step_run_id))
+                            }),
+                            Ok(_) => Ok(false),
+                            Err(_) => Ok(false),
+                        };
+                        let e = match (ended, waits_at_budget) {
+                            (Ok(StepEnd::Waiting), Ok(true)) => continue,
+                            (Err(e), _) | (Ok(_), Err(e)) => e,
+                            (Ok(_), Ok(_)) => StoreError::Invalid(format!(
+                                "branch {} of step `{}` stopped where a branch never waits",
+                                fan.branches[done.seat].seat, fan.step
+                            )),
+                        };
                         // Review round 1 (item 3): every other branch is cut
                         // and drained to its safe point, and its call
                         // committed, before the error returns.

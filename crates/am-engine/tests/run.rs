@@ -130,6 +130,7 @@ fn plan(steps: Vec<StepPlan>) -> RunPlan {
             rate: am_domain::money::Rate::none("EUR"),
             timezone: jiff::tz::TimeZone::UTC,
             week_start: jiff::civil::Weekday::Monday,
+            budgets: Default::default(),
         },
         // Story 2.6 (DR-092): no Accounts pin here (the engine's own tests).
         accounts_sha256: None,

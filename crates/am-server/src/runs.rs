@@ -12,7 +12,10 @@
 //! open notices (not tied to a run), read only, their untrusted detail
 //! redacted and marked untrusted.
 
-use am_api::{NoticeDto, RunDetailDto, RunDto, RunStartBody, RunStartDto, ScheduleDto, StepDto};
+use am_api::{
+    BudgetAlertDto, BudgetLineDto, BudgetsDto, NoticeDto, RunDetailDto, RunDto, RunStartBody,
+    RunStartDto, ScheduleDto, StepDto,
+};
 use am_domain::{Actor, RunStartRequest, RunStarted};
 use am_store::{Reader, RunRow, StepRow};
 use axum::Extension;
@@ -241,6 +244,77 @@ pub(crate) async fn notices(State(state): State<AppState>) -> Response {
                 })
                 .collect();
             redacted::json(StatusCode::OK, &dtos)
+        }
+        Err(refused) => refused(),
+    }
+}
+
+/// `GET /api/v1/budgets` (story 4.2, AD-9): every configured cap's meter
+/// (settled and reserved against the cap) and every 80% alert, read from
+/// the same sums the writer checks reservations with. Without a budget
+/// source, or with a config that does not load, refused in words.
+pub(crate) async fn budgets(State(state): State<AppState>) -> Response {
+    let Some(source) = state.budget_source() else {
+        return envelope::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no-budget-source",
+            "this server has no project config to read the caps from, so it cannot show them",
+            Some("open a project with `agentic serve --project <folder>`"),
+        );
+    };
+    // The config load reads files: off the executor, as the store read is.
+    let loaded = match tokio::task::spawn_blocking(move || source.budgets()).await {
+        Ok(loaded) => loaded,
+        Err(_) => return envelope::internal(),
+    };
+    let (budgets, currency, week, month) = match loaded {
+        Ok(found) => found,
+        Err(why) => {
+            return envelope::error(
+                StatusCode::CONFLICT,
+                "config-unreadable",
+                &format!("the caps cannot be shown: the project's config cannot be read: {why}"),
+                Some("fix the project's config (`agentic validate`), then ask again"),
+            );
+        }
+    };
+    let read_out = read(&state, move |r| {
+        Ok((
+            r.budget_lines(&budgets, &currency, &week, &month)?,
+            r.budget_alerts()?,
+        ))
+    })
+    .await;
+    match read_out {
+        Ok((lines, alerts)) => {
+            let dto = BudgetsDto {
+                caps: lines
+                    .into_iter()
+                    .map(|l| BudgetLineDto {
+                        scope: l.scope.as_str().to_string(),
+                        key: l.key,
+                        period: l.period,
+                        currency: l.currency,
+                        settled_micro: l.settled_micro,
+                        reserved_micro: l.reserved_micro,
+                        cap_micro: l.cap_micro,
+                        unchecked: l.unchecked,
+                    })
+                    .collect(),
+                alerts: alerts
+                    .into_iter()
+                    .map(|a| BudgetAlertDto {
+                        scope: a.scope.as_str().to_string(),
+                        key: a.key,
+                        period: a.period,
+                        currency: a.currency,
+                        spend_micro: a.spend_micro,
+                        cap_micro: a.cap_micro,
+                        created_at: a.created_at,
+                    })
+                    .collect(),
+            };
+            redacted::json(StatusCode::OK, &dto)
         }
         Err(refused) => refused(),
     }

@@ -129,6 +129,8 @@ fn shipped() -> Vec<Route> {
         Route::read("/api/v1/schedules", CliClass, runs::schedules),
         // Story 4.1, Q8 addendum: the open notices, read only.
         Route::read("/api/v1/notices", CliClass, runs::notices),
+        // Story 4.2 (AD-9): every cap's meter and the 80% alerts, read only.
+        Route::read("/api/v1/budgets", CliClass, runs::budgets),
         Route::read(EVENTS_PATH, CliClass, event_stream),
         // Story 3.17 (AD-43): the lineage of a document version, Inbox item,
         // run or step run, computed from the journal on read.

@@ -131,6 +131,7 @@ fn rig() -> Rig {
             turn: 1,
             try_kind: am_store::TryKind::First,
             window: None,
+            caps: am_store::CallCaps::none("2026-11".to_string()),
         },
     )
     .unwrap();
@@ -254,6 +255,7 @@ impl Rig {
                 turn: 1,
                 try_kind: am_store::TryKind::First,
                 window: None,
+                caps: am_store::CallCaps::none("2026-11".to_string()),
             },
         )
         .unwrap();
@@ -549,6 +551,7 @@ fn nothing_leaves_waiting_human() {
             turn: 1,
             try_kind: am_store::TryKind::First,
             window: None,
+            caps: am_store::CallCaps::none("2026-11".to_string()),
         },
     )
     .unwrap();
@@ -953,6 +956,7 @@ fn a_loop_back_never_crosses_a_waiting_step() {
             turn: 1,
             try_kind: am_store::TryKind::First,
             window: None,
+            caps: am_store::CallCaps::none("2026-11".to_string()),
         },
     )
     .unwrap();
@@ -1025,6 +1029,7 @@ fn the_reservation_audit_carries_the_taint() {
                 turn: seq,
                 try_kind: am_store::TryKind::First,
                 window: None,
+                caps: am_store::CallCaps::none("2026-11".to_string()),
             },
         )
         .unwrap();
@@ -1104,6 +1109,7 @@ fn a_failure_never_finishes_a_run_while_another_step_waits() {
                 turn: 1,
                 try_kind: am_store::TryKind::First,
                 window: None,
+                caps: am_store::CallCaps::none("2026-11".to_string()),
             },
         )
         .unwrap();

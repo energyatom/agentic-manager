@@ -106,6 +106,7 @@ fn populated(root: &Path) -> Store {
                 turn: seq,
                 try_kind: am_store::TryKind::First,
                 window: None,
+                caps: am_store::CallCaps::none("2026-11".to_string()),
             },
         )
         .unwrap();

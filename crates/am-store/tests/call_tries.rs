@@ -148,6 +148,7 @@ impl Rig {
             turn,
             try_kind: kind,
             window: None,
+            caps: am_store::CallCaps::none("2026-11".to_string()),
         })
         .unwrap();
         call
@@ -464,7 +465,7 @@ UPDATE inbox_items SET status = 'resolved', decision = 'answer', note = 'use the
 /// by SQL aborts.
 #[test]
 fn migration_0030_marks_every_old_word_untrusted_and_changes_no_value() {
-    assert_eq!(SCHEMA_VERSION, 32);
+    assert_eq!(SCHEMA_VERSION, 33);
     let dir = tempfile::tempdir().unwrap();
     let path = database_at_29(dir.path());
 

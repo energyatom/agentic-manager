@@ -246,6 +246,7 @@ fn the_writer_stamps_step_and_run_times() {
             turn: 1,
             try_kind: am_store::TryKind::First,
             window: None,
+            caps: am_store::CallCaps::none("2026-11".to_string()),
         },
     )
     .unwrap();
@@ -717,6 +718,7 @@ fn run_step(store: &Store, id: &str, call: &str, output: &str) {
             turn: 1,
             try_kind: am_store::TryKind::First,
             window: None,
+            caps: am_store::CallCaps::none("2026-11".to_string()),
         },
     )
     .unwrap();
@@ -797,6 +799,7 @@ fn a_loop_back_keeps_the_old_attempt_and_queues_new_ones() {
             turn: 1,
             try_kind: am_store::TryKind::First,
             window: None,
+            caps: am_store::CallCaps::none("2026-11".to_string()),
         },
     )
     .unwrap();
@@ -965,6 +968,7 @@ fn the_loop_back_input_is_journaled_by_the_loop_back() {
             turn: 1,
             try_kind: am_store::TryKind::First,
             window: None,
+            caps: am_store::CallCaps::none("2026-11".to_string()),
         },
     )
     .unwrap();

@@ -106,6 +106,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
 
 pub mod audit;
+mod budget;
 mod config_history;
 mod documents;
 mod fanout;
@@ -130,6 +131,10 @@ mod tries;
 pub mod user;
 
 pub use audit::{ChainBreak, ChainOk, ConfigNote, verify_jsonl};
+pub use budget::{
+    BreachKind, BudgetAlert, BudgetBreachRow, BudgetLine, Budgets, CallCaps, CapBreach, CapScope,
+    PAUSED_BUDGET, SeatCaps, WorkflowCaps,
+};
 pub use config_history::StoreConfigHistory;
 pub use documents::{
     DOCUMENT_MAX_BYTES, DocumentVersionRecord, DocumentWriteReceipt, draft_words, markdown_refusal,
@@ -306,6 +311,10 @@ pub enum StoreError {
         "refused: the workflow `{workflow}` has the unfinished run {run}, so a scheduled fire starts no run (AD-19); nothing was written"
     )]
     WorkflowBusy { workflow: String, run: String },
+    /// Story 4.2 (AD-9, RULE-11): a reservation that would pass a cap, or
+    /// that a capped scope cannot check; nothing was written.
+    #[error("{}", .0.words())]
+    OverCap(Box<CapBreach>),
 }
 
 impl StoreError {
@@ -338,6 +347,12 @@ pub fn new_id() -> String {
 }
 
 /// Every mutation the spike needs. Each carries its Actor (AD-24).
+///
+/// Story 4.2: a reservation carries its caps, so `ReserveCall` is the
+/// largest variant by far; a command crosses the writer channel boxed
+/// (`Command::Write(Box<WriteCommand>)`), so the size difference is never
+/// copied around.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum WriteCommand {
     /// A run (`running`) with its steps queued. `config_hash` is the hash
@@ -444,6 +459,15 @@ pub enum WriteCommand {
     /// the seat's `team`. A cost the function refuses (an overflow, a cloud
     /// price with no rate) refuses the command, with nothing written. No
     /// cap is checked (epic 4). Audited with the amounts and terms.
+    ///
+    /// Story 4.2 (AD-9, RULE-11): `caps` are checked in this transaction,
+    /// before any row: the reservation against every capped scope (call,
+    /// step, run by the run's origin, seat per run, week and month,
+    /// workflow week and month, company week), the seat, workflow and
+    /// origin read from the journal. A breach, or a capped scope holding a
+    /// row it cannot check, is [`StoreError::OverCap`] with nothing
+    /// written. The row journals `caps.month`; a scope at or past 80% of
+    /// its cap records its one alert (`budget.alerted`).
     ReserveCall {
         step_run_id: String,
         call_id: String,
@@ -470,6 +494,41 @@ pub enum WriteCommand {
         /// Audited as `context_window`, `context_source` and
         /// `context_warned` (never the words).
         window: Option<CallWindow>,
+        caps: CallCaps,
+    },
+    /// Story 4.2 (AD-8, AD-9, AD-28): the engine's pause of a `running`
+    /// attempt whose reservation a cap refused: `waiting_human`, with its
+    /// Budget ask (or, when an open Budget ask of the run already holds a
+    /// breach of the same scope, key and period, linked to that one, with
+    /// no second item) and its `budget_breaches` record; every `active`
+    /// schedule of `breach.workflows` (all of them for the company week)
+    /// goes `paused:budget`, audited `trigger.paused` with reason budget.
+    /// Only an `Actor::System` sends it.
+    PauseForBudget {
+        step_run_id: String,
+        breach: CapBreach,
+        item: NewInboxItem,
+    },
+    /// Story 4.2 (AD-9): the Assistant's call (no seat, no run), reserved
+    /// in `assistant_spend` after the call cap and the company week are
+    /// checked; a breach is [`StoreError::OverCap`], nothing written and no
+    /// Inbox item. Only an `Actor::System` sends it.
+    ReserveAssistantCall {
+        call_id: String,
+        price: CallPrice,
+        rate: Rate,
+        counted_input_tokens: u64,
+        max_output_tokens: u32,
+        week: String,
+        month: String,
+        call_cap: Option<i64>,
+        company_week: Option<i64>,
+    },
+    /// Story 4.2: the Assistant's call settled once, from usage at its
+    /// reservation's terms (missing usage: at the reservation).
+    SettleAssistantCall {
+        call_id: String,
+        usage: Option<Usage>,
     },
     /// Settle from provider usage at the terms the reservation journaled,
     /// in both currencies; missing usage settles at the reservation. Stamps
@@ -1296,6 +1355,9 @@ impl WriteCommand {
             // Built in `execute`: with the taint the call goes out with,
             // and with the amounts the writer computed (story 3.7).
             WriteCommand::ReserveCall { .. }
+            | WriteCommand::PauseForBudget { .. }
+            | WriteCommand::ReserveAssistantCall { .. }
+            | WriteCommand::SettleAssistantCall { .. }
             | WriteCommand::SettleCall { .. }
             | WriteCommand::MarkLost { .. }
             | WriteCommand::SettleAndFinishStep { .. } => return None,
@@ -2074,6 +2136,7 @@ pub(crate) fn execute(
             | WriteCommand::FailBeforeStart { .. }
             | WriteCommand::SettleAndFinishDocumentStep { .. }
             | WriteCommand::PauseForOverflow { .. }
+            | WriteCommand::PauseForBudget { .. }
     ) && !matches!(actor, Actor::System { .. })
     {
         return Err(StoreError::Invalid(format!(
@@ -2207,9 +2270,24 @@ pub(crate) fn execute(
             turn,
             try_kind,
             window,
+            caps,
         } => {
             let step = step_of(tx, step_run_id)?;
             require(&step, &[StepStatus::Running], "reserves a model call")?;
+            // Story 4.2 (AD-9, RULE-11): every capped scope, before any
+            // row. A cost the money function refuses is refused below, in
+            // `ledger::reserve`'s words.
+            let passed = match am_domain::money::cost(
+                price,
+                rate,
+                *counted_input_tokens,
+                u64::from(*max_output_tokens),
+            ) {
+                Ok(money) => {
+                    budget::check_call(tx, step_run_id, caps, week, rate, money.company_micro)?
+                }
+                Err(_) => Vec::new(),
+            };
             // Story 3.12 (DR-186, AD-9): a call of an attempt that journaled
             // a seat is that seat's team's spend, so it names the team; only
             // an attempt with no seat (the spike's) reserves with none.
@@ -2267,6 +2345,7 @@ pub(crate) fn execute(
                     counted_input_tokens: *counted_input_tokens,
                     max_output_tokens: *max_output_tokens,
                     week,
+                    month: &caps.month,
                     team,
                 },
                 &now,
@@ -2284,11 +2363,55 @@ pub(crate) fn execute(
                 args.insert("context_source".into(), json!(w.source.as_str()));
                 args.insert("context_warned".into(), json!(w.warning.is_some()));
             }
-            built = Some(vec![(
+            let mut entries = vec![(
                 "model_call.reserved".into(),
                 call_id.clone(),
                 Some(Value::Object(args)),
-            )]);
+            )];
+            entries.extend(budget::record_alerts(
+                tx,
+                &passed,
+                &rate.currency,
+                Some(&run_id),
+                &now,
+            )?);
+            built = Some(entries);
+        }
+        WriteCommand::PauseForBudget {
+            step_run_id,
+            breach,
+            item,
+        } => {
+            built = Some(budget::pause(tx, actor, step_run_id, breach, item, &now)?);
+        }
+        WriteCommand::ReserveAssistantCall {
+            call_id,
+            price,
+            rate,
+            counted_input_tokens,
+            max_output_tokens,
+            week,
+            month,
+            call_cap,
+            company_week,
+        } => {
+            built = Some(budget::reserve_assistant(
+                tx,
+                actor,
+                call_id,
+                price,
+                rate,
+                *counted_input_tokens,
+                *max_output_tokens,
+                (week, month),
+                (*call_cap, *company_week),
+                &now,
+            )?);
+        }
+        WriteCommand::SettleAssistantCall { call_id, usage } => {
+            built = Some(vec![budget::settle_assistant(
+                tx, actor, call_id, *usage, &now,
+            )?]);
         }
         WriteCommand::SettleCall {
             call_id,
@@ -3636,10 +3759,15 @@ fn run_open_to(tx: &rusqlite::Transaction, step: &StepState, what: &str) -> Resu
             step.run_id
         )));
     }
+    // Story 4.2 (AD-9, AD-40): a sibling branch waiting at its budget does
+    // not hold the other branches of its fan-out.
     let waiting: Option<String> = tx
         .query_row(
-            "SELECT step_key FROM step_runs WHERE run_id = ?1 AND status = 'waiting_human' AND id <> ?2 LIMIT 1",
-            params![step.run_id, step.id],
+            "SELECT step_key FROM step_runs w WHERE w.run_id = ?1 AND w.status = 'waiting_human' AND w.id <> ?2
+               AND NOT (w.seq = ?3 AND COALESCE(w.branch_key, '') <> ''
+                        AND EXISTS (SELECT 1 FROM budget_breaches b WHERE b.step_run_id = w.id))
+             LIMIT 1",
+            params![step.run_id, step.id, step.seq],
             |r| r.get(0),
         )
         .optional()?;
@@ -5226,7 +5354,10 @@ impl InboxItemRow {
 }
 
 /// The columns of an [`InboxItemRow`], in [`raw_item`]'s order.
-const ITEM_COLUMNS: &str = "id, kind, status, run_id, step_run_id, payload, taint, title, body, created_at, resolved_at, resolved_by, decision, note, max_returns, choices, choice, closed, closed_at, closed_by, body_untrusted";
+/// Owner answer (5), 2026-12-12: a Budget ask whose branch its join
+/// cancelled reads "(branch cancelled)" after its title; the stored words
+/// never change (0008), so the label is added as the item is read.
+const ITEM_COLUMNS: &str = "id, kind, status, run_id, step_run_id, payload, taint, CASE WHEN kind = 'budget_ask' AND EXISTS (SELECT 1 FROM step_runs s WHERE s.id = inbox_items.step_run_id AND s.ended_reason = 'cancelled_at_join') THEN title || ' (branch cancelled)' ELSE title END, body, created_at, resolved_at, resolved_by, decision, note, max_returns, choices, choice, closed, closed_at, closed_by, body_untrusted";
 
 /// An item row as SQLite holds it, before its kind and decision are read.
 struct RawItem {
@@ -6076,6 +6207,7 @@ mod tests {
             turn: seq,
             try_kind: TryKind::First,
             window: None,
+            caps: CallCaps::none("2026-11".into()),
         }
     }
 

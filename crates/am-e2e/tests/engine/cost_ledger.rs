@@ -69,6 +69,7 @@ fn eur_money() -> RunMoney {
         },
         timezone: jiff::tz::TimeZone::get("America/New_York").unwrap(),
         week_start: jiff::civil::Weekday::Monday,
+        budgets: Default::default(),
     }
 }
 
@@ -1032,6 +1033,7 @@ fn written_run(db: &std::path::Path, rate: Rate, usage: Usage) -> String {
             turn: 1,
             try_kind: am_store::TryKind::First,
             window: None,
+            caps: am_store::CallCaps::none("2026-11".to_string()),
         },
     )
     .unwrap();

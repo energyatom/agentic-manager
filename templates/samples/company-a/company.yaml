@@ -1,10 +1,12 @@
 schema_version: 2
 name: Company A
-description: "Sample company: Company A (two departments). Its names are abstract and every row and file is synthetic. The caps are placeholders until the owner sets them; the company-wide weekly cap of 600 waits for a company caps setting."
+description: "Sample company: Company A (two departments). Its names are abstract and every row and file is synthetic. The caps are placeholders until the owner sets them."
 timezone: Asia/Kolkata
 currency: INR
 week_start: monday
 max_chain_depth: 3
+budget:
+  per_week: 600
 teams:
   - id: d1
     name: Department 1

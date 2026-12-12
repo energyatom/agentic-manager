@@ -418,6 +418,7 @@ impl Rig {
             turn: 1,
             try_kind: am_store::TryKind::First,
             window: None,
+            caps: am_store::CallCaps::none("2026-11".to_string()),
         })
         .unwrap();
         self.exec(WriteCommand::SettleAndFinishStep {
@@ -971,6 +972,7 @@ fn apply_follows_the_decision_and_nothing_else() {
         turn: 1,
         try_kind: am_store::TryKind::First,
         window: None,
+        caps: am_store::CallCaps::none("2026-11".to_string()),
     });
     let before = r.state();
     let back = WriteCommand::SettleAndLoopBack {

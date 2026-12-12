@@ -230,6 +230,7 @@ impl Rig {
             turn: seq,
             try_kind: am_store::TryKind::First,
             window: None,
+            caps: am_store::CallCaps::none("2026-11".to_string()),
         }
     }
 
@@ -1200,6 +1201,7 @@ fn the_ledger_refuses_bad_terms_and_the_writer_bad_words() {
             turn: seq,
             try_kind: am_store::TryKind::First,
             window: None,
+            caps: am_store::CallCaps::none("2026-11".to_string()),
         }
     };
     for (what, cmd) in [

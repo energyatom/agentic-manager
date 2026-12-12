@@ -687,6 +687,7 @@ async fn continue_refuses_a_step_left_running() {
             turn: 1,
             try_kind: am_store::TryKind::First,
             window: None,
+            caps: am_store::CallCaps::none("2026-11".to_string()),
         },
     )
     .unwrap();

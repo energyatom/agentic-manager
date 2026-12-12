@@ -446,6 +446,7 @@ impl Rig {
             turn: seq,
             try_kind: TryKind::First,
             window: None,
+            caps: am_store::CallCaps::none("2026-11".to_string()),
         })
         .unwrap();
         call
@@ -1070,7 +1071,7 @@ fn schema_is_version_22() {
     // Story 2.9 adds 0026 (file probes).
     // Story 4.22 adds 0027 (what a review is shown).
     // Story 4.28 adds 0030 (untrusted words); story 4.1 adds 0031 (schedules).
-    assert_eq!(SCHEMA_VERSION, 32);
+    assert_eq!(SCHEMA_VERSION, 33);
     assert_eq!(StepStatus::WaitingReview.as_str(), "waiting_review");
     assert!(StepStatus::ALL.contains(&StepStatus::WaitingReview));
 }
@@ -3098,7 +3099,7 @@ fn escalation_no_ai_verdict_after_it_and_no_item_before_it() {
 #[test]
 fn migration_0029_rebuilds_review_verdicts_and_keeps_every_other_trigger() {
     // Story 4.28 adds 0030 (untrusted words); story 4.1 adds 0031 (schedules).
-    assert_eq!(SCHEMA_VERSION, 32);
+    assert_eq!(SCHEMA_VERSION, 33);
     let dir = tempfile::tempdir().unwrap();
     let rt = layout(dir.path()).dir().to_path_buf();
     std::fs::create_dir(&rt).unwrap();

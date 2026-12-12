@@ -624,7 +624,13 @@ async fn serve(args: &Args) -> i32 {
                 &places,
                 &PathBuf::from(p),
                 &o.store,
-            ));
+            ))
+            // Story 4.2 (AD-9): the caps the budgets route shows, from the
+            // project's current config.
+            .budget_source(Arc::new(am_app::budgets::ProjectBudgets::new(
+                PathBuf::from(p),
+                am_app::cli::system_clock(),
+            )));
     }
     let state = builder.build();
     // The per-launch CLI token (AD-13, AD-15): owner-only, beside the port

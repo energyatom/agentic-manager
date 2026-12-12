@@ -333,6 +333,7 @@ async fn duplicate_manifest_ids_are_refused() {
             rate: am_domain::money::Rate::none("EUR"),
             timezone: jiff::tz::TimeZone::UTC,
             week_start: jiff::civil::Weekday::Monday,
+            budgets: Default::default(),
         },
         accounts_sha256: None,
         destinations: Vec::new(),

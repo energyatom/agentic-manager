@@ -194,8 +194,13 @@ pub(crate) fn succeeded_branches(
         .count())
 }
 
+/// Story 4.2 (AD-9, AD-40): a branch a cap paused (`waiting_human`, the
+/// only way a branch waits) is unfinished too, and a join may cancel it.
 fn unfinished(s: StepStatus) -> bool {
-    matches!(s, StepStatus::Queued | StepStatus::Running)
+    matches!(
+        s,
+        StepStatus::Queued | StepStatus::Running | StepStatus::WaitingHuman
+    )
 }
 
 /// [`crate::WriteCommand::BeginFanOut`].
@@ -291,7 +296,7 @@ fn check_cancels<'a>(
         };
         if !unfinished(b.status) {
             return Err(refused(format!(
-                "branch {} ({}) is {}, and a join cancels only a branch still queued or running; a branch that finished keeps its end",
+                "branch {} ({}) is {}, and a join cancels only a branch still queued, running or waiting at its budget; a branch that finished keeps its end",
                 b.key,
                 b.id,
                 b.status.as_str()
@@ -477,7 +482,70 @@ fn waiting_fan_in(tx: &Transaction, id: &str) -> Result<StepState, StoreError> {
         &[StepStatus::WaitingBranches],
         "ends its wait for branches",
     )?;
-    crate::run_open_for(tx, &fan_in)?;
+    // Story 4.2: a branch waiting at its budget does not hold its own join.
+    let branches = branches_of(tx, &fan_in)?;
+    if branches
+        .iter()
+        .any(|b| b.status == StepStatus::WaitingHuman)
+    {
+        // Review round 2: only a branch paused at its budget (its attempt
+        // holds a `budget_breaches` row) is exempt, as in `run_open_to`.
+        for b in branches
+            .iter()
+            .filter(|b| b.status == StepStatus::WaitingHuman)
+        {
+            let at_budget: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM budget_breaches WHERE step_run_id = ?1)",
+                params![b.id],
+                |r| r.get(0),
+            )?;
+            if !at_budget {
+                return Err(refused(format!(
+                    "branch {} ({}) waits for a person, not at its budget, so the join does not end",
+                    b.key, b.id
+                )));
+            }
+        }
+        let (status, finished): (String, Option<String>) = tx.query_row(
+            "SELECT status, finished_at FROM runs WHERE id = ?1",
+            params![fan_in.run_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if finished.is_some() || matches!(status.as_str(), "succeeded" | "failed" | "cancelled") {
+            return Err(refused(format!(
+                "run {} has finished ({status}), so its join does not end",
+                fan_in.run_id
+            )));
+        }
+        let mut st = tx.prepare(
+            "SELECT id, step_key FROM step_runs WHERE run_id = ?1 AND status = 'waiting_human' AND id <> ?2",
+        )?;
+        let waiting: Vec<(String, String)> = st
+            .query_map(params![fan_in.run_id, fan_in.id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        if let Some((_, key)) = waiting
+            .iter()
+            .find(|(id, _)| !branches.iter().any(|b| &b.id == id))
+        {
+            return Err(refused(format!(
+                "step `{key}` of run {} waits for a person, so the join does not end until its Inbox item is resolved",
+                fan_in.run_id
+            )));
+        }
+        // As `run_open_to`: a decision a person made that the engine has
+        // not applied yet holds the join too.
+        if let Some((key, item)) = crate::unapplied_decision(tx, &fan_in.run_id, Some(&fan_in.id))?
+        {
+            return Err(refused(format!(
+                "a person resolved Inbox item {item} of step `{key}` of run {}, and the engine has not applied that decision yet, so the join does not end",
+                fan_in.run_id
+            )));
+        }
+    } else {
+        crate::run_open_for(tx, &fan_in)?;
+    }
     Ok(fan_in)
 }
 
