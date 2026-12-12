@@ -144,7 +144,11 @@ from the provider's usage at the reserved terms (or at the reservation when
 the provider gives no usage, or only part of it, or a count that is not a
 whole number from 0 up), in USD and the company currency, each rounded up to the
 micro-unit. Cached prompt tokens are priced at the full input price and
-reasoning tokens as output. No cap is checked yet (epic 4).
+reasoning tokens as output. Each reservation is also checked against every
+spend cap set (story 4.2): `company.yaml` `budget.per_week`, a workflow's
+`caps` (`per_run`, `scheduled_per_run`, `per_week`, `per_month`) and a seat's
+`budget`. A call that would pass one is not made, and its step waits on a
+Budget ask.
 
 `templates/prices.yaml` is the shipped starting copy (the providers'
 published prices, with its `updated:` date and its sources in comments); it
@@ -217,7 +221,7 @@ Find new items and add them to the list.
 | `links` | no | `{ title, url, group? }`: `url` is http or https; a link the seat's `allowed_hosts` does not admit is a warning |
 | `allowed_hosts` | no | host patterns this seat's tools, readers, link lists and Sources may reach, below |
 | `tools` | no | built-in tools of no capability (`draft_message`, `propose_change`) and MCP tools as `<server-id>/<tool-name>`; `read_skill_file` comes with an attached skill and is an error when listed without one |
-| `budget` | no | `{ per_run, per_week }` in the company currency |
+| `budget` | no | `{ per_run, per_week, per_month }` in the company currency |
 
 ### Capabilities
 
@@ -405,19 +409,20 @@ file: the app asks before it adds a host.
 
 Besides `id`, `seat`, `instruction`, `description`, `output_schema` and
 `max_tokens`, a step may carry the run-graph keys `seats`, `join`,
-`over_folder`, `routes`, `files`, `handoff`, `review` and `max_parallel`.
-They are accepted and not yet checked; a step with `seats` or `over_folder`
-may leave out `seat`.
+`over_folder`, `routes`, `files`, `handoff` and `max_parallel`. `seats`,
+`join` and `max_parallel` (story 3.14) and `handoff`, with `review:` inside
+it (stories 3.15 and 3.16), are checked and run; a `review:` on the step
+itself is an error. `over_folder`, `routes` and `files` are accepted and not
+yet checked, and `agentic run` refuses them. A step with `seats` or
+`over_folder` may leave out `seat`.
 
 A step may declare `table: <id>`, the one table it writes rows of with the
 built-in `table_write` (story 3.6). The table must exist, belong to the
 step's seat's team, and the seat must have the Tables capability on:
 declaring a table binds a write and grants nothing. A gate step declares no
-table. Each of these is an error at the `table:` line, with its fix. Until
-story 3.14 a fan-out step (`seats:` or `over_folder:`) cannot write a
-table: one that declares `table:` (checked only to exist), or lists a seat
-that holds `table_write`, gets a warning at the step saying so, and
-`agentic run` refuses it in the same words. Until epic 4 story 17 classifies
+table. Each of these is an error at the `table:` line, with its fix. Each
+branch of a `seats:` fan-out step writes the declared table as its own seat
+(story 3.14). Until epic 4 story 17 classifies
 it, adding or changing `table:` takes effect at Reload or startup without
 the two-step confirmation (the owner's accepted interim risk).
 
