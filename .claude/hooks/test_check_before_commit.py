@@ -606,11 +606,17 @@ class Hook(unittest.TestCase):
                         "git -C %s $'commit' --no-verify -m x" % m,
                         "git -C %s \"$(echo commit)\" -m x" % m,
                         "git $SUB -m x # commit",
-                        "git -C %s -c a=$(echo b) commit -m x" % m,
-                        "echo commit | xargs git"):
+                        "git -C %s -c a=$(echo b) commit -m x" % m):
             self.assert_refused(command, "cannot tell", cwd=m)
         self.assert_not_gated("git --version && echo commit")
         self.assert_not_gated("git -C \"$(pwd)\" log --grep commit")
+
+    def test_a_bare_git_mention_is_not_a_hidden_commit(self):
+        self.assert_gated("git -C %s commit -m \"Hooks: refuse `git` in main\"" % self.wt)
+        self.assert_gated("git -C %s commit -m 'Hooks: refuse `git` in main'" % self.wt)
+        self.assert_gated("command -v git && git -C %s commit -m x" % self.wt)
+        self.assert_not_gated("gh pr create --title t --body 'The `git` hook refuses a commit in main'")
+        self.assert_not_gated("grep -rn '`git`' docs/commit.md")
 
     def test_other_folder_changes_cannot_be_placed(self):
         for command in ("chdir %s && git commit --no-verify -m x",

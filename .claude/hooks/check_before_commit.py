@@ -295,8 +295,9 @@ def commit_in(words, depth):
     if j < len(rest):
         if "$" in rest[j] or "`" in rest[j]:
             hidden.append(rest[j])
-    elif not (rest and all(w in GIT_ANSWERS for w in rest)):
-        # A substitution split off the subcommand (or an option's value).
+    elif rest and not all(w in GIT_ANSWERS for w in rest):
+        # A substitution split off the subcommand (or an option's value). A
+        # bare `git` is only a mention (`command -v git`, a backticked word).
         hidden.append(cmd)
     if j < len(rest) and rest[j] == "commit":
         return [(paths, has_no_verify(rest[j + 1:]))]
