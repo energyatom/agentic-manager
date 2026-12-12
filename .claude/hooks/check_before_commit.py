@@ -17,12 +17,16 @@
 # Exception (AGENTS.md "Documents-only worktrees"): no gate for a linked
 # worktree when every `git commit` aimed at it carries `--no-verify`/`-n` and
 # `git status` there lists only paths under docs/ or _bmad-output/.
-# In a linked worktree the gate builds into the one worktree dir named in
-# .claude/worktree-target-dir (DR-326); a missing, unreadable or shared one
-# blocks the commit. The main checkout keeps the inherited environment.
-# That worktree gate holds gate_lock.py's lock on the dir for the whole run;
-# a held lock, or one that cannot be taken, blocks the commit at once.
-import contextlib
+# Everything this hook sees is an agent, so it only ever builds in a linked
+# worktree (owner, 2026-12-13): a commit in the main checkout, or one it cannot
+# place (unreadable command, `cd` without an absolute `git -C`, `--git-dir`,
+# `GIT_DIR=`), is refused and nothing is built.
+# The gate builds into the one worktree dir named in .claude/worktree-target-dir
+# (DR-326); a missing, unreadable or shared one blocks the commit. It holds
+# gate_lock.py's lock on that dir for the whole run; a held lock, one that
+# cannot be taken, or too little free disk blocks the commit at once.
+# Fail-closed: any uncaught exception exits 2, never 1 (which would let the
+# command run).
 import importlib.util
 import json
 import os
@@ -36,6 +40,17 @@ def block(reason):
     sys.stderr.write("Blocked: " + reason + "\n")
     sys.exit(2)
 
+
+def block_on_error(kind, value, traceback):
+    try:
+        sys.stderr.write("Blocked: the commit hook failed (%s: %s), so this command cannot be checked.\n"
+                         % (kind.__name__, value))
+        sys.stderr.flush()
+    finally:
+        os._exit(2)
+
+
+sys.excepthook = block_on_error
 
 try:
     payload = json.loads(sys.stdin.read())
@@ -68,6 +83,11 @@ GIT_VALUE_OPTIONS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--c
                      "--super-prefix", "--exec-path", "--list-cmds", "--attr-source"}
 ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 MAX_DEPTH = 6
+# What makes a commit's checkout unreadable from the command text.
+FOLDER_CHANGES = {"cd", "pushd", "popd"}
+GIT_REDIRECTS = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"}
+moved = []  # not empty: the command changes folder
+redirected = []  # not empty: the command points git at another repository
 
 
 def tokens_of(text):
@@ -122,6 +142,11 @@ def strip_redirections(words):
             continue
         out.append(w)
     return out
+
+
+def note_redirect(word):
+    if ASSIGNMENT.match(word) and word.split("=", 1)[0] in GIT_REDIRECTS:
+        redirected.append(word)
 
 
 def commit_targets(text, depth=0):
@@ -197,6 +222,7 @@ def commit_in(words, depth):
     while i < len(words):
         w = words[i]
         if ASSIGNMENT.match(w):
+            note_redirect(w)
             i += 1
             continue
         if w in WRAPPERS:
@@ -205,6 +231,8 @@ def commit_in(words, depth):
             while i < len(words) and words[i].startswith("-"):
                 opt = words[i]
                 i += 1
+                if name == "env" and opt.startswith(("-C", "--chdir")):
+                    moved.append(opt)
                 # Options with a value of their own.
                 if name in ("sudo", "nice", "xargs", "env", "timeout") and opt in (
                         "-u", "-g", "-n", "-I", "-L", "-P", "-s", "-E", "-d", "-a", "-C", "-S", "-k", "-s"):
@@ -217,6 +245,11 @@ def commit_in(words, depth):
         return []
     cmd = os.path.basename(words[i])
     rest = words[i + 1:]
+    if cmd in FOLDER_CHANGES:
+        moved.append(cmd)
+    if cmd == "export":
+        for w in rest:
+            note_redirect(w)
     if cmd in SHELLS:
         j = 0
         while j < len(rest):
@@ -243,6 +276,8 @@ def commit_in(words, depth):
         if not w.startswith("-"):
             break
         name = w.split("=", 1)[0]
+        if name in ("--git-dir", "--work-tree"):
+            redirected.append(w)
         if name in GIT_VALUE_OPTIONS and "=" not in w:
             if w == "-C" and j + 1 < len(rest):
                 paths.append(rest[j + 1])
@@ -351,33 +386,20 @@ def target_of(paths):
     return path
 
 
-def legacy_targets(texts):
-    """The word match of story 1.2, kept for what cannot be parsed: the
-    `-C` path after any `git` word, else the cwd."""
-    for s in texts:
-        try:
-            tokens = shlex.split(s)
-        except ValueError:
-            tokens = s.split()
-        for i, tok in enumerate(tokens):
-            if os.path.basename(tok) != "git":
-                continue
-            j = i + 1
-            while j < len(tokens) and tokens[j].startswith("-"):
-                if tokens[j] == "-C" and j + 1 < len(tokens):
-                    return [([tokens[j + 1]], False)]
-                j += 1
-    return [([], False)]
-
-
 tool_input = payload.get("tool_input")
 command = tool_input.get("command") if isinstance(tool_input, dict) else None
+
+UNPLACED = ("the hook cannot tell which checkout this commit is for, so nothing is built. Commit from a "
+            "linked worktree, with the commit command alone: git -C <absolute worktree path> commit ... . "
+            "Commit refused.")
 
 if isinstance(command, str):
     try:
         commits = commit_targets(command)
     except (Unparsed, RecursionError):
-        commits = legacy_targets([command]) if words_match(command) else []
+        if words_match(command):
+            block(UNPLACED)
+        commits = []
 else:
     strings = []
 
@@ -394,10 +416,17 @@ else:
     collect(tool_input)
     if not strings:
         block("the hook payload has no tool_input text, so this command cannot be checked for a git commit.")
-    commits = legacy_targets(strings) if any(words_match(s) for s in strings) else []
+    if any(words_match(s) for s in strings):
+        block(UNPLACED)
+    commits = []
 
 if not commits:
     sys.exit(0)
+
+for paths, _ in commits:
+    absolute = any(os.path.isabs(p) for p in paths)
+    if redirected or (moved and not absolute) or any("$" in p or "`" in p for p in paths):
+        block(UNPLACED)
 
 # One gate per tree; most commands commit once.
 targets, all_no_verify = [], {}
@@ -472,50 +501,51 @@ def load_gate_lock():
     return module
 
 
-for target in targets:
-    if not os.path.isdir(target):
-        block("cannot enter " + target + " to run 'just check'.")
-
-    # Shared build cache (owner rule, 2026-11-23; made structural
-    # 2026-12-01): a linked git worktree must never build a copy of the
-    # workspace against the shared CARGO_TARGET_DIR (on 2026-12-01 a
-    # `git -C <worktree> commit` did, and left stale xtask artifacts).
-    # Manager's call: still run the gate there, overriding any inherited
-    # value; since DR-326 (owner, 2026-12-12) with the one worktree dir that
-    # .claude/worktree-target-dir names, shared by every builder worktree
-    # (one builder at a time). The main checkout keeps the inherited
-    # environment. If git cannot answer, behave as before.
-    env = dict(os.environ)
-    lock = contextlib.nullcontext()  # the main checkout takes no lock
+def is_linked(target):
+    """True only when git says `target` is in a linked worktree."""
     try:
         git_dir = git_path(target, "--git-dir")
         common_dir = git_path(target, "--git-common-dir")
-        linked = bool(git_dir and common_dir and git_dir != common_dir)
     except OSError:
-        linked = False
-    if linked:
-        # Documents-only worktree commit with --no-verify on every commit
-        # aimed here (AGENTS.md, 2026-11-24): the git pre-commit hook skips
-        # `just check` for it, so this hook does too. The status is read now
-        # (this runs before the command, so a `git add` in the same command
-        # has not happened yet).
-        if all_no_verify.get(target) and documents_only(target):
-            continue
-        wtd, why = worktree_target_dir()
-        if why:
-            block("this commit's gate would build the worktree " + target + " but " + why +
-                  " (DR-326: one worktree build dir, never the shared one). Commit refused.")
-        env["CARGO_TARGET_DIR"] = wtd
-        # Any error must block: an uncaught one would exit 1, which lets the
-        # command run.
-        try:
-            lock = load_gate_lock().held(wtd)
-            lock.__enter__()
-        except Exception as e:
-            reason = str(e)
-            if not reason.startswith(("another gate", "cannot lock")):
-                reason = "cannot lock the worktree target dir: " + reason
-            block(reason + ". Commit refused.")
+        return False
+    return bool(git_dir and common_dir and git_dir != common_dir)
+
+
+# Every target is checked before the first build.
+for target in targets:
+    if not os.path.isdir(target):
+        block("cannot enter " + target + " to run 'just check'.")
+    # Owner, 2026-12-13: an agent never runs the gate in the main checkout.
+    if not is_linked(target):
+        block("this commit is in " + target + ", which is not a linked worktree; an agent never commits "
+              "with the gate in the main checkout. Commit from a worktree: git -C <absolute worktree path> "
+              "commit ... . Commit refused.")
+
+for target in targets:
+    # Documents-only worktree commit with --no-verify on every commit aimed
+    # here (AGENTS.md, 2026-11-24): the git pre-commit hook skips `just check`
+    # for it, so this hook does too. The status is read now (this runs before
+    # the command, so a `git add` in the same command has not happened yet).
+    if all_no_verify.get(target) and documents_only(target):
+        continue
+    # Shared build cache (owner rule, 2026-11-23; structural 2026-12-01): a
+    # linked worktree never builds against the shared CARGO_TARGET_DIR; since
+    # DR-326 (owner, 2026-12-12) every builder worktree builds into the one dir
+    # .claude/worktree-target-dir names (one builder at a time).
+    wtd, why = worktree_target_dir()
+    if why:
+        block("this commit's gate would build the worktree " + target + " but " + why +
+              " (DR-326: one worktree build dir, never the shared one). Commit refused.")
+    env = dict(os.environ)
+    env["CARGO_TARGET_DIR"] = wtd
+    try:
+        lock = load_gate_lock().held(wtd)
+        lock.__enter__()
+    except Exception as e:
+        reason = str(e)
+        if type(e).__name__ != "Refused":
+            reason = "cannot lock the target dir: " + reason
+        block(reason + ". Commit refused.")
 
     try:
         r = subprocess.run(
@@ -524,10 +554,12 @@ for target in targets:
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            universal_newlines=True,
+            encoding="utf-8",
         )
     except OSError:
         block("'just' is not installed, so 'just check' cannot prove this commit green.")
+    except UnicodeDecodeError:
+        block("'just check' wrote output that is not UTF-8, so it cannot be read. Commit refused.")
     finally:
         lock.__exit__(None, None, None)
     if r.returncode != 0:

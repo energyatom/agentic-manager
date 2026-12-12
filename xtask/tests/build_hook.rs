@@ -1,5 +1,8 @@
 //! The build hook refuses a commit while `just check` is red (story 1.2,
-//! written first). A stub `just` on PATH plays the red or green check.
+//! written first). A stub `just` on PATH plays the red or green check. The
+//! hooks run from scratch copies whose `gate_lock.py` reads a stubbed free
+//! disk space, against scratch repos: no test depends on this disk or on
+//! which checkout runs it.
 #![forbid(unsafe_code)]
 
 mod common;
@@ -40,40 +43,139 @@ fn calls(bin: &Path) -> String {
     std::fs::read_to_string(bin.join("calls")).unwrap_or_default()
 }
 
+const HELPER: &str = ".claude/hooks/gate_lock.py";
+const PLENTY: &str = "10**15";
+
+fn chmod_x(path: &Path) {
+    let status = Command::new("chmod").arg("+x").arg(path).status().unwrap();
+    assert!(status.success());
+}
+
+/// A copy of both hooks under `root`, with `root/.claude/worktree-target-dir`
+/// holding `config` (None: no file). Its lock helper reads `free` (a Python
+/// expression) as the free disk space.
+fn hook_tree(root: &Path, config: Option<&str>, free: &str) {
+    for file in [
+        CLAUDE_HOOK,
+        ".claude/hooks/check_before_commit.py",
+        GIT_HOOK,
+        HELPER,
+    ] {
+        let mut text = std::fs::read_to_string(repo_root().join(file)).unwrap();
+        if file == HELPER {
+            let marker = "if __name__ == \"__main__\":";
+            assert!(text.contains(marker), "the helper's entry point");
+            text = text.replace(
+                marker,
+                &format!("def free_bytes(path):\n    return {free}\n\n\n{marker}"),
+            );
+        }
+        write(root, file, &text);
+    }
+    chmod_x(&root.join(CLAUDE_HOOK));
+    chmod_x(&root.join(GIT_HOOK));
+    if let Some(config) = config {
+        write(root, ".claude/worktree-target-dir", config);
+    }
+}
+
+/// A scratch repo with a linked worktree, a hook tree and a HOME.
+struct Scratch {
+    _tmp: tempfile::TempDir,
+    root: std::path::PathBuf,
+    tree: std::path::PathBuf,
+    main: std::path::PathBuf,
+    linked: std::path::PathBuf,
+    home: std::path::PathBuf,
+    /// The main checkout's dir, as the inherited CARGO_TARGET_DIR.
+    shared: String,
+}
+
+fn scratch() -> Scratch {
+    scratch_with(PLENTY)
+}
+
+fn scratch_with(free: &str) -> Scratch {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (main, linked) = scratch_repo_with_linked_worktree(&root);
+    let tree = root.join("hooks");
+    let config = std::fs::read_to_string(repo_root().join(".claude/worktree-target-dir")).unwrap();
+    hook_tree(&tree, Some(&config), free);
+    let home = root.join("home");
+    let shared = root.join("shared/cache").display().to_string();
+    Scratch {
+        _tmp: tmp,
+        root,
+        tree,
+        main,
+        linked,
+        home,
+        shared,
+    }
+}
+
+impl Scratch {
+    /// The command for the hook at `hook`, run in `tree`, as a person would
+    /// run it (no CLAUDECODE).
+    fn command(&self, hook: &Path, tree: &Path, bin: &Path) -> Command {
+        let mut command = Command::new(hook);
+        command
+            .env("PATH", path_with(bin))
+            .env("CLAUDE_PROJECT_DIR", &self.main)
+            .env("CARGO_TARGET_DIR", &self.shared)
+            .env("HOME", &self.home)
+            .env_remove("CLAUDECODE")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .current_dir(tree);
+        command
+    }
+
+    fn claude_hook_raw(&self, bin: &Path, payload: &str) -> Output {
+        let mut child = self
+            .command(&self.tree.join(CLAUDE_HOOK), &self.linked, bin)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the Claude hook script exists and is executable");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    fn claude_hook(&self, bin: &Path, cwd: &Path, command: &str) -> Output {
+        let payload = serde_json::json!({
+            "session_id": "s",
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "cwd": cwd,
+            "tool_input": { "command": command, "description": "x" },
+        });
+        self.claude_hook_raw(bin, &payload.to_string())
+    }
+
+    fn git_hook(&self, tree: &Path, bin: &Path) -> Output {
+        self.command(&self.tree.join(GIT_HOOK), tree, bin)
+            .output()
+            .expect("the git pre-commit hook exists and is executable")
+    }
+}
+
+/// `command` in a linked worktree, through the Claude hook.
 fn run_claude_hook(bin: &Path, command: &str) -> Output {
-    let payload = serde_json::json!({
-        "session_id": "s",
-        "hook_event_name": "PreToolUse",
-        "tool_name": "Bash",
-        "tool_input": { "command": command, "description": "x" },
-    });
-    run_claude_hook_raw(bin, &payload.to_string())
+    let s = scratch();
+    s.claude_hook(bin, &s.linked, command)
 }
 
 fn run_claude_hook_raw(bin: &Path, payload: &str) -> Output {
-    // A scratch HOME: the hooks lock the worktree dir under HOME, and these
-    // tests run inside a gate that already holds the real one.
-    let home = tempfile::tempdir().unwrap();
-    let mut child = Command::new(repo_root().join(CLAUDE_HOOK))
-        .env("PATH", path_with(bin))
-        .env("CLAUDE_PROJECT_DIR", repo_root())
-        // A gate run inside a linked worktree exports the worktree dir; the
-        // hook refuses a worktree dir equal to the inherited one.
-        .env("CARGO_TARGET_DIR", "/shared/cache")
-        .env("HOME", home.path())
-        .current_dir(repo_root())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the Claude hook script exists and is executable");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(payload.as_bytes())
-        .unwrap();
-    child.wait_with_output().unwrap()
+    scratch().claude_hook_raw(bin, payload)
 }
 
 #[test]
@@ -153,20 +255,57 @@ fn claude_hook_blocks_a_payload_without_tool_input_text() {
 #[test]
 fn claude_hook_runs_the_check_in_the_payload_cwd() {
     let bin = stub_just(0);
-    let tree = tempfile::tempdir().unwrap();
-    let payload = serde_json::json!({
-        "cwd": tree.path(),
-        "tool_name": "Bash",
-        "tool_input": { "command": "git commit -m x" },
-    });
-    let out = run_claude_hook_raw(bin.path(), &payload.to_string());
+    let s = scratch();
+    let out = s.claude_hook(bin.path(), &s.linked, "git commit -m x");
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let ran_in = std::fs::read_to_string(bin.path().join("cwd")).unwrap();
     assert_eq!(
         Path::new(ran_in.trim()),
-        tree.path().canonicalize().unwrap(),
+        s.linked,
         "just check ran in the payload's cwd"
     );
+}
+
+#[test]
+fn claude_hook_refuses_a_commit_in_the_main_checkout() {
+    let bin = stub_just(0);
+    let s = scratch();
+    let quoted = s.main.display().to_string();
+    for (cwd, command) in [
+        (&s.main, "git commit -m x".to_string()),
+        (&s.main, "git commit --no-verify -m x".to_string()),
+        (&s.linked, format!("git -C \"{quoted}\" commit -m x")),
+        (&s.linked, format!("cd \"{quoted}\" && git commit -m x")),
+    ] {
+        let out = s.claude_hook(bin.path(), cwd, &command);
+        assert_eq!(out.status.code(), Some(2), "{command}: {}", stderr(&out));
+        assert!(stderr(&out).contains("worktree"), "{}", stderr(&out));
+    }
+    assert!(calls(bin.path()).is_empty(), "nothing was built");
+}
+
+#[test]
+fn both_hooks_refuse_to_build_on_a_low_disk() {
+    let bin = stub_just(0);
+    let s = scratch_with("32 * 10**9");
+    let claude = s.claude_hook(bin.path(), &s.linked, "git commit -m x");
+    assert_eq!(claude.status.code(), Some(2), "{}", stderr(&claude));
+    let linked = s.git_hook(&s.linked, bin.path());
+    let main = s.git_hook(&s.main, bin.path());
+    for out in [claude, linked, main] {
+        assert!(!out.status.success());
+        assert!(stderr(&out).contains("32.0 GB free"), "{}", stderr(&out));
+        assert!(stderr(&out).contains("50 GB"), "{}", stderr(&out));
+    }
+    assert!(calls(bin.path()).is_empty(), "nothing was built");
+}
+
+#[test]
+fn the_git_hooks_default_target_dir_is_the_justfiles() {
+    let justfile = std::fs::read_to_string(repo_root().join("justfile")).unwrap();
+    assert!(justfile.contains("env_var(\"HOME\") + \"/Library/Caches/agentic-manager/target\""));
+    let hook = std::fs::read_to_string(repo_root().join(GIT_HOOK)).unwrap();
+    assert!(hook.contains("lock_dir=\"$HOME/Library/Caches/agentic-manager/target\""));
 }
 
 fn git_in(dir: &Path, args: &[&str]) {
@@ -200,52 +339,21 @@ fn the_repo_names_one_worktree_dir_for_both_hooks() {
     assert_eq!(text.trim(), "~/cargo-target/agentic-worktrees");
 }
 
-/// Runs the hook for `git commit` in `tree` with an inherited
-/// CARGO_TARGET_DIR of `/shared/cache` and HOME `home`; returns what the
-/// stub `just` saw.
-fn target_dir_seen_in(tree: &Path, home: &Path) -> String {
-    let bin = stub_just(0);
-    let payload = serde_json::json!({
-        "cwd": tree,
-        "tool_name": "Bash",
-        "tool_input": { "command": "git commit -m x" },
-    });
-    let mut child = Command::new(repo_root().join(CLAUDE_HOOK))
-        .env("PATH", path_with(bin.path()))
-        .env("CARGO_TARGET_DIR", "/shared/cache")
-        .env("HOME", home)
-        .current_dir(tree)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(payload.to_string().as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    std::fs::read_to_string(bin.path().join("target_dir")).unwrap()
-}
-
 #[test]
 fn claude_hook_uses_the_one_worktree_dir_in_a_linked_worktree() {
-    let scratch = tempfile::tempdir().unwrap();
-    let (main, linked) = scratch_repo_with_linked_worktree(scratch.path());
-    let home = scratch.path().join("home");
+    let s = scratch();
+    let bin = stub_just(0);
+    let out = s.claude_hook(bin.path(), &s.linked, "git commit -m x");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(
-        target_dir_seen_in(&linked, &home),
-        worktree_dir(&home),
+        target_dir_seen(bin.path()),
+        worktree_dir(&s.home),
         "a linked worktree builds into the one worktree dir, never the shared cache"
     );
-    assert_eq!(
-        target_dir_seen_in(&main, &home),
-        "/shared/cache",
-        "the main checkout keeps the inherited CARGO_TARGET_DIR"
-    );
+}
+
+fn target_dir_seen(bin: &Path) -> String {
+    std::fs::read_to_string(bin.join("target_dir")).unwrap()
 }
 
 /// A scratch repo (`main`) with a linked worktree (`linked`), both canonical.
@@ -269,63 +377,39 @@ fn scratch_repo_with_linked_worktree(scratch: &Path) -> (std::path::PathBuf, std
     (main.canonicalize().unwrap(), linked.canonicalize().unwrap())
 }
 
-/// Runs the git pre-commit hook at `hook` in `tree` with an inherited
-/// CARGO_TARGET_DIR of `/shared/cache` and HOME `home`.
-fn run_git_hook_at(hook: &Path, tree: &Path, home: &Path, bin: &Path) -> Output {
-    Command::new(hook)
-        .env("PATH", path_with(bin))
-        .env("CARGO_TARGET_DIR", "/shared/cache")
-        .env("HOME", home)
-        .current_dir(tree)
-        .output()
-        .unwrap()
-}
-
-fn git_hook_target_dir_seen_in(tree: &Path, home: &Path) -> String {
+#[test]
+fn git_pre_commit_uses_the_one_worktree_dir_in_a_linked_worktree() {
+    let s = scratch();
     let bin = stub_just(0);
-    let out = run_git_hook_at(&repo_root().join(GIT_HOOK), tree, home, bin.path());
+    let out = s.git_hook(&s.linked, bin.path());
     assert!(out.status.success(), "{}", stderr(&out));
-    std::fs::read_to_string(bin.path().join("target_dir")).unwrap()
+    assert_eq!(target_dir_seen(bin.path()), worktree_dir(&s.home));
+    // A person's commit in the main checkout keeps the inherited dir.
+    let out = s.git_hook(&s.main, bin.path());
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(target_dir_seen(bin.path()), s.shared);
 }
 
 #[test]
-fn git_pre_commit_uses_the_one_worktree_dir_in_a_linked_worktree() {
-    let scratch = tempfile::tempdir().unwrap();
-    let (main, linked) = scratch_repo_with_linked_worktree(scratch.path());
-    let home = scratch.path().join("home");
-    assert_eq!(
-        git_hook_target_dir_seen_in(&linked, &home),
-        worktree_dir(&home)
-    );
-    assert_eq!(git_hook_target_dir_seen_in(&main, &home), "/shared/cache");
-}
-
-/// A copy of the git pre-commit hook in `root/.githooks/`, with its lock
-/// helper, whose `root/.claude/worktree-target-dir` holds `config` (None: no
-/// file).
-fn git_hook_copy(root: &Path, config: Option<&str>) -> std::path::PathBuf {
-    let text = std::fs::read_to_string(repo_root().join(GIT_HOOK)).unwrap();
-    write(root, ".githooks/pre-commit", &text);
-    let hook = root.join(".githooks/pre-commit");
-    let status = Command::new("chmod").arg("+x").arg(&hook).status().unwrap();
-    assert!(status.success());
-    let helper = ".claude/hooks/gate_lock.py";
-    let text = std::fs::read_to_string(repo_root().join(helper)).unwrap();
-    write(root, helper, &text);
-    if let Some(config) = config {
-        write(root, ".claude/worktree-target-dir", config);
-    }
-    hook
+fn git_pre_commit_refuses_an_agent_in_the_main_checkout() {
+    let s = scratch();
+    let bin = stub_just(0);
+    let out = s
+        .command(&s.tree.join(GIT_HOOK), &s.main, bin.path())
+        .env("CLAUDECODE", "1")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "refused");
+    assert!(stderr(&out).contains("worktree"), "{}", stderr(&out));
+    assert!(calls(bin.path()).is_empty(), "nothing was built");
 }
 
 #[test]
 fn git_pre_commit_refuses_a_missing_empty_or_shared_worktree_dir() {
-    let scratch = tempfile::tempdir().unwrap();
-    let (main, linked) = scratch_repo_with_linked_worktree(scratch.path());
-    let home = scratch.path().join("home");
-    let shared = home.join("cargo-target/agentic-manager");
+    let s = scratch();
+    let shared = s.home.join("cargo-target/agentic-manager");
     std::fs::create_dir_all(&shared).unwrap();
-    let link = scratch.path().join("link-to-shared");
+    let link = s.root.join("link-to-shared");
     std::os::unix::fs::symlink(&shared, &link).unwrap();
     let shared_abs = shared.display().to_string();
     let link_abs = link.display().to_string();
@@ -346,38 +430,37 @@ fn git_pre_commit_refuses_a_missing_empty_or_shared_worktree_dir() {
         ),
     ];
     for (name, config, why) in cases {
-        let root = scratch.path().join(format!("hook-{name}"));
-        let hook = git_hook_copy(&root, config);
+        let root = s.root.join(format!("hook-{name}"));
+        hook_tree(&root, config, PLENTY);
+        let hook = root.join(GIT_HOOK);
         let bin = stub_just(0);
-        let out = run_git_hook_at(&hook, &linked, &home, bin.path());
+        let out = s.command(&hook, &s.linked, bin.path()).output().unwrap();
         assert!(!out.status.success(), "{name}: refused");
         assert!(stderr(&out).contains(why), "{name}: {}", stderr(&out));
         assert!(calls(bin.path()).is_empty(), "{name}: the gate did not run");
-        // The main checkout keeps the inherited environment, config or not.
+        // A person in the main checkout keeps the inherited environment,
+        // config or not.
         let bin = stub_just(0);
-        let out = run_git_hook_at(&hook, &main, &home, bin.path());
+        let out = s.command(&hook, &s.main, bin.path()).output().unwrap();
         assert!(out.status.success(), "{name} in main: {}", stderr(&out));
-        let seen = std::fs::read_to_string(bin.path().join("target_dir")).unwrap();
-        assert_eq!(seen, "/shared/cache", "{name} in main");
+        assert_eq!(target_dir_seen(bin.path()), s.shared, "{name} in main");
     }
 }
 
 #[test]
 fn git_pre_commit_uses_a_good_config_copy() {
-    let scratch = tempfile::tempdir().unwrap();
-    let (_main, linked) = scratch_repo_with_linked_worktree(scratch.path());
-    let home = scratch.path().join("home");
+    let s = scratch();
     // The lock file is made beside the dir, so it must be a writable place.
-    let other = scratch.path().join("else/wt-target").display().to_string();
-    let hook = git_hook_copy(
-        &scratch.path().join("hook-good"),
-        Some(&format!("  {other}  \n")),
-    );
+    let other = s.root.join("else/wt-target").display().to_string();
+    let root = s.root.join("hook-good");
+    hook_tree(&root, Some(&format!("  {other}  \n")), PLENTY);
     let bin = stub_just(0);
-    let out = run_git_hook_at(&hook, &linked, &home, bin.path());
+    let out = s
+        .command(&root.join(GIT_HOOK), &s.linked, bin.path())
+        .output()
+        .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
-    let seen = std::fs::read_to_string(bin.path().join("target_dir")).unwrap();
-    assert_eq!(seen, other);
+    assert_eq!(target_dir_seen(bin.path()), other);
 }
 
 #[test]
@@ -412,21 +495,11 @@ fn claude_settings_register_the_hook_for_bash_and_the_terminal() {
     );
 }
 
-fn run_git_hook(bin: &Path) -> Output {
-    let home = tempfile::tempdir().unwrap();
-    Command::new(repo_root().join(GIT_HOOK))
-        .env("PATH", path_with(bin))
-        .env("CARGO_TARGET_DIR", "/shared/cache")
-        .env("HOME", home.path())
-        .current_dir(repo_root())
-        .output()
-        .expect("the git pre-commit hook exists and is executable")
-}
-
 #[test]
 fn git_pre_commit_refuses_when_check_is_red() {
     let bin = stub_just(1);
-    let out = run_git_hook(bin.path());
+    let s = scratch();
+    let out = s.git_hook(&s.linked, bin.path());
     assert!(!out.status.success(), "red check refuses the commit");
     assert!(calls(bin.path()).contains("check"), "ran just check");
 }
@@ -434,6 +507,7 @@ fn git_pre_commit_refuses_when_check_is_red() {
 #[test]
 fn git_pre_commit_allows_when_check_is_green() {
     let bin = stub_just(0);
-    let out = run_git_hook(bin.path());
+    let s = scratch();
+    let out = s.git_hook(&s.linked, bin.path());
     assert!(out.status.success(), "{}", stderr(&out));
 }
