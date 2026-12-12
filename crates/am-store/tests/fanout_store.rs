@@ -918,7 +918,7 @@ fn schema_is_version_20() {
     // Story 2.7 adds 0025 (capability probes).
     // Story 2.9 adds 0026 (file probes).
     // Story 4.22 adds 0027 (what a review is shown).
-    assert_eq!(SCHEMA_VERSION, 29);
+    assert_eq!(SCHEMA_VERSION, 30);
     assert_eq!(
         QuestionChoice::ContinueWithFinished.as_str(),
         "continue_with_finished"
@@ -1528,9 +1528,9 @@ fn end_join_fails_the_fan_in_and_the_run_with_one_failure_item_naming_the_missin
     assert_eq!(items[0].step_run_id, fan.gather.id, "raised on the fan-in");
     for seat in SEATS {
         assert!(
-            items[0].body.contains(&format!("branch:{seat}")),
+            items[0].body.words().contains(&format!("branch:{seat}")),
             "{}",
-            items[0].body
+            items[0].body.words()
         );
     }
     let ended = r.entries("join.ended");

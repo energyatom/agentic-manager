@@ -459,7 +459,7 @@ impl Env {
             .unwrap()
             .into_iter()
             .filter(|i| i.kind == am_domain::InboxKind::Failure)
-            .map(|i| i.body)
+            .map(|i| i.body.words().to_string())
             .collect()
     }
 }

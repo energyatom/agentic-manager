@@ -310,25 +310,35 @@ async fn an_overflow_sends_nothing_and_pauses_with_one_question() {
         "{}",
         q.title
     );
-    assert!(q.body.contains("8,192"), "{}", q.body);
-    assert!(q.body.contains("256"), "the output tokens: {}", q.body);
-    assert!(q.body.contains("its loaded window"), "{}", q.body);
+    assert!(q.body.words().contains("8,192"), "{}", q.body.words());
     assert!(
-        q.body.contains("Nothing was sent and nothing was cut"),
+        q.body.words().contains("256"),
+        "the output tokens: {}",
+        q.body.words()
+    );
+    assert!(
+        q.body.words().contains("its loaded window"),
         "{}",
-        q.body
+        q.body.words()
     );
     assert!(
-        q.body.contains("Ollama › model-1"),
+        q.body
+            .words()
+            .contains("Nothing was sent and nothing was cut"),
+        "{}",
+        q.body.words()
+    );
+    assert!(
+        q.body.words().contains("Ollama › model-1"),
         "names the fallback: {}",
-        q.body
+        q.body.words()
     );
     assert!(
-        q.body.contains("on this Mac"),
+        q.body.words().contains("on this Mac"),
         "a local fallback: {}",
-        q.body
+        q.body.words()
     );
-    assert!(!q.title.contains(INPUT_CANARY) && !q.body.contains(INPUT_CANARY));
+    assert!(!q.title.contains(INPUT_CANARY) && !q.body.words().contains(INPUT_CANARY));
     let reader = Reader::open(&p.db).unwrap();
     let o = reader
         .overflow_of(&j.steps[0].id)
@@ -338,9 +348,9 @@ async fn an_overflow_sends_nothing_and_pauses_with_one_question() {
     assert_eq!(o.output_tokens, 256);
     assert!(o.prompt_tokens + 256 > 8192);
     assert!(
-        q.body.contains(&format_thousands(o.prompt_tokens)),
+        q.body.words().contains(&format_thousands(o.prompt_tokens)),
         "{}",
-        q.body
+        q.body.words()
     );
     // Nothing cut: the journaled input part is the input, byte for byte.
     let parts = reader.prompt_parts(&j.steps[0].id).unwrap();
@@ -391,8 +401,8 @@ async fn a_default_window_overflow_says_the_real_window_is_not_known() {
     assert_eq!(outcome.status, "waiting_human");
     let j = journal(&p.db, &outcome.run_id);
     let q = question(&j);
-    assert!(q.body.contains("4,096"), "{}", q.body);
-    assert!(q.body.contains("not known"), "{}", q.body);
+    assert!(q.body.words().contains("4,096"), "{}", q.body.words());
+    assert!(q.body.words().contains("not known"), "{}", q.body.words());
     assert_eq!(q.choices, vec![QuestionChoice::SplitInput], "no fallback");
 }
 
@@ -423,11 +433,11 @@ async fn a_prompt_between_4096_and_the_maximum_is_never_sent_unchecked() {
     let j = journal(&p.db, &outcome.run_id);
     assert!(j.calls.is_empty() && j.ledger.is_empty());
     let q = question(&j);
-    assert!(q.body.contains("4,096"), "{}", q.body);
+    assert!(q.body.words().contains("4,096"), "{}", q.body.words());
     assert!(
-        q.body.contains("could not be loaded"),
+        q.body.words().contains("could not be loaded"),
         "D15's words: {}",
-        q.body
+        q.body.words()
     );
 }
 
@@ -488,7 +498,11 @@ async fn no_fallback_offers_only_split_input() {
     let j = journal(&p.db, &outcome.run_id);
     let q = question(&j);
     assert_eq!(q.choices, vec![QuestionChoice::SplitInput]);
-    assert!(!q.body.contains("Use fallback"), "{}", q.body);
+    assert!(
+        !q.body.words().contains("Use fallback"),
+        "{}",
+        q.body.words()
+    );
 }
 
 /// Row 11 (3.8's Q5): a request with a file part never goes to a fallback,
@@ -551,8 +565,16 @@ async fn a_paid_fallback_is_named_paid() {
     let outcome = run(&p, &plan).await;
     let j = journal(&p.db, &outcome.run_id);
     let q = question(&j);
-    assert!(q.body.contains("Cloud › big-1"), "{}", q.body);
-    assert!(q.body.contains("a paid Account"), "{}", q.body);
+    assert!(
+        q.body.words().contains("Cloud › big-1"),
+        "{}",
+        q.body.words()
+    );
+    assert!(
+        q.body.words().contains("a paid Account"),
+        "{}",
+        q.body.words()
+    );
 }
 
 /// Row 24 at the engine: a tainted attempt's Question is tainted and says
@@ -574,9 +596,11 @@ async fn a_tainted_attempts_question_is_marked() {
     let q = question(&j);
     assert_eq!(q.taint, Taint::Tainted);
     assert!(
-        q.body.contains("This step has read untrusted content."),
-        "{}",
         q.body
+            .words()
+            .contains("This step has read untrusted content."),
+        "{}",
+        q.body.words()
     );
 }
 
@@ -643,9 +667,9 @@ async fn a_refused_window_on_the_last_link_fails_the_step() {
     let j = journal(&p.db, &outcome.run_id);
     assert!(j.calls.is_empty() && j.ledger.is_empty());
     assert!(
-        j.failure().body.contains("not answering"),
+        j.failure().body.words().contains("not answering"),
         "{}",
-        j.failure().body
+        j.failure().body.words()
     );
     assert!(j.items.iter().all(|i| i.kind != InboxKind::Question));
 }
@@ -764,7 +788,11 @@ async fn an_overflowing_capped_read_keeps_its_warning() {
         .unwrap();
     assert_eq!(o.warning, Some(default_warning()));
     let q = question(&j);
-    assert!(q.body.contains(&default_warning()), "{}", q.body);
+    assert!(
+        q.body.words().contains(&default_warning()),
+        "{}",
+        q.body.words()
+    );
 }
 
 /// Review round 1, C1: link 0 is left with a call row (an error), link 1

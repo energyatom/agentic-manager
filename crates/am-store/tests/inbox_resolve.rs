@@ -1711,8 +1711,8 @@ fn insert_or_replace_never_rewrites_an_open_item() {
         assert!(replaced.is_err(), "a trigger aborts {what}");
         let now = r.item_row(&r.item);
         assert_eq!(
-            (now.taint, now.title.as_str(), now.body.as_str()),
-            (row.taint, row.title.as_str(), row.body.as_str()),
+            (now.taint, now.title.as_str(), now.body.words()),
+            (row.taint, row.title.as_str(), row.body.words()),
             "{what}"
         );
         assert_eq!(now, row, "{what}");

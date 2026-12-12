@@ -279,7 +279,7 @@ async fn a_breaker_tripped_by_one_run_is_open_for_another() {
     let j2 = journal(&p.db, &r2.run_id);
     assert!(j2.calls.is_empty());
     assert!(j2.ledger.is_empty());
-    let body = &j2.failure().body;
+    let body = &j2.failure().body.words();
     assert!(body.contains("too many recent failures"), "{body}");
     assert_settled_once(&p.db, &r1.run_id);
 }
@@ -445,7 +445,11 @@ async fn a_stale_answer_does_not_close_an_open_breaker() {
     assert_eq!(ra.status, "succeeded", "{ra:?}");
     assert_eq!(d.calls(), 0, "the breaker is still open at 11 s");
     assert_eq!(rd.status, "failed", "{rd:?}");
-    let body = journal(&p.db, &rd.run_id).failure().body.clone();
+    let body = journal(&p.db, &rd.run_id)
+        .failure()
+        .body
+        .words()
+        .to_string();
     assert!(body.contains("too many recent failures"), "{body}");
 }
 
@@ -480,7 +484,11 @@ async fn a_retry_the_breaker_stopped_is_not_claimed() {
     let j = journal(&p.db, &r2.run_id);
     let on_a = j.calls_on("acct-a");
     assert_eq!(on_a.len(), 2);
-    let words = on_a[1].left_words.clone().unwrap_or_default();
+    let words = on_a[1]
+        .left_words
+        .as_ref()
+        .map(|w| am_store::person_words(w).to_string())
+        .unwrap_or_default();
     assert!(
         !words.contains("retried in"),
         "no retry was sent, so none is claimed: {words}"

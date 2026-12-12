@@ -147,7 +147,7 @@ async fn declared_rows_past_the_window_wait_with_the_overflow_question() {
     for n in 0..3 {
         let canary = format!("canary-window-row-{n}-7d3e");
         assert!(!questions[0].title.contains(&canary));
-        assert!(!questions[0].body.contains(&canary));
+        assert!(!questions[0].body.words().contains(&canary));
     }
     let attempt = j.attempt("read", 1);
     assert_eq!(

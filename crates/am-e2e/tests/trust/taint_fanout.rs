@@ -216,7 +216,7 @@ async fn the_missing_branch_list_carries_no_branch_or_model_text() {
     );
     for item in &j.items {
         assert!(
-            !item.body.contains("CANARY-3-14") && !item.title.contains("CANARY-3-14"),
+            !item.body.words().contains("CANARY-3-14") && !item.title.contains("CANARY-3-14"),
             "{item:#?}"
         );
     }

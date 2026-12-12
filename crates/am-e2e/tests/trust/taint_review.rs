@@ -419,6 +419,130 @@ async fn a_document_or_rows_payload_always_makes_the_reviewer_tainted() {
     assert!(matches!(found[0], Part::Untrusted(_)));
 }
 
+/// A row part a reviewer is shown: its label, its id and version, its text.
+type ShownRow = (String, Option<(uuid::Uuid, i64)>, String);
+
+/// Story 4.28 matrix M3 (DR-294; AD-10, AD-42, AD-43): a reviewed hand-off
+/// whose payload is rows (two rows) is shown to the AI reviewer as the
+/// delivery's edge part (its label; its text lists the row labels and holds
+/// no row text) followed by one fenced `Untrusted` part per row, labelled
+/// `row:<table>/<id>@<version>`, each carrying its row's text and its
+/// `row_shown()` = (id, version) outside the fence. Nothing is trusted;
+/// each row's text is in exactly one part. The store accepts the prompt,
+/// so the review approves and the run goes on to success.
+#[tokio::test]
+async fn a_rows_payload_is_shown_to_an_ai_reviewer_one_fence_per_row_with_its_id() {
+    const ROW_ONE: &str = "canary-row-one-4-28";
+    const ROW_TWO: &str = "canary-row-two-4-28";
+    let p = project();
+    let collect = Live::new(
+        &p.db,
+        vec![
+            write(insert(json!({ "ref": "r-1", "title": ROW_ONE }))),
+            write(insert(json!({ "ref": "r-2", "title": ROW_TWO }))),
+            say("done"),
+        ],
+    );
+    let checker = texts(&[APPROVE]);
+    let outcome = drive(
+        &p.store,
+        &reviewed(
+            handing(
+                plan(vec![
+                    writing(step(SENDER, collect)),
+                    received(step(TAKER, texts(&[TAKEN]))),
+                ]),
+                vec![into_step(SENDER, TAKER, &[OTHER_TEAM], rows_payload())],
+            ),
+            SENDER,
+            checker.clone(),
+            2,
+        ),
+    )
+    .await;
+
+    assert_eq!(outcome.status, "succeeded", "{outcome:?}");
+    assert_eq!(checker.calls(), 1, "one review call");
+    let verdicts = verdicts(&p.db, &outcome.run_id);
+    assert_eq!(verdicts.len(), 1, "{verdicts:#?}");
+    assert_eq!(verdicts[0].verdict, "approve");
+    let d = delivery_from(&p.db, &outcome.run_id, SENDER);
+    assert_eq!(d.payload_kind, "rows");
+    let rows = rows_of(&p.db, TABLE);
+    assert_eq!(rows.len(), 2, "{rows:#?}");
+    let expected: Vec<(String, &str, uuid::Uuid, i64)> = rows
+        .iter()
+        .map(|row| {
+            let canary = if row.data.contains(ROW_ONE) {
+                ROW_ONE
+            } else {
+                ROW_TWO
+            };
+            (
+                format!("row:{}/{}@{}", row.table_id, row.row_id, row.version),
+                canary,
+                uuid::Uuid::parse_str(&row.row_id).unwrap(),
+                row.version,
+            )
+        })
+        .collect();
+
+    let request = &checker.requests()[0];
+    let parts = user_parts(request);
+    assert!(no_trusted(&parts), "nothing trusted: {parts:#?}");
+    // The delivery's edge part: its label, the row labels, no row text.
+    let edge_at = parts
+        .iter()
+        .position(|p| matches!(p, Part::Untrusted(u) if u.label() == d.label))
+        .unwrap_or_else(|| panic!("the edge part `{}`: {parts:#?}", d.label));
+    let edge = fenced(&parts, &d.label);
+    for (label, canary, _, _) in &expected {
+        assert!(edge.contains(label.as_str()), "lists {label}: {edge}");
+        assert!(
+            !edge.contains(canary),
+            "no row text in the edge part: {edge}"
+        );
+    }
+    // Then one fenced part per row, each with its id and version.
+    let after: Vec<ShownRow> = parts[edge_at + 1..]
+        .iter()
+        .filter_map(|p| match p {
+            Part::Untrusted(u) if u.label().starts_with("row:") => Some((
+                u.label().to_string(),
+                u.row_shown().map(|s| (s.row_id(), s.version())),
+                part_text(p),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(after.len(), 2, "one part per row: {parts:#?}");
+    for (label, canary, id, version) in &expected {
+        let found: Vec<_> = after.iter().filter(|(l, _, _)| l == label).collect();
+        assert_eq!(found.len(), 1, "`{label}` once: {after:#?}");
+        assert_eq!(
+            found[0].1,
+            Some((*id, *version)),
+            "{label}: its id and version"
+        );
+        assert!(
+            found[0].2.contains(canary),
+            "{label} holds its row: {after:#?}"
+        );
+        let carriers = carriers(request, canary);
+        assert_eq!(
+            carriers.len(),
+            1,
+            "{canary} in exactly one part: {carriers:#?}"
+        );
+        assert!(
+            matches!(&carriers[0], Part::Untrusted(u) if u.label() == label.as_str()),
+            "{canary} only in its own row's fence: {carriers:#?}"
+        );
+    }
+    let j = journal(&p.db);
+    assert_eq!(j.attempt(&review_key(SENDER), 1).taint, Taint::Tainted);
+}
+
 // ------------------------------------------------------------ T5
 
 /// T5 (AD-10 (a)): a reviewer seat with no tainted input of its own
@@ -508,7 +632,7 @@ async fn a_reject_note_from_a_tainted_reviewer_is_an_untrusted_failure_item() {
         vec![1]
     );
     assert!(
-        f.title.contains(CHECKER) || f.body.contains(CHECKER),
+        f.title.contains(CHECKER) || f.body.words().contains(CHECKER),
         "names the reviewer: {f:#?}"
     );
     let v = verdicts(&p.db, &outcome.run_id);

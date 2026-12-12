@@ -34,7 +34,7 @@ async fn a_resolve_answers_redacted_and_rewrites_nothing_stored() {
     let reader = rig.store.as_ref().unwrap().reader().unwrap();
     let item = reader.inbox_item(&planted.item).unwrap().unwrap();
     assert_eq!(item.title, title(), "the stored title is unchanged");
-    assert_eq!(item.body, body(), "the stored body is unchanged");
+    assert_eq!(item.body.words(), body(), "the stored body is unchanged");
     let draft = reader
         .steps(&planted.run)
         .unwrap()

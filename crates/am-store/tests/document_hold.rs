@@ -1346,7 +1346,7 @@ fn schema_is_version_23() {
     // Story 2.7 adds 0025 (capability probes).
     // Story 2.9 adds 0026 (file probes).
     // Story 4.22 adds 0027 (what a review is shown).
-    assert_eq!(SCHEMA_VERSION, 29);
+    assert_eq!(SCHEMA_VERSION, 30);
 }
 
 // ------------------------------------------------------------ review fixes
@@ -1587,7 +1587,7 @@ fn a_refusal_at_commit_that_fails_a_held_version_says_so() {
         .filter(|i| i.kind == InboxKind::Failure && i.step_run_id == second.producer)
         .collect();
     assert_eq!(failures.len(), 1, "{failures:#?}");
-    let body = &failures[0].body;
+    let body = &failures[0].body.words();
     let lower = body.to_lowercase();
     assert!(
         !body.contains("the step's own work is kept") && !lower.contains("own work is kept"),

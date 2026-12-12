@@ -282,7 +282,12 @@ async fn a_branch_naming_another_table_is_refused_and_audited() {
         .filter(|i| i.kind == InboxKind::Failure)
         .collect();
     assert_eq!(failures.len(), 1, "{:#?}", j.items);
-    assert!(failures[0].body.contains(&format!("branch:{}", FOUR[3])));
+    assert!(
+        failures[0]
+            .body
+            .words()
+            .contains(&format!("branch:{}", FOUR[3]))
+    );
 }
 
 /// F28 (DR-163, D12): concurrent writes of one step are told apart by seat
@@ -409,12 +414,15 @@ async fn a_fan_out_with_no_fan_in_ends_when_every_branch_finished_and_succeeds_o
         .collect();
     assert_eq!(failures.len(), 1, "{:#?}", j.items);
     assert!(
-        failures[0].body.contains(&format!("branch:{}", FOUR[2])),
+        failures[0]
+            .body
+            .words()
+            .contains(&format!("branch:{}", FOUR[2])),
         "{}",
-        failures[0].body
+        failures[0].body.words()
     );
     for seat in [FOUR[0], FOUR[1], FOUR[3]] {
-        assert!(!failures[0].body.contains(&format!("branch:{seat}")));
+        assert!(!failures[0].body.words().contains(&format!("branch:{seat}")));
     }
     assert_eq!(j.runs[0].status, "failed");
 }

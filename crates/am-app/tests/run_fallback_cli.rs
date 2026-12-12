@@ -350,9 +350,9 @@ async fn transient_forever_without_a_fallback_fails_with_a_failure_item() {
     assert_eq!(failures.len(), 1, "{items:#?}");
     assert_eq!(failures[0].status, "open");
     assert!(
-        failures[0].body.contains("Re-run step"),
+        failures[0].body.words().contains("Re-run step"),
         "{}",
-        failures[0].body
+        failures[0].body.words()
     );
     let shown = env.status(&root);
     let block = block_of(&shown.out, &run_id).join("\n");
@@ -365,7 +365,7 @@ async fn transient_forever_without_a_fallback_fails_with_a_failure_item() {
         &ran.err,
         &shown.out,
         &shown.err,
-        &failures[0].body,
+        &failures[0].body.words().to_string(),
         &env.audit(&root),
     ] {
         assert!(!text.contains(CANARY), "the body leaked: {text}");
@@ -415,7 +415,7 @@ async fn both_links_failing_name_what_was_tried_and_spent() {
     assert_eq!((lm.calls(), ol.calls()), (1, 3));
     let items = env.items(&root, &run_id);
     assert_eq!(items.len(), 1, "{items:#?}");
-    let body = &items[0].body;
+    let body = &items[0].body.words();
     assert_eq!(items[0].kind, InboxKind::Failure);
     for named in [OLLAMA, "spent"] {
         assert!(body.contains(named), "names {named}: {body}");
@@ -495,10 +495,22 @@ async fn a_local_ollama_500_says_may_not_fit_in_run_output_and_the_failure_item(
         .iter()
         .find(|i| i.kind == InboxKind::Failure)
         .expect("a Failure item");
-    assert!(failure.body.contains("HTTP 500"), "{}", failure.body);
-    assert!(failure.body.contains(MEMORY), "{}", failure.body);
+    assert!(
+        failure.body.words().contains("HTTP 500"),
+        "{}",
+        failure.body.words()
+    );
+    assert!(
+        failure.body.words().contains(MEMORY),
+        "{}",
+        failure.body.words()
+    );
     assert!(!ran.all().contains(CANARY), "{}", ran.all());
-    assert!(!failure.body.contains(CANARY), "{}", failure.body);
+    assert!(
+        !failure.body.words().contains(CANARY),
+        "{}",
+        failure.body.words()
+    );
 }
 
 /// Owner, 2026-12-08: Ollama's own words for a stream error (its tool-call
@@ -530,7 +542,11 @@ async fn an_ollama_stream_error_shows_its_words_in_run_output_and_the_failure_it
         .iter()
         .find(|i| i.kind == InboxKind::Failure)
         .expect("a Failure item");
-    assert!(failure.body.contains(SAID), "{}", failure.body);
+    assert!(
+        failure.body.words().contains(SAID),
+        "{}",
+        failure.body.words()
+    );
     let audit = env.audit(&root);
     assert!(!audit.contains("tool-x"), "{audit}");
     assert!(!audit.contains("parsing tool call"), "{audit}");

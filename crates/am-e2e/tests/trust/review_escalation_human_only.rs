@@ -233,7 +233,7 @@ async fn the_persons_note_is_trusted_and_no_ai_note_launders() {
     let item = out.item.clone().expect("the escalation item");
     let row = item_row(&p.db, &item);
     assert!(row.taint.is_tainted());
-    assert!(!row.title.contains("canary") && !row.body.contains("canary"));
+    assert!(!row.title.contains("canary") && !row.body.words().contains("canary"));
     let notes = Reader::open(&p.db)
         .unwrap()
         .escalation_notes(&item)

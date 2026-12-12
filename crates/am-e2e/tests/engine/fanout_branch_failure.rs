@@ -89,22 +89,27 @@ async fn a_branch_failing_after_its_fallback_fails_the_run_under_fail() {
         .collect();
     assert_eq!(failures.len(), 1, "{:#?}", j.items);
     assert!(
-        failures[0].body.contains(&format!("branch:{}", SEATS[1])),
+        failures[0]
+            .body
+            .words()
+            .contains(&format!("branch:{}", SEATS[1])),
         "{}",
-        failures[0].body
+        failures[0].body.words()
     );
     // Review round 1, item 4 (manager decision on the red run): the branch
     // the failure cut is named "cancelled", never as failed.
     assert!(
         failures[0]
             .body
+            .words()
             .contains(&format!("branch:{} (cancelled)", SEATS[0])),
         "{}",
-        failures[0].body
+        failures[0].body.words()
     );
     assert!(
         !failures[0]
             .body
+            .words()
             .contains(&format!("branch:{} (failed)", SEATS[0]))
     );
     assert_eq!(j.runs[0].status, "failed");
@@ -203,9 +208,19 @@ async fn a_branch_failing_raises_a_question_under_ask_once_no_branch_runs() {
         .collect();
     assert_eq!(questions.len(), 1, "{:#?}", j.items);
     assert_eq!(questions[0].choices, fan_in_choices());
-    assert!(questions[0].body.contains(&format!("branch:{}", SEATS[1])));
-    assert!(questions[0].body.contains("failed"));
-    assert!(!questions[0].body.contains(&format!("branch:{}", SEATS[0])));
+    assert!(
+        questions[0]
+            .body
+            .words()
+            .contains(&format!("branch:{}", SEATS[1]))
+    );
+    assert!(questions[0].body.words().contains("failed"));
+    assert!(
+        !questions[0]
+            .body
+            .words()
+            .contains(&format!("branch:{}", SEATS[0]))
+    );
     assert_eq!(gather_row(&j).status, "waiting_human");
 }
 
@@ -419,7 +434,12 @@ async fn a_retried_branch_failing_again_fails_the_run_with_no_second_question() 
         .filter(|i| i.kind == InboxKind::Failure)
         .collect();
     assert_eq!(failures.len(), 1, "{:#?}", j.items);
-    assert!(failures[0].body.contains(&format!("branch:{}", SEATS[1])));
+    assert!(
+        failures[0]
+            .body
+            .words()
+            .contains(&format!("branch:{}", SEATS[1]))
+    );
     assert_eq!(gather_row(&j).status, "failed");
     assert_eq!(branch_attempts(&j, SEATS[1]).len(), 2);
     assert_eq!(branch_attempts(&j, SEATS[0]).len(), 1);
@@ -491,7 +511,7 @@ async fn a_failed_join_names_each_branch_it_cancelled_as_cancelled_in_its_failur
     let outcome = run(&p, &plan).await;
 
     assert_eq!(outcome.status, "failed", "{outcome:?}");
-    let body = the_failure(&journal(&p.db)).body;
+    let body = the_failure(&journal(&p.db)).body.words().to_string();
     assert!(
         body.contains(&format!("branch:{} (failed)", SEATS[1])),
         "{body}"
@@ -514,7 +534,7 @@ async fn a_failed_join_names_each_branch_it_cancelled_as_cancelled_in_its_failur
     let outcome = run(&p, &plan).await;
 
     assert_eq!(outcome.status, "failed", "{outcome:?}");
-    let body = the_failure(&journal(&p.db)).body;
+    let body = the_failure(&journal(&p.db)).body.words().to_string();
     for seat in [SEATS[0], SEATS[1]] {
         assert!(
             body.contains(&format!("branch:{seat} (failed)")),
@@ -567,7 +587,8 @@ async fn after_a_retry_a_branch_cut_at_the_quorum_is_named_cancelled_at_quorum()
         .find(|i| i.id == item)
         .unwrap()
         .body
-        .clone();
+        .words()
+        .to_string();
     assert!(
         asked.contains(&format!("branch:{} (timed out)", SEATS[2])),
         "{asked}"
@@ -694,10 +715,13 @@ async fn after_a_retry_the_retried_branch_timing_out_ends_the_run_cleanly() {
         .collect();
     assert_eq!(failures.len(), 1, "{:#?}", j.items);
     assert!(
-        failures[0].body.contains(&format!("branch:{}", SEATS[1]))
-            && failures[0].body.contains("timed out"),
+        failures[0]
+            .body
+            .words()
+            .contains(&format!("branch:{}", SEATS[1]))
+            && failures[0].body.words().contains("timed out"),
         "{}",
-        failures[0].body
+        failures[0].body.words()
     );
     assert_nothing_open(&p.db, &outcome.run_id);
 }

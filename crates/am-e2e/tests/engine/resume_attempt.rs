@@ -792,9 +792,9 @@ async fn the_lost_try_uses_no_turn_and_the_cap_counts_from_the_journal() {
         .collect();
     assert_eq!(failures.len(), 1, "{failures:#?}");
     assert!(
-        failures[0].body.contains("iterations"),
+        failures[0].body.words().contains("iterations"),
         "{}",
-        failures[0].body
+        failures[0].body.words()
     );
 
     // The same kill, resumed with a model that answers on turn 3: done.
@@ -898,7 +898,11 @@ async fn the_down_time_does_not_count_against_the_wall_clock() {
         .iter()
         .find(|i| i.kind == InboxKind::Failure)
         .expect("a Failure item");
-    assert!(failure.body.contains("wall_clock"), "{}", failure.body);
+    assert!(
+        failure.body.words().contains("wall_clock"),
+        "{}",
+        failure.body.words()
+    );
 }
 
 /// Row 17 (Q4): a lost retry (try 2 of 3 on link 0) does not count against

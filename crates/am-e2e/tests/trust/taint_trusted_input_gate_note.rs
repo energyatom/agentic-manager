@@ -259,12 +259,12 @@ async fn a_forged_non_human_resolver_starts_no_attempt() {
     assert_eq!(failure.status, "open");
     for word in ["draft", forged.as_str()] {
         assert!(
-            failure.body.contains(word),
+            failure.body.words().contains(word),
             "names the refusal ({word}): {}",
-            failure.body
+            failure.body.words()
         );
     }
-    for text in [&failure.title, &failure.body] {
+    for text in [failure.title.as_str(), failure.body.words()] {
         for note in [NOTE_CANARY, FORGED, "gate-note-canary"] {
             assert!(!text.contains(note), "never a note: {text}");
         }

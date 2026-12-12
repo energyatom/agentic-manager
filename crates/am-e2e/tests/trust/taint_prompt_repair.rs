@@ -205,7 +205,7 @@ async fn validation_words_hold_no_canary_from_the_message() {
     let reason = outcome.reason.clone().unwrap_or_default();
     let j = journal(&p.db);
     let item = &j.items[0];
-    let words = format!("{reason}\n{}\n{}", item.title, item.body);
+    let words = format!("{reason}\n{}\n{}", item.title, item.body.words());
     for canary in ["canary-enum", "canary-str", "canary-key", "1a2b", "9z8y"] {
         assert!(!words.contains(canary), "{canary} in the words: {words}");
     }

@@ -275,7 +275,7 @@ async fn a_re_run_whose_payload_is_refused_leaves_the_receiver_nothing_to_read()
         .items
         .iter()
         .filter(|i| i.kind == InboxKind::Failure)
-        .map(|i| format!("{} {}", i.title, i.body))
+        .map(|i| format!("{} {}", i.title, i.body.words()))
         .collect();
     assert!(words.iter().any(|w| w.contains("refused")), "{words:#?}");
     let live: Vec<_> = deliveries(&p.db, &out.run_id)
