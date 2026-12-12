@@ -8,9 +8,11 @@
 //! starts a run as the owner through the process's run driver, with the CLI
 //! token only (a browser session is refused here, in the handler) and an
 //! idempotency key; `GET /api/v1/schedules` lists the schedules as `agentic
-//! schedules list` does.
+//! schedules list` does. Its Q8 addendum: `GET /api/v1/notices` lists the
+//! open notices (not tied to a run), read only, their untrusted detail
+//! redacted and marked untrusted.
 
-use am_api::{RunDetailDto, RunDto, RunStartBody, RunStartDto, ScheduleDto, StepDto};
+use am_api::{NoticeDto, RunDetailDto, RunDto, RunStartBody, RunStartDto, ScheduleDto, StepDto};
 use am_domain::{Actor, RunStartRequest, RunStarted};
 use am_store::{Reader, RunRow, StepRow};
 use axum::Extension;
@@ -212,6 +214,30 @@ pub(crate) async fn schedules(State(state): State<AppState>) -> Response {
                     next_fire: e.next_fire,
                     last_fired: e.last_fired,
                     resume: e.resume,
+                })
+                .collect();
+            redacted::json(StatusCode::OK, &dtos)
+        }
+        Err(refused) => refused(),
+    }
+}
+
+/// `GET /api/v1/notices` (story 4.1, Q8 addendum): the open notices, newest
+/// first. The detail is untrusted data (AD-10): read for a person only as
+/// words, marked untrusted, and, like every string here, redacted.
+pub(crate) async fn notices(State(state): State<AppState>) -> Response {
+    match read(&state, |r| r.open_notices()).await {
+        Ok(rows) => {
+            let dtos: Vec<NoticeDto> = rows
+                .into_iter()
+                .map(|n| NoticeDto {
+                    detail: am_store::person_words(&n.detail).to_string(),
+                    detail_untrusted: true,
+                    id: n.id,
+                    kind: n.kind,
+                    title: n.title,
+                    body: n.body,
+                    created_at: n.created_at,
                 })
                 .collect();
             redacted::json(StatusCode::OK, &dtos)

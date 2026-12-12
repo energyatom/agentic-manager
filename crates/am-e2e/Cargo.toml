@@ -728,6 +728,14 @@ path = "tests/trust/schedule_route.rs"
 name = "rule_15_run_start"
 path = "tests/trust/rule_15_run_start.rs"
 
+[[test]]
+name = "schedule_notice"
+path = "tests/engine/schedule_notice.rs"
+
+[[test]]
+name = "schedule_notice_surface"
+path = "tests/trust/schedule_notice_surface.rs"
+
 [dev-dependencies]
 # Story 3.13: the tainted-row golden variant's seam
 # (`am_app::run::testing::with_row_inputs`), compiled only under the feature.

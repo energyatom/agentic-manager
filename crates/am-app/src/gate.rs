@@ -540,6 +540,41 @@ impl Gate<'_> {
         self.ctx.terminal.show(text);
     }
 
+    /// Story 4.1, Q8 addendum: the open notices (not tied to a run), read
+    /// only, before the items; shown only when there is one. Each with its
+    /// title, the app's words and its untrusted detail behind the payload
+    /// prefix, redacted and with hidden characters escaped. Nothing here
+    /// decides or dismisses a notice.
+    fn show_notices(&mut self) -> Result<(), String> {
+        let notices = self.reader()?.open_notices().map_err(|e| e.to_string())?;
+        if notices.is_empty() {
+            return Ok(());
+        }
+        let mut text = String::from("Notices (read only; nothing to decide here):\n");
+        for n in &notices {
+            text.push_str(&format!(
+                "\nNotice {} ({}), {}\n{}\n{}\n",
+                one_line(&n.id),
+                one_line(&n.created_at),
+                one_line(&n.title),
+                one_line(&n.body),
+                "  The config check found:",
+            ));
+            let (detail, hidden) = segmented(&am_domain::redaction::redact(
+                am_store::person_words(&n.detail),
+            ));
+            text.push_str(&detail);
+            if hidden > 0 {
+                text.push_str(&format!(
+                    "  {hidden} hidden or control characters here are shown as \\u{{XXXX}}\n"
+                ));
+            }
+        }
+        text.push('\n');
+        self.show(&text);
+        Ok(())
+    }
+
     /// One answer to `prompt`: story 4.29 (DR-317, owner 2026-12-11), an
     /// empty line answers nothing, so the same prompt is asked again, once
     /// per empty line; the item is never skipped or left for the next one.
@@ -678,6 +713,9 @@ impl Gate<'_> {
     }
 
     async fn decide_all(&mut self, only: Option<&str>) -> Result<i32, String> {
+        if only.is_none() {
+            self.show_notices()?;
+        }
         let mut queue = self.open_items(only)?;
         if queue.is_empty() {
             self.show("No Inbox item is open.\n");

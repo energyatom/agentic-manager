@@ -170,6 +170,54 @@ Review fixes, round 2 (2026-12-12):
 - Config fingerprint: it checks only the files and folders the loader reads (new `am_config::config_entries()`). The loop calls the config source through `spawn_blocking`, after it has taken any stop request.
 - The `stop_cli` module doc now states the current exit rule.
 
+### Q8 addendum (owner, 2026-12-12; ticket verify (11), PR 140): a notice when an invalid config pauses schedules
+
+Owner decision: option (b), a separate store for notices not tied to a run. Scope (tests first, red run logged below before any `src/` change):
+- Store: additive migration `0032_notices.sql` (after 0031; no rebuild of `inbox_items`, no existing row touched). A `notices` table: id (UUIDv7), kind (`config_invalid` for now), title, body words, untrusted-marked detail (the config loader's finding text, stored as untrusted data at rest, AD-10, using 4.28's untrusted-words mechanism and `ItemBody`/`person_words` helpers; never an Instruction), created_at, status open/dismissed, dismissed_by/at. Writer commands: `RaiseNotice` (System or engine only) and `DismissNotice` (`Actor::Human` only; any other actor refused with nothing written; a dismissed notice is never dismissed again), both audited. Reader: open notices, newest first. No resolve route, no CLI action (AD-28 pins "one Inbox item entity": recorded as an owner question in the PR).
+- Trigger: `ScheduleConfig::Invalid` carries the loader's problems (file and message per finding; a failure to load at all is one problem naming the project). Mechanical updates to existing tests that construct `Invalid` are allowed. The loop raises one notice per pause event: a sync that moves at least one trigger row into `paused:invalid-config`. Later ticks with the config still invalid raise nothing (no row changes); no rows at all means no pause and no notice. The fail-closed rule is unchanged: rows stay paused after the config is valid again.
+- Words: the title says the schedules are paused because the project's config does not load. The body names how many schedules were paused, which file failed (the untrusted detail shows the finding), how to see the full problem (`agentic validate <project>`), that paused schedules stay paused after the fix until a person resumes each one, and that `agentic schedules list` shows them. Only commands that exist are named (DR-318 is the follow-up for the rest).
+- Surface (read only): `GET /api/v1/notices` (CliClass, read; open notices; the untrusted detail goes through redaction and is marked untrusted in the DTO), a read-only "Notices" section in the `agentic gate` listing of open items, and an `agentic status` line per open notice. No new action anywhere.
+- Tests (new files under `crates/am-e2e/tests/`, registered): the pause event raises exactly one notice, with the words and the untrusted-marked detail; a second invalid tick raises none; valid then invalid again with rows already paused raises none; System dismiss refused, Human dismiss works once, audited; the route and `agentic status` show the notice; nothing in a notice reaches an `Instruction` (type-level: the detail is `UntrustedData`).
+- Size: stop and report if the PR's code passes about 4,000 lines.
+
+#### Red run (Q8) (tester, 2026-12-12)
+
+Tests written first, no `src/` touched (~480 test lines). New: `crates/am-e2e/tests/engine/schedule_notice.rs` (pause event raises one notice with words and untrusted detail; later invalid ticks, valid-then-invalid with rows paused, and no rows raise none; dismiss Human-only and once, System/engine/Seat/Assistant refused, nothing written; raise System-only, Human/Seat/Assistant refused), `crates/am-e2e/tests/trust/schedule_notice_surface.rs` (route lists open notices, `detailUntrusted: true`, canary redacted, 405 for POST/PUT/DELETE, no token refused, dismissed not listed; `agentic status` line with no run; `agentic gate` read-only `Notices` section, nothing written), both registered in `crates/am-e2e/Cargo.toml`. Mechanical updates: rig `support/schedule.rs` (`invalid(file, message)` helper, doc block), `schedule_identity.rs` (`Invalid(problems)`; the am-app source's problem names `workflows/hello.yaml` and the finding), `am-server/tests/route_table.rs` `expected()` gains `GET /api/v1/notices` (CliClass, read).
+
+API pinned (also in each new file's doc block):
+- am-engine `scheduler`: `ScheduleConfig::Invalid(Vec<ConfigProblem>)`, `ConfigProblem{file, message}` (Debug, Clone, PartialEq, Eq); the loop raises as `System(scheduler)`.
+- am-store: `NewNotice{id (UUIDv7), kind ("config_invalid"), title, body: String, detail: am_domain::UntrustedData}`, `WriteCommand::RaiseNotice{notice}` (System only; audit `notice.raised`, target the id), `WriteCommand::DismissNotice{notice_id}` (Human only, once; audit `notice.dismissed`), `NoticeRow{id, kind, title, body, detail: UntrustedData labelled "notice:<id>", created_at, status "open"|"dismissed", dismissed_by: Option<String> (Actor JSON), dismissed_at}`, `Reader::open_notices()` (newest first), `Reader::notice(id)`; read for a person with `person_words`.
+- Words: title contains "schedules", "paused", "config", "does not load"; body contains "2 schedules" (the count), "agentic validate", "agentic schedules list", "stay paused", "resume", never "schedules resume" nor the finding; the detail holds the file and the finding.
+- am-api `NoticeDto{id, kind, title, body, detail, detail_untrusted: bool, created_at}` (camelCase); `GET /api/v1/notices` CliClass read.
+- Note for the implementer: `agentic gate`'s check 3 refuses a project whose config has an error, so its Notices section is tested with the config valid again (the notice still open); while the config is broken only `agentic status` and the route reach the person.
+
+Command: `cd /Users/hiteshmamgain/Developer/agentic-manager && cargo test -p am-e2e --no-run --test <schedule_notice|schedule_notice_surface|schedule_identity>` → each fails to build:
+
+```
+schedule_notice:  error[E0432]: unresolved import `am_engine::scheduler::ConfigProblem`
+                  error[E0432]: unresolved imports `am_store::NewNotice`, `am_store::NoticeRow`
+                  error[E0599]: no method named `notice` / `open_notices` found for struct `am_store::Reader`
+                  error[E0599]: no variant named `DismissNotice` / `RaiseNotice` found for enum `WriteCommand`
+                  error[E0618]: expected function, found `ScheduleConfig`
+schedule_notice_surface: error[E0432]: unresolved import `am_api::NoticeDto` (+ the same store/engine errors)
+schedule_identity: error[E0532]: expected tuple struct or tuple variant, found unit variant `ScheduleConfig::Invalid`
+```
+
+Every other target that includes the rig (`schedule_*`, `rule_15_run_start`) fails the same way on `ConfigProblem` until it exists. `cargo nextest run -p am-server --test route_table` → 3 passed, 1 failed: `the_table_holds_exactly_the_shipped_routes` (right side has `("GET", "/api/v1/notices")`).
+
+#### Build (Q8) (dev, 2026-12-12)
+
+Built as pinned, no test changed: migration `0032_notices.sql` (one new `notices` table; `kind` checked `config_invalid`; `detail_untrusted` always 1; status/dismissed columns checked together); am-store `notice.rs` (`NewNotice`, `NoticeRow`, `NOTICE_CONFIG_INVALID`, `RaiseNotice` System only, `DismissNotice` Human only and only while open, `Reader::open_notices`/`notice`; the detail handed out as `UntrustedData` labelled `notice:<id>`, 4.28's `person_words` to read it); am-engine `ConfigProblem`, `ScheduleConfig::Invalid(Vec<ConfigProblem>)`, `config_notice` and the raise in `sync_config`; am-app `schedule_config` (error findings, or one problem naming the project root when the load fails), an `agentic status` line per open notice (`agentic: notice <id>: <title>`, before the runs, also with none), `agentic gate`'s read-only Notices section; am-api `NoticeDto`; am-server `GET /api/v1/notices` (handler in `runs.rs`, already a redaction site). Schema pins 31 → 32 in ten am-store test files.
+
+Decisions:
+- The notice is raised only by `ScheduleConfig::Invalid` (the config does not load). A row paused because its cron cannot be computed in an otherwise valid config raises none: the title says the config does not load, which would be untrue there; it stays log-only as before.
+- Review fix: the pause event is one System-only writer command, `PauseWithNotice{trigger_ids, notice}`. It pauses every newly invalid row and raises its one notice in the same transaction. Either all the rows are paused with their notice, or nothing is written and the next tick tries again, so the count is never short and the notice is never lost. `RaiseNotice` stays as its own command, as the tests pin it.
+- The body names the failing files (project-relative paths from the loader) and the commands that exist; the finding text goes only into the detail. `agentic validate <project folder>` is named with a placeholder: the loop does not know the root.
+- The gate shows its Notices section only when listing all items (no item id given) and only when a notice is open; the detail is redacted and shown behind the payload prefix with hidden characters escaped. The gate's check order is unchanged (owner): with a config error, check 3 refuses before the section; the route and `agentic status` reach the person then.
+- The route redacts every string (through `redacted::json`); `detailUntrusted` is always `true`.
+
+Verification: `cargo nextest run -p am-e2e -E 'binary(/schedule|run_start/) | test(/schedule|run_start/)'` 57/57; `route_table` 4/4; `just check` green (3487 passed); `just golden` 17/17; `cargo xtask check-deps` green; no new dependency. Size of this delta: code +396/−15 (incl. migration), tests +533/−25; PR code now about 3,130 lines.
+
 ## Plan Change Log
 
 - 2026-12-12, plan owner rulings, applied by dev. Each change below realigns a test to the plan:
@@ -211,6 +259,11 @@ Review fixes, round 2 (2026-12-12):
   - `[medium]` `[patch]` Config fingerprint walks the whole project root each 1 s tick inside the async tick — limited to config files, off the async worker.
   - `[low]` `[patch]` Stopped driver's scheduled refusal audited `not_started`, not `stopped` — recorded as `stopped`.
 
+### 2026-12-12 — Review pass (Q8 delta, Opus quick lens; one round)
+- verdicts: 1 finding — high 0, medium 1, low 0, false 0, maybe-false 0
+- findings:
+  - `[medium]` `[patch]` Pause and RaiseNotice in separate writer commands: a partial failure undercounts the notice, and a failed raise loses it — pause and raise now happen in one System-only writer transaction.
+
 ## Design Notes
 
 - Owner answers 1–5 (2026-12-12) are binding; where the ticket says "default pending owner" or "to be confirmed", build the conservative reading above and list it under Owner questions in the PR body: Failure as the notice kind; one notice per run per schedule; the in-memory stop hold until restart (persisted flag is story 4); `agentic run` stays in-process while serve holds the lock (it cannot open the project then); a DR-252 deadline commits only the join outcome and the fan-in's work waits for `agentic resume`; resume of a trigger computes next fire from now.
@@ -232,3 +285,5 @@ Review fixes, round 2 (2026-12-12):
 - Verification: `just check` green (fmt, clippy -D warnings, nextest, validate); `just golden` 17/17; check-deps green; Cargo.lock unchanged.
 - Size: code +2,698/−50 (incl. migration and justfile line), tests +3,299/−31.
 - Residual risks: notice/list remedies cannot act while serve holds the project; a whole-config invalid load pauses every schedule until resumed one by one; stop hold is in-memory until restart (story 4 persists).
+
+- Q8 (owner, 2026-12-12, option b): a separate notices store (migration 0032), raised as System when a sync pauses rows for invalid config (pause plus notice in one writer transaction), dismissed only by a person; shown read-only via GET /api/v1/notices, `agentic status` and `agentic gate`. Delta: code +419/-17, tests +541/-25; one review round, 1 medium fixed.

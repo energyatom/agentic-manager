@@ -17,8 +17,8 @@ use am_domain::{
     Actor, Clock, InboxKind, RunDriver, RunStartRequest, RunStarted, RuntimeLayout, Taint,
 };
 use am_store::{
-    ACTIVE, NewInboxItem, PAUSED_INVALID, Reader, ScheduleRow, Store, StoreError, TriggerRow,
-    WriteCommand, Writer, new_id, ts,
+    ACTIVE, NOTICE_CONFIG_INVALID, NewInboxItem, NewNotice, PAUSED_INVALID, Reader, ScheduleRow,
+    Store, StoreError, TriggerRow, WriteCommand, Writer, new_id, ts,
 };
 use jiff::Timestamp;
 use tokio_util::sync::CancellationToken;
@@ -355,11 +355,58 @@ pub struct ScheduleSpec {
 
 /// The config's schedules as the loop reads them at each tick: the
 /// triggers of a valid snapshot, or `Invalid` when there is no valid
-/// snapshot (every row is then paused `invalid-config`, none removed).
+/// snapshot (every row is then paused `invalid-config`, none removed),
+/// with the loader's problems (Q8 addendum).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScheduleConfig {
     Valid(Vec<ScheduleSpec>),
-    Invalid,
+    Invalid(Vec<ConfigProblem>),
+}
+
+/// Story 4.1, Q8 addendum: one problem of a config that does not load: the
+/// project-relative file and the loader's finding (a failure to load at
+/// all names the project). The finding quotes the project's files, so it
+/// reaches a person only as a notice's untrusted detail (AD-10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigProblem {
+    pub file: String,
+    pub message: String,
+}
+
+/// Story 4.1, Q8 addendum: the notice of a pause event, `paused` schedules
+/// moved into `paused:invalid-config` by a config with `problems`. The
+/// title and body are the app's words (the files named, the commands that
+/// exist); the loader's findings go only into the untrusted detail.
+pub fn config_notice(paused: usize, problems: &[ConfigProblem]) -> NewNotice {
+    let id = new_id();
+    let mut files: Vec<&str> = problems.iter().map(|p| p.file.as_str()).collect();
+    files.sort_unstable();
+    files.dedup();
+    let files = match files.as_slice() {
+        [] => "the project's config".to_string(),
+        [one] => one.to_string(),
+        many => many.join(", "),
+    };
+    let count = if paused == 1 {
+        "1 schedule was".to_string()
+    } else {
+        format!("{paused} schedules were")
+    };
+    let body = format!(
+        "{count} paused because the project's config does not load (the problem is in {files}; the detail shows what the config check found). Run `agentic validate <project folder>` to see each problem with its fix. After the fix, paused schedules stay paused until a person resumes each one; `agentic schedules list` shows them."
+    );
+    let detail = problems
+        .iter()
+        .map(|p| format!("{}: {}", p.file, p.message))
+        .collect::<Vec<_>>()
+        .join("\n");
+    NewNotice {
+        detail: am_domain::UntrustedData::text(format!("notice:{id}"), detail),
+        id,
+        kind: NOTICE_CONFIG_INVALID.into(),
+        title: "Schedules paused: the project's config does not load".into(),
+        body,
+    }
 }
 
 /// Where the loop reads the config, at each tick.
@@ -591,9 +638,19 @@ impl ScheduleLoop {
     fn sync_config(&self, config: &ScheduleConfig, now: Timestamp) -> Result<(), ScheduleError> {
         let rows = self.parts.store.reader()?.schedules()?;
         let specs = match config {
-            ScheduleConfig::Invalid => {
-                for row in rows.iter().filter(|r| r.state != PAUSED_INVALID) {
-                    self.pause_invalid(&row.id)?;
+            ScheduleConfig::Invalid(problems) => {
+                let ids: Vec<String> = rows
+                    .iter()
+                    .filter(|r| r.state != PAUSED_INVALID)
+                    .map(|r| r.id.clone())
+                    .collect();
+                // Q8 addendum: one notice per pause event, none when no
+                // row moved; the pauses and the notice in one transaction.
+                if !ids.is_empty() {
+                    self.exec(WriteCommand::PauseWithNotice {
+                        notice: config_notice(ids.len(), problems),
+                        trigger_ids: ids,
+                    })?;
                 }
                 return Ok(());
             }

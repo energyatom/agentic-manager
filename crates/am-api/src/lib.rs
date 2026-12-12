@@ -95,6 +95,23 @@ pub struct ScheduleDto {
     pub resume: Option<String>,
 }
 
+/// Story 4.1, Q8 addendum (AD-10, AD-28): an open notice, not tied to a
+/// run, as `GET /api/v1/notices` lists it. `title` and `body` are the
+/// app's words; `detail` is untrusted data (the config check's finding,
+/// redacted), marked by `detail_untrusted`, shown as text only and never
+/// an instruction.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoticeDto {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub detail: String,
+    pub detail_untrusted: bool,
+    pub created_at: String,
+}
+
 /// One step of a run, in its order (`seq`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

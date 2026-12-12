@@ -10,15 +10,32 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use am_config::Trigger;
-use am_engine::scheduler::{CatchUp, ConfigSource, ScheduleConfig, ScheduleSpec};
+use am_engine::scheduler::{CatchUp, ConfigProblem, ConfigSource, ScheduleConfig, ScheduleSpec};
 
-/// The schedules of the project at `root`, read now.
+/// The schedules of the project at `root`, read now. Q8 addendum: a config
+/// that does not load gives its error findings, file by file (a failure to
+/// load at all is one problem naming the project).
 pub fn schedule_config(root: &Path) -> ScheduleConfig {
-    let Ok(loaded) = am_config::load(root) else {
-        return ScheduleConfig::Invalid;
+    let loaded = match am_config::load(root) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            return ScheduleConfig::Invalid(vec![ConfigProblem {
+                file: root.display().to_string(),
+                message: e.to_string(),
+            }]);
+        }
     };
     let Some(snapshot) = loaded.snapshot else {
-        return ScheduleConfig::Invalid;
+        let problems = loaded
+            .findings
+            .iter()
+            .filter(|f| f.severity == am_config::Severity::Error)
+            .map(|f| ConfigProblem {
+                file: f.file.clone(),
+                message: f.message.clone(),
+            })
+            .collect();
+        return ScheduleConfig::Invalid(problems);
     };
     let zone = snapshot.company().timezone.clone();
     let mut specs = Vec::new();

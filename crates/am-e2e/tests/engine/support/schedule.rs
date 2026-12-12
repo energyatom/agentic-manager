@@ -30,7 +30,9 @@
 //!   struct RunDriverError(pub String)                            // Debug, Display (the words)
 //! am_engine::scheduler:
 //!   struct ScheduleSpec { workflow: String, index: u32, cron: String, timezone: String, catch_up: CatchUp }
-//!   enum ScheduleConfig { Valid(Vec<ScheduleSpec>), Invalid }   // Clone; Invalid = no valid snapshot
+//!   enum ScheduleConfig { Valid(Vec<ScheduleSpec>), Invalid(Vec<ConfigProblem>) }
+//!       // Clone; Invalid = no valid snapshot, with the loader's problems (Q8 addendum)
+//!   struct ConfigProblem { file: String, message: String }      // Debug, Clone, PartialEq, Eq
 //!   type ConfigSource = Arc<dyn Fn() -> ScheduleConfig + Send + Sync>;  // read each tick
 //!   struct StopWatch { layout: RuntimeLayout, pid: u32, started_at: String }
 //!   struct LoopParts { clock: Arc<dyn Clock>, store: Arc<Store>, driver: Arc<dyn RunDriver>,
@@ -65,8 +67,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use am_domain::{Actor, BoxFuture, Clock, RunDriver, RunDriverError, RunStartRequest, RunStarted};
 use am_engine::run::{CommitProbe, RunError, RunPlan};
 use am_engine::scheduler::{
-    CatchUp, ConfigSource, LoopParts, ScheduleConfig, ScheduleEntry, ScheduleLoop, ScheduleSpec,
-    StopWatch,
+    CatchUp, ConfigProblem, ConfigSource, LoopParts, ScheduleConfig, ScheduleEntry, ScheduleLoop,
+    ScheduleSpec, StopWatch,
 };
 use am_store::{Reader, RunRow, Store};
 use am_testkit::FakeClock;
@@ -105,6 +107,15 @@ pub fn spec(workflow: &str, index: u32, cron: &str) -> ScheduleSpec {
         timezone: "UTC".into(),
         catch_up: CatchUp::Once,
     }
+}
+
+/// Q8 addendum: a config that does not load, with one loader problem in
+/// `file`.
+pub fn invalid(file: &str, message: &str) -> ScheduleConfig {
+    ScheduleConfig::Invalid(vec![ConfigProblem {
+        file: file.into(),
+        message: message.into(),
+    }])
 }
 
 /// A store at a bare path, shared as the loop holds it.

@@ -425,7 +425,7 @@ impl Rig {
 #[test]
 fn migration_0027_is_the_schema() {
     // Story 4.28 adds 0030 (untrusted words); story 4.1 adds 0031 (schedules).
-    assert_eq!(SCHEMA_VERSION, 31);
+    assert_eq!(SCHEMA_VERSION, 32);
 }
 
 // ------------------------------------------------------------ the record

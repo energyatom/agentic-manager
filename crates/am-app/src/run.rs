@@ -2449,6 +2449,7 @@ type StatusRead = (
     Vec<RunLines>,
     Vec<am_store::SpendRow>,
     Vec<am_store::OverdueReview>,
+    Vec<am_store::NoticeRow>,
 );
 
 /// The runs of the project at `project`, newest first, each with its steps
@@ -2529,7 +2530,9 @@ fn read_runs(places: &Places, project: &Path) -> Result<StatusRead, String> {
     let overdue = reader
         .overdue_reviews(&am_store::ts(am_store::now()))
         .map_err(|e| e.to_string())?;
-    Ok((all, spend, overdue))
+    // Story 4.1, Q8 addendum: the open notices, read only.
+    let notices = reader.open_notices().map_err(|e| e.to_string())?;
+    Ok((all, spend, overdue, notices))
 }
 
 /// `agentic status [--project <folder>]`: `args` are the words after
@@ -2563,7 +2566,7 @@ fn status_redacted(
         Ok(_) => return usage(err, STATUS_USAGE, "status takes no argument but --project"),
         Err(why) => return usage(err, STATUS_USAGE, &why),
     };
-    let (runs, spend, overdue) = match read_runs(places, &project) {
+    let (runs, spend, overdue, notices) = match read_runs(places, &project) {
         Ok(read) => read,
         Err(why) => {
             let _ = writeln!(
@@ -2574,6 +2577,11 @@ fn status_redacted(
             return EXIT_ERRORS;
         }
     };
+    // Story 4.1, Q8 addendum: a line per open notice (the app's title;
+    // `agentic gate` shows its detail), with or without runs.
+    for n in &notices {
+        let _ = writeln!(out, "agentic: notice {}: {}", n.id, n.title);
+    }
     if runs.is_empty() {
         let _ = writeln!(out, "agentic: no runs in {} yet", project.display());
         return EXIT_OK;

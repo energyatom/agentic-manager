@@ -9,7 +9,7 @@
 //! adds the Inbox: `inbox` and `inbox/{id}` (CLI class, reads) and
 //! `inbox/{id}/resolve` (UI class, POST). Story 4.1 adds the run start
 //! `POST runs` (CLI class, changes state) and `schedules` (CLI class, a
-//! read).
+//! read); its Q8 addendum adds `notices` (CLI class, a read).
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
@@ -47,6 +47,8 @@ fn expected() -> Vec<RouteSpec> {
         spec("POST", "/api/v1/runs", RouteClass::CliClass, true),
         // Story 4.1 (R1): the schedules, read back in words.
         spec("GET", "/api/v1/schedules", RouteClass::CliClass, false),
+        // Story 4.1 Q8 addendum: open notices (not tied to a run), a read.
+        spec("GET", "/api/v1/notices", RouteClass::CliClass, false),
         spec("GET", "/api/v1/runs/{id}", RouteClass::CliClass, false),
         spec("GET", "/api/v1/events", RouteClass::CliClass, false),
         // Story 3.17: the lineage of an output, computed from the journal.

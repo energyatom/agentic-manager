@@ -198,7 +198,7 @@ async fn no_valid_config_pauses_every_row_invalid_config_and_removes_none() {
     let ids: Vec<String> = schedule_entries(&s.db).into_iter().map(|e| e.id).collect();
     resume_trigger(&s.store, &ids[0], MONDAY);
 
-    config.set(ScheduleConfig::Invalid);
+    config.set(invalid("workflows/wf.yaml", "the file does not parse"));
     tick(&mut l).await;
     clock.set("2026-12-15T08:00:00Z");
     tick(&mut l).await;
@@ -256,8 +256,14 @@ fn the_project_config_gives_the_loop_its_schedules() {
     );
 
     std::fs::write(&wf, two.replace("seat: alpha", "seat: nobody-here")).unwrap();
-    assert_eq!(
-        am_app::schedules::schedule_config(&root),
-        ScheduleConfig::Invalid
-    );
+    // Q8 addendum: `Invalid` carries the loader's problems, file by file.
+    match am_app::schedules::schedule_config(&root) {
+        ScheduleConfig::Invalid(problems) => assert!(
+            problems
+                .iter()
+                .any(|p| p.file == "workflows/hello.yaml" && p.message.contains("nobody-here")),
+            "{problems:#?}"
+        ),
+        other => panic!("a broken workflow gives Invalid: {other:?}"),
+    }
 }

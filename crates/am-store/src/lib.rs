@@ -115,6 +115,7 @@ mod ledger;
 pub mod legacy;
 mod lineage;
 mod migrations;
+mod notice;
 mod overflow;
 mod probes;
 pub mod project;
@@ -140,6 +141,7 @@ pub use lineage::{
     LineageCall, LineageDelivery, LineageInput, LineageStep, LineageTarget, LineageVersion,
 };
 pub use migrations::{AppliedMigration, OpenReport, PRE_MIGRATION_KEPT, SCHEMA_VERSION};
+pub use notice::{NOTICE_CONFIG_INVALID, NewNotice, NoticeRow};
 pub use overflow::{CallWindow, NewOverflow, OverflowRow};
 pub use probes::{FileProbe, FileProbeRow, ProbeRow};
 use project::ProjectLock;
@@ -1094,6 +1096,26 @@ pub enum WriteCommand {
         workflow: String,
         run_id: String,
     },
+    /// Story 4.1, Q8 addendum (AD-10, AD-28): a notice not tied to a run,
+    /// raised by the app; its detail is stored marked untrusted. System
+    /// only. Audited `notice.raised`, target the notice id.
+    RaiseNotice {
+        notice: NewNotice,
+    },
+    /// Story 4.1, Q8 addendum (review): a config that does not load pauses
+    /// `trigger_ids` (`paused:invalid-config`) and raises its one notice in
+    /// one transaction: all of it or nothing. System only. Audited
+    /// `trigger.paused` per trigger, then `notice.raised`.
+    PauseWithNotice {
+        trigger_ids: Vec<String>,
+        notice: NewNotice,
+    },
+    /// Story 4.1, Q8 addendum: a person dismisses an open notice, once.
+    /// Refused, with nothing written, for anyone but a person and for a
+    /// notice dismissed already. Audited `notice.dismissed`.
+    DismissNotice {
+        notice_id: String,
+    },
     /// Story 2.7 (AD-31, AD-35): one capability probe of an Account and
     /// model, at the writer's time, with `passed` set when both parts
     /// passed. `destination` is the Account's `<provider> <base_url>` then;
@@ -1225,7 +1247,10 @@ impl WriteCommand {
             | WriteCommand::ResumeTrigger { .. }
             | WriteCommand::SkipFire { .. }
             | WriteCommand::ScheduleNotice { .. }
-            | WriteCommand::ClaimRunStartKey { .. } => return None,
+            | WriteCommand::ClaimRunStartKey { .. }
+            | WriteCommand::RaiseNotice { .. }
+            | WriteCommand::PauseWithNotice { .. }
+            | WriteCommand::DismissNotice { .. } => return None,
             WriteCommand::RecordOfferedTools { step_run_id, tools } => {
                 let mut names = tools.clone();
                 names.sort();
@@ -3038,6 +3063,23 @@ pub(crate) fn execute(
             built = Some(vec![schedule::claim_key(
                 tx, actor, key, workflow, run_id, &now,
             )?]);
+        }
+        WriteCommand::RaiseNotice { notice } => {
+            built = Some(vec![notice::raise(tx, actor, notice, &now)?]);
+        }
+        WriteCommand::PauseWithNotice {
+            trigger_ids,
+            notice,
+        } => {
+            let mut entries = Vec::new();
+            for id in trigger_ids {
+                entries.push(schedule::pause(tx, actor, id, "invalid-config")?);
+            }
+            entries.push(notice::raise(tx, actor, notice, &now)?);
+            built = Some(entries);
+        }
+        WriteCommand::DismissNotice { notice_id } => {
+            built = Some(vec![notice::dismiss(tx, actor, notice_id, &now)?]);
         }
         WriteCommand::RecordProbe {
             account_id,
