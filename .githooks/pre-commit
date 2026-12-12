@@ -15,13 +15,49 @@ if ! command -v just >/dev/null 2>&1; then
     exit 1
 fi
 # Shared build cache (owner rule 2026-11-23, structural 2026-12-01): a linked
-# worktree runs the gate against its own <worktree>/target, never the shared
-# CARGO_TARGET_DIR; the main checkout keeps the inherited value. If git cannot
-# answer, behave as before.
+# worktree never runs the gate against the shared CARGO_TARGET_DIR; since
+# DR-326 (owner, 2026-12-12) it builds into the one worktree dir named in
+# .claude/worktree-target-dir (one line; a leading `~/` is $HOME), the file
+# .claude/hooks/check_before_commit.py reads too. A missing, empty, unreadable
+# or shared one refuses the commit. The main checkout keeps the inherited
+# value. If git cannot answer, behave as before.
+conf="$(dirname "$0")/../.claude/worktree-target-dir"
+refuse() {
+    echo "pre-commit: $1 (DR-326: one worktree build dir, never the shared one); commit refused." >&2
+    exit 1
+}
+canon() {
+    if [ -d "$1" ]; then
+        (cd "$1" 2>/dev/null && pwd -P)
+    else
+        printf '%s\n' "$1" | sed -e 's#//*#/#g' -e 's#\(.\)/$#\1#'
+    fi
+}
 gd=$(cd "$(git rev-parse --git-dir 2>/dev/null)" 2>/dev/null && pwd -P)
 cd_=$(cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P)
 if [ -n "$gd" ] && [ -n "$cd_" ] && [ "$gd" != "$cd_" ]; then
-    CARGO_TARGET_DIR="$(pwd -P)/target"
+    [ -n "${HOME:-}" ] || refuse "HOME is not set, so the shared target dir cannot be told apart"
+    [ -f "$conf" ] && [ -r "$conf" ] || refuse "cannot read $conf"
+    lines=$(grep -c '[^[:space:]]' "$conf") || lines=0
+    [ "$lines" -gt 0 ] || refuse "$conf is empty"
+    [ "$lines" -eq 1 ] || refuse "$conf holds more than one line"
+    wtd=$(grep '[^[:space:]]' "$conf" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    case "$wtd" in
+        "~" | "~/"*) wtd="$HOME${wtd#\~}" ;;
+    esac
+    case "$wtd" in
+        /*) ;;
+        *) refuse "$conf does not name an absolute path" ;;
+    esac
+    case "/$wtd/" in
+        */./* | */../*) refuse "$conf holds a '.' or '..' part" ;;
+    esac
+    c=$(canon "$wtd")
+    [ "$c" != "/" ] || refuse "$conf names the root folder"
+    for shared in "$HOME/cargo-target/agentic-manager" "$HOME/Library/Caches/agentic-manager/target"; do
+        [ "$c" != "$(canon "$shared")" ] || refuse "$conf names the shared target dir $c"
+    done
+    CARGO_TARGET_DIR="$wtd"
     export CARGO_TARGET_DIR
 fi
 if ! just check; then

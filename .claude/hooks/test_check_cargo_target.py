@@ -34,8 +34,10 @@ class Hook(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def run_hook(self, command, cwd=None, project=None, target=SHARED):
+    def run_hook(self, command, cwd=None, project=None, target=SHARED, home=None):
         env = {k: v for k, v in os.environ.items() if k != "CARGO_TARGET_DIR"}
+        if home:
+            env["HOME"] = home
         if target:
             env["CARGO_TARGET_DIR"] = target
         env["CLAUDE_PROJECT_DIR"] = project or self.main
@@ -64,6 +66,27 @@ class Hook(unittest.TestCase):
         self.assertEqual(self.run_hook("just check", cwd=self.wt), 2)
         self.assertEqual(self.run_hook("CARGO_TARGET_DIR=%s/target just check" % self.wt, cwd=self.wt), 0)
 
+    def test_the_one_worktree_dir_is_allowed_in_a_worktree(self):
+        # DR-326 (owner, 2026-12-12): builder worktrees build into
+        # ~/cargo-target/agentic-worktrees, never the shared dir.
+        home = os.path.join(os.path.realpath(self.tmp.name), "home")
+        os.makedirs(home, exist_ok=True)
+        wtd = os.path.join(home, "cargo-target", "agentic-worktrees")
+        for cmd in ("CARGO_TARGET_DIR=~/cargo-target/agentic-worktrees just check",
+                    "CARGO_TARGET_DIR=%s cargo nextest run" % wtd,
+                    "export CARGO_TARGET_DIR=$HOME/cargo-target/agentic-worktrees && cargo test",
+                    "cargo test --target-dir %s" % wtd):
+            self.assertEqual(self.run_hook(cmd, cwd=self.wt, home=home), 0, cmd)
+
+    def test_the_shared_dir_by_home_is_blocked_in_a_worktree(self):
+        home = os.path.join(os.path.realpath(self.tmp.name), "home")
+        os.makedirs(home, exist_ok=True)
+        for cmd in ("CARGO_TARGET_DIR=~/cargo-target/agentic-manager just check",
+                    "CARGO_TARGET_DIR=$HOME/cargo-target/agentic-manager just check",
+                    "export CARGO_TARGET_DIR=${HOME}/cargo-target/agentic-manager && cargo test",
+                    "CARGO_TARGET_DIR=%s/cargo-target/agentic-manager cargo test" % home):
+            self.assertEqual(self.run_hook(cmd, cwd=self.wt, home=home), 2, cmd)
+
     def test_manifest_path_blocked(self):
         self.assertEqual(self.run_hook("cargo test --manifest-path %s/Cargo.toml" % self.copy), 2)
         self.assertEqual(self.run_hook("cargo -C %s test" % self.copy), 2)
@@ -79,7 +102,7 @@ class Hook(unittest.TestCase):
         self.assertEqual(self.run_hook("git -C %s commit -m x" % self.wt), 0)
         self.assertEqual(self.run_hook('git commit -m "just cargo"', cwd=self.wt), 0)
         src = open(os.path.join(os.path.dirname(HOOK), "check_before_commit.py")).read()
-        self.assertIn('env["CARGO_TARGET_DIR"] = os.path.join(', src)
+        self.assertIn('env["CARGO_TARGET_DIR"] = wtd', src)
 
 
 if __name__ == "__main__":
