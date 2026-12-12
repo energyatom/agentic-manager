@@ -463,3 +463,66 @@ async fn the_eighty_percent_alert_is_recorded_once_per_scope_and_period() {
         "an alert is no Inbox item"
     );
 }
+
+/// Owner answer (3), 2026-12-12: usage above a reservation settles as
+/// reported, the breach blocks the very next call, and the Budget ask's
+/// body states the overshoot in the company currency. Answer (8): the
+/// refusal words say a cap of 0 refuses paid calls and allows free ones.
+#[tokio::test]
+async fn usage_above_its_reservation_settles_and_the_next_call_is_refused_naming_the_overshoot() {
+    let p = project();
+    // Reserves 0.1, reports 0.3: settled as reported, 0.15 past the cap.
+    let first = paying("over", 3 * R as u64);
+    let second = paying("never said", R as u64);
+    let budgets = workflow_caps(WorkflowCaps {
+        per_run: Some(150_000),
+        ..no_workflow_caps()
+    });
+    let plan = capped_plan(
+        vec![
+            priced_step("first", "seat-a", R, first.clone()),
+            priced_step("second", "seat-a", R, second.clone()),
+        ],
+        budgets,
+    );
+
+    let outcome = run_from(&p.store, &plan, "manual").await;
+
+    assert_eq!(outcome.status, "waiting_human", "{outcome:?}");
+    assert_eq!(first.calls(), 1);
+    assert_eq!(second.calls(), 0, "the next call is refused at once");
+    let j = journal(&p.db);
+    assert_eq!(j.attempt("first", 1).status, "succeeded");
+    assert_eq!(j.attempt("second", 1).status, "waiting_human");
+    assert_eq!(j.ledger.len(), 1, "{:#?}", j.ledger);
+    assert_eq!(spend_of(&j.ledger), 3 * RI, "settled as reported");
+    let asks = budget_asks(&j);
+    assert_eq!(asks.len(), 1, "{:#?}", j.items);
+    let body = asks[0].body.words();
+    for needle in [
+        "EUR 0.15 over the cap",
+        "A cap of 0 refuses paid calls and allows free ones.",
+    ] {
+        assert!(body.contains(needle), "the body names {needle:?}: {body}");
+    }
+}
+
+/// Answer (3): a breach with spend still within the cap names no overshoot.
+#[tokio::test]
+async fn a_breach_within_the_cap_names_no_overshoot() {
+    let p = project();
+    let llm = paying("never said", R as u64);
+    let budgets = workflow_caps(WorkflowCaps {
+        per_run: Some(RI / 2),
+        ..no_workflow_caps()
+    });
+    let plan = capped_plan(vec![priced_step("work", "seat-a", R, llm)], budgets);
+
+    run_from(&p.store, &plan, "manual").await;
+
+    let j = journal(&p.db);
+    let asks = budget_asks(&j);
+    let body = asks[0].body.words();
+    assert!(!body.contains("over the cap"), "{body}");
+    assert!(body.contains("A cap of 0 refuses paid calls"), "{body}");
+}

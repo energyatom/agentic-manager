@@ -254,3 +254,63 @@ async fn fifty_seeded_interleavings_never_pass_a_shared_scope_jointly() {
     }
     assert!(refused > 0, "some interleaving reaches a cap");
 }
+
+/// Owner answer (5), 2026-12-12: a branch waiting at its budget that its
+/// join cancels (quorum met) keeps its open Budget ask, labelled "branch
+/// cancelled" in the item's words; nothing else changes.
+#[tokio::test(start_paused = true)]
+async fn a_budget_ask_of_a_branch_cancelled_at_its_join_says_branch_cancelled() {
+    let p = project();
+    let slow = |seat: &str| -> Arc<FakeLlm> {
+        Arc::new(FakeLlm::new(vec![
+            ScriptedTurn::text(says(seat))
+                .usage(0, BRANCH as u64)
+                .delay(Duration::from_secs(5)),
+        ]))
+    };
+    let one = slow(SEATS[0]);
+    let two = slow(SEATS[1]);
+    // Reserves more than the whole run cap: always refused, at once.
+    let three = Arc::new(FakeLlm::new(vec![ScriptedTurn::text(says(SEATS[2]))]));
+    let branches = vec![
+        priced(branch(SEATS[0], one), BRANCH),
+        priced(branch(SEATS[1], two), BRANCH),
+        priced(branch(SEATS[2], three.clone()), 300_000),
+    ];
+    let base = fan_plan(
+        branches,
+        4,
+        Some((
+            join_of(&SEATS, JoinWait::Quorum, 2, BranchFailure::Ask),
+            fan_in(answers(GATHERED)),
+        )),
+    );
+    let plan = RunPlan {
+        workflow: WF.into(),
+        money: money_with(run_cap(CAP)),
+        ..base
+    };
+
+    let outcome = run(&p, &plan).await;
+
+    assert_eq!(three.calls(), 0, "{outcome:?}");
+    let j = journal(&p.db);
+    let third = branch_row(&j, SEATS[2]);
+    assert_eq!(third.status, "cancelled", "{:#?}", j.shape());
+    assert_eq!(third.ended_reason.as_deref(), Some("cancelled_at_join"));
+    let asks = budget_asks(&j);
+    assert_eq!(asks.len(), 1, "{:#?}", j.items);
+    assert_eq!(asks[0].step_run_id, third.id);
+    assert!(
+        asks[0].title.contains("branch cancelled"),
+        "{}",
+        asks[0].title
+    );
+    // The other branches' items, had they any, are not labelled.
+    assert!(
+        j.items
+            .iter()
+            .filter(|i| i.step_run_id != third.id)
+            .all(|i| !i.title.contains("branch cancelled"))
+    );
+}

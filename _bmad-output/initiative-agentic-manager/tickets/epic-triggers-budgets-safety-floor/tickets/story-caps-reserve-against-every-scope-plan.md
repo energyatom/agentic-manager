@@ -244,3 +244,23 @@ Owner questions (conservative behaviour built): as Design Notes (1)-(7); plus (8
 - Review: round 1 patched 3 medium and 3 low, deferred 3 and rejected 2. Round 2 patched 2 medium and 3 low, and deferred 1 (pre-existing probe spend).
 - Verification: the RULE-11 suite (49 tests), `just check` and `just golden` are green after merging origin/main (b399e5e).
 - followup_review_recommended: false. Round 2 patched no high, and the owner's two-round limit is reached.
+
+## Owner answers of 2026-12-12 on PR 142 (follow-up commit)
+
+- (3) settle as reported; (4) 80% alert as a Notice: assess size; (5) label "branch cancelled"; (8) one cap-0 sentence; (1), (2), (6), (7): no code.
+
+### Red run (owner answers, 2026-12-12)
+
+- Before any `src/` change: `cargo nextest run -p am-e2e --test rule_11_budget_breach --test rule_11_budget_branches`: 14 run, 11 passed, 3 failed as intended:
+  - `usage_above_its_reservation_settles_and_the_next_call_is_refused_naming_the_overshoot`: the next call is already refused (second model never called, ledger settled at 0.3 as reported), but the body lacks "EUR 0.15 over the cap" and the cap-0 sentence.
+  - `a_breach_within_the_cap_names_no_overshoot`: lacks the cap-0 sentence.
+  - `a_budget_ask_of_a_branch_cancelled_at_its_join_says_branch_cancelled`: the branch ends `cancelled_at_join` with its ask open, titled "Step spread stopped at its budget" (no label).
+
+### Owner-answer changes
+
+- (3) Already true in the code: usage above a reservation settles as reported and the next reservation is refused at once (now tested). Added: the Budget ask body says "Spend is already <CUR> <amount> over the cap." when settled-or-reserved spend is past the cap (micro-units through `am_domain::money::units`).
+- (8) The Budget ask body adds "A cap of 0 refuses paid calls and allows free ones."
+- (5) The item reader adds " (branch cancelled)" to a Budget ask's title when its step run ended `cancelled_at_join`. The stored words do not change (0008 fixes them), and no behaviour changes. A shared ask (several branches linked through `budget_breaches`) is labelled by the step run it was raised on.
+- (4) Deferred, not built: 0032's `notices.kind` CHECK allows only `config_invalid` and `schedule_invalid`. A new kind needs a rebuild of the notices table in SQLite (copying its rows), which is not an additive migration, and `notice::raise` holds its own kind allow-list. That is more than "a new kind and a raise call". The coordinator tracks a follow-up. Migration stays 0033.
+- No code review: the delta is under 150 lines of code.
+- Verification: `just check` (3,547 passed) and `just golden` (17/17) are green; origin/main has not moved (b399e5e).

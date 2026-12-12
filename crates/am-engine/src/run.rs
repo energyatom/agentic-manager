@@ -5131,7 +5131,17 @@ impl Run<'_> {
                 units(breach.reservation_micro)
             ),
         };
+        // Owner answer (3), 2026-12-12: usage above a reservation settles as
+        // reported, so spend may already be past the cap; say by how much.
+        if breach.kind == am_store::BreachKind::Over && breach.spend_micro > breach.cap_micro {
+            body.push_str(&format!(
+                " Spend is already {cur} {} over the cap.",
+                units(breach.spend_micro.saturating_sub(breach.cap_micro))
+            ));
+        }
         body.push_str(" Nothing was called.");
+        // Owner answer (8), 2026-12-12.
+        body.push_str(" A cap of 0 refuses paid calls and allows free ones.");
         body.push_str(if breach.scope == am_store::CapScope::CompanyWeek {
             " Every active schedule is paused (budget) until you decide."
         } else {

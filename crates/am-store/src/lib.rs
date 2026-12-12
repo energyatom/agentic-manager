@@ -5354,7 +5354,10 @@ impl InboxItemRow {
 }
 
 /// The columns of an [`InboxItemRow`], in [`raw_item`]'s order.
-const ITEM_COLUMNS: &str = "id, kind, status, run_id, step_run_id, payload, taint, title, body, created_at, resolved_at, resolved_by, decision, note, max_returns, choices, choice, closed, closed_at, closed_by, body_untrusted";
+/// Owner answer (5), 2026-12-12: a Budget ask whose branch its join
+/// cancelled reads "(branch cancelled)" after its title; the stored words
+/// never change (0008), so the label is added as the item is read.
+const ITEM_COLUMNS: &str = "id, kind, status, run_id, step_run_id, payload, taint, CASE WHEN kind = 'budget_ask' AND EXISTS (SELECT 1 FROM step_runs s WHERE s.id = inbox_items.step_run_id AND s.ended_reason = 'cancelled_at_join') THEN title || ' (branch cancelled)' ELSE title END, body, created_at, resolved_at, resolved_by, decision, note, max_returns, choices, choice, closed, closed_at, closed_by, body_untrusted";
 
 /// An item row as SQLite holds it, before its kind and decision are read.
 struct RawItem {
