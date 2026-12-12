@@ -131,6 +131,7 @@ impl Rig {
             turn: 1,
             try_kind: am_store::TryKind::First,
             window: None,
+            caps: am_store::CallCaps::none("2026-11".to_string()),
         })
         .unwrap();
         call
@@ -374,6 +375,7 @@ fn repeating_mark_lost_leaves_the_ledger_total_unchanged() {
         turn: 2,
         try_kind: am_store::TryKind::First,
         window: None,
+        caps: am_store::CallCaps::none("2026-11".to_string()),
     })
     .unwrap();
     r.mark_lost(&lost).unwrap();

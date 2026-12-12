@@ -774,6 +774,7 @@ mod tests {
                 turn: 1,
                 try_kind: am_store::TryKind::First,
                 window: None,
+                caps: am_store::CallCaps::none("2026-11".into()),
             },
         )
         .unwrap();

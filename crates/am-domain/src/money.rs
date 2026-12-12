@@ -151,3 +151,24 @@ fn ceil_div(n: i128, d: i128) -> Result<i64, MoneyError> {
     let q = n / d + i128::from(n % d != 0);
     i64::try_from(q).map_err(|_| MoneyError::Overflow)
 }
+
+/// Story 4.2: an amount of micro-units in units, as people read it: up to
+/// six decimals, trailing zeros trimmed, `0` when zero, no grouping.
+///
+/// ```
+/// use am_domain::money::units;
+/// assert_eq!(units(1_500_000), "1.5");
+/// assert_eq!(units(1), "0.000001");
+/// assert_eq!(units(0), "0");
+/// ```
+pub fn units(micro: i64) -> String {
+    let sign = if micro < 0 { "-" } else { "" };
+    let micro = i128::from(micro).abs();
+    let (whole, frac) = (micro / 1_000_000, micro % 1_000_000);
+    if frac == 0 {
+        format!("{sign}{whole}")
+    } else {
+        let digits = format!("{frac:06}");
+        format!("{sign}{whole}.{}", digits.trim_end_matches('0'))
+    }
+}

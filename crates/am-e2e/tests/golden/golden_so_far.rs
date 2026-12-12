@@ -1001,10 +1001,14 @@ async fn seed_tainted_row(
         table: Some(decl.clone()),
         ..support::poisoned(support::step("seed", llm))
     };
-    let plan = RunPlan {
+    let mut plan = RunPlan {
         workflow: "seed".into(),
         ..support::plan(vec![seed])
     };
+    // Story 4.2: the seed's ledger rows are in the company currency, so the
+    // sample's company week cap can be checked against them (a row in
+    // another currency fails closed, RULE-11).
+    plan.money.rate.currency = snapshot.company().currency.clone();
     let store = am_store::Store::open(&db).unwrap();
     let outcome = am_engine::run::run_plan(
         &store,

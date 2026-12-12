@@ -256,6 +256,7 @@ impl Rig {
             turn: seq,
             try_kind: TryKind::First,
             window: None,
+            caps: am_store::CallCaps::none("2026-11".to_string()),
         })
         .unwrap();
         call
@@ -425,7 +426,7 @@ impl Rig {
 #[test]
 fn migration_0027_is_the_schema() {
     // Story 4.28 adds 0030 (untrusted words); story 4.1 adds 0031 (schedules).
-    assert_eq!(SCHEMA_VERSION, 32);
+    assert_eq!(SCHEMA_VERSION, 33);
 }
 
 // ------------------------------------------------------------ the record

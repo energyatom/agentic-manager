@@ -602,6 +602,7 @@ async fn an_inbox_event_carries_only_the_id_and_status() {
             turn: 1,
             try_kind: am_store::TryKind::First,
             window: None,
+            caps: am_store::CallCaps::none("2026-11".to_string()),
         },
     )
     .unwrap();
@@ -1049,6 +1050,7 @@ fn stuck(rig: &Rig, how: Stuck) -> String {
                     turn: 1,
                     try_kind: am_store::TryKind::First,
                     window: None,
+                    caps: am_store::CallCaps::none("2026-11".to_string()),
                 },
             )
             .unwrap();

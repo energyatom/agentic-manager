@@ -631,6 +631,7 @@ impl Rig {
             turn: seq,
             try_kind: am_store::TryKind::First,
             window: None,
+            caps: am_store::CallCaps::none("2026-11".to_string()),
         })
     }
 
@@ -1884,6 +1885,7 @@ fn a_second_repair_on_the_repair_turn_is_refused_unless_a_retry_or_fallback() {
             turn: 2,
             try_kind: kind,
             window: None,
+            caps: am_store::CallCaps::none("2026-11".to_string()),
         })
     };
     repair_try("call-2", 2, am_store::TryKind::First).unwrap();

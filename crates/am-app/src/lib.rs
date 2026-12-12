@@ -30,6 +30,7 @@ use am_render as _;
 use am_services as _;
 
 pub mod accounts;
+pub mod budgets;
 pub mod cli;
 pub mod egress;
 pub mod gate;

@@ -736,6 +736,36 @@ path = "tests/engine/schedule_notice.rs"
 name = "schedule_notice_surface"
 path = "tests/trust/schedule_notice_surface.rs"
 
+# Story 4.2: RULE-11, caps reserve against every scope. The shared rigs are
+# tests/trust/support/budget.rs and budget_run.rs.
+[[test]]
+name = "rule_11_budget_scopes"
+path = "tests/trust/rule_11_budget_scopes.rs"
+
+[[test]]
+name = "rule_11_budget_property"
+path = "tests/trust/rule_11_budget_property.rs"
+
+[[test]]
+name = "rule_11_budget_breach"
+path = "tests/trust/rule_11_budget_breach.rs"
+
+[[test]]
+name = "rule_11_budget_assistant"
+path = "tests/trust/rule_11_budget_assistant.rs"
+
+[[test]]
+name = "rule_11_budget_branches"
+path = "tests/trust/rule_11_budget_branches.rs"
+
+[[test]]
+name = "rule_11_budget_tries"
+path = "tests/trust/rule_11_budget_tries.rs"
+
+[[test]]
+name = "rule_11_budget_status"
+path = "tests/trust/rule_11_budget_status.rs"
+
 [dev-dependencies]
 # Story 3.13: the tainted-row golden variant's seam
 # (`am_app::run::testing::with_row_inputs`), compiled only under the feature.

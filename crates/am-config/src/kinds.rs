@@ -53,6 +53,7 @@ pub(crate) const COMPANY_KEYS: &[&str] = &[
     "currency",
     "week_start",
     "max_chain_depth",
+    "budget",
     "default_model",
     "teams",
     "hats",
@@ -407,6 +408,14 @@ pub(crate) fn company(
     let week_start =
         value(f.choice(rep, "week_start", WEEKDAYS)).unwrap_or_else(|| "monday".into());
     let max_chain_depth = f.int(rep, "max_chain_depth", 1, 5).unwrap_or(3) as u8;
+    // Story 4.2 (AD-9): the company week cap, in company-currency units.
+    let budget = f.get("budget").and_then(|n| {
+        let b = fields(rep, n, "budget")?;
+        b.allow(rep, &["per_week"]);
+        Some(CompanyBudget {
+            per_week: b.micros(rep, "per_week"),
+        })
+    });
     // Story 2.6 (owner Q4(a)): the company default model.
     let default_model = f.get("default_model").and_then(|n| {
         model_ref_for(
@@ -495,6 +504,7 @@ pub(crate) fn company(
         teams,
         hats,
         default_model,
+        budget,
     })
 }
 
@@ -2366,10 +2376,11 @@ pub(crate) fn seat(
     unique(rep, "tool", &tools);
     let budget = f.get("budget").and_then(|n| {
         let b = fields(rep, n, "budget")?;
-        b.allow(rep, &["per_run", "per_week"]);
+        b.allow(rep, &["per_run", "per_week", "per_month"]);
         Some(Budget {
             per_run: b.micros(rep, "per_run"),
             per_week: b.micros(rep, "per_week"),
+            per_month: b.micros(rep, "per_month"),
         })
     });
     Some(Seat {

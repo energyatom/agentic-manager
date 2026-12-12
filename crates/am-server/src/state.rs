@@ -57,6 +57,7 @@ struct Shared {
     /// the snapshot a run pinned (am-app's), released with the writer.
     pin_check: Mutex<Option<Arc<dyn PinCheck>>>,
     run_driver: Mutex<Option<Arc<dyn am_domain::RunDriver>>>,
+    budget_source: Option<Arc<dyn BudgetSource>>,
     events: EventLog,
     cli_token: CliToken,
     auth: Mutex<Auth>,
@@ -82,10 +83,26 @@ pub struct AppStateBuilder {
     project_writer: Option<am_store::Writer>,
     pin_check: Option<Arc<dyn PinCheck>>,
     run_driver: Option<Arc<dyn am_domain::RunDriver>>,
+    budget_source: Option<Arc<dyn BudgetSource>>,
     extra_origins: Vec<String>,
 }
 
+/// Story 4.2 (AD-4, AD-9): the project's caps as its current config
+/// declares them, with the company currency and the budget week and month
+/// the clock is in now (company time). am-app implements it; without one,
+/// `GET /api/v1/budgets` refuses in words.
+pub trait BudgetSource: Send + Sync {
+    /// `(caps, currency, week, month)`, or why the config cannot be read.
+    fn budgets(&self) -> Result<(am_store::Budgets, String, String, String), String>;
+}
+
 impl AppStateBuilder {
+    /// Story 4.2: the source of the project's caps for the budgets route.
+    pub fn budget_source(mut self, source: Arc<dyn BudgetSource>) -> Self {
+        self.budget_source = Some(source);
+        self
+    }
+
     /// Story 4.1 (AD-4, AD-19): the process's run driver, through which the
     /// run start route starts a run (am-app implements it; am-server may
     /// not depend on am-app). Without one, the route refuses.
@@ -144,6 +161,7 @@ impl AppStateBuilder {
                 project_writer: Mutex::new(self.project_writer),
                 pin_check: Mutex::new(self.pin_check),
                 run_driver: Mutex::new(self.run_driver),
+                budget_source: self.budget_source,
                 events: EventLog::new(self.event_window),
                 cli_token: CliToken::generate(),
                 auth: Mutex::new(Auth::default()),
@@ -167,6 +185,7 @@ impl AppState {
             project_writer: None,
             pin_check: None,
             run_driver: None,
+            budget_source: None,
             extra_origins: Vec::new(),
         }
     }
@@ -244,6 +263,10 @@ impl AppState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    pub(crate) fn budget_source(&self) -> Option<Arc<dyn BudgetSource>> {
+        self.shared.budget_source.clone()
     }
 
     pub(crate) fn pin_check(&self) -> Option<Arc<dyn PinCheck>> {

@@ -49,6 +49,8 @@ fn expected() -> Vec<RouteSpec> {
         spec("GET", "/api/v1/schedules", RouteClass::CliClass, false),
         // Story 4.1 Q8 addendum: open notices (not tied to a run), a read.
         spec("GET", "/api/v1/notices", RouteClass::CliClass, false),
+        // Story 4.2 (AD-9): the caps' meters and 80% alerts, a read.
+        spec("GET", "/api/v1/budgets", RouteClass::CliClass, false),
         spec("GET", "/api/v1/runs/{id}", RouteClass::CliClass, false),
         spec("GET", "/api/v1/events", RouteClass::CliClass, false),
         // Story 3.17: the lineage of an output, computed from the journal.

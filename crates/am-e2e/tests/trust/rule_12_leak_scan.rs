@@ -291,6 +291,7 @@ fn one_step_journaled() -> am_engine::journal::LinearWorkflow {
             },
             timezone: jiff::tz::TimeZone::UTC,
             week_start: jiff::civil::Weekday::Monday,
+            budgets: Default::default(),
         },
         system: am_domain::Instruction::authored("You are a step in a test workflow."),
         step_prompt: |step_key, workflow| {

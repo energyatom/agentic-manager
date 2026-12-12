@@ -37,6 +37,8 @@ pub(crate) struct Reservation<'a> {
     pub counted_input_tokens: u64,
     pub max_output_tokens: u32,
     pub week: &'a str,
+    /// Story 4.2: the company-local budget month (`YYYY-MM`).
+    pub month: &'a str,
     pub team: &'a str,
 }
 
@@ -60,6 +62,12 @@ pub(crate) fn reserve(
             &format!("its budget week `{}` is not a date (YYYY-MM-DD)", r.week),
         ));
     }
+    if !crate::budget::is_month(r.month) {
+        return Err(refused(
+            r.call_id,
+            &format!("its budget month `{}` is not a month (YYYY-MM)", r.month),
+        ));
+    }
     if !r.team.is_empty() && !am_domain::config_names::is_config_id(r.team) {
         return Err(refused(
             r.call_id,
@@ -79,8 +87,8 @@ pub(crate) fn reserve(
     tx.execute(
         "INSERT INTO ledger (id, model_call_id, run_id, kind, reserved_micro_usd, state, rate_snapshot, created_at,
              currency, reserved_micro_company, input_micro_usd_per_mtok, output_micro_usd_per_mtok,
-             company_micro_per_usd, prices_updated, counted_input_tokens, max_output_tokens, local, week, team)
-         VALUES (?1, ?2, ?3, 'model', ?4, 'reserved', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+             company_micro_per_usd, prices_updated, counted_input_tokens, max_output_tokens, local, week, team, month)
+         VALUES (?1, ?2, ?3, 'model', ?4, 'reserved', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
         params![
             new_id(),
             r.call_id,
@@ -99,6 +107,7 @@ pub(crate) fn reserve(
             local,
             r.week,
             r.team,
+            r.month,
         ],
     )?;
     let args = json!({

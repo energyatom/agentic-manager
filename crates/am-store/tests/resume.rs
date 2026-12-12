@@ -190,6 +190,7 @@ impl Rig {
             turn,
             try_kind: TryKind::First,
             window: None,
+            caps: am_store::CallCaps::none("2026-11".to_string()),
         })
         .unwrap();
         call
@@ -325,6 +326,7 @@ fn a_tainted_attempts_reply_keeps_its_taint() {
             turn: 1,
             try_kind: TryKind::First,
             window: None,
+            caps: am_store::CallCaps::none("2026-11".to_string()),
         })
         .unwrap();
         id

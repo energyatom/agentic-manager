@@ -374,6 +374,7 @@ impl Rig {
             turn: seq,
             try_kind: TryKind::First,
             window: None,
+            caps: am_store::CallCaps::none("2026-11".to_string()),
         })
         .unwrap();
         call
@@ -828,7 +829,7 @@ fn schema_is_version_21() {
     // Story 2.9 adds 0026 (file probes).
     // Story 4.22 adds 0027 (what a review is shown).
     // Story 4.28 adds 0030 (untrusted words); story 4.1 adds 0031 (schedules).
-    assert_eq!(SCHEMA_VERSION, 32);
+    assert_eq!(SCHEMA_VERSION, 33);
 }
 
 // ------------------------------------------------------------ the delivery row (S2 to S7)

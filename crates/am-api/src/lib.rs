@@ -112,6 +112,48 @@ pub struct NoticeDto {
     pub created_at: String,
 }
 
+/// Story 4.2 (AD-9, AD-14): `GET /api/v1/budgets`: every configured cap's
+/// meter and every 80% alert, in the company currency, from the same sums
+/// the writer checks reservations with.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetsDto {
+    pub caps: Vec<BudgetLineDto>,
+    pub alerts: Vec<BudgetAlertDto>,
+}
+
+/// One cap's meter: `scope` is the scope's id (`run`, `seat_week`, …),
+/// `key` the seat, workflow or run it applies to (empty for the company),
+/// `period` its week, month or run; amounts in company micro-units.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetLineDto {
+    pub scope: String,
+    pub key: String,
+    pub period: String,
+    pub currency: String,
+    pub settled_micro: i64,
+    pub reserved_micro: i64,
+    pub cap_micro: i64,
+    /// Ledger rows in the scope that cannot be checked against the cap
+    /// (another currency, or no company amount); non-zero means every
+    /// reservation there is refused.
+    pub unchecked: i64,
+}
+
+/// One 80% alert, recorded once per scope, key and period.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetAlertDto {
+    pub scope: String,
+    pub key: String,
+    pub period: String,
+    pub currency: String,
+    pub spend_micro: i64,
+    pub cap_micro: i64,
+    pub created_at: String,
+}
+
 /// One step of a run, in its order (`seq`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
