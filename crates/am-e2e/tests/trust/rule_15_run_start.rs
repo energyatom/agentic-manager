@@ -383,25 +383,13 @@ fn keys(db: &Path) -> i64 {
         .unwrap()
 }
 
-/// Review (2026-12-12): the driver's own stop. `cancel_all` cancels the
-/// token of a run it drives (the run ends `cancelled`), and every later
-/// start is refused in words, writing no run and no key.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_serve_drivers_stop_cancels_its_run_and_refuses_every_later_start() {
-    let cli = cli();
-    let (_root, db, _store, driver, _llm) = bare_driver(&cli);
-    let started = driver.start(manual(WORKFLOW, "key-a")).await.unwrap();
-    let am_domain::RunStarted::Started { run_id } = started else {
-        panic!("{started:?}");
-    };
-    assert_eq!(driver.driving(), vec![run_id.clone()]);
-
-    driver.cancel_all();
+/// The status of `run_id` once it is `cancelled` (within 4 s).
+async fn cancelled(db: &Path, run_id: &str) -> String {
     let mut status = String::new();
     for _ in 0..400 {
-        status = Reader::open(&db)
+        status = Reader::open(db)
             .unwrap()
-            .run(&run_id)
+            .run(run_id)
             .unwrap()
             .unwrap()
             .status;
@@ -410,26 +398,61 @@ async fn the_serve_drivers_stop_cancels_its_run_and_refuses_every_later_start() 
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    assert_eq!(status, "cancelled");
+    status
+}
+
+/// Review (2026-12-12), story 4.4 (owner, 2026-12-12: "a manual start runs
+/// only that run and never clears the global stop"): the driver's own
+/// stop. With Stop everything persisted (the route and the loop persist it
+/// before `cancel_all`), `cancel_all` cancels the token of a run it drives
+/// (the run ends `cancelled`); a scheduled start is then refused in words,
+/// writing no run; a person's manual start runs, only that run, on a fresh
+/// token, and leaves the flag set; a later `cancel_all` cancels it too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_serve_drivers_stop_cancels_its_runs_and_refuses_starts_that_are_not_a_persons() {
+    let cli = cli();
+    let (_root, db, store, driver, _llm) = bare_driver(&cli);
+    let started = driver.start(manual(WORKFLOW, "key-a")).await.unwrap();
+    let am_domain::RunStarted::Started { run_id } = started else {
+        panic!("{started:?}");
+    };
+    assert_eq!(driver.driving(), vec![run_id.clone()]);
+
+    store
+        .writer()
+        .exec(owner(), WriteCommand::SetGlobalStop { nonce: None })
+        .unwrap();
+    driver.cancel_all();
+    assert_eq!(cancelled(&db, &run_id).await, "cancelled");
 
     let before = journal(&db);
     let keys_before = keys(&db);
-    let refused = driver.start(manual(WORKFLOW, "key-b")).await.unwrap_err();
-    assert!(
-        refused.0.contains("starts nothing until it restarts"),
-        "{refused}"
-    );
-    assert!(
-        driver
-            .start(am_domain::RunStartRequest::Scheduled {
-                workflow: WORKFLOW.into(),
-                trigger_id: "t".into(),
-            })
-            .await
-            .is_err()
-    );
+    let refused = driver
+        .start(am_domain::RunStartRequest::Scheduled {
+            workflow: WORKFLOW.into(),
+            trigger_id: "t".into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(refused.is_stopped(), "{refused}");
+    assert!(refused.0.contains("agentic stop --release"), "{refused}");
     assert_eq!(journal(&db).runs, before.runs, "no run");
     assert_eq!(keys(&db), keys_before, "no key");
+
+    let second = driver.start(manual(WORKFLOW, "key-b")).await.unwrap();
+    let am_domain::RunStarted::Started { run_id: second } = second else {
+        panic!("{second:?}");
+    };
+    assert!(
+        Reader::open(&db).unwrap().global_stop().unwrap().is_some(),
+        "a manual start never clears the flag"
+    );
+    driver.cancel_all();
+    assert_eq!(
+        cancelled(&db, &second).await,
+        "cancelled",
+        "a later stop reaches a run started in the hold"
+    );
 }
 
 /// Review (2026-12-12): a refused start leaves no key (the key is recorded

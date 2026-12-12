@@ -63,6 +63,10 @@ fn expected() -> Vec<RouteSpec> {
             RouteClass::CliClass,
             true,
         ),
+        // Story 4.4 (R6, AD-20): Stop everything and its release (the
+        // release handler refuses the CLI token in words).
+        spec("POST", "/api/v1/stop", RouteClass::CliClass, true),
+        spec("POST", "/api/v1/stop/release", RouteClass::CliClass, true),
         // Story 4.1 Q8 addendum: open notices (not tied to a run), a read.
         spec("GET", "/api/v1/notices", RouteClass::CliClass, false),
         // Story 4.2 (AD-9): the caps' meters and 80% alerts, a read.

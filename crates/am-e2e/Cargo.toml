@@ -784,6 +784,16 @@ path = "tests/trust/rule_11_budget_ask_owner_child.rs"
 name = "rule_11_no_engine_raise_or_resume"
 path = "tests/trust/rule_11_no_engine_raise_or_resume.rs"
 
+# Story 4.4 (R6, AD-20): the persisted global stop flag, its release and the
+# writer's refusals while it holds; Stop everything over the API.
+[[test]]
+name = "rule_11_stop_flag"
+path = "tests/trust/rule_11_stop_flag.rs"
+
+[[test]]
+name = "rule_11_stop_route"
+path = "tests/trust/rule_11_stop_route.rs"
+
 [[test]]
 name = "rule_11_budget_alert_notice"
 path = "tests/trust/rule_11_budget_alert_notice.rs"

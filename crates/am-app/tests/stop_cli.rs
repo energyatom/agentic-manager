@@ -36,8 +36,9 @@
 //!     nothing at all: "agentic: nothing is running in <project>: no run is
 //!     running, waiting, queued or interrupted", exit 0
 //!     `agentic serve` holding: never signalled; story 4.1: asked through
-//!     the stop request alone to stop the runs it drives and start nothing
-//!     until it restarts; exit 1 only while it has not taken the request (a
+//!     the stop request alone to stop the runs it drives and (story 4.4)
+//!     start nothing on its own until `agentic stop --release`; exit 1 only
+//!     while it has not taken the request (a
 //!     run still unfinished once it took it is named "not yet ended", exit 0)
 //!     another Mac, or a record that cannot be read: no signal, worded, exit 1
 //!     `agentic stop extra`: a usage line, exit 2
@@ -1449,7 +1450,7 @@ fn serve_was_asked(words: &str) {
     assert!(
         words.contains("no signal")
             && words.contains(
-                "to stop the runs it drives at their next safe point and to start nothing until it restarts"
+                "to stop the runs it drives at their next safe point and to start nothing on its own until `agentic stop --release`"
             ),
         "{words}"
     );
@@ -1556,8 +1557,9 @@ async fn stop_never_signals_a_holder_on_another_mac_or_a_changed_record() {
 // ------------------------------------------------------------ C14
 
 /// C14 (D9): a live holder on this Mac while nothing is running, waiting
-/// or queued (one run finished): `agentic stop` sends no signal, prints that
-/// nothing is running and exits 0.
+/// or queued (one run finished): `agentic stop` sends no signal and prints
+/// that nothing is running. Story 4.4: the holder keeps the store, so Stop
+/// everything cannot be persisted: said in words, exit 1, the flag unset.
 #[tokio::test]
 async fn stop_never_signals_a_holder_when_nothing_is_running_or_waiting() {
     let env = env();
@@ -1573,12 +1575,18 @@ async fn stop_never_signals_a_holder_when_nothing_is_running_or_waiting() {
 
     let stopped = env.stop(&root);
 
-    assert_eq!(stopped.code, 0, "{}", stopped.all());
+    assert_eq!(stopped.code, 1, "{}", stopped.all());
     assert!(
         stopped.out.contains(NOTHING) && stopped.out.contains(NOTHING_TAIL),
         "{}",
         stopped.all()
     );
+    assert!(
+        stopped.err.contains("Stop everything was not set"),
+        "{}",
+        stopped.all()
+    );
+    assert!(env.reader(&root).global_stop().unwrap().is_none());
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(holder.sigterms(), 0, "nothing to stop, so no signal");
     assert!(holder.child.is_alive());

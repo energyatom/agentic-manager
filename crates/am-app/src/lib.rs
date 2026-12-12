@@ -53,6 +53,7 @@ pub mod serving;
 pub mod smoke;
 mod spend;
 pub mod spike;
+pub mod stop_hold;
 pub mod stop_watch;
 pub mod terminal;
 pub mod user;

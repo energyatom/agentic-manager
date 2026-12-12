@@ -24,6 +24,7 @@ use crate::lineage;
 use crate::pairing::Attempt;
 use crate::runs;
 use crate::state::AppState;
+use crate::stop;
 use crate::{EVENTS_PATH, WS_PROTOCOL_PREFIX};
 
 const INDEX_HTML: &str = include_str!("../../../web/index.html");
@@ -138,6 +139,10 @@ fn shipped() -> Vec<Route> {
             CliClass,
             runs::resume_schedule,
         ),
+        // Story 4.4 (R6, AD-20): Stop everything, persisted; its release
+        // is a session's only (the handler refuses the CLI token).
+        Route::change("/api/v1/stop", CliClass, stop::stop),
+        Route::change("/api/v1/stop/release", CliClass, stop::release),
         // Story 4.1, Q8 addendum: the open notices, read only.
         Route::read("/api/v1/notices", CliClass, runs::notices),
         // Story 4.2 (AD-9): every cap's meter and the 80% alerts, read only.

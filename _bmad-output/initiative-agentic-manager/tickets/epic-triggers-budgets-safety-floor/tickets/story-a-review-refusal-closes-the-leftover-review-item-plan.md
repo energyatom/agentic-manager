@@ -144,3 +144,11 @@ PR #153, not merged. `just check`: 3615 passed, 8 skipped. `just golden`:
 The owner questions are in the PR body. `story/4-4` also adds a migration
 numbered 0036: whichever merges second renumbers to 0037 and moves the
 schema version pins.
+
+Owner, 2026-12-13, both questions accepted as recommended: only a person closes
+the leftover item; a tainted leftover is closed without typing its id.
+
+After 4.4 merged (main 98d40a3), main was merged into this branch: this
+story's migration is `0037_review_refused_close.sql` (4.4 took 0036), so the
+schema is 37 and the matrix's row 8 reads "schema 36 opens at 37". No code
+changed beyond the renumber and the version pins.

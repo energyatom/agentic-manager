@@ -1,0 +1,445 @@
+//! Epic 4 story 4 at the CLI (R6; AD-8, AD-15, AD-20 as amended
+//! 2026-12-12; owner 2026-12-12: "a manual start runs only that run and
+//! never clears the global stop; releasing Stop everything needs its own
+//! explicit command"; the release command's name `agentic stop --release`
+//! is the owner's):
+//!
+//! - `agentic stop` with no server sets the persisted flag through the
+//!   store, pauses every active schedule with reason stop and says what it
+//!   stopped in words ("Stopped 0 running workflows and paused 1
+//!   schedule"); `agentic status` then says everything is stopped;
+//!   `agentic schedules list` shows a schedule resumed in the hold as held.
+//! - `agentic stop --release` is refused from piped input (nothing
+//!   written); on a terminal, after the owner types `release`, it clears
+//!   the flag with one `stop.released` entry naming the person and resumes
+//!   no schedule.
+//! - With the flag set, `agentic run` runs only that run to its end; the
+//!   flag is still set afterwards and the run's hand-off into another
+//!   workflow stays queued; `agentic resume` in the hold starts no queued
+//!   run; after the release, `agentic resume` starts it.
+//!
+//! On stream copies of `fixtures/projects/hand-offs` and
+//! `fixtures/projects/cross-teams` (ids read from the fixture's files, never
+//! spelled here, AD-23); every model behind one `FakeLlm`. No network, no
+//! real model. Written before the release exists (tester, 2026-12-13).
+//!
+//! What these tests pin:
+//!
+//! ```text
+//! am_app::cli::ReleaseContext { places, identity, terminal: Box<dyn Terminal>, clock: Arc<dyn Clock> }
+//! am_app::cli::release(args: &[String] /* [--project <folder>] */, ctx, out, err) -> i32
+//!     // `agentic stop --release`; 0 released, 1 refused (in words), 2 usage
+//! ```
+#![forbid(unsafe_code)]
+#![cfg(unix)]
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use am_app::cli::{ReleaseContext, RunContext, StopContext};
+use am_app::runtime::{OpenRequest, Places, Prompt, open_project};
+use am_config::ModelRef;
+use am_domain::{Actor, LlmProvider, RuntimeLayout};
+use am_engine::limits::ExecLimits;
+use am_store::{Reader, RunRow, WriteCommand};
+use am_testkit::{FakeLlm, FakeProjectIdentity, FakeTerminal, ScriptedTurn};
+
+const CLOCK: &str = "2026-12-14T12:00:00Z";
+const HELD: &str = "everything is stopped";
+const RELEASE: &str = "agentic stop --release";
+
+struct Env {
+    dir: tempfile::TempDir,
+    places: Places,
+}
+
+fn env() -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let places = Places::under(&home.join("Library/Application Support"), &home);
+    Env { dir, places }
+}
+
+#[derive(Debug, Clone)]
+struct Ran {
+    code: i32,
+    out: String,
+    err: String,
+}
+
+impl Ran {
+    fn all(&self) -> String {
+        format!("{}\n{}", self.out, self.err)
+    }
+}
+
+fn ran_of(code: i32, out: Vec<u8>, err: Vec<u8>) -> Ran {
+    Ran {
+        code,
+        out: String::from_utf8(out).unwrap(),
+        err: String::from_utf8(err).unwrap(),
+    }
+}
+
+struct NoPrompt;
+
+impl Prompt for NoPrompt {
+    fn interactive(&self) -> bool {
+        false
+    }
+    fn ask(&mut self, _question: &str) -> bool {
+        false
+    }
+}
+
+fn texts(turns: &[&str]) -> Arc<FakeLlm> {
+    Arc::new(FakeLlm::new(
+        turns.iter().map(|t| ScriptedTurn::text(*t)).collect(),
+    ))
+}
+
+/// Every model of the fixture on `llm` (both teams' seats use the one
+/// local Account).
+fn on(llm: &Arc<FakeLlm>) -> am_app::cli::Providers {
+    let llm = llm.clone();
+    Arc::new(move |_m: &ModelRef| Ok(llm.clone() as Arc<dyn LlmProvider>))
+}
+
+fn project_args(root: &Path) -> Vec<String> {
+    vec!["--project".to_string(), root.to_string_lossy().into_owned()]
+}
+
+fn owner() -> Actor {
+    Actor::Human {
+        person: "owner".into(),
+        hat: "Owner".into(),
+    }
+}
+
+/// The workflow ids of a fixture: the one with no `handoff:` (receives)
+/// and the one whose steps hand off with neither a gate nor a table.
+fn sender_and_receiver(root: &Path) -> (String, String) {
+    let mut sender = None;
+    let mut receiver = None;
+    for e in std::fs::read_dir(root.join("workflows")).unwrap() {
+        let p = e.unwrap().path();
+        let stem = p.file_stem().unwrap().to_string_lossy().into_owned();
+        let text = std::fs::read_to_string(&p).unwrap();
+        if !text.contains("handoff:") {
+            receiver = Some(stem);
+        } else if !text.contains("gate:") && !text.contains("table:") {
+            sender = Some(stem);
+        }
+    }
+    (sender.unwrap(), receiver.unwrap())
+}
+
+impl Env {
+    fn copy_of(&self, fixture: &str) -> PathBuf {
+        let root = self.dir.path().join("projects").join(fixture);
+        am_testkit::copy_tree(&am_testkit::fixture(&format!("projects/{fixture}")), &root);
+        root.canonicalize().unwrap()
+    }
+
+    fn run_ctx(&self, llm: &Arc<FakeLlm>) -> RunContext {
+        RunContext {
+            places: self.places.clone(),
+            identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+            terminal: Box::new(FakeTerminal::new()),
+            providers: am_app::cli::fixed(on(llm)),
+            clock: am_testkit::FakeClock::at(CLOCK),
+            limits: ExecLimits::new(),
+            raw_stream: None,
+        }
+    }
+
+    async fn run(&self, root: &Path, workflow: &str, llm: &Arc<FakeLlm>) -> Ran {
+        let mut argv = vec![workflow.to_string()];
+        argv.extend(project_args(root));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = am_app::cli::run(&argv, self.run_ctx(llm), &mut out, &mut err).await;
+        ran_of(code, out, err)
+    }
+
+    async fn resume(&self, root: &Path, llm: &Arc<FakeLlm>) -> Ran {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code =
+            am_app::cli::resume(&project_args(root), self.run_ctx(llm), &mut out, &mut err).await;
+        ran_of(code, out, err)
+    }
+
+    fn stop(&self, root: &Path) -> Ran {
+        let ctx = StopContext {
+            places: self.places.clone(),
+            identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = am_app::cli::stop(&project_args(root), ctx, &mut out, &mut err);
+        ran_of(code, out, err)
+    }
+
+    fn release(&self, root: &Path, term: FakeTerminal) -> Ran {
+        let ctx = ReleaseContext {
+            places: self.places.clone(),
+            identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+            terminal: Box::new(term),
+            clock: am_testkit::FakeClock::at(CLOCK),
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = am_app::cli::release(&project_args(root), ctx, &mut out, &mut err);
+        ran_of(code, out, err)
+    }
+
+    fn status(&self, root: &Path) -> Ran {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = am_app::cli::status(&project_args(root), &self.places, &mut out, &mut err);
+        ran_of(code, out, err)
+    }
+
+    fn schedules_list(&self, root: &Path) -> Ran {
+        let mut argv = vec!["list".to_string()];
+        argv.extend(project_args(root));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = am_app::cli::schedules(&argv, &self.places, &mut out, &mut err);
+        ran_of(code, out, err)
+    }
+
+    fn layout(&self, root: &Path) -> RuntimeLayout {
+        let id = am_config::read_company(root).unwrap().project_id.unwrap();
+        self.places.base.project(&id)
+    }
+
+    fn reader(&self, root: &Path) -> Reader {
+        Reader::open(&self.layout(root).state_db()).unwrap()
+    }
+
+    fn held(&self, root: &Path) -> bool {
+        self.reader(root).global_stop().unwrap().is_some()
+    }
+
+    fn runs_of(&self, root: &Path, workflow: &str) -> Vec<RunRow> {
+        self.reader(root)
+            .runs()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.workflow == workflow)
+            .collect()
+    }
+
+    fn audit(&self, root: &Path, action: &str) -> Vec<serde_json::Value> {
+        let mut out = Vec::new();
+        self.reader(root).export_audit_jsonl(&mut out).unwrap();
+        String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|e| e["action"] == action)
+            .collect()
+    }
+
+    /// One active schedule of `workflow`, written as the loop and the
+    /// owner would; its id.
+    fn active_schedule(&self, root: &Path, workflow: &str) -> String {
+        let req = OpenRequest {
+            root: root.to_path_buf(),
+            confirm_move: false,
+            take_over: false,
+        };
+        let opened = open_project(
+            &self.places,
+            &FakeProjectIdentity::new("Test Mac"),
+            &req,
+            &mut NoPrompt,
+        )
+        .unwrap();
+        let id = am_store::new_id();
+        let w = opened.store.writer();
+        w.exec(
+            Actor::System {
+                component: "scheduler".into(),
+            },
+            WriteCommand::SyncTrigger {
+                trigger_id: id.clone(),
+                workflow: workflow.into(),
+                index: 0,
+                cron: "0 8 * * 2".into(),
+                tz: "UTC".into(),
+                catch_up: "once".into(),
+                next_fire: Some("2026-12-15T08:00:00Z".into()),
+            },
+        )
+        .unwrap();
+        w.exec(
+            owner(),
+            WriteCommand::ResumeTrigger {
+                trigger_id: id.clone(),
+                next_fire: "2026-12-15T08:00:00Z".into(),
+            },
+        )
+        .unwrap();
+        id
+    }
+
+    /// The owner resumes schedule `id` from a terminal.
+    fn resume_schedule(&self, root: &Path, id: &str) -> Ran {
+        let ctx = am_app::cli::SchedulesContext {
+            places: self.places.clone(),
+            identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+            terminal: Box::new(FakeTerminal::new()),
+            clock: am_testkit::FakeClock::at(CLOCK),
+        };
+        let mut argv = vec!["resume".to_string(), id.to_string()];
+        argv.extend(project_args(root));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = am_app::cli::schedules_with(&argv, ctx, &mut out, &mut err);
+        ran_of(code, out, err)
+    }
+
+    fn state(&self, root: &Path, id: &str) -> String {
+        self.reader(root).trigger(id).unwrap().unwrap().state
+    }
+}
+
+/// `agentic stop` with no server: the flag is set and persisted, the one
+/// active schedule paused with reason stop, the words say what it stopped;
+/// `agentic status` says everything is stopped and how to release it; a
+/// schedule resumed in the hold is listed as held, the flag still set.
+#[tokio::test]
+async fn stop_with_no_server_sets_the_flag_and_says_what_it_stopped() {
+    let env = env();
+    let root = env.copy_of("hand-offs");
+    let id = env.active_schedule(&root, "wf-any");
+
+    let stopped = env.stop(&root);
+
+    assert_eq!(stopped.code, 0, "{}", stopped.all());
+    assert!(
+        stopped
+            .out
+            .contains("Stopped 0 running workflows and paused 1 schedule"),
+        "{}",
+        stopped.all()
+    );
+    assert!(stopped.out.contains(RELEASE), "{}", stopped.all());
+    assert!(env.held(&root));
+    assert_eq!(env.state(&root, &id), "paused:stop");
+    let set = env.audit(&root, "stop.set");
+    assert_eq!(set.len(), 1);
+    assert_eq!(set[0]["actor"]["kind"], "human", "{}", set[0]);
+
+    let status = env.status(&root);
+    assert_eq!(status.code, 0, "{}", status.all());
+    assert!(status.out.contains(HELD), "{}", status.all());
+    assert!(status.out.contains(RELEASE), "{}", status.all());
+
+    let resumed = env.resume_schedule(&root, &id);
+    assert_eq!(resumed.code, 0, "{}", resumed.all());
+    assert!(env.held(&root), "a schedule resume never clears the flag");
+    let listed = env.schedules_list(&root);
+    assert!(
+        listed.out.contains("held") && listed.out.contains(RELEASE),
+        "{}",
+        listed.all()
+    );
+}
+
+/// `agentic stop --release` from piped input is refused, nothing written;
+/// on a terminal, once the owner types `release`, the flag is cleared
+/// with one entry naming the person, and no schedule is resumed. A
+/// release with nothing held is refused.
+#[tokio::test]
+async fn release_is_refused_from_piped_input_and_clears_the_flag_on_a_terminal() {
+    let env = env();
+    let root = env.copy_of("hand-offs");
+    let id = env.active_schedule(&root, "wf-any");
+    assert_eq!(env.stop(&root).code, 0);
+
+    let piped = FakeTerminal::piped();
+    piped.line("release");
+    let refused = env.release(&root, piped);
+    assert_eq!(refused.code, 1, "{}", refused.all());
+    assert!(
+        refused.err.contains("interactive terminal"),
+        "{}",
+        refused.all()
+    );
+    assert!(env.held(&root), "still set");
+    assert!(env.audit(&root, "stop.released").is_empty());
+
+    // Anything but `release` typed: nothing is released.
+    let t = FakeTerminal::new();
+    t.line("yes");
+    let declined = env.release(&root, t);
+    assert_eq!(declined.code, 1, "{}", declined.all());
+    assert!(env.held(&root));
+
+    let t = FakeTerminal::new();
+    t.line("release");
+    let released = env.release(&root, t);
+    assert_eq!(released.code, 0, "{}", released.all());
+    assert!(!env.held(&root));
+    let entries = env.audit(&root, "stop.released");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["actor"]["kind"], "human", "{}", entries[0]);
+    assert_eq!(env.state(&root, &id), "paused:stop", "no schedule resumed");
+    assert!(
+        !env.status(&root).out.contains(HELD),
+        "status no longer says everything is stopped"
+    );
+
+    let t = FakeTerminal::new();
+    t.line("release");
+    let again = env.release(&root, t);
+    assert_eq!(again.code, 1, "{}", again.all());
+    assert_eq!(env.audit(&root, "stop.released").len(), 1);
+}
+
+/// With the flag set, `agentic run` runs only that run to its end; the
+/// flag is still set and its hand-off run stays queued; `agentic resume`
+/// in the hold starts no queued run; after the release `agentic resume`
+/// starts it.
+#[tokio::test]
+async fn a_manual_run_in_the_hold_runs_only_that_run_and_leaves_the_flag_set() {
+    let env = env();
+    let root = env.copy_of("cross-teams");
+    let (sender, receiver) = sender_and_receiver(&root);
+    let stopped = env.stop(&root);
+    assert_eq!(stopped.code, 0, "{}", stopped.all());
+    assert!(env.held(&root));
+
+    let llm = texts(&["The work, made.", "Handed it over.", "Taken."]);
+    let ran = env.run(&root, &sender, &llm).await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let sent = env.runs_of(&root, &sender);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].status, "succeeded", "{}", ran.all());
+    assert!(env.held(&root), "a manual start never clears the flag");
+    assert!(env.status(&root).out.contains(HELD));
+    let received = env.runs_of(&root, &receiver);
+    assert_eq!(received.len(), 1, "{}", ran.all());
+    assert_eq!(received[0].status, "queued", "{}", ran.all());
+    assert_eq!(llm.calls(), 2, "the receiving run made no call");
+
+    let resumed = env.resume(&root, &llm).await;
+    assert_eq!(
+        env.runs_of(&root, &receiver)[0].status,
+        "queued",
+        "resume in the hold starts no queued run: {}",
+        resumed.all()
+    );
+    assert_eq!(llm.calls(), 2);
+
+    let t = FakeTerminal::new();
+    t.line("release");
+    let released = env.release(&root, t);
+    assert_eq!(released.code, 0, "{}", released.all());
+    let after = env.resume(&root, &llm).await;
+    assert_eq!(
+        env.runs_of(&root, &receiver)[0].status,
+        "succeeded",
+        "{}",
+        after.all()
+    );
+    assert_eq!(llm.calls(), 3);
+}

@@ -1,5 +1,5 @@
-//! Epic 4 story 30 (AD-7; plan matrix row 8): migration 0036 is additive. A
-//! version-35 database with an open and a resolved Inbox item opens at 36
+//! Epic 4 story 30 (AD-7; plan matrix row 8): migration 0037 is additive. A
+//! version-36 database with an open and a resolved Inbox item opens at 37
 //! behind AD-7's pre-migration copy; every old column of every row reads as
 //! before and the new columns are NULL. Written before the migration exists
 //! (2026-12-13).
@@ -11,7 +11,7 @@ use am_domain::RuntimeLayout;
 use am_store::{Reader, SCHEMA_VERSION};
 use rusqlite::{Connection, types::Value};
 
-const BEFORE: i64 = 35;
+const BEFORE: i64 = 36;
 
 const OLD_COLUMNS: &str = "id, kind, status, run_id, step_run_id, payload, taint, title, body, created_at, resolved_at, resolved_by, decision, note, max_returns, choices, choice, closed, closed_at, closed_by, review_delivery, expired_at, body_untrusted";
 
@@ -19,7 +19,7 @@ fn layout(root: &Path) -> RuntimeLayout {
     RuntimeLayout::at(root.join("rt"))
 }
 
-fn database_at_35(root: &Path) -> PathBuf {
+fn database_at_36(root: &Path) -> PathBuf {
     let rt = layout(root).dir().to_path_buf();
     std::fs::create_dir(&rt).unwrap();
     #[cfg(unix)]
@@ -61,10 +61,10 @@ fn items(path: &Path, columns: &str) -> Vec<Vec<Value>> {
 }
 
 #[test]
-fn migration_0036_is_additive_and_keeps_every_row() {
-    assert_eq!(SCHEMA_VERSION, 36);
+fn migration_0037_is_additive_and_keeps_every_row() {
+    assert_eq!(SCHEMA_VERSION, 37);
     let dir = tempfile::tempdir().unwrap();
-    let path = database_at_35(dir.path());
+    let path = database_at_36(dir.path());
     let before = items(&path, OLD_COLUMNS);
 
     let (store, report) = am_store::open_runtime(&layout(dir.path()), "test-mac".into()).unwrap();
@@ -73,7 +73,7 @@ fn migration_0036_is_additive_and_keeps_every_row() {
         .applied
         .iter()
         .find(|m| (m.from, m.to) == (BEFORE, BEFORE + 1))
-        .unwrap_or_else(|| panic!("35 to 36 is applied: {report:?}"));
+        .unwrap_or_else(|| panic!("36 to 37 is applied: {report:?}"));
     let backup = step.backup.clone().expect("AD-7's pre-migration copy");
     assert!(backup.is_file(), "{}", backup.display());
     assert_eq!(items(&path, OLD_COLUMNS), before, "no old value changed");

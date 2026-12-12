@@ -34,7 +34,7 @@
 //! am_store::NOTICE_BUDGET_ALERT = "budget_alert"
 //!     // raised by the store in the transaction that records a budget_alerts row
 //! migrations 0034_budget_raises.sql (table `budget_raises`), 0035_notice_kinds.sql;
-//!     SCHEMA_VERSION == 35 (36 since story 4.30)
+//!     SCHEMA_VERSION == 35 (37 since story 4.30)
 //! am_engine::scheduler::pause_trigger(store: &Store, by: Actor, trigger_id: &str)
 //!     -> Result<(), ScheduleError>   // Human only; refuses unknown / not active
 //! am_engine::scheduler::resume_trigger: refuses `active` and `paused:invalid-config`

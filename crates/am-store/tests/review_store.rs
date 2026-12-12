@@ -1071,7 +1071,7 @@ fn schema_is_version_22() {
     // Story 2.9 adds 0026 (file probes).
     // Story 4.22 adds 0027 (what a review is shown).
     // Story 4.28 adds 0030 (untrusted words); story 4.1 adds 0031 (schedules).
-    assert_eq!(SCHEMA_VERSION, 36);
+    assert_eq!(SCHEMA_VERSION, 37);
     assert_eq!(StepStatus::WaitingReview.as_str(), "waiting_review");
     assert!(StepStatus::ALL.contains(&StepStatus::WaitingReview));
 }
@@ -3099,7 +3099,7 @@ fn escalation_no_ai_verdict_after_it_and_no_item_before_it() {
 #[test]
 fn migration_0029_rebuilds_review_verdicts_and_keeps_every_other_trigger() {
     // Story 4.28 adds 0030 (untrusted words); story 4.1 adds 0031 (schedules).
-    assert_eq!(SCHEMA_VERSION, 36);
+    assert_eq!(SCHEMA_VERSION, 37);
     let dir = tempfile::tempdir().unwrap();
     let rt = layout(dir.path()).dir().to_path_buf();
     std::fs::create_dir(&rt).unwrap();
@@ -3971,7 +3971,7 @@ fn story_4_28_a_review_item_is_engine_words_and_a_failure_item_untrusted() {
 // story 4.28), a person, and only a person, closes it with the new closed
 // value `review_refused`. A close decides nothing. A review's repair words
 // that point "below" at an earlier message are refused. Written before
-// migration 0036 exists (2026-12-13).
+// migration 0037 exists (2026-12-13).
 
 /// The closed value story 4.30 adds.
 const REVIEW_REFUSED: &str = "review_refused";

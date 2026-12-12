@@ -463,12 +463,16 @@ pub fn schedule_notice(spec: &ScheduleSpec, error: &str, project: &Path) -> NewN
 pub type ConfigSource = Arc<dyn Fn() -> ScheduleConfig + Send + Sync>;
 
 /// The stop request the loop watches for (AD-20): the serve holder's
-/// runtime folder, pid and lock-record start time.
+/// runtime folder, pid and lock-record start time, and (story 4.4) the
+/// person the taken request is persisted as: the request is owner-only,
+/// fresh, single-use and names this process (`am_store::StopRequest`), so
+/// it is the owner's `agentic stop`.
 #[derive(Debug, Clone)]
 pub struct StopWatch {
     pub layout: RuntimeLayout,
     pub pid: u32,
     pub started_at: String,
+    pub owner: Actor,
 }
 
 /// What the loop is built from.
@@ -499,9 +503,17 @@ pub struct ScheduleEntry {
     pub last_fired: Option<String>,
     /// How to resume it, while it is paused.
     pub resume: Option<String>,
+    /// Story 4.4: while Stop everything holds an `active` schedule (one
+    /// resumed during the hold), the words saying it is held.
+    pub held: Option<String>,
 }
 
-fn entry_of(row: ScheduleRow) -> ScheduleEntry {
+/// Story 4.4 (default pending owner): the words of an active schedule
+/// Stop everything holds.
+pub const HELD_WORDS: &str =
+    "held: Stop everything holds it, so it does not fire until `agentic stop --release`";
+
+fn entry_of(row: ScheduleRow, stopped: bool) -> ScheduleEntry {
     let catch_up = CatchUp::parse(&row.catch_up);
     // Story 4.3 (DR-318): the command refuses while `agentic serve` holds
     // the project, so the words say so.
@@ -511,7 +523,9 @@ fn entry_of(row: ScheduleRow) -> ScheduleEntry {
             row.id
         )
     });
+    let held = (stopped && row.state == ACTIVE).then(|| HELD_WORDS.to_string());
     ScheduleEntry {
+        held,
         words: describe(&row.cron, catch_up),
         id: row.id,
         workflow: row.workflow,
@@ -528,7 +542,61 @@ fn entry_of(row: ScheduleRow) -> ScheduleEntry {
 
 /// Every schedule, by workflow, then index, with its words.
 pub fn list(reader: &Reader) -> Result<Vec<ScheduleEntry>, ScheduleError> {
-    Ok(reader.schedules()?.into_iter().map(entry_of).collect())
+    let stopped = reader.global_stop()?.is_some();
+    Ok(reader
+        .schedules()?
+        .into_iter()
+        .map(|row| entry_of(row, stopped))
+        .collect())
+}
+
+/// Story 4.4 (AD-20 as amended 2026-12-12; default (3) pending owner): a
+/// person's release of Stop everything at `now`. Every `active` schedule
+/// whose next fire fell due during the hold has that fire skipped and
+/// logged (reason `stopped`, never caught up) and its next fire computed
+/// from `now`; no schedule is resumed; the flag is cleared. The writer
+/// refuses anyone but a person, and a release while nothing holds, with
+/// nothing written. Returns how many fires were skipped.
+pub fn release_stop(store: &Store, by: Actor, now: Timestamp) -> Result<usize, ScheduleError> {
+    release_stop_with(&store.reader()?, &store.writer(), by, now)
+}
+
+/// [`release_stop`] through a reader and a writer of the same store.
+pub fn release_stop_with(
+    reader: &Reader,
+    writer: &Writer,
+    by: Actor,
+    now: Timestamp,
+) -> Result<usize, ScheduleError> {
+    let mut skipped = Vec::new();
+    for row in reader
+        .schedules()?
+        .into_iter()
+        .filter(|r| r.state == ACTIVE)
+    {
+        let Some(next) = row.next_fire.as_deref() else {
+            continue;
+        };
+        let Ok(due) = next.parse::<Timestamp>() else {
+            continue;
+        };
+        if due > now {
+            continue;
+        }
+        // A cron that cannot be computed keeps its row as it is; the loop
+        // pauses it with its own notice.
+        let Ok(after) = next_after(&row.cron, &row.tz, now) else {
+            continue;
+        };
+        skipped.push(am_store::HeldFire {
+            trigger_id: row.id,
+            scheduled_for: ts(due),
+            next_fire: ts(after),
+        });
+    }
+    let count = skipped.len();
+    writer.exec(by, WriteCommand::ReleaseGlobalStop { skipped })?;
+    Ok(count)
 }
 
 /// The resume of the schedule `trigger_id` by `by` at `now`: `active`, its
@@ -612,8 +680,13 @@ pub fn pause_trigger_with(
 /// The scheduler loop of a project (see the section's notes).
 pub struct ScheduleLoop {
     parts: LoopParts,
-    /// A stop request was taken: nothing starts until a restart.
+    /// Story 4.4: Stop everything holds (the persisted flag, read every
+    /// tick, or a taken request whose flag could not be written): nothing
+    /// starts on its own.
     held: bool,
+    /// A stop request was taken and its flag could not be persisted: the
+    /// loop holds until it restarts (4.1's hold, kept as the fallback).
+    unpersisted: bool,
     /// The config last synced into the triggers table: an unchanged config
     /// is not synced again.
     synced: Option<ScheduleConfig>,
@@ -630,15 +703,31 @@ impl ScheduleLoop {
         ScheduleLoop {
             parts,
             held: false,
+            unpersisted: false,
             synced: None,
             warned: std::collections::HashSet::new(),
         }
     }
 
-    /// Whether a stop request was taken: the loop starts nothing until the
-    /// process restarts.
+    /// Whether Stop everything holds (story 4.4: the persisted flag, as of
+    /// the last tick): the loop starts nothing on its own.
     pub fn held(&self) -> bool {
         self.held
+    }
+
+    /// Story 4.4: the persisted flag, read now; an unreadable store holds
+    /// (fails closed).
+    fn read_hold(&mut self) {
+        let persisted = match self.parts.store.reader().and_then(|r| r.global_stop()) {
+            Ok(flag) => flag.is_some(),
+            Err(e) => {
+                self.warn_once(format!(
+                    "the stop flag cannot be read ({e}), so the loop starts nothing this tick"
+                ));
+                true
+            }
+        };
+        self.held = persisted || self.unpersisted;
     }
 
     fn exec(&self, cmd: WriteCommand) -> Result<(), StoreError> {
@@ -650,6 +739,7 @@ impl ScheduleLoop {
     /// tick goes on; the first error is returned.
     pub async fn tick(&mut self) -> Result<(), ScheduleError> {
         self.take_stop();
+        self.read_hold();
         let now = self.parts.clock.now();
         let mut first: Option<ScheduleError> = None;
         let sync = self.sync(now).await;
@@ -713,22 +803,34 @@ impl ScheduleLoop {
         }
     }
 
-    /// AD-20: a stop request for this process cancels every run it drives
-    /// and holds the loop until a restart.
+    /// AD-20: a stop request for this process (taken whether or not the
+    /// flag holds already: a second `agentic stop` stops the runs started
+    /// since) persists the global stop flag as the owner, with the
+    /// request's nonce (story 4.4: every active schedule `paused:stop`, the
+    /// flag kept across restarts), then cancels every run it drives. A flag
+    /// that cannot be written still holds this loop until it restarts.
     fn take_stop(&mut self) {
-        if self.held {
-            return;
-        }
         let Some(w) = &self.parts.stop else {
             return;
         };
-        if am_store::take_serve_stop_request(&w.layout, w.pid, &w.started_at).is_some() {
-            tracing::warn!(
-                "agentic stop: every run this server drives is stopped at its next safe point, and nothing starts until the server restarts"
+        let Some(nonce) = am_store::take_serve_stop_request(&w.layout, w.pid, &w.started_at) else {
+            return;
+        };
+        let persisted = self.parts.store.writer().exec(
+            w.owner.clone(),
+            WriteCommand::SetGlobalStop { nonce: Some(nonce) },
+        );
+        if let Err(e) = persisted {
+            tracing::error!(
+                "agentic stop: the stop flag could not be written ({e}); this server starts nothing until it restarts"
             );
-            self.parts.driver.cancel_all();
-            self.held = true;
+            self.unpersisted = true;
         }
+        tracing::warn!(
+            "agentic stop: every run this server drives is stopped at its next safe point, and nothing starts on its own until `agentic stop --release`"
+        );
+        self.parts.driver.cancel_all();
+        self.held = true;
     }
 
     /// The config's schedules into the triggers table (AD-18).
@@ -946,7 +1048,7 @@ impl ScheduleLoop {
             taint: Taint::Clean,
             title: format!("A schedule of {} started no run", row.workflow),
             body: format!(
-                "The schedule {} of workflow `{}` ({words}) did not start a run at {}: the workflow's run {run} was interrupted (its process stopped before it ended), and a schedule never resumes a run. Run `agentic resume` to go on with run {run}, or `agentic stop` to stop it; `agentic resume` refuses while `agentic serve` holds the project, so `agentic serve` must be stopped first. `agentic stop` stops everything, and its release command undoes that.",
+                "The schedule {} of workflow `{}` ({words}) did not start a run at {}: the workflow's run {run} was interrupted (its process stopped before it ended), and a schedule never resumes a run. Run `agentic resume` to go on with run {run}, or `agentic stop` to stop it; `agentic resume` refuses while `agentic serve` holds the project, so `agentic serve` must be stopped first. `agentic stop` stops everything, and `agentic stop --release` undoes that.",
                 row.id,
                 row.workflow,
                 ts(at)

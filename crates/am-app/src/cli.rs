@@ -27,6 +27,9 @@ pub use crate::run::{
     StopContext, fixed, fixed_with_discovery, run, status, stop, system_clock, wired_providers,
 };
 
+/// `agentic stop --release` (epic 4 story 4); see [`crate::stop_hold`].
+pub use crate::stop_hold::ReleaseContext;
+
 /// `agentic golden-local` (epic 3 story 13); see [`crate::golden_local`].
 pub use crate::golden_local::{GoldenContext, golden_local, seed_test_rows};
 
@@ -57,6 +60,20 @@ pub async fn resume(
     let mut out = crate::logging::Redacting::new(out);
     let mut err = crate::logging::Redacting::new(err);
     crate::resume::resume_redacted(args, ctx, &mut out, &mut err).await
+}
+
+/// `agentic stop --release [--project <folder>]` (epic 4 story 4; see
+/// [`crate::stop_hold`]): `out` and `err` pass through the redaction layer
+/// (AD-17), as every CLI command's do.
+pub fn release(
+    args: &[String],
+    ctx: ReleaseContext,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let mut out = crate::logging::Redacting::new(out);
+    let mut err = crate::logging::Redacting::new(err);
+    crate::stop_hold::release_redacted(args, ctx, &mut out, &mut err)
 }
 
 /// Exit codes of `agentic validate`.
@@ -733,6 +750,10 @@ pub fn schedules(
         );
         if let Some(resume) = &e.resume {
             let _ = writeln!(out, "  paused: to resume it, run {resume}");
+        }
+        // Story 4.4: an active schedule Stop everything holds.
+        if let Some(held) = &e.held {
+            let _ = writeln!(out, "  {held}");
         }
     }
     EXIT_OK

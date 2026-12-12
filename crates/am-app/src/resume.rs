@@ -162,6 +162,34 @@ async fn session(
             );
         }
     }
+    // Story 4.4 (default (2), pending owner): while Stop everything holds,
+    // `agentic resume` goes on only with interrupted runs and starts no
+    // queued run (a store that cannot be read holds too).
+    let held = opened
+        .store
+        .reader()
+        .and_then(|r| r.global_stop())
+        .map_or(true, |flag| flag.is_some());
+    if held {
+        let queued: Vec<String> = opened
+            .store
+            .reader()
+            .and_then(|r| r.runs())
+            .map(|runs| {
+                runs.into_iter()
+                    .filter(|r| r.status == "queued")
+                    .map(|r| r.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in queued.iter().rev() {
+            let _ = writeln!(
+                out,
+                "agentic: run {id} stays queued: Stop everything holds, so `agentic resume` starts no queued run until `agentic stop --release`"
+            );
+        }
+        workflows.clear();
+    }
     // DR-238: the runs the dead process would have started.
     let raw_stream =
         crate::providers::raw_stream_for(&ctx.raw_stream, &opened.project_id, &opened.layout);
