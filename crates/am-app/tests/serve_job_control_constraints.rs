@@ -12,6 +12,10 @@
 //!   `nix::Error`, `nix::Result` are featureless), and no `nix::unistd`,
 //!   `nix::sys::signal`, `tcgetpgrp`, `getpgrp`, `setpgid`, `sigaction`,
 //!   `libc::`, and no SIGTTIN or SIGTTOU handler (the plan's Never list).
+//!   One exception, story 4.3's CI fix (owner ruling 2026-12-12): the call
+//!   `nix::unistd::close(` (featureless; not a process or signal function),
+//!   with which `agentic __exec-clean` closes inherited descriptors. Every
+//!   other `nix::unistd` item stays refused.
 //!
 //! "No new dependencies" (Cargo.toml and Cargo.lock gain no crate) was this
 //! story's constraint, not a standing rule: it was checked once against the
@@ -160,7 +164,9 @@ fn am_app_and_am_server_use_no_nix_item_outside_term_and_no_process_or_signal_ca
         sources.extend(rs);
     }
     for f in sources {
-        let code = code_only(&read(&f));
+        // The one allowed `nix::unistd` call (story 4.3 CI fix), taken out
+        // before the checks; nothing else under `nix::unistd` passes.
+        let code = code_only(&read(&f)).replace("nix::unistd::close(", "close(");
         let shown = f.display();
         for word in FORBIDDEN {
             assert!(!code.contains(word), "{shown} uses {word}");

@@ -60,8 +60,8 @@ impl InboxKind {
 
 /// What a person decided on an Inbox item (AD-28; story 3.4). Which
 /// decisions an item takes depends on its kind ([`Decision::allowed_for`]);
-/// stories 4.3, 4.8 and 4.10 add the decisions of the kinds that take none
-/// yet.
+/// story 4.3 adds a Budget ask's two; stories 4.8 and 4.10 add the
+/// decisions of the kinds that take none yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Decision {
     Approve,
@@ -69,15 +69,21 @@ pub enum Decision {
     Reject,
     Answer,
     Dismiss,
+    /// A Budget ask left stopped (story 4.3): the step keeps waiting.
+    LeaveStopped,
+    /// A Budget ask raised once (story 4.3): an amount and a confirmation.
+    RaiseOnce,
 }
 
 impl Decision {
-    pub const ALL: [Decision; 5] = [
+    pub const ALL: [Decision; 7] = [
         Decision::Approve,
         Decision::Return,
         Decision::Reject,
         Decision::Answer,
         Decision::Dismiss,
+        Decision::LeaveStopped,
+        Decision::RaiseOnce,
     ];
 
     /// The decision as the journal spells it.
@@ -88,6 +94,8 @@ impl Decision {
             Decision::Reject => "reject",
             Decision::Answer => "answer",
             Decision::Dismiss => "dismiss",
+            Decision::LeaveStopped => "leave_stopped",
+            Decision::RaiseOnce => "raise_once",
         }
     }
 
@@ -99,14 +107,16 @@ impl Decision {
     /// The decisions an item of `kind` takes in this version: a Review is
     /// approved, returned (with a note) or rejected; a Question is answered;
     /// a Failure is dismissed; since story 3.6b a Draft is dismissed (owner
-    /// Q8: only a person, through the Human-only resolve). The other three
-    /// kinds take none until their stories.
+    /// Q8: only a person, through the Human-only resolve); since story 4.3
+    /// a Budget ask is left stopped or raised once. An Approval and a
+    /// Proposal still take none until their stories.
     pub fn allowed_for(kind: InboxKind) -> &'static [Decision] {
         match kind {
             InboxKind::Review => &[Decision::Approve, Decision::Return, Decision::Reject],
             InboxKind::Question => &[Decision::Answer],
             InboxKind::Failure | InboxKind::Draft => &[Decision::Dismiss],
-            InboxKind::Approval | InboxKind::BudgetAsk | InboxKind::Proposal => &[],
+            InboxKind::BudgetAsk => &[Decision::LeaveStopped, Decision::RaiseOnce],
+            InboxKind::Approval | InboxKind::Proposal => &[],
         }
     }
 

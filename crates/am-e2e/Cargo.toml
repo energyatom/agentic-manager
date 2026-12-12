@@ -766,6 +766,32 @@ path = "tests/trust/rule_11_budget_tries.rs"
 name = "rule_11_budget_status"
 path = "tests/trust/rule_11_budget_status.rs"
 
+# Epic 4 story 3: Budget asks and schedule resume, by you only
+# (tests/trust/support/budget_ask.rs, confirm.rs and owner_child.rs).
+[[test]]
+name = "rule_11_budget_ask_resolve"
+path = "tests/trust/rule_11_budget_ask_resolve.rs"
+
+[[test]]
+name = "rule_11_budget_ask_confirm_token"
+path = "tests/trust/rule_11_budget_ask_confirm_token.rs"
+
+[[test]]
+name = "rule_11_budget_ask_owner_child"
+path = "tests/trust/rule_11_budget_ask_owner_child.rs"
+
+[[test]]
+name = "rule_11_no_engine_raise_or_resume"
+path = "tests/trust/rule_11_no_engine_raise_or_resume.rs"
+
+[[test]]
+name = "rule_11_budget_alert_notice"
+path = "tests/trust/rule_11_budget_alert_notice.rs"
+
+[[test]]
+name = "schedule_pause_resume"
+path = "tests/trust/schedule_pause_resume.rs"
+
 [dev-dependencies]
 # Story 3.13: the tainted-row golden variant's seam
 # (`am_app::run::testing::with_row_inputs`), compiled only under the feature.

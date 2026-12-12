@@ -2,8 +2,8 @@
 //! numbers", AD-14; plan matrix row "Status/API" and the acceptance's line
 //! formats): `agentic status` prints one line per cap,
 //! `agentic: cap <scope words>[ <key>] <period>: <CUR> <units(settled+reserved)> of <units(cap)> (settled <units> + reserved <units>)`,
-//! and one per 80% alert,
-//! `agentic: budget at 80%: <scope words>[ <key>] <period>: <CUR> <units(spend)> of <units(cap)>`;
+//! and (story 4.3) each 80% alert as its notice's line,
+//! `agentic: notice <id>: <title>` (the separate 80% line is gone);
 //! `GET /api/v1/budgets` (CLI class, read) returns the same numbers as
 //! `am_api::BudgetsDto { caps, alerts }` in camelCase, read from
 //! `Reader::budget_lines` over the ledger. A config that does not load
@@ -166,8 +166,8 @@ fn units_are_trimmed_decimals() {
     assert_eq!(budget_month(at, &kolkata), "2026-12", "company time");
 }
 
-/// `agentic status` prints a line per cap with settled and reserved, and a
-/// line per 80% alert, in the company currency; exit 0.
+/// `agentic status` prints a line per cap with settled and reserved, in the
+/// company currency, and the 80% alert's notice line; exit 0.
 #[test]
 fn status_prints_each_cap_and_each_alert_from_the_ledger() {
     let cli = cli();
@@ -194,7 +194,6 @@ fn status_prints_each_cap_and_each_alert_from_the_ledger() {
             100_000_000,
         ),
         cap_line("seat week first", &week, 1_500_000, 1_000_000, 3_000_000),
-        format!("agentic: budget at 80%: seat week first {week}: EUR 2.5 of 3"),
     ];
     for line in &expected {
         assert!(
@@ -203,15 +202,15 @@ fn status_prints_each_cap_and_each_alert_from_the_ledger() {
             ran.out
         );
     }
-    assert_eq!(
-        ran.out
-            .lines()
-            .filter(|l| l.starts_with("agentic: budget at 80%"))
-            .count(),
-        1,
-        "{}",
-        ran.out
-    );
+    // Story 4.3: the 80% alert is a notice, shown by its notice line
+    // (`agentic: notice <id>: <title>`); no separate 80% line.
+    assert!(!ran.out.contains("agentic: budget at 80%"), "{}", ran.out);
+    let notices: Vec<&str> = ran
+        .out
+        .lines()
+        .filter(|l| l.starts_with("agentic: notice ") && l.contains("80%"))
+        .collect();
+    assert_eq!(notices.len(), 1, "{}", ran.out);
 }
 
 /// A config that does not load: the cap section says so in one line, the

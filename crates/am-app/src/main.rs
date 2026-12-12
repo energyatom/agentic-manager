@@ -83,8 +83,25 @@ fn fail(msg: &str) -> ! {
     std::process::exit(1);
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // Story 4.3, CI fix (owner ruling 2026-12-12): the launcher mode a stdio
+    // MCP server is started through runs first, before the async runtime
+    // or anything else opens a descriptor; it closes every descriptor above
+    // 2 and becomes the server, or refuses (`am_app::exec_clean`).
+    let mut raw = std::env::args_os().skip(1);
+    if raw.next().is_some_and(|a| a == am_mcp::EXEC_CLEAN) {
+        let not_started = am_app::exec_clean::run(raw.collect());
+        warn(&not_started.reason);
+        std::process::exit(not_started.code);
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| fail(&format!("cannot start the runtime: {e}")))
+        .block_on(app_main());
+}
+
+async fn app_main() {
     // Story 2.5 (AD-17, owner Q3(a)): first, the redacting logger on stderr
     // (its file opens once a project is open) and the panic hook, so no
     // log line or panic message holds a registered secret or a key shape.
@@ -161,7 +178,8 @@ async fn main() {
             std::process::exit(code);
         }
         Some("schedules") => {
-            // Story 4.1: `list` reads without the lock.
+            // Story 4.1: `list` reads without the lock; story 4.3: `pause`
+            // and `resume` open the project as the owner.
             let code = schedules(&argv[1..]);
             std::process::exit(code);
         }
@@ -177,7 +195,7 @@ async fn main() {
         Some("--version") => say(&format!("agentic {}", env!("CARGO_PKG_VERSION"))),
         _ => {
             warn(
-                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic resume | agentic status | agentic lineage <id> | agentic gate [<item id>] | agentic smoke-local | agentic golden-local <template> <workflow> | agentic stop | agentic schedules list | agentic spike c3|c7",
+                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic resume | agentic status | agentic lineage <id> | agentic gate [<item id>] | agentic smoke-local | agentic golden-local <template> <workflow> | agentic stop | agentic schedules list|pause <id>|resume <id> | agentic spike c3|c7",
             );
             std::process::exit(2);
         }
@@ -412,21 +430,25 @@ fn lineage(args: &[String]) -> i32 {
     }
 }
 
-/// `agentic schedules list` (epic 4 story 1): reads the project's
-/// schedules without its lock.
+/// `agentic schedules list` (epic 4 story 1) reads the project's
+/// schedules without its lock; `pause <id>` and `resume <id>` (story 4.3)
+/// change one as the owner, on the owner's terminal only.
 fn schedules(args: &[String]) -> i32 {
-    match am_app::runtime::Places::from_env() {
-        Ok(places) => am_app::cli::schedules(
-            args,
-            &places,
-            &mut std::io::stdout(),
-            &mut std::io::stderr(),
-        ),
-        Err(e) => {
-            warn(&format!("agentic: {e}"));
-            1
-        }
-    }
+    let am_app::cli::OwnerSide {
+        places,
+        identity,
+        terminal,
+    } = match owner_side() {
+        Ok(owner) => owner,
+        Err(code) => return code,
+    };
+    let ctx = am_app::cli::SchedulesContext {
+        places,
+        identity,
+        terminal,
+        clock: am_app::cli::system_clock(),
+    };
+    am_app::cli::schedules_with(args, ctx, &mut std::io::stdout(), &mut std::io::stderr())
 }
 
 /// `agentic status` (epic 3 story 1): reads the project's runs without its
@@ -607,8 +629,9 @@ async fn serve(args: &Args) -> i32 {
                 clock,
                 store,
                 driver: driver.clone(),
-                config: am_app::schedules::config_source(root),
+                config: am_app::schedules::config_source(root.clone()),
                 stop,
+                project: root.clone(),
             },
         ));
         builder = builder.run_driver(driver);

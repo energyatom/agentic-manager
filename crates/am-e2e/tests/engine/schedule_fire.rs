@@ -83,6 +83,7 @@ fn serve_loop(
         driver,
         config: am_app::schedules::config_source(root.to_path_buf()),
         stop: None,
+        project: root.to_path_buf(),
     })
 }
 
@@ -111,7 +112,17 @@ async fn the_tracer_pauses_a_new_schedule_fires_it_once_after_the_resume_and_ski
     assert_eq!(e.words, TUESDAY_WORDS);
     assert_eq!(e.next_fire.as_deref(), Some(FIRST_FIRE));
     let resume_words = format!("agentic schedules resume {}", e.id);
-    assert_eq!(e.resume.as_deref(), Some(resume_words.as_str()));
+    // Story 4.3 (DR-318): the resume words name the command and say that
+    // `agentic serve` must be stopped first.
+    let resume = e
+        .resume
+        .clone()
+        .expect("a paused schedule says how to resume it");
+    assert!(resume.contains(&resume_words), "{resume}");
+    assert!(
+        resume.contains("agentic serve") && resume.contains("stopped first"),
+        "{resume}"
+    );
     let listed = schedules_list(&cli, &root);
     assert_eq!(listed.code, 0, "{}", listed.all());
     for want in [
@@ -119,6 +130,7 @@ async fn the_tracer_pauses_a_new_schedule_fires_it_once_after_the_resume_and_ski
         TUESDAY_WORDS,
         "paused",
         &resume_words,
+        "agentic serve",
         FIRST_FIRE,
     ] {
         assert!(listed.out.contains(want), "`{want}` in:\n{}", listed.all());

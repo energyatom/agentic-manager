@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use am_domain::Clock;
 use am_domain::money::units;
-use am_store::{BudgetAlert, BudgetLine, Budgets};
+use am_store::{BudgetLine, Budgets};
 
 /// `(caps, currency, week, month)` of the project at `root` at `now`: the
 /// caps its config declares, the company currency and the budget week and
@@ -100,17 +100,6 @@ pub fn cap_line(l: &BudgetLine) -> String {
     line
 }
 
-/// One 80% alert's status line.
-pub fn alert_line(a: &BudgetAlert) -> String {
-    format!(
-        "agentic: budget at 80%: {}: {} {} of {}",
-        scope_words(a.scope, &a.key, &a.period),
-        a.currency,
-        units(a.spend_micro),
-        units(a.cap_micro)
-    )
-}
-
 /// `agentic status`'s cap section for the project at `root` with the
 /// store at `db`: `Ok` lines, or the one line saying the config cannot be
 /// read.
@@ -119,13 +108,13 @@ pub(crate) fn status_lines(root: &Path, db: &Path) -> Result<Vec<String>, String
         .map_err(|why| format!("agentic: caps: cannot read the project's config: {why}"))?;
     let read = || -> Result<Vec<String>, am_store::StoreError> {
         let reader = am_store::Reader::open(db)?;
-        let mut lines: Vec<String> = reader
+        // Story 4.3: an 80% alert reaches a person as its notice (status
+        // lists the open notices), not as a line of its own.
+        Ok(reader
             .budget_lines(&budgets, &currency, &week, &month)?
             .iter()
             .map(cap_line)
-            .collect();
-        lines.extend(reader.budget_alerts()?.iter().map(alert_line));
-        Ok(lines)
+            .collect())
     };
     read().map_err(|e| format!("agentic: caps: cannot read the project's store: {e}"))
 }

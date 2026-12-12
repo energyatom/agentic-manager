@@ -19,13 +19,41 @@ pub(crate) fn json<T: serde::Serialize>(status: StatusCode, value: &T) -> Respon
     }
 }
 
+/// Story 4.3: a refusal's code, kept on its response for the guard's
+/// `api.refused` audit entry (never a header or body value).
+#[derive(Clone)]
+pub(crate) struct RefusalCode(pub(crate) String);
+
 /// The envelope with `status`, `code` and `message`, and `fix` when given.
 pub(crate) fn error(status: StatusCode, code: &str, message: &str, fix: Option<&str>) -> Response {
     let mut e = ApiError::new(code, message);
     if let Some(fix) = fix {
         e = e.with_fix(fix);
     }
-    json(status, &e)
+    let mut resp = json(status, &e);
+    resp.extensions_mut().insert(RefusalCode(code.to_string()));
+    resp
+}
+
+/// Story 4.3: Raise once's first call needs the session's live event
+/// socket, where its confirm token is sent.
+pub(crate) fn websocket_required() -> Response {
+    error(
+        StatusCode::CONFLICT,
+        "websocket-required",
+        "Raise once is confirmed through this window's live event connection, and it has none open, so no confirmation was sent. Nothing was written.",
+        Some("Reload the app so it reconnects, then raise it once again."),
+    )
+}
+
+/// Story 4.3: a confirm token that does not confirm this request.
+pub(crate) fn confirm_token_invalid() -> Response {
+    error(
+        StatusCode::FORBIDDEN,
+        "confirm-token-invalid",
+        "This confirmation is not valid for this request: it was used already, it is older than two minutes, it was sent for another request, session or window, or its window's connection closed. It is used up now. Nothing was written.",
+        Some("Choose Raise once again to get a new confirmation."),
+    )
 }
 
 pub(crate) fn host_not_allowed() -> Response {

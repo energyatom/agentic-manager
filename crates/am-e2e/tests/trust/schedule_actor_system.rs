@@ -13,9 +13,9 @@
 //! - resume a schedule: `WriteCommand::ResumeTrigger` and
 //!   `am_engine::scheduler::resume_trigger` refuse a System actor (and a
 //!   Seat or the Assistant), the trigger row and the audit log unchanged;
-//! - raise a cap: no writer command raises a cap yet (story 4.2 adds caps;
-//!   recorded in the plan's Implementation Notes): this test fails when one
-//!   appears without a test of its own here.
+//! - raise a cap: no writer command raises a cap (story 4.3 raises one only
+//!   through the Human-typed `Writer::raise_once`): this test fails when
+//!   one appears without a test of its own.
 //!
 //! The loop's source names no resume, resolve or person. API pinned in
 //! `../engine/support/schedule.rs`. Written before the loop exists
@@ -221,17 +221,31 @@ fn write_commands() -> Vec<String> {
         .collect()
 }
 
-/// Raise a cap: no writer command raises a cap in this story (caps are
-/// story 4.2's). When one appears it must come with its own System-refusal
-/// test here (AD-15: only a Human raises a cap).
+/// Raise a cap: no writer command raises a cap. Story 4.3 raises a cap
+/// only through `Writer::raise_once` (typed `HumanActor`) and adds
+/// `StopAtBudgetAgain` (System; raises nothing), `OwnerPauseTrigger`
+/// (Human; pauses) and `RecordRefusal` (System(server); audit only); each
+/// has its refusal test in `rule_11_no_engine_raise_or_resume.rs`, which
+/// also fails on any unclassified command (AD-15: only a Human raises a
+/// cap).
 #[test]
-fn no_writer_command_raises_a_cap_yet() {
+fn no_writer_command_raises_a_cap() {
     let commands = write_commands();
-    assert!(
-        commands.contains(&"ResumeTrigger".to_string()),
-        "{commands:?}"
-    );
-    let caps: Vec<&String> = commands.iter().filter(|c| c.contains("Cap")).collect();
+    for known in [
+        "ResumeTrigger",
+        "OwnerPauseTrigger",
+        "StopAtBudgetAgain",
+        "RecordRefusal",
+    ] {
+        assert!(
+            commands.contains(&known.to_string()),
+            "{known}: {commands:?}"
+        );
+    }
+    let caps: Vec<&String> = commands
+        .iter()
+        .filter(|c| c.contains("Cap") || c.contains("RaiseOnce") || c.contains("BudgetRaise"))
+        .collect();
     assert!(
         caps.is_empty(),
         "a cap command without its refusal test: {caps:?}"

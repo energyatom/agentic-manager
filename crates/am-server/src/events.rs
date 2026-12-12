@@ -113,8 +113,37 @@ impl EventLog {
     }
 }
 
-/// Serves one connected client from `since` (none: live from now).
-pub(crate) async fn stream(mut socket: WebSocket, log: EventLog, since: Option<u64>) {
+/// Story 4.3: a session socket's place in the confirm registry, removed
+/// (with every token sent on it) when the stream ends, however it ends.
+struct Registered {
+    state: AppState,
+    conn: u64,
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        self.state.confirm().unregister(self.conn);
+    }
+}
+
+/// Serves one connected client from `since` (none: live from now). Story
+/// 4.3: a UI session's socket (`private`: the state and the session id) is
+/// registered for its private frames, which are sent as they come, never
+/// through the shared log (no `seq`, no replay) and not redacted (the
+/// confirm token is the frame).
+pub(crate) async fn stream(
+    mut socket: WebSocket,
+    log: EventLog,
+    since: Option<u64>,
+    private: Option<(AppState, String)>,
+) {
+    let (_registered, mut private_rx) = match private {
+        Some((state, sid)) => {
+            let (conn, rx) = state.confirm().register(&sid);
+            (Some(Registered { state, conn }), Some(rx))
+        }
+        None => (None, None),
+    };
     // Subscribed before the replay, so nothing published meanwhile is lost.
     let mut rx = log.tx.subscribe();
     let mut cursor = since.unwrap_or_else(|| log.last_seq());
@@ -141,6 +170,19 @@ pub(crate) async fn stream(mut socket: WebSocket, log: EventLog, since: Option<u
             msg = socket.recv() => match msg {
                 None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return,
                 Some(Ok(_)) => {}
+            },
+            frame = async {
+                match private_rx.as_mut() {
+                    Some(r) => r.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => match frame {
+                Some(text) => {
+                    if socket.send(Message::Text(text.into())).await.is_err() {
+                        return;
+                    }
+                }
+                None => return,
             },
         }
     }

@@ -97,6 +97,10 @@ async fn a_fire_skipped_for_an_interrupted_run_raises_one_notice_and_resumes_not
         "agentic stop",
         "stops everything",
         "release",
+        // Story 4.3 (DR-318): the commands work only once `agentic serve`
+        // has been stopped, and the notice says so.
+        "agentic serve",
+        "stopped first",
     ] {
         assert!(words.contains(want), "`{want}` in the notice:\n{words}");
     }

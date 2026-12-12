@@ -96,15 +96,22 @@ async fn the_pause_event_raises_exactly_one_notice_with_its_words_and_untrusted_
     for w in ["schedules", "paused", "config", "does not load"] {
         assert!(title.contains(w), "title names {w:?}: {}", n.title);
     }
+    // Story 4.3 (DR-323): the real project folder, not a placeholder.
+    let validate = format!("agentic validate {PROJECT_FOLDER}");
     for w in [
         "2 schedules",
-        "agentic validate",
+        validate.as_str(),
         "agentic schedules list",
         "stay paused",
         "resume",
     ] {
         assert!(n.body.contains(w), "body names {w:?}: {}", n.body);
     }
+    assert!(
+        !n.body.contains("<project folder>"),
+        "DR-323: no placeholder: {}",
+        n.body
+    );
     assert!(
         !n.body.contains("schedules resume"),
         "only commands that exist are named: {}",
@@ -315,6 +322,12 @@ async fn a_schedule_whose_timing_cannot_be_worked_out_gets_its_own_notice() {
         assert!(words.contains(w), "names {w:?}: {words}");
     }
     assert!(!words.contains("schedules resume"), "{words}");
+    // Story 4.3 (DR-323): the real project folder, not a placeholder.
+    assert!(
+        words.contains(&format!("agentic validate {PROJECT_FOLDER}")),
+        "{words}"
+    );
+    assert!(!words.contains("<project folder>"), "{words}");
     assert!(
         !words.contains("Nowhere/Never"),
         "config text only in the detail: {words}"

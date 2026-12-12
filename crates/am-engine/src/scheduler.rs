@@ -8,7 +8,7 @@
 //! jiff 1.0; conversion happens only in [`next_after`], through Unix
 //! milliseconds and the IANA zone name (docs/crate-notes/croner.md).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -44,6 +44,10 @@ pub enum ScheduleError {
     /// Story 4.1: no schedule has this id.
     #[error("there is no schedule {0}; `agentic schedules list` shows each one with its id")]
     NoSchedule(String),
+    /// Story 4.3: a pause or resume that does not fit the schedule's
+    /// state, in words; nothing was written.
+    #[error("{0}")]
+    Refused(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -374,11 +378,28 @@ pub struct ConfigProblem {
     pub message: String,
 }
 
+/// Story 4.3 (DR-323): `agentic validate <project>` with the project's
+/// folder as given, quoted for a shell when it holds anything but plain
+/// path characters.
+pub fn validate_words(project: &Path) -> String {
+    let shown = project.display().to_string();
+    let plain = !shown.is_empty()
+        && shown
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '~'));
+    if plain {
+        format!("agentic validate {shown}")
+    } else {
+        format!("agentic validate '{}'", shown.replace('\'', "'\\''"))
+    }
+}
+
 /// Story 4.1, Q8 addendum: the notice of a pause event, `paused` schedules
 /// moved into `paused:invalid-config` by a config with `problems`. The
 /// title and body are the app's words (the files named, the commands that
-/// exist); the loader's findings go only into the untrusted detail.
-pub fn config_notice(paused: usize, problems: &[ConfigProblem]) -> NewNotice {
+/// exist, since story 4.3 with the real project folder, DR-323); the
+/// loader's findings go only into the untrusted detail.
+pub fn config_notice(paused: usize, problems: &[ConfigProblem], project: &Path) -> NewNotice {
     let id = new_id();
     let mut files: Vec<&str> = problems.iter().map(|p| p.file.as_str()).collect();
     files.sort_unstable();
@@ -394,7 +415,8 @@ pub fn config_notice(paused: usize, problems: &[ConfigProblem]) -> NewNotice {
         format!("{paused} schedules were")
     };
     let body = format!(
-        "{count} paused because the project's config does not load (the problem is in {files}; the detail shows what the config check found). Run `agentic validate <project folder>` to see each problem with its fix. After the fix, paused schedules stay paused until a person resumes each one; `agentic schedules list` shows them."
+        "{count} paused because the project's config does not load (the problem is in {files}; the detail shows what the config check found). Run `{}` to see each problem with its fix. After the fix, paused schedules stay paused until a person resumes each one; `agentic schedules list` shows them.",
+        validate_words(project)
     );
     let detail = problems
         .iter()
@@ -413,11 +435,13 @@ pub fn config_notice(paused: usize, problems: &[ConfigProblem]) -> NewNotice {
 /// Owner answer (2), PR 138: the notice for one schedule paused because its
 /// timing cannot be worked out, in a config that otherwise loads. The cron,
 /// the zone and the error (config text) are only in the untrusted detail.
-pub fn schedule_notice(spec: &ScheduleSpec, error: &str) -> NewNotice {
+pub fn schedule_notice(spec: &ScheduleSpec, error: &str, project: &Path) -> NewNotice {
     let id = new_id();
     let body = format!(
-        "The schedule of workflow `{}` (trigger {} in its `triggers:` list) was paused: its timing cannot be worked out from its cron and time zone (the detail shows them and why). Fix that trigger's `cron:` or `timezone:` and run `agentic validate <project folder>`; the schedule then stays paused until a person resumes it, and `agentic schedules list` shows it.",
-        spec.workflow, spec.index
+        "The schedule of workflow `{}` (trigger {} in its `triggers:` list) was paused: its timing cannot be worked out from its cron and time zone (the detail shows them and why). Fix that trigger's `cron:` or `timezone:` and run `{}`; the schedule then stays paused until a person resumes it, and `agentic schedules list` shows it.",
+        spec.workflow,
+        spec.index,
+        validate_words(project)
     );
     let detail = format!(
         "cron: {}\ntimezone: {}\nproblem: {error}",
@@ -454,6 +478,9 @@ pub struct LoopParts {
     pub driver: Arc<dyn RunDriver>,
     pub config: ConfigSource,
     pub stop: Option<StopWatch>,
+    /// Story 4.3 (DR-323): the project's folder as a person gives it, named
+    /// in a notice's `agentic validate` command.
+    pub project: PathBuf,
 }
 
 /// One schedule as `agentic schedules list` and the API show it.
@@ -476,10 +503,14 @@ pub struct ScheduleEntry {
 
 fn entry_of(row: ScheduleRow) -> ScheduleEntry {
     let catch_up = CatchUp::parse(&row.catch_up);
-    let resume = row
-        .state
-        .starts_with("paused")
-        .then(|| format!("agentic schedules resume {}", row.id));
+    // Story 4.3 (DR-318): the command refuses while `agentic serve` holds
+    // the project, so the words say so.
+    let resume = row.state.starts_with("paused").then(|| {
+        format!(
+            "`agentic schedules resume {}`, with `agentic serve` stopped first (it refuses while serve holds the project)",
+            row.id
+        )
+    });
     ScheduleEntry {
         words: describe(&row.cron, catch_up),
         id: row.id,
@@ -503,22 +534,76 @@ pub fn list(reader: &Reader) -> Result<Vec<ScheduleEntry>, ScheduleError> {
 /// The resume of the schedule `trigger_id` by `by` at `now`: `active`, its
 /// next fire computed from `now` (the paused time is not caught up). Only a
 /// person's is taken: the writer refuses any other actor, with nothing
-/// written.
+/// written (this module never names a person's actor; AD-8). Story 4.3:
+/// refused, with nothing written, for a schedule that is `active` already.
+/// A schedule paused `invalid-config` may be resumed (story 4.1's rule: the
+/// loop never resumes it after a fix); while its config is still invalid
+/// the loop pauses it again at its next tick.
 pub fn resume_trigger(
     store: &Store,
     by: Actor,
     trigger_id: &str,
     now: Timestamp,
 ) -> Result<(), ScheduleError> {
-    let Some(row) = store.reader()?.trigger(trigger_id)? else {
+    resume_trigger_with(&store.reader()?, &store.writer(), by, trigger_id, now)
+}
+
+/// [`resume_trigger`] through a reader and a writer of the same store (the
+/// server holds no `Store`).
+pub fn resume_trigger_with(
+    reader: &Reader,
+    writer: &Writer,
+    by: Actor,
+    trigger_id: &str,
+    now: Timestamp,
+) -> Result<(), ScheduleError> {
+    let Some(row) = reader.trigger(trigger_id)? else {
         return Err(ScheduleError::NoSchedule(trigger_id.to_string()));
     };
+    if row.state == ACTIVE {
+        return Err(ScheduleError::Refused(format!(
+            "refused: the schedule {trigger_id} is active already; nothing was written"
+        )));
+    }
     let next = next_after(&row.cron, &row.tz, now)?;
-    store.writer().exec(
+    writer.exec(
         by,
         WriteCommand::ResumeTrigger {
             trigger_id: trigger_id.to_string(),
             next_fire: ts(next),
+        },
+    )?;
+    Ok(())
+}
+
+/// Story 4.3 (AD-8, AD-15): a person pauses the `active` schedule
+/// `trigger_id` (`paused:owner`, audited `trigger.paused` with reason
+/// owner). Refused, with nothing written, for anyone but a person, an
+/// unknown id and a schedule that is not active.
+pub fn pause_trigger(store: &Store, by: Actor, trigger_id: &str) -> Result<(), ScheduleError> {
+    pause_trigger_with(&store.reader()?, &store.writer(), by, trigger_id)
+}
+
+/// [`pause_trigger`] through a reader and a writer of the same store.
+pub fn pause_trigger_with(
+    reader: &Reader,
+    writer: &Writer,
+    by: Actor,
+    trigger_id: &str,
+) -> Result<(), ScheduleError> {
+    let Some(row) = reader.trigger(trigger_id)? else {
+        return Err(ScheduleError::NoSchedule(trigger_id.to_string()));
+    };
+    if row.state != ACTIVE {
+        return Err(ScheduleError::Refused(format!(
+            "refused: the schedule {trigger_id} is {} already, not active; nothing was written",
+            row.state
+        )));
+    }
+    writer.exec(
+        by,
+        WriteCommand::OwnerPauseTrigger {
+            trigger_id: trigger_id.to_string(),
         },
     )?;
     Ok(())
@@ -674,7 +759,7 @@ impl ScheduleLoop {
                 // row moved; the pauses and the notice in one transaction.
                 if !ids.is_empty() {
                     self.exec(WriteCommand::PauseWithNotice {
-                        notice: config_notice(ids.len(), problems),
+                        notice: config_notice(ids.len(), problems, &self.parts.project),
                         trigger_ids: ids,
                     })?;
                 }
@@ -710,7 +795,7 @@ impl ScheduleLoop {
                         // Owner answer (2): its own notice, paused and
                         // raised in one transaction, once per pause event.
                         self.exec(WriteCommand::PauseWithNotice {
-                            notice: schedule_notice(spec, &e.to_string()),
+                            notice: schedule_notice(spec, &e.to_string(), &self.parts.project),
                             trigger_ids: vec![id],
                         })?;
                     }
@@ -861,7 +946,7 @@ impl ScheduleLoop {
             taint: Taint::Clean,
             title: format!("A schedule of {} started no run", row.workflow),
             body: format!(
-                "The schedule {} of workflow `{}` ({words}) did not start a run at {}: the workflow's run {run} was interrupted (its process stopped before it ended), and a schedule never resumes a run. Run `agentic resume` to go on with run {run}, or `agentic stop` to stop it. `agentic stop` stops everything, and its release command undoes that.",
+                "The schedule {} of workflow `{}` ({words}) did not start a run at {}: the workflow's run {run} was interrupted (its process stopped before it ended), and a schedule never resumes a run. Run `agentic resume` to go on with run {run}, or `agentic stop` to stop it; `agentic resume` refuses while `agentic serve` holds the project, so `agentic serve` must be stopped first. `agentic stop` stops everything, and its release command undoes that.",
                 row.id,
                 row.workflow,
                 ts(at)

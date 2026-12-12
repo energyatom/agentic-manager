@@ -61,6 +61,8 @@ struct Shared {
     events: EventLog,
     cli_token: CliToken,
     auth: Mutex<Auth>,
+    /// Story 4.3: the sessions' event sockets and Raise once's tokens.
+    confirm: Mutex<crate::confirm::Registry>,
 }
 
 /// The server's state; clones share it (the allowed origins excepted,
@@ -165,6 +167,7 @@ impl AppStateBuilder {
                 events: EventLog::new(self.event_window),
                 cli_token: CliToken::generate(),
                 auth: Mutex::new(Auth::default()),
+                confirm: Mutex::new(crate::confirm::Registry::default()),
             }),
         }
     }
@@ -301,6 +304,14 @@ impl AppState {
             .take();
     }
 
+    /// Story 4.3: the confirm registry.
+    pub(crate) fn confirm(&self) -> MutexGuard<'_, crate::confirm::Registry> {
+        self.shared
+            .confirm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(crate) fn auth(&self) -> MutexGuard<'_, Auth> {
         self.shared
             .auth
@@ -344,9 +355,9 @@ impl AppState {
         self.shared.cli_token.matches(presented)
     }
 
-    /// The CSRF value of the session the request's `am_s_<port>` cookie
-    /// names, if any.
-    pub(crate) fn session_csrf(&self, headers: &HeaderMap) -> Option<String> {
+    /// Story 4.3: the session the request's `am_s_<port>` cookie names, as
+    /// its id and its CSRF value.
+    pub(crate) fn session_of(&self, headers: &HeaderMap) -> Option<(String, String)> {
         let cookie_name = self.cookie_name();
         let sids: Vec<String> = headers
             .get_all(header::COOKIE)
@@ -362,7 +373,7 @@ impl AppState {
             let mut found = None;
             for (id, csrf) in &auth.sessions {
                 if ct_eq(id, sid) {
-                    found = Some(csrf.clone());
+                    found = Some((id.clone(), csrf.clone()));
                 }
             }
             if found.is_some() {

@@ -248,6 +248,9 @@ async fn resume_on(
     // not counted either.
     let asks = reader.resume_asks(run_id)?;
     let items = reader.inbox_items(run_id)?;
+    // Story 4.3: an attempt let go on by a Raise once waited for the
+    // person from its breach to the answer; that time is not counted.
+    let breaches = reader.budget_breaches(run_id)?;
     let mut used = BTreeMap::new();
     for s in steps
         .iter()
@@ -263,6 +266,13 @@ async fn resume_on(
                 i.step_run_id == s.id && i.kind == InboxKind::Question && !i.choices.is_empty()
             })
             .map(|q| (q.created_at.clone(), q.resolved_at.clone()))
+            .chain(breaches.iter().filter(|b| b.step_run_id == s.id).map(|b| {
+                let answered = items
+                    .iter()
+                    .find(|i| i.id == b.item_id)
+                    .and_then(|i| i.resolved_at.clone());
+                (b.created_at.clone(), answered)
+            }))
             .collect();
         // Story 4.23: measured from the start's writer-clock time, the
         // clock every other time here is written on (`started_at` is now

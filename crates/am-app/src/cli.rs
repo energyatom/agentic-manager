@@ -502,13 +502,185 @@ pub fn lineage_from_db(
     }
 }
 
-/// Story 4.1: the usage of `agentic schedules`.
-pub const SCHEDULES_USAGE: &str = "usage: agentic schedules list [--project <folder>]";
+/// Story 4.1: the usage of `agentic schedules`; story 4.3 adds `pause` and
+/// `resume`.
+pub const SCHEDULES_USAGE: &str =
+    "usage: agentic schedules list | pause <id> | resume <id> [--project <folder>]";
+
+/// What `agentic schedules` runs with (story 4.3): `main` builds it with
+/// the owner's real terminal, the OS identity adapter and the system
+/// clock; tests pass am-testkit's fakes.
+pub struct SchedulesContext {
+    pub places: crate::runtime::Places,
+    /// Supplies the open's identity checks (AD-32).
+    pub identity: std::sync::Arc<dyn am_domain::ProjectIdentity>,
+    /// The owner's terminal: `pause` and `resume` run only when it is one.
+    pub terminal: Box<dyn am_domain::Terminal>,
+    /// A resume's next fire is computed from it.
+    pub clock: std::sync::Arc<dyn am_domain::Clock>,
+}
+
+/// `agentic schedules list | pause <id> | resume <id> [--project <folder>]`
+/// (stories 4.1 and 4.3; AD-8, AD-15, AD-18). `list` reads without the
+/// lock, as [`schedules`]. `pause` and `resume` change one schedule as the
+/// person, checked in order: an interactive terminal (nothing read, the
+/// project not opened), no enabled child that runs as the owner (a config
+/// with an error fails closed), the project not held by `agentic serve`,
+/// then the engine's `pause_trigger` / `resume_trigger` (a resume's next
+/// fire from the clock; an `active` schedule is refused). Returns 0, 1 (a refusal, in words) or 2
+/// (usage). The output passes the redaction layer (AD-17).
+pub fn schedules_with(
+    args: &[String],
+    ctx: SchedulesContext,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let verb = args.first().map(String::as_str);
+    if verb == Some("list") {
+        return schedules(args, &ctx.places, out, err);
+    }
+    let mut out = crate::logging::Redacting::new(out);
+    let mut err = crate::logging::Redacting::new(err);
+    let resume = match verb {
+        Some("pause") => false,
+        Some("resume") => true,
+        _ => {
+            return crate::run::usage(
+                &mut err,
+                SCHEDULES_USAGE,
+                "give `list`, `pause <id>` or `resume <id>`",
+            );
+        }
+    };
+    let (id, project) = match crate::run::parse(&args[1..]) {
+        Ok((positional, project)) => match positional.as_slice() {
+            [id] => (id.clone(), project),
+            _ => {
+                return crate::run::usage(
+                    &mut err,
+                    SCHEDULES_USAGE,
+                    "give exactly one schedule id (`agentic schedules list` shows them)",
+                );
+            }
+        },
+        Err(why) => return crate::run::usage(&mut err, SCHEDULES_USAGE, &why),
+    };
+    match change_schedule(&id, &project, resume, &ctx) {
+        Ok(words) => {
+            let _ = writeln!(out, "agentic: {words}");
+            EXIT_OK
+        }
+        Err(words) => {
+            let _ = writeln!(err, "agentic: {words}");
+            EXIT_ERRORS
+        }
+    }
+}
+
+/// Story 4.3: `agentic schedules pause|resume <id>`'s checks and change.
+fn change_schedule(
+    id: &str,
+    project: &Path,
+    resume: bool,
+    ctx: &SchedulesContext,
+) -> Result<String, String> {
+    let verb = if resume { "resume" } else { "pause" };
+    if !ctx.terminal.interactive() {
+        return Err(format!(
+            "`agentic schedules {verb}` runs only in an interactive terminal: stdin and stdout must both be a terminal, not a pipe, a file or another program, because a schedule is paused or resumed by you alone. Nothing was read and the project was not opened; run the command yourself in a terminal"
+        ));
+    }
+    if !project.is_dir() {
+        return Err(format!(
+            "the project folder {} does not exist. Nothing was read",
+            project.display()
+        ));
+    }
+    let found = am_config::owner_children(project);
+    if !found.enabled.is_empty() {
+        return Err(format!(
+            "`agentic schedules {verb}` changes nothing from the command line while {}: a program that runs as you could type here. Pause or resume it in the app instead, or remove or disable that first. Nothing was read or written",
+            found.enabled.join("; ")
+        ));
+    }
+    if !found.broken.is_empty() {
+        return Err(format!(
+            "{} {}, so `agentic schedules {verb}` cannot tell whether the project enables a program that runs as you, and changes nothing from the command line. Nothing was read or written; run `agentic validate {}` to see each error with its fix",
+            found.broken.join(", "),
+            if found.broken.len() == 1 {
+                "has an error"
+            } else {
+                "have errors"
+            },
+            project.display()
+        ));
+    }
+    let held = || {
+        crate::runtime::find_runtime(&ctx.places, project)
+            .ok()
+            .is_some_and(|layout| am_store::lock_is_held(&layout))
+    };
+    let serve_words = || {
+        format!(
+            "the project {} is open in another process, as `agentic serve` holds it while it runs, so `agentic schedules {verb}` refuses: `agentic serve` must be stopped first (or {verb} the schedule in the app while it serves). Nothing was read or written",
+            project.display()
+        )
+    };
+    if held() {
+        return Err(serve_words());
+    }
+    let req = crate::runtime::OpenRequest {
+        root: project.to_path_buf(),
+        confirm_move: false,
+        take_over: false,
+    };
+    let opened = match crate::runtime::open_project(
+        &ctx.places,
+        ctx.identity.as_ref(),
+        &req,
+        &mut crate::run::NoQuestion,
+    ) {
+        Ok(opened) => opened,
+        Err(_) if held() => return Err(serve_words()),
+        Err(e) => {
+            return Err(format!(
+                "cannot open the project {}: {e}. Nothing was read or written",
+                project.display()
+            ));
+        }
+    };
+    let owner = am_domain::Actor::Human {
+        person: "owner".into(),
+        hat: "Owner".into(),
+    };
+    let changed = if resume {
+        am_engine::scheduler::resume_trigger(&opened.store, owner, id, ctx.clock.now())
+    } else {
+        am_engine::scheduler::pause_trigger(&opened.store, owner, id)
+    };
+    changed.map_err(|e| e.to_string())?;
+    let row = opened
+        .store
+        .reader()
+        .and_then(|r| r.trigger(id))
+        .map_err(|e| e.to_string())?;
+    let state = row.as_ref().map_or("?", |r| r.state.as_str()).to_string();
+    let next = row
+        .and_then(|r| r.next_fire)
+        .unwrap_or_else(|| "none".into());
+    Ok(if resume {
+        format!(
+            "schedule {id} resumed: {state}, next fire {next} (the paused time is not caught up)"
+        )
+    } else {
+        format!("schedule {id} paused: {state}; `agentic schedules resume {id}` resumes it")
+    })
+}
 
 /// `agentic schedules list [--project <folder>]` (epic 4 story 1; AD-18):
 /// every schedule of the project, read-only (no lock), with its id, state,
 /// words, zone, last and next fire, and how to resume it while it is
-/// paused (the resume command itself is epic 4 story 3's). The output passes
+/// paused ([`schedules_with`] takes `pause` and `resume`). The output passes
 /// the redaction layer (AD-17). Returns 0, 1 (no project database, an
 /// unreadable store) or 2 (usage).
 pub fn schedules(
@@ -560,7 +732,7 @@ pub fn schedules(
             e.next_fire.as_deref().unwrap_or("none"),
         );
         if let Some(resume) = &e.resume {
-            let _ = writeln!(out, "  paused: to resume it, run `{resume}`");
+            let _ = writeln!(out, "  paused: to resume it, run {resume}");
         }
     }
     EXIT_OK
