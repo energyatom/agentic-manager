@@ -41,6 +41,11 @@ struct Drive {
 #[derive(Default)]
 struct Drives {
     running: Vec<Drive>,
+    /// Story 4.4 (review round 1, finding 2): how many stops this driver
+    /// took. A start reads it before it plans and registers only if no stop
+    /// came in between, so a start in flight across a stop never escapes
+    /// it on the fresh token.
+    stops: u64,
 }
 
 /// The serve process's run driver.
@@ -123,11 +128,20 @@ impl Inner {
         }
     }
 
+    /// The stop count a start reads before it plans ([`Self::register`]).
+    fn stops(&self) -> u64 {
+        self.drives.lock().unwrap_or_else(|p| p.into_inner()).stops
+    }
+
     /// Registers a drive of `run_id` and gives its token, a child of the
     /// current stop token (taken under the lock the stop takes, so a stop
-    /// and a registration never cross).
-    fn register(&self, run_id: &str) -> Result<CancellationToken, RunDriverError> {
+    /// and a registration never cross). Refused, nothing driven, when a
+    /// stop came after `seen` was read (the start was in flight across it).
+    fn register(&self, run_id: &str, seen: u64) -> Result<CancellationToken, RunDriverError> {
         let mut drives = self.drives.lock().unwrap_or_else(|p| p.into_inner());
+        if drives.stops != seen {
+            return Err(RunDriverError::stopped());
+        }
         let cancel = self
             .stop
             .lock()
@@ -157,8 +171,9 @@ impl Inner {
         origin: &'static str,
         plan: RunPlan,
         run_id: String,
+        seen: u64,
     ) -> Result<RunStarted, RunDriverError> {
-        let cancel = self.register(&run_id)?;
+        let cancel = self.register(&run_id, seen)?;
         let (store, drives) = (self.store.clone(), self.drives.clone());
         let (ask, id) = (self.ask.clone(), run_id.clone());
         let task = tokio::spawn(async move {
@@ -229,11 +244,19 @@ impl Inner {
             return self.started(&run_id);
         }
         // Story 4.4 (owner, 2026-12-12): a person's start runs while Stop
-        // everything holds, only that run, and leaves the flag set.
+        // everything holds, only that run, and leaves the flag set; one in
+        // flight across a stop is refused.
+        let seen = self.stops();
         let plan = self.plan(&workflow, NOT_STARTED).await?;
         let run_id = am_store::new_id();
         let started = self
-            .drive(by.clone(), crate::run::ORIGIN_MANUAL, plan, run_id.clone())
+            .drive(
+                by.clone(),
+                crate::run::ORIGIN_MANUAL,
+                plan,
+                run_id.clone(),
+                seen,
+            )
             .await?;
         // The run row exists: the key now names it (a refused start, with
         // no row, left no key). Manual starts are one at a time here.
@@ -259,6 +282,7 @@ impl RunDriver for ServeDriver {
             let this = &this;
             match request {
                 RunStartRequest::Scheduled { workflow, .. } => {
+                    let seen = this.stops();
                     this.is_stopped()?;
                     let plan = this.plan(&workflow, NOT_STARTED).await?;
                     let scheduler = Actor::System {
@@ -269,8 +293,19 @@ impl RunDriver for ServeDriver {
                         am_store::ORIGIN_SCHEDULED,
                         plan,
                         am_store::new_id(),
+                        seen,
                     )
                     .await
+                    .map_err(|e| {
+                        // Review round 1, finding 6: the writer's hold
+                        // refusal (a stop that landed while planning) is
+                        // a stop too.
+                        if e.0.contains("Stop everything holds") {
+                            RunDriverError::stopped()
+                        } else {
+                            e
+                        }
+                    })
                 }
                 RunStartRequest::Manual { workflow, key, by } => {
                     this.manual(workflow, key, by).await
@@ -283,6 +318,7 @@ impl RunDriver for ServeDriver {
         let this = self.inner.clone();
         Box::pin(async move {
             let this = &this;
+            let seen = this.stops();
             this.is_stopped()?;
             let reader = this
                 .store
@@ -303,7 +339,7 @@ impl RunDriver for ServeDriver {
                 return Ok(None);
             };
             let plan = this.plan(&workflow, QUEUED_KEPT).await?;
-            let cancel = this.register(&run_id)?;
+            let cancel = this.register(&run_id, seen)?;
             let (store, ask, drives) = (this.store.clone(), this.ask.clone(), this.drives.clone());
             let id = run_id.clone();
             tokio::spawn(async move {
@@ -334,7 +370,8 @@ impl RunDriver for ServeDriver {
 
     fn cancel_all(&self) {
         let (running, old) = {
-            let drives = self.inner.drives.lock().unwrap_or_else(|p| p.into_inner());
+            let mut drives = self.inner.drives.lock().unwrap_or_else(|p| p.into_inner());
+            drives.stops += 1;
             let mut stop = self.inner.stop.lock().unwrap_or_else(|p| p.into_inner());
             // Story 4.4: the next drive (a person's start in the hold) takes
             // a fresh token, which a later stop cancels.

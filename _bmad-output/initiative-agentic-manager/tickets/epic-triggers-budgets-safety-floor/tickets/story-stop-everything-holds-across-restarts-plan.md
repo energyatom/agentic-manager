@@ -88,6 +88,19 @@ Ticket verify, every clause; the ones carried by earlier stories (3.11's 1 s sto
 
 ## Review Triage Log
 
+Round 1 (Opus reviewer, 2026-12-13; no high):
+
+1. medium, fixed: `POST /api/v1/stop` returned 500 without cancelling runs when the flag write failed; it now cancels first, then answers `stop-not-persisted` in words.
+2. medium, fixed: a serve start in flight across a stop (`is_stopped` read before planning) could register on the fresh token and escape the stop; the driver now counts stops under the drives lock and `register` refuses a start that saw an older count.
+3. medium (spec gap), not changed: under `agentic serve` a person's queued manual run does not start in the hold (the CLI starts it). Conservative; owner question 6d in the PR, DR-331.
+4. low, fixed: the release route's session check failed open on a missing `Authed`; it now requires a session.
+5. low, fixed: `agentic stop` against serve exits 1 when the flag was not written (a stop that does not hold across a restart).
+6. low, fixed: a scheduled start refused by the writer's hold refusal (stop landing during planning) is mapped to the driver's stopped refusal, so the skip is logged `stopped`.
+7, 8. low, logged as DR-330.
+9. low (security note), added to DR-251.
+
+Races in findings 1, 2 and 6 have no deterministic test (they need a write failure or a stop between two awaits); the fixes are small and covered by the existing tests staying green.
+
 ## Verification
 
 - 2026-12-13: the new tests green (`rule_11_stop_flag` 7, `rule_11_stop_route` 1, `stop_hold_cli` 3, the changed `schedule_loop_work`, `rule_15_run_start` and `stop_cli` tests); `just check` green (3,616 tests, 8 skipped; check-deps, validate); `just golden` green (17). Disk 83 GiB free before the gate.

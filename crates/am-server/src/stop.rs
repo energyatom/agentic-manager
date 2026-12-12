@@ -54,14 +54,8 @@ pub(crate) async fn stop(State(state): State<AppState>) -> Response {
         Reader::open(&db)?.global_stop()
     })
     .await;
-    let paused = match set {
-        Ok(Ok(flag)) => flag.map_or(0, |f| f.paused),
-        Ok(Err(e)) => {
-            tracing::warn!(error = %e, "Stop everything could not be persisted");
-            return envelope::internal();
-        }
-        Err(_) => return envelope::internal(),
-    };
+    // Review round 1, finding 1: the runs are stopped whether or not the
+    // flag was written (as `agentic stop` and the loop do).
     let stopped = match state.run_driver() {
         Some(driver) => {
             let driving = u32::try_from(driver.driving().len()).unwrap_or(u32::MAX);
@@ -69,6 +63,29 @@ pub(crate) async fn stop(State(state): State<AppState>) -> Response {
             driving
         }
         None => 0,
+    };
+    let paused = match set {
+        Ok(Ok(flag)) => flag.map_or(0, |f| f.paused),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "Stop everything could not be persisted");
+            return envelope::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "stop-not-persisted",
+                &format!(
+                    "The running workflows were stopped ({}), but Stop everything could not be written, so it does not hold across a restart and schedules were not paused.",
+                    plural(stopped, "running workflow")
+                ),
+                Some("Try again, or run `agentic stop` with `agentic serve` stopped."),
+            );
+        }
+        Err(_) => {
+            return envelope::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "stop-not-persisted",
+                "The running workflows were stopped, but Stop everything could not be written.",
+                Some("Try again, or run `agentic stop` with `agentic serve` stopped."),
+            );
+        }
     };
     redacted::json(
         StatusCode::OK,
@@ -90,7 +107,8 @@ pub(crate) async fn release(
     State(state): State<AppState>,
     authed: Option<Extension<Authed>>,
 ) -> Response {
-    if matches!(authed, Some(Extension(Authed::Token))) {
+    // Fails closed (review round 1, finding 4): only a session releases.
+    if !matches!(authed, Some(Extension(Authed::Session { .. }))) {
         return envelope::error(
             StatusCode::FORBIDDEN,
             "session-required",

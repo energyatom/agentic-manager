@@ -3140,6 +3140,7 @@ fn ask_the_server(
     // schedules its persisted flag paused (the flag names this request's
     // nonce; else it was not written, and the server holds until it
     // restarts).
+    let mut not_persisted = true;
     if let Ok(reader) = am_store::Reader::open(&layout.state_db()) {
         let cancelled = runs
             .iter()
@@ -3155,6 +3156,7 @@ fn ask_the_server(
         match reader.global_stop() {
             Ok(Some(flag)) if flag.nonce.as_deref() == Some(request.nonce.as_str()) => {
                 let _ = writeln!(out, "{}", everything_stopped_words(cancelled, flag.paused));
+                not_persisted = false;
             }
             _ => {
                 let _ = writeln!(
@@ -3180,7 +3182,9 @@ fn ask_the_server(
             what_waits(layout, &left)
         );
     }
-    Held::Done(EXIT_OK)
+    // Review round 1, finding 5: a stop whose flag was not written does not
+    // hold across a restart, so it is not a success.
+    Held::Done(if not_persisted { EXIT_ERRORS } else { EXIT_OK })
 }
 
 /// D12's words for what waits in the project: each run that waits on an
