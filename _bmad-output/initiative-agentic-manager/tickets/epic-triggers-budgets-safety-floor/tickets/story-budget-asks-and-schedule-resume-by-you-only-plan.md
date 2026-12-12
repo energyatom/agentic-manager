@@ -321,3 +321,10 @@ FAIL rule_11_budget_status status_prints_each_cap_and_each_alert_from_the_ledger
 - **Low 5 (fixed).** The harness comment notes that the test launcher runs inside libtest.
 - **Low 6:** no change; the control assertion already guards against `openpty` ever being close-on-exec.
 - **Guard amended (owner question).** Story 3.19's guard `serve_job_control_constraints` refuses any `nix::unistd` item in am-app and am-server. It now lets through exactly the call `nix::unistd::close(`, which is the only safe way to close a descriptor by number under `forbid(unsafe_code)`. The owner's verbatim 3.19 constraints still hold: no `process` feature, and no process or signal function. Every other `nix::unistd` item is still refused. Owner: confirm this exception, or name another place for the close.
+
+## CI fix 3: coverage runtime's environment key (2026-12-12)
+
+- **The failure.** On one Linux coverage-gate run, rule 11's child had the env keys `AM_TEST_OWNER_CHILD`, `HOME`, `PATH` and `__LLVM_PROFILE_RT_INIT_ONCE`.
+- **Where the extra key comes from.** LLVM's profile runtime sets it inside the instrumented process. The symbol table shows this: `libprofiler_builtins`' `InstrProfilingFile.o` holds the string and imports `setenv`, in `__llvm_profile_initialize_file`.
+- **It is not inherited.** With `__LLVM_PROFILE_RT_INIT_ONCE=from-parent` set in the parent, the test still sees only the three keys, so the spawn's scrub drops it.
+- **The change.** The assertion now leaves out exactly that one name, the same way it leaves out macOS's `__CF_USER_TEXT_ENCODING`. Nothing else is loosened. `cargo llvm-cov` is not installed locally.

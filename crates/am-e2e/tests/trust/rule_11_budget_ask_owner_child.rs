@@ -105,7 +105,16 @@ async fn parent() {
     let mut keys: Vec<String> = report
         .env_keys
         .iter()
-        .filter(|k| k.as_str() != "__CF_USER_TEXT_ENCODING")
+        // CI fix (2026-12-12): under the coverage gate the child is an
+        // instrumented binary, and LLVM's profile runtime (compiler-rt
+        // `InstrProfilingFile`, `__llvm_profile_initialize_file`) calls
+        // `setenv("__LLVM_PROFILE_RT_INIT_ONCE", ..)` in the process itself at
+        // start. The spawn's scrub drops it when the parent holds it (checked
+        // by running this test with it set in the parent), so it is added
+        // inside the child, not inherited. Exactly that one name, too.
+        .filter(|k| {
+            k.as_str() != "__CF_USER_TEXT_ENCODING" && k.as_str() != "__LLVM_PROFILE_RT_INIT_ONCE"
+        })
         .cloned()
         .collect();
     keys.sort();
