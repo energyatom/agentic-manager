@@ -2430,14 +2430,15 @@ fn step_line(step: &StepRow, reviewer: Option<&str>) -> String {
 
 /// An Inbox item of a run (stories 3.3 and 3.4): its kind, id and status,
 /// and once resolved its decision and who resolved it ("You (Reviewer)");
-/// never its words or a note.
+/// never its words or a note. A closed item keeps its stored status, so it
+/// reads as closed, with why.
 fn item_line(item: &InboxItemRow) -> String {
-    let mut line = format!(
-        "    {} item {}  {}",
-        item.kind.title(),
-        item.id,
-        item.status
-    );
+    let status = match item.closed.as_deref() {
+        Some(am_store::CLOSED_REVIEW_REFUSED) => "closed (review refused)".into(),
+        Some(_) => "closed (run cancelled)".into(),
+        None => item.status.to_string(),
+    };
+    let mut line = format!("    {} item {}  {status}", item.kind.title(), item.id);
     if let Some(decision) = item.decision {
         let who = item
             .resolver()

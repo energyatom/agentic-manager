@@ -117,6 +117,17 @@ The only edit under `src/` was a test added to `am-server/src/inbox.rs`'s `mod t
 
 ## Review Triage Log
 
+### Round 1 (one fresh Sonnet reviewer on 60161c9; no high)
+
+- Medium, fixed: `agentic status` printed a closed leftover as `open`.
+  `item_line` now prints `closed (review refused)` or `closed (run
+  cancelled)`; asserted in `gate_review_inputs.rs`.
+- Low, recorded: `inbox.rs` answers a Budget answer on a closed Review item
+  with `run-cancelled` whatever closed it; the wording is wrong for a
+  review refusal, and nothing is changed by the request.
+- Low, recorded: the server's watcher compares an item's `status` only, so
+  a close sends no `inbox.updated` event; the web page is still the spike.
+
 ## Verification
 
 - `just check`

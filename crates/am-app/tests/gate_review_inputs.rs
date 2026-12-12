@@ -24,7 +24,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use am_app::cli::{GateContext, RunContext, gate, run};
+use am_app::cli::{GateContext, RunContext, gate, run, status};
 use am_app::runtime::Places;
 use am_config::ModelRef;
 use am_domain::{ChatRequest, InboxKind, LlmProvider, Part, RuntimeLayout, Taint};
@@ -555,6 +555,15 @@ async fn the_gate_closes_a_leftover_review_item_and_offers_nothing_else() {
         "{after:#?}"
     );
     assert_eq!(after.decision, None);
+    // `agentic status` says it was closed, never that it is open.
+    let argv = vec!["--project".to_string(), root.to_string_lossy().into_owned()];
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(status(&argv, &env.places, &mut out, &mut err), 0);
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.contains(&format!("item {}  closed (review refused)", item.id)),
+        "{out}"
+    );
 
     let t = FakeTerminal::new();
     t.line("s");
