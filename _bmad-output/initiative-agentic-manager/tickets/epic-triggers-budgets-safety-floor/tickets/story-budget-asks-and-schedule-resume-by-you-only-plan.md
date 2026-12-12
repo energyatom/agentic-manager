@@ -280,3 +280,44 @@ FAIL rule_11_budget_status status_prints_each_cap_and_each_alert_from_the_ledger
 - **Fix 2:** `open_fds` excludes the listing's own descriptor by number, found by opening and closing a probe first.
 - **Result:** the same command with inherited fds 7, 9 and 142 now passes, and so does the plain run. No assertion changed: the child must still see exactly 0, 1 and 2, and exactly PATH, HOME and the marker.
 - **For epic 9 (product code):** `am-mcp`'s stdio spawn has the same property: a non-close-on-exec descriptor the app inherited would reach an MCP server.
+
+## CI fix 2: product launcher (owner ruling, 2026-12-12)
+
+- **Ruling:** treat fd 142 as a real leak and fix it in product code. Every owner child must start with descriptors 0 to 2 only, on Linux and macOS, and any other platform must refuse in words. The only exclusion a test may make is the listing's own descriptor. The repro must stay as a permanent test.
+- **Plan:**
+  - `am-mcp` gets `EXEC_CLEAN`, a `Launcher` and `stdio_command`. A stdio server is started as `<launcher> __exec-clean <command> <args>`, and `spawn_stdio` uses that command.
+  - `am-app` gets `exec_clean`, which runs in `agentic`'s `main` before the async runtime starts. It lists `/proc/self/fd` on Linux or `/dev/fd` on macOS and closes every descriptor above 2 with nix's safe `close` (`term` feature only, no new feature or dependency). It then lists again: anything above 2 other than its own listing (3) is a refusal, and the program is not started. Only then does it `exec` the program.
+  - The constraints rule out the owner's other suggestions. Unsafe code is forbidden, so there is no `close_range`. nix does not wrap `POSIX_SPAWN_CLOEXEC_DEFAULT` in the allowed features. Getting the soft limit would need nix's `resource` feature, which the Stack does not allow. So the fallback when the listing cannot be read is to refuse, not to loop up to the limit.
+  - The owner-child harness (am-e2e) starts its child through the same `stdio_command` and `am_app::exec_clean::run`, with the test binary as the launcher. The bash step is removed.
+- **Permanent repro:** `crates/am-app/tests/exec_clean_cli.rs` opens a pseudo-terminal pair in the test process. `openpty` descriptors are not close-on-exec, so they are inherited like the CI runner's fd 142. The test then runs the real `agentic` through `am_mcp::stdio_command` on `/bin/ls <fd dir>`. It must list exactly 0, 1, 2 and the listing's own 3.
+
+### Red run (CI fix 2, 2026-12-12)
+
+- The tests were written first. They are `crates/am-app/tests/exec_clean_cli.rs` (the planted-pty repro and a launcher-without-a-program test), and the owner-child harness and the c5 spike now start their child through `am_mcp::stdio_command` and `am_app::exec_clean::run`.
+- `cargo nextest run -p am-app --test exec_clean_cli` fails to compile:
+  - `E0425` cannot find value `EXEC_CLEAN` in `am_mcp`;
+  - `E0432` unresolved imports `am_mcp::Launcher` and `am_mcp::stdio_command`;
+  - `E0560` `StdioSpec` has no field `launcher`.
+- The product binary does the same: `bash -c 'exec 7</dev/null; agentic __exec-clean /bin/ls /dev/fd'` prints the usage line and exits 2. No launcher exists, so nothing closes fd 7.
+- **Behavioural red (stub launcher, 2026-12-12).** The am-mcp API and the `agentic` dispatch exist, and `close_inherited_descriptors` is a no-op stub. In this run `a_descriptor_the_app_inherited_never_reaches_a_stdio_server` fails:
+  ```
+  planted [3, 4]
+  left: [0, 1, 2, 3, 4, 5, 6]
+  right: [0, 1, 2, 3]
+  ```
+  The planted pty pair reaches `ls`, and so does another descriptor that is not close-on-exec, which the test process inherited from its runner.
+- **The test was reworked after the first behavioural red.** macOS `ls` opens two descriptors of its own (fts opens `.` and then the folder), so the child is now the test binary itself. It lists with one descriptor, which is excluded by number with a probe, as in the owner-child harness, and the test asserts exactly `[0, 1, 2]`.
+- **Red again** (stub, same run): `left: [0, 1, 2, 3, 4]` (the planted pair is 3 and 4), `right: [0, 1, 2]`.
+- **Green** after `close_inherited_descriptors` was implemented: 2/2.
+- **Rule 11 under extra inherited fds:** `bash -c 'exec 7</dev/null 142</dev/null; exec cargo nextest run -p am-e2e --test rule_11_budget_ask_owner_child'` passes. Its child now goes through `am_app::exec_clean`, not bash.
+
+### Review (CI fix 2, one fresh Opus pass, 2026-12-12)
+
+- **High:** none.
+- **Medium 1 (deferred to epic 9, owner note).** With the launcher, a missing server command surfaces as an rmcp handshake failure, and the launcher's worded refusal goes to the null stderr. Piping stderr without draining it could hang a server, so this waits for epic 9's MCP wiring. No product caller of `spawn_stdio` exists yet; only the live spike uses it.
+- **Medium 2 (fixed).** The c5 live spike used a test binary as its launcher, and libtest writes to stdout, which is the JSON-RPC pipe. The spike now uses the built `agentic` binary next to `deps/`, and skips with a reason when it is missing.
+- **Low 3 (fixed).** The check now requires exactly `[3]`, plus a `/dev/null` probe that gets 3 back, which proves 3 was the listing's. An empty listing is a refusal.
+- **Low 4 (fixed).** `Launcher::this_program` documents that only `agentic` may use it.
+- **Low 5 (fixed).** The harness comment notes that the test launcher runs inside libtest.
+- **Low 6:** no change; the control assertion already guards against `openpty` ever being close-on-exec.
+- **Guard amended (owner question).** Story 3.19's guard `serve_job_control_constraints` refuses any `nix::unistd` item in am-app and am-server. It now lets through exactly the call `nix::unistd::close(`, which is the only safe way to close a descriptor by number under `forbid(unsafe_code)`. The owner's verbatim 3.19 constraints still hold: no `process` feature, and no process or signal function. Every other `nix::unistd` item is still refused. Owner: confirm this exception, or name another place for the close.

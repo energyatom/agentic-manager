@@ -5,11 +5,13 @@
 //! The parent re-executes the test binary (`std::env::current_exe()`) on
 //! the one test named, `--exact`, with the environment cleared except
 //! `PATH`, `HOME` and the marker [`MARKER`] (whose value is the
-//! [`ChildPlan`] as JSON), every inherited descriptor above 2 closed (the
-//! spawn goes through `/bin/bash`, see [`run_child`]), stdin, stdout and
-//! stderr null, and its working
+//! [`ChildPlan`] as JSON), stdin, stdout and stderr null, and its working
 //! folder `RuntimeLayout::mcp_workspace("fixture")` (where a real MCP
-//! server's cwd is). The child writes what it found and what the server
+//! server's cwd is). It is started the way `am-mcp` starts a stdio server
+//! (`am_mcp::stdio_command`), through the product's launcher
+//! (`am_app::exec_clean`, the `agentic __exec-clean` mode), which closes
+//! every descriptor above 2 before it becomes the child; this test binary
+//! stands in for `agentic` as the launcher (see [`run_child`]). The child writes what it found and what the server
 //! answered to the plan's result file and exits 0.
 //!
 //! A test that uses it is a plain `#[test]` (no runtime is built before
@@ -33,7 +35,7 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -75,8 +77,16 @@ pub struct ChildReport {
     pub attempts: Vec<Attempt>,
 }
 
-/// The plan when this process is the child.
+/// The plan when this process is the child. When it is the launcher (its
+/// arguments hold `am_mcp::EXEC_CLEAN`), it runs the product's launcher on
+/// what follows and never returns: it becomes the child, or exits non-zero.
 pub fn child_plan() -> Option<ChildPlan> {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(i) = args.iter().position(|a| a == am_mcp::EXEC_CLEAN) {
+        let not_started = am_app::exec_clean::run(args[i + 1..].to_vec());
+        eprintln!("{}", not_started.reason);
+        std::process::exit(not_started.code);
+    }
     let v = std::env::var(MARKER).ok()?;
     Some(serde_json::from_str(&v).expect("the plan"))
 }
@@ -85,28 +95,45 @@ pub fn child_plan() -> Option<ChildPlan> {
 /// for it; returns its report.
 pub fn run_child(test: &str, plan: &ChildPlan, cwd: &Path) -> ChildReport {
     std::fs::create_dir_all(cwd).unwrap();
-    // Inherited descriptors are closed in the spawn (CI fix, 2026-12-12):
-    // Rust opens its own descriptors close-on-exec, but a descriptor this
-    // process inherited without that flag (a test runner's or a make
-    // jobserver's, as on the Linux CI runner) would pass to the child. The
-    // child is started through `/bin/bash` (not `/bin/sh`: dash, Linux's
-    // `sh`, takes only one-digit descriptors in a redirection), which
-    // closes every descriptor above 2 that it holds, then `exec`s the test
-    // binary, so the child starts with 0, 1 and 2 only. Std only: no `pre_exec` (unsafe is
-    // forbidden) and no new dependency.
-    let mut cmd = Command::new("/bin/bash");
-    cmd.arg("-c")
-        .arg(CLOSE_AND_EXEC)
-        .arg(std::env::current_exe().unwrap())
-        .args([test, "--exact", "--nocapture", "--test-threads=1"])
-        .env_clear()
-        .env("PATH", std::env::var("PATH").unwrap_or_default())
-        .env("HOME", std::env::var("HOME").unwrap_or_default())
-        .env(MARKER, serde_json::to_string(plan).unwrap())
-        .stdin(Stdio::null())
+    // The product's spawn path (story 4.3 CI fix, owner ruling 2026-12-12):
+    // `am_mcp::stdio_command` with this test binary as the launcher. Its
+    // arguments run only this test (`--exact`; after `--` the rest are
+    // names, not options), whose `child_plan` sees `__exec-clean` and runs
+    // `am_app::exec_clean::run`, which closes every descriptor above 2 and
+    // then becomes the child (this binary again, on this test, with the
+    // marker in its environment). Unlike `agentic`, which runs the mode
+    // before anything else, this launcher runs it inside libtest, which has
+    // opened no descriptor of its own by then (one test thread).
+    let exe = std::env::current_exe().unwrap();
+    let flags = ["--exact", "--nocapture", "--test-threads=1"];
+    let spec = am_mcp::StdioSpec {
+        id: "fixture".into(),
+        launcher: am_mcp::Launcher {
+            program: exe.clone(),
+            args: [test]
+                .into_iter()
+                .chain(flags)
+                .chain(["--"])
+                .map(str::to_string)
+                .collect(),
+        },
+        command: exe.display().to_string(),
+        args: [test]
+            .into_iter()
+            .chain(flags)
+            .map(str::to_string)
+            .collect(),
+        env: vec![
+            ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
+            ("HOME".into(), std::env::var("HOME").unwrap_or_default()),
+            (MARKER.into(), serde_json::to_string(plan).unwrap()),
+        ],
+        cwd: cwd.to_path_buf(),
+    };
+    let mut cmd = am_mcp::stdio_command(&spec);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .current_dir(cwd);
+        .stderr(Stdio::null());
     let mut child = cmd.spawn().expect("the child starts");
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     let status = loop {
@@ -123,14 +150,6 @@ pub fn run_child(test: &str, plan: &ChildPlan, cwd: &Path) -> ChildReport {
     let text = std::fs::read_to_string(&plan.result).expect("the child's report");
     serde_json::from_str(&text).unwrap()
 }
-
-/// The shell step of [`run_child`]: close every descriptor above 2 that
-/// the shell holds (the names `/dev/fd` lists; one that `ls` itself used
-/// is already gone and closing it is harmless), then become the program
-/// in `$0` with the arguments in `$@`, through `env -i` with only the
-/// three variables the child is given (a shell adds its own, such as `PWD`
-/// and `SHLVL`, to what it runs).
-const CLOSE_AND_EXEC: &str = r#"for fd in $(ls /dev/fd); do if [ "$fd" -gt 2 ]; then eval "exec $fd>&-"; fi; done; exec /usr/bin/env -i "PATH=$PATH" "HOME=$HOME" "AM_TEST_OWNER_CHILD=$AM_TEST_OWNER_CHILD" "$0" "$@""#;
 
 /// The descriptors open now, the listing's own left out. The listing's
 /// descriptor is the lowest free number when `/dev/fd` is opened (the

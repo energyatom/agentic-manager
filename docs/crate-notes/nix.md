@@ -12,6 +12,14 @@ wrappers are used.
 - `crates/am-app/src/terminal.rs` (`OwnerTerminal`, the real `Terminal`
   port): `nix::sys::termios` to turn `ECHO`, `ICANON` and `ISIG` off while
   the key is typed, and to put the saved settings back.
+- `crates/am-app/src/exec_clean.rs` (story 4.3 CI fix, owner ruling
+  2026-12-12): `nix::unistd::close(fd)` on each descriptor number above 2
+  listed in `/proc/self/fd` or `/dev/fd`, in `agentic __exec-clean`, the
+  launcher every stdio MCP server starts through. `close` takes any
+  `IntoRawFd`, a plain `RawFd` included, and needs no feature. There is no
+  `close_range` (unsafe) and no `getrlimit` (the `resource` feature).
+- `crates/am-app/tests/exec_clean_cli.rs`: `openpty` to plant two
+  descriptors that are not close-on-exec in the test process.
 - `crates/am-app/tests/accounts_tty.rs`: `nix::pty::openpty` to run the real
   binary on a pseudo-terminal, and `tcgetattr` to read its `ECHO` flag.
 

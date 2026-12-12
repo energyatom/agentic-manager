@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use am_domain::net::{Caller, EgressDirectory, Endpoint};
 use am_domain::{EgressClient, HostPattern, McpClient, UntrustedContent};
-use am_mcp::{RmcpClient, StdioSpec};
+use am_mcp::{Launcher, RmcpClient, StdioSpec};
 use am_net::NetEgress;
 use am_testkit::{CollectAudit, FakeEgress, FakeSecretStore};
 
@@ -132,6 +132,20 @@ fn npx() -> Option<PathBuf> {
         .find(|p| p.exists())
 }
 
+/// The stdio launcher (story 4.3 CI fix): the real `agentic` binary next
+/// to this test binary's `deps/` folder, whose `__exec-clean` mode closes
+/// every inherited descriptor above 2 and becomes the server. (A test
+/// binary cannot be the launcher here: libtest prints to stdout, which is
+/// the server's JSON-RPC stream.)
+fn launcher() -> Option<Launcher> {
+    let exe = std::env::current_exe().ok()?;
+    let agentic = exe.parent()?.parent()?.join("agentic");
+    agentic.exists().then(|| Launcher {
+        program: agentic,
+        args: Vec::new(),
+    })
+}
+
 fn child_env() -> Vec<(String, String)> {
     // The only variables the child receives (AD-26): PATH for node, HOME for npm's cache.
     ["PATH", "HOME"]
@@ -149,6 +163,9 @@ async fn live_stdio_filesystem_server() {
     let Some(npx) = npx() else {
         return live::skip("pending owner input: Node.js (npx) is not installed");
     };
+    let Some(launcher) = launcher() else {
+        return live::skip("the agentic binary is not built (cargo build -p am-app)");
+    };
     let tmp = tempfile::tempdir().unwrap();
     let served = tmp.path().join("served");
     std::fs::create_dir(&served).unwrap();
@@ -156,6 +173,7 @@ async fn live_stdio_filesystem_server() {
     let served = served.canonicalize().unwrap();
     let client = RmcpClient::spawn_stdio(StdioSpec {
         id: "filesystem".into(),
+        launcher,
         command: npx.display().to_string(),
         args: vec![
             "-y".into(),

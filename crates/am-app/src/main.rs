@@ -83,8 +83,25 @@ fn fail(msg: &str) -> ! {
     std::process::exit(1);
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // Story 4.3, CI fix (owner ruling 2026-12-12): the launcher mode a stdio
+    // MCP server is started through runs first, before the async runtime
+    // or anything else opens a descriptor; it closes every descriptor above
+    // 2 and becomes the server, or refuses (`am_app::exec_clean`).
+    let mut raw = std::env::args_os().skip(1);
+    if raw.next().is_some_and(|a| a == am_mcp::EXEC_CLEAN) {
+        let not_started = am_app::exec_clean::run(raw.collect());
+        warn(&not_started.reason);
+        std::process::exit(not_started.code);
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| fail(&format!("cannot start the runtime: {e}")))
+        .block_on(app_main());
+}
+
+async fn app_main() {
     // Story 2.5 (AD-17, owner Q3(a)): first, the redacting logger on stderr
     // (its file opens once a project is open) and the panic hook, so no
     // log line or panic message holds a registered secret or a key shape.
