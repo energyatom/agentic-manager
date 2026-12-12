@@ -218,6 +218,15 @@ Decisions:
 
 Verification: `cargo nextest run -p am-e2e -E 'binary(/schedule|run_start/) | test(/schedule|run_start/)'` 57/57; `route_table` 4/4; `just check` green (3487 passed); `just golden` 17/17; `cargo xtask check-deps` green; no new dependency. Size of this delta: code +396/−15 (incl. migration), tests +533/−25; PR code now about 3,130 lines.
 
+### Owner answers (2) and (4) on PR 138 (2026-12-12)
+- (2) A schedule paused because its timing cannot be worked out, in a config that otherwise loads, raises its own notice (kind `schedule_invalid`, naming the workflow and trigger index and the problem; the cron and zone only in the untrusted detail), paused and raised in one System-only `PauseWithNotice`, one notice per pause event. Migration 0032 (unmerged, in this PR) allows the new kind.
+- (4) `agentic gate`'s refusal on a config with an error also points to `agentic status`.
+
+#### Red run (2)/(4) (manager, 2026-12-12)
+`cargo nextest run -p am-e2e -p am-app -E 'test(a_schedule_whose_timing_cannot_be_worked_out_gets_its_own_notice) | test(an_owner_child_moves_decisions_to_the_app)' --no-fail-fast` → 0 passed, 2 failed:
+- `am-e2e::schedule_notice a_schedule_whose_timing_cannot_be_worked_out_gets_its_own_notice` panicked at schedule_notice.rs:303 (no notice raised for the cron-invalid pause).
+- `am-app::gate_cli an_owner_child_moves_decisions_to_the_app` panicked at gate_cli.rs:1128: "a tools.yaml with an error: … run `agentic validate …` to see each error with its fix" (no `agentic status`).
+
 ## Plan Change Log
 
 - 2026-12-12, plan owner rulings, applied by dev. Each change below realigns a test to the plan:

@@ -3,13 +3,14 @@
 --
 -- Additive and forward-only: one new table, no existing row touched. A
 -- notice tells a person something the app did that no run or step owns
--- (for now: schedules paused because the project's config does not load).
+-- (for now: schedules paused because the project's config does not load,
+-- or because one schedule's timing cannot be worked out).
 -- Its detail holds the config loader's finding, which quotes the project's
 -- files: untrusted data at rest (AD-10), always marked so. Only a person
 -- dismisses a notice, once.
 CREATE TABLE notices (
     id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL CHECK (kind IN ('config_invalid')),
+    kind TEXT NOT NULL CHECK (kind IN ('config_invalid', 'schedule_invalid')),
     title TEXT NOT NULL,
     body TEXT NOT NULL,
     detail TEXT NOT NULL,

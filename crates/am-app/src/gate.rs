@@ -354,7 +354,7 @@ fn no_owner_child(project: &Path) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "{} {}, so `agentic gate` cannot tell whether the project enables a program that runs as you, and decides nothing from the command line. Nothing was read or written; run `agentic validate {}` to see each error with its fix",
+        "{} {}, so `agentic gate` cannot tell whether the project enables a program that runs as you, and decides nothing from the command line. Nothing was read or written; run `agentic validate {}` to see each error with its fix, and `agentic status` for any notice about schedules paused meanwhile",
         found.broken.join(", "),
         if found.broken.len() == 1 {
             "has an error"

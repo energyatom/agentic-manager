@@ -279,3 +279,52 @@ async fn only_a_system_actor_raises_a_notice() {
         .expect("the engine raises a notice");
     assert_eq!(open_notices(&s).len(), 1);
 }
+
+/// Owner answer (2): a schedule whose timing cannot be worked out, in a
+/// config that otherwise loads, is paused with its own notice: kind
+/// `schedule_invalid`, naming the schedule (its workflow and trigger) and
+/// the problem; the cron and the zone (config text) only in the untrusted
+/// detail; one notice per pause event (a later tick raises none); the
+/// other schedule is untouched; raised as the scheduler, in one
+/// transaction with the pause.
+#[tokio::test]
+async fn a_schedule_whose_timing_cannot_be_worked_out_gets_its_own_notice() {
+    let s = shared();
+    let clock = FakeClock::at(MONDAY);
+    let mut bad = spec(OTHER, 1, TUESDAY_8);
+    bad.timezone = "Nowhere/Never".into();
+    let config = Config::valid(vec![spec(WF, 0, TUESDAY_8), bad]);
+    let mut l = schedule_loop(&s.store, &clock, FakeDriver::new(&s.db), &config);
+    tick(&mut l).await;
+
+    assert_eq!(entry(&s.db, OTHER, 1).state, "paused:invalid-config");
+    assert_eq!(entry(&s.db, WF, 0).state, "paused:owner");
+    let notices = open_notices(&s);
+    assert_eq!(notices.len(), 1, "{notices:#?}");
+    let n = &notices[0];
+    assert_eq!(n.kind, "schedule_invalid");
+    let words = format!("{}\n{}", n.title, n.body);
+    for w in [
+        OTHER,
+        "trigger 1",
+        "timing",
+        "paused",
+        "agentic schedules list",
+        "resume",
+    ] {
+        assert!(words.contains(w), "names {w:?}: {words}");
+    }
+    assert!(!words.contains("schedules resume"), "{words}");
+    assert!(
+        !words.contains("Nowhere/Never"),
+        "config text only in the detail: {words}"
+    );
+    assert_eq!(n.detail.label(), format!("notice:{}", n.id));
+    assert!(detail_words(&n.detail).contains("Nowhere/Never"));
+    let raised = journal(&s.db).entries("notice.raised");
+    assert_eq!(raised.len(), 1);
+    assert_eq!(raised[0]["actor"], scheduler_json());
+
+    tick(&mut l).await;
+    assert_eq!(open_notices(&s).len(), 1, "one notice per pause event");
+}

@@ -17,8 +17,9 @@ use am_domain::{
     Actor, Clock, InboxKind, RunDriver, RunStartRequest, RunStarted, RuntimeLayout, Taint,
 };
 use am_store::{
-    ACTIVE, NOTICE_CONFIG_INVALID, NewInboxItem, NewNotice, PAUSED_INVALID, Reader, ScheduleRow,
-    Store, StoreError, TriggerRow, WriteCommand, Writer, new_id, ts,
+    ACTIVE, NOTICE_CONFIG_INVALID, NOTICE_SCHEDULE_INVALID, NewInboxItem, NewNotice,
+    PAUSED_INVALID, Reader, ScheduleRow, Store, StoreError, TriggerRow, WriteCommand, Writer,
+    new_id, ts,
 };
 use jiff::Timestamp;
 use tokio_util::sync::CancellationToken;
@@ -409,6 +410,31 @@ pub fn config_notice(paused: usize, problems: &[ConfigProblem]) -> NewNotice {
     }
 }
 
+/// Owner answer (2), PR 138: the notice for one schedule paused because its
+/// timing cannot be worked out, in a config that otherwise loads. The cron,
+/// the zone and the error (config text) are only in the untrusted detail.
+pub fn schedule_notice(spec: &ScheduleSpec, error: &str) -> NewNotice {
+    let id = new_id();
+    let body = format!(
+        "The schedule of workflow `{}` (trigger {} in its `triggers:` list) was paused: its timing cannot be worked out from its cron and time zone (the detail shows them and why). Fix that trigger's `cron:` or `timezone:` and run `agentic validate <project folder>`; the schedule then stays paused until a person resumes it, and `agentic schedules list` shows it.",
+        spec.workflow, spec.index
+    );
+    let detail = format!(
+        "cron: {}\ntimezone: {}\nproblem: {error}",
+        spec.cron, spec.timezone
+    );
+    NewNotice {
+        detail: am_domain::UntrustedData::text(format!("notice:{id}"), detail),
+        id,
+        kind: NOTICE_SCHEDULE_INVALID.into(),
+        title: format!(
+            "Schedule paused: workflow `{}` trigger {} has timing that cannot be worked out",
+            spec.workflow, spec.index
+        ),
+        body,
+    }
+}
+
 /// Where the loop reads the config, at each tick.
 pub type ConfigSource = Arc<dyn Fn() -> ScheduleConfig + Send + Sync>;
 
@@ -681,7 +707,12 @@ impl ScheduleLoop {
                     let state = self.parts.store.reader()?.trigger(&id)?.map(|t| t.state);
                     if state.as_deref() != Some(PAUSED_INVALID) {
                         tracing::warn!(trigger = %id, "the schedule's cron cannot be computed: {e}");
-                        self.pause_invalid(&id)?;
+                        // Owner answer (2): its own notice, paused and
+                        // raised in one transaction, once per pause event.
+                        self.exec(WriteCommand::PauseWithNotice {
+                            notice: schedule_notice(spec, &e.to_string()),
+                            trigger_ids: vec![id],
+                        })?;
                     }
                 }
             }
@@ -708,14 +739,6 @@ impl ScheduleLoop {
             .into_iter()
             .find(|r| r.workflow == workflow && r.index == index)
             .map(|r| r.id))
-    }
-
-    fn pause_invalid(&self, id: &str) -> Result<(), ScheduleError> {
-        self.exec(WriteCommand::PauseTrigger {
-            trigger_id: id.to_string(),
-            reason: "invalid-config".into(),
-        })?;
-        Ok(())
     }
 
     /// Fires every due active schedule (AD-18's catch-up policy); while

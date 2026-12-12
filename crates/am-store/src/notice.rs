@@ -16,6 +16,9 @@ use crate::{Entry, Reader, StoreError};
 /// The kind of a notice raised when a config that does not load paused
 /// schedules.
 pub const NOTICE_CONFIG_INVALID: &str = "config_invalid";
+/// Owner answer (2), PR 138: one schedule paused because its timing cannot
+/// be worked out, in a config that otherwise loads.
+pub const NOTICE_SCHEDULE_INVALID: &str = "schedule_invalid";
 
 /// A notice the app raises: its id (UUIDv7), kind, the app's own title
 /// and body, and its untrusted detail.
@@ -63,7 +66,7 @@ pub(crate) fn raise(
             actor.describe()
         )));
     }
-    if notice.kind != NOTICE_CONFIG_INVALID {
+    if notice.kind != NOTICE_CONFIG_INVALID && notice.kind != NOTICE_SCHEDULE_INVALID {
         return Err(refused(format!("`{}` is not a notice kind", notice.kind)));
     }
     let UntrustedContent::Text(detail) = notice.detail.content() else {

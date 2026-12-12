@@ -141,7 +141,7 @@ pub use lineage::{
     LineageCall, LineageDelivery, LineageInput, LineageStep, LineageTarget, LineageVersion,
 };
 pub use migrations::{AppliedMigration, OpenReport, PRE_MIGRATION_KEPT, SCHEMA_VERSION};
-pub use notice::{NOTICE_CONFIG_INVALID, NewNotice, NoticeRow};
+pub use notice::{NOTICE_CONFIG_INVALID, NOTICE_SCHEDULE_INVALID, NewNotice, NoticeRow};
 pub use overflow::{CallWindow, NewOverflow, OverflowRow};
 pub use probes::{FileProbe, FileProbeRow, ProbeRow};
 use project::ProjectLock;
