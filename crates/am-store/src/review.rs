@@ -508,6 +508,66 @@ pub(crate) fn check_prompt(
     Ok(())
 }
 
+/// Story 4.30: the words of a review instruction that point "below". A
+/// repair is a later message than the one that holds what they speak of.
+const POINTS_BELOW: [&str; 4] = [
+    "hand-off below",
+    "listed below",
+    "untrusted below",
+    "given below",
+];
+
+/// Story 4.30 (DR-310; AD-42): a review's repair words name the first
+/// message for what stands there, never "below". Refused on a review
+/// attempt's repair alone.
+pub(crate) fn check_repair_words(
+    tx: &Transaction,
+    step_run_id: &str,
+    words: &str,
+) -> Result<(), StoreError> {
+    if producer_of(tx, step_run_id)?.is_some() && POINTS_BELOW.iter().any(|p| words.contains(p)) {
+        return Err(refused(
+            "a review's repair words say \"below\" for what stands in the first message (AD-42)"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Story 4.30 (DR-293, DR-320): whether `item_id` is the Review item a
+/// refused review left behind: open, on a held hand-off whose gate failed,
+/// with no verdict of its own. Only a person closes it
+/// ([`close_leftover`]).
+pub(crate) fn is_leftover(conn: &rusqlite::Connection, item_id: &str) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM inbox_items i
+              JOIN handoff_deliveries d ON d.id = i.review_delivery AND d.review = 'failed'
+              JOIN step_runs p ON p.id = i.step_run_id AND p.status = 'failed'
+             WHERE i.id = ?1 AND i.kind = 'review' AND i.status = 'open' AND i.closed IS NULL
+               AND i.closed_refused IS NULL AND i.expired_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM review_verdicts v WHERE v.item_id = i.id))",
+        params![item_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// Story 4.30 (AD-28): the leftover Review item `item_id` closed by the
+/// person `by` (the actor as JSON); it decides nothing and changes nothing
+/// else. The caller checked the actor and [`is_leftover`].
+pub(crate) fn close_leftover(
+    tx: &Transaction,
+    item_id: &str,
+    by: &str,
+    now: &str,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE inbox_items SET closed_refused = ?2, closed_refused_at = ?3, closed_refused_by = ?4 WHERE id = ?1",
+        params![item_id, crate::CLOSED_REVIEW_REFUSED, now, by],
+    )?;
+    Ok(())
+}
+
 /// Story 4.22: the label prefix of an input a review is shown.
 pub(crate) const SHOWN_PREFIX: &str = "input:";
 
@@ -1864,6 +1924,12 @@ impl Reader {
         Ok(keys.collect::<Result<_, _>>()?)
     }
 
+    /// Story 4.30: whether `item_id` is a Review item a refused review left
+    /// behind, which a person only closes.
+    pub fn review_refused_leftover(&self, item_id: &str) -> Result<bool, StoreError> {
+        is_leftover(&self.conn, item_id)
+    }
+
     /// Story 4.22: whether the review step run or Review item `key` has
     /// its shown record (the producing attempt, kinds and bytes).
     pub fn review_shown_recorded(&self, key: &str) -> Result<bool, StoreError> {
@@ -2039,6 +2105,7 @@ impl Reader {
                FROM inbox_items i
                JOIN step_runs p ON p.id = i.step_run_id
                JOIN run_hand_offs h ON h.run_id = p.run_id AND h.from_step = p.step_key
+               JOIN handoff_deliveries d ON d.id = i.review_delivery AND d.review = 'held'
               WHERE i.review_delivery IS NOT NULL AND i.status = 'open' AND i.closed IS NULL
                 AND i.expired_at IS NULL AND h.review_timeout_ms IS NOT NULL
                 AND h.review_person = 1

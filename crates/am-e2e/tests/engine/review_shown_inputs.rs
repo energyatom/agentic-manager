@@ -844,6 +844,23 @@ fn assert_failed_naming(
             .unwrap(),
         "no shown record for the item"
     );
+    // Story 4.30 (DR-320): a person closes the item left behind.
+    store
+        .writer()
+        .resolve_inbox_item(person(), item, Decision::Dismiss, None)
+        .expect("a person closes the leftover item");
+    let reader = Reader::open(db).unwrap();
+    let closed = reader.inbox_item(item).unwrap().unwrap();
+    assert_eq!(
+        closed.closed.as_deref(),
+        Some("review_refused"),
+        "{closed:#?}"
+    );
+    assert_eq!(closed.decision, None, "{closed:#?}");
+    assert!(
+        !reader.open_items().unwrap().iter().any(|i| i.id == item),
+        "no longer open in the Inbox"
+    );
 }
 
 /// Story 4.28 matrix M1 (DR-293; AD-42, AD-43): a person's Review item is

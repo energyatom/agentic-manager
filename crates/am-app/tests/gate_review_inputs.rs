@@ -468,3 +468,103 @@ async fn a_grant_in_the_pinned_snapshot_shows_the_row() {
     assert_eq!(v.last().unwrap().verdict, "approve", "{v:#?}");
     assert_eq!(v.last().unwrap().shown_kinds.as_deref(), Some("rows"));
 }
+
+// ------------------------------------------------------------ story 4.30
+
+/// Story 4.28's end with a person's Review item left behind: its shown
+/// record is taken away behind the engine (as a kill before it was written
+/// leaves it), then the gate is refused with the item.
+fn leave_behind(db: &Path, item: &InboxItemRow) {
+    let c = rusqlite::Connection::open(db).unwrap();
+    c.execute_batch("DROP TRIGGER review_shown_kept;").unwrap();
+    c.execute(
+        "DELETE FROM review_shown WHERE item_id = ?1",
+        rusqlite::params![item.id],
+    )
+    .unwrap();
+    drop(c);
+    let producer = item.step_run_id.clone();
+    am_store::Store::open(db)
+        .unwrap()
+        .writer()
+        .exec(
+            am_domain::Actor::System {
+                component: "engine".into(),
+            },
+            am_store::WriteCommand::FailReview {
+                producer_step_run_id: producer.clone(),
+                failure: am_store::NewInboxItem {
+                    id: am_store::new_id(),
+                    kind: InboxKind::Failure,
+                    payload: Some(producer),
+                    taint: Taint::Clean,
+                    title: "The review of step make was refused".into(),
+                    body: "The hand-off was not delivered and the run failed.".into(),
+                    max_returns: None,
+                },
+                item_id: Some(item.id.clone()),
+            },
+        )
+        .unwrap();
+}
+
+/// Matrix row 9: `agentic gate` shows a leftover Review item with its own
+/// words, offers only to close it, and `d` closes it by the person.
+#[tokio::test]
+async fn the_gate_closes_a_leftover_review_item_and_offers_nothing_else() {
+    let env = env();
+    let root = env.copy(&[]);
+    let ran = env
+        .run(
+            &root,
+            "prepped",
+            providers(
+                texts(&["Notes.", MADE]),
+                texts(&["Taken."]),
+                texts(&["never"]),
+            ),
+        )
+        .await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let run = env.runs_of(&root, "prepped").remove(0);
+    let item = env.open_review(&root, &run.id);
+    leave_behind(&env.layout(&root).state_db(), &item);
+
+    let t = FakeTerminal::new();
+    // The Review item comes first: close it, then skip the Failure item.
+    t.line("d");
+    t.line("s");
+    let ran = env
+        .gate(
+            &root,
+            &t,
+            providers(texts(&["never"]), texts(&["never"]), texts(&["never"])),
+        )
+        .await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let shown = t.shown();
+    assert!(shown.contains(&item.title), "{shown}");
+    assert!(shown.contains(item.body.words()), "{shown}");
+    assert!(shown.contains("d to close it"), "{shown}");
+    assert!(!shown.contains("a to approve"), "{shown}");
+    let after = env.reader(&root).inbox_item(&item.id).unwrap().unwrap();
+    assert_eq!(
+        after.closed.as_deref(),
+        Some("review_refused"),
+        "{after:#?}"
+    );
+    assert_eq!(after.decision, None);
+
+    let t = FakeTerminal::new();
+    t.line("s");
+    let ran = env
+        .gate(
+            &root,
+            &t,
+            providers(texts(&["never"]), texts(&["never"]), texts(&["never"])),
+        )
+        .await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert!(!t.shown().contains(&item.id), "{}", t.shown());
+}

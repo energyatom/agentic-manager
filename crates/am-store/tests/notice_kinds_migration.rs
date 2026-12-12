@@ -140,8 +140,8 @@ fn engine() -> Actor {
 }
 
 #[test]
-fn the_schema_is_version_35() {
-    assert_eq!(SCHEMA_VERSION, 35);
+fn the_schema_holds_0034_and_0035() {
+    assert_eq!(SCHEMA_VERSION, 36);
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
     for f in ["0034_budget_raises.sql", "0035_notice_kinds.sql"] {
         assert!(dir.join(f).is_file(), "{f}");
@@ -157,9 +157,9 @@ fn the_rebuild_keeps_every_notice_and_accepts_the_new_kind() {
     let before = notices(&path);
     assert_eq!(before.len(), 3);
 
-    let store = Store::open(&path).expect("migrates to 35");
+    let store = Store::open(&path).expect("migrates");
 
-    assert_eq!(user_version(&path), 35);
+    assert_eq!(user_version(&path), SCHEMA_VERSION);
     assert_eq!(notices(&path), before, "every row identical");
     let c = Connection::open(&path).unwrap();
     let index: i64 = c

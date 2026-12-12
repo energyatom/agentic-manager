@@ -215,6 +215,16 @@ pub(crate) fn run_cancelled() -> Response {
     )
 }
 
+/// Story 4.30 (DR-293): the item was closed after its review was refused.
+pub(crate) fn review_refused() -> Response {
+    error(
+        StatusCode::CONFLICT,
+        "review-refused",
+        "This Inbox item was closed after its review was refused and the run failed; it can never be decided, answered or applied.",
+        Some("Nothing was written. Read the run's Failure item for why."),
+    )
+}
+
 pub(crate) fn not_waiting() -> Response {
     error(
         StatusCode::CONFLICT,
