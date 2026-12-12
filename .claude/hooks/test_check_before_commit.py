@@ -4,7 +4,10 @@
 # exits with FAKE_JUST_RC. With FAKE_LOCK set it also records whether that
 # lock file is held while it runs. The git pre-commit hook is run the same
 # way. "Gated" means the hook ran `just check`; only git
-# is used for real (a scratch repo and worktree), never cargo.
+# is used for real (a scratch repo and worktree), never cargo. Every hook runs
+# from a scratch copy whose gate_lock.py reads a stubbed free disk space, so no
+# test depends on this disk. A gated commit is one in the linked worktree: an
+# agent's commit in the main checkout is refused (owner, 2026-12-13).
 import contextlib
 import fcntl
 import json
@@ -19,8 +22,10 @@ HOOK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "check_before_co
 CONFIG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "worktree-target-dir")
 PRE_COMMIT = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(HOOK))), ".githooks", "pre-commit")
 GATE_LOCK = os.path.join(os.path.dirname(HOOK), "gate_lock.py")
-BUSY = "another gate is running in the shared worktree dir; retry when it ends"
-SHARED = "/shared-target/agentic-manager"
+BUSY = "another gate is running in this target dir; retry when it ends"
+WRAPPER = os.path.join(os.path.dirname(HOOK), "check-before-commit.sh")
+JUSTFILE = os.path.join(os.path.dirname(PRE_COMMIT), "..", "justfile")
+PLENTY = "10**15"
 WORKTREE_DIR = "~/cargo-target/agentic-worktrees"
 
 FAKE_JUST = """#!/bin/sh
@@ -33,6 +38,9 @@ try:
     print("free")
 except BlockingIOError:
     print("held")' "$FAKE_LOCK" > "$FAKE_JUST_LOG.lock"
+fi
+if [ -n "${FAKE_BYTES:-}" ]; then
+    printf '\\377\\376 not utf-8\\n'
 fi
 if [ -n "${FAKE_LINGER:-}" ]; then
     sleep 20 >/dev/null 2>&1 &
@@ -58,6 +66,8 @@ class Hook(unittest.TestCase):
         cls.log = os.path.join(t, "just.log")
         cls.home = os.path.join(t, "home")
         cls.t = t
+        # The main checkout's shared dir, as the inherited CARGO_TARGET_DIR.
+        cls.shared = os.path.join(t, "shared-target", "agentic-manager")
         os.makedirs(cls.home)
         os.makedirs(cls.main)
         os.makedirs(cls.bin)
@@ -68,6 +78,8 @@ class Hook(unittest.TestCase):
         with open(just, "w") as f:
             f.write(FAKE_JUST)
         os.chmod(just, 0o755)
+        with open(CONFIG) as f:
+            cls.repo_config = f.read()
 
     @classmethod
     def tearDownClass(cls):
@@ -80,7 +92,8 @@ class Hook(unittest.TestCase):
 
     def hook_env(self, rc=0, extra=None):
         env = {k: v for k, v in os.environ.items() if k != "CARGO_TARGET_DIR"}
-        env["CARGO_TARGET_DIR"] = SHARED
+        env["CARGO_TARGET_DIR"] = self.shared
+        env.pop("CLAUDECODE", None)
         env["HOME"] = self.home
         env["CLAUDE_PROJECT_DIR"] = self.main
         env["PATH"] = self.bin + os.pathsep + env.get("PATH", "/usr/bin:/bin")
@@ -90,24 +103,41 @@ class Hook(unittest.TestCase):
         env.update(extra or {})
         return env
 
-    def run_hook(self, tool_input, rc=0, cwd=None, hook=HOOK, full=False, extra=None):
+    def run_hook(self, tool_input, rc=0, cwd=None, hook=None, full=False, extra=None, tool="Bash"):
+        hook = hook or self.tree("default", self.repo_config)
         env = self.hook_env(rc, extra)
         if isinstance(tool_input, str):
             tool_input = {"command": tool_input}
-        p = {"cwd": cwd or self.main, "tool_input": tool_input}
+        p = {"tool_name": tool, "cwd": cwd or self.wt, "tool_input": tool_input}
         r = subprocess.run([sys.executable, "-I", hook], input=json.dumps(p), env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
         return (r.returncode, r.stderr) if full else r.returncode
 
-    def hook_with_config(self, name, config):
-        """A copy of the hook in its own .claude/hooks/ whose
-        .claude/worktree-target-dir holds `config` (None: no file)."""
-        root = os.path.join(self.t, "hooks-" + name)
-        os.makedirs(os.path.join(root, ".claude", "hooks"), exist_ok=True)
-        hook = os.path.join(root, ".claude", "hooks", "check_before_commit.py")
+    def tree(self, name, config, free=PLENTY, helper=True):
+        """A scratch copy of both hooks: .claude/hooks/, .githooks/ and a
+        .claude/worktree-target-dir holding `config` (None: no file). Its
+        gate_lock.py reads `free` as the free disk space (an expression, or a
+        statement starting with `raise`). Returns the Claude hook's path."""
+        root = os.path.join(self.t, "tree-" + name)
+        hooks = os.path.join(root, ".claude", "hooks")
+        os.makedirs(hooks, exist_ok=True)
+        os.makedirs(os.path.join(root, ".githooks"), exist_ok=True)
+        hook = os.path.join(hooks, "check_before_commit.py")
         shutil.copy(HOOK, hook)
-        if os.path.exists(GATE_LOCK):
-            shutil.copy(GATE_LOCK, os.path.join(os.path.dirname(hook), "gate_lock.py"))
+        shutil.copy(WRAPPER, os.path.join(hooks, "check-before-commit.sh"))
+        os.chmod(os.path.join(hooks, "check-before-commit.sh"), 0o755)
+        shutil.copy(PRE_COMMIT, os.path.join(root, ".githooks", "pre-commit"))
+        lock = os.path.join(hooks, "gate_lock.py")
+        if os.path.exists(lock):
+            os.remove(lock)
+        if helper:
+            with open(GATE_LOCK) as f:
+                text = f.read()
+            body = free if free.startswith("raise ") else "return " + free
+            marker = 'if __name__ == "__main__":'
+            stub = "def free_bytes(path):\n    %s\n\n\n" % body
+            with open(lock, "w") as f:
+                f.write(text.replace(marker, stub + marker))
         conf = os.path.join(root, ".claude", "worktree-target-dir")
         if os.path.exists(conf):
             os.remove(conf)
@@ -115,6 +145,9 @@ class Hook(unittest.TestCase):
             with open(conf, "w") as f:
                 f.write(config)
         return hook
+
+    def hook_with_config(self, name, config):
+        return self.tree("hooks-" + name, config)
 
     def worktree_dir(self):
         return os.path.join(self.home, "cargo-target", "agentic-worktrees")
@@ -130,12 +163,20 @@ class Hook(unittest.TestCase):
         self.assertEqual(self.run_hook(tool_input, rc=1), 0, tool_input)
         self.assertEqual(self.gate_runs(), [], "gated, though no git commit runs: %r" % (tool_input,))
 
+    def assert_refused(self, tool_input, why="worktree", cwd=None, extra=None):
+        """Blocked without any build, whatever the gate would have said."""
+        self.setUp()
+        rc, err = self.run_hook(tool_input, cwd=cwd, full=True, extra=extra)
+        self.assertEqual(rc, 2, "%r: %s" % (tool_input, err))
+        self.assertEqual(self.gate_runs(), [], "built anyway: %r" % (tool_input,))
+        self.assertIn(why, err, tool_input)
+
     def assert_gated(self, tool_input, where=None):
         self.setUp()
         self.assertEqual(self.run_hook(tool_input, rc=0), 0, tool_input)
         runs = self.gate_runs()
         self.assertEqual(len(runs), 1, "not gated: %r" % (tool_input,))
-        self.assertEqual(os.path.realpath(runs[0][0]), os.path.realpath(where or self.main))
+        self.assertEqual(os.path.realpath(runs[0][0]), os.path.realpath(where or self.wt))
         os.remove(self.log)
         # And a red gate blocks it.
         self.assertEqual(self.run_hook(tool_input, rc=1), 2, tool_input)
@@ -177,11 +218,25 @@ class Hook(unittest.TestCase):
     def test_commit_with_git_options_before_the_subcommand(self):
         self.assert_gated("git -c user.name=x commit -m y")
         self.assert_gated("git --no-pager -c core.editor=true commit -m y")
-        self.assert_gated("git --git-dir=.git --work-tree=. commit -m y")
-        self.assert_gated("git --git-dir .git commit -m y")
+
+    def test_a_redirected_commit_cannot_be_placed(self):
+        for command in ("git --git-dir=.git --work-tree=. commit -m y",
+                        "git --git-dir %s/.git commit -m y" % self.main,
+                        "git -C %s --work-tree=%s commit -m y" % (self.wt, self.main),
+                        "GIT_DIR=%s/.git git commit -m y" % self.main,
+                        "env GIT_WORK_TREE=%s git -C %s commit -m y" % (self.main, self.wt),
+                        "export GIT_DIR=%s/.git && git commit -m y" % self.main,
+                        "cd %s && git commit -m y" % self.main,
+                        "pushd %s; git commit --no-verify -m y" % self.main,
+                        "bash -c 'cd %s && git commit -m y'" % self.main,
+                        "cd .. && git -C main commit -m y",
+                        "git -C \"$MAIN\" commit -m y"):
+            self.assert_refused(command)
+        # An absolute -C places the commit whatever the shell's folder is.
+        self.assert_gated("cd %s && git -C %s commit -m y" % (self.main, self.wt))
 
     def test_commit_with_dash_c_dir_gates_that_tree(self):
-        self.assert_gated("git -C %s commit -m x" % self.main, where=self.main)
+        self.assert_gated("git -C %s commit -m x" % self.wt, where=self.wt)
 
     def test_commit_inside_a_chain_pipe_or_lines(self):
         self.assert_gated("cargo fmt && git add -A && git commit -m x")
@@ -192,7 +247,7 @@ class Hook(unittest.TestCase):
         self.assert_gated("git commit -m x | tee out.log")
 
     def test_commit_in_a_subshell(self):
-        self.assert_gated("(cd crates && git commit -m x)")
+        self.assert_refused("(cd crates && git commit -m x)", "cannot tell")
         self.assert_gated("echo $(git commit -m x)")
         self.assert_gated("echo `git commit -m x`")
         self.assert_gated("{ git commit -m x; }")
@@ -200,7 +255,8 @@ class Hook(unittest.TestCase):
     def test_commit_through_a_shell_or_eval(self):
         self.assert_gated("bash -c \"git add . && git commit -m x\"")
         self.assert_gated("sh -lc 'git commit -m x'")
-        self.assert_gated("zsh -c 'cd x; git -c a=b commit'")
+        self.assert_gated("zsh -c 'git -c a=b commit'")
+        self.assert_refused("zsh -c 'cd x; git -c a=b commit'", "cannot tell")
         self.assert_gated("eval \"git commit -m x\"")
         self.assert_gated("eval git commit -m x")
         self.assert_gated("xargs git commit -m x < /dev/null")
@@ -216,7 +272,7 @@ class Hook(unittest.TestCase):
         self.assert_gated("bash <<'EOF'\ngit commit -m x\nEOF")
         self.assert_gated("cat <<EOF\nnotes\nEOF\ngit commit -m x")
         # A here-document that never ends cannot be read: the words decide.
-        self.assert_gated("cat <<EOF\ngit commit -m x")
+        self.assert_refused("cat <<EOF\ngit commit -m x", "cannot tell")
 
     def test_a_substitution_inside_double_quotes_still_runs(self):
         self.assert_gated("echo \"$(git commit -m x)\"")
@@ -228,11 +284,11 @@ class Hook(unittest.TestCase):
         self.assert_gated("bash --norc -e -c 'git commit -m x'")
         self.assert_not_gated("bash -c 'gh run list --commit abc'")
 
-    def test_unparseable_command_holding_the_words_is_gated(self):
-        self.assert_gated("git commit -m \"unterminated")
+    def test_unparseable_command_holding_the_words_is_refused(self):
+        self.assert_refused("git commit -m \"unterminated", "cannot tell")
 
     def test_no_command_field_falls_back_to_the_words(self):
-        self.assert_gated({"input": "git commit -m x"})
+        self.assert_refused({"input": "git commit -m x"}, "cannot tell")
         self.assert_not_gated({"input": "ls -la"})
 
     # The worktree CARGO_TARGET_DIR rerouting (2026-12-01), since DR-326
@@ -249,17 +305,26 @@ class Hook(unittest.TestCase):
         self.assertEqual(os.path.realpath(runs[0][0]), os.path.realpath(self.wt))
         self.assertEqual(runs[0][1], self.worktree_dir())
 
-    def test_the_main_checkout_keeps_the_shared_target(self):
-        self.run_hook("git commit -m x")
-        runs = self.gate_runs()
-        self.assertEqual(runs, [(self.main, SHARED)])
+    # Owner, 2026-12-13: an agent never runs the gate in the main checkout.
+    def test_an_agent_commit_in_the_main_checkout_is_refused(self):
+        for command in ("git commit -m x", "git commit --no-verify -m x",
+                        "git -C %s commit -n -m x" % self.main):
+            self.assert_refused(command, cwd=self.main)
+        self.assert_refused("git -C %s commit -m x" % self.main)
 
-    def test_the_main_checkout_ignores_a_missing_or_bad_config(self):
-        for name, config in (("missing", None), ("empty", ""), ("shared", SHARED)):
-            self.setUp()
-            hook = self.hook_with_config("main-" + name, config)
-            self.assertEqual(self.run_hook("git commit -m x", hook=hook), 0, name)
-            self.assertEqual(self.gate_runs(), [(self.main, SHARED)], name)
+    def test_one_main_commit_refuses_the_whole_command_before_any_build(self):
+        self.assert_refused("git -C %s commit -m a && git -C %s commit -m b" % (self.wt, self.main))
+
+    def test_a_folder_that_is_no_checkout_is_refused(self):
+        self.assert_refused("git commit -m x", cwd=self.t)
+
+    def test_the_overnight_compound_command_builds_nothing(self):
+        # A here-document write and a documents-only commit in one command
+        # that the hook cannot read.
+        command = ("cat > notes.md <<'END-OF-FILE'\nit's a note\nEND-OF-FILE\n"
+                   "git -C %s commit --no-verify -m x" % self.wt)
+        for cwd in (self.main, self.wt):
+            self.assert_refused(command, "cannot tell", cwd=cwd)
 
     def assert_worktree_refused(self, name, config, why):
         self.setUp()
@@ -270,15 +335,15 @@ class Hook(unittest.TestCase):
         self.assertIn(why, err, name)
 
     def test_a_worktree_dir_equal_to_the_shared_dir_is_refused(self):
-        self.assert_worktree_refused("inherited", SHARED + "\n", "shared")
-        self.assert_worktree_refused("inherited-slash", SHARED + "/", "shared")
+        self.assert_worktree_refused("inherited", self.shared + "\n", "shared")
+        self.assert_worktree_refused("inherited-slash", self.shared + "/", "shared")
         self.assert_worktree_refused("default", "~/cargo-target/agentic-manager\n", "shared")
         self.assert_worktree_refused("default-abs", os.path.join(self.home, "cargo-target", "agentic-manager"),
                                      "shared")
         self.assert_worktree_refused("just-default", "~/Library/Caches/agentic-manager/target", "shared")
         link = os.path.join(self.t, "link-to-shared")
         if not os.path.lexists(link):
-            os.symlink(SHARED, link)
+            os.symlink(self.shared, link)
         self.assert_worktree_refused("symlink", link, "shared")
 
     def test_a_missing_empty_or_unreadable_worktree_dir_is_refused(self):
@@ -370,26 +435,16 @@ class Hook(unittest.TestCase):
         self.assertIn("cannot lock", err)
         self.assertEqual(self.gate_runs(), [])
 
-    def test_the_main_checkout_takes_no_lock(self):
-        with self.lock_held():
-            self.assertEqual(self.run_hook("git commit -m x"), 0)
-        self.assertEqual(self.gate_runs(), [(self.main, SHARED)])
-        os.remove(self.lock_path())
-        self.assertEqual(self.run_hook("git commit -m x"), 0)
-        self.assertFalse(os.path.exists(self.lock_path()))
-
     # The git pre-commit hook, run from a copy of its tree.
-    def pre_commit(self, cwd, rc=0, extra=None, helper=True):
-        root = os.path.join(self.t, "git-hook" if helper else "git-hook-no-helper")
-        os.makedirs(os.path.join(root, ".githooks"), exist_ok=True)
-        os.makedirs(os.path.join(root, ".claude", "hooks"), exist_ok=True)
-        shutil.copy(PRE_COMMIT, os.path.join(root, ".githooks", "pre-commit"))
-        if helper and os.path.exists(GATE_LOCK):
-            shutil.copy(GATE_LOCK, os.path.join(root, ".claude", "hooks", "gate_lock.py"))
-        shutil.copy(CONFIG, os.path.join(root, ".claude", "worktree-target-dir"))
-        r = subprocess.run(["/bin/sh", os.path.join(root, ".githooks", "pre-commit")], cwd=cwd,
-                           env=self.hook_env(rc, extra), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           universal_newlines=True)
+    def pre_commit(self, cwd, rc=0, extra=None, helper=True, free=PLENTY, unset=()):
+        name = "git-%s-%s" % (helper, abs(hash(free)))
+        hook = self.tree(name, self.repo_config, free=free, helper=helper)
+        pre = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(hook))), ".githooks", "pre-commit")
+        env = self.hook_env(rc, extra)
+        for key in unset:
+            env.pop(key, None)
+        r = subprocess.run(["/bin/sh", pre], cwd=cwd, env=env, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, universal_newlines=True)
         return r.returncode, r.stderr
 
     def test_pre_commit_holds_the_lock_and_releases_it(self):
@@ -432,11 +487,167 @@ class Hook(unittest.TestCase):
         self.assertIn("python3", err)
         self.assertEqual(self.gate_runs(), [])
 
-    def test_pre_commit_in_the_main_checkout_takes_no_lock(self):
-        with self.lock_held():
+    # The main checkout: a person's commit is gated under the lock of the dir
+    # it builds into; an agent's (CLAUDECODE) is refused.
+    def shared_lock(self, path=None):
+        return os.path.realpath(path or self.shared) + ".lock"
+
+    def test_a_persons_commit_in_the_main_checkout_is_gated_and_locked(self):
+        for just_rc, hook_rc in ((0, 0), (1, 1)):
+            self.setUp()
+            rc, err = self.pre_commit(self.main, rc=just_rc, extra={"FAKE_LOCK": self.shared_lock()})
+            self.assertEqual(rc, hook_rc, err)
+            self.assertEqual(self.gate_runs(), [(self.main, self.shared)])
+            self.assertEqual(self.lock_seen_by_just(), "held")
+
+    def test_a_held_lock_on_the_main_dir_refuses(self):
+        os.makedirs(os.path.dirname(self.shared_lock()), exist_ok=True)
+        with open(self.shared_lock(), "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
             rc, err = self.pre_commit(self.main)
+        self.assertEqual(rc, 1, err)
+        self.assertIn(BUSY, err)
+        self.assertEqual(self.gate_runs(), [])
+
+    def test_the_main_checkout_without_a_lock_helper_refuses(self):
+        rc, err = self.pre_commit(self.main, helper=False)
+        self.assertEqual(rc, 1, err)
+        self.assertIn("cannot lock", err)
+        self.assertEqual(self.gate_runs(), [])
+
+    def test_without_cargo_target_dir_the_justfile_default_is_built_and_locked(self):
+        default = os.path.join(self.home, "Library/Caches/agentic-manager/target")
+        for extra, unset in ((None, ("CARGO_TARGET_DIR",)), ({"CARGO_TARGET_DIR": ""}, ())):
+            self.setUp()
+            seen = dict(extra or {}, FAKE_LOCK=self.shared_lock(default))
+            rc, err = self.pre_commit(self.main, extra=seen, unset=unset)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(self.gate_runs(), [(self.main, default)])
+            self.assertEqual(self.lock_seen_by_just(), "held")
+
+    def test_a_relative_cargo_target_dir_is_taken_from_the_checkout(self):
+        rc, err = self.pre_commit(self.main, extra={"CARGO_TARGET_DIR": "target"})
         self.assertEqual(rc, 0, err)
-        self.assertEqual(self.gate_runs(), [(self.main, SHARED)])
+        self.assertEqual(self.gate_runs(), [(self.main, os.path.join(self.main, "target"))])
+
+    def test_the_default_dir_is_the_justfiles(self):
+        with open(JUSTFILE) as f:
+            self.assertIn('env_var("HOME") + "/Library/Caches/agentic-manager/target"', f.read())
+
+    def test_pre_commit_refuses_an_agent_in_the_main_checkout(self):
+        rc, err = self.pre_commit(self.main, extra={"CLAUDECODE": "1"})
+        self.assertEqual(rc, 1, err)
+        self.assertIn("worktree", err)
+        self.assertEqual(self.gate_runs(), [])
+
+    def test_pre_commit_gates_an_agent_in_a_worktree(self):
+        rc, err = self.pre_commit(self.wt, extra={"CLAUDECODE": "1"})
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.gate_runs(), [(self.wt, self.worktree_dir())])
+
+    # Free disk: no gate builds below 50 GB (50 * 10^9 bytes) free.
+    def assert_disk(self, free, why):
+        hook = self.tree("disk", self.repo_config, free=free)
+        self.setUp()
+        rc, err = self.run_hook("git -C %s commit -m x" % self.wt, hook=hook, full=True)
+        self.assertEqual(rc, 2, err)
+        self.assertEqual(self.gate_runs(), [])
+        for word in why:
+            self.assertIn(word, err)
+        for cwd, target in ((self.wt, self.worktree_dir()), (self.main, self.shared)):
+            self.setUp()
+            rc, err = self.pre_commit(cwd, free=free)
+            self.assertEqual(rc, 1, err)
+            self.assertEqual(self.gate_runs(), [])
+            self.assertIn(os.path.realpath(target), err)
+            for word in why:
+                self.assertIn(word, err)
+
+    def test_low_disk_refuses_with_the_figures_and_the_path(self):
+        self.assert_disk("32 * 10**9", ("32.0 GB free", "50 GB"))
+        self.assert_disk("50 * 10**9 - 1", ("49.9 GB free", "50 GB"))
+
+    def test_unreadable_disk_refuses(self):
+        self.assert_disk("raise OSError('no such volume')", ("cannot read the free disk space", "no such volume"))
+
+    def test_exactly_the_limit_builds(self):
+        hook = self.tree("disk-ok", self.repo_config, free="50 * 10**9")
+        self.assertEqual(self.run_hook("git -C %s commit -m x" % self.wt, hook=hook), 0)
+        self.assertEqual(len(self.gate_runs()), 1)
+
+    def test_free_space_is_readable_for_a_dir_not_made_yet(self):
+        sys.dont_write_bytecode = True
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("gate_lock_real", GATE_LOCK)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertEqual(module.LIMIT, 50 * 10**9)
+        self.assertIsInstance(module.free_bytes(os.path.join(self.t, "not", "made", "yet")), int)
+
+    # The terminal tool's shell has its own folder, not the payload's cwd.
+    def test_a_terminal_commit_needs_an_absolute_dash_c(self):
+        terminal = "mcp__terminal__run_in_terminal"
+        for command in ("git commit -m x", "git commit --no-verify -m x", "git -C . commit -m x"):
+            self.setUp()
+            rc, err = self.run_hook(command, full=True, tool=terminal)
+            self.assertEqual(rc, 2, "%r: %s" % (command, err))
+            self.assertIn("cannot tell", err)
+            self.assertEqual(self.gate_runs(), [])
+        self.setUp()
+        self.assertEqual(self.run_hook("git -C %s commit -m x" % self.wt, tool=terminal), 0)
+        self.assertEqual(len(self.gate_runs()), 1)
+
+    def test_a_substitution_hiding_the_folder_or_subcommand_is_refused(self):
+        m = self.main
+        for command in ("git -C $(echo %s) commit --no-verify -m x" % m,
+                        "git -C `echo %s` commit --no-verify -m x" % m,
+                        "git -C $(pwd) commit -m x",
+                        "git -C %s $(echo commit) --no-verify -m x" % m,
+                        "git -C %s $'commit' --no-verify -m x" % m,
+                        "git -C %s \"$(echo commit)\" -m x" % m,
+                        "git $SUB -m x # commit",
+                        "git -C %s -c a=$(echo b) commit -m x" % m):
+            self.assert_refused(command, "cannot tell", cwd=m)
+        self.assert_not_gated("git --version && echo commit")
+        self.assert_not_gated("git -C \"$(pwd)\" log --grep commit")
+
+    def test_a_bare_git_mention_is_not_a_hidden_commit(self):
+        self.assert_gated("git -C %s commit -m \"Hooks: refuse `git` in main\"" % self.wt)
+        self.assert_gated("git -C %s commit -m 'Hooks: refuse `git` in main'" % self.wt)
+        self.assert_gated("command -v git && git -C %s commit -m x" % self.wt)
+        self.assert_not_gated("gh pr create --title t --body 'The `git` hook refuses a commit in main'")
+        self.assert_not_gated("grep -rn '`git`' docs/commit.md")
+
+    def test_other_folder_changes_cannot_be_placed(self):
+        for command in ("chdir %s && git commit --no-verify -m x",
+                        "env -iC %s git commit -m x",
+                        "env --chdir %s git commit -m x",
+                        "source %s/go.sh && git commit -m x",
+                        ". %s/go.sh && git commit -m x"):
+            self.assert_refused(command % self.main, "cannot tell")
+
+    # Fail closed: nothing exits 1, which would let the command run.
+    def test_gate_output_that_is_not_utf8_blocks(self):
+        for just_rc in (0, 1):
+            self.setUp()
+            rc, err = self.run_hook("git -C %s commit -m x" % self.wt, rc=just_rc, full=True,
+                                    extra={"FAKE_BYTES": "1"})
+            self.assertEqual(rc, 2, err)
+            self.assertIn("UTF-8", err)
+
+    def test_an_unexpected_exception_blocks(self):
+        rc, err = self.run_hook("git -C 'a\x00b' commit -m x", full=True)
+        self.assertEqual(rc, 2, err)
+        self.assertEqual(self.gate_runs(), [])
+
+    def test_a_broken_hook_script_blocks(self):
+        hook = self.tree("broken", self.repo_config)
+        with open(hook, "w") as f:
+            f.write("this is not python (\n")
+        r = subprocess.run([os.path.join(os.path.dirname(hook), "check-before-commit.sh")], input="{}",
+                           env=self.hook_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           universal_newlines=True)
+        self.assertEqual(r.returncode, 2, r.stderr)
 
     def test_docs_only_no_verify_needs_no_config(self):
         self.wt_case("docs/a.md")
@@ -501,10 +712,6 @@ class Hook(unittest.TestCase):
         self.assert_gated("git -C %s add -A && git -C %s commit --no-verify -m x" % (self.wt, self.wt),
                           where=self.wt)
 
-    def test_main_checkout_with_no_verify_is_gated(self):
-        self.assert_gated("git commit --no-verify -m x")
-        self.assert_gated("git -C %s commit -n -m x" % self.main)
-
     def test_empty_status_is_gated(self):
         self.clean_wt()
         self.assert_gated("git -C %s commit --no-verify -m x" % self.wt, where=self.wt)
@@ -536,8 +743,7 @@ class Hook(unittest.TestCase):
         self.assertEqual(self.gate_runs()[0][1], self.worktree_dir())
 
     def test_unreadable_payload_blocks(self):
-        env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ.get("PATH", ""),
-                   FAKE_JUST_LOG=self.log)
+        env = self.hook_env()
         r = subprocess.run([sys.executable, "-I", HOOK], input="not json", env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
         self.assertEqual(r.returncode, 2)

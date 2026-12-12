@@ -10,6 +10,19 @@
 # `just check` runs from the work tree, so git finds it without these.
 unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE GIT_PREFIX GIT_COMMON_DIR \
     GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+gd=$(cd "$(git rev-parse --git-dir 2>/dev/null)" 2>/dev/null && pwd -P)
+cd_=$(cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P)
+linked=""
+if [ -n "$gd" ] && [ -n "$cd_" ] && [ "$gd" != "$cd_" ]; then
+    linked=1
+fi
+# Owner, 2026-12-13: an agent never runs the gate in the main checkout (or
+# where git cannot say which checkout this is). Claude Code sets CLAUDECODE in
+# every shell it spawns; a person's commit has no such variable.
+if [ -z "$linked" ] && [ -n "${CLAUDECODE:-}" ]; then
+    echo "pre-commit: an agent never runs the gate in the main checkout; commit from a linked worktree (git -C <worktree> commit ...); commit refused." >&2
+    exit 1
+fi
 if ! command -v just >/dev/null 2>&1; then
     echo "pre-commit: 'just' is not installed, so 'just check' cannot run; commit refused." >&2
     exit 1
@@ -20,13 +33,12 @@ fi
 # .claude/worktree-target-dir (one line; a leading `~/` is $HOME), the file
 # .claude/hooks/check_before_commit.py reads too. A missing, empty, unreadable
 # or shared one refuses the commit. The main checkout keeps the inherited
-# value. If git cannot answer, behave as before.
-# That worktree gate runs under .claude/hooks/gate_lock.py, which holds a lock
-# on the dir for the whole run; a held lock, or one that cannot be taken,
-# refuses the commit at once.
+# value, or the justfile's default when there is none.
+# Every gate runs under .claude/hooks/gate_lock.py, which holds a lock on the
+# dir it builds into for the whole run; a held lock, one that cannot be taken,
+# or a disk with less than 50 GB free refuses the commit at once.
 conf="$(dirname "$0")/../.claude/worktree-target-dir"
 helper="$(dirname "$0")/../.claude/hooks/gate_lock.py"
-lock_dir=""
 refuse() {
     echo "pre-commit: $1 (DR-326: one worktree build dir, never the shared one); commit refused." >&2
     exit 1
@@ -38,9 +50,11 @@ canon() {
         printf '%s\n' "$1" | sed -e 's#//*#/#g' -e 's#\(.\)/$#\1#'
     fi
 }
-gd=$(cd "$(git rev-parse --git-dir 2>/dev/null)" 2>/dev/null && pwd -P)
-cd_=$(cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P)
-if [ -n "$gd" ] && [ -n "$cd_" ] && [ "$gd" != "$cd_" ]; then
+stop() {
+    echo "pre-commit: $1; commit refused." >&2
+    exit 1
+}
+if [ -n "$linked" ]; then
     [ -n "${HOME:-}" ] || refuse "HOME is not set, so the shared target dir cannot be told apart"
     [ -f "$conf" ] && [ -r "$conf" ] || refuse "cannot read $conf"
     lines=$(grep -c '[^[:space:]]' "$conf") || lines=0
@@ -62,22 +76,31 @@ if [ -n "$gd" ] && [ -n "$cd_" ] && [ "$gd" != "$cd_" ]; then
     for shared in "$HOME/cargo-target/agentic-manager" "$HOME/Library/Caches/agentic-manager/target"; do
         [ "$c" != "$(canon "$shared")" ] || refuse "$conf names the shared target dir $c"
     done
-    CARGO_TARGET_DIR="$wtd"
-    export CARGO_TARGET_DIR
     lock_dir="$wtd"
-fi
-rc=0
-if [ -n "$lock_dir" ]; then
-    command -v python3 >/dev/null 2>&1 || refuse "python3 is not available, so the worktree target dir cannot be locked"
-    [ -f "$helper" ] || refuse "cannot lock the worktree target dir: $helper is missing"
-    python3 -I "$helper" "$lock_dir" just check || rc=$?
-    # 74 and 75: no lock, nothing ran; the helper has said why.
-    if [ "$rc" -eq 74 ] || [ "$rc" -eq 75 ]; then
-        echo "pre-commit: commit refused." >&2
-        exit 1
-    fi
 else
-    just check || rc=$?
+    # The dir `just check` builds into: the justfile exports CARGO_TARGET_DIR,
+    # its default when unset, so cargo's own config never decides it.
+    lock_dir="${CARGO_TARGET_DIR:-}"
+    if [ -z "$lock_dir" ]; then
+        [ -n "${HOME:-}" ] || stop "HOME and CARGO_TARGET_DIR are not set, so the target dir is unknown"
+        lock_dir="$HOME/Library/Caches/agentic-manager/target"
+    fi
+    case "$lock_dir" in
+        /*) ;;
+        *) lock_dir="$(pwd -P)/$lock_dir" ;;
+    esac
+fi
+# What is locked and measured is what is built into.
+CARGO_TARGET_DIR="$lock_dir"
+export CARGO_TARGET_DIR
+command -v python3 >/dev/null 2>&1 || stop "python3 is not available, so the target dir cannot be locked"
+[ -f "$helper" ] || stop "cannot lock the target dir: $helper is missing"
+rc=0
+python3 -I "$helper" "$lock_dir" just check || rc=$?
+# 73, 74 and 75: no room or no lock, nothing ran; the helper has said why.
+if [ "$rc" -ge 73 ] && [ "$rc" -le 75 ]; then
+    echo "pre-commit: commit refused." >&2
+    exit 1
 fi
 if [ "$rc" -ne 0 ]; then
     echo "pre-commit: 'just check' is red; commit refused. Fix it and commit again." >&2
