@@ -5,13 +5,16 @@
 # is used for real (a scratch repo and worktree), never cargo.
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 
 HOOK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "check_before_commit.py")
+CONFIG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "worktree-target-dir")
 SHARED = "/shared-target/agentic-manager"
+WORKTREE_DIR = "~/cargo-target/agentic-worktrees"
 
 FAKE_JUST = """#!/bin/sh
 printf '%s|%s\\n' "$PWD" "${CARGO_TARGET_DIR:-}" >> "$FAKE_JUST_LOG"
@@ -33,6 +36,9 @@ class Hook(unittest.TestCase):
         cls.wt = os.path.join(t, "wt")
         cls.bin = os.path.join(t, "bin")
         cls.log = os.path.join(t, "just.log")
+        cls.home = os.path.join(t, "home")
+        cls.t = t
+        os.makedirs(cls.home)
         os.makedirs(cls.main)
         os.makedirs(cls.bin)
         git("init", "-q", cwd=cls.main)
@@ -51,9 +57,10 @@ class Hook(unittest.TestCase):
         if os.path.exists(self.log):
             os.remove(self.log)
 
-    def run_hook(self, tool_input, rc=0, cwd=None):
+    def run_hook(self, tool_input, rc=0, cwd=None, hook=HOOK, full=False):
         env = {k: v for k, v in os.environ.items() if k != "CARGO_TARGET_DIR"}
         env["CARGO_TARGET_DIR"] = SHARED
+        env["HOME"] = self.home
         env["CLAUDE_PROJECT_DIR"] = self.main
         env["PATH"] = self.bin + os.pathsep + env.get("PATH", "/usr/bin:/bin")
         env["FAKE_JUST_LOG"] = self.log
@@ -61,9 +68,27 @@ class Hook(unittest.TestCase):
         if isinstance(tool_input, str):
             tool_input = {"command": tool_input}
         p = {"cwd": cwd or self.main, "tool_input": tool_input}
-        r = subprocess.run([sys.executable, "-I", HOOK], input=json.dumps(p), env=env,
+        r = subprocess.run([sys.executable, "-I", hook], input=json.dumps(p), env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
-        return r.returncode
+        return (r.returncode, r.stderr) if full else r.returncode
+
+    def hook_with_config(self, name, config):
+        """A copy of the hook in its own .claude/hooks/ whose
+        .claude/worktree-target-dir holds `config` (None: no file)."""
+        root = os.path.join(self.t, "hooks-" + name)
+        os.makedirs(os.path.join(root, ".claude", "hooks"), exist_ok=True)
+        hook = os.path.join(root, ".claude", "hooks", "check_before_commit.py")
+        shutil.copy(HOOK, hook)
+        conf = os.path.join(root, ".claude", "worktree-target-dir")
+        if os.path.exists(conf):
+            os.remove(conf)
+        if config is not None:
+            with open(conf, "w") as f:
+                f.write(config)
+        return hook
+
+    def worktree_dir(self):
+        return os.path.join(self.home, "cargo-target", "agentic-worktrees")
 
     def gate_runs(self):
         if not os.path.exists(self.log):
@@ -181,18 +206,72 @@ class Hook(unittest.TestCase):
         self.assert_gated({"input": "git commit -m x"})
         self.assert_not_gated({"input": "ls -la"})
 
-    # The worktree CARGO_TARGET_DIR rerouting (2026-12-01) is kept.
-    def test_a_worktree_commit_builds_into_its_own_target(self):
+    # The worktree CARGO_TARGET_DIR rerouting (2026-12-01), since DR-326
+    # (owner, 2026-12-12) to the one worktree dir named in
+    # .claude/worktree-target-dir, never the shared dir.
+    def test_the_repo_names_the_one_worktree_dir(self):
+        with open(CONFIG) as f:
+            self.assertEqual(f.read().strip(), WORKTREE_DIR)
+
+    def test_a_worktree_commit_builds_into_the_shared_worktree_dir(self):
         self.run_hook("git -C %s commit -m x" % self.wt)
         runs = self.gate_runs()
         self.assertEqual(len(runs), 1)
         self.assertEqual(os.path.realpath(runs[0][0]), os.path.realpath(self.wt))
-        self.assertEqual(runs[0][1], os.path.join(os.path.realpath(self.wt), "target"))
+        self.assertEqual(runs[0][1], self.worktree_dir())
 
     def test_the_main_checkout_keeps_the_shared_target(self):
         self.run_hook("git commit -m x")
         runs = self.gate_runs()
         self.assertEqual(runs, [(self.main, SHARED)])
+
+    def test_the_main_checkout_ignores_a_missing_or_bad_config(self):
+        for name, config in (("missing", None), ("empty", ""), ("shared", SHARED)):
+            self.setUp()
+            hook = self.hook_with_config("main-" + name, config)
+            self.assertEqual(self.run_hook("git commit -m x", hook=hook), 0, name)
+            self.assertEqual(self.gate_runs(), [(self.main, SHARED)], name)
+
+    def assert_worktree_refused(self, name, config, why):
+        self.setUp()
+        hook = self.hook_with_config(name, config)
+        rc, err = self.run_hook("git -C %s commit -m x" % self.wt, hook=hook, full=True)
+        self.assertEqual(rc, 2, "%s: %s" % (name, err))
+        self.assertEqual(self.gate_runs(), [], "%s: the gate ran anyway" % name)
+        self.assertIn(why, err, name)
+
+    def test_a_worktree_dir_equal_to_the_shared_dir_is_refused(self):
+        self.assert_worktree_refused("inherited", SHARED + "\n", "shared")
+        self.assert_worktree_refused("inherited-slash", SHARED + "/", "shared")
+        self.assert_worktree_refused("default", "~/cargo-target/agentic-manager\n", "shared")
+        self.assert_worktree_refused("default-abs", os.path.join(self.home, "cargo-target", "agentic-manager"),
+                                     "shared")
+        self.assert_worktree_refused("just-default", "~/Library/Caches/agentic-manager/target", "shared")
+        link = os.path.join(self.t, "link-to-shared")
+        if not os.path.lexists(link):
+            os.symlink(SHARED, link)
+        self.assert_worktree_refused("symlink", link, "shared")
+
+    def test_a_missing_empty_or_unreadable_worktree_dir_is_refused(self):
+        self.assert_worktree_refused("missing", None, "cannot read")
+        self.assert_worktree_refused("empty", "", "empty")
+        self.assert_worktree_refused("blank", "  \n\n", "empty")
+        self.assert_worktree_refused("two-lines", "/a/b\n/c/d\n", "one line")
+        self.assert_worktree_refused("relative", "cargo-target/x", "absolute")
+        self.assert_worktree_refused("dots", "/a/../shared-target/agentic-manager", "..")
+
+    def test_a_good_config_copy_builds_into_it(self):
+        self.setUp()
+        hook = self.hook_with_config("good", "  /somewhere/else/wt-target  \n")
+        self.assertEqual(self.run_hook("git -C %s commit -m x" % self.wt, hook=hook), 0)
+        self.assertEqual([r[1] for r in self.gate_runs()], ["/somewhere/else/wt-target"])
+
+    def test_docs_only_no_verify_needs_no_config(self):
+        self.wt_case("docs/a.md")
+        hook = self.hook_with_config("docs-missing", None)
+        self.setUp()
+        self.assertEqual(self.run_hook("git -C %s commit --no-verify -m x" % self.wt, hook=hook, rc=1), 0)
+        self.assertEqual(self.gate_runs(), [])
 
     # Documents-only commits in a linked worktree with --no-verify (AGENTS.md
     # "Documents-only worktrees"): the git pre-commit hook honours the flag, so
@@ -279,10 +358,10 @@ class Hook(unittest.TestCase):
         self.wt_case("docs/we ird\"q.md")
         self.assert_gated("git -C %s commit --no-verify -m x" % self.wt, where=self.wt)
 
-    def test_a_docs_only_worktree_commit_still_builds_into_its_own_target_when_gated(self):
+    def test_a_docs_only_worktree_commit_still_builds_into_the_worktree_dir_when_gated(self):
         self.wt_case("docs/a.md")
         self.run_hook("git -C %s commit -m x" % self.wt)
-        self.assertEqual(self.gate_runs()[0][1], os.path.join(os.path.realpath(self.wt), "target"))
+        self.assertEqual(self.gate_runs()[0][1], self.worktree_dir())
 
     def test_unreadable_payload_blocks(self):
         env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ.get("PATH", ""),
