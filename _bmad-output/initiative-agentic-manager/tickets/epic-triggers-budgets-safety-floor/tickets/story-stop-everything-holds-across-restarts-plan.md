@@ -99,6 +99,14 @@ Round 1 (Opus reviewer, 2026-12-13; no high):
 7, 8. low, logged as DR-330.
 9. low (security note), added to DR-251.
 
+Round 2 (Opus reviewer, 2026-12-13, on a2e9700): no finding at medium or above; the five fixes confirmed (no row or key written by a refused start, lock order drives then stop, the nonce overwrite). Lows recorded, not fixed (no third round):
+
+1. When the flag write fails in `POST /api/v1/stop`, the runs are cancelled but the loop is not held, so schedules fire again next tick; the 500 words should say so, or the driver should hold in memory.
+2. `agentic stop` against serve reads the flag once a second after the request file is gone; a busy writer can make a persisted stop exit 1 ("not written yet"); poll for the nonce up to the take timeout.
+3. A concurrent `POST /api/v1/stop` overwriting the nonce makes the CLI exit 1 on a stop that holds (fails safe).
+4. The writer-refusal mapping matches English words; a shared constant or a typed error would keep it.
+5. A person's start cut off by a stop that came while it was starting gets the generic stopped words; better words would say to start it again.
+
 Races in findings 1, 2 and 6 have no deterministic test (they need a write failure or a stop between two awaits); the fixes are small and covered by the existing tests staying green.
 
 ## Verification
