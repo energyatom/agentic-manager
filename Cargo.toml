@@ -132,3 +132,8 @@ apple-native-keyring-store = { version = "=1.0.2", features = ["keychain"] }
 # Terminal echo off for the interim CLI Account edit's key prompt (story 2.1,
 # AD-15, Stack); feature `term` only (termios and pty).
 nix = { version = "=0.31.4", default-features = false, features = ["term"] }
+
+# Dev builds keep file:line in panics and backtraces but drop variable and
+# type debug info: about 15% smaller target dir (owner, 2026-12-12).
+[profile.dev]
+debug = "line-tables-only"
