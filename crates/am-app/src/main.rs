@@ -160,6 +160,11 @@ async fn main() {
             let code = stop(&argv[1..]);
             std::process::exit(code);
         }
+        Some("schedules") => {
+            // Story 4.1: `list` reads without the lock.
+            let code = schedules(&argv[1..]);
+            std::process::exit(code);
+        }
         Some("__spike-run") => spike_run(&args).await,
         Some("spike") => match argv.get(1).map(String::as_str) {
             Some("c3") => c3(&args).await,
@@ -172,7 +177,7 @@ async fn main() {
         Some("--version") => say(&format!("agentic {}", env!("CARGO_PKG_VERSION"))),
         _ => {
             warn(
-                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic resume | agentic status | agentic lineage <id> | agentic gate [<item id>] | agentic smoke-local | agentic golden-local <template> <workflow> | agentic stop | agentic spike c3|c7",
+                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic resume | agentic status | agentic lineage <id> | agentic gate [<item id>] | agentic smoke-local | agentic golden-local <template> <workflow> | agentic stop | agentic schedules list | agentic spike c3|c7",
             );
             std::process::exit(2);
         }
@@ -407,6 +412,23 @@ fn lineage(args: &[String]) -> i32 {
     }
 }
 
+/// `agentic schedules list` (epic 4 story 1): reads the project's
+/// schedules without its lock.
+fn schedules(args: &[String]) -> i32 {
+    match am_app::runtime::Places::from_env() {
+        Ok(places) => am_app::cli::schedules(
+            args,
+            &places,
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+        ),
+        Err(e) => {
+            warn(&format!("agentic: {e}"));
+            1
+        }
+    }
+}
+
 /// `agentic status` (epic 3 story 1): reads the project's runs without its
 /// lock, with any stdin.
 fn status(args: &[String]) -> i32 {
@@ -536,6 +558,61 @@ async fn serve(args: &Args) -> i32 {
         _ => None,
     };
     let mut builder = am_server::AppState::builder(port);
+    // Story 4.1 (AD-8, AD-18, AD-19, AD-20): the project's run driver (the
+    // run start route and the scheduler loop start runs through it) and its
+    // scheduler loop, which takes `agentic stop`'s request for this process.
+    let mut schedules = None;
+    if let (Some(o), Some(p)) = (&opened, &project) {
+        let root = PathBuf::from(p)
+            .canonicalize()
+            .unwrap_or_else(|_| PathBuf::from(p));
+        let store = Arc::new(o.store.handle());
+        let clock = am_app::cli::system_clock();
+        // The owner's side as every command takes it ([`owner_side`]); the
+        // driver never asks its terminal anything.
+        let am_app::cli::OwnerSide {
+            places: owner_places,
+            identity,
+            terminal,
+        } = match owner_side() {
+            Ok(side) => side,
+            Err(code) => {
+                am_app::runtime::clear_serve_port(&o.layout);
+                am_app::runtime::clear_serving(&app_data);
+                return code;
+            }
+        };
+        let driver: Arc<dyn am_domain::RunDriver> = am_app::serve_driver::ServeDriver::new(
+            am_app::cli::RunContext {
+                places: owner_places,
+                identity,
+                terminal,
+                providers: am_app::cli::wired_providers(run_egress()),
+                clock: clock.clone(),
+                limits: am_engine::limits::ExecLimits::new(),
+                raw_stream: None,
+            },
+            root.clone(),
+            store.clone(),
+        );
+        let stop = am_store::lock_holder(&o.layout)
+            .filter(|h| h.pid == std::process::id())
+            .map(|h| am_engine::scheduler::StopWatch {
+                layout: o.layout.clone(),
+                pid: h.pid,
+                started_at: h.started_at,
+            });
+        schedules = Some(am_engine::scheduler::ScheduleLoop::new(
+            am_engine::scheduler::LoopParts {
+                clock,
+                store,
+                driver: driver.clone(),
+                config: am_app::schedules::config_source(root),
+                stop,
+            },
+        ));
+        builder = builder.run_driver(driver);
+    }
     if let (Some(o), Some(p)) = (&opened, &project) {
         // Story 3.4: the Inbox's resolve records a person's decision and
         // applies it through the project's one writer, and runs `agentic
@@ -621,6 +698,7 @@ async fn serve(args: &Args) -> i32 {
     // Run status changes (also from `agentic run` in another process)
     // become events, once a second.
     let watcher = am_server::watch_runs(&state, Duration::from_secs(1));
+    let schedules = schedules.map(am_server::run_schedules);
     // Story 3.4: the state holds the project's writer (and the pin check,
     // which holds one too) for the Inbox's resolve; both are released
     // below, before the project is dropped.
@@ -633,6 +711,12 @@ async fn serve(args: &Args) -> i32 {
         }
     };
     watcher.abort();
+    // Story 4.1: the loop (and with it its store handle and driver) ends
+    // before the project is dropped.
+    if let Some(schedules) = schedules {
+        schedules.abort();
+        let _ = schedules.await;
+    }
     // The client and the server's state hold handles on the store's
     // writer: dropped first.
     held.release_project_writer();

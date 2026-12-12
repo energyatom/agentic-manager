@@ -56,6 +56,7 @@ struct Shared {
     /// Story 3.4, review R1: the check that the project's config is still
     /// the snapshot a run pinned (am-app's), released with the writer.
     pin_check: Mutex<Option<Arc<dyn PinCheck>>>,
+    run_driver: Mutex<Option<Arc<dyn am_domain::RunDriver>>>,
     events: EventLog,
     cli_token: CliToken,
     auth: Mutex<Auth>,
@@ -80,10 +81,19 @@ pub struct AppStateBuilder {
     project_db: Option<PathBuf>,
     project_writer: Option<am_store::Writer>,
     pin_check: Option<Arc<dyn PinCheck>>,
+    run_driver: Option<Arc<dyn am_domain::RunDriver>>,
     extra_origins: Vec<String>,
 }
 
 impl AppStateBuilder {
+    /// Story 4.1 (AD-4, AD-19): the process's run driver, through which the
+    /// run start route starts a run (am-app implements it; am-server may
+    /// not depend on am-app). Without one, the route refuses.
+    pub fn run_driver(mut self, driver: Arc<dyn am_domain::RunDriver>) -> Self {
+        self.run_driver = Some(driver);
+        self
+    }
+
     pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = Some(clock);
         self
@@ -133,6 +143,7 @@ impl AppStateBuilder {
                 project_db: self.project_db,
                 project_writer: Mutex::new(self.project_writer),
                 pin_check: Mutex::new(self.pin_check),
+                run_driver: Mutex::new(self.run_driver),
                 events: EventLog::new(self.event_window),
                 cli_token: CliToken::generate(),
                 auth: Mutex::new(Auth::default()),
@@ -155,6 +166,7 @@ impl AppState {
             project_db: None,
             project_writer: None,
             pin_check: None,
+            run_driver: None,
             extra_origins: Vec::new(),
         }
     }
@@ -226,6 +238,14 @@ impl AppState {
             .clone()
     }
 
+    pub(crate) fn run_driver(&self) -> Option<Arc<dyn am_domain::RunDriver>> {
+        self.shared
+            .run_driver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     pub(crate) fn pin_check(&self) -> Option<Arc<dyn PinCheck>> {
         self.shared
             .pin_check
@@ -247,6 +267,12 @@ impl AppState {
             .take();
         self.shared
             .pin_check
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        // Story 4.1: the run driver holds a handle on the store too.
+        self.shared
+            .run_driver
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();

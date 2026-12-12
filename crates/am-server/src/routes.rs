@@ -122,6 +122,13 @@ fn shipped() -> Vec<Route> {
         Route::read("/api/v1/health", CliClass, health),
         Route::read("/api/v1/runs", CliClass, runs::list),
         Route::read("/api/v1/runs/{id}", CliClass, runs::one),
+        // Story 4.1 (owner answer 5): a run start, the CLI token only (a
+        // session is refused in the handler), with an idempotency key.
+        Route::change("/api/v1/runs", CliClass, runs::start),
+        // Story 4.1 (AD-18): the schedules, read only.
+        Route::read("/api/v1/schedules", CliClass, runs::schedules),
+        // Story 4.1, Q8 addendum: the open notices, read only.
+        Route::read("/api/v1/notices", CliClass, runs::notices),
         Route::read(EVENTS_PATH, CliClass, event_stream),
         // Story 3.17 (AD-43): the lineage of a document version, Inbox item,
         // run or step run, computed from the journal on read.

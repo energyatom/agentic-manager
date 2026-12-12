@@ -103,10 +103,11 @@ fn audit_entries(reader: &Reader) -> Vec<Value> {
 
 #[test]
 fn migration_0028_is_the_schema() {
-    assert_eq!(SCHEMA_VERSION, 30);
+    // Story 4.28 adds 0030 (untrusted words); story 4.1 adds 0031 (schedules).
+    assert_eq!(SCHEMA_VERSION, 32);
     let dir = tempfile::tempdir().unwrap();
     let (store, _) = open_project(dir.path()).unwrap();
-    assert_eq!(store.reader().unwrap().schema_version().unwrap(), 30);
+    assert_eq!(store.reader().unwrap().schema_version().unwrap(), 32);
 }
 
 #[test]

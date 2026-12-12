@@ -1,0 +1,120 @@
+//! The project's schedules for the scheduler loop (epic 4 story 1; AD-18):
+//! each `schedule:` trigger of each workflow in the checked config, as its
+//! workflow, its index in the workflow's `triggers:` list, its cron, its
+//! zone (the company's unless the trigger names one) and its catch-up
+//! policy. A project with no valid snapshot gives [`ScheduleConfig::Invalid`]
+//! (the loop pauses every schedule, removes none). Only am-config reads the
+//! files (AGENTS.md).
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use am_config::Trigger;
+use am_engine::scheduler::{CatchUp, ConfigProblem, ConfigSource, ScheduleConfig, ScheduleSpec};
+
+/// The schedules of the project at `root`, read now. Q8 addendum: a config
+/// that does not load gives its error findings, file by file (a failure to
+/// load at all is one problem naming the project).
+pub fn schedule_config(root: &Path) -> ScheduleConfig {
+    let loaded = match am_config::load(root) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            return ScheduleConfig::Invalid(vec![ConfigProblem {
+                file: root.display().to_string(),
+                message: e.to_string(),
+            }]);
+        }
+    };
+    let Some(snapshot) = loaded.snapshot else {
+        let problems = loaded
+            .findings
+            .iter()
+            .filter(|f| f.severity == am_config::Severity::Error)
+            .map(|f| ConfigProblem {
+                file: f.file.clone(),
+                message: f.message.clone(),
+            })
+            .collect();
+        return ScheduleConfig::Invalid(problems);
+    };
+    let zone = snapshot.company().timezone.clone();
+    let mut specs = Vec::new();
+    for (id, workflow) in snapshot.workflows() {
+        for (index, trigger) in workflow.triggers.iter().enumerate() {
+            if let Trigger::Schedule {
+                cron,
+                timezone,
+                catch_up,
+            } = trigger
+            {
+                specs.push(ScheduleSpec {
+                    workflow: id.clone(),
+                    index: u32::try_from(index).unwrap_or(u32::MAX),
+                    cron: cron.clone(),
+                    timezone: timezone.clone().unwrap_or_else(|| zone.clone()),
+                    catch_up: CatchUp::parse(catch_up),
+                });
+            }
+        }
+    }
+    ScheduleConfig::Valid(specs)
+}
+
+/// [`schedule_config`] of `root` for the loop's ticks (which call it off
+/// the async worker): loaded again only when a config file or folder the
+/// loader reads changed since the last load (a path, size or modification
+/// time), else the last result.
+pub fn config_source(root: PathBuf) -> ConfigSource {
+    let last: Mutex<Option<(u64, ScheduleConfig)>> = Mutex::new(None);
+    Arc::new(move || {
+        let print = fingerprint(&root);
+        let mut last = last.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((seen, config)) = last.as_ref()
+            && *seen == print
+        {
+            return config.clone();
+        }
+        let config = schedule_config(&root);
+        *last = Some((print, config.clone()));
+        config
+    })
+}
+
+/// The path, size and modification time of every config file and folder
+/// the loader reads under `root` (am-config's list; hidden names skipped),
+/// hashed; nothing is read.
+fn fingerprint(root: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut entries = Vec::new();
+    let mut dirs = Vec::new();
+    for name in am_config::config_entries() {
+        let path = root.join(name);
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_dir() => dirs.push(path),
+            Ok(meta) => entries.push((path, meta.len(), meta.modified().ok())),
+            Err(_) => {}
+        }
+    }
+    while let Some(dir) = dirs.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                dirs.push(entry.path());
+            } else {
+                entries.push((entry.path(), meta.len(), meta.modified().ok()));
+            }
+        }
+    }
+    entries.sort();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    entries.hash(&mut h);
+    h.finish()
+}

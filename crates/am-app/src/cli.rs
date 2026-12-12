@@ -501,3 +501,67 @@ pub fn lineage_from_db(
         }
     }
 }
+
+/// Story 4.1: the usage of `agentic schedules`.
+pub const SCHEDULES_USAGE: &str = "usage: agentic schedules list [--project <folder>]";
+
+/// `agentic schedules list [--project <folder>]` (epic 4 story 1; AD-18):
+/// every schedule of the project, read-only (no lock), with its id, state,
+/// words, zone, last and next fire, and how to resume it while it is
+/// paused (the resume command itself is epic 4 story 3's). The output passes
+/// the redaction layer (AD-17). Returns 0, 1 (no project database, an
+/// unreadable store) or 2 (usage).
+pub fn schedules(
+    args: &[String],
+    places: &crate::runtime::Places,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let mut out = crate::logging::Redacting::new(out);
+    let mut err = crate::logging::Redacting::new(err);
+    if args.first().map(String::as_str) != Some("list") {
+        return crate::run::usage(&mut err, SCHEDULES_USAGE, "give `list`");
+    }
+    let project = match crate::run::parse(&args[1..]) {
+        Ok((positional, project)) if positional.is_empty() => project,
+        Ok(_) => return crate::run::usage(&mut err, SCHEDULES_USAGE, "`list` takes no word"),
+        Err(why) => return crate::run::usage(&mut err, SCHEDULES_USAGE, &why),
+    };
+    let listed = crate::lineage::database(places, &project).and_then(|db| {
+        let reader = am_store::Reader::open(&db).map_err(|e| e.to_string())?;
+        am_engine::scheduler::list(&reader).map_err(|e| e.to_string())
+    });
+    let entries = match listed {
+        Ok(entries) => entries,
+        Err(why) => {
+            let _ = writeln!(
+                err,
+                "agentic: cannot read the schedules of {}: {why}",
+                project.display()
+            );
+            return EXIT_ERRORS;
+        }
+    };
+    if entries.is_empty() {
+        let _ = writeln!(out, "no schedules");
+    }
+    for e in entries {
+        let _ = writeln!(
+            out,
+            "{}  {} trigger {}  {}\n  {}  ({}, cron `{}`)\n  last fired: {}  next fire: {}",
+            e.id,
+            e.workflow,
+            e.index,
+            e.state,
+            e.words,
+            e.timezone,
+            e.cron,
+            e.last_fired.as_deref().unwrap_or("never"),
+            e.next_fire.as_deref().unwrap_or("none"),
+        );
+        if let Some(resume) = &e.resume {
+            let _ = writeln!(out, "  paused: to resume it, run `{resume}`");
+        }
+    }
+    EXIT_OK
+}

@@ -99,3 +99,10 @@ pub async fn serve_router(
         .with_graceful_shutdown(shutdown)
         .await
 }
+
+/// Story 4.1 (AD-8, AD-18): the server holds the project's scheduler loop
+/// (its logic is am-engine's) in a task of its own, ticking about once a
+/// second until the task is aborted at the server's end.
+pub fn run_schedules(schedules: am_engine::scheduler::ScheduleLoop) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(schedules.run())
+}

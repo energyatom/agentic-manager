@@ -1,0 +1,340 @@
+//! The run driver of `agentic serve` (epic 4 story 1; AD-4, AD-18, AD-19,
+//! AD-20): implements [`am_domain::RunDriver`] over am-app's plan building,
+//! for the scheduler loop and the server's run start. A start builds the
+//! plan from the project's checked config (a refusal writes nothing),
+//! chooses the run's id, drives the run in a task of its own and answers
+//! once the run row committed (or the writer refused it). Every run it
+//! drives holds a child of one server-wide token that
+//! [`RunDriver::cancel_all`] cancels as `agentic stop`; once stopped, a
+//! start is refused at the point its drive would be registered, so a start
+//! that was planning during the stop starts nothing (and writes nothing).
+//! A manual start's idempotency key is recorded only once its run row
+//! exists: a refused start leaves no key.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use am_domain::{
+    Actor, BoxFuture, Clock, RawStreamSink, RunDriver, RunDriverError, RunStartRequest, RunStarted,
+};
+use am_engine::limits::ExecLimits;
+use am_engine::run::{RunError, RunPlan};
+use am_engine::stop::{StopAsk, StopBy};
+use am_store::{Store, WriteCommand};
+use tokio_util::sync::CancellationToken;
+
+use crate::run::{Planned, ProvidersFactory, RunContext, planned_on};
+use crate::runtime::Places;
+
+const NOT_STARTED: &str = "No run was started";
+const QUEUED_KEPT: &str = "The queued run was not started and stays queued";
+
+struct Drive {
+    run_id: String,
+    cancel: CancellationToken,
+}
+
+#[derive(Default)]
+struct Drives {
+    running: Vec<Drive>,
+    stopped: bool,
+}
+
+/// The serve process's run driver.
+pub struct ServeDriver {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    places: Places,
+    root: PathBuf,
+    providers: ProvidersFactory,
+    clock: Arc<dyn Clock>,
+    limits: Arc<ExecLimits>,
+    raw_stream: Option<Arc<dyn RawStreamSink>>,
+    store: Arc<Store>,
+    /// The runs driven now; a drive is removed when it ends. Its lock also
+    /// guards `stopped`, so a stop and a drive's registration never cross.
+    drives: Arc<Mutex<Drives>>,
+    /// Every drive's token is a child of this one, cancelled by the stop.
+    stop: CancellationToken,
+    /// One manual start at a time, so a key is looked up and claimed once.
+    starting: tokio::sync::Mutex<()>,
+    ask: StopAsk,
+}
+
+impl ServeDriver {
+    pub fn new(ctx: RunContext, root: PathBuf, store: Arc<Store>) -> Arc<ServeDriver> {
+        let inner = Arc::new(Inner {
+            places: ctx.places,
+            root,
+            providers: ctx.providers,
+            clock: ctx.clock,
+            limits: ctx.limits,
+            raw_stream: ctx.raw_stream,
+            store,
+            drives: Arc::new(Mutex::new(Drives::default())),
+            stop: CancellationToken::new(),
+            starting: tokio::sync::Mutex::new(()),
+            ask: StopAsk::new(),
+        });
+        Arc::new(ServeDriver { inner })
+    }
+}
+
+impl Inner {
+    async fn plan(&self, workflow: &str, not_done: &str) -> Result<RunPlan, RunDriverError> {
+        planned_on(
+            &self.store,
+            &self.places,
+            &self.root,
+            &self.root,
+            &self.providers,
+            &self.clock,
+            &self.limits,
+            &self.raw_stream,
+            workflow,
+            not_done,
+        )
+        .await
+        .map(|Planned { plan, notes, .. }| {
+            for (seat, words) in notes {
+                tracing::info!(seat = %seat, "{words}");
+            }
+            plan
+        })
+        .map_err(RunDriverError)
+    }
+
+    fn is_stopped(&self) -> Result<(), RunDriverError> {
+        if self
+            .drives
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .stopped
+        {
+            return Err(RunDriverError::stopped());
+        }
+        Ok(())
+    }
+
+    /// Registers a drive of `run_id` and gives its token, unless the server
+    /// was stopped (checked under the same lock the stop takes).
+    fn register(&self, run_id: &str) -> Result<CancellationToken, RunDriverError> {
+        let mut drives = self.drives.lock().unwrap_or_else(|p| p.into_inner());
+        if drives.stopped {
+            return Err(RunDriverError::stopped());
+        }
+        let cancel = self.stop.child_token();
+        drives.running.push(Drive {
+            run_id: run_id.to_string(),
+            cancel: cancel.clone(),
+        });
+        Ok(cancel)
+    }
+
+    /// A drive ended: it is no longer driven.
+    fn ended(drives: &Mutex<Drives>, run_id: &str) {
+        drives
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .running
+            .retain(|d| d.run_id != run_id);
+    }
+
+    /// Drives `plan` as `run_id` in a task of its own; answers once the
+    /// row committed, or with the drive's refusal.
+    async fn drive(
+        &self,
+        by: Actor,
+        origin: &'static str,
+        plan: RunPlan,
+        run_id: String,
+    ) -> Result<RunStarted, RunDriverError> {
+        let cancel = self.register(&run_id)?;
+        let (store, drives) = (self.store.clone(), self.drives.clone());
+        let (ask, id) = (self.ask.clone(), run_id.clone());
+        let task = tokio::spawn(async move {
+            let out = am_engine::stop::asked_through(
+                ask,
+                am_engine::run::run_plan_as(&store, by, origin, &plan, cancel, id.clone()),
+            )
+            .await;
+            Inner::ended(&drives, &id);
+            out
+        });
+        loop {
+            if task.is_finished() {
+                return match task.await {
+                    Ok(Err(RunError::Busy { blocking_run, .. })) => {
+                        Ok(RunStarted::Busy { blocking_run })
+                    }
+                    Ok(Err(e)) if self.row(&run_id)?.is_none() => {
+                        Err(RunDriverError(format!("{e}. {NOT_STARTED}")))
+                    }
+                    Ok(_) => self.started(&run_id),
+                    Err(e) => Err(RunDriverError(format!("the run's drive failed: {e}"))),
+                };
+            }
+            if self.row(&run_id)?.is_some() {
+                return self.started(&run_id);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn row(&self, run_id: &str) -> Result<Option<am_store::RunRow>, RunDriverError> {
+        self.store
+            .reader()
+            .and_then(|r| r.run(run_id))
+            .map_err(|e| RunDriverError(e.to_string()))
+    }
+
+    fn started(&self, run_id: &str) -> Result<RunStarted, RunDriverError> {
+        let run_id = run_id.to_string();
+        Ok(match self.row(&run_id)? {
+            Some(r) if r.status == "queued" => RunStarted::Queued { run_id },
+            _ => RunStarted::Started { run_id },
+        })
+    }
+
+    async fn manual(
+        &self,
+        workflow: String,
+        key: String,
+        by: Actor,
+    ) -> Result<RunStarted, RunDriverError> {
+        // Held across the lookup, the drive and the claim: one key, one run.
+        let _one = self.starting.lock().await;
+        am_store::valid_start_key(&key)
+            .map_err(|why| RunDriverError(format!("{why}. {NOT_STARTED}")))?;
+        let known = self
+            .store
+            .reader()
+            .and_then(|r| r.run_start_key(&key))
+            .map_err(|e| RunDriverError(e.to_string()))?;
+        if let Some((run_id, named)) = known {
+            if named != workflow {
+                return Err(RunDriverError(format!(
+                    "the idempotency key started a run of workflow `{named}`, not `{workflow}`; use a new key for another start. {NOT_STARTED}"
+                )));
+            }
+            return self.started(&run_id);
+        }
+        self.is_stopped()?;
+        let plan = self.plan(&workflow, NOT_STARTED).await?;
+        let run_id = am_store::new_id();
+        let started = self
+            .drive(by.clone(), crate::run::ORIGIN_MANUAL, plan, run_id.clone())
+            .await?;
+        // The run row exists: the key now names it (a refused start, with
+        // no row, left no key). Manual starts are one at a time here.
+        self.store
+            .writer()
+            .exec(
+                by,
+                WriteCommand::ClaimRunStartKey {
+                    key,
+                    workflow,
+                    run_id,
+                },
+            )
+            .map_err(|e| RunDriverError(e.to_string()))?;
+        Ok(started)
+    }
+}
+
+impl RunDriver for ServeDriver {
+    fn start(&self, request: RunStartRequest) -> BoxFuture<Result<RunStarted, RunDriverError>> {
+        let this = self.inner.clone();
+        Box::pin(async move {
+            let this = &this;
+            match request {
+                RunStartRequest::Scheduled { workflow, .. } => {
+                    this.is_stopped()?;
+                    let plan = this.plan(&workflow, NOT_STARTED).await?;
+                    let scheduler = Actor::System {
+                        component: "scheduler".into(),
+                    };
+                    this.drive(
+                        scheduler,
+                        am_store::ORIGIN_SCHEDULED,
+                        plan,
+                        am_store::new_id(),
+                    )
+                    .await
+                }
+                RunStartRequest::Manual { workflow, key, by } => {
+                    this.manual(workflow, key, by).await
+                }
+            }
+        })
+    }
+
+    fn start_queued(&self, workflow: String) -> BoxFuture<Result<Option<String>, RunDriverError>> {
+        let this = self.inner.clone();
+        Box::pin(async move {
+            let this = &this;
+            this.is_stopped()?;
+            let reader = this
+                .store
+                .reader()
+                .map_err(|e| RunDriverError(e.to_string()))?;
+            let busy = reader
+                .active_run(&workflow)
+                .map_err(|e| RunDriverError(e.to_string()))?
+                .is_some();
+            let oldest = reader
+                .queued_runs(&workflow)
+                .map_err(|e| RunDriverError(e.to_string()))?
+                .into_iter()
+                .next()
+                .map(|r| r.id);
+            drop(reader);
+            let Some(run_id) = oldest.filter(|_| !busy) else {
+                return Ok(None);
+            };
+            let plan = this.plan(&workflow, QUEUED_KEPT).await?;
+            let cancel = this.register(&run_id)?;
+            let (store, ask, drives) = (this.store.clone(), this.ask.clone(), this.drives.clone());
+            let id = run_id.clone();
+            tokio::spawn(async move {
+                let out = am_engine::stop::asked_through(
+                    ask,
+                    am_engine::run::start_queued(&store, &plan, cancel),
+                )
+                .await;
+                Inner::ended(&drives, &id);
+                if let Err(e) = out {
+                    tracing::warn!(run = %id, "a queued run did not start: {e}");
+                }
+            });
+            Ok(Some(run_id))
+        })
+    }
+
+    fn driving(&self) -> Vec<String> {
+        self.inner
+            .drives
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .running
+            .iter()
+            .map(|d| d.run_id.clone())
+            .collect()
+    }
+
+    fn cancel_all(&self) {
+        let running: Vec<CancellationToken> = {
+            let mut drives = self.inner.drives.lock().unwrap_or_else(|p| p.into_inner());
+            drives.stopped = true;
+            drives.running.iter().map(|d| d.cancel.clone()).collect()
+        };
+        self.inner.ask.ask(StopBy::AgenticStop);
+        self.inner.stop.cancel();
+        for cancel in running {
+            cancel.cancel();
+        }
+    }
+}

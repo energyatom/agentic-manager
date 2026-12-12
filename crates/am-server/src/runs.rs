@@ -3,12 +3,25 @@
 //! with its steps. Both read through the project store's read-only
 //! `am_store::Reader` (story 3.1's rows). No project open: `no-project`;
 //! an unknown id: `not-found`.
+//!
+//! Story 4.1 (AD-14, AD-15, AD-19; owner answer 5): `POST /api/v1/runs`
+//! starts a run as the owner through the process's run driver, with the CLI
+//! token only (a browser session is refused here, in the handler) and an
+//! idempotency key; `GET /api/v1/schedules` lists the schedules as `agentic
+//! schedules list` does. Its Q8 addendum: `GET /api/v1/notices` lists the
+//! open notices (not tied to a run), read only, their untrusted detail
+//! redacted and marked untrusted.
 
-use am_api::{RunDetailDto, RunDto, StepDto};
+use am_api::{NoticeDto, RunDetailDto, RunDto, RunStartBody, RunStartDto, ScheduleDto, StepDto};
+use am_domain::{Actor, RunStartRequest, RunStarted};
 use am_store::{Reader, RunRow, StepRow};
+use axum::Extension;
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::Response;
+
+use crate::guard::Authed;
 
 use crate::envelope;
 use crate::redacted;
@@ -92,6 +105,143 @@ pub(crate) async fn one(State(state): State<AppState>, Path(id): Path<String>) -
             )
         }
         Ok(None) => envelope::not_found(),
+        Err(refused) => refused(),
+    }
+}
+
+/// `POST /api/v1/runs` (story 4.1): CLI token only; `{workflow,
+/// idempotencyKey}`; the run started as the owner, `running` or `queued`;
+/// the same key again answers the run it started. A refusal writes nothing.
+pub(crate) async fn start(
+    State(state): State<AppState>,
+    authed: Option<Extension<Authed>>,
+    body: Bytes,
+) -> Response {
+    if !matches!(authed.as_deref(), Some(Authed::Token)) {
+        return envelope::error(
+            StatusCode::FORBIDDEN,
+            "cli-token-required",
+            "A run starts over the API only with this launch's CLI token: starting a run is the owner's decision. Nothing was started.",
+            Some("Start it with `agentic run`, or call the API with the CLI token."),
+        );
+    }
+    let Ok(body) = serde_json::from_slice::<RunStartBody>(&body) else {
+        return envelope::bad_request(
+            "The body must be JSON {\"workflow\": \"<id>\", \"idempotencyKey\": \"<key>\"}. Nothing was started.",
+        );
+    };
+    if body.workflow.is_empty() || body.idempotency_key.is_empty() {
+        return envelope::bad_request(
+            "Both the workflow and the idempotency key are needed. Nothing was started.",
+        );
+    }
+    let Some(driver) = state.run_driver() else {
+        return envelope::no_project();
+    };
+    let started = driver
+        .start(RunStartRequest::Manual {
+            workflow: body.workflow,
+            key: body.idempotency_key,
+            by: Actor::Human {
+                person: "owner".into(),
+                hat: "Owner".into(),
+            },
+        })
+        .await;
+    match started {
+        Ok(RunStarted::Started { run_id } | RunStarted::Queued { run_id }) => {
+            // The run's state now (a known key's run may have ended):
+            // `queued`, `running`, or its end (`succeeded`, `failed`,
+            // `cancelled`).
+            let id = run_id.clone();
+            let status = match read(&state, move |r| r.run(&id)).await {
+                Ok(Some(row)) => row.status,
+                Ok(None) => return envelope::internal(),
+                Err(refused) => return refused(),
+            };
+            redacted::json(StatusCode::OK, &RunStartDto { run_id, status })
+        }
+        Ok(RunStarted::Busy { blocking_run }) => envelope::error(
+            StatusCode::CONFLICT,
+            "run-not-started",
+            &redacted::text(&format!(
+                "The workflow has the unfinished run {blocking_run}. Nothing was started."
+            )),
+            None,
+        ),
+        Err(e) if e.is_stopped() => envelope::error(
+            StatusCode::CONFLICT,
+            "server-stopped",
+            "`agentic stop` stopped this server: it starts nothing until it restarts. Nothing was started.",
+            Some("Restart `agentic serve`, then start the run again."),
+        ),
+        Err(e) => {
+            tracing::warn!("a run start over the API was refused: {e}");
+            envelope::error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "run-not-started",
+                &redacted::text(&format!("The run was not started: {e}")),
+                Some(
+                    "Run `agentic validate` on the project, or `agentic run <workflow>` for the words.",
+                ),
+            )
+        }
+    }
+}
+
+/// `GET /api/v1/schedules` (story 4.1): every schedule, by workflow, then
+/// index, with its words.
+pub(crate) async fn schedules(State(state): State<AppState>) -> Response {
+    let listed = read(&state, |r| {
+        am_engine::scheduler::list(r).map_err(|e| match e {
+            am_engine::scheduler::ScheduleError::Store(e) => e,
+            e => am_store::StoreError::Invalid(e.to_string()),
+        })
+    })
+    .await;
+    match listed {
+        Ok(entries) => {
+            let dtos: Vec<ScheduleDto> = entries
+                .into_iter()
+                .map(|e| ScheduleDto {
+                    id: e.id,
+                    workflow: e.workflow,
+                    index: e.index,
+                    cron: e.cron,
+                    timezone: e.timezone,
+                    words: e.words,
+                    state: e.state,
+                    next_fire: e.next_fire,
+                    last_fired: e.last_fired,
+                    resume: e.resume,
+                })
+                .collect();
+            redacted::json(StatusCode::OK, &dtos)
+        }
+        Err(refused) => refused(),
+    }
+}
+
+/// `GET /api/v1/notices` (story 4.1, Q8 addendum): the open notices, newest
+/// first. The detail is untrusted data (AD-10): read for a person only as
+/// words, marked untrusted, and, like every string here, redacted.
+pub(crate) async fn notices(State(state): State<AppState>) -> Response {
+    match read(&state, |r| r.open_notices()).await {
+        Ok(rows) => {
+            let dtos: Vec<NoticeDto> = rows
+                .into_iter()
+                .map(|n| NoticeDto {
+                    detail: am_store::person_words(&n.detail).to_string(),
+                    detail_untrusted: true,
+                    id: n.id,
+                    kind: n.kind,
+                    title: n.title,
+                    body: n.body,
+                    created_at: n.created_at,
+                })
+                .collect();
+            redacted::json(StatusCode::OK, &dtos)
+        }
         Err(refused) => refused(),
     }
 }

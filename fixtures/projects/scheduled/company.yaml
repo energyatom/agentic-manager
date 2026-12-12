@@ -1,0 +1,8 @@
+schema_version: 2
+name: Scheduled
+description: A synthetic project with one seat and one workflow of one step on a weekly schedule (epic 4 story 1).
+timezone: UTC
+currency: EUR
+teams:
+  - id: core
+    name: Core team
