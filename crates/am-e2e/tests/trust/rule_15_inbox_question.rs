@@ -93,7 +93,15 @@ fn unchanged(before: &Journal, rig: &Rig) {
     assert_eq!(now.steps, before.steps);
     assert_eq!(now.items, before.items);
     assert_eq!(now.inputs, before.inputs);
-    assert_eq!(now.audit.len(), before.audit.len());
+    // Story 4.3: a refusal by the guard is audited `api.refused` (route,
+    // method, code); nothing else is written.
+    let kept = |a: &[serde_json::Value]| {
+        a.iter()
+            .filter(|e| e["action"] != "api.refused")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(kept(&now.audit), kept(&before.audit));
 }
 
 /// Row 14: the CLI token alone answers nothing, whatever the choice.

@@ -34,10 +34,19 @@
 //! `no-project`, `run-cancelled` (story 3.11), `item-resolved`, `not-waiting`, `decision-not-allowed`,
 //! `note-required`, `confirm-required` (Decision 6), `config-changed` and
 //! `not-continuable` (review round 1).
+//!
+//! Story 4.3 (AD-8, AD-15, AD-28; RULE-11): a Budget ask is answered
+//! `leave_stopped` (200) or `raise_once`, a two-call exchange: without
+//! `confirmToken` the request is checked and a single-use token goes to
+//! the asking session's latest live event socket only (202, nothing
+//! written; no live socket: 409 `websocket-required`); with it, the token
+//! is taken (403 `confirm-token-invalid` when it does not confirm exactly
+//! this request) and the raise recorded (200). See [`crate::confirm`].
 
 use am_api::{InboxItemDetailDto, InboxItemDto, ResolutionDto, ResolveBody, ReviewNoteDto};
 use am_domain::{Decision, HumanActor, InboxKind, QuestionChoice, REVIEWER_HAT, StepStatus};
 use am_store::{InboxItemRow, Reader, StoreError};
+use axum::Extension;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -45,6 +54,7 @@ use axum::response::Response;
 use std::sync::{Arc, Mutex};
 
 use crate::envelope;
+use crate::guard::Authed;
 use crate::redacted;
 use crate::runs::{read, run_dto};
 use crate::state::AppState;
@@ -203,10 +213,14 @@ impl Refusal {
 fn later_story(kind: InboxKind) -> Option<&'static str> {
     match kind {
         InboxKind::Approval => Some("4.8"),
-        InboxKind::BudgetAsk => Some("4.3"),
         InboxKind::Proposal => Some("4.10"),
-        // Story 3.21 (owner Q8): a Draft is dismissed, as a Failure is.
-        InboxKind::Review | InboxKind::Question | InboxKind::Failure | InboxKind::Draft => None,
+        // Story 3.21 (owner Q8): a Draft is dismissed, as a Failure is;
+        // story 4.3: a Budget ask has its own path ([`resolve_budget`]).
+        InboxKind::Review
+        | InboxKind::Question
+        | InboxKind::Failure
+        | InboxKind::Draft
+        | InboxKind::BudgetAsk => None,
     }
 }
 
@@ -239,7 +253,7 @@ fn check(
     }
     let Some(decision) = Decision::parse(&body.decision) else {
         return Err(Refusal::Bad(
-            "`decision` is one of approve, return, reject, answer or dismiss.".into(),
+            "`decision` is one of approve, return, reject, answer, dismiss, leave_stopped or raise_once.".into(),
         ));
     };
     if let Some(story) = later_story(item.kind) {
@@ -435,13 +449,29 @@ fn ready_to_go_on(
 pub(crate) async fn resolve(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    authed: Option<Extension<Authed>>,
     body: Bytes,
 ) -> Response {
     let Ok(body) = serde_json::from_slice::<ResolveBody>(&body) else {
+        // Story 4.3: a confirm token presented in a body that does not
+        // parse is consumed all the same.
+        crate::guard::burn_in(&state, &body);
         return envelope::bad_request(
             "The body must be JSON {\"decision\": \"<decision>\", \"note\": \"<text>\"?, \"confirmItemId\": \"<id>\"?}.",
         );
     };
+    // Story 4.3: a Budget ask's answers and anything carrying Raise once's
+    // fields take their own path.
+    let budget = matches!(body.decision.as_str(), "leave_stopped" | "raise_once")
+        || body.raise_to_micro.is_some()
+        || body.confirm_token.is_some();
+    if budget {
+        let sid = match authed.as_deref() {
+            Some(Authed::Session { sid, .. }) => Some(sid.clone()),
+            _ => None,
+        };
+        return resolve_budget(state, id, body, sid).await;
+    }
     let (Some(db), Some(writer)) = (state.project_db(), state.project_writer()) else {
         return envelope::no_project();
     };
@@ -583,6 +613,208 @@ pub(crate) async fn resolve(
             Some(resolution) => redacted::json(StatusCode::OK, &resolution),
             None => envelope::internal(),
         },
+    }
+}
+
+/// Story 4.3: what a Budget ask's answer comes to, off the async threads.
+enum Answered {
+    Done(Box<ResolutionDto>),
+    Issue,
+    Refused(Refusal),
+}
+
+/// The owner as the person who answers a Budget ask.
+fn owner() -> HumanActor {
+    HumanActor::new("owner", "Owner")
+}
+
+/// Story 4.3: `leave_stopped` and `raise_once` on a Budget ask (see the
+/// module notes). `sid` is the asking UI session (the guard let only a
+/// session through this UI-class route).
+async fn resolve_budget(
+    state: AppState,
+    id: String,
+    body: ResolveBody,
+    sid: Option<String>,
+) -> Response {
+    let (Some(db), Some(writer)) = (state.project_db(), state.project_writer()) else {
+        if let Some(t) = &body.confirm_token {
+            state.confirm().burn(t);
+        }
+        return envelope::no_project();
+    };
+    let raise = body.decision == "raise_once";
+    if !raise {
+        if let Some(t) = &body.confirm_token {
+            state.confirm().burn(t);
+        }
+        if body.decision != "leave_stopped"
+            || body.raise_to_micro.is_some()
+            || body.confirm_token.is_some()
+        {
+            return envelope::bad_request(
+                "`raiseToMicro` and `confirmToken` go only with the decision `raise_once`. Nothing was written.",
+            );
+        }
+    }
+    if body.note.is_some() || body.choice.is_some() || body.confirm_item_id.is_some() {
+        if let Some(t) = &body.confirm_token {
+            state.confirm().burn(t);
+        }
+        return envelope::bad_request(
+            "A Budget ask's answer carries no note, choice or confirmItemId. Nothing was written.",
+        );
+    }
+    let Some(sid) = sid else {
+        if let Some(t) = &body.confirm_token {
+            state.confirm().burn(t);
+        }
+        return envelope::session_required();
+    };
+    let amount = body.raise_to_micro;
+    if raise && let Some(token) = &body.confirm_token {
+        let Some(amount) = amount else {
+            state.confirm().burn(token);
+            return envelope::bad_request(
+                "Raise once needs `raiseToMicro`, the cap it raises to, in micro-units of the company currency. Nothing was written.",
+            );
+        };
+        let now = state.now();
+        let req = crate::confirm::Request {
+            sid: &sid,
+            item_id: &id,
+            decision: "raise_once",
+            amount,
+        };
+        if !state.confirm().take(token, &req, now) {
+            return envelope::confirm_token_invalid();
+        }
+    }
+    let confirmed = body.confirm_token.is_some();
+    let item_id = id.clone();
+    // S6: once the decision is recorded, a failed read-back answers 200
+    // with the item as read before (its new status and decision), the run
+    // as read before, `applied: false`.
+    let recorded: Arc<Mutex<Option<ResolutionDto>>> = Arc::new(Mutex::new(None));
+    let after_commit = recorded.clone();
+    let done = tokio::task::spawn_blocking(move || -> Result<Answered, StoreError> {
+        let reader = Reader::open(&db)?;
+        let Some(item) = reader.inbox_item(&id)? else {
+            return Ok(Answered::Refused(Refusal::NotFound));
+        };
+        if item.closed.is_some() {
+            return Ok(Answered::Refused(Refusal::RunCancelled));
+        }
+        if item.status == "resolved" {
+            return Ok(Answered::Refused(Refusal::Resolved));
+        }
+        if item.kind != InboxKind::BudgetAsk {
+            let names: Vec<&str> = Decision::allowed_for(item.kind)
+                .iter()
+                .map(|d| d.as_str())
+                .collect();
+            return Ok(Answered::Refused(Refusal::NotAllowed(format!(
+                "A {} item takes {}, not `{}`.",
+                item.kind.title(),
+                if names.is_empty() { "no decision in this version".to_string() } else { names.join(", ") },
+                body.decision
+            ))));
+        }
+        let run_before = reader.run(&item.run_id)?;
+        let item_before = item.clone();
+        let recorded = if !raise {
+            writer.leave_stopped(owner(), &id)
+        } else {
+            let Some(amount) = amount else {
+                return Ok(Answered::Refused(Refusal::Bad(
+                    "Raise once needs `raiseToMicro`, the cap it raises to, in micro-units of the company currency. Nothing was written.".into(),
+                )));
+            };
+            if !confirmed {
+                return Ok(match reader.check_raise_once(&id, amount) {
+                    Ok(()) => Answered::Issue,
+                    Err(StoreError::Invalid(words)) => Answered::Refused(Refusal::Bad(words)),
+                    Err(e) => return Err(e),
+                });
+            }
+            writer.raise_once(owner(), &id, amount)
+        };
+        if let Err(e) = recorded {
+            let now = reader.inbox_item(&id)?;
+            return match (now, e) {
+                (Some(now), _) if now.closed.is_some() => {
+                    Ok(Answered::Refused(Refusal::RunCancelled))
+                }
+                (Some(now), _) if now.status == "resolved" => {
+                    Ok(Answered::Refused(Refusal::Resolved))
+                }
+                (_, StoreError::Invalid(words)) => Ok(Answered::Refused(Refusal::Bad(words))),
+                (_, e) => Err(e),
+            };
+        }
+        if let Some(run_before) = run_before {
+            let mut fallback = item_dto(item_before);
+            fallback.status = "resolved".into();
+            fallback.decision = Some(if raise { "raise_once" } else { "leave_stopped" }.into());
+            fallback.resolved_by = Some("You (Owner)".into());
+            *after_commit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ResolutionDto {
+                item: fallback,
+                run: run_dto(run_before),
+                applied: false,
+            });
+        }
+        let item = reader
+            .inbox_item(&id)?
+            .ok_or_else(|| StoreError::Invalid(format!("Inbox item {id} is gone")))?;
+        let run = reader
+            .run(&item.run_id)?
+            .ok_or_else(|| StoreError::Invalid(format!("run {} is gone", item.run_id)))?;
+        Ok(Answered::Done(Box::new(ResolutionDto {
+            item: item_dto(item),
+            run: run_dto(run),
+            applied: true,
+        })))
+    })
+    .await;
+    match done {
+        Ok(Ok(Answered::Done(resolution))) => redacted::json(StatusCode::OK, &*resolution),
+        Ok(Ok(Answered::Refused(refusal))) => refusal.response(),
+        Ok(Ok(Answered::Issue)) => {
+            let Some(amount) = amount else {
+                return envelope::internal();
+            };
+            let req = crate::confirm::Request {
+                sid: &sid,
+                item_id: &item_id,
+                decision: "raise_once",
+                amount,
+            };
+            let now = state.now();
+            match state.confirm().issue(&req, now) {
+                Some(issued) => redacted::json(StatusCode::ACCEPTED, &issued),
+                None => envelope::websocket_required(),
+            }
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "a Budget ask's answer could not be completed");
+            budget_unapplied(&recorded)
+        }
+        Err(_) => budget_unapplied(&recorded),
+    }
+}
+
+/// S6 for a Budget ask: the recorded answer's fallback (200, `applied:
+/// false`), or 500 when nothing was recorded.
+fn budget_unapplied(recorded: &Mutex<Option<ResolutionDto>>) -> Response {
+    match recorded
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    {
+        Some(resolution) => redacted::json(StatusCode::OK, &resolution),
+        None => envelope::internal(),
     }
 }
 
@@ -837,6 +1069,7 @@ mod tests {
         let response = resolve(
             State(state.clone()),
             Path(id.to_string()),
+            None,
             Bytes::from(body_of(decision)),
         )
         .await;

@@ -602,15 +602,24 @@ fn a_resolved_item_never_changes_again() {
 
 /// Row 24: a decision fits its item's kind. `Decision`'s spellings; the
 /// table (Review: approve, return, reject; Question: answer; Failure:
-/// dismiss; Draft: dismiss, since story 3.6b; Approval, Budget ask and
-/// Proposal: none yet). A decision that does not fit is refused and changes
-/// nothing; the three kinds no story built so far resolves are refused in
-/// words naming the story each arrives with.
+/// dismiss; Draft: dismiss, since story 3.6b; Budget ask: leave_stopped
+/// and raise_once, since story 4.3; Approval and Proposal: none yet). A
+/// decision that does not fit is refused and changes nothing; the two kinds
+/// no story built so far resolves are refused in words naming the story
+/// each arrives with.
 #[test]
 fn a_decision_must_fit_the_kind() {
     assert_eq!(
         Decision::ALL.map(Decision::as_str),
-        ["approve", "return", "reject", "answer", "dismiss"]
+        [
+            "approve",
+            "return",
+            "reject",
+            "answer",
+            "dismiss",
+            "leave_stopped",
+            "raise_once"
+        ]
     );
     for d in Decision::ALL {
         assert_eq!(Decision::parse(d.as_str()), Some(d));
@@ -635,11 +644,13 @@ fn a_decision_must_fit_the_kind() {
         Decision::allowed_for(InboxKind::Draft),
         &[Decision::Dismiss]
     );
-    for kind in [
-        InboxKind::Approval,
-        InboxKind::BudgetAsk,
-        InboxKind::Proposal,
-    ] {
+    // Story 4.3: a Budget ask is answered Leave stopped or Raise once
+    // (its own tests are in am-e2e's rule_11_budget_ask_resolve.rs).
+    assert_eq!(
+        Decision::allowed_for(InboxKind::BudgetAsk),
+        &[Decision::LeaveStopped, Decision::RaiseOnce]
+    );
+    for kind in [InboxKind::Approval, InboxKind::Proposal] {
         assert!(Decision::allowed_for(kind).is_empty(), "{kind:?}");
     }
 
@@ -680,11 +691,7 @@ fn a_decision_must_fit_the_kind() {
             (Decision::Answer, Some("an answer")),
         ],
     );
-    for (kind, story) in [
-        (InboxKind::Approval, "4.8"),
-        (InboxKind::BudgetAsk, "4.3"),
-        (InboxKind::Proposal, "4.10"),
-    ] {
+    for (kind, story) in [(InboxKind::Approval, "4.8"), (InboxKind::Proposal, "4.10")] {
         let r = waiting_with(kind);
         let before = r.state();
         for (decision, note) in [

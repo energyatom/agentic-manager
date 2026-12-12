@@ -127,6 +127,17 @@ fn shipped() -> Vec<Route> {
         Route::change("/api/v1/runs", CliClass, runs::start),
         // Story 4.1 (AD-18): the schedules, read only.
         Route::read("/api/v1/schedules", CliClass, runs::schedules),
+        // Story 4.3 (AD-8, AD-15): a person pauses or resumes one schedule.
+        Route::change(
+            "/api/v1/schedules/{id}/pause",
+            CliClass,
+            runs::pause_schedule,
+        ),
+        Route::change(
+            "/api/v1/schedules/{id}/resume",
+            CliClass,
+            runs::resume_schedule,
+        ),
         // Story 4.1, Q8 addendum: the open notices, read only.
         Route::read("/api/v1/notices", CliClass, runs::notices),
         // Story 4.2 (AD-9): every cap's meter and the 80% alerts, read only.
@@ -272,11 +283,16 @@ async fn event_stream(State(state): State<AppState>, req: Request) -> Response {
     let Ok(ws) = WebSocketUpgrade::from_request_parts(&mut parts, &state).await else {
         return envelope::upgrade_required();
     };
-    let ws = match authed {
-        Some(Authed::Session { csrf }) => ws.protocols([format!("{WS_PROTOCOL_PREFIX}{csrf}")]),
-        Some(Authed::Token) => ws,
+    let (ws, sid) = match authed {
+        Some(Authed::Session { sid, csrf }) => (
+            ws.protocols([format!("{WS_PROTOCOL_PREFIX}{csrf}")]),
+            Some(sid),
+        ),
+        Some(Authed::Token) => (ws, None),
         None => return envelope::internal(),
     };
     let log = state.events();
-    ws.on_upgrade(move |socket| events::stream(socket, log, since))
+    // Story 4.3: a session's socket also carries its private frames.
+    let private = sid.map(|sid| (state.clone(), sid));
+    ws.on_upgrade(move |socket| events::stream(socket, log, since, private))
 }

@@ -710,6 +710,8 @@ async fn a_tainted_approve_over_the_api_needs_the_item_id() {
             note: None,
             confirm_item_id: id,
             choice: None,
+            raise_to_micro: None,
+            confirm_token: None,
         })
         .unwrap()
     };

@@ -36,7 +36,9 @@
 //!   type ConfigSource = Arc<dyn Fn() -> ScheduleConfig + Send + Sync>;  // read each tick
 //!   struct StopWatch { layout: RuntimeLayout, pid: u32, started_at: String }
 //!   struct LoopParts { clock: Arc<dyn Clock>, store: Arc<Store>, driver: Arc<dyn RunDriver>,
-//!                      config: ConfigSource, stop: Option<StopWatch> }
+//!                      config: ConfigSource, stop: Option<StopWatch>,
+//!                      project: PathBuf /* story 4.3 (DR-323): the project folder as shown */ }
+//!   config_notice / schedule_notice name `agentic validate <project>` (story 4.3, DR-323)
 //!   ScheduleLoop::new(LoopParts) -> ScheduleLoop
 //!   async ScheduleLoop::tick(&mut self) -> Result<(), ScheduleError>
 //!   ScheduleLoop::held(&self) -> bool           // a stop request was taken: starts nothing until restart
@@ -89,6 +91,10 @@ pub const MONDAY: &str = "2026-12-14T12:00:00Z";
 pub const FIRST_FIRE: &str = "2026-12-15T08:00:00.000Z";
 pub const SECOND_FIRE: &str = "2026-12-22T08:00:00.000Z";
 pub const THIRD_FIRE: &str = "2026-12-29T08:00:00.000Z";
+/// Story 4.3 (DR-323): the project folder the rig's loops are given, as
+/// a notice shows it (`agentic validate <PROJECT_FOLDER>`).
+pub const PROJECT_FOLDER: &str = "/projects/example";
+
 /// The workflow of [`plan`] (every engine-built run's).
 pub const WF: &str = "wf";
 
@@ -172,6 +178,7 @@ pub fn schedule_loop(
         driver,
         config: config.source(),
         stop: None,
+        project: PathBuf::from(PROJECT_FOLDER),
     })
 }
 
@@ -189,6 +196,7 @@ pub fn watched_loop(
         driver,
         config: config.source(),
         stop: Some(stop),
+        project: PathBuf::from(PROJECT_FOLDER),
     })
 }
 

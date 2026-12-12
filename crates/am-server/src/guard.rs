@@ -40,7 +40,11 @@ use crate::{CLI_TOKEN_HEADER, CSRF_HEADER, WS_PROTOCOL_PREFIX};
 /// CSRF value.
 #[derive(Clone)]
 pub(crate) enum Authed {
-    Session { csrf: String },
+    /// Story 4.3: with the session's id, for its private frames.
+    Session {
+        sid: String,
+        csrf: String,
+    },
     Token,
 }
 
@@ -54,11 +58,92 @@ pub(crate) struct Guard {
 type Refused = fn() -> Response;
 
 pub(crate) async fn guard(State(g): State<Guard>, mut req: Request, next: Next) -> Response {
+    // Story 4.3: the declared state-changing route the request reaches, for
+    // the audit of the guard's refusal (its template, never the path sent).
+    let changing = lookup(&g.table, req.method(), req.uri().path())
+        .ok()
+        .filter(|s| s.changes_state)
+        .map(|s| (s.method.to_string(), s.path.clone()));
     let resp = match check(&g, &mut req) {
         Ok(()) => next.run(req).await,
-        Err(refusal) => refusal(),
+        Err(refusal) => {
+            let resp = refusal();
+            // Review: a confirm token presented on a refused resolve is
+            // consumed too (any presentation of its value burns it).
+            if changing
+                .as_ref()
+                .is_some_and(|(m, r)| m == "POST" && r == "/api/v1/inbox/{id}/resolve")
+            {
+                burn_presented(&g.app, req).await;
+            }
+            if let Some((method, route)) = changing {
+                let code = resp
+                    .extensions()
+                    .get::<envelope::RefusalCode>()
+                    .map(|c| c.0.clone())
+                    .unwrap_or_else(|| format!("status-{}", resp.status().as_u16()));
+                record_refusal(&g.app, method, route, code).await;
+            }
+            resp
+        }
     };
     finish(&g.app, resp)
+}
+
+/// The `confirmToken` a refused resolve's body carries, burned; the body
+/// is read up to 64 KiB, and one that is larger or not JSON burns nothing.
+async fn burn_presented(app: &AppState, req: Request) {
+    let Ok(bytes) = axum::body::to_bytes(req.into_body(), 64 * 1024).await else {
+        return;
+    };
+    burn_in(app, &bytes);
+}
+
+/// Burns the `confirmToken` a body carries, read as plain JSON (a body
+/// that is not JSON, or has none, burns nothing).
+pub(crate) fn burn_in(app: &AppState, bytes: &[u8]) {
+    let token = serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .and_then(|v| v.get("confirmToken")?.as_str().map(str::to_string));
+    if let Some(token) = token {
+        app.confirm().burn(&token);
+    }
+}
+
+/// Story 4.3 (AD-15, AD-25): a state-changing request the guard refused
+/// (its class, its CLI token, its session or CSRF value; a Host or Origin
+/// refusal is only logged) is
+/// audited `api.refused` as the server, with its method, route and code
+/// only (no header value), when a project's writer is open. A handler's own
+/// refusal (a body, a state) is not: it is answered in words and writes
+/// nothing, as before. A failed audit is
+/// logged; the refusal stands.
+async fn record_refusal(app: &AppState, method: String, route: String, code: String) {
+    // Review: a Host or Origin refusal comes before any authentication and
+    // any web page can repeat it, so it is logged, never written.
+    if matches!(code.as_str(), "host-not-allowed" | "origin-not-allowed") {
+        tracing::info!(%method, %route, %code, "a request was refused before authentication");
+        return;
+    }
+    let Some(writer) = app.project_writer() else {
+        return;
+    };
+    let done = tokio::task::spawn_blocking(move || {
+        writer.exec(
+            am_domain::Actor::System {
+                component: "server".into(),
+            },
+            am_store::WriteCommand::RecordRefusal {
+                method,
+                path: route,
+                code,
+            },
+        )
+    })
+    .await;
+    if !matches!(done, Ok(Ok(()))) {
+        tracing::warn!("a refused request could not be audited");
+    }
 }
 
 /// The declared route `req` reaches, or the 404 / 405 refusal.
@@ -131,7 +216,7 @@ fn check(g: &Guard, req: &mut Request) -> Result<(), Refused> {
     if (!is_read || is_upgrade) && !has_origin {
         return Err(envelope::origin_required);
     }
-    let Some(csrf) = state.session_csrf(headers) else {
+    let Some((sid, csrf)) = state.session_of(headers) else {
         return Err(envelope::session_required);
     };
     let presented = if is_upgrade {
@@ -145,7 +230,7 @@ fn check(g: &Guard, req: &mut Request) -> Result<(), Refused> {
     if !presented {
         return Err(envelope::csrf_required);
     }
-    req.extensions_mut().insert(Authed::Session { csrf });
+    req.extensions_mut().insert(Authed::Session { sid, csrf });
     Ok(())
 }
 

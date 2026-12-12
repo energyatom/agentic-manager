@@ -161,7 +161,8 @@ async fn main() {
             std::process::exit(code);
         }
         Some("schedules") => {
-            // Story 4.1: `list` reads without the lock.
+            // Story 4.1: `list` reads without the lock; story 4.3: `pause`
+            // and `resume` open the project as the owner.
             let code = schedules(&argv[1..]);
             std::process::exit(code);
         }
@@ -177,7 +178,7 @@ async fn main() {
         Some("--version") => say(&format!("agentic {}", env!("CARGO_PKG_VERSION"))),
         _ => {
             warn(
-                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic resume | agentic status | agentic lineage <id> | agentic gate [<item id>] | agentic smoke-local | agentic golden-local <template> <workflow> | agentic stop | agentic schedules list | agentic spike c3|c7",
+                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic resume | agentic status | agentic lineage <id> | agentic gate [<item id>] | agentic smoke-local | agentic golden-local <template> <workflow> | agentic stop | agentic schedules list|pause <id>|resume <id> | agentic spike c3|c7",
             );
             std::process::exit(2);
         }
@@ -412,21 +413,25 @@ fn lineage(args: &[String]) -> i32 {
     }
 }
 
-/// `agentic schedules list` (epic 4 story 1): reads the project's
-/// schedules without its lock.
+/// `agentic schedules list` (epic 4 story 1) reads the project's
+/// schedules without its lock; `pause <id>` and `resume <id>` (story 4.3)
+/// change one as the owner, on the owner's terminal only.
 fn schedules(args: &[String]) -> i32 {
-    match am_app::runtime::Places::from_env() {
-        Ok(places) => am_app::cli::schedules(
-            args,
-            &places,
-            &mut std::io::stdout(),
-            &mut std::io::stderr(),
-        ),
-        Err(e) => {
-            warn(&format!("agentic: {e}"));
-            1
-        }
-    }
+    let am_app::cli::OwnerSide {
+        places,
+        identity,
+        terminal,
+    } = match owner_side() {
+        Ok(owner) => owner,
+        Err(code) => return code,
+    };
+    let ctx = am_app::cli::SchedulesContext {
+        places,
+        identity,
+        terminal,
+        clock: am_app::cli::system_clock(),
+    };
+    am_app::cli::schedules_with(args, ctx, &mut std::io::stdout(), &mut std::io::stderr())
 }
 
 /// `agentic status` (epic 3 story 1): reads the project's runs without its
@@ -607,8 +612,9 @@ async fn serve(args: &Args) -> i32 {
                 clock,
                 store,
                 driver: driver.clone(),
-                config: am_app::schedules::config_source(root),
+                config: am_app::schedules::config_source(root.clone()),
                 stop,
+                project: root.clone(),
             },
         ));
         builder = builder.run_driver(driver);

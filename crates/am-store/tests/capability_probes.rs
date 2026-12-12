@@ -155,9 +155,9 @@ fn latest(r: &Rig, account: &str, model: &str) -> Option<ProbeRow> {
 fn schema_is_version_25_with_capability_probes() {
     // Story 4.22 adds 0027 (what a review is shown).
     // Story 4.28 adds 0030 (untrusted words); story 4.1 adds 0031 (schedules).
-    assert_eq!(SCHEMA_VERSION, 33);
+    assert_eq!(SCHEMA_VERSION, 35);
     let r = rig();
-    assert_eq!(r.reader().schema_version().unwrap(), 33);
+    assert_eq!(r.reader().schema_version().unwrap(), 35);
     assert_eq!(r.count("SELECT count(*) FROM capability_probes"), 0);
 }
 
@@ -397,9 +397,9 @@ fn latest_file(r: &Rig, account: &str, model: &str, chip: &str) -> Option<FilePr
 fn schema_is_version_26_with_file_probes() {
     // Story 4.22 adds 0027 (what a review is shown).
     // Story 4.28 adds 0030 (untrusted words); story 4.1 adds 0031 (schedules).
-    assert_eq!(SCHEMA_VERSION, 33);
+    assert_eq!(SCHEMA_VERSION, 35);
     let r = rig();
-    assert_eq!(r.reader().schema_version().unwrap(), 33);
+    assert_eq!(r.reader().schema_version().unwrap(), 35);
     assert_eq!(r.count("SELECT count(*) FROM capability_file_probes"), 0);
     assert!(r.reader().latest_file_probes().unwrap().is_empty());
 }

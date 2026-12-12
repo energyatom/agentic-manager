@@ -208,6 +208,37 @@ pub(crate) fn resume(
     ))
 }
 
+/// [`crate::WriteCommand::OwnerPauseTrigger`]: a person pauses an
+/// `active` schedule (story 4.3; AD-8, AD-15). Refused for anyone but a
+/// person and for a schedule that is not active.
+pub(crate) fn owner_pause(
+    tx: &Transaction,
+    actor: &Actor,
+    trigger_id: &str,
+) -> Result<Entry, StoreError> {
+    if !matches!(actor, Actor::Human { .. }) {
+        return Err(refused(format!(
+            "only a person pauses a schedule (AD-8, AD-15); {} cannot",
+            actor.describe()
+        )));
+    }
+    known(tx, trigger_id)?;
+    let n = tx.execute(
+        "UPDATE triggers SET state = ?2 WHERE id = ?1 AND state = 'active'",
+        params![trigger_id, PAUSED_OWNER],
+    )?;
+    if n != 1 {
+        return Err(refused(format!(
+            "the schedule {trigger_id} is not active, so there is nothing to pause"
+        )));
+    }
+    Ok((
+        "trigger.paused".into(),
+        trigger_id.to_string(),
+        Some(json!({"reason": "owner"})),
+    ))
+}
+
 /// [`crate::WriteCommand::SkipFire`]: a fire that started nothing, audited
 /// with the run that blocked it (or the reason), its next fire moved on.
 pub(crate) fn skip(

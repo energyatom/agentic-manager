@@ -19,6 +19,9 @@ pub const NOTICE_CONFIG_INVALID: &str = "config_invalid";
 /// Owner answer (2), PR 138: one schedule paused because its timing cannot
 /// be worked out, in a config that otherwise loads.
 pub const NOTICE_SCHEDULE_INVALID: &str = "schedule_invalid";
+/// Story 4.3 (AD-9): a reservation crossed 80% of a cap; raised by the
+/// store in the transaction that records its `budget_alerts` row.
+pub const NOTICE_BUDGET_ALERT: &str = "budget_alert";
 
 /// A notice the app raises: its id (UUIDv7), kind, the app's own title
 /// and body, and its untrusted detail.
@@ -66,7 +69,13 @@ pub(crate) fn raise(
             actor.describe()
         )));
     }
-    if notice.kind != NOTICE_CONFIG_INVALID && notice.kind != NOTICE_SCHEDULE_INVALID {
+    if ![
+        NOTICE_CONFIG_INVALID,
+        NOTICE_SCHEDULE_INVALID,
+        NOTICE_BUDGET_ALERT,
+    ]
+    .contains(&notice.kind.as_str())
+    {
         return Err(refused(format!("`{}` is not a notice kind", notice.kind)));
     }
     let UntrustedContent::Text(detail) = notice.detail.content() else {

@@ -183,7 +183,11 @@ pub(crate) fn apply_resolution_with(
                 past_max = Some(failure);
             }
         }
-        Decision::Approve | Decision::Answer | Decision::Dismiss => {}
+        Decision::Approve
+        | Decision::Answer
+        | Decision::Dismiss
+        | Decision::LeaveStopped
+        | Decision::RaiseOnce => {}
     }
     exec(
         engine(),

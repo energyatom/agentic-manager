@@ -5150,6 +5150,57 @@ impl Run<'_> {
         if turn.carry.is_tainted() {
             body.push_str(" This step has read untrusted content.");
         }
+        // Story 4.3, owner decision (a): an attempt that waited at its
+        // budget once and had its ask answered stops at its second breach:
+        // nothing is called, it fails with one Failure item, and no second
+        // Budget ask is raised.
+        let asked_before = self
+            .read()?
+            .budget_breaches(self.run_id)?
+            .into_iter()
+            .any(|b| b.step_run_id == row.id);
+        if asked_before {
+            let again = body.replacen(
+                "stopped before its next model call:",
+                "stopped again before its next model call:",
+                1,
+            );
+            let again = again.replacen(
+                " Nothing was called.",
+                " Its one Raise once was used, so it is not asked again: the attempt failed. Nothing was called.",
+                1,
+            );
+            let again = again.replace(" until you decide.", "; resume them when you are ready.");
+            let item = NewInboxItem {
+                id: new_id(),
+                kind: InboxKind::Failure,
+                payload: None,
+                taint: turn.carry,
+                title: format!("Step {} stopped again at its budget", step.key),
+                body: again,
+                max_returns: None,
+            };
+            progress.reason = Some(format!(
+                "step `{}` failed: the {} stopped it again after its one Raise once",
+                step.key,
+                breach.cap_words()
+            ));
+            self.exec(
+                engine(),
+                WriteCommand::StopAtBudgetAgain {
+                    step_run_id: row.id.clone(),
+                    breach: breach.clone(),
+                    item,
+                },
+            )?;
+            progress.open_step = None;
+            if self.branch {
+                return Ok(StepEnd::Failed);
+            }
+            progress.finishing = Some("failed");
+            self.finish_run("failed")?;
+            return Ok(StepEnd::Failed);
+        }
         let item = NewInboxItem {
             id: new_id(),
             kind: InboxKind::BudgetAsk,
