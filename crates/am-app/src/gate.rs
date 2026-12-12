@@ -533,9 +533,14 @@ fn raise_words(reader: &Reader, item: &InboxItemRow, run: &RunRow) -> Result<Str
         Some(CapScope::CompanyWeek) => Some("company.yaml (`budget.per_week`)".to_string()),
         Some(CapScope::Step | CapScope::Call) | None => None,
     };
+    // Owner answer Q3 (2026-12-12): how far a raise reaches, with the
+    // period's last day.
+    let reach = one_line(&am_store::raise_once_reach(&b));
     Ok(match cap {
-        Some(place) => format!("  Raise it once in the app, or raise the cap in {place}.\n"),
-        None => "  Raise it once in the app; this cap has no config key yet.\n".to_string(),
+        Some(place) => {
+            format!("  Raise it once in the app, or raise the cap in {place}.\n  {reach}\n")
+        }
+        None => format!("  Raise it once in the app; this cap has no config key yet.\n  {reach}\n"),
     })
 }
 

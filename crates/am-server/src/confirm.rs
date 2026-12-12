@@ -130,6 +130,8 @@ impl Registry {
             return Some(ConfirmIssuedDto {
                 request_id,
                 expires_at,
+                // Filled by the resolve route (owner answer Q3).
+                words: String::new(),
             });
         }
     }

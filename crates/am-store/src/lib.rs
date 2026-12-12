@@ -133,7 +133,7 @@ pub mod user;
 pub use audit::{ChainBreak, ChainOk, ConfigNote, verify_jsonl};
 pub use budget::{
     BreachKind, BudgetAlert, BudgetBreachRow, BudgetLine, BudgetRaiseRow, Budgets, CallCaps,
-    CapBreach, CapScope, PAUSED_BUDGET, SeatCaps, WorkflowCaps,
+    CapBreach, CapScope, PAUSED_BUDGET, SeatCaps, WorkflowCaps, raise_once_reach,
 };
 pub use config_history::StoreConfigHistory;
 pub use documents::{

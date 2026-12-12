@@ -328,3 +328,31 @@ FAIL rule_11_budget_status status_prints_each_cap_and_each_alert_from_the_ledger
 - **Where the extra key comes from.** LLVM's profile runtime sets it inside the instrumented process. The symbol table shows this: `libprofiler_builtins`' `InstrProfilingFile.o` holds the string and imports `setenv`, in `__llvm_profile_initialize_file`.
 - **It is not inherited.** With `__LLVM_PROFILE_RT_INIT_ONCE=from-parent` set in the parent, the test still sees only the three keys, so the spawn's scrub drops it.
 - **The change.** The assertion now leaves out exactly that one name, the same way it leaves out macOS's `__CF_USER_TEXT_ENCODING`. Nothing else is loosened. `cargo llvm-cov` is not installed locally.
+
+## Owner answers on PR 145 (2026-12-12)
+
+- **Accepted:** all eight answers, and the `nix::unistd::close` guard exception. Q2 (retype the amount) and Q7 (80% of a raised cap) are register follow-ups and are not built here.
+- **Q5 (changed here).** The API refuses every resume made with the CLI token until story 9.6. That covers `paused:owner` too: the refusal is in words, nothing is written, and a terminal Human `agentic schedules resume` and a session's resume still work. The owner decided that the test which resumed `paused:owner` with the CLI token now expects the refusal: `schedule_pause_resume`, test `a_session_resumes_and_the_cli_token_pauses_one_schedule_as_the_person`.
+- **Q3 (changed here).** Every place a person is asked to Raise once now says how far the raise reaches:
+  - a week or month cap is lifted for all runs of that seat or workflow (or the whole company) until the end of the period's last day, which is named;
+  - a run or step cap is lifted for this run only.
+  - The words come from one source, `am_store::raise_once_reach`, and are shown in the API confirm step (`ConfirmIssuedDto.words`) and in `agentic gate`'s Budget ask.
+- **Q8 (finding only).** The log line for a refused Host or Origin request is **not** rate-limited. `crates/am-server/src/guard.rs`, `record_refusal`, logs one `tracing::info!` line for each refused state-changing request, with no limiter. Per the owner, nothing is built here.
+
+### Red run (owner answers, 2026-12-12)
+
+- `cargo nextest run -p am-store --test raise_once_reach` fails to compile: `E0432` / `E0425`, there is no `am_store::raise_once_reach`.
+- `cargo nextest run -p am-e2e --test rule_11_budget_ask_confirm_token` fails to compile: `E0609` (×7), `ConfirmIssuedDto` has no field `words`.
+- `schedule_pause_resume a_session_resumes_and_the_cli_token_pauses_one_schedule_as_the_person` FAILs: the CLI token's resume of `paused:owner` answered `HTTP/1.1 200 OK`.
+- `gate_budget_ask the_gate_says_where_to_raise_each_scope` FAILs: `Run names "this run only"`.
+
+### Implementation (owner answers, 2026-12-12)
+
+- **Q5:**
+  - `am-server` `change_schedule` now refuses every resume made with the CLI token before any write. An unknown id is still a 404. The words name story 9.6, the app, and `agentic schedules resume` on a terminal.
+  - The deferred `[low]` race from review round 2 (the `paused:budget` check reading before the write) **is gone**: no CLI-token resume path is left, because the refusal does not depend on the schedule's state.
+- **Q3:**
+  - `am_store::raise_once_reach` is the single source of the words.
+  - `ConfirmIssuedDto` gains `words`, filled by the resolve route from the item's breach.
+  - `agentic gate` adds the same sentence under "Raise it once in the app".
+- **Green:** `raise_once_reach` 3/3, and `rule_11_budget_ask_confirm_token`, `schedule_pause_resume` and `gate_budget_ask` all pass (22/22 together).

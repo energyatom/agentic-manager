@@ -139,6 +139,9 @@ async fn raise_once_is_a_two_call_exchange_through_the_asking_sockets_token() {
     assert_eq!(token.request_id, issued.request_id);
     assert_eq!(token.item_id, ask.id);
     assert_eq!(token.expires_at, issued.expires_at);
+    // Owner answer Q3: the confirm step says how far the raise reaches (a
+    // run cap: this run only).
+    assert!(issued.words.contains("this run only"), "{}", issued.words);
     assert_eq!(token.token.len(), 64, "256 bits as hex");
     assert!(token.token.chars().all(|c| c.is_ascii_hexdigit()));
     let expires: jiff::Timestamp = issued.expires_at.parse().unwrap();
@@ -393,4 +396,55 @@ async fn a_token_sent_with_the_cli_token_is_refused_by_the_guard() {
     let r = resolve(&rig, &s, &ask.id, &raise_body_with(RI, &token.token)).await;
     envelope(&r, 403, "confirm-token-invalid");
     assert!(raises(&rig).is_empty());
+}
+
+/// Owner answer Q3 (2026-12-12): a week cap's Raise once lifts it for all
+/// runs of the workflow until the week's last day, and the confirm step
+/// says so, naming that date; the words are `am_store::raise_once_reach`.
+#[tokio::test]
+async fn the_confirm_step_says_a_week_raise_lifts_the_cap_for_all_runs_until_its_end() {
+    let rig = with_project_writer().await;
+    let (run, ask) = budget_ask_with(
+        &rig,
+        "wf-week",
+        am_store::WorkflowCaps {
+            per_week: Some(CAP),
+            ..budget_run::no_workflow_caps()
+        },
+    )
+    .await;
+    let breach = rig
+        .store
+        .as_ref()
+        .unwrap()
+        .reader()
+        .unwrap()
+        .budget_breaches(&run)
+        .unwrap()
+        .into_iter()
+        .find(|b| b.item_id == ask.id)
+        .expect("the breach");
+    assert_eq!(breach.scope, "workflow_week");
+    let s = rig.sign_in().await;
+    let mut ws = rig.events_with_session(&s, None).await;
+
+    let (issued, _token) = issue(&rig, &s, &mut ws, &ask.id, RI).await;
+
+    let end: jiff::civil::Date = breach
+        .period
+        .parse::<jiff::civil::Date>()
+        .unwrap()
+        .checked_add(jiff::Span::new().days(6))
+        .unwrap();
+    assert!(
+        issued.words.contains("all runs of the workflow `wf-week`"),
+        "{}",
+        issued.words
+    );
+    assert!(
+        issued.words.contains(&format!("until the end of {end}")),
+        "{}",
+        issued.words
+    );
+    assert_eq!(issued.words, am_store::raise_once_reach(&breach));
 }

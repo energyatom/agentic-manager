@@ -1,6 +1,7 @@
 //! Trust test, epic 4 story 3 (AD-8, AD-14, AD-15, AD-18; plan matrix row
 //! "Schedules API"): `POST /api/v1/schedules/{id}/pause` and `/resume`
-//! (CLI class: the CLI token with no Origin, or a session) change one
+//! (CLI class: the CLI token with no Origin, or a session; owner decision
+//! Q5, 2026-12-12: the CLI token never resumes, until story 9.6) change one
 //! schedule as the person (`HumanActor::new("owner", ..)`), audited as a
 //! person: resume takes `paused:owner` or `paused:budget` to `active` with
 //! its next fire computed from the server's clock (no catch-up); pause
@@ -104,16 +105,44 @@ fn refused(r: &Resp, rig: &Rig, id: &str, before: &(am_store::TriggerRow, Vec<se
     assert_eq!(audit(rig), before.1, "nothing written");
 }
 
-/// Resume (CLI token): `paused:owner` to `active`, its next fire after the
-/// server's now, audited `trigger.resumed` as a person; pause: back to
-/// `paused:owner`, audited `trigger.paused` with reason owner.
+/// A session's resume: `paused:owner` to `active`, its next fire after the
+/// server's now, audited `trigger.resumed` as a person; the CLI token's
+/// pause: back to `paused:owner`, audited `trigger.paused` with reason
+/// owner.
+///
+/// Owner decision on PR 145 (Q5, 2026-12-12): no CLI-token resume over the
+/// API until story 9.6, not even of a `paused:owner` schedule. This test
+/// used to resume with the CLI token; it now expects that refusal (in
+/// words, nothing written) and resumes with a session.
 #[tokio::test]
-async fn the_cli_token_resumes_and_pauses_one_schedule_as_the_person() {
+async fn a_session_resumes_and_the_cli_token_pauses_one_schedule_as_the_person() {
     let rig = with_project_writer().await;
     let id = schedule(&rig, "wf", false);
     let other = schedule(&rig, "wf-other", false);
 
+    let before = (row(&rig, &id), audit(&rig));
     let r = post(&rig, &id, "resume").await;
+    refused(&r, &rig, &id, &before);
+    assert!(r.body.contains("9.6"), "says when: {}", r.body);
+    assert!(
+        r.body.contains("agentic schedules resume"),
+        "says where to resume it: {}",
+        r.body
+    );
+
+    let s = rig.sign_in().await;
+    let r = rig
+        .send(
+            "POST",
+            &format!("/api/v1/schedules/{id}/resume"),
+            &{
+                let mut h = s.auth();
+                h.push(("Origin", rig.origin()));
+                h
+            },
+            "{}",
+        )
+        .await;
     assert_eq!(r.status, 200, "{}", r.text());
     assert!(r.body.contains(&id), "{}", r.body);
     let t = row(&rig, &id);

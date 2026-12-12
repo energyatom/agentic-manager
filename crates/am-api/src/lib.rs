@@ -337,6 +337,10 @@ impl std::fmt::Debug for ResolveBody {
 pub struct ConfirmIssuedDto {
     pub request_id: String,
     pub expires_at: String,
+    /// Owner answer Q3 (2026-12-12): how far the raise reaches, to show the
+    /// person before they confirm (a week or month cap: all runs of the seat
+    /// or workflow until the period's last day, named).
+    pub words: String,
 }
 
 /// Story 4.3: the private `confirm.token` frame's data, sent on one

@@ -275,6 +275,56 @@ pub struct BudgetAlert {
     pub created_at: String,
 }
 
+/// Owner answer Q3 on PR 145 (2026-12-12): how far a Raise once of the
+/// breach's cap reaches, in plain words, for every place a person is asked
+/// (the API's confirm step, `agentic gate`). A week or month cap is lifted
+/// for all runs of its seat or workflow (or the whole company) until the
+/// period's last day, named; a run, seat-per-run or step cap for that run
+/// only. A period that cannot be read names no date.
+pub fn raise_once_reach(b: &BudgetBreachRow) -> String {
+    let Some(scope) = CapScope::parse(&b.scope) else {
+        return format!("The breach has the unknown scope `{}`.", b.scope);
+    };
+    let whom = match scope {
+        CapScope::Call => return "A call cap cannot be raised once.".to_string(),
+        CapScope::Run | CapScope::SeatRun | CapScope::Step => {
+            return format!(
+                "Raise once lifts the {} cap for this run only.",
+                scope.words()
+            );
+        }
+        CapScope::SeatWeek | CapScope::SeatMonth => {
+            format!("all runs of the seat `{}`", b.scope_key)
+        }
+        CapScope::WorkflowWeek | CapScope::WorkflowMonth => {
+            format!("all runs of the workflow `{}`", b.scope_key)
+        }
+        CapScope::CompanyWeek => "all runs in the company".to_string(),
+    };
+    let last = match scope {
+        CapScope::SeatMonth | CapScope::WorkflowMonth => {
+            month_span(&b.period).ok().map(|(_, last)| last)
+        }
+        _ => b
+            .period
+            .parse::<jiff::civil::Date>()
+            .ok()
+            .and_then(|start| start.checked_add(jiff::Span::new().days(6)).ok())
+            .map(|d| d.to_string()),
+    };
+    match last {
+        Some(last) => format!(
+            "Raise once lifts the {} cap for {whom} until the end of {last} (company time), not for this run alone.",
+            scope.words()
+        ),
+        None => format!(
+            "Raise once lifts the {} cap for {whom} until its period `{}` ends, not for this run alone.",
+            scope.words(),
+            b.period
+        ),
+    }
+}
+
 /// One `budget_breaches` record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BudgetBreachRow {

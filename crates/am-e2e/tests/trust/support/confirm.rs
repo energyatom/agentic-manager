@@ -19,7 +19,8 @@
 //!       amount, another session, its socket closed) -> 403 `confirm-token-invalid`,
 //!       nothing written, the token consumed; the CLI token -> 403 `ui-class-only`
 //! am_api::ResolveBody { .., raise_to_micro: Option<i64>, confirm_token: Option<String> }
-//! am_api::ConfirmIssuedDto { request_id: String, expires_at: String }        // camelCase
+//! am_api::ConfirmIssuedDto { request_id: String, expires_at: String, words: String } // camelCase
+//!   `words` (owner answer Q3): how far the raise reaches, `am_store::raise_once_reach`
 //! am_api::ConfirmTokenDto { request_id, item_id, token, expires_at: String } // camelCase
 //! the token: 64 lowercase hex characters (secret::random_hex(32)), never in the shared
 //!   event replay (`since=0`), never in the audit log
@@ -46,16 +47,28 @@ pub const CAP: i64 = RI / 2;
 /// A run of `workflow` on the rig's project stopped at its run cap with
 /// one open Budget ask: the run id and the ask.
 pub async fn budget_ask_on(rig: &Rig, workflow: &str) -> (String, InboxItemRow) {
+    budget_ask_with(
+        rig,
+        workflow,
+        WorkflowCaps {
+            per_run: Some(CAP),
+            ..no_workflow_caps()
+        },
+    )
+    .await
+}
+
+/// The same, stopped at whichever of `caps` breaches first (owner answer
+/// Q3: a week cap's ask).
+pub async fn budget_ask_with(
+    rig: &Rig,
+    workflow: &str,
+    caps: WorkflowCaps,
+) -> (String, InboxItemRow) {
     let store = rig.store.as_ref().expect("a project");
     let budgets = Budgets {
         company_week: None,
-        workflows: BTreeMap::from([(
-            workflow.to_string(),
-            WorkflowCaps {
-                per_run: Some(CAP),
-                ..no_workflow_caps()
-            },
-        )]),
+        workflows: BTreeMap::from([(workflow.to_string(), caps)]),
         seats: BTreeMap::new(),
     };
     let mut plan = capped_plan(

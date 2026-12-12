@@ -151,6 +151,7 @@ impl Env {
             CapScope::SeatWeek => ("first".to_string(), "2026-11-23".to_string()),
             CapScope::CompanyWeek => (String::new(), "2026-11-23".to_string()),
             CapScope::Run | CapScope::Step => (run.clone(), run.clone()),
+            CapScope::WorkflowMonth => ("gated".to_string(), "2026-11".to_string()),
             _ => ("gated".to_string(), "2026-11-23".to_string()),
         };
         let item = new_id();
@@ -264,14 +265,32 @@ async fn leave_stopped_is_recorded_from_the_gate() {
 /// cap, `company.yaml` for the company week, no key for a step cap.
 #[tokio::test]
 async fn the_gate_says_where_to_raise_each_scope() {
+    // Owner answer Q3 (2026-12-12): and how far a raise reaches, with the
+    // period's last day (`am_store::raise_once_reach`).
     let cases: [(CapScope, &[&str]); 4] = [
-        (CapScope::Run, &["workflows/gated.yaml", "caps.per_run"]),
+        (
+            CapScope::Run,
+            &["workflows/gated.yaml", "caps.per_run", "this run only"],
+        ),
         (
             CapScope::WorkflowMonth,
-            &["workflows/gated.yaml", "caps.per_month"],
+            &[
+                "workflows/gated.yaml",
+                "caps.per_month",
+                "all runs of the workflow `gated`",
+                "until the end of 2026-11-30",
+            ],
         ),
-        (CapScope::CompanyWeek, &["company.yaml", "budget.per_week"]),
-        (CapScope::Step, &["no config key yet"]),
+        (
+            CapScope::CompanyWeek,
+            &[
+                "company.yaml",
+                "budget.per_week",
+                "all runs in the company",
+                "until the end of 2026-11-29",
+            ],
+        ),
+        (CapScope::Step, &["no config key yet", "this run only"]),
     ];
     for (scope, needles) in cases {
         let env = env();

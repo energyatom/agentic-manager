@@ -219,10 +219,13 @@ pub(crate) async fn pause_schedule(
 
 /// `POST /api/v1/schedules/{id}/resume` (story 4.3; AD-8, AD-15): the
 /// owner resumes one paused schedule (`active`, its next fire from the
-/// server's now); an `active` one is refused. A schedule paused at its
-/// budget is not resumed with the CLI token (nothing written): any program
-/// running as the owner can read that token, and `agentic schedules
-/// resume` checks the terminal and the owner's children first.
+/// server's now); an `active` one is refused. Owner decision on PR 145
+/// (Q5, 2026-12-12): no schedule is resumed with the CLI token, whatever
+/// its state, until story 9.6 (refused in words, nothing written): any
+/// program running as the owner can read that token, and `agentic
+/// schedules resume` checks the terminal and the owner's children first. A
+/// session's resume is unchanged. The refusal comes before any write, so
+/// no check-then-write race remains on this path.
 pub(crate) async fn resume_schedule(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -246,13 +249,12 @@ async fn change_schedule(state: AppState, id: String, resume: Option<bool>) -> R
         };
         let reader = Reader::open(&db)?;
         if let Some(by_token) = resume {
-            if by_token
-                && reader
-                    .trigger(&id)?
-                    .is_some_and(|t| t.state == "paused:budget")
-            {
+            if by_token {
+                if reader.trigger(&id)?.is_none() {
+                    return Err(ScheduleError::NoSchedule(id));
+                }
                 return Err(ScheduleError::Refused(format!(
-                    "the schedule {id} is paused at its budget, and a schedule paused at its budget is not resumed with the CLI token: resume it in the app, or stop `agentic serve` first and run `agentic schedules resume {id}` on a terminal; nothing was written"
+                    "a schedule is not resumed with the CLI token until story 9.6: resume {id} in the app, or stop `agentic serve` first and run `agentic schedules resume {id}` on a terminal; nothing was written"
                 )));
             }
             resume_trigger_with(&reader, &writer, owner, &id, now)?;

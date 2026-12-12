@@ -619,7 +619,9 @@ pub(crate) async fn resolve(
 /// Story 4.3: what a Budget ask's answer comes to, off the async threads.
 enum Answered {
     Done(Box<ResolutionDto>),
-    Issue,
+    /// The raise checked out: issue its confirm token, with these words on
+    /// how far it reaches (owner answer Q3).
+    Issue(String),
     Refused(Refusal),
 }
 
@@ -732,7 +734,16 @@ async fn resolve_budget(
             };
             if !confirmed {
                 return Ok(match reader.check_raise_once(&id, amount) {
-                    Ok(()) => Answered::Issue,
+                    Ok(()) => Answered::Issue(
+                        reader
+                            .budget_breaches(&item.run_id)?
+                            .into_iter()
+                            .find(|b| b.item_id == item.id)
+                            .map(|b| am_store::raise_once_reach(&b))
+                            .ok_or_else(|| {
+                                StoreError::Invalid(format!("Inbox item {id} records no breach"))
+                            })?,
+                    ),
                     Err(StoreError::Invalid(words)) => Answered::Refused(Refusal::Bad(words)),
                     Err(e) => return Err(e),
                 });
@@ -781,7 +792,7 @@ async fn resolve_budget(
     match done {
         Ok(Ok(Answered::Done(resolution))) => redacted::json(StatusCode::OK, &*resolution),
         Ok(Ok(Answered::Refused(refusal))) => refusal.response(),
-        Ok(Ok(Answered::Issue)) => {
+        Ok(Ok(Answered::Issue(words))) => {
             let Some(amount) = amount else {
                 return envelope::internal();
             };
@@ -793,7 +804,10 @@ async fn resolve_budget(
             };
             let now = state.now();
             match state.confirm().issue(&req, now) {
-                Some(issued) => redacted::json(StatusCode::ACCEPTED, &issued),
+                Some(mut issued) => {
+                    issued.words = words;
+                    redacted::json(StatusCode::ACCEPTED, &issued)
+                }
                 None => envelope::websocket_required(),
             }
         }
