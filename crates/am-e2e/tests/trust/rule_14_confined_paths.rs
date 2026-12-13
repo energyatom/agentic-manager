@@ -212,8 +212,10 @@ async fn a_file_with_a_second_hard_link_is_refused() {
     assert!(!marker.exists());
 }
 
-/// The child starts with an empty environment and a fresh, empty working
-/// folder of its own (never the app data dir or a project root, AD-13).
+/// The child starts with an empty environment (but for pdf_oxide's
+/// in-stream FlateDecode limit, set from the expansion cap) and a fresh,
+/// empty working folder of its own (never the app data dir or a project
+/// root, AD-13).
 #[tokio::test]
 async fn the_child_gets_no_environment_and_an_empty_folder() {
     let linked = Linked::new();
@@ -230,6 +232,10 @@ async fn the_child_gets_no_environment_and_an_empty_folder() {
         .extract_file(&linked.root, "a.txt", ExtractKind::Text)
         .await;
     let seen = std::fs::read_to_string(&report).unwrap();
+    assert!(
+        seen.contains("PDF_OXIDE_MAX_DECOMPRESS_MB=64\n"),
+        "the Flate limit is set from the 64 MiB expansion cap: {seen}"
+    );
     for leaked in ["HOME=", "USER=", "CARGO", "TMPDIR=", "NEXTEST"] {
         assert!(!seen.contains(leaked), "{leaked} leaked: {seen}");
     }

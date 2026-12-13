@@ -472,6 +472,12 @@ impl Extractor {
         let mut child = command
             .args(&self.command.args)
             .env_clear()
+            // The one variable the child gets: pdf_oxide's in-stream
+            // FlateDecode limit, from the expansion cap.
+            .env(
+                crate::pdf::FLATE_LIMIT_ENV,
+                crate::pdf::flate_limit_mib(&self.caps).to_string(),
+            )
             .current_dir(cwd.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

@@ -519,3 +519,144 @@ async fn an_answer_with_too_many_strings_is_refused_before_decoding() {
         .unwrap_err();
     assert!(matches!(err, Refusal::ChildFailed { .. }), "{err:?}");
 }
+
+/// Owner, 2026-12-13: the 64 MiB expansion limit must stop PDF
+/// decompression in the stream, without the memory watchdog. Here the
+/// watchdog is only a tripwire at 320 MiB: it must not fire. Measured on
+/// the child (peak footprint, 1 GiB bomb): with the 64 MiB limit, about
+/// 147 MB for a content stream and 214 MB for a Form XObject (the output
+/// buffer grows by doubling and pdf_oxide keeps a copy or two); with
+/// pdf_oxide's own 256 MiB default instead, 549 MB and 818 MB, which trip
+/// it. So a pass means the decoder stopped itself at the cap.
+const TRIPWIRE: u64 = 320 << 20;
+const BOMB: u64 = 1 << 30;
+
+/// One page whose content stream holds `data` under the `/Filter` value
+/// `filter` (a name or an array).
+fn page_with_content(filter: &str, data: &[u8]) -> Vec<u8> {
+    extract::pdf_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>".to_vec(),
+        extract::stream_obj(&format!("/Filter {filter}"), data),
+    ])
+}
+
+/// One page drawing an image XObject whose data is `data` under `filter`.
+fn page_with_image(filter: &str, data: &[u8]) -> Vec<u8> {
+    extract::pdf_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        extract::stream_obj("", b"q 612 0 0 792 0 0 cm /Im Do Q"),
+        extract::stream_obj(
+            &format!(
+                "/Type /XObject /Subtype /Image /Width 256 /Height 256 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter {filter}"
+            ),
+            data,
+        ),
+    ])
+}
+
+/// A page, plus an object stream (listed in the classic xref like any
+/// object) holding `data` under `filter`.
+fn with_object_stream(filter: &str, data: &[u8]) -> Vec<u8> {
+    extract::pdf_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>".to_vec(),
+        extract::stream_obj("", b"BT ET"),
+        extract::stream_obj(
+            &format!("/Type /ObjStm /N 1 /First 4 /Filter {filter}"),
+            data,
+        ),
+    ])
+}
+
+/// Extract `pdf` with the default caps and the tripwire, and check the
+/// bomb was stopped in the stream: refused or empty, never the tripwire.
+async fn assert_capped_in_stream(case: &str, pdf: Vec<u8>) {
+    let linked = Linked::new();
+    linked.write("bomb.pdf", &pdf);
+    let ex = extractor(ExtractCaps {
+        max_child_memory: TRIPWIRE,
+        ..caps()
+    });
+    assert_eq!(ex.caps().max_expanded_bytes, 64 << 20, "the default cap");
+    let started = Instant::now();
+    let got = ex
+        .extract_file(&linked.root, "bomb.pdf", ExtractKind::PdfText)
+        .await;
+    match &got {
+        Err(Refusal::MemoryLimit { .. }) => {
+            panic!("{case}: decompression was not stopped in the stream (the tripwire fired)")
+        }
+        Err(Refusal::TimedOut { .. }) => panic!("{case}: decompression ran to the time limit"),
+        Err(Refusal::ChildFailed { reason }) => panic!("{case}: the child failed: {reason}"),
+        Ok(Extraction::Text(part)) => match part.content() {
+            UntrustedContent::Text(t) => assert!(t.len() < 1 << 20, "{case}: {} bytes", t.len()),
+            other => panic!("{case}: {other:?}"),
+        },
+        _ => {}
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{case}: {:?}",
+        started.elapsed()
+    );
+    still_up(&ex, &linked).await;
+}
+
+#[tokio::test]
+async fn a_flate_bomb_is_stopped_in_the_stream_in_every_place_text_extraction_decodes() {
+    let bomb = extract::zlib_bomb(BOMB);
+    let twice = extract::zlib_stored(&bomb);
+    for (case, pdf) in [
+        ("content stream", page_with_content("/FlateDecode", &bomb)),
+        (
+            "chained filters, the bomb second",
+            page_with_content("[/FlateDecode /FlateDecode]", &twice),
+        ),
+        (
+            "Form XObject",
+            extract::pdf_form_filtered("/FlateDecode", &bomb),
+        ),
+        (
+            "xref stream, decoded at open",
+            extract::pdf_xref_stream("/FlateDecode", &bomb),
+        ),
+        ("object stream", with_object_stream("/FlateDecode", &bomb)),
+        ("image XObject", page_with_image("/FlateDecode", &bomb)),
+    ] {
+        assert_capped_in_stream(case, pdf).await;
+    }
+}
+
+// DR-345, must-close before v0.1 (owner, 2026-12-13): pdf_oxide 0.3.78 has no
+// output limit for these filters (its LZWDecode, RunLengthDecode and
+// BrotliDecode read to the end), and no way to pass one. Until they are
+// capped in the stream, only the memory watchdog stops them, which is soft
+// on macOS. Each test here fails today; remove its `ignore` when fixed.
+
+#[tokio::test]
+#[ignore = "DR-345, must-close before v0.1: pdf_oxide 0.3.78's LZWDecode has no in-stream limit"]
+async fn an_lzw_bomb_is_stopped_in_the_stream() {
+    let pdf = extract::pdf_filtered("LZWDecode", &extract::lzw_bomb(400_000));
+    assert_capped_in_stream("LZW content stream", pdf).await;
+}
+
+#[tokio::test]
+#[ignore = "DR-345, must-close before v0.1: pdf_oxide 0.3.78's RunLengthDecode has no in-stream limit"]
+async fn a_runlength_bomb_is_stopped_in_the_stream() {
+    // 2 bytes in, 128 out: 8 MiB in, 512 MiB out.
+    let pdf = extract::pdf_filtered("RunLengthDecode", &extract::runlength_bomb(4 << 20));
+    assert_capped_in_stream("RunLength content stream", pdf).await;
+}
+
+#[tokio::test]
+#[ignore = "DR-345, must-close before v0.1: a Flate stage feeding LZWDecode is capped, the LZW stage is not"]
+async fn a_flate_then_lzw_chain_is_stopped_in_the_stream() {
+    let inner = extract::zlib_stored(&extract::lzw_bomb(400_000));
+    let pdf = page_with_content("[/FlateDecode /LZWDecode]", &inner);
+    assert_capped_in_stream("Flate then LZW", pdf).await;
+}

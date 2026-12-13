@@ -358,3 +358,175 @@ pub fn lzw_bomb(repeats: usize) -> Vec<u8> {
     }
     bits.out
 }
+
+/// Bits packed least-significant first, as deflate writes them.
+struct DeflateBits {
+    out: Vec<u8>,
+    acc: u64,
+    n: u32,
+}
+
+impl DeflateBits {
+    fn new() -> DeflateBits {
+        DeflateBits {
+            out: Vec::new(),
+            acc: 0,
+            n: 0,
+        }
+    }
+    /// A raw field: `value`'s low `width` bits, least significant first.
+    fn raw(&mut self, value: u32, width: u32) {
+        self.acc |= u64::from(value) << self.n;
+        self.n += width;
+        while self.n >= 8 {
+            self.out.push(self.acc as u8);
+            self.acc >>= 8;
+            self.n -= 8;
+        }
+    }
+    /// A Huffman code: most significant bit first.
+    fn code(&mut self, code: u32, width: u32) {
+        let reversed = code.reverse_bits() >> (32 - width);
+        self.raw(reversed, width);
+    }
+    fn finish(mut self) -> Vec<u8> {
+        if self.n > 0 {
+            self.out.push(self.acc as u8);
+        }
+        self.out
+    }
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+/// A zlib stream (fixed-Huffman deflate) that expands to at least `bytes`
+/// zero bytes: one literal, then length-258 matches at distance 1, about
+/// 13 bits per 258 bytes out.
+pub fn zlib_bomb(bytes: u64) -> Vec<u8> {
+    let matches = bytes.div_ceil(258);
+    let mut bits = DeflateBits::new();
+    bits.raw(1, 1); // final block
+    bits.raw(1, 2); // fixed Huffman
+    bits.code(0x30, 8); // literal 0
+    for _ in 0..matches {
+        bits.code(0xC5, 8); // length code 285: 258 bytes
+        bits.code(0, 5); // distance code 0: distance 1
+    }
+    bits.code(0, 7); // end of block
+    let total = 1 + 258 * matches;
+    let a = 1u32; // the sum of zero bytes, plus one
+    let b = (total % 65521) as u32;
+    let mut out = vec![0x78, 0x01];
+    out.extend_from_slice(&bits.finish());
+    out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    out
+}
+
+/// `data` as a zlib stream of stored (uncompressed) deflate blocks.
+pub fn zlib_stored(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    let chunks: Vec<&[u8]> = data.chunks(65_535).collect();
+    for (i, chunk) in chunks.iter().enumerate() {
+        out.push(u8::from(i + 1 == chunks.len()));
+        let len = chunk.len() as u16;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(chunk);
+    }
+    if chunks.is_empty() {
+        out.extend_from_slice(&[1, 0, 0, 0xFF, 0xFF]);
+    }
+    out.extend_from_slice(&adler32(data).to_be_bytes());
+    out
+}
+
+/// RunLength data that expands to 128 bytes for every 2 bytes in.
+pub fn runlength_bomb(pairs: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pairs * 2 + 1);
+    for _ in 0..pairs {
+        out.extend_from_slice(&[129, 0]);
+    }
+    out.push(128);
+    out
+}
+
+/// A PDF of numbered objects (each a body without `obj`/`endobj`), with a
+/// classic xref table and trailer naming object 1 as the catalog.
+pub fn pdf_of(objs: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = b"%PDF-1.5\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for off in offsets {
+        out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objs.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+/// A stream object body: `dict` entries, then `data`.
+pub fn stream_obj(dict: &str, data: &[u8]) -> Vec<u8> {
+    let mut body = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+    body.extend_from_slice(data);
+    body.extend_from_slice(b"\nendstream");
+    body
+}
+
+/// A one-page PDF whose page draws a Form XObject whose content stream is
+/// `data` under `filter`.
+pub fn pdf_form_filtered(filter: &str, data: &[u8]) -> Vec<u8> {
+    let page_content = b"q /Fx Do Q";
+    pdf_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Fx 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj("", page_content),
+        stream_obj(
+            &format!("/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Filter {filter}"),
+            data,
+        ),
+    ])
+}
+
+/// A one-page PDF whose only cross-reference section is an xref stream
+/// under `filter` holding `data` (decoded when the file is opened).
+pub fn pdf_xref_stream(filter: &str, data: &[u8]) -> Vec<u8> {
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_vec(),
+    ];
+    let mut out = b"%PDF-1.5\n".to_vec();
+    for (i, body) in objs.iter().enumerate() {
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(b"4 0 obj\n");
+    out.extend_from_slice(&stream_obj(
+        &format!("/Type /XRef /Size 5 /Root 1 0 R /W [1 4 2] /Filter {filter}"),
+        data,
+    ));
+    out.extend_from_slice(format!("\nendobj\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+    out
+}

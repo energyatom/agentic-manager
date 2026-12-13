@@ -47,3 +47,20 @@ pub(crate) fn text_layer(
         encoding: "pdf-text-layer".into(),
     })
 }
+
+/// The environment variable pdf_oxide 0.3.78 reads (in
+/// `FlateDecoder::default`, which every FlateDecode it runs goes through:
+/// content, Form XObject, font, object and xref streams, each stage of a
+/// filter chain) for the most bytes one FlateDecode may produce. Its
+/// decoder reads through `take(limit)`, so the limit stops decompression in
+/// the stream; a stream that reaches it is an error. The parent sets it on
+/// the child (whose environment is otherwise empty) from the expansion cap.
+/// It is per stream, not a total, and LZW, RunLength, Brotli and the image
+/// filters have no such limit in pdf_oxide 0.3.78 (docs/crate-notes).
+pub const FLATE_LIMIT_ENV: &str = "PDF_OXIDE_MAX_DECOMPRESS_MB";
+
+/// The value for [`FLATE_LIMIT_ENV`]: the expansion cap in whole MiB,
+/// rounded down, and at least 1.
+pub fn flate_limit_mib(caps: &ExtractCaps) -> u64 {
+    (caps.max_expanded_bytes / (1024 * 1024)).max(1)
+}

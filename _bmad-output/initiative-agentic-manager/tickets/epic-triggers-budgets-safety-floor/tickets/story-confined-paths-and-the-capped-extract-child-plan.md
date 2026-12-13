@@ -199,3 +199,36 @@ context:
   (`[dependencies.office_oxide]`, not optional); none of its 27 features
   removes it. Licence MIT OR Apache-2.0; cargo audit passes.
 - DR-057 left in the register as it is.
+
+### Owner answers 2 to 4 (2026-12-13, after the PR opened)
+
+- (2) Limits kept as they are. (3) No nix `fs` feature for v0.1; the
+  non-blocking open is a follow-up (owner registers it).
+- (4) The 64 MiB expansion cap must stop PDF decompression in the stream.
+  pdf_oxide 0.3.78 has one in-stream limit, FlateDecode's
+  `PDF_OXIDE_MAX_DECOMPRESS_MB`; the parent now sets it on the child from
+  the cap (the child's one environment variable), and the nightly fuzz job
+  sets the same value. Flate is then capped in the stream for every path
+  (content, chained, Form XObject, image, object and xref streams), per
+  stream. LZW, RunLength and Brotli have no limit and no way to pass one;
+  a pre-pass of our own that decodes every stream first is not sound
+  without a PDF object parser matching pdf_oxide's lenient recovery,
+  decryption (new direct crates) and a Brotli decoder (a new direct
+  crate), so it was not built. Those paths stay behind the soft watchdog:
+  must-close before v0.1, DR-345 (owner registers it; the three ignored
+  tests name it). Tests: a 1 GiB Flate bomb
+  in each of the six places, with the watchdog as a tripwire at 320 MiB
+  that must not fire; ignored tests for LZW, RunLength and Flate-then-LZW
+  that fail today.
+
+#### Red run and measurements for answer 4 (2026-12-13 20:42 IST)
+
+- Red: with the `.env(...)` line removed, the six-place Flate test fails
+  ("content stream: decompression was not stopped in the stream (the
+  tripwire fired)"; at 320 MiB the second run failed on the chained case).
+  Restored: 44 passed, 3 skipped (the DR-345 tests).
+- Peak footprint of the child on a 1 GiB Flate bomb (`/usr/bin/time -l`),
+  by limit in MiB, content stream / Form XObject: 1: 11 / 11 MB;
+  16: 46 / 63 MB; 64: 147 / 214 MB; 256 (pdf_oxide's default): 549 / 818
+  MB. Decompression stops at the limit; the process holds about 2.3 to
+  3.3 times it (buffer growth and copies), so the tripwire is 320 MiB.

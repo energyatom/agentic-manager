@@ -33,3 +33,24 @@ only).
 - Do not turn on `rendering`, `ocr`, `ml`, `tsa-client`, `signatures` or
   any feature that adds network (`ureq`) or OCR.
 - Do not call its office converters (`from_docx`, `from_pptx`, ...).
+
+## Decompression limits in 0.3.78 (checked 2026-12-13, story 4.6)
+
+- `create_decoder` maps each filter name to a decoder; every stream
+  pdf_oxide decodes (content, Form XObject, image, font, object and xref
+  streams, each stage of a filter chain) goes through it.
+- `FlateDecoder::default()` reads `PDF_OXIDE_MAX_DECOMPRESS_MB` (MiB) and
+  decodes through `take(limit)`: the limit stops decompression in the
+  stream, and reaching it is an error. The parent sets it on the extract
+  child from the expansion cap (`am_extract::flate_limit_mib`: 64 at the
+  default cap). The limit is per stream and per chain stage, not a total
+  for the document.
+- `LZWDecode` (weezl, then its own decoder), `RunLengthDecode` and
+  `BrotliDecode` read to the end with no limit, and nothing lets a caller
+  pass one (`ParserOptions` limits apply only to `decode_stream_with_options`,
+  which the document's own paths do not call). `ASCIIHexDecode` and
+  `ASCII85Decode` expand at most 4 times their input. The image filters
+  (`DCTDecode`, `JPXDecode`, `JBIG2Decode`, `CCITTFaxDecode`) were not
+  checked for a limit.
+- Those paths are stopped only by the parent's memory watchdog, which is
+  soft on macOS: owner must-close before v0.1.

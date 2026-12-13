@@ -94,3 +94,32 @@ fn fuzz_stays_outside_the_workspace_and_off_libfuzzer() {
         assert!(!lock.contains(&format!("name = \"{banned}\"")), "{banned}");
     }
 }
+
+/// The fuzz targets run with the extract child's limits: the default caps
+/// (no target narrows or widens one but the time limit) and the same
+/// in-stream FlateDecode limit the parent sets on the child.
+#[test]
+fn the_fuzz_job_uses_the_childs_limits() {
+    let job = read(".github/workflows/fuzz-nightly.yml");
+    let mib = am_extract::flate_limit_mib(&am_extract::ExtractCaps::default());
+    assert!(
+        job.contains(&format!("{}: \"{mib}\"", am_extract::FLATE_LIMIT_ENV)),
+        "the nightly job sets {}={mib}",
+        am_extract::FLATE_LIMIT_ENV
+    );
+    for name in targets() {
+        let src = read(&format!("fuzz/fuzz_targets/{name}.rs"));
+        assert!(
+            src.contains("..am_extract::ExtractCaps::default()"),
+            "{name}"
+        );
+        let set: Vec<&str> = src
+            .lines()
+            .filter(|l| l.trim_start().starts_with("max_") || l.contains("time_limit:"))
+            .collect();
+        assert!(
+            set.iter().all(|l| l.contains("time_limit:")),
+            "{name} changes only the time limit: {set:?}"
+        );
+    }
+}
