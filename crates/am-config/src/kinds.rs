@@ -178,6 +178,26 @@ pub(crate) const SOURCE_KEYS: &[&str] = &[
     "terms_checked",
 ];
 
+/// Story 4.31 (DR-324): a run count cap under a workflow's `caps:`, in
+/// `range`; absent, `default`. An empty value is refused (it never
+/// switches the cap off); a refused value leaves the default, and the
+/// finding stops the load.
+fn run_count(rep: &mut Report, c: &Fields, name: &str, (lo, hi): (u32, u32), default: u32) -> u32 {
+    if let Some(node) = c.get(name)
+        && matches!(node.kind, Kind::Null)
+    {
+        rep.error(
+            node.line,
+            format!("'{name}' is empty; it must be a whole number from {lo} to {hi} (this cap is always on)"),
+            format!("set `{name}:` to a whole number from {lo} to {hi}, or remove the line for the default of {default}"),
+        );
+        return default;
+    }
+    c.int(rep, name, i64::from(lo), i64::from(hi))
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(default)
+}
+
 fn value(t: Option<Text>) -> Option<String> {
     t.map(|t| t.value)
 }
@@ -3267,13 +3287,34 @@ pub(crate) fn workflow(
         let c = fields(rep, n, "caps")?;
         c.allow(
             rep,
-            &["per_run", "scheduled_per_run", "per_week", "per_month"],
+            &[
+                "per_run",
+                "scheduled_per_run",
+                "per_week",
+                "per_month",
+                "max_calls_per_run",
+                "max_steps_per_run",
+            ],
         );
         Some(Caps {
             per_run: c.micros(rep, "per_run"),
             scheduled_per_run: c.micros(rep, "scheduled_per_run"),
             per_week: c.micros(rep, "per_week"),
             per_month: c.micros(rep, "per_month"),
+            max_calls_per_run: run_count(
+                rep,
+                &c,
+                "max_calls_per_run",
+                am_domain::run_caps::MAX_CALLS_PER_RUN_RANGE,
+                am_domain::run_caps::DEFAULT_MAX_CALLS_PER_RUN,
+            ),
+            max_steps_per_run: run_count(
+                rep,
+                &c,
+                "max_steps_per_run",
+                am_domain::run_caps::MAX_STEPS_PER_RUN_RANGE,
+                am_domain::run_caps::DEFAULT_MAX_STEPS_PER_RUN,
+            ),
         })
     });
     let items = f.list(rep, "steps");

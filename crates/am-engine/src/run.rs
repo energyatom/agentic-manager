@@ -5119,7 +5119,31 @@ impl Run<'_> {
         }
         let cur = &breach.currency;
         let units = am_domain::money::units;
+        let count = breach.unit == am_store::CapUnit::Count;
         let mut body = match &breach.kind {
+            // Story 4.31 (DR-324): a run's call or step cap is a count.
+            _ if count => {
+                let (cap, done, key) = if breach.scope == am_store::CapScope::Step {
+                    (
+                        "step attempts per run",
+                        "step attempts started before this one",
+                        "max_steps_per_run",
+                    )
+                } else {
+                    (
+                        "model calls per run",
+                        "model calls made",
+                        "max_calls_per_run",
+                    )
+                };
+                format!(
+                    "Step `{}` stopped before its next model call: the {} is {} {cap}, and this run has {} {done}. A count cap cannot be raised once: raise `caps.{key}` in the workflow's file (it applies to runs started after the change), or leave this run stopped.",
+                    step.key,
+                    breach.cap_words(),
+                    breach.cap_micro,
+                    breach.spend_micro
+                )
+            }
             am_store::BreachKind::Over => format!(
                 "Step `{}` stopped before its next model call: the {} is {cur} {}, {cur} {} is already settled or reserved there, and this call would reserve {cur} {} more.",
                 step.key,
@@ -5138,15 +5162,20 @@ impl Run<'_> {
         };
         // Owner answer (3), 2026-12-12: usage above a reservation settles as
         // reported, so spend may already be past the cap; say by how much.
-        if breach.kind == am_store::BreachKind::Over && breach.spend_micro > breach.cap_micro {
+        if !count
+            && breach.kind == am_store::BreachKind::Over
+            && breach.spend_micro > breach.cap_micro
+        {
             body.push_str(&format!(
                 " Spend is already {cur} {} over the cap.",
                 units(breach.spend_micro.saturating_sub(breach.cap_micro))
             ));
         }
         body.push_str(" Nothing was called.");
-        // Owner answer (8), 2026-12-12.
-        body.push_str(" A cap of 0 refuses paid calls and allows free ones.");
+        // Owner answer (8), 2026-12-12 (a money cap only).
+        if !count {
+            body.push_str(" A cap of 0 refuses paid calls and allows free ones.");
+        }
         body.push_str(if breach.scope == am_store::CapScope::CompanyWeek {
             " Every active schedule is paused (budget) until you decide."
         } else {
@@ -5176,6 +5205,9 @@ impl Run<'_> {
                 1,
             );
             let again = again.replace(" until you decide.", "; resume them when you are ready.");
+            // Review (4.31): the attempt failed, so there is no run left
+            // stopped to leave.
+            let again = again.replace(", or leave this run stopped.", ".");
             let item = NewInboxItem {
                 id: new_id(),
                 kind: InboxKind::Failure,

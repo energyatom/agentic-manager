@@ -547,6 +547,20 @@ fn raise_words(reader: &Reader, item: &InboxItemRow, run: &RunRow) -> Result<Str
     };
     // Owner answer Q3 (2026-12-12): how far a raise reaches, with the
     // period's last day.
+    // Story 4.31 (owner question): a run's call or step count cap is never
+    // raised once; only in the workflow's file, for later runs.
+    if b.unit == am_store::CapUnit::Count {
+        let key = if CapScope::parse(&b.scope) == Some(CapScope::Step) {
+            "max_steps_per_run"
+        } else {
+            "max_calls_per_run"
+        };
+        let reach = one_line(&am_store::raise_once_reach(&b));
+        return Ok(format!(
+            "  Raise the cap in {}, or leave the run stopped.\n  {reach}\n",
+            workflow(key)
+        ));
+    }
     let reach = one_line(&am_store::raise_once_reach(&b));
     Ok(match cap {
         Some(place) => {

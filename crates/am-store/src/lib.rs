@@ -135,7 +135,7 @@ pub mod user;
 pub use audit::{ChainBreak, ChainOk, ConfigNote, verify_jsonl};
 pub use budget::{
     BreachKind, BudgetAlert, BudgetBreachRow, BudgetLine, BudgetRaiseRow, Budgets, CallCaps,
-    CapBreach, CapScope, PAUSED_BUDGET, SeatCaps, WorkflowCaps, raise_once_reach,
+    CapBreach, CapScope, CapUnit, PAUSED_BUDGET, SeatCaps, WorkflowCaps, raise_once_reach,
 };
 pub use chains::{ChainRow, EventTriggerRow, ORIGIN_TRIGGERED};
 pub use config_history::StoreConfigHistory;
@@ -1953,12 +1953,15 @@ impl Writer {
     /// nothing written: an amount at or under the cap or under what the
     /// stopped call needs (spend plus its reservation), the call scope, a
     /// cap that could not be checked, a second raise of the item, an item
-    /// that is not an open Budget ask.
+    /// that is not an open Budget ask. Story 4.31: a count cap (a run's
+    /// call or step cap) is not raised once, and (DR-327) `retyped`, the
+    /// amount typed a second time, must be given and equal
+    /// `raise_to_micro`.
     /// Its actor is a person by type:
     ///
     /// ```compile_fail
     /// # fn f(w: am_store::Writer) -> Result<(), am_store::StoreError> {
-    /// w.raise_once(am_domain::Actor::System { component: "engine".into() }, "i", 1)
+    /// w.raise_once(am_domain::Actor::System { component: "engine".into() }, "i", 1, Some(1))
     /// # }
     /// ```
     pub fn raise_once(
@@ -1966,12 +1969,14 @@ impl Writer {
         by: HumanActor,
         item_id: &str,
         raise_to_micro: i64,
+        retyped: Option<i64>,
     ) -> Result<(), StoreError> {
         self.send(
             Actor::from(by),
             Command::Budget(budget::BudgetAnswer::Raise {
                 item_id: item_id.to_string(),
                 raise_to_micro,
+                retyped,
             }),
         )
     }
@@ -2455,6 +2460,9 @@ pub(crate) fn execute(
         } => {
             let step = step_of(tx, step_run_id)?;
             require(&step, &[StepStatus::Running], "reserves a model call")?;
+            // Story 4.31 (DR-324): the run's call and step counts, whatever
+            // the call costs, before the money scopes and any row.
+            budget::check_counts(tx, step_run_id, caps, &rate.currency)?;
             // Story 4.2 (AD-9, RULE-11): every capped scope, before any
             // row. A cost the money function refuses is refused below, in
             // `ledger::reserve`'s words.

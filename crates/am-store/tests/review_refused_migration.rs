@@ -62,7 +62,7 @@ fn items(path: &Path, columns: &str) -> Vec<Vec<Value>> {
 
 #[test]
 fn migration_0037_is_additive_and_keeps_every_row() {
-    assert_eq!(SCHEMA_VERSION, 39);
+    assert_eq!(SCHEMA_VERSION, 40);
     let dir = tempfile::tempdir().unwrap();
     let path = database_at_36(dir.path());
     let before = items(&path, OLD_COLUMNS);

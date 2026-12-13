@@ -391,13 +391,40 @@ pub enum Trigger {
     },
 }
 
-/// A workflow's caps, in company-currency micro-units (AD-9).
-#[derive(Debug, Clone, PartialEq, Default)]
+/// A workflow's caps (AD-9): money in company-currency micro-units, and
+/// story 4.31's two counts per run. A workflow with no `caps:` has
+/// [`Caps::default`]: no money cap, the count defaults.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Caps {
     pub per_run: Option<i64>,
     pub scheduled_per_run: Option<i64>,
     pub per_week: Option<i64>,
     pub per_month: Option<i64>,
+    /// Story 4.31 (DR-324): model calls one run may make, 1 to 10,000;
+    /// default [`am_domain::run_caps::DEFAULT_MAX_CALLS_PER_RUN`] (on when
+    /// the key is absent; nothing switches it off). For story 4.17's
+    /// exhaustive classifier (AD-15): raising it above its current value
+    /// (the default when absent) is privilege-widening; lowering it, or
+    /// leaving it at its value, is not.
+    pub max_calls_per_run: u32,
+    /// Story 4.31 (DR-324): step attempts one run may start, 1 to 1,000;
+    /// default [`am_domain::run_caps::DEFAULT_MAX_STEPS_PER_RUN`]. Widening
+    /// as for `max_calls_per_run`: raising it is, lowering or leaving it is
+    /// not.
+    pub max_steps_per_run: u32,
+}
+
+impl Default for Caps {
+    fn default() -> Self {
+        Caps {
+            per_run: None,
+            scheduled_per_run: None,
+            per_week: None,
+            per_month: None,
+            max_calls_per_run: am_domain::run_caps::DEFAULT_MAX_CALLS_PER_RUN,
+            max_steps_per_run: am_domain::run_caps::DEFAULT_MAX_STEPS_PER_RUN,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

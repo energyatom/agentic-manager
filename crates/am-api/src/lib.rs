@@ -329,6 +329,10 @@ pub struct ResolveBody {
     /// period only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raise_to_micro: Option<i64>,
+    /// Story 4.31 (DR-327): Raise once's amount typed a second time, on
+    /// both calls; it must equal `raiseToMicro`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retyped_raise_to_micro: Option<i64>,
     /// Story 4.3: Raise once's confirmation, on its second call only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm_token: Option<String>,
@@ -342,6 +346,7 @@ impl std::fmt::Debug for ResolveBody {
             .field("confirm_item_id", &self.confirm_item_id)
             .field("choice", &self.choice)
             .field("raise_to_micro", &self.raise_to_micro)
+            .field("retyped_raise_to_micro", &self.retyped_raise_to_micro)
             .field(
                 "confirm_token",
                 &self.confirm_token.as_ref().map(|_| "<redacted>"),

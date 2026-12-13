@@ -42,6 +42,9 @@
 //! written; no live socket: 409 `websocket-required`); with it, the token
 //! is taken (403 `confirm-token-invalid` when it does not confirm exactly
 //! this request) and the raise recorded (200). See [`crate::confirm`].
+//! Story 4.31 (DR-327): both calls carry the amount typed a second time
+//! (`retypedRaiseToMicro`); without it, or with another amount, the first
+//! call issues no token and the writer refuses the second.
 
 use am_api::{InboxItemDetailDto, InboxItemDto, ResolutionDto, ResolveBody, ReviewNoteDto};
 use am_domain::{Decision, HumanActor, InboxKind, QuestionChoice, REVIEWER_HAT, StepStatus};
@@ -495,6 +498,7 @@ pub(crate) async fn resolve(
     // fields take their own path.
     let budget = matches!(body.decision.as_str(), "leave_stopped" | "raise_once")
         || body.raise_to_micro.is_some()
+        || body.retyped_raise_to_micro.is_some()
         || body.confirm_token.is_some();
     if budget {
         let sid = match authed.as_deref() {
@@ -692,10 +696,11 @@ async fn resolve_budget(
         }
         if body.decision != "leave_stopped"
             || body.raise_to_micro.is_some()
+            || body.retyped_raise_to_micro.is_some()
             || body.confirm_token.is_some()
         {
             return envelope::bad_request(
-                "`raiseToMicro` and `confirmToken` go only with the decision `raise_once`. Nothing was written.",
+                "`raiseToMicro`, `retypedRaiseToMicro` and `confirmToken` go only with the decision `raise_once`. Nothing was written.",
             );
         }
     }
@@ -714,6 +719,9 @@ async fn resolve_budget(
         return envelope::session_required();
     };
     let amount = body.raise_to_micro;
+    // Story 4.31 (DR-327): the amount typed a second time; the writer
+    // refuses a raise without it or with another amount.
+    let retyped = body.retyped_raise_to_micro;
     if raise && let Some(token) = &body.confirm_token {
         let Some(amount) = amount else {
             state.confirm().burn(token);
@@ -773,7 +781,7 @@ async fn resolve_budget(
                 )));
             };
             if !confirmed {
-                return Ok(match reader.check_raise_once(&id, amount) {
+                return Ok(match reader.check_raise_once(&id, amount, retyped) {
                     Ok(()) => Answered::Issue(
                         reader
                             .budget_breaches(&item.run_id)?
@@ -788,7 +796,7 @@ async fn resolve_budget(
                     Err(e) => return Err(e),
                 });
             }
-            writer.raise_once(owner(), &id, amount)
+            writer.raise_once(owner(), &id, amount, retyped)
         };
         if let Err(e) = recorded {
             let now = reader.inbox_item(&id)?;

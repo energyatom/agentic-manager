@@ -81,6 +81,7 @@ fn random_budgets(rng: &mut Rng) -> Budgets {
                 scheduled_per_run: None,
                 per_week: rng.cap(),
                 per_month: rng.cap(),
+                ..Default::default()
             },
         )]),
         seats,

@@ -77,12 +77,14 @@ pub fn workflow_caps(caps: WorkflowCaps) -> Budgets {
     }
 }
 
+/// No money cap; story 4.31's count caps at their defaults.
 pub fn no_workflow_caps() -> WorkflowCaps {
     WorkflowCaps {
         per_run: None,
         scheduled_per_run: None,
         per_week: None,
         per_month: None,
+        ..WorkflowCaps::default()
     }
 }
 

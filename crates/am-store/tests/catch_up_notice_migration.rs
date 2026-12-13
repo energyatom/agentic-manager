@@ -74,7 +74,7 @@ fn the_rebuild_keeps_every_notice_and_accepts_the_new_kind() {
 
     drop(Store::open(&path).expect("migrates"));
 
-    assert_eq!(SCHEMA_VERSION, 39);
+    assert_eq!(SCHEMA_VERSION, 40);
     assert_eq!(notices(&path), before, "every row identical");
     let c = Connection::open(&path).unwrap();
     assert!(insert(&c, "fire_skipped").is_ok());
