@@ -164,6 +164,7 @@ const KNOWN: &[&str] = &[
     // Story 4.5: System records a catch-up; it resumes no schedule, raises
     // no cap, and queues nothing for a paused schedule.
     "RecordCatchUp",
+    "SkipCatchUp",
 ];
 
 /// A new writer command fails here until it is classified (does it resume

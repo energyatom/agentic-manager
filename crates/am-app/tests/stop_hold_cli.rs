@@ -369,6 +369,12 @@ async fn stop_with_no_server_names_the_queued_catch_up_run_it_cancels() {
                 first: fire(am_store::new_id(), "2026-12-15T08:00:00Z"),
                 queued: vec![fire(queued.clone(), "2026-12-22T08:00:00Z")],
                 dropped: None,
+                missed: am_store::MissedFires {
+                    count: 2,
+                    at_least: false,
+                    first: "2026-12-15T08:00:00Z".into(),
+                    last: "2026-12-22T08:00:00Z".into(),
+                },
                 next_fire: "2026-12-29T08:00:00Z".into(),
             },
         )

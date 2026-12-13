@@ -11,7 +11,8 @@ use am_domain::{Actor, InboxKind};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::json;
 
-use crate::{Entry, NewInboxItem, Reader, StoreError, audit, create_item, step_of};
+use crate::notice::{catch_up_skipped, fire_skipped};
+use crate::{Entry, MissedFires, NewInboxItem, Reader, StoreError, audit, create_item, step_of};
 
 /// A new trigger's state (owner answer 1, 2026-12-12).
 pub const PAUSED_OWNER: &str = "paused:owner";
@@ -260,6 +261,7 @@ pub(crate) fn record_catch_up(
     first: &CatchUpRun,
     queued: &[CatchUpRun],
     dropped: &Option<DroppedFires>,
+    missed: &MissedFires,
     next_fire: &str,
     now: &str,
 ) -> Result<Vec<Entry>, StoreError> {
@@ -269,16 +271,7 @@ pub(crate) fn record_catch_up(
             actor.describe()
         )));
     }
-    let row: Option<(Option<String>, String)> = tx
-        .query_row(
-            "SELECT workflow, state FROM triggers WHERE id = ?1",
-            params![trigger_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let Some((Some(workflow), state)) = row else {
-        return Err(refused(format!("there is no trigger {trigger_id}")));
-    };
+    let (workflow, state) = workflow_of(tx, trigger_id)?;
     let goes_on = state == ACTIVE && !crate::stop_flag::holds(tx)?;
     let mut entries = Vec::new();
     if let Some(d) = dropped {
@@ -328,6 +321,122 @@ pub(crate) fn record_catch_up(
         "UPDATE triggers SET last_fired = ?2, next_fire = ?3 WHERE id = ?1",
         params![trigger_id, last, next_fire],
     )?;
+    let ran = if goes_on { 1 + queued.len() } else { 1 };
+    let (newest, why) = if !goes_on && !queued.is_empty() {
+        (
+            false,
+            "The schedule was paused after its first catch-up run started, so the others were not queued.".to_string(),
+        )
+    } else if dropped.is_some() {
+        (
+            true,
+            format!(
+                "Catch-up `all` runs at most the newest {ran} missed fires: the first started and the others are queued behind it."
+            ),
+        )
+    } else {
+        (
+            true,
+            "Catch-up `once` runs only the latest missed fire.".to_string(),
+        )
+    };
+    entries.extend(catch_up_skipped(
+        tx,
+        &workflow,
+        missed,
+        u32::try_from(ran).unwrap_or(u32::MAX),
+        newest,
+        &why,
+        None,
+        now,
+    )?);
+    Ok(entries)
+}
+
+/// The workflow and state of the schedule `trigger_id`.
+fn workflow_of(tx: &Transaction, trigger_id: &str) -> Result<(String, String), StoreError> {
+    let row: Option<(Option<String>, String)> = tx
+        .query_row(
+            "SELECT workflow, state FROM triggers WHERE id = ?1",
+            params![trigger_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match row {
+        Some((Some(workflow), state)) => Ok((workflow, state)),
+        _ => Err(refused(format!("there is no trigger {trigger_id}"))),
+    }
+}
+
+/// [`crate::WriteCommand::SkipCatchUp`] (story 4.5; owner, 2026-12-13): no
+/// missed fire runs. Each of `fires` is skipped with `reason` (and, over
+/// the limit, `dropped` once), the next fire moves on and a notice says
+/// so, in one transaction. Only the app.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn skip_catch_up(
+    tx: &Transaction,
+    actor: &Actor,
+    trigger_id: &str,
+    fires: &[String],
+    dropped: &Option<DroppedFires>,
+    missed: &MissedFires,
+    reason: &str,
+    blocking_run: &Option<String>,
+    error: &Option<String>,
+    next_fire: &str,
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
+    if !matches!(actor, Actor::System { .. }) {
+        return Err(refused(format!(
+            "only the app skips a catch-up; {} cannot",
+            actor.describe()
+        )));
+    }
+    let why = match (reason, blocking_run) {
+        ("catch_up_skip", _) => "The schedule's catch-up is `skip`.".to_string(),
+        ("unfinished_run", Some(run)) => {
+            format!("The workflow still had the unfinished run {run}, so nothing was started.")
+        }
+        ("stopped", _) => "Stop everything holds.".to_string(),
+        ("not_started", _) => "The run could not be started; the detail says why.".to_string(),
+        ("not_active", _) => "The schedule was paused.".to_string(),
+        _ => {
+            return Err(refused(format!(
+                "`{reason}` is not why a catch-up is skipped"
+            )));
+        }
+    };
+    let (workflow, _) = workflow_of(tx, trigger_id)?;
+    let mut entries = Vec::new();
+    if let Some(d) = dropped {
+        entries.push(skipped_older(trigger_id, d, next_fire));
+    }
+    for at in fires {
+        entries.push((
+            "trigger.skipped".into(),
+            trigger_id.to_string(),
+            Some(json!({
+                "blocking_run": blocking_run,
+                "next_fire": next_fire,
+                "reason": reason,
+                "scheduled_for": at,
+            })),
+        ));
+    }
+    tx.execute(
+        "UPDATE triggers SET next_fire = ?2 WHERE id = ?1",
+        params![trigger_id, next_fire],
+    )?;
+    entries.extend(catch_up_skipped(
+        tx,
+        &workflow,
+        missed,
+        0,
+        false,
+        &why,
+        error.as_deref(),
+        now,
+    )?);
     Ok(entries)
 }
 
@@ -419,13 +528,14 @@ pub(crate) fn skip(
     next_fire: &str,
     blocking_run: &Option<String>,
     reason: &str,
-) -> Result<Entry, StoreError> {
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
     known(tx, trigger_id)?;
     tx.execute(
         "UPDATE triggers SET next_fire = ?2 WHERE id = ?1",
         params![trigger_id, next_fire],
     )?;
-    Ok((
+    let mut entries = vec![(
         "trigger.skipped".into(),
         trigger_id.to_string(),
         Some(json!({
@@ -434,7 +544,23 @@ pub(crate) fn skip(
             "reason": reason,
             "scheduled_for": scheduled_for,
         })),
-    ))
+    )];
+    let workflow: Option<String> = tx.query_row(
+        "SELECT workflow FROM triggers WHERE id = ?1",
+        params![trigger_id],
+        |r| r.get(0),
+    )?;
+    if let Some(workflow) = workflow {
+        entries.extend(fire_skipped(
+            tx,
+            &workflow,
+            scheduled_for,
+            reason,
+            blocking_run.as_deref(),
+            now,
+        )?);
+    }
+    Ok(entries)
 }
 
 /// [`crate::WriteCommand::ScheduleNotice`]: the one notice of (trigger,

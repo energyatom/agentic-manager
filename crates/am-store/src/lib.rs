@@ -148,7 +148,8 @@ pub use lineage::{
 };
 pub use migrations::{AppliedMigration, OpenReport, PRE_MIGRATION_KEPT, SCHEMA_VERSION};
 pub use notice::{
-    NOTICE_BUDGET_ALERT, NOTICE_CONFIG_INVALID, NOTICE_SCHEDULE_INVALID, NewNotice, NoticeRow,
+    MissedFires, NOTICE_BUDGET_ALERT, NOTICE_CONFIG_INVALID, NOTICE_FIRE_SKIPPED,
+    NOTICE_SCHEDULE_INVALID, NewNotice, NoticeRow,
 };
 pub use overflow::{CallWindow, NewOverflow, OverflowRow};
 pub use probes::{FileProbe, FileProbeRow, ProbeRow};
@@ -1126,6 +1127,25 @@ pub enum WriteCommand {
         first: CatchUpRun,
         queued: Vec<CatchUpRun>,
         dropped: Option<DroppedFires>,
+        /// Every missed fire: a notice says which did not run.
+        missed: MissedFires,
+        next_fire: String,
+    },
+    /// Story 4.5 (owner, 2026-12-13): a catch-up that runs nothing: each
+    /// of `fires` skipped with `reason` (`catch_up_skip`,
+    /// `unfinished_run`, `stopped`, `not_started`, `not_active`), the next
+    /// fire moved on and a `fire_skipped` notice raised. Only
+    /// `System`. Audited `trigger.skipped` and `notice.raised`.
+    SkipCatchUp {
+        trigger_id: String,
+        fires: Vec<String>,
+        dropped: Option<DroppedFires>,
+        missed: MissedFires,
+        reason: String,
+        blocking_run: Option<String>,
+        /// A refused start's words, kept only as the notice's untrusted
+        /// detail.
+        error: Option<String>,
         next_fire: String,
     },
     /// Story 4.1 (AD-18): the schedule at (`workflow`, `index`) takes this
@@ -1377,6 +1397,7 @@ impl WriteCommand {
             | WriteCommand::RecordRefusal { .. }
             | WriteCommand::SkipFire { .. }
             | WriteCommand::RecordCatchUp { .. }
+            | WriteCommand::SkipCatchUp { .. }
             | WriteCommand::ScheduleNotice { .. }
             | WriteCommand::ClaimRunStartKey { .. }
             | WriteCommand::RaiseNotice { .. }
@@ -3292,10 +3313,35 @@ pub(crate) fn execute(
             first,
             queued,
             dropped,
+            missed,
             next_fire,
         } => {
             built = Some(schedule::record_catch_up(
-                tx, actor, trigger_id, first, queued, dropped, next_fire, &now,
+                tx, actor, trigger_id, first, queued, dropped, missed, next_fire, &now,
+            )?);
+        }
+        WriteCommand::SkipCatchUp {
+            trigger_id,
+            fires,
+            dropped,
+            missed,
+            reason,
+            blocking_run,
+            error,
+            next_fire,
+        } => {
+            built = Some(schedule::skip_catch_up(
+                tx,
+                actor,
+                trigger_id,
+                fires,
+                dropped,
+                missed,
+                reason,
+                blocking_run,
+                error,
+                next_fire,
+                &now,
             )?);
         }
         WriteCommand::SyncTrigger {
@@ -3330,7 +3376,7 @@ pub(crate) fn execute(
             built = Some(stop_flag::set(tx, actor, nonce, &now)?);
         }
         WriteCommand::ReleaseGlobalStop { skipped } => {
-            built = Some(stop_flag::release(tx, actor, skipped)?);
+            built = Some(stop_flag::release(tx, actor, skipped, &now)?);
         }
         WriteCommand::RecordRefusal { method, path, code } => {
             if !matches!(actor, Actor::System { component } if component == "server") {
@@ -3352,14 +3398,15 @@ pub(crate) fn execute(
             blocking_run,
             reason,
         } => {
-            built = Some(vec![schedule::skip(
+            built = Some(schedule::skip(
                 tx,
                 trigger_id,
                 scheduled_for,
                 next_fire,
                 blocking_run,
                 reason,
-            )?]);
+                &now,
+            )?);
         }
         WriteCommand::ScheduleNotice {
             trigger_id,

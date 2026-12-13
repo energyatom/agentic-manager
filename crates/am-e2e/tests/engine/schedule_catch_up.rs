@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use am_domain::RunDriver;
 use am_engine::scheduler::{CatchUp, FireKind, MAX_CATCH_UP_RUNS, ScheduleSpec, due, next_after};
-use am_store::{PAUSED_BUDGET, Reader, TriggerRow, WriteCommand};
+use am_store::{NOTICE_FIRE_SKIPPED, PAUSED_BUDGET, Reader, TriggerRow, WriteCommand};
 use am_testkit::FakeClock;
 use jiff::Timestamp;
 use schedule::*;
@@ -48,6 +48,34 @@ fn runs(s: &Shared) -> Vec<(String, String)> {
         .collect();
     out.reverse();
     out
+}
+
+/// The open notices of skipped catch-up fires, oldest first, as (body,
+/// untrusted detail).
+fn notices(s: &Shared) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Reader::open(&s.db)
+        .unwrap()
+        .open_notices()
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.kind == NOTICE_FIRE_SKIPPED)
+        .map(|n| {
+            let am_domain::UntrustedContent::Text(detail) = n.detail.content() else {
+                panic!("a text detail");
+            };
+            (n.body, detail.to_string())
+        })
+        .collect();
+    out.reverse();
+    out
+}
+
+/// Exactly one notice, its body opening with `head`.
+fn one_notice(s: &Shared, head: &str) -> (String, String) {
+    let found = notices(s);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(found[0].0.starts_with(head), "`{head}`: {}", found[0].0);
+    found[0].clone()
 }
 
 fn fired(s: &Shared) -> Vec<Value> {
@@ -111,6 +139,7 @@ async fn once_starts_exactly_one_catch_up_run_after_a_26_hour_jump() {
     assert_eq!(created_by(&r.s.db, &run), scheduler_json());
     assert_eq!(fired_for(&r.s), [FIRST_FIRE]);
     assert_eq!(fired(&r.s)[0]["args"]["kind"], "catch_up");
+    assert!(notices(&r.s).is_empty(), "nothing was skipped");
     assert_eq!(
         entry(&r.s.db, WF, 0).next_fire.as_deref(),
         Some(SECOND_FIRE)
@@ -132,6 +161,11 @@ async fn once_over_three_missed_days_starts_one_run_for_the_latest() {
         text.contains("2026-12-15T08:00:00.000Z") && text.contains("missed=3"),
         "the log names what was missed:\n{text}"
     );
+    let (_, detail) = one_notice(&r.s, "3 missed; ran the newest 1; skipped 2.");
+    assert!(
+        detail.contains("2026-12-15T08:00:00.000Z") && detail.contains("2026-12-17T08:00:00.000Z"),
+        "{detail}"
+    );
 }
 
 /// Verify: `skip` starts none, with a log line naming the missed fire.
@@ -150,6 +184,7 @@ async fn skip_starts_none_and_logs_the_missed_fire() {
     assert_eq!(skipped.len(), 1, "{skipped:#?}");
     assert_eq!(skipped[0]["args"]["reason"], "catch_up_skip");
     assert_eq!(skipped[0]["args"]["scheduled_for"], FIRST_FIRE);
+    one_notice(&r.s, "1 missed; ran none; skipped 1.");
     assert_eq!(
         entry(&r.s.db, WF, 0).next_fire.as_deref(),
         Some(SECOND_FIRE)
@@ -184,6 +219,7 @@ async fn all_queues_one_run_per_missed_fire_in_order() {
     let mut oldest_first: Vec<String> = runs_of(&r.s.db, WF).into_iter().map(|r| r.id).collect();
     oldest_first.reverse();
     assert_eq!(named, oldest_first);
+    assert!(notices(&r.s).is_empty(), "nothing was skipped");
     assert_eq!(
         entry(&r.s.db, WF, 0).next_fire.as_deref(),
         Some("2026-12-17T08:00:00.000Z")
@@ -211,6 +247,9 @@ async fn all_queues_nothing_while_the_workflow_has_an_unfinished_run() {
     r.wake("2026-12-16T10:00:00Z").await;
     r.driver.settle();
     assert!(fired(&r.s).is_empty(), "{:#?}", fired(&r.s));
+    let (body, _) = one_notice(&r.s, "2 missed; ran none; skipped 2.");
+    let run = runs_of(&r.s.db, WF)[0].id.clone();
+    assert!(body.contains(&run), "names the run in the way: {body}");
     assert_eq!(runs(&r.s).len(), 1, "only the manual run");
     let skipped = skips(&r.s.db);
     assert_eq!(skipped.len(), 2, "each missed fire: {skipped:#?}");
@@ -239,6 +278,7 @@ async fn all_runs_at_most_the_newest_missed_fires() {
         skipped[0]["args"]["scheduled_for"],
         "2026-12-14T13:00:00.000Z"
     );
+    one_notice(&r.s, "26 missed; ran the newest 10; skipped 16.");
     r.driver.cancel_all();
     r.driver.settle();
 }
@@ -454,4 +494,191 @@ async fn the_loop_fires_once_across_a_fall_back() {
         driver.settle();
     }
     assert_eq!(runs(&s), [("scheduled".into(), "succeeded".into())]);
+}
+
+/// Past the 10,000 missed times the walk counts, the notice says "at
+/// least", and the ten that run are still the newest.
+#[tokio::test]
+async fn past_the_walks_bound_the_newest_ten_run_and_the_count_is_a_lower_bound() {
+    let mut r = rig(policy("* * * * *", CatchUp::All), hanging()).await;
+    r.wake("2026-12-22T12:00:00Z").await;
+    let fires = fired_for(&r.s);
+    assert_eq!(fires.len(), 10, "{fires:?}");
+    assert_eq!(fires[0], "2026-12-22T11:51:00.000Z");
+    assert_eq!(fires[9], "2026-12-22T12:00:00.000Z");
+    one_notice(
+        &r.s,
+        "At least 10000 missed; ran the newest 10; skipped at least 9990.",
+    );
+    r.driver.cancel_all();
+    r.driver.settle();
+}
+
+/// A schedule resumed while Stop everything holds: its missed fires are
+/// skipped and said in a notice.
+#[tokio::test]
+async fn a_catch_up_skipped_by_the_stop_hold_is_said_in_a_notice() {
+    let mut r = rig(policy(DAILY_8, CatchUp::All), texts(&[])).await;
+    r.s.store
+        .writer()
+        .exec(owner(), WriteCommand::SetGlobalStop { nonce: None })
+        .unwrap();
+    resume_trigger(&r.s.store, &r.id, MONDAY);
+    r.wake("2026-12-16T10:00:00Z").await;
+    assert!(runs(&r.s).is_empty());
+    let (body, _) = one_notice(&r.s, "2 missed; ran none; skipped 2.");
+    assert!(body.contains("Stop everything"), "{body}");
+}
+
+/// The fires a release skips (due during the hold) are said too.
+#[tokio::test]
+async fn the_fires_a_release_skips_are_said_in_a_notice() {
+    let r = rig(policy(DAILY_8, CatchUp::Once), texts(&[])).await;
+    r.s.store
+        .writer()
+        .exec(owner(), WriteCommand::SetGlobalStop { nonce: None })
+        .unwrap();
+    resume_trigger(&r.s.store, &r.id, MONDAY);
+    am_engine::scheduler::release_stop(
+        &r.s.store,
+        owner(),
+        "2026-12-16T10:00:00Z".parse().unwrap(),
+    )
+    .unwrap();
+    let (body, _) = one_notice(&r.s, "2 missed; ran none; skipped 2.");
+    assert!(body.contains("Stop everything"), "{body}");
+}
+
+/// A driver that refuses every start.
+struct Refusing;
+
+impl am_domain::RunDriver for Refusing {
+    fn start(
+        &self,
+        _: am_domain::RunStartRequest,
+    ) -> am_domain::BoxFuture<Result<am_domain::RunStarted, am_domain::RunDriverError>> {
+        Box::pin(async { Err(am_domain::RunDriverError("no key for the seat".into())) })
+    }
+    fn start_queued(
+        &self,
+        _: String,
+    ) -> am_domain::BoxFuture<Result<Option<String>, am_domain::RunDriverError>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn driving(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn cancel_all(&self) {}
+}
+
+/// A catch-up whose run cannot start: the notice says so, with the words
+/// of the refusal only in its untrusted detail.
+#[tokio::test]
+async fn a_catch_up_that_cannot_start_is_said_in_a_notice() {
+    let s = shared();
+    let clock = FakeClock::at(MONDAY);
+    let config = Config::valid(vec![policy(DAILY_8, CatchUp::Once)]);
+    let mut l = schedule_loop(&s.store, &clock, Arc::new(Refusing), &config);
+    tick(&mut l).await;
+    resume_trigger(&s.store, &entry(&s.db, WF, 0).id, MONDAY);
+    clock.set("2026-12-15T14:00:00Z");
+    tick(&mut l).await;
+    let (body, detail) = one_notice(&s, "1 missed; ran none; skipped 1.");
+    assert!(!body.contains("no key for the seat"), "{body}");
+    assert!(detail.contains("no key for the seat"), "{detail}");
+}
+
+/// The writer's own case: the schedule was paused after its first
+/// catch-up run started, so the others are not queued, and it says so.
+#[tokio::test]
+async fn fires_not_queued_because_the_schedule_was_paused_are_said_in_a_notice() {
+    let r = rig(policy(DAILY_8, CatchUp::All), texts(&[])).await;
+    am_engine::scheduler::pause_trigger(&r.s.store, owner(), &r.id).unwrap();
+    let at = |day: u32| am_store::CatchUpRun {
+        run_id: am_store::new_id(),
+        scheduled_for: format!("2026-12-{day}T08:00:00.000Z"),
+    };
+    r.s.store
+        .writer()
+        .exec(
+            scheduler(),
+            WriteCommand::RecordCatchUp {
+                trigger_id: r.id.clone(),
+                first: at(15),
+                queued: vec![at(16)],
+                dropped: None,
+                missed: am_store::MissedFires {
+                    count: 2,
+                    at_least: false,
+                    first: "2026-12-15T08:00:00.000Z".into(),
+                    last: "2026-12-16T08:00:00.000Z".into(),
+                },
+                next_fire: "2026-12-17T08:00:00.000Z".into(),
+            },
+        )
+        .unwrap();
+    one_notice(&r.s, "2 missed; ran 1; skipped 1.");
+}
+
+/// Only three missed times past the 10,000 counted: the newest ten still
+/// run, seven of them from among the counted ones.
+#[tokio::test]
+async fn just_past_the_walks_bound_ten_fires_still_run() {
+    let mut r = rig(policy("* * * * *", CatchUp::All), hanging()).await;
+    r.wake("2026-12-21T10:43:00Z").await;
+    let fires = fired_for(&r.s);
+    assert_eq!(fires.len(), 10, "{fires:?}");
+    assert_eq!(fires[0], "2026-12-21T10:34:00.000Z");
+    assert_eq!(fires[9], "2026-12-21T10:43:00.000Z");
+    one_notice(
+        &r.s,
+        "At least 10000 missed; ran the newest 10; skipped at least 9990.",
+    );
+    r.driver.cancel_all();
+    r.driver.settle();
+}
+
+/// On-time fires skipped because the workflow is busy are said in a
+/// notice too: one while it is open, not one per fire.
+#[tokio::test]
+async fn on_time_fires_skipped_while_the_workflow_is_busy_are_said_in_one_notice() {
+    let mut r = rig(policy(DAILY_8, CatchUp::Once), hanging()).await;
+    r.wake("2026-12-15T08:00:01Z").await;
+    assert!(notices(&r.s).is_empty(), "the first fire ran");
+    let run = runs_of(&r.s.db, WF)[0].id.clone();
+    r.wake("2026-12-16T08:00:01Z").await;
+    r.wake("2026-12-17T08:00:01Z").await;
+    let (body, _) = one_notice(&r.s, "The fire of 2026-12-16T08:00:00.000Z was skipped");
+    assert!(body.contains(&run), "names the run in the way: {body}");
+    assert!(body.contains("2026-12-16T08:00:00.000Z"), "{body}");
+    r.driver.cancel_all();
+    r.driver.settle();
+}
+
+/// An on-time fire that comes due while Stop everything holds.
+#[tokio::test]
+async fn an_on_time_fire_skipped_by_the_stop_hold_is_said_in_a_notice() {
+    let mut r = rig(policy(DAILY_8, CatchUp::Once), texts(&[])).await;
+    r.s.store
+        .writer()
+        .exec(owner(), WriteCommand::SetGlobalStop { nonce: None })
+        .unwrap();
+    resume_trigger(&r.s.store, &r.id, MONDAY);
+    r.wake("2026-12-15T08:00:01Z").await;
+    let (body, _) = one_notice(&r.s, "The fire of 2026-12-15T08:00:00.000Z was skipped");
+    assert!(body.contains("Stop everything"), "{body}");
+}
+
+/// An on-time fire whose run cannot start.
+#[tokio::test]
+async fn an_on_time_fire_that_cannot_start_is_said_in_a_notice() {
+    let s = shared();
+    let clock = FakeClock::at(MONDAY);
+    let config = Config::valid(vec![policy(DAILY_8, CatchUp::Once)]);
+    let mut l = schedule_loop(&s.store, &clock, Arc::new(Refusing), &config);
+    tick(&mut l).await;
+    resume_trigger(&s.store, &entry(&s.db, WF, 0).id, MONDAY);
+    clock.set("2026-12-15T08:00:01Z");
+    tick(&mut l).await;
+    one_notice(&s, "The fire of 2026-12-15T08:00:00.000Z was skipped");
 }

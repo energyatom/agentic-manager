@@ -81,3 +81,18 @@ Round 1 (one reviewer, 2026-12-13; no high or medium):
 1. low, not changed: a crash between the catch-up run's start and `RecordCatchUp` leaves the fire due. With the run still unfinished it is skipped (no second run; the other `all` fires are lost); if `agentic resume` ends it before `serve` restarts, it is caught up again. The on-time path (`RecordFire`) has had the same window since 4.1.
 2. low, not changed: the missed-fire walk is bounded at 10,000 (from the spike), so after more than that many missed times (a minutely schedule, over about 7 days) the fires named and counted are the oldest 10,000. The next fire is still right and nothing runs twice.
 3. low, fixed (test first, red 2026-12-13 08:49 IST): `agentic stop` with no server did not name the queued catch-up runs its schedule pause cancels and could say nothing was running.
+
+## Owner answers to PR 158 (2026-12-13)
+
+Verbatim: "#158 (4.5): accept all three. (1) Cap 10 confirmed; the schedule wording says it, and when the cap skips runs, raise a Notice (\"N missed; ran the newest 10; skipped M\"). (2) Accept. (3) Accept; skipped fires show in a Notice or agentic status, never only in a log. Merge on all-green after these."
+
+- (1) The `all` words are "if the Mac was asleep, run the newest 10 missed times on wake". A catch-up that leaves fires unrun raises a `fire_skipped` notice "N missed; ran the newest 10; skipped M"; past the 10,000 counted it says "At least N missed" and the ten that run are still the newest (walked forward from just before now).
+- (2) Kept.
+- (3) Every catch-up path that skips a fire raises that notice in the same transaction: unfinished run, Stop holding (loop and release), refused start, paused after the first start, the limit, `once` over several missed fires and catch-up `skip`. Queued catch-up runs cancelled by a pause show as cancelled runs in `agentic status`.
+
+Migration 0038 (not yet merged) also rebuilds `notices` for the new kind, rows counted as in 0035.
+
+Red run: 2026-12-13 14:47 IST, before any `src/` change: `schedule_catch_up` did not compile (`NOTICE_CATCH_UP_SKIPPED`, `MissedFires`, `RecordCatchUp.missed` missing) and both `catch_up_notice_migration` tests failed.
+- (3, on-time fires) "Fires skipped because the workflow is busy" also covers fires skipped on time. They, and on-time fires skipped by Stop everything or a refused start, raise one `fire_skipped` notice per workflow and reason while it is open, so a frequent schedule does not fill the list.
+
+Further red runs: 2026-12-13 14:59 IST, `just_past_the_walks_bound_ten_fires_still_run` got 3 fires, not 10. 15:08 IST, the three `on_time_fire` notice tests failed before the store change.
