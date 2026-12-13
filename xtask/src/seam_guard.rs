@@ -83,7 +83,28 @@ struct Seam {
     why: &'static str,
 }
 
-const SEAMS: [Seam; 14] = [
+const SEAMS: [Seam; 17] = [
+    Seam {
+        name: "Extractor",
+        homes: &["crates/am-extract/src/", "crates/am-app/src/extract.rs"],
+        definition: None,
+        also: &[],
+        why: "names am_extract::Extractor outside am-extract and crates/am-app/src/extract.rs; shipped code builds an Extractor only there, from am_app::extract::isolated_command's checked command (story 4.16, AD-13)",
+    },
+    Seam {
+        name: "ChildCommand",
+        homes: &["crates/am-extract/src/", "crates/am-app/src/extract.rs"],
+        definition: None,
+        also: &[],
+        why: "names am_extract::ChildCommand outside am-extract and crates/am-app/src/extract.rs; the extract helper's command is built only there, after the sandbox self-test (story 4.16, AD-13)",
+    },
+    Seam {
+        name: "command_for",
+        homes: &["crates/am-app/src/extract.rs"],
+        definition: None,
+        also: &[],
+        why: "names am_app::extract::command_for, the extract helper's lookup without the sandbox self-test, outside crates/am-app/src/extract.rs; shipped code builds an Extractor only from am_app::extract::isolated_command (story 4.16, AD-13: a helper that is not isolated fails closed)",
+    },
     Seam {
         name: "with_seams",
         homes: &["crates/am-net/src/"],

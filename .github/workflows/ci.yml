@@ -2,7 +2,9 @@
 # nextest, check-deps, check-forbid, the AD-23 denylist), `just supply-chain`
 # (cargo-deny licences/bans/sources on both graphs, cargo-audit), builds the
 # `agentic` binary and its extract child `agentic-extract` (AD-30; its own
-# binary since 2026-12-13) and uploads both. A Linux portability job builds every crate
+# binary since 2026-12-13; story 4.16 ad hoc signs it into the App
+# Sandbox, and `just check`'s `sandbox` recipe runs its self-test) and
+# uploads both. A Linux portability job builds every crate
 # but am-desktop and runs the tests (AD-47); it catches a macOS-only API outside
 # a cfg gate. Story 3.13 (DR-112): a parallel Linux coverage job runs them under
 # cargo-llvm-cov and fails under 80% of the lines of am-engine and am-store.
@@ -53,6 +55,9 @@ jobs:
         run: bash .github/retry.sh just supply-chain
       - name: Build the agentic binary and its extract child
         run: cargo build -p am-app --bin agentic --bin agentic-extract
+      # Story 4.16 (AD-13): the helper ad hoc signed into the App Sandbox.
+      - name: Sign the extract child into the App Sandbox (ad hoc)
+        run: cargo xtask sign-helpers
       - name: Upload the agentic binary and its extract child
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

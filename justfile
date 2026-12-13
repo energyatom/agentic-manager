@@ -6,6 +6,7 @@
 # over the valid fixture projects (story 1.4; story 3.3 adds hand-offs/) and
 # templates/ (story 1.5). Story 3.24: `test` runs am-e2e's `golden_so_far`.
 # Story 3.25: `register` checks docs/deferred-register.md (normal mode).
+# Story 4.16: `sandbox` signs the extract helper and runs the self-test (macOS).
 # `just supply-chain` runs the licence, bans and sources policy (cargo-deny)
 # and cargo-audit.
 
@@ -15,7 +16,7 @@ export CARGO_TARGET_DIR := env_var_or_default("CARGO_TARGET_DIR", env_var("HOME"
 default: check
 
 # The story gate: format, lints, every offline test and the repo checks.
-check: fmt-check clippy test doctest check-deps check-forbid denylist runtime-paths fixed-hosts seam-guard register validate
+check: fmt-check clippy test doctest check-deps check-forbid denylist runtime-paths fixed-hosts seam-guard register validate sandbox
 
 fmt-check:
     cargo fmt --all -- --check
@@ -92,6 +93,28 @@ validate:
         "$CARGO_TARGET_DIR/debug/agentic" validate --template "$project"
     done
 
+# Story 4.16 (AD-13, AD-47): on macOS, build `agentic` and its extract
+# helper, sign the helper into the App Sandbox (`xtask sign-helpers`, ad
+# hoc) and run the sandbox self-test against a scratch home, which must pass.
+# The tests sign their own copies; this proves the build folder's helper.
+# Elsewhere the App Sandbox is not supported yet and this says so.
+sandbox:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ "$(uname -s)" != "Darwin" ]; then
+        echo "sandbox: skipped; the App Sandbox is macOS only (not supported on this platform yet)"
+        exit 0
+    fi
+    cargo build -q -p am-app --bin agentic --bin agentic-extract
+    cargo xtask sign-helpers
+    home="$(mktemp -d)"
+    trap 'rm -rf "$home"' EXIT
+    HOME="$home" "$CARGO_TARGET_DIR/debug/agentic" doctor --sandbox
+
+# Sign the built extract helper into the App Sandbox (macOS, ad hoc).
+sign-helpers:
+    cargo xtask sign-helpers
+
 # AD-3 licence allow-list plus bans and sources on both graphs (macOS: whole
 # workspace; Linux: without am-desktop), then cargo-audit (fetches the advisory
 # database; vulnerabilities fail, unmaintained warnings do not). Story 4.6:
@@ -124,6 +147,7 @@ install-hooks:
 # append a dated line to docs/smoke-log.md. See that file for the rest.
 smoke-local:
     cargo build -q -p am-app --bin agentic --bin agentic-extract
+    if [ "$(uname -s)" = "Darwin" ]; then cargo xtask sign-helpers; fi
     "$CARGO_TARGET_DIR/debug/agentic" smoke-local
 
 # Story 3.13: the golden run alone: the sample's real F1 on FakeLlm, its
@@ -140,6 +164,7 @@ golden:
 # of fixtures/golden-local/rows.json (tainted, Import), never the sample.
 golden-local:
     cargo build -q -p am-app --bin agentic --bin agentic-extract
+    if [ "$(uname -s)" = "Darwin" ]; then cargo xtask sign-helpers; fi
     "$CARGO_TARGET_DIR/debug/agentic" golden-local templates/samples/company-a f1 --seed-rows fixtures/golden-local/rows.json
 
 # Story 3.13 (DR-112): line coverage of the tests, the gate CI's Linux job

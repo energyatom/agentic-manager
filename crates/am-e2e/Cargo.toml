@@ -872,6 +872,16 @@ path = "tests/trust/rule_14_heap_cap.rs"
 name = "rule_14_page_check"
 path = "tests/trust/rule_14_page_check.rs"
 
+# Story 4.16 (AD-13): the extract helper inside the macOS App Sandbox
+# (skipped with a named reason off macOS).
+[[test]]
+name = "sandbox_extract_denials"
+path = "tests/trust/sandbox_extract_denials.rs"
+
+[[test]]
+name = "sandbox_extract_parses"
+path = "tests/trust/sandbox_extract_parses.rs"
+
 # Story 4.6: the extract child binary (src/bin/extract_child.rs).
 [dependencies]
 am-extract.workspace = true

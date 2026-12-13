@@ -12,6 +12,9 @@
 //!   reads back and kills it at the time cap. A crash, a hang or garbage is
 //!   a worded [`Refusal`]; the caller keeps running.
 //!
+//! - [`isolation_probe`]: starts the child's isolation check (story 4.16,
+//!   AD-13) and reads its one line, for am-app's sandbox self-test.
+//!
 //! - [`Heap`]: the hard heap limit (DR-345, AD-30). Only the
 //!   `agentic-extract` binary (and am-e2e's test build of it, the same
 //!   code) declares a [`Heap`] as its global allocator, already limited to
@@ -39,7 +42,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-pub use parent::{ChildCommand, Extraction, Extractor, resolve, sheet_rows};
+pub use parent::{
+    ChildCommand, Extraction, Extractor, Probe, ProbeAnswer, isolation_probe, resolve, sheet_rows,
+};
 pub use pdf::{FLATE_LIMIT_ENV, flate_limit_mib};
 
 /// The counting allocator a binary that runs the extract child declares as

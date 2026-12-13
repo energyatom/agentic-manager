@@ -5,8 +5,10 @@
 //! other command line is refused with exit code 2 and no answer, so a
 //! bare start never reads stdin (`am_extract::child::run_binary`).
 //! `agentic` starts it through `agentic __exec-clean`
-//! (`am_app::extract::command`); story 16 signs it with the App Sandbox
-//! entitlement on macOS. am-e2e's `src/bin/extract_child.rs`, the rule_14
+//! (`am_app::extract::isolated_command`); on macOS story 4.16 signs it into
+//! the App Sandbox (`xtask sign-helpers`; its Info.plist is embedded by
+//! am-app's `build.rs`), and the same binary answers the sandbox
+//! self-test's `__isolation-check`. am-e2e's `src/bin/extract_child.rs`, the rule_14
 //! tests' build of it, has the same code.
 //!
 //! DR-345 (AD-30, owner 2026-12-13): this is the only binary whose
