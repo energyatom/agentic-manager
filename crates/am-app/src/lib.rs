@@ -34,6 +34,7 @@ pub mod budgets;
 pub mod cli;
 pub mod egress;
 pub mod exec_clean;
+pub mod extract;
 pub mod gate;
 pub mod golden_local;
 pub mod identity;

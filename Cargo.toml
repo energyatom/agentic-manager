@@ -24,7 +24,8 @@ members = [
     "xtask",
 ]
 # Licence-policy probe fixtures (story 1.2) are separate manifests, never built here.
-exclude = ["fixtures/supply-chain"]
+# Story 4.6: fuzz/ is its own workspace, dev-only, never shipped (AD-30).
+exclude = ["fixtures/supply-chain", "fuzz"]
 # am-desktop (Tauri) is built only in E11 and CI (AD-32, AD-47).
 default-members = [
     "crates/am-domain",
@@ -132,6 +133,15 @@ apple-native-keyring-store = { version = "=1.0.2", features = ["keychain"] }
 # Terminal echo off for the interim CLI Account edit's key prompt (story 2.1,
 # AD-15, Stack); feature `term` only (termios and pty).
 nix = { version = "=0.31.4", default-features = false, features = ["term"] }
+# The `agentic __extract` child's parsers (story 4.6, AD-30; Stack pins;
+# owner approvals 2026-12-13: calamine 0.40.0 for RUSTSEC-2026-0628). Defaults
+# off where they bring more than a text layer, sheet rows and deflate need;
+# see docs/crate-notes/.
+pdf_oxide = { version = "=0.3.78", default-features = false }
+calamine = { version = "=0.40.0", default-features = false }
+zip = { version = "=9.6.1", default-features = false, features = ["deflate"] }
+encoding_rs = "=0.8.44"
+csv = "=1.4.0"
 
 # Dev builds keep file:line in panics and backtraces but drop variable and
 # type debug info: about 15% smaller target dir (owner, 2026-12-12).

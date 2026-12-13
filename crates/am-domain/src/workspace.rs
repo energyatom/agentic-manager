@@ -55,6 +55,10 @@ pub enum PathError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspacePath {
     root_id: String,
+    /// The grant root's canonical path, kept so that an adapter can check
+    /// again, at open time, that the file it opened still lies inside it
+    /// (story 4.6).
+    root: PathBuf,
     relative: String,
     absolute: PathBuf,
 }
@@ -102,6 +106,7 @@ impl WorkspacePath {
             .to_string();
         Ok(WorkspacePath {
             root_id: root.id().to_string(),
+            root: root.path().to_path_buf(),
             relative,
             absolute: canonical_target,
         })
@@ -109,6 +114,10 @@ impl WorkspacePath {
 
     pub fn root_id(&self) -> &str {
         &self.root_id
+    }
+    /// The canonical path of the grant root this path was confined to.
+    pub fn root_path(&self) -> &Path {
+        &self.root
     }
     pub fn relative(&self) -> &str {
         &self.relative

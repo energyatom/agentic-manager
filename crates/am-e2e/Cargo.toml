@@ -10,6 +10,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+# Story 4.6: the extract child the rule_14 tests start (src/bin/).
+[[bin]]
+name = "extract_child"
+path = "src/bin/extract_child.rs"
+
 [[test]]
 name = "spike"
 path = "tests/spike/main.rs"
@@ -839,7 +844,32 @@ path = "tests/engine/trigger_chain_validate.rs"
 name = "widening_cross_team_trigger"
 path = "tests/trust/widening_cross_team_trigger.rs"
 
+# Story 4.6: RULE-14, confined paths and the capped extract child (AD-30).
+# Shared rig: tests/trust/support/extract.rs.
+[[test]]
+name = "rule_14_confined_paths"
+path = "tests/trust/rule_14_confined_paths.rs"
+
+[[test]]
+name = "rule_14_extract_caps"
+path = "tests/trust/rule_14_extract_caps.rs"
+
+[[test]]
+name = "rule_14_extract_formats"
+path = "tests/trust/rule_14_extract_formats.rs"
+
+[[test]]
+name = "rule_14_fuzz_targets"
+path = "tests/trust/rule_14_fuzz_targets.rs"
+
+# Story 4.6: the extract child binary (src/bin/extract_child.rs).
+[dependencies]
+am-extract.workspace = true
+
 [dev-dependencies]
+# Story 4.6: zip and xlsx inputs for the rule_14 tests are built in the
+# tests with the Stack's zip (already in the graph through am-extract).
+zip.workspace = true
 # Story 3.13: the tainted-row golden variant's seam
 # (`am_app::run::testing::with_row_inputs`), compiled only under the feature.
 am-app = { workspace = true, features = ["test-support"] }
