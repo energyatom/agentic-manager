@@ -375,8 +375,18 @@ fn check_answer(output: &Output, kind: ExtractKind, caps: &ExtractCaps) -> Resul
 
 /// A refusal from the child, rebuilt from its kind alone: only numbers and
 /// fixed words pass, never text the child (or the file) chose.
-fn from_child(refusal: Refusal, kind: ExtractKind) -> Refusal {
+fn from_child(refusal: Refusal, kind: ExtractKind, caps: &ExtractCaps) -> Refusal {
+    let pdf = kind == ExtractKind::PdfText;
+    let page_ok = |page: u32| pdf && page >= 1 && page <= caps.max_pages;
     match refusal {
+        // A PDF refusal is believed only for a PDF request, naming a page
+        // between 1 and the page cap (review round 2).
+        r @ (Refusal::PageNotDecoded { page } | Refusal::PageNotReadWhole { page })
+            if page_ok(page) =>
+        {
+            r
+        }
+        r @ (Refusal::DocumentNotReadWhole | Refusal::ReaderWarningsNotWatched) if pdf => r,
         r @ (Refusal::TooLarge { .. }
         | Refusal::ExpandedTooLarge { .. }
         | Refusal::TooManyEntries { .. }
@@ -384,10 +394,6 @@ fn from_child(refusal: Refusal, kind: ExtractKind) -> Refusal {
         | Refusal::UnsafeEntry { .. }
         | Refusal::TooManyPages { .. }
         | Refusal::TooManyRows { .. }
-        | Refusal::PageNotDecoded { .. }
-        | Refusal::PageNotReadWhole { .. }
-        | Refusal::DocumentNotReadWhole
-        | Refusal::ReaderWarningsNotWatched
         | Refusal::TimedOut { .. }
         | Refusal::NotText
         | Refusal::NotXlsx) => r,
@@ -701,7 +707,7 @@ impl Extractor {
                 check_answer(&output, kind, &self.caps)?;
                 Ok(output)
             }
-            Ok(Answer::Refused(refusal)) => Err(from_child(refusal, kind)),
+            Ok(Answer::Refused(refusal)) => Err(from_child(refusal, kind, &self.caps)),
             Err(_) => Err(failed("its answer was not understood".into())),
         }
     }

@@ -238,3 +238,23 @@ am-extract 7; am-app extract_cli 7; xtask 227.
 51 PDFs: 44 read, 7 refused (`DocumentNotReadWhole`): six CJK and Hindi
 licences (CID glyphs not mappable to Unicode: real missing characters)
 and one product guide ("Dictionary used where Stream expected").
+
+## Review round 2 (one Opus reviewer, 2026-12-13; last round)
+
+cap's unsafe code, the limit from the first allocation, the logger (never
+formats a message; fails closed), deny.toml and the parent's death
+handling confirmed. Findings:
+- Medium: the operator-cap refusal names `index + 1`, but pdf_oxide's
+  warning carries no page and its first text call reads every page. Test
+  added first (`an_operator_cap_on_a_later_page_never_names_an_earlier_one`,
+  cap on page 3): it passed before any change (the cap is reported on its
+  own page's call), so the code is kept; owner question in the PR.
+- Low, fixed (test first, red: `PageNotDecoded { page: 0 }` believed): the
+  parent believes the PDF refusals only for a PDF request and a page from
+  1 to the page cap.
+- Low, fixed: the log level is checked again before an answer.
+- Low, not fixed (owner questions): the group kill after the child is
+  reaped could reach a reused process group; the xtask allocator check
+  stops accidents, not a deliberate bypass (`include!` of generated code,
+  `#[path]` outside the crates, a dependency's allocator).
+- Green: am-extract 7, rule_14 71.

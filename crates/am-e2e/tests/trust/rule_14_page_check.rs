@@ -217,10 +217,98 @@ async fn a_page_past_the_operator_cap_is_refused() {
     assert_page_two_refused("operator cap", got);
 }
 
-// DR-345, still open (owner question, 2026-12-13): pdf_oxide 0.3.78 reports
-// these only through `log::warn!`, which the child does not read (a direct
-// `log` dependency is the owner's decision). Each test fails today; remove
-// its `ignore` when fixed.
+/// Review round 2: a child's PDF refusals are believed only for a PDF
+/// request and a page between 1 and the page cap; any other is "its
+/// answer was not understood".
+#[tokio::test]
+async fn a_lying_child_page_refusal_is_not_believed() {
+    let linked = Linked::new();
+    linked.write("a.pdf", b"%PDF");
+    for (case, kind, line) in [
+        (
+            "page zero",
+            ExtractKind::PdfText,
+            r#"{"refused":{"PageNotDecoded":{"page":0}}}"#,
+        ),
+        (
+            "past the page cap",
+            ExtractKind::PdfText,
+            r#"{"refused":{"PageNotReadWhole":{"page":501}}}"#,
+        ),
+        (
+            "not a PDF request",
+            ExtractKind::Text,
+            r#"{"refused":{"PageNotDecoded":{"page":1}}}"#,
+        ),
+        (
+            "document, not a PDF",
+            ExtractKind::Csv,
+            r#"{"refused":"DocumentNotReadWhole"}"#,
+        ),
+        (
+            "watch, not a PDF",
+            ExtractKind::Zip,
+            r#"{"refused":"ReaderWarningsNotWatched"}"#,
+        ),
+    ] {
+        let ex = Extractor::new(
+            shell(&format!("cat >/dev/null; printf '%s\\n' '{line}'")),
+            ExtractCaps::default(),
+        );
+        let err = ex
+            .extract_file(&linked.root, "a.pdf", kind)
+            .await
+            .expect_err(case);
+        assert!(
+            matches!(&err, Refusal::ChildFailed { reason } if reason.contains("not understood")),
+            "{case}: {err:?}"
+        );
+    }
+    // A true one still passes.
+    let ex = Extractor::new(
+        shell(r#"cat >/dev/null; printf '%s\n' '{"refused":{"PageNotReadWhole":{"page":2}}}'"#),
+        ExtractCaps::default(),
+    );
+    let err = ex
+        .extract_file(&linked.root, "a.pdf", ExtractKind::PdfText)
+        .await
+        .unwrap_err();
+    assert_eq!(err, Refusal::PageNotReadWhole { page: 2 });
+}
+
+/// Review round 2: pdf_oxide's first text call reads every page (its
+/// running header and footer detection), so an operator cap hit on page 3
+/// can surface while page 1 is read. The file is refused, never naming a
+/// page that is not the one cut (page 3 or no page), never whole text.
+#[tokio::test]
+async fn an_operator_cap_on_a_later_page_never_names_an_earlier_one() {
+    let mut ops = b"q Q\n".repeat(600_000);
+    ops.extend_from_slice(b"BT /Fa 12 Tf 72 720 Td (after the cap) Tj ET");
+    let pdf = extract::pdf_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [4 0 R 5 0 R 6 0 R] /Count 3 >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Fa 3 0 R >> >> /Contents 7 0 R >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Fa 3 0 R >> >> /Contents 8 0 R >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Fa 3 0 R >> >> /Contents 9 0 R >>".to_vec(),
+        extract::stream_obj("", b"BT /Fa 12 Tf 72 720 Td (first) Tj ET"),
+        extract::stream_obj("", b"BT /Fa 12 Tf 72 720 Td (second) Tj ET"),
+        extract::stream_obj("", &ops),
+    ]);
+    let got = extract_pdf(pdf).await;
+    assert!(
+        matches!(
+            got,
+            Err(Refusal::PageNotDecoded { page: 3 })
+                | Err(Refusal::PageNotReadWhole { page: 3 })
+                | Err(Refusal::DocumentNotReadWhole)
+        ),
+        "{got:?}"
+    );
+}
+
+// DR-345: pdf_oxide 0.3.78 reports these only through `log::warn!`; the
+// child counts those records (owner, 2026-12-13).
 
 /// A Flate content stream cut off mid-way: pdf_oxide's "partial recovery"
 /// returns the part read as a success when it looks like content.

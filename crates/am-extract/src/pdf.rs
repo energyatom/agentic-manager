@@ -107,6 +107,11 @@ pub(crate) fn text_layer(
         }
     }
     deadline.check()?;
+    // Review round 2: the level is checked again at the end, so a change
+    // during the parse cannot hide a warning (fail closed).
+    if !pdf_log::watching() {
+        return Err(Refusal::ReaderWarningsNotWatched);
+    }
     if without_text.len() == pages || out.chars().all(|c| c.is_whitespace() || c == '\u{c}') {
         return Ok(Output::NoTextLayer {
             pages: pages as u32,
