@@ -1,0 +1,346 @@
+//! RULE-14 trust test, the PDF page check (DR-345 (c); owner 2026-12-13:
+//! "Silent page drop: add a page-count check (document pages vs pages
+//! extracted). Any mismatch marks the extract incomplete and names the
+//! missing pages, or refuses it").
+//!
+//! pdf_oxide 0.3.78's `extract_text` gives an empty page, not an error,
+//! when a page's content stream fails to decode or stops at the Flate
+//! limit. The child decodes each page's content first and refuses the file
+//! naming a page that fails (`PageNotDecoded`); a page that decodes but
+//! gives no text (blank, scanned) is named in a `PartialText`. Never a
+//! whole `Text` with a page silently left out.
+#![forbid(unsafe_code)]
+
+#[path = "support/extract.rs"]
+mod extract;
+
+use am_domain::UntrustedContent;
+use am_extract::{ExtractCaps, ExtractKind, Extraction, Extractor, Refusal};
+use extract::{Linked, caps, extractor, pdf_pages, shell};
+
+/// A PDF of text pages with `middle` as the second page's content stream
+/// object body (font `Fa` in scope).
+fn three_pages_with_middle(middle: Vec<u8>) -> Vec<u8> {
+    let page = |content: usize| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Fa 3 0 R >> >> /Contents {content} 0 R >>"
+        )
+        .into_bytes()
+    };
+    extract::pdf_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [4 0 R 5 0 R 6 0 R] /Count 3 >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        page(7),
+        page(8),
+        page(9),
+        extract::stream_obj("", b"BT /Fa 12 Tf 72 720 Td (first) Tj ET"),
+        middle,
+        extract::stream_obj("", b"BT /Fa 12 Tf 72 720 Td (third) Tj ET"),
+    ])
+}
+
+async fn extract_pdf(pdf: Vec<u8>) -> Result<Extraction, Refusal> {
+    let linked = Linked::new();
+    linked.write("doc.pdf", &pdf);
+    extractor(caps())
+        .extract_file(&linked.root, "doc.pdf", ExtractKind::PdfText)
+        .await
+}
+
+/// The file is refused, naming page 2, in words.
+fn assert_page_two_refused(case: &str, got: Result<Extraction, Refusal>) {
+    match got {
+        Err(ref e @ Refusal::PageNotDecoded { page: 2 }) => {
+            let words = e.to_string();
+            assert!(
+                words.contains("page 2 could not be decoded"),
+                "{case}: {words}"
+            );
+            assert!(words.contains("file was refused"), "{case}: {words}");
+        }
+        other => panic!("{case}: not refused naming page 2: {other:?}"),
+    }
+}
+
+/// The extract names page 2 of 3 as not read, keeps the other two pages'
+/// text, and says so in words. Never whole text.
+fn assert_page_two_named(case: &str, got: Result<Extraction, Refusal>) {
+    match got {
+        Ok(
+            ref e @ Extraction::PartialText {
+                ref text,
+                pages,
+                ref without_text,
+            },
+        ) => {
+            assert_eq!(pages, 3, "{case}");
+            assert_eq!(without_text, &vec![2], "{case}");
+            match text.content() {
+                UntrustedContent::Text(t) => {
+                    assert!(t.contains("first") && t.contains("third"), "{case}: {t}")
+                }
+                other => panic!("{case}: {other:?}"),
+            }
+            let notice = e.notice().expect("a partial extract has a notice");
+            assert!(
+                notice.contains("no text read from page 2 of 3"),
+                "{case}: {notice}"
+            );
+        }
+        other => panic!("{case}: page 2 not named: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_blank_page_is_named_as_no_text_read() {
+    let got = extract_pdf(pdf_pages(&["first", "", "third"])).await;
+    assert_page_two_named("blank page", got);
+}
+
+#[tokio::test]
+async fn a_page_whose_stream_fails_to_decode_is_refused() {
+    let broken = extract::stream_obj("/Filter /FlateDecode", b"this is not zlib at all");
+    assert_page_two_refused(
+        "undecodable stream",
+        extract_pdf(three_pages_with_middle(broken)).await,
+    );
+}
+
+#[tokio::test]
+async fn a_page_stopped_at_the_flate_limit_is_refused() {
+    // Past the 64 MiB per-stream Flate limit: pdf_oxide stops the stream
+    // and gives the page no text (DR-345 (c), formerly silent).
+    let bomb = extract::stream_obj("/Filter /FlateDecode", &extract::zlib_run(b' ', 80 << 20));
+    assert_page_two_refused(
+        "page at the Flate limit",
+        extract_pdf(three_pages_with_middle(bomb)).await,
+    );
+}
+
+#[tokio::test]
+async fn a_whole_document_is_whole_text_with_no_notice() {
+    let got = extract_pdf(pdf_pages(&["first", "second"])).await.unwrap();
+    assert!(got.notice().is_none(), "{got:?}");
+    match got {
+        Extraction::Text(part) => match part.content() {
+            UntrustedContent::Text(t) => assert!(t.contains("first") && t.contains("second")),
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_document_with_no_text_on_any_page_is_no_text_layer() {
+    let got = extract_pdf(pdf_pages(&["", ""])).await.unwrap();
+    assert!(
+        matches!(got, Extraction::NoTextLayer { pages: 2 }),
+        "{got:?}"
+    );
+    let notice = got.notice().expect("no text at all is said too");
+    assert!(
+        notice.contains("no text read from any of its 2 pages"),
+        "{notice}"
+    );
+}
+
+#[tokio::test]
+async fn many_pages_without_text_are_named_as_ranges() {
+    let mut pages = vec!["text"; 12];
+    for i in [1, 2, 3, 6, 9, 10] {
+        pages[i] = "";
+    }
+    let got = extract_pdf(pdf_pages(&pages)).await.unwrap();
+    let Extraction::PartialText {
+        ref without_text, ..
+    } = got
+    else {
+        panic!("{got:?}");
+    };
+    assert_eq!(without_text, &vec![2, 3, 4, 7, 10, 11]);
+    let notice = got.notice().unwrap();
+    assert!(
+        notice.contains("no text read from pages 2-4, 7, 10-11 of 12"),
+        "{notice}"
+    );
+}
+
+/// A lying child's page list is checked against the request: pages past
+/// the count or the cap, an empty, unsorted or repeated list, all pages
+/// listed, or a partial answer to a request that was not a PDF.
+#[tokio::test]
+async fn a_lying_child_page_list_is_refused() {
+    let linked = Linked::new();
+    linked.write("a.pdf", b"%PDF");
+    let answer = |pages: u32, list: &str| {
+        format!(
+            r#"{{"ok":{{"PartialText":{{"text":"x","pages":{pages},"without_text":[{list}]}}}}}}"#
+        )
+    };
+    for (case, kind, line) in [
+        ("past the count", ExtractKind::PdfText, answer(2, "3")),
+        ("page zero", ExtractKind::PdfText, answer(2, "0")),
+        ("empty list", ExtractKind::PdfText, answer(2, "")),
+        ("unsorted", ExtractKind::PdfText, answer(3, "2,1")),
+        ("repeated", ExtractKind::PdfText, answer(3, "2,2")),
+        ("every page", ExtractKind::PdfText, answer(2, "1,2")),
+        ("past the page cap", ExtractKind::PdfText, answer(501, "1")),
+        ("not a PDF request", ExtractKind::Text, answer(2, "1")),
+    ] {
+        let ex = Extractor::new(
+            shell(&format!("cat >/dev/null; printf '%s\\n' '{line}'")),
+            ExtractCaps::default(),
+        );
+        let err = ex
+            .extract_file(&linked.root, "a.pdf", kind)
+            .await
+            .expect_err(case);
+        assert!(
+            matches!(
+                err,
+                Refusal::ChildFailed { .. } | Refusal::TooManyPages { .. }
+            ),
+            "{case}: {err:?}"
+        );
+    }
+}
+
+/// pdf_oxide stops reading a content stream past 1,000,000 operators and
+/// says so only in its structured warnings: the page is refused, not
+/// silently cut short.
+#[tokio::test]
+async fn a_page_past_the_operator_cap_is_refused() {
+    let mut ops = b"q Q\n".repeat(600_000);
+    ops.extend_from_slice(b"BT /Fa 12 Tf 72 720 Td (after the cap) Tj ET");
+    let got = extract_pdf(three_pages_with_middle(extract::stream_obj("", &ops))).await;
+    assert_page_two_refused("operator cap", got);
+}
+
+// DR-345, still open (owner question, 2026-12-13): pdf_oxide 0.3.78 reports
+// these only through `log::warn!`, which the child does not read (a direct
+// `log` dependency is the owner's decision). Each test fails today; remove
+// its `ignore` when fixed.
+
+/// A Flate content stream cut off mid-way: pdf_oxide's "partial recovery"
+/// returns the part read as a success when it looks like content.
+#[tokio::test]
+async fn a_cut_flate_stream_is_named_or_refused() {
+    let mut ops = Vec::new();
+    for i in 0..4000 {
+        ops.extend_from_slice(format!("BT /Fa 12 Tf 72 720 Td (line{i}) Tj ET\n").as_bytes());
+    }
+    let whole = extract::zlib_stored(&ops);
+    let cut = whole[..whole.len() / 2].to_vec();
+    let got = extract_pdf(three_pages_with_middle(extract::stream_obj(
+        "/Filter /FlateDecode",
+        &cut,
+    )))
+    .await;
+    assert!(
+        matches!(got, Err(Refusal::PageNotDecoded { page: 2 }))
+            || matches!(got, Err(Refusal::PageNotReadWhole { page: 2 }))
+            || matches!(&got, Ok(Extraction::PartialText { without_text, .. }) if without_text == &vec![2]),
+        "{got:?}"
+    );
+}
+
+/// A Form XObject under a Brotli bomb, drawn after visible text: the
+/// allocation refused at the heap limit inside `read_to_end` fails the
+/// Form's decode, which pdf_oxide skips.
+#[tokio::test]
+async fn a_form_refused_at_the_heap_limit_is_not_whole_text() {
+    let pdf = extract::pdf_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Fa 6 0 R >> /XObject << /Fx 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        extract::stream_obj("", b"BT /Fa 12 Tf 72 720 Td (visible) Tj ET q /Fx Do Q"),
+        extract::stream_obj(
+            "/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Filter /BrotliDecode",
+            &extract::brotli_bomb(48),
+        ),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+    ]);
+    let got = extract_pdf(pdf).await;
+    assert!(!matches!(got, Ok(Extraction::Text(_))), "{got:?}");
+    // Owner, 2026-12-13: a warning the PDF reader logs refuses the file.
+    // A Form is read in the text pass, which reads other pages too, so the
+    // page is not named (or the heap limit stopped the child outright).
+    assert!(
+        matches!(got, Err(Refusal::DocumentNotReadWhole))
+            || matches!(got, Err(Refusal::MemoryLimit { .. })),
+        "{got:?}"
+    );
+    if let Err(e) = got {
+        assert!(e.to_string().contains("file was refused"), "{e}");
+    }
+}
+
+/// Owner, 2026-12-13: "any warning or error pdf_oxide logs during an
+/// extraction makes the result refused or incomplete". A page whose
+/// `/Contents` array holds one element that fails to decode (pdf_oxide
+/// skips it and logs a warning) refuses the file, naming the page, and the
+/// words carry nothing of the file.
+#[tokio::test]
+async fn a_failing_contents_array_element_refuses_the_file_naming_the_page() {
+    let pdf = extract::pdf_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [4 0 R 5 0 R] /Count 2 >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Fa 3 0 R >> >> /Contents 6 0 R >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Fa 3 0 R >> >> /Contents [7 0 R 8 0 R] >>".to_vec(),
+        extract::stream_obj("", b"BT /Fa 12 Tf 72 720 Td (first) Tj ET"),
+        extract::stream_obj("", b"BT /Fa 12 Tf 72 700 Td (kept) Tj ET"),
+        extract::stream_obj("/Filter /FlateDecode", b"secretmarker not a zlib stream"),
+    ]);
+    let got = extract_pdf(pdf).await;
+    match got {
+        Err(ref e @ Refusal::PageNotReadWhole { page: 2 }) => {
+            let words = e.to_string();
+            assert!(words.contains("page 2"), "{words}");
+            assert!(words.contains("file was refused"), "{words}");
+            assert!(!words.contains("secretmarker"), "{words}");
+        }
+        Err(Refusal::PageNotDecoded { page: 2 }) => {}
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The measurement the owner asked for, kept as a test: every PDF shipped
+/// in `fixtures/` and `templates/` (found by listing, so no fixture name
+/// sits in `crates/`) extracts with no reader warning: each is whole text
+/// or "no text layer", never refused for a warning.
+#[tokio::test]
+async fn the_shipped_pdfs_raise_no_reader_warning() {
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut found = Vec::new();
+    for top in ["fixtures", "templates"] {
+        collect_pdfs(&repo.join(top), &mut found);
+    }
+    assert!(found.len() >= 6, "{found:?}");
+    for path in found {
+        let got = extract_pdf(std::fs::read(&path).unwrap()).await;
+        assert!(
+            matches!(
+                got,
+                Ok(Extraction::Text(_)) | Ok(Extraction::NoTextLayer { .. })
+            ),
+            "{}: {got:?}",
+            path.display()
+        );
+    }
+}
+
+fn collect_pdfs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            collect_pdfs(&p, out);
+        } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("pdf")) {
+            out.push(p);
+        }
+    }
+}

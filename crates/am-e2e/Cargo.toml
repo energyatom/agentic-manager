@@ -863,6 +863,15 @@ path = "tests/trust/rule_14_extract_formats.rs"
 name = "rule_14_fuzz_targets"
 path = "tests/trust/rule_14_fuzz_targets.rs"
 
+# DR-345: the extract child's hard heap cap, and the PDF page check.
+[[test]]
+name = "rule_14_heap_cap"
+path = "tests/trust/rule_14_heap_cap.rs"
+
+[[test]]
+name = "rule_14_page_check"
+path = "tests/trust/rule_14_page_check.rs"
+
 # Story 4.6: the extract child binary (src/bin/extract_child.rs).
 [dependencies]
 am-extract.workspace = true

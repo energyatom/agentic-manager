@@ -341,33 +341,38 @@ async fn a_child_that_floods_its_output_is_stopped() {
     still_up(&extractor(caps()), &linked).await;
 }
 
-/// A PDF content stream under LZW expands inside the PDF library before
-/// any size check runs: the parent watches the child's memory and stops it
-/// at the memory cap, in words, and stays up.
+/// The memory watchdog, the second layer behind the child's heap limit
+/// (DR-345): a child whose resident memory passes the cap is stopped, in
+/// words, and the parent stays up. The heap limit now stops every PDF bomb
+/// first (an LZW bomb aborts the child within 0.1 s, faster than the
+/// watchdog's 50 ms tick can see it; rule_14_heap_cap.rs), so the child
+/// here is one that grows its memory outside any heap limit: awk doubling
+/// a string, then spinning.
 #[tokio::test]
-async fn a_pdf_filter_bomb_is_stopped_at_the_memory_cap() {
+async fn a_child_past_the_memory_cap_is_stopped_by_the_watchdog() {
     let linked = Linked::new();
-    // About 600 KB of codes; expanded, about 1.5 GB of zero bytes.
-    linked.write(
-        "bomb.pdf",
-        &extract::pdf_filtered("LZWDecode", &extract::lzw_bomb(400_000)),
+    linked.write("a.txt", b"x");
+    let ex = Extractor::new(
+        shell(
+            "cat >/dev/null; exec awk 'BEGIN { s = \"x\"; while (length(s) < 400000000) s = s s; while (1) {} }'",
+        ),
+        ExtractCaps {
+            max_child_memory: 128 << 20,
+            ..caps()
+        },
     );
-    let ex = extractor(ExtractCaps {
-        max_child_memory: 256 << 20,
-        ..caps()
-    });
     let started = Instant::now();
     let err = ex
-        .extract_file(&linked.root, "bomb.pdf", ExtractKind::PdfText)
+        .extract_file(&linked.root, "a.txt", ExtractKind::Text)
         .await
         .unwrap_err();
     assert!(
-        matches!(err, Refusal::MemoryLimit { cap } if cap == 256 << 20),
+        matches!(err, Refusal::MemoryLimit { cap } if cap == 128 << 20),
         "{err:?}"
     );
     assert!(err.to_string().contains("memory limit"), "{err}");
     assert!(started.elapsed() < Duration::from_secs(20));
-    still_up(&ex, &linked).await;
+    still_up(&extractor(caps()), &linked).await;
 }
 
 /// A lying child (a compromised parser) gets no more through than an
@@ -527,8 +532,14 @@ async fn an_answer_with_too_many_strings_is_refused_before_decoding() {
 /// 147 MB for a content stream and 214 MB for a Form XObject (the output
 /// buffer grows by doubling and pdf_oxide keeps a copy or two); with
 /// pdf_oxide's own 256 MiB default instead, 549 MB and 818 MB, which trip
-/// it. So a pass means the decoder stopped itself at the cap.
+/// it. So a pass means the decoder stopped itself at the cap. The child's
+/// heap limit (DR-345, 512 MiB) sits above the tripwire and is not
+/// accepted here either: Flate must stop at its own limit.
 const TRIPWIRE: u64 = 320 << 20;
+/// DR-345: the filters pdf_oxide does not bound are stopped by the
+/// child's heap limit, in the stream; the watchdog sits far above it.
+const HEAP_LIMIT: u64 = 512 << 20;
+const TRIPWIRE_ABOVE_HEAP: u64 = 2 << 30;
 const BOMB: u64 = 1 << 30;
 
 /// One page whose content stream holds `data` under the `/Filter` value
@@ -576,10 +587,20 @@ fn with_object_stream(filter: &str, data: &[u8]) -> Vec<u8> {
 /// Extract `pdf` with the default caps and the tripwire, and check the
 /// bomb was stopped in the stream: refused or empty, never the tripwire.
 async fn assert_capped_in_stream(case: &str, pdf: Vec<u8>) {
+    assert_stopped(case, pdf, TRIPWIRE, false).await
+}
+
+/// The same, with the tripwire above the child's heap limit, which may be
+/// what stops the bomb (DR-345).
+async fn assert_capped_by_heap(case: &str, pdf: Vec<u8>) {
+    assert_stopped(case, pdf, TRIPWIRE_ABOVE_HEAP, true).await
+}
+
+async fn assert_stopped(case: &str, pdf: Vec<u8>, tripwire: u64, heap_ok: bool) {
     let linked = Linked::new();
     linked.write("bomb.pdf", &pdf);
     let ex = extractor(ExtractCaps {
-        max_child_memory: TRIPWIRE,
+        max_child_memory: tripwire,
         ..caps()
     });
     assert_eq!(ex.caps().max_expanded_bytes, 64 << 20, "the default cap");
@@ -588,15 +609,22 @@ async fn assert_capped_in_stream(case: &str, pdf: Vec<u8>) {
         .extract_file(&linked.root, "bomb.pdf", ExtractKind::PdfText)
         .await;
     match &got {
-        Err(Refusal::MemoryLimit { .. }) => {
-            panic!("{case}: decompression was not stopped in the stream (the tripwire fired)")
+        Err(Refusal::MemoryLimit { cap }) if heap_ok && *cap == HEAP_LIMIT => {}
+        Err(Refusal::MemoryLimit { cap }) => {
+            panic!(
+                "{case}: decompression was not stopped in the stream (the {cap}-byte limit fired)"
+            )
         }
         Err(Refusal::TimedOut { .. }) => panic!("{case}: decompression ran to the time limit"),
         Err(Refusal::ChildFailed { reason }) => panic!("{case}: the child failed: {reason}"),
-        Ok(Extraction::Text(part)) => match part.content() {
-            UntrustedContent::Text(t) => assert!(t.len() < 1 << 20, "{case}: {} bytes", t.len()),
-            other => panic!("{case}: {other:?}"),
-        },
+        Ok(Extraction::Text(part)) | Ok(Extraction::PartialText { text: part, .. }) => {
+            match part.content() {
+                UntrustedContent::Text(t) => {
+                    assert!(t.len() < 1 << 20, "{case}: {} bytes", t.len())
+                }
+                other => panic!("{case}: {other:?}"),
+            }
+        }
         _ => {}
     }
     assert!(
@@ -632,31 +660,28 @@ async fn a_flate_bomb_is_stopped_in_the_stream_in_every_place_text_extraction_de
     }
 }
 
-// DR-345, must-close before v0.1 (owner, 2026-12-13): pdf_oxide 0.3.78 has no
-// output limit for these filters (its LZWDecode, RunLengthDecode and
-// BrotliDecode read to the end), and no way to pass one. Until they are
-// capped in the stream, only the memory watchdog stops them, which is soft
-// on macOS. Each test here fails today; remove its `ignore` when fixed.
+// DR-345 (owner, 2026-12-13): pdf_oxide 0.3.78 has no output limit for
+// these filters (its LZWDecode, RunLengthDecode and BrotliDecode read to
+// the end), and no way to pass one. The child's hard heap limit stops them
+// in the stream, before the memory is touched, with the watchdog far above
+// it (rule_14_heap_cap.rs has the rest of the cases).
 
 #[tokio::test]
-#[ignore = "DR-345, must-close before v0.1: pdf_oxide 0.3.78's LZWDecode has no in-stream limit"]
 async fn an_lzw_bomb_is_stopped_in_the_stream() {
     let pdf = extract::pdf_filtered("LZWDecode", &extract::lzw_bomb(400_000));
-    assert_capped_in_stream("LZW content stream", pdf).await;
+    assert_capped_by_heap("LZW content stream", pdf).await;
 }
 
 #[tokio::test]
-#[ignore = "DR-345, must-close before v0.1: pdf_oxide 0.3.78's RunLengthDecode has no in-stream limit"]
 async fn a_runlength_bomb_is_stopped_in_the_stream() {
     // 2 bytes in, 128 out: 8 MiB in, 512 MiB out.
     let pdf = extract::pdf_filtered("RunLengthDecode", &extract::runlength_bomb(4 << 20));
-    assert_capped_in_stream("RunLength content stream", pdf).await;
+    assert_capped_by_heap("RunLength content stream", pdf).await;
 }
 
 #[tokio::test]
-#[ignore = "DR-345, must-close before v0.1: a Flate stage feeding LZWDecode is capped, the LZW stage is not"]
 async fn a_flate_then_lzw_chain_is_stopped_in_the_stream() {
     let inner = extract::zlib_stored(&extract::lzw_bomb(400_000));
     let pdf = page_with_content("[/FlateDecode /LZWDecode]", &inner);
-    assert_capped_in_stream("Flate then LZW", pdf).await;
+    assert_capped_by_heap("Flate then LZW", pdf).await;
 }

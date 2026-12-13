@@ -25,3 +25,7 @@ calamine.workspace = true
 zip.workspace = true
 encoding_rs.workspace = true
 csv.workspace = true
+# DR-345 (AD-30): the hard heap cap the child sets as its first act.
+cap.workspace = true
+# DR-345: a warning or error the PDF reader logs refuses the file.
+log.workspace = true

@@ -226,3 +226,68 @@ fn the_child_is_found_beside_the_real_binary_only() {
     );
     assert!(PathBuf::from(&command.args[1]).is_absolute());
 }
+
+/// DR-345 (AD-30): the real `agentic-extract` runs under the hard heap
+/// limit. A RunLength bomb (pdf_oxide 0.3.78 has no limit for RunLength)
+/// that would expand to 768 MiB is refused at the heap limit, with the
+/// memory watchdog far above it, in words.
+#[tokio::test]
+async fn the_agentic_child_refuses_a_bomb_at_its_heap_limit() {
+    let mut data = Vec::with_capacity(24 << 20);
+    for _ in 0..(12 << 20) {
+        data.extend_from_slice(&[129, 0]);
+    }
+    data.push(128);
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    let mut stream = format!(
+        "<< /Length {} /Filter /RunLengthDecode >>\nstream\n",
+        data.len()
+    )
+    .into_bytes();
+    stream.extend_from_slice(&data);
+    stream.extend_from_slice(b"\nendstream");
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>".to_vec(),
+        stream,
+    ];
+    for (i, body) in objs.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for off in offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objs.len() + 1
+        )
+        .as_bytes(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("bomb.pdf"), &pdf).unwrap();
+    let root = GrantRoot::new("work", dir.path().canonicalize().unwrap(), Access::Read);
+    let ex = Extractor::new(
+        am_app::extract::command_for(&agentic()).unwrap(),
+        ExtractCaps {
+            max_child_memory: 2 << 30,
+            ..ExtractCaps::default()
+        },
+    );
+    let err = ex
+        .extract_file(&root, "bomb.pdf", ExtractKind::PdfText)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, am_extract::Refusal::MemoryLimit { cap } if cap == 512 << 20),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("file was refused"), "{err}");
+}

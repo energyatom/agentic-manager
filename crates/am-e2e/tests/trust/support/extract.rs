@@ -530,3 +530,68 @@ pub fn pdf_xref_stream(filter: &str, data: &[u8]) -> Vec<u8> {
     out.extend_from_slice(format!("\nendobj\nstartxref\n{xref}\n%%EOF\n").as_bytes());
     out
 }
+
+/// A zlib stream (fixed-Huffman deflate) of at least `bytes` copies of
+/// `byte` (below 144): the literal, then length-258 matches at distance 1.
+pub fn zlib_run(byte: u8, bytes: u64) -> Vec<u8> {
+    assert!(byte < 144);
+    let matches = bytes.saturating_sub(1).div_ceil(258);
+    let mut bits = DeflateBits::new();
+    bits.raw(1, 1);
+    bits.raw(1, 2);
+    bits.code(0x30 + u32::from(byte), 8);
+    for _ in 0..matches {
+        bits.code(0xC5, 8);
+        bits.code(0, 5);
+    }
+    bits.code(0, 7);
+    // Adler-32 of `total` copies of `byte`, in closed form.
+    let n = u128::from(1 + 258 * matches);
+    let v = u128::from(byte);
+    let a = ((1 + n * v) % 65521) as u32;
+    let b = ((n + v * n * (n + 1) / 2) % 65521) as u32;
+    let mut out = vec![0x78, 0x01];
+    out.extend_from_slice(&bits.finish());
+    out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    out
+}
+
+/// A Brotli stream (RFC 7932) of `meta_blocks` meta-blocks of 16 MiB of
+/// zero bytes each: every prefix code has one symbol (zero bits), so one
+/// command (insert one literal, copy 16 MiB - 1 at distance 1) costs 25
+/// bits.
+pub fn brotli_bomb(meta_blocks: usize) -> Vec<u8> {
+    let mut bits = DeflateBits::new();
+    bits.raw(0, 1); // WBITS = 16
+    for _ in 0..meta_blocks {
+        bits.raw(0, 1); // ISLAST = 0
+        bits.raw(2, 2); // MNIBBLES = 6
+        bits.raw((1 << 24) - 1, 24); // MLEN - 1
+        bits.raw(0, 1); // ISUNCOMPRESSED = 0
+        bits.raw(0, 1); // NBLTYPESL = 1
+        bits.raw(0, 1); // NBLTYPESI = 1
+        bits.raw(0, 1); // NBLTYPESD = 1
+        bits.raw(0, 2); // NPOSTFIX = 0
+        bits.raw(0, 4); // NDIRECT = 0
+        bits.raw(0, 2); // context mode LSB6
+        bits.raw(0, 1); // NTREESL = 1
+        bits.raw(0, 1); // NTREESD = 1
+        // Simple prefix codes, one symbol each: literal 0, insert-and-copy
+        // 399 (insert code 1, copy code 23), distance 16 (distance 1).
+        bits.raw(1, 2);
+        bits.raw(0, 2);
+        bits.raw(0, 8);
+        bits.raw(1, 2);
+        bits.raw(0, 2);
+        bits.raw(399, 10);
+        bits.raw(1, 2);
+        bits.raw(0, 2);
+        bits.raw(16, 6);
+        // The one command: copy length 2118 + extra = 16 MiB - 1.
+        bits.raw((1 << 24) - 1 - 2118, 24);
+        bits.raw(0, 1); // distance extra bit
+    }
+    bits.raw(1, 1); // ISLAST
+    bits.raw(1, 1); // ISLASTEMPTY
+    bits.finish()
+}

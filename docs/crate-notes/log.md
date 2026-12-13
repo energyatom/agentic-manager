@@ -1,0 +1,59 @@
+# log 0.4.35
+
+Pinned `=0.4.35` (the version pdf_oxide already compiled), no features
+(`std` comes from other crates; no `max_level_*` or
+`release_max_level_*`). MIT OR Apache-2.0. Owner, 2026-12-13: "Add log 0.4
+as a direct dependency; any warning or error pdf_oxide logs during an
+extraction makes the result refused or incomplete." Used only by
+am-extract's `pdf_log` module, in the extract child.
+
+## How we use it
+
+- `pdf_log::watching()` installs one static `log::Log` with `set_logger`
+  (once per process) and sets the maximum level to `Warn`, so info, debug
+  and trace records are never built. It returns false, and every PDF is
+  refused (`ReaderWarningsNotWatched`), when another logger was installed
+  first, or the run-time or compiled maximum level (`log::max_level()`,
+  `log::STATIC_MAX_LEVEL`) would drop warn records. Nothing else in the
+  child installs a logger: `agentic-extract` runs only `child::main`.
+  `agentic`'s own logger lives in the other binary.
+- The logger counts every record at warn or error, whatever its target
+  (pdf_oxide's targets are its module paths, `pdf_oxide::...`; one site
+  sets `target: "pdf_oxide::fonts"`). In the child only the parsers run,
+  so counting every target is the conservative reading of "pdf_oxide
+  logs". It never calls `record.args()`: a message can quote the file, and
+  none is formatted, stored, written to stderr or passed to the parent.
+  Only the count moves (`pdf_log::count()`).
+- `pdf.rs` compares the count around the document's opening, around each
+  page's content decode (names the page) and around each page's text
+  extraction (does not, see docs/crate-notes/pdf_oxide.md).
+- deny.toml bans `max_level_off`, `max_level_error`,
+  `release_max_level_off` and `release_max_level_error` for log anywhere
+  in the graph, and a unit test checks `STATIC_MAX_LEVEL >= Warn`.
+
+## Measured on ordinary PDFs (2026-12-13)
+
+51 PDFs not built to fail: every PDF in fixtures/ and templates/ (6), the
+macOS licence PDF in 41 languages (`/Library/Documentation/License.lpdf`),
+the Command Line Tools' Acknowledgments.pdf, the ENERGY STAR product
+guide, Automator's sample PDF and one PDF printed from plain text with
+`cupsfilter`. 44 were read (42 text, 2 no text layer), 7 refused
+(`DocumentNotReadWhole`):
+
+- 6 licences in Chinese (3), Japanese, Korean and Hindi: pdf_oxide logs
+  that CID glyphs of the embedded fonts (Identity encoding, no usable
+  ToUnicode entry) "could not be mapped to Unicode". Those characters are
+  missing from the text it returns, so the refusal is a real loss caught,
+  not a false alarm.
+- The ENERGY STAR guide: "Dictionary used where Stream expected, treating
+  as empty stream" (an object holding no content where a stream was
+  expected). Probably no text lost; refused all the same.
+
+So ordinary CJK and some Indic PDFs from a mainstream producer are
+refused today. Owner question in the heap-cap PR.
+
+## Do not
+
+- Do not install another logger in the extract child, lower the maximum
+  level, read `record.args()`, or enable a `max_level_*` feature.
+- Do not bump the version outside a story (Stack pin).

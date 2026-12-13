@@ -7,12 +7,19 @@
 //! writes nothing else. A panic inside a parser is caught and answered as
 //! a refusal; anything worse ends the process, which the parent words as
 //! a refusal.
+//!
+//! The hard heap limit (DR-345): the binary's [`Heap`] holds
+//! [`CHILD_HEAP_LIMIT`] from its first allocation ([`crate::child_heap`]);
+//! [`main`]'s first act is to set it again and check that this `Heap` is
+//! the process's allocator, before it reads anything. If either fails it
+//! exits with [`HEAP_NOT_SET`] and no answer: the child never parses
+//! without the limit.
 
 use std::io::{BufRead, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ExtractCaps, ExtractKind, Output, Refusal, parse};
+use crate::{CHILD_HEAP_LIMIT, ExtractCaps, ExtractKind, Heap, Output, Refusal, parse};
 
 /// The request header the parent writes before the input bytes.
 #[derive(Debug, Serialize, Deserialize)]
@@ -46,19 +53,47 @@ pub const WRONG_COMMAND_LINE: i32 = 2;
 /// of it): exactly `<binary> __extract` runs [`main`]; any other command
 /// line says so on stderr and returns [`WRONG_COMMAND_LINE`] without
 /// reading stdin or answering.
-pub fn run_binary() -> i32 {
+pub fn run_binary(heap: &'static Heap) -> i32 {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next();
     if mode.as_deref() != Some(std::ffi::OsStr::new(MODE)) || args.next().is_some() {
         eprintln!("agentic-extract: started by agentic only (agentic-extract __extract)");
         return WRONG_COMMAND_LINE;
     }
-    main()
+    main(heap)
 }
 
-/// Run the child over this process's stdin and stdout; returns the exit
-/// code (0 when an answer was written).
-pub fn main() -> i32 {
+/// The exit code of a child whose heap limit could not be set.
+pub const HEAP_NOT_SET: i32 = 5;
+
+/// Set `heap` to the child's limit (a no-op when it already holds it),
+/// then check that it is the allocator
+/// this process runs on: an allocation must move its count.
+pub(crate) fn arm(heap: &Heap) -> Result<(), ()> {
+    let limit = usize::try_from(CHILD_HEAP_LIMIT).map_err(|_| ())?;
+    heap.set_limit(limit)?;
+    if heap.limit() != limit {
+        return Err(());
+    }
+    const PROBE: usize = 64 * 1024;
+    let before = heap.allocated();
+    let probe: Vec<u8> = std::hint::black_box(Vec::with_capacity(PROBE));
+    let during = heap.allocated();
+    drop(std::hint::black_box(probe));
+    if during >= before.saturating_add(PROBE) {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+/// Run the child over this process's stdin and stdout, under the hard heap
+/// limit set on `heap`, the binary's `#[global_allocator]`; returns the
+/// exit code (0 when an answer was written).
+pub fn main(heap: &'static Heap) -> i32 {
+    if arm(heap).is_err() {
+        return HEAP_NOT_SET;
+    }
     // A parser panic is answered as a refusal below; keep its message off
     // stderr too (it could quote the input).
     std::panic::set_hook(Box::new(|_| {}));
@@ -128,5 +163,20 @@ pub(crate) fn serve(input: &mut dyn BufRead, caps: &mut Option<ExtractCaps>) -> 
         Err(_) => Answer::Refused(Refusal::Unreadable {
             reason: "the parser failed on this file".into(),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `Heap` that is not the process's allocator is caught: the child
+    /// would otherwise parse with no limit at all. (Unit tests run on the
+    /// system allocator; the trust tests prove the armed limit.)
+    #[test]
+    fn a_heap_that_is_not_the_allocator_fails_closed() {
+        static NOT_THE_ALLOCATOR: Heap = crate::unlimited_heap();
+        assert_eq!(arm(&NOT_THE_ALLOCATOR), Err(()));
+        assert_eq!(NOT_THE_ALLOCATOR.limit(), CHILD_HEAP_LIMIT as usize);
     }
 }
