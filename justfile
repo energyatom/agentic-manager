@@ -103,9 +103,9 @@ supply-chain:
     cargo nextest run -p xtask --run-ignored only
 
 # Enable the tracked git hooks (.githooks/pre-commit runs `just check`) in this
-# clone. The Claude Code hook runs before a command, so a command that edits
-# and commits is judged on the pre-edit tree; this pre-commit hook closes that
-# gap at commit time.
+# clone. Since the owner's 2026-12-13 rule this pre-commit hook is the only
+# gate: the Claude Code hook never builds, and refuses an agent's commit when
+# core.hooksPath does not resolve to this repository's .githooks.
 install-hooks:
     git config core.hooksPath .githooks
 

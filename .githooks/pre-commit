@@ -2,6 +2,10 @@
 # Refuses a commit while `just check` is red (story 1.2 build hook, R7).
 # Enable once per clone with `just install-hooks` (sets core.hooksPath).
 # It checks the working tree as it stands, not only the staged files.
+# Owner, 2026-12-13: this is the only place `just check` runs for a commit;
+# the Claude hook (.claude/hooks/check_before_commit.py) refuses an agent's
+# commit that would not reach it, or that runs a copy of this file, its
+# gate_lock.py or worktree-target-dir that differs from main's committed one.
 #
 # git runs hooks with GIT_DIR and GIT_INDEX_FILE set; in a linked worktree
 # GIT_DIR is the absolute .git/worktrees/<name>. A test that runs `git init`

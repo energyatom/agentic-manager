@@ -2,7 +2,9 @@
 //! written first). A stub `just` on PATH plays the red or green check. The
 //! hooks run from scratch copies whose `gate_lock.py` reads a stubbed free
 //! disk space, against scratch repos: no test depends on this disk or on
-//! which checkout runs it.
+//! which checkout runs it. Since the owner's 2026-12-13 rule only git's
+//! pre-commit runs `just check`; the Claude hook never builds and only
+//! refuses, at once, a commit that pre-commit would not gate.
 #![forbid(unsafe_code)]
 
 mod common;
@@ -79,7 +81,8 @@ fn hook_tree(root: &Path, config: Option<&str>, free: &str) {
     }
 }
 
-/// A scratch repo with a linked worktree, a hook tree and a HOME.
+/// A scratch repo with a linked worktree (git's pre-commit installed), a
+/// hook tree and a HOME.
 struct Scratch {
     _tmp: tempfile::TempDir,
     root: std::path::PathBuf,
@@ -178,46 +181,91 @@ fn run_claude_hook_raw(bin: &Path, payload: &str) -> Output {
     scratch().claude_hook_raw(bin, payload)
 }
 
+/// Owner, 2026-12-13: the Claude hook never runs `just check`, red or
+/// green; git's pre-commit is the gate.
 #[test]
-fn claude_hook_blocks_git_commit_while_check_is_red() {
-    let bin = stub_just(1);
-    let out = run_claude_hook(bin.path(), "git add -A && git commit -m \"story\"");
-    assert_eq!(out.status.code(), Some(2), "exit 2 blocks the tool call");
-    assert!(
-        stderr(&out).contains("just check"),
-        "says why: {}",
-        stderr(&out)
-    );
-    assert!(calls(bin.path()).contains("check"), "ran just check");
+fn claude_hook_never_runs_just_check() {
+    for code in [0, 1] {
+        let bin = stub_just(code);
+        let out = run_claude_hook(bin.path(), "git add -A && git commit -m \"story\"");
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        assert!(calls(bin.path()).is_empty(), "the Claude hook ran just");
+    }
 }
 
 #[test]
-fn claude_hook_blocks_git_c_commit_while_check_is_red() {
-    let bin = stub_just(1);
+fn claude_hook_refuses_a_commit_in_a_folder_that_is_no_checkout() {
+    let bin = stub_just(0);
     let out = run_claude_hook(bin.path(), "git -C /some/worktree commit -m x");
     assert_eq!(out.status.code(), Some(2), "exit 2 blocks the tool call");
 }
 
 #[test]
-fn claude_hook_allows_git_commit_when_check_is_green() {
+fn claude_hook_refuses_a_commit_beside_other_commands() {
     let bin = stub_just(0);
-    let out = run_claude_hook(bin.path(), "git commit -m x");
+    for command in [
+        "cargo fmt\ngit commit -m x",
+        "git config core.hooksPath /dev/null && git commit -m x",
+    ] {
+        let out = run_claude_hook(bin.path(), command);
+        assert_eq!(out.status.code(), Some(2), "{command}: {}", stderr(&out));
+        assert!(stderr(&out).contains("alone"), "{}", stderr(&out));
+    }
+}
+
+/// A scratch whose repo has no core.hooksPath: git's pre-commit would not
+/// run, so every commit is refused, and that shows the hook read it as one.
+#[test]
+fn claude_hook_refuses_a_commit_when_git_hooks_are_not_installed() {
+    let bin = stub_just(0);
+    let s = scratch();
+    git_in(&s.main, &["config", "--unset", "core.hooksPath"]);
+    for command in [
+        "git commit -m x",
+        "git\tcommit -m x",
+        "git commit --no-verify -m x",
+    ] {
+        let out = s.claude_hook(bin.path(), &s.linked, command);
+        assert_eq!(out.status.code(), Some(2), "{command}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("just install-hooks"),
+            "{}",
+            stderr(&out)
+        );
+    }
+    git_in(&s.main, &["config", "core.hooksPath", "/dev/null"]);
+    let out = s.claude_hook(bin.path(), &s.linked, "git commit -m x");
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(calls(bin.path()).is_empty(), "nothing was built");
+}
+
+#[test]
+fn claude_hook_refuses_skipping_git_hooks_on_code() {
+    let bin = stub_just(0);
+    let s = scratch();
+    write(&s.linked, "src.rs", "x\n");
+    for (command, why) in [
+        ("git commit --no-verify -m x", "documents-only"),
+        ("git commit -n -m x", "documents-only"),
+        ("git commit --no-verif -m x", "documents-only"),
+        (
+            "git -c core.hooksPath=/dev/null commit -m x",
+            "skip git's hooks",
+        ),
+        (
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
+            "skip git's hooks",
+        ),
+    ] {
+        let out = s.claude_hook(bin.path(), &s.linked, command);
+        assert_eq!(out.status.code(), Some(2), "{command}: {}", stderr(&out));
+        assert!(stderr(&out).contains(why), "{command}: {}", stderr(&out));
+    }
+    std::fs::remove_file(s.linked.join("src.rs")).unwrap();
+    write(&s.linked, "docs/a.md", "x\n");
+    let out = s.claude_hook(bin.path(), &s.linked, "git commit --no-verify -m x");
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    assert!(calls(bin.path()).contains("check"), "ran just check");
-}
-
-#[test]
-fn claude_hook_blocks_commit_after_an_escaped_newline() {
-    let bin = stub_just(1);
-    let out = run_claude_hook(bin.path(), "git add -A\ngit commit -m x");
-    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
-}
-
-#[test]
-fn claude_hook_blocks_commit_after_a_tab() {
-    let bin = stub_just(1);
-    let out = run_claude_hook(bin.path(), "git\tcommit -m x");
-    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(calls(bin.path()).is_empty(), "nothing was built");
 }
 
 #[test]
@@ -253,17 +301,14 @@ fn claude_hook_blocks_a_payload_without_tool_input_text() {
 }
 
 #[test]
-fn claude_hook_runs_the_check_in_the_payload_cwd() {
+fn claude_hook_judges_the_commit_in_the_payload_cwd() {
     let bin = stub_just(0);
     let s = scratch();
     let out = s.claude_hook(bin.path(), &s.linked, "git commit -m x");
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    let ran_in = std::fs::read_to_string(bin.path().join("cwd")).unwrap();
-    assert_eq!(
-        Path::new(ran_in.trim()),
-        s.linked,
-        "just check ran in the payload's cwd"
-    );
+    let out = s.claude_hook(bin.path(), &s.main, "git commit -m x");
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(calls(bin.path()).is_empty(), "nothing was built");
 }
 
 #[test]
@@ -353,17 +398,28 @@ fn the_repo_names_one_worktree_dir_for_both_hooks() {
     assert_eq!(text.trim(), "~/cargo-target/agentic-worktrees");
 }
 
+/// The Claude hook probes the one worktree dir's lock (never waits on it)
+/// and leaves it free.
 #[test]
-fn claude_hook_uses_the_one_worktree_dir_in_a_linked_worktree() {
+fn claude_hook_probes_the_one_worktree_dirs_lock() {
     let s = scratch();
     let bin = stub_just(0);
+    let lock = format!("{}.lock", worktree_dir(&s.home));
+    std::fs::create_dir_all(s.home.join("cargo-target")).unwrap();
+    let file = std::fs::File::create(&lock).unwrap();
+    file.try_lock().unwrap();
+    let out = s.claude_hook(bin.path(), &s.linked, "git commit -m x");
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("another gate is running"),
+        "{}",
+        stderr(&out)
+    );
+    file.unlock().unwrap();
     let out = s.claude_hook(bin.path(), &s.linked, "git commit -m x");
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    assert_eq!(
-        target_dir_seen(bin.path()),
-        worktree_dir(&s.home),
-        "a linked worktree builds into the one worktree dir, never the shared cache"
-    );
+    file.try_lock().expect("the probe left the lock free");
+    assert!(calls(bin.path()).is_empty(), "nothing was built");
 }
 
 fn target_dir_seen(bin: &Path) -> String {
@@ -375,7 +431,16 @@ fn scratch_repo_with_linked_worktree(scratch: &Path) -> (std::path::PathBuf, std
     let main = scratch.join("main");
     std::fs::create_dir(&main).unwrap();
     git_in(&main, &["init", "-q"]);
-    git_in(&main, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    // git's pre-commit installed as `just install-hooks` does it, with the
+    // files it runs and reads committed.
+    for file in [GIT_HOOK, HELPER, ".claude/worktree-target-dir"] {
+        let text = std::fs::read_to_string(repo_root().join(file)).unwrap();
+        write(&main, file, &text);
+    }
+    chmod_x(&main.join(GIT_HOOK));
+    git_in(&main, &["add", "-A"]);
+    git_in(&main, &["commit", "-q", "-m", "init"]);
+    git_in(&main, &["config", "core.hooksPath", ".githooks"]);
     let linked = scratch.join("linked");
     git_in(
         &main,
@@ -506,6 +571,38 @@ fn claude_settings_register_the_hook_for_bash_and_the_terminal() {
     assert!(
         found,
         "the Bash and terminal PreToolUse hook runs {CLAUDE_HOOK}: {text}"
+    );
+}
+
+/// An instant hook needs no 1800 s; a hook past the harness timeout is
+/// cancelled and the command runs, so the timeout stays well above the
+/// hook's own 60 s deadline, after which it refuses.
+#[test]
+fn claude_settings_give_the_commit_hook_a_short_timeout() {
+    let text = std::fs::read_to_string(repo_root().join(".claude/settings.json")).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let timeouts: Vec<u64> = v["hooks"]["PreToolUse"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|e| e["hooks"].as_array().cloned().unwrap_or_default())
+        .filter(|h| {
+            h["command"]
+                .as_str()
+                .is_some_and(|c| c.contains("check-before-commit.sh"))
+        })
+        .filter_map(|h| h["timeout"].as_u64())
+        .collect();
+    assert_eq!(timeouts, vec![300], "{text}");
+    let hook =
+        std::fs::read_to_string(repo_root().join(".claude/hooks/check_before_commit.py")).unwrap();
+    assert!(
+        hook.contains("\nDEADLINE = 60\n"),
+        "the hook's own deadline"
+    );
+    assert!(
+        !hook.contains("\"just\", \"check\""),
+        "the Claude hook never runs just check"
     );
 }
 
