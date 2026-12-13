@@ -837,7 +837,8 @@ fn open(p: &str, args: &Args) -> Result<am_app::runtime::Opened, am_app::runtime
     open_project(&places, identity.as_ref(), &req, &mut TerminalPrompt)
 }
 
-/// Resolves on Ctrl-C (SIGINT), SIGTERM or SIGHUP: a clean close.
+/// Resolves on Ctrl-C (SIGINT), SIGTERM or SIGHUP: a clean close. On macOS a
+/// Ctrl-C after that only says the stop is under way (DR-250).
 /// The stop signals, installed when this is called, not when the returned
 /// future is first polled: `serve` calls it before the project opens, so a
 /// SIGINT, SIGTERM or SIGHUP that arrives after the marker is written but
@@ -858,6 +859,8 @@ fn stop_signal() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Sen
                     _ = term.recv() => {}
                     _ = hup.recv() => {}
                 }
+                #[cfg(target_os = "macos")]
+                tokio::spawn(am_app::stop_watch::say_on_repeat(int));
             });
         }
     }
