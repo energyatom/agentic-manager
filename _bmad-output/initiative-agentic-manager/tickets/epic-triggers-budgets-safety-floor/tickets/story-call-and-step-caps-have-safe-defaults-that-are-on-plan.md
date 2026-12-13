@@ -131,7 +131,7 @@ As the Code Map, with these choices:
 ### 2026-12-13 — Review pass (round 1, quick lens, one fresh reviewer; last round: no medium or higher was fixed)
 - verdicts: 7 findings — high 0, medium 1, low 6
 - findings:
-  - `[medium]` `[defer]` The verify's widening line (classification in `is_widening` on seven paths) is not met: the function and most paths do not exist before 4.17. DR-334 (must close, target 4.17); owner question 3.
+  - `[medium]` `[defer]` The verify's widening line (classification in `is_widening` on seven paths) is not met: the function and most paths do not exist before 4.17. DR-338 (must close, target 4.17); owner question 3.
   - `[low]` `[patch]` A raise at or under the cap with no retype got the retype words. Fixed: the at-or-under check runs first.
   - `[low]` `[patch]` The Failure text of a count breach after an earlier Raise once said "or leave this run stopped" next to "the attempt failed". Fixed: the clause is dropped on that path.
   - `[low]` `[patch]` The step rank's doc overstated its order (same-millisecond starts rank by insert order). Fixed: the doc says so.
@@ -141,7 +141,7 @@ As the Code Map, with these choices:
 
 ## Auto Run Result
 
-- Built story 4.31: per-run call and step count caps (defaults 200 and 100, always on) checked in the writer; a breach is a Budget ask naming the scope and pauses the workflow's schedules; a count cap is not raised once; every Raise once is typed twice (DR-327). DR-324 and DR-327 closed; DR-334 added for 4.17.
+- Built story 4.31: per-run call and step count caps (defaults 200 and 100, always on) checked in the writer; a breach is a Budget ask naming the scope and pauses the workflow's schedules; a count cap is not raised once; every Raise once is typed twice (DR-327). DR-324 and DR-327 closed; DR-338 added for 4.17.
 - Review: one round (no medium or higher fixed, so no second round).
 
 ## Verification
