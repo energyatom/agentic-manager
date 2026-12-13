@@ -11,12 +11,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::entities::{Company, PayloadDecl, ReviewDecl, Seat, Step, Table, Workflow};
 use crate::finding::Report;
-use crate::refs::HandOffLine;
+use crate::refs::{EventLine, HandOffLine};
+
+/// One edge of the workflow graph: from, to, file, line, and whether it is
+/// an event trigger (story 4.15) rather than a hand-off.
+type GraphEdge = (String, String, String, u32, bool);
 
 /// Every hand-off's checks across files; findings go to the report of the
 /// workflow file that declares it.
 pub(crate) fn check(
     lines: &[HandOffLine],
+    events: &[EventLine],
     company: Option<&Company>,
     seats: &BTreeMap<String, Seat>,
     tables: &BTreeMap<String, Table>,
@@ -37,7 +42,7 @@ pub(crate) fn check(
         })
         .unwrap_or_default();
     // Workflow edges for the cycle check: (from, to, file, line).
-    let mut edges: Vec<(String, String, String, u32)> = Vec::new();
+    let mut edges: Vec<GraphEdge> = event_edges(events, workflows);
     for at in lines {
         let Some((w, i)) = sender(workflows, &at.file, &at.step) else {
             continue;
@@ -180,6 +185,7 @@ pub(crate) fn check(
                     h.to_workflow.clone(),
                     at.file.clone(),
                     at.line,
+                    false,
                 ));
                 vec![target.team.clone()]
             }
@@ -315,8 +321,8 @@ fn sender<'w>(
 
 /// AD-44 (the hand-off half): a cycle of workflow hand-offs is an error at
 /// the hand-off that closes it, naming every workflow in it once.
-fn cycles(edges: &[(String, String, String, u32)], reports: &mut BTreeMap<String, Report>) {
-    let mut sorted: Vec<&(String, String, String, u32)> = edges.iter().collect();
+fn cycles(edges: &[GraphEdge], reports: &mut BTreeMap<String, Report>) {
+    let mut sorted: Vec<&GraphEdge> = edges.iter().collect();
     sorted.sort();
     let nodes: BTreeSet<&str> = sorted.iter().map(|e| e.0.as_str()).collect();
     let mut done: BTreeSet<String> = BTreeSet::new();
@@ -325,38 +331,109 @@ fn cycles(edges: &[(String, String, String, u32)], reports: &mut BTreeMap<String
             continue;
         }
         let mut stack: Vec<String> = Vec::new();
-        visit(start, &sorted, &mut stack, &mut done, reports);
+        let mut path: Vec<&GraphEdge> = Vec::new();
+        visit(start, &sorted, &mut stack, &mut path, &mut done, reports);
     }
 }
 
-fn visit(
+/// Story 4.15 (AD-44): the event-trigger edges of the workflow graph: the
+/// source workflow (a `document_updated` source: every workflow with a
+/// step that versions the document) to the workflow the trigger is in.
+fn event_edges(events: &[EventLine], workflows: &BTreeMap<String, Workflow>) -> Vec<GraphEdge> {
+    let mut out = Vec::new();
+    for e in events {
+        let Some(target) = e
+            .file
+            .strip_prefix("workflows/")
+            .and_then(|f| f.rsplit_once('.'))
+            .map(|(stem, _)| stem)
+            .filter(|stem| workflows.contains_key(*stem))
+        else {
+            continue;
+        };
+        let sources: Vec<String> = match e.on.split_once(':') {
+            Some(("workflow_completed", wf)) => vec![wf.to_string()],
+            Some(("step_completed", at)) => at
+                .split_once('/')
+                .map(|(wf, _)| vec![wf.to_string()])
+                .unwrap_or_default(),
+            Some(("document_updated", doc)) => workflows
+                .values()
+                .filter(|w| w.steps.iter().any(|s| s.document.as_deref() == Some(doc)))
+                .map(|w| w.id.clone())
+                .collect(),
+            _ => Vec::new(),
+        };
+        for s in sources {
+            out.push((s, target.to_string(), e.file.clone(), e.line, true));
+        }
+    }
+    out
+}
+
+fn visit<'e>(
     node: &str,
-    edges: &[&(String, String, String, u32)],
+    edges: &[&'e GraphEdge],
     stack: &mut Vec<String>,
+    path: &mut Vec<&'e GraphEdge>,
     done: &mut BTreeSet<String>,
     reports: &mut BTreeMap<String, Report>,
 ) {
     stack.push(node.to_string());
-    for e in edges.iter().filter(|e| e.0 == node) {
+    for e in edges.iter().copied().filter(|e| e.0 == node) {
         if let Some(at) = stack.iter().position(|n| n == &e.1) {
-            let mut path: Vec<&str> = stack[at..].iter().map(String::as_str).collect();
-            path.push(&e.1);
+            let mut names: Vec<&str> = stack[at..].iter().map(String::as_str).collect();
+            names.push(&e.1);
             let rep = reports
                 .entry(e.2.clone())
                 .or_insert_with(|| Report::new(&e.2));
-            rep.error(
-                e.3,
-                format!(
-                    "hand-offs between workflows make a cycle: {}",
-                    path.join(" → ")
-                ),
-                format!(
-                    "remove the hand-off from '{}' to '{}', or hand off to a workflow outside the cycle",
-                    e.0, e.1
-                ),
-            );
+            let mut cycle: Vec<&GraphEdge> = path[at..].to_vec();
+            cycle.push(e);
+            if cycle.iter().all(|c| !c.4) {
+                rep.error(
+                    e.3,
+                    format!(
+                        "hand-offs between workflows make a cycle: {}",
+                        names.join(" → ")
+                    ),
+                    format!(
+                        "remove the hand-off from '{}' to '{}', or hand off to a workflow outside the cycle",
+                        e.0, e.1
+                    ),
+                );
+            } else {
+                let at_lines: Vec<String> = cycle
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "{}:{} ({} '{}' → '{}')",
+                            c.2,
+                            c.3,
+                            if c.4 { "event trigger" } else { "hand-off" },
+                            c.0,
+                            c.1
+                        )
+                    })
+                    .collect();
+                rep.error(
+                    e.3,
+                    format!(
+                        "event triggers and hand-offs between workflows make a cycle: {}; its edges: {}",
+                        names.join(" → "),
+                        at_lines.join(", ")
+                    ),
+                    format!(
+                        "remove the {} from '{}' to '{}', or start a workflow outside the cycle (AD-44)",
+                        if e.4 { "event trigger" } else { "hand-off" },
+                        e.0,
+                        e.1
+                    ),
+                );
+            }
         } else if !done.contains(e.1.as_str()) {
-            visit(&e.1, edges, stack, done, reports);
+            path.push(e);
+            visit(&e.1, edges, stack, path, done, reports);
+            path.pop();
         }
     }
     stack.pop();

@@ -24,6 +24,10 @@ pub struct Company {
     pub week_start: String,
     /// Event-trigger chains stop past this depth (AD-44; default 3, at most 5).
     pub max_chain_depth: u8,
+    /// Story 4.15 (AD-9, AD-44): the cap of one chain's runs started by a
+    /// trigger or a hand-off, company-currency micro-units; `None` takes
+    /// the default (the lowest workflow `scheduled_per_run` × depth).
+    pub max_chain_spend: Option<i64>,
     pub teams: Vec<Team>,
     pub hats: Vec<Hat>,
     /// The company default model (story 2.6, owner Q4(a)): a seat with no

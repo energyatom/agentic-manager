@@ -165,6 +165,12 @@ const KNOWN: &[&str] = &[
     // no cap, and queues nothing for a paused schedule.
     "RecordCatchUp",
     "SkipCatchUp",
+    // Story 4.15: System syncs an event trigger (it never sets one active:
+    // a new or widened one starts `paused:owner`); a person alone resumes
+    // one, and one from another department only confirmed
+    // (trigger_chain_refusals, widening_cross_team_trigger).
+    "SyncEventTrigger",
+    "ResumeEventTrigger",
 ];
 
 /// A new writer command fails here until it is classified (does it resume

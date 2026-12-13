@@ -2736,6 +2736,17 @@ fn cap_section(places: &Places, project: &Path, out: &mut dyn Write, err: &mut d
         Ok(layout) => layout.state_db(),
         Err(_) => return,
     };
+    // Story 4.15 (owner answer (d) to PR 159): the chain cap warning.
+    if let Some(snapshot) = am_config::load(project).ok().and_then(|l| l.snapshot) {
+        let accounts = crate::prices::this_macs_accounts(places).0;
+        if let Some(words) = crate::prices::chain_cap_warning(&snapshot, Some(&accounts)) {
+            let _ = writeln!(
+                out,
+                "agentic: warning: {words}; {}",
+                crate::prices::CHAIN_CAP_FIX
+            );
+        }
+    }
     match crate::budgets::status_lines(project, &db) {
         Ok(lines) => {
             for line in lines {

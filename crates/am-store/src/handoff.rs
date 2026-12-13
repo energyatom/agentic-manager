@@ -932,16 +932,33 @@ pub(crate) fn deliver(
         chain.push((run, workflow));
         at = parent;
     }
-    if chain.iter().any(|(_, w)| w == &d.to_workflow) {
+    // Story 4.15 (AD-44): the sending run's chain too (a run a trigger
+    // started has no hand-off parent), and the depth limit of a chain a
+    // trigger started.
+    let in_parents = chain.iter().any(|(_, w)| w == &d.to_workflow);
+    let by_chain = crate::chains::handoff_check(tx, &d.from_run, &d.to_workflow, now)?;
+    if in_parents || by_chain.is_err() {
         let item = crate::new_id();
         tx.execute(
             "UPDATE handoff_deliveries SET status = 'refused', ended_at = ?2 WHERE id = ?1",
             params![delivery_id, now],
         )?;
-        let words = format!(
-            "The hand-off from {}/{} step {} into the workflow {} was refused: that workflow is already in this chain of runs, so starting it would make a cycle (AD-44).",
-            d.from_team, d.from_workflow, d.from_step, d.to_workflow
-        );
+        let (reason, words) = match by_chain {
+            Err((why_words, "depth")) if !in_parents => (
+                "depth",
+                format!(
+                    "The hand-off from {}/{} step {} into the workflow {} was refused: {why_words}",
+                    d.from_team, d.from_workflow, d.from_step, d.to_workflow
+                ),
+            ),
+            _ => (
+                "cycle",
+                format!(
+                    "The hand-off from {}/{} step {} into the workflow {} was refused: that workflow is already in this chain of runs, so starting it would make a cycle (AD-44).",
+                    d.from_team, d.from_workflow, d.from_step, d.to_workflow
+                ),
+            ),
+        };
         insert_failure(
             tx,
             &item,
@@ -963,7 +980,7 @@ pub(crate) fn deliver(
             (
                 "handoff.refused".into(),
                 delivery_id.to_string(),
-                Some(json!({"reason": "cycle", "to_workflow": d.to_workflow})),
+                Some(json!({"reason": reason, "to_workflow": d.to_workflow})),
             ),
         ]));
     }
@@ -975,6 +992,7 @@ pub(crate) fn deliver(
         "UPDATE handoff_deliveries SET status = 'delivered', to_run = ?2, ended_at = ?3 WHERE id = ?1",
         params![delivery_id, run_id, now],
     )?;
+    crate::chains::handoff_join(tx, &d.from_run, run_id, &d.to_workflow, d.taint, now)?;
     Ok(Some(vec![(
         "handoff.started".into(),
         delivery_id.to_string(),
@@ -983,7 +1001,7 @@ pub(crate) fn deliver(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn insert_failure(
+pub(crate) fn insert_failure(
     tx: &Transaction,
     item: &str,
     run_id: &str,

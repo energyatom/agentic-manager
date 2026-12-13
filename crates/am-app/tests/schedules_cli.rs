@@ -372,3 +372,110 @@ fn list_reads_without_a_terminal() {
     );
     assert!(ran.out.contains("agentic serve"), "{}", ran.all());
 }
+
+impl Env {
+    /// Story 4.15: one synced event trigger of `hello` (`paused:owner`),
+    /// from another department's source when `cross_team`: its id.
+    fn with_event_trigger(&self, root: &Path, cross_team: bool) -> String {
+        let opened = open_project(
+            &self.places,
+            &FakeProjectIdentity::new("Test Mac"),
+            &OpenRequest {
+                root: root.to_path_buf(),
+                confirm_move: false,
+                take_over: false,
+            },
+            &mut NoPrompt,
+        )
+        .unwrap();
+        let id = am_store::new_id();
+        opened
+            .store
+            .writer()
+            .exec(
+                scheduler(),
+                WriteCommand::SyncEventTrigger {
+                    trigger_id: id.clone(),
+                    workflow: "hello".into(),
+                    index: NEXT_INDEX.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+                    on: "workflow_completed:wf-source".into(),
+                    only_if: "succeeded".into(),
+                    cross_team,
+                    max_chain_depth: 3,
+                },
+            )
+            .unwrap();
+        drop(opened);
+        id
+    }
+}
+
+/// Owner answer (a) to PR 159 (2026-12-13): a person at a real
+/// interactive terminal resumes an event trigger from another department
+/// by typing the confirmation the command asks for (as `agentic stop
+/// --release` does); anything else typed, or a piped stdin, resumes
+/// nothing and writes nothing. A same-department event trigger resumes
+/// with no question.
+#[test]
+fn a_cross_department_event_trigger_resumes_on_a_terminal_only_with_the_typed_confirmation() {
+    let env = env();
+    let root = env.copy();
+    let id = env.with_event_trigger(&root, true);
+    let before = env.audit(&root);
+
+    let piped = FakeTerminal::piped();
+    let ran = env.run(&["resume", &id], &root, &piped);
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    assert!(ran.err.contains("terminal"), "{}", ran.all());
+    assert_eq!(piped.reads(), 0);
+
+    let t = FakeTerminal::new();
+    t.line("yes");
+    let ran = env.run(&["resume", &id], &root, &t);
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    assert!(
+        ran.err.contains("widen"),
+        "says what to type: {}",
+        ran.all()
+    );
+    assert_eq!(env.state(&root, &id).state, "paused:owner");
+    assert_eq!(env.audit(&root), before, "nothing written");
+    env.assert_closed(&root);
+
+    // Ctrl-C at the prompt, or the input ending: nothing written.
+    for t in [
+        {
+            let t = FakeTerminal::new();
+            t.interrupt();
+            t
+        },
+        FakeTerminal::new(),
+    ] {
+        let ran = env.run(&["resume", &id], &root, &t);
+        assert_eq!(ran.code, 1, "{}", ran.all());
+        assert_eq!(env.state(&root, &id).state, "paused:owner");
+        assert_eq!(env.audit(&root), before, "nothing written");
+        env.assert_closed(&root);
+    }
+
+    let t = FakeTerminal::new();
+    t.line("widen");
+    let ran = env.run(&["resume", &id], &root, &t);
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert!(
+        ran.out.contains("wf-source"),
+        "names the source: {}",
+        ran.all()
+    );
+    assert_eq!(env.state(&root, &id).state, "active");
+    let last = env.audit(&root).last().cloned().unwrap();
+    assert_eq!(last["action"], "trigger.resumed", "{last}");
+    assert_eq!(last["actor"]["kind"], "human", "{last}");
+    assert_eq!(last["args"]["confirmed"], true, "{last}");
+    env.assert_closed(&root);
+
+    let same = env.with_event_trigger(&root, false);
+    let ran = env.run(&["resume", &same], &root, &FakeTerminal::new());
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert_eq!(env.state(&root, &same).state, "active");
+}

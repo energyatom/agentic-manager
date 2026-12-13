@@ -232,6 +232,7 @@ async fn fifty_seeded_interleavings_never_pass_a_shared_scope_jointly() {
                 },
             )]),
             seats: BTreeMap::new(),
+            chain: None,
         };
         let p = project();
         let outcome = run(&p, &fan_shape(models, max, budgets)).await;

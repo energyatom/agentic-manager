@@ -53,6 +53,7 @@ pub(crate) const COMPANY_KEYS: &[&str] = &[
     "currency",
     "week_start",
     "max_chain_depth",
+    "max_chain_spend",
     "budget",
     "default_model",
     "teams",
@@ -408,6 +409,8 @@ pub(crate) fn company(
     let week_start =
         value(f.choice(rep, "week_start", WEEKDAYS)).unwrap_or_else(|| "monday".into());
     let max_chain_depth = f.int(rep, "max_chain_depth", 1, 5).unwrap_or(3) as u8;
+    // Story 4.15 (AD-9, AD-44): the chain cap, in company-currency units.
+    let max_chain_spend = f.micros(rep, "max_chain_spend");
     // Story 4.2 (AD-9): the company week cap, in company-currency units.
     let budget = f.get("budget").and_then(|n| {
         let b = fields(rep, n, "budget")?;
@@ -501,6 +504,7 @@ pub(crate) fn company(
         currency: currency?.value,
         week_start,
         max_chain_depth,
+        max_chain_spend,
         teams,
         hats,
         default_model,
@@ -3575,6 +3579,7 @@ fn trigger(rep: &mut Report, refs: &mut Refs, node: &Node) -> Option<Trigger> {
                 );
                 return None;
             }
+            refs.event_line(rep, &on.value, on.line);
             Some(Trigger::Event {
                 on: on.value,
                 only_if,

@@ -88,6 +88,71 @@ pub(crate) fn fire_skipped(
     raise(tx, &app, &notice, now).map(Some)
 }
 
+/// Story 4.15 (owner answer (b) to PR 159, 2026-12-13): an event an event
+/// trigger heard that started no run of its own: `folded` into the run of
+/// its workflow already queued by a trigger, or dropped while Stop
+/// everything held (`stopped`) or the trigger was paused (`paused`). One
+/// open notice per workflow and reason (as [`fire_skipped`]): its body
+/// says later ones are folded into it while it is open; the audit log
+/// keeps each event. `on` (config words) goes only into the untrusted
+/// detail.
+pub(crate) fn event_skipped(
+    tx: &Transaction,
+    workflow: &str,
+    on: &str,
+    reason: &str,
+    now: &str,
+) -> Result<Option<Entry>, StoreError> {
+    let (title, body) = match reason {
+        "folded" => (
+            format!("Workflow-trigger events were folded into a queued run: workflow `{workflow}`"),
+            format!(
+                "An event that starts `{workflow}` found a run of it already queued by a trigger, so it started no run of its own: the queued run reads the latest state when it starts, and at most one such run waits per workflow. Further events folded into that queued run while this notice is open raise no new notice; each is in the audit log (`trigger.coalesced`). `agentic schedules list` shows the trigger."
+            ),
+        ),
+        "stopped" => (
+            format!(
+                "A workflow-trigger event started no run (Stop everything): workflow `{workflow}`"
+            ),
+            format!(
+                "An event that starts `{workflow}` came while Stop everything held, so it started and queued nothing, and it does not run later. Further events dropped for the same reason while this notice is open raise no new notice; each is in the audit log (`trigger.event_dropped`)."
+            ),
+        ),
+        "paused" => (
+            format!(
+                "A workflow-trigger event started no run (trigger paused): workflow `{workflow}`"
+            ),
+            format!(
+                "An event that starts `{workflow}` came while its trigger was paused, so it started and queued nothing, and it does not run later. Further events dropped for the same reason while this notice is open raise no new notice; each is in the audit log (`trigger.event_dropped`). `agentic schedules list` shows how to resume the trigger."
+            ),
+        ),
+        _ => return Ok(None),
+    };
+    let open: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM notices WHERE kind = ?1 AND status = 'open' AND title = ?2)",
+        params![NOTICE_FIRE_SKIPPED, title],
+        |r| r.get(0),
+    )?;
+    if open {
+        return Ok(None);
+    }
+    let id = crate::new_id();
+    let notice = NewNotice {
+        detail: UntrustedData::text(
+            format!("notice:{id}"),
+            format!("first event: {on} at {now}"),
+        ),
+        id,
+        kind: NOTICE_FIRE_SKIPPED.into(),
+        title,
+        body,
+    };
+    let app = Actor::System {
+        component: "scheduler".into(),
+    };
+    raise(tx, &app, &notice, now).map(Some)
+}
+
 /// The one notice of a schedule's missed fires: "N missed; ran the newest
 /// K; skipped M" and `why`. `ran` of them have a run; nothing is raised
 /// when that is all of them. `newest` says the ones that ran are the

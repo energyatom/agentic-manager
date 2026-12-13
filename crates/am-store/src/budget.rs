@@ -46,11 +46,14 @@ pub enum CapScope {
     WorkflowWeek,
     WorkflowMonth,
     CompanyWeek,
+    /// Story 4.15 (AD-9, AD-44): the runs a trigger or a hand-off started
+    /// in one chain (every run, the root included), keyed by the chain id.
+    Chain,
 }
 
 impl CapScope {
     /// Every scope, in the order the writer checks them.
-    pub const ALL: [CapScope; 9] = [
+    pub const ALL: [CapScope; 10] = [
         CapScope::Call,
         CapScope::Step,
         CapScope::Run,
@@ -60,6 +63,7 @@ impl CapScope {
         CapScope::WorkflowWeek,
         CapScope::WorkflowMonth,
         CapScope::CompanyWeek,
+        CapScope::Chain,
     ];
 
     /// The id the store and the API use.
@@ -74,6 +78,7 @@ impl CapScope {
             CapScope::WorkflowWeek => "workflow_week",
             CapScope::WorkflowMonth => "workflow_month",
             CapScope::CompanyWeek => "company_week",
+            CapScope::Chain => "chain",
         }
     }
 
@@ -89,6 +94,7 @@ impl CapScope {
             CapScope::WorkflowWeek => "workflow week",
             CapScope::WorkflowMonth => "workflow month",
             CapScope::CompanyWeek => "company week",
+            CapScope::Chain => "chain",
         }
     }
 
@@ -115,6 +121,9 @@ pub struct CallCaps {
     pub workflow_week: Option<i64>,
     pub workflow_month: Option<i64>,
     pub company_week: Option<i64>,
+    /// Story 4.15 (AD-9): the chain cap (`max_chain_spend`), reserved
+    /// against by every run of a chain, the root included.
+    pub chain: Option<i64>,
     /// The workflows that use the call's seat: their schedules pause on a
     /// seat breach.
     pub seat_workflows: Vec<String>,
@@ -135,6 +144,7 @@ impl CallCaps {
             workflow_week: None,
             workflow_month: None,
             company_week: None,
+            chain: None,
             seat_workflows: Vec::new(),
         }
     }
@@ -222,6 +232,9 @@ pub struct Budgets {
     pub company_week: Option<i64>,
     pub workflows: BTreeMap<String, WorkflowCaps>,
     pub seats: BTreeMap<String, SeatCaps>,
+    /// Story 4.15 (AD-9, AD-44): `max_chain_spend`, the cap of one chain's
+    /// runs started by a trigger or a hand-off.
+    pub chain: Option<i64>,
 }
 
 impl Budgets {
@@ -242,6 +255,7 @@ impl Budgets {
             workflow_week: wf.per_week,
             workflow_month: wf.per_month,
             company_week: self.company_week,
+            chain: self.chain,
             seat_workflows: st.workflows,
         }
     }
@@ -300,6 +314,9 @@ pub fn raise_once_reach(b: &BudgetBreachRow) -> String {
             format!("all runs of the workflow `{}`", b.scope_key)
         }
         CapScope::CompanyWeek => "all runs in the company".to_string(),
+        CapScope::Chain => {
+            return "A chain cap cannot be raised once: raise `max_chain_spend` in company.yaml, or leave the run stopped.".to_string();
+        }
     };
     let last = match scope {
         CapScope::SeatMonth | CapScope::WorkflowMonth => {
@@ -372,6 +389,8 @@ enum Filter<'a> {
         month: &'a str,
     },
     CompanyWeek(&'a str),
+    /// Story 4.15: the ledger rows of every run of the chain.
+    Chain(&'a str),
 }
 
 /// What one scope holds: checkable settled and reserved amounts, and the
@@ -468,6 +487,10 @@ fn sums(conn: &Connection, filter: &Filter, currency: &str) -> Result<Sums, Stor
             s + &month_where(month, &mut arg)?
         }
         Filter::CompanyWeek(week) => format!("l.week = {}", arg(week)),
+        Filter::Chain(chain) => format!(
+            "l.run_id IN (SELECT run_id FROM trigger_chains WHERE chain_id = {})",
+            arg(chain)
+        ),
     };
     let amount = "CASE WHEN l.state = 'settled' THEN l.settled_micro_company ELSE l.reserved_micro_company END";
     let sql = format!(
@@ -687,9 +710,29 @@ pub(crate) fn check_call(
             filter: Some(Filter::CompanyWeek(week)),
         });
     }
+    // Story 4.15 (AD-9, AD-44; owner answer (c) to PR 159): every run of a
+    // chain, its root included, reserves against the chain's cap. A root
+    // gets its chain row when an active trigger hears its event or a
+    // hand-off from it is checked (even when that hop is then refused or
+    // folded); its calls before then count in the chain's spend but are
+    // not checked against it.
+    let chain = crate::chains::of(tx, run)?;
+    if let (Some(cap), Some(c)) = (caps.chain, chain.as_ref()) {
+        scopes.push(Scope {
+            scope: CapScope::Chain,
+            key: c.chain_id.clone(),
+            period: c.workflows.join(" → "),
+            cap,
+            filter: Some(Filter::Chain(&c.chain_id)),
+        });
+    }
     let workflows = |scope: CapScope| -> Vec<String> {
         match scope {
             CapScope::CompanyWeek => Vec::new(),
+            CapScope::Chain => chain
+                .as_ref()
+                .map(|c| c.workflows.clone())
+                .unwrap_or_default(),
             CapScope::SeatRun | CapScope::SeatWeek | CapScope::SeatMonth => {
                 let mut w = caps.seat_workflows.clone();
                 if !w.iter().any(|x| x == wf) {
@@ -837,7 +880,9 @@ pub(crate) fn record_alerts(
     let mut entries = Vec::new();
     for p in passed {
         let at_80 = i128::from(p.spend) * 5 >= i128::from(p.cap) * 4;
-        if !at_80 || p.spend == 0 {
+        // Story 4.15: no 80% alert of a chain cap (its table's scopes do
+        // not hold one; the breach still asks).
+        if !at_80 || p.spend == 0 || p.scope == CapScope::Chain {
             continue;
         }
         let id = new_id();
@@ -1624,6 +1669,14 @@ fn raise_checks(
     if scope == CapScope::Call {
         return Err(refused(
             "a call cap cannot be raised once: it has no period, so the raise would never end"
+                .into(),
+        ));
+    }
+    // Story 4.15 (conservative; owner question): a chain's cap is raised in
+    // company.yaml (`max_chain_spend`), never once.
+    if scope == CapScope::Chain {
+        return Err(refused(
+            "a chain cap cannot be raised once: raise `max_chain_spend` in company.yaml, or leave the run stopped"
                 .into(),
         ));
     }
