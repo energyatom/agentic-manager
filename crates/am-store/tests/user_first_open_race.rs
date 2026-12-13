@@ -60,7 +60,11 @@ fn a_reader_opening_during_the_first_migration_never_calls_it_foreign() {
             std::thread::spawn(move || {
                 let _done = DoneOnDrop(done);
                 go.wait();
-                let store = UserStore::locked(&layout, Duration::from_secs(10)).unwrap();
+                let open_started = Instant::now();
+                let store =
+                    UserStore::locked(&layout, Duration::from_secs(10)).unwrap_or_else(|e| {
+                        panic!("writer failed after {:?}: {e:?}", open_started.elapsed())
+                    });
                 drop(store);
             })
         };
@@ -73,9 +77,13 @@ fn a_reader_opening_during_the_first_migration_never_calls_it_foreign() {
                 "round {round}: timed out"
             );
             let finished = done.load(Ordering::SeqCst);
+            let open_started = Instant::now();
             match UserReader::open(&layout) {
                 Ok(_) => {}
-                Err(e) => panic!("round {round}: reader refused: {e}"),
+                Err(e) => panic!(
+                    "round {round}: reader refused after {:?}: {e} :: {e:?}",
+                    open_started.elapsed()
+                ),
             }
             if finished {
                 break;
@@ -112,7 +120,7 @@ fn the_project_store_check_is_not_fooled_by_a_first_migration() {
             );
             let finished = done.load(Ordering::SeqCst);
             if let Err(e) = am_store::check_database(&path) {
-                panic!("round {round}: project check refused: {e}");
+                panic!("round {round}: project check refused: {e} :: {e:?}");
             }
             if finished {
                 break;
