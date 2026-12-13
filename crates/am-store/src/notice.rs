@@ -23,6 +23,125 @@ pub const NOTICE_SCHEDULE_INVALID: &str = "schedule_invalid";
 /// store in the transaction that records its `budget_alerts` row.
 pub const NOTICE_BUDGET_ALERT: &str = "budget_alert";
 
+/// Story 4.5 (owner, 2026-12-13): schedule fires that were not run;
+/// raised by the store in the transaction that skips them.
+pub const NOTICE_FIRE_SKIPPED: &str = "fire_skipped";
+
+/// The fires a schedule missed: how many (a lower bound when `at_least`,
+/// the walk having stopped there) and the first and last of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissedFires {
+    pub count: u32,
+    pub at_least: bool,
+    pub first: String,
+    pub last: String,
+}
+
+/// The notice of a schedule fire skipped on time (workflow busy, Stop
+/// everything, refused start): one per workflow and reason while it is
+/// open, so a frequent schedule does not fill the list.
+pub(crate) fn fire_skipped(
+    tx: &Transaction,
+    workflow: &str,
+    scheduled_for: &str,
+    reason: &str,
+    blocking_run: Option<&str>,
+    now: &str,
+) -> Result<Option<Entry>, StoreError> {
+    let (cause, why) = match (reason, blocking_run) {
+        ("unfinished_run", Some(run)) => (
+            "workflow busy",
+            format!("the workflow had the unfinished run {run}"),
+        ),
+        ("stopped", _) => ("Stop everything", "Stop everything holds".to_string()),
+        ("not_started", _) => (
+            "not started",
+            "the run could not be started; `agentic serve`'s log says why".to_string(),
+        ),
+        _ => return Ok(None),
+    };
+    let title = format!("A scheduled fire was skipped ({cause}): workflow `{workflow}`");
+    let open: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM notices WHERE kind = ?1 AND status = 'open' AND title = ?2)",
+        params![NOTICE_FIRE_SKIPPED, title],
+        |r| r.get(0),
+    )?;
+    if open {
+        return Ok(None);
+    }
+    let id = crate::new_id();
+    let notice = NewNotice {
+        detail: UntrustedData::text(
+            format!("notice:{id}"),
+            format!("first skipped fire: {scheduled_for}"),
+        ),
+        id,
+        kind: NOTICE_FIRE_SKIPPED.into(),
+        title,
+        body: format!(
+            "The fire of {scheduled_for} was skipped: {why}. It is not run later. Further fires skipped for the same reason raise no new notice while this one is open. `agentic schedules list` shows the schedule."
+        ),
+    };
+    let app = Actor::System {
+        component: "scheduler".into(),
+    };
+    raise(tx, &app, &notice, now).map(Some)
+}
+
+/// The one notice of a schedule's missed fires: "N missed; ran the newest
+/// K; skipped M" and `why`. `ran` of them have a run; nothing is raised
+/// when that is all of them. `newest` says the ones that ran are the
+/// newest. `error` (a refused start's words) goes only into the untrusted
+/// detail.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn catch_up_skipped(
+    tx: &Transaction,
+    workflow: &str,
+    missed: &MissedFires,
+    ran: u32,
+    newest: bool,
+    why: &str,
+    error: Option<&str>,
+    now: &str,
+) -> Result<Option<Entry>, StoreError> {
+    let skipped = missed.count.saturating_sub(ran);
+    if skipped == 0 && !missed.at_least {
+        return Ok(None);
+    }
+    let (lead, bound) = if missed.at_least {
+        ("At least ", "at least ")
+    } else {
+        ("", "")
+    };
+    let ran = match ran {
+        0 => "none".to_string(),
+        n if newest => format!("the newest {n}"),
+        n => n.to_string(),
+    };
+    let id = crate::new_id();
+    let mut detail = format!(
+        "first missed: {}\nlast missed: {}",
+        missed.first, missed.last
+    );
+    if let Some(e) = error {
+        detail.push_str(&format!("\nthe start was refused: {e}"));
+    }
+    let notice = NewNotice {
+        detail: UntrustedData::text(format!("notice:{id}"), detail),
+        id,
+        kind: NOTICE_FIRE_SKIPPED.into(),
+        title: format!("Missed schedule fires were skipped: workflow `{workflow}`"),
+        body: format!(
+            "{lead}{} missed; ran {ran}; skipped {bound}{skipped}. {why} The skipped fires are not run later. `agentic schedules list` shows the schedule.",
+            missed.count
+        ),
+    };
+    let app = Actor::System {
+        component: "scheduler".into(),
+    };
+    raise(tx, &app, &notice, now).map(Some)
+}
+
 /// A notice the app raises: its id (UUIDv7), kind, the app's own title
 /// and body, and its untrusted detail.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +192,7 @@ pub(crate) fn raise(
         NOTICE_CONFIG_INVALID,
         NOTICE_SCHEDULE_INVALID,
         NOTICE_BUDGET_ALERT,
+        NOTICE_FIRE_SKIPPED,
     ]
     .contains(&notice.kind.as_str())
     {

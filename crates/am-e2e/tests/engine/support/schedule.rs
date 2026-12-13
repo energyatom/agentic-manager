@@ -334,7 +334,11 @@ impl FakeDriver {
             .unwrap_or_else(|| panic!("the test gave the driver no plan for {workflow}"))
     }
 
-    fn scheduled(&self, workflow: &str) -> BoxFuture<Result<RunStarted, RunDriverError>> {
+    fn scheduled(
+        &self,
+        workflow: &str,
+        origin: &'static str,
+    ) -> BoxFuture<Result<RunStarted, RunDriverError>> {
         let plan = self.plan_of(workflow);
         let before: BTreeSet<String> = Reader::open(&self.db)
             .unwrap()
@@ -386,7 +390,7 @@ impl FakeDriver {
                 am_engine::run::run_plan_probed(
                     &store,
                     scheduler(),
-                    "scheduled",
+                    origin,
                     &plan,
                     cancel,
                     None,
@@ -418,7 +422,11 @@ impl RunDriver for FakeDriver {
         match request {
             RunStartRequest::Scheduled { workflow, .. } => {
                 self.calls.lock().unwrap().push(format!("start:{workflow}"));
-                self.scheduled(&workflow)
+                self.scheduled(&workflow, "scheduled")
+            }
+            RunStartRequest::CatchUp { workflow, .. } => {
+                self.calls.lock().unwrap().push(format!("start:{workflow}"));
+                self.scheduled(&workflow, "catch-up")
             }
             RunStartRequest::Manual { workflow, .. } => {
                 self.calls

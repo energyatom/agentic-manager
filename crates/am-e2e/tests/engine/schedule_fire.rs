@@ -329,6 +329,40 @@ async fn a_fire_while_the_scheduled_run_is_active_is_skipped_audited_and_logged(
     driver.settle();
 }
 
+/// Story 4.5, through am-app's own driver: woken 6 hours after the Tuesday
+/// fire, the catch-up run records origin `catch-up` as `System(scheduler)`;
+/// the next Tuesday, while it still runs, a further catch-up starts nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_serve_driver_records_a_missed_fire_as_a_catch_up_run() {
+    let cli = cli();
+    let root = cli.copy_of("scheduled");
+    cli.open_once(&root);
+    let db = cli.db(&root);
+    let store = Arc::new(Store::open(&db).unwrap());
+    let clock = FakeClock::at(MONDAY);
+    let mut l = serve_loop(&cli, &root, &store, &clock, hanging());
+    tick(&mut l).await;
+    let id = entry(&db, "hello", 0).id;
+    resume_trigger(&store, &id, MONDAY);
+
+    clock.set("2026-12-15T14:00:00Z");
+    tick(&mut l).await;
+    let runs = runs_of(&db, "hello");
+    assert_eq!(runs.len(), 1, "{runs:#?}");
+    let origin = Reader::open(&db)
+        .unwrap()
+        .run_origin(&runs[0].id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(origin.origin, "catch-up");
+    assert_eq!(created_by(&db, &runs[0].id), scheduler_json());
+
+    clock.set("2026-12-22T14:00:00Z");
+    tick(&mut l).await;
+    assert_eq!(runs_of(&db, "hello").len(), 1, "skipped, not queued");
+    assert_eq!(skips(&db).len(), 1);
+}
+
 /// AD-18 catch-up: asleep over the fire time, `once` fires one run on
 /// wake; `skip` fires nothing and moves the next fire on.
 #[tokio::test]

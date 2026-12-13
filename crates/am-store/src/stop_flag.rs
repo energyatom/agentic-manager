@@ -21,7 +21,7 @@ use am_domain::Actor;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::json;
 
-use crate::{Entry, Reader, StoreError};
+use crate::{Entry, MissedFires, Reader, StoreError};
 
 /// The state of a schedule Stop everything paused.
 pub const PAUSED_STOP: &str = "paused:stop";
@@ -50,6 +50,8 @@ pub struct HeldFire {
     pub trigger_id: String,
     pub scheduled_for: String,
     pub next_fire: String,
+    /// Story 4.5: every fire the hold made it miss, for the notice.
+    pub missed: MissedFires,
 }
 
 fn refused(why: String) -> StoreError {
@@ -123,6 +125,8 @@ pub(crate) fn set(
             id.clone(),
             Some(json!({"reason": "stop"})),
         ));
+        // Story 4.5: a paused schedule never catches up.
+        entries.extend(crate::schedule::drop_queued(tx, id, now)?);
     }
     let paused = i64::try_from(active.len()).unwrap_or(i64::MAX);
     tx.execute(
@@ -147,6 +151,7 @@ pub(crate) fn release(
     tx: &Transaction,
     actor: &Actor,
     skipped: &[HeldFire],
+    now: &str,
 ) -> Result<Vec<Entry>, StoreError> {
     person_only(actor, "releases")?;
     let set_at: Option<String> = tx
@@ -178,6 +183,23 @@ pub(crate) fn release(
                 "the schedule {} is not an active schedule, so no held fire of it is skipped",
                 f.trigger_id
             )));
+        }
+        let workflow: Option<String> = tx.query_row(
+            "SELECT workflow FROM triggers WHERE id = ?1",
+            params![f.trigger_id],
+            |r| r.get(0),
+        )?;
+        if let Some(workflow) = workflow {
+            entries.extend(crate::notice::catch_up_skipped(
+                tx,
+                &workflow,
+                &f.missed,
+                0,
+                false,
+                "Stop everything held them, and its release does not run them.",
+                None,
+                now,
+            )?);
         }
         entries.push((
             "trigger.skipped".into(),

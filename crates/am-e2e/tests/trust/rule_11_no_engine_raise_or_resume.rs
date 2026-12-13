@@ -161,6 +161,10 @@ const KNOWN: &[&str] = &[
     // release resumes no schedule (rule_11_stop_flag).
     "SetGlobalStop",
     "ReleaseGlobalStop",
+    // Story 4.5: System records a catch-up; it resumes no schedule, raises
+    // no cap, and queues nothing for a paused schedule.
+    "RecordCatchUp",
+    "SkipCatchUp",
 ];
 
 /// A new writer command fails here until it is classified (does it resume

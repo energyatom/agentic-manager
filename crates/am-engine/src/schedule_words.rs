@@ -36,7 +36,7 @@ pub fn catch_up_phrase(policy: CatchUp) -> &'static str {
     match policy {
         CatchUp::Once => "if the Mac was asleep, run once on wake",
         CatchUp::Skip => "if the Mac was asleep, skip what was missed",
-        CatchUp::All => "if the Mac was asleep, run every missed time on wake",
+        CatchUp::All => "if the Mac was asleep, run the newest 10 missed times on wake",
     }
 }
 

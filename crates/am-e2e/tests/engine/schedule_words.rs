@@ -26,7 +26,7 @@ use schedule::*;
 
 const ONCE: &str = "if the Mac was asleep, run once on wake";
 const SKIP: &str = "if the Mac was asleep, skip what was missed";
-const ALL: &str = "if the Mac was asleep, run every missed time on wake";
+const ALL: &str = "if the Mac was asleep, run the newest 10 missed times on wake";
 
 /// Every supported shape: (cron, its words before the catch-up phrase).
 const SHAPES: [(&str, &str); 13] = [

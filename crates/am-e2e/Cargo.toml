@@ -697,6 +697,10 @@ name = "call_limit_review"
 path = "tests/engine/call_limit_review.rs"
 
 [[test]]
+name = "schedule_catch_up"
+path = "tests/engine/schedule_catch_up.rs"
+
+[[test]]
 name = "schedule_fire"
 path = "tests/engine/schedule_fire.rs"
 

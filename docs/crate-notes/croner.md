@@ -27,6 +27,14 @@ else may use `jiff-croner`. Revisit when croner publishes a jiff 1.x backend.
   after the given zoned time, evaluated in that zone (DST follows croner's
   documented semantics, AD-18).
 
+## DST (tested in story 4.5, `schedule_catch_up.rs`)
+
+- A fixed-time pattern in a spring gap fires at the first valid time after
+  the gap; in a fall overlap it fires once, at the first pass, also when the
+  search starts inside the second pass.
+- A wildcard or step pattern skips the gap and fires in both passes of an
+  overlap (croner's README; not tested here).
+
 ## Do not
 
 - Do not let `croner::Cron` or `jiff-croner` types into `am-domain`, a port

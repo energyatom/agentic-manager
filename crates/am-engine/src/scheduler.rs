@@ -8,6 +8,7 @@
 //! jiff 1.0; conversion happens only in [`next_after`], through Unix
 //! milliseconds and the IANA zone name (docs/crate-notes/croner.md).
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -17,9 +18,9 @@ use am_domain::{
     Actor, Clock, InboxKind, RunDriver, RunStartRequest, RunStarted, RuntimeLayout, Taint,
 };
 use am_store::{
-    ACTIVE, NOTICE_CONFIG_INVALID, NOTICE_SCHEDULE_INVALID, NewInboxItem, NewNotice,
-    PAUSED_INVALID, Reader, ScheduleRow, Store, StoreError, TriggerRow, WriteCommand, Writer,
-    new_id, ts,
+    ACTIVE, CatchUpRun, DroppedFires, MissedFires, NOTICE_CONFIG_INVALID, NOTICE_SCHEDULE_INVALID,
+    NewInboxItem, NewNotice, PAUSED_INVALID, Reader, ScheduleRow, Store, StoreError, TriggerRow,
+    WriteCommand, Writer, new_id, ts,
 };
 use jiff::Timestamp;
 use tokio_util::sync::CancellationToken;
@@ -113,6 +114,125 @@ pub fn next_after(cron: &str, tz: &str, after: Timestamp) -> Result<Timestamp, S
         .map_err(|e| ScheduleError::Time(e.to_string()))
 }
 
+/// The most runs one catch-up `all` starts (story 4.5): the newest missed
+/// fires; the older ones are skipped and logged. Catch-up spends money, so
+/// a long sleep of a frequent schedule does not queue hundreds of runs.
+pub const MAX_CATCH_UP_RUNS: usize = 10;
+
+/// How many missed times are counted one by one.
+const MISSED_BOUND: usize = 10_000;
+
+/// The fires due at `now`, `next_fire` being the first of them.
+struct Missed {
+    first: Timestamp,
+    /// The newest of them, oldest first, at most [`MAX_CATCH_UP_RUNS`].
+    newest: Vec<Timestamp>,
+    /// How many; only a lower bound when `at_least`.
+    count: usize,
+    at_least: bool,
+}
+
+impl Missed {
+    fn last(&self) -> Timestamp {
+        self.newest.last().copied().unwrap_or(self.first)
+    }
+
+    fn fires(&self) -> MissedFires {
+        MissedFires {
+            count: u32::try_from(self.count).unwrap_or(u32::MAX),
+            at_least: self.at_least,
+            first: ts(self.first),
+            last: ts(self.last()),
+        }
+    }
+}
+
+/// The newest [`MAX_CATCH_UP_RUNS`] occurrences up to `now`, past the
+/// counted bound (`count` of them from `first` to the last of `counted`,
+/// the newest ones counted): walked forward from a little before `now`,
+/// further back until there are enough.
+fn newest_before(
+    cron: &str,
+    tz: &str,
+    first: Timestamp,
+    counted: &VecDeque<Timestamp>,
+    count: usize,
+    now: Timestamp,
+) -> Result<VecDeque<Timestamp>, ScheduleError> {
+    let last = counted.back().copied().unwrap_or(first);
+    let gap = last.duration_since(first).as_secs() / i64::try_from(count).unwrap_or(i64::MAX);
+    let mut window = gap
+        .max(60)
+        .saturating_mul(2 * i64::try_from(MAX_CATCH_UP_RUNS).unwrap_or(i64::MAX));
+    loop {
+        let start = now.as_second().saturating_sub(window).max(last.as_second());
+        // Back at the last counted one: the counted ones come first.
+        let joined = start == last.as_second();
+        let mut newest = if joined {
+            counted.clone()
+        } else {
+            VecDeque::new()
+        };
+        let mut cursor =
+            Timestamp::from_second(start).map_err(|e| ScheduleError::Time(e.to_string()))?;
+        loop {
+            let n = next_after(cron, tz, cursor)?;
+            if n > now {
+                break;
+            }
+            newest.push_back(n);
+            if newest.len() > MAX_CATCH_UP_RUNS {
+                newest.pop_front();
+            }
+            cursor = n;
+        }
+        if newest.len() >= MAX_CATCH_UP_RUNS || joined {
+            return Ok(newest);
+        }
+        window = window.saturating_mul(2);
+    }
+}
+
+/// Every occurrence in [`next_fire`, `now`] (`next_fire` is at or before
+/// `now`). Counting stops at [`MISSED_BOUND`], so a long sleep cannot spin;
+/// the newest ones are then found from just before `now`.
+fn missed_fires(
+    cron: &str,
+    tz: &str,
+    next_fire: Timestamp,
+    now: Timestamp,
+) -> Result<Missed, ScheduleError> {
+    let mut newest = VecDeque::from([next_fire]);
+    let mut cursor = next_fire;
+    let mut count = 1;
+    let mut at_least = false;
+    loop {
+        let n = next_after(cron, tz, cursor)?;
+        if n > now {
+            break;
+        }
+        if count >= MISSED_BOUND {
+            at_least = true;
+            break;
+        }
+        newest.push_back(n);
+        if newest.len() > MAX_CATCH_UP_RUNS {
+            newest.pop_front();
+        }
+        count += 1;
+        cursor = n;
+    }
+    if at_least {
+        newest = newest_before(cron, tz, next_fire, &newest, count, now)?;
+    }
+    Ok(Missed {
+        first: next_fire,
+        newest: newest.into(),
+        count,
+        at_least,
+    })
+}
+
 /// Pure decision: which fires are due at `now`, and the new `next_fire`.
 pub fn due(
     cron: &str,
@@ -124,27 +244,21 @@ pub fn due(
     if now < next_fire {
         return Ok((Vec::new(), next_fire));
     }
-    // Every occurrence in [next_fire, now] (bounded, so a long sleep cannot spin).
-    let mut missed = vec![next_fire];
-    let mut cursor = next_fire;
-    loop {
-        let n = next_after(cron, tz, cursor)?;
-        if n > now || missed.len() >= 10_000 {
-            break;
-        }
-        missed.push(n);
-        cursor = n;
-    }
+    let missed = missed_fires(cron, tz, next_fire, now)?;
     let new_next = next_after(cron, tz, now)?;
-    let last = *missed.last().unwrap_or(&next_fire);
-    let on_time = missed.len() == 1 && now.duration_since(last) <= ON_TIME_GRACE;
+    let last = missed.last();
+    let on_time = missed.count == 1 && now.duration_since(last) <= ON_TIME_GRACE;
     let fires = if on_time {
         vec![(last, FireKind::OnTime)]
     } else {
         match policy {
             CatchUp::Once => vec![(last, FireKind::CatchUp)],
             CatchUp::Skip => Vec::new(),
-            CatchUp::All => missed.into_iter().map(|t| (t, FireKind::CatchUp)).collect(),
+            CatchUp::All => missed
+                .newest
+                .iter()
+                .map(|t| (*t, FireKind::CatchUp))
+                .collect(),
         }
     };
     Ok((fires, new_next))
@@ -459,6 +573,19 @@ pub fn schedule_notice(spec: &ScheduleSpec, error: &str, project: &Path) -> NewN
     }
 }
 
+/// Story 4.5: the log line naming the fires missed while asleep or closed.
+fn log_missed(row: &ScheduleRow, missed: &Missed) {
+    tracing::info!(
+        trigger = %row.id,
+        workflow = %row.workflow,
+        missed = missed.count,
+        first = %ts(missed.first),
+        last = %ts(missed.last()),
+        catch_up = %row.catch_up,
+        "schedule fires were missed (the Mac slept or the app was not running)"
+    );
+}
+
 /// Where the loop reads the config, at each tick.
 pub type ConfigSource = Arc<dyn Fn() -> ScheduleConfig + Send + Sync>;
 
@@ -588,7 +715,9 @@ pub fn release_stop_with(
         let Ok(after) = next_after(&row.cron, &row.tz, now) else {
             continue;
         };
+        let missed = missed_fires(&row.cron, &row.tz, due, now)?.fires();
         skipped.push(am_store::HeldFire {
+            missed,
             trigger_id: row.id,
             scheduled_for: ts(due),
             next_fire: ts(after),
@@ -951,8 +1080,25 @@ impl ScheduleLoop {
             if fires.is_empty() {
                 if new_next != next {
                     // Catch-up `skip`: the missed times start nothing.
-                    self.skip(&row, next, new_next, None, "catch_up_skip")?;
+                    let missed = missed_fires(&row.cron, &row.tz, next, now)?;
+                    log_missed(&row, &missed);
+                    self.skip_catch_up(
+                        &row,
+                        &missed,
+                        &[next],
+                        None,
+                        new_next,
+                        "catch_up_skip",
+                        None,
+                        None,
+                    )?;
                 }
+                continue;
+            }
+            if fires.first().is_some_and(|(_, k)| *k == FireKind::CatchUp) {
+                let missed = missed_fires(&row.cron, &row.tz, next, now)?;
+                log_missed(&row, &missed);
+                self.catch_up(&row, &missed, &fires, new_next).await?;
                 continue;
             }
             for (at, kind) in fires {
@@ -995,6 +1141,142 @@ impl ScheduleLoop {
         Ok(())
     }
 
+    /// Story 4.5: the missed fires `fires` of `row` (all of `missed` under
+    /// its policy). The first starts as a `catch-up` run; only then are the
+    /// others (catch-up `all`) queued behind it, with their fire records, in
+    /// one writer command. A workflow with an unfinished run, Stop
+    /// everything, a pause or a refused start skips them all. Every fire
+    /// not run is said in a notice the same command raises.
+    async fn catch_up(
+        &self,
+        row: &ScheduleRow,
+        missed: &Missed,
+        fires: &[(Timestamp, FireKind)],
+        new_next: Timestamp,
+    ) -> Result<(), ScheduleError> {
+        let Some(&(first_at, _)) = fires.first() else {
+            return Ok(());
+        };
+        let times: Vec<Timestamp> = fires.iter().map(|(at, _)| *at).collect();
+        let over = (CatchUp::parse(&row.catch_up) == CatchUp::All)
+            .then(|| missed.count.saturating_sub(fires.len()))
+            .filter(|n| *n > 0);
+        let dropped = over.map(|count| {
+            tracing::warn!(
+                trigger = %row.id,
+                workflow = %row.workflow,
+                skipped = count,
+                first = %ts(missed.first),
+                "catch-up runs at most {MAX_CATCH_UP_RUNS} missed fires: the older ones are skipped"
+            );
+            DroppedFires {
+                first: ts(missed.first),
+                count: u32::try_from(count).unwrap_or(u32::MAX),
+            }
+        });
+        // Read again: a budget pause of an earlier start in this tick.
+        let state = self
+            .parts
+            .store
+            .reader()?
+            .trigger(&row.id)?
+            .map(|t| t.state);
+        let (blocking, reason, error) = if state.as_deref() != Some(ACTIVE) {
+            (None, "not_active", None)
+        } else if self.held {
+            (None, "stopped", None)
+        } else {
+            let request = RunStartRequest::CatchUp {
+                workflow: row.workflow.clone(),
+                trigger_id: row.id.clone(),
+            };
+            match self.parts.driver.start(request).await {
+                Ok(RunStarted::Started { run_id } | RunStarted::Queued { run_id }) => {
+                    tracing::info!(trigger = %row.id, run = %run_id, "a missed schedule fire started a catch-up run");
+                    let queued = times
+                        .iter()
+                        .skip(1)
+                        .map(|at| CatchUpRun {
+                            run_id: new_id(),
+                            scheduled_for: ts(*at),
+                        })
+                        .collect();
+                    self.exec(WriteCommand::RecordCatchUp {
+                        trigger_id: row.id.clone(),
+                        first: CatchUpRun {
+                            run_id,
+                            scheduled_for: ts(first_at),
+                        },
+                        queued,
+                        dropped,
+                        missed: missed.fires(),
+                        next_fire: ts(new_next),
+                    })?;
+                    return Ok(());
+                }
+                Ok(RunStarted::Busy { blocking_run }) => {
+                    (Some(blocking_run), "unfinished_run", None)
+                }
+                Err(e) if e.is_stopped() => (None, "stopped", None),
+                Err(e) => {
+                    tracing::warn!(trigger = %row.id, "a catch-up fire did not start its run: {e}");
+                    (None, "not_started", Some(e.to_string()))
+                }
+            }
+        };
+        self.skip_catch_up(
+            row,
+            missed,
+            &times,
+            dropped,
+            new_next,
+            reason,
+            blocking.clone(),
+            error,
+        )?;
+        if let Some(run) = blocking {
+            self.notice(row, first_at, &run)?;
+        }
+        Ok(())
+    }
+
+    /// Story 4.5: no missed fire of `row` runs: audited, logged and said in
+    /// a notice.
+    #[allow(clippy::too_many_arguments)]
+    fn skip_catch_up(
+        &self,
+        row: &ScheduleRow,
+        missed: &Missed,
+        fires: &[Timestamp],
+        dropped: Option<DroppedFires>,
+        new_next: Timestamp,
+        reason: &str,
+        blocking_run: Option<String>,
+        error: Option<String>,
+    ) -> Result<(), ScheduleError> {
+        for at in fires {
+            tracing::info!(
+                trigger = %row.id,
+                workflow = %row.workflow,
+                blocking_run = blocking_run.as_deref().unwrap_or("none"),
+                scheduled_for = %ts(*at),
+                reason,
+                "a scheduled fire was skipped"
+            );
+        }
+        self.exec(WriteCommand::SkipCatchUp {
+            trigger_id: row.id.clone(),
+            fires: fires.iter().map(|at| ts(*at)).collect(),
+            dropped,
+            missed: missed.fires(),
+            reason: reason.into(),
+            blocking_run,
+            error,
+            next_fire: ts(new_next),
+        })?;
+        Ok(())
+    }
+
     /// A fire that started nothing: audited and logged, its next fire on.
     fn skip(
         &self,
@@ -1008,6 +1290,7 @@ impl ScheduleLoop {
             trigger = %row.id,
             workflow = %row.workflow,
             blocking_run = blocking_run.unwrap_or("none"),
+            scheduled_for = %ts(at),
             reason,
             "a scheduled fire was skipped"
         );

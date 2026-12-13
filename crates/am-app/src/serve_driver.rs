@@ -280,37 +280,33 @@ impl RunDriver for ServeDriver {
         let this = self.inner.clone();
         Box::pin(async move {
             let this = &this;
-            match request {
-                RunStartRequest::Scheduled { workflow, .. } => {
-                    let seen = this.stops();
-                    this.is_stopped()?;
-                    let plan = this.plan(&workflow, NOT_STARTED).await?;
-                    let scheduler = Actor::System {
-                        component: "scheduler".into(),
-                    };
-                    this.drive(
-                        scheduler,
-                        am_store::ORIGIN_SCHEDULED,
-                        plan,
-                        am_store::new_id(),
-                        seen,
-                    )
-                    .await
-                    .map_err(|e| {
-                        // Review round 1, finding 6: the writer's hold
-                        // refusal (a stop that landed while planning) is
-                        // a stop too.
-                        if e.0.contains("Stop everything holds") {
-                            RunDriverError::stopped()
-                        } else {
-                            e
-                        }
-                    })
-                }
+            let (workflow, origin) = match request {
                 RunStartRequest::Manual { workflow, key, by } => {
-                    this.manual(workflow, key, by).await
+                    return this.manual(workflow, key, by).await;
                 }
-            }
+                RunStartRequest::Scheduled { workflow, .. } => {
+                    (workflow, am_store::ORIGIN_SCHEDULED)
+                }
+                RunStartRequest::CatchUp { workflow, .. } => (workflow, am_store::ORIGIN_CATCH_UP),
+            };
+            let seen = this.stops();
+            this.is_stopped()?;
+            let plan = this.plan(&workflow, NOT_STARTED).await?;
+            let scheduler = Actor::System {
+                component: "scheduler".into(),
+            };
+            this.drive(scheduler, origin, plan, am_store::new_id(), seen)
+                .await
+                .map_err(|e| {
+                    // Review round 1, finding 6: the writer's hold
+                    // refusal (a stop that landed while planning) is
+                    // a stop too.
+                    if e.0.contains("Stop everything holds") {
+                        RunDriverError::stopped()
+                    } else {
+                        e
+                    }
+                })
         })
     }
 

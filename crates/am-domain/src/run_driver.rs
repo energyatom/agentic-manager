@@ -13,6 +13,12 @@ pub enum RunStartRequest {
         workflow: String,
         trigger_id: String,
     },
+    /// Story 4.5: a missed fire's start on wake: origin `catch-up`, as
+    /// `System(scheduler)`; else as [`RunStartRequest::Scheduled`].
+    CatchUp {
+        workflow: String,
+        trigger_id: String,
+    },
     /// A person's start with an idempotency key: origin `manual`; the same
     /// key again names the run it started.
     Manual {
