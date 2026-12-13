@@ -134,6 +134,9 @@ pub enum Act {
     Network,
     /// Fails with `ProviderError::Egress` (refused before sending: blocked).
     Blocked,
+    /// Fails as an adapter does on `EgressError::Keychain` (the Keychain did
+    /// not give the key), the store's words being a canary.
+    Keychain,
     /// Fails with `ProviderError::Protocol` (a stream error event).
     Protocol(String),
     /// Never answers; only a cancel ends it.
@@ -314,6 +317,9 @@ fn error_of(act: &Act) -> Option<ProviderError> {
         Act::Network => Some(ProviderError::Network("connection reset by peer".into())),
         Act::Blocked => Some(ProviderError::Egress(
             "the host is not in the seat's allowed hosts".into(),
+        )),
+        Act::Keychain => Some(ProviderError::Egress(
+            am_domain::net::EgressError::keychain("local-a", "canary-store-words").to_string(),
         )),
         Act::Protocol(m) => Some(ProviderError::Protocol(m.clone())),
         _ => None,

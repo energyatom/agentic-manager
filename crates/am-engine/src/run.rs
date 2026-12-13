@@ -152,6 +152,7 @@ use std::time::Duration;
 use am_domain::documents::DocumentTool;
 use am_domain::local::{ContextWindows, KnownWindow, WindowRead, WindowSource, thousands};
 use am_domain::money::{CallPrice, Rate};
+use am_domain::net::KEYCHAIN_REFUSED;
 use am_domain::rows::{DeclaredTable, RowInput, RowTool};
 use am_domain::today::today_line;
 use am_domain::{
@@ -5577,8 +5578,14 @@ impl Failed {
                 audit: "the provider could not be reached".into(),
                 class: Class::Later,
             },
-            ProviderError::Egress(_) => Failed {
-                verb: "could not be called (the call was refused before it was sent)".into(),
+            // DR-205: a Keychain refusal is named for a person, in fixed
+            // words (the store's are left out); the audit's are unchanged.
+            ProviderError::Egress(words) => Failed {
+                verb: if words.starts_with(KEYCHAIN_REFUSED) {
+                    format!("could not be called ({KEYCHAIN_REFUSED}, so nothing was sent)")
+                } else {
+                    "could not be called (the call was refused before it was sent)".into()
+                },
                 audit: "the call was refused before it was sent".into(),
                 class: Class::Account,
             },
