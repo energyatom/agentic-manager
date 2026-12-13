@@ -74,9 +74,10 @@ use am_domain::{
     Actor, HumanActor, InboxKind, QuestionChoice, REVIEWER_HAT, RuntimeLayout, Taint, Usage,
 };
 use am_store::{
-    AttemptWrites, BranchCancel, CallPurpose, CallRow, InboxItemRow, JoinEnd, LedgerRow, NewBranch,
-    NewInboxItem, OnBranchFailure, Reader, RunRow, SCHEMA_VERSION, StepInput, StepRow, StopBy,
-    StopCall, Store, StoreError, TryKind, WriteCommand, new_id,
+    AttemptWrites, BranchCancel, BreachKind, CallPurpose, CallRow, CapBreach, CapScope, CapUnit,
+    GateStart, InboxItemRow, JoinEnd, LedgerRow, NewBranch, NewInboxItem, OnBranchFailure, Reader,
+    RunRow, SCHEMA_VERSION, StepInput, StepRow, StopBy, StopCall, Store, StoreError, TryKind,
+    WriteCommand, new_id,
 };
 use rusqlite::{Connection, params};
 use serde_json::Value;
@@ -920,7 +921,7 @@ fn schema_is_version_20() {
     // Story 2.9 adds 0026 (file probes).
     // Story 4.22 adds 0027 (what a review is shown).
     // Story 4.28 adds 0030 (untrusted words); story 4.1 adds 0031 (schedules).
-    assert_eq!(SCHEMA_VERSION, 41);
+    assert_eq!(SCHEMA_VERSION, 42);
     assert_eq!(
         QuestionChoice::ContinueWithFinished.as_str(),
         "continue_with_finished"
@@ -3208,4 +3209,82 @@ fn a_join_deadline_that_is_not_after_the_writer_s_now_is_refused() {
 
     r.retry(&fan.gather.id, &item, OPEN_MS).unwrap();
     assert_eq!(r.step(&fan.gather.id).status, "waiting_branches");
+}
+
+/// Story 4.31 review (low): a hold at the step cap that starts the attempt
+/// (`PauseForBudget.start`) is a gate's, and a gate is never a branch. The
+/// store does not record which steps are gates, but a branch already cannot
+/// be started that way: it runs only as its own seat, and the hold starts
+/// with none. Pinned here: refused, nothing written; it stays queued,
+/// unnumbered, with no Budget ask. (Passed on its first run.)
+#[test]
+fn a_branch_is_never_started_and_held_as_a_gate_at_the_step_cap() {
+    let r = rig();
+    // `first` began and succeeded (place 1), the fan-in waits on its
+    // branches (place 2), and the branches are queued, ready to start: the
+    // first one to begin would be place 3, past a cap of 2.
+    let fan = r.fan();
+    let first = r.latest(&fan.run, "first");
+    r.start(&first.id, "seat-first");
+    r.finish(&first.id, "succeeded");
+    r.begin(&fan.gather.id, OPEN_MS).unwrap();
+    let branch = fan.branch(SEATS[0]).clone();
+    let breach = CapBreach {
+        scope: CapScope::Step,
+        scope_key: fan.run.clone(),
+        period: fan.run.clone(),
+        spend_micro: 2,
+        reservation_micro: 1,
+        cap_micro: 2,
+        currency: "USD".into(),
+        kind: BreachKind::Over,
+        workflows: vec!["wf".into()],
+        unit: CapUnit::Count,
+    };
+    let item = NewInboxItem {
+        kind: InboxKind::BudgetAsk,
+        title: "The step cap is reached".into(),
+        ..failure(&[])
+    };
+
+    let why = refused(
+        r.exec(WriteCommand::PauseForBudget {
+            step_run_id: branch.id.clone(),
+            breach,
+            item,
+            start: Some(GateStart {
+                inputs: Vec::new(),
+                taint: Taint::Clean,
+            }),
+        }),
+        "a branch held as a gate",
+    );
+    assert!(why.contains("branch"), "{why}");
+
+    let after = r
+        .reader()
+        .steps(&fan.run)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == branch.id)
+        .unwrap();
+    assert_eq!(after.status, "queued");
+    assert_eq!(after.started_at, None);
+    let conn = Connection::open(&r.db).unwrap();
+    let begun: Option<i64> = conn
+        .query_row(
+            "SELECT begun_seq FROM step_runs WHERE id = ?1",
+            [&branch.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(begun, None);
+    let asks: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM inbox_items WHERE kind = 'budget_ask'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(asks, 0);
 }
