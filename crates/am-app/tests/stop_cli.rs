@@ -467,26 +467,93 @@ impl LlmProvider for HeldStop {
         let call = self.inner.stream(request, cancel.clone(), sink);
         let marker = self.marker.clone();
         Box::pin(async move {
-            tokio::select! {
+            // The call under this one watches the same cancel, which lands
+            // from the stop watcher's thread: it can end on it before this
+            // double has seen it, so its end is held too (DR-344).
+            let ended = tokio::select! {
                 biased;
-                () = cancel.cancelled() => {
-                    let _ = std::fs::write(marker.with_extension("cancelled"), b"cancelled");
-                    let started = Instant::now();
-                    while !marker.with_extension("release").exists() && started.elapsed() < WITHIN {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Ok(ChatOutcome {
-                        text: String::new(),
-                        tool_calls: vec![],
-                        usage: None,
-                        stop: StopReason::Cancelled,
-                        reasoning_chars: 0,
-                    })
-                }
-                outcome = call => outcome,
+                () = cancel.cancelled() => None,
+                outcome = call => Some(outcome),
+            };
+            if let Some(outcome) = ended
+                && !cancel.is_cancelled()
+            {
+                return outcome;
             }
+            let _ = std::fs::write(marker.with_extension("cancelled"), b"cancelled");
+            let started = Instant::now();
+            while !marker.with_extension("release").exists() && started.elapsed() < WITHIN {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(ChatOutcome {
+                text: String::new(),
+                tool_calls: vec![],
+                usage: None,
+                stop: StopReason::Cancelled,
+                reasoning_chars: 0,
+            })
         })
     }
+}
+
+/// A cancel that lands from another thread just after [`HeldStop`] looked
+/// for it and before the call under it did: not yet cancelled for the first
+/// future asked for, cancelled for every later one.
+#[derive(Default)]
+struct LandsMidPoll {
+    asked: AtomicUsize,
+}
+
+impl CancelSignal for LandsMidPoll {
+    fn is_cancelled(&self) -> bool {
+        self.asked.load(Ordering::SeqCst) > 1
+    }
+    fn cancelled(&self) -> BoxFuture<()> {
+        if self.asked.fetch_add(1, Ordering::SeqCst) == 0 {
+            Box::pin(std::future::pending())
+        } else {
+            Box::pin(std::future::ready(()))
+        }
+    }
+}
+
+/// The double itself (DR-344): the stop watcher cancels from its own thread,
+/// so the call under [`HeldStop`] can be the first to see it. The call is
+/// still held, and still says the cancel reached it.
+#[tokio::test]
+async fn the_held_call_is_held_when_the_cancel_lands_during_its_poll() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("marker");
+    std::fs::write(marker.with_extension("release"), b"go").unwrap();
+    let held = HeldStop {
+        inner: scripted(vec![
+            ScriptedTurn::text("never finished").hang_after(1, &marker),
+        ]),
+        marker: marker.clone(),
+    };
+    let request = ChatRequest {
+        model: "model".into(),
+        system: vec![],
+        messages: vec![],
+        tools: vec![],
+        max_output_tokens: 1,
+        context_window: am_domain::CheckedWindow::no_window_checked(),
+    };
+
+    let outcome = held
+        .stream(
+            request,
+            Arc::new(LandsMidPoll::default()),
+            Arc::new(am_testkit::CollectEvents::default()),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.stop, StopReason::Cancelled);
+    assert!(
+        marker.with_extension("cancelled").exists(),
+        "the call ended on the cancel without being held"
+    );
 }
 
 /// Runs only inside the re-executed child; a no-op in a normal test run.
