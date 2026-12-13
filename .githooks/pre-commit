@@ -14,6 +14,19 @@
 # `just check` runs from the work tree, so git finds it without these.
 unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE GIT_PREFIX GIT_COMMON_DIR \
     GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+# Review round 2 (2026-12-13): variables that can hollow out `just check`
+# without changing a file are dropped: JUST_* (dry run, no deps, another
+# justfile or working dir), RUSTC*/RUSTFLAGS/RUSTDOCFLAGS/CARGO_ENCODED_*
+# (a wrapper such as /usr/bin/true, --cap-lints), CARGO_* (build wrappers,
+# test runners, aliases, offline config) except CARGO_TARGET_DIR (the build
+# dir, handled below) and CARGO_HOME (where a person's toolchain lives),
+# NEXTEST_* (profiles, filters) and CLIPPY_* (another clippy.toml).
+for v in $(env | sed -n -E 's/^((JUST|RUSTC|CARGO|NEXTEST|CLIPPY)_[A-Za-z0-9_]*)=.*/\1/p;s/^(RUSTC|RUSTFLAGS|RUSTDOCFLAGS)=.*/\1/p'); do
+    case "$v" in
+        CARGO_TARGET_DIR | CARGO_HOME) ;;
+        *) unset "$v" 2>/dev/null || true ;;
+    esac
+done
 gd=$(cd "$(git rev-parse --git-dir 2>/dev/null)" 2>/dev/null && pwd -P)
 cd_=$(cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P)
 linked=""

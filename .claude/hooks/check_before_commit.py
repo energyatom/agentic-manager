@@ -20,7 +20,13 @@
 # shlex cannot parse, one nested too deep, or a payload with no `command`
 # string is refused whenever its text holds the words `git` and `commit`.
 #
-# A commit is refused when:
+# Review round 2 (2026-12-13) made it an allow-list: a commit is accepted only
+# in plain form (see PLAIN below) from the Bash tool, at the top level, with no
+# expansion outside single quotes (one double-quoted `"$(cat <<'EOF' ...)"`
+# message excepted), known full option names, and only author, committer or
+# GIT_EDITOR=true settings before it; never from the terminal tool, never
+# through a `!` alias or help.autocorrect. A hard SIGALRM stops it at DEADLINE.
+# A commit is also refused when:
 # - the hook cannot place it in a linked worktree (unreadable command, `cd`
 #   without an absolute `git -C`, `--git-dir`, `GIT_DIR=`, a substitution in
 #   place of git's folder or subcommand, a terminal tool commit without an
@@ -55,6 +61,8 @@ import json
 import os
 import re
 import shlex
+import signal
+import stat
 import subprocess
 import sys
 import time
@@ -80,6 +88,32 @@ def block_on_error(kind, value, traceback):
 
 
 sys.excepthook = block_on_error
+
+
+def out_of_time(signum, frame):
+    # Review round 2 (M2): a hard stop that no blocking read survives.
+    try:
+        sys.stderr.write("Blocked: the commit hook ran out of its %d s, so this commit cannot be checked. "
+                         "Commit refused.\n" % DEADLINE)
+        sys.stderr.flush()
+    finally:
+        os._exit(2)
+
+
+signal.signal(signal.SIGALRM, out_of_time)
+signal.alarm(DEADLINE)
+
+
+def read_regular(path):
+    """The bytes of `path`, or None unless it is a regular file (a FIFO or a
+    device would block)."""
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return None
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
 
 try:
     payload = json.loads(sys.stdin.read())
@@ -154,6 +188,8 @@ neighbours = []  # commands that may not run beside a commit
 writes = []  # output redirected to a file
 forced_adds = []  # `git add` forms that can take in ignored files
 unknown_subs = []  # (`-C` paths, subcommand) that may be an alias
+not_plain = []  # why a commit command is not in the accepted plain form
+opaque = []  # a command word built by expansion, followed by `commit`
 # git options that answer by themselves, with no subcommand.
 GIT_ANSWERS = {"--version", "-v", "--help", "-h", "--exec-path", "--html-path", "--man-path", "--info-path"}
 REDIRECT = re.compile(r"^\d*(<|>|>>|<<|<<<|>&|<&|&>|&>>|>\||<>)$")
@@ -352,6 +388,9 @@ def commit_in(words, depth, heredoc=False):
         return []
     cmd = os.path.basename(words[i])
     rest = words[i + 1:]
+    if ("$" in words[i] or "`" in words[i]) and "commit" in rest:
+        # `$G commit`, `"$(command -v git)" commit`: git through a variable.
+        opaque.append(words[i])
     if cmd in FOLDER_CHANGES:
         moved.append(cmd)
     if cmd == "export":
@@ -426,10 +465,12 @@ def commit_in(words, depth, heredoc=False):
         # bare `git` is only a mention (`command -v git`, a backticked word).
         hidden.append(cmd)
     if sub == "commit":
+        plain_commit(words[:i], words[i], rest[:j], rest[j + 1:], depth)
         return [(paths, commit_flags(rest[j + 1:]))]
     if sub not in SAFE_GIT:
         neighbours.append("git " + sub)
-    if any(w == "--output" or w.startswith("--output=") for w in rest[j + 1:]):
+    # `--output=<file>` and git's abbreviations of it (`--outp=`) write a file.
+    if any(w.startswith("--out") for w in rest[j + 1:]):
         writes.append("git %s --output" % sub)
     if sub and sub not in COMMON_GIT:
         unknown_subs.append((paths, sub))
@@ -467,10 +508,9 @@ def check_alias(folder, sub, known, depth=0):
         return  # no such alias: git refuses the unknown command
     value = value.strip()
     if value.startswith("!"):
-        if re.search(r"\bcommit\b", value) or not value[1:].strip():
-            block("the git alias %r runs a shell command that commits (%r); the hook cannot check it. "
-                  "Run git commit itself. Command refused." % (sub, value))
-        return
+        # Review round 2 (M3): a shell alias can commit however it spells it.
+        block("the git alias %r runs a shell command (%r); the hook cannot tell whether it commits. Run the "
+              "commands yourself. Command refused." % (sub, value))
     try:
         words = shlex.split(value)
     except ValueError:
@@ -481,6 +521,126 @@ def check_alias(folder, sub, known, depth=0):
     first = next((w for w in words if not w.startswith("-")), None)
     if first:
         check_alias(folder, first, known, depth + 1)
+
+
+# Review round 2: an allow-list. A commit command is accepted only in plain
+# form: `[ASSIGNMENTS] git [-C <abs dir>] [-c user.name=..|user.email=..|
+# core.editor=true] [--no-pager] commit <known flags> [-- <paths>]`, at the top
+# level, with no expansion anywhere in the command (checked on the text).
+SAFE_COMMIT_ENV = {"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE", "GIT_COMMITTER_NAME",
+                   "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE"}
+SAFE_COMMIT_CONFIG = {"user.name", "user.email"}
+COMMIT_NOVALUE = {"--all", "--no-verify", "--verify", "--amend", "--quiet", "--allow-empty",
+                  "--allow-empty-message", "--signoff", "--no-signoff", "--no-edit", "--only", "--include",
+                  "--reset-author", "--no-gpg-sign", "--verbose"}
+COMMIT_VALUE = {"--message", "--file", "--author", "--date", "--cleanup", "--trailer", "--fixup", "--squash",
+                "--reuse-message", "--reedit-message"}
+SHORT_NOVALUE = set("anqsoiv")
+SHORT_VALUE = set("mFCc")
+PLAIN = ("Write an agent commit in the plain form: git -C <absolute worktree path> commit [-a] [-n] "
+         "[-m '<message>' | -F <file> | -m \"$(cat <<'EOF' ... EOF)\"] [--amend] [-- <paths>], at the top "
+         "level of the command, with only GIT_AUTHOR_*/GIT_COMMITTER_* or GIT_EDITOR=true before it, git options "
+         "-C, -c user.name/user.email/core.editor=true and --no-pager, full option names, and no $, backtick, "
+         "braces or globs outside single quotes. ")
+
+
+def plain_commit(prefix, git_word, global_opts, args, depth):
+    if depth:
+        not_plain.append("a commit inside a shell, eval, here-document or substitution")
+    for w in prefix:
+        if ASSIGNMENT.match(w):
+            name, value = w.split("=", 1)
+            if not (name in SAFE_COMMIT_ENV or (name == "GIT_EDITOR" and value in ("true", ":"))):
+                not_plain.append("the setting " + name)
+        elif w != "env":
+            not_plain.append("the wrapper " + w)
+    if os.path.basename(git_word) != "git" or not (git_word == "git" or os.path.isabs(git_word)):
+        not_plain.append("git as " + git_word)
+    k = 0
+    while k < len(global_opts):
+        w = global_opts[k]
+        value = global_opts[k + 1] if k + 1 < len(global_opts) else ""
+        if w == "-C":
+            k += 2
+        elif w == "-c" and (value.split("=", 1)[0].lower() in SAFE_COMMIT_CONFIG
+                            or value.lower() == "core.editor=true"):
+            k += 2
+        elif w == "--no-pager":
+            k += 1
+        else:
+            not_plain.append("the git option " + w)
+            k += 1
+    k = 0
+    while k < len(args):
+        w = args[k]
+        k += 1
+        if w == "--":
+            break
+        if w.startswith("--"):
+            name = w.split("=", 1)[0]
+            if name in COMMIT_VALUE:
+                if "=" not in w:
+                    k += 1
+            elif name not in COMMIT_NOVALUE or "=" in w:
+                not_plain.append("the commit option " + w)
+        elif w.startswith("-") and len(w) > 1:
+            for n, c in enumerate(w[1:], 1):
+                if c in SHORT_VALUE:
+                    if n == len(w) - 1:
+                        k += 1
+                    break
+                if c not in SHORT_NOVALUE:
+                    not_plain.append("the commit option " + w)
+                    break
+
+
+def inert_text(text):
+    """Why `text` (a whole command with a commit) holds an expansion outside
+    single quotes, or None. The one substitution allowed is a double-quoted
+    `"$(cat <<'EOF' ... EOF)"` message whose here-document is quoted."""
+    try:
+        outer, bodies = split_heredocs(text)
+    except Unparsed:
+        return "an unreadable here-document"
+    for line, body in bodies:
+        for m in HEREDOC.finditer(line):
+            if not m.group(2) and ("$" in body or "`" in body):
+                return "a here-document with an unquoted end word holding $ or a backtick"
+    state, i = None, 0
+    while i < len(outer):
+        c = outer[i]
+        if state == "s":
+            if c == "'":
+                state = None
+        elif state == "d":
+            if c == "\\":
+                i += 1
+            elif c == '"':
+                state = None
+            elif c == "`":
+                return "a backtick"
+            elif c == "$":
+                if not outer.startswith("$(cat <<", i):
+                    return "a $ expansion"
+                end = outer.find(")", i)
+                if end < 0:
+                    return "an unclosed substitution"
+                i = end
+        else:
+            if c == "'":
+                state = "s"
+            elif c == '"':
+                state = "d"
+            elif c == "\\":
+                i += 1
+            elif c == "$":
+                return "a $ expansion"
+            elif c == "`":
+                return "a backtick"
+            elif c in "{}*?[":
+                return "a " + c
+        i += 1
+    return None
 
 
 def adds_ignored(args):
@@ -549,6 +709,18 @@ def commit_flags(args):
 
 
 DOC_ROOTS = ("docs/", "_bmad-output/")
+
+
+def hidden_index_entries(target):
+    """Why `git status` may not list every changed file: an assume-unchanged
+    or skip-worktree entry (review round 2, M4), or None."""
+    rc, out = run_git(["-C", target, "ls-files", "-v", "-z"])
+    if rc != 0:
+        return "git ls-files cannot be read there"
+    for entry in out.split("\0"):
+        if entry and (entry[0].islower() or entry[0] == "S"):
+            return "%r is marked assume-unchanged or skip-worktree, so git status may hide its changes" % entry[2:]
+    return None
 
 
 def changed_paths(target):
@@ -643,7 +815,7 @@ if isinstance(command, str):
         if words_match(command):
             block(UNPLACED)
         commits = []
-    if hidden and words_match(command):
+    if (hidden and words_match(command)) or opaque:
         block(UNPLACED)
 else:
     strings = []
@@ -667,6 +839,9 @@ else:
 
 # A subcommand that is not one of git's own may be an alias for a commit
 # (review, 2026-12-13): look each up where it runs.
+TERMINAL = ("an agent never commits from the terminal tool: its shell keeps state from earlier commands "
+            "(exports, aliases) that the hook cannot see. Commit with the Bash tool: git -C <absolute worktree "
+            "path> commit ... . Command refused.")
 SKIPPING = ("this command sets %s, which could skip git's hooks or change which hooks run, so the commit would "
             "not be gated. Commit refused.")
 if unknown_subs:
@@ -680,6 +855,8 @@ if unknown_subs:
               "folder, so the hook cannot tell whether it commits. Run it alone. Command refused."
               % ", ".join(sorted({s for _, s in unknown_subs})))
     known = git_commands()
+    if payload.get("tool_name") != "Bash" and [s for _, s in unknown_subs if s not in known]:
+        block(TERMINAL)
     for paths, sub in unknown_subs:
         if any("$" in p or "`" in p for p in paths):
             block(UNPLACED)
@@ -687,13 +864,21 @@ if unknown_subs:
         for p in paths:
             folder = os.path.join(folder, p)
         check_alias(folder, sub, known)
+        if sub not in known and sub not in COMMON_GIT:
+            # help.autocorrect would run the command git guesses (`git comit`).
+            rc, value = run_git(["-C", folder, "config", "--get", "help.autocorrect"])
+            if rc == 0 and value.strip().lower() not in ("0", "false", "no", "off", "never", "show"):
+                block("git's help.autocorrect is %r, so the unknown subcommand %r may run as another one, such "
+                      "as commit. Command refused." % (value.strip(), sub))
 
 if not commits:
     sys.exit(0)
 
-# Only the Bash tool runs in the payload's cwd; the terminal tool's shell is
-# wherever its tab was left.
-cwd_known = payload.get("tool_name") == "Bash"
+# Review round 2 (M1): the terminal tool's shell keeps exports and aliases
+# from earlier commands, so no commit runs there.
+if payload.get("tool_name") != "Bash":
+    block(TERMINAL)
+cwd_known = True
 for paths, _ in commits:
     absolute = any(os.path.isabs(p) for p in paths)
     if redirected or ((moved or not cwd_known) and not absolute) or any("$" in p or "`" in p for p in paths):
@@ -701,6 +886,11 @@ for paths, _ in commits:
 
 if skipping:
     block(SKIPPING % ", ".join(sorted(set(skipping))))
+
+why_not = inert_text(command)
+if not_plain or why_not:
+    block(PLAIN + "This command has %s. Commit refused." % ", ".join(sorted(set(not_plain + [why_not] if why_not
+                                                                                else not_plain))))
 
 ALONE = ("git's pre-commit hook gates this commit while the command runs, so a commit runs alone in its "
          "command: only `git add`, `git status`, `git log`, `git diff`, `git show`, `git rev-parse`, `echo`, "
@@ -740,11 +930,13 @@ SHARED_DIRS = ("~/cargo-target/agentic-manager", "~/Library/Caches/agentic-manag
 
 def worktree_target_dir():
     """(dir, None), or (None, why it is refused)."""
+    data = read_regular(WORKTREE_CONFIG)
     try:
-        with open(WORKTREE_CONFIG) as f:
-            value = f.read().strip()
-    except (OSError, UnicodeDecodeError):
-        return None, "cannot read " + WORKTREE_CONFIG
+        value = data.decode("utf-8").strip() if data is not None else None
+    except UnicodeDecodeError:
+        value = None
+    if value is None:
+        return None, "cannot read " + WORKTREE_CONFIG + " as a regular file"
     if not value:
         return None, WORKTREE_CONFIG + " is empty"
     if "\n" in value or "\r" in value:
@@ -830,11 +1022,7 @@ def check_hooks_installed(target):
     # worktree copy, or an edited one, would gate nothing.
     root = os.path.dirname(hooks)
     for rel in HOOK_FILES:
-        try:
-            with open(os.path.join(root, rel), "rb") as f:
-                disk = f.read()
-        except OSError:
-            disk = None
+        disk = read_regular(os.path.join(root, rel))
         rc, blob = run_git(["-C", main, "cat-file", "blob", "HEAD:" + rel], text=False)
         if disk is None or rc != 0 or disk != blob:
             block("%s, which git's pre-commit runs or reads for this commit, differs from the one committed in "
@@ -865,6 +1053,8 @@ for target in targets:
                   ", which can take in ignored files"
         else:
             ok, why = documents_only(target, any_amend.get(target))
+            if not why:
+                why = hidden_index_entries(target)
         if why:
             block("--no-verify (or -n) skips git's pre-commit hook, so it is allowed only for a documents-only "
                   "commit (every file it could take in under docs/ or _bmad-output/); in %s %s. Drop "

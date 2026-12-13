@@ -247,7 +247,9 @@ fn claude_hook_refuses_skipping_git_hooks_on_code() {
     for (command, why) in [
         ("git commit --no-verify -m x", "documents-only"),
         ("git commit -n -m x", "documents-only"),
-        ("git commit --no-verif -m x", "documents-only"),
+        ("git commit --no-verif -m x", "plain form"),
+        ("JUST_DRY_RUN=true git commit -m x", "plain form"),
+        ("F=-n; git commit $F -m x", "plain form"),
         (
             "git -c core.hooksPath=/dev/null commit -m x",
             "skip git's hooks",

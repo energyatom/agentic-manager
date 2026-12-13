@@ -51,6 +51,9 @@ try:
 except BlockingIOError:
     print("held")' "$FAKE_LOCK" > "$FAKE_JUST_LOG.lock"
 fi
+if [ -n "${FAKE_ENV:-}" ]; then
+    env > "$FAKE_ENV"
+fi
 if [ -n "${FAKE_LINGER:-}" ]; then
     sleep 20 >/dev/null 2>&1 &
     echo $! > "$FAKE_LINGER"
@@ -276,7 +279,8 @@ class Hook(unittest.TestCase):
 
     def test_commit_by_absolute_path_and_with_env_prefix(self):
         self.assert_gated("/usr/bin/git commit -am x")
-        self.assert_gated("GIT_AUTHOR_NAME=x FOO=1 git commit -m x")
+        self.assert_gated("GIT_AUTHOR_NAME=x git commit -m x")
+        self.assert_refused("GIT_AUTHOR_NAME=x FOO=1 git commit -m x", "plain form")
         self.assert_gated("env GIT_EDITOR=true git commit")
 
     def test_commit_with_git_options_before_the_subcommand(self):
@@ -326,23 +330,22 @@ class Hook(unittest.TestCase):
                         "git commit -m \"$(cat <<'EOF' > crates/a.rs\nx\nEOF\n)\"",
                         "git stash && git commit -m x",
                         "git checkout other -- src.rs && git commit -m x",
-                        "xargs git commit -m x < /dev/null",
                         "bash script.sh && git commit -m x"):
             self.assert_refused(command, "alone")
+        self.assert_refused("xargs git commit -m x < /dev/null", "plain form")
 
     def test_commit_in_a_subshell(self):
         self.assert_refused("(cd crates && git commit -m x)", "cannot tell")
-        self.assert_gated("echo $(git commit -m x)")
-        self.assert_gated("echo `git commit -m x`")
-        self.assert_gated("{ git commit -m x; }")
+        # Review round 2: a commit runs only at the top level, in plain form.
+        for command in ("echo $(git commit -m x)", "echo `git commit -m x`", "{ git commit -m x; }"):
+            self.assert_refused(command, "plain form")
 
     def test_commit_through_a_shell_or_eval(self):
-        self.assert_gated("bash -c \"git add . && git commit -m x\"")
-        self.assert_gated("sh -lc 'git commit -m x'")
-        self.assert_gated("zsh -c 'git -c a=b commit'")
+        # Review round 2: a commit runs only at the top level, in plain form.
+        for command in ("bash -c \"git add . && git commit -m x\"", "sh -lc 'git commit -m x'",
+                        "zsh -c 'git -c a=b commit'", "eval \"git commit -m x\"", "eval git commit -m x"):
+            self.assert_refused(command, "plain form")
         self.assert_refused("zsh -c 'cd x; git -c a=b commit'", "cannot tell")
-        self.assert_gated("eval \"git commit -m x\"")
-        self.assert_gated("eval git commit -m x")
         self.assert_refused("env -S 'git commit -n -m x'", "cannot tell")
 
     def test_a_multi_line_message_is_one_commit(self):
@@ -353,19 +356,19 @@ class Hook(unittest.TestCase):
         self.assert_not_gated("gh pr create --title t --body \"$(cat <<'EOF'\nRun the git commit hook tests\nEOF\n)\"")
         self.assert_not_gated("python3 - <<'EOF'\nprint('it\\'s git commit text')\nEOF\ngit diff --stat")
         self.assert_not_gated("cat <<EOF > notes.txt\ngit commit -m x\nEOF")
-        self.assert_gated("bash <<'EOF'\ngit commit -m x\nEOF")
+        self.assert_refused("bash <<'EOF'\ngit commit -m x\nEOF", "plain form")
         self.assert_gated("cat <<EOF\nnotes\nEOF\ngit commit -m x")
         # A here-document that never ends cannot be read: the words decide.
         self.assert_refused("cat <<EOF\ngit commit -m x", "cannot tell")
 
     def test_a_substitution_inside_double_quotes_still_runs(self):
-        self.assert_gated("echo \"$(git commit -m x)\"")
-        self.assert_gated("echo \"`git commit -m x`\"")
+        self.assert_refused("echo \"$(git commit -m x)\"", "plain form")
+        self.assert_refused("echo \"`git commit -m x`\"", "plain form")
         self.assert_not_gated("echo \"$(git rev-parse HEAD)\"")
 
     def test_shell_options_before_dash_c(self):
-        self.assert_gated("bash -o pipefail -c 'git commit -m x'")
-        self.assert_gated("bash --norc -e -c 'git commit -m x'")
+        self.assert_refused("bash -o pipefail -c 'git commit -m x'", "plain form")
+        self.assert_refused("bash --norc -e -c 'git commit -m x'", "plain form")
         self.assert_not_gated("bash -c 'gh run list --commit abc'")
 
     def test_unparseable_command_holding_the_words_is_refused(self):
@@ -755,14 +758,14 @@ class Hook(unittest.TestCase):
 
     # The terminal tool's shell has its own folder, not the payload's cwd.
     def test_a_terminal_commit_needs_an_absolute_dash_c(self):
+        # Review round 2: no commit runs from the terminal tool at all.
         terminal = "mcp__terminal__run_in_terminal"
-        for command in ("git commit -m x", "git commit --no-verify -m x", "git -C . commit -m x"):
+        for command in ("git commit -m x", "git commit --no-verify -m x", "git -C . commit -m x",
+                        "git -C %s commit -m x" % self.wt):
             self.setUp()
             rc, err = self.run_hook(command, full=True, tool=terminal)
             self.assertEqual(rc, 2, "%r: %s" % (command, err))
-            self.assertIn("cannot tell", err)
-        self.setUp()
-        self.assertEqual(self.run_hook("git -C %s commit -m x" % self.wt, tool=terminal), 0)
+            self.assertIn("terminal tool", err)
 
     def test_a_substitution_hiding_the_folder_or_subcommand_is_refused(self):
         m = self.main
@@ -779,7 +782,8 @@ class Hook(unittest.TestCase):
         self.assert_not_gated("git -C \"$(pwd)\" log --grep commit")
 
     def test_a_bare_git_mention_is_not_a_hidden_commit(self):
-        self.assert_gated("git -C %s commit -m \"Hooks: refuse `git` in main\"" % self.wt)
+        # A backtick inside double quotes runs: refused since review round 2.
+        self.assert_refused("git -C %s commit -m \"Hooks: refuse `git` in main\"" % self.wt, "plain form")
         self.assert_gated("git -C %s commit -m 'Hooks: refuse `git` in main'" % self.wt)
         self.assert_gated("command -v git && git -C %s commit -m x" % self.wt)
         self.assert_not_gated("gh pr create --title t --body 'The `git` hook refuses a commit in main'")
@@ -854,18 +858,20 @@ class Hook(unittest.TestCase):
         for command in ("git -C %s commit --no-verify -m x",
                         "git -C %s commit -n -m x",
                         "git -C %s commit -a -n -m x",
-                        "git -C %s commit --no-verif -m x",
-                        "git -C %s commit --no-veri -m x",
-                        "git -C %s commit --no-ver -m x",
-                        "git -C %s commit --no-v -m x",
                         "git -C %s commit --verify --no-verify -m x",
                         "git -C %s commit -m x --no-verify",
                         "git -C %s commit -m x -n -- src.rs",
                         "git -C %s commit -n --only -m x -- src.rs",
-                        "git -C %s commit -n --include -m x -- src.rs",
+                        "git -C %s commit -n --include -m x -- src.rs"):
+            self.assert_no_verify_refused(command % wt)
+        # Abbreviations and nested commits: not the plain form (review round 2).
+        for command in ("git -C %s commit --no-verif -m x",
+                        "git -C %s commit --no-veri -m x",
+                        "git -C %s commit --no-ver -m x",
+                        "git -C %s commit --no-v -m x",
                         "bash -c 'git -C %s commit -n -m x'",
                         "echo $(git -C %s commit -n -m x)"):
-            self.assert_no_verify_refused(command % wt)
+            self.assert_refused(command % wt, "plain form")
 
     # Review round 1 (2026-12-13): options whose value is optional and only
     # attached, commits not at command position, aliases, and reads that write.
@@ -873,7 +879,7 @@ class Hook(unittest.TestCase):
         self.wt_case("src.rs")
         for command in ("git -C %s commit -S -n -am x", "git -C %s commit --gpg-sign --no-verify -am x",
                         "git -C %s commit -S -anm x"):
-            self.assert_no_verify_refused(command % self.wt)
+            self.assert_refused(command % self.wt, "plain form")
 
     def test_a_commit_in_a_process_substitution_is_seen(self):
         self.wt_case("src.rs")
@@ -903,9 +909,104 @@ class Hook(unittest.TestCase):
 
     def test_a_git_read_that_writes_a_file_is_a_write(self):
         self.wt_case("docs/a.md")
-        for read in ("diff --output=%s/crates/new.rs", "log -1 --output %s/x.rs", "show --output=%s/y.rs"):
+        for read in ("diff --output=%s/crates/new.rs", "log -1 --output %s/x.rs", "show --output=%s/y.rs",
+                     "diff --outp=%s/z.rs"):
             self.assert_refused(("git -C %s " + read + " && git -C %s commit -n -m x") % (self.wt, self.wt, self.wt),
                                 "alone")
+
+    # Review round 2 (2026-12-13): an allow-list of the plain commit form.
+    def test_round2_shell_expansion_cannot_hide_no_verify(self):
+        self.wt_case("src.rs")
+        wt = self.wt
+        for command in ("F=-n; git -C %s commit $F -m c", "git -C %s commit {-n,-m} c",
+                        "git -C %s commit $'-n' -m c", "git -C %s commit $'--no-verify' -m c",
+                        "git -C %s commit -m c ${N:--n}", "git -C %s commit $(printf -- -n) -m c",
+                        "git -C %s commit \"$(echo -n)\" -m c", "git -C %s commit -m c*",
+                        "git -C %s commit -m \"cost $X\"", "git -C %s commit --no-verif -m c",
+                        "git -C %s commit --gpg-sign -m c", "git -C %s commit -S -m c",
+                        "git -C %s commit -m x 'a b' -- $P",
+                        "git -C %s commit -F - <<EOF\n$(git -C x commit -n)\nEOF"):
+            self.assert_refused(command % wt, "plain form")
+
+    def test_round2_environment_on_the_commit_is_refused(self):
+        wt = self.wt
+        for command in ("JUST_DRY_RUN=true git -C %s commit -m c", "JUST_NO_DEPS=1 git -C %s commit -m c",
+                        "RUSTC_WRAPPER=/usr/bin/true git -C %s commit -m c",
+                        "PATH=/tmp/evil:$PATH git -C %s commit -m c", "env JUST_DRY_RUN=true git -C %s commit -m c",
+                        "GIT_EDITOR=vim git -C %s commit -m c", "FOO=1 git -C %s commit -m c",
+                        "nohup git -C %s commit -m c", "time git -C %s commit -m c"):
+            self.assert_refused(command % wt, "plain form")
+        self.assert_gated("GIT_AUTHOR_NAME=x GIT_EDITOR=true git -C %s commit -m c" % wt)
+        self.assert_gated("env GIT_COMMITTER_NAME=x git -C %s commit -m c" % wt)
+
+    def test_round2_git_through_a_variable_is_refused(self):
+        wt = self.wt
+        for command in ("G=git; $G -C %s commit -n -m c", "\"$(command -v git)\" -C %s commit -n -m c"):
+            self.assert_refused(command % wt, "cannot tell")
+
+    def test_round2_autocorrect_is_refused(self):
+        main, wt = self.new_repo()
+        git("config", "help.autocorrect", "immediate", cwd=main)
+        self.assert_refused("git -C %s comit -n -m c" % wt, "autocorrect", cwd=wt)
+
+    def test_round2_any_shell_alias_is_refused(self):
+        main, wt = self.new_repo()
+        git("config", "alias.ship", "!git comm\"\"it -n -m s", cwd=main)
+        git("config", "alias.ship2", "!f() { git \"$1\" -n -m s; }; f", cwd=main)
+        git("config", "alias.lg", "!git log --oneline", cwd=main)
+        for sub in ("ship", "ship2 commit", "lg"):
+            self.assert_refused("git -C %s %s" % (wt, sub), "alias", cwd=wt)
+
+    def test_round2_terminal_tool_commits_are_refused(self):
+        for command in ("git -C %s commit -m x" % self.wt, "git -C %s commit -n -m x" % self.wt):
+            self.setUp()
+            rc, err = self.run_hook(command, full=True, tool="mcp__terminal__run_in_terminal")
+            self.assertEqual(rc, 2, err)
+            self.assertIn("terminal tool", err)
+
+    def test_round2_assume_unchanged_or_skip_worktree_refuses_no_verify(self):
+        for flag in ("--assume-unchanged", "--skip-worktree"):
+            main, wt = self.new_repo()
+            with open(os.path.join(wt, "docs-file.md"), "w") as f:
+                f.write("x")
+            os.makedirs(os.path.join(wt, "docs"), exist_ok=True)
+            with open(os.path.join(wt, "docs", "a.md"), "w") as f:
+                f.write("x")
+            os.remove(os.path.join(wt, "docs-file.md"))
+            subprocess.run(["git", "-C", wt, "update-index", flag, ".githooks/pre-commit"], check=True)
+            self.assert_refused("git -C %s commit -n -m c -- docs/a.md .githooks/pre-commit" % wt,
+                                "assume-unchanged", cwd=wt)
+
+    def test_round2_a_fifo_config_does_not_hang_the_hook(self):
+        hook = self.tree("fifo", None)
+        os.mkfifo(os.path.join(os.path.dirname(os.path.dirname(hook)), "worktree-target-dir"))
+        start = time.monotonic()
+        self.assert_refused("git -C %s commit -m x" % self.wt, "regular file", hook=hook)
+        self.assertLess(time.monotonic() - start, 10)
+
+    def test_round2_the_hook_has_a_hard_alarm(self):
+        with open(HOOK) as f:
+            text = f.read()
+        self.assertIn("signal.alarm(DEADLINE)", text)
+
+    def test_round2_pre_commit_drops_variables_that_hollow_out_the_gate(self):
+        env_log = os.path.join(self.t, "just.env")
+        bad = {"RUSTC": "/usr/bin/true", "JUST_DRY_RUN": "true", "JUST_NO_DEPS": "1", "RUSTC_WRAPPER": "/usr/bin/true",
+               "RUSTC_WORKSPACE_WRAPPER": "x", "RUSTFLAGS": "--cap-lints allow", "RUSTDOCFLAGS": "x",
+               "CARGO_BUILD_RUSTC_WRAPPER": "x", "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER": "true",
+               "NEXTEST_PROFILE": "x", "CLIPPY_CONF_DIR": "/tmp"}
+        for cwd, target in ((self.wt, self.worktree_dir()), (self.main, self.shared)):
+            self.setUp()
+            rc, err = self.pre_commit(cwd, extra=dict(bad, FAKE_ENV=env_log, CARGO_HOME="/keep/home",
+                                                        JUSTLOG_KEPT="1"))
+            self.assertEqual(rc, 0, err)
+            with open(env_log) as f:
+                seen = dict(line.split("=", 1) for line in f.read().splitlines() if "=" in line)
+            for name in bad:
+                self.assertNotIn(name, seen)
+            self.assertEqual(seen.get("CARGO_TARGET_DIR"), target)
+            self.assertEqual(seen.get("CARGO_HOME"), "/keep/home")
+            self.assertEqual(seen.get("JUSTLOG_KEPT"), "1")
 
     def test_reading_the_commits_output_through_a_pipe_is_allowed(self):
         self.assert_gated("git -C %s commit -m x 2>&1 | tail -20" % self.wt)
@@ -971,8 +1072,9 @@ class Hook(unittest.TestCase):
         git("commit", "-q", "-m", "code", cwd=self.wt)
         try:
             self.dirty("docs/a.md")
-            for amend in ("--amend", "--amen", "--am"):
-                self.assert_no_verify_refused("git -C %s commit -n %s -m x" % (self.wt, amend))
+            self.assert_no_verify_refused("git -C %s commit -n --amend -m x" % self.wt)
+            for amend in ("--amen", "--am"):
+                self.assert_refused("git -C %s commit -n %s -m x" % (self.wt, amend), "plain form")
         finally:
             subprocess.run(["git", "-C", self.wt, "reset", "-q", "--hard", "HEAD~1"], check=True)
         # Amending a documents-only commit with documents is allowed.
