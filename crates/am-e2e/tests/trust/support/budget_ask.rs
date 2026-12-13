@@ -75,6 +75,7 @@ impl Rig {
             step_run_id: step.into(),
             breach,
             item: ask_item("work"),
+            start: None,
         })
         .unwrap_or_else(|e| panic!("pause at the budget: {e}"));
         self.reader()
@@ -91,7 +92,7 @@ impl Rig {
     }
 
     pub fn raise(&self, item: &str, to: i64) -> Result<(), StoreError> {
-        self.store.writer().raise_once(person(), item, to)
+        self.store.writer().raise_once(person(), item, to, Some(to))
     }
 
     pub fn leave(&self, item: &str) -> Result<(), StoreError> {

@@ -53,6 +53,7 @@ pub mod net;
 pub mod redaction;
 pub mod routing;
 pub mod rows;
+pub mod run_caps;
 pub mod run_driver;
 pub mod runtime;
 pub mod secrets;

@@ -441,3 +441,47 @@ fn the_config_names_equal_what_the_loader_reads() {
             .starts_with(Path::new("/p").join(am_domain::runtime::RUNTIME_SEED))
     );
 }
+
+// ------------------------------------------------- links and spellings (4.31)
+
+/// Story 4.31 (owner answer to PR 161, question 3): a link from outside the
+/// project that lands in it, on it or above it is judged where it lands, so
+/// write access through it is refused (read access to the project itself or
+/// a folder holding it is refused too).
+#[cfg(unix)]
+#[test]
+fn a_link_into_the_project_is_judged_where_it_lands() {
+    let env = Env::in_home();
+    env.project_dir("files/in");
+    env.project_dir("workflows");
+    let link = |name: &str, to: &Path| std::os::unix::fs::symlink(to, env.home.join(name)).unwrap();
+    link("to-proj", &env.project);
+    link("to-workflows", &env.project.join("workflows"));
+    link("to-files", &env.project.join("files/in"));
+    link("to-home-parent", env.home.parent().unwrap());
+    for path in [
+        "~/to-proj",
+        "~/to-workflows",
+        "~/to-files",
+        "~/to-home-parent",
+    ] {
+        env.refused(path, "read_write", vec![]);
+    }
+    env.refused("~/to-proj", "read", vec![]);
+    env.refused("~/to-workflows", "read", vec![]);
+    env.allowed("~/to-files", "read", vec![]);
+}
+
+/// Story 4.31 (owner answer to PR 161, question 3): on macOS's
+/// case-insensitive volume a case-changed spelling of the project still
+/// lands in it, so write access through it is refused.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_case_changed_spelling_of_the_project_is_refused_write_access() {
+    let env = Env::in_home();
+    env.project_dir("files/in");
+    env.project_dir("workflows");
+    for path in ["~/PROJ/files/in", "~/Proj/workflows", "~/PROJ"] {
+        env.refused(path, "read_write", vec![]);
+    }
+}

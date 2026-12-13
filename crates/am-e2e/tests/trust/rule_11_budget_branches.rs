@@ -229,6 +229,7 @@ async fn fifty_seeded_interleavings_never_pass_a_shared_scope_jointly() {
                     scheduled_per_run: None,
                     per_week: Some(week_cap),
                     per_month: None,
+                    ..Default::default()
                 },
             )]),
             seats: BTreeMap::new(),

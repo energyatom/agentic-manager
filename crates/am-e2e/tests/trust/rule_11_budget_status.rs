@@ -74,6 +74,7 @@ fn declared() -> Budgets {
                 scheduled_per_run: None,
                 per_week: Some(50_000_000),
                 per_month: Some(100_000_000),
+                ..Default::default()
             },
         )]),
         seats: BTreeMap::from([(

@@ -103,6 +103,42 @@ impl CapScope {
     }
 }
 
+/// Story 4.31: how a breach's numbers read. `Money`: micro-units of its
+/// currency. `Count`: the call and step caps of a run (its count so far,
+/// 1 for the call or attempt refused, and the cap).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CapUnit {
+    Money,
+    Count,
+}
+
+impl CapUnit {
+    /// The id the store keeps (`budget_breaches.unit`, migration 0040).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CapUnit::Money => "money",
+            CapUnit::Count => "count",
+        }
+    }
+
+    fn parse(word: &str) -> Option<CapUnit> {
+        match word {
+            "money" => Some(CapUnit::Money),
+            "count" => Some(CapUnit::Count),
+            _ => None,
+        }
+    }
+}
+
+/// The config key of a count cap, by its scope (story 4.31).
+fn count_key(scope: CapScope) -> &'static str {
+    if scope == CapScope::Step {
+        "max_steps_per_run"
+    } else {
+        "max_calls_per_run"
+    }
+}
+
 /// The caps one call reserves under, in company-currency micro-units (a
 /// `None` is no cap at that scope), and the budget month it is reserved in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +163,11 @@ pub struct CallCaps {
     /// The workflows that use the call's seat: their schedules pause on a
     /// seat breach.
     pub seat_workflows: Vec<String>,
+    /// Story 4.31 (DR-324): model calls the run may make, a count (`None`
+    /// only in [`CallCaps::none`]: a run's money always has one).
+    pub max_calls: Option<i64>,
+    /// Story 4.31: step attempts the run may start, a count.
+    pub max_steps: Option<i64>,
 }
 
 impl CallCaps {
@@ -146,6 +187,8 @@ impl CallCaps {
             company_week: None,
             chain: None,
             seat_workflows: Vec::new(),
+            max_calls: None,
+            max_steps: None,
         }
     }
 }
@@ -173,6 +216,9 @@ pub struct CapBreach {
     pub currency: String,
     pub kind: BreachKind,
     pub workflows: Vec<String>,
+    /// Story 4.31: how the numbers read (a count cap: the count so far, 1,
+    /// the cap).
+    pub unit: CapUnit,
 }
 
 impl CapBreach {
@@ -191,6 +237,20 @@ impl CapBreach {
     /// [`crate::StoreError::OverCap`]'s words.
     pub fn words(&self) -> String {
         let cur = &self.currency;
+        if self.unit == CapUnit::Count {
+            return format!(
+                "refused: {} would pass the {}: {} {} already and the cap is {}; nothing was written",
+                if self.scope == CapScope::Step {
+                    "this step attempt's call"
+                } else {
+                    "this model call"
+                },
+                self.cap_words(),
+                self.spend_micro,
+                count_noun(self.scope),
+                self.cap_micro
+            );
+        }
         match &self.kind {
             BreachKind::Over => format!(
                 "refused: this call's reservation of {cur} {} would pass the {}: {cur} {} is already settled or reserved there and the cap is {cur} {}; nothing was written",
@@ -208,13 +268,32 @@ impl CapBreach {
     }
 }
 
-/// A workflow's caps (company-currency micro-units).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// A workflow's caps: money in company-currency micro-units, and story
+/// 4.31's two counts per run. The default: no money cap, the count
+/// defaults ([`am_domain::run_caps`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowCaps {
     pub per_run: Option<i64>,
     pub scheduled_per_run: Option<i64>,
     pub per_week: Option<i64>,
     pub per_month: Option<i64>,
+    /// Model calls one run may make.
+    pub max_calls: i64,
+    /// Step attempts one run may start.
+    pub max_steps: i64,
+}
+
+impl Default for WorkflowCaps {
+    fn default() -> Self {
+        WorkflowCaps {
+            per_run: None,
+            scheduled_per_run: None,
+            per_week: None,
+            per_month: None,
+            max_calls: i64::from(am_domain::run_caps::DEFAULT_MAX_CALLS_PER_RUN),
+            max_steps: i64::from(am_domain::run_caps::DEFAULT_MAX_STEPS_PER_RUN),
+        }
+    }
 }
 
 /// A seat's caps and the workflows that use the seat.
@@ -239,7 +318,8 @@ pub struct Budgets {
 
 impl Budgets {
     /// The caps a call of `seat` in a run of `workflow` reserves under, in
-    /// `month`. Call and step have no config key yet: `None`.
+    /// `month`. The money call and step caps have no config key: `None`.
+    /// Story 4.31: a workflow the map does not name has the count defaults.
     pub fn call_caps(&self, workflow: &str, seat: &str, month: String) -> CallCaps {
         let wf = self.workflows.get(workflow).cloned().unwrap_or_default();
         let st = self.seats.get(seat).cloned().unwrap_or_default();
@@ -257,6 +337,8 @@ impl Budgets {
             company_week: self.company_week,
             chain: self.chain,
             seat_workflows: st.workflows,
+            max_calls: Some(wf.max_calls),
+            max_steps: Some(wf.max_steps),
         }
     }
 }
@@ -299,6 +381,15 @@ pub fn raise_once_reach(b: &BudgetBreachRow) -> String {
     let Some(scope) = CapScope::parse(&b.scope) else {
         return format!("The breach has the unknown scope `{}`.", b.scope);
     };
+    // Story 4.31 (conservative; owner question): a count cap is raised in
+    // the workflow's file, for the runs started after the change.
+    if b.unit == CapUnit::Count {
+        return format!(
+            "A {} count cap cannot be raised once: raise `caps.{}` in the workflow's file (it applies to runs started after the change), or leave the run stopped.",
+            scope.words(),
+            count_key(scope)
+        );
+    }
     let whom = match scope {
         CapScope::Call => return "A call cap cannot be raised once.".to_string(),
         CapScope::Run | CapScope::SeatRun | CapScope::Step => {
@@ -357,6 +448,8 @@ pub struct BudgetBreachRow {
     pub cap_micro: i64,
     pub currency: String,
     pub created_at: String,
+    /// Story 4.31 (0040): how the numbers read.
+    pub unit: CapUnit,
 }
 
 /// The ledger rows (and, for the company week, the Assistant's) one scope
@@ -595,6 +688,126 @@ fn run_cap(origin: &str, run: Option<i64>, scheduled: Option<i64>) -> Option<i64
     }
 }
 
+/// What a count cap counts, as people read it.
+fn count_noun(scope: CapScope) -> &'static str {
+    if scope == CapScope::Step {
+        "step attempts begun before it in this run"
+    } else {
+        "model calls made in this run"
+    }
+}
+
+/// Story 4.31 (AD-9, RULE-11; DR-324): the run's two count caps, checked
+/// in `ReserveCall`'s transaction before the money scopes and before any
+/// row. The call cap counts the run's `model_calls` (every try, repair and
+/// review call, branches included): this call is the next. The step cap
+/// reads this attempt's place among the run's begun attempts
+/// (`step_runs.begun_seq`, migration 0041: every attempt counts, with or
+/// without a model call, once, when it first leaves `queued`), so N
+/// attempts fit. A gate, which calls no model, is checked before it starts
+/// ([`step_breach_before_start`]). A breach writes nothing.
+pub(crate) fn check_counts(
+    tx: &Transaction,
+    step_run_id: &str,
+    caps: &CallCaps,
+    currency: &str,
+) -> Result<(), StoreError> {
+    if caps.max_calls.is_none() && caps.max_steps.is_none() {
+        return Ok(());
+    }
+    let a = attempt(tx, step_run_id)?;
+    let run = a.run_id.as_str();
+    let breach = |scope: CapScope, so_far: i64, cap: i64| {
+        StoreError::OverCap(Box::new(CapBreach {
+            scope,
+            scope_key: run.to_string(),
+            period: run.to_string(),
+            spend_micro: so_far,
+            reservation_micro: 1,
+            cap_micro: cap,
+            currency: currency.to_string(),
+            kind: BreachKind::Over,
+            workflows: vec![a.workflow.clone()],
+            unit: CapUnit::Count,
+        }))
+    };
+    if let Some(cap) = caps.max_calls {
+        let made: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM model_calls m JOIN step_runs s ON s.id = m.step_run_id
+             WHERE s.run_id = ?1",
+            params![run],
+            |r| r.get(0),
+        )?;
+        if made.saturating_add(1) > cap {
+            return Err(breach(CapScope::Call, made, cap));
+        }
+    }
+    if let Some(cap) = caps.max_steps {
+        let place = begun_place(tx, step_run_id)?;
+        if place > cap {
+            return Err(breach(CapScope::Step, place - 1, cap));
+        }
+    }
+    Ok(())
+}
+
+/// This attempt's place among its run's begun attempts (migration 0041),
+/// or a refusal when it has not begun.
+fn begun_place(conn: &rusqlite::Connection, step_run_id: &str) -> Result<i64, StoreError> {
+    let place: Option<i64> = conn.query_row(
+        "SELECT begun_seq FROM step_runs WHERE id = ?1",
+        params![step_run_id],
+        |r| r.get(0),
+    )?;
+    place.ok_or_else(|| {
+        refused(format!(
+            "step run {step_run_id} has not begun, so its place in the run cannot be counted"
+        ))
+    })
+}
+
+/// Owner answer to PR 161, question 5 (2026-12-13): the step-cap breach a
+/// queued attempt would make by beginning, if any: its place is its own
+/// when it began before (a fan-in), else the run's begun attempts plus one.
+/// The engine asks before a gate starts (a gate calls no model, so
+/// [`check_counts`] never sees it); `cap` is the run's `max_steps`.
+/// `PauseForBudget` decides again in its own transaction. No other attempt
+/// of the run can begin in between: a gate is never a branch, so it starts
+/// only when no other attempt of its run is running.
+pub(crate) fn step_breach_before_start(
+    conn: &rusqlite::Connection,
+    step_run_id: &str,
+    cap: i64,
+    currency: &str,
+) -> Result<Option<CapBreach>, StoreError> {
+    // An attempt that began already (a fan-in, re-queued after waiting on
+    // its branches) keeps its place; a fresh one would be the next.
+    let (run, workflow, place): (String, String, i64) = conn.query_row(
+        "SELECT s.run_id, r.workflow,
+                COALESCE(s.begun_seq,
+                         (SELECT COALESCE(MAX(b.begun_seq), 0) + 1 FROM step_runs b WHERE b.run_id = s.run_id))
+         FROM step_runs s JOIN runs r ON r.id = s.run_id WHERE s.id = ?1",
+        params![step_run_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    if place <= cap {
+        return Ok(None);
+    }
+    let begun = place - 1;
+    Ok(Some(CapBreach {
+        scope: CapScope::Step,
+        scope_key: run.clone(),
+        period: run,
+        spend_micro: begun,
+        reservation_micro: 1,
+        cap_micro: cap,
+        currency: currency.to_string(),
+        kind: BreachKind::Over,
+        workflows: vec![workflow],
+        unit: CapUnit::Count,
+    }))
+}
+
 /// Checks `reservation` (company micro-units) of a call of `step_run_id`
 /// against every capped scope, in order; the first breach refuses. On a
 /// pass, the capped scopes (for the 80% alerts).
@@ -776,6 +989,7 @@ fn check_scopes(
                 currency: currency.to_string(),
                 kind,
                 workflows: workflows(s.scope),
+                unit: CapUnit::Money,
             }))
         };
         let spend = match &s.filter {
@@ -930,6 +1144,7 @@ pub(crate) fn pause(
     step_run_id: &str,
     breach: &CapBreach,
     item: &NewInboxItem,
+    start: Option<&crate::GateStart>,
     now: &str,
 ) -> Result<Vec<Entry>, StoreError> {
     if !matches!(actor, Actor::System { .. }) {
@@ -943,7 +1158,45 @@ pub(crate) fn pause(
             "a budget pause raises a Budget ask on its own attempt, with no payload".into(),
         ));
     }
-    let step = crate::step_of(tx, step_run_id)?;
+    let mut step = crate::step_of(tx, step_run_id)?;
+    // Owner answer to PR 161, question 5: a queued gate past the step cap
+    // begins here and waits, in this one transaction, with the inputs and
+    // taint its `PauseStep` would have journaled. The store decides the
+    // breach from the attempt's own place (a fan-in keeps the one it took
+    // when it began waiting on its branches); nothing else holds a queued
+    // attempt.
+    let mut started = None;
+    if let Some(start) = start {
+        if step.status != StepStatus::Queued
+            || breach.unit != CapUnit::Count
+            || breach.scope != CapScope::Step
+        {
+            return Err(refused(format!(
+                "only a queued gate past the step cap begins at its budget; step `{}` is {} and this is the {}",
+                step.step_key,
+                step.status.as_str(),
+                breach.cap_words()
+            )));
+        }
+        started = Some(crate::start_attempt(
+            tx,
+            step_run_id,
+            &start.inputs,
+            start.taint,
+            &[],
+            None,
+            None,
+            now,
+        )?);
+        let place = begun_place(tx, step_run_id)?;
+        if place <= breach.cap_micro || place - 1 != breach.spend_micro {
+            return Err(refused(format!(
+                "step `{}` is attempt {place} of its run, which does not match this step-cap breach (cap {}, {} before it)",
+                step.step_key, breach.cap_micro, breach.spend_micro
+            )));
+        }
+        step = crate::step_of(tx, step_run_id)?;
+    }
     crate::require(&step, &[StepStatus::Running], "waits at its budget")?;
     // Story 4.3, owner decision (a): an attempt waits at its budget once;
     // its second breach is a stop ([`stop_again`]).
@@ -968,13 +1221,14 @@ pub(crate) fn pause(
         .query_row(
             "SELECT b.item_id FROM budget_breaches b JOIN inbox_items i ON i.id = b.item_id
              WHERE b.run_id = ?1 AND b.scope = ?2 AND b.scope_key = ?3 AND b.period = ?4
-               AND i.status = 'open' AND i.kind = 'budget_ask'
+               AND b.unit = ?5 AND i.status = 'open' AND i.kind = 'budget_ask'
              ORDER BY b.created_at LIMIT 1",
             params![
                 step.run_id,
                 breach.scope.as_str(),
                 breach.scope_key,
-                breach.period
+                breach.period,
+                breach.unit.as_str()
             ],
             |r| r.get(0),
         )
@@ -1004,10 +1258,13 @@ pub(crate) fn pause(
             })),
         ),
     );
+    if let Some(entry) = started {
+        entries.insert(0, entry);
+    }
     let breach_id = new_id();
     tx.execute(
-        "INSERT INTO budget_breaches (id, run_id, step_run_id, item_id, scope, scope_key, period, spend_micro, reservation_micro, cap_micro, currency, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        "INSERT INTO budget_breaches (id, run_id, step_run_id, item_id, scope, scope_key, period, spend_micro, reservation_micro, cap_micro, currency, created_at, unit)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             breach_id,
             step.run_id,
@@ -1020,7 +1277,8 @@ pub(crate) fn pause(
             breach.reservation_micro,
             breach.cap_micro,
             breach.currency,
-            now
+            now,
+            breach.unit.as_str()
         ],
     )?;
     entries.push((
@@ -1037,6 +1295,7 @@ pub(crate) fn pause(
             "spend_micro": breach.spend_micro,
             "step_run_id": step_run_id,
             "unchecked": matches!(breach.kind, BreachKind::Unchecked(_)),
+            "unit": breach.unit.as_str(),
         })),
     ));
     entries.extend(pause_triggers(tx, breach, now)?);
@@ -1437,30 +1696,25 @@ impl Reader {
 
     /// The breach records of `run_id`, oldest first.
     pub fn budget_breaches(&self, run_id: &str) -> Result<Vec<BudgetBreachRow>, StoreError> {
-        let mut st = self.conn.prepare(
-            "SELECT id, run_id, step_run_id, item_id, scope, scope_key, period, spend_micro,
-                    reservation_micro, cap_micro, currency, created_at
-             FROM budget_breaches WHERE run_id = ?1 ORDER BY created_at, rowid",
-        )?;
+        let mut st = self.conn.prepare(&format!(
+            "{BREACH_SELECT} WHERE run_id = ?1 ORDER BY created_at, rowid"
+        ))?;
         let rows = st
-            .query_map(params![run_id], |r| {
-                Ok(BudgetBreachRow {
-                    id: r.get(0)?,
-                    run_id: r.get(1)?,
-                    step_run_id: r.get(2)?,
-                    item_id: r.get(3)?,
-                    scope: r.get(4)?,
-                    scope_key: r.get(5)?,
-                    period: r.get(6)?,
-                    spend_micro: r.get(7)?,
-                    reservation_micro: r.get(8)?,
-                    cap_micro: r.get(9)?,
-                    currency: r.get(10)?,
-                    created_at: r.get(11)?,
-                })
-            })?
+            .query_map(params![run_id], breach_row)?
             .collect::<Result<_, _>>()?;
         Ok(rows)
+    }
+
+    /// Story 4.31 (owner answer to PR 161, question 5): the step-cap breach
+    /// the queued attempt `step_run_id` would make by beginning, if any
+    /// (`cap`: the run's `max_steps`).
+    pub fn step_breach_before_start(
+        &self,
+        step_run_id: &str,
+        cap: i64,
+        currency: &str,
+    ) -> Result<Option<CapBreach>, StoreError> {
+        step_breach_before_start(&self.conn, step_run_id, cap, currency)
     }
 }
 
@@ -1498,6 +1752,8 @@ pub(crate) enum BudgetAnswer {
     Raise {
         item_id: String,
         raise_to_micro: i64,
+        /// Story 4.31 (DR-327): the amount typed a second time.
+        retyped: Option<i64>,
     },
 }
 
@@ -1517,7 +1773,7 @@ fn breach_of_attempt(
 
 const BREACH_SELECT: &str =
     "SELECT id, run_id, step_run_id, item_id, scope, scope_key, period, spend_micro,
-        reservation_micro, cap_micro, currency, created_at FROM budget_breaches";
+        reservation_micro, cap_micro, currency, created_at, unit FROM budget_breaches";
 
 fn breach_row(r: &rusqlite::Row) -> rusqlite::Result<BudgetBreachRow> {
     Ok(BudgetBreachRow {
@@ -1533,6 +1789,16 @@ fn breach_row(r: &rusqlite::Row) -> rusqlite::Result<BudgetBreachRow> {
         cap_micro: r.get(9)?,
         currency: r.get(10)?,
         created_at: r.get(11)?,
+        unit: {
+            let unit: String = r.get(12)?;
+            CapUnit::parse(&unit).ok_or_else(|| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    12,
+                    rusqlite::types::Type::Text,
+                    format!("a budget breach has the unknown unit `{unit}`").into(),
+                )
+            })?
+        },
     })
 }
 
@@ -1627,13 +1893,14 @@ pub(crate) fn leave(
     resolve_ask(tx, actor, &item, Decision::LeaveStopped, now)
 }
 
-/// What a Raise once of `item_id` to `raise_to_micro` would act on, or why
-/// it is refused: the ask, its breaches (oldest first) and their scope.
-/// Reads only.
+/// What a Raise once of `item_id` to `raise_to_micro` (typed a second time
+/// as `retyped`) would act on, or why it is refused: the ask, its breaches
+/// (oldest first) and their scope. Reads only.
 fn raise_checks(
     tx: &Connection,
     item_id: &str,
     raise_to_micro: i64,
+    retyped: Option<i64>,
 ) -> Result<(crate::InboxItemRow, Vec<BudgetBreachRow>, CapScope), StoreError> {
     let item = open_ask(tx, item_id)?;
     let raised: Option<String> = tx
@@ -1666,6 +1933,15 @@ fn raise_checks(
             first.scope
         ))
     })?;
+    // Story 4.31 (conservative; owner question): a run's call or step
+    // count cap is raised in the workflow's file, never once.
+    if first.unit == CapUnit::Count {
+        return Err(refused(format!(
+            "a {} count cap cannot be raised once: raise `caps.{}` in the workflow's file (it applies to runs started after the change), or leave the run stopped",
+            scope.words(),
+            count_key(scope)
+        )));
+    }
     if scope == CapScope::Call {
         return Err(refused(
             "a call cap cannot be raised once: it has no period, so the raise would never end"
@@ -1695,6 +1971,26 @@ fn raise_checks(
             units(raise_to_micro),
             units(first.cap_micro)
         )));
+    }
+    // Story 4.31 (DR-327; owner, 2026-12-13): a raise larger than the cap
+    // it replaces (every raise: an amount at or under it was refused just
+    // above) needs its amount typed a second time, and the two must match.
+    match retyped {
+        None => {
+            return Err(refused(format!(
+                "a Raise once to {cur} {} lifts the cap of {cur} {}, so the amount must be typed a second time to confirm it, and it was not",
+                units(raise_to_micro),
+                units(first.cap_micro)
+            )));
+        }
+        Some(again) if again != raise_to_micro => {
+            return Err(refused(format!(
+                "the amount was typed as {cur} {} and then as {cur} {}; a Raise once is taken only when both are typed the same",
+                units(raise_to_micro),
+                units(again)
+            )));
+        }
+        Some(_) => {}
     }
     // Review: a shared ask's raise admits every waiting attempt's stopped
     // call: the largest spend plus the sum of the waiting reservations.
@@ -1741,10 +2037,11 @@ pub(crate) fn raise(
     actor: &Actor,
     item_id: &str,
     raise_to_micro: i64,
+    retyped: Option<i64>,
     now: &str,
 ) -> Result<Vec<Entry>, StoreError> {
     only_a_person(actor, "raises a cap")?;
-    let (item, breaches, scope) = raise_checks(tx, item_id, raise_to_micro)?;
+    let (item, breaches, scope) = raise_checks(tx, item_id, raise_to_micro, retyped)?;
     let first = &breaches[0];
     let cur = &first.currency;
     let mut moved = Vec::new();
@@ -1814,7 +2111,8 @@ pub(crate) fn apply_answer(
         BudgetAnswer::Raise {
             item_id,
             raise_to_micro,
-        } => raise(&tx, actor, item_id, *raise_to_micro, &now)?,
+            retyped,
+        } => raise(&tx, actor, item_id, *raise_to_micro, *retyped, &now)?,
     };
     for (action, target, args) in &entries {
         crate::audit::append(&tx, actor, action, target, "ok", args.as_ref(), &now)?;
@@ -1884,6 +2182,7 @@ pub(crate) fn stop_again(
             "spend_micro": breach.spend_micro,
             "step_run_id": step_run_id,
             "unchecked": matches!(breach.kind, BreachKind::Unchecked(_)),
+            "unit": breach.unit.as_str(),
         })),
     ));
     entries.extend(pause_triggers(tx, breach, now)?);
@@ -1892,10 +2191,16 @@ pub(crate) fn stop_again(
 
 impl Reader {
     /// Story 4.3: whether a person's Raise once of `item_id` to
-    /// `raise_to_micro` would be taken now (the writer checks again): `Ok`,
-    /// or its refusal in the writer's words. Reads only.
-    pub fn check_raise_once(&self, item_id: &str, raise_to_micro: i64) -> Result<(), StoreError> {
-        raise_checks(&self.conn, item_id, raise_to_micro).map(|_| ())
+    /// `raise_to_micro`, typed a second time as `retyped` (story 4.31,
+    /// DR-327), would be taken now (the writer checks again): `Ok`, or its
+    /// refusal in the writer's words. Reads only.
+    pub fn check_raise_once(
+        &self,
+        item_id: &str,
+        raise_to_micro: i64,
+        retyped: Option<i64>,
+    ) -> Result<(), StoreError> {
+        raise_checks(&self.conn, item_id, raise_to_micro, retyped).map(|_| ())
     }
 
     /// Every Raise once, oldest first.

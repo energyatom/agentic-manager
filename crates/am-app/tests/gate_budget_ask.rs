@@ -29,7 +29,9 @@ use am_app::cli::{GateContext, gate};
 use am_app::runtime::{OpenRequest, Places, Prompt, open_project};
 use am_config::ModelRef;
 use am_domain::{Actor, Decision, InboxKind, LlmProvider, RuntimeLayout, Taint};
-use am_store::{BreachKind, CapBreach, CapScope, NewInboxItem, Reader, WriteCommand, new_id};
+use am_store::{
+    BreachKind, CapBreach, CapScope, CapUnit, NewInboxItem, Reader, WriteCommand, new_id,
+};
 use am_testkit::{FakeProjectIdentity, FakeTerminal};
 
 type Providers = Arc<dyn Fn(&ModelRef) -> Result<Arc<dyn LlmProvider>, String> + Send + Sync>;
@@ -100,6 +102,12 @@ impl Env {
     /// A run of `gated` whose `draft` (seat `first`) stopped at a breach of
     /// `scope` with one Budget ask: the run and the ask's ids.
     fn budget_ask(&self, root: &Path, scope: CapScope) -> (String, String) {
+        self.budget_ask_as(root, scope, CapUnit::Money)
+    }
+
+    /// Story 4.31: the same, for a breach of `unit` (a count cap's key and
+    /// period are the run).
+    fn budget_ask_as(&self, root: &Path, scope: CapScope, unit: CapUnit) -> (String, String) {
         let opened = open_project(
             &self.places,
             &FakeProjectIdentity::new("Test Mac"),
@@ -148,6 +156,7 @@ impl Env {
         )
         .unwrap();
         let (key, period) = match scope {
+            _ if unit == CapUnit::Count => (run.clone(), run.clone()),
             CapScope::SeatWeek => ("first".to_string(), "2026-11-23".to_string()),
             CapScope::CompanyWeek => (String::new(), "2026-11-23".to_string()),
             CapScope::Run | CapScope::Step => (run.clone(), run.clone()),
@@ -169,6 +178,7 @@ impl Env {
                     currency: "EUR".into(),
                     kind: BreachKind::Over,
                     workflows: vec!["gated".into()],
+                    unit,
                 },
                 item: NewInboxItem {
                     id: item.clone(),
@@ -179,6 +189,7 @@ impl Env {
                     body: "Step `draft` stopped at its budget. Nothing was called.".into(),
                     max_returns: None,
                 },
+                start: None,
             },
         )
         .unwrap();
@@ -352,4 +363,34 @@ async fn piped_stdin_decides_nothing() {
     assert!(ran.err.contains("terminal"), "{}", ran.all());
     assert_eq!(t.reads(), 0);
     assert_eq!(env.item(&root, &item).status, "open");
+}
+
+/// Story 4.31: a count cap names its key in the workflow's file and says it
+/// is not raised once.
+#[tokio::test]
+async fn the_gate_names_the_count_caps_keys_and_offers_no_raise_once() {
+    for (scope, key) in [
+        (CapScope::Call, "caps.max_calls_per_run"),
+        (CapScope::Step, "caps.max_steps_per_run"),
+    ] {
+        let env = env();
+        let root = env.copy();
+        let (_run, _item) = env.budget_ask_as(&root, scope, CapUnit::Count);
+        let t = FakeTerminal::new();
+        t.line("s");
+        let ran = env.gate(&root, &t).await;
+        assert_eq!(ran.code, 0, "{}", ran.all());
+        for needle in ["workflows/gated.yaml", key, "cannot be raised once"] {
+            assert!(
+                ran.shown.contains(needle),
+                "{scope:?} shows {needle:?}: {}",
+                ran.all()
+            );
+        }
+        assert!(
+            !ran.shown.contains("Raise it once in the app"),
+            "{}",
+            ran.all()
+        );
+    }
 }

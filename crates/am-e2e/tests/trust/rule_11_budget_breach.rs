@@ -219,6 +219,7 @@ fn call_caps_come_from_the_workflow_the_seat_and_the_company() {
                 scheduled_per_run: Some(2),
                 per_week: Some(3),
                 per_month: Some(4),
+                ..Default::default()
             },
         )]),
         seats: BTreeMap::from([(

@@ -6,7 +6,7 @@
 //! (the API's confirm answer and `agentic gate` both use it).
 #![forbid(unsafe_code)]
 
-use am_store::{BudgetBreachRow, raise_once_reach};
+use am_store::{BudgetBreachRow, CapUnit, raise_once_reach};
 
 fn breach(scope: &str, key: &str, period: &str) -> BudgetBreachRow {
     BudgetBreachRow {
@@ -22,6 +22,7 @@ fn breach(scope: &str, key: &str, period: &str) -> BudgetBreachRow {
         cap_micro: 1,
         currency: "EUR".into(),
         created_at: "2026-11-25T10:00:00.000Z".into(),
+        unit: CapUnit::Money,
     }
 }
 
@@ -62,4 +63,18 @@ fn a_period_that_cannot_be_read_never_claims_a_date() {
     let w = raise_once_reach(&breach("workflow_week", "wf", "not-a-date"));
     assert!(w.contains("all runs of the workflow `wf`"), "{w}");
     assert!(!w.contains("until the end of"), "{w}");
+}
+
+/// Story 4.31: a call or step count cap is not raised once; the words name
+/// the workflow file's key.
+#[test]
+fn a_count_cap_is_not_raised_once_and_names_its_key() {
+    for (scope, key) in [("call", "max_calls_per_run"), ("step", "max_steps_per_run")] {
+        let w = raise_once_reach(&BudgetBreachRow {
+            unit: CapUnit::Count,
+            ..breach(scope, "run-1", "run-1")
+        });
+        assert!(w.contains("cannot be raised once"), "{w}");
+        assert!(w.contains(key), "{w}");
+    }
 }

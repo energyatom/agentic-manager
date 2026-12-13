@@ -135,7 +135,7 @@ pub mod user;
 pub use audit::{ChainBreak, ChainOk, ConfigNote, verify_jsonl};
 pub use budget::{
     BreachKind, BudgetAlert, BudgetBreachRow, BudgetLine, BudgetRaiseRow, Budgets, CallCaps,
-    CapBreach, CapScope, PAUSED_BUDGET, SeatCaps, WorkflowCaps, raise_once_reach,
+    CapBreach, CapScope, CapUnit, PAUSED_BUDGET, SeatCaps, WorkflowCaps, raise_once_reach,
 };
 pub use chains::{ChainRow, EventTriggerRow, ORIGIN_TRIGGERED};
 pub use config_history::StoreConfigHistory;
@@ -353,6 +353,15 @@ pub fn new_id() -> String {
     uuid::Uuid::now_v7().to_string()
 }
 
+/// Story 4.31 (owner answer to PR 161, question 5): what a queued gate held
+/// at the step cap begins with: the inputs and taint its `PauseStep` would
+/// have journaled.
+#[derive(Debug, Clone)]
+pub struct GateStart {
+    pub inputs: Vec<StepInput>,
+    pub taint: Taint,
+}
+
 /// Every mutation the spike needs. Each carries its Actor (AD-24).
 ///
 /// Story 4.2: a reservation carries its caps, so `ReserveCall` is the
@@ -515,6 +524,10 @@ pub enum WriteCommand {
         step_run_id: String,
         breach: CapBreach,
         item: NewInboxItem,
+        /// Story 4.31 (owner answer to PR 161, question 5): a queued gate
+        /// past the step cap begins here, with its inputs and taint
+        /// journaled as `PauseStep` would; `None` for a running attempt.
+        start: Option<GateStart>,
     },
     /// Story 4.3 (owner decision (a); AD-8, AD-9, AD-28): the engine's stop
     /// of a `running` attempt that waited at its budget once (it holds a
@@ -1953,12 +1966,15 @@ impl Writer {
     /// nothing written: an amount at or under the cap or under what the
     /// stopped call needs (spend plus its reservation), the call scope, a
     /// cap that could not be checked, a second raise of the item, an item
-    /// that is not an open Budget ask.
+    /// that is not an open Budget ask. Story 4.31: a count cap (a run's
+    /// call or step cap) is not raised once, and (DR-327) `retyped`, the
+    /// amount typed a second time, must be given and equal
+    /// `raise_to_micro`.
     /// Its actor is a person by type:
     ///
     /// ```compile_fail
     /// # fn f(w: am_store::Writer) -> Result<(), am_store::StoreError> {
-    /// w.raise_once(am_domain::Actor::System { component: "engine".into() }, "i", 1)
+    /// w.raise_once(am_domain::Actor::System { component: "engine".into() }, "i", 1, Some(1))
     /// # }
     /// ```
     pub fn raise_once(
@@ -1966,12 +1982,14 @@ impl Writer {
         by: HumanActor,
         item_id: &str,
         raise_to_micro: i64,
+        retyped: Option<i64>,
     ) -> Result<(), StoreError> {
         self.send(
             Actor::from(by),
             Command::Budget(budget::BudgetAnswer::Raise {
                 item_id: item_id.to_string(),
                 raise_to_micro,
+                retyped,
             }),
         )
     }
@@ -2455,6 +2473,9 @@ pub(crate) fn execute(
         } => {
             let step = step_of(tx, step_run_id)?;
             require(&step, &[StepStatus::Running], "reserves a model call")?;
+            // Story 4.31 (DR-324): the run's call and step counts, whatever
+            // the call costs, before the money scopes and any row.
+            budget::check_counts(tx, step_run_id, caps, &rate.currency)?;
             // Story 4.2 (AD-9, RULE-11): every capped scope, before any
             // row. A cost the money function refuses is refused below, in
             // `ledger::reserve`'s words.
@@ -2563,8 +2584,17 @@ pub(crate) fn execute(
             step_run_id,
             breach,
             item,
+            start,
         } => {
-            built = Some(budget::pause(tx, actor, step_run_id, breach, item, &now)?);
+            built = Some(budget::pause(
+                tx,
+                actor,
+                step_run_id,
+                breach,
+                item,
+                start.as_ref(),
+                &now,
+            )?);
         }
         WriteCommand::StopAtBudgetAgain {
             step_run_id,
@@ -4171,7 +4201,7 @@ fn no_step_waits(tx: &rusqlite::Transaction, run_id: &str) -> Result<(), StoreEr
 /// clock), is the attempt's `started_at` and the instant its Today part is
 /// checked against; otherwise the writer's `now` is.
 #[allow(clippy::too_many_arguments)]
-fn start_attempt(
+pub(crate) fn start_attempt(
     tx: &rusqlite::Transaction,
     step_run_id: &str,
     inputs: &[StepInput],

@@ -283,6 +283,7 @@ async fn a_handoff_run_takes_its_own_workflows_lower_run_cap() {
                 scheduled_per_run: Some(RI - 1),
                 per_week: None,
                 per_month: None,
+                ..Default::default()
             },
         )]),
         seats: BTreeMap::new(),
@@ -334,6 +335,7 @@ async fn a_handoff_run_is_not_held_to_the_senders_caps() {
                 scheduled_per_run: Some(0),
                 per_week: Some(0),
                 per_month: Some(0),
+                ..Default::default()
             },
         )]),
         seats: BTreeMap::new(),

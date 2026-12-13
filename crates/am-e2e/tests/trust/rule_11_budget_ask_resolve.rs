@@ -132,7 +132,7 @@ async fn leave_stopped_resolves_the_ask_and_keeps_the_step_waiting_and_the_sched
     assert!(
         p.store
             .writer()
-            .raise_once(person(), &ask.id, 10 * RI)
+            .raise_once(person(), &ask.id, 10 * RI, Some(10 * RI))
             .is_err()
     );
 }
@@ -190,7 +190,10 @@ async fn raise_once_checks_its_amount_records_one_raise_and_moves_the_step_to_ru
     let (run, ask) = stopped(&p, &one_step(paying("x", R as u64), RI / 2)).await;
     let before = journal(&p.db);
     for bad in [RI / 2, RI / 2 - 1, RI - 1, 0, -RI] {
-        let r = p.store.writer().raise_once(person(), &ask.id, bad);
+        let r = p
+            .store
+            .writer()
+            .raise_once(person(), &ask.id, bad, Some(bad));
         assert!(r.is_err(), "raise to {bad} must be refused");
         let after = journal(&p.db);
         assert_eq!(after.audit, before.audit, "{bad}: nothing written");
@@ -208,7 +211,7 @@ async fn raise_once_checks_its_amount_records_one_raise_and_moves_the_step_to_ru
 
     p.store
         .writer()
-        .raise_once(person(), &ask.id, RI)
+        .raise_once(person(), &ask.id, RI, Some(RI))
         .expect("spend 0 + reservation 0.1 fits a cap of 0.1");
 
     let item = item_of(&p, &ask.id);
@@ -242,7 +245,7 @@ async fn raise_once_checks_its_amount_records_one_raise_and_moves_the_step_to_ru
     assert!(
         p.store
             .writer()
-            .raise_once(person(), &ask.id, 2 * RI)
+            .raise_once(person(), &ask.id, 2 * RI, Some(2 * RI))
             .is_err(),
         "one raise per item"
     );
@@ -379,7 +382,7 @@ async fn raise_once_on_a_shared_ask_moves_every_waiting_branch_to_running() {
     let before = journal(&p.db);
     p.store
         .writer()
-        .raise_once(person(), &asks[0].id, needed - 1)
+        .raise_once(person(), &asks[0].id, needed - 1, Some(needed - 1))
         .expect_err("a raise below every waiting call's sum");
     let after = journal(&p.db);
     assert_eq!(after.steps, before.steps, "nothing written");
@@ -394,7 +397,7 @@ async fn raise_once_on_a_shared_ask_moves_every_waiting_branch_to_running() {
 
     p.store
         .writer()
-        .raise_once(person(), &asks[0].id, 1_000_000)
+        .raise_once(person(), &asks[0].id, 1_000_000, Some(1_000_000))
         .expect("a raise that admits both stopped calls");
 
     let j = journal(&p.db);
@@ -416,7 +419,10 @@ async fn after_a_raise_resume_continues_the_same_attempt_within_the_raised_cap()
     let llm = paying("done", R as u64);
     let plan = one_step(llm.clone(), RI / 2);
     let (run, ask) = stopped(&p, &plan).await;
-    p.store.writer().raise_once(person(), &ask.id, RI).unwrap();
+    p.store
+        .writer()
+        .raise_once(person(), &ask.id, RI, Some(RI))
+        .unwrap();
 
     let resumed =
         am_engine::resume::resume_run(&p.store, &run, &plan, CancellationToken::new(), owner())
@@ -525,7 +531,10 @@ async fn a_second_breach_of_the_same_attempt_after_its_raise_stops_it() {
     let plan = capped_plan(vec![step], run_cap(RI / 2));
     let (run, ask) = stopped(&p, &plan).await;
     // Admits exactly the stopped call.
-    p.store.writer().raise_once(person(), &ask.id, RI).unwrap();
+    p.store
+        .writer()
+        .raise_once(person(), &ask.id, RI, Some(RI))
+        .unwrap();
     p.store
         .writer()
         .exec(
@@ -625,6 +634,7 @@ fn the_second_breach_commands_hold_their_preconditions() {
             step_run_id: step.clone(),
             breach: b.clone(),
             item: ask_item("work"),
+            start: None,
         })
         .is_err()
     );

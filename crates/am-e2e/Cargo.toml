@@ -755,6 +755,14 @@ name = "rule_11_budget_breach"
 path = "tests/trust/rule_11_budget_breach.rs"
 
 [[test]]
+name = "rule_11_count_caps"
+path = "tests/trust/rule_11_count_caps.rs"
+
+[[test]]
+name = "rule_11_budget_raise_retyped"
+path = "tests/trust/rule_11_budget_raise_retyped.rs"
+
+[[test]]
 name = "rule_11_budget_assistant"
 path = "tests/trust/rule_11_budget_assistant.rs"
 

@@ -275,6 +275,7 @@ fn no_command_from_another_actor_raises_a_cap_or_answers_a_budget_ask() {
                 step_run_id: step.clone(),
                 breach: b.clone(),
                 item: ask_item("work"),
+                start: None,
             },
         );
         assert!(r.raises().is_empty(), "{actor:?}");

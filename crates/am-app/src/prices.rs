@@ -245,21 +245,24 @@ pub(crate) fn budgets(snapshot: &ConfigSnapshot) -> am_store::Budgets {
     }
     am_store::Budgets {
         company_week: snapshot.company().budget.as_ref().and_then(|b| b.per_week),
+        // Story 4.31 (DR-324): every workflow, with or without `caps:`,
+        // has its call and step count caps (the defaults when unset).
         workflows: snapshot
             .workflows()
             .iter()
-            .filter_map(|(id, wf)| {
-                wf.caps.as_ref().map(|c| {
-                    (
-                        id.clone(),
-                        am_store::WorkflowCaps {
-                            per_run: c.per_run,
-                            scheduled_per_run: c.scheduled_per_run,
-                            per_week: c.per_week,
-                            per_month: c.per_month,
-                        },
-                    )
-                })
+            .map(|(id, wf)| {
+                let c = wf.caps.clone().unwrap_or_default();
+                (
+                    id.clone(),
+                    am_store::WorkflowCaps {
+                        per_run: c.per_run,
+                        scheduled_per_run: c.scheduled_per_run,
+                        per_week: c.per_week,
+                        per_month: c.per_month,
+                        max_calls: i64::from(c.max_calls_per_run),
+                        max_steps: i64::from(c.max_steps_per_run),
+                    },
+                )
             })
             .collect(),
         seats: snapshot

@@ -96,12 +96,20 @@ pub async fn budget_ask_with(
     (outcome.run_id, ask)
 }
 
+/// Story 4.31 (DR-327): every Raise once carries its amount typed twice.
 pub fn raise_body(amount: i64) -> String {
-    json!({"decision": "raise_once", "raiseToMicro": amount}).to_string()
+    json!({"decision": "raise_once", "raiseToMicro": amount, "retypedRaiseToMicro": amount})
+        .to_string()
 }
 
 pub fn raise_body_with(amount: i64, token: &str) -> String {
-    json!({"decision": "raise_once", "raiseToMicro": amount, "confirmToken": token}).to_string()
+    json!({
+        "decision": "raise_once",
+        "raiseToMicro": amount,
+        "retypedRaiseToMicro": amount,
+        "confirmToken": token,
+    })
+    .to_string()
 }
 
 pub const LEAVE: &str = r#"{"decision":"leave_stopped"}"#;

@@ -225,11 +225,13 @@ pub async fn drive_run(
                 turn: call_seq,
                 try_kind: am_store::TryKind::First,
                 window: None,
-                // Story 4.2: the spike runs no seat and no configured cap.
-                caps: am_store::CallCaps::none(am_domain::week::budget_month(
-                    jiff::Timestamp::now(),
-                    &wf.money.timezone,
-                )),
+                // Story 4.2: the spike runs no seat and no configured money
+                // cap; story 4.31: the run count caps at their defaults.
+                caps: am_store::Budgets::default().call_caps(
+                    &wf.workflow,
+                    "",
+                    am_domain::week::budget_month(jiff::Timestamp::now(), &wf.money.timezone),
+                ),
             },
         )?;
         // Story 3.11 review R7 (D7, AD-8): the send is journaled before the
