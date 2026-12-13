@@ -1,0 +1,74 @@
+# Story 4.6 (AD-30; owner 2026-12-13): every night, each fuzz target in
+# fuzz/ (one per parser of the extract child: text, pdf, csv, xlsx, zip)
+# runs under AFL++ through cargo-afl, seeded from fuzz/seeds/<target>/,
+# with the extract child's limits (default caps, the same Flate limit).
+# fuzz/ is its own crate outside the workspace, dev-only and never shipped;
+# `afl` is Apache-2.0 (libfuzzer-sys is not used: its licence includes NCSA,
+# which is not on the allow-list). A crash or hang found fails the job and
+# its inputs are uploaded. Epic 11 makes this job a release gate. Actions
+# are pinned by commit SHA and the token is read-only.
+name: fuzz-nightly
+
+on:
+  schedule:
+    - cron: "30 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.100.0"
+  CARGO_AFL_VERSION: "0.19.2"
+  FUZZ_SECONDS: "600"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_TIMEOUT: "60"
+  RUSTUP_MAX_RETRIES: "10"
+  AFL_SKIP_CPUFREQ: "1"
+  AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES: "1"
+  AFL_NO_UI: "1"
+  # The same in-stream FlateDecode limit the parent gives the extract child
+  # (am_extract::flate_limit_mib of the default 64 MiB expansion cap); the
+  # targets use the default caps otherwise.
+  PDF_OXIDE_MAX_DECOMPRESS_MB: "64"
+
+jobs:
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [fuzz_text, fuzz_pdf, fuzz_csv, fuzz_xlsx, fuzz_zip]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: bash .github/retry.sh rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+      - name: cargo-afl (pinned) and AFL++
+        run: |
+          bash .github/retry.sh cargo install cargo-afl --version "$CARGO_AFL_VERSION" --locked
+          cargo afl config --build
+      - name: Build the fuzz targets
+        working-directory: fuzz
+        run: cargo afl build --release --locked
+      - name: Fuzz ${{ matrix.target }} for ${{ env.FUZZ_SECONDS }} s
+        working-directory: fuzz
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          seeds="seeds/${TARGET#fuzz_}"
+          cargo afl fuzz -i "$seeds" -o "out/$TARGET" -V "$FUZZ_SECONDS" -t 3000 -m 2048 "target/release/$TARGET"
+          found=$(find "out/$TARGET" -path '*/crashes/id:*' -o -path '*/hangs/id:*' | wc -l)
+          echo "crashes and hangs found: $found"
+          test "$found" -eq 0
+      - name: Upload findings
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-findings-${{ matrix.target }}
+          path: fuzz/out/${{ matrix.target }}
+          if-no-files-found: ignore

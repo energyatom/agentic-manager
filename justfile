@@ -94,12 +94,17 @@ validate:
 
 # AD-3 licence allow-list plus bans and sources on both graphs (macOS: whole
 # workspace; Linux: without am-desktop), then cargo-audit (fetches the advisory
-# database; vulnerabilities fail, unmaintained warnings do not). Last, xtask's
+# database; vulnerabilities fail, unmaintained warnings do not). Story 4.6:
+# the same licence, bans, sources and audit checks over fuzz/, its own crate
+# outside the workspace with its own Cargo.lock. Last, xtask's
 # cargo-deny tests (the GPL probe), ignored in `just check`.
 supply-chain:
     cargo deny --locked --target aarch64-apple-darwin --workspace check --hide-inclusion-graph licenses bans sources
     cargo deny --locked --target x86_64-unknown-linux-gnu --workspace --exclude am-desktop check --hide-inclusion-graph licenses bans sources
     cargo audit
+    cargo deny --config deny.toml --manifest-path fuzz/Cargo.toml --locked --target aarch64-apple-darwin check --hide-inclusion-graph licenses bans sources
+    cargo deny --config deny.toml --manifest-path fuzz/Cargo.toml --locked --target x86_64-unknown-linux-gnu check --hide-inclusion-graph licenses bans sources
+    cargo audit --file fuzz/Cargo.lock
     cargo nextest run -p xtask --run-ignored only
 
 # Enable the tracked git hooks (.githooks/pre-commit runs `just check`) in this

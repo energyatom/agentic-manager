@@ -1,0 +1,50 @@
+# Fuzz targets for the extract child's parsers (story 4.6, AD-30; owner
+# 2026-12-13: a separate crate outside the workspace, dev-only, never
+# shipped). One target per parser, each a few lines over
+# `am_extract::parse`. Built and run only by the nightly CI job
+# (.github/workflows/fuzz-nightly.yml) with cargo-afl; `afl` (Apache-2.0)
+# is used rather than libfuzzer-sys, whose licence includes NCSA, which is
+# not on the allow-list (AGENTS.md). cargo deny and cargo audit run over
+# this crate's own Cargo.lock.
+[package]
+name = "am-extract-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+am-extract = { path = "../crates/am-extract" }
+afl = "=0.19.2"
+
+[[bin]]
+name = "fuzz_text"
+path = "fuzz_targets/fuzz_text.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_pdf"
+path = "fuzz_targets/fuzz_pdf.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_csv"
+path = "fuzz_targets/fuzz_csv.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_xlsx"
+path = "fuzz_targets/fuzz_xlsx.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_zip"
+path = "fuzz_targets/fuzz_zip.rs"
+test = false
+doc = false
