@@ -691,7 +691,7 @@ fn run_cap(origin: &str, run: Option<i64>, scheduled: Option<i64>) -> Option<i64
 /// What a count cap counts, as people read it.
 fn count_noun(scope: CapScope) -> &'static str {
     if scope == CapScope::Step {
-        "step attempts started before it in this run"
+        "step attempts begun before it in this run"
     } else {
         "model calls made in this run"
     }
@@ -701,11 +701,11 @@ fn count_noun(scope: CapScope) -> &'static str {
 /// in `ReserveCall`'s transaction before the money scopes and before any
 /// row. The call cap counts the run's `model_calls` (every try, repair and
 /// review call, branches included): this call is the next. The step cap
-/// ranks this attempt among the run's started attempts (by `started_at`,
-/// then rowid), so N attempts fit; two attempts that start in the same
-/// millisecond rank by insert order. It is checked at an attempt's model
-/// calls, so an attempt that calls no model is never stopped by it. A
-/// breach writes nothing.
+/// reads this attempt's place among the run's begun attempts
+/// (`step_runs.begun_seq`, migration 0041: every attempt counts, with or
+/// without a model call, once, when it first leaves `queued`), so N
+/// attempts fit. A gate, which calls no model, is checked before it starts
+/// ([`step_breach_before_start`]). A breach writes nothing.
 pub(crate) fn check_counts(
     tx: &Transaction,
     step_run_id: &str,
@@ -743,27 +743,69 @@ pub(crate) fn check_counts(
         }
     }
     if let Some(cap) = caps.max_steps {
-        let (started, rowid): (Option<String>, i64) = tx.query_row(
-            "SELECT started_at, rowid FROM step_runs WHERE id = ?1",
-            params![step_run_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let Some(started) = started else {
-            return Err(refused(format!(
-                "step run {step_run_id} has not started, so its place in the run cannot be counted"
-            )));
-        };
-        let before: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM step_runs WHERE run_id = ?1 AND started_at IS NOT NULL
-               AND (started_at < ?2 OR (started_at = ?2 AND rowid < ?3))",
-            params![run, started, rowid],
-            |r| r.get(0),
-        )?;
-        if before.saturating_add(1) > cap {
-            return Err(breach(CapScope::Step, before, cap));
+        let place = begun_place(tx, step_run_id)?;
+        if place > cap {
+            return Err(breach(CapScope::Step, place - 1, cap));
         }
     }
     Ok(())
+}
+
+/// This attempt's place among its run's begun attempts (migration 0041),
+/// or a refusal when it has not begun.
+fn begun_place(conn: &rusqlite::Connection, step_run_id: &str) -> Result<i64, StoreError> {
+    let place: Option<i64> = conn.query_row(
+        "SELECT begun_seq FROM step_runs WHERE id = ?1",
+        params![step_run_id],
+        |r| r.get(0),
+    )?;
+    place.ok_or_else(|| {
+        refused(format!(
+            "step run {step_run_id} has not begun, so its place in the run cannot be counted"
+        ))
+    })
+}
+
+/// Owner answer to PR 161, question 5 (2026-12-13): the step-cap breach a
+/// queued attempt would make by beginning, if any: its place is its own
+/// when it began before (a fan-in), else the run's begun attempts plus one.
+/// The engine asks before a gate starts (a gate calls no model, so
+/// [`check_counts`] never sees it); `cap` is the run's `max_steps`.
+/// `PauseForBudget` decides again in its own transaction. No other attempt
+/// of the run can begin in between: a gate is never a branch, so it starts
+/// only when no other attempt of its run is running.
+pub(crate) fn step_breach_before_start(
+    conn: &rusqlite::Connection,
+    step_run_id: &str,
+    cap: i64,
+    currency: &str,
+) -> Result<Option<CapBreach>, StoreError> {
+    // An attempt that began already (a fan-in, re-queued after waiting on
+    // its branches) keeps its place; a fresh one would be the next.
+    let (run, workflow, place): (String, String, i64) = conn.query_row(
+        "SELECT s.run_id, r.workflow,
+                COALESCE(s.begun_seq,
+                         (SELECT COALESCE(MAX(b.begun_seq), 0) + 1 FROM step_runs b WHERE b.run_id = s.run_id))
+         FROM step_runs s JOIN runs r ON r.id = s.run_id WHERE s.id = ?1",
+        params![step_run_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    if place <= cap {
+        return Ok(None);
+    }
+    let begun = place - 1;
+    Ok(Some(CapBreach {
+        scope: CapScope::Step,
+        scope_key: run.clone(),
+        period: run,
+        spend_micro: begun,
+        reservation_micro: 1,
+        cap_micro: cap,
+        currency: currency.to_string(),
+        kind: BreachKind::Over,
+        workflows: vec![workflow],
+        unit: CapUnit::Count,
+    }))
 }
 
 /// Checks `reservation` (company micro-units) of a call of `step_run_id`
@@ -1102,6 +1144,7 @@ pub(crate) fn pause(
     step_run_id: &str,
     breach: &CapBreach,
     item: &NewInboxItem,
+    start: Option<&crate::GateStart>,
     now: &str,
 ) -> Result<Vec<Entry>, StoreError> {
     if !matches!(actor, Actor::System { .. }) {
@@ -1115,7 +1158,45 @@ pub(crate) fn pause(
             "a budget pause raises a Budget ask on its own attempt, with no payload".into(),
         ));
     }
-    let step = crate::step_of(tx, step_run_id)?;
+    let mut step = crate::step_of(tx, step_run_id)?;
+    // Owner answer to PR 161, question 5: a queued gate past the step cap
+    // begins here and waits, in this one transaction, with the inputs and
+    // taint its `PauseStep` would have journaled. The store decides the
+    // breach from the attempt's own place (a fan-in keeps the one it took
+    // when it began waiting on its branches); nothing else holds a queued
+    // attempt.
+    let mut started = None;
+    if let Some(start) = start {
+        if step.status != StepStatus::Queued
+            || breach.unit != CapUnit::Count
+            || breach.scope != CapScope::Step
+        {
+            return Err(refused(format!(
+                "only a queued gate past the step cap begins at its budget; step `{}` is {} and this is the {}",
+                step.step_key,
+                step.status.as_str(),
+                breach.cap_words()
+            )));
+        }
+        started = Some(crate::start_attempt(
+            tx,
+            step_run_id,
+            &start.inputs,
+            start.taint,
+            &[],
+            None,
+            None,
+            now,
+        )?);
+        let place = begun_place(tx, step_run_id)?;
+        if place <= breach.cap_micro || place - 1 != breach.spend_micro {
+            return Err(refused(format!(
+                "step `{}` is attempt {place} of its run, which does not match this step-cap breach (cap {}, {} before it)",
+                step.step_key, breach.cap_micro, breach.spend_micro
+            )));
+        }
+        step = crate::step_of(tx, step_run_id)?;
+    }
     crate::require(&step, &[StepStatus::Running], "waits at its budget")?;
     // Story 4.3, owner decision (a): an attempt waits at its budget once;
     // its second breach is a stop ([`stop_again`]).
@@ -1177,6 +1258,9 @@ pub(crate) fn pause(
             })),
         ),
     );
+    if let Some(entry) = started {
+        entries.insert(0, entry);
+    }
     let breach_id = new_id();
     tx.execute(
         "INSERT INTO budget_breaches (id, run_id, step_run_id, item_id, scope, scope_key, period, spend_micro, reservation_micro, cap_micro, currency, created_at, unit)
@@ -1619,6 +1703,18 @@ impl Reader {
             .query_map(params![run_id], breach_row)?
             .collect::<Result<_, _>>()?;
         Ok(rows)
+    }
+
+    /// Story 4.31 (owner answer to PR 161, question 5): the step-cap breach
+    /// the queued attempt `step_run_id` would make by beginning, if any
+    /// (`cap`: the run's `max_steps`).
+    pub fn step_breach_before_start(
+        &self,
+        step_run_id: &str,
+        cap: i64,
+        currency: &str,
+    ) -> Result<Option<CapBreach>, StoreError> {
+        step_breach_before_start(&self.conn, step_run_id, cap, currency)
     }
 }
 

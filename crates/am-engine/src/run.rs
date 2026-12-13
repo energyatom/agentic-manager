@@ -4180,7 +4180,7 @@ impl Run<'_> {
                 drop(slot);
                 pass.record(Answer::Cancelled);
                 self.close_pending(&mut pending, "it was not tried again: a cap stopped it")?;
-                let end = self.budget_pause(step, row, &breach, &turn, progress)?;
+                let end = self.budget_pause(step, row, &breach, turn.carry, None, progress)?;
                 return Ok(Tried::Ended(end));
             }
             // Review round 2: any other refusal closes the pending try's
@@ -5105,15 +5105,20 @@ impl Run<'_> {
     /// (no item); else the attempt waits (`waiting_human`) with one Budget
     /// ask naming the scope, its cap, the spend already settled or reserved
     /// and the reservation, and the affected schedules pause (budget). A
-    /// branch and a review step wait the same way.
+    /// branch and a review step wait the same way. `start`: a gate held at
+    /// the step cap before it started, with the inputs it begins with
+    /// (story 4.31, owner answer to PR 161, question 5).
+    #[allow(clippy::too_many_arguments)]
     fn budget_pause(
         &self,
         step: &StepPlan,
         row: &StepRow,
         breach: &am_store::CapBreach,
-        turn: &Turn<'_>,
+        carry: Taint,
+        start: Option<am_store::GateStart>,
         progress: &mut Progress,
     ) -> Result<StepEnd, StoreError> {
+        let at_start = start.is_some();
         if self.cancel.is_cancelled() {
             return self.stop(None, progress);
         }
@@ -5126,7 +5131,7 @@ impl Run<'_> {
                 let (cap, done, key) = if breach.scope == am_store::CapScope::Step {
                     (
                         "step attempts per run",
-                        "step attempts started before this one",
+                        "step attempts begun before this one",
                         "max_steps_per_run",
                     )
                 } else {
@@ -5181,8 +5186,19 @@ impl Run<'_> {
         } else {
             " The active schedules of the workflows this cap covers are paused (budget) until you decide."
         });
-        if turn.carry.is_tainted() {
-            body.push_str(" This step has read untrusted content.");
+        if carry.is_tainted() {
+            body.push_str(if at_start {
+                " This step's input is untrusted."
+            } else {
+                " This step has read untrusted content."
+            });
+        }
+        if at_start {
+            body = body.replacen(
+                "stopped before its next model call:",
+                "stopped before it started:",
+                1,
+            );
         }
         // Story 4.3, owner decision (a): an attempt that waited at its
         // budget once and had its ask answered stops at its second breach:
@@ -5212,7 +5228,7 @@ impl Run<'_> {
                 id: new_id(),
                 kind: InboxKind::Failure,
                 payload: None,
-                taint: turn.carry,
+                taint: carry,
                 title: format!("Step {} stopped again at its budget", step.key),
                 body: again,
                 max_returns: None,
@@ -5242,7 +5258,7 @@ impl Run<'_> {
             id: new_id(),
             kind: InboxKind::BudgetAsk,
             payload: None,
-            taint: turn.carry,
+            taint: carry,
             title: format!("Step {} stopped at its budget", step.key),
             body,
             max_returns: None,
@@ -5253,6 +5269,7 @@ impl Run<'_> {
                 step_run_id: row.id.clone(),
                 breach: breach.clone(),
                 item,
+                start,
             },
         )?;
         // The ask it waits on: its own, or the run's open one it joined.
@@ -5312,6 +5329,39 @@ impl Run<'_> {
             // journal alone (story 3.4, Decision 3).
             max_returns: Some(max_returns),
         };
+        // Owner answer to PR 161, question 5 (2026-12-13): every attempt
+        // counts toward the run's step cap, a gate's too, though it calls
+        // no model: past the cap it waits on a Budget ask, not its Review.
+        let money = &self.plan.money;
+        let caps = money.budgets.call_caps(
+            &self.plan.workflow,
+            &step.seat,
+            am_domain::week::budget_month(self.plan.clock.now(), &money.timezone),
+        );
+        // Bound first: the reader's lock is released before the pause
+        // reads again.
+        let breach = match caps.max_steps {
+            Some(cap) => {
+                self.read()?
+                    .step_breach_before_start(&row.id, cap, &money.rate.currency)?
+            }
+            None => None,
+        };
+        if let Some(breach) = breach {
+            // A gate past the step cap is held before it starts.
+            let carry = payload_taint.raise(inputs.taint);
+            return self.budget_pause(
+                step,
+                row,
+                &breach,
+                carry,
+                Some(am_store::GateStart {
+                    inputs: inputs.rows,
+                    taint: inputs.taint,
+                }),
+                progress,
+            );
+        }
         let item_id = item.id.clone();
         self.exec(
             engine(),

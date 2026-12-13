@@ -634,6 +634,7 @@ fn the_second_breach_commands_hold_their_preconditions() {
             step_run_id: step.clone(),
             breach: b.clone(),
             item: ask_item("work"),
+            start: None,
         })
         .is_err()
     );

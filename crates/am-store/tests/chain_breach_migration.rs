@@ -99,7 +99,7 @@ fn the_rebuild_keeps_every_breach_its_index_and_triggers_and_accepts_the_chain_s
 
     drop(Store::open(&path).expect("migrates"));
 
-    assert_eq!(SCHEMA_VERSION, 40);
+    assert_eq!(SCHEMA_VERSION, 41);
     assert_eq!(breaches(&path), before, "every row identical");
     assert_eq!(
         schema_of(&path, "budget_breaches"),

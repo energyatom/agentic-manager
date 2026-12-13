@@ -285,6 +285,7 @@ fn pause_at_budget(rig: &Rig, workflow: &str) {
                 body: "Nothing was called.".into(),
                 max_returns: None,
             },
+            start: None,
         },
     )
     .unwrap();

@@ -38,6 +38,9 @@ mod budget;
 #[path = "support/budget_run.rs"]
 mod budget_run;
 
+#[path = "../engine/support/fanout.rs"]
+mod fanout;
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,9 +48,12 @@ use std::time::Duration;
 use am_domain::run_caps::{DEFAULT_MAX_CALLS_PER_RUN, DEFAULT_MAX_STEPS_PER_RUN};
 use am_domain::tool_manifest::{ActionClass, NetworkNeed, ToolManifest};
 use am_domain::{
-    BoxFuture, CancelSignal, HumanActor, LlmProvider, ToolCall, ToolRunner, UntrustedData,
+    BoxFuture, CancelSignal, HumanActor, InboxKind, LlmProvider, ToolCall, ToolRunner,
+    UntrustedData,
 };
-use am_engine::run::{Limits, RunOutcome, RunPlan, StepPlan, run_plan, run_plan_with_tools};
+use am_engine::run::{
+    HandOff, Limits, RunOutcome, RunPlan, StepPlan, run_plan, run_plan_with_tools,
+};
 use am_store::{Budgets, CapScope, CapUnit, PAUSED_BUDGET, Store, WorkflowCaps};
 use am_testkit::{FakeLlm, ScriptedTurn};
 use budget_run::*;
@@ -306,6 +312,151 @@ async fn a_configured_step_cap_replaces_the_default() {
     let (_, breach) = the_ask(&p, &outcome.run_id);
     assert_eq!(breach.scope, "step");
     assert_eq!(breach.cap_micro, 3);
+}
+
+/// Owner answer to PR 161, question 5 (2026-12-13): every step attempt
+/// counts toward the step cap, with or without a model call. A person's
+/// gate past the cap does not raise its Review item: it waits on one
+/// Budget ask naming the step cap, and nothing is called.
+#[tokio::test]
+async fn a_gate_past_the_step_cap_waits_on_a_budget_ask_not_a_review() {
+    let p = project();
+    let llm = texts(&["done"]);
+    let gate = StepPlan {
+        hand_off: HandOff::Gate { max_returns: 1 },
+        ..step("check", llm.clone())
+    };
+    let plan = plan_of(
+        vec![step("draft", llm.clone()), gate],
+        counts(None, Some(1)),
+    );
+
+    let outcome = run_plan(&p.store, owner(), "manual", &plan, CancellationToken::new())
+        .await
+        .expect("the run is journaled");
+
+    assert_eq!(outcome.status, "waiting_human", "{outcome:?}");
+    assert_eq!(llm.calls(), 1, "only the first step called its model");
+    let j = journal(&p.db);
+    assert_eq!(j.attempt("check", 1).status, "waiting_human");
+    assert!(
+        j.items.iter().all(|i| i.kind != InboxKind::Review),
+        "no Review item past the cap: {:#?}",
+        j.items
+    );
+    let (ask, breach) = the_ask(&p, &outcome.run_id);
+    assert_eq!(breach.scope, CapScope::Step.as_str());
+    assert_eq!(breach.unit, CapUnit::Count);
+    assert_eq!(breach.step_run_id, j.attempt("check", 1).id);
+    assert_eq!((breach.spend_micro, breach.cap_micro), (1, 1));
+    let words = ask.body.words();
+    assert!(words.contains("max_steps_per_run"), "{words}");
+    assert!(words.contains("before it started"), "{words}");
+    assert_eq!(outcome.item.as_deref(), Some(ask.id.as_str()));
+}
+
+/// Review round (owner answers to PR 161): a gate held at the step cap
+/// begins with the inputs and taint its `PauseStep` would have journaled
+/// (AD-10: taint at rest; AD-43: lineage from `step_inputs`), and its ask
+/// says the input is untrusted.
+#[tokio::test]
+async fn a_held_gate_journals_its_inputs_and_keeps_their_taint() {
+    let p = project();
+    let llm = texts(&["done"]);
+    let mut draft = step("draft", llm.clone());
+    draft
+        .inputs
+        .push(UntrustedData::text("test:page", "a page the model read"));
+    let gate = StepPlan {
+        hand_off: HandOff::Gate { max_returns: 1 },
+        ..step("check", llm.clone())
+    };
+    let plan = plan_of(vec![draft, gate], counts(None, Some(1)));
+
+    let outcome = run_plan(&p.store, owner(), "manual", &plan, CancellationToken::new())
+        .await
+        .expect("the run is journaled");
+
+    assert_eq!(outcome.status, "waiting_human", "{outcome:?}");
+    let j = journal(&p.db);
+    let held = j.attempt("check", 1);
+    assert!(held.taint.is_tainted(), "tainted at rest: {held:#?}");
+    let inputs = j.inputs_of(&held.id);
+    assert!(
+        inputs
+            .iter()
+            .any(|i| i.from_step_run.as_deref() == Some(j.attempt("draft", 1).id.as_str())),
+        "the edge from the previous attempt is journaled: {inputs:#?}"
+    );
+    let (ask, _) = the_ask(&p, &outcome.run_id);
+    let words = ask.body.words();
+    assert!(words.contains("input is untrusted"), "{words}");
+    assert!(!words.contains("model call"), "{words}");
+}
+
+/// Review round: a fan-in that is a gate keeps the place it took when it
+/// began waiting on its branches; it is not counted again when it starts,
+/// so under the cap it raises its Review item.
+#[tokio::test]
+async fn a_fan_in_gate_is_counted_once() {
+    let p = project();
+    let mut plan = fanout::three(
+        [
+            fanout::answers("one"),
+            fanout::answers("two"),
+            fanout::answers("three"),
+        ],
+        fanout::all(&fanout::SEATS),
+        fanout::answers("gathered"),
+    );
+    plan.steps.last_mut().unwrap().hand_off = HandOff::Gate { max_returns: 1 };
+    // first, the fan-in, three branches: five attempts.
+    plan.money = am_engine::run::RunMoney {
+        budgets: counts(None, Some(5)),
+        ..support::money()
+    };
+    plan.workflow = WF.into();
+
+    let outcome = run_plan(&p.store, owner(), "manual", &plan, CancellationToken::new())
+        .await
+        .expect("the run is journaled");
+
+    assert_eq!(outcome.status, "waiting_human", "{outcome:?}");
+    let j = journal(&p.db);
+    assert!(budget_asks(&j).is_empty(), "{:#?}", j.items);
+    assert!(
+        j.items.iter().any(|i| i.kind == InboxKind::Review),
+        "{:#?}",
+        j.items
+    );
+}
+
+/// The same gate inside the cap raises its Review item as before.
+#[tokio::test]
+async fn a_gate_inside_the_step_cap_raises_its_review_item() {
+    let p = project();
+    let llm = texts(&["done"]);
+    let gate = StepPlan {
+        hand_off: HandOff::Gate { max_returns: 1 },
+        ..step("check", llm.clone())
+    };
+    let plan = plan_of(
+        vec![step("draft", llm.clone()), gate],
+        counts(None, Some(2)),
+    );
+
+    let outcome = run_plan(&p.store, owner(), "manual", &plan, CancellationToken::new())
+        .await
+        .expect("the run is journaled");
+
+    assert_eq!(outcome.status, "waiting_human", "{outcome:?}");
+    let j = journal(&p.db);
+    assert!(budget_asks(&j).is_empty(), "{:#?}", j.items);
+    assert!(
+        j.items.iter().any(|i| i.kind == InboxKind::Review),
+        "{:#?}",
+        j.items
+    );
 }
 
 /// Under its caps a run is not touched by them.

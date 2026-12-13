@@ -189,6 +189,7 @@ impl Env {
                     body: "Step `draft` stopped at its budget. Nothing was called.".into(),
                     max_returns: None,
                 },
+                start: None,
             },
         )
         .unwrap();

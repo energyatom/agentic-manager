@@ -654,7 +654,15 @@ fn another_teams_table_is_refused() {
 /// list (`toolgate_documents.rs`).
 #[tokio::test]
 async fn other_local_write_and_external_effect_tools_stay_refused() {
-    for id in ["draft_message", "workspace_write"] {
+    // Story 4.31 (owner answer to PR 161, question 3): `write_file` and
+    // `propose_change` are the two built-ins that could reach a project or
+    // config file; both stay refused by class.
+    for id in [
+        "draft_message",
+        "workspace_write",
+        "write_file",
+        "propose_change",
+    ] {
         let audit = CollectAudit::new();
         let gate = shipped(Rows::none(), audit.clone());
         let refused = gate

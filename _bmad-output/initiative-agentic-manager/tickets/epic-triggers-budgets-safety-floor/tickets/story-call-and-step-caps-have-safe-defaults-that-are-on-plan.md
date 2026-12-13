@@ -88,7 +88,54 @@ context:
 - Why in `ReserveCall`: it is the one writer transaction every call goes through (branches, tries, fallbacks, repairs, reviews), so N concurrent branches can never jointly pass a count (AD-9's branch rule).
 - Defaults: 200 calls and 100 step attempts. The golden F1 run makes well under 20 calls and 10 steps. A local 9B model at about 10 s a call reaches 200 calls in about half an hour.
 
-## Owner questions (for the PR body)
+## Owner answers to PR 161 (owner, 2026-12-13, relayed by the manager)
+
+Verbatim: "#161: accept 1, 2 and 4. (3) Accept only after confirming no model-reachable tool can write workflow files. If one can, that's must-close now and tell me. (5) Change: every step attempt counts toward the step cap, with or without a model call, unless you show me a reason not to. Renumber the DR row, one review round, merge on all-green."
+
+- 1, 2 and 4: accepted as built.
+- Renumbered: main took DR-334 to DR-337 (#160), so the widening row is DR-338.
+- 3: confirmed below (*Question 3: model-reachable writes*): no model-reachable path writes a workflow file, anything under `workflows/`, or `company.yaml` today, so DR-338 stays deferred to 4.17.
+- 5: built below (*Question 5: every attempt counts*).
+
+### Question 3: model-reachable writes (2026-12-13)
+
+Verdict: none exists in code today. Evidence:
+- **Built-in tools.** ToolGate (`crates/am-engine/src/toolgate.rs`) is the only caller of a tool runner. Admission (`decide`, about lines 680-690) runs a read tool on its runner, and of the local-write class only `table_write` and `write_document` (`is_engine_written`, line 85). Both write SQLite rows through store ports, never a file. `write_file`, `workspace_write`, `propose_change`, `remember`, `ask_seat` and `draft_message` are refused by class, and there is no external-effect tool. The shipped gate has no runner at all (`ToolGate::shipped`; `tooling_for` in `crates/am-engine/src/run.rs`; `run()` answers "this ToolGate runs no tool"). The one runner seam, `run_plan_with_tools`, is tests-only, enforced by `cargo xtask seam-guard` (`xtask/src/seam_guard.rs`). Tests: `crates/am-engine/tests/toolgate.rs` `other_local_write_and_external_effect_tools_stay_refused`, extended here with `write_file` and `propose_change`, the two built-ins that could reach a project file (it passed on its first run, because the refusal already existed). Also `toolgate_documents.rs` (`draft_message`, `workspace_write`).
+- **Capability expansion.** Capabilities are the only path to built-in tools (`crates/am-domain/src/capability.rs`). Folder access adds `write_file` only for a folder linked `read_write` (`expand`; tests `expansion_adds_write_file_only_for_a_read_write_folder` and `crates/am-config/tests/anatomy.rs`). Even when granted, it is refused by class, as above.
+- **Linked folders with write on (planned use; `write_file` never runs today).** am-config judges every linked folder twice, as written and canonicalised with links followed (`crates/am-config/src/kinds.rs` `folder_location`, about lines 1745-1905, and `refused_location`, about lines 1607-1690). It refuses:
+  - the project folder and every folder that holds it, at any access;
+  - a path in the project that bears a config name;
+  - write access anywhere inside the project, or inside any folder holding a `company.yaml` (`project_root_above`);
+  - recent projects;
+  - a project subfolder holding a config-named entry (a name-only walk that never follows a link).
+
+  Tests in `crates/am-config/tests/folder_roots.rs`: `the_root_the_home_folder_the_project_and_its_parent_are_refused`, `write_access_is_refused_inside_any_folder_holding_company_yaml`, `a_project_subfolder_linked_with_write_access_is_refused`, `a_project_subfolder_is_judged_by_where_it_lands_however_written` and `the_subtree_walk_reads_names_and_never_follows_a_link`. Added here, and passing on their first run: `a_link_into_the_project_is_judged_where_it_lands` (links from home to the project, to `workflows/`, to a project subfolder and to a folder above it, linked `read_write`, are all refused) and `a_case_changed_spelling_of_the_project_is_refused_write_access` (macOS only).
+  - Unicode (NFC/NFD) spellings: APFS treats them as the same name. A spelling that lands in the project resolves to it on disk, and `project_root_above` finds its `company.yaml` there, so write access is refused.
+  - At run time, `am_tools::write_file` (`crates/am-tools/src/lib.rs`, about lines 346-406) confines every write to its root, follows and checks links, and refuses a dangling link. `am_tools::link_folder` itself does not refuse a project folder; it relies on am-config's check. It is called only by the spike.
+- **Seat workspace.** `workspace_write` is refused by class, as above.
+- **MCP.** No shipped run starts an MCP server: am-app uses am-mcp only for the `__exec-clean` launcher (`crates/am-app/src/main.rs` line 94, `exec_clean.rs`). `RmcpClient::spawn_stdio` (`crates/am-mcp/src/lib.rs` line 101) is reached only from the spike test `crates/am-e2e/tests/spike/c5_mcp.rs`. A runner's local-write and external-effect tools are refused by class (same test). Planned, not built: once MCP tools run, a stdio MCP server is a process of the owner's, with cwd `.agentic/workspace/mcp/<id>/`. Only its declared class and ToolGate stand between a model and that server's own write tool. This is for the MCP stories to close, not today.
+- **Skills.** They add instructions only (AD-38). `read_skill_file` is a read tool, and the shipped gate runs none.
+- **Assistant and Proposals.** No Assistant exists in code. `ConfigWriter` refuses a `Seat` or `Assistant` actor before any read or write (`crates/am-config/src/writer.rs` lines 457-464, `refuse_agent`; test `crates/am-config/tests/writer_actor.rs`, which edits `workflows/capped.yaml` and creates `workflows/extra.yaml`). `propose_change` is refused by class.
+- **Connectors, drop folders and imports.** `crates/am-connectors/src/lib.rs` is an empty stub. No connector, drop-folder or import code writes project files. Every file write in shipped sources targets the runtime folder, logs, the audit export or the CLI's own output; only `am-config`'s writer writes config.
+- **HTTP.** No `/api/v1` route writes a config file (`crates/am-server/src/routes.rs` lines 121-159: runs, schedules, stop, budgets, lineage, inbox). Even where a model could hold a credential, a model has no HTTP tool that runs: `read_url` and `read_website` are read tools on a runner the shipped gate does not have.
+
+### Question 5: every attempt counts (2026-12-13)
+
+- **What counts.** An attempt is a `step_runs` row. It counts once: the first time it leaves `queued` for anything but `cancelled`. That is when it starts (a gate starts as it waits on a person) or when a fan-in begins waiting on its branches. This covers fan-out branches, joins, AI review attempts, loop-backs, returns and retries, each of which is a new row. Repair turns and fallback tries are turns inside one attempt, so they count under the call cap, not as attempts. A row that waits and runs again (a resume, a budget hold, a Raise once, a fan-in re-queued after its join) keeps its one number, so nothing is counted twice. A queued row that is cancelled never began. An attempt the engine fails before it starts (`FailBeforeStart`) stays queued and ends its run, so it does not count; it can never repeat.
+- **How.** Migration 0041 adds `step_runs.begun_seq`, the attempt's place among its run's begun attempts (1, 2, ..). A trigger sets it once, as the row first leaves `queued`; a second trigger stops it from ever changing. The migration numbers the attempts already begun, per run, by when they began. The step cap reads this number: N attempts fit.
+- **Where it stops.** As before, at each model call (`ReserveCall`). Now also before a gate starts: the engine asks `Reader::step_breach_before_start` for the gate's place, which is its own when it began before (a fan-in) and otherwise the run's begun attempts plus one, against `max_steps`. Past the cap, `PauseForBudget`, given the gate's inputs and taint (`start`), starts it in one transaction, as `PauseStep` would: inputs journaled, taint at rest, `step.started` audited. It then decides the breach again from the attempt's own place, and holds the gate on a Budget ask instead of its Review item. No other breach may hold a queued attempt. No other attempt of the run can begin between the read and the write, because a gate is never a branch and starts only when nothing else of its run is running.
+- **Not stranded.** The run waits on the Budget ask like any count breach (owner answer 2): the person leaves it stopped, or raises the key for later runs.
+- **Why a fan-in is not held as it begins waiting.** It counts at that moment, but holding it would stop nothing: it waits only on branches, and each branch is held at its own model call. When the fan-in itself runs, it makes a model call, which is checked. No cycle of attempts runs without a model call: loop-backs, returns and retries all start attempts that call a model. So the cap still bounds every run.
+
+Red run (tester, 2026-12-13), before any `src/` change: `cargo nextest run -p am-store --test step_begun_seq -p am-e2e --test rule_11_count_caps --no-fail-fast` gave 13 run, 10 passed, 3 failed:
+
+```text
+FAIL am-store::step_begun_seq the_migration_numbers_every_begun_attempt_per_run_in_begin_order   (SCHEMA_VERSION left: 40, right: 41)
+FAIL am-store::step_begun_seq an_attempt_is_numbered_once_when_it_first_leaves_queued              (no such column: begun_seq)
+FAIL am-e2e::rule_11_count_caps a_gate_past_the_step_cap_waits_on_a_budget_ask_not_a_review        (a Review item was raised past the cap)
+```
+
+## Owner questions (as first asked; answered above)
 
 1. Defaults: 200 model calls and 100 step attempts per run, keys `caps.max_calls_per_run` (1 to 10,000) and `caps.max_steps_per_run` (1 to 1,000) in a workflow file, no way to switch them off. Confirm or name other values.
 2. A count cap cannot be raised once (built: refused, raise the key for later runs or leave the run stopped). Recommend: keep for v0.1.
@@ -138,6 +185,19 @@ As the Code Map, with these choices:
   - `[low]` `[patch]` The spike's reservations had no count caps. Fixed: it reserves under the defaults.
   - `[low]` `[patch]` The step cap is checked only at a model call; the docs now say so.
   - `[low]` `[defer]` A large fan-out (more than 100 branches or 200 calls) stops by default with no raise in the run: in the PR as part of owner questions 1 and 2.
+
+### 2026-12-13 — Review pass on the owner answers (one round, as the owner set; one fresh reviewer, code only)
+- verdicts: 9 findings — high 1, medium 4, low 4
+- findings:
+  - `[high]` `[patch]` Four `schema_version()` asserts were still at 40 (`capability_probes.rs` x2, `offered_tools.rs`, `today_slot.rs`). Fixed: 41.
+  - `[medium]` `[patch]` A held gate journaled no inputs and kept a clean row taint (AD-10, AD-43). Fixed: `PauseForBudget.start` carries the gate's inputs and taint, journaled as `PauseStep` would. Test: `a_held_gate_journals_its_inputs_and_keeps_their_taint`.
+  - `[medium]` `[patch]` The held gate's `step.started` audit entry was dropped. Fixed: pushed before `step.waiting`.
+  - `[medium]` `[patch]` A fan-in gate, re-queued after its join, was counted again and then refused by the store. Fixed: its own place is used. Test: `a_fan_in_gate_is_counted_once`.
+  - `[medium]` `[patch]` The gate's check was read outside the writer transaction. Fixed: `PauseForBudget` decides the breach again from the attempt's own place in its transaction. The remaining window (reader says under the cap, `PauseStep` raises the Review) cannot happen: a gate is never a branch and starts only when nothing else of its run is running. This is documented on `step_breach_before_start`.
+  - `[low]` `[patch]` The backfill missed cancelled fan-ins that had waited on their branches. Fixed: `join_deadline IS NOT NULL` counts.
+  - `[low]` `[patch]` The docs said an attempt failed before it started counts, but it stays queued and ends its run. Fixed: the words say so.
+  - `[low]` `[patch]` A held gate's ask said "has read untrusted content". Fixed: "This step's input is untrusted."
+  - `[low]` `[patch]` Test gaps: the inputs/taint, fan-in and place-lock tests were added. Refusal of a queued hold for other breaches is enforced in `budget::pause` but has no test of its own; deferred as cheap-to-add, not built.
 
 ## Auto Run Result
 

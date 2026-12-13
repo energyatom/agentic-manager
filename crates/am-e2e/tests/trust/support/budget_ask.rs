@@ -75,6 +75,7 @@ impl Rig {
             step_run_id: step.into(),
             breach,
             item: ask_item("work"),
+            start: None,
         })
         .unwrap_or_else(|e| panic!("pause at the budget: {e}"));
         self.reader()

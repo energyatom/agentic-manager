@@ -353,6 +353,15 @@ pub fn new_id() -> String {
     uuid::Uuid::now_v7().to_string()
 }
 
+/// Story 4.31 (owner answer to PR 161, question 5): what a queued gate held
+/// at the step cap begins with: the inputs and taint its `PauseStep` would
+/// have journaled.
+#[derive(Debug, Clone)]
+pub struct GateStart {
+    pub inputs: Vec<StepInput>,
+    pub taint: Taint,
+}
+
 /// Every mutation the spike needs. Each carries its Actor (AD-24).
 ///
 /// Story 4.2: a reservation carries its caps, so `ReserveCall` is the
@@ -515,6 +524,10 @@ pub enum WriteCommand {
         step_run_id: String,
         breach: CapBreach,
         item: NewInboxItem,
+        /// Story 4.31 (owner answer to PR 161, question 5): a queued gate
+        /// past the step cap begins here, with its inputs and taint
+        /// journaled as `PauseStep` would; `None` for a running attempt.
+        start: Option<GateStart>,
     },
     /// Story 4.3 (owner decision (a); AD-8, AD-9, AD-28): the engine's stop
     /// of a `running` attempt that waited at its budget once (it holds a
@@ -2571,8 +2584,17 @@ pub(crate) fn execute(
             step_run_id,
             breach,
             item,
+            start,
         } => {
-            built = Some(budget::pause(tx, actor, step_run_id, breach, item, &now)?);
+            built = Some(budget::pause(
+                tx,
+                actor,
+                step_run_id,
+                breach,
+                item,
+                start.as_ref(),
+                &now,
+            )?);
         }
         WriteCommand::StopAtBudgetAgain {
             step_run_id,
@@ -4179,7 +4201,7 @@ fn no_step_waits(tx: &rusqlite::Transaction, run_id: &str) -> Result<(), StoreEr
 /// clock), is the attempt's `started_at` and the instant its Today part is
 /// checked against; otherwise the writer's `now` is.
 #[allow(clippy::too_many_arguments)]
-fn start_attempt(
+pub(crate) fn start_attempt(
     tx: &rusqlite::Transaction,
     step_run_id: &str,
     inputs: &[StepInput],
