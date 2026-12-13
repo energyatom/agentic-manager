@@ -118,25 +118,39 @@ pub(crate) fn sync(
     tz: &str,
     catch_up: &str,
     next_fire: &Option<String>,
-) -> Result<Entry, StoreError> {
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
     if !matches!(catch_up, "once" | "skip" | "all") {
         return Err(refused(format!(
             "a catch-up policy is once, skip or all, not `{catch_up}`"
         )));
     }
-    let existing: Option<String> = tx
+    let existing: Option<(String, Option<String>, String)> = tx
         .query_row(
-            "SELECT id FROM triggers WHERE workflow = ?1 AND trigger_index = ?2",
+            "SELECT id, event_on, state FROM triggers WHERE workflow = ?1 AND trigger_index = ?2",
             params![workflow, index],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
+    let mut dropped = Vec::new();
     let (id, new) = match existing {
-        Some(id) => {
+        Some((id, event_on, state)) => {
             tx.execute(
-                "UPDATE triggers SET cron = ?2, tz = ?3, catch_up = ?4, next_fire = ?5 WHERE id = ?1",
+                "UPDATE triggers SET cron = ?2, tz = ?3, catch_up = ?4, next_fire = ?5, event_on = NULL, only_if = NULL, cross_team = 0, max_chain_depth = NULL WHERE id = ?1",
                 params![id, cron, tz, catch_up, next_fire],
             )?;
+            // Story 4.15: an event trigger that became a schedule starts
+            // paused, as a new schedule does.
+            if event_on.is_some() && state != PAUSED_OWNER {
+                tx.execute(
+                    "UPDATE triggers SET state = ?2 WHERE id = ?1",
+                    params![id, PAUSED_OWNER],
+                )?;
+            }
+            // Its runs queued by events start nothing now (Q7).
+            if event_on.is_some() {
+                dropped = drop_queued(tx, &id, now)?;
+            }
             (id, false)
         }
         None => {
@@ -147,7 +161,7 @@ pub(crate) fn sync(
             (trigger_id.to_string(), true)
         }
     };
-    Ok((
+    let mut entries = vec![(
         "trigger.synced".into(),
         id,
         Some(json!({
@@ -159,6 +173,72 @@ pub(crate) fn sync(
             "tz": tz,
             "workflow": workflow,
         })),
+    )];
+    entries.extend(dropped);
+    Ok(entries)
+}
+
+/// The one write that makes a trigger `active` (a person's resume of a
+/// schedule, with its next fire, or of an event trigger, with none).
+fn set_active(
+    tx: &Transaction,
+    trigger_id: &str,
+    next_fire: Option<&str>,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE triggers SET state = ?2, next_fire = ?3 WHERE id = ?1",
+        params![trigger_id, ACTIVE, next_fire],
+    )?;
+    Ok(())
+}
+
+/// [`crate::WriteCommand::ResumeEventTrigger`]: a person's resume of an
+/// event trigger (AD-8, AD-15): `active`. One from another team's source
+/// is privilege-widening (AD-15, AD-44): resumed only `confirmed` (the
+/// app's confirm token). Refused for anyone but a person, for a schedule
+/// and for an active trigger.
+pub(crate) fn resume_event(
+    tx: &Transaction,
+    actor: &Actor,
+    trigger_id: &str,
+    confirmed: bool,
+) -> Result<Entry, StoreError> {
+    if !matches!(actor, Actor::Human { .. }) {
+        return Err(refused(format!(
+            "only a person resumes a trigger (AD-8, AD-15); {} cannot",
+            actor.describe()
+        )));
+    }
+    let row: Option<(Option<String>, i64, String)> = tx
+        .query_row(
+            "SELECT event_on, cross_team, state FROM triggers WHERE id = ?1",
+            params![trigger_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((on, cross, state)) = row else {
+        return Err(refused(format!("there is no trigger {trigger_id}")));
+    };
+    let Some(on) = on else {
+        return Err(refused(format!(
+            "{trigger_id} is a schedule; resume it as a schedule"
+        )));
+    };
+    if state == ACTIVE {
+        return Err(refused(format!(
+            "the trigger {trigger_id} is active already"
+        )));
+    }
+    if cross != 0 && !confirmed {
+        return Err(refused(format!(
+            "the trigger {trigger_id} starts a run from another department's event (`{on}`), which widens what it may start (AD-15, AD-44): resume it in the app, which asks you to confirm with a one-time token"
+        )));
+    }
+    set_active(tx, trigger_id, None)?;
+    Ok((
+        "trigger.resumed".into(),
+        trigger_id.to_string(),
+        Some(json!({"confirmed": confirmed, "cross_team": cross != 0, "on": on, "was": state})),
     ))
 }
 
@@ -220,7 +300,7 @@ pub(crate) fn drop_queued(
     trigger_id: &str,
     now: &str,
 ) -> Result<Vec<Entry>, StoreError> {
-    let queued: Vec<String> = {
+    let mut queued: Vec<String> = {
         let mut st = tx.prepare(
             "SELECT r.id FROM fires f JOIN runs r ON r.id = f.run_id
              WHERE f.trigger_id = ?1 AND r.status = 'queued' AND r.origin = ?2
@@ -229,6 +309,8 @@ pub(crate) fn drop_queued(
         st.query_map(params![trigger_id, ORIGIN_CATCH_UP], |r| r.get(0))?
             .collect::<Result<_, _>>()?
     };
+    // Story 4.15 (Q7): an event trigger's queued runs too.
+    queued.extend(crate::chains::queued_runs_of(tx, trigger_id)?);
     let mut entries = Vec::new();
     for run_id in queued {
         tx.execute(
@@ -474,10 +556,14 @@ pub(crate) fn resume(
         return Err(refused(format!("`{next_fire}` is not a UTC time")));
     }
     known(tx, trigger_id)?;
-    tx.execute(
-        "UPDATE triggers SET state = ?2, next_fire = ?3 WHERE id = ?1",
-        params![trigger_id, ACTIVE, next_fire],
-    )?;
+    // Story 4.15: an event trigger resumes as one (its cross-department
+    // confirmation is checked there).
+    if crate::chains::is_cross_team_event(tx, trigger_id)?.is_some() {
+        return Err(refused(format!(
+            "{trigger_id} is an event trigger; resume it as an event trigger"
+        )));
+    }
+    set_active(tx, trigger_id, Some(next_fire))?;
     Ok((
         "trigger.resumed".into(),
         trigger_id.to_string(),
@@ -711,7 +797,7 @@ impl Reader {
     /// Every schedule's row, by workflow, then index.
     pub fn schedules(&self) -> Result<Vec<ScheduleRow>, StoreError> {
         let mut st = self.conn.prepare(
-            "SELECT id, workflow, trigger_index, cron, tz, catch_up, state, next_fire, last_fired FROM triggers WHERE workflow IS NOT NULL ORDER BY workflow, trigger_index",
+            "SELECT id, workflow, trigger_index, cron, tz, catch_up, state, next_fire, last_fired FROM triggers WHERE workflow IS NOT NULL AND event_on IS NULL ORDER BY workflow, trigger_index",
         )?;
         let rows = st.query_map([], |r| {
             Ok(ScheduleRow {

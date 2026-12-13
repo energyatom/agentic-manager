@@ -105,6 +105,14 @@ pub struct ScheduleDto {
     pub last_fired: Option<String>,
     #[serde(default)]
     pub resume: Option<String>,
+    /// Story 4.15: an event trigger's `on` (none for a schedule, whose
+    /// `cron` and `timezone` an event trigger leaves empty).
+    #[serde(default)]
+    pub event: Option<String>,
+    /// Story 4.15: an event trigger from another department's source; its
+    /// resume takes the confirm token.
+    #[serde(default)]
+    pub cross_team: bool,
 }
 
 /// Story 4.1, Q8 addendum (AD-10, AD-28): an open notice, not tied to a

@@ -85,6 +85,7 @@ fn declared() -> Budgets {
                 workflows: vec!["relay".into(), "capped".into()],
             },
         )]),
+        chain: None,
     }
 }
 

@@ -180,12 +180,36 @@ fn validate_redacted(args: &[String], out: &mut dyn Write, err: &mut dyn Write) 
     for finding in user_findings.iter().chain(&loaded.findings) {
         let _ = writeln!(out, "{finding}");
     }
+    // Story 4.15 (owner answer (d) to PR 159): a trigger chain with no
+    // chain cap that may run a paid model is warned (a template, read
+    // without this Mac's Accounts, counts every model not reserved local
+    // as paid).
+    let accounts = (!template)
+        .then(|| crate::runtime::Places::from_env().ok())
+        .flatten()
+        .map(|places| crate::prices::this_macs_accounts(&places).0);
+    let mut chain_warnings = 0;
+    if let Some(words) = loaded
+        .snapshot
+        .as_ref()
+        .and_then(|snap| crate::prices::chain_cap_warning(snap, accounts.as_ref()))
+    {
+        let finding = am_config::Finding {
+            file: "company.yaml".into(),
+            line: 1,
+            severity: am_config::Severity::Warning,
+            message: words,
+            fix: crate::prices::CHAIN_CAP_FIX.into(),
+        };
+        let _ = writeln!(out, "{finding}");
+        chain_warnings = 1;
+    }
     let user_errors = user_findings
         .iter()
         .filter(|f| f.severity == am_config::Severity::Error)
         .count();
     let errors = loaded.error_count() + user_errors;
-    let warnings = loaded.warning_count() + user_findings.len() - user_errors;
+    let warnings = loaded.warning_count() + user_findings.len() - user_errors + chain_warnings;
     let summary = format!(
         "{}, {}",
         plural(errors, "error"),
@@ -524,6 +548,10 @@ pub fn lineage_from_db(
 pub const SCHEDULES_USAGE: &str =
     "usage: agentic schedules list | pause <id> | resume <id> [--project <folder>]";
 
+/// Story 4.15: what a person types to resume an event trigger from another
+/// department's source on a terminal.
+const WIDEN: &str = "widen";
+
 /// What `agentic schedules` runs with (story 4.3): `main` builds it with
 /// the owner's real terminal, the OS identity adapter and the system
 /// clock; tests pass am-testkit's fakes.
@@ -582,7 +610,8 @@ pub fn schedules_with(
         },
         Err(why) => return crate::run::usage(&mut err, SCHEDULES_USAGE, &why),
     };
-    match change_schedule(&id, &project, resume, &ctx) {
+    let mut ctx = ctx;
+    match change_schedule(&id, &project, resume, &mut ctx) {
         Ok(words) => {
             let _ = writeln!(out, "agentic: {words}");
             EXIT_OK
@@ -599,7 +628,7 @@ fn change_schedule(
     id: &str,
     project: &Path,
     resume: bool,
-    ctx: &SchedulesContext,
+    ctx: &mut SchedulesContext,
 ) -> Result<String, String> {
     let verb = if resume { "resume" } else { "pause" };
     if !ctx.terminal.interactive() {
@@ -670,7 +699,44 @@ fn change_schedule(
         person: "owner".into(),
         hat: "Owner".into(),
     };
-    let changed = if resume {
+    // Story 4.15 (owner answer (a) to PR 159, 2026-12-13; AD-15): an event
+    // trigger from another department's source widens what runs may start,
+    // so the person types the confirmation here, as `agentic stop
+    // --release` asks it; the CLI token never resumes one (until 4.17).
+    let cross = if resume {
+        opened
+            .store
+            .reader()
+            .and_then(|r| r.event_triggers())
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|e| e.id == id && e.cross_team && e.state != am_store::ACTIVE)
+            .map(|e| e.on)
+    } else {
+        None
+    };
+    if let Some(on) = &cross {
+        ctx.terminal.show(&format!(
+            "The trigger {id} starts runs from another department's event (`{on}`). Resuming it widens what runs may start (AD-15, AD-44).\n"
+        ));
+        ctx.terminal.discard_typed_ahead();
+        ctx.terminal.show(&format!("Type `{WIDEN}` to resume it: "));
+        let typed = ctx
+            .terminal
+            .read_line(None)
+            .map_err(|e| format!("nothing was typed ({e}). Nothing was written"))?;
+        if typed.trim() != WIDEN {
+            return Err(format!(
+                "you did not type `{WIDEN}`, so the trigger {id} stays paused. Nothing was written"
+            ));
+        }
+        if ctx.terminal.interrupted() {
+            return Err("interrupted. Nothing was written".into());
+        }
+    }
+    let changed = if cross.is_some() {
+        am_engine::scheduler::resume_trigger_confirmed(&opened.store, owner, id)
+    } else if resume {
         am_engine::scheduler::resume_trigger(&opened.store, owner, id, ctx.clock.now())
     } else {
         am_engine::scheduler::pause_trigger(&opened.store, owner, id)
@@ -685,7 +751,11 @@ fn change_schedule(
     let next = row
         .and_then(|r| r.next_fire)
         .unwrap_or_else(|| "none".into());
-    Ok(if resume {
+    Ok(if let Some(on) = cross {
+        format!(
+            "trigger {id} resumed: {state}; it starts a run when `{on}` happens (events while it was paused are not run)"
+        )
+    } else if resume {
         format!(
             "schedule {id} resumed: {state}, next fire {next} (the paused time is not caught up)"
         )
@@ -735,6 +805,27 @@ pub fn schedules(
         let _ = writeln!(out, "no schedules");
     }
     for e in entries {
+        // Story 4.15: an event trigger has no cron, zone or next fire.
+        if let Some(on) = &e.event {
+            let _ = writeln!(
+                out,
+                "{}  {} trigger {}  {}\n  {}  (event `{}`)\n  last fired: {}",
+                e.id,
+                e.workflow,
+                e.index,
+                e.state,
+                e.words,
+                on,
+                e.last_fired.as_deref().unwrap_or("never"),
+            );
+            if let Some(resume) = &e.resume {
+                let _ = writeln!(out, "  paused: to resume it, {resume}");
+            }
+            if let Some(held) = &e.held {
+                let _ = writeln!(out, "  {held}");
+            }
+            continue;
+        }
         let _ = writeln!(
             out,
             "{}  {} trigger {}  {}\n  {}  ({}, cron `{}`)\n  last fired: {}  next fire: {}",

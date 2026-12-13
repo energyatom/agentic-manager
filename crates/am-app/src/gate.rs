@@ -537,6 +537,13 @@ fn raise_words(reader: &Reader, item: &InboxItemRow, run: &RunRow) -> Result<Str
         Some(CapScope::WorkflowMonth) => Some(workflow("per_month")),
         Some(CapScope::CompanyWeek) => Some("company.yaml (`budget.per_week`)".to_string()),
         Some(CapScope::Step | CapScope::Call) | None => None,
+        // Story 4.15: a chain cap is never raised once; only in the file.
+        Some(CapScope::Chain) => {
+            let reach = one_line(&am_store::raise_once_reach(&b));
+            return Ok(format!(
+                "  Raise the cap in company.yaml (`max_chain_spend`), or leave the run stopped.\n  {reach}\n"
+            ));
+        }
     };
     // Owner answer Q3 (2026-12-12): how far a raise reaches, with the
     // period's last day.

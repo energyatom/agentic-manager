@@ -279,7 +279,165 @@ pub(crate) fn budgets(snapshot: &ConfigSnapshot) -> am_store::Budgets {
                 })
             })
             .collect(),
+        chain: chain_cap(snapshot),
     }
+}
+
+/// Story 4.15 (AD-9, AD-44): `max_chain_spend`, or by default the lowest
+/// workflow `scheduled_per_run` × `max_chain_depth` (owner question Q4: the
+/// lowest, so a chain spends less); none when no workflow sets one.
+fn chain_cap(snapshot: &ConfigSnapshot) -> Option<i64> {
+    let company = snapshot.company();
+    if let Some(cap) = company.max_chain_spend {
+        return Some(cap);
+    }
+    snapshot
+        .workflows()
+        .values()
+        .filter_map(|wf| wf.caps.as_ref().and_then(|c| c.scheduled_per_run))
+        .min()
+        .map(|cap| cap.saturating_mul(i64::from(company.max_chain_depth)))
+}
+
+/// Story 4.15 (owner answer (d) to PR 159, 2026-12-13; AD-9, AD-44): the
+/// warning `agentic validate` and `agentic status` give when the config
+/// has a trigger chain with no chain cap (`max_chain_spend` unset and no
+/// workflow `scheduled_per_run` to derive one from) and a seat of a chain
+/// workflow may run a paid model. A chain workflow is one an event trigger
+/// starts or listens to (a document's: every workflow that versions it),
+/// and every workflow that hands off to or from one of those. A model is free only when it is
+/// on this Mac (a reserved local Account, or an Account of `accounts`
+/// whose endpoint is a server on this Mac) or `models/prices.yaml` prices
+/// it at 0 in and out for its Account's provider; any other model, an
+/// Account `accounts` does not hold, no `accounts` (a template) or no
+/// price counts as paid. A seat's fallbacks count, and a seat with no
+/// model runs the company default.
+pub(crate) fn chain_cap_warning(
+    snapshot: &ConfigSnapshot,
+    accounts: Option<&LoadedAccounts>,
+) -> Option<String> {
+    if budgets(snapshot).chain.is_some() {
+        return None;
+    }
+    let workflows = snapshot.workflows();
+    let mut chain: Vec<String> = Vec::new();
+    let add = |w: &str, chain: &mut Vec<String>| {
+        if workflows.contains_key(w) && !chain.iter().any(|c| c == w) {
+            chain.push(w.to_string());
+        }
+    };
+    for (id, wf) in workflows {
+        for trigger in &wf.triggers {
+            let am_config::Trigger::Event { on, .. } = trigger else {
+                continue;
+            };
+            add(id, &mut chain);
+            match on.split_once(':') {
+                Some(("workflow_completed", source)) => add(source, &mut chain),
+                Some(("step_completed", at)) => {
+                    if let Some((source, _)) = at.split_once('/') {
+                        add(source, &mut chain);
+                    }
+                }
+                Some(("document_updated", doc)) => {
+                    for (other, w) in workflows {
+                        if w.steps.iter().any(|s| s.document.as_deref() == Some(doc)) {
+                            add(other, &mut chain);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if chain.is_empty() {
+        return None;
+    }
+    // Hand-offs join a chain both ways: a workflow a chain workflow hands
+    // off to, and one that hands off into a chain workflow (its run is then
+    // the chain's root, and its spend counts, owner answer (c)).
+    loop {
+        let before = chain.len();
+        for (id, wf) in workflows {
+            for target in wf
+                .steps
+                .iter()
+                .filter_map(|s| s.handoff.as_ref().map(|h| h.to_workflow.as_str()))
+            {
+                if chain.iter().any(|c| c == id) {
+                    add(target, &mut chain);
+                } else if chain.iter().any(|c| c == target) {
+                    add(id, &mut chain);
+                }
+            }
+        }
+        if chain.len() == before {
+            break;
+        }
+    }
+    let company_default = snapshot.company().default_model.clone();
+    for wf_id in &chain {
+        let Some(wf) = workflows.get(wf_id) else {
+            continue;
+        };
+        for step in &wf.steps {
+            let seats = step.seat.iter().chain(step.seats.iter()).chain(
+                step.handoff
+                    .iter()
+                    .filter_map(|h| h.review.as_ref().map(|r| &r.seat)),
+            );
+            for seat_id in seats {
+                let Some(seat) = snapshot.seats().get(seat_id) else {
+                    continue;
+                };
+                let models = seat
+                    .model
+                    .clone()
+                    .or_else(|| company_default.clone())
+                    .into_iter()
+                    .chain(seat.fallback.iter().cloned());
+                for model in models {
+                    if !free(snapshot, accounts, seat_id, &model) {
+                        return Some(format!(
+                            "the trigger chain through {} has no chain cap (`max_chain_spend` is not set and no workflow sets `caps.scheduled_per_run`), and the seat `{seat_id}` of `{wf_id}` may run the paid model `{}` on the Account `{}` (a model not on this Mac, or one with no price, counts as paid), so the chain's spend is bounded only by its other caps (AD-9, AD-44)",
+                            chain
+                                .iter()
+                                .map(|w| format!("`{w}`"))
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                            model.model,
+                            model.account
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The fix of [`chain_cap_warning`].
+pub(crate) const CHAIN_CAP_FIX: &str = "set `max_chain_spend` in company.yaml (company-currency units), or set `caps.scheduled_per_run` on a workflow so a chain cap is derived from it";
+
+/// Whether `model` costs nothing (see [`chain_cap_warning`]).
+fn free(
+    snapshot: &ConfigSnapshot,
+    accounts: Option<&LoadedAccounts>,
+    seat: &str,
+    model: &ModelRef,
+) -> bool {
+    if am_domain::reserved_local_account(&model.account).is_some() {
+        return true;
+    }
+    let Some(accounts) = accounts else {
+        return false;
+    };
+    let Ok(place) = locality(accounts, seat, model, "") else {
+        return false;
+    };
+    price_at(snapshot, &place, seat, model, "").is_ok_and(|p| {
+        p.local || (p.input_micro_usd_per_mtok == 0 && p.output_micro_usd_per_mtok == 0)
+    })
 }
 
 /// `company.yaml`'s `week_start` word as a weekday.

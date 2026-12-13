@@ -251,6 +251,7 @@ async fn a_review_call_past_the_reviewer_seats_cap_is_not_made() {
                 ..no_seat_caps(&[WF])
             },
         )]),
+        chain: None,
     };
     let plan = reviewed_flow(producer.clone(), checker.clone(), budgets);
 
@@ -285,6 +286,7 @@ async fn a_handoff_run_takes_its_own_workflows_lower_run_cap() {
             },
         )]),
         seats: BTreeMap::new(),
+        chain: None,
     };
     let sender = RunPlan {
         money: money_with(budgets.clone()),
@@ -335,6 +337,7 @@ async fn a_handoff_run_is_not_held_to_the_senders_caps() {
             },
         )]),
         seats: BTreeMap::new(),
+        chain: None,
     };
     let sender = RunPlan {
         money: money_with(budgets.clone()),

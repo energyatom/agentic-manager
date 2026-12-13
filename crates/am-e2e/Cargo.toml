@@ -806,6 +806,31 @@ path = "tests/trust/rule_11_budget_alert_notice.rs"
 name = "schedule_pause_resume"
 path = "tests/trust/schedule_pause_resume.rs"
 
+# Story 4.15: event triggers, chain context and loop protection (AD-44).
+[[test]]
+name = "trigger_chain_flows"
+path = "tests/engine/trigger_chain_flows.rs"
+
+[[test]]
+name = "trigger_chain_refusals"
+path = "tests/engine/trigger_chain_refusals.rs"
+
+[[test]]
+name = "trigger_chain_budget"
+path = "tests/engine/trigger_chain_budget.rs"
+
+[[test]]
+name = "trigger_chain_handoff"
+path = "tests/engine/trigger_chain_handoff.rs"
+
+[[test]]
+name = "trigger_chain_validate"
+path = "tests/engine/trigger_chain_validate.rs"
+
+[[test]]
+name = "widening_cross_team_trigger"
+path = "tests/trust/widening_cross_team_trigger.rs"
+
 [dev-dependencies]
 # Story 3.13: the tainted-row golden variant's seam
 # (`am_app::run::testing::with_row_inputs`), compiled only under the feature.

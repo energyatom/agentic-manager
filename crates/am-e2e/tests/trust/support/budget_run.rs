@@ -73,6 +73,7 @@ pub fn workflow_caps(caps: WorkflowCaps) -> Budgets {
         company_week: None,
         workflows: BTreeMap::from([(WF.to_string(), caps)]),
         seats: BTreeMap::new(),
+        chain: None,
     }
 }
 

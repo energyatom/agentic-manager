@@ -70,6 +70,7 @@ pub async fn budget_ask_with(
         company_week: None,
         workflows: BTreeMap::from([(workflow.to_string(), caps)]),
         seats: BTreeMap::new(),
+        chain: None,
     };
     let mut plan = capped_plan(
         vec![priced_step(

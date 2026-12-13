@@ -2543,6 +2543,11 @@ impl Run<'_> {
                 }
             }
         }
+        // Story 4.15 (AD-10): a run a tainted trigger or hand-off chain
+        // started runs every attempt tainted (the store raises it too).
+        if let Some(chain) = self.read()?.run_chain(self.run_id)? {
+            inputs.taint = inputs.taint.raise(chain.taint);
+        }
         // The plan's own inputs: untrusted, so every attempt is tainted.
         // Their parts are the assembler's (it fences them last, after the
         // produced ones); only their rows are journaled here.

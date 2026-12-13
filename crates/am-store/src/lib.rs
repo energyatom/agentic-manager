@@ -107,6 +107,7 @@ use serde_json::{Value, json};
 
 pub mod audit;
 mod budget;
+mod chains;
 mod config_history;
 mod documents;
 mod fanout;
@@ -136,6 +137,7 @@ pub use budget::{
     BreachKind, BudgetAlert, BudgetBreachRow, BudgetLine, BudgetRaiseRow, Budgets, CallCaps,
     CapBreach, CapScope, PAUSED_BUDGET, SeatCaps, WorkflowCaps, raise_once_reach,
 };
+pub use chains::{ChainRow, EventTriggerRow, ORIGIN_TRIGGERED};
 pub use config_history::StoreConfigHistory;
 pub use documents::{
     DOCUMENT_MAX_BYTES, DocumentVersionRecord, DocumentWriteReceipt, draft_words, markdown_refusal,
@@ -1180,6 +1182,26 @@ pub enum WriteCommand {
         trigger_id: String,
         next_fire: String,
     },
+    /// Story 4.15 (AD-44): the event trigger at (`workflow`, `index`) takes
+    /// its `on`, `only_if`, team crossing and the company's
+    /// `max_chain_depth`; a new one, or one changed so it could start more,
+    /// is `paused:owner`. System only. Audited `trigger.synced`.
+    SyncEventTrigger {
+        trigger_id: String,
+        workflow: String,
+        index: u32,
+        on: String,
+        only_if: String,
+        cross_team: bool,
+        max_chain_depth: u8,
+    },
+    /// Story 4.15 (AD-8, AD-15, AD-44): a person resumes an event trigger
+    /// (`active`); one from another department's source only `confirmed`
+    /// (the app's confirm token). Audited `trigger.resumed`.
+    ResumeEventTrigger {
+        trigger_id: String,
+        confirmed: bool,
+    },
     /// Story 4.3 (AD-8, AD-15): a person pauses an `active` schedule
     /// (`paused:owner`). Refused, with nothing written, for anyone but a
     /// person and for a schedule that is not active. Audited
@@ -1391,6 +1413,8 @@ impl WriteCommand {
             | WriteCommand::PauseTrigger { .. }
             | WriteCommand::RemoveTrigger { .. }
             | WriteCommand::ResumeTrigger { .. }
+            | WriteCommand::SyncEventTrigger { .. }
+            | WriteCommand::ResumeEventTrigger { .. }
             | WriteCommand::OwnerPauseTrigger { .. }
             | WriteCommand::SetGlobalStop { .. }
             | WriteCommand::ReleaseGlobalStop { .. }
@@ -3353,9 +3377,9 @@ pub(crate) fn execute(
             catch_up,
             next_fire,
         } => {
-            built = Some(vec![schedule::sync(
-                tx, trigger_id, workflow, *index, cron, tz, catch_up, next_fire,
-            )?]);
+            built = Some(schedule::sync(
+                tx, trigger_id, workflow, *index, cron, tz, catch_up, next_fire, &now,
+            )?);
         }
         WriteCommand::PauseTrigger { trigger_id, reason } => {
             built = Some(schedule::pause(tx, actor, trigger_id, reason, &now)?);
@@ -3371,6 +3395,36 @@ pub(crate) fn execute(
         }
         WriteCommand::OwnerPauseTrigger { trigger_id } => {
             built = Some(schedule::owner_pause(tx, actor, trigger_id, &now)?);
+        }
+        WriteCommand::SyncEventTrigger {
+            trigger_id,
+            workflow,
+            index,
+            on,
+            only_if,
+            cross_team,
+            max_chain_depth,
+        } => {
+            built = Some(chains::sync_event(
+                tx,
+                actor,
+                trigger_id,
+                workflow,
+                *index,
+                on,
+                only_if,
+                *cross_team,
+                *max_chain_depth,
+                &now,
+            )?);
+        }
+        WriteCommand::ResumeEventTrigger {
+            trigger_id,
+            confirmed,
+        } => {
+            built = Some(vec![schedule::resume_event(
+                tx, actor, trigger_id, *confirmed,
+            )?]);
         }
         WriteCommand::SetGlobalStop { nonce } => {
             built = Some(stop_flag::set(tx, actor, nonce, &now)?);
@@ -3497,6 +3551,19 @@ pub(crate) fn execute(
             entries.extend(handoff::on_success(tx, step_run_id, &now)?);
         }
         _ => {}
+    }
+    // Story 4.15 (AD-44): the events this commit made (a run or a step
+    // ended, a document version became current) are decided here, in its
+    // transaction: a matching active trigger queues one run, or refuses,
+    // coalesces or drops, audited.
+    // A free audit entry or a refusal record starts nothing: an entry
+    // named like an event there is not one.
+    if !matches!(
+        cmd,
+        WriteCommand::Audit { .. } | WriteCommand::RecordRefusal { .. }
+    ) {
+        let fired = chains::on_commit(tx, &entries, &now)?;
+        entries.extend(fired);
     }
     if entries.is_empty() {
         return Err(StoreError::Invalid("the command has no audit entry".into()));
@@ -4155,6 +4222,9 @@ fn start_attempt(
     // Story 3.5: the prompt's own checks, after the inputs it names are
     // journaled; an untrusted part raises the attempt's taint.
     let taint = check_attempt_prompt(tx, step_run_id, prompt, taint, started_at)?;
+    // Story 4.15 (AD-10): taint never clears across a trigger or a
+    // hand-off: a run whose chain is tainted runs every attempt tainted.
+    let taint = taint.raise(chains::taint(tx, &step.run_id)?);
     let started = started_at.map(ts);
     let started = started.as_deref().unwrap_or(now);
     // The writes are journaled by the one update that takes the attempt

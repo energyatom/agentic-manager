@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use am_config::Trigger;
-use am_engine::scheduler::{CatchUp, ConfigProblem, ConfigSource, ScheduleConfig, ScheduleSpec};
+use am_engine::scheduler::{
+    CatchUp, ConfigProblem, ConfigSource, EventSpec, ScheduleConfig, ScheduleSpec,
+};
 
 /// The schedules of the project at `root`, read now. Q8 addendum: a config
 /// that does not load gives its error findings, file by file (a failure to
@@ -39,25 +41,73 @@ pub fn schedule_config(root: &Path) -> ScheduleConfig {
     };
     let zone = snapshot.company().timezone.clone();
     let mut specs = Vec::new();
+    let mut events = Vec::new();
     for (id, workflow) in snapshot.workflows() {
         for (index, trigger) in workflow.triggers.iter().enumerate() {
-            if let Trigger::Schedule {
-                cron,
-                timezone,
-                catch_up,
-            } = trigger
-            {
-                specs.push(ScheduleSpec {
+            let index = u32::try_from(index).unwrap_or(u32::MAX);
+            match trigger {
+                Trigger::Schedule {
+                    cron,
+                    timezone,
+                    catch_up,
+                } => specs.push(ScheduleSpec {
                     workflow: id.clone(),
-                    index: u32::try_from(index).unwrap_or(u32::MAX),
+                    index,
                     cron: cron.clone(),
                     timezone: timezone.clone().unwrap_or_else(|| zone.clone()),
                     catch_up: CatchUp::parse(catch_up),
-                });
+                }),
+                Trigger::Event { on, only_if } => events.push(EventSpec {
+                    workflow: id.clone(),
+                    index,
+                    on: on.clone(),
+                    only_if: only_if.clone(),
+                    cross_team: crosses(snapshot.workflows(), &workflow.team, on),
+                }),
             }
         }
     }
-    ScheduleConfig::Valid(specs)
+    let max_chain_depth = snapshot.company().max_chain_depth;
+    // A config with no event trigger and the default depth reads as before.
+    if events.is_empty() && max_chain_depth == am_engine::scheduler::DEFAULT_MAX_CHAIN_DEPTH {
+        return ScheduleConfig::Valid(specs);
+    }
+    ScheduleConfig::Triggers {
+        schedules: specs,
+        events,
+        max_chain_depth,
+    }
+}
+
+/// Story 4.15 (AD-15, AD-44): whether the event `on` comes from another
+/// team than `team`: a workflow's or step's source by its workflow's team;
+/// a document's by the team of every workflow that versions it. A source
+/// that cannot be placed counts as another team's (the safe side).
+fn crosses(
+    workflows: &std::collections::BTreeMap<String, am_config::Workflow>,
+    team: &str,
+    on: &str,
+) -> bool {
+    let teams: Vec<&str> = match on.split_once(':') {
+        Some(("workflow_completed", wf)) => workflows
+            .get(wf)
+            .map(|w| w.team.as_str())
+            .into_iter()
+            .collect(),
+        Some(("step_completed", at)) => at
+            .split_once('/')
+            .and_then(|(wf, _)| workflows.get(wf))
+            .map(|w| w.team.as_str())
+            .into_iter()
+            .collect(),
+        Some(("document_updated", doc)) => workflows
+            .values()
+            .filter(|w| w.steps.iter().any(|s| s.document.as_deref() == Some(doc)))
+            .map(|w| w.team.as_str())
+            .collect(),
+        _ => Vec::new(),
+    };
+    teams.is_empty() || teams.iter().any(|t| *t != team)
 }
 
 /// [`schedule_config`] of `root` for the loop's ticks (which call it off

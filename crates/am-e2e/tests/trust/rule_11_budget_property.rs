@@ -84,6 +84,7 @@ fn random_budgets(rng: &mut Rng) -> Budgets {
             },
         )]),
         seats,
+        chain: None,
     }
 }
 

@@ -935,6 +935,7 @@ impl Loader {
         // Story 3.15 (AD-41, AD-44): every hand-off's checks across files.
         hand_offs::check(
             &self.refs.hand_off_lines,
+            &self.refs.event_lines,
             self.company.as_ref(),
             &self.seats,
             &self.tables,

@@ -478,8 +478,56 @@ pub struct ScheduleSpec {
 /// with the loader's problems (Q8 addendum).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScheduleConfig {
+    /// Schedules only (no event trigger; the default depth limit).
     Valid(Vec<ScheduleSpec>),
     Invalid(Vec<ConfigProblem>),
+    /// Story 4.15: a valid snapshot's schedules and event triggers, and
+    /// the company's `max_chain_depth` (AD-44).
+    Triggers {
+        schedules: Vec<ScheduleSpec>,
+        events: Vec<EventSpec>,
+        max_chain_depth: u8,
+    },
+}
+
+/// Story 4.15 (AD-44): one `event:` trigger of the config: its workflow,
+/// its index in that workflow's `triggers:` list, its `on`, its `only_if`
+/// (`succeeded` or `any`) and whether its source is another team's (a
+/// document's: the team of every workflow that versions it; an unknown
+/// source counts as another team's).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventSpec {
+    pub workflow: String,
+    pub index: u32,
+    pub on: String,
+    pub only_if: String,
+    pub cross_team: bool,
+}
+
+/// AD-44's default chain depth limit.
+pub const DEFAULT_MAX_CHAIN_DEPTH: u8 = 3;
+
+/// Story 4.15: an event trigger in words, e.g. "When workflow `x`
+/// completes successfully · from another department".
+pub fn event_words(on: &str, only_if: &str, cross_team: bool) -> String {
+    let ends = if only_if == "any" {
+        "ends, whatever its outcome"
+    } else {
+        "completes successfully"
+    };
+    let mut words = match on.split_once(':') {
+        Some(("workflow_completed", wf)) => format!("When workflow `{wf}` {ends}"),
+        Some(("step_completed", at)) => match at.split_once('/') {
+            Some((wf, step)) => format!("When step `{step}` of workflow `{wf}` {ends}"),
+            None => format!("When `{at}` {ends}"),
+        },
+        Some(("document_updated", doc)) => format!("When document `{doc}` is updated"),
+        _ => format!("When `{on}` happens"),
+    };
+    if cross_team {
+        words.push_str(" · from another department");
+    }
+    words
 }
 
 /// Story 4.1, Q8 addendum: one problem of a config that does not load: the
@@ -633,6 +681,12 @@ pub struct ScheduleEntry {
     /// Story 4.4: while Stop everything holds an `active` schedule (one
     /// resumed during the hold), the words saying it is held.
     pub held: Option<String>,
+    /// Story 4.15: an event trigger's `on` (`None` for a schedule, whose
+    /// cron and zone an event trigger leaves empty).
+    pub event: Option<String>,
+    /// Story 4.15: an event trigger from another department's source,
+    /// resumed only in the app with its confirm token.
+    pub cross_team: bool,
 }
 
 /// Story 4.4 (default pending owner): the words of an active schedule
@@ -664,17 +718,60 @@ fn entry_of(row: ScheduleRow, stopped: bool) -> ScheduleEntry {
         next_fire: row.next_fire,
         last_fired: row.last_fired,
         resume,
+        event: None,
+        cross_team: false,
+    }
+}
+
+fn event_entry_of(row: am_store::EventTriggerRow, stopped: bool) -> ScheduleEntry {
+    let resume = row.state.starts_with("paused").then(|| {
+        if row.cross_team {
+            format!(
+                "resume {} in the app, or run `agentic schedules resume {}` yourself in a terminal (with `agentic serve` stopped): it starts runs from another department's event, so each asks you to confirm (AD-15)",
+                row.id, row.id
+            )
+        } else {
+            format!(
+                "`agentic schedules resume {}`, with `agentic serve` stopped first (it refuses while serve holds the project)",
+                row.id
+            )
+        }
+    });
+    let held = (stopped && row.state == ACTIVE).then(|| HELD_WORDS.to_string());
+    ScheduleEntry {
+        held,
+        words: event_words(&row.on, &row.only_if, row.cross_team),
+        id: row.id,
+        workflow: row.workflow,
+        index: row.index,
+        cron: String::new(),
+        timezone: String::new(),
+        catch_up: CatchUp::Once,
+        state: row.state,
+        next_fire: None,
+        last_fired: row.last_fired,
+        resume,
+        event: Some(row.on),
+        cross_team: row.cross_team,
     }
 }
 
 /// Every schedule, by workflow, then index, with its words.
 pub fn list(reader: &Reader) -> Result<Vec<ScheduleEntry>, ScheduleError> {
     let stopped = reader.global_stop()?.is_some();
-    Ok(reader
+    let mut out: Vec<ScheduleEntry> = reader
         .schedules()?
         .into_iter()
         .map(|row| entry_of(row, stopped))
-        .collect())
+        .collect();
+    out.extend(
+        reader
+            .event_triggers()?
+            .into_iter()
+            .map(|row| event_entry_of(row, stopped)),
+    );
+    out.sort_by(|a, b| (&a.workflow, a.index).cmp(&(&b.workflow, b.index)));
+    Ok(out)
 }
 
 /// Story 4.4 (AD-20 as amended 2026-12-12; default (3) pending owner): a
@@ -762,12 +859,62 @@ pub fn resume_trigger_with(
             "refused: the schedule {trigger_id} is active already; nothing was written"
         )));
     }
+    // Story 4.15 (AD-15, AD-44): an event trigger; one from another
+    // department's source only through the app's confirm token.
+    if let Some(event) = reader
+        .event_triggers()?
+        .into_iter()
+        .find(|e| e.id == trigger_id)
+    {
+        if event.cross_team {
+            return Err(ScheduleError::Refused(format!(
+                "refused: the trigger {trigger_id} starts runs from another department's event (`{}`), which widens what it may start (AD-15, AD-44); resume it in the app (a one-time token) or with `agentic schedules resume` in a terminal (you type the confirmation); nothing was written",
+                event.on
+            )));
+        }
+        writer.exec(
+            by,
+            WriteCommand::ResumeEventTrigger {
+                trigger_id: trigger_id.to_string(),
+                confirmed: false,
+            },
+        )?;
+        return Ok(());
+    }
     let next = next_after(&row.cron, &row.tz, now)?;
     writer.exec(
         by,
         WriteCommand::ResumeTrigger {
             trigger_id: trigger_id.to_string(),
             next_fire: ts(next),
+        },
+    )?;
+    Ok(())
+}
+
+/// Story 4.15 (AD-15, AD-44): a person's confirmed resume of an event
+/// trigger (the API's, after its confirm token): `active`. The writer
+/// refuses anyone but a person, with nothing written.
+pub fn resume_trigger_confirmed(
+    store: &Store,
+    by: Actor,
+    trigger_id: &str,
+) -> Result<(), ScheduleError> {
+    resume_trigger_confirmed_with(&store.writer(), by, trigger_id)
+}
+
+/// [`resume_trigger_confirmed`] through a writer (the server holds no
+/// `Store`).
+pub fn resume_trigger_confirmed_with(
+    writer: &Writer,
+    by: Actor,
+    trigger_id: &str,
+) -> Result<(), ScheduleError> {
+    writer.exec(
+        by,
+        WriteCommand::ResumeEventTrigger {
+            trigger_id: trigger_id.to_string(),
+            confirmed: true,
         },
     )?;
     Ok(())
@@ -979,12 +1126,19 @@ impl ScheduleLoop {
 
     fn sync_config(&self, config: &ScheduleConfig, now: Timestamp) -> Result<(), ScheduleError> {
         let rows = self.parts.store.reader()?.schedules()?;
-        let specs = match config {
+        let event_rows = self.parts.store.reader()?.event_triggers()?;
+        let (specs, events, depth) = match config {
             ScheduleConfig::Invalid(problems) => {
                 let ids: Vec<String> = rows
                     .iter()
                     .filter(|r| r.state != PAUSED_INVALID)
                     .map(|r| r.id.clone())
+                    .chain(
+                        event_rows
+                            .iter()
+                            .filter(|r| r.state != PAUSED_INVALID)
+                            .map(|r| r.id.clone()),
+                    )
                     .collect();
                 // Q8 addendum: one notice per pause event, none when no
                 // row moved; the pauses and the notice in one transaction.
@@ -996,7 +1150,12 @@ impl ScheduleLoop {
                 }
                 return Ok(());
             }
-            ScheduleConfig::Valid(specs) => specs,
+            ScheduleConfig::Valid(specs) => (specs, &Vec::new(), DEFAULT_MAX_CHAIN_DEPTH),
+            ScheduleConfig::Triggers {
+                schedules,
+                events,
+                max_chain_depth,
+            } => (schedules, events, *max_chain_depth),
         };
         for spec in specs {
             let next = next_after(&spec.cron, &spec.timezone, now);
@@ -1035,6 +1194,45 @@ impl ScheduleLoop {
         }
         for row in &rows {
             let kept = specs
+                .iter()
+                .any(|s| s.workflow == row.workflow && s.index == row.index);
+            if !kept {
+                self.exec(WriteCommand::RemoveTrigger {
+                    trigger_id: row.id.clone(),
+                })?;
+            }
+        }
+        self.sync_events(events, depth)
+    }
+
+    /// Story 4.15 (AD-44): the config's event triggers into the triggers
+    /// table; one no longer in the config goes.
+    fn sync_events(&self, events: &[EventSpec], depth: u8) -> Result<(), ScheduleError> {
+        let rows = self.parts.store.reader()?.event_triggers()?;
+        for spec in events {
+            let row = rows
+                .iter()
+                .find(|r| r.workflow == spec.workflow && r.index == spec.index);
+            let changed = row.is_none_or(|r| {
+                r.on != spec.on
+                    || r.only_if != spec.only_if
+                    || r.cross_team != spec.cross_team
+                    || r.max_chain_depth != Some(depth)
+            });
+            if changed {
+                self.exec(WriteCommand::SyncEventTrigger {
+                    trigger_id: row.map_or_else(new_id, |r| r.id.clone()),
+                    workflow: spec.workflow.clone(),
+                    index: spec.index,
+                    on: spec.on.clone(),
+                    only_if: spec.only_if.clone(),
+                    cross_team: spec.cross_team,
+                    max_chain_depth: depth,
+                })?;
+            }
+        }
+        for row in &rows {
+            let kept = events
                 .iter()
                 .any(|s| s.workflow == row.workflow && s.index == row.index);
             if !kept {

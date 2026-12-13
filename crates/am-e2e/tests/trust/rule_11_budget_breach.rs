@@ -201,6 +201,7 @@ fn seat_budget(caps: SeatCaps) -> Budgets {
         company_week: None,
         workflows: BTreeMap::new(),
         seats: BTreeMap::from([("seat-a".to_string(), caps)]),
+        chain: None,
     }
 }
 
@@ -229,6 +230,7 @@ fn call_caps_come_from_the_workflow_the_seat_and_the_company() {
                 workflows: vec![WF.into(), "wf-other".into()],
             },
         )]),
+        chain: None,
     };
     let c = budgets.call_caps(WF, "seat-a", "2026-11".to_string());
     assert_eq!(c.month, "2026-11");

@@ -128,6 +128,17 @@ pub(crate) struct Refs {
     /// Story 3.15: each hand-off's file, step, `to:` line and `handoff:`
     /// line, for the checks across files.
     pub hand_off_lines: Vec<HandOffLine>,
+    /// Story 4.15: each workflow event trigger's file, `on` and line, for
+    /// the cycle check across files (AD-44).
+    pub event_lines: Vec<EventLine>,
+}
+
+/// Story 4.15: where a workflow's event trigger is written.
+#[derive(Debug, Clone)]
+pub(crate) struct EventLine {
+    pub file: String,
+    pub on: String,
+    pub line: u32,
 }
 
 /// Story 3.15: where a step's hand-off is written.
@@ -167,6 +178,15 @@ impl Refs {
             to_line,
             line,
             review_seat_line,
+        });
+    }
+
+    /// Story 4.15: where an event trigger is written.
+    pub fn event_line(&mut self, rep: &Report, on: &str, line: u32) {
+        self.event_lines.push(EventLine {
+            file: rep.file.clone(),
+            on: on.to_string(),
+            line,
         });
     }
 
