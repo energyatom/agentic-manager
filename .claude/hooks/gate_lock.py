@@ -7,7 +7,8 @@
 # holder dies, so there is no stale lock; the descriptor is not inherited, so
 # nothing the gate leaves running keeps it.
 #
-# check_before_commit.py loads this file; .githooks/pre-commit runs it as
+# check_before_commit.py loads this file to probe the lock and disk (taken and
+# released at once; it builds nothing); .githooks/pre-commit runs it as
 # `python3 -I gate_lock.py <dir> <command...>`: the command's exit code, or
 # HELD / UNAVAILABLE / NO_SPACE (with the reason on stderr) and the command
 # does not run.

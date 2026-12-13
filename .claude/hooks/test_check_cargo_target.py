@@ -98,11 +98,18 @@ class Hook(unittest.TestCase):
         self.assertEqual(self.run_hook("(cd %s && ls); cargo test" % self.copy), 0)
 
     def test_commit_hook_path_unaffected(self):
-        # check_before_commit.py runs `just check` itself, not through a tool call.
+        # Since the owner's 2026-12-13 rule git's pre-commit runs `just check`
+        # with the worktree dir it sets itself; check_before_commit.py runs no
+        # `just` at all.
         self.assertEqual(self.run_hook("git -C %s commit -m x" % self.wt), 0)
         self.assertEqual(self.run_hook('git commit -m "just cargo"', cwd=self.wt), 0)
-        src = open(os.path.join(os.path.dirname(HOOK), "check_before_commit.py")).read()
-        self.assertIn('env["CARGO_TARGET_DIR"] = wtd', src)
+        with open(os.path.join(os.path.dirname(HOOK), "check_before_commit.py")) as f:
+            self.assertNotIn('["just", "check"]', f.read())
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(HOOK))))
+        with open(os.path.join(root, ".githooks", "pre-commit")) as f:
+            text = f.read()
+        self.assertIn('CARGO_TARGET_DIR="$lock_dir"', text)
+        self.assertIn('lock_dir="$wtd"', text)
 
 
 if __name__ == "__main__":
