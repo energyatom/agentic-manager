@@ -69,7 +69,8 @@ impl CrashChild {
         }
     }
 
-    fn output(&self) -> String {
+    /// What the child has printed so far, stdout and stderr together.
+    pub fn output(&self) -> String {
         String::from_utf8_lossy(&self.output.lock().unwrap_or_else(|p| p.into_inner())).into_owned()
     }
 

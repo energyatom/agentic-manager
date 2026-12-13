@@ -281,6 +281,73 @@ fn backups(layout: &RuntimeLayout) -> Vec<PathBuf> {
     }
 }
 
+// ------------------------------------------------------------ DR-250
+
+/// DR-250 (owner, 2026-12-13): a second Ctrl-C while `agentic serve` is
+/// stopping prints one line to stderr and changes nothing else. A request
+/// whose body never arrives keeps the graceful stop waiting.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_second_ctrl_c_while_serve_is_stopping_says_so_and_changes_nothing() {
+    const STILL_STOPPING: &str = "agentic: Stopping safely, please wait…";
+    let e = Env::new();
+    let root = e.valid("p");
+    let mut serve = e.serve(&root, &[]);
+    let port = serve.wait_serving();
+    let mut held = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(
+        held,
+        "POST /api/v1/pair HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 20\r\n\r\n{{"
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let pid = serve.pid();
+    let said = |serve: &mut Serve, within: Duration| {
+        let deadline = Instant::now() + within;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match serve.lines.recv_timeout(left) {
+                Ok(line) => {
+                    let found = line == STILL_STOPPING;
+                    serve.seen.push(line);
+                    if found {
+                        return true;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+    };
+
+    kill(pid, "-INT");
+    assert!(
+        !said(&mut serve, Duration::from_millis(500)),
+        "the first Ctrl-C prints no such line"
+    );
+    assert!(serve.child.try_wait().unwrap().is_none(), "still stopping");
+    for _ in 0..2 {
+        kill(pid, "-INT");
+        assert!(
+            said(&mut serve, Duration::from_secs(5)),
+            "no line: {:?}",
+            serve.seen
+        );
+    }
+    assert!(serve.child.try_wait().unwrap().is_none(), "no force-quit");
+
+    drop(held);
+    let deadline = Instant::now() + WAIT;
+    let status = loop {
+        if let Some(status) = serve.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "serve did not stop");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(0));
+    assert!(!open_marker(&root).exists(), "a clean close");
+}
+
 // ------------------------------------------------------------ 1.13
 
 #[test]
