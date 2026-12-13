@@ -23,7 +23,7 @@ use crate::child::{Answer, Header, VERSION};
 use crate::{ExtractCaps, ExtractKind, Output, Refusal, timed_out};
 
 /// The program and arguments that start the child. am-app gives
-/// `agentic __exec-clean <agentic> __extract` (story 16: the App-Sandboxed
+/// `agentic __exec-clean <dir>/agentic-extract __extract` (story 16: the App-Sandboxed
 /// `agentic-extract` copy on macOS).
 #[derive(Debug, Clone)]
 pub struct ChildCommand {

@@ -1,6 +1,6 @@
 # Extract fixtures (story 4.6)
 
-Samples for the `agentic __extract` child's trust tests
+Samples for the `agentic-extract __extract` child's trust tests
 (`crates/am-e2e/tests/trust/rule_14_*.rs`).
 
 - `two-column-public-domain.pdf`: one page set in two columns. The text is

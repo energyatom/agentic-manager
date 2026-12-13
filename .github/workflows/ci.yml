@@ -1,7 +1,8 @@
 # CI baseline (E1 story 1.2, R7). macOS arm64 runs `just check` (fmt, clippy,
 # nextest, check-deps, check-forbid, the AD-23 denylist), `just supply-chain`
 # (cargo-deny licences/bans/sources on both graphs, cargo-audit), builds the
-# `agentic` binary and uploads it. A Linux portability job builds every crate
+# `agentic` binary and its extract child `agentic-extract` (AD-30; its own
+# binary since 2026-12-13) and uploads both. A Linux portability job builds every crate
 # but am-desktop and runs the tests (AD-47); it catches a macOS-only API outside
 # a cfg gate. Story 3.13 (DR-112): a parallel Linux coverage job runs them under
 # cargo-llvm-cov and fails under 80% of the lines of am-engine and am-store.
@@ -50,13 +51,15 @@ jobs:
         run: just check
       - name: just supply-chain (retried; it downloads the advisory database)
         run: bash .github/retry.sh just supply-chain
-      - name: Build the agentic binary
-        run: cargo build -p am-app --bin agentic
-      - name: Upload the agentic binary
+      - name: Build the agentic binary and its extract child
+        run: cargo build -p am-app --bin agentic --bin agentic-extract
+      - name: Upload the agentic binary and its extract child
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: agentic-macos-arm64
-          path: target/debug/agentic
+          path: |
+            target/debug/agentic
+            target/debug/agentic-extract
           if-no-files-found: error
           retention-days: 14
       - name: Desktop shell (criterion 8 stand-in) lint and build

@@ -1,4 +1,5 @@
-//! `agentic __extract` (AD-30, AD-13): the child side. It reads one request
+//! `agentic-extract __extract` (AD-30, AD-13): the child side, the whole
+//! of the `agentic-extract` binary (am-app `src/bin/agentic-extract.rs`). It reads one request
 //! from stdin (a JSON header line, then exactly `len` raw input bytes),
 //! parses under the request's caps, and writes one JSON answer line to
 //! stdout: `{"ok": <Output>}` or `{"refused": <Refusal>}`. It opens no file,
@@ -34,6 +35,26 @@ pub(crate) enum Answer {
 pub(crate) const VERSION: u32 = 1;
 /// The longest header line the child reads.
 const MAX_HEADER: u64 = 64 * 1024;
+
+/// The one argument the `agentic-extract` binary accepts.
+pub const MODE: &str = "__extract";
+
+/// The exit code of a binary started with any other command line.
+pub const WRONG_COMMAND_LINE: i32 = 2;
+
+/// The whole of the `agentic-extract` binary (and of am-e2e's test build
+/// of it): exactly `<binary> __extract` runs [`main`]; any other command
+/// line says so on stderr and returns [`WRONG_COMMAND_LINE`] without
+/// reading stdin or answering.
+pub fn run_binary() -> i32 {
+    let mut args = std::env::args_os().skip(1);
+    let mode = args.next();
+    if mode.as_deref() != Some(std::ffi::OsStr::new(MODE)) || args.next().is_some() {
+        eprintln!("agentic-extract: started by agentic only (agentic-extract __extract)");
+        return WRONG_COMMAND_LINE;
+    }
+    main()
+}
 
 /// Run the child over this process's stdin and stdout; returns the exit
 /// code (0 when an answer was written).

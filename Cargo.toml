@@ -133,7 +133,7 @@ apple-native-keyring-store = { version = "=1.0.2", features = ["keychain"] }
 # Terminal echo off for the interim CLI Account edit's key prompt (story 2.1,
 # AD-15, Stack); feature `term` only (termios and pty).
 nix = { version = "=0.31.4", default-features = false, features = ["term"] }
-# The `agentic __extract` child's parsers (story 4.6, AD-30; Stack pins;
+# The `agentic-extract __extract` child's parsers (story 4.6, AD-30; Stack pins;
 # owner approvals 2026-12-13: calamine 0.40.0 for RUSTSEC-2026-0628). Defaults
 # off where they bring more than a text layer, sheet rows and deflate need;
 # see docs/crate-notes/.

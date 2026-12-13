@@ -10,7 +10,8 @@ publish.workspace = true
 [lints]
 workspace = true
 
-# Story 4.6: the extract child the rule_14 tests start (src/bin/).
+# Story 4.6: the extract child the rule_14 tests start (src/bin/); the same
+# body as am-app's `agentic-extract` binary (owner, 2026-12-13).
 [[bin]]
 name = "extract_child"
 path = "src/bin/extract_child.rs"

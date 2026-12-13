@@ -3,7 +3,7 @@
 Pinned `=0.3.78`, `default-features = false` (MIT OR Apache-2.0). The
 defaults, `icc` (qcms) and `legacy-crypto` (md-5), are off. A PDF encrypted
 with the legacy RC4/MD5 scheme is refused as unreadable. Used only in
-`am-extract/src/pdf.rs` (story 4.6), inside the `agentic __extract` child.
+`am-extract/src/pdf.rs` (story 4.6), inside the `agentic-extract __extract` child.
 
 ## What we use
 

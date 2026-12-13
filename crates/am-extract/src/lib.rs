@@ -5,7 +5,7 @@
 //!   UTF-8), a PDF's text layer (pdf_oxide), csv and tsv rows (csv), xlsx rows
 //!   (calamine's xlsx reader only) and zip expansion (zip). Each enforces
 //!   its hard limits from [`ExtractCaps`] and refuses in words.
-//! - [`child`]: `agentic __extract`, which reads one request on stdin and
+//! - [`child`]: `agentic-extract __extract`, which reads one request on stdin and
 //!   writes one answer on stdout.
 //! - [`Extractor`]: the parent side. It takes only confined paths
 //!   (`WorkspacePath`) or untrusted bytes, starts the child, caps what it

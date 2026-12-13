@@ -1,6 +1,6 @@
 //! The rule_14 rig (story 4.6, AD-30): an `Extractor` whose child is the
-//! extract child binary (`src/bin/extract_child.rs`, the same
-//! `am_extract::child::main` that `agentic __extract` runs), a linked
+//! extract child binary (`src/bin/extract_child.rs`, the same body as
+//! am-app's `agentic-extract`: `am_extract::child::run_binary`), a linked
 //! folder in a temporary directory, and builders for the inputs: PDFs
 //! (text pages), zips (deflated entries, deep and unsafe names) and minimal
 //! xlsx, xlsb and ods packages. Nothing here touches the network.
@@ -17,7 +17,7 @@ use am_extract::{ChildCommand, ExtractCaps, Extractor};
 pub fn child() -> ChildCommand {
     ChildCommand {
         program: PathBuf::from(env!("CARGO_BIN_EXE_extract_child")),
-        args: Vec::new(),
+        args: vec![am_extract::child::MODE.into()],
     }
 }
 
