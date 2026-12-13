@@ -123,6 +123,8 @@ pub(crate) fn set(
             id.clone(),
             Some(json!({"reason": "stop"})),
         ));
+        // Story 4.5: a paused schedule never catches up.
+        entries.extend(crate::schedule::drop_queued(tx, id, now)?);
     }
     let paused = i64::try_from(active.len()).unwrap_or(i64::MAX);
     tx.execute(

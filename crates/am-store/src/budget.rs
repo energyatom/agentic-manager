@@ -994,14 +994,18 @@ pub(crate) fn pause(
             "unchecked": matches!(breach.kind, BreachKind::Unchecked(_)),
         })),
     ));
-    entries.extend(pause_triggers(tx, breach)?);
+    entries.extend(pause_triggers(tx, breach, now)?);
     Ok(entries)
 }
 
 /// The affected schedules of `breach` go `paused:budget`: every active one
 /// for the company week, else those of the breach's workflows. A person
 /// resumes them (story 4.3).
-fn pause_triggers(tx: &Transaction, breach: &CapBreach) -> Result<Vec<Entry>, StoreError> {
+fn pause_triggers(
+    tx: &Transaction,
+    breach: &CapBreach,
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
     let mut entries = Vec::new();
     let ids: Vec<String> = {
         let mut st = tx.prepare(
@@ -1028,9 +1032,11 @@ fn pause_triggers(tx: &Transaction, breach: &CapBreach) -> Result<Vec<Entry>, St
         )?;
         entries.push((
             "trigger.paused".into(),
-            id,
+            id.clone(),
             Some(json!({"reason": "budget"})),
         ));
+        // Story 4.5: a paused schedule never catches up.
+        entries.extend(crate::schedule::drop_queued(tx, &id, now)?);
     }
     Ok(entries)
 }
@@ -1827,7 +1833,7 @@ pub(crate) fn stop_again(
             "unchecked": matches!(breach.kind, BreachKind::Unchecked(_)),
         })),
     ));
-    entries.extend(pause_triggers(tx, breach)?);
+    entries.extend(pause_triggers(tx, breach, now)?);
     Ok(entries)
 }
 

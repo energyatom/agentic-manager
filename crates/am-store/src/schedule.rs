@@ -22,6 +22,30 @@ pub const ACTIVE: &str = "active";
 
 /// The origin of a run a schedule started.
 pub const ORIGIN_SCHEDULED: &str = "scheduled";
+/// Story 4.5: the origin of a run a schedule started for a missed fire.
+pub const ORIGIN_CATCH_UP: &str = "catch-up";
+
+/// Whether a run of `origin` is a schedule's fire: it starts only when the
+/// workflow has no unfinished run (AD-19, DR-239) and never queues on its
+/// own start.
+pub fn is_scheduler_origin(origin: &str) -> bool {
+    origin == ORIGIN_SCHEDULED || origin == ORIGIN_CATCH_UP
+}
+
+/// One missed fire and the run it starts (story 4.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatchUpRun {
+    pub run_id: String,
+    pub scheduled_for: String,
+}
+
+/// The older missed fires `all` does not run (story 4.5): the first one
+/// and how many.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DroppedFires {
+    pub first: String,
+    pub count: u32,
+}
 
 fn refused(why: String) -> StoreError {
     StoreError::Invalid(format!("refused: {why}; nothing was written"))
@@ -143,7 +167,8 @@ pub(crate) fn pause(
     actor: &Actor,
     trigger_id: &str,
     reason: &str,
-) -> Result<Entry, StoreError> {
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
     if !matches!(actor, Actor::System { .. }) {
         return Err(refused(format!(
             "only the app pauses a trigger for its config; {} cannot",
@@ -160,22 +185,165 @@ pub(crate) fn pause(
         "UPDATE triggers SET state = ?2 WHERE id = ?1",
         params![trigger_id, PAUSED_INVALID],
     )?;
-    Ok((
+    let mut entries = vec![(
         "trigger.paused".into(),
         trigger_id.to_string(),
         Some(json!({"reason": reason})),
-    ))
+    )];
+    entries.extend(drop_queued(tx, trigger_id, now)?);
+    Ok(entries)
 }
 
 /// [`crate::WriteCommand::RemoveTrigger`]: the row and its fires go.
-pub(crate) fn remove(tx: &Transaction, trigger_id: &str) -> Result<Entry, StoreError> {
+pub(crate) fn remove(
+    tx: &Transaction,
+    trigger_id: &str,
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
     known(tx, trigger_id)?;
+    let mut entries = drop_queued(tx, trigger_id, now)?;
     tx.execute(
         "DELETE FROM fires WHERE trigger_id = ?1",
         params![trigger_id],
     )?;
     tx.execute("DELETE FROM triggers WHERE id = ?1", params![trigger_id])?;
-    Ok(("trigger.removed".into(), trigger_id.to_string(), None))
+    entries.push(("trigger.removed".into(), trigger_id.to_string(), None));
+    Ok(entries)
+}
+
+/// Story 4.5: a paused trigger never catches up, so the catch-up runs of
+/// `trigger_id` still waiting in the queue are cancelled (never started,
+/// nothing spent). Every pause and the removal of a schedule call it.
+pub(crate) fn drop_queued(
+    tx: &Transaction,
+    trigger_id: &str,
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
+    let queued: Vec<String> = {
+        let mut st = tx.prepare(
+            "SELECT r.id FROM fires f JOIN runs r ON r.id = f.run_id
+             WHERE f.trigger_id = ?1 AND r.status = 'queued' AND r.origin = ?2
+             ORDER BY f.id",
+        )?;
+        st.query_map(params![trigger_id, ORIGIN_CATCH_UP], |r| r.get(0))?
+            .collect::<Result<_, _>>()?
+    };
+    let mut entries = Vec::new();
+    for run_id in queued {
+        tx.execute(
+            "UPDATE runs SET status = 'cancelled', updated_at = ?2, finished_at = ?2 WHERE id = ?1 AND status = 'queued'",
+            params![run_id, now],
+        )?;
+        entries.push((
+            "run.finished".into(),
+            run_id,
+            Some(
+                json!({"reason": "schedule_paused", "status": "cancelled", "trigger": trigger_id}),
+            ),
+        ));
+    }
+    Ok(entries)
+}
+
+/// [`crate::WriteCommand::RecordCatchUp`] (story 4.5; AD-18, AD-19): the
+/// fire whose run `first` the loop started, then (catch-up `all`) each
+/// further missed fire's run queued behind it, in order, in one
+/// transaction; `dropped` are the older fires over the limit, logged once.
+/// Nothing is queued when the schedule is no longer active or Stop
+/// everything holds (the first run's own budget pause, a person's stop).
+/// Only the app.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_catch_up(
+    tx: &Transaction,
+    actor: &Actor,
+    trigger_id: &str,
+    first: &CatchUpRun,
+    queued: &[CatchUpRun],
+    dropped: &Option<DroppedFires>,
+    next_fire: &str,
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
+    if !matches!(actor, Actor::System { .. }) {
+        return Err(refused(format!(
+            "only the app records a catch-up; {} cannot",
+            actor.describe()
+        )));
+    }
+    let row: Option<(Option<String>, String)> = tx
+        .query_row(
+            "SELECT workflow, state FROM triggers WHERE id = ?1",
+            params![trigger_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((Some(workflow), state)) = row else {
+        return Err(refused(format!("there is no trigger {trigger_id}")));
+    };
+    let goes_on = state == ACTIVE && !crate::stop_flag::holds(tx)?;
+    let mut entries = Vec::new();
+    if let Some(d) = dropped {
+        entries.push(skipped_older(trigger_id, d, next_fire));
+    }
+    let mut last = first.scheduled_for.as_str();
+    for (i, run) in std::iter::once(first).chain(queued).enumerate() {
+        if i > 0 && !goes_on {
+            entries.push((
+                "trigger.skipped".into(),
+                trigger_id.to_string(),
+                Some(json!({
+                    "blocking_run": null,
+                    "next_fire": next_fire,
+                    "reason": "not_active",
+                    "scheduled_for": run.scheduled_for,
+                })),
+            ));
+            continue;
+        }
+        if i > 0 {
+            entries.push(crate::tries::queue_run(
+                tx,
+                &run.run_id,
+                &workflow,
+                ORIGIN_CATCH_UP,
+                now,
+            )?);
+        }
+        tx.execute(
+            "INSERT INTO fires (trigger_id, scheduled_for, fired_at, kind, run_id) VALUES (?1, ?2, ?3, 'catch_up', ?4)",
+            params![trigger_id, run.scheduled_for, now, run.run_id],
+        )?;
+        entries.push((
+            "trigger.fired".into(),
+            trigger_id.to_string(),
+            Some(json!({
+                "kind": "catch_up",
+                "next_fire": next_fire,
+                "run_id": run.run_id,
+                "scheduled_for": run.scheduled_for,
+            })),
+        ));
+        last = run.scheduled_for.as_str();
+    }
+    tx.execute(
+        "UPDATE triggers SET last_fired = ?2, next_fire = ?3 WHERE id = ?1",
+        params![trigger_id, last, next_fire],
+    )?;
+    Ok(entries)
+}
+
+/// The one `trigger.skipped` of the fires over the catch-up limit.
+fn skipped_older(trigger_id: &str, d: &DroppedFires, next_fire: &str) -> Entry {
+    (
+        "trigger.skipped".into(),
+        trigger_id.to_string(),
+        Some(json!({
+            "blocking_run": null,
+            "next_fire": next_fire,
+            "reason": "catch_up_limit",
+            "scheduled_for": d.first,
+            "skipped": d.count,
+        })),
+    )
 }
 
 /// [`crate::WriteCommand::ResumeTrigger`]: a person's resume (AD-8,
@@ -215,7 +383,8 @@ pub(crate) fn owner_pause(
     tx: &Transaction,
     actor: &Actor,
     trigger_id: &str,
-) -> Result<Entry, StoreError> {
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
     if !matches!(actor, Actor::Human { .. }) {
         return Err(refused(format!(
             "only a person pauses a schedule (AD-8, AD-15); {} cannot",
@@ -232,11 +401,13 @@ pub(crate) fn owner_pause(
             "the schedule {trigger_id} is not active, so there is nothing to pause"
         )));
     }
-    Ok((
+    let mut entries = vec![(
         "trigger.paused".into(),
         trigger_id.to_string(),
         Some(json!({"reason": "owner"})),
-    ))
+    )];
+    entries.extend(drop_queued(tx, trigger_id, now)?);
+    Ok(entries)
 }
 
 /// [`crate::WriteCommand::SkipFire`]: a fire that started nothing, audited

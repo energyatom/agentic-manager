@@ -344,6 +344,51 @@ async fn stop_with_no_server_sets_the_flag_and_says_what_it_stopped() {
     );
 }
 
+/// Story 4.5: a queued catch-up run that the stop cancels with its paused
+/// schedule is still named as cancelled, and nothing says nothing was
+/// running.
+#[tokio::test]
+async fn stop_with_no_server_names_the_queued_catch_up_run_it_cancels() {
+    let env = env();
+    let root = env.copy_of("hand-offs");
+    let id = env.active_schedule(&root, "wf-any");
+    let queued = am_store::new_id();
+    let fire = |run_id: String, at: &str| am_store::CatchUpRun {
+        run_id,
+        scheduled_for: at.into(),
+    };
+    am_store::Store::open(&env.layout(&root).state_db())
+        .unwrap()
+        .writer()
+        .exec(
+            Actor::System {
+                component: "scheduler".into(),
+            },
+            WriteCommand::RecordCatchUp {
+                trigger_id: id,
+                first: fire(am_store::new_id(), "2026-12-15T08:00:00Z"),
+                queued: vec![fire(queued.clone(), "2026-12-22T08:00:00Z")],
+                dropped: None,
+                next_fire: "2026-12-29T08:00:00Z".into(),
+            },
+        )
+        .unwrap();
+
+    let stopped = env.stop(&root);
+
+    assert_eq!(stopped.code, 0, "{}", stopped.all());
+    assert!(
+        stopped.out.contains(&format!("run {queued} cancelled")),
+        "{}",
+        stopped.all()
+    );
+    assert!(
+        !stopped.out.contains("nothing is running"),
+        "{}",
+        stopped.all()
+    );
+}
+
 /// `agentic stop --release` from piped input is refused, nothing written;
 /// on a terminal, once the owner types `release`, the flag is cleared
 /// with one entry naming the person, and no schedule is resumed. A

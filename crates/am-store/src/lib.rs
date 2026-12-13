@@ -165,8 +165,8 @@ pub use rows::{
     RowSnapshot,
 };
 pub use schedule::{
-    ACTIVE, DueBranch, DueJoin, ORIGIN_SCHEDULED, PAUSED_INVALID, PAUSED_OWNER, ScheduleRow,
-    valid_start_key,
+    ACTIVE, CatchUpRun, DroppedFires, DueBranch, DueJoin, ORIGIN_CATCH_UP, ORIGIN_SCHEDULED,
+    PAUSED_INVALID, PAUSED_OWNER, ScheduleRow, is_scheduler_origin, valid_start_key,
 };
 pub use stop::{StopBy, StopCall};
 pub use stop_flag::{GlobalStop, HeldFire, PAUSED_STOP};
@@ -1114,6 +1114,20 @@ pub enum WriteCommand {
         kind: String,
         next_fire: String,
     },
+    /// Story 4.5 (AD-18, AD-19): the catch-up of a schedule on wake: the
+    /// fire whose run `first` started, and (catch-up `all`) one `catch-up`
+    /// run queued behind it per further missed fire, in order, with its
+    /// `fires` rows and the new `next_fire`; `dropped` are the older fires
+    /// over the limit (one `trigger.skipped`, reason `catch_up_limit`).
+    /// Nothing is queued when the schedule is not active or Stop everything
+    /// holds. Only `System`. Audited `run.queued` and `trigger.fired`.
+    RecordCatchUp {
+        trigger_id: String,
+        first: CatchUpRun,
+        queued: Vec<CatchUpRun>,
+        dropped: Option<DroppedFires>,
+        next_fire: String,
+    },
     /// Story 4.1 (AD-18): the schedule at (`workflow`, `index`) takes this
     /// cron, zone, catch-up and next fire in place, keeping its id and state;
     /// a new one is inserted as `trigger_id`, `paused:owner` (owner answer
@@ -1362,6 +1376,7 @@ impl WriteCommand {
             | WriteCommand::ReleaseGlobalStop { .. }
             | WriteCommand::RecordRefusal { .. }
             | WriteCommand::SkipFire { .. }
+            | WriteCommand::RecordCatchUp { .. }
             | WriteCommand::ScheduleNotice { .. }
             | WriteCommand::ClaimRunStartKey { .. }
             | WriteCommand::RaiseNotice { .. }
@@ -2316,7 +2331,7 @@ pub(crate) fn execute(
             stop_flag::refuse_unless_a_persons(tx, origin)?;
             // Story 4.1 (AD-19, DR-239): a scheduled fire starts no run
             // while the workflow has any unfinished run, queued included.
-            if origin == schedule::ORIGIN_SCHEDULED {
+            if schedule::is_scheduler_origin(origin) {
                 schedule::no_unfinished_run(tx, workflow)?;
             }
             // Story 3.8, review R1 (AD-19): one active run per workflow.
@@ -3272,6 +3287,17 @@ pub(crate) fn execute(
                 params![trigger_id, scheduled_for, next_fire],
             )?;
         }
+        WriteCommand::RecordCatchUp {
+            trigger_id,
+            first,
+            queued,
+            dropped,
+            next_fire,
+        } => {
+            built = Some(schedule::record_catch_up(
+                tx, actor, trigger_id, first, queued, dropped, next_fire, &now,
+            )?);
+        }
         WriteCommand::SyncTrigger {
             trigger_id,
             workflow,
@@ -3286,10 +3312,10 @@ pub(crate) fn execute(
             )?]);
         }
         WriteCommand::PauseTrigger { trigger_id, reason } => {
-            built = Some(vec![schedule::pause(tx, actor, trigger_id, reason)?]);
+            built = Some(schedule::pause(tx, actor, trigger_id, reason, &now)?);
         }
         WriteCommand::RemoveTrigger { trigger_id } => {
-            built = Some(vec![schedule::remove(tx, trigger_id)?]);
+            built = Some(schedule::remove(tx, trigger_id, &now)?);
         }
         WriteCommand::ResumeTrigger {
             trigger_id,
@@ -3298,7 +3324,7 @@ pub(crate) fn execute(
             built = Some(vec![schedule::resume(tx, actor, trigger_id, next_fire)?]);
         }
         WriteCommand::OwnerPauseTrigger { trigger_id } => {
-            built = Some(vec![schedule::owner_pause(tx, actor, trigger_id)?]);
+            built = Some(schedule::owner_pause(tx, actor, trigger_id, &now)?);
         }
         WriteCommand::SetGlobalStop { nonce } => {
             built = Some(stop_flag::set(tx, actor, nonce, &now)?);
@@ -3360,7 +3386,7 @@ pub(crate) fn execute(
         } => {
             let mut entries = Vec::new();
             for id in trigger_ids {
-                entries.push(schedule::pause(tx, actor, id, "invalid-config")?);
+                entries.extend(schedule::pause(tx, actor, id, "invalid-config", &now)?);
             }
             entries.push(notice::raise(tx, actor, notice, &now)?);
             built = Some(entries);

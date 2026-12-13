@@ -3273,6 +3273,17 @@ fn stop_directly(
     // owner, so nothing starts on its own from here on, a restart included:
     // the flag set and every active schedule paused with reason stop.
     let mut code = EXIT_OK;
+    // Story 4.5: pausing a schedule cancels its queued catch-up runs in the
+    // stop's own transaction; the queued runs read before it name them.
+    let waiting: Vec<String> = opened
+        .store
+        .reader()
+        .and_then(|r| r.unfinished_runs())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.status == QUEUED)
+        .map(|r| r.id)
+        .collect();
     let paused = match opened
         .store
         .writer()
@@ -3299,9 +3310,22 @@ fn stop_directly(
             return EXIT_ERRORS;
         }
     };
+    let with_schedules: Vec<&String> = waiting
+        .iter()
+        .filter(|id| {
+            opened
+                .store
+                .reader()
+                .and_then(|r| r.run(id))
+                .is_ok_and(|r| r.is_some_and(|r| r.status == "cancelled"))
+        })
+        .collect();
+    for id in &with_schedules {
+        let _ = writeln!(out, "run {id} cancelled");
+    }
     if runs.is_empty() {
         // Review R9: never said after a run was stopped.
-        if already_stopped == 0 {
+        if already_stopped == 0 && with_schedules.is_empty() {
             let _ = writeln!(out, "{}", nothing_running(project));
         }
         if code == EXIT_OK {

@@ -990,7 +990,7 @@ async fn run_on(
         // Review R1: nor ahead of a run already queued. Story 4.1 (AD-19,
         // DR-239): a scheduled start never queues; the writer refuses its
         // create while the workflow has any unfinished run.
-        let scheduled = origin == am_store::ORIGIN_SCHEDULED;
+        let scheduled = am_store::is_scheduler_origin(origin);
         let reader = store.reader()?;
         let busy = reader.active_run(&plan.workflow)?.is_some()
             || !reader.queued_runs(&plan.workflow)?.is_empty();
