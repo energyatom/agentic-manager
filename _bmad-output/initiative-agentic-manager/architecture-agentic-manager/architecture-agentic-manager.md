@@ -7,7 +7,7 @@ paradigm: 'Hexagonal modular monolith (ports and adapters) in one Cargo workspac
 scope: 'The whole Agentic Manager v1 on macOS Apple Silicon: Rust core (engine, loopback HTTP/WebSocket server, scheduler, SQLite store), embedded React + TypeScript UI, `agentic` CLI, Tauri 2 desktop shell, release pipeline; Windows and Linux are v1.x (AD-47)'
 status: final
 created: '2026-11-18'
-updated: '2026-12-12'
+updated: '2026-12-13'
 binds: [R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11, R12, R13, R14, R15, R16, R17, R18, R19, R20, R21, R22, R23, R24, R25, R26, R27, R28, R29, R30, R31, R32, R33, R34, R35, R36, R37, R38, R39, R40, R41, R42, R43, R44, R45, R46, R47, R48, R49, R50, R51, R52, R53, R54, R55, R56, R57, R58, R59, R60, R61, R62, R63, R64, R65, R66, R67, R68, R69, R70, R71, R72, R73, R74, R75, R76, R77, R78, R79, R80, R81, R82, R83, R84]
 sources:
   - _bmad-output/initiative-agentic-manager/initiative-agentic-manager.md
@@ -503,7 +503,7 @@ stateDiagram-v2
 | rust-embed | 8.14.0 |
 | pulldown-cmark | 0.13.6 |
 | ammonia | 4.2.5 |
-| calamine (xlsx read for table imports and Local Repository table loads, R40; not a reader for models, 2026-11-19) | 0.38.0 |
+| calamine (xlsx read for table imports and Local Repository table loads, R40; not a reader for models, 2026-11-19; MIT; 0.40.0 for RUSTSEC-2026-0628, with its MIT dependency cfb; only the xlsx reader is used, and the xls, xlsb and ods readers are switched off if the crate allows it; amended 2026-12-13, owner) | 0.40.0 |
 | rust_xlsxwriter (xlsx write) | 0.102.0 |
 | pdf_oxide (PDF text layer for the text fallback, AD-30; pdfium-render dropped 2026-11-19 with OCR) | 0.3.78 |
 | zip | 9.6.1 |
@@ -571,6 +571,7 @@ agentic-manager/
     am-desktop/           # Tauri 2 shell, macOS target only in v1 (built in E11 and CI only; AD-47)
     am-testkit/           # FakeLlm, FakeClock, FakeSecretStore, fixtures
     am-e2e/               # tests/golden, tests/trust/rule_NN_*.rs
+  fuzz/                   # fuzz targets, one per parser: its own crate outside the workspace, dev-only, never shipped; cargo audit and cargo deny apply to it (added 2026-12-13, owner)
   xtask/                  # check-deps, gen-types, release helpers, bundle-services (builds services/searxng for macOS arm64 in v1, AD-45, AD-47)
   services/               # (release artefact, not in git) searxng/ pinned Python + SearXNG + Granian tree; manifest with sha256 compiled into the binary
   web/                    # React + TS UI; src/api/generated from am-api
