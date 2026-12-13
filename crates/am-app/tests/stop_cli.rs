@@ -70,8 +70,9 @@ use am_app::cli::{GateContext, RunContext, StopContext, gate, run, stop};
 use am_app::runtime::{OpenRequest, Places, Prompt, open_project};
 use am_config::ModelRef;
 use am_domain::{
-    Decision, EgressClient, HumanActor, InboxKind, LlmProvider, QuestionChoice, REVIEWER_HAT,
-    RuntimeLayout, SecretString, Terminal, TerminalError,
+    BoxFuture, CancelSignal, ChatOutcome, ChatRequest, Decision, EgressClient, EventSink,
+    HumanActor, InboxKind, LlmProvider, ModelCapabilities, ProviderError, QuestionChoice,
+    REVIEWER_HAT, RuntimeLayout, SecretString, StopReason, Terminal, TerminalError,
 };
 use am_engine::limits::ExecLimits;
 use am_store::{InboxItemRow, Reader, RunRow};
@@ -96,6 +97,8 @@ const CLOSED_WORDS: &str =
     "was closed: its run was cancelled by `agentic stop`; it cannot be decided";
 /// D14's words for a stopped `agentic run` or `resume`.
 const STOPPED_AT: &str = "stopped at a safe point";
+#[cfg(target_os = "macos")]
+const STILL_STOPPING: &str = "agentic: Stopping safely, please wait…\n";
 const KEPT: &str = "its rows, journal and Inbox items are kept; nothing is resumed";
 
 // ------------------------------------------------------------ the rig
@@ -437,12 +440,63 @@ impl Terminal for WaitingTerminal {
     }
 }
 
+/// A provider whose cancelled call does not return until `<marker>.release`
+/// exists, so its run stays stopping (`<marker>.cancelled` says the cancel
+/// reached it). The wait blocks the run's thread, past the engine's grace.
+struct HeldStop {
+    inner: Arc<FakeLlm>,
+    marker: PathBuf,
+}
+
+impl LlmProvider for HeldStop {
+    fn account_id(&self) -> String {
+        self.inner.account_id()
+    }
+    fn capabilities(&self, model: &str) -> ModelCapabilities {
+        self.inner.capabilities(model)
+    }
+    fn check_file_parts(&self, request: &ChatRequest) -> Result<(), ProviderError> {
+        self.inner.check_file_parts(request)
+    }
+    fn stream(
+        &self,
+        request: ChatRequest,
+        cancel: Arc<dyn CancelSignal>,
+        sink: Arc<dyn EventSink>,
+    ) -> BoxFuture<Result<ChatOutcome, ProviderError>> {
+        let call = self.inner.stream(request, cancel.clone(), sink);
+        let marker = self.marker.clone();
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    let _ = std::fs::write(marker.with_extension("cancelled"), b"cancelled");
+                    let started = Instant::now();
+                    while !marker.with_extension("release").exists() && started.elapsed() < WITHIN {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok(ChatOutcome {
+                        text: String::new(),
+                        tool_calls: vec![],
+                        usage: None,
+                        stop: StopReason::Cancelled,
+                        reasoning_chars: 0,
+                    })
+                }
+                outcome = call => outcome,
+            }
+        })
+    }
+}
+
 /// Runs only inside the re-executed child; a no-op in a normal test run.
 ///
 /// - `run:<workflow>:<n>`: `agentic run <workflow>` whose call n hangs after
 ///   one delta (the marker); `draft` asks for `table_write` on call 1 of
 ///   `relay`.
 /// - `resume:<n>`: `agentic resume` whose call n so hangs.
+/// - `run-held-stop`: `agentic run relay` whose first call hangs and, once
+///   cancelled, waits to be released ([`HeldStop`]).
 /// - `gate`: `agentic gate` waiting at its first prompt (the marker) until a
 ///   SIGTERM comes.
 /// - `hold` / `hold-serve`: the project opened and held, every SIGTERM
@@ -508,6 +562,28 @@ fn child_entry() {
                     )
                     .await
                 };
+                (code, out, err)
+            });
+            done(code, out, err);
+        }
+        "run-held-stop" => {
+            let llm = scripted(vec![
+                ScriptedTurn::text("never finished").hang_after(1, &marker),
+            ]);
+            let held: Arc<dyn LlmProvider> = Arc::new(HeldStop {
+                inner: llm.clone(),
+                marker: marker.clone(),
+            });
+            let providers: Providers = Arc::new(move |_: &ModelRef| Ok(held.clone()));
+            let ctx = RunContext {
+                providers: am_app::cli::fixed(providers),
+                ..context(&places, &llm)
+            };
+            let (code, out, err) = rt.block_on(async {
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                let mut argv = vec!["relay".to_string()];
+                argv.extend(project_args(&root));
+                let code = run(&argv, ctx, &mut out, &mut err).await;
                 (code, out, err)
             });
             done(code, out, err);
@@ -1242,6 +1318,50 @@ async fn ctrl_c_in_agentic_run_leaves_the_run_interrupted_and_says_how_to_go_on(
     let run_id = env.unfinished(&root);
 
     send("INT", holder.pid());
+    let ran = holder.done(Duration::from_secs(10));
+
+    assert_interrupted(&env, &root, &run_id, &ran);
+}
+
+/// DR-250 (owner, 2026-12-13): a second Ctrl-C while the run is stopping
+/// prints one line and changes nothing else. The child's call does not
+/// answer its cancel until the test releases it, so the run stays stopping
+/// while the further signals arrive.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_second_ctrl_c_while_agentic_run_is_stopping_says_so_and_changes_nothing() {
+    let env = env();
+    let root = env.copy_of("resume");
+    let mut holder = env.child(&root, "run-held-stop");
+    let run_id = env.unfinished(&root);
+    let release = holder.marker.with_extension("release");
+    let said = |holder: &Holder| holder.child.output().matches(STILL_STOPPING).count();
+    let wait_said = |holder: &Holder, n: usize| {
+        let started = Instant::now();
+        while said(holder) < n {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "line {n} never came: {}",
+                holder.child.output()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    send("INT", holder.pid());
+    let started = Instant::now();
+    while !holder.marker.with_extension("cancelled").exists() {
+        assert!(started.elapsed() < WITHIN, "the call was never cancelled");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(said(&holder), 0, "the first Ctrl-C prints no such line");
+    send("INT", holder.pid());
+    wait_said(&holder, 1);
+    send("INT", holder.pid());
+    wait_said(&holder, 2);
+    assert!(holder.child.is_alive(), "no force-quit");
+
+    std::fs::write(&release, b"go").unwrap();
     let ran = holder.done(Duration::from_secs(10));
 
     assert_interrupted(&env, &root, &run_id, &ran);

@@ -20,9 +20,30 @@
 //! - R5 (AD-47): listening, the start-time check and the signal are macOS
 //!   only; elsewhere nothing is installed (so nothing is marked stoppable)
 //!   and the ask says "not supported on this platform yet".
+//!
+//! DR-250 (owner, 2026-12-13): a further Ctrl-C while stopping only prints
+//! that the stop is under way ([`say_on_repeat`], `agentic serve`'s too).
 
 use am_engine::stop::{StopAsk, StopBy};
 use tokio_util::sync::CancellationToken;
+
+/// DR-250: what a further Ctrl-C prints while stopping (owner's words).
+#[cfg(target_os = "macos")]
+const STILL_STOPPING: &str = "agentic: Stopping safely, please wait…\n";
+
+/// DR-250: after a first stop signal, prints [`STILL_STOPPING`] to stderr for
+/// every Ctrl-C that follows, and does nothing else. It never panics (stderr
+/// may be closed, after SIGHUP) and never waits for a reader: the write is on
+/// a thread of its own, its failure ignored.
+#[cfg(target_os = "macos")]
+pub async fn say_on_repeat(mut int: tokio::signal::unix::Signal) {
+    while int.recv().await.is_some() {
+        let _ = std::thread::Builder::new().spawn(|| {
+            use std::io::Write;
+            let _ = std::io::stderr().write_all(STILL_STOPPING.as_bytes());
+        });
+    }
+}
 
 /// The project this process holds, once marked (the stop request is read
 /// from its runtime folder).
@@ -141,6 +162,7 @@ fn listen(
             None => ask.ask(StopBy::Interrupt),
         }
         token.cancel();
+        say_on_repeat(int).await;
     }))
 }
 
