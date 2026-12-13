@@ -2,11 +2,13 @@
 //! since the owner's 2026-12-13 decision): `agentic __exec-clean
 //! <dir>/agentic-extract __extract`, so the child starts with descriptors
 //! 0, 1 and 2 only. `agentic-extract` is am-app's second binary
-//! (`src/bin/agentic-extract.rs`): it runs only `am_extract::child::main`,
+//! (`src/bin/agentic-extract.rs`): it runs only `am_extract::child::run_binary`,
 //! and `agentic` itself no longer has an `__extract` mode. The `Extractor`
 //! adds the empty environment, the fresh working folder and the caps.
 //! Story 16 signs `agentic-extract` with the App Sandbox entitlement on
-//! macOS.
+//! macOS. The checks below run when the command is built; story 4.7 builds
+//! it for each Extractor (or re-checks before each start), so a child
+//! replaced later is checked again.
 //!
 //! The parent finds the child only beside its own executable, after
 //! resolving symlinks: never through PATH or the working folder. A missing

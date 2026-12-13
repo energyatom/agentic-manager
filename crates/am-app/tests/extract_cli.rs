@@ -126,7 +126,9 @@ fn agentic_has_no_extract_mode() {
         .unwrap();
     let _ = child.stdin.take().unwrap().write_all(b"not a header\n");
     let out = child.wait_with_output().unwrap();
-    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("usage: agentic"), "{stderr}");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         !stdout.contains("\"refused\""),

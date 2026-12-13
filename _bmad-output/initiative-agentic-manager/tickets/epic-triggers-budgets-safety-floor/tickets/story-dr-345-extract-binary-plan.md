@@ -24,9 +24,10 @@ behaviour change in what the child does. The heap-cap PR stacks on it.
   without the owner's execute bit is an error in words ("text extraction
   is off"): fail closed. Nothing in production calls `command()` yet (story
   4.7 wires the Extractor).
-- am-e2e's `extract_child` is built from the same source file
-  (`path = "../am-app/src/bin/agentic-extract.rs"`), so the rule_14 tests
-  run exactly the real child's code; its rig passes `__extract`.
+- am-e2e's `extract_child` has the same one-line body as
+  `agentic-extract` (`am_extract::child::run_binary`; first built from the
+  same file by path, changed in review round 1), so the rule_14 tests run
+  the real child's code; its rig passes `__extract`.
 - CI builds and uploads both binaries.
 - Architecture (owner's requested change, in this PR): Design Paradigm,
   AD-13 (the helper is no longer a copy of `agentic`), AD-30, AD-39
@@ -93,3 +94,13 @@ behaviour change in what the child does. The heap-cap PR stacks on it.
   absolute path, so PATH is never consulted).
 - Green after fixes: `extract_cli` 6 passed, rule_14 44 passed (3
   skipped), `xtask seam-guard` clean.
+
+## Review round 2 (one Opus reviewer, 2026-12-13; last round)
+
+No critical, high or medium findings; round-1 fixes confirmed. Lows fixed:
+stale doc lines (`run_binary`, "same body", no "copy"), the memlog and
+AD-30 refusal list, and `agentic_has_no_extract_mode` now asserts exit 2
+and the usage text. Kept: refusing a group-writable child (a Linux box
+with umask 002 builds 0775 binaries, so extraction is off there in dev;
+macOS and CI use 022); noted that 4.7 must build the command per
+Extractor or re-check before each start.

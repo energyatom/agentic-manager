@@ -15,9 +15,9 @@ name = "agentic"
 path = "src/main.rs"
 
 # The text extractor's child (AD-30, AD-13; its own binary, owner
-# 2026-12-13): only `am_extract::child::main`, started by `agentic` from
-# beside itself (`am_app::extract::command`). am-e2e builds the same file as
-# its `extract_child`.
+# 2026-12-13): only `am_extract::child::run_binary`, started by `agentic`
+# from beside itself (`am_app::extract::command`). am-e2e's `extract_child`
+# has the same one-line body.
 [[bin]]
 name = "agentic-extract"
 path = "src/bin/agentic-extract.rs"
