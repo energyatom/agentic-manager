@@ -17,13 +17,20 @@ am-extract's `pdf_log` module, in the extract child.
   `log::STATIC_MAX_LEVEL`) would drop warn records. Nothing else in the
   child installs a logger: `agentic-extract` runs only `child::main`.
   `agentic`'s own logger lives in the other binary.
+- DR-351 (owner, 2026-12-14): three pdf_oxide 0.3.78 sites mark the
+  extract instead of refusing it (docs/crate-notes/pdf_oxide.md, "Warnings
+  that mark"); they are told apart by `module_path_static()`, `line()`,
+  `target()` and `level()` only, static values the macro sets at compile
+  time, never by the message. Everything below still holds for every
+  other record.
 - The logger counts every record at warn or error, whatever its target
   (pdf_oxide's targets are its module paths, `pdf_oxide::...`; one site
   sets `target: "pdf_oxide::fonts"`). In the child only the parsers run,
   so counting every target is the conservative reading of "pdf_oxide
   logs". It never calls `record.args()`: a message can quote the file, and
   none is formatted, stored, written to stderr or passed to the parent.
-  Only the count moves (`pdf_log::count()`).
+  Only the counts move (`pdf_log::refusing()`, `chars_missing()`,
+  `no_char_map()`).
 - `pdf.rs` compares the count around the document's opening, around each
   page's content decode (names the page) and around each page's text
   extraction (does not, see docs/crate-notes/pdf_oxide.md).
@@ -49,8 +56,16 @@ guide, Automator's sample PDF and one PDF printed from plain text with
   as empty stream" (an object holding no content where a stream was
   expected). Probably no text lost; refused all the same.
 
-So ordinary CJK and some Indic PDFs from a mainstream producer are
-refused today. Owner question in the heap-cap PR.
+So ordinary CJK and some Indic PDFs from a mainstream producer were
+refused. Owner question in the heap-cap PR, answered 2026-12-14 (DR-351).
+
+Remeasured 2026-12-14 after DR-351, with each refusal's sites read: the
+Chinese licences (3) are kept and marked "some characters couldn't be
+decoded", the Japanese and Korean ones "text may be inaccurate (font has
+no character map)". The Hindi licence was in fact refused for "Dictionary
+used where Stream expected" (`pdf_oxide::object` 291), not a missing
+character, and stays refused with the ENERGY STAR guide: 49 read, 2
+refused.
 
 ## Do not
 

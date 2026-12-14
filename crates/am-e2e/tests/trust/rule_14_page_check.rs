@@ -15,7 +15,7 @@
 mod extract;
 
 use am_domain::UntrustedContent;
-use am_extract::{ExtractCaps, ExtractKind, Extraction, Extractor, Refusal};
+use am_extract::{ExtractCaps, ExtractKind, Extraction, Extractor, Refusal, TextMarks};
 use extract::{Linked, caps, extractor, pdf_pages, shell};
 
 /// A PDF of text pages with `middle` as the second page's content stream
@@ -72,8 +72,10 @@ fn assert_page_two_named(case: &str, got: Result<Extraction, Refusal>) {
                 ref text,
                 pages,
                 ref without_text,
+                marks,
             },
         ) => {
+            assert_eq!(marks, TextMarks::default(), "{case}: no character marks");
             assert_eq!(pages, 3, "{case}");
             assert_eq!(without_text, &vec![2], "{case}");
             match text.content() {
@@ -135,7 +137,7 @@ async fn a_whole_document_is_whole_text_with_no_notice() {
 async fn a_document_with_no_text_on_any_page_is_no_text_layer() {
     let got = extract_pdf(pdf_pages(&["", ""])).await.unwrap();
     assert!(
-        matches!(got, Extraction::NoTextLayer { pages: 2 }),
+        matches!(got, Extraction::NoTextLayer { pages: 2, marks } if marks == TextMarks::default()),
         "{got:?}"
     );
     let notice = got.notice().expect("no text at all is said too");
@@ -431,4 +433,208 @@ fn collect_pdfs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             out.push(p);
         }
     }
+}
+
+// DR-351 (owner, 2026-12-14): "split warnings into truncation/resource
+// (refuse, as built) and missing-character (keep the text, mark the
+// extract "incomplete: some characters couldn't be decoded")", and, for a
+// Type0 font with no character map: keep the text, mark it "incomplete:
+// text may be inaccurate (font has no character map)"; both marks can
+// apply. The truncation and resource refusals above stay as they are.
+
+const CHARS_MISSING: &str = "incomplete: some characters couldn't be decoded";
+const NO_CHAR_MAP: &str = "incomplete: text may be inaccurate (font has no character map)";
+
+/// A one-page PDF drawing `shown` (hex CIDs) in a Type0 font with Identity-H
+/// encoding and no embedded font program, with `to_unicode` as its ToUnicode
+/// CMap's `bfchar` lines, or no ToUnicode entry at all.
+fn type0_pdf(to_unicode: Option<&[(&str, &str)]>, shown: &str) -> Vec<u8> {
+    let content = format!("BT /Ft 12 Tf 72 720 Td <{shown}> Tj ET");
+    let font = if to_unicode.is_some() {
+        "<< /Type /Font /Subtype /Type0 /BaseFont /Plain /Encoding /Identity-H /DescendantFonts [5 0 R] /ToUnicode 7 0 R >>"
+    } else {
+        "<< /Type /Font /Subtype /Type0 /BaseFont /Plain /Encoding /Identity-H /DescendantFonts [5 0 R] >>"
+    };
+    let mut objs = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Ft 4 0 R >> >> /Contents 6 0 R >>".to_vec(),
+        font.as_bytes().to_vec(),
+        b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Plain /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /CIDToGIDMap /Identity /DW 500 >>".to_vec(),
+        extract::stream_obj("", content.as_bytes()),
+    ];
+    if let Some(map) = to_unicode {
+        let lines: Vec<String> = map.iter().map(|(c, u)| format!("<{c}> <{u}>")).collect();
+        let cmap = format!(
+            "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n{} beginbfchar\n{}\nendbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend",
+            lines.len(),
+            lines.join("\n")
+        );
+        objs.push(extract::stream_obj("", cmap.as_bytes()));
+    }
+    extract::pdf_of(&objs)
+}
+
+/// The text of a `PartialText` with no missing pages, its marks and notice.
+fn kept_and_marked(case: &str, got: Result<Extraction, Refusal>) -> (String, TextMarks, String) {
+    match got {
+        Ok(
+            ref e @ Extraction::PartialText {
+                ref text,
+                pages,
+                ref without_text,
+                marks,
+            },
+        ) => {
+            assert_eq!(pages, 1, "{case}");
+            assert!(without_text.is_empty(), "{case}: {without_text:?}");
+            let UntrustedContent::Text(t) = text.content() else {
+                panic!("{case}: {text:?}");
+            };
+            let notice = e.notice().expect("a marked extract has a notice");
+            (t.clone(), marks, notice)
+        }
+        other => panic!("{case}: not kept and marked: {other:?}"),
+    }
+}
+
+/// pdf_oxide 0.3.78 `fonts::font_dict` line 4882: a CID the font's
+/// ToUnicode map does not cover "could not be mapped to Unicode"; the
+/// character is dropped and the rest of the text is kept, marked.
+#[tokio::test]
+async fn a_missing_character_warning_keeps_the_text_and_marks_it() {
+    let map = [("0001", "0041"), ("0002", "0042"), ("0003", "0043")];
+    let got = extract_pdf(type0_pdf(Some(&map), "0001000200030005")).await;
+    let (text, marks, notice) = kept_and_marked("unmapped CID", got);
+    assert!(text.contains("ABC"), "{text}");
+    assert_eq!(
+        marks,
+        TextMarks {
+            chars_missing: true,
+            no_char_map: false
+        }
+    );
+    assert_eq!(notice, CHARS_MISSING);
+}
+
+/// pdf_oxide 0.3.78 `fonts::font_dict` line 1091: a Type0 font "has no
+/// ToUnicode entry"; pdf_oxide then reads each CID as a code point, so the
+/// text is kept and marked as possibly inaccurate.
+#[tokio::test]
+async fn a_font_without_a_character_map_keeps_the_text_and_marks_it() {
+    let got = extract_pdf(type0_pdf(None, "004100420043")).await;
+    let (text, marks, notice) = kept_and_marked("no ToUnicode", got);
+    assert!(text.contains("ABC"), "{text}");
+    assert_eq!(
+        marks,
+        TextMarks {
+            chars_missing: false,
+            no_char_map: true
+        }
+    );
+    assert_eq!(notice, NO_CHAR_MAP);
+}
+
+/// Both marks apply to one extract: a font with no character map that also
+/// shows a CID that is no character (a control code).
+#[tokio::test]
+async fn both_character_marks_can_apply_at_once() {
+    let got = extract_pdf(type0_pdf(None, "0041004200430001")).await;
+    let (text, marks, notice) = kept_and_marked("no ToUnicode and a control CID", got);
+    assert!(text.contains("ABC"), "{text}");
+    assert_eq!(
+        marks,
+        TextMarks {
+            chars_missing: true,
+            no_char_map: true
+        }
+    );
+    assert!(notice.contains(CHARS_MISSING), "{notice}");
+    assert!(notice.contains(NO_CHAR_MAP), "{notice}");
+}
+
+/// A mark and a page with no text: one notice says both.
+#[tokio::test]
+async fn a_mark_and_missing_pages_are_said_together() {
+    let map = [("0001", "0041")];
+    let content = "BT /Ft 12 Tf 72 720 Td <00010005> Tj ET";
+    let pdf = extract::pdf_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 8 0 R] /Count 2 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Ft 4 0 R >> >> /Contents 6 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type0 /BaseFont /Plain /Encoding /Identity-H /DescendantFonts [5 0 R] /ToUnicode 7 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Plain /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /CIDToGIDMap /Identity /DW 500 >>".to_vec(),
+        extract::stream_obj("", content.as_bytes()),
+        extract::stream_obj("", format!(
+            "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n1 beginbfchar\n<{}> <{}>\nendbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend",
+            map[0].0, map[0].1
+        ).as_bytes()),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 9 0 R >>".to_vec(),
+        extract::stream_obj("", b""),
+    ]);
+    match extract_pdf(pdf).await {
+        Ok(
+            ref e @ Extraction::PartialText {
+                ref without_text,
+                marks,
+                ..
+            },
+        ) => {
+            assert_eq!(without_text, &vec![2]);
+            assert!(marks.chars_missing && !marks.no_char_map, "{marks:?}");
+            let notice = e.notice().unwrap();
+            assert!(notice.starts_with(CHARS_MISSING), "{notice}");
+            assert!(notice.contains("no text read from page 2 of 2"), "{notice}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The marks cross the wire checked: a child's partial answer with a mark
+/// and no missing page is accepted; one with neither a mark nor a missing
+/// page is refused (it would be whole text claiming to be partial).
+#[tokio::test]
+async fn a_child_answer_with_a_mark_and_no_missing_page_is_accepted() {
+    let linked = Linked::new();
+    linked.write("a.pdf", b"%PDF");
+    let answer = |chars: bool, map: bool| {
+        format!(
+            r#"{{"ok":{{"PartialText":{{"text":"x","pages":2,"without_text":[],"marks":{{"chars_missing":{chars},"no_char_map":{map}}}}}}}}}"#
+        )
+    };
+    for (chars, map) in [(true, false), (false, true), (true, true)] {
+        let ex = Extractor::new(
+            shell(&format!(
+                "cat >/dev/null; printf '%s\\n' '{}'",
+                answer(chars, map)
+            )),
+            ExtractCaps::default(),
+        );
+        let got = ex
+            .extract_file(&linked.root, "a.pdf", ExtractKind::PdfText)
+            .await
+            .unwrap_or_else(|e| panic!("{chars} {map}: {e:?}"));
+        let Extraction::PartialText { marks, .. } = got else {
+            panic!("{got:?}");
+        };
+        assert_eq!(
+            marks,
+            TextMarks {
+                chars_missing: chars,
+                no_char_map: map
+            }
+        );
+    }
+    let ex = Extractor::new(
+        shell(&format!(
+            "cat >/dev/null; printf '%s\\n' '{}'",
+            answer(false, false)
+        )),
+        ExtractCaps::default(),
+    );
+    let err = ex
+        .extract_file(&linked.root, "a.pdf", ExtractKind::PdfText)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Refusal::ChildFailed { .. }), "{err:?}");
 }
