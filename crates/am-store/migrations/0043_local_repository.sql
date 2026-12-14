@@ -1,0 +1,124 @@
+-- 0043: the Local Repository core (epic 4 story 7, AD-39, AD-30, AD-10).
+--
+-- A load run is a run of kind `load` (one deterministic step, no model),
+-- naming its Source; every run made before stays `workflow`. A run's kind
+-- and Source never change.
+ALTER TABLE runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'workflow'
+    CHECK (kind IN ('workflow', 'load'));
+ALTER TABLE runs ADD COLUMN source_id TEXT;
+
+CREATE TRIGGER runs_kind_names_its_source BEFORE INSERT ON runs
+WHEN (NEW.kind = 'load') <> (NEW.source_id IS NOT NULL)
+BEGIN SELECT RAISE(ABORT, 'a load run names its Source, and no other run does'); END;
+
+CREATE TRIGGER runs_kind_fixed BEFORE UPDATE OF kind, source_id ON runs
+WHEN NEW.kind IS NOT OLD.kind OR NEW.source_id IS NOT OLD.source_id
+BEGIN SELECT RAISE(ABORT, 'a run''s kind and Source never change'); END;
+
+CREATE INDEX runs_by_source ON runs (source_id, created_at) WHERE source_id IS NOT NULL;
+
+-- The claim (AD-30): a load inserts a file's sha256 before it reads it. A
+-- claim whose load did not commit is retried once (`claims` 2), then
+-- failed. A loaded claim never changes; no claim is deleted.
+CREATE TABLE processed_files (
+    source_id TEXT NOT NULL,
+    sha256 TEXT NOT NULL CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+    file_name TEXT NOT NULL,
+    size INTEGER NOT NULL CHECK (size >= 0),
+    state TEXT NOT NULL CHECK (state IN ('claimed', 'loaded', 'failed')),
+    claims INTEGER NOT NULL DEFAULT 1 CHECK (claims IN (1, 2)),
+    load_run_id TEXT NOT NULL REFERENCES runs(id),
+    reason TEXT CHECK ((state = 'failed') = (reason IS NOT NULL)),
+    claimed_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (source_id, sha256)
+);
+
+CREATE TRIGGER processed_files_loaded_fixed BEFORE UPDATE ON processed_files
+WHEN OLD.state = 'loaded'
+BEGIN SELECT RAISE(ABORT, 'a loaded claim never changes'); END;
+
+CREATE TRIGGER processed_files_kept BEFORE DELETE ON processed_files
+BEGIN SELECT RAISE(ABORT, 'a claim is never deleted'); END;
+
+-- Source records (AD-39, AD-10): untrusted at rest (`taint` is 1 on every
+-- row), with their provenance; a text record holds its text, a file record
+-- names its content-addressed copy (and a PDF's text layer, when read).
+-- Every record is kept (owner, 2026-12-14; DR-352): never updated or
+-- deleted. `seq` orders them for the consuming steps' cursors (4.32).
+CREATE TABLE source_records (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    source_id TEXT NOT NULL,
+    connector TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('text', 'file')),
+    file_name TEXT NOT NULL,
+    sha256 TEXT NOT NULL CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+    size INTEGER NOT NULL CHECK (size >= 0),
+    media_type TEXT NOT NULL,
+    text TEXT,
+    notice TEXT,
+    record_path TEXT,
+    load_run_id TEXT NOT NULL REFERENCES runs(id),
+    fetched_at TEXT NOT NULL,
+    taint INTEGER NOT NULL DEFAULT 1 CHECK (taint = 1),
+    CHECK ((kind = 'file') = (record_path IS NOT NULL)),
+    CHECK (kind = 'file' OR text IS NOT NULL),
+    UNIQUE (source_id, sha256)
+);
+
+CREATE TRIGGER source_records_fixed BEFORE UPDATE ON source_records
+BEGIN SELECT RAISE(ABORT, 'a source record never changes'); END;
+
+CREATE TRIGGER source_records_kept BEFORE DELETE ON source_records
+BEGIN SELECT RAISE(ABORT, 'a source record is never deleted'); END;
+
+-- Each item a Source has seen (AD-39 incremental state): for a Local
+-- Repository, a file name and the content last loaded under it.
+CREATE TABLE source_items (
+    source_id TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    last_load_run TEXT NOT NULL REFERENCES runs(id),
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    PRIMARY KEY (source_id, item_key)
+);
+
+-- A cleanup that failed after its load committed is a notice. `notices` is
+-- rebuilt exactly as 0038 did, only to widen its `kind` CHECK with
+-- `load_cleanup_failed`; the rows are counted before the copy and after
+-- the rename, and a difference fails the step.
+CREATE TEMP TABLE notices_0043_before (n INTEGER NOT NULL);
+INSERT INTO notices_0043_before (n) SELECT COUNT(*) FROM notices;
+
+CREATE TABLE notices_0043 (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('config_invalid', 'schedule_invalid', 'budget_alert', 'fire_skipped', 'load_cleanup_failed')),
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    detail_untrusted INTEGER NOT NULL DEFAULT 1 CHECK (detail_untrusted = 1),
+    created_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'dismissed')),
+    dismissed_by TEXT,
+    dismissed_at TEXT,
+    CHECK ((status = 'open') = (dismissed_at IS NULL)),
+    CHECK ((dismissed_by IS NULL) = (dismissed_at IS NULL))
+);
+
+INSERT INTO notices_0043 (id, kind, title, body, detail, detail_untrusted, created_at, status, dismissed_by, dismissed_at)
+SELECT id, kind, title, body, detail, detail_untrusted, created_at, status, dismissed_by, dismissed_at
+FROM notices ORDER BY rowid;
+
+DROP TABLE notices;
+ALTER TABLE notices_0043 RENAME TO notices;
+
+CREATE INDEX notices_open ON notices (status, created_at);
+
+CREATE TEMP TABLE notices_0043_check (ok INTEGER NOT NULL CHECK (ok = 1));
+INSERT INTO notices_0043_check (ok)
+SELECT (SELECT n FROM notices_0043_before) = (SELECT COUNT(*) FROM notices);
+
+DROP TABLE notices_0043_check;
+DROP TABLE notices_0043_before;

@@ -258,6 +258,7 @@ pub(crate) fn raise(
         NOTICE_SCHEDULE_INVALID,
         NOTICE_BUDGET_ALERT,
         NOTICE_FIRE_SKIPPED,
+        crate::sources::NOTICE_LOAD_CLEANUP_FAILED,
     ]
     .contains(&notice.kind.as_str())
     {

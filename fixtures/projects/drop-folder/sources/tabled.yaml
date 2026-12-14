@@ -1,0 +1,9 @@
+schema_version: 2
+name: Dropped sheets into a table
+type: local-repository
+owner_seat: keeper
+output:
+  table: items
+  key: ref
+  mapping:
+    ref: ref

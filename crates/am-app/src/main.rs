@@ -202,6 +202,12 @@ async fn app_main() {
             let code = schedules(&argv[1..]);
             std::process::exit(code);
         }
+        Some("sources") => {
+            // Story 4.7: the code is returned after the command dropped the
+            // open project: no `process::exit` in between.
+            let code = sources(&argv[1..]).await;
+            std::process::exit(code);
+        }
         Some("doctor") => {
             let code = doctor(&argv[1..]).await;
             std::process::exit(code);
@@ -218,7 +224,7 @@ async fn app_main() {
         Some("--version") => say(&format!("agentic {}", env!("CARGO_PKG_VERSION"))),
         _ => {
             warn(
-                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic resume | agentic status | agentic lineage <id> | agentic gate [<item id>] | agentic smoke-local | agentic golden-local <template> <workflow> | agentic stop [--release] | agentic schedules list|pause <id>|resume <id> | agentic doctor --sandbox | agentic spike c3|c7",
+                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic resume | agentic status | agentic lineage <id> | agentic gate [<item id>] | agentic smoke-local | agentic golden-local <template> <workflow> | agentic stop [--release] | agentic schedules list|pause <id>|resume <id> | agentic sources load <id> | agentic doctor --sandbox | agentic spike c3|c7",
             );
             std::process::exit(2);
         }
@@ -518,6 +524,40 @@ fn schedules(args: &[String]) -> i32 {
         clock: am_app::cli::system_clock(),
     };
     am_app::cli::schedules_with(args, ctx, &mut std::io::stdout(), &mut std::io::stderr())
+}
+
+/// `agentic sources load <id>` (story 4.7): the owner's load. The extract
+/// helper's sandbox self-test runs first (AD-13); when it fails, the load
+/// still runs and refuses each file that needs parsing in the Doctor's
+/// words.
+async fn sources(args: &[String]) -> i32 {
+    let am_app::cli::OwnerSide {
+        places,
+        identity,
+        terminal,
+    } = match owner_side() {
+        Ok(owner) => owner,
+        Err(code) => return code,
+    };
+    // The self-test starts a process: only for a load the terminal allows.
+    let extract = if args.first().map(String::as_str) == Some("load") && terminal.interactive() {
+        match std::env::current_exe() {
+            Ok(exe) => am_app::extract::isolated_command(&exe, &places.app_data).await,
+            Err(e) => Err(format!(
+                "{} (cannot find the running agentic binary: {e})",
+                am_app::extract::PAUSED
+            )),
+        }
+    } else {
+        Err(am_app::extract::PAUSED.to_string())
+    };
+    let ctx = am_app::sources::SourcesContext {
+        places,
+        identity,
+        terminal,
+        extract,
+    };
+    am_app::sources::sources(args, ctx, &mut std::io::stdout(), &mut std::io::stderr()).await
 }
 
 /// `agentic status` (epic 3 story 1): reads the project's runs without its

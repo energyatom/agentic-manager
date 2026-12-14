@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use am_domain::CleanupPolicy;
 use am_domain::capability::{
     self, AccountKind, BUILTIN_PROVIDER, Capability, FOLDER_WRITE_TOOL, LEGACY_FOLDER_ACCESS_KEY,
     SKILL_TOOL, capability_of_tool,
@@ -173,6 +174,7 @@ pub(crate) const SOURCE_KEYS: &[&str] = &[
     "scope",
     "trigger",
     "limits",
+    "cleanup",
     "output",
     "render",
     "terms_checked",
@@ -4244,6 +4246,7 @@ pub(crate) fn source(
         .map(|n| source_limits(rep, n))
         .unwrap_or_default();
     let output = source_output(rep, refs, &f);
+    let cleanup = source_cleanup(rep, &f, &kind);
     let render = f.bool(rep, "render").unwrap_or(false);
     if render && !kind.is_empty() && !RENDER_TYPES.contains(&kind.as_str()) {
         rep.error(
@@ -4296,10 +4299,41 @@ pub(crate) fn source(
         trigger,
         limits,
         output: output?,
+        cleanup,
         render,
         terms_checked,
         text: text.to_string(),
     })
+}
+
+/// Story 4.7 (AD-30, AD-39, AD-15; owner, 2026-12-14): a Local
+/// Repository's `cleanup`, `archive` when absent. `delete` is refused until
+/// story 4.17's classifier gives it the typed confirmation it needs (it
+/// enables permanent deletion), so no file is deleted unconfirmed.
+fn source_cleanup(rep: &mut Report, f: &Fields, kind: &str) -> CleanupPolicy {
+    let Some(t) = f.choice(rep, "cleanup", &["archive", "delete", "keep"]) else {
+        return CleanupPolicy::Archive;
+    };
+    if !kind.is_empty() && kind != "local-repository" {
+        rep.error(
+            t.line,
+            format!("cleanup is only for local-repository Sources, not {kind}"),
+            "remove `cleanup:`",
+        );
+        return CleanupPolicy::Archive;
+    }
+    match CleanupPolicy::parse(&t.value) {
+        Some(CleanupPolicy::Delete) => {
+            rep.error(
+                t.line,
+                "cleanup: delete is not accepted yet: deleting dropped files after each load needs a typed confirmation (the Source id), which arrives with story 4.17",
+                "use `cleanup: archive` (the default: files are moved to the Source's drop-archive folder) or `cleanup: keep`",
+            );
+            CleanupPolicy::Archive
+        }
+        Some(policy) => policy,
+        None => CleanupPolicy::Archive,
+    }
 }
 
 /// `schemas/<id>.json`: valid JSON, a JSON Schema, `schema_version`.

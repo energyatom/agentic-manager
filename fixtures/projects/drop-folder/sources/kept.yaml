@@ -1,0 +1,7 @@
+schema_version: 2
+name: Dropped files, kept in place
+type: local-repository
+owner_seat: keeper
+cleanup: keep
+output:
+  records: true

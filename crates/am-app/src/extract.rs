@@ -306,6 +306,110 @@ pub async fn isolated_command(agentic: &Path, app_data: &Path) -> Result<Isolate
     }
 }
 
+impl IsolatedCommand {
+    /// Tests only: a command tied to the file at `helper` with no sandbox
+    /// self-test (the tests' own extract child). Never in the app.
+    #[cfg(feature = "test-support")]
+    pub fn for_tests(
+        program: std::path::PathBuf,
+        args: Vec<std::ffi::OsString>,
+        helper: std::path::PathBuf,
+    ) -> Result<IsolatedCommand, String> {
+        let file = HelperFile::of(&helper)?;
+        Ok(IsolatedCommand {
+            command: ChildCommand { program, args },
+            helper,
+            file,
+        })
+    }
+}
+
+/// Story 4.7 (AD-30, AD-13): the extractor a load uses for the files of
+/// `root` (its drop folder), built from `isolated` through
+/// [`IsolatedCommand::checked_for`] when the load starts. When that check
+/// refuses (the helper was replaced, or `root` lies under the helper's
+/// folder), every extract of the load is refused in its words (the Doctor
+/// sentence, [`PAUSED`]), so nothing is parsed.
+pub fn file_extract(
+    isolated: &IsolatedCommand,
+    root: &Path,
+) -> std::sync::Arc<dyn am_domain::FileExtract> {
+    match isolated.checked_for(root) {
+        Ok(command) => std::sync::Arc::new(ChildExtract {
+            extractor: std::sync::Arc::new(am_extract::Extractor::new(
+                command,
+                am_extract::ExtractCaps::default(),
+            )),
+        }),
+        Err(words) => refused_extract(words),
+    }
+}
+
+/// An extractor that refuses every file in `words` (no isolated command
+/// could be made: the self-test failed).
+pub fn refused_extract(words: String) -> std::sync::Arc<dyn am_domain::FileExtract> {
+    std::sync::Arc::new(RefusedExtract(words))
+}
+
+struct ChildExtract {
+    extractor: std::sync::Arc<am_extract::Extractor>,
+}
+
+impl am_domain::FileExtract for ChildExtract {
+    fn extract(
+        &self,
+        kind: am_domain::ExtractAs,
+        label: String,
+        bytes: Vec<u8>,
+    ) -> am_domain::BoxFuture<Result<am_domain::Extracted, String>> {
+        let extractor = self.extractor.clone();
+        Box::pin(async move {
+            let as_kind = match kind {
+                am_domain::ExtractAs::Text => am_extract::ExtractKind::Text,
+                am_domain::ExtractAs::PdfText => am_extract::ExtractKind::PdfText,
+            };
+            let input = am_domain::UntrustedData::file(
+                label,
+                am_domain::FilePart {
+                    name: String::new(),
+                    media_type: "application/octet-stream".into(),
+                    bytes,
+                },
+            );
+            let got = extractor
+                .extract_untrusted(&input, as_kind)
+                .await
+                .map_err(|refusal| refusal.to_string())?;
+            let notice = got.notice();
+            let text = match got {
+                am_extract::Extraction::Text(t)
+                | am_extract::Extraction::PartialText { text: t, .. } => Some(t),
+                am_extract::Extraction::NoTextLayer { .. } => None,
+                other => {
+                    return Err(format!(
+                        "the parser gave {other} where text was asked for; nothing was kept"
+                    ));
+                }
+            };
+            Ok(am_domain::Extracted { text, notice })
+        })
+    }
+}
+
+struct RefusedExtract(String);
+
+impl am_domain::FileExtract for RefusedExtract {
+    fn extract(
+        &self,
+        _kind: am_domain::ExtractAs,
+        _label: String,
+        _bytes: Vec<u8>,
+    ) -> am_domain::BoxFuture<Result<am_domain::Extracted, String>> {
+        let words = self.0.clone();
+        Box::pin(async move { Err(words) })
+    }
+}
+
 /// The command with the identity of its helper (the second argument).
 fn tie(command: ChildCommand) -> Result<IsolatedCommand, String> {
     let helper = command

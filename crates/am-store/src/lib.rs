@@ -126,6 +126,7 @@ mod resume;
 mod review;
 mod rows;
 mod schedule;
+mod sources;
 mod stop;
 mod stop_flag;
 mod stop_request;
@@ -170,6 +171,10 @@ pub use rows::{
 pub use schedule::{
     ACTIVE, CatchUpRun, DroppedFires, DueBranch, DueJoin, ORIGIN_CATCH_UP, ORIGIN_SCHEDULED,
     PAUSED_INVALID, PAUSED_OWNER, ScheduleRow, is_scheduler_origin, valid_start_key,
+};
+pub use sources::{
+    LOAD_STEP, LoadCommand, LoadFailure, NOTICE_LOAD_CLEANUP_FAILED, NewSourceRecord,
+    ProcessedFileRow, SourceRecordRow, StoreSourceState,
 };
 pub use stop::{StopBy, StopCall};
 pub use stop_flag::{GlobalStop, HeldFire, PAUSED_STOP};
@@ -371,6 +376,9 @@ pub struct GateStart {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum WriteCommand {
+    /// Story 4.7 (AD-39, AD-30): a Local Repository load's writes; see
+    /// [`LoadCommand`]. Each is audited with its own entries.
+    Load(LoadCommand),
     /// A run (`running`) with its steps queued. `config_hash` is the hash
     /// of the `ConfigSnapshot` the run was built from (AD-16: sha256 hex),
     /// pinned here and audited as an argument; `None` only for a run with
@@ -1439,7 +1447,8 @@ impl WriteCommand {
             | WriteCommand::ClaimRunStartKey { .. }
             | WriteCommand::RaiseNotice { .. }
             | WriteCommand::PauseWithNotice { .. }
-            | WriteCommand::DismissNotice { .. } => return None,
+            | WriteCommand::DismissNotice { .. }
+            | WriteCommand::Load(_) => return None,
             WriteCommand::RecordOfferedTools { step_run_id, tools } => {
                 let mut names = tools.clone();
                 names.sort();
@@ -3511,6 +3520,9 @@ pub(crate) fn execute(
         WriteCommand::RaiseNotice { notice } => {
             built = Some(vec![notice::raise(tx, actor, notice, &now)?]);
         }
+        WriteCommand::Load(load) => {
+            built = Some(sources::apply(tx, actor, load, &now)?);
+        }
         WriteCommand::PauseWithNotice {
             trigger_ids,
             notice,
@@ -5493,6 +5505,24 @@ pub mod testing {
     type Clock = Box<dyn Fn() -> jiff::Timestamp + Send>;
     static CLOCK: std::sync::Mutex<Option<Clock>> = std::sync::Mutex::new(None);
 
+    /// Story 4.7: content hashes whose load commit fails before it writes.
+    static FAILED_COMMITS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    /// Story 4.7: every later load commit of this content (sha256 hex)
+    /// fails before it writes, as a writer failure would.
+    pub fn fail_load_commit_of(sha256: &str) {
+        if let Ok(mut f) = FAILED_COMMITS.lock() {
+            f.push(sha256.to_string());
+        }
+    }
+
+    pub(crate) fn fails_load_commit(sha256: &str) -> bool {
+        FAILED_COMMITS
+            .lock()
+            .map(|f| f.iter().any(|h| h == sha256))
+            .unwrap_or(false)
+    }
+
     /// [`crate::check_database`] with a call between its `application_id`
     /// and `user_version` reads (story 3.12, the interleaving test).
     pub fn check_database_with(path: &Path, after_first_read: &dyn Fn()) -> Result<(), StoreError> {
@@ -6058,7 +6088,7 @@ impl Reader {
 
     pub fn unfinished_runs(&self) -> Result<Vec<RunRow>, StoreError> {
         let mut st = self.conn.prepare(&format!(
-            "SELECT {RUN_COLUMNS} FROM runs WHERE status NOT IN ('succeeded', 'failed', 'cancelled') ORDER BY created_at"
+            "SELECT {RUN_COLUMNS} FROM runs WHERE status NOT IN ('succeeded', 'failed', 'cancelled') AND kind = 'workflow' ORDER BY created_at"
         ))?;
         let rows = st.query_map([], run_row)?;
         Ok(rows.collect::<Result<_, _>>()?)

@@ -1,0 +1,227 @@
+//! The connector model's core (story 4.7, AD-39, AD-30): a Source as the
+//! engine reads it, the `Connector`, `SourceState` and `FileExtract` ports,
+//! and the cleanup policy of a Local Repository. Value types and traits
+//! only; the adapters live in am-connectors (the connector), am-store (the
+//! state) and am-app (the extractor), so am-engine names none of them.
+
+use crate::{BoxFuture, UntrustedData};
+
+/// What a Local Repository load does with a dropped file once the
+/// transaction that stored its record committed (AD-30, AD-39; owner,
+/// 2026-12-14: "Default after loading is move to drop-archive/, not delete;
+/// delete is an option the owner chooses").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CleanupPolicy {
+    /// Move the file to `drop-archive/<source-id>/` (the default).
+    #[default]
+    Archive,
+    /// Remove the file: the owner's choice, confirmed by typing the
+    /// Source id (AD-15, story 4.17).
+    Delete,
+    /// Leave the file where it is.
+    Keep,
+}
+
+impl CleanupPolicy {
+    /// The config word: `archive`, `delete` or `keep`.
+    pub fn parse(word: &str) -> Option<CleanupPolicy> {
+        match word {
+            "archive" => Some(CleanupPolicy::Archive),
+            "delete" => Some(CleanupPolicy::Delete),
+            "keep" => Some(CleanupPolicy::Keep),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CleanupPolicy::Archive => "archive",
+            CleanupPolicy::Delete => "delete",
+            CleanupPolicy::Keep => "keep",
+        }
+    }
+}
+
+/// A Source's limits as a load applies them, each checked before the item
+/// it would pass (AD-39).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadLimits {
+    /// Files claimed in one load.
+    pub max_items: u32,
+    /// Bytes of the files claimed in one load, together.
+    pub max_bytes: u64,
+    /// Loads of the Source started in the last 24 hours; `None`: no limit.
+    pub max_loads_per_day: Option<u32>,
+}
+
+impl Default for LoadLimits {
+    /// The config's caps (AD-39): 10,000 items and 1 GB a load.
+    fn default() -> Self {
+        LoadLimits {
+            max_items: 10_000,
+            max_bytes: 1_000_000_000,
+            max_loads_per_day: None,
+        }
+    }
+}
+
+/// A Source as the load runner reads it (from `sources/<id>.yaml`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceSpec {
+    pub id: String,
+    /// The connector type (`local-repository`).
+    pub connector: String,
+    pub owner_seat: String,
+    pub cleanup: CleanupPolicy,
+    /// The Source writes table rows (epic 12): refused by this runner.
+    pub table_output: bool,
+    pub limits: LoadLimits,
+}
+
+/// What identifies the very file a load hashed: a cleanup acts only on a
+/// file that still has it, so a file replaced meanwhile is left alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    pub dev: u64,
+    pub ino: u64,
+    pub len: u64,
+    /// Modified time, nanoseconds since the Unix epoch.
+    pub modified_ns: i128,
+}
+
+/// One item a connector acquired: for a Local Repository, a dropped file,
+/// hashed. Its name is the file's own (untrusted words: shown, never
+/// followed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Acquired {
+    pub name: String,
+    pub size: u64,
+    /// sha256 of the content, lowercase hex.
+    pub sha256: String,
+    pub stamp: FileStamp,
+}
+
+/// An entry an acquire passed over, and why in fixed words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Passed {
+    pub name: String,
+    pub why: String,
+}
+
+/// What an acquire found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Acquisition {
+    /// Items ready to load, in name order.
+    pub items: Vec<Acquired>,
+    /// Entries not claimed (a link, a folder, a file still being written).
+    pub passed: Vec<Passed>,
+}
+
+/// The owner-only, content-addressed copy of a file record
+/// (`records/<source-id>/<sha256>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptCopy {
+    /// The copy's path relative to the runtime folder.
+    pub path: String,
+    /// This call made it (it did not exist before).
+    pub created: bool,
+}
+
+/// What a cleanup did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CleanupDone {
+    /// Moved to the archive folder, under this name.
+    Archived(String),
+    Deleted,
+    Kept,
+}
+
+/// A connector type's adapter (AD-39). v0.1 has one, `local-repository`:
+/// acquire scans the Source's drop folder; the engine claims each item
+/// before it reads it, and calls `cleanup` only after the item's record
+/// committed.
+pub trait Connector: Send + Sync {
+    /// The connector type.
+    fn kind(&self) -> &'static str;
+    /// The items ready to load now.
+    fn acquire(&self) -> Result<Acquisition, String>;
+    /// The item's bytes, at most `max`, refused unless they still hash to
+    /// the item's sha256.
+    fn read(&self, item: &Acquired, max: u64) -> Result<Vec<u8>, String>;
+    /// The owner-only, content-addressed copy of the item, made from its
+    /// file and checked against its sha256.
+    fn keep_copy(&self, item: &Acquired) -> Result<KeptCopy, String>;
+    /// Removes a copy this load made, after its record did not commit.
+    fn forget_copy(&self, copy: &KeptCopy) -> Result<(), String>;
+    /// Applies `policy` to the item's file; refused for a file that is no
+    /// longer the one acquired.
+    fn cleanup(&self, item: &Acquired, policy: CleanupPolicy) -> Result<CleanupDone, String>;
+}
+
+/// Where a Source's claim of a content hash stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimState {
+    /// Claimed by a load that has not committed it; `claims` is 1 or 2,
+    /// `running` whether that load is still running.
+    Claimed {
+        claims: u32,
+        running: bool,
+    },
+    Loaded,
+    Failed {
+        reason: String,
+    },
+}
+
+/// The incremental state of Sources (AD-39): what a load reads before it
+/// claims an item.
+pub trait SourceState: Send + Sync {
+    fn claim_of(&self, source: &str, sha256: &str) -> Result<Option<ClaimState>, String>;
+}
+
+/// What to extract a file as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtractAs {
+    /// txt, md, csv, tsv, json: decoded to UTF-8.
+    Text,
+    /// A PDF's text layer.
+    PdfText,
+}
+
+/// What an extract gave: the text (untrusted), and what is missing from
+/// it in words.
+#[derive(Debug, Clone)]
+pub struct Extracted {
+    pub text: Option<UntrustedData>,
+    pub notice: Option<String>,
+}
+
+/// The text extractor as a port (AD-30, AD-13): am-app builds it from the
+/// isolated extract child; a refusal is in words that carry nothing of the
+/// file.
+pub trait FileExtract: Send + Sync {
+    fn extract(
+        &self,
+        kind: ExtractAs,
+        label: String,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<Result<Extracted, String>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_words_round_trip_and_archive_is_the_default() {
+        for p in [
+            CleanupPolicy::Archive,
+            CleanupPolicy::Delete,
+            CleanupPolicy::Keep,
+        ] {
+            assert_eq!(CleanupPolicy::parse(p.as_str()), Some(p));
+        }
+        assert_eq!(CleanupPolicy::parse("Delete"), None);
+        assert_eq!(CleanupPolicy::default(), CleanupPolicy::Archive);
+    }
+}

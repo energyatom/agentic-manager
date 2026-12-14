@@ -1,0 +1,609 @@
+//! Load runs and their records (story 4.7, AD-39, AD-30, AD-10): the
+//! writer side of a Local Repository load, as [`LoadCommand`]s sent through
+//! [`crate::WriteCommand::Load`], and the reads of what loads stored.
+//!
+//! A load run is a run of kind `load` with one step, `load`, and no model
+//! call. A load claims a file's sha256 (`processed_files`) before it reads
+//! the file; commits each file's record, its `source_items` row and the
+//! claim's `loaded` state in one transaction; fails a claim with its reason
+//! (the file stays); and finishes with one Failure item listing every file
+//! it left. A claim whose load never committed (the process died) is
+//! claimed once more by the next load, then failed. Records are untrusted
+//! at rest (`taint` 1 on every row) and are never changed or deleted.
+
+use am_domain::{
+    Actor, ClaimState, InboxKind, SourceState, Taint, UntrustedContent, UntrustedData,
+};
+use rusqlite::{OptionalExtension, Row, Transaction, params};
+use serde_json::json;
+
+use crate::{Entry, NewInboxItem, Reader, Store, StoreError};
+
+/// The one step of a load run.
+pub const LOAD_STEP: &str = "load";
+
+/// A Local Repository load's writes (System only, but `Begin`: the actor
+/// who starts the load).
+#[derive(Debug, Clone, PartialEq)]
+pub enum LoadCommand {
+    /// Ends every load run left `running` by a process that is gone (the
+    /// project lock guarantees none other runs): its step and the run
+    /// `failed`, its claims left `claimed` for the next load to retry.
+    EndInterrupted,
+    /// A load run of `source_id` (`running`, its step `running`); refused
+    /// while another load of the Source runs, and while Stop everything
+    /// holds for anyone but a person.
+    Begin {
+        run_id: String,
+        step_run_id: String,
+        source_id: String,
+        origin: String,
+    },
+    /// Claims a file's content before it is read: a new claim, or the one
+    /// retry of a claim whose load ended without committing it.
+    Claim {
+        run_id: String,
+        source_id: String,
+        sha256: String,
+        file_name: String,
+        size: u64,
+    },
+    /// The file's record, its item and its claim `loaded`, in one
+    /// transaction.
+    Commit {
+        run_id: String,
+        record: Box<NewSourceRecord>,
+    },
+    /// The claim `failed` with `reason` (fixed words; the file stays).
+    Fail {
+        run_id: String,
+        source_id: String,
+        sha256: String,
+        reason: String,
+    },
+    /// The load's step and run finish: `failed` with one Failure item when
+    /// `failure` is given, otherwise `succeeded`. `output` is the step's
+    /// summary (counts).
+    Finish {
+        run_id: String,
+        step_run_id: String,
+        output: String,
+        failure: Option<LoadFailure>,
+    },
+    /// A cleanup failed after its load committed: one notice (its detail,
+    /// naming the file, untrusted).
+    CleanupFailed {
+        source_id: String,
+        file_name: String,
+        why: String,
+    },
+}
+
+/// The Failure item of a load that left files in the drop folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadFailure {
+    pub item_id: String,
+    pub title: String,
+    pub body: String,
+}
+
+/// A record to store.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewSourceRecord {
+    pub id: String,
+    pub source_id: String,
+    pub connector: String,
+    /// `text` or `file`.
+    pub kind: String,
+    pub file_name: String,
+    pub sha256: String,
+    pub size: u64,
+    pub media_type: String,
+    pub text: Option<UntrustedData>,
+    pub notice: Option<String>,
+    /// A file record's copy, relative to the runtime folder.
+    pub record_path: Option<String>,
+}
+
+/// A stored record.
+#[derive(Debug, Clone)]
+pub struct SourceRecordRow {
+    pub seq: i64,
+    pub id: String,
+    pub source_id: String,
+    pub connector: String,
+    pub kind: String,
+    pub file_name: String,
+    pub sha256: String,
+    pub size: u64,
+    pub media_type: String,
+    /// Labelled `record:<id>`.
+    pub text: Option<UntrustedData>,
+    pub notice: Option<String>,
+    pub record_path: Option<String>,
+    pub load_run_id: String,
+    pub fetched_at: String,
+    /// Always true: a record is untrusted at rest.
+    pub tainted: bool,
+}
+
+/// A claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessedFileRow {
+    pub source_id: String,
+    pub sha256: String,
+    pub file_name: String,
+    pub size: u64,
+    /// `claimed`, `loaded` or `failed`.
+    pub state: String,
+    pub claims: u32,
+    pub load_run_id: String,
+    pub reason: Option<String>,
+}
+
+/// The notice kind of a cleanup that failed after its load committed.
+pub const NOTICE_LOAD_CLEANUP_FAILED: &str = "load_cleanup_failed";
+
+fn refused(why: String) -> StoreError {
+    StoreError::Invalid(format!("refused: {why}; nothing was written"))
+}
+
+fn system_only(actor: &Actor, what: &str) -> Result<(), StoreError> {
+    if matches!(actor, Actor::System { .. }) {
+        Ok(())
+    } else {
+        Err(refused(format!(
+            "only the app's load runner {what}; {} cannot",
+            actor.describe()
+        )))
+    }
+}
+
+fn hash_ok(h: &str) -> Result<(), StoreError> {
+    if crate::is_sha256_hex(h) {
+        Ok(())
+    } else {
+        Err(refused(
+            "a content hash is 64 lowercase hex characters (sha256)".into(),
+        ))
+    }
+}
+
+/// The running load run `run_id` of `source_id`.
+fn running_load(tx: &Transaction, run_id: &str, source_id: &str) -> Result<(), StoreError> {
+    let found: Option<(String, Option<String>, String)> = tx
+        .query_row(
+            "SELECT kind, source_id, status FROM runs WHERE id = ?1",
+            params![run_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    match found {
+        Some((kind, Some(source), status))
+            if kind == "load" && source == source_id && status == "running" =>
+        {
+            Ok(())
+        }
+        _ => Err(refused(format!(
+            "run {run_id} is not a running load of Source {source_id}"
+        ))),
+    }
+}
+
+/// Applies one load command in the writer's transaction.
+pub(crate) fn apply(
+    tx: &Transaction,
+    actor: &Actor,
+    cmd: &LoadCommand,
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
+    match cmd {
+        LoadCommand::EndInterrupted => {
+            system_only(actor, "ends an interrupted load")?;
+            let ids: Vec<(String, String)> = {
+                let mut st = tx.prepare(
+                    "SELECT r.id, s.id FROM runs r JOIN step_runs s ON s.run_id = r.id WHERE r.kind = 'load' AND r.status = 'running'",
+                )?;
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<_, _>>()?
+            };
+            let mut entries = Vec::new();
+            for (run, step) in ids {
+                tx.execute(
+                    "UPDATE step_runs SET status = 'failed', output = ?2, finished_at = ?3, updated_at = ?3 WHERE id = ?1 AND status = 'running'",
+                    params![step, "interrupted: the process ended before the load finished", now],
+                )?;
+                crate::finish_run(tx, &run, "failed", now)?;
+                entries.push((
+                    "load.interrupted".into(),
+                    run,
+                    Some(json!({"status": "failed"})),
+                ));
+            }
+            Ok(entries)
+        }
+        LoadCommand::Begin {
+            run_id,
+            step_run_id,
+            source_id,
+            origin,
+        } => {
+            crate::stop_flag::refuse_unless_a_persons(tx, origin)?;
+            let busy: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM runs WHERE kind = 'load' AND source_id = ?1 AND status = 'running'",
+                    params![source_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(busy) = busy {
+                return Err(refused(format!(
+                    "a load of Source {source_id} is running already (run {busy})"
+                )));
+            }
+            tx.execute(
+                "INSERT INTO runs (id, workflow, origin, status, created_at, updated_at, kind, source_id) VALUES (?1, ?2, ?3, 'running', ?4, ?4, 'load', ?5)",
+                params![run_id, format!("source:{source_id}"), origin, now, source_id],
+            )?;
+            tx.execute(
+                "INSERT INTO step_runs (id, run_id, step_key, seq, status, updated_at) VALUES (?1, ?2, ?3, 0, 'queued', ?4)",
+                params![step_run_id, run_id, LOAD_STEP, now],
+            )?;
+            tx.execute(
+                "UPDATE step_runs SET status = 'running', started_at = ?2, updated_at = ?2 WHERE id = ?1",
+                params![step_run_id, now],
+            )?;
+            Ok(vec![(
+                "load.started".into(),
+                run_id.clone(),
+                Some(json!({"source": source_id, "origin": origin})),
+            )])
+        }
+        LoadCommand::Claim {
+            run_id,
+            source_id,
+            sha256,
+            file_name,
+            size,
+        } => {
+            system_only(actor, "claims a file")?;
+            hash_ok(sha256)?;
+            running_load(tx, run_id, source_id)?;
+            let size = i64::try_from(*size).map_err(|_| refused("the file is too large".into()))?;
+            let prior: Option<(String, u32, String)> = tx
+                .query_row(
+                    "SELECT p.state, p.claims, r.status FROM processed_files p JOIN runs r ON r.id = p.load_run_id WHERE p.source_id = ?1 AND p.sha256 = ?2",
+                    params![source_id, sha256],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let claims = match prior {
+                None => {
+                    tx.execute(
+                        "INSERT INTO processed_files (source_id, sha256, file_name, size, state, claims, load_run_id, claimed_at, updated_at) VALUES (?1, ?2, ?3, ?4, 'claimed', 1, ?5, ?6, ?6)",
+                        params![source_id, sha256, file_name, size, run_id, now],
+                    )?;
+                    1
+                }
+                Some((state, 1, status)) if state == "claimed" && status != "running" => {
+                    tx.execute(
+                        "UPDATE processed_files SET claims = 2, load_run_id = ?3, file_name = ?4, updated_at = ?5 WHERE source_id = ?1 AND sha256 = ?2",
+                        params![source_id, sha256, run_id, file_name, now],
+                    )?;
+                    2
+                }
+                Some((state, claims, _)) => {
+                    return Err(refused(format!(
+                        "this content of Source {source_id} is {state} already (claimed {claims} times)"
+                    )));
+                }
+            };
+            Ok(vec![(
+                "load.claimed".into(),
+                run_id.clone(),
+                Some(json!({"sha256": sha256, "claims": claims})),
+            )])
+        }
+        LoadCommand::Commit { run_id, record } => {
+            system_only(actor, "stores a record")?;
+            hash_ok(&record.sha256)?;
+            #[cfg(feature = "test-support")]
+            if crate::testing::fails_load_commit(&record.sha256) {
+                return Err(StoreError::Invalid(
+                    "refused: the test failed this commit before it wrote; nothing was written"
+                        .into(),
+                ));
+            }
+            running_load(tx, run_id, &record.source_id)?;
+            let n = tx.execute(
+                "UPDATE processed_files SET state = 'loaded', updated_at = ?4 WHERE source_id = ?1 AND sha256 = ?2 AND load_run_id = ?3 AND state = 'claimed'",
+                params![record.source_id, record.sha256, run_id, now],
+            )?;
+            if n != 1 {
+                return Err(refused(format!(
+                    "the load {run_id} holds no claim on this content of Source {}",
+                    record.source_id
+                )));
+            }
+            let text = match &record.text {
+                None => None,
+                Some(data) => match data.content() {
+                    UntrustedContent::Text(t) => Some(t.clone()),
+                    UntrustedContent::File(_) => {
+                        return Err(refused("a record's text is text, not a file".into()));
+                    }
+                },
+            };
+            let size =
+                i64::try_from(record.size).map_err(|_| refused("the file is too large".into()))?;
+            tx.execute(
+                "INSERT INTO source_records (id, source_id, connector, kind, file_name, sha256, size, media_type, text, notice, record_path, load_run_id, fetched_at, taint) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1)",
+                params![
+                    record.id,
+                    record.source_id,
+                    record.connector,
+                    record.kind,
+                    record.file_name,
+                    record.sha256,
+                    size,
+                    record.media_type,
+                    text,
+                    record.notice,
+                    record.record_path,
+                    run_id,
+                    now
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO source_items (source_id, item_key, sha256, last_load_run, first_seen_at, last_seen_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+                 ON CONFLICT (source_id, item_key) DO UPDATE SET sha256 = excluded.sha256, last_load_run = excluded.last_load_run, last_seen_at = excluded.last_seen_at",
+                params![
+                    record.source_id,
+                    format!("file:{}", record.file_name),
+                    record.sha256,
+                    run_id,
+                    now
+                ],
+            )?;
+            Ok(vec![(
+                "load.record_stored".into(),
+                record.id.clone(),
+                Some(json!({
+                    "run": run_id,
+                    "kind": record.kind,
+                    "sha256": record.sha256,
+                    "taint": 1,
+                })),
+            )])
+        }
+        LoadCommand::Fail {
+            run_id,
+            source_id,
+            sha256,
+            reason,
+        } => {
+            system_only(actor, "fails a claim")?;
+            hash_ok(sha256)?;
+            running_load(tx, run_id, source_id)?;
+            let n = tx.execute(
+                "UPDATE processed_files SET state = 'failed', reason = ?4, load_run_id = ?3, updated_at = ?5 WHERE source_id = ?1 AND sha256 = ?2 AND state = 'claimed'",
+                params![source_id, sha256, run_id, reason, now],
+            )?;
+            if n != 1 {
+                return Err(refused(format!(
+                    "there is no open claim on this content of Source {source_id}"
+                )));
+            }
+            Ok(vec![(
+                "load.claim_failed".into(),
+                run_id.clone(),
+                Some(json!({"sha256": sha256})),
+            )])
+        }
+        LoadCommand::Finish {
+            run_id,
+            step_run_id,
+            output,
+            failure,
+        } => {
+            system_only(actor, "finishes a load")?;
+            let step = crate::step_of(tx, step_run_id)?;
+            if step.run_id != *run_id || step.step_key != LOAD_STEP {
+                return Err(refused(format!(
+                    "step run {step_run_id} is not the step of load {run_id}"
+                )));
+            }
+            let source: String = tx
+                .query_row(
+                    "SELECT source_id FROM runs WHERE id = ?1 AND kind = 'load'",
+                    params![run_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| refused(format!("run {run_id} is not a load run")))?;
+            running_load(tx, run_id, &source)?;
+            let status = if failure.is_some() {
+                "failed"
+            } else {
+                "succeeded"
+            };
+            let mut entries = Vec::new();
+            crate::finish_step(tx, step_run_id, status, &Some(output.clone()), now)?;
+            if let Some(f) = failure {
+                let item = NewInboxItem {
+                    id: f.item_id.clone(),
+                    kind: InboxKind::Failure,
+                    payload: None,
+                    // The body names dropped files: untrusted words.
+                    taint: Taint::Tainted,
+                    title: f.title.clone(),
+                    body: f.body.clone(),
+                    max_returns: None,
+                };
+                entries.push(crate::create_item(tx, &step, &item, now)?);
+            }
+            crate::finish_run(tx, run_id, status, now)?;
+            entries.push((
+                "load.finished".into(),
+                run_id.clone(),
+                Some(json!({"status": status, "output_sha256": crate::audit::sha256_hex(output)})),
+            ));
+            Ok(entries)
+        }
+        LoadCommand::CleanupFailed {
+            source_id,
+            file_name,
+            why,
+        } => {
+            system_only(actor, "raises a cleanup notice")?;
+            let id = crate::new_id();
+            let notice = crate::notice::NewNotice {
+                detail: UntrustedData::text(format!("notice:{id}"), format!("file: {file_name}")),
+                id,
+                kind: NOTICE_LOAD_CLEANUP_FAILED.into(),
+                title: format!("A loaded file was left in the drop folder of Source `{source_id}`"),
+                body: format!(
+                    "The file's records were stored, then its cleanup failed: {why}. The file was left where it was and is not loaded again; move or remove it yourself."
+                ),
+            };
+            Ok(vec![crate::notice::raise(tx, actor, &notice, now)?])
+        }
+    }
+}
+
+const RECORD_COLUMNS: &str = "seq, id, source_id, connector, kind, file_name, sha256, size, media_type, text, notice, record_path, load_run_id, fetched_at, taint";
+
+fn record_of(r: &Row) -> rusqlite::Result<SourceRecordRow> {
+    let id: String = r.get(1)?;
+    let text: Option<String> = r.get(9)?;
+    let size: i64 = r.get(7)?;
+    let taint: i64 = r.get(14)?;
+    Ok(SourceRecordRow {
+        seq: r.get(0)?,
+        text: text.map(|t| UntrustedData::text(format!("record:{id}"), t)),
+        id,
+        source_id: r.get(2)?,
+        connector: r.get(3)?,
+        kind: r.get(4)?,
+        file_name: r.get(5)?,
+        sha256: r.get(6)?,
+        size: u64::try_from(size).unwrap_or(0),
+        media_type: r.get(8)?,
+        notice: r.get(10)?,
+        record_path: r.get(11)?,
+        load_run_id: r.get(12)?,
+        fetched_at: r.get(13)?,
+        tainted: taint == 1,
+    })
+}
+
+fn claim_row(r: &Row) -> rusqlite::Result<ProcessedFileRow> {
+    let size: i64 = r.get(3)?;
+    Ok(ProcessedFileRow {
+        source_id: r.get(0)?,
+        sha256: r.get(1)?,
+        file_name: r.get(2)?,
+        size: u64::try_from(size).unwrap_or(0),
+        state: r.get(4)?,
+        claims: r.get(5)?,
+        load_run_id: r.get(6)?,
+        reason: r.get(7)?,
+    })
+}
+
+impl Reader {
+    /// The records of `source`, oldest first.
+    pub fn source_records(&self, source: &str) -> Result<Vec<SourceRecordRow>, StoreError> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {RECORD_COLUMNS} FROM source_records WHERE source_id = ?1 ORDER BY seq"
+        ))?;
+        let rows = st.query_map(params![source], record_of)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The claims of `source`, by claim time.
+    pub fn processed_files(&self, source: &str) -> Result<Vec<ProcessedFileRow>, StoreError> {
+        let mut st = self.conn.prepare(
+            "SELECT source_id, sha256, file_name, size, state, claims, load_run_id, reason FROM processed_files WHERE source_id = ?1 ORDER BY claimed_at, rowid",
+        )?;
+        let rows = st.query_map(params![source], claim_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The claim of `sha256` in `source`, with whether its load runs.
+    pub fn claim_of(&self, source: &str, sha256: &str) -> Result<Option<ClaimState>, StoreError> {
+        let row: Option<(String, u32, Option<String>, String)> = self
+            .conn
+            .query_row(
+                "SELECT p.state, p.claims, p.reason, r.status FROM processed_files p JOIN runs r ON r.id = p.load_run_id WHERE p.source_id = ?1 AND p.sha256 = ?2",
+                params![source, sha256],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        Ok(
+            row.map(|(state, claims, reason, status)| match state.as_str() {
+                "loaded" => ClaimState::Loaded,
+                "failed" => ClaimState::Failed {
+                    reason: reason.unwrap_or_default(),
+                },
+                _ => ClaimState::Claimed {
+                    claims,
+                    running: status == "running",
+                },
+            }),
+        )
+    }
+
+    /// The load runs of `source`, oldest first.
+    pub fn load_runs(&self, source: &str) -> Result<Vec<crate::RunRow>, StoreError> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {} FROM runs WHERE kind = 'load' AND source_id = ?1 ORDER BY created_at, rowid",
+            crate::RUN_COLUMNS
+        ))?;
+        let rows = st.query_map(params![source], crate::run_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// How many load runs are `running` (in a process that holds the
+    /// project, none but its own).
+    pub fn running_loads(&self) -> Result<u32, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM runs WHERE kind = 'load' AND status = 'running'",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// How many loads of `source` started at or after `since` (UTC RFC
+    /// 3339, as the store writes times).
+    pub fn loads_since(&self, source: &str, since: &str) -> Result<u32, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM runs WHERE kind = 'load' AND source_id = ?1 AND created_at >= ?2",
+            params![source, since],
+            |r| r.get(0),
+        )?)
+    }
+}
+
+/// [`SourceState`] over the project's store (AD-39): each lookup on a
+/// fresh read-only connection.
+pub struct StoreSourceState {
+    store: Store,
+}
+
+impl StoreSourceState {
+    pub fn new(store: &Store) -> StoreSourceState {
+        StoreSourceState {
+            store: store.handle(),
+        }
+    }
+}
+
+impl SourceState for StoreSourceState {
+    fn claim_of(&self, source: &str, sha256: &str) -> Result<Option<ClaimState>, String> {
+        self.store
+            .reader()
+            .and_then(|r| r.claim_of(source, sha256))
+            .map_err(|e| e.to_string())
+    }
+}

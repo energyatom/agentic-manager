@@ -57,6 +57,7 @@ pub mod run_caps;
 pub mod run_driver;
 pub mod runtime;
 pub mod secrets;
+pub mod sources;
 pub mod terminal;
 pub mod text;
 pub mod today;
@@ -113,6 +114,10 @@ pub use runtime::{
     VolumeState,
 };
 pub use secrets::{SecretError, SecretStore, SecretString, check_account, check_value};
+pub use sources::{
+    Acquired, Acquisition, ClaimState, CleanupDone, CleanupPolicy, Connector, ExtractAs, Extracted,
+    FileExtract, FileStamp, KeptCopy, LoadLimits, Passed, SourceSpec, SourceState,
+};
 pub use terminal::{Terminal, TerminalError};
 pub use tool_manifest::ToolRunner;
 pub use workspace::{Access, GrantRoot, PathError, WorkspacePath};

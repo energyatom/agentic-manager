@@ -882,6 +882,23 @@ path = "tests/trust/sandbox_extract_denials.rs"
 name = "sandbox_extract_parses"
 path = "tests/trust/sandbox_extract_parses.rs"
 
+# Story 4.7 (4.7a): the Local Repository load core (AD-39, AD-30).
+[[test]]
+name = "connectors_cleanup"
+path = "tests/trust/connectors_cleanup.rs"
+
+[[test]]
+name = "connectors_incremental"
+path = "tests/trust/connectors_incremental.rs"
+
+[[test]]
+name = "connectors_pdf_warnings"
+path = "tests/trust/connectors_pdf_warnings.rs"
+
+[[test]]
+name = "sandbox_load_isolated"
+path = "tests/trust/sandbox_load_isolated.rs"
+
 # Story 4.6: the extract child binary (src/bin/extract_child.rs).
 [dependencies]
 am-extract.workspace = true
@@ -900,6 +917,8 @@ am-domain.workspace = true
 am-engine.workspace = true
 # `testing::database_at_version` (story 1.10).
 am-store = { workspace = true, features = ["test-support"] }
+# Story 4.7: the Local Repository connector, driven by the engine directly.
+am-connectors.workspace = true
 am-net.workspace = true
 am-providers.workspace = true
 am-tools.workspace = true

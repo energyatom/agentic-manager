@@ -1,6 +1,6 @@
 [package]
 name = "am-connectors"
-description = "Connector adapters (AD-39). Empty in the spike."
+description = "Connector adapters (AD-39)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,3 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+am-domain.workspace = true
+# Story 4.7: a dropped file's content hash (workspace-pinned, in the graph).
+sha2.workspace = true
+hex.workspace = true

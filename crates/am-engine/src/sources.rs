@@ -1,0 +1,442 @@
+//! The load runner (story 4.7, AD-39, AD-30, AD-10): one load run of a
+//! Local Repository Source, through the pipeline's stages for records.
+//!
+//! - **acquire**: the connector lists and hashes the drop folder's files.
+//! - **claim** (dedupe): each file's sha256 is claimed before the file is
+//!   read; content loaded already, or failed already, is skipped and said.
+//! - **extract**: text files (txt, md, csv, tsv, json) are decoded and a
+//!   PDF's text layer read, each in the isolated extract child through the
+//!   [`FileExtract`] port; every other file is kept whole as a file record.
+//! - **load**: the record, its item and its claim commit in one writer
+//!   transaction; the record is untrusted at rest.
+//! - **cleanup**: only after that commit, the Source's `cleanup` (archive
+//!   by default, delete, keep). A cleanup that fails raises a notice; the
+//!   file is never loaded again.
+//!
+//! A file whose read, extract or commit fails stays in the drop folder,
+//! and the load ends `failed` with one Failure item naming each such file
+//! and why. A Source with a table output is refused ("table loads come
+//! later", epic 12). The load calls no model and reads no table, document
+//! or prompt.
+
+use std::sync::Arc;
+
+use am_domain::{
+    Acquired, Actor, ClaimState, CleanupDone, Connector, ExtractAs, FileExtract, KeptCopy,
+    SourceSpec, SourceState,
+};
+use am_store::{LoadCommand, LoadFailure, NewSourceRecord, Store, WriteCommand};
+use serde_json::json;
+
+/// The largest file a load decodes as text or reads a PDF's text layer
+/// from (the extract child's own input limit, AD-30).
+pub const PARSE_MAX: u64 = 32 * 1024 * 1024;
+
+/// What a load runs with.
+pub struct LoadDeps {
+    pub connector: Arc<dyn Connector>,
+    pub extract: Arc<dyn FileExtract>,
+}
+
+/// How a load ended, with one line per file for the person who ran it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadOutcome {
+    pub run_id: String,
+    /// `succeeded` or `failed`.
+    pub status: String,
+    pub lines: Vec<String>,
+    pub loaded: u32,
+    pub skipped: u32,
+    pub failed: u32,
+    /// Files not claimed now (links, files still being written, past a
+    /// limit): left for a later load or for the owner.
+    pub left: u32,
+}
+
+fn system() -> Actor {
+    Actor::System {
+        component: "loader".into(),
+    }
+}
+
+/// Ends the load runs a process that is gone left running (story 4.7: a
+/// kill between claim and commit). Call it once a process holds the
+/// project, before its first load.
+pub fn end_interrupted_loads(store: &Store) -> Result<(), String> {
+    let running = store
+        .reader()
+        .and_then(|r| r.running_loads())
+        .map_err(|e| e.to_string())?;
+    if running == 0 {
+        return Ok(());
+    }
+    store
+        .writer()
+        .exec(system(), WriteCommand::Load(LoadCommand::EndInterrupted))
+        .map_err(|e| e.to_string())
+}
+
+/// How a dropped file is stored, by its name's extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Text,
+    Pdf,
+    File,
+}
+
+fn kind_of(name: &str) -> (Kind, &'static str) {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "txt" => (Kind::Text, "text/plain"),
+        "md" => (Kind::Text, "text/markdown"),
+        "csv" => (Kind::Text, "text/csv"),
+        "tsv" => (Kind::Text, "text/tab-separated-values"),
+        "json" => (Kind::Text, "application/json"),
+        "pdf" => (Kind::Pdf, "application/pdf"),
+        "png" => (Kind::File, "image/png"),
+        "jpg" | "jpeg" => (Kind::File, "image/jpeg"),
+        "gif" => (Kind::File, "image/gif"),
+        "webp" => (Kind::File, "image/webp"),
+        "docx" => (
+            Kind::File,
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ),
+        "xlsx" => (
+            Kind::File,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ),
+        "pptx" => (
+            Kind::File,
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ),
+        _ => (Kind::File, "application/octet-stream"),
+    }
+}
+
+/// Runs `f` (file work) off the async workers.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("the file work stopped ({e})"))?
+}
+
+/// Reads, extracts and copies one claimed file into its record (and the
+/// copy it made, to forget if the commit fails).
+async fn record_of(
+    spec: &SourceSpec,
+    deps: &LoadDeps,
+    item: &Acquired,
+) -> Result<(NewSourceRecord, Option<KeptCopy>), String> {
+    let (how, media) = kind_of(&item.name);
+    let label = format!("source:{}/{}@{}", spec.id, item.name, item.sha256);
+    let mut record = NewSourceRecord {
+        id: am_store::new_id(),
+        source_id: spec.id.clone(),
+        connector: spec.connector.clone(),
+        kind: "file".into(),
+        file_name: item.name.clone(),
+        sha256: item.sha256.clone(),
+        size: item.size,
+        media_type: media.into(),
+        text: None,
+        notice: None,
+        record_path: None,
+    };
+    let read = |deps: &LoadDeps| {
+        let connector = deps.connector.clone();
+        let item = item.clone();
+        blocking(move || connector.read(&item, PARSE_MAX))
+    };
+    match how {
+        Kind::Text => {
+            let bytes = read(deps).await?;
+            let got = deps.extract.extract(ExtractAs::Text, label, bytes).await?;
+            record.kind = "text".into();
+            record.text = Some(
+                got.text
+                    .ok_or_else(|| "the parser gave no text for it".to_string())?,
+            );
+            record.notice = got.notice;
+            Ok((record, None))
+        }
+        Kind::Pdf | Kind::File => {
+            let connector = deps.connector.clone();
+            let it = item.clone();
+            let copy = blocking(move || connector.keep_copy(&it)).await?;
+            record.record_path = Some(copy.path.clone());
+            if how == Kind::Pdf {
+                let parsed = match read(deps).await {
+                    Ok(bytes) => deps.extract.extract(ExtractAs::PdfText, label, bytes).await,
+                    Err(e) => Err(e),
+                };
+                match parsed {
+                    Ok(got) => {
+                        record.text = got.text;
+                        record.notice = got.notice;
+                    }
+                    Err(why) => {
+                        let _ = deps.connector.forget_copy(&copy);
+                        return Err(why);
+                    }
+                }
+            }
+            Ok((record, Some(copy)))
+        }
+    }
+}
+
+/// One load of `spec` by `by` (a person's `agentic sources load`, or the
+/// app for a trigger).
+pub async fn run_load(
+    store: &Store,
+    by: Actor,
+    spec: &SourceSpec,
+    deps: &LoadDeps,
+) -> Result<LoadOutcome, String> {
+    let id = &spec.id;
+    if spec.table_output {
+        return Err(format!(
+            "Source {id} writes to a table, and table loads come later (epic 12); nothing was loaded"
+        ));
+    }
+    if spec.connector != "local-repository" || deps.connector.kind() != spec.connector {
+        return Err(format!(
+            "Source {id} is a {} Source; only local-repository Sources load in this version, so nothing was loaded",
+            spec.connector
+        ));
+    }
+    let state = am_store::StoreSourceState::new(store);
+    if let Some(max) = spec.limits.max_loads_per_day {
+        let since = am_store::ts(am_store::now() - jiff::SignedDuration::from_hours(24));
+        let n = store
+            .reader()
+            .and_then(|r| r.loads_since(id, &since))
+            .map_err(|e| e.to_string())?;
+        if n >= max {
+            return Err(format!(
+                "Source {id} has started {n} loads in the last 24 hours, its limit of {max} a day; nothing was loaded"
+            ));
+        }
+    }
+    let origin = if matches!(by, Actor::Human { .. }) {
+        "manual"
+    } else {
+        "trigger"
+    };
+    let w = store.writer();
+    let run_id = am_store::new_id();
+    let step_run_id = am_store::new_id();
+    w.exec(
+        by,
+        WriteCommand::Load(LoadCommand::Begin {
+            run_id: run_id.clone(),
+            step_run_id: step_run_id.clone(),
+            source_id: id.clone(),
+            origin: origin.into(),
+        }),
+    )
+    .map_err(|e| format!("the load of Source {id} did not start: {e}"))?;
+    let exec = |cmd: LoadCommand| w.exec(system(), WriteCommand::Load(cmd));
+
+    let mut out = LoadOutcome {
+        run_id: run_id.clone(),
+        status: String::new(),
+        lines: Vec::new(),
+        loaded: 0,
+        skipped: 0,
+        failed: 0,
+        left: 0,
+    };
+    let mut failures: Vec<(String, String)> = Vec::new();
+    let connector = deps.connector.clone();
+    let found = match blocking(move || connector.acquire()).await {
+        Ok(found) => found,
+        Err(why) => {
+            failures.push(("(the drop folder)".into(), why));
+            Default::default()
+        }
+    };
+    for p in &found.passed {
+        out.left += 1;
+        out.lines
+            .push(format!("{}: not loaded now: {}", p.name, p.why));
+    }
+    let (mut claimed, mut bytes) = (0u32, 0u64);
+    for item in &found.items {
+        let name = &item.name;
+        let state = state.claim_of(id, &item.sha256)?;
+        let short = &item.sha256[..12];
+        match state {
+            Some(ClaimState::Loaded) => {
+                out.skipped += 1;
+                out.lines.push(format!(
+                    "{name}: skipped: its content was loaded already (sha256 {short}…)"
+                ));
+                continue;
+            }
+            Some(ClaimState::Failed { reason }) => {
+                out.skipped += 1;
+                out.lines.push(format!(
+                    "{name}: skipped: this content failed before ({reason}); it stays in the drop folder"
+                ));
+                continue;
+            }
+            Some(ClaimState::Claimed { running: true, .. }) => {
+                out.skipped += 1;
+                out.lines
+                    .push(format!("{name}: skipped: another load is reading it"));
+                continue;
+            }
+            _ => {}
+        }
+        if claimed >= spec.limits.max_items
+            || bytes.saturating_add(item.size) > spec.limits.max_bytes
+        {
+            out.left += 1;
+            out.lines.push(format!(
+                "{name}: left for a later load: it would pass the Source's limit of {} files or {} bytes a load",
+                spec.limits.max_items, spec.limits.max_bytes
+            ));
+            continue;
+        }
+        if let Some(ClaimState::Claimed { claims, .. }) = state
+            && claims >= 2
+        {
+            let why = "its load was interrupted twice before it committed".to_string();
+            match exec(LoadCommand::Fail {
+                run_id: run_id.clone(),
+                source_id: id.clone(),
+                sha256: item.sha256.clone(),
+                reason: why.clone(),
+            }) {
+                Ok(()) => {
+                    out.failed += 1;
+                    out.lines.push(format!("{name}: failed: {why}"));
+                    failures.push((name.clone(), why));
+                }
+                Err(e) => {
+                    out.skipped += 1;
+                    out.lines.push(format!("{name}: skipped: {e}"));
+                }
+            }
+            continue;
+        }
+        if let Err(e) = exec(LoadCommand::Claim {
+            run_id: run_id.clone(),
+            source_id: id.clone(),
+            sha256: item.sha256.clone(),
+            file_name: name.clone(),
+            size: item.size,
+        }) {
+            out.skipped += 1;
+            out.lines.push(format!("{name}: skipped: {e}"));
+            continue;
+        }
+        claimed += 1;
+        bytes = bytes.saturating_add(item.size);
+        let stored = match record_of(spec, deps, item).await {
+            Ok((record, copy)) => {
+                let kind = record.kind.clone();
+                let notice = record.notice.clone();
+                match exec(LoadCommand::Commit {
+                    run_id: run_id.clone(),
+                    record: Box::new(record),
+                }) {
+                    Ok(()) => Ok((kind, notice)),
+                    Err(e) => {
+                        if let Some(copy) = &copy {
+                            let _ = deps.connector.forget_copy(copy);
+                        }
+                        Err(format!("its record could not be stored ({e})"))
+                    }
+                }
+            }
+            Err(why) => Err(why),
+        };
+        match stored {
+            Ok((kind, notice)) => {
+                out.loaded += 1;
+                let mut line = format!("{name}: loaded as a {kind} record");
+                if let Some(n) = notice {
+                    line.push_str(&format!("; {n}"));
+                }
+                out.lines.push(line);
+                let connector = deps.connector.clone();
+                let it = item.clone();
+                let policy = spec.cleanup;
+                match blocking(move || connector.cleanup(&it, policy)).await {
+                    Ok(CleanupDone::Archived(to)) => out.lines.push(format!(
+                        "{name}: moved to the Source's archive folder as {to}"
+                    )),
+                    Ok(CleanupDone::Deleted) => out.lines.push(format!("{name}: deleted")),
+                    Ok(CleanupDone::Kept) => {}
+                    Err(why) => {
+                        out.lines
+                            .push(format!("{name}: left in the drop folder: {why}"));
+                        if let Err(e) = exec(LoadCommand::CleanupFailed {
+                            source_id: id.clone(),
+                            file_name: name.clone(),
+                            why,
+                        }) {
+                            out.lines
+                                .push(format!("{name}: the cleanup notice was not raised: {e}"));
+                        }
+                    }
+                }
+            }
+            Err(why) => {
+                out.failed += 1;
+                out.lines.push(format!("{name}: failed: {why}"));
+                let _ = exec(LoadCommand::Fail {
+                    run_id: run_id.clone(),
+                    source_id: id.clone(),
+                    sha256: item.sha256.clone(),
+                    reason: why.clone(),
+                });
+                failures.push((name.clone(), why));
+            }
+        }
+    }
+    let failure = (!failures.is_empty()).then(|| {
+        let n = failures.len();
+        let files = if n == 1 { "file" } else { "files" };
+        let mut body = failures
+            .iter()
+            .map(|(name, why)| format!("{name}: {why}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        body.push_str(&format!(
+            "\n\nEach stays in the drop folder of Source `{id}` and is not loaded again as it is; fix or replace it, then load again."
+        ));
+        LoadFailure {
+            item_id: am_store::new_id(),
+            title: format!("A load of Source `{id}` left {n} {files} in its drop folder"),
+            body,
+        }
+    });
+    out.status = if failure.is_some() {
+        "failed".into()
+    } else {
+        "succeeded".into()
+    };
+    let output = json!({
+        "loaded": out.loaded,
+        "skipped": out.skipped,
+        "failed": out.failed,
+        "left": out.left,
+    })
+    .to_string();
+    exec(LoadCommand::Finish {
+        run_id,
+        step_run_id,
+        output,
+        failure,
+    })
+    .map_err(|e| format!("the load could not be finished: {e}"))?;
+    Ok(out)
+}
