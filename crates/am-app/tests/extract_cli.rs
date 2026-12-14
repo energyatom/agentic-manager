@@ -312,3 +312,41 @@ async fn parses_still_succeed_with_the_group_killed_before_the_reap() {
         }
     }
 }
+
+/// PR 184 final review (finding 2): behind the real launcher
+/// (`agentic __exec-clean`), a missing or unrunnable helper is the
+/// launcher's own failure (its exit 126 or 127, before the helper exists):
+/// `NotStarted` with `launched: false`, so a load never counts it against
+/// the file.
+#[tokio::test]
+async fn a_helper_the_launcher_cannot_start_is_not_launched() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), b"words").unwrap();
+    let root = GrantRoot::new("work", dir.path().canonicalize().unwrap(), Access::Read);
+    let unrunnable = dir.path().join("not-runnable");
+    std::fs::write(&unrunnable, b"not a program").unwrap();
+    for helper in [dir.path().join("no-such-helper"), unrunnable] {
+        let command = am_extract::ChildCommand {
+            program: agentic(),
+            args: vec![
+                "__exec-clean".into(),
+                helper.into_os_string(),
+                "__extract".into(),
+            ],
+        };
+        let err = Extractor::new(command, ExtractCaps::default())
+            .extract_file(&root, "a.txt", ExtractKind::Text)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                am_extract::Refusal::NotStarted {
+                    launched: false,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+}

@@ -108,6 +108,18 @@ pub struct FileStamp {
     pub changed_ns: i128,
 }
 
+impl FileStamp {
+    /// The mtime as the store keeps it (ns, saturated to i64): the one value
+    /// both the store and every comparison with it use.
+    pub fn mtime_key(&self) -> i64 {
+        i64::try_from(self.modified_ns).unwrap_or(if self.modified_ns < 0 {
+            i64::MIN
+        } else {
+            i64::MAX
+        })
+    }
+}
+
 /// One item a connector acquired: for a Local Repository, a dropped file,
 /// hashed. Its name is the file's own (untrusted words: shown, never
 /// followed).
@@ -188,14 +200,7 @@ pub enum ClaimState {
     /// Failed; `retry` when the cause was outside the file (the parser
     /// could not run, the store refused a write, a read failed), so the
     /// next load claims the content again.
-    Failed {
-        reason: String,
-        retry: bool,
-        /// The file (device, inode, mtime in ns) the content was held at
-        /// after the parser failed to start on it three times: a re-drop
-        /// (another file with the content) is claimed again.
-        held: Option<(u64, u64, i128)>,
-    },
+    Failed { reason: String, retry: bool },
 }
 
 /// The incremental state of Sources (AD-39): what a load reads before it
@@ -204,6 +209,9 @@ pub trait SourceState: Send + Sync {
     fn claim_of(&self, source: &str, sha256: &str) -> Result<Option<ClaimState>, String>;
     /// The cleanup of the committed load of the content `sha256`.
     fn cleanup_of(&self, source: &str, sha256: &str) -> Result<Option<LoadedCleanup>, String>;
+    /// Whether the parser failed to start on this very file (its content
+    /// and identity) three times, so no load starts it again.
+    fn held(&self, source: &str, sha256: &str, stamp: &FileStamp) -> Result<bool, String>;
 }
 
 /// A committed load's cleanup: the file's name then, the policy in force

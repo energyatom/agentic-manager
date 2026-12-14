@@ -206,41 +206,131 @@ async fn a_parser_that_fails_to_start_three_times_is_not_retried_again() {
     assert_eq!(env.records("drops").len(), 1, "{}", redropped.all());
 }
 
-/// PR 184 review: a parser that could not be started at all (its program
-/// missing: a fault of the Mac, never of the file) is retried on every
-/// load and never counted towards the three start failures.
-#[tokio::test]
-async fn a_parser_that_cannot_be_spawned_is_never_counted() {
-    let env = Env::new();
-    env.put(
-        "drops",
-        "waiting.txt",
-        b"the parser cannot even be launched\n",
-    );
-    let missing = am_app::extract::IsolatedCommand::for_tests(
-        env.helper.join("no-such-program"),
-        Vec::new(),
-        env.helper.clone(),
+/// The open `load_parser_not_started` notices.
+fn held_notices(env: &Env) -> Vec<am_store::NoticeRow> {
+    env.reader()
+        .open_notices()
+        .unwrap()
+        .into_iter()
+        .filter(|x| x.kind == "load_parser_not_started")
+        .collect()
+}
+
+/// A child that counts its starts in `count` and is killed before its mark.
+fn counted_kill(env: &Env, count: &std::path::Path) -> am_app::extract::IsolatedCommand {
+    shell_child(
+        env,
+        &format!("echo x >> '{}'; kill -KILL $$", count.display()),
     )
-    .unwrap();
-    for n in 1..=4 {
+}
+
+fn starts(count: &std::path::Path) -> usize {
+    std::fs::read_to_string(count).map_or(0, |s| s.lines().count())
+}
+
+/// PR 184 final review (finding 1): the count is per file, not per
+/// content. Two files with the same bytes each get three tries, each is
+/// held with its own notice, and later loads start the parser zero times
+/// and raise nothing.
+#[tokio::test]
+async fn two_files_with_the_same_bytes_are_each_held_after_three_tries() {
+    let env = Env::new();
+    let count = env.dir.path().join("starts");
+    env.put("drops", "a.txt", b"one content in two files\n");
+    env.put("drops", "b.txt", b"one content in two files\n");
+    for _ in 0..5 {
         let ran = env
             .load_with(
                 "drops",
-                Ok(missing.clone()),
+                Ok(counted_kill(&env, &count)),
                 am_testkit::FakeTerminal::new(),
             )
             .await;
-        assert_eq!(ran.code, 1, "spawn failure {n}: {}", ran.all());
+        assert!(!ran.err.contains("refused"), "{}", ran.all());
     }
+    assert_eq!(starts(&count), 6, "three starts for each file, then none");
+    let notices = held_notices(&env);
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    assert_eq!(env.names(&env.drop_dir("drops")), vec!["a.txt", "b.txt"]);
+    assert!(env.records("drops").is_empty());
+}
+
+/// PR 184 final review (finding 3): moving a held file out of the folder
+/// and back (same volume: the same file) does not release it; a copy of it
+/// put in the folder is another file, with its own three tries, its own
+/// hold and its own notice.
+#[tokio::test]
+async fn a_moved_back_file_stays_held_and_a_copy_gets_its_own_tries() {
+    let env = Env::new();
+    let count = env.dir.path().join("starts");
+    let path = env.put("drops", "held.txt", b"held, then moved and copied\n");
+    for _ in 0..3 {
+        env.load_with(
+            "drops",
+            Ok(counted_kill(&env, &count)),
+            am_testkit::FakeTerminal::new(),
+        )
+        .await;
+    }
+    assert_eq!(starts(&count), 3);
+    let aside = env.dir.path().join("aside.txt");
+    std::fs::rename(&path, &aside).unwrap();
+    std::fs::rename(&aside, &path).unwrap();
+    let moved = env.load("drops").await;
+    assert_eq!(moved.code, 0, "{}", moved.all());
     assert!(
-        !env.reader()
-            .open_notices()
-            .unwrap()
-            .iter()
-            .any(|x| x.kind == "load_parser_not_started")
+        moved.out.contains("parser failed to start 3 times"),
+        "{}",
+        moved.all()
     );
-    let later = env.load("drops").await;
-    assert_eq!(later.code, 0, "{}", later.all());
-    assert_eq!(env.records("drops").len(), 1, "{}", later.all());
+    assert!(env.records("drops").is_empty(), "the same file stays held");
+    // A copy: a new file with the same bytes (the held one removed).
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    env.put("drops", "held.txt", &bytes);
+    for _ in 0..4 {
+        let ran = env
+            .load_with(
+                "drops",
+                Ok(counted_kill(&env, &count)),
+                am_testkit::FakeTerminal::new(),
+            )
+            .await;
+        assert!(!ran.err.contains("refused"), "{}", ran.all());
+        assert!(!ran.out.contains("could not be recorded"), "{}", ran.all());
+    }
+    assert_eq!(starts(&count), 6, "the copy had its own three tries");
+    assert_eq!(held_notices(&env).len(), 2);
+    assert_eq!(env.names(&env.drop_dir("drops")), vec!["held.txt"]);
+}
+
+/// PR 184 final review (finding 5): a file whose mtime is outside what the
+/// store keeps (before 1677; a hostile file can set one, and a future one
+/// is never taken: "still being written") is held like any other, and
+/// later loads skip it without a refused claim.
+#[tokio::test]
+async fn a_file_with_an_mtime_past_the_store_range_is_held_and_skipped_cleanly() {
+    let env = Env::new();
+    let count = env.dir.path().join("starts");
+    let path = env.put("drops", "future.txt", b"from the far future\n");
+    let far = std::time::UNIX_EPOCH - std::time::Duration::from_secs(400 * 365 * 24 * 3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(far)
+        .unwrap();
+    for _ in 0..5 {
+        let ran = env
+            .load_with(
+                "drops",
+                Ok(counted_kill(&env, &count)),
+                am_testkit::FakeTerminal::new(),
+            )
+            .await;
+        assert!(!ran.err.contains("refused"), "{}", ran.all());
+        assert!(!ran.out.contains("refused"), "{}", ran.all());
+    }
+    assert_eq!(starts(&count), 3);
+    assert_eq!(held_notices(&env).len(), 1);
 }

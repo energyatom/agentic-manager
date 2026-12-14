@@ -32,19 +32,8 @@ CREATE TABLE processed_files (
     -- A failure whose cause was outside the file: the next load claims the
     -- content again (as a first claim).
     retry INTEGER NOT NULL DEFAULT 0 CHECK (retry IN (0, 1) AND (retry = 0 OR state = 'failed')),
-    -- Times the parser failed to start on this content; at 3 it is no longer
-    -- retried (owner, 2026-12-14).
-    start_failures INTEGER NOT NULL DEFAULT 0 CHECK (start_failures BETWEEN 0 AND 3),
-    -- The file the content was held at after the third start failure
-    -- (device, inode, mtime in ns): another file with the content (a
-    -- re-drop) is claimed again.
-    held_dev INTEGER,
-    held_ino INTEGER,
-    held_mtime_ns INTEGER,
     claimed_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    CHECK ((held_dev IS NULL) = (held_ino IS NULL) AND (held_dev IS NULL) = (held_mtime_ns IS NULL)),
-    CHECK (held_dev IS NULL OR (state = 'failed' AND retry = 0 AND start_failures = 3)),
     PRIMARY KEY (source_id, sha256)
 );
 
@@ -62,6 +51,34 @@ BEGIN SELECT RAISE(ABORT, 'only a load run claims a file'); END;
 CREATE TRIGGER processed_files_reclaimed_by_a_load BEFORE UPDATE OF load_run_id ON processed_files
 WHEN (SELECT kind = 'load' AND source_id = NEW.source_id FROM runs WHERE id = NEW.load_run_id) IS NOT 1
 BEGIN SELECT RAISE(ABORT, 'only a load run claims a file'); END;
+
+-- Start failures (owner, 2026-12-14; PR 184 final review): counted per
+-- file (its content and its device, inode and mtime, as pending_cleanups
+-- tells a file), never per content alone, so another file with the same
+-- bytes has its own count. A file is held when its count is 3: no later
+-- load starts the parser on it. A count only rises, one at a time, and
+-- never past 3; no row is deleted, so nothing releases a held file (a copy
+-- is another file).
+CREATE TABLE start_failures (
+    source_id TEXT NOT NULL,
+    sha256 TEXT NOT NULL CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+    file_dev INTEGER NOT NULL,
+    file_ino INTEGER NOT NULL,
+    file_mtime_ns INTEGER NOT NULL,
+    failures INTEGER NOT NULL CHECK (failures BETWEEN 1 AND 3),
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (source_id, sha256, file_dev, file_ino, file_mtime_ns)
+);
+
+CREATE TRIGGER start_failures_rise BEFORE UPDATE ON start_failures
+WHEN NEW.failures IS NOT OLD.failures + 1
+    OR NEW.source_id IS NOT OLD.source_id OR NEW.sha256 IS NOT OLD.sha256
+    OR NEW.file_dev IS NOT OLD.file_dev OR NEW.file_ino IS NOT OLD.file_ino
+    OR NEW.file_mtime_ns IS NOT OLD.file_mtime_ns
+BEGIN SELECT RAISE(ABORT, 'a start-failure count only rises by one'); END;
+
+CREATE TRIGGER start_failures_kept BEFORE DELETE ON start_failures
+BEGIN SELECT RAISE(ABORT, 'a start-failure count is never deleted'); END;
 
 -- Source records (AD-39, AD-10): untrusted at rest (`taint` is 1 on every
 -- row), with their provenance; a text record holds its text, a file record

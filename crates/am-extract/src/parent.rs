@@ -828,8 +828,21 @@ impl Extractor {
                 Some(code) => format!("it exited with code {code}"),
                 None => exit_signal(&status),
             };
+            // Before its mark, the launcher's own codes (it could not become
+            // the helper) and the helper's codes from before it reads its
+            // input (a wrong command line, no memory limit) are launch
+            // failures: never the file's, never counted against it. The
+            // helper never exits with the launcher's codes
+            // (`child::EXIT_CODES`, tested).
+            let before_input = status.code().is_some_and(|c| {
+                crate::child::LAUNCHER_CODES.contains(&c)
+                    || c == crate::child::WRONG_COMMAND_LINE
+                    || c == crate::child::HEAP_NOT_SET
+            });
             return Err(if began {
                 failed(reason)
+            } else if before_input {
+                not_launched(reason)
             } else {
                 not_started(reason)
             });
@@ -850,7 +863,7 @@ impl Extractor {
             // The child's own refusals before its mark (a header from
             // another build, input that ended early) are not the file's.
             Ok(Answer::Refused(Refusal::ChildFailed { reason })) if !marked => {
-                Err(not_started(format!("it refused the request: {reason}")))
+                Err(not_launched(format!("it refused the request: {reason}")))
             }
             Ok(Answer::Refused(refusal)) => Err(from_child(refusal, kind, &self.caps)),
             Err(_) => Err(failed("its answer was not understood".into())),

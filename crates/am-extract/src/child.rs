@@ -115,7 +115,7 @@ fn isolation_check(what: &std::ffi::OsStr, arg: &std::ffi::OsStr) -> i32 {
     let mut out = std::io::stdout().lock();
     match writeln!(out, "{line}").and_then(|_| out.flush()) {
         Ok(()) => 0,
-        Err(_) => 4,
+        Err(_) => NOT_SENT,
     }
 }
 
@@ -161,6 +161,25 @@ fn probe_udp(addr: std::net::SocketAddr) -> String {
 
 /// The exit code of a child whose heap limit could not be set.
 pub const HEAP_NOT_SET: i32 = 5;
+/// Exit code when the answer could not be written as JSON.
+pub const ANSWER_NOT_WRITTEN: i32 = 3;
+/// Exit code when the mark or the answer could not be sent.
+pub const NOT_SENT: i32 = 4;
+/// Every code the helper's own `run_binary` returns (a panic that escaped
+/// would be Rust's 101; an abort or a kill is a signal, not a code).
+pub const EXIT_CODES: [i32; 6] = [
+    0,
+    WRONG_COMMAND_LINE,
+    ANSWER_NOT_WRITTEN,
+    NOT_SENT,
+    HEAP_NOT_SET,
+    101,
+];
+/// The launcher's (`agentic __exec-clean`) own codes when it could not
+/// become the helper: 126 (its descriptors could not be closed), 127 (the
+/// exec failed). None is in [`EXIT_CODES`], so either one ending a child
+/// before its mark is a launch failure, never the file's.
+pub const LAUNCHER_CODES: [i32; 2] = [126, 127];
 
 /// The one byte the child writes on stdout once it has read its whole
 /// input and begins on the file, before its answer (PR 184, question 2):
@@ -207,13 +226,13 @@ pub fn main(heap: &'static Heap) -> i32 {
         // can never follow an unsent mark (it would read as a start
         // failure and be retried).
         if out.write_all(&[BEGAN]).and_then(|_| out.flush()).is_err() {
-            std::process::exit(4);
+            std::process::exit(NOT_SENT);
         }
     });
     let mut out = std::io::stdout().lock();
     let mut line = match serde_json::to_string(&answer) {
         Ok(l) => l,
-        Err(_) => return 3,
+        Err(_) => return ANSWER_NOT_WRITTEN,
     };
     // An answer past the parent's read limit (text heavy with escaped
     // control characters, say) is refused here, in words.
@@ -224,7 +243,7 @@ pub fn main(heap: &'static Heap) -> i32 {
             cap: caps.max_expanded_bytes,
         })) {
             Ok(l) => l,
-            Err(_) => return 3,
+            Err(_) => return ANSWER_NOT_WRITTEN,
         };
     }
     match out
@@ -233,7 +252,7 @@ pub fn main(heap: &'static Heap) -> i32 {
         .and_then(|_| out.flush())
     {
         Ok(()) => 0,
-        Err(_) => 4,
+        Err(_) => NOT_SENT,
     }
 }
 
@@ -289,6 +308,16 @@ mod tests {
     /// A `Heap` that is not the process's allocator is caught: the child
     /// would otherwise parse with no limit at all. (Unit tests run on the
     /// system allocator; the trust tests prove the armed limit.)
+    /// PR 184 final review (finding 2): every exit code the helper itself
+    /// returns differs from the launcher's own 126 and 127 (exec failed),
+    /// so the parent can tell a launch failure from the helper's end.
+    #[test]
+    fn the_helper_never_exits_with_the_launchers_codes() {
+        for code in EXIT_CODES {
+            assert!(!LAUNCHER_CODES.contains(&code), "{code}");
+        }
+    }
+
     /// PR 184 final review: the mark is given only once the whole input
     /// is read: never for a short input or a bad header.
     #[test]

@@ -25,7 +25,9 @@ use am_domain::{
     Acquired, Actor, ClaimState, CleanupDone, CleanupPolicy, Connector, ExtractAs, FileExtract,
     KeptCopy, SourceSpec, SourceState,
 };
-use am_store::{LoadCommand, LoadFailure, NewSourceRecord, Store, WriteCommand};
+use am_store::{
+    LoadCommand, LoadFailure, NewSourceRecord, START_FAILURES_MAX, Store, WriteCommand,
+};
 use serde_json::json;
 
 /// The largest file a load decodes as text or reads a PDF's text layer
@@ -228,7 +230,7 @@ fn is_the_loaded(c: &am_domain::LoadedCleanup, item: &Acquired) -> bool {
     c.file_name == item.name
         && c.dev == item.stamp.dev
         && c.ino == item.stamp.ino
-        && c.modified_ns == item.stamp.modified_ns
+        && c.modified_ns == i128::from(item.stamp.mtime_key())
 }
 
 /// The cleanup `policy` of `item`, after its load committed; a failure is
@@ -431,8 +433,6 @@ pub async fn run_load(
                 continue;
             }
             Some(ClaimState::Failed { retry: true, .. }) => {}
-            Some(ClaimState::Failed { held: Some(h), .. })
-                if h != (item.stamp.dev, item.stamp.ino, item.stamp.modified_ns) => {}
             Some(ClaimState::Failed { reason, .. }) => {
                 out.skipped += 1;
                 out.lines.push(format!(
@@ -447,6 +447,23 @@ pub async fn run_load(
                 continue;
             }
             _ => {}
+        }
+        // A file the parser failed to start on three times is held: no
+        // load starts the parser on it again (a copy is another file).
+        match states.held(id, &item.sha256, &item.stamp) {
+            Ok(false) => {}
+            Ok(true) => {
+                out.skipped += 1;
+                out.lines.push(format!(
+                    "{name}: skipped: the parser failed to start {START_FAILURES_MAX} times on this file; it stays in the drop folder (a copy of it put there is tried)"
+                ));
+                continue;
+            }
+            Err(e) => {
+                out.skipped += 1;
+                out.lines.push(format!("{name}: skipped: {e}"));
+                continue;
+            }
         }
         if claimed >= spec.limits.max_items
             || bytes.saturating_add(item.size) > spec.limits.max_bytes
@@ -489,7 +506,6 @@ pub async fn run_load(
             sha256: item.sha256.clone(),
             file_name: name.clone(),
             size: item.size,
-            stamp: item.stamp,
         }) {
             out.skipped += 1;
             out.lines.push(format!("{name}: skipped: {e}"));
@@ -540,7 +556,7 @@ pub async fn run_load(
             Err((why, retry, start_failed)) => {
                 out.failed += 1;
                 out.lines.push(format!("{name}: failed: {why}"));
-                let _ = exec(LoadCommand::Fail {
+                if let Err(e) = exec(LoadCommand::Fail {
                     run_id: run_id.clone(),
                     source_id: id.clone(),
                     sha256: item.sha256.clone(),
@@ -548,7 +564,10 @@ pub async fn run_load(
                     retry,
                     start_failed,
                     stamp: item.stamp,
-                });
+                }) {
+                    out.lines
+                        .push(format!("{name}: its failure could not be recorded: {e}"));
+                }
                 failures.push((name.clone(), why));
             }
         }

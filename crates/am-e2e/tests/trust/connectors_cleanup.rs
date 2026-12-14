@@ -275,7 +275,6 @@ async fn an_interrupted_claim_is_loaded_once_after_restart() {
                 sha256: sha256(&bytes),
                 file_name: "crash.txt".into(),
                 size: bytes.len() as u64,
-                stamp: stamp_of(&env.drop_dir("drops").join("crash.txt")),
             }),
         )
         .unwrap();
@@ -431,7 +430,6 @@ async fn a_committed_file_whose_cleanup_never_ran_is_archived_by_the_next_load()
                 sha256: hash.clone(),
                 file_name: "late.txt".into(),
                 size: bytes.len() as u64,
-                stamp: stamp_of(&env.drop_dir("drops").join("late.txt")),
             }),
         )
         .unwrap();
@@ -621,7 +619,6 @@ async fn a_switch_to_delete_applies_only_to_files_loaded_after_it() {
                 sha256: hash.clone(),
                 file_name: "before.txt".into(),
                 size: bytes.len() as u64,
-                stamp: stamp_of(&env.drop_dir("drops").join("before.txt")),
             }),
         )
         .unwrap();

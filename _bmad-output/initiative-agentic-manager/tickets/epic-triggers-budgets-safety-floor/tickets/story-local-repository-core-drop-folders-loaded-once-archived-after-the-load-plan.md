@@ -88,3 +88,7 @@ New tests: `a_child_stopped_before_it_began_is_not_blamed_on_the_file`, `the_rea
 `a_parser_that_fails_to_start_three_times_is_not_retried_again` (sandbox_load_isolated: no `load_parser_not_started` notice after the third start failure) and `a_copy_whose_archive_move_fails_raises_a_notice` (connectors_cleanup: no `load_duplicate_left` notice) fail before any `src/` change.
 
 Review of this change (one round, over 100 lines), red first: the re-drop step added to `a_parser_that_fails_to_start_three_times_is_not_retried_again` (the same content dropped again as a new file is skipped for good) and `a_parser_that_cannot_be_spawned_is_never_counted` (a spawn failure counts towards the cap) fail.
+
+## Red run (final review round 2 of the cap, 2026-12-14)
+
+Before any `src/` change: `two_files_with_the_same_bytes_are_each_held_after_three_tries` failed (10 parser starts, not 6: two files with one content reset each other's hold) and `a_helper_the_launcher_cannot_start_is_not_launched` (am-app `extract_cli`, through the real `agentic __exec-clean`) failed (`NotStarted { launched: true }` for the launcher's exit 127). `a_moved_back_file_stays_held_and_a_copy_gets_its_own_tries` and `a_file_with_an_mtime_past_the_store_range_is_held_and_skipped_cleanly` passed before the change: the earlier hold already kept a moved file, and APFS keeps mtimes in the i64 nanosecond range, so finding 5 cannot be reached on macOS (the one `FileStamp::mtime_key` is used on both sides anyway). `the_helper_never_exits_with_the_launchers_codes` guards the code split.
