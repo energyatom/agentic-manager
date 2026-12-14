@@ -25,7 +25,9 @@
 //!    record is `account_listed` (story 2.13: listed unconfirmed by
 //!    `accounts migrate`) is refused naming `agentic accounts change <id>`.
 //!
-//! A hash that fails while another process holds `user.lock`, or that
+//! A hash that fails while another process holds `user.lock`, or after
+//! which the file or its History moved (a write that finished between the
+//! read and the lock probe, DR-357), or that
 //! equals a pending intent's new hash, is a write in flight: the check waits
 //! for the lock (bounded) and runs once more. After the key is read and
 //! before it is sent, the caller compares [`stamp`] with the one the check
@@ -558,7 +560,11 @@ fn once(places: &Places, id: &str) -> Once {
         let why = format!(
             "{USER_ACCOUNTS_FILE} was changed on disk outside the app since the app last wrote it"
         );
-        if am_store::user::user_lock_is_held(&places.user) {
+        // DR-357: a write that began and finished between this read and
+        // the lock probe left the lock free; the store having moved since
+        // the read says so. Either way the check waits and runs once more,
+        // and a file that still differs then is refused.
+        if am_store::user::user_lock_is_held(&places.user) || moved(places, &standing) {
             return Once::InFlight(why);
         }
         if standing.pending_holds() {
@@ -622,6 +628,18 @@ fn once(places: &Places, id: &str) -> Once {
         },
         key,
     }))
+}
+
+/// DR-357: true when the user Accounts file or its latest History entry is
+/// no longer what `standing` read (a write in between). Read-only; a store
+/// that cannot be read again counts as moved, and the check's next run
+/// refuses it in its own words. Never a reason to pass: the run after it
+/// compares the hashes afresh.
+fn moved(places: &Places, standing: &Standing) -> bool {
+    match Standing::read(places) {
+        Ok(now) => now.file.sha256 != standing.file.sha256 || now.seq() != standing.seq(),
+        Err(_) => true,
+    }
 }
 
 /// Where the user store stands for `id` now (read-only): compared with a
