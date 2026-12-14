@@ -56,4 +56,16 @@ Applied:
 - AGENTS.md: the hook rule.
 - The verify-only check of findings 1, 2 and 6 passed.
 
-**Open:** applying the name refusal to linked folders. No code path decides today whether a linked-folder file may go to a model off this Mac. The only user of `FolderAccess` outside am-tools is the spike's criterion 4, so where the rule goes is back with the owner.
+Applying the name refusal to linked folders: no code path decides today whether a linked-folder file may go to a model off this Mac (the only user of `FolderAccess` outside am-tools is the spike's criterion 4). The owner's answer, verbatim:
+
+> Record the -cloud refusal as a verify line on the stories that first send linked-folder files to a model; not on the spike tool.
+>
+> Then merge #187 on all-green once the reviewer-on-cloud-model test is in.
+
+Recorded as a verify line (a `-cloud` / `:cloud` model on a local Account counts as off this Mac, with a test) on:
+
+- 12.22, Folder access: it wires `read_file` and folder file parts into runs.
+- 12.23, fan-out over a folder: it sends the folder's files to each branch seat.
+- 4.17, the classifier: it decides the folder widening for a seat on a cloud model.
+
+The reviewer-on-cloud-model test is in (commit b9cfacf).
