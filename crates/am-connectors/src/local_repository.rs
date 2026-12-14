@@ -413,11 +413,24 @@ impl Connector for LocalRepository {
         // the load hashed: a file renamed over it meanwhile is put back.
         let aside_name = format!(".loaded-{}", item.sha256);
         let aside = self.in_drop(&aside_name)?;
+        // Never over a hidden file left by an earlier cleanup.
+        if fs::symlink_metadata(aside.absolute()).is_ok() {
+            return Err(format!(
+                "a hidden file `{aside_name}` from an earlier cleanup is in the drop folder, so the file was left as it is"
+            ));
+        }
         fs::rename(from.absolute(), aside.absolute())
             .map_err(|e| format!("the file could not be moved ({e})"))?;
+        // The very file, unchanged (ctime moves on a rename; the rest not).
         let same = fs::symlink_metadata(aside.absolute())
             .map(|m| {
-                m.file_type().is_file() && m.dev() == item.stamp.dev && m.ino() == item.stamp.ino
+                let now = stamp(&m);
+                m.file_type().is_file()
+                    && m.nlink() == 1
+                    && now.dev == item.stamp.dev
+                    && now.ino == item.stamp.ino
+                    && now.len == item.stamp.len
+                    && now.modified_ns == item.stamp.modified_ns
             })
             .unwrap_or(false);
         if !same {

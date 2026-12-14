@@ -381,13 +381,14 @@ impl am_domain::FileExtract for ChildExtract {
                 .await
                 .map_err(|refusal| am_domain::ExtractRefused {
                     words: refusal.to_string(),
-                    // The parser could not be reached or started: nothing
+                    // The parser's input could not be handed over: nothing
                     // was learnt of the file, so a later load tries again.
+                    // A child that stopped without an answer may have been
+                    // stopped by the file (a crash, a garbled answer), so
+                    // that content is not parsed again as it is.
                     retry: matches!(
                         refusal,
-                        am_extract::Refusal::Path(_)
-                            | am_extract::Refusal::NotAFile { .. }
-                            | am_extract::Refusal::ChildFailed { .. }
+                        am_extract::Refusal::Path(_) | am_extract::Refusal::NotAFile { .. }
                     ),
                 })?;
             let notice = got.notice();

@@ -73,6 +73,12 @@ pub enum LoadCommand {
         output: String,
         failure: Option<LoadFailure>,
     },
+    /// The cleanup a committed load owed ran (whatever its outcome).
+    CleanupRan {
+        run_id: String,
+        source_id: String,
+        sha256: String,
+    },
     /// A cleanup failed after its load committed: one notice (its detail,
     /// naming the file, untrusted).
     CleanupFailed {
@@ -376,6 +382,10 @@ pub(crate) fn apply(
                 ],
             )?;
             tx.execute(
+                "INSERT INTO pending_cleanups (source_id, sha256, file_name, load_run_id) VALUES (?1, ?2, ?3, ?4)",
+                params![record.source_id, record.sha256, record.file_name, run_id],
+            )?;
+            tx.execute(
                 "INSERT INTO source_items (source_id, item_key, sha256, last_load_run, first_seen_at, last_seen_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
                  ON CONFLICT (source_id, item_key) DO UPDATE SET sha256 = excluded.sha256, last_load_run = excluded.last_load_run, last_seen_at = excluded.last_seen_at",
                 params![
@@ -471,6 +481,23 @@ pub(crate) fn apply(
                 Some(json!({"status": status, "output_sha256": crate::audit::sha256_hex(output)})),
             ));
             Ok(entries)
+        }
+        LoadCommand::CleanupRan {
+            run_id,
+            source_id,
+            sha256,
+        } => {
+            system_only(actor, "records a cleanup")?;
+            running_load(tx, run_id, source_id)?;
+            tx.execute(
+                "DELETE FROM pending_cleanups WHERE source_id = ?1 AND sha256 = ?2",
+                params![source_id, sha256],
+            )?;
+            Ok(vec![(
+                "load.cleanup_ran".into(),
+                run_id.clone(),
+                Some(json!({"sha256": sha256})),
+            )])
         }
         LoadCommand::CleanupFailed {
             source_id,
@@ -580,14 +607,14 @@ impl Reader {
         ))
     }
 
-    /// The content hash of `source`'s item for the file `name`, as its last
-    /// committed load stored it.
-    pub fn loaded_as(&self, source: &str, name: &str) -> Result<Option<String>, StoreError> {
+    /// The file name a committed load of `source`'s content `sha256`
+    /// still owes a cleanup for.
+    pub fn cleanup_owed(&self, source: &str, sha256: &str) -> Result<Option<String>, StoreError> {
         Ok(self
             .conn
             .query_row(
-                "SELECT sha256 FROM source_items WHERE source_id = ?1 AND item_key = ?2",
-                params![source, format!("file:{name}")],
+                "SELECT file_name FROM pending_cleanups WHERE source_id = ?1 AND sha256 = ?2",
+                params![source, sha256],
                 |r| r.get(0),
             )
             .optional()?)
@@ -645,10 +672,10 @@ impl SourceState for StoreSourceState {
             .and_then(|r| r.claim_of(source, sha256))
             .map_err(|e| e.to_string())
     }
-    fn loaded_as(&self, source: &str, name: &str) -> Result<Option<String>, String> {
+    fn cleanup_owed(&self, source: &str, sha256: &str) -> Result<Option<String>, String> {
         self.store
             .reader()
-            .and_then(|r| r.loaded_as(source, name))
+            .and_then(|r| r.cleanup_owed(source, sha256))
             .map_err(|e| e.to_string())
     }
 }

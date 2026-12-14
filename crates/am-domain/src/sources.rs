@@ -184,9 +184,9 @@ pub enum ClaimState {
 /// claims an item.
 pub trait SourceState: Send + Sync {
     fn claim_of(&self, source: &str, sha256: &str) -> Result<Option<ClaimState>, String>;
-    /// The content hash the Source's item for the file named `name` was
-    /// last loaded with (`None` when no load of that name committed).
-    fn loaded_as(&self, source: &str, name: &str) -> Result<Option<String>, String>;
+    /// The file name a committed load of the content `sha256` still owes
+    /// its cleanup for (`None` once that cleanup ran).
+    fn cleanup_owed(&self, source: &str, sha256: &str) -> Result<Option<String>, String>;
 }
 
 /// What to extract a file as.

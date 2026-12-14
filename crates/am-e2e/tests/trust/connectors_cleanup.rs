@@ -322,6 +322,31 @@ async fn a_cleanup_failure_after_commit_raises_a_notice_and_never_reloads() {
     assert_eq!(again.code, 0, "{}", again.all());
     assert_eq!(env.records("drops").len(), 1, "never loaded again");
     assert!(again.out.contains("stuck.txt"), "{}", again.all());
+    // Review round 2: a cleanup that ran (and failed, with its notice) is
+    // not run again, so no second notice.
+    let raised = env
+        .reader()
+        .open_notices()
+        .unwrap()
+        .iter()
+        .filter(|n| n.kind == "load_cleanup_failed")
+        .count();
+    assert_eq!(raised, 1, "{}", again.all());
+    assert_eq!(env.names(&env.drop_dir("drops")), vec!["stuck.txt"]);
+}
+
+/// Review round 2: under `keep`, a later load never runs a cleanup on the
+/// kept file, so a later switch to `archive` touches only new files.
+#[tokio::test]
+async fn a_kept_file_is_never_cleaned_up_by_a_later_load() {
+    let env = Env::new();
+    env.put("kept", "stays.txt", b"kept by the owner\n");
+    let first = env.load("kept").await;
+    assert_eq!(first.code, 0, "{}", first.all());
+    let again = env.load("kept").await;
+    assert_eq!(again.code, 0, "{}", again.all());
+    assert!(!again.out.contains("cleanup runs now"), "{}", again.all());
+    assert_eq!(env.names(&env.drop_dir("kept")), vec!["stays.txt"]);
 }
 
 /// A corrupt PDF stays in the drop folder with a Failure item naming it.
@@ -375,33 +400,62 @@ async fn a_load_runs_only_in_an_interactive_terminal() {
 }
 
 /// Review round 1: a load that committed but whose cleanup never ran (the
-/// process stopped between them; here, a `keep` load) is cleaned up by the
-/// next load, which stores nothing twice.
+/// process stopped between them: its commit written here directly) is
+/// cleaned up by the next load, which stores nothing twice.
 #[tokio::test]
 async fn a_committed_file_whose_cleanup_never_ran_is_archived_by_the_next_load() {
     let env = Env::new();
-    env.put("drops", "late.txt", b"committed, never archived\n");
+    let bytes = b"committed, never archived\n".to_vec();
+    env.put("drops", "late.txt", &bytes);
+    let hash = sha256(&bytes);
     {
         let opened = env.open();
-        let spec = SourceSpec {
-            id: "drops".into(),
-            connector: "local-repository".into(),
-            owner_seat: "keeper".into(),
-            cleanup: CleanupPolicy::Keep,
-            table_output: false,
-            limits: LoadLimits::default(),
-        };
-        let deps = am_engine::sources::LoadDeps {
-            connector: Arc::new(am_connectors::LocalRepository::new(&opened.layout, "drops")),
-            extract: am_app::extract::file_extract(
-                &drop_rig::isolated(&env.helper),
-                &env.drop_dir("drops"),
-            ),
-        };
-        let outcome = am_engine::sources::run_load(&opened.store, owner(), &spec, &deps)
-            .await
-            .unwrap();
-        assert_eq!(outcome.loaded, 1, "{outcome:?}");
+        let w = opened.store.writer();
+        let run_id = am_store::new_id();
+        w.exec(
+            owner(),
+            WriteCommand::Load(LoadCommand::Begin {
+                run_id: run_id.clone(),
+                step_run_id: am_store::new_id(),
+                source_id: "drops".into(),
+                origin: "manual".into(),
+            }),
+        )
+        .unwrap();
+        w.exec(
+            engine(),
+            WriteCommand::Load(LoadCommand::Claim {
+                run_id: run_id.clone(),
+                source_id: "drops".into(),
+                sha256: hash.clone(),
+                file_name: "late.txt".into(),
+                size: bytes.len() as u64,
+            }),
+        )
+        .unwrap();
+        w.exec(
+            engine(),
+            WriteCommand::Load(LoadCommand::Commit {
+                run_id,
+                record: Box::new(am_store::NewSourceRecord {
+                    id: am_store::new_id(),
+                    source_id: "drops".into(),
+                    connector: "local-repository".into(),
+                    kind: "text".into(),
+                    file_name: "late.txt".into(),
+                    sha256: hash.clone(),
+                    size: bytes.len() as u64,
+                    media_type: "text/plain".into(),
+                    text: Some(am_domain::UntrustedData::text(
+                        "test",
+                        "committed, never archived\n",
+                    )),
+                    notice: None,
+                    record_path: None,
+                }),
+            }),
+        )
+        .unwrap();
     }
     assert_eq!(env.names(&env.drop_dir("drops")), vec!["late.txt"]);
     let ran = env.load("drops").await;

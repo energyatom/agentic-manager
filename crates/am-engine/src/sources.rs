@@ -161,6 +161,17 @@ async fn record_of(
         let item = item.clone();
         blocking(move || connector.read(&item, PARSE_MAX))
     };
+    // A file over the parse limit is refused for its size, not for a cause
+    // outside it: it is not tried again as it is.
+    if matches!(how, Kind::Text | Kind::Pdf) && item.size > PARSE_MAX {
+        return Err((
+            format!(
+                "it is {} bytes, over the {PARSE_MAX}-byte limit for parsing",
+                item.size
+            ),
+            false,
+        ));
+    }
     match how {
         Kind::Text => {
             let bytes = read(deps).await.map_err(outside)?;
@@ -218,11 +229,13 @@ async fn cleanup(
     exec: &dyn Fn(LoadCommand) -> Result<(), am_store::StoreError>,
     out: &mut LoadOutcome,
 ) {
+    let run_id = out.run_id.clone();
     let name = &item.name;
     let connector = deps.connector.clone();
     let it = item.clone();
     let policy = spec.cleanup;
-    match blocking(move || connector.cleanup(&it, policy)).await {
+    let done = blocking(move || connector.cleanup(&it, policy)).await;
+    match done {
         Ok(CleanupDone::Archived(to)) => out.lines.push(format!(
             "{name}: moved to the Source's archive folder as {to}"
         )),
@@ -240,6 +253,14 @@ async fn cleanup(
                     .push(format!("{name}: the cleanup notice was not raised: {e}"));
             }
         }
+    }
+    if let Err(e) = exec(LoadCommand::CleanupRan {
+        run_id: run_id.to_string(),
+        source_id: spec.id.clone(),
+        sha256: item.sha256.clone(),
+    }) {
+        out.lines
+            .push(format!("{name}: the cleanup was not recorded: {e}"));
     }
 }
 
@@ -327,10 +348,11 @@ pub async fn run_load(
         match state {
             Some(ClaimState::Loaded) => {
                 out.skipped += 1;
-                // The very file whose load committed (its name holds this
-                // content): a cleanup that never ran (the process stopped
-                // between the commit and it) runs now.
-                if states.loaded_as(id, name)?.as_deref() == Some(item.sha256.as_str()) {
+                // The very file whose load committed and whose cleanup is
+                // still owed (the process stopped between the commit and
+                // it): that cleanup runs now. A cleanup that ran (archived,
+                // kept, or failed with its notice) is never run again.
+                if states.cleanup_owed(id, &item.sha256)?.as_deref() == Some(name.as_str()) {
                     out.lines.push(format!(
                         "{name}: loaded already (sha256 {short}…); its cleanup runs now"
                     ));

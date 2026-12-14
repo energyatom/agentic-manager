@@ -45,11 +45,11 @@ CREATE TRIGGER processed_files_kept BEFORE DELETE ON processed_files
 BEGIN SELECT RAISE(ABORT, 'a claim is never deleted'); END;
 
 CREATE TRIGGER processed_files_by_a_load BEFORE INSERT ON processed_files
-WHEN (SELECT kind FROM runs WHERE id = NEW.load_run_id) IS NOT 'load'
+WHEN (SELECT kind = 'load' AND source_id = NEW.source_id FROM runs WHERE id = NEW.load_run_id) IS NOT 1
 BEGIN SELECT RAISE(ABORT, 'only a load run claims a file'); END;
 
 CREATE TRIGGER processed_files_reclaimed_by_a_load BEFORE UPDATE OF load_run_id ON processed_files
-WHEN (SELECT kind FROM runs WHERE id = NEW.load_run_id) IS NOT 'load'
+WHEN (SELECT kind = 'load' AND source_id = NEW.source_id FROM runs WHERE id = NEW.load_run_id) IS NOT 1
 BEGIN SELECT RAISE(ABORT, 'only a load run claims a file'); END;
 
 -- Source records (AD-39, AD-10): untrusted at rest (`taint` is 1 on every
@@ -85,7 +85,7 @@ CREATE TRIGGER source_records_kept BEFORE DELETE ON source_records
 BEGIN SELECT RAISE(ABORT, 'a source record is never deleted'); END;
 
 CREATE TRIGGER source_records_by_a_load BEFORE INSERT ON source_records
-WHEN (SELECT kind FROM runs WHERE id = NEW.load_run_id) IS NOT 'load'
+WHEN (SELECT kind = 'load' AND source_id = NEW.source_id FROM runs WHERE id = NEW.load_run_id) IS NOT 1
 BEGIN SELECT RAISE(ABORT, 'only a load run stores a source record'); END;
 
 -- Each item a Source has seen (AD-39 incremental state): for a Local
@@ -98,6 +98,26 @@ CREATE TABLE source_items (
     first_seen_at TEXT NOT NULL,
     last_seen_at TEXT NOT NULL,
     PRIMARY KEY (source_id, item_key)
+);
+
+CREATE TRIGGER source_items_by_a_load BEFORE INSERT ON source_items
+WHEN (SELECT kind = 'load' AND source_id = NEW.source_id FROM runs WHERE id = NEW.last_load_run) IS NOT 1
+BEGIN SELECT RAISE(ABORT, 'only a load run of its Source sees an item'); END;
+
+CREATE TRIGGER source_items_seen_by_a_load BEFORE UPDATE OF last_load_run ON source_items
+WHEN (SELECT kind = 'load' AND source_id = NEW.source_id FROM runs WHERE id = NEW.last_load_run) IS NOT 1
+BEGIN SELECT RAISE(ABORT, 'only a load run of its Source sees an item'); END;
+
+-- A cleanup a committed load still owes (review round 2): written with the
+-- record, removed once the cleanup ran (archived, deleted, kept, or failed
+-- with its notice). A load re-runs only a cleanup still owed, so a file the
+-- owner keeps, or one whose cleanup failed, is never touched again.
+CREATE TABLE pending_cleanups (
+    source_id TEXT NOT NULL,
+    sha256 TEXT NOT NULL CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+    file_name TEXT NOT NULL,
+    load_run_id TEXT NOT NULL REFERENCES runs(id),
+    PRIMARY KEY (source_id, sha256)
 );
 
 -- A cleanup that failed after its load committed is a notice. `notices` is
