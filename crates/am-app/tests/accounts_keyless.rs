@@ -2620,3 +2620,47 @@ async fn remove_describes_an_entry_by_its_records_key_state() {
     assert!(!ran.out.contains("It had no key"), "{}", ran.all());
     assert_eq!(kit.key("keyed-local").as_deref(), Some(LOCAL_CANARY));
 }
+
+/// DR-195 (DR-188): a `--no-key` provider change leaves the Account's key
+/// in the Keychain. `remove` afterwards never says it had no key: it says
+/// it has none now, that the key it had before may still be in the
+/// Keychain, and how to delete it. It makes no Keychain call (the last
+/// keyed confirmation is a store read), the key stays, and is never shown.
+#[tokio::test]
+async fn remove_after_a_keyless_provider_change_says_the_old_key_may_remain() {
+    let env = env();
+    let keychain = FakeSecretStore::new();
+    add_keyed(&env, &keychain, "cloud", "anthropic", None, ROUTER_CANARY).await;
+    let kit = Kit::typing(&keychain, &["cloud", YES]);
+    let changed = kit
+        .run(
+            &env,
+            &[
+                "change",
+                "cloud",
+                "--provider",
+                "openai-compatible",
+                "--base-url",
+                LOOP,
+                "--no-key",
+            ],
+        )
+        .await;
+    assert_eq!(changed.code, 0, "setup: {}", changed.all());
+    assert_eq!(kit.key("cloud").as_deref(), Some(ROUTER_CANARY));
+
+    let kit = Kit::new(FakeTerminal::new(), &keychain);
+    let ran = kit.run(&env, &["remove", "cloud"]).await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert!(kit.calls().is_empty(), "{:?}", kit.calls());
+    assert!(!ran.out.contains("It had no key"), "{}", ran.all());
+    for part in [
+        "may still be in the Keychain",
+        "delete the entry 'cloud' of service agentic-manager in Keychain Access",
+    ] {
+        assert!(ran.out.contains(part), "says {part}: {}", ran.all());
+    }
+    assert_eq!(kit.key("cloud").as_deref(), Some(ROUTER_CANARY));
+    assert_no_key_leaked(&env, &[changed.all(), ran.all()], &[ROUTER_CANARY]);
+}

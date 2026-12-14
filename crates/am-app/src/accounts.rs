@@ -1282,6 +1282,10 @@ fn remove(
     // Story 2.10 (review K5): what the words say of its key follows its
     // live record's key state (with none, its entry's).
     let record = key_use::live_record(&places, id).map(|r| r.map(|(d, _)| d.key_state()));
+    // DR-195 (DR-188): a `--no-key` provider change, or one cut short,
+    // leaves the key its last keyed confirmation stored. A store read; no
+    // Keychain call.
+    let keyed_before = key_use::last_confirmed(&places, id).map(|d| d.is_some());
     let entry_keyless = now
         .file
         .accounts
@@ -1326,7 +1330,7 @@ fn remove(
             scan_now.unreachable_words()
         )
     };
-    let key = removed_key_words(id, record, entry_keyless);
+    let key = removed_key_words(id, record, entry_keyless, keyed_before);
     let _ = writeln!(
         out,
         "agentic: removed the Account '{id}' from this Mac's Accounts. The change is recorded in History (entry {}) and can be undone from the app's History when the UI ships. {key}{skipped}",
@@ -1362,19 +1366,27 @@ fn is_keyless(account: &am_config::Account, record: Option<KeyState>) -> bool {
 /// What `remove` says of the removed Account's key (story 2.10, review K5):
 /// its live record's key state decides (`record`); with no live record, its
 /// entry's (`entry_keyless`, [`is_keyless`]). A record that could not be
-/// read never reads as keyless. The command made no Keychain call either
-/// way.
+/// read never reads as keyless. DR-195: a keyless Account whose last keyed
+/// confirmation stored a key (`keyed_before`, [`key_use::last_confirmed`];
+/// one that could not be read counts) is told that key may still be in
+/// the Keychain, and how to delete it. The command made no Keychain call
+/// either way.
 fn removed_key_words(
     id: &str,
     record: Result<Option<KeyState>, String>,
     entry_keyless: bool,
+    keyed_before: Result<bool, String>,
 ) -> String {
     let keyless = match record {
         Ok(Some(state)) => state == KeyState::None,
         Ok(None) => entry_keyless,
         Err(_) => false,
     };
-    if keyless {
+    if keyless && keyed_before != Ok(false) {
+        format!(
+            "It has no key now, so no Keychain entry was read or changed, but a key from an earlier setup of '{id}' may still be in the Keychain; delete the entry '{id}' of service agentic-manager in Keychain Access if nothing needs it."
+        )
+    } else if keyless {
         "It had no key, so no Keychain entry was read or changed.".to_string()
     } else {
         format!(
@@ -2562,13 +2574,23 @@ mod tests {
     /// Story 2.10 (review K5): `remove`'s words follow the live record's key
     /// state, the entry's only with no record, and a record that could not
     /// be read never reads as "It had no key", whatever the entry holds.
+    /// DR-195: neither does an Account whose last keyed confirmation may
+    /// have left a key (or whose records could not be read to tell).
     #[test]
     fn removes_words_never_say_no_key_when_the_record_cannot_be_read() {
         let no_key = "It had no key";
+        let may_remain = "may still be in the Keychain";
         for entry_keyless in [true, false] {
-            let words = removed_key_words("llama", Err("store busy".into()), entry_keyless);
-            assert!(!words.contains(no_key), "{entry_keyless}: {words}");
-            assert!(words.contains("stays in the Keychain"), "{words}");
+            for keyed_before in [Ok(false), Ok(true), Err("store busy".to_string())] {
+                let words = removed_key_words(
+                    "llama",
+                    Err("store busy".into()),
+                    entry_keyless,
+                    keyed_before,
+                );
+                assert!(!words.contains(no_key), "{entry_keyless}: {words}");
+                assert!(words.contains("stays in the Keychain"), "{words}");
+            }
         }
         for (record, entry_keyless, keyless) in [
             (Ok(Some(KeyState::None)), false, true),
@@ -2576,12 +2598,27 @@ mod tests {
             (Ok(None), true, true),
             (Ok(None), false, false),
         ] {
-            let words = removed_key_words("llama", record.clone(), entry_keyless);
+            let words = removed_key_words("llama", record.clone(), entry_keyless, Ok(false));
             assert_eq!(
                 words.contains(no_key),
                 keyless,
                 "{record:?} {entry_keyless}: {words}"
             );
+            assert!(!words.contains(may_remain), "{words}");
+            for keyed_before in [Ok(true), Err("store busy".to_string())] {
+                let words =
+                    removed_key_words("llama", record.clone(), entry_keyless, keyed_before.clone());
+                assert!(
+                    !words.contains(no_key),
+                    "{record:?} {keyed_before:?}: {words}"
+                );
+                assert!(words.contains("Keychain Access"), "{words}");
+                assert_eq!(
+                    words.contains(may_remain),
+                    keyless,
+                    "{record:?} {entry_keyless} {keyed_before:?}: {words}"
+                );
+            }
         }
     }
 
