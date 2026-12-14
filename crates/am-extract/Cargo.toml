@@ -1,6 +1,6 @@
 [package]
 name = "am-extract"
-description = "Text extractor (AD-30): the capped `agentic __extract` child and its parent side."
+description = "Text extractor (AD-30): the capped `agentic-extract __extract` child and its parent side."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

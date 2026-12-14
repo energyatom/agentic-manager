@@ -1,13 +1,17 @@
-//! Story 4.6 (AD-30, AD-13): the real `agentic` binary runs the extract
-//! child. `am_app::extract::command_for` starts it as `agentic __exec-clean
-//! <agentic> __extract` (descriptors 0 to 2 only), and the `Extractor`
-//! reads a file in a linked folder through it. A request it cannot read is
-//! answered with a refusal line, not a crash.
+//! Story 4.6 (AD-30, AD-13), its own binary since the owner's 2026-12-13
+//! decision: the real `agentic` binary starts the extract child
+//! `agentic-extract`, found only beside itself.
+//! `am_app::extract::command_for` starts it as `agentic __exec-clean
+//! <dir>/agentic-extract __extract` (descriptors 0 to 2 only), and the
+//! `Extractor` reads a file in a linked folder through it. A request it
+//! cannot read is answered with a refusal line, not a crash. A missing,
+//! linked or non-executable child is refused before anything starts, and
+//! `agentic` itself has no extract mode any more.
 #![forbid(unsafe_code)]
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use am_domain::{Access, GrantRoot, UntrustedContent};
@@ -17,14 +21,30 @@ fn agentic() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_agentic"))
 }
 
+fn agentic_extract() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_agentic-extract"))
+}
+
 #[tokio::test]
 async fn the_agentic_binary_extracts_through_exec_clean() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), b"caf\xe9").unwrap();
     let root = GrantRoot::new("work", dir.path().canonicalize().unwrap(), Access::Read);
-    let command = am_app::extract::command_for(agentic());
+    let command = am_app::extract::command_for(&agentic()).unwrap();
+    let real = agentic().canonicalize().unwrap();
+    assert_eq!(command.program, real);
     assert_eq!(command.args[0], "__exec-clean");
+    assert_eq!(
+        PathBuf::from(&command.args[1]),
+        real.parent().unwrap().join("agentic-extract")
+    );
+    assert_eq!(
+        PathBuf::from(&command.args[1]),
+        agentic_extract().canonicalize().unwrap(),
+        "the child is the agentic-extract binary cargo built beside agentic"
+    );
     assert_eq!(command.args[2], "__extract");
+    assert_eq!(command.args.len(), 3);
     let ex = Extractor::new(command, ExtractCaps::default());
     match ex
         .extract_file(&root, "a.txt", ExtractKind::Text)
@@ -41,7 +61,7 @@ async fn the_agentic_binary_extracts_through_exec_clean() {
 
 #[test]
 fn a_request_it_cannot_read_is_answered_with_a_refusal() {
-    let mut child = Command::new(agentic())
+    let mut child = Command::new(agentic_extract())
         .arg("__extract")
         .env_clear()
         .stdin(Stdio::piped())
@@ -61,4 +81,148 @@ fn a_request_it_cannot_read_is_answered_with_a_refusal() {
     assert!(line.starts_with("{\"refused\":"), "{line}");
     assert_eq!(line.matches('\n').count(), 1, "one answer line");
     assert!(out.stderr.is_empty(), "nothing on stderr");
+}
+
+/// `agentic-extract` runs only as `agentic-extract __extract`: a bare
+/// start, another word or an extra argument exits 2 without reading stdin
+/// or answering.
+#[test]
+fn the_child_refuses_any_other_command_line() {
+    for args in [
+        vec![],
+        vec!["serve"],
+        vec!["__extract", "extra"],
+        vec!["--version"],
+    ] {
+        let mut child = Command::new(agentic_extract())
+            .args(&args)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Written but never read: a refusal exits without reading stdin.
+        let _ = child.stdin.take().unwrap().write_all(b"not a header\n");
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}: no answer");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains("started by agentic only"), "{args:?}: {err}");
+    }
+}
+
+/// `agentic` itself no longer has an `__extract` mode: the extract child is
+/// only the separate binary.
+#[test]
+fn agentic_has_no_extract_mode() {
+    let mut child = Command::new(agentic())
+        .arg("__extract")
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _ = child.stdin.take().unwrap().write_all(b"not a header\n");
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("usage: agentic"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains("\"refused\""),
+        "no extract answer: {stdout}"
+    );
+}
+
+/// A folder holding a copy of `agentic` and, maybe, something called
+/// `agentic-extract`.
+fn install(child: Option<&dyn Fn(&Path)>) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("agentic");
+    std::fs::write(&exe, b"#!/bin/sh\nexit 0\n").unwrap();
+    set_mode(&exe, 0o755);
+    if let Some(make) = child {
+        make(&dir.path().join("agentic-extract"));
+    }
+    (dir, exe)
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Fail closed: a missing child, a link, a folder, a file that cannot be
+/// run or that others can change, and a relative `agentic` path are
+/// refused in words naming the path; nothing is started.
+#[test]
+fn a_missing_or_wrong_child_is_refused_in_words() {
+    let (_d, exe) = install(None);
+    let err = am_app::extract::command_for(&exe).unwrap_err();
+    assert!(
+        err.contains("agentic-extract") && err.contains("is missing"),
+        "{err}"
+    );
+    assert!(err.contains("text extraction is off"), "{err}");
+
+    let (_d, exe) = install(Some(&|p: &Path| {
+        std::os::unix::fs::symlink(agentic_extract(), p).unwrap();
+    }));
+    let err = am_app::extract::command_for(&exe).unwrap_err();
+    assert!(err.contains("is a link"), "{err}");
+
+    let (_d, exe) = install(Some(&|p: &Path| std::fs::create_dir(p).unwrap()));
+    let err = am_app::extract::command_for(&exe).unwrap_err();
+    assert!(err.contains("is not a file"), "{err}");
+
+    let (_d, exe) = install(Some(&|p: &Path| {
+        std::fs::write(p, b"#!/bin/sh\n").unwrap();
+        set_mode(p, 0o644);
+    }));
+    let err = am_app::extract::command_for(&exe).unwrap_err();
+    assert!(err.contains("is not executable"), "{err}");
+
+    let (_d, exe) = install(Some(&|p: &Path| {
+        std::fs::write(p, b"#!/bin/sh\n").unwrap();
+        set_mode(p, 0o775);
+    }));
+    let err = am_app::extract::command_for(&exe).unwrap_err();
+    assert!(err.contains("can be changed by other users"), "{err}");
+
+    let err = am_app::extract::command_for(Path::new("agentic")).unwrap_err();
+    assert!(err.contains("is not absolute"), "{err}");
+
+    let err = am_app::extract::command_for(Path::new("/nonexistent/agentic")).unwrap_err();
+    assert!(
+        err.contains("cannot find the running agentic binary"),
+        "{err}"
+    );
+}
+
+/// The child is looked up beside the real `agentic` file, never beside a
+/// link to it: a link to `agentic` in another folder that holds its own
+/// `agentic-extract` does not make that one the child. The command names
+/// the child by absolute path, so nothing looks it up through PATH.
+#[test]
+fn the_child_is_found_beside_the_real_binary_only() {
+    let (real_dir, exe) = install(Some(&|p: &Path| {
+        std::fs::write(p, b"#!/bin/sh\n").unwrap();
+        set_mode(p, 0o755);
+    }));
+    let other = tempfile::tempdir().unwrap();
+    let link = other.path().join("agentic");
+    std::os::unix::fs::symlink(&exe, &link).unwrap();
+    let decoy = other.path().join("agentic-extract");
+    std::fs::write(&decoy, b"#!/bin/sh\n").unwrap();
+    set_mode(&decoy, 0o755);
+    let command = am_app::extract::command_for(&link).unwrap();
+    let real = real_dir.path().canonicalize().unwrap();
+    assert_eq!(command.program, real.join("agentic"));
+    assert_eq!(
+        PathBuf::from(&command.args[1]),
+        real.join("agentic-extract")
+    );
+    assert!(PathBuf::from(&command.args[1]).is_absolute());
 }

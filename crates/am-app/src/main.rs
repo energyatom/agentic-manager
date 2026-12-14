@@ -92,15 +92,9 @@ fn main() {
     // 2 and becomes the server, or refuses (`am_app::exec_clean`).
     let mut raw = std::env::args_os().skip(1);
     let first = raw.next();
-    // Story 4.6 (AD-30, AD-13): the extract child answers one request on
-    // stdin and stdout and exits; nothing else (no runtime, no logger, no
-    // project) starts in it.
-    if first
-        .as_ref()
-        .is_some_and(|a| a == am_app::extract::EXTRACT)
-    {
-        std::process::exit(am_extract::child::main());
-    }
+    // Story 4.6 (AD-30, AD-13): the extract child is its own binary,
+    // `agentic-extract` (src/bin/agentic-extract.rs; owner 2026-12-13);
+    // `agentic` has no `__extract` mode.
     if first.is_some_and(|a| a == am_mcp::EXEC_CLEAN) {
         let not_started = am_app::exec_clean::run(raw.collect());
         warn(&not_started.reason);

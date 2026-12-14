@@ -4,7 +4,7 @@ Pinned `=0.40.0`, `default-features = false` (MIT; owner 2026-12-13: 0.40.0
 for RUSTSEC-2026-0628, which hit 0.38.0's xls, xlsb and ods readers). It
 brings `cfb` 0.17.0 (MIT), its OLE2 container reader, as a required
 dependency. Used only in `am-extract/src/sheet.rs` (story 4.6), inside the
-`agentic __extract` child.
+`agentic-extract __extract` child.
 
 ## The xls, xlsb and ods readers cannot be switched off
 
