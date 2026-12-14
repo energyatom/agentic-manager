@@ -291,3 +291,24 @@ async fn the_agentic_child_refuses_a_bomb_at_its_heap_limit() {
     );
     assert!(err.to_string().contains("file was refused"), "{err}");
 }
+
+/// DR-350: the parent kills the child's process group before it reaps the
+/// child, also after a good answer. The real child has written its answer
+/// and is exiting when its output closes, so the kill must not turn a
+/// success into a refusal: 50 parses in a row all succeed.
+#[tokio::test]
+async fn parses_still_succeed_with_the_group_killed_before_the_reap() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), b"plain words").unwrap();
+    let root = GrantRoot::new("work", dir.path().canonicalize().unwrap(), Access::Read);
+    let ex = Extractor::new(
+        am_app::extract::command_for(&agentic()).unwrap(),
+        ExtractCaps::default(),
+    );
+    for i in 0..50 {
+        match ex.extract_file(&root, "a.txt", ExtractKind::Text).await {
+            Ok(Extraction::Text(_)) => {}
+            other => panic!("parse {i}: {other:?}"),
+        }
+    }
+}

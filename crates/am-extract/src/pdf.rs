@@ -32,8 +32,15 @@
 //! cannot watch (another logger, or warn records compiled out) no PDF is
 //! read ([`Refusal::ReaderWarningsNotWatched`]). Still silent: a loss
 //! pdf_oxide neither returns nor logs (docs/crate-notes/pdf_oxide.md).
+//!
+//! The character marks (DR-351; owner, 2026-12-14). A warning that one
+//! character code could not be decoded, or that a font has no character
+//! map, does not refuse: the text is kept and the extract is marked
+//! ([`crate::TextMarks`]), at whatever point it was logged. Only those
+//! listed sites mark ([`crate::pdf_log`]); every other warning still
+//! refuses as above.
 
-use crate::{Deadline, ExtractCaps, Output, Refusal, pdf_log};
+use crate::{Deadline, ExtractCaps, Output, Refusal, TextMarks, pdf_log};
 
 pub(crate) fn text_layer(
     input: &[u8],
@@ -47,10 +54,11 @@ pub(crate) fn text_layer(
     if !pdf_log::watching() {
         return Err(Refusal::ReaderWarningsNotWatched);
     }
-    let opening = pdf_log::count();
+    let (chars_before, map_before) = (pdf_log::chars_missing(), pdf_log::no_char_map());
+    let opening = pdf_log::refusing();
     let doc = pdf_oxide::PdfDocument::from_bytes(input.to_vec()).map_err(unreadable)?;
     let pages = doc.page_count().map_err(unreadable)?;
-    if pdf_log::count() != opening {
+    if pdf_log::refusing() != opening {
         return Err(Refusal::DocumentNotReadWhole);
     }
     if pages as u64 > u64::from(caps.max_pages) {
@@ -64,11 +72,11 @@ pub(crate) fn text_layer(
     for index in 0..pages {
         deadline.check()?;
         let page = index as u32 + 1;
-        let before = pdf_log::count();
+        let before = pdf_log::refusing();
         if doc.get_page_content_data(index).is_err() {
             return Err(Refusal::PageNotDecoded { page });
         }
-        if pdf_log::count() != before {
+        if pdf_log::refusing() != before {
             return Err(Refusal::PageNotReadWhole { page });
         }
     }
@@ -80,7 +88,7 @@ pub(crate) fn text_layer(
     let mut without_text = Vec::new();
     for index in 0..pages {
         deadline.check()?;
-        let before = pdf_log::count();
+        let before = pdf_log::refusing();
         let page = doc.extract_text(index).map_err(unreadable)?;
         let truncated = doc.take_structured_warnings().iter().any(|w| {
             w.category == pdf_oxide::extractors::warnings::WarningCategory::OperatorCapExceeded
@@ -90,7 +98,7 @@ pub(crate) fn text_layer(
                 page: index as u32 + 1,
             });
         }
-        if pdf_log::count() != before {
+        if pdf_log::refusing() != before {
             return Err(Refusal::DocumentNotReadWhole);
         }
         if page.trim().is_empty() {
@@ -112,16 +120,22 @@ pub(crate) fn text_layer(
     if !pdf_log::watching() {
         return Err(Refusal::ReaderWarningsNotWatched);
     }
+    let marks = TextMarks {
+        chars_missing: pdf_log::chars_missing() != chars_before,
+        no_char_map: pdf_log::no_char_map() != map_before,
+    };
     if without_text.len() == pages || out.chars().all(|c| c.is_whitespace() || c == '\u{c}') {
         return Ok(Output::NoTextLayer {
             pages: pages as u32,
+            marks,
         });
     }
-    if !without_text.is_empty() {
+    if !without_text.is_empty() || marks.any() {
         return Ok(Output::PartialText {
             text: out,
             pages: pages as u32,
             without_text,
+            marks,
         });
     }
     Ok(Output::Text {

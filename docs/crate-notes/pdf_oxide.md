@@ -103,3 +103,36 @@ only).
   shipped): a 500-page PDF giving 55 MB of text peaks at 345 MiB with its
   27 MiB input; one page with a 60 MiB vector content stream at 309 MiB;
   a 500-page, 1,000-words-a-page PDF at 26 MiB.
+
+## Warnings that mark instead of refusing (DR-351, 2026-12-14)
+
+Owner, 2026-12-14: truncation and resource warnings refuse, as built; a
+missing-character warning keeps the text, marked "incomplete: some
+characters couldn't be decoded"; a Type0 font with no ToUnicode keeps the
+text, marked "incomplete: text may be inaccurate (font has no character
+map)" (both marks can apply). `am_extract::pdf_log` tells the sites apart
+by the record's static metadata only (level Warn, `module_path_static`,
+`line`, target equal to the module path), never by its message. The sites,
+read in 0.3.78's source:
+
+| Site | Warning | Class |
+|---|---|---|
+| `fonts::font_dict` 4882 | a CID "could not be mapped to Unicode" (U+FFFD, then dropped) | missing character |
+| `fonts::unicode_decode` 194 | a code "is not a valid Unicode code point" ("?" in its place) | missing character |
+| `fonts::font_dict` 1091 | a Type0 font "has no ToUnicode entry!" (CIDs then read as code points) | no character map |
+| every other warn, any error | resource, truncation, corrupt object, ... | refuse |
+
+On a version bump, re-read these lines: a moved line refuses again (fail
+closed). For 4882 and 1091 `rule_14_page_check`'s mark tests then turn red;
+no hand-built PDF reaches 194 (pdf_oxide maps an invalid code to U+FFFD
+before it in the paths we found), so only the `pdf_log` unit test names it
+and a moved 194 would refuse silently. Still silent: a
+ToUnicode miss in a non-Identity Type0 font becomes U+FFFD at `debug!`
+(font_dict ~4334), never seen by the logger, so that loss is unmarked.
+
+Measured 2026-12-14 on the 51 ordinary PDFs of `docs/crate-notes/log.md`:
+42 text, 2 no text layer, 5 kept and marked (Chinese x3: missing
+characters; Japanese and Korean: no character map), 2 refused (the Hindi
+licence and the ENERGY STAR guide: `object` 291 "Dictionary used where
+Stream expected"; the guide also `document` 3679, a corrupt object read as
+Null).

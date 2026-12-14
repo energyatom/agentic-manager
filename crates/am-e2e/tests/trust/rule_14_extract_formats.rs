@@ -71,7 +71,7 @@ async fn a_scanned_pdf_has_no_text_layer_as_a_result() {
         .await
         .expect("no text layer is a result, not an error");
     assert!(
-        matches!(got, Extraction::NoTextLayer { pages: 1 }),
+        matches!(got, Extraction::NoTextLayer { pages: 1, .. }),
         "{got:?}"
     );
     assert_eq!(got.to_string(), "no text layer");

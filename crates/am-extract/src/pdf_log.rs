@@ -1,19 +1,42 @@
 //! The PDF reader's warnings (DR-345; owner, 2026-12-13: "any warning or
 //! error pdf_oxide logs during an extraction makes the result refused or
-//! incomplete naming the page").
+//! incomplete naming the page"; DR-351, owner, 2026-12-14: "split warnings
+//! into truncation/resource (refuse, as built) and missing-character (keep
+//! the text, mark the extract ...)", and a font with no character map keeps
+//! its text under its own mark).
 //!
 //! pdf_oxide 0.3.78 reports some losses only through `log::warn!` and
 //! `log::error!`: a `/Contents` array element, a Form XObject, a font or
 //! another resource it could not decode and skipped, a Flate stream it
-//! cut short ("partial recovery"), a content stream it gave up on. This
-//! module is the process's one `log::Log`: it counts every record at warn
-//! or error, whatever its target: pdf_oxide's (target or module path
-//! `pdf_oxide...`) and, more conservatively, any other crate's, since in
-//! the child only the parsers run. It never reads a record's
-//! message (`args`), so no file content is formatted, kept or passed on;
-//! only the count moves. `crate::pdf` reads the count around the
-//! document's opening and around each page and refuses the file when it
-//! moved, naming the page when it can.
+//! cut short ("partial recovery"), a content stream it gave up on, a
+//! character code it could not turn into a character. This module is the
+//! process's one `log::Log`: it sorts every record at warn or error,
+//! whatever its target, into one of three counts:
+//!
+//! - [`chars_missing`]: a warning from one of [`CHARS_MISSING_SITES`], the
+//!   pdf_oxide 0.3.78 call sites that say one character code could not be
+//!   turned into a character (dropped, or a "?" put in its place);
+//! - [`no_char_map`]: a warning from [`NO_CHAR_MAP_SITE`], a Type0 font with
+//!   no ToUnicode map (pdf_oxide then reads each code as a code point, so
+//!   the text may be wrong, not only short);
+//! - [`refusing`]: every other warn or error record, from pdf_oxide or, more
+//!   conservatively, any other crate (in the child only the parsers run).
+//!
+//! A site is told apart only by the record's static metadata, set by the
+//! macro at compile time: its level, `module_path_static`, `line` and
+//! `target` (which must be the module path, the macros' default). None of
+//! these can hold file content. It never reads a record's message
+//! (`args`), so no file content is formatted, kept or passed on; only the
+//! counts move. A record missing any of these, an `error!`, another line
+//! of the same module, or a target set apart from the module path refuses.
+//! The lines are pdf_oxide 0.3.78's: a version that moves them makes those
+//! warnings refuse again (fail closed); for font_dict 4882 and 1091 the
+//! trust tests in `rule_14_page_check` turn red, which forces a re-read
+//! (docs/crate-notes/pdf_oxide.md; no test PDF reaches unicode_decode 194).
+//!
+//! `crate::pdf` reads the counts around the document's opening and around
+//! each page and refuses the file when the refusing count moved, naming
+//! the page when it can; the other two only mark the extract.
 //!
 //! The child runs one parse at a time on one thread, so a count that moved
 //! during a page belongs to that page. Fail closed: when this logger is
@@ -26,8 +49,28 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
-/// Warn and error records seen since the process started.
-static RECORDS: AtomicU64 = AtomicU64::new(0);
+/// pdf_oxide 0.3.78's warnings that one character code could not be turned
+/// into a character (module path, line of the `log::warn!`):
+/// `fonts::font_dict` 4882, "CID ... could not be mapped to Unicode" (the
+/// character becomes U+FFFD, then is dropped), and `fonts::unicode_decode`
+/// 194, "Character code ... is not a valid Unicode code point" (a "?" takes
+/// its place). Owner, 2026-12-14: both keep the text, marked.
+pub(crate) const CHARS_MISSING_SITES: &[(&str, u32)] = &[
+    ("pdf_oxide::fonts::font_dict", 4882),
+    ("pdf_oxide::fonts::unicode_decode", 194),
+];
+
+/// pdf_oxide 0.3.78's warning that a Type0 font "has no ToUnicode entry"
+/// (`fonts::font_dict` 1091). Owner, 2026-12-14: keep the text, marked
+/// "text may be inaccurate (font has no character map)".
+pub(crate) const NO_CHAR_MAP_SITE: (&str, u32) = ("pdf_oxide::fonts::font_dict", 1091);
+
+/// Warn and error records that refuse, seen since the process started.
+static REFUSING: AtomicU64 = AtomicU64::new(0);
+/// Records from [`CHARS_MISSING_SITES`].
+static CHARS_MISSING: AtomicU64 = AtomicU64::new(0);
+/// Records from [`NO_CHAR_MAP_SITE`].
+static NO_CHAR_MAP: AtomicU64 = AtomicU64::new(0);
 
 /// Whether `set_logger` installed [`WATCH`] (decided once).
 static INSTALLED: OnceLock<bool> = OnceLock::new();
@@ -35,6 +78,26 @@ static INSTALLED: OnceLock<bool> = OnceLock::new();
 struct Watch;
 
 static WATCH: Watch = Watch;
+
+/// Which count a warn or error record moves, from its static metadata only.
+fn count_for(record: &Record) -> &'static AtomicU64 {
+    if record.level() != Level::Warn {
+        return &REFUSING;
+    }
+    let (Some(module), Some(line)) = (record.module_path_static(), record.line()) else {
+        return &REFUSING;
+    };
+    if record.target() != module {
+        return &REFUSING;
+    }
+    if CHARS_MISSING_SITES.contains(&(module, line)) {
+        &CHARS_MISSING
+    } else if (module, line) == NO_CHAR_MAP_SITE {
+        &NO_CHAR_MAP
+    } else {
+        &REFUSING
+    }
+}
 
 impl Log for Watch {
     fn enabled(&self, metadata: &Metadata) -> bool {
@@ -44,7 +107,7 @@ impl Log for Watch {
     fn log(&self, record: &Record) {
         // Never `record.args()`: the message can quote the file.
         if record.level() <= Level::Warn {
-            RECORDS.fetch_add(1, Ordering::SeqCst);
+            count_for(record).fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -65,9 +128,19 @@ pub(crate) fn watching() -> bool {
     installed && log::max_level() >= LevelFilter::Warn && log::STATIC_MAX_LEVEL >= LevelFilter::Warn
 }
 
-/// Warn and error records seen so far.
-pub(crate) fn count() -> u64 {
-    RECORDS.load(Ordering::SeqCst)
+/// Warn and error records that refuse the file, seen so far.
+pub(crate) fn refusing() -> u64 {
+    REFUSING.load(Ordering::SeqCst)
+}
+
+/// Missing-character warnings seen so far.
+pub(crate) fn chars_missing() -> u64 {
+    CHARS_MISSING.load(Ordering::SeqCst)
+}
+
+/// No-character-map warnings seen so far.
+pub(crate) fn no_char_map() -> u64 {
+    NO_CHAR_MAP.load(Ordering::SeqCst)
 }
 
 #[cfg(test)]
@@ -98,25 +171,71 @@ mod tests {
     /// Each test runs in its own process under nextest, so this test's
     /// `watching()` installs the counter.
     #[test]
-    fn warnings_and_errors_are_counted_and_never_formatted() {
+    fn other_warnings_and_errors_refuse_and_are_never_formatted() {
         assert!(watching());
         assert_eq!(log::max_level(), LevelFilter::Warn);
-        let start = count();
+        let start = refusing();
         emit(Level::Warn, "pdf_oxide::document");
         emit(Level::Error, "pdf_oxide");
-        assert_eq!(count(), start + 2);
+        assert_eq!(refusing(), start + 2);
         // Another crate's warning during a parse counts too (fail closed).
         emit(Level::Warn, "flate2");
-        assert_eq!(count(), start + 3);
+        assert_eq!(refusing(), start + 3);
         // Below warn: not enabled, not counted (the macros skip them).
         emit(Level::Info, "pdf_oxide::fonts");
         emit(Level::Debug, "pdf_oxide::fonts");
-        assert_eq!(count(), start + 3);
+        assert_eq!(refusing(), start + 3);
         assert!(!log::logger().enabled(&Metadata::builder().level(Level::Info).build()));
         // The real macro, the way pdf_oxide logs: counted, the argument
         // never formatted.
         log::warn!(target: "pdf_oxide::parser", "{}", Content);
-        assert_eq!(count(), start + 4);
+        assert_eq!(refusing(), start + 4);
+    }
+
+    /// A record as a `log::warn!` at `module`, `line` builds it (target =
+    /// module path, the macro's default), its message never formatted.
+    fn emit_at(level: Level, target: &str, module: &'static str, line: u32) {
+        log::logger().log(
+            &Record::builder()
+                .level(level)
+                .target(target)
+                .module_path_static(Some(module))
+                .line(Some(line))
+                .args(format_args!("{}", Content))
+                .build(),
+        );
+    }
+
+    /// DR-351 (owner, 2026-12-14): only the listed pdf_oxide 0.3.78 sites
+    /// count as a missing character or a font with no character map; any
+    /// other record, the same module at another line, an error at a listed
+    /// line or a listed line under another target still refuses.
+    #[test]
+    fn only_the_listed_sites_are_marks_and_none_is_formatted() {
+        assert!(watching());
+        let (r, c, n) = (refusing(), chars_missing(), no_char_map());
+        let font = "pdf_oxide::fonts::font_dict";
+        let decode = "pdf_oxide::fonts::unicode_decode";
+        emit_at(Level::Warn, font, font, 4882);
+        assert_eq!((refusing(), chars_missing(), no_char_map()), (r, c + 1, n));
+        emit_at(Level::Warn, decode, decode, 194);
+        assert_eq!((refusing(), chars_missing(), no_char_map()), (r, c + 2, n));
+        emit_at(Level::Warn, font, font, 1091);
+        assert_eq!(
+            (refusing(), chars_missing(), no_char_map()),
+            (r, c + 2, n + 1)
+        );
+        // Each of these refuses.
+        emit_at(Level::Warn, font, font, 4883);
+        emit_at(Level::Error, font, font, 4882);
+        emit_at(Level::Warn, "pdf_oxide::fonts", font, 1091);
+        emit_at(Level::Warn, decode, decode, 455);
+        emit_at(Level::Warn, "flate2", "flate2", 194);
+        emit(Level::Warn, font);
+        assert_eq!(
+            (refusing(), chars_missing(), no_char_map()),
+            (r + 6, c + 2, n + 1)
+        );
     }
 
     #[test]

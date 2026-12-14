@@ -428,7 +428,7 @@ async fn the_bombs_decode_when_they_fit() {
             .extract_file(&linked.root, "fits.pdf", ExtractKind::PdfText)
             .await;
         assert!(
-            matches!(got, Ok(Extraction::NoTextLayer { pages: 1 })),
+            matches!(got, Ok(Extraction::NoTextLayer { pages: 1, .. })),
             "{case}: {got:?}"
         );
     }

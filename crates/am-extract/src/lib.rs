@@ -240,18 +240,43 @@ pub enum Output {
         text: String,
         encoding: String,
     },
-    /// A PDF where some pages gave no text (DR-345): the text read, the
-    /// page count, and the pages (from 1, ascending) with no text read.
+    /// A PDF where some pages gave no text (DR-345), or whose text the
+    /// reader marked (DR-351): the text read, the page count, the pages
+    /// (from 1, ascending) with no text read, and the marks.
     PartialText {
         text: String,
         pages: u32,
         without_text: Vec<u32>,
+        marks: TextMarks,
     },
     NoTextLayer {
         pages: u32,
+        marks: TextMarks,
     },
     Sheets(Vec<Sheet>),
     Entries(Vec<Entry>),
+}
+
+/// What the PDF reader said about the text it kept (DR-351; owner,
+/// 2026-12-14). Each mark keeps the text and makes the extract incomplete,
+/// in the owner's words ([`Extraction::notice`]); both can apply.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextMarks {
+    /// Some character codes could not be turned into characters: dropped,
+    /// or a "?" put in their place. "incomplete: some characters couldn't
+    /// be decoded".
+    pub chars_missing: bool,
+    /// A font has no character map (ToUnicode), so its codes were read as
+    /// code points and the text may be wrong. "incomplete: text may be
+    /// inaccurate (font has no character map)".
+    pub no_char_map: bool,
+}
+
+impl TextMarks {
+    /// Whether any mark is set.
+    pub fn any(&self) -> bool {
+        self.chars_missing || self.no_char_map
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::child::{Answer, Header, VERSION};
-use crate::{ExtractCaps, ExtractKind, Output, Refusal, timed_out};
+use crate::{ExtractCaps, ExtractKind, Output, Refusal, TextMarks, timed_out};
 
 /// The program and arguments that start the child. am-app gives
 /// `agentic __exec-clean <dir>/agentic-extract __extract` (story 4.16 signs
@@ -40,17 +40,20 @@ pub struct ChildCommand {
 pub enum Extraction {
     /// Decoded text or a PDF's whole text layer.
     Text(UntrustedData),
-    /// A PDF where some pages gave no text (DR-345): not the whole
-    /// document. `without_text` lists those pages (from 1, ascending) out
-    /// of `pages`; [`Extraction::notice`] says it in words. A page counts
-    /// as not read whether it is blank, scanned or failed to decode.
+    /// A PDF where some pages gave no text (DR-345), or whose text the
+    /// reader marked (DR-351): not the whole document, or not exact.
+    /// `without_text` lists the pages with no text (from 1, ascending; may
+    /// be empty when a mark is set) out of `pages`; [`Extraction::notice`]
+    /// says it all in words. A page counts as not read whether it is blank,
+    /// scanned or failed to decode.
     PartialText {
         text: UntrustedData,
         pages: u32,
         without_text: Vec<u32>,
+        marks: TextMarks,
     },
     /// A PDF whose pages hold no text (a scan): a result, not an error.
-    NoTextLayer { pages: u32 },
+    NoTextLayer { pages: u32, marks: TextMarks },
     /// One part per sheet (csv and tsv: one), its rows as a JSON array of
     /// arrays of strings ([`sheet_rows`] reads it back).
     Sheets(Vec<UntrustedData>),
@@ -65,12 +68,24 @@ impl fmt::Display for Extraction {
             Extraction::PartialText {
                 pages,
                 without_text,
+                marks,
                 ..
-            } => write!(
-                f,
-                "text, incomplete ({} of {pages} pages with no text read)",
-                without_text.len()
-            ),
+            } => {
+                let mut parts = Vec::new();
+                if !without_text.is_empty() {
+                    parts.push(format!(
+                        "{} of {pages} pages with no text read",
+                        without_text.len()
+                    ));
+                }
+                if marks.chars_missing {
+                    parts.push("some characters not decoded".to_string());
+                }
+                if marks.no_char_map {
+                    parts.push("a font with no character map".to_string());
+                }
+                write!(f, "text, incomplete ({})", parts.join(", "))
+            }
             Extraction::NoTextLayer { .. } => write!(f, "no text layer"),
             Extraction::Sheets(s) => write!(f, "{} sheets", s.len()),
             Extraction::Entries(e) => write!(f, "{} entries", e.len()),
@@ -80,35 +95,59 @@ impl fmt::Display for Extraction {
 
 impl Extraction {
     /// What is missing from this extract, in words, for whoever uses it:
-    /// the pages with no text read. `None` when nothing is known missing.
+    /// first the reader's marks in the owner's words (DR-351; 2026-12-14),
+    /// then the pages with no text read, joined by "; ". `None` when
+    /// nothing is known missing.
     pub fn notice(&self) -> Option<String> {
         match self {
             Extraction::PartialText {
                 pages,
                 without_text,
+                marks,
                 ..
             } => {
-                let which = if without_text.len() == 1 {
-                    "page"
-                } else {
-                    "pages"
-                };
-                Some(format!(
-                    "incomplete: no text read from {which} {} of {pages}; they are blank or scanned, or a part of them could not be decoded, and any text on them is missing",
-                    page_ranges(without_text)
-                ))
+                let mut parts = mark_words(marks);
+                if !without_text.is_empty() {
+                    let which = if without_text.len() == 1 {
+                        "page"
+                    } else {
+                        "pages"
+                    };
+                    parts.push(format!(
+                        "incomplete: no text read from {which} {} of {pages}; they are blank or scanned, or a part of them could not be decoded, and any text on them is missing",
+                        page_ranges(without_text)
+                    ));
+                }
+                Some(parts.join("; "))
             }
-            Extraction::NoTextLayer { pages } => Some(if *pages == 1 {
+            Extraction::NoTextLayer { pages, marks } => Some(if *pages == 1 {
                 "no text read from its one page; it is blank or scanned, or a part of it could not be decoded"
                     .to_string()
             } else {
                 format!(
                     "no text read from any of its {pages} pages; they are blank or scanned, or parts of them could not be decoded"
                 )
+            })
+            .map(|pages_words| {
+                let mut parts = mark_words(marks);
+                parts.push(pages_words);
+                parts.join("; ")
             }),
             Extraction::Text(_) | Extraction::Sheets(_) | Extraction::Entries(_) => None,
         }
     }
+}
+
+/// The owner's words for each mark set (DR-351; 2026-12-14).
+fn mark_words(marks: &TextMarks) -> Vec<String> {
+    let mut words = Vec::new();
+    if marks.chars_missing {
+        words.push("incomplete: some characters couldn't be decoded".to_string());
+    }
+    if marks.no_char_map {
+        words.push("incomplete: text may be inaccurate (font has no character map)".to_string());
+    }
+    words
 }
 
 /// Ascending page numbers as ranges: `2-4, 7, 10-11`.
@@ -298,6 +337,7 @@ fn check_answer(output: &Output, kind: ExtractKind, caps: &ExtractCaps) -> Resul
                 text,
                 pages,
                 without_text,
+                marks,
             },
         ) => {
             if text.len() as u64 > caps.max_expanded_bytes {
@@ -311,7 +351,9 @@ fn check_answer(output: &Output, kind: ExtractKind, caps: &ExtractCaps) -> Resul
             }
             let ascending = without_text.windows(2).all(|w| w[0] < w[1]);
             let in_range = without_text.iter().all(|p| (1..=*pages).contains(p));
-            if without_text.is_empty()
+            // Partial means a page with no text or a mark (DR-351); never
+            // every page (that is `NoTextLayer`).
+            if (without_text.is_empty() && !marks.any())
                 || without_text.len() >= *pages as usize
                 || !ascending
                 || !in_range
@@ -319,7 +361,7 @@ fn check_answer(output: &Output, kind: ExtractKind, caps: &ExtractCaps) -> Resul
                 return Err(not_understood());
             }
         }
-        (ExtractKind::PdfText, Output::NoTextLayer { pages }) => {
+        (ExtractKind::PdfText, Output::NoTextLayer { pages, .. }) => {
             if *pages > caps.max_pages {
                 return Err(Refusal::TooManyPages {
                     pages: u64::from(*pages),
@@ -477,9 +519,13 @@ async fn memory_watch(pid: Option<u32>, cap: u64) -> Refusal {
     }
 }
 
-/// Stop the child and anything it started: it leads its own process group
-/// (`group`, its pid taken at spawn, so a reaped child's group is reached).
-async fn kill_all(child: &mut tokio::process::Child, group: Option<u32>) {
+/// Kill the child's process group: the child leads it (`group` is its pid,
+/// taken at spawn). DR-350 (owner, 2026-12-14: "Kill the child's process
+/// group before reaping, not after"): call this only while the child is
+/// not yet reaped. Until then its pid, and so the group id, cannot be
+/// given to another process, so the signal reaches only this parse's
+/// processes; after the reap the id may name an unrelated group.
+async fn kill_group(group: Option<u32>) {
     #[cfg(unix)]
     if let Some(pid) = group {
         let _ = tokio::process::Command::new("/bin/kill")
@@ -493,7 +539,30 @@ async fn kill_all(child: &mut tokio::process::Child, group: Option<u32>) {
     }
     #[cfg(not(unix))]
     let _ = group;
-    let _ = child.kill().await;
+}
+
+/// The one place a started child is reaped (DR-350): its group is killed
+/// first, and the child itself by its pid (in case it left the group),
+/// then the child is waited for. A child whose output has closed
+/// has answered and is exiting (its stdout closes only at exit), and a
+/// kill does not change the status of a process already exiting, so a
+/// good exit stays good; a child that closed its output early and ran on
+/// ends by the signal, a refusal (fail closed). Nothing it started
+/// outlives the parse, whatever the outcome.
+async fn stop_and_reap(
+    child: &mut tokio::process::Child,
+    group: Option<u32>,
+) -> std::io::Result<std::process::ExitStatus> {
+    kill_group(group).await;
+    // Not reaped yet, so the pid is still this child's.
+    let _ = child.start_kill();
+    child.wait().await
+}
+
+/// Stop the child at a limit (time, memory) the same way, the outcome
+/// already decided.
+async fn kill_all(child: &mut tokio::process::Child, group: Option<u32>) {
+    let _ = stop_and_reap(child, group).await;
 }
 
 pub struct Extractor {
@@ -646,8 +715,7 @@ impl Extractor {
             if answer.len() as u64 > cap {
                 return Err(Refusal::OutputTooLarge { cap });
             }
-            let status = child
-                .wait()
+            let status = stop_and_reap(&mut child, group)
                 .await
                 .map_err(|e| failed(format!("it could not be waited for: {e}")))?;
             Ok((answer, status))
@@ -674,16 +742,14 @@ impl Extractor {
             Ok(Ok(done)) => done,
         };
         if !status.success() {
-            // Anything the child started may still hold stderr open: wait
-            // for its tail briefly, then go on without it.
+            // Its group was killed before the reap, so nothing should hold
+            // stderr open now; wait for its tail briefly all the same.
             let abort = tail.abort_handle();
             let tail = match tokio::time::timeout(STDERR_WAIT, tail).await {
                 Ok(Ok(t)) => t,
                 _ => Vec::new(),
             };
-            // Anything it started and left behind goes too.
             abort.abort();
-            kill_all(&mut child, group).await;
             if heap_exhausted(&status, &tail) {
                 return Err(Refusal::MemoryLimit {
                     cap: crate::CHILD_HEAP_LIMIT,
@@ -766,6 +832,7 @@ pub async fn isolation_probe(
         .stdout
         .take()
         .ok_or_else(|| "the helper has no output".to_string())?;
+    let group = child.id();
     let work = async {
         // At most one byte past the limit is read, so a helper that
         // prints on and on is refused, not buffered.
@@ -778,15 +845,25 @@ pub async fn isolation_probe(
         if answer.len() > PROBE_OUTPUT {
             return Err("the helper's answer was not understood".to_string());
         }
-        let status = child
-            .wait()
+        let status = stop_and_reap(&mut child, group)
             .await
             .map_err(|e| format!("the helper could not be waited for: {e}"))?;
         Ok((answer, status))
     };
-    let (stdout, status) = tokio::time::timeout(limit, work)
-        .await
-        .map_err(|_| format!("the helper did not answer within {} s", limit.as_secs_f64()))??;
+    let Ok(done) = tokio::time::timeout(limit, work).await else {
+        kill_all(&mut child, group).await;
+        return Err(format!(
+            "the helper did not answer within {} s",
+            limit.as_secs_f64()
+        ));
+    };
+    let (stdout, status) = match done {
+        Ok(done) => done,
+        Err(e) => {
+            kill_all(&mut child, group).await;
+            return Err(e);
+        }
+    };
     if !status.success() {
         return Err(match status.code() {
             Some(code) => format!("the helper exited with code {code}"),
@@ -882,12 +959,14 @@ fn label_output(label: &str, output: Output) -> Extraction {
             text,
             pages,
             without_text,
+            marks,
         } => Extraction::PartialText {
             text: UntrustedData::text(label, text),
             pages,
             without_text,
+            marks,
         },
-        Output::NoTextLayer { pages } => Extraction::NoTextLayer { pages },
+        Output::NoTextLayer { pages, marks } => Extraction::NoTextLayer { pages, marks },
         Output::Sheets(sheets) => Extraction::Sheets(
             sheets
                 .into_iter()
