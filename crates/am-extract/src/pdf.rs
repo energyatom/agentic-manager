@@ -33,12 +33,13 @@
 //! read ([`Refusal::ReaderWarningsNotWatched`]). Still silent: a loss
 //! pdf_oxide neither returns nor logs (docs/crate-notes/pdf_oxide.md).
 //!
-//! The character marks (DR-351; owner, 2026-12-14). A warning that one
-//! character code could not be decoded, or that a font has no character
-//! map, does not refuse: the text is kept and the extract is marked
+//! The marks (DR-351; owner, 2026-12-14). A warning that one character
+//! code could not be decoded, that a font has no character map, or that a
+//! dictionary was read as an empty stream where a stream was expected,
+//! does not refuse: the text is kept and the extract is marked
 //! ([`crate::TextMarks`]), at whatever point it was logged. Only those
 //! listed sites mark ([`crate::pdf_log`]); every other warning still
-//! refuses as above.
+//! refuses as above, and a page that gave no text is still named.
 
 use crate::{Deadline, ExtractCaps, Output, Refusal, TextMarks, pdf_log};
 
@@ -54,7 +55,11 @@ pub(crate) fn text_layer(
     if !pdf_log::watching() {
         return Err(Refusal::ReaderWarningsNotWatched);
     }
-    let (chars_before, map_before) = (pdf_log::chars_missing(), pdf_log::no_char_map());
+    let (chars_before, map_before, unread_before) = (
+        pdf_log::chars_missing(),
+        pdf_log::no_char_map(),
+        pdf_log::part_unread(),
+    );
     let opening = pdf_log::refusing();
     let doc = pdf_oxide::PdfDocument::from_bytes(input.to_vec()).map_err(unreadable)?;
     let pages = doc.page_count().map_err(unreadable)?;
@@ -123,6 +128,7 @@ pub(crate) fn text_layer(
     let marks = TextMarks {
         chars_missing: pdf_log::chars_missing() != chars_before,
         no_char_map: pdf_log::no_char_map() != map_before,
+        part_unread: pdf_log::part_unread() != unread_before,
     };
     if without_text.len() == pages || out.chars().all(|c| c.is_whitespace() || c == '\u{c}') {
         return Ok(Output::NoTextLayer {

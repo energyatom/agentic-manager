@@ -84,6 +84,9 @@ impl fmt::Display for Extraction {
                 if marks.no_char_map {
                     parts.push("a font with no character map".to_string());
                 }
+                if marks.part_unread {
+                    parts.push("part of the file may not have been read".to_string());
+                }
                 write!(f, "text, incomplete ({})", parts.join(", "))
             }
             Extraction::NoTextLayer { .. } => write!(f, "no text layer"),
@@ -146,6 +149,9 @@ fn mark_words(marks: &TextMarks) -> Vec<String> {
     }
     if marks.no_char_map {
         words.push("incomplete: text may be inaccurate (font has no character map)".to_string());
+    }
+    if marks.part_unread {
+        words.push("incomplete: part of the file may not have been read".to_string());
     }
     words
 }

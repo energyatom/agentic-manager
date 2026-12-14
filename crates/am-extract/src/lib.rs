@@ -268,7 +268,7 @@ pub enum Output {
 
 /// What the PDF reader said about the text it kept (DR-351; owner,
 /// 2026-12-14). Each mark keeps the text and makes the extract incomplete,
-/// in the owner's words ([`Extraction::notice`]); both can apply.
+/// in the owner's words ([`Extraction::notice`]); any of them can apply.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextMarks {
     /// Some character codes could not be turned into characters: dropped,
@@ -279,12 +279,16 @@ pub struct TextMarks {
     /// code points and the text may be wrong. "incomplete: text may be
     /// inaccurate (font has no character map)".
     pub no_char_map: bool,
+    /// The reader found a dictionary where it expected a stream and read it
+    /// as an empty stream (owner, 2026-12-14). "incomplete: part of the
+    /// file may not have been read".
+    pub part_unread: bool,
 }
 
 impl TextMarks {
     /// Whether any mark is set.
     pub fn any(&self) -> bool {
-        self.chars_missing || self.no_char_map
+        self.chars_missing || self.no_char_map || self.part_unread
     }
 }
 
