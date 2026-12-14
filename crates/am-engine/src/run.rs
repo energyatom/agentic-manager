@@ -173,6 +173,7 @@ use crate::TokenSignal;
 use crate::document_writer::StoreDocumentWriter;
 use crate::limits::{Answer, ExecLimits};
 use crate::prompt::{self, Slots, StepPrompt};
+use crate::proposal_writer::StoreProposalWriter;
 use crate::row_inputs;
 use crate::row_writer::StoreRowWriter;
 use crate::schema::{self, Compiled, OutputSchema};
@@ -1181,9 +1182,19 @@ pub(crate) fn tooling_for(
     let commits = commits.clone();
     // Story 3.20 (D7): `write_document` writes through the store's document
     // command, only on a plan that hands in the document tool.
-    let documents = |gate: ToolGate| match &plan.document_tool {
-        Some(tool) => gate.with_documents(Arc::new(StoreDocumentWriter::new(store)), tool.clone()),
-        None => gate,
+    // Story 4.10: `propose_change` raises its Proposal through the store,
+    // pinned to the plan's config hash, on every run's gate.
+    let documents = |gate: ToolGate| {
+        let gate = gate.with_proposals(
+            Arc::new(StoreProposalWriter::new(store)),
+            plan.config_hash.clone(),
+        );
+        match &plan.document_tool {
+            Some(tool) => {
+                gate.with_documents(Arc::new(StoreDocumentWriter::new(store)), tool.clone())
+            }
+            None => gate,
+        }
     };
     let Some(tools) = tools else {
         let gate = documents(ToolGate::shipped(

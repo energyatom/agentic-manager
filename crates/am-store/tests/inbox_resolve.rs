@@ -604,9 +604,9 @@ fn a_resolved_item_never_changes_again() {
 /// table (Review: approve, return, reject; Question: answer; Failure:
 /// dismiss; Draft: dismiss, since story 3.6b; Budget ask: leave_stopped
 /// and raise_once, since story 4.3; Approval: approve_once and deny, since
-/// story 4.8; Proposal: none yet). A decision that does not fit is refused
-/// and changes nothing; the kind no story built so far resolves is refused
-/// in words naming the story it arrives with.
+/// story 4.8; Proposal: apply and dismiss, since story 4.10). A decision
+/// that does not fit is refused and changes nothing; a Proposal's apply is
+/// refused by this resolve in words.
 #[test]
 fn a_decision_must_fit_the_kind() {
     assert_eq!(
@@ -620,7 +620,8 @@ fn a_decision_must_fit_the_kind() {
             "leave_stopped",
             "raise_once",
             "approve_once",
-            "deny"
+            "deny",
+            "apply"
         ]
     );
     for d in Decision::ALL {
@@ -658,7 +659,13 @@ fn a_decision_must_fit_the_kind() {
         Decision::allowed_for(InboxKind::Approval),
         &[Decision::ApproveOnce, Decision::Deny]
     );
-    assert!(Decision::allowed_for(InboxKind::Proposal).is_empty());
+    // Story 4.10: a Proposal is applied (only through the Human-only
+    // `mark_proposal_applied`; the generic resolve refuses it in words) or
+    // dismissed (its own tests are in proposal_store.rs).
+    assert_eq!(
+        Decision::allowed_for(InboxKind::Proposal),
+        &[Decision::Apply, Decision::Dismiss]
+    );
 
     let refused = |r: &Rig, tries: &[(Decision, Option<&str>)]| {
         let before = r.state();
@@ -697,26 +704,26 @@ fn a_decision_must_fit_the_kind() {
             (Decision::Answer, Some("an answer")),
         ],
     );
-    for (kind, story) in [(InboxKind::Proposal, "4.10")] {
-        let r = waiting_with(kind);
-        let before = r.state();
-        for (decision, note) in [
-            (Decision::Approve, None),
-            (Decision::Return, Some(NOTE)),
-            (Decision::Reject, None),
-            (Decision::Answer, Some("an answer")),
-            (Decision::Dismiss, None),
-        ] {
-            let words = r
-                .resolve(&r.item, decision, note)
-                .expect_err("this kind is resolved by a later story")
-                .to_string();
-            assert!(
-                words.contains(story),
-                "{kind:?}, {decision:?}: names story {story}: {words}"
-            );
-            assert_eq!(r.state(), before, "{kind:?}, {decision:?}");
-        }
+    // Story 4.10: a Proposal takes neither a Review's, a Question's nor an
+    // Approval's decision, and the generic resolve refuses Apply in words
+    // (apply carries its History, through `mark_proposal_applied`).
+    let r = waiting_with(InboxKind::Proposal);
+    let before = r.state();
+    for (decision, note) in [
+        (Decision::Approve, None),
+        (Decision::Return, Some(NOTE)),
+        (Decision::Reject, None),
+        (Decision::Answer, Some("an answer")),
+        (Decision::ApproveOnce, None),
+        (Decision::Deny, None),
+        (Decision::Apply, None),
+    ] {
+        let words = r
+            .resolve(&r.item, decision, note)
+            .expect_err("does not fit, or is not this path's")
+            .to_string();
+        assert!(!words.trim().is_empty(), "{decision:?}");
+        assert_eq!(r.state(), before, "{decision:?}");
     }
 }
 

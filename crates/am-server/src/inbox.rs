@@ -203,6 +203,8 @@ enum Refusal {
     ChoiceRequired(String),
     ChoiceNotOffered(String),
     NoteInvalid(String),
+    /// Story 4.10, part 1: a Proposal's apply is not here yet.
+    ProposalApplyLater,
 }
 
 impl Refusal {
@@ -247,6 +249,7 @@ impl Refusal {
                 envelope::choice_not_offered(&redacted::text(&words))
             }
             Refusal::NoteInvalid(words) => envelope::note_invalid(&redacted::text(&words)),
+            Refusal::ProposalApplyLater => envelope::proposal_apply_later(),
         }
     }
 }
@@ -255,11 +258,12 @@ impl Refusal {
 /// not resolve (Question 3).
 fn later_story(kind: InboxKind) -> Option<&'static str> {
     match kind {
-        InboxKind::Proposal => Some("4.10"),
         // Story 3.21 (owner Q8): a Draft is dismissed, as a Failure is;
         // story 4.3: a Budget ask has its own path ([`resolve_budget`]);
-        // story 4.8: an Approval too (`crate::approval`).
-        InboxKind::Approval
+        // story 4.8: an Approval too (`crate::approval`); story 4.10: a
+        // Proposal is dismissed, and its apply is refused in `check`.
+        InboxKind::Proposal
+        | InboxKind::Approval
         | InboxKind::Review
         | InboxKind::Question
         | InboxKind::Failure
@@ -297,7 +301,7 @@ fn check(
     }
     let Some(decision) = Decision::parse(&body.decision) else {
         return Err(Refusal::Bad(
-            "`decision` is one of approve, return, reject, answer, dismiss, leave_stopped or raise_once.".into(),
+            "`decision` is one of approve, return, reject, answer, dismiss, leave_stopped, raise_once, approve_once, deny or apply.".into(),
         ));
     };
     // Story 4.30: `dismiss` closes the Review item a refused review left
@@ -312,6 +316,11 @@ fn check(
                 "Closing this Review item carries no note. Nothing was written.".into(),
             )),
         };
+    }
+    // Story 4.10, part 1: a Proposal is dismissed; its apply arrives with
+    // the story's next part.
+    if item.kind == InboxKind::Proposal && decision == Decision::Apply {
+        return Err(Refusal::ProposalApplyLater);
     }
     if let Some(story) = later_story(item.kind) {
         return Err(Refusal::NotAllowed(format!(

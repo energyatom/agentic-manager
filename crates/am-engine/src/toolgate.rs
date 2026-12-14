@@ -77,6 +77,15 @@
 //! call [`ToolGate::run`] runs goes to [`ToolRunner::run_at`] with the seat
 //! and, for a tainted attempt, the step run's recorded URL set, which the
 //! tool hands the egress client (`Caller::TaintedSeat`).
+//!
+//! Story 4.10, part 1 (AD-10, AD-11, AD-24, AD-28): `propose_change`, the
+//! third local-write tool, runs on a gate given a Proposal writer and the
+//! run's config snapshot hash ([`ToolGate::with_proposals`]); without one
+//! it is refused in words. A granted call goes to the writer with the
+//! model's arguments as they came (the store parses and checks them, and
+//! sets the Proposal's class from the attempt's committed taint); its
+//! receipt is untrusted engine words naming the Proposal id. Nothing here
+//! applies or resolves a Proposal.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -96,12 +105,21 @@ use am_domain::{
 };
 use am_store::{Reader, StoreError};
 
+use crate::proposal_writer::{ProposalPlace, ProposalWriteError, ProposalWriter};
+
 /// The built-in row tool's id: a local-write tool this version runs.
 pub const TABLE_WRITE: &str = "table_write";
 
 /// The built-in document tool's id (story 3.20): the other local-write
 /// tool this version runs.
 pub const WRITE_DOCUMENT: &str = "write_document";
+
+/// The built-in Proposal tool's id (story 4.10): a seat proposes a config
+/// change for a person to decide.
+pub const PROPOSE_CHANGE: &str = "propose_change";
+
+/// The argument schema `propose_change` is offered with.
+const PROPOSE_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["patches","summary"],"properties":{"patches":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","additionalProperties":false,"required":["file","ops"],"properties":{"file":{"type":"string","description":"A project-relative path with forward slashes."},"ops":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"required":["op","path"],"properties":{"op":{"type":"string","enum":["set","remove"]},"path":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1}},"value":{}}}}}}},"summary":{"type":"string","minLength":1,"maxLength":2000},"sources":{"type":"array","maxItems":50,"items":{"type":"object","additionalProperties":false,"required":["kind","id"],"properties":{"kind":{"type":"string","enum":["row","run","document"]},"id":{"type":"string"}}}},"estimate_micro":{"type":"integer","minimum":0}}}"#;
 
 /// True for the tools whose success result is an [`EngineResult`] the gate
 /// builds from a committed write: `table_write` and `write_document`.
@@ -486,6 +504,9 @@ pub struct ToolGate {
     document_writer: Option<Arc<dyn DocumentWriter>>,
     /// The document tool that prepares a `write_document` call (am-tools').
     document_tool: Option<Arc<dyn DocumentTool>>,
+    /// Story 4.10: the Proposal writer `propose_change` raises through, and
+    /// the run's config snapshot hash its Proposals pin.
+    proposals: Option<(Arc<dyn ProposalWriter>, String)>,
     /// This gate's id, carried by its permits.
     id: u64,
     /// Ids the runner declared more than once: always refused.
@@ -512,6 +533,7 @@ impl ToolGate {
             row_tool: None,
             document_writer: None,
             document_tool: None,
+            proposals: None,
             id: NEXT_GATE.fetch_add(1, Ordering::Relaxed),
             duplicates: Vec::new(),
             shadowing: Vec::new(),
@@ -662,6 +684,20 @@ impl ToolGate {
         }
     }
 
+    /// This gate, raising `propose_change`'s Proposals through `writer`,
+    /// pinned to the run's config `snapshot_hash` (story 4.10). A gate
+    /// without one refuses `propose_change`.
+    pub fn with_proposals(
+        self,
+        writer: Arc<dyn ProposalWriter>,
+        snapshot_hash: String,
+    ) -> ToolGate {
+        ToolGate {
+            proposals: Some((writer, snapshot_hash)),
+            ..self
+        }
+    }
+
     /// The ids the runner declared that are built-in tools' (review round
     /// 1, R5): never run on the runner; a caller may refuse the runner as a
     /// whole.
@@ -733,6 +769,15 @@ impl ToolGate {
             step.grants.contains(WRITE_DOCUMENT),
         ) {
             specs.push(tool.spec(document));
+        }
+        // Story 4.10: `propose_change`, for a seat granted it, on a gate
+        // that has a Proposal writer.
+        if self.proposals.is_some() && step.grants.contains(PROPOSE_CHANGE) {
+            specs.push(ToolSpec {
+                name: PROPOSE_CHANGE.to_string(),
+                description: "Propose a change to the project's config for a person to decide: typed patches (set or remove a value at a path in a project file), a short summary of its effect, and optionally the rows, runs or documents it rests on and an estimate in micro-units. Nothing is applied: the Proposal waits for a person. One Proposal per step.".to_string(),
+                input_schema_json: PROPOSE_SCHEMA.to_string(),
+            });
         }
         specs
     }
@@ -953,6 +998,10 @@ impl ToolGate {
             let written = self.write_document_call(permit);
             return Box::pin(async move { written });
         }
+        if permit.call.name == PROPOSE_CHANGE {
+            let proposed = self.propose_call(permit);
+            return Box::pin(async move { proposed });
+        }
         match &self.runner {
             Some(runner) => {
                 let at = ToolPlace {
@@ -1080,6 +1129,39 @@ impl ToolGate {
         }
     }
 
+    /// A permitted `propose_change` (story 4.10): raised through the
+    /// Proposal writer as the seat, at the call's place, with the model's
+    /// arguments as they came. The receipt is the gate's own words naming
+    /// the Proposal id, handed to the model as untrusted data (AD-10's
+    /// engine results are a row's and a document's only).
+    fn propose_call(&self, permit: Permit) -> Result<GateOutput, GateError> {
+        let Some((writer, snapshot_hash)) = &self.proposals else {
+            return Err(GateError::Store(
+                "this ToolGate has no Proposal writer, so it raises no Proposal".to_string(),
+            ));
+        };
+        let place = ProposalPlace {
+            step_run_id: permit.place.step_run_id.clone(),
+            call_seq: permit.place.call_seq,
+            tool_call_id: permit.place.tool_call_id.clone(),
+        };
+        match writer.raise(
+            permit.actor,
+            place,
+            &permit.call.arguments_json,
+            snapshot_hash,
+        ) {
+            Ok(id) => Ok(GateOutput::Untrusted(UntrustedData::text(
+                format!("tool:{PROPOSE_CHANGE}"),
+                format!(
+                    "Proposal {id} was recorded and waits for a person in the Inbox; nothing is applied until a person decides. Do not propose another change in this step."
+                ),
+            ))),
+            Err(ProposalWriteError::Refused(words)) => Err(GateError::Tool(words)),
+            Err(ProposalWriteError::Failed(words)) => Err(GateError::Store(words)),
+        }
+    }
+
     /// The decision for `call` (its name already labelled), uses counted
     /// per (run, `scope`, tool); a refusal is audited with `taint`.
     fn decide(
@@ -1128,11 +1210,11 @@ impl ToolGate {
         // external-effect call is admitted, to be held for a person.
         let runs = match manifest.class {
             ActionClass::Read | ActionClass::ExternalEffect => true,
-            ActionClass::LocalWrite => is_engine_written(tool),
+            ActionClass::LocalWrite => is_engine_written(tool) || tool == PROPOSE_CHANGE,
         };
         if !runs {
             return refuse(format!(
-                "Tool \"{tool}\" was refused: it is a {} tool, and this version runs read tools, table_write and write_document, and holds external-effect calls for your approval.",
+                "Tool \"{tool}\" was refused: it is a {} tool, and this version runs read tools, table_write, write_document and propose_change, and holds external-effect calls for your approval.",
                 manifest.class.words()
             ));
         }
@@ -1153,6 +1235,12 @@ impl ToolGate {
             }
             if let Err(why) = document_binding(step, step_key, &call.arguments_json) {
                 return refuse(format!("Tool \"{tool}\" was refused: {why}"));
+            }
+        } else if tool == PROPOSE_CHANGE {
+            if self.proposals.is_none() {
+                return refuse(format!(
+                    "Tool \"{tool}\" was refused: it is a local-write tool, and this run has no Proposal writer, so it raises no Proposal."
+                ));
             }
         } else if !self.runs.contains(tool) {
             return refuse(format!(

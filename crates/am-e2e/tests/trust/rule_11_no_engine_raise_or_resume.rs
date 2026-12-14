@@ -183,6 +183,11 @@ const KNOWN: &[&str] = &[
     "BeginApprovedCall",
     "FinishApprovedCall",
     "ReturnApprovedCall",
+    // Story 4.10: the running attempt's own seat raises a Proposal and its
+    // item (never System, Human or Assistant); it resumes no schedule and
+    // raises no cap, and no command applies or resolves one
+    // (proposal_human_only).
+    "RaiseProposal",
 ];
 
 /// A new writer command fails here until it is classified (does it resume

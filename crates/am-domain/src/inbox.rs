@@ -79,10 +79,14 @@ pub enum Decision {
     /// An Approval denied (story 4.8): the held call never runs; the model
     /// gets a tool error.
     Deny,
+    /// A Proposal applied (story 4.10): only through the store's Human-only
+    /// `mark_proposal_applied`, never a plain resolve; never a
+    /// tainted-origin Proposal.
+    Apply,
 }
 
 impl Decision {
-    pub const ALL: [Decision; 9] = [
+    pub const ALL: [Decision; 10] = [
         Decision::Approve,
         Decision::Return,
         Decision::Reject,
@@ -92,6 +96,7 @@ impl Decision {
         Decision::RaiseOnce,
         Decision::ApproveOnce,
         Decision::Deny,
+        Decision::Apply,
     ];
 
     /// The decision as the journal spells it.
@@ -106,6 +111,7 @@ impl Decision {
             Decision::RaiseOnce => "raise_once",
             Decision::ApproveOnce => "approve_once",
             Decision::Deny => "deny",
+            Decision::Apply => "apply",
         }
     }
 
@@ -119,8 +125,9 @@ impl Decision {
     /// a Failure is dismissed; since story 3.6b a Draft is dismissed (owner
     /// Q8: only a person, through the Human-only resolve); since story 4.3
     /// a Budget ask is left stopped or raised once; since story 4.8 an
-    /// Approval is approved once or denied (no always-allow). A Proposal
-    /// still takes none until its story.
+    /// Approval is approved once or denied (no always-allow); since story
+    /// 4.10 a Proposal is applied (only through its own Human-only command)
+    /// or dismissed.
     pub fn allowed_for(kind: InboxKind) -> &'static [Decision] {
         match kind {
             InboxKind::Review => &[Decision::Approve, Decision::Return, Decision::Reject],
@@ -128,7 +135,7 @@ impl Decision {
             InboxKind::Failure | InboxKind::Draft => &[Decision::Dismiss],
             InboxKind::BudgetAsk => &[Decision::LeaveStopped, Decision::RaiseOnce],
             InboxKind::Approval => &[Decision::ApproveOnce, Decision::Deny],
-            InboxKind::Proposal => &[],
+            InboxKind::Proposal => &[Decision::Apply, Decision::Dismiss],
         }
     }
 

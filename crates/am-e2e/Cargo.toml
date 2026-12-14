@@ -939,6 +939,14 @@ name = "rule_08_egress_recorded"
 path = "tests/trust/rule_08_egress_recorded.rs"
 
 [[test]]
+name = "taint_proposal_class"
+path = "tests/trust/taint_proposal_class.rs"
+
+[[test]]
+name = "proposal_human_only"
+path = "tests/trust/proposal_human_only.rs"
+
+[[test]]
 name = "rule_08_injection_pack"
 path = "tests/trust/rule_08_injection_pack.rs"
 
