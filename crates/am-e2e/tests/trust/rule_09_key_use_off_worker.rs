@@ -322,6 +322,120 @@ fn key_use_does_not_block_the_runtime_while_the_lock_is_held() {
     assert!(audit.events().is_empty(), "nothing blocked");
 }
 
+/// DR-357 (Linux CI of PR 184): a write that finishes between the check's
+/// read of the Accounts file and its probe of `user.lock` is a write in
+/// flight, never a change made outside the app, and the Account is never
+/// "not known". Deterministic: the Accounts file is a FIFO, so the check's
+/// read ends only when the writer closes it, and the writer has by then put
+/// the file back and released the lock. The check must see that the store
+/// moved, wait, check again and let the request through as today.
+#[test]
+fn a_write_that_finishes_while_the_file_is_read_is_not_an_outside_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let setup = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (places, keychain) = setup.block_on(this_mac(tmp.path()));
+    drop(setup);
+    let file = places.user.accounts_file();
+    let original = std::fs::read(&file).unwrap();
+    let mut in_flight = original.clone();
+    in_flight.extend_from_slice(b"# a write in flight\n");
+
+    // The writer takes the lock and puts a FIFO where the file is.
+    let guard = UserStore::locked(&places.user, Duration::from_secs(10)).unwrap();
+    let fifo = file.with_extension("dr357-fifo");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success(), "mkfifo");
+    std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::rename(&fifo, &file).unwrap();
+
+    // The send, on its own thread and runtime.
+    let (egress, transport, audit) = client(&places, &keychain);
+    let sender = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                egress.send(post(account("lab"), LAB_COMPLETIONS)),
+            )
+            .await
+            .expect("send answers")
+        })
+    });
+
+    // Opening the FIFO for writing returns once the check opened it to
+    // read (bounded: a check that never reads it fails here).
+    let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+    {
+        let file = file.clone();
+        std::thread::spawn(move || {
+            let w = std::fs::OpenOptions::new().write(true).open(&file);
+            let _ = opened_tx.send(w);
+        });
+    }
+    let mut pipe = opened_rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the check reads the Accounts file")
+        .unwrap();
+    // The check reads the in-flight bytes ...
+    std::io::Write::write_all(&mut pipe, &in_flight).unwrap();
+    // ... and before its read ends the write finishes: the file is back as
+    // its History entry wrote it and the lock is released.
+    let back = file.with_extension("dr357-back");
+    std::fs::write(&back, &original).unwrap();
+    std::fs::set_permissions(&back, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::rename(&back, &file).unwrap();
+    drop(guard);
+    drop(pipe);
+
+    let result = sender.join().unwrap();
+    let resp: HttpResponse = support::allowed(result, "lab after a write that raced its read");
+    assert_eq!(resp.status, 200);
+    let hops = transport.hops();
+    assert_eq!(hops.len(), 1, "one hop");
+    assert_eq!(hops[0].addr.to_string(), "127.0.0.1:8080");
+    assert!(!hops[0].carries_a_credential(), "a keyless call");
+    assert!(audit.events().is_empty(), "nothing blocked");
+}
+
+/// DR-357: a file that really was changed outside the app is still refused
+/// when nothing writes it, with the check's words (tamper detection is not
+/// weakened by waiting for a write in flight).
+#[test]
+fn a_file_changed_outside_the_app_is_still_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let setup = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (places, keychain) = setup.block_on(this_mac(tmp.path()));
+    let file = places.user.accounts_file();
+    let mut edited = std::fs::read(&file).unwrap();
+    edited.extend_from_slice(b"# a hand edit\n");
+    std::fs::write(&file, &edited).unwrap();
+    let (egress, transport, audit) = client(&places, &keychain);
+    let result = setup.block_on(egress.send(post(account("lab"), LAB_COMPLETIONS)));
+    let words = match result {
+        Err(EgressError::Blocked(words)) => words,
+        Err(e) => panic!("a file changed outside the app is refused, got {e:?}"),
+        Ok(resp) => panic!("a file changed outside the app was sent ({})", resp.status),
+    };
+    assert!(
+        words.contains("changed on disk outside the app"),
+        "the check's words: {words}"
+    );
+    assert!(transport.hops().is_empty(), "nothing sent");
+    assert_eq!(audit.events().len(), 1, "the refusal is audited");
+}
+
 // ------------------------------------------------------------- row 43
 
 /// One request's outcome in words: `allowed <host:port>` or `blocked`.
