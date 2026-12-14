@@ -175,6 +175,14 @@ const KNOWN: &[&str] = &[
     // (trigger_chain_refusals, widening_cross_team_trigger).
     "SyncEventTrigger",
     "ResumeEventTrigger",
+    // Story 4.8: the engine holds an external-effect call, begins and
+    // finishes an approved one, and returns one a restart cut (all
+    // System); none resumes a schedule or raises a cap (Approve once is
+    // `Writer::approve_once`, typed Human; rule_10_*).
+    "HoldExternalCall",
+    "BeginApprovedCall",
+    "FinishApprovedCall",
+    "ReturnApprovedCall",
 ];
 
 /// A new writer command fails here until it is classified (does it resume

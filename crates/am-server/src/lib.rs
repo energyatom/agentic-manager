@@ -31,6 +31,7 @@
 //! held in memory only, compared in constant time, and never logged.
 #![forbid(unsafe_code)]
 
+mod approval;
 mod confirm;
 mod envelope;
 mod events;

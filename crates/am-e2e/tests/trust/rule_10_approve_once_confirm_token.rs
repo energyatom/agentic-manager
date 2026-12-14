@@ -1,0 +1,270 @@
+//! Trust test, RULE-10 / RULE-15 (epic 4 story 8; AD-13, AD-15, AD-20,
+//! AD-28): Approve once of an external-effect call is UI class and needs
+//! story 4.3's WebSocket-bound confirm token. The first call makes the
+//! server send a single-use token over the asking session's live socket
+//! (202, nothing written, nothing run); the second carries it (200): the
+//! item is resolved `approve_once` as a person and the server runs the
+//! stored arguments, byte for byte, once. The CLI token is the guard's
+//! `ui-class-only`; no live socket is `websocket-required`; another
+//! session's, a closed socket's, an expired or a replayed token is
+//! `confirm-token-invalid`; nothing runs on any refusal. Deny is answered
+//! over the same route and never runs the call. While Stop everything
+//! holds, Approve once is refused. The item's detail shows the payload.
+//!
+//! On 3.2's server rig with the project's writer; FakeLlm and FakeClock
+//! only; no network beyond 127.0.0.1. Written before the code exists.
+#![forbid(unsafe_code)]
+
+#[path = "support/server.rs"]
+mod server;
+
+#[path = "support/inbox.rs"]
+mod inbox;
+
+#[path = "../engine/support/mod.rs"]
+mod support;
+
+#[path = "support/budget.rs"]
+mod budget;
+
+#[path = "support/budget_run.rs"]
+mod budget_run;
+
+#[path = "support/confirm.rs"]
+mod confirm;
+
+#[path = "support/approval.rs"]
+mod approval;
+
+#[path = "support/approval_server.rs"]
+mod approval_server;
+
+use std::time::Duration;
+
+use am_domain::Decision;
+use am_testkit::ExternalTool;
+use approval::{ARGS, FIRST};
+use approval_server::*;
+use confirm::{confirm_frame, refused_in_words};
+use inbox::{item_path, resolve, resolve_path};
+use server::{Rig, Session, TOKEN_HEADER, Ws, envelope, secs};
+
+const QUIET: Duration = Duration::from_millis(400);
+
+fn reader(rig: &Rig) -> am_store::Reader {
+    rig.store.as_ref().unwrap().reader().unwrap()
+}
+
+fn status_of(rig: &Rig, item: &str) -> String {
+    reader(rig).tool_approval(item).unwrap().unwrap().status
+}
+
+/// Step 1 of Approve once: the 202 and the token from the asking socket.
+async fn issue(rig: &Rig, s: &Session, ws: &mut Ws, item: &str) -> am_api::ConfirmTokenDto {
+    let r = resolve(rig, s, item, APPROVE).await;
+    assert_eq!(r.status, 202, "{}", r.text());
+    let issued: am_api::ConfirmIssuedDto = serde_json::from_str(&r.body).unwrap();
+    assert!(
+        issued.words.contains(ExternalTool::NAME),
+        "{}",
+        issued.words
+    );
+    let frame = confirm_frame(ws, Duration::from_secs(5))
+        .await
+        .expect("the confirm.token frame");
+    let token: am_api::ConfirmTokenDto = serde_json::from_value(frame["data"].clone()).unwrap();
+    assert_eq!(token.item_id, item);
+    token
+}
+
+#[tokio::test]
+async fn the_item_detail_shows_the_exact_payload() {
+    let (rig, _tool) = with_tool().await;
+    let (_run, item) = held_on(&rig).await;
+    let s = rig.sign_in().await;
+    let r = rig.get(&item_path(&item.id), &s.auth()).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let d: am_api::InboxItemDetailDto = serde_json::from_str(&r.body).unwrap();
+    let a = d.approval.expect("the approval payload");
+    assert_eq!(a.tool, ExternalTool::NAME);
+    assert_eq!(a.host.as_deref(), Some(ExternalTool::HOST));
+    assert_eq!(a.arguments_json, ARGS);
+    assert_eq!(a.size_bytes, ARGS.len() as i64);
+    assert_eq!(a.first_record.as_deref(), Some(FIRST));
+    assert_eq!(a.status, "held");
+}
+
+#[tokio::test]
+async fn approve_once_is_a_two_call_exchange_and_runs_the_stored_bytes_once() {
+    let (rig, tool) = with_tool().await;
+    let (run, item) = held_on(&rig).await;
+    let s = rig.sign_in().await;
+    let other = rig.sign_in().await;
+    let mut ws = rig.events_with_session(&s, None).await;
+    let mut other_ws = rig.events_with_session(&other, None).await;
+
+    let token = issue(&rig, &s, &mut ws, &item.id).await;
+    assert!(confirm_frame(&mut other_ws, QUIET).await.is_none());
+    assert_eq!(status_of(&rig, &item.id), "held", "step 1 writes nothing");
+    assert!(tool.calls().is_empty());
+
+    let r = resolve(&rig, &s, &item.id, &approve_with(&token.token)).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(tool.calls(), vec![ARGS.to_string()], "byte-identical, once");
+    let it = reader(&rig).inbox_item(&item.id).unwrap().unwrap();
+    assert_eq!(it.decision, Some(Decision::ApproveOnce));
+    assert!(
+        it.resolved_by
+            .as_deref()
+            .is_some_and(|a| a.contains("\"kind\":\"human\""))
+    );
+    assert_eq!(status_of(&rig, &item.id), "done");
+    // The run does not go on by itself (AD-8): `agentic resume` continues it.
+    let steps = reader(&rig).steps(&run).unwrap();
+    assert_eq!(steps[0].status, "running");
+    let log = serde_json::to_string(&support::audit(&reader(&rig))).unwrap();
+    assert!(!log.contains(&token.token));
+    assert!(
+        !log.contains("someone@effect.invalid"),
+        "no arguments audited"
+    );
+
+    // Replayed: refused, nothing runs again.
+    let r = resolve(&rig, &s, &item.id, &approve_with(&token.token)).await;
+    assert!((400..500).contains(&r.status), "{}", r.text());
+    assert_eq!(tool.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn the_cli_token_and_a_missing_socket_are_refused_and_nothing_runs() {
+    let (rig, tool) = with_tool().await;
+    let (_run, item) = held_on(&rig).await;
+    for body in [
+        APPROVE.to_string(),
+        approve_with(&"a".repeat(64)),
+        DENY.to_string(),
+    ] {
+        let r = rig
+            .send(
+                "POST",
+                &resolve_path(&item.id),
+                &[(TOKEN_HEADER, rig.token())],
+                &body,
+            )
+            .await;
+        envelope(&r, 403, "ui-class-only");
+    }
+    let s = rig.sign_in().await;
+    let r = resolve(&rig, &s, &item.id, APPROVE).await;
+    envelope(&r, 409, "websocket-required");
+    // No token at all on a second call is no confirmation either.
+    let mut ws = rig.events_with_session(&s, None).await;
+    let _ = issue(&rig, &s, &mut ws, &item.id).await;
+    let r = resolve(&rig, &s, &item.id, &approve_with("")).await;
+    assert!((400..500).contains(&r.status), "{}", r.text());
+    assert_eq!(status_of(&rig, &item.id), "held");
+    assert!(tool.calls().is_empty());
+}
+
+#[tokio::test]
+async fn another_sessions_a_closed_sockets_and_an_expired_token_are_refused() {
+    let (rig, tool) = with_tool().await;
+    let (_run, item) = held_on(&rig).await;
+    let s = rig.sign_in().await;
+    let thief = rig.sign_in().await;
+    let _thief_ws = rig.events_with_session(&thief, None).await;
+
+    // Another session.
+    let mut ws = rig.events_with_session(&s, None).await;
+    let token = issue(&rig, &s, &mut ws, &item.id).await;
+    let r = resolve(&rig, &thief, &item.id, &approve_with(&token.token)).await;
+    envelope(&r, 403, "confirm-token-invalid");
+
+    // Expired.
+    let token = issue(&rig, &s, &mut ws, &item.id).await;
+    rig.clock.advance(secs(121));
+    let r = resolve(&rig, &s, &item.id, &approve_with(&token.token)).await;
+    envelope(&r, 403, "confirm-token-invalid");
+    rig.clock.set(server::T0);
+
+    // Its socket closed.
+    let token = issue(&rig, &s, &mut ws, &item.id).await;
+    ws.close().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _again = rig.events_with_session(&s, None).await;
+    let r = resolve(&rig, &s, &item.id, &approve_with(&token.token)).await;
+    envelope(&r, 403, "confirm-token-invalid");
+
+    assert_eq!(status_of(&rig, &item.id), "held");
+    assert!(tool.calls().is_empty());
+}
+
+#[tokio::test]
+async fn deny_over_the_ui_route_never_runs_the_call() {
+    let (rig, tool) = with_tool().await;
+    let (run, item) = held_on(&rig).await;
+    let s = rig.sign_in().await;
+    let r = resolve(&rig, &s, &item.id, DENY).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let it = reader(&rig).inbox_item(&item.id).unwrap().unwrap();
+    assert_eq!(it.decision, Some(Decision::Deny));
+    assert_eq!(status_of(&rig, &item.id), "denied");
+    assert_eq!(reader(&rig).steps(&run).unwrap()[0].status, "running");
+    assert!(tool.calls().is_empty());
+    // Approve once after a Deny is refused.
+    let mut ws = rig.events_with_session(&s, None).await;
+    let r = resolve(&rig, &s, &item.id, APPROVE).await;
+    refused_in_words(&r);
+    assert!(confirm_frame(&mut ws, QUIET).await.is_none());
+    assert!(tool.calls().is_empty());
+}
+
+#[tokio::test]
+async fn stop_everything_holds_approve_once() {
+    let (rig, tool) = with_tool().await;
+    let (_run, item) = held_on(&rig).await;
+    let s = rig.sign_in().await;
+    let mut ws = rig.events_with_session(&s, None).await;
+    let token = issue(&rig, &s, &mut ws, &item.id).await;
+    rig.store
+        .as_ref()
+        .unwrap()
+        .writer()
+        .exec(
+            support::owner(),
+            am_store::WriteCommand::SetGlobalStop { nonce: None },
+        )
+        .unwrap();
+
+    let r = resolve(&rig, &s, &item.id, &approve_with(&token.token)).await;
+    refused_in_words(&r);
+    assert_eq!(status_of(&rig, &item.id), "held");
+    assert!(tool.calls().is_empty());
+    let r = resolve(&rig, &s, &item.id, APPROVE).await;
+    refused_in_words(&r);
+    assert!(tool.calls().is_empty());
+}
+
+/// Question 6 (added after the red run): arguments holding a value shaped
+/// like a key are hidden by the redaction layer wherever the app shows
+/// them, so they cannot be shown exactly and Approve once is refused
+/// before any token; Deny still works. A canary value, never a real key.
+#[tokio::test]
+async fn arguments_the_app_cannot_show_exactly_are_not_approved() {
+    let (rig, tool) = with_tool().await;
+    let canary = ["sk-ant-", "api03-c4nary0000000000"].concat();
+    let args = format!("{{\"to\":\"someone@effect.invalid\",\"note\":\"{canary}\"}}");
+    let (_run, item) =
+        approval::held(rig.store.as_ref().unwrap(), &args, ExternalTool::new()).await;
+    let s = rig.sign_in().await;
+    let mut ws = rig.events_with_session(&s, None).await;
+    let r = resolve(&rig, &s, &item.id, APPROVE).await;
+    refused_in_words(&r);
+    assert!(!r.body.contains(&canary), "{}", r.text());
+    assert!(confirm_frame(&mut ws, QUIET).await.is_none());
+    assert_eq!(status_of(&rig, &item.id), "held");
+    let r = resolve(&rig, &s, &item.id, DENY).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(status_of(&rig, &item.id), "denied");
+    assert!(tool.calls().is_empty());
+}

@@ -46,7 +46,9 @@
 //! (`retypedRaiseToMicro`); without it, or with another amount, the first
 //! call issues no token and the writer refuses the second.
 
-use am_api::{InboxItemDetailDto, InboxItemDto, ResolutionDto, ResolveBody, ReviewNoteDto};
+use am_api::{
+    ApprovalPayloadDto, InboxItemDetailDto, InboxItemDto, ResolutionDto, ResolveBody, ReviewNoteDto,
+};
 use am_domain::{Decision, HumanActor, InboxKind, QuestionChoice, REVIEWER_HAT, StepStatus};
 use am_store::{InboxItemRow, Reader, StoreError};
 use axum::Extension;
@@ -142,11 +144,13 @@ pub(crate) async fn one(State(state): State<AppState>, Path(id): Path<String>) -
         };
         // Story 4.26: an escalated Review item's AI notes (none on any other).
         let notes = r.escalation_notes(&item.id)?;
-        Ok(Some((item, payload, notes)))
+        // Story 4.8: an Approval's held call, its payload exactly.
+        let approval = r.tool_approval(&item.id)?;
+        Ok(Some((item, payload, notes, approval)))
     })
     .await;
     match found {
-        Ok(Some((item, payload, notes))) => {
+        Ok(Some((item, payload, notes, approval))) => {
             let note = item.note.clone();
             let review_notes = notes
                 .into_iter()
@@ -165,6 +169,14 @@ pub(crate) async fn one(State(state): State<AppState>, Path(id): Path<String>) -
                     payload,
                     note,
                     review_notes,
+                    approval: approval.map(|a| ApprovalPayloadDto {
+                        tool: a.tool,
+                        host: a.host,
+                        arguments_json: a.arguments_json,
+                        size_bytes: a.size_bytes,
+                        first_record: a.first_record,
+                        status: a.status,
+                    }),
                 },
             )
         }
@@ -233,11 +245,12 @@ impl Refusal {
 /// not resolve (Question 3).
 fn later_story(kind: InboxKind) -> Option<&'static str> {
     match kind {
-        InboxKind::Approval => Some("4.8"),
         InboxKind::Proposal => Some("4.10"),
         // Story 3.21 (owner Q8): a Draft is dismissed, as a Failure is;
-        // story 4.3: a Budget ask has its own path ([`resolve_budget`]).
-        InboxKind::Review
+        // story 4.3: a Budget ask has its own path ([`resolve_budget`]);
+        // story 4.8: an Approval too (`crate::approval`).
+        InboxKind::Approval
+        | InboxKind::Review
         | InboxKind::Question
         | InboxKind::Failure
         | InboxKind::Draft
@@ -494,6 +507,14 @@ pub(crate) async fn resolve(
             "The body must be JSON {\"decision\": \"<decision>\", \"note\": \"<text>\"?, \"confirmItemId\": \"<id>\"?}.",
         );
     };
+    // Story 4.8: an Approval's decisions take their own path.
+    if is_approval_decision(&body) {
+        let sid = match authed.as_deref() {
+            Some(Authed::Session { sid, .. }) => Some(sid.clone()),
+            _ => None,
+        };
+        return resolve_approval(state, id, body, sid).await;
+    }
     // Story 4.3: a Budget ask's answers and anything carrying Raise once's
     // fields take their own path.
     let budget = matches!(body.decision.as_str(), "leave_stopped" | "raise_once")
@@ -877,6 +898,219 @@ fn budget_unapplied(recorded: &Mutex<Option<ResolutionDto>>) -> Response {
     {
         Some(resolution) => redacted::json(StatusCode::OK, &resolution),
         None => envelope::internal(),
+    }
+}
+
+fn stop_holds() -> Response {
+    envelope::error(
+        StatusCode::CONFLICT,
+        "stop-holds",
+        "Stop everything holds, so no external-effect call is approved or run until it is released. Nothing was written.",
+        Some("Release Stop everything in the app, then approve the call again."),
+    )
+}
+
+/// Story 4.8: what an Approval decision's blocking part comes to.
+enum ApprovalChecked {
+    /// The item may be approved: issue a token with these words.
+    Issue(String),
+    /// Recorded (Deny, or Approve once).
+    Recorded,
+    Refused(Response),
+}
+
+/// Story 4.8: whether the body is an Approval's decision.
+fn is_approval_decision(body: &ResolveBody) -> bool {
+    matches!(body.decision.as_str(), "approve_once" | "deny")
+}
+
+/// Story 4.8 (AD-8, AD-15, AD-20, AD-28; RULE-10): `approve_once` or
+/// `deny` on the Approval item `id` (see `crate::approval`); `sid` is the asking UI
+/// session (the guard lets only a session through this route).
+async fn resolve_approval(
+    state: AppState,
+    id: String,
+    body: ResolveBody,
+    sid: Option<String>,
+) -> Response {
+    let burn = |state: &AppState, body: &ResolveBody| {
+        if let Some(t) = &body.confirm_token {
+            state.confirm().burn(t);
+        }
+    };
+    let (Some(db), Some(writer)) = (state.project_db(), state.project_writer()) else {
+        burn(&state, &body);
+        return envelope::no_project();
+    };
+    let approve = body.decision == "approve_once";
+    if body.note.is_some()
+        || body.choice.is_some()
+        || body.confirm_item_id.is_some()
+        || body.raise_to_micro.is_some()
+        || body.retyped_raise_to_micro.is_some()
+        || (!approve && body.confirm_token.is_some())
+    {
+        burn(&state, &body);
+        return envelope::bad_request(
+            "An Approval's decision carries no note, choice, confirmItemId or amount, and only `approve_once` carries `confirmToken`. Nothing was written.",
+        );
+    }
+    let Some(sid) = sid else {
+        burn(&state, &body);
+        return envelope::session_required();
+    };
+    let req = crate::confirm::Request {
+        sid: &sid,
+        item_id: &id,
+        decision: "approve_once",
+        amount: 0,
+    };
+    let confirmed = match (&body.confirm_token, approve) {
+        (Some(token), true) => {
+            if !state.confirm().take(token, &req, state.now()) {
+                return envelope::confirm_token_invalid();
+            }
+            true
+        }
+        _ => false,
+    };
+    let blocking = {
+        let (db, writer, id) = (db.clone(), writer.clone(), id.clone());
+        tokio::task::spawn_blocking(move || -> Result<ApprovalChecked, StoreError> {
+            let reader = Reader::open(&db)?;
+            let Some(item) = reader.inbox_item(&id)? else {
+                return Ok(ApprovalChecked::Refused(envelope::not_found()));
+            };
+            if item.closed.is_some() {
+                return Ok(ApprovalChecked::Refused(envelope::run_cancelled()));
+            }
+            if item.status == "resolved" {
+                return Ok(ApprovalChecked::Refused(envelope::item_resolved()));
+            }
+            if item.kind != InboxKind::Approval {
+                let names: Vec<&str> = Decision::allowed_for(item.kind)
+                    .iter()
+                    .map(|d| d.as_str())
+                    .collect();
+                return Ok(ApprovalChecked::Refused(envelope::decision_not_allowed(
+                    &redacted::text(&format!(
+                        "A {} item takes {}, not `{}`.",
+                        item.kind.title(),
+                        if names.is_empty() {
+                            "no decision in this version".to_string()
+                        } else {
+                            names.join(", ")
+                        },
+                        if approve { "approve_once" } else { "deny" }
+                    )),
+                )));
+            }
+            let Some(held) = reader.tool_approval(&id)? else {
+                return Ok(ApprovalChecked::Refused(envelope::bad_request(
+                    "This Approval holds no call. Nothing was written.",
+                )));
+            };
+            if approve && reader.global_stop()?.is_some() {
+                return Ok(ApprovalChecked::Refused(stop_holds()));
+            }
+            // AD-17 vs. the exact payload: the app never shows a value shaped
+            // like a secret, so arguments holding one were not shown exactly,
+            // and what was not shown is never approved.
+            if approve && redacted::text(&held.arguments_json) != held.arguments_json {
+                return Ok(ApprovalChecked::Refused(envelope::decision_not_allowed(
+                    "This call's arguments hold a value shaped like a secret, which the app never shows, so they cannot be shown exactly and the call is not approved. Deny it. Nothing was written.",
+                )));
+            }
+            if approve && !confirmed {
+                return Ok(ApprovalChecked::Issue(format!(
+                    "Approve once runs {} on {} once, with exactly the {} bytes of arguments shown.",
+                    held.tool,
+                    held.host.as_deref().unwrap_or("a host it does not name"),
+                    held.size_bytes
+                )));
+            }
+            let recorded = if approve {
+                writer.approve_once(owner(), &id)
+            } else {
+                writer.resolve_inbox_item(owner(), &id, Decision::Deny, None)
+            };
+            match recorded {
+                Ok(()) => Ok(ApprovalChecked::Recorded),
+                Err(e) => {
+                    let now = reader.inbox_item(&id)?;
+                    Ok(ApprovalChecked::Refused(match (now, e) {
+                        (Some(now), _) if now.closed.is_some() => envelope::run_cancelled(),
+                        (Some(now), _) if now.status == "resolved" => envelope::item_resolved(),
+                        (_, _) if approve && reader.global_stop()?.is_some() => stop_holds(),
+                        (_, StoreError::Invalid(words)) => {
+                            envelope::bad_request(&redacted::text(&words))
+                        }
+                        (_, e) => return Err(e),
+                    }))
+                }
+            }
+        })
+    };
+    let checked = match blocking.await {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "an Approval's decision could not be completed");
+            return envelope::internal();
+        }
+        Err(_) => return envelope::internal(),
+    };
+    match checked {
+        ApprovalChecked::Refused(r) => r,
+        ApprovalChecked::Issue(words) => match state.confirm().issue(&req, state.now()) {
+            Some(mut issued) => {
+                issued.words = words;
+                redacted::json(StatusCode::ACCEPTED, &issued)
+            }
+            None => envelope::websocket_required(),
+        },
+        ApprovalChecked::Recorded => {
+            // Approve once: the stored arguments run once, here; the run
+            // goes on with `agentic resume`.
+            let mut applied = true;
+            if approve {
+                let running = Arc::new(crate::approval::Running::default());
+                state.approvals_running().push(running.clone());
+                let ran = am_engine::approval::run_approved(
+                    &writer,
+                    &db,
+                    &state.approval_tools(),
+                    &id,
+                    Arc::new(crate::approval::Signal(running.clone())),
+                )
+                .await;
+                state
+                    .approvals_running()
+                    .retain(|r| !Arc::ptr_eq(r, &running));
+                if let Err(e) = ran {
+                    tracing::warn!(error = %e, "an approved call did not run");
+                    applied = false;
+                }
+            }
+            let read = tokio::task::spawn_blocking(move || -> Result<ResolutionDto, StoreError> {
+                let reader = Reader::open(&db)?;
+                let item = reader
+                    .inbox_item(&id)?
+                    .ok_or_else(|| StoreError::Invalid(format!("Inbox item {id} is gone")))?;
+                let run = reader
+                    .run(&item.run_id)?
+                    .ok_or_else(|| StoreError::Invalid(format!("run {} is gone", item.run_id)))?;
+                Ok(ResolutionDto {
+                    item: item_dto(item),
+                    run: run_dto(run),
+                    applied,
+                })
+            })
+            .await;
+            match read {
+                Ok(Ok(resolution)) => redacted::json(StatusCode::OK, &resolution),
+                _ => envelope::internal(),
+            }
+        }
     }
 }
 

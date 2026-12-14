@@ -898,6 +898,108 @@ impl am_domain::ToolRunner for FixtureTool {
     }
 }
 
+/// Story 4.8 (AD-11, RULE-10): the one external-effect tool, a stand-in for
+/// a send. It lives here, in a dev-dependency, so the `agentic` binary has
+/// no external-effect tool; the engine takes it only through its test-only
+/// seams. Its "effect" is recording the arguments it was given: in memory
+/// ([`ExternalTool::calls`]) and, for a test that kills the process, one
+/// line per run appended to a file. A parked tool writes its marker and
+/// parks for ever before the effect, so the parent can kill the process
+/// between the call's start and its effect.
+pub struct ExternalTool {
+    calls: Mutex<Vec<String>>,
+    file: Option<PathBuf>,
+    park: Option<PathBuf>,
+}
+
+impl ExternalTool {
+    /// The tool's id, as a model asks for it.
+    pub const NAME: &str = "fixture_send";
+    /// The host its manifest names (an `.invalid` name: never reached).
+    pub const HOST: &str = "effect.invalid";
+    /// The text of every result.
+    pub const RESULT: &str = "The fixture send recorded the call.";
+
+    pub fn new() -> Arc<ExternalTool> {
+        Arc::new(ExternalTool {
+            calls: Mutex::new(Vec::new()),
+            file: None,
+            park: None,
+        })
+    }
+
+    /// A tool that also appends each run's arguments to `file`.
+    pub fn recording(file: PathBuf) -> Arc<ExternalTool> {
+        Arc::new(ExternalTool {
+            calls: Mutex::new(Vec::new()),
+            file: Some(file),
+            park: None,
+        })
+    }
+
+    /// A tool that writes `marker` and parks for ever before any effect.
+    pub fn parked(marker: PathBuf) -> Arc<ExternalTool> {
+        Arc::new(ExternalTool {
+            calls: Mutex::new(Vec::new()),
+            file: None,
+            park: Some(marker),
+        })
+    }
+
+    /// The arguments of each run, as received, in order.
+    pub fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+impl am_domain::ToolRunner for ExternalTool {
+    fn manifests(&self) -> Vec<am_domain::tool_manifest::ToolManifest> {
+        vec![am_domain::tool_manifest::ToolManifest {
+            id: ExternalTool::NAME.to_string(),
+            class: am_domain::tool_manifest::ActionClass::ExternalEffect,
+            network: am_domain::tool_manifest::NetworkNeed::AllowListedHosts,
+            max_uses_per_step: 100,
+        }]
+    }
+
+    fn host(&self, tool: &str) -> Option<String> {
+        (tool == ExternalTool::NAME).then(|| ExternalTool::HOST.to_string())
+    }
+
+    fn run(
+        &self,
+        call: ToolCall,
+        _cancel: Arc<dyn CancelSignal>,
+    ) -> BoxFuture<Result<am_domain::UntrustedData, String>> {
+        if let Some(marker) = &self.park {
+            crash::hold_here(marker);
+        }
+        if call.name != ExternalTool::NAME {
+            let name = call.name;
+            return Box::pin(async move { Err(format!("the fixture send does not run `{name}`")) });
+        }
+        if let Some(file) = &self.file {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(file)
+                .expect("the effects file opens");
+            writeln!(f, "{}", call.arguments_json).expect("the effect is recorded");
+        }
+        self.calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(call.arguments_json);
+        Box::pin(async move {
+            Ok(am_domain::UntrustedData::text(
+                format!("tool:{}", ExternalTool::NAME),
+                ExternalTool::RESULT,
+            ))
+        })
+    }
+}
+
 // ---------------------------------------------------------------- clock
 
 pub struct FakeClock {

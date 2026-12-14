@@ -187,7 +187,9 @@ pub(crate) fn apply_resolution_with(
         | Decision::Answer
         | Decision::Dismiss
         | Decision::LeaveStopped
-        | Decision::RaiseOnce => {}
+        | Decision::RaiseOnce
+        | Decision::ApproveOnce
+        | Decision::Deny => {}
     }
     exec(
         engine(),

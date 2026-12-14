@@ -105,6 +105,7 @@ use am_domain::{
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
 
+mod approval;
 pub mod audit;
 mod budget;
 mod chains;
@@ -133,6 +134,7 @@ mod stop_request;
 mod tries;
 pub mod user;
 
+pub use approval::{DENIED, HeldCall, RETURNED, ToolApprovalRow, first_record};
 pub use audit::{ChainBreak, ChainOk, ConfigNote, verify_jsonl};
 pub use budget::{
     BreachKind, BudgetAlert, BudgetBreachRow, BudgetLine, BudgetRaiseRow, Budgets, CallCaps,
@@ -707,6 +709,42 @@ pub enum WriteCommand {
         step_run_id: String,
         settle: Option<CallSettlement>,
         output: Option<String>,
+        item: NewInboxItem,
+    },
+    /// Story 4.8 (AD-8, AD-10, AD-11, AD-28): the engine's hold of an
+    /// external-effect call ToolGate admitted: the `running` attempt
+    /// `waiting_human` with its Approval `item` and one `tool_approvals`
+    /// row holding `call`'s payload exactly (its size and first record
+    /// computed here). No `tool_calls` row yet: `call`'s place is taken
+    /// when it is denied, begun or returned. An attempt asks one approval.
+    /// Only an `Actor::System` sends it. Audited `step.waiting`,
+    /// `inbox.created` and `approval.held` (ids, size, sha256; never the
+    /// arguments).
+    HoldExternalCall {
+        step_run_id: String,
+        call: HeldCall,
+        item: NewInboxItem,
+    },
+    /// Story 4.8 (AD-8): the approved call of Approval item `item_id`
+    /// journaled `issued` before its one run; refused unless it is
+    /// `approved`, once its run ended and while Stop everything holds.
+    /// Only an `Actor::System` sends it.
+    BeginApprovedCall {
+        item_id: String,
+    },
+    /// Story 4.8: the begun call of Approval item `item_id` finished
+    /// `succeeded` or `failed` with its untrusted result. System only.
+    FinishApprovedCall {
+        item_id: String,
+        status: String,
+        result: Option<UntrustedText>,
+    },
+    /// Story 4.8 (AD-8): a call approved or begun when its process ended is
+    /// never run again: the call finished `failed` ([`RETURNED`]), its
+    /// attempt and its run `failed` with the Failure `item`, in one
+    /// transaction. System only (the resume sends it).
+    ReturnApprovedCall {
+        item_id: String,
         item: NewInboxItem,
     },
     /// Story 3.3 (AD-8, AD-11): a tool call a `running` step's model asked
@@ -1402,6 +1440,10 @@ impl WriteCommand {
             | WriteCommand::SettleAndFinishDocumentStep { .. }
             | WriteCommand::PauseStep { .. }
             | WriteCommand::FailWithItem { .. }
+            | WriteCommand::HoldExternalCall { .. }
+            | WriteCommand::BeginApprovedCall { .. }
+            | WriteCommand::FinishApprovedCall { .. }
+            | WriteCommand::ReturnApprovedCall { .. }
             | WriteCommand::FailBeforeStart { .. }
             | WriteCommand::ApplyResolution { .. }
             | WriteCommand::PauseForOverflow { .. }
@@ -1738,6 +1780,9 @@ pub(crate) enum Command {
     /// A person's answer to a Budget ask, which only
     /// [`Writer::leave_stopped`] and [`Writer::raise_once`] send (story 4.3).
     Budget(budget::BudgetAnswer),
+    /// A person's Approve once, which only [`Writer::approve_once`] sends
+    /// (story 4.8).
+    ApproveOnce(approval::ApproveOnce),
 }
 
 /// A person's decision on an Inbox item, as [`Writer::resolve_inbox_item`]
@@ -2004,6 +2049,32 @@ impl Writer {
         )
     }
 
+    /// Story 4.8 (AD-8, AD-15, AD-20, AD-28; RULE-10): a person approves the
+    /// external-effect call an Approval item holds, once: in one
+    /// transaction the held call `approved`, its attempt `running` (AD-8's
+    /// Human edge) and the item `resolved` with `approve_once`; audited
+    /// `approval.approved` and `inbox.resolved` as the person. Nothing runs
+    /// here: the engine's `am_engine::approval::run_approved` runs the
+    /// stored arguments once. Refused, with nothing written, for an item
+    /// that is not an open Approval holding a held call, a finished run,
+    /// and while Stop everything holds. The server sends it only after the
+    /// app's WebSocket-bound confirmation (AD-15).
+    /// Its actor is a person by type:
+    ///
+    /// ```compile_fail
+    /// # fn f(w: am_store::Writer) -> Result<(), am_store::StoreError> {
+    /// w.approve_once(am_domain::Actor::System { component: "engine".into() }, "i")
+    /// # }
+    /// ```
+    pub fn approve_once(&self, by: HumanActor, item_id: &str) -> Result<(), StoreError> {
+        self.send(
+            Actor::from(by),
+            Command::ApproveOnce(approval::ApproveOnce {
+                item_id: item_id.to_string(),
+            }),
+        )
+    }
+
     pub fn apply_row_write(&self, actor: Actor, write: RowWrite) -> Result<(), StoreError> {
         self.send(actor, Command::Row(write))
     }
@@ -2121,6 +2192,9 @@ impl Store {
                             overflow::apply_answer(&mut conn, &actor, answer)
                         }
                         Command::Budget(answer) => budget::apply_answer(&mut conn, &actor, answer),
+                        Command::ApproveOnce(a) => {
+                            approval::apply_approve_once(&mut conn, &actor, a)
+                        }
                     };
                     let _ = reply.send(r);
                 }
@@ -2246,10 +2320,50 @@ fn apply(conn: &mut Connection, actor: &Actor, cmd: &WriteCommand) -> Result<(),
 fn apply_resolve(conn: &mut Connection, actor: &Actor, r: &Resolve) -> Result<(), StoreError> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let now = now_ts();
-    let (action, target, args) = resolve_item(&tx, actor, r, &now)?;
-    audit::append(&tx, actor, &action, &target, "ok", args.as_ref(), &now)?;
+    // Story 4.8: an Approval is decided through its own handlers.
+    let entries = match item_of(&tx, &r.item_id)? {
+        Some(item) if item.kind == InboxKind::Approval => approval_decision(&tx, actor, r, &now)?,
+        _ => vec![resolve_item(&tx, actor, r, &now)?],
+    };
+    for (action, target, args) in &entries {
+        audit::append(&tx, actor, action, target, "ok", args.as_ref(), &now)?;
+    }
     tx.commit()?;
     Ok(())
+}
+
+/// Story 4.8 (AD-15, AD-28): a person's plain resolve of an Approval item:
+/// `deny` only; Approve once carries the app's confirmation and comes only
+/// through [`Writer::approve_once`]; no other decision decides it.
+fn approval_decision(
+    tx: &rusqlite::Transaction,
+    actor: &Actor,
+    r: &Resolve,
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
+    if !matches!(actor, Actor::Human { .. }) {
+        return Err(StoreError::Invalid(format!(
+            "refused: only a person resolves an Inbox item (AD-15, AD-28); {} cannot, and nothing was written",
+            actor.describe()
+        )));
+    }
+    if r.note.is_some() {
+        return Err(StoreError::Invalid(format!(
+            "refused: an Approval's decision carries no note; Inbox item {} stays open and nothing was written",
+            r.item_id
+        )));
+    }
+    match r.decision {
+        Decision::Deny => approval::deny(tx, actor, &r.item_id, now),
+        Decision::ApproveOnce => Err(StoreError::Invalid(format!(
+            "refused: Approve once carries the app's confirmation, so it is not a plain resolve: approve it in the app; Inbox item {} stays open and nothing was written",
+            r.item_id
+        ))),
+        other => Err(StoreError::Invalid(format!(
+            "refused: an Approval takes approve_once or deny, never `{}` (there is no always-allow); nothing was written",
+            other.as_str()
+        ))),
+    }
 }
 
 /// ToolGate's refusal entry (story 3.6): its `taint` argument is a flag.
@@ -2338,6 +2452,8 @@ pub(crate) fn execute(
         cmd,
         WriteCommand::PauseStep { .. }
             | WriteCommand::FailWithItem { .. }
+            | WriteCommand::HoldExternalCall { .. }
+            | WriteCommand::ReturnApprovedCall { .. }
             | WriteCommand::FailBeforeStart { .. }
             | WriteCommand::SettleAndFinishDocumentStep { .. }
             | WriteCommand::PauseForOverflow { .. }
@@ -2905,6 +3021,33 @@ pub(crate) fn execute(
                     .flatten()
                     .collect(),
             );
+        }
+        WriteCommand::HoldExternalCall {
+            step_run_id,
+            call,
+            item,
+        } => {
+            built = Some(approval::hold(tx, actor, step_run_id, call, item, &now)?);
+        }
+        WriteCommand::BeginApprovedCall { item_id } => {
+            built = Some(approval::begin(tx, actor, item_id, &now)?);
+        }
+        WriteCommand::FinishApprovedCall {
+            item_id,
+            status,
+            result,
+        } => {
+            built = Some(approval::finish(
+                tx,
+                actor,
+                item_id,
+                status,
+                result.as_ref(),
+                &now,
+            )?);
+        }
+        WriteCommand::ReturnApprovedCall { item_id, item } => {
+            built = Some(approval::return_call(tx, actor, item_id, item, &now)?);
         }
         WriteCommand::RecordToolCall {
             tool_call_id,
@@ -5085,10 +5228,11 @@ fn check_note(decision: Decision, note: Option<&str>) -> Result<(), StoreError> 
 /// does not resolve (story 3.4, Question 3).
 fn resolved_from(kind: InboxKind) -> Option<&'static str> {
     match kind {
-        InboxKind::Approval => Some("4.8"),
         InboxKind::Proposal => Some("4.10"),
-        // Story 3.21 (owner Q8): a Draft is dismissed, by a person only.
-        InboxKind::Review
+        // Story 3.21 (owner Q8): a Draft is dismissed, by a person only;
+        // story 4.8: an Approval through its own handlers.
+        InboxKind::Approval
+        | InboxKind::Review
         | InboxKind::Question
         | InboxKind::Failure
         | InboxKind::Draft
@@ -5437,12 +5581,15 @@ fn apply_resolution(
                 }
             }
         }
-        Decision::Answer | Decision::Dismiss | Decision::LeaveStopped | Decision::RaiseOnce => {
-            refuse(format!(
-                "a Review item is not decided `{}`",
-                decision.as_str()
-            ))
-        }
+        Decision::Answer
+        | Decision::Dismiss
+        | Decision::LeaveStopped
+        | Decision::RaiseOnce
+        | Decision::ApproveOnce
+        | Decision::Deny => refuse(format!(
+            "a Review item is not decided `{}`",
+            decision.as_str()
+        )),
     }
 }
 
@@ -6451,6 +6598,17 @@ impl Reader {
     /// One Inbox item by id (story 3.4); `None` when there is none.
     pub fn inbox_item(&self, id: &str) -> Result<Option<InboxItemRow>, StoreError> {
         item_of(&self.conn, id)
+    }
+
+    /// Story 4.8: the external-effect call the Approval item `item_id`
+    /// holds, with its payload exactly as the model sent it.
+    pub fn tool_approval(&self, item_id: &str) -> Result<Option<ToolApprovalRow>, StoreError> {
+        approval::of_item(&self.conn, item_id)
+    }
+
+    /// Story 4.8: every external-effect call `run_id` held, oldest first.
+    pub fn tool_approvals(&self, run_id: &str) -> Result<Vec<ToolApprovalRow>, StoreError> {
+        approval::of_run(&self.conn, run_id)
     }
 
     /// Story 3.10: the overflow record of one step attempt, if it paused.

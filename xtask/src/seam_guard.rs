@@ -56,6 +56,11 @@
 //! round 2 (owner, 2026-12-04) adds am-engine's `window.rs` to its homes and
 //! guards `CheckedWindow::no_window_checked`, the request with no window, to the
 //! request builders, so no provider can clear a window it was handed.
+//!
+//! Story 4.8 (AD-11, AD-15, AD-28; RULE-10): `approval_tools_with`, the
+//! test-only runner for approved external-effect calls, is named only at its
+//! definition (and `ToolRunner` may stand in its signature); `approve_once`
+//! only in am-store and the server's Inbox route.
 
 use std::path::Path;
 
@@ -83,7 +88,7 @@ struct Seam {
     why: &'static str,
 }
 
-const SEAMS: [Seam; 17] = [
+const SEAMS: [Seam; 19] = [
     Seam {
         name: "Extractor",
         homes: &["crates/am-extract/src/", "crates/am-app/src/extract.rs"],
@@ -148,6 +153,20 @@ const SEAMS: [Seam; 17] = [
         why: "names am_engine::resume::resume_run_probed, the engine's test-only resume seam; shipped code resumes a run with resume_run (story 3.9: the probe and the runner are parameters only tests pass)",
     },
     Seam {
+        name: "approval_tools_with",
+        homes: &["crates/am-engine/src/run.rs"],
+        definition: Some("fn approval_tools_with"),
+        also: &[],
+        why: "names am_engine::run::approval_tools_with, the engine's test-only runner for approved external-effect calls; shipped code gives the server ApprovalTools::shipped, which runs none (story 4.8, AD-11: the binary has no external-effect tool)",
+    },
+    Seam {
+        name: "approve_once",
+        homes: &["crates/am-store/src/", "crates/am-server/src/inbox.rs"],
+        definition: None,
+        also: &[],
+        why: "names the store's Approve once outside am-store and the server's Inbox route (crates/am-server/src/inbox.rs); an external-effect call is approved only by a person in the app, after the WebSocket-bound confirmation (story 4.8, AD-15, AD-28; RULE-10)",
+    },
+    Seam {
         name: "resume_run",
         homes: &[
             "crates/am-engine/src/resume.rs",
@@ -179,6 +198,7 @@ const SEAMS: [Seam; 17] = [
             ("crates/am-engine/src/run.rs", "run_plan_with_tools"),
             ("crates/am-engine/src/run.rs", "run_plan_probed"),
             ("crates/am-engine/src/run.rs", "tooling_for"),
+            ("crates/am-engine/src/run.rs", "approval_tools_with"),
             ("crates/am-engine/src/resume.rs", "resume_run_probed"),
         ],
         why: "names am_domain::ToolRunner outside am-domain (its definition), ToolGate (crates/am-engine/src/toolgate.rs, its only caller), run_plan_with_tools' signature and am-testkit (its one runner, FixtureTool, a dev-dependency); the binary has no tool (story 3.3, owner condition 2, AD-11)",

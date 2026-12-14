@@ -25,6 +25,13 @@ pub trait ToolRunner: Send + Sync {
         call: ToolCall,
         cancel: Arc<dyn CancelSignal>,
     ) -> BoxFuture<Result<UntrustedData, String>>;
+    /// Story 4.8 (AD-11, UX "Approval payload"): the host an
+    /// external-effect call of `tool` reaches, shown on its Approval item;
+    /// `None` when the runner does not name one (shown as not named).
+    fn host(&self, tool: &str) -> Option<String> {
+        let _ = tool;
+        None
+    }
 }
 
 /// The action class a tool's manifest declares (AD-11).

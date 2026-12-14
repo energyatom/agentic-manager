@@ -56,6 +56,9 @@ pub(crate) async fn stop(State(state): State<AppState>) -> Response {
     .await;
     // Review round 1, finding 1: the runs are stopped whether or not the
     // flag was written (as `agentic stop` and the loop do).
+    // Story 4.8 (AD-20): an approved external-effect call running now is
+    // cancelled too.
+    crate::approval::cancel_all(&state);
     let stopped = match state.run_driver() {
         Some(driver) => {
             let driving = u32::try_from(driver.driving().len()).unwrap_or(u32::MAX);
