@@ -32,6 +32,49 @@ pub trait ToolRunner: Send + Sync {
         let _ = tool;
         None
     }
+    /// Story 4.9 (AD-11's tainted-read rule): the host patterns `seat` may
+    /// reach, as the runner's configuration states them; `None` (the
+    /// default) means nothing is allow-listed.
+    fn seat_hosts(&self, seat: &str) -> Option<Vec<crate::HostPattern>> {
+        let _ = seat;
+        None
+    }
+    /// Story 4.9 (AD-12): runs one call at `at`, the seat and, for a tainted
+    /// attempt, the step run's recorded URL set, which the tool passes on to
+    /// the egress client. The default runs [`ToolRunner::run`] and returns
+    /// no URLs.
+    fn run_at(
+        &self,
+        call: ToolCall,
+        at: ToolPlace,
+        cancel: Arc<dyn CancelSignal>,
+    ) -> BoxFuture<Result<ToolReturn, String>> {
+        let _ = at;
+        let running = self.run(call, cancel);
+        Box::pin(async move {
+            running.await.map(|data| ToolReturn {
+                data,
+                returned_urls: Vec::new(),
+            })
+        })
+    }
+}
+
+/// Where a call runs (story 4.9): the seat that made it and, only for an
+/// attempt that read untrusted content, the URLs recorded for its step run
+/// (AD-12: the egress client refuses any other URL of that step).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolPlace {
+    pub seat: String,
+    pub recorded_urls: Option<Vec<String>>,
+}
+
+/// What a runner's call gave back (story 4.9): its untrusted result and,
+/// for a search provider's tool, the result URLs it returned to the step.
+#[derive(Debug)]
+pub struct ToolReturn {
+    pub data: UntrustedData,
+    pub returned_urls: Vec<String>,
 }
 
 /// The action class a tool's manifest declares (AD-11).

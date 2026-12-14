@@ -120,6 +120,8 @@ fn facts(grants: &[&str], table: Option<DeclaredTable>) -> StepTools {
         seat_team: "core".into(),
         table,
         document: None,
+        // Story 4.9: the step's recorded URLs and instruction words.
+        net: Default::default(),
     }
 }
 

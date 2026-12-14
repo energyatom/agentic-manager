@@ -42,6 +42,15 @@ pub enum Caller {
     },
     /// A call to an MCP server's approved URL.
     McpServer { server: String },
+    /// Story 4.9 (AD-12): a seat's request made from a step that read
+    /// untrusted content. Besides the seat's `allowed_hosts`, its URL must
+    /// be byte-identical to one of `recorded_urls` (the step run's recorded
+    /// set), its method GET and its body empty; a redirect is followed only
+    /// to a recorded URL.
+    TaintedSeat {
+        seat: String,
+        recorded_urls: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

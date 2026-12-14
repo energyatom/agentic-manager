@@ -176,7 +176,9 @@ use crate::prompt::{self, Slots, StepPrompt};
 use crate::row_inputs;
 use crate::row_writer::StoreRowWriter;
 use crate::schema::{self, Compiled, OutputSchema};
-use crate::toolgate::{CallPlace, GateError, GateOutput, StepTools, ToolGate, is_engine_written};
+use crate::toolgate::{
+    CallPlace, GateError, GateOutput, HoldKind, StepNet, StepTools, ToolGate, is_engine_written,
+};
 
 /// How long a call cancelled at its wall-clock cap may take to stop before
 /// it is settled at its reservation anyway.
@@ -1097,6 +1099,10 @@ pub async fn run_approved(
     }
 }
 
+/// Story 4.9 (R10; UX "Untrusted well", verbatim): the line every Approval
+/// item of a tainted attempt ends with.
+pub const R10_UNTRUSTED: &str = "This step read untrusted content, so it cannot use external-effect tools without your approval.";
+
 /// Review round 1 (L2): the result words of an approved call that
 /// succeeded but whose result is not kept.
 const UNKEPT: &str = "The call ran and succeeded, but its result was not kept (it was not text, or it was over the journal's limit of 1 MiB), so it is not shown.";
@@ -1119,6 +1125,21 @@ fn runnable(
     tools: &ApprovalTools,
     held: &am_store::ToolApprovalRow,
 ) -> Result<Arc<ToolGate>, String> {
+    // Story 4.9 (Question 1): a held tainted read is never run; Deny only.
+    // Decided first, so the shipped tools (no gate) and a built-in read
+    // give these words too.
+    let read = am_domain::tool_manifest::builtin_tool(&held.tool)
+        .is_some_and(|m| m.class == am_domain::tool_manifest::ActionClass::Read)
+        || tools.gate.as_ref().is_some_and(|g| {
+            g.manifest(&held.tool)
+                .is_some_and(|m| m.class == crate::toolgate::ActionClass::Read)
+        });
+    if read {
+        return Err(format!(
+            "`{}` is a read held because its step read untrusted content; this version does not run a held read, so deny it",
+            held.tool
+        ));
+    }
     let Some(gate) = tools.gate.clone() else {
         return Err(format!(
             "this app has no external-effect tool, so the call of `{}` cannot run",
@@ -2074,6 +2095,7 @@ pub(crate) fn step_tools(step: &StepPlan) -> StepTools {
         seat_team: step.seat_team.clone(),
         table: step.table.clone(),
         document: step.document.clone(),
+        net: StepNet::default(),
     }
 }
 
@@ -3418,8 +3440,10 @@ impl Run<'_> {
         } = attempt;
         let seat = self.seat_of(step);
         // Story 3.6 (AD-46): what this step is offered, and ToolGate's view
-        // of it.
-        let facts = self.step_facts(step, row)?;
+        // of it; story 4.9: with the URLs and instruction words its
+        // attempt's trusted parts give the tainted-read rule.
+        let mut facts = self.step_facts(step, row)?;
+        facts.net = StepNet::of(&system, &messages);
         let offered = self.tools.gate.offered(&facts);
         // Story 3.13 (AD-8): the offer is fixed for the attempt, so its
         // names are journaled once (insert-or-ignore on a resumed turn) and
@@ -4031,9 +4055,10 @@ impl Run<'_> {
         };
         // Story 4.8 (AD-8, AD-10, AD-11, AD-15): an external-effect call is
         // never run by the drive: it is held for a person's Approve once.
-        if permit.needs_approval() {
+        // Story 4.9: so is a tainted read that breaks the tainted-read rule.
+        if let Some(kind) = permit.hold() {
             drop(permit);
-            return self.hold_external(step, row, &name, &place, call, carry, progress);
+            return self.hold_external(step, row, &name, &place, call, carry, kind, progress);
         }
         // Committed before the tool runs (AD-8).
         self.exec(engine(), record("issued"))?;
@@ -4048,6 +4073,11 @@ impl Run<'_> {
     /// review step never wait for a person, and an attempt asks one
     /// approval: such a call is journaled `refused` and fails the step
     /// with a Failure item, in words; it was not run.
+    ///
+    /// Story 4.9 (AD-11's tainted-read rule): a held tainted read (`kind`
+    /// [`HoldKind::TaintedRead`]) is held the same way, shown with the host
+    /// its `url` names (none for a search); every Approval item of a
+    /// tainted attempt ends with the R10 line ([`R10_UNTRUSTED`]).
     #[allow(clippy::too_many_arguments)]
     fn hold_external(
         &self,
@@ -4057,6 +4087,7 @@ impl Run<'_> {
         place: &CallPlace,
         call: &ToolCall,
         carry: Taint,
+        kind: HoldKind,
         progress: &mut Progress,
     ) -> Result<ToolEnd, StoreError> {
         let refuse = |why: String, progress: &mut Progress| -> Result<ToolEnd, StoreError> {
@@ -4098,6 +4129,9 @@ impl Run<'_> {
             progress.item = Some(item_id);
             Ok(ToolEnd::Stopped(StepEnd::Failed))
         };
+        if kind == HoldKind::TaintedRead {
+            return self.hold_tainted_read(step, row, name, place, call, carry, refuse, progress);
+        }
         // Review round 1 (L3): a call is shown with where it goes; one whose
         // tool names no host is never raised for approval. The model gets a
         // tool error, and nothing ran.
@@ -4156,7 +4190,8 @@ impl Run<'_> {
             step.key
         );
         if carry.is_tainted() {
-            body.push_str(" This step has read untrusted content.");
+            body.push(' ');
+            body.push_str(R10_UNTRUSTED);
         }
         let item = NewInboxItem {
             id: new_id(),
@@ -4167,6 +4202,78 @@ impl Run<'_> {
             body,
             max_returns: None,
         };
+        self.raise_hold(row, name, place, call, Some(host), item, progress)
+    }
+
+    /// Story 4.9 (AD-11's tainted-read rule): a tainted attempt's read that
+    /// is not a recorded URL on an allowed host (or a search of words
+    /// outside its instructions), held: on a fan-out branch or a review
+    /// step, or as the attempt's second held call, it fails the step with
+    /// nothing run (4.8's rules, through `refuse`); otherwise one Approval
+    /// item with the exact arguments and the host its `url` names.
+    #[allow(clippy::too_many_arguments)]
+    fn hold_tainted_read(
+        &self,
+        step: &StepPlan,
+        row: &StepRow,
+        name: &str,
+        place: &CallPlace,
+        call: &ToolCall,
+        carry: Taint,
+        refuse: impl Fn(String, &mut Progress) -> Result<ToolEnd, StoreError>,
+        progress: &mut Progress,
+    ) -> Result<ToolEnd, StoreError> {
+        if self.branch || crate::review::is_review(row) {
+            return refuse(
+                format!(
+                    "it read untrusted content and asked for the read tool {name} with a URL not recorded for it on an allowed host (or a search of words outside its instructions); such a read waits for your approval, and a fan-out branch or a review step never waits for a person; the call was not run"
+                ),
+                progress,
+            );
+        }
+        let asked = self
+            .read()?
+            .tool_approvals(self.run_id)?
+            .into_iter()
+            .any(|a| a.step_run_id == row.id);
+        if asked {
+            return refuse(
+                format!(
+                    "it asked for a second held call ({name}) in one attempt, and an attempt asks your approval once; the call was not run"
+                ),
+                progress,
+            );
+        }
+        let host = crate::toolgate::read_host(&call.arguments_json);
+        let body = format!(
+            "Step `{}` asks to call the read tool {name}. Nothing was run: the step read untrusted content, and the call is not a URL recorded for the step on an allowed host (or its search uses words outside the step's instructions). This version does not run a held read, so deny it; the exact arguments are shown. {R10_UNTRUSTED}",
+            step.key
+        );
+        let item = NewInboxItem {
+            id: new_id(),
+            kind: InboxKind::Approval,
+            payload: None,
+            taint: carry,
+            title: format!("Approve the read of {name}?"),
+            body,
+            max_returns: None,
+        };
+        self.raise_hold(row, name, place, call, host, item, progress)
+    }
+
+    /// Story 4.8: commits the held call and its Approval item; the attempt
+    /// waits.
+    #[allow(clippy::too_many_arguments)]
+    fn raise_hold(
+        &self,
+        row: &StepRow,
+        name: &str,
+        place: &CallPlace,
+        call: &ToolCall,
+        host: Option<String>,
+        item: NewInboxItem,
+        progress: &mut Progress,
+    ) -> Result<ToolEnd, StoreError> {
         let item_id = item.id.clone();
         self.exec(
             engine(),
@@ -4177,7 +4284,7 @@ impl Run<'_> {
                     call_seq: place.call_seq,
                     model_call_id: call.id.clone(),
                     tool: name.to_string(),
-                    host: Some(host),
+                    host,
                     arguments_json: call.arguments_json.clone(),
                 },
                 item,
