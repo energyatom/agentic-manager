@@ -116,8 +116,8 @@ pub use runtime::{
 pub use secrets::{SecretError, SecretStore, SecretString, check_account, check_value};
 pub use sources::{
     Acquired, Acquisition, ClaimState, CleanupDone, CleanupPolicy, Connector, ExtractAs,
-    ExtractRefused, Extracted, FileExtract, FileStamp, KeptCopy, LoadLimits, Passed, SourceSpec,
-    SourceState,
+    ExtractRefused, Extracted, FileExtract, FileStamp, KeptCopy, LoadLimits, LoadedCleanup, Passed,
+    SourceSpec, SourceState,
 };
 pub use terminal::{Terminal, TerminalError};
 pub use tool_manifest::ToolRunner;

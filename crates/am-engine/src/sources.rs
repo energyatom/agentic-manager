@@ -235,6 +235,7 @@ async fn cleanup(
     let connector = deps.connector.clone();
     let it = item.clone();
     let done = blocking(move || connector.cleanup(&it, policy)).await;
+    let left = !matches!(done, Ok(CleanupDone::Archived(_) | CleanupDone::Deleted));
     match done {
         Ok(CleanupDone::Archived(to)) => out.lines.push(format!(
             "{name}: moved to the Source's archive folder as {to}"
@@ -258,6 +259,7 @@ async fn cleanup(
         run_id: run_id.to_string(),
         source_id: spec.id.clone(),
         sha256: item.sha256.clone(),
+        left,
     }) {
         out.lines
             .push(format!("{name}: the cleanup was not recorded: {e}"));
@@ -346,9 +348,7 @@ pub async fn run_load(
         let state = states.claim_of(id, &item.sha256)?;
         let short = &item.sha256[..12];
         match state {
-            Some(ClaimState::Loaded {
-                file_name: loaded_as,
-            }) => {
+            Some(ClaimState::Loaded { .. }) => {
                 out.skipped += 1;
                 // The very file whose load committed and whose cleanup is
                 // still owed (the process stopped between the commit and
@@ -357,13 +357,21 @@ pub async fn run_load(
                 // Its policy is the less destructive of the one it was
                 // loaded under and today's: a switch to `delete` never
                 // reaches a file loaded before it (owner, 2026-12-14).
-                match states.cleanup_owed(id, &item.sha256)? {
-                    Some((owed, then)) if owed == *name => {
+                let done = states.cleanup_of(id, &item.sha256)?;
+                match done {
+                    Some(c) if c.file_name == *name && c.ran.is_none() => {
                         out.lines.push(format!(
                             "{name}: loaded already (sha256 {short}…); its cleanup runs now"
                         ));
-                        let policy = then.least_destructive(spec.cleanup);
+                        let policy = c.policy.least_destructive(spec.cleanup);
                         cleanup(spec, deps, item, policy, &exec, &mut out).await;
+                    }
+                    // The loaded file itself, left in place (kept, or its
+                    // cleanup failed with its notice): never touched again.
+                    Some(c) if c.file_name == *name && c.ran == Some(true) => {
+                        out.lines.push(format!(
+                            "{name}: skipped: it was loaded already (sha256 {short}…) and stays"
+                        ));
                     }
                     _ => {
                         out.lines.push(format!(
@@ -373,9 +381,9 @@ pub async fn run_load(
                         // under `archive`, left under `delete` or `keep`
                         // (owner, 2026-12-14); never deleted, as it was not
                         // itself loaded.
-                        // The file that was itself loaded (its name kept,
-                        // say under `keep`) is not a copy: left as it is.
-                        if spec.cleanup == CleanupPolicy::Archive && loaded_as != *name {
+                        // A same-name file after the loaded one was moved
+                        // is a copy too.
+                        if spec.cleanup == CleanupPolicy::Archive {
                             let connector = deps.connector.clone();
                             let it = item.clone();
                             let moved =

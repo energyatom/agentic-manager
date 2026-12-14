@@ -195,14 +195,19 @@ pub enum ClaimState {
 /// claims an item.
 pub trait SourceState: Send + Sync {
     fn claim_of(&self, source: &str, sha256: &str) -> Result<Option<ClaimState>, String>;
-    /// The file name a committed load of the content `sha256` still owes
-    /// its cleanup for, with the cleanup in force when it was loaded
-    /// (`None` once that cleanup ran).
-    fn cleanup_owed(
-        &self,
-        source: &str,
-        sha256: &str,
-    ) -> Result<Option<(String, CleanupPolicy)>, String>;
+    /// The cleanup of the committed load of the content `sha256`.
+    fn cleanup_of(&self, source: &str, sha256: &str) -> Result<Option<LoadedCleanup>, String>;
+}
+
+/// A committed load's cleanup: the file's name then, the policy in force
+/// then, and how it ran (`None` while owed; `Some(true)` when the file was
+/// left in place, kept or after a failed cleanup; `Some(false)` when it
+/// was moved or deleted).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedCleanup {
+    pub file_name: String,
+    pub policy: CleanupPolicy,
+    pub ran: Option<bool>,
 }
 
 /// What to extract a file as.

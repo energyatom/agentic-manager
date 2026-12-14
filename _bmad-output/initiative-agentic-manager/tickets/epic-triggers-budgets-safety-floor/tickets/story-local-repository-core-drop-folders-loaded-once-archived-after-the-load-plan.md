@@ -74,3 +74,7 @@ load_runs}`, `RuntimeLayout::{drop, drop_archive, records_of}`,
 
 `cargo nextest run -p am-e2e --test connectors_cleanup --test connectors_incremental --test sandbox_load_isolated --test rule_14_heap_cap --test rule_14_extract_caps`:
 connectors_cleanup and rule_14_heap_cap fail to compile (`LoadCommand::Commit` has no `cleanup`; no `Refusal::NotStarted`); `under_archive_a_copy_of_loaded_content_is_archived_too` and `a_parser_killed_before_it_began_is_retried_and_one_killed_after_is_not` fail; 31 others pass.
+
+## Red run (review of the owner-answer round)
+
+New tests: `a_child_stopped_before_it_began_is_not_blamed_on_the_file`, `the_real_child_writes_its_mark_before_its_answer` (rule_14_extract_caps; fails to compile: `child::VERSION` is private) and `a_same_name_redrop_is_archived_and_a_kept_file_stays` (connectors_cleanup; fails: the re-dropped file stays). Hang and watchdog cases that began on the file now write the mark.

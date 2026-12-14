@@ -654,3 +654,32 @@ async fn a_switch_to_delete_applies_only_to_files_loaded_after_it() {
     );
     assert_eq!(env.records("drops").len(), 2);
 }
+
+/// PR 184 review: under `archive`, a file dropped again with the same name
+/// and content after the first was archived is archived too (it is a copy,
+/// not the loaded file); a file kept under `keep` stays when the Source
+/// later switches to `archive`.
+#[tokio::test]
+async fn a_same_name_redrop_is_archived_and_a_kept_file_stays() {
+    let env = Env::new();
+    env.put("drops", "again.txt", b"dropped twice\n");
+    assert_eq!(env.load("drops").await.code, 0);
+    assert_eq!(env.names(&env.archive_dir("drops")), vec!["again.txt"]);
+    env.put("drops", "again.txt", b"dropped twice\n");
+    let ran = env.load("drops").await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert!(
+        env.names(&env.drop_dir("drops")).is_empty(),
+        "{}",
+        ran.all()
+    );
+    assert_eq!(env.names(&env.archive_dir("drops")).len(), 2);
+    assert_eq!(env.records("drops").len(), 1);
+
+    env.put("drops", "kept.txt", b"kept by the owner\n");
+    let kept = engine_load(&env, CleanupPolicy::Keep).await;
+    assert_eq!(kept.loaded, 1, "{kept:?}");
+    let switched = engine_load(&env, CleanupPolicy::Archive).await;
+    assert_eq!(switched.status, "succeeded", "{switched:?}");
+    assert_eq!(env.names(&env.drop_dir("drops")), vec!["kept.txt"]);
+}

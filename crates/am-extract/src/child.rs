@@ -51,7 +51,9 @@ pub(crate) enum Answer {
 
 /// The request and answer format; 2 since DR-351 added the text marks, so
 /// a helper from another build is refused, never half understood.
-pub(crate) const VERSION: u32 = 2;
+/// The protocol version the parent and child share (public for the trust
+/// test that drives the real child).
+pub const VERSION: u32 = 2;
 /// The longest header line the child reads.
 const MAX_HEADER: u64 = 64 * 1024;
 
@@ -201,7 +203,12 @@ pub fn main(heap: &'static Heap) -> i32 {
     let mut caps = None;
     let answer = serve(&mut stdin.lock(), &mut caps, &mut || {
         let mut out = std::io::stdout().lock();
-        let _ = out.write_all(&[BEGAN]).and_then(|_| out.flush());
+        // A mark that cannot be sent: stop before the parse, so a crash
+        // can never follow an unsent mark (it would read as a start
+        // failure and be retried).
+        if out.write_all(&[BEGAN]).and_then(|_| out.flush()).is_err() {
+            std::process::exit(4);
+        }
     });
     let mut out = std::io::stdout().lock();
     let mut line = match serde_json::to_string(&answer) {

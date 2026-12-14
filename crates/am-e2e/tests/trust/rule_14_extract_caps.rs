@@ -259,6 +259,9 @@ async fn a_pdf_past_the_page_cap_is_refused() {
 
 #[tokio::test]
 async fn a_parse_past_the_time_cap_is_stopped() {
+    // A 1 ms cap may end before the child began on the file (then it is
+    // `NotStarted`, PR 184 question 2); either way it is stopped, worded,
+    // and nothing is kept.
     let linked = Linked::new();
     linked.write("big.txt", &vec![b'a'; 16 << 20]);
     let ex = extractor(ExtractCaps {
@@ -269,7 +272,10 @@ async fn a_parse_past_the_time_cap_is_stopped() {
         .extract_file(&linked.root, "big.txt", ExtractKind::Text)
         .await
         .unwrap_err();
-    assert!(matches!(err, Refusal::TimedOut { .. }), "{err:?}");
+    assert!(
+        matches!(err, Refusal::TimedOut { .. } | Refusal::NotStarted { .. }),
+        "{err:?}"
+    );
     assert!(err.to_string().contains("time limit"), "{err}");
     still_up(&extractor(caps()), &linked).await;
 }
@@ -278,8 +284,9 @@ async fn a_parse_past_the_time_cap_is_stopped() {
 async fn a_child_that_hangs_is_killed_at_the_time_cap() {
     let linked = Linked::new();
     linked.write("a.txt", b"x");
+    // `\006`: it began on the file, then hung (PR 184, question 2).
     let ex = Extractor::new(
-        shell("sleep 30"),
+        shell("cat >/dev/null; printf '\\006'; sleep 30"),
         ExtractCaps {
             time_limit: Duration::from_millis(500),
             ..caps()
@@ -354,7 +361,7 @@ async fn a_child_past_the_memory_cap_is_stopped_by_the_watchdog() {
     linked.write("a.txt", b"x");
     let ex = Extractor::new(
         shell(
-            "cat >/dev/null; exec awk 'BEGIN { s = \"x\"; while (length(s) < 400000000) s = s s; while (1) {} }'",
+            "cat >/dev/null; printf '\\006'; exec awk 'BEGIN { s = \"x\"; while (length(s) < 400000000) s = s s; while (1) {} }'",
         ),
         ExtractCaps {
             max_child_memory: 128 << 20,
@@ -474,7 +481,7 @@ async fn a_hung_child_is_stopped_with_what_it_started() {
     let pidfile = linked.dir.path().join("bg.pid");
     let ex = Extractor::new(
         shell(&format!(
-            "/bin/sleep 60 & echo $! > '{}'; /bin/sleep 60",
+            "cat >/dev/null; printf '\\006'; /bin/sleep 60 & echo $! > '{}'; /bin/sleep 60",
             pidfile.display()
         )),
         ExtractCaps {
@@ -781,4 +788,75 @@ async fn a_child_that_closes_its_output_and_runs_on_is_refused() {
         start.elapsed() < Duration::from_secs(10),
         "it was waited for"
     );
+}
+
+/// PR 184 review (question 2): a child that hangs, or grows past the
+/// memory cap, before it began on the file (no mark, no output) is stopped
+/// as before, and is `NotStarted`: the file is not blamed.
+#[tokio::test]
+async fn a_child_stopped_before_it_began_is_not_blamed_on_the_file() {
+    let linked = Linked::new();
+    linked.write("a.txt", b"x");
+    let hung = Extractor::new(
+        shell("sleep 30"),
+        ExtractCaps {
+            time_limit: Duration::from_millis(500),
+            ..caps()
+        },
+    );
+    let err = hung
+        .extract_file(&linked.root, "a.txt", ExtractKind::Text)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Refusal::NotStarted { .. }), "{err:?}");
+    let grown = Extractor::new(
+        shell(
+            "exec awk 'BEGIN { s = \"x\"; while (length(s) < 400000000) s = s s; while (1) {} }'",
+        ),
+        ExtractCaps {
+            max_child_memory: 128 << 20,
+            ..caps()
+        },
+    );
+    let err = grown
+        .extract_file(&linked.root, "a.txt", ExtractKind::Text)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Refusal::NotStarted { .. }), "{err:?}");
+    still_up(&extractor(caps()), &linked).await;
+}
+
+/// PR 184 review (question 2): the real extract child writes its mark
+/// (0x06) after it read the whole input and before its answer, so a crash
+/// in the parse is the file's (`ChildFailed`) and never `NotStarted`.
+#[test]
+fn the_real_child_writes_its_mark_before_its_answer() {
+    use std::io::{Read, Write};
+    let input = b"marked words\n";
+    let header = serde_json::json!({
+        "v": am_extract::child::VERSION,
+        "kind": am_extract::ExtractKind::Text,
+        "caps": caps(),
+        "len": input.len(),
+    });
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_extract_child"))
+        .arg(am_extract::child::MODE)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(header.to_string().as_bytes()).unwrap();
+        stdin.write_all(b"\n").unwrap();
+        stdin.write_all(input).unwrap();
+    }
+    let mut out = Vec::new();
+    child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(out.first(), Some(&am_extract::child::BEGAN), "{out:?}");
+    let answer = String::from_utf8_lossy(&out[1..]);
+    assert!(answer.starts_with("{\"ok\""), "{answer}");
+    assert!(answer.contains("marked words"), "{answer}");
 }

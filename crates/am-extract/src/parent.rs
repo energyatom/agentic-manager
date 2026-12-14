@@ -679,7 +679,7 @@ impl Extractor {
             len: bytes.len() as u64,
         };
         let mut request = serde_json::to_vec(&header)
-            .map_err(|e| failed(format!("the request could not be written: {e}")))?;
+            .map_err(|e| not_started(format!("the request could not be written: {e}")))?;
         request.push(b'\n');
         let mut stdin = child
             .stdin
@@ -707,14 +707,27 @@ impl Extractor {
         let memory = self.caps.max_child_memory;
         let group = child.id();
         let watch = memory_watch(group, memory);
+        // Set once the child's first byte (its mark, or anything) arrives:
+        // a stop before it (the time limit, the memory watch) is not the
+        // file's (PR 184, question 2).
+        let began = std::sync::atomic::AtomicBool::new(false);
         let work = async {
             let mut answer = Vec::new();
-            // One more byte for the child's `BEGAN` mark.
-            (&mut stdout)
-                .take(cap + 2)
-                .read_to_end(&mut answer)
+            let mut first = [0u8; 1];
+            let n = stdout
+                .read(&mut first)
                 .await
                 .map_err(|e| failed(format!("its answer could not be read: {e}")))?;
+            if n == 1 {
+                began.store(true, std::sync::atomic::Ordering::SeqCst);
+                answer.push(first[0]);
+                // One more byte for the child's `BEGAN` mark.
+                (&mut stdout)
+                    .take(cap + 1)
+                    .read_to_end(&mut answer)
+                    .await
+                    .map_err(|e| failed(format!("its answer could not be read: {e}")))?;
+            }
             let marked = usize::from(answer.first() == Some(&crate::child::BEGAN));
             if (answer.len() - marked) as u64 > cap {
                 return Err(Refusal::OutputTooLarge { cap });
@@ -732,15 +745,27 @@ impl Extractor {
         })
         .await;
         writer.abort();
+        let had_begun = began.load(std::sync::atomic::Ordering::SeqCst);
         let (answer, status) = match outcome {
             Err(_) => {
                 tail.abort();
                 kill_all(&mut child, group).await;
+                if !had_begun {
+                    return Err(not_started(format!(
+                        "it had not begun on the file when the {} s time limit passed",
+                        self.caps.time_limit.as_secs_f64()
+                    )));
+                }
                 return Err(timed_out(self.caps.time_limit));
             }
             Ok(Err(refusal)) => {
                 tail.abort();
                 kill_all(&mut child, group).await;
+                if !had_begun {
+                    return Err(not_started(format!(
+                        "it was stopped before it began on the file: {refusal}"
+                    )));
+                }
                 return Err(refusal);
             }
             Ok(Ok(done)) => done,

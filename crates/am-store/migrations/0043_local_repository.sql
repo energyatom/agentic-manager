@@ -108,10 +108,10 @@ CREATE TRIGGER source_items_seen_by_a_load BEFORE UPDATE OF last_load_run ON sou
 WHEN (SELECT kind = 'load' AND source_id = NEW.source_id FROM runs WHERE id = NEW.last_load_run) IS NOT 1
 BEGIN SELECT RAISE(ABORT, 'only a load run of its Source sees an item'); END;
 
--- A cleanup a committed load still owes (review round 2): written with the
--- record, removed once the cleanup ran (archived, deleted, kept, or failed
--- with its notice). A load re-runs only a cleanup still owed, so a file the
--- owner keeps, or one whose cleanup failed, is never touched again.
+-- A committed load's cleanup (review round 2): written with the record and
+-- marked once it ran (archived, deleted, kept, or failed with its notice).
+-- A load re-runs only a cleanup still owed, so a file the owner keeps, or
+-- one whose cleanup failed, is never touched again.
 CREATE TABLE pending_cleanups (
     source_id TEXT NOT NULL,
     sha256 TEXT NOT NULL CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
@@ -119,6 +119,10 @@ CREATE TABLE pending_cleanups (
     -- The Source's cleanup when the file was loaded (owner, 2026-12-14): a
     -- later switch to `delete` never reaches this file.
     cleanup TEXT NOT NULL CHECK (cleanup IN ('archive', 'delete', 'keep')),
+    -- How the cleanup ran: NULL while owed; `moved` (archived or deleted)
+    -- or `left` (kept, or failed with its notice), so the loaded file is
+    -- told from a later copy with its name.
+    ran TEXT CHECK (ran IN ('moved', 'left')),
     load_run_id TEXT NOT NULL REFERENCES runs(id),
     PRIMARY KEY (source_id, sha256)
 );
