@@ -156,3 +156,14 @@ log = "=0.4.35"
 # type debug info: about 15% smaller target dir (owner, 2026-12-12).
 [profile.dev]
 debug = "line-tables-only"
+
+# The extract child's PDF decode path, optimised in dev and test builds
+# too (story 4.7, flake DR row): unoptimised, its generic slice scans in
+# pdf_oxide and zlib-rs make a 512 MiB heap-limit bomb cost ~4.4 s of CPU,
+# which a loaded gate machine stretches past rule_14_heap_cap's bounds.
+# Release builds are unchanged (already opt-level 3).
+[profile.dev.package.pdf_oxide]
+opt-level = 3
+
+[profile.dev.package.zlib-rs]
+opt-level = 3

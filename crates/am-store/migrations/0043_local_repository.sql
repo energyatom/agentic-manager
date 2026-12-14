@@ -116,6 +116,9 @@ CREATE TABLE pending_cleanups (
     source_id TEXT NOT NULL,
     sha256 TEXT NOT NULL CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
     file_name TEXT NOT NULL,
+    -- The Source's cleanup when the file was loaded (owner, 2026-12-14): a
+    -- later switch to `delete` never reaches this file.
+    cleanup TEXT NOT NULL CHECK (cleanup IN ('archive', 'delete', 'keep')),
     load_run_id TEXT NOT NULL REFERENCES runs(id),
     PRIMARY KEY (source_id, sha256)
 );

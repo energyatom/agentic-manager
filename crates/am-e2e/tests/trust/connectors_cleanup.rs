@@ -437,6 +437,7 @@ async fn a_committed_file_whose_cleanup_never_ran_is_archived_by_the_next_load()
             engine(),
             WriteCommand::Load(LoadCommand::Commit {
                 run_id,
+                cleanup: CleanupPolicy::Archive,
                 record: Box::new(am_store::NewSourceRecord {
                     id: am_store::new_id(),
                     source_id: "drops".into(),
@@ -539,4 +540,117 @@ fn a_load_starts_only_with_the_origin_of_its_actor() {
             .unwrap()
             .is_empty()
     );
+}
+
+fn spec_with(cleanup: CleanupPolicy) -> SourceSpec {
+    SourceSpec {
+        id: "drops".into(),
+        connector: "local-repository".into(),
+        owner_seat: "keeper".into(),
+        cleanup,
+        table_output: false,
+        limits: LoadLimits::default(),
+    }
+}
+
+async fn engine_load(env: &Env, cleanup: CleanupPolicy) -> am_engine::sources::LoadOutcome {
+    let opened = env.open();
+    // As `agentic sources load` does after the open.
+    am_engine::sources::end_interrupted_loads(&opened.store).unwrap();
+    let deps = am_engine::sources::LoadDeps {
+        connector: Arc::new(am_connectors::LocalRepository::new(&opened.layout, "drops")),
+        extract: am_app::extract::file_extract(
+            &drop_rig::isolated(&env.helper),
+            &env.drop_dir("drops"),
+        ),
+    };
+    am_engine::sources::run_load(&opened.store, owner(), &spec_with(cleanup), &deps)
+        .await
+        .unwrap()
+}
+
+/// Owner, 2026-12-14 (PR 184, question 1): under `delete`, a copy whose
+/// content was loaded already is left in the drop folder (never deleted:
+/// it was not itself loaded).
+#[tokio::test]
+async fn under_delete_a_copy_of_loaded_content_is_left() {
+    let env = Env::new();
+    env.put("drops", "first.txt", b"same words\n");
+    let first = engine_load(&env, CleanupPolicy::Delete).await;
+    assert_eq!(first.loaded, 1, "{first:?}");
+    assert!(env.names(&env.drop_dir("drops")).is_empty());
+    env.put("drops", "second.txt", b"same words\n");
+    let again = engine_load(&env, CleanupPolicy::Delete).await;
+    assert_eq!(again.loaded, 0, "{again:?}");
+    assert_eq!(env.names(&env.drop_dir("drops")), vec!["second.txt"]);
+    assert!(env.names(&env.archive_dir("drops")).is_empty());
+}
+
+/// Owner, 2026-12-14 (PR 184, question 6): switching cleanup to `delete`
+/// never applies to a file loaded before the switch, a leftover from a
+/// crash included: its owed cleanup keeps the policy it was loaded under.
+/// Only files loaded after the switch are deleted.
+#[tokio::test]
+async fn a_switch_to_delete_applies_only_to_files_loaded_after_it() {
+    let env = Env::new();
+    let bytes = b"loaded under archive, cleanup lost in a crash\n".to_vec();
+    env.put("drops", "before.txt", &bytes);
+    let hash = sha256(&bytes);
+    {
+        let opened = env.open();
+        let w = opened.store.writer();
+        let run_id = am_store::new_id();
+        w.exec(
+            owner(),
+            WriteCommand::Load(LoadCommand::Begin {
+                run_id: run_id.clone(),
+                step_run_id: am_store::new_id(),
+                source_id: "drops".into(),
+                origin: "manual".into(),
+            }),
+        )
+        .unwrap();
+        w.exec(
+            engine(),
+            WriteCommand::Load(LoadCommand::Claim {
+                run_id: run_id.clone(),
+                source_id: "drops".into(),
+                sha256: hash.clone(),
+                file_name: "before.txt".into(),
+                size: bytes.len() as u64,
+            }),
+        )
+        .unwrap();
+        w.exec(
+            engine(),
+            WriteCommand::Load(LoadCommand::Commit {
+                run_id,
+                cleanup: CleanupPolicy::Archive,
+                record: Box::new(am_store::NewSourceRecord {
+                    id: am_store::new_id(),
+                    source_id: "drops".into(),
+                    connector: "local-repository".into(),
+                    kind: "text".into(),
+                    file_name: "before.txt".into(),
+                    sha256: hash.clone(),
+                    size: bytes.len() as u64,
+                    media_type: "text/plain".into(),
+                    text: Some(am_domain::UntrustedData::text("test", "x")),
+                    notice: None,
+                    record_path: None,
+                }),
+            }),
+        )
+        .unwrap();
+    }
+    env.put("drops", "after.txt", b"loaded after the switch\n");
+    let ran = engine_load(&env, CleanupPolicy::Delete).await;
+    assert_eq!(ran.status, "succeeded", "{ran:?}");
+    assert!(env.names(&env.drop_dir("drops")).is_empty(), "{ran:?}");
+    assert_eq!(
+        env.names(&env.archive_dir("drops")),
+        vec!["before.txt"],
+        "the earlier file is archived, never deleted"
+    );
+    assert_eq!(env.records("drops").len(), 2);
 }

@@ -303,8 +303,8 @@ async fn a_child_that_crashes_or_answers_garbage_is_a_worded_refusal() {
     let linked = Linked::new();
     linked.write("a.txt", b"x");
     for script in [
-        "kill -9 $$",
-        "exit 3",
+        "cat >/dev/null; printf '\\006'; kill -9 $$",
+        "cat >/dev/null; printf '\\006'; exit 3",
         "echo not-json; exit 0",
         "cat >/dev/null; printf '{\"ok\":'",
     ] {

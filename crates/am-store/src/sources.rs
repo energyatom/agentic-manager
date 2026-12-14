@@ -52,6 +52,9 @@ pub enum LoadCommand {
     /// transaction.
     Commit {
         run_id: String,
+        /// The Source's cleanup in force for this load, kept with the
+        /// cleanup it owes.
+        cleanup: am_domain::CleanupPolicy,
         record: Box<NewSourceRecord>,
     },
     /// The claim `failed` with `reason` (fixed words; the file stays);
@@ -331,7 +334,11 @@ pub(crate) fn apply(
                 Some(json!({"sha256": sha256, "claims": claims})),
             )])
         }
-        LoadCommand::Commit { run_id, record } => {
+        LoadCommand::Commit {
+            run_id,
+            cleanup,
+            record,
+        } => {
             system_only(actor, "stores a record")?;
             hash_ok(&record.sha256)?;
             #[cfg(feature = "test-support")]
@@ -382,8 +389,14 @@ pub(crate) fn apply(
                 ],
             )?;
             tx.execute(
-                "INSERT INTO pending_cleanups (source_id, sha256, file_name, load_run_id) VALUES (?1, ?2, ?3, ?4)",
-                params![record.source_id, record.sha256, record.file_name, run_id],
+                "INSERT INTO pending_cleanups (source_id, sha256, file_name, cleanup, load_run_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    record.source_id,
+                    record.sha256,
+                    record.file_name,
+                    cleanup.as_str(),
+                    run_id
+                ],
             )?;
             tx.execute(
                 "INSERT INTO source_items (source_id, item_key, sha256, last_load_run, first_seen_at, last_seen_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
@@ -584,17 +597,17 @@ impl Reader {
 
     /// The claim of `sha256` in `source`, with whether its load runs.
     pub fn claim_of(&self, source: &str, sha256: &str) -> Result<Option<ClaimState>, StoreError> {
-        let row: Option<(String, u32, Option<String>, String, bool)> = self
+        let row: Option<(String, u32, Option<String>, String, bool, String)> = self
             .conn
             .query_row(
-                "SELECT p.state, p.claims, p.reason, r.status, p.retry FROM processed_files p JOIN runs r ON r.id = p.load_run_id WHERE p.source_id = ?1 AND p.sha256 = ?2",
+                "SELECT p.state, p.claims, p.reason, r.status, p.retry, p.file_name FROM processed_files p JOIN runs r ON r.id = p.load_run_id WHERE p.source_id = ?1 AND p.sha256 = ?2",
                 params![source, sha256],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
             .optional()?;
         Ok(row.map(
-            |(state, claims, reason, status, retry)| match state.as_str() {
-                "loaded" => ClaimState::Loaded,
+            |(state, claims, reason, status, retry, file_name)| match state.as_str() {
+                "loaded" => ClaimState::Loaded { file_name },
                 "failed" => ClaimState::Failed {
                     reason: reason.unwrap_or_default(),
                     retry,
@@ -607,17 +620,30 @@ impl Reader {
         ))
     }
 
-    /// The file name a committed load of `source`'s content `sha256`
-    /// still owes a cleanup for.
-    pub fn cleanup_owed(&self, source: &str, sha256: &str) -> Result<Option<String>, StoreError> {
-        Ok(self
+    /// The file name and the cleanup in force when it was loaded, for a
+    /// committed load of `source`'s content `sha256` that still owes its
+    /// cleanup.
+    pub fn cleanup_owed(
+        &self,
+        source: &str,
+        sha256: &str,
+    ) -> Result<Option<(String, am_domain::CleanupPolicy)>, StoreError> {
+        let row: Option<(String, String)> = self
             .conn
             .query_row(
-                "SELECT file_name FROM pending_cleanups WHERE source_id = ?1 AND sha256 = ?2",
+                "SELECT file_name, cleanup FROM pending_cleanups WHERE source_id = ?1 AND sha256 = ?2",
                 params![source, sha256],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .optional()?)
+            .optional()?;
+        Ok(row.map(|(name, cleanup)| {
+            // The CHECK allows only the three words; an unknown one would
+            // be read as the least destructive.
+            (
+                name,
+                am_domain::CleanupPolicy::parse(&cleanup).unwrap_or(am_domain::CleanupPolicy::Keep),
+            )
+        }))
     }
 
     /// The load runs of `source`, oldest first.
@@ -672,7 +698,11 @@ impl SourceState for StoreSourceState {
             .and_then(|r| r.claim_of(source, sha256))
             .map_err(|e| e.to_string())
     }
-    fn cleanup_owed(&self, source: &str, sha256: &str) -> Result<Option<String>, String> {
+    fn cleanup_owed(
+        &self,
+        source: &str,
+        sha256: &str,
+    ) -> Result<Option<(String, am_domain::CleanupPolicy)>, String> {
         self.store
             .reader()
             .and_then(|r| r.cleanup_owed(source, sha256))

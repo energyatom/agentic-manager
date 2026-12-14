@@ -61,3 +61,16 @@ load_runs}`, `RuntimeLayout::{drop, drop_archive, records_of}`,
 `am_domain::{CleanupPolicy, SourceSpec, LoadLimits}`, `IsolatedCommand::for_tests`,
 `am_app::extract::file_extract` or `am_store::testing::fail_load_commit_of`
 (4 targets, 48 errors).
+
+## Owner answers to PR 184 (2026-12-14): shape
+
+- Q1: under `archive`, a copy of loaded content is archived too; under `delete` it is left.
+- Q2 (must-close before v0.1, built here): the extract child writes one byte (0x06) once it has read its whole input and begins on the file. A child that ends with no output at all (killed at start, heap limit not set, exit before reading) is `Refusal::NotStarted`: retryable, worded as not the file's fault. A death after the mark or after any output stays `ChildFailed` (the file's).
+- Q6: a commit records the cleanup policy in force; an owed cleanup re-run uses the less destructive of that and the current one, so a switch to `delete` never reaches a file loaded before it.
+- Q3, Q7: 4.32's ticket gets the default drop folder per seat or workflow and the `.loaded-<sha256>` leftovers listing (documents only).
+- rule_14_heap_cap flake: registered; cause investigated.
+
+## Red run (owner answers)
+
+`cargo nextest run -p am-e2e --test connectors_cleanup --test connectors_incremental --test sandbox_load_isolated --test rule_14_heap_cap --test rule_14_extract_caps`:
+connectors_cleanup and rule_14_heap_cap fail to compile (`LoadCommand::Commit` has no `cleanup`; no `Refusal::NotStarted`); `under_archive_a_copy_of_loaded_content_is_archived_too` and `a_parser_killed_before_it_began_is_retried_and_one_killed_after_is_not` fail; 31 others pass.

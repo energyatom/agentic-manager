@@ -381,14 +381,17 @@ impl am_domain::FileExtract for ChildExtract {
                 .await
                 .map_err(|refusal| am_domain::ExtractRefused {
                     words: refusal.to_string(),
-                    // The parser's input could not be handed over: nothing
-                    // was learnt of the file, so a later load tries again.
-                    // A child that stopped without an answer may have been
-                    // stopped by the file (a crash, a garbled answer), so
-                    // that content is not parsed again as it is.
+                    // The parser never began on the file (its input could
+                    // not be handed over, or it ended before its mark):
+                    // nothing was learnt of the file, so a later load tries
+                    // again (owner, 2026-12-14). A child that stopped after
+                    // it began may have been stopped by the file (a crash, a
+                    // garbled answer), so that content is not parsed again.
                     retry: matches!(
                         refusal,
-                        am_extract::Refusal::Path(_) | am_extract::Refusal::NotAFile { .. }
+                        am_extract::Refusal::Path(_)
+                            | am_extract::Refusal::NotAFile { .. }
+                            | am_extract::Refusal::NotStarted { .. }
                     ),
                 })?;
             let notice = got.notice();

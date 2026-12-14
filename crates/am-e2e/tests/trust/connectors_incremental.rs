@@ -36,6 +36,31 @@ async fn a_copy_with_the_same_content_is_skipped_and_logged() {
     assert!(again.out.contains("skipped"), "{}", again.all());
 }
 
+/// Owner, 2026-12-14 (PR 184, question 1): under `archive` (the default),
+/// a copy whose content was loaded already is moved to the archive too,
+/// with no second record; the first file is archived as usual.
+#[tokio::test]
+async fn under_archive_a_copy_of_loaded_content_is_archived_too() {
+    let env = Env::new();
+    env.put("drops", "first.txt", b"same words\n");
+    let ran = env.load("drops").await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    env.put("drops", "second.txt", b"same words\n");
+    let again = env.load("drops").await;
+    assert_eq!(again.code, 0, "{}", again.all());
+    assert_eq!(env.records("drops").len(), 1);
+    assert!(again.out.contains("second.txt"), "{}", again.all());
+    assert!(
+        env.names(&env.drop_dir("drops")).is_empty(),
+        "{}",
+        again.all()
+    );
+    assert_eq!(
+        env.names(&env.archive_dir("drops")),
+        vec!["first.txt", "second.txt"]
+    );
+}
+
 /// A symlink, a hard link and a file still being written are not claimed:
 /// they stay where they are and the load says why.
 #[tokio::test]

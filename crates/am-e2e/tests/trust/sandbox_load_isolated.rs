@@ -93,3 +93,57 @@ async fn a_drop_folder_outside_the_helpers_folder_is_parsed() {
     assert_eq!(ran.code, 0, "{}", ran.all());
     assert_eq!(env.records("drops").len(), 1);
 }
+
+/// The tests' extract command, run as `/bin/sh -c script` (tied to the
+/// real helper's identity, which `checked_for` checks).
+fn shell_child(env: &Env, script: &str) -> am_app::extract::IsolatedCommand {
+    am_app::extract::IsolatedCommand::for_tests(
+        "/bin/sh".into(),
+        vec!["-c".into(), script.into()],
+        env.helper.clone(),
+    )
+    .unwrap()
+}
+
+/// Owner, 2026-12-14 (PR 184, question 2): a parser that was killed before
+/// it began on the file (it never read its input) is a start failure: the
+/// file is not blamed, and the next load reads it. One killed after it
+/// began on the file (it read the input and said so) is the file's: that
+/// content is not parsed again as it is.
+#[tokio::test]
+async fn a_parser_killed_before_it_began_is_retried_and_one_killed_after_is_not() {
+    let env = Env::new();
+    env.put("drops", "early.txt", b"killed before the parser began\n");
+    let ran = env
+        .load_with(
+            "drops",
+            Ok(shell_child(&env, "kill -KILL $$")),
+            am_testkit::FakeTerminal::new(),
+        )
+        .await;
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    let items = env.items(&ran.run_id());
+    let words = items[0].body.words();
+    assert!(words.contains("before it began"), "{words}");
+    let again = env.load("drops").await;
+    assert_eq!(again.code, 0, "{}", again.all());
+    assert_eq!(env.records("drops").len(), 1);
+
+    env.put("drops", "late.txt", b"killed after the parser began\n");
+    let killed = env
+        .load_with(
+            "drops",
+            Ok(shell_child(
+                &env,
+                "cat >/dev/null; printf '\\006'; kill -KILL $$",
+            )),
+            am_testkit::FakeTerminal::new(),
+        )
+        .await;
+    assert_eq!(killed.code, 1, "{}", killed.all());
+    let later = env.load("drops").await;
+    assert_eq!(later.code, 0, "{}", later.all());
+    assert!(later.out.contains("failed before"), "{}", later.all());
+    assert_eq!(env.records("drops").len(), 1);
+    assert_eq!(env.names(&env.drop_dir("drops")), vec!["late.txt"]);
+}

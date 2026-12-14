@@ -40,6 +40,22 @@ impl CleanupPolicy {
             CleanupPolicy::Keep => "keep",
         }
     }
+    /// The less destructive of two policies (keep, then archive, then
+    /// delete): an owed cleanup uses the less destructive of the policy it
+    /// was loaded under and the current one, so a switch to `delete` never
+    /// reaches a file loaded before it (owner, 2026-12-14).
+    pub fn least_destructive(self, other: CleanupPolicy) -> CleanupPolicy {
+        let rank = |p: CleanupPolicy| match p {
+            CleanupPolicy::Keep => 0,
+            CleanupPolicy::Archive => 1,
+            CleanupPolicy::Delete => 2,
+        };
+        if rank(other) < rank(self) {
+            other
+        } else {
+            self
+        }
+    }
 }
 
 /// A Source's limits as a load applies them, each checked before the item
@@ -166,18 +182,13 @@ pub trait Connector: Send + Sync {
 pub enum ClaimState {
     /// Claimed by a load that has not committed it; `claims` is 1 or 2,
     /// `running` whether that load is still running.
-    Claimed {
-        claims: u32,
-        running: bool,
-    },
-    Loaded,
+    Claimed { claims: u32, running: bool },
+    /// Loaded; `file_name` is the name the file had when it was loaded.
+    Loaded { file_name: String },
     /// Failed; `retry` when the cause was outside the file (the parser
     /// could not run, the store refused a write, a read failed), so the
     /// next load claims the content again.
-    Failed {
-        reason: String,
-        retry: bool,
-    },
+    Failed { reason: String, retry: bool },
 }
 
 /// The incremental state of Sources (AD-39): what a load reads before it
@@ -185,8 +196,13 @@ pub enum ClaimState {
 pub trait SourceState: Send + Sync {
     fn claim_of(&self, source: &str, sha256: &str) -> Result<Option<ClaimState>, String>;
     /// The file name a committed load of the content `sha256` still owes
-    /// its cleanup for (`None` once that cleanup ran).
-    fn cleanup_owed(&self, source: &str, sha256: &str) -> Result<Option<String>, String>;
+    /// its cleanup for, with the cleanup in force when it was loaded
+    /// (`None` once that cleanup ran).
+    fn cleanup_owed(
+        &self,
+        source: &str,
+        sha256: &str,
+    ) -> Result<Option<(String, CleanupPolicy)>, String>;
 }
 
 /// What to extract a file as.
@@ -241,5 +257,11 @@ mod tests {
         }
         assert_eq!(CleanupPolicy::parse("Delete"), None);
         assert_eq!(CleanupPolicy::default(), CleanupPolicy::Archive);
+        use CleanupPolicy::{Archive, Delete, Keep};
+        assert_eq!(Archive.least_destructive(Delete), Archive);
+        assert_eq!(Delete.least_destructive(Archive), Archive);
+        assert_eq!(Delete.least_destructive(Delete), Delete);
+        assert_eq!(Keep.least_destructive(Delete), Keep);
+        assert_eq!(Archive.least_destructive(Keep), Keep);
     }
 }

@@ -22,8 +22,8 @@
 use std::sync::Arc;
 
 use am_domain::{
-    Acquired, Actor, ClaimState, CleanupDone, Connector, ExtractAs, FileExtract, KeptCopy,
-    SourceSpec, SourceState,
+    Acquired, Actor, ClaimState, CleanupDone, CleanupPolicy, Connector, ExtractAs, FileExtract,
+    KeptCopy, SourceSpec, SourceState,
 };
 use am_store::{LoadCommand, LoadFailure, NewSourceRecord, Store, WriteCommand};
 use serde_json::json;
@@ -220,12 +220,13 @@ async fn record_of(
     }
 }
 
-/// The Source's cleanup of `item`, after its load committed; a failure is
-/// said and raises a notice.
+/// The cleanup `policy` of `item`, after its load committed; a failure is
+/// said and raises a notice, and the cleanup is recorded as run.
 async fn cleanup(
     spec: &SourceSpec,
     deps: &LoadDeps,
     item: &Acquired,
+    policy: CleanupPolicy,
     exec: &dyn Fn(LoadCommand) -> Result<(), am_store::StoreError>,
     out: &mut LoadOutcome,
 ) {
@@ -233,7 +234,6 @@ async fn cleanup(
     let name = &item.name;
     let connector = deps.connector.clone();
     let it = item.clone();
-    let policy = spec.cleanup;
     let done = blocking(move || connector.cleanup(&it, policy)).await;
     match done {
         Ok(CleanupDone::Archived(to)) => out.lines.push(format!(
@@ -346,21 +346,50 @@ pub async fn run_load(
         let state = states.claim_of(id, &item.sha256)?;
         let short = &item.sha256[..12];
         match state {
-            Some(ClaimState::Loaded) => {
+            Some(ClaimState::Loaded {
+                file_name: loaded_as,
+            }) => {
                 out.skipped += 1;
                 // The very file whose load committed and whose cleanup is
                 // still owed (the process stopped between the commit and
                 // it): that cleanup runs now. A cleanup that ran (archived,
                 // kept, or failed with its notice) is never run again.
-                if states.cleanup_owed(id, &item.sha256)?.as_deref() == Some(name.as_str()) {
-                    out.lines.push(format!(
-                        "{name}: loaded already (sha256 {short}…); its cleanup runs now"
-                    ));
-                    cleanup(spec, deps, item, &exec, &mut out).await;
-                } else {
-                    out.lines.push(format!(
-                        "{name}: skipped: its content was loaded already (sha256 {short}…)"
-                    ));
+                // Its policy is the less destructive of the one it was
+                // loaded under and today's: a switch to `delete` never
+                // reaches a file loaded before it (owner, 2026-12-14).
+                match states.cleanup_owed(id, &item.sha256)? {
+                    Some((owed, then)) if owed == *name => {
+                        out.lines.push(format!(
+                            "{name}: loaded already (sha256 {short}…); its cleanup runs now"
+                        ));
+                        let policy = then.least_destructive(spec.cleanup);
+                        cleanup(spec, deps, item, policy, &exec, &mut out).await;
+                    }
+                    _ => {
+                        out.lines.push(format!(
+                            "{name}: skipped: its content was loaded already (sha256 {short}…)"
+                        ));
+                        // A copy of loaded content: moved to the archive
+                        // under `archive`, left under `delete` or `keep`
+                        // (owner, 2026-12-14); never deleted, as it was not
+                        // itself loaded.
+                        // The file that was itself loaded (its name kept,
+                        // say under `keep`) is not a copy: left as it is.
+                        if spec.cleanup == CleanupPolicy::Archive && loaded_as != *name {
+                            let connector = deps.connector.clone();
+                            let it = item.clone();
+                            let moved =
+                                blocking(move || connector.cleanup(&it, CleanupPolicy::Archive))
+                                    .await;
+                            out.lines.push(match moved {
+                                Ok(CleanupDone::Archived(to)) => {
+                                    format!("{name}: moved to the Source's archive folder as {to}")
+                                }
+                                Ok(_) => format!("{name}: left in the drop folder"),
+                                Err(why) => format!("{name}: left in the drop folder: {why}"),
+                            });
+                        }
+                    }
                 }
                 continue;
             }
@@ -432,6 +461,7 @@ pub async fn run_load(
                 let notice = record.notice.clone();
                 match exec(LoadCommand::Commit {
                     run_id: run_id.clone(),
+                    cleanup: spec.cleanup,
                     record: Box::new(record),
                 }) {
                     Ok(()) => Ok((kind, notice)),
@@ -439,7 +469,7 @@ pub async fn run_load(
                     // transaction committed (its reply lost): the copy goes
                     // only when the claim is not loaded.
                     Err(e) => match states.claim_of(id, &item.sha256) {
-                        Ok(Some(ClaimState::Loaded)) => Ok((kind, notice)),
+                        Ok(Some(ClaimState::Loaded { .. })) => Ok((kind, notice)),
                         Ok(_) => {
                             if let Some(copy) = &copy {
                                 let _ = deps.connector.forget_copy(copy);
@@ -462,7 +492,7 @@ pub async fn run_load(
                     line.push_str(&format!("; {n}"));
                 }
                 out.lines.push(line);
-                cleanup(spec, deps, item, &exec, &mut out).await;
+                cleanup(spec, deps, item, spec.cleanup, &exec, &mut out).await;
             }
             Err((why, retry)) => {
                 out.failed += 1;

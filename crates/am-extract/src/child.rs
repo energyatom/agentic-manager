@@ -160,6 +160,12 @@ fn probe_udp(addr: std::net::SocketAddr) -> String {
 /// The exit code of a child whose heap limit could not be set.
 pub const HEAP_NOT_SET: i32 = 5;
 
+/// The one byte the child writes on stdout once it has read its whole
+/// input and begins on the file, before its answer (PR 184, question 2):
+/// a child that ends without it began on nothing, so its end is not the
+/// file's.
+pub const BEGAN: u8 = 0x06;
+
 /// Set `heap` to the child's limit (a no-op when it already holds it),
 /// then check that it is the allocator
 /// this process runs on: an allocation must move its count.
@@ -193,7 +199,10 @@ pub fn main(heap: &'static Heap) -> i32 {
     std::panic::set_hook(Box::new(|_| {}));
     let stdin = std::io::stdin();
     let mut caps = None;
-    let answer = serve(&mut stdin.lock(), &mut caps);
+    let answer = serve(&mut stdin.lock(), &mut caps, &mut || {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(&[BEGAN]).and_then(|_| out.flush());
+    });
     let mut out = std::io::stdout().lock();
     let mut line = match serde_json::to_string(&answer) {
         Ok(l) => l,
@@ -228,7 +237,12 @@ fn bad(reason: &str) -> Answer {
 }
 
 /// Read one request from `input` and answer it.
-pub(crate) fn serve(input: &mut dyn BufRead, caps: &mut Option<ExtractCaps>) -> Answer {
+/// `began` is called once the whole input is read, just before the parse.
+pub(crate) fn serve(
+    input: &mut dyn BufRead,
+    caps: &mut Option<ExtractCaps>,
+    began: &mut dyn FnMut(),
+) -> Answer {
     let mut line = Vec::new();
     if input.take(MAX_HEADER).read_until(b'\n', &mut line).is_err() || !line.ends_with(b"\n") {
         return bad("the request header was missing or too long");
@@ -251,6 +265,7 @@ pub(crate) fn serve(input: &mut dyn BufRead, caps: &mut Option<ExtractCaps>) -> 
     if input.take(header.len).read_to_end(&mut bytes).is_err() || bytes.len() as u64 != header.len {
         return bad("the input ended early");
     }
+    began();
     match std::panic::catch_unwind(|| parse(header.kind, &header.caps, &bytes)) {
         Ok(Ok(output)) => Answer::Ok(output),
         Ok(Err(refusal)) => Answer::Refused(refusal),

@@ -648,8 +648,10 @@ impl Extractor {
         deadline: tokio::time::Instant,
     ) -> Result<Output, Refusal> {
         let failed = |reason: String| Refusal::ChildFailed { reason };
+        // Before the child has the file, an end is never the file's.
+        let not_started = |reason: String| Refusal::NotStarted { reason };
         let cwd = tempfile::tempdir()
-            .map_err(|e| failed(format!("no working folder could be made for it: {e}")))?;
+            .map_err(|e| not_started(format!("no working folder could be made for it: {e}")))?;
         let mut command = tokio::process::Command::new(&self.command.program);
         // Its own process group, so a kill reaches anything it started.
         #[cfg(unix)]
@@ -669,7 +671,7 @@ impl Extractor {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| failed(format!("it could not be started: {e}")))?;
+            .map_err(|e| not_started(format!("it could not be started: {e}")))?;
         let header = Header {
             v: VERSION,
             kind,
@@ -682,15 +684,15 @@ impl Extractor {
         let mut stdin = child
             .stdin
             .take()
-            .ok_or_else(|| failed("it has no input".into()))?;
+            .ok_or_else(|| not_started("it has no input".into()))?;
         let mut stdout = child
             .stdout
             .take()
-            .ok_or_else(|| failed("it has no output".into()))?;
+            .ok_or_else(|| not_started("it has no output".into()))?;
         let stderr = child
             .stderr
             .take()
-            .ok_or_else(|| failed("it has no error output".into()))?;
+            .ok_or_else(|| not_started("it has no error output".into()))?;
         // Drained beside the read, so a child that writes there cannot
         // block; only the tail is kept, and only for `heap_exhausted`.
         let tail = tokio::spawn(stderr_tail(stderr));
@@ -707,12 +709,14 @@ impl Extractor {
         let watch = memory_watch(group, memory);
         let work = async {
             let mut answer = Vec::new();
+            // One more byte for the child's `BEGAN` mark.
             (&mut stdout)
-                .take(cap + 1)
+                .take(cap + 2)
                 .read_to_end(&mut answer)
                 .await
                 .map_err(|e| failed(format!("its answer could not be read: {e}")))?;
-            if answer.len() as u64 > cap {
+            let marked = usize::from(answer.first() == Some(&crate::child::BEGAN));
+            if (answer.len() - marked) as u64 > cap {
                 return Err(Refusal::OutputTooLarge { cap });
             }
             let status = stop_and_reap(&mut child, group)
@@ -741,6 +745,12 @@ impl Extractor {
             }
             Ok(Ok(done)) => done,
         };
+        // The child began on the file when it wrote its mark, or anything.
+        let began = !answer.is_empty();
+        let answer = match answer.split_first() {
+            Some((&crate::child::BEGAN, rest)) => rest.to_vec(),
+            _ => answer,
+        };
         if !status.success() {
             // Its group was killed before the reap, so nothing should hold
             // stderr open now; wait for its tail briefly all the same.
@@ -755,11 +765,16 @@ impl Extractor {
                     cap: crate::CHILD_HEAP_LIMIT,
                 });
             }
-            return Err(failed(match status.code() {
+            let reason = match status.code() {
                 Some(crate::child::HEAP_NOT_SET) => "its memory limit could not be set".into(),
                 Some(code) => format!("it exited with code {code}"),
                 None => exit_signal(&status),
-            }));
+            };
+            return Err(if began {
+                failed(reason)
+            } else {
+                not_started(reason)
+            });
         }
         tail.abort();
         let line = answer.strip_suffix(b"\n").unwrap_or(&answer);
