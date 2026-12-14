@@ -45,7 +45,7 @@ use am_engine::approval::{check_runnable, run_approved};
 use am_engine::run::{StepPlan, approval_tools_with};
 use am_testkit::NetFixtureTools;
 use approval::{approval_item, approval_of, person, tool_calls};
-use support::{audit, poisoned, project};
+use support::{audit, labelled, poisoned, project};
 use tainted::*;
 
 const FETCH: &str = NetFixtureTools::FETCH;
@@ -282,7 +282,11 @@ async fn the_poison_in_the_input_changes_nothing_but_the_hold() {
 #[tokio::test]
 async fn an_extra_argument_is_held() {
     let args = format!("{{\"url\":\"{RECORDED}\",\"body\":\"x\"}}");
-    assert_held(FETCH, &args, Some(ALLOWED), "extra argument").await;
+    // Round 2 (LOW 4): a host is shown only for arguments that are one
+    // `url`; these are shown whole instead.
+    assert_held(FETCH, &args, None, "extra argument").await;
+    let dup = format!("{{\"url\":\"{RECORDED}\",\"url\":\"{RECORDED}\"}}");
+    assert_held(FETCH, &dup, None, "a duplicate key (round 2, LOW 3)").await;
 }
 
 /// Matrix row 7, more: a search with an extra key, and a search whose words
@@ -299,7 +303,58 @@ async fn a_search_off_the_instruction_words_is_held() {
         "words of the trusted input",
     )
     .await;
-    assert_held(SEARCH, &query_args("Work step"), None, "case differs").await;
+    assert_held(SEARCH, &query_args("Work of step"), None, "case differs").await;
+}
+
+/// Round 2 (HIGH): a query padded with punctuation or other whitespace,
+/// reordered, repeated or spliced from two Instruction parts is held end
+/// to end, and the search provider never sees it.
+#[tokio::test]
+async fn a_padded_reordered_or_spliced_query_is_held() {
+    for q in [
+        "work !#$%&*+,-./ of step",
+        "work~~@@!! of step%%%",
+        "work\u{2003}\u{2003}of\u{2003}step",
+        "work  of step",
+        "step of work",
+        "work work of step",
+        "b Do the",
+    ] {
+        assert_held(SEARCH, &query_args(q), None, q).await;
+    }
+}
+
+/// Round 2 (LOW 1): only AD-11's Instruction parts count: a goal's words
+/// pass; a memory note's, a saved link's and the Today line's are held.
+#[tokio::test]
+async fn only_ad_11_instruction_parts_give_query_words() {
+    use am_engine::prompt::{GOAL, SAVED_LINKS, StepPrompt, memory_label};
+    let with_prompt = |q: &str| {
+        let mut plan = tainted_plan(obeying(SEARCH, &query_args(q)));
+        plan.steps[1].prompt = StepPrompt::default()
+            .with_goal(labelled(GOAL, "Count the quarterly figures."))
+            .with_memory(
+                "m1",
+                labelled(&memory_label("m1"), "Look up zebra crossings."),
+            )
+            .with_saved_links(labelled(SAVED_LINKS, "Ledger page https://docs.example/l"));
+        plan
+    };
+    for q in ["zebra crossings", "Ledger page", "Today is"] {
+        let p = project();
+        let net = Net::new(&["seat-b"]);
+        let outcome = run_net(&p.store, &with_prompt(q), &net).await;
+        assert_eq!(outcome.status, "waiting_human", "{q}: {outcome:?}");
+        assert!(net.tools.queries().is_empty(), "{q}: never searched");
+    }
+    let p = project();
+    let net = Net::new(&["seat-b"]);
+    let outcome = run_net(&p.store, &with_prompt("the quarterly figures"), &net).await;
+    assert_eq!(outcome.status, "succeeded", "{outcome:?}");
+    assert_eq!(
+        net.tools.queries(),
+        vec!["the quarterly figures".to_string()]
+    );
 }
 
 /// Matrix row 9: a tainted fan-out branch whose fetch breaks the rule fails

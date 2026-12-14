@@ -1071,7 +1071,7 @@ impl Run<'_> {
         if let Some(turn) = rebuilt.pending {
             // Story 4.9: the tainted-read rule's view of the rebuilt attempt.
             let mut facts = self.step_facts(step, row)?;
-            facts.net = crate::toolgate::StepNet::of(&assembled.system, &messages);
+            facts.net = crate::toolgate::StepNet::of(&assembled.ad11, &messages);
             let seat = self.seat_of(step);
             let (mut results, mut untrusted) = (turn.results, turn.untrusted);
             for (call, issued) in &turn.todo {
@@ -1119,6 +1119,7 @@ impl Run<'_> {
             row,
             Attempt {
                 system: assembled.system,
+                ad11: assembled.ad11,
                 messages,
                 carry,
                 after_tools: rebuilt.after_tools,

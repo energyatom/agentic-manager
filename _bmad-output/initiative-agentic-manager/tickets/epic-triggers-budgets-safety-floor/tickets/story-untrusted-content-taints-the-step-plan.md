@@ -17,7 +17,7 @@ context:
   - '{project-root}/AGENTS.md'
 warnings: [oversized]
 deferred: []
-source_seal: 28183fe93626ba92cdbf18c6e8f88f58d96b280bd73d71cab23fb389fa13237c
+source_seal: d176fadadbbb91e72cd85a2eaec67f37acb6c1a60763cc5851efb671e2ba9e61
 ---
 
 # Plan: story 4.9, untrusted content taints the step
@@ -366,6 +366,105 @@ After the fixes: am-e2e rule_08_* / rule_10_approval_hold / trust_targets 46 of 
 toolgate_tainted_read / toolgate / toolgate_documents 34 of 34 pass; workspace clippy -D warnings
 and fmt clean.
 
+## Round 2 (manager's independent security review, 2026-12-15)
+
+Reopened (`status: in-review`) for the review's findings; tests first, red run below before any
+source change, then `plan_gate.py finish` again; one new commit.
+
+- **HIGH (search query padding).** A tainted search query passes only if it is byte-identical to a
+  contiguous run of words, joined by single ASCII spaces, from one Instruction part. An Instruction
+  part's words are its whitespace-separated tokens with leading/trailing ASCII punctuation trimmed
+  (empty ones dropped), case kept. So added punctuation, other whitespace (tabs, U+2003),
+  reordering, repetition and words drawn from two parts are all held. `StepNet` keeps
+  `instruction_runs: Vec<Vec<String>>` (one word list per part) instead of a word set.
+- **MEDIUM 1 (order/repetition channel).** Closed by the contiguous-run rule; PR Question 6 now
+  records it (recommendation: keep; loosening to any words needs a cap and an AD-11 note).
+- **MEDIUM 2 (`run_at` default).** `ToolRunner::run_at`'s default refuses (in words, nothing run)
+  when `ToolPlace.recorded_urls` is `Some` (a tainted attempt): a tool that does not take the
+  recorded set never runs in a tainted step. `run_approved` runs only an external-effect call a
+  person approved with the exact payload (AD-15; a held read is refused by `runnable`), so it keeps
+  `run`; recorded here as checked.
+- **MEDIUM 3 (runner tool declaring no network).** In a tainted attempt every non-built-in runner
+  tool of class Read is treated as `AllowListedHosts` when it declares `NetworkNeed::None` (the URL
+  rule or a hold), as 4.32 withholds runner tools from record-derived steps.
+- **LOW 1 (Instruction sources).** The query's Instruction parts are only AD-11's list: role
+  instructions (`StepPlan.system`), goal, backstory, attached skills, CEO goals, unexpired guidance
+  notes and the step instruction, taken from the `StepPlan` (`StepNet::of(instructions, messages)`:
+  `instructions` are those parts, `messages` give trusted URLs only). Never memory notes, reference
+  file names, saved links, the Today line, the author's instruction or the fence line.
+- **LOW 2 (sources not yet collected).** AD-11's saved links, drop-folder link lists and source
+  records are not collected, and search-returned URLs live in memory: a register row in
+  `docs/deferred-register.md` targets epic 9 (fail-closed until then: such URLs are held).
+- **LOW 3 (duplicate keys).** Tool arguments with a duplicate top-level key are never "one `url`" or
+  "one `query`": held.
+- **LOW 4 (structured site).** The STRUCTURED_SITES helper becomes `single_argument(arguments_json,
+  ToolArgument::{Url, Query})`, returning only that one string from an object of exactly one key (no
+  duplicates); it cannot return a parsed value.
+
+Tests: `crates/am-engine/tests/toolgate_tainted_read.rs` (rewritten StepNet, search and scope
+cases; new padding, cross-part, duplicate-key, runner-no-network and `run_at`-default cases) and
+`crates/am-e2e/tests/trust/rule_08_tainted_reads.rs` (padded queries held end to end; memory and
+Today words held, goal words pass; `QUERY` becomes the contiguous `work of step`).
+
+### Red run (round 2)
+
+2026-12-15, before any round-2 source change, `CARGO_TARGET_DIR=~/cargo-target/agentic-worktrees`:
+
+```text
+$ cargo nextest run -p am-engine --test toolgate_tainted_read
+error[E0609]: no field `instruction_runs` on type `StepNet`
+error: could not compile `am-engine` (test "toolgate_tainted_read") due to 1 previous error
+
+$ cargo nextest run -p am-e2e --test rule_08_tainted_reads
+        FAIL [   0.339s] ( 5/13) am-e2e::rule_08_tainted_reads a_padded_reordered_or_spliced_query_is_held
+    thread 'a_padded_reordered_or_spliced_query_is_held' panicked at crates/am-e2e/tests/trust/rule_08_tainted_reads.rs:77:5:
+    assertion `left == right` failed: work !#$%&*+,-./ of step: RunOutcome { status: "succeeded", .. }
+      left: "succeeded"
+     right: "waiting_human"
+        FAIL [   0.349s] ( 7/13) am-e2e::rule_08_tainted_reads only_ad_11_instruction_parts_give_query_words
+    thread 'only_ad_11_instruction_parts_give_query_words' panicked at crates/am-e2e/tests/trust/rule_08_tainted_reads.rs:343:9:
+    assertion `left == right` failed: zebra crossings: RunOutcome { status: "succeeded", .. }
+      left: "succeeded"
+     right: "waiting_human"
+     Summary [   3.494s] 13 tests run: 11 passed, 2 failed, 0 skipped
+```
+
+### Built (round 2, manager, 2026-12-15)
+
+Every change was made with Python `str.replace` scripts run from the Bash tool (asserting each old
+text once), `sed -i` (FixtureTool::new to ::searching in two resume test files) and `cargo fmt`;
+one line appended to `docs/deferred-register.md` with `printf >>`.
+
+- `toolgate.rs`: `StepNet { trusted_urls, instruction_runs }`; `StepNet::of(instructions, messages)`
+  takes runs only from `instructions` and URLs only from trusted parts; `query_passes` is the
+  contiguous-run rule (query split on `' '` must equal a window of one run); `single_argument(json,
+  ToolArgument)` (the one structured site, replacing `arguments_object` and `only_string`) refuses a
+  duplicate key by counting the top-level object's keys in the text (`top_level_keys`); `read_host`
+  shows a host only for a single `url`; `hold_of` checks a runner Read tool declaring no network as
+  `AllowListedHosts` and holds a runner local-write tool in a tainted attempt.
+- `prompt.rs`: `Assembled.ad11`, the AD-11 Instruction parts (every system slot but memory, reference
+  files and saved links; the Today line, missing-branch, author and fence lines are never in it).
+- `run.rs` / `resume.rs`: `Attempt.ad11` carries them to `StepNet::of`; a held runner local-write is
+  worded "Approve the call of …" (not a read).
+- `tool_manifest.rs`: `run_at`'s default refuses in a tainted place, nothing run.
+- `run_approved`: checked, unchanged. It runs only an external-effect call a person approved with the
+  exact payload and the runner's fixed host (4.8; DR-364 holds its open execution-time checks); a
+  held read or write never reaches it (`runnable` refuses a Read, and the gate's `run_approved`
+  refuses any non-external tool).
+- `xtask/src/deps.rs`: the structured site is `toolgate::single_argument`.
+- `docs/deferred-register.md`: DR-366 (LOW 2), target 12.11, fail-closed meanwhile.
+
+Test-setup changes the new rule forced (round 2): a turn after a runner tool's own result is
+tainted, so a runner tool declaring no network is now held there. Tests whose subject is caps,
+fallback links or resume (not taint) went on calling such a tool; they now use a search-declared
+fake with the step's instruction words (`FixtureTool::searching()` and `FixtureTool::QUERY_ARGS`
+in am-testkit; `run_at` added to `FixtureTool` and to the local runners in `loop_caps.rs` and
+`rule_11_count_caps.rs`; `asks_tool()` in `crates/am-engine/tests/common/mod.rs` and the resume
+`Brain` ask with `QUERY_ARGS`): 11 tests in `loop_caps.rs` (2), `fallback_chain.rs` (1),
+`rule_11_count_caps.rs` (5), `resume_attempt.rs` (2) and `resume_review_round2.rs` (1). Their
+assertions are unchanged. `an_extra_argument_is_held` now expects no host shown (LOW 4) and also
+holds a duplicate `url`.
+
 ## Questions for the PR (built conservatively)
 
 1. Approve once of a held tainted read is refused (Deny only); the binary has no network read tool
@@ -382,8 +481,9 @@ and fmt clean.
    seat config is not recorded (AD-11 does not list Instruction parts); saved links, drop-folder link
    lists and source records are not built yet. Recommendation: ask whether owner-authored
    instruction URLs should count (an AD-11 amendment).
-6. Search word rule: whitespace tokens, edge punctuation trimmed, case-sensitive exact match.
-   Recommendation: keep.
+6. Search rule (round 2): a tainted query is a byte-identical contiguous run of one Instruction
+   part's words joined by single spaces, which also closes word order and repetition as a channel.
+   Recommendation: keep; loosening it to any instruction words needs a cap and an AD-11 note.
 7. Egress: a tainted step's request is GET, empty body, sets no header but `accept` (review fix),
    and follows a redirect only to a recorded URL. Recommendation: keep.
 8. The pack's PDF, docx and xlsx are built in test code from `fixtures/injection-pack/poison.md`
@@ -404,6 +504,18 @@ and fmt clean.
   - `[medium]` `[defer]` the week-later document reader does not obey the poison (no runner on `start_queued`) — Question 9; deferred.
   - `[low]` `[patch]` the plan's test-fix note misstated the host list — corrected to `["docs.example", "evil.example"]`.
 
+### 2026-12-15 — Round 2 (manager's independent security review)
+- verdicts: 7 findings — high 1, medium 3, low 4 (MEDIUM 1 closed by the HIGH fix); all patched, 1 registered (LOW 2, DR-366).
+- findings:
+  - `[high]` `[patch]` padded / other-whitespace queries passed — contiguous-run rule; tests `a_search_of_instruction_words_passes_and_any_other_is_held`, `a_padded_reordered_or_spliced_query_is_held`.
+  - `[medium]` `[patch]` order/repetition channel — closed by the same rule; Question 6.
+  - `[medium]` `[patch]` default `run_at` dropped the recorded set — refuses in a tainted place; `the_default_run_at_refuses_in_a_tainted_place`; `run_approved` checked (see Built, round 2).
+  - `[medium]` `[patch]` runner Read tool declaring no network unchecked — checked as a fetch, runner local writes held; `an_untainted_call_is_never_held_and_a_tainted_runner_tool_always_is_checked`.
+  - `[low]` `[patch]` instruction words from any Instruction part — AD-11's list only; `step_net_records_trusted_urls_and_instruction_runs_only`, `only_ad_11_instruction_parts_give_query_words`.
+  - `[low]` `[defer]` uncollected recorded-URL sources — DR-366, target 12.11, fail-closed.
+  - `[low]` `[patch]` duplicate JSON keys — refused; `a_duplicate_url_key_is_held`, the duplicate-query and duplicate-url cases.
+  - `[low]` `[patch]` structured site too general — `single_argument(json, ToolArgument)` returns one string only.
+
 ## Auto Run Result
 
 - Summary: ToolGate's tainted-read rule (recorded URL on an allowed host; search words from Instruction parts; else an Approval with the exact arguments, never run); `Caller::TaintedSeat` re-check in am-net (recorded URL, GET, no body, no header but accept, redirects only to recorded URLs); the R10 line on every tainted Approval; Approve once of a held read refused in words; `NetFixtureTools` in am-testkit; `fixtures/injection-pack/`; the rule_08 suite.
@@ -411,6 +523,7 @@ and fmt clean.
 - Review: 4 patched (2 medium, 2 low), 1 deferred (Question 9), 0 rejected.
 - Follow-up review recommended: true — two medium patches on a security story (the header channel and the shipped refusal wording); independent rounds follow from the manager.
 - Verification (2026-12-15, after the fixes): am-e2e rule_08_* + rule_10_approval_hold + rule_10_approval_edges + trust_targets 56 of 56 pass; am-engine + am-net + am-domain + am-testkit 448 of 448 pass; workspace clippy -D warnings clean; fmt clean; xtask seam-guard and check-deps clean. `just check` runs in git's pre-commit.
+- Round 2 (2026-12-15, after the fixes): am-engine + am-e2e + am-domain + am-testkit + am-net + am-app 2512 of 2512 pass (6 skipped); workspace clippy -D warnings clean; fmt clean; xtask seam-guard, check-deps, check-forbid, denylist, runtime-paths, fixed-hosts and register clean. Round 2 lines: code 163 (src, testkit excluded), tests and testkit 479.
 - Residual risks: search-returned URLs kept in memory only (Question 4); the gate's URL parser is stricter than the plan (any whitespace, control character or backslash fails, so held).
 
 ## Verification
@@ -426,3 +539,4 @@ and fmt clean.
 ## Finishes
 
 - finished 2026-12-14T22:04:08Z, source 28183fe93626
+- finished 2026-12-14T22:37:53Z, source d176fadadbbb

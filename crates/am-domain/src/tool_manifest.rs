@@ -42,14 +42,22 @@ pub trait ToolRunner: Send + Sync {
     /// Story 4.9 (AD-12): runs one call at `at`, the seat and, for a tainted
     /// attempt, the step run's recorded URL set, which the tool passes on to
     /// the egress client. The default runs [`ToolRunner::run`] and returns
-    /// no URLs.
+    /// no URLs, only for an untainted place: a runner that does not take the
+    /// recorded set (round 2) is refused in a tainted place, with nothing
+    /// run, since its tool could send as an unchecked seat.
     fn run_at(
         &self,
         call: ToolCall,
         at: ToolPlace,
         cancel: Arc<dyn CancelSignal>,
     ) -> BoxFuture<Result<ToolReturn, String>> {
-        let _ = at;
+        if at.recorded_urls.is_some() {
+            let why = format!(
+                "the tool {} was not run: its step read untrusted content, and this tool does not take the step's recorded URLs",
+                call.name
+            );
+            return Box::pin(async move { Err(why) });
+        }
         let running = self.run(call, cancel);
         Box::pin(async move {
             running.await.map(|data| ToolReturn {

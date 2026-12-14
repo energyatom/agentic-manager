@@ -850,6 +850,7 @@ impl CollectEvents {
 /// story's caps refuse it.
 pub struct FixtureTool {
     runs: AtomicUsize,
+    network: am_domain::tool_manifest::NetworkNeed,
 }
 
 impl FixtureTool {
@@ -858,9 +859,27 @@ impl FixtureTool {
     /// The fixed text of every result.
     pub const RESULT: &str = "The fixture tool read this fixed text.";
 
+    /// Story 4.9, round 2: arguments a tainted attempt's search passes
+    /// with, the words of every test step's instruction ("Do the work of
+    /// step <key>.").
+    pub const QUERY_ARGS: &str = "{\"query\":\"Do the work\"}";
+
     pub fn new() -> Arc<FixtureTool> {
         Arc::new(FixtureTool {
             runs: AtomicUsize::new(0),
+            network: am_domain::tool_manifest::NetworkNeed::None,
+        })
+    }
+
+    /// Story 4.9, round 2: the same tool declared as a search
+    /// (`NetworkNeed::SearchProvider`), so a tainted attempt may go on
+    /// calling it with [`FixtureTool::QUERY_ARGS`] (AD-11's search rule); a
+    /// tool that declares no network is checked as a fetch there, and held.
+    /// It still sends nothing.
+    pub fn searching() -> Arc<FixtureTool> {
+        Arc::new(FixtureTool {
+            runs: AtomicUsize::new(0),
+            network: am_domain::tool_manifest::NetworkNeed::SearchProvider,
         })
     }
 
@@ -875,9 +894,28 @@ impl am_domain::ToolRunner for FixtureTool {
         vec![am_domain::tool_manifest::ToolManifest {
             id: FixtureTool::NAME.to_string(),
             class: am_domain::tool_manifest::ActionClass::Read,
-            network: am_domain::tool_manifest::NetworkNeed::None,
+            network: self.network,
             max_uses_per_step: 100,
         }]
+    }
+
+    /// Story 4.9, round 2: the fixture sends nothing, so it honours a
+    /// tainted place's recorded set by using no network at all.
+    fn run_at(
+        &self,
+        call: ToolCall,
+        _at: am_domain::tool_manifest::ToolPlace,
+        cancel: Arc<dyn CancelSignal>,
+    ) -> BoxFuture<Result<am_domain::tool_manifest::ToolReturn, String>> {
+        let running = am_domain::ToolRunner::run(self, call, cancel);
+        Box::pin(async move {
+            running
+                .await
+                .map(|data| am_domain::tool_manifest::ToolReturn {
+                    data,
+                    returned_urls: Vec::new(),
+                })
+        })
     }
 
     fn run(

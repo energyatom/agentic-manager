@@ -899,11 +899,7 @@ const STRUCTURED_SITES: [(&str, &str, bool); 11] = [
         false,
     ),
     // Story 4.9: the tainted-read rule reads a call's arguments.
-    (
-        "crates/am-engine/src/toolgate.rs",
-        "arguments_object",
-        false,
-    ),
+    ("crates/am-engine/src/toolgate.rs", "single_argument", false),
     ("crates/am-engine/src/scheduler.rs", "next_after", false),
 ];
 

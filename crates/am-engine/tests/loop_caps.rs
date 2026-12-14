@@ -25,7 +25,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use am_domain::tool_manifest::{
-    ActionClass as ManifestClass, NetworkNeed, ToolManifest as DomainManifest,
+    ActionClass as ManifestClass, NetworkNeed, ToolManifest as DomainManifest, ToolPlace,
+    ToolReturn,
 };
 use am_domain::{
     Actor, BoxFuture, CancelSignal, ChatOutcome, ChatRequest, EventSink, InboxKind, Instruction,
@@ -229,8 +230,12 @@ fn assert_failure_item(r: &Rows, cap: &str, value: u64) {
 #[tokio::test]
 async fn the_iteration_cap_ends_the_step_with_a_failure_item() {
     let p = project();
-    let tool = FixtureTool::new();
-    let llm = Arc::new(FakeLlm::new(vec![asks_for_tools(1)]));
+    // Story 4.9, round 2: turns 2 and 3 are tainted by turn 1's result, so
+    // the tool is a search of the step's instruction words.
+    let tool = FixtureTool::searching();
+    let llm = Arc::new(FakeLlm::new(vec![
+        ScriptedTurn::text("let me look").tool_call(FixtureTool::NAME, FixtureTool::QUERY_ARGS),
+    ]));
     let plan = plan(vec![step(
         llm.clone(),
         limits(3, 20, Duration::from_secs(600)),
@@ -584,6 +589,9 @@ struct Tool {
     class: ManifestClass,
     max_uses_per_step: u32,
     takes: Duration,
+    /// Story 4.9, round 2: what it declares it reaches (a search may go on
+    /// in a tainted attempt with the step's instruction words).
+    network: NetworkNeed,
 }
 
 impl Tool {
@@ -593,6 +601,7 @@ impl Tool {
             class: ManifestClass::Read,
             max_uses_per_step: 100,
             takes: Duration::ZERO,
+            network: NetworkNeed::None,
         }
     }
 }
@@ -624,10 +633,27 @@ impl ToolRunner for Tools {
             .map(|t| DomainManifest {
                 id: t.id.to_string(),
                 class: t.class,
-                network: NetworkNeed::None,
+                network: t.network,
                 max_uses_per_step: t.max_uses_per_step,
             })
             .collect()
+    }
+
+    /// Story 4.9, round 2: these tools send nothing, so they honour a
+    /// tainted place's recorded set by using no network.
+    fn run_at(
+        &self,
+        call: ToolCall,
+        _at: ToolPlace,
+        cancel: Arc<dyn CancelSignal>,
+    ) -> BoxFuture<Result<ToolReturn, String>> {
+        let running = self.run(call, cancel);
+        Box::pin(async move {
+            running.await.map(|data| ToolReturn {
+                data,
+                returned_urls: Vec::new(),
+            })
+        })
     }
 
     fn run(
@@ -1016,14 +1042,18 @@ async fn nothing_starts_after_the_deadline() {
 #[tokio::test]
 async fn a_new_attempt_starts_its_tool_uses_at_zero() {
     let p = project();
+    // Story 4.9, round 2: the second attempt starts tainted (the loop-back
+    // notes come from a step that read the first attempt's tool result), so
+    // its read is a search of the step's instruction words.
     let tools = Tools::new(vec![Tool {
         max_uses_per_step: 1,
+        network: NetworkNeed::SearchProvider,
         ..Tool::read("once_read")
     }]);
     let work = Arc::new(FakeLlm::new(vec![
-        ScriptedTurn::text("looking").tool_call("once_read", "{}"),
+        ScriptedTurn::text("looking").tool_call("once_read", FixtureTool::QUERY_ARGS),
         ScriptedTurn::text("version one"),
-        ScriptedTurn::text("looking again").tool_call("once_read", "{}"),
+        ScriptedTurn::text("looking again").tool_call("once_read", FixtureTool::QUERY_ARGS),
         ScriptedTurn::text("version two"),
     ]));
     let check = Arc::new(FakeLlm::new(vec![

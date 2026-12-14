@@ -3289,7 +3289,7 @@ impl Run<'_> {
         // one (`RowRefused`). The inputs are then read again and the start
         // tried once more; a second refusal fails the step in words.
         let mut tries = 0;
-        let (system, user, taint) = loop {
+        let (system, user, ad11, taint) = loop {
             tries += 1;
             let inputs = self.inputs_of(i, row, rows)?;
             if let Some(why) = &inputs.refused {
@@ -3359,7 +3359,7 @@ impl Run<'_> {
                 },
             );
             match started {
-                Ok(()) => break (assembled.system, assembled.user, taint),
+                Ok(()) => break (assembled.system, assembled.user, assembled.ad11, taint),
                 Err(StoreError::RowRefused(words))
                     if !step.row_inputs.is_empty() || declared_table_read(step).is_some() =>
                 {
@@ -3385,6 +3385,7 @@ impl Run<'_> {
         let deadline = tokio::time::Instant::now() + step.limits.wall_clock;
         let attempt = Attempt {
             system,
+            ad11,
             messages: vec![Message {
                 role: Role::User,
                 parts: user,
@@ -3421,6 +3422,7 @@ impl Run<'_> {
         let step = self.plan_of(i, row)?;
         let Attempt {
             system,
+            ad11,
             mut messages,
             // The taint the next reservation carries: the attempt's, then
             // tainted once an untrusted tool result is appended (an engine
@@ -3443,7 +3445,7 @@ impl Run<'_> {
         // of it; story 4.9: with the URLs and instruction words its
         // attempt's trusted parts give the tainted-read rule.
         let mut facts = self.step_facts(step, row)?;
-        facts.net = StepNet::of(&system, &messages);
+        facts.net = StepNet::of(&ad11, &messages);
         let offered = self.tools.gate.offered(&facts);
         // Story 3.13 (AD-8): the offer is fixed for the attempt, so its
         // names are journaled once (insert-or-ignore on a resumed turn) and
@@ -4245,16 +4247,34 @@ impl Run<'_> {
             );
         }
         let host = crate::toolgate::read_host(&call.arguments_json);
-        let body = format!(
-            "Step `{}` asks to call the read tool {name}. Nothing was run: the step read untrusted content, and the call is not a URL recorded for the step on an allowed host (or its search uses words outside the step's instructions). This version does not run a held read, so deny it; the exact arguments are shown. {R10_UNTRUSTED}",
-            step.key
-        );
+        // Round 2 (MEDIUM 3): a runner's local write in a tainted attempt is
+        // held too, never run.
+        let read = self
+            .tools
+            .gate
+            .manifest(name)
+            .is_none_or(|m| m.class == crate::toolgate::ActionClass::Read);
+        let body = if read {
+            format!(
+                "Step `{}` asks to call the read tool {name}. Nothing was run: the step read untrusted content, and the call is not a URL recorded for the step on an allowed host (or its search uses words outside the step's instructions). This version does not run a held read, so deny it; the exact arguments are shown. {R10_UNTRUSTED}",
+                step.key
+            )
+        } else {
+            format!(
+                "Step `{}` asks to call the tool {name}, which writes outside the engine's records. Nothing was run: the step read untrusted content. This version does not run it, so deny it; the exact arguments are shown. {R10_UNTRUSTED}",
+                step.key
+            )
+        };
         let item = NewInboxItem {
             id: new_id(),
             kind: InboxKind::Approval,
             payload: None,
             taint: carry,
-            title: format!("Approve the read of {name}?"),
+            title: if read {
+                format!("Approve the read of {name}?")
+            } else {
+                format!("Approve the call of {name}?")
+            },
             body,
             max_returns: None,
         };
@@ -6068,6 +6088,9 @@ impl Sizes {
 /// start, or rebuilt from the journal by a resume).
 pub(crate) struct Attempt {
     pub(crate) system: Vec<Instruction>,
+    /// Story 4.9, round 2: the attempt's Instruction parts on AD-11's list
+    /// ([`prompt::Assembled::ad11`]), the tainted search rule's words.
+    pub(crate) ad11: Vec<Instruction>,
     pub(crate) messages: Vec<Message>,
     pub(crate) carry: Taint,
     pub(crate) after_tools: bool,

@@ -332,7 +332,7 @@ async fn a_second_resume_does_not_count_the_first_resumes_down_time() {
         &db,
         &reading_plan(first.clone(), cap),
         &first,
-        Some(FixtureTool::new()),
+        Some(FixtureTool::searching()),
     )
     .await;
     tokio::time::sleep(Duration::from_millis(3_500)).await;
@@ -348,7 +348,7 @@ async fn a_second_resume_does_not_count_the_first_resumes_down_time() {
         &run,
         &reading_plan(second.clone(), cap),
         &second,
-        Some(FixtureTool::new()),
+        Some(FixtureTool::searching()),
         Duration::ZERO,
     )
     .await;
@@ -364,9 +364,14 @@ async fn a_second_resume_does_not_count_the_first_resumes_down_time() {
         .hang_before(1)
         .arc();
     let started = tokio::time::Instant::now();
-    let done = resume_with(&db, &run, &reading_plan(hanging, cap), FixtureTool::new())
-        .await
-        .unwrap();
+    let done = resume_with(
+        &db,
+        &run,
+        &reading_plan(hanging, cap),
+        FixtureTool::searching(),
+    )
+    .await
+    .unwrap();
     let took = started.elapsed();
 
     assert_eq!(done.outcome.status, "failed", "{:?}", done.outcome);

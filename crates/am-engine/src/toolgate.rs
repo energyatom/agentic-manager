@@ -182,39 +182,44 @@ pub struct StepTools {
 
 /// Story 4.9 (AD-11's tainted-read rule): what an attempt's trusted parts
 /// give its read-class network calls. `trusted_urls`: every URL in the text
-/// of its `Part::Trusted` parts; `instruction_words`: every word of its
-/// instructions (the system instructions and every `Part::Instruction`).
-/// An untrusted part, a tool result and the model's own text add nothing.
+/// of its `Part::Trusted` parts; `instruction_runs`: the words of each of
+/// its Instruction parts on AD-11's list (role instructions, goal,
+/// backstory, attached skills, CEO goals, unexpired guidance notes and the
+/// step instruction; round 2), one run per part, in order. An untrusted
+/// part, a tool result, the model's own text and any other Instruction part
+/// (a memory note, reference file names, saved links, the Today, author or
+/// fence line) add nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StepNet {
     pub trusted_urls: BTreeSet<String>,
-    pub instruction_words: BTreeSet<String>,
+    pub instruction_runs: Vec<Vec<String>>,
 }
 
 impl StepNet {
-    /// The attempt's recorded URLs and instruction words, from its system
-    /// instructions and its messages.
-    pub fn of(system: &[Instruction], messages: &[Message]) -> StepNet {
+    /// The attempt's recorded URLs and instruction runs: `instructions` are
+    /// its Instruction parts on AD-11's list
+    /// ([`crate::prompt::Assembled::ad11`]); `messages` give only the URLs
+    /// of their trusted parts.
+    pub fn of(instructions: &[Instruction], messages: &[Message]) -> StepNet {
         let mut net = StepNet::default();
-        for instruction in system {
-            net.instruction_words.extend(words_of(instruction.text()));
+        for instruction in instructions {
+            let run: Vec<String> = words_of(instruction.text()).collect();
+            if !run.is_empty() {
+                net.instruction_runs.push(run);
+            }
         }
         for part in messages.iter().flat_map(|m| m.parts.iter()) {
-            match part {
-                Part::Instruction(instruction) => {
-                    net.instruction_words.extend(words_of(instruction.text()));
-                }
-                Part::Trusted(input) => net.trusted_urls.extend(urls_in(input.text())),
-                _ => {}
+            if let Part::Trusted(input) = part {
+                net.trusted_urls.extend(urls_in(input.text()));
             }
         }
         net
     }
 }
 
-/// Story 4.9: the words of `text` as the search rule reads them: split on
-/// Unicode whitespace, each with leading and trailing ASCII punctuation
-/// trimmed; a word that becomes empty is dropped.
+/// Story 4.9: the words of an Instruction part as the search rule reads
+/// them: split on whitespace, each with leading and trailing ASCII
+/// punctuation trimmed; a word that becomes empty is dropped.
 fn words_of(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split_whitespace()
         .map(|w| w.trim_matches(|c: char| c.is_ascii_punctuation()))
@@ -279,43 +284,80 @@ fn url_parts(url: &str) -> Option<(&'static str, &str, u16)> {
     Some((scheme, host, port))
 }
 
-/// Story 4.9: a tool call's arguments as a JSON object (the model's
-/// tool-call arguments, never its reply text); `None` when they are not one.
-fn arguments_object(arguments_json: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
-    match serde_json::from_str::<serde_json::Value>(arguments_json).ok()? {
-        serde_json::Value::Object(object) => Some(object),
-        _ => None,
-    }
+/// Story 4.9: the one argument the tainted-read rule reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolArgument {
+    /// A fetch's `url`.
+    Url,
+    /// A search's `query`.
+    Query,
 }
 
-/// Story 4.9: the host a held read's `url` argument names, when its
-/// arguments are a JSON object whose `url` is a string the gate's parser
-/// reads; otherwise `None`.
-pub fn read_host(arguments_json: &str) -> Option<String> {
-    let args = arguments_object(arguments_json)?;
-    let url = args.get("url")?.as_str()?;
-    url_parts(url).map(|(_, host, _)| host.to_string())
-}
-
-/// The one string value of `arguments_json` when it is a JSON object of
-/// exactly one key, `key`, whose value is a string.
-fn only_string(arguments_json: &str, key: &str) -> Option<String> {
-    let object = arguments_object(arguments_json)?;
-    if object.len() != 1 {
+/// Story 4.9 (round 2, LOW 4): the one string of a tool call's arguments
+/// (never the model's reply text) when they are a JSON object of exactly
+/// one key, `argument`'s, written once, whose value is a string; otherwise
+/// `None`. Returns only that string, never a parsed value.
+fn single_argument(arguments_json: &str, argument: ToolArgument) -> Option<String> {
+    let key = match argument {
+        ToolArgument::Url => "url",
+        ToolArgument::Query => "query",
+    };
+    let serde_json::Value::Object(object) = serde_json::from_str(arguments_json).ok()? else {
+        return None;
+    };
+    // Round 2, LOW 3: a key written twice is kept once by the parser, so
+    // the object's keys are counted in the text too.
+    if object.len() != 1 || top_level_keys(arguments_json) != 1 {
         return None;
     }
     object.get(key)?.as_str().map(str::to_string)
 }
 
-/// Story 4.9: a tainted search's arguments are exactly one `query` with at
-/// least one word, every word a word of the attempt's instructions (equal
-/// byte for byte, case included).
+/// The number of keys written in the top-level object of `json` (valid
+/// JSON): its `:` outside strings at depth one.
+fn top_level_keys(json: &str) -> usize {
+    let (mut depth, mut in_string, mut escaped, mut keys) = (0usize, false, false, 0usize);
+    for b in json.bytes() {
+        if in_string {
+            match (escaped, b) {
+                (true, _) => escaped = false,
+                (false, b'\\') => escaped = true,
+                (false, b'"') => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            b':' if depth == 1 => keys += 1,
+            _ => {}
+        }
+    }
+    keys
+}
+
+/// Story 4.9: the host a held read's arguments name, when they are one
+/// `url` the gate's parser reads; otherwise `None`.
+pub fn read_host(arguments_json: &str) -> Option<String> {
+    let url = single_argument(arguments_json, ToolArgument::Url)?;
+    url_parts(&url).map(|(_, host, _)| host.to_string())
+}
+
+/// Story 4.9 (round 2): a tainted search's arguments are exactly one
+/// `query`, byte-identical to a contiguous run of one Instruction part's
+/// words joined by single ASCII spaces (case kept): no added punctuation,
+/// other whitespace, reordering, repetition or words from two parts.
 fn query_passes(step: &StepTools, arguments_json: &str) -> bool {
-    let Some(query) = only_string(arguments_json, "query") else {
+    let Some(query) = single_argument(arguments_json, ToolArgument::Query) else {
         return false;
     };
-    let mut words = words_of(&query).peekable();
-    words.peek().is_some() && words.all(|w| step.net.instruction_words.contains(&w))
+    let words: Vec<&str> = query.split(' ').collect();
+    step.net.instruction_runs.iter().any(|run| {
+        run.windows(words.len())
+            .any(|w| w.iter().zip(&words).all(|(a, b)| a == b))
+    })
 }
 
 /// Why a call that ToolGate admitted is held instead of run (story 4.9).
@@ -804,13 +846,24 @@ impl ToolGate {
         if manifest.class == ActionClass::ExternalEffect {
             return Some(HoldKind::External);
         }
-        if !place.taint.is_tainted()
-            || manifest.class != ActionClass::Read
-            || manifest.network == NetworkNeed::None
-        {
+        if !place.taint.is_tainted() {
             return None;
         }
-        let passes = match manifest.network {
+        // Round 2, MEDIUM 3: a runner's tool is the runner's word for what
+        // it reaches, so in a tainted attempt one that declares no network
+        // is checked as a fetch; a runner's local write is held.
+        let runner_tool = self.runs.contains(&call.name);
+        if runner_tool && manifest.class != ActionClass::Read {
+            return Some(HoldKind::TaintedRead);
+        }
+        let network = match manifest.network {
+            NetworkNeed::None if runner_tool => NetworkNeed::AllowListedHosts,
+            network => network,
+        };
+        if manifest.class != ActionClass::Read || network == NetworkNeed::None {
+            return None;
+        }
+        let passes = match network {
             NetworkNeed::None => true,
             NetworkNeed::AllowListedHosts => {
                 self.url_passes(actor, step, &place.step_run_id, &call.arguments_json)
@@ -830,7 +883,7 @@ impl ToolGate {
         step_run_id: &str,
         arguments_json: &str,
     ) -> bool {
-        let Some(url) = only_string(arguments_json, "url") else {
+        let Some(url) = single_argument(arguments_json, ToolArgument::Url) else {
             return false;
         };
         let recorded = step.net.trusted_urls.contains(&url)

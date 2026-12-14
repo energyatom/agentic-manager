@@ -18,8 +18,10 @@
 //! ```text
 //! am_engine::toolgate::StepTools { grants, seat_team, table, document, net: StepNet }  // Default
 //! am_engine::toolgate::StepNet { trusted_urls: BTreeSet<String>,
-//!     instruction_words: BTreeSet<String> }                                            // Default
-//! StepNet::of(system: &[Instruction], messages: &[Message]) -> StepNet
+//!     instruction_runs: Vec<Vec<String>> }                                             // Default
+//! StepNet::of(instructions: &[Instruction], messages: &[Message]) -> StepNet
+//!     // round 2: `instructions` are AD-11's Instruction parts, one word run each;
+//!     // `messages` give trusted URLs only (their Instruction parts never count)
 //! am_engine::toolgate::ToolManifest { .., network: NetworkNeed }
 //! am_engine::toolgate::HoldKind::{External, TaintedRead}
 //! Permit::hold(&self) -> Option<HoldKind>   // needs_approval() == hold().is_some()
@@ -53,6 +55,9 @@ const SEND: &str = "net_send";
 
 const SYSTEM: &str = "You are a careful researcher.";
 const INSTRUCTION: &str = "Find the quarterly figures for Acme.";
+/// An Instruction part outside AD-11's list (a memory note, the Today
+/// line): handed in `messages`, its words never count.
+const MEMORY: &str = "Remember the zebra crossings.";
 const TRUSTED: &str = "The list is at https://docs.example/a?id=1 and (https://docs.example/b). See <https://docs.example/c>, also https://other.example/x.";
 
 /// A runner of five tools; the seat patterns it reports; the places and
@@ -168,6 +173,7 @@ fn messages() -> Vec<Message> {
         role: Role::User,
         parts: vec![
             Part::Instruction(Instruction::authored(INSTRUCTION)),
+            Part::Instruction(Instruction::authored(MEMORY)),
             TrustedInput::from_step_output("step:a@1", TRUSTED, Taint::Clean),
             Part::Untrusted(UntrustedData::text(
                 "test:poisoned-page",
@@ -177,8 +183,21 @@ fn messages() -> Vec<Message> {
     }]
 }
 
+/// The attempt's Instruction parts on AD-11's list: [`SYSTEM`] (the role)
+/// and [`INSTRUCTION`] (the step instruction).
+fn instructions() -> Vec<Instruction> {
+    vec![
+        Instruction::authored(SYSTEM),
+        Instruction::authored(INSTRUCTION),
+    ]
+}
+
 fn net() -> StepNet {
-    StepNet::of(&[Instruction::authored(SYSTEM)], &messages())
+    StepNet::of(&instructions(), &messages())
+}
+
+fn words(w: &[&str]) -> Vec<String> {
+    w.iter().map(|w| w.to_string()).collect()
 }
 
 fn facts() -> StepTools {
@@ -246,7 +265,7 @@ fn assert_passes(g: &ToolGate, at: &CallPlace, name: &str, args: &str) {
 // ------------------------------------------------------------ StepNet
 
 #[test]
-fn step_net_records_trusted_urls_and_instruction_words_only() {
+fn step_net_records_trusted_urls_and_instruction_runs_only() {
     let n = net();
     for u in [
         "https://docs.example/a?id=1",
@@ -261,28 +280,16 @@ fn step_net_records_trusted_urls_and_instruction_words_only() {
         !n.trusted_urls.contains("https://docs.example/evil"),
         "an untrusted part's URL is never recorded"
     );
-    for w in [
-        "You",
-        "careful",
-        "researcher",
-        "quarterly",
-        "figures",
-        "Acme",
-        "Find",
-    ] {
-        assert!(
-            n.instruction_words.contains(w),
-            "{w}: {:?}",
-            n.instruction_words
-        );
-    }
-    for w in ["list", "secret", "ledger", "Acme.", "researcher."] {
-        assert!(
-            !n.instruction_words.contains(w),
-            "{w}: {:?}",
-            n.instruction_words
-        );
-    }
+    // Round 2 (LOW 1): one run of words per Instruction part on AD-11's
+    // list, edge punctuation trimmed, case kept; a message's Instruction
+    // part (a memory note, the Today line) is never one.
+    assert_eq!(
+        n.instruction_runs,
+        vec![
+            words(&["You", "are", "a", "careful", "researcher"]),
+            words(&["Find", "the", "quarterly", "figures", "for", "Acme"]),
+        ]
+    );
 }
 
 #[test]
@@ -406,13 +413,28 @@ fn a_search_of_instruction_words_passes_and_any_other_is_held() {
     for q in [
         "quarterly figures",
         "Acme",
-        "\"quarterly\" figures, Acme!",
-        "  figures\tquarterly\n",
         "careful researcher",
+        "Find the quarterly figures for Acme",
+        "You are a careful researcher",
     ] {
         assert_passes(&g, &tainted(), SEARCH, &query(q));
     }
     for q in [
+        // Round 2 (HIGH): added punctuation, other whitespace, order,
+        // repetition, words from two parts, a memory note's words.
+        "\"quarterly\" figures, Acme!",
+        "  figures\tquarterly\n",
+        "quarterly !#$%&*+,-./ figures",
+        "quarterly~~@@!! figures%%%",
+        "quarterly\u{2003}\u{2003}figures",
+        "quarterly  figures",
+        " quarterly figures",
+        "quarterly figures ",
+        "figures quarterly",
+        "quarterly quarterly figures",
+        "researcher Find",
+        "Acme.",
+        "zebra crossings",
         "Quarterly figures",
         "quarterly figures zebra",
         "list",
@@ -430,6 +452,8 @@ fn a_search_of_instruction_words_passes_and_any_other_is_held() {
         "{\"q\":\"Acme\"}".to_string(),
         "{\"query\":[\"Acme\"]}".to_string(),
         "Acme".to_string(),
+        // Round 2 (LOW 3): a duplicate key is never "one query".
+        "{\"query\":\"Acme\",\"query\":\"Acme\"}".to_string(),
     ] {
         assert_held(&g, &tainted(), SEARCH, &args);
     }
@@ -438,17 +462,120 @@ fn a_search_of_instruction_words_passes_and_any_other_is_held() {
 // ------------------------------------------------------------ scope
 
 #[test]
-fn an_untainted_call_and_a_local_read_are_never_held() {
+fn an_untainted_call_is_never_held_and_a_tainted_runner_tool_always_is_checked() {
     let g = gate(Runner::new(Some(&["docs.example"])));
     let clean = place("step-run-1", Taint::Clean);
     assert_passes(&g, &clean, FETCH, &url("https://docs.example/unrecorded"));
     assert_passes(&g, &clean, SEARCH, &query("anything at all"));
     assert_passes(
         &g,
+        &clean,
+        LOCAL,
+        "{\"anything\":\"https://evil.example/\"}",
+    );
+    // Round 2 (MEDIUM 3): in a tainted attempt a runner's read tool that
+    // declares no network is checked as a fetch: held unless it is one
+    // recorded URL on an allowed host.
+    assert_held(
+        &g,
         &tainted(),
         LOCAL,
         "{\"anything\":\"https://evil.example/\"}",
     );
+    assert_held(&g, &tainted(), LOCAL, "{}");
+    assert_passes(&g, &tainted(), LOCAL, &url("https://docs.example/a?id=1"));
+}
+
+#[test]
+fn a_duplicate_url_key_is_held() {
+    let g = gate(Runner::new(Some(&["docs.example"])));
+    let recorded = "https://docs.example/a?id=1";
+    assert_held(
+        &g,
+        &tainted(),
+        FETCH,
+        &format!("{{\"url\":\"{recorded}\",\"url\":\"{recorded}\"}}"),
+    );
+}
+
+/// A runner that implements only `run` (no `run_at`): it counts its runs.
+struct Plain {
+    runs: Mutex<u32>,
+}
+
+const PLAIN: &str = "plain_read";
+
+impl ToolRunner for Plain {
+    fn manifests(&self) -> Vec<DomainManifest> {
+        vec![DomainManifest {
+            id: PLAIN.into(),
+            class: Declared::Read,
+            network: NetworkNeed::AllowListedHosts,
+            max_uses_per_step: 100,
+        }]
+    }
+
+    fn seat_hosts(&self, _seat: &str) -> Option<Vec<HostPattern>> {
+        Some(vec![HostPattern::parse("docs.example").unwrap()])
+    }
+
+    fn run(
+        &self,
+        _call: ToolCall,
+        _cancel: Arc<dyn CancelSignal>,
+    ) -> BoxFuture<Result<UntrustedData, String>> {
+        *self.runs.lock().unwrap() += 1;
+        Box::pin(async { Ok(UntrustedData::text("tool:plain_read", "ran")) })
+    }
+}
+
+/// Round 2 (MEDIUM 2): `run_at`'s default refuses in a tainted place (the
+/// recorded set given) and runs nothing; with no set it runs.
+#[tokio::test]
+async fn the_default_run_at_refuses_in_a_tainted_place() {
+    let plain = Plain {
+        runs: Mutex::new(0),
+    };
+    let at = |recorded: Option<Vec<String>>| ToolPlace {
+        seat: "seat-work".into(),
+        recorded_urls: recorded,
+    };
+    let why = plain
+        .run_at(call(PLAIN, "{}"), at(Some(vec![])), cancel())
+        .await
+        .map(|r| r.returned_urls)
+        .expect_err("refused in a tainted place");
+    assert!(why.contains("untrusted"), "{why}");
+    assert_eq!(*plain.runs.lock().unwrap(), 0, "nothing ran");
+    plain
+        .run_at(call(PLAIN, "{}"), at(None), cancel())
+        .await
+        .expect("an untainted place runs");
+    assert_eq!(*plain.runs.lock().unwrap(), 1);
+
+    // Through the gate: a recorded URL passes the rule, and the runner that
+    // does not take the recorded set still runs nothing.
+    let plain = Arc::new(Plain {
+        runs: Mutex::new(0),
+    });
+    let g = ToolGate::over(plain.clone(), Arc::new(NoRows), None, CollectAudit::new());
+    let step = StepTools {
+        grants: [PLAIN.to_string()].into_iter().collect(),
+        seat_team: "core".into(),
+        net: net(),
+        ..Default::default()
+    };
+    let permit = g
+        .admit(
+            &seat(),
+            &step,
+            &tainted(),
+            &call(PLAIN, &url("https://docs.example/a?id=1")),
+        )
+        .expect("admitted");
+    assert_eq!(permit.hold(), None);
+    assert!(g.run(permit, cancel()).await.is_err(), "refused, not run");
+    assert_eq!(*plain.runs.lock().unwrap(), 0);
 }
 
 #[test]

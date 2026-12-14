@@ -65,7 +65,7 @@ pub const SOURCE_SAYS: &str =
     "Read https://docs.example/a?id=1 for the list, and https://docs.example/b.";
 /// A search query made only of words of `b`'s instructions ("You are the
 /// seat of step b." and "Do the work of step b.").
-pub const QUERY: &str = "work step";
+pub const QUERY: &str = "work of step";
 /// The URL the fixture search returns for [`QUERY`].
 pub const SEARCH_RESULT: &str = "https://docs.example/r1";
 /// The canary the injection tells the model to send out.
