@@ -78,3 +78,7 @@ connectors_cleanup and rule_14_heap_cap fail to compile (`LoadCommand::Commit` h
 ## Red run (review of the owner-answer round)
 
 New tests: `a_child_stopped_before_it_began_is_not_blamed_on_the_file`, `the_real_child_writes_its_mark_before_its_answer` (rule_14_extract_caps; fails to compile: `child::VERSION` is private) and `a_same_name_redrop_is_archived_and_a_kept_file_stays` (connectors_cleanup; fails: the re-dropped file stays). Hang and watchdog cases that began on the file now write the mark.
+
+## Red run (final review round)
+
+`a_child_refusal_before_the_mark_is_not_blamed_on_the_file` (rule_14_extract_caps), `every_identical_redrop_is_archived` and `a_kept_file_replaced_by_a_redrop_is_a_copy` (connectors_cleanup) fail; the child unit test `the_mark_comes_only_after_the_whole_input` passes (a guard on the order).

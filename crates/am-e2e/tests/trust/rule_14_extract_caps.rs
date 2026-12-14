@@ -860,3 +860,32 @@ fn the_real_child_writes_its_mark_before_its_answer() {
     assert!(answer.starts_with("{\"ok\""), "{answer}");
     assert!(answer.contains("marked words"), "{answer}");
 }
+
+/// PR 184 final review: the child's own refusals before it began on the
+/// file (a header from another build, input that ended early) carry no
+/// mark: they are `NotStarted`, never the file's. With the mark, the same
+/// refusal is the file's (`ChildFailed`).
+#[tokio::test]
+async fn a_child_refusal_before_the_mark_is_not_blamed_on_the_file() {
+    let linked = Linked::new();
+    linked.write("a.txt", b"x");
+    let refusal = r#"{"refused":{"ChildFailed":{"reason":"the request was for another version of the parser"}}}"#;
+    let unmarked = Extractor::new(
+        shell(&format!("cat >/dev/null; printf '%s\\n' '{refusal}'")),
+        caps(),
+    );
+    let err = unmarked
+        .extract_file(&linked.root, "a.txt", ExtractKind::Text)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Refusal::NotStarted { .. }), "{err:?}");
+    let marked = Extractor::new(
+        shell(&format!("cat >/dev/null; printf '\\006%s\\n' '{refusal}'")),
+        caps(),
+    );
+    let err = marked
+        .extract_file(&linked.root, "a.txt", ExtractKind::Text)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Refusal::ChildFailed { .. }), "{err:?}");
+}

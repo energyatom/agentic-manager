@@ -220,6 +220,15 @@ async fn record_of(
     }
 }
 
+/// Whether `item` is the very file a committed load stored: its name,
+/// device, inode and mtime.
+fn is_the_loaded(c: &am_domain::LoadedCleanup, item: &Acquired) -> bool {
+    c.file_name == item.name
+        && c.dev == item.stamp.dev
+        && c.ino == item.stamp.ino
+        && c.modified_ns == item.stamp.modified_ns
+}
+
 /// The cleanup `policy` of `item`, after its load committed; a failure is
 /// said and raises a notice, and the cleanup is recorded as run.
 async fn cleanup(
@@ -359,7 +368,9 @@ pub async fn run_load(
                 // reaches a file loaded before it (owner, 2026-12-14).
                 let done = states.cleanup_of(id, &item.sha256)?;
                 match done {
-                    Some(c) if c.file_name == *name && c.ran.is_none() => {
+                    // The loaded file is told by its name and identity: a
+                    // later file with its name and content is a copy.
+                    Some(c) if is_the_loaded(&c, item) && c.ran.is_none() => {
                         out.lines.push(format!(
                             "{name}: loaded already (sha256 {short}…); its cleanup runs now"
                         ));
@@ -368,7 +379,7 @@ pub async fn run_load(
                     }
                     // The loaded file itself, left in place (kept, or its
                     // cleanup failed with its notice): never touched again.
-                    Some(c) if c.file_name == *name && c.ran == Some(true) => {
+                    Some(c) if is_the_loaded(&c, item) && c.ran == Some(true) => {
                         out.lines.push(format!(
                             "{name}: skipped: it was loaded already (sha256 {short}…) and stays"
                         ));
@@ -470,6 +481,7 @@ pub async fn run_load(
                 match exec(LoadCommand::Commit {
                     run_id: run_id.clone(),
                     cleanup: spec.cleanup,
+                    stamp: item.stamp,
                     record: Box::new(record),
                 }) {
                     Ok(()) => Ok((kind, notice)),

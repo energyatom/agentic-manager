@@ -119,6 +119,11 @@ CREATE TABLE pending_cleanups (
     -- The Source's cleanup when the file was loaded (owner, 2026-12-14): a
     -- later switch to `delete` never reaches this file.
     cleanup TEXT NOT NULL CHECK (cleanup IN ('archive', 'delete', 'keep')),
+    -- The loaded file's identity (device, inode, mtime in ns): a later file
+    -- with its name is the loaded one only when these match.
+    file_dev INTEGER NOT NULL,
+    file_ino INTEGER NOT NULL,
+    file_mtime_ns INTEGER NOT NULL,
     -- How the cleanup ran: NULL while owed; `moved` (archived or deleted)
     -- or `left` (kept, or failed with its notice), so the loaded file is
     -- told from a later copy with its name.

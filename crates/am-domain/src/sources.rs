@@ -206,6 +206,10 @@ pub trait SourceState: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedCleanup {
     pub file_name: String,
+    /// The loaded file's device, inode and mtime (ns).
+    pub dev: u64,
+    pub ino: u64,
+    pub modified_ns: i128,
     pub policy: CleanupPolicy,
     pub ran: Option<bool>,
 }

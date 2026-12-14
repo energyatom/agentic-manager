@@ -462,6 +462,20 @@ fn from_child(refusal: Refusal, kind: ExtractKind, caps: &ExtractCaps) -> Refusa
     }
 }
 
+/// Whether the stopped child had sent anything not yet read (its mark, say):
+/// a byte already in the pipe means it began on the file before the stop.
+async fn sent_anything(stdout: &mut tokio::process::ChildStdout) -> bool {
+    let mut byte = [0u8; 1];
+    matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            stdout.read(&mut byte)
+        )
+        .await,
+        Ok(Ok(1))
+    )
+}
+
 /// The child's resident memory in bytes, or `None` once it is gone.
 #[cfg(target_os = "macos")]
 async fn resident_bytes(pid: u32) -> Option<u64> {
@@ -745,17 +759,21 @@ impl Extractor {
         };
         let outcome = tokio::time::timeout_at(deadline, async {
             tokio::select! {
+                // The child's answer first: a mark already sent is read
+                // before a stop is believed (PR 184 final review).
+                biased;
                 done = work => done,
                 refusal = watch => Err(refusal),
             }
         })
         .await;
         writer.abort();
-        let had_begun = began.load(std::sync::atomic::Ordering::SeqCst);
+        let mut had_begun = began.load(std::sync::atomic::Ordering::SeqCst);
         let (answer, status) = match outcome {
             Err(_) => {
                 tail.abort();
                 kill_all(&mut child, group).await;
+                had_begun = had_begun || sent_anything(&mut stdout).await;
                 if !had_begun {
                     return Err(not_started(format!(
                         "it had not begun on the file when the {} s time limit passed",
@@ -767,6 +785,7 @@ impl Extractor {
             Ok(Err(refusal)) => {
                 tail.abort();
                 kill_all(&mut child, group).await;
+                had_begun = had_begun || sent_anything(&mut stdout).await;
                 if !had_begun {
                     return Err(not_started(format!(
                         "it was stopped before it began on the file: {refusal}"
@@ -778,6 +797,7 @@ impl Extractor {
         };
         // The child began on the file when it wrote its mark, or anything.
         let began = !answer.is_empty();
+        let marked = answer.first() == Some(&crate::child::BEGAN);
         let answer = match answer.split_first() {
             Some((&crate::child::BEGAN, rest)) => rest.to_vec(),
             _ => answer,
@@ -819,6 +839,11 @@ impl Extractor {
             Ok(Answer::Ok(output)) => {
                 check_answer(&output, kind, &self.caps)?;
                 Ok(output)
+            }
+            // The child's own refusals before its mark (a header from
+            // another build, input that ended early) are not the file's.
+            Ok(Answer::Refused(Refusal::ChildFailed { reason })) if !marked => {
+                Err(not_started(format!("it refused the request: {reason}")))
             }
             Ok(Answer::Refused(refusal)) => Err(from_child(refusal, kind, &self.caps)),
             Err(_) => Err(failed("its answer was not understood".into())),

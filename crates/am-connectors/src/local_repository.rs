@@ -395,11 +395,12 @@ impl Connector for LocalRepository {
                 );
                 let short = &item.sha256[..12];
                 let mut to = Vec::new();
-                for name in [
-                    item.name.clone(),
-                    format!("{short}-{}", item.name),
-                    format!("{}-{}", item.sha256, item.name),
-                ] {
+                // The name, then numbered names: a file dropped again and
+                // again is archived each time, never over another.
+                let names = std::iter::once(item.name.clone())
+                    .chain(std::iter::once(format!("{short}-{}", item.name)))
+                    .chain((2..1000).map(|n| format!("{short}-{n}-{}", item.name)));
+                for name in names {
                     let path = WorkspacePath::confine(&archive, &name, archive.path().join(&name))
                         .map_err(|e| e.to_string())?;
                     to.push((name, path));

@@ -289,6 +289,33 @@ mod tests {
     /// A `Heap` that is not the process's allocator is caught: the child
     /// would otherwise parse with no limit at all. (Unit tests run on the
     /// system allocator; the trust tests prove the armed limit.)
+    /// PR 184 final review: the mark is given only once the whole input
+    /// is read: never for a short input or a bad header.
+    #[test]
+    fn the_mark_comes_only_after_the_whole_input() {
+        let header = |len: usize| {
+            let h = serde_json::json!({
+                "v": VERSION, "kind": ExtractKind::Text,
+                "caps": ExtractCaps::default(), "len": len,
+            });
+            format!("{h}\n").into_bytes()
+        };
+        let run = |input: Vec<u8>| {
+            let mut marked = 0;
+            let answer = serve(&mut input.as_slice(), &mut None, &mut || marked += 1);
+            (marked, answer)
+        };
+        let mut whole = header(5);
+        whole.extend_from_slice(b"hello");
+        let (marked, answer) = run(whole);
+        assert_eq!(marked, 1);
+        assert!(matches!(answer, Answer::Ok(_)), "{answer:?}");
+        let mut short = header(10);
+        short.extend_from_slice(b"hello");
+        assert_eq!(run(short).0, 0);
+        assert_eq!(run(b"not a header\n".to_vec()).0, 0);
+    }
+
     #[test]
     fn a_heap_that_is_not_the_allocator_fails_closed() {
         static NOT_THE_ALLOCATOR: Heap = crate::unlimited_heap();

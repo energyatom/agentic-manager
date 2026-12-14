@@ -55,6 +55,8 @@ pub enum LoadCommand {
         /// The Source's cleanup in force for this load, kept with the
         /// cleanup it owes.
         cleanup: am_domain::CleanupPolicy,
+        /// The loaded file's identity, kept with its cleanup.
+        stamp: am_domain::FileStamp,
         record: Box<NewSourceRecord>,
     },
     /// The claim `failed` with `reason` (fixed words; the file stays);
@@ -339,6 +341,7 @@ pub(crate) fn apply(
         LoadCommand::Commit {
             run_id,
             cleanup,
+            stamp,
             record,
         } => {
             system_only(actor, "stores a record")?;
@@ -391,12 +394,15 @@ pub(crate) fn apply(
                 ],
             )?;
             tx.execute(
-                "INSERT INTO pending_cleanups (source_id, sha256, file_name, cleanup, load_run_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO pending_cleanups (source_id, sha256, file_name, cleanup, file_dev, file_ino, file_mtime_ns, load_run_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     record.source_id,
                     record.sha256,
                     record.file_name,
                     cleanup.as_str(),
+                    stamp.dev as i64,
+                    stamp.ino as i64,
+                    i64::try_from(stamp.modified_ns).unwrap_or(i64::MAX),
                     run_id
                 ],
             )?;
@@ -630,24 +636,28 @@ impl Reader {
         source: &str,
         sha256: &str,
     ) -> Result<Option<am_domain::LoadedCleanup>, StoreError> {
-        let row: Option<(String, String, Option<String>)> = self
+        type Row = (String, String, Option<String>, i64, i64, i64);
+        let row: Option<Row> = self
             .conn
             .query_row(
-                "SELECT file_name, cleanup, ran FROM pending_cleanups WHERE source_id = ?1 AND sha256 = ?2",
+                "SELECT file_name, cleanup, ran, file_dev, file_ino, file_mtime_ns FROM pending_cleanups WHERE source_id = ?1 AND sha256 = ?2",
                 params![source, sha256],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
             .optional()?;
-        Ok(
-            row.map(|(file_name, cleanup, ran)| am_domain::LoadedCleanup {
+        Ok(row.map(
+            |(file_name, cleanup, ran, dev, ino, mtime)| am_domain::LoadedCleanup {
                 file_name,
+                dev: dev as u64,
+                ino: ino as u64,
+                modified_ns: i128::from(mtime),
                 // The CHECK allows only the three words; an unknown one would
                 // be read as the least destructive.
                 policy: am_domain::CleanupPolicy::parse(&cleanup)
                     .unwrap_or(am_domain::CleanupPolicy::Keep),
                 ran: ran.map(|r| r == "left"),
-            }),
-        )
+            },
+        ))
     }
 
     /// The load runs of `source`, oldest first.

@@ -438,6 +438,7 @@ async fn a_committed_file_whose_cleanup_never_ran_is_archived_by_the_next_load()
             WriteCommand::Load(LoadCommand::Commit {
                 run_id,
                 cleanup: CleanupPolicy::Archive,
+                stamp: stamp_of(&env.drop_dir("drops").join("late.txt")),
                 record: Box::new(am_store::NewSourceRecord {
                     id: am_store::new_id(),
                     source_id: "drops".into(),
@@ -626,6 +627,7 @@ async fn a_switch_to_delete_applies_only_to_files_loaded_after_it() {
             WriteCommand::Load(LoadCommand::Commit {
                 run_id,
                 cleanup: CleanupPolicy::Archive,
+                stamp: stamp_of(&env.drop_dir("drops").join("before.txt")),
                 record: Box::new(am_store::NewSourceRecord {
                     id: am_store::new_id(),
                     source_id: "drops".into(),
@@ -682,4 +684,53 @@ async fn a_same_name_redrop_is_archived_and_a_kept_file_stays() {
     let switched = engine_load(&env, CleanupPolicy::Archive).await;
     assert_eq!(switched.status, "succeeded", "{switched:?}");
     assert_eq!(env.names(&env.drop_dir("drops")), vec!["kept.txt"]);
+}
+
+/// PR 184 final review: an identical file dropped again and again under
+/// the same name is archived every time (never left, never overwritten).
+#[tokio::test]
+async fn every_identical_redrop_is_archived() {
+    let env = Env::new();
+    for _ in 0..5 {
+        env.put("drops", "same.txt", b"dropped again and again\n");
+        let ran = env.load("drops").await;
+        assert_eq!(ran.code, 0, "{}", ran.all());
+        assert!(
+            env.names(&env.drop_dir("drops")).is_empty(),
+            "{}",
+            ran.all()
+        );
+    }
+    assert_eq!(env.names(&env.archive_dir("drops")).len(), 5);
+    assert_eq!(env.records("drops").len(), 1);
+}
+
+/// PR 184 final review: the loaded file is told by its identity, not its
+/// name: a kept file replaced by a re-drop with the same name and content
+/// is a copy, archived under `archive`; the kept file itself stays.
+#[tokio::test]
+async fn a_kept_file_replaced_by_a_redrop_is_a_copy() {
+    let env = Env::new();
+    env.put("drops", "kept.txt", b"kept by the owner\n");
+    let kept = engine_load(&env, CleanupPolicy::Keep).await;
+    assert_eq!(kept.loaded, 1, "{kept:?}");
+    std::fs::remove_file(env.drop_dir("drops").join("kept.txt")).unwrap();
+    env.put("drops", "kept.txt", b"kept by the owner\n");
+    let again = engine_load(&env, CleanupPolicy::Archive).await;
+    assert_eq!(again.status, "succeeded", "{again:?}");
+    assert!(env.names(&env.drop_dir("drops")).is_empty(), "{again:?}");
+    assert_eq!(env.names(&env.archive_dir("drops")), vec!["kept.txt"]);
+}
+
+/// The identity a load stores for a dropped file (as the connector reads it).
+fn stamp_of(path: &std::path::Path) -> am_domain::FileStamp {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).unwrap();
+    am_domain::FileStamp {
+        dev: m.dev(),
+        ino: m.ino(),
+        len: m.len(),
+        modified_ns: i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec()),
+        changed_ns: i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec()),
+    }
 }
