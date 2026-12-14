@@ -266,6 +266,37 @@ async fn a_cloud_reviewer_never_sees_a_record_steps_hand_off() {
     refused_in_words(&failure_words(&env));
 }
 
+/// PR 187 verify check: an AI reviewer on a local server's cloud model
+/// (`local-ollama`, priced as on this Mac, with a `:cloud` tag) of the
+/// record step's hand-off is refused the same way, with nothing sent.
+#[tokio::test]
+async fn a_reviewer_on_a_local_servers_cloud_model_never_sees_a_record_steps_hand_off() {
+    use review::{GATE, PRODUCER, ai_review, with_review};
+    let env = Env::new();
+    dropped(&env).await;
+    let read = texts(&["a draft made from the drop"]);
+    let checker = texts(&[&review::approve()]);
+    let mut gate_review = ai_review(PRODUCER, checker.clone(), 2, None);
+    gate_review.reviewer = gate_review.reviewer.map(|r| StepPlan {
+        model: "deepseek-v3.1:671b-cloud".into(),
+        price: Some(CallPrice::local()),
+        ..r
+    });
+    let p = priced(with_review(
+        plan(vec![
+            consuming(&env, step(PRODUCER, read.clone())),
+            handoff::received(gate(GATE, never())),
+        ]),
+        handoff::into_step(PRODUCER, GATE, &[OTHER_TEAM], HandOffPayload::Output),
+        gate_review,
+    ));
+    let outcome = run(&env, &p).await;
+    assert_eq!(outcome.status, "failed", "{outcome:?}");
+    assert_eq!(read.calls(), 1);
+    assert_eq!(checker.calls(), 0, "zero bytes to the forwarding reviewer");
+    refused_in_words(&failure_words(&env));
+}
+
 /// A hand-off of the record step's output into another workflow's run,
 /// received there by a step on a cloud model: that step does not start.
 #[tokio::test]
