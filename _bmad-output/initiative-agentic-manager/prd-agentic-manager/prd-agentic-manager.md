@@ -116,7 +116,7 @@ Ordered by dependency; each feature is the party record's epic of the same numbe
 
 - **FR-17:** Schedules take cron and timezone through a picker that reads back in words ("every Tuesday 08:00"); runs missed in sleep follow a catch-up policy.
 - **FR-18:** Any workflow starts manually from UI or CLI.
-- **FR-19:** Drop folders parse office, text and PDF inputs once per content hash, then delete (default), archive or keep them.
+- **FR-19:** Drop folders parse office, text and PDF inputs once per content hash, then move them to drop-archive/ (default), delete them (an option the owner chooses with a typed confirmation) or keep them (restated 2026-12-14, owner).
 - **FR-20:** Budgets per seat and workflow, per run, week and month, stop or ask via the Inbox on breach and pause schedules; scheduled runs get lower default caps. (D2)
 - **FR-21:** Stop everything, in the toolbar and as `agentic stop`, halts all runs and pauses all schedules. (D11)
 
@@ -294,7 +294,7 @@ flowchart LR
 
 ## Data and compliance
 
-Tables may hold personal data (names, emails, notes). It stays in the project's local database, owner-readable only; prompts go only to each seat's chosen endpoint, and FR-27 shows what leaves; a cross-department hand-off moves data only inside the project. Drop files are deleted after processing; deleted rows persist in backups until the backup rotation drops them. The owner named no regulation; data-protection duties and backup encryption are OQ-7.
+Tables may hold personal data (names, emails, notes). It stays in the project's local database, owner-readable only; prompts go only to each seat's chosen endpoint, and FR-27 shows what leaves; a cross-department hand-off moves data only inside the project. Drop files are moved to drop-archive/ after processing unless the owner chooses delete or keep (restated 2026-12-14, owner); deleted rows persist in backups until the backup rotation drops them. The owner named no regulation; data-protection duties and backup encryption are OQ-7.
 
 ## Developer experience
 

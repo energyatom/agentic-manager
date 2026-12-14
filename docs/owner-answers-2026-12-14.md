@@ -40,3 +40,5 @@ For the extract fixes (DR-351):
 - A font with no character map: the text is kept and the extract marked "incomplete: text may be inaccurate (font has no character map)".
 - A character replaced by "?": the extract is marked incomplete.
 
+
+Drop-folder wording (final): "Sofia updates FR-19 and the initiative notes to \"move\"", and "keep the Source id as the typed word for delete-after-loading".

@@ -33,7 +33,7 @@ Terms the initiative, its epics and the product strings use. From the PRD Glossa
 | Meter | Weekly company spend (settled plus reserved) against budget, beside the company name. |
 | Inbox item | Review (gate), Approval (external effect), Draft, Question, Budget ask (breach), Failure, or Proposal. |
 | Document | A versioned run output such as an advice note; every version reaching a human carries its lineage. |
-| Drop folder | The watched folder of a Local Repository Source (a seat's inbox); each file or link list (links.txt, .url, .webloc, pasted URLs) is loaded once by content hash, then deleted (default), archived or kept only after the load committed. |
+| Drop folder | The watched folder of a Local Repository Source (a seat's inbox); each file or link list (links.txt, .url, .webloc, pasted URLs) is loaded once by content hash, then moved to drop-archive/ (default), deleted (the owner's typed choice) or kept only after the load committed. |
 | Reference files | A seat's or team's persistent files of any type in `.agentic/knowledge/`, read on demand through Folder access or keyword-searched (text-readable files) as untrusted content and never deleted or moved by the app; together they are that seat's or team's Knowledge. |
 | Saved links | A seat's titled URLs in its seat file; it may open them as written, within its allow-list; their pages are untrusted content. |
 | Guidance note | Vision Creator direction on a team or seat, optionally expiring, injected into prompts below. |
