@@ -116,6 +116,70 @@ impl LocalRepository {
         Ok(n)
     }
 
+    /// Story 4.32, review round 2 (finding 3): [`Connector::acquire`],
+    /// except that a regular file over `max_bytes` is counted (the second
+    /// value) from its metadata and never opened or hashed.
+    pub fn acquire_up_to(&self, max_bytes: u64) -> Result<(Acquisition, u32), String> {
+        let dir = self.folder(&self.drop)?;
+        let now = SystemTime::now();
+        let mut found = Acquisition::default();
+        let mut too_large = 0u32;
+        let entries = fs::read_dir(&dir)
+            .map_err(|e| format!("cannot list the drop folder {}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("cannot list the drop folder: {e}"))?;
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                found.passed.push(Passed {
+                    name: entry.file_name().to_string_lossy().into_owned(),
+                    why: "its name is not valid text".into(),
+                });
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = dir.join(&name);
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if let Some(why) = not_an_item(&name, &meta, now) {
+                found.passed.push(Passed {
+                    name,
+                    why: why.into(),
+                });
+                continue;
+            }
+            if meta.len() > max_bytes {
+                too_large += 1;
+                continue;
+            }
+            let listed = stamp(&meta);
+            let hashed = open_same(&path, &listed).and_then(|mut f| {
+                let (sha256, len) = stream(&mut f, u64::MAX, None)?;
+                let after = f
+                    .metadata()
+                    .map_err(|e| format!("it could not be read ({e})"))?;
+                if len != listed.len || stamp(&after) != listed {
+                    return Err("it is still being written; a later load takes it".into());
+                }
+                Ok(sha256)
+            });
+            match hashed {
+                Ok(sha256) => found.items.push(Acquired {
+                    name,
+                    size: listed.len,
+                    sha256,
+                    stamp: listed,
+                }),
+                Err(why) => found.passed.push(Passed { name, why }),
+            }
+        }
+        found.items.sort_by(|a, b| a.name.cmp(&b.name));
+        found.passed.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok((found, too_large))
+    }
+
     /// Story 4.32: the hidden `.loaded-<sha256>` files a crash during a
     /// cleanup left in the drop folder (names only, sorted); none when the
     /// folder does not exist. Nothing is followed or opened.
@@ -279,59 +343,7 @@ impl Connector for LocalRepository {
     }
 
     fn acquire(&self) -> Result<Acquisition, String> {
-        let dir = self.folder(&self.drop)?;
-        let now = SystemTime::now();
-        let mut found = Acquisition::default();
-        let entries = fs::read_dir(&dir)
-            .map_err(|e| format!("cannot list the drop folder {}: {e}", dir.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("cannot list the drop folder: {e}"))?;
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                found.passed.push(Passed {
-                    name: entry.file_name().to_string_lossy().into_owned(),
-                    why: "its name is not valid text".into(),
-                });
-                continue;
-            };
-            if name.starts_with('.') {
-                continue;
-            }
-            let path = dir.join(&name);
-            let meta = match fs::symlink_metadata(&path) {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            if let Some(why) = not_an_item(&name, &meta, now) {
-                found.passed.push(Passed {
-                    name,
-                    why: why.into(),
-                });
-                continue;
-            }
-            let listed = stamp(&meta);
-            let hashed = open_same(&path, &listed).and_then(|mut f| {
-                let (sha256, len) = stream(&mut f, u64::MAX, None)?;
-                let after = f
-                    .metadata()
-                    .map_err(|e| format!("it could not be read ({e})"))?;
-                if len != listed.len || stamp(&after) != listed {
-                    return Err("it is still being written; a later load takes it".into());
-                }
-                Ok(sha256)
-            });
-            match hashed {
-                Ok(sha256) => found.items.push(Acquired {
-                    name,
-                    size: listed.len,
-                    sha256,
-                    stamp: listed,
-                }),
-                Err(why) => found.passed.push(Passed { name, why }),
-            }
-        }
-        found.items.sort_by(|a, b| a.name.cmp(&b.name));
-        found.passed.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(found)
+        self.acquire_up_to(u64::MAX).map(|(found, _)| found)
     }
 
     fn read(&self, item: &Acquired, max: u64) -> Result<Vec<u8>, String> {

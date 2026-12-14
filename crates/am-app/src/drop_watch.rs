@@ -55,6 +55,9 @@ pub struct WatchParts {
     pub extract: Result<IsolatedCommand, String>,
     pub rescan: Duration,
     pub debounce: Duration,
+    /// The first wait before a file that failed for a cause outside it is
+    /// tried again (it doubles up to an hour); `agentic serve` gives 60 s.
+    pub retry: Duration,
     /// Where the watch's lines go: `agentic serve` gives stdout through the
     /// redaction layer (AD-17).
     pub say: Say,
@@ -284,11 +287,17 @@ fn may_load(quiet: Option<&Quiet>, files: &[String], now: Instant) -> bool {
 /// The folder after a load of the waiting `files` that left nothing for a
 /// later load: a retry (`retry`: a file failed for a cause outside it) is
 /// due after a wait that doubles, while the files stay the same, up to
-/// [`RETRY_MAX`].
-fn after_nothing(prev: Option<&Quiet>, files: &[String], retry: bool, now: Instant) -> Quiet {
+/// [`RETRY_MAX`], from `first`.
+fn after_nothing(
+    prev: Option<&Quiet>,
+    files: &[String],
+    retry: bool,
+    now: Instant,
+    first: Duration,
+) -> Quiet {
     let wait = match prev {
-        Some(p) if p.files == files => (p.wait * 2).min(RETRY_MAX),
-        _ => RETRY_FIRST,
+        Some(p) if p.files == files => (p.wait * 2).min(RETRY_MAX.max(first)),
+        _ => first,
     };
     Quiet {
         files: files.to_vec(),
@@ -353,7 +362,13 @@ async fn look(
     // A load not started (no helper, the daily limit) is tried again
     // later, as a retry.
     let not_started = |quiet: &mut BTreeMap<usize, Quiet>| {
-        let q = after_nothing(quiet.get(&i), &waiting.files, true, Instant::now());
+        let q = after_nothing(
+            quiet.get(&i),
+            &waiting.files,
+            true,
+            Instant::now(),
+            parts.retry,
+        );
         quiet.insert(i, q);
     };
     let deps = match crate::sources::deps_of(&parts.layout, &source.id, &parts.extract) {
@@ -376,12 +391,35 @@ async fn look(
                 "agentic: load {} of Source `{}` (drop folder) {}: {} loaded, {} skipped, {} failed, {} left for later",
                 o.run_id, source.id, o.status, o.loaded, o.skipped, o.failed, o.left
             ));
-            if o.left > 0 {
-                // More for a later load: the next look starts it.
-                quiet.remove(&i);
-            } else {
-                let q = after_nothing(quiet.get(&i), &waiting.files, waiting.retry, Instant::now());
-                quiet.insert(i, q);
+            // Review round 2 (findings 1, 2): decided from what still
+            // waits after the load, never from its counts (which include
+            // what no load takes). A file never tried starts the next load
+            // at once; otherwise the folder is quiet, with a retry time
+            // when a file failed for a cause outside it.
+            let (layout, store, id) = (
+                parts.layout.clone(),
+                parts.store.handle(),
+                source.id.clone(),
+            );
+            let after = tokio::task::spawn_blocking(move || {
+                crate::sources::files_waiting(&layout, &store, &id, max_bytes)
+            })
+            .await;
+            match after {
+                Ok(Ok(a)) if a.files.is_empty() || a.untried => {
+                    quiet.remove(&i);
+                }
+                Ok(Ok(a)) => {
+                    let q = after_nothing(
+                        quiet.get(&i),
+                        &a.files,
+                        a.retry,
+                        Instant::now(),
+                        parts.retry,
+                    );
+                    quiet.insert(i, q);
+                }
+                _ => not_started(quiet),
             }
         }
         Err(e) => {
@@ -425,6 +463,7 @@ pub async fn serve_watch(
         extract,
         rescan: RESCAN,
         debounce: DEBOUNCE,
+        retry: RETRY_FIRST,
         say,
     });
     stop.cancelled().await;
@@ -475,12 +514,12 @@ mod tests {
         let t0 = Instant::now();
         let same = vec!["a".repeat(64)];
         assert!(may_load(None, &same, t0));
-        let q = after_nothing(None, &same, false, t0);
+        let q = after_nothing(None, &same, false, t0, RETRY_FIRST);
         assert!(!may_load(Some(&q), &same, t0 + Duration::from_secs(86_400)));
         let other = vec!["b".repeat(64)];
         assert!(may_load(Some(&q), &other, t0), "the folder changed");
 
-        let mut q = after_nothing(None, &same, true, t0);
+        let mut q = after_nothing(None, &same, true, t0, RETRY_FIRST);
         let mut now = t0;
         let mut waits = Vec::new();
         for _ in 0..10 {
@@ -489,7 +528,7 @@ mod tests {
             assert!(may_load(Some(&q), &same, due));
             waits.push(due - now);
             now = due;
-            q = after_nothing(Some(&q), &same, true, now);
+            q = after_nothing(Some(&q), &same, true, now, RETRY_FIRST);
         }
         assert_eq!(waits[0], RETRY_FIRST);
         assert_eq!(waits[1], RETRY_FIRST * 2);

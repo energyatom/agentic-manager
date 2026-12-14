@@ -204,18 +204,22 @@ pub(crate) fn deps_of(
 /// neither loaded nor failed for good, and not held.
 /// Review round 1, item 3: a file over `max_bytes` (the Source's bytes a
 /// load) can never be taken as it is, so it is not waiting; it is counted
-/// as too large.
+/// as too large. Review round 2 (finding 3): told from its size, before it
+/// is opened or hashed.
 pub(crate) fn files_waiting(
     layout: &am_domain::RuntimeLayout,
     store: &am_store::Store,
     id: &str,
     max_bytes: u64,
 ) -> Result<Waiting, String> {
-    use am_domain::{ClaimState, Connector, SourceState};
+    use am_domain::{ClaimState, SourceState};
     let connector = am_connectors::LocalRepository::new(layout, id);
-    let found = connector.acquire()?;
+    let (found, too_large) = connector.acquire_up_to(max_bytes)?;
     let states = am_store::StoreSourceState::new(store);
-    let mut out = Waiting::default();
+    let mut out = Waiting {
+        too_large,
+        ..Waiting::default()
+    };
     for item in &found.items {
         let (open, retry) = match states.claim_of(id, &item.sha256)? {
             None => (true, false),
@@ -226,12 +230,9 @@ pub(crate) fn files_waiting(
         if !open || states.held(id, &item.sha256, &item.stamp)? {
             continue;
         }
-        if item.size > max_bytes {
-            out.too_large += 1;
-            continue;
-        }
         out.files.push(item.sha256.clone());
         out.retry |= retry;
+        out.untried |= !retry;
     }
     out.files.sort();
     Ok(out)
@@ -244,6 +245,9 @@ pub(crate) fn files_waiting(
 pub(crate) struct Waiting {
     pub(crate) files: Vec<String>,
     pub(crate) retry: bool,
+    /// Review round 2 (findings 1, 2): one of them was never tried (or a
+    /// load stopped before taking it), so a load may take it now.
+    pub(crate) untried: bool,
     pub(crate) too_large: u32,
 }
 

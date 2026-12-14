@@ -221,3 +221,56 @@ trigger carries no payload (only its chain's taint), so it is no path.
 Green: the four targets above plus `rule_08_drop_folder`,
 `connectors_retry_held`, `-p am-config --test step_sources`, `-p am-app
 --lib drop_watch`; clippy `-D warnings`, fmt and the xtask guards.
+
+## Review round 2 fixes
+
+Round 2 (independent Opus, on 058e449; the last review, by the owner's
+rule) closed round 1's mediums and found:
+
+1. A new file whose first load fails for a cause outside it went quiet
+   with no retry time (the retry flag was read before the load).
+2. `left` counts what no load takes (a subfolder, a link, a stale
+   download), so with one retryable failure the watch loaded at every
+   rescan.
+   Fix for both: after a load, list the folder again; the folder stays
+   quiet unless a waiting file was never tried, with a retry time when one
+   failed for a cause outside it. The first retry wait is a `WatchParts`
+   field, so a test drives the real flow in under a second.
+3. A file over the bytes a load is told too large from its size, before
+   it is hashed.
+4. The pinned-endpoint test now says what it pins, and asserts 4.32's own
+   refusal for an Ollama cloud model on `local-ollama`.
+6. A local server's cloud model (an Ollama `-cloud` or `:cloud` tag)
+   forwards the prompt off this Mac though its endpoint is loopback: a
+   record-holding or record-derived attempt, or reviewer, on one (own model
+   or fallback) is refused with the same words. Latent gaps registered
+   (DR-359).
+
+### Red run (round 2 fixes)
+
+2026-12-14, before any src change: `-p am-e2e --test
+rule_08_derived_records --test connectors_consume`: 13 run, 2 failed (the
+step on `gpt-oss:120b-cloud` and the later step with a `:cloud` fallback
+ran and succeeded; `agentic run` on `local-ollama` with a `:cloud` model
+exited 0 and sent the record). `--test connectors_watch` does not compile
+(no `WatchParts::retry`); `-p am-app --lib drop_watch` does not compile
+(`after_nothing` takes no first wait).
+
+### Built (round 2 fixes)
+
+- `drop_watch::look` lists the folder again after a load (`files_waiting`,
+  now with `untried`): empty or a never-tried file clears quiet; otherwise
+  quiet with a retry time when one failed for a cause outside it.
+  `WatchParts::retry` is the first retry wait (`agentic serve`: 60 s).
+- `LocalRepository::acquire_up_to(max_bytes)` counts a file over the limit
+  from its metadata and never opens it; `acquire` is `acquire_up_to(MAX)`.
+- `am_domain::net::forwards_off_this_mac(model)` (an `-cloud` or `:cloud`
+  tag); `source_inputs::on_this_mac` is false when the model or a fallback
+  forwards, so the record step, a record-derived step and an AI reviewer of
+  record-derived work are refused with the same words, 0 bytes sent. The
+  app reads Ollama's `/api/show` only for the context window, not at plan
+  time, so the name decides.
+- DR-359 registers the latent gaps (must close).
+- Green: the five 4.32 e2e files (28), am-connectors, am-domain, am-app,
+  am-engine (1187), clippy, check-deps, check-forbid, denylist,
+  seam-guard, register.

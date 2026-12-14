@@ -451,3 +451,44 @@ async fn an_attempt_that_holds_or_derives_from_a_record_gets_no_off_mac_tool() {
     let why = outcome.reason.clone().unwrap_or_default();
     assert!(why.contains("4.9"), "{why}");
 }
+
+// ------------------------------------------------------------ round 2
+
+/// Review round 2, finding 6: a local server's cloud model (Ollama names
+/// them with a `-cloud` or `:cloud` tag) forwards the prompt off this Mac
+/// though its endpoint is loopback. The record step on one, and a later
+/// step with one as a fallback, are refused like a cloud Account's model.
+#[tokio::test]
+async fn a_local_servers_cloud_model_gets_no_record_and_nothing_made_from_one() {
+    let env = Env::new();
+    dropped(&env).await;
+    let forwarded = texts(&["must not be called"]);
+    let p = plan(vec![StepPlan {
+        model: "gpt-oss:120b-cloud".into(),
+        ..consuming(&env, step("read", forwarded.clone()))
+    }]);
+    let outcome = run(&env, &p).await;
+    assert_eq!(outcome.status, "failed", "{outcome:?}");
+    assert_eq!(forwarded.calls(), 0, "zero bytes to the forwarding model");
+    refused_in_words(&failure_words(&env));
+
+    let env = Env::new();
+    dropped(&env).await;
+    let read = texts(&["a summary"]);
+    let own = texts(&["must not be called"]);
+    let fallback = texts(&["must not be called either"]);
+    let later = StepPlan {
+        fallbacks: vec![ModelLink {
+            account: "local-ollama".into(),
+            model: "deepseek-v3.1:cloud".into(),
+            display: "Ollama › deepseek-v3.1:cloud".into(),
+            provider: fallback.clone(),
+            price: CallPrice::local(),
+        }],
+        ..step("pass", own.clone())
+    };
+    let p = plan(vec![consuming(&env, step("read", read.clone())), later]);
+    let outcome = run(&env, &p).await;
+    assert_eq!(outcome.status, "failed", "{outcome:?}");
+    assert_eq!(own.calls() + fallback.calls(), 0);
+}

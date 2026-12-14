@@ -112,9 +112,16 @@ pub(crate) fn read(
 
 /// Whether the step's model and every fallback run on this Mac (decided
 /// from the plan's prices, which am-app sets from each Account's pinned
-/// endpoint).
+/// endpoint). Review round 2 (finding 6): a local server's cloud model
+/// (`am_domain::net::forwards_off_this_mac`) does not, whatever its price.
 pub(crate) fn on_this_mac(step: &StepPlan) -> bool {
-    step.price.as_ref().is_some_and(|p| p.local) && step.fallbacks.iter().all(|f| f.price.local)
+    let stays = |model: &str| !am_domain::net::forwards_off_this_mac(model);
+    step.price.as_ref().is_some_and(|p| p.local)
+        && stays(&step.model)
+        && step
+            .fallbacks
+            .iter()
+            .all(|f| f.price.local && stays(&f.model))
 }
 
 /// Review round 1, item 1 (until story 4.17): the words why `step` must
@@ -169,7 +176,7 @@ fn cloud_refusal(records: &[(String, String)], made: bool) -> String {
         ("", "a dropped file")
     };
     format!(
-        "it reads {what}{}{} record{} of Source {} (sha256 {}), and its model or a fallback runs on a cloud Account; {which} reaches a cloud model only after the two-step folder confirmation, which this version does not have yet, so 0 bytes of any record were sent. Run the step on a model on this Mac",
+        "it reads {what}{}{} record{} of Source {} (sha256 {}), and its model or a fallback runs off this Mac (a cloud Account, or a local server's cloud model); {which} reaches a cloud model only after the two-step folder confirmation, which this version does not have yet, so 0 bytes of any record were sent. Run the step on a model on this Mac",
         if made { " " } else { "" },
         records.len(),
         if records.len() == 1 { "" } else { "s" },

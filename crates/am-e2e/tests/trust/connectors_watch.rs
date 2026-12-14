@@ -44,12 +44,23 @@ fn watch(env: &Env, opened: &Opened, rescan: Duration) -> DropWatch {
     watch_with(env, opened, rescan, Ok(isolated(&env.helper)))
 }
 
-/// [`watch`] with the extract helper `extract`.
+/// [`watch`] with the extract helper `extract` (a retry after 60 s).
 fn watch_with(
     env: &Env,
     opened: &Opened,
     rescan: Duration,
     extract: Result<am_app::extract::IsolatedCommand, String>,
+) -> DropWatch {
+    watch_retrying(env, opened, rescan, extract, Duration::from_secs(60))
+}
+
+/// [`watch_with`], its first retry after `retry`.
+fn watch_retrying(
+    env: &Env,
+    opened: &Opened,
+    rescan: Duration,
+    extract: Result<am_app::extract::IsolatedCommand, String>,
+    retry: Duration,
 ) -> DropWatch {
     am_app::drop_watch::spawn(WatchParts {
         places: env.places.clone(),
@@ -59,6 +70,7 @@ fn watch_with(
         extract,
         rescan,
         debounce: Duration::from_millis(200),
+        retry,
         say: Arc::new(|_: &str| {}),
     })
 }
@@ -226,11 +238,15 @@ async fn a_file_over_the_byte_limit_is_not_waiting_and_starts_no_load() {
     let text = std::fs::read_to_string(&yaml).unwrap();
     std::fs::write(&yaml, format!("{text}limits:\n  max_bytes_per_load: 16\n")).unwrap();
     env.put("kept", "large.txt", &[b'x'; 64]);
+    // Review round 2, finding 3: told too large from its size alone,
+    // before any hashing (it cannot even be read).
+    let unread = env.put("kept", "unreadable.txt", &[b'y'; 64]);
+    std::fs::set_permissions(&unread, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
     let opened = env.open();
     let (rig, _stop) = status_rig(&env, &opened).await;
     let now = status(&rig, "kept").await;
     assert_eq!(now["filesWaiting"], 0, "{now}");
-    assert_eq!(now["tooLarge"], 1, "{now}");
+    assert_eq!(now["tooLarge"], 2, "{now}");
     let w = watch(&env, &opened, Duration::from_millis(200));
     tokio::time::sleep(Duration::from_secs(2)).await;
     w.stop().await;
@@ -270,4 +286,65 @@ async fn a_load_that_took_nothing_waits_for_the_folder_to_change() {
     until("the second load", || env.records("kept").len() == 1).await;
     assert_eq!(env.reader().load_runs("kept").unwrap().len(), 2);
     w.stop().await;
+}
+
+/// The load runs of `source` and the Failure items they raised.
+fn loads_and_failures(env: &Env, source: &str) -> (usize, usize) {
+    let runs = env.reader().load_runs(source).unwrap();
+    let failures = runs
+        .iter()
+        .flat_map(|r| env.items(&r.id))
+        .filter(|i| i.kind == am_domain::InboxKind::Failure)
+        .count();
+    (runs.len(), failures)
+}
+
+/// Review round 2, finding 1: a new file whose first load fails for a
+/// cause outside it (no isolated parser) is tried again after the retry
+/// wait, each wait twice the last (here 300 ms, 600 ms, 1.2 s), never at
+/// every look.
+#[tokio::test]
+async fn a_new_file_that_fails_for_a_cause_outside_it_is_tried_again() {
+    let env = Env::new();
+    env.put("kept", "a.txt", b"words the parser cannot read yet\n");
+    let opened = env.open();
+    let w = watch_retrying(
+        &env,
+        &opened,
+        Duration::from_millis(100),
+        Err("the parser cannot be isolated on this Mac".into()),
+        Duration::from_millis(300),
+    );
+    until("a second try", || loads_and_failures(&env, "kept").0 >= 2).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    w.stop().await;
+    let (loads, failures) = loads_and_failures(&env, "kept");
+    assert!((2..=4).contains(&loads), "{loads} loads: tries back off");
+    assert_eq!(failures, loads, "one Failure item per try");
+}
+
+/// Review round 2, finding 2: things no load ever takes (a subfolder, a
+/// link) beside a file that failed for a cause outside it start no load
+/// at each rescan; the retry waits its turn.
+#[tokio::test]
+async fn what_no_load_takes_does_not_start_a_load_at_every_rescan() {
+    let env = Env::new();
+    env.put("kept", "a.txt", b"words the parser cannot read yet\n");
+    std::fs::create_dir(env.drop_dir("kept").join("inner")).unwrap();
+    std::os::unix::fs::symlink(
+        env.drop_dir("kept").join("a.txt"),
+        env.drop_dir("kept").join("link.txt"),
+    )
+    .unwrap();
+    let opened = env.open();
+    let w = watch_with(
+        &env,
+        &opened,
+        Duration::from_millis(100),
+        Err("the parser cannot be isolated on this Mac".into()),
+    );
+    until("the first load", || loads_and_failures(&env, "kept").0 == 1).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    w.stop().await;
+    assert_eq!(loads_and_failures(&env, "kept"), (1, 1));
 }
