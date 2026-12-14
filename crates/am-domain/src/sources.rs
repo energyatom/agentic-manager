@@ -188,7 +188,14 @@ pub enum ClaimState {
     /// Failed; `retry` when the cause was outside the file (the parser
     /// could not run, the store refused a write, a read failed), so the
     /// next load claims the content again.
-    Failed { reason: String, retry: bool },
+    Failed {
+        reason: String,
+        retry: bool,
+        /// The file (device, inode, mtime in ns) the content was held at
+        /// after the parser failed to start on it three times: a re-drop
+        /// (another file with the content) is claimed again.
+        held: Option<(u64, u64, i128)>,
+    },
 }
 
 /// The incremental state of Sources (AD-39): what a load reads before it
@@ -238,6 +245,10 @@ pub struct Extracted {
 pub struct ExtractRefused {
     pub words: String,
     pub retry: bool,
+    /// The parser failed to start on the file (it ended before it began):
+    /// counted, and after a few the content is not retried (owner,
+    /// 2026-12-14).
+    pub start_failed: bool,
 }
 
 /// The text extractor as a port (AD-30, AD-13): am-app builds it from the

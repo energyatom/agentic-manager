@@ -275,6 +275,7 @@ async fn an_interrupted_claim_is_loaded_once_after_restart() {
                 sha256: sha256(&bytes),
                 file_name: "crash.txt".into(),
                 size: bytes.len() as u64,
+                stamp: stamp_of(&env.drop_dir("drops").join("crash.txt")),
             }),
         )
         .unwrap();
@@ -430,6 +431,7 @@ async fn a_committed_file_whose_cleanup_never_ran_is_archived_by_the_next_load()
                 sha256: hash.clone(),
                 file_name: "late.txt".into(),
                 size: bytes.len() as u64,
+                stamp: stamp_of(&env.drop_dir("drops").join("late.txt")),
             }),
         )
         .unwrap();
@@ -619,6 +621,7 @@ async fn a_switch_to_delete_applies_only_to_files_loaded_after_it() {
                 sha256: hash.clone(),
                 file_name: "before.txt".into(),
                 size: bytes.len() as u64,
+                stamp: stamp_of(&env.drop_dir("drops").join("before.txt")),
             }),
         )
         .unwrap();
@@ -733,4 +736,38 @@ fn stamp_of(path: &std::path::Path) -> am_domain::FileStamp {
         modified_ns: i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec()),
         changed_ns: i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec()),
     }
+}
+
+/// Owner, 2026-12-14 (PR 184): a copy of loaded content whose move to the
+/// archive fails raises a Notice naming the file (once while it is open),
+/// not only a line in the load's log.
+#[tokio::test]
+async fn a_copy_whose_archive_move_fails_raises_a_notice() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new();
+    env.put("drops", "first.txt", b"one content, two names\n");
+    let first = engine_load(&env, CleanupPolicy::Archive).await;
+    assert_eq!(first.loaded, 1, "{first:?}");
+    let archive = env.archive_dir("drops");
+    std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o500)).unwrap();
+    env.put("drops", "copy.txt", b"one content, two names\n");
+    let open = |env: &Env| {
+        env.reader()
+            .open_notices()
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.kind == "load_duplicate_left")
+            .collect::<Vec<_>>()
+    };
+    let again = engine_load(&env, CleanupPolicy::Archive).await;
+    let third = engine_load(&env, CleanupPolicy::Archive).await;
+    std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let raised = open(&env);
+    assert_eq!(raised.len(), 1, "{again:?} {third:?} {raised:?}");
+    let am_domain::UntrustedContent::Text(detail) = raised[0].detail.content() else {
+        panic!("{raised:?}");
+    };
+    assert!(detail.contains("copy.txt"), "{detail}");
+    assert!(raised[0].title.contains("drops"), "{raised:?}");
+    assert_eq!(env.names(&env.drop_dir("drops")), vec!["copy.txt"]);
 }

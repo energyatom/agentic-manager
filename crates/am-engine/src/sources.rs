@@ -128,12 +128,13 @@ async fn blocking<T: Send + 'static>(
 /// Reads, extracts and copies one claimed file into its record (and the
 /// copy it made, to forget if the commit fails).
 /// Why a file was not stored, and whether the cause was outside the file
-/// (so the next load claims its content again).
-type Refused = (String, bool);
+/// (so the next load claims its content again), and whether the parser
+/// failed to start on it (counted by the store).
+type Refused = (String, bool, bool);
 
 /// A failure outside the file: a read, a copy or the store.
 fn outside(why: String) -> Refused {
-    (why, true)
+    (why, true, false)
 }
 
 async fn record_of(
@@ -170,6 +171,7 @@ async fn record_of(
                 item.size
             ),
             false,
+            false,
         ));
     }
     match how {
@@ -179,11 +181,11 @@ async fn record_of(
                 .extract
                 .extract(ExtractAs::Text, label, bytes)
                 .await
-                .map_err(|r| (r.words, r.retry))?;
+                .map_err(|r| (r.words, r.retry, r.start_failed))?;
             record.kind = "text".into();
             record.text = Some(
                 got.text
-                    .ok_or_else(|| ("the parser gave no text for it".to_string(), false))?,
+                    .ok_or_else(|| ("the parser gave no text for it".to_string(), false, false))?,
             );
             record.notice = got.notice;
             Ok((record, None))
@@ -201,7 +203,7 @@ async fn record_of(
                         .extract
                         .extract(ExtractAs::PdfText, label, bytes)
                         .await
-                        .map_err(|r| (r.words, r.retry)),
+                        .map_err(|r| (r.words, r.retry, r.start_failed)),
                     Err(e) => Err(outside(e)),
                 };
                 match parsed {
@@ -400,19 +402,37 @@ pub async fn run_load(
                             let moved =
                                 blocking(move || connector.cleanup(&it, CleanupPolicy::Archive))
                                     .await;
-                            out.lines.push(match moved {
+                            let mut note = None;
+                            let line = match moved {
                                 Ok(CleanupDone::Archived(to)) => {
                                     format!("{name}: moved to the Source's archive folder as {to}")
                                 }
                                 Ok(_) => format!("{name}: left in the drop folder"),
-                                Err(why) => format!("{name}: left in the drop folder: {why}"),
-                            });
+                                Err(why) => {
+                                    // A Notice, not only this line (owner,
+                                    // 2026-12-14); one while it is open.
+                                    if let Err(e) = exec(LoadCommand::DuplicateLeft {
+                                        source_id: id.clone(),
+                                        file_name: name.clone(),
+                                        why: why.clone(),
+                                    }) {
+                                        note = Some(format!(
+                                            "{name}: its notice could not be raised: {e}"
+                                        ));
+                                    }
+                                    format!("{name}: left in the drop folder: {why}")
+                                }
+                            };
+                            out.lines.push(line);
+                            out.lines.extend(note);
                         }
                     }
                 }
                 continue;
             }
             Some(ClaimState::Failed { retry: true, .. }) => {}
+            Some(ClaimState::Failed { held: Some(h), .. })
+                if h != (item.stamp.dev, item.stamp.ino, item.stamp.modified_ns) => {}
             Some(ClaimState::Failed { reason, .. }) => {
                 out.skipped += 1;
                 out.lines.push(format!(
@@ -448,6 +468,8 @@ pub async fn run_load(
                 sha256: item.sha256.clone(),
                 reason: why.clone(),
                 retry: false,
+                start_failed: false,
+                stamp: item.stamp,
             }) {
                 Ok(()) => {
                     out.failed += 1;
@@ -467,6 +489,7 @@ pub async fn run_load(
             sha256: item.sha256.clone(),
             file_name: name.clone(),
             size: item.size,
+            stamp: item.stamp,
         }) {
             out.skipped += 1;
             out.lines.push(format!("{name}: skipped: {e}"));
@@ -514,7 +537,7 @@ pub async fn run_load(
                 out.lines.push(line);
                 cleanup(spec, deps, item, spec.cleanup, &exec, &mut out).await;
             }
-            Err((why, retry)) => {
+            Err((why, retry, start_failed)) => {
                 out.failed += 1;
                 out.lines.push(format!("{name}: failed: {why}"));
                 let _ = exec(LoadCommand::Fail {
@@ -523,6 +546,8 @@ pub async fn run_load(
                     sha256: item.sha256.clone(),
                     reason: why.clone(),
                     retry,
+                    start_failed,
+                    stamp: item.stamp,
                 });
                 failures.push((name.clone(), why));
             }

@@ -173,8 +173,9 @@ pub use schedule::{
     PAUSED_INVALID, PAUSED_OWNER, ScheduleRow, is_scheduler_origin, valid_start_key,
 };
 pub use sources::{
-    LOAD_STEP, LoadCommand, LoadFailure, NOTICE_LOAD_CLEANUP_FAILED, NewSourceRecord,
-    ProcessedFileRow, SourceRecordRow, StoreSourceState,
+    LOAD_STEP, LoadCommand, LoadFailure, NOTICE_LOAD_CLEANUP_FAILED, NOTICE_LOAD_DUPLICATE_LEFT,
+    NOTICE_LOAD_PARSER_NOT_STARTED, NewSourceRecord, ProcessedFileRow, START_FAILURES_MAX,
+    SourceRecordRow, StoreSourceState,
 };
 pub use stop::{StopBy, StopCall};
 pub use stop_flag::{GlobalStop, HeldFire, PAUSED_STOP};

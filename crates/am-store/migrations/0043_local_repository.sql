@@ -32,8 +32,19 @@ CREATE TABLE processed_files (
     -- A failure whose cause was outside the file: the next load claims the
     -- content again (as a first claim).
     retry INTEGER NOT NULL DEFAULT 0 CHECK (retry IN (0, 1) AND (retry = 0 OR state = 'failed')),
+    -- Times the parser failed to start on this content; at 3 it is no longer
+    -- retried (owner, 2026-12-14).
+    start_failures INTEGER NOT NULL DEFAULT 0 CHECK (start_failures BETWEEN 0 AND 3),
+    -- The file the content was held at after the third start failure
+    -- (device, inode, mtime in ns): another file with the content (a
+    -- re-drop) is claimed again.
+    held_dev INTEGER,
+    held_ino INTEGER,
+    held_mtime_ns INTEGER,
     claimed_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    CHECK ((held_dev IS NULL) = (held_ino IS NULL) AND (held_dev IS NULL) = (held_mtime_ns IS NULL)),
+    CHECK (held_dev IS NULL OR (state = 'failed' AND retry = 0 AND start_failures = 3)),
     PRIMARY KEY (source_id, sha256)
 );
 
@@ -134,14 +145,15 @@ CREATE TABLE pending_cleanups (
 
 -- A cleanup that failed after its load committed is a notice. `notices` is
 -- rebuilt exactly as 0038 did, only to widen its `kind` CHECK with
--- `load_cleanup_failed`; the rows are counted before the copy and after
+-- `load_cleanup_failed`, `load_parser_not_started` and
+-- `load_duplicate_left`; the rows are counted before the copy and after
 -- the rename, and a difference fails the step.
 CREATE TEMP TABLE notices_0043_before (n INTEGER NOT NULL);
 INSERT INTO notices_0043_before (n) SELECT COUNT(*) FROM notices;
 
 CREATE TABLE notices_0043 (
     id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL CHECK (kind IN ('config_invalid', 'schedule_invalid', 'budget_alert', 'fire_skipped', 'load_cleanup_failed')),
+    kind TEXT NOT NULL CHECK (kind IN ('config_invalid', 'schedule_invalid', 'budget_alert', 'fire_skipped', 'load_cleanup_failed', 'load_parser_not_started', 'load_duplicate_left')),
     title TEXT NOT NULL,
     body TEXT NOT NULL,
     detail TEXT NOT NULL,

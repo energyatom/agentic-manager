@@ -47,6 +47,9 @@ pub enum LoadCommand {
         sha256: String,
         file_name: String,
         size: u64,
+        /// The file claimed: a content held after three start failures is
+        /// claimed again only from another file (a re-drop).
+        stamp: am_domain::FileStamp,
     },
     /// The file's record, its item and its claim `loaded`, in one
     /// transaction.
@@ -68,6 +71,11 @@ pub enum LoadCommand {
         sha256: String,
         reason: String,
         retry: bool,
+        /// The parser failed to start on it: counted, and the third time
+        /// the content is not retried and a notice names the file.
+        start_failed: bool,
+        /// The file that failed, kept when the content is held.
+        stamp: am_domain::FileStamp,
     },
     /// The load's step and run finish: `failed` with one Failure item when
     /// `failure` is given, otherwise `succeeded`. `output` is the step's
@@ -89,6 +97,13 @@ pub enum LoadCommand {
     /// A cleanup failed after its load committed: one notice (its detail,
     /// naming the file, untrusted).
     CleanupFailed {
+        source_id: String,
+        file_name: String,
+        why: String,
+    },
+    /// A copy of loaded content could not be moved to the archive: one
+    /// notice while an open one names the same file.
+    DuplicateLeft {
         source_id: String,
         file_name: String,
         why: String,
@@ -159,6 +174,15 @@ pub struct ProcessedFileRow {
 
 /// The notice kind of a cleanup that failed after its load committed.
 pub const NOTICE_LOAD_CLEANUP_FAILED: &str = "load_cleanup_failed";
+/// The parser failed to start on one file's content [`START_FAILURES_MAX`]
+/// times; it is not retried.
+pub const NOTICE_LOAD_PARSER_NOT_STARTED: &str = "load_parser_not_started";
+/// A copy of loaded content was left in the drop folder (its archive move
+/// failed).
+pub const NOTICE_LOAD_DUPLICATE_LEFT: &str = "load_duplicate_left";
+/// Start failures on one content before it is no longer retried (owner,
+/// 2026-12-14).
+pub const START_FAILURES_MAX: u32 = 3;
 
 fn refused(why: String) -> StoreError {
     StoreError::Invalid(format!("refused: {why}; nothing was written"))
@@ -292,6 +316,7 @@ pub(crate) fn apply(
             sha256,
             file_name,
             size,
+            stamp,
         } => {
             system_only(actor, "claims a file")?;
             hash_ok(sha256)?;
@@ -299,8 +324,8 @@ pub(crate) fn apply(
             let size = i64::try_from(*size).map_err(|_| refused("the file is too large".into()))?;
             let prior: Option<(String, u32, String, bool)> = tx
                 .query_row(
-                    "SELECT p.state, p.claims, r.status, p.retry FROM processed_files p JOIN runs r ON r.id = p.load_run_id WHERE p.source_id = ?1 AND p.sha256 = ?2",
-                    params![source_id, sha256],
+                    "SELECT p.state, p.claims, r.status, p.retry OR (p.held_dev IS NOT NULL AND (p.held_dev, p.held_ino, p.held_mtime_ns) IS NOT (?3, ?4, ?5)) FROM processed_files p JOIN runs r ON r.id = p.load_run_id WHERE p.source_id = ?1 AND p.sha256 = ?2",
+                    params![source_id, sha256, stamp.dev as i64, stamp.ino as i64, mtime_ns(stamp)],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?;
@@ -314,7 +339,7 @@ pub(crate) fn apply(
                 }
                 Some((state, _, _, true)) if state == "failed" => {
                     tx.execute(
-                        "UPDATE processed_files SET state = 'claimed', claims = 1, retry = 0, reason = NULL, load_run_id = ?3, file_name = ?4, size = ?5, updated_at = ?6 WHERE source_id = ?1 AND sha256 = ?2",
+                        "UPDATE processed_files SET state = 'claimed', claims = 1, retry = 0, reason = NULL, held_dev = NULL, held_ino = NULL, held_mtime_ns = NULL, start_failures = CASE WHEN held_dev IS NULL THEN start_failures ELSE 0 END, load_run_id = ?3, file_name = ?4, size = ?5, updated_at = ?6 WHERE source_id = ?1 AND sha256 = ?2",
                         params![source_id, sha256, run_id, file_name, size, now],
                     )?;
                     1
@@ -434,24 +459,73 @@ pub(crate) fn apply(
             sha256,
             reason,
             retry,
+            start_failed,
+            stamp,
         } => {
             system_only(actor, "fails a claim")?;
             hash_ok(sha256)?;
             running_load(tx, run_id, source_id)?;
-            let n = tx.execute(
-                "UPDATE processed_files SET state = 'failed', reason = ?4, retry = ?6, load_run_id = ?3, updated_at = ?5 WHERE source_id = ?1 AND sha256 = ?2 AND state = 'claimed'",
-                params![source_id, sha256, run_id, reason, now, retry],
-            )?;
-            if n != 1 {
+            let open: Option<(u32, String)> = tx
+                .query_row(
+                    "SELECT start_failures, file_name FROM processed_files WHERE source_id = ?1 AND sha256 = ?2 AND state = 'claimed'",
+                    params![source_id, sha256],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((before, file_name)) = open else {
                 return Err(refused(format!(
                     "there is no open claim on this content of Source {source_id}"
                 )));
-            }
-            Ok(vec![(
+            };
+            let starts = before + u32::from(*start_failed);
+            let capped = *start_failed && starts >= START_FAILURES_MAX;
+            let retry = *retry && !capped;
+            let reason = if capped {
+                format!(
+                    "the parser failed to start {START_FAILURES_MAX} times on it; it is not tried again as it is"
+                )
+            } else {
+                reason.clone()
+            };
+            tx.execute(
+                "UPDATE processed_files SET state = 'failed', reason = ?4, retry = ?6, start_failures = ?7, held_dev = ?8, held_ino = ?9, held_mtime_ns = ?10, load_run_id = ?3, updated_at = ?5 WHERE source_id = ?1 AND sha256 = ?2 AND state = 'claimed'",
+                params![
+                    source_id,
+                    sha256,
+                    run_id,
+                    reason,
+                    now,
+                    retry,
+                    starts,
+                    capped.then_some(stamp.dev as i64),
+                    capped.then_some(stamp.ino as i64),
+                    capped.then(|| mtime_ns(stamp))
+                ],
+            )?;
+            let mut entries = vec![(
                 "load.claim_failed".into(),
                 run_id.clone(),
-                Some(json!({"sha256": sha256, "retry": retry})),
-            )])
+                Some(json!({"sha256": sha256, "retry": retry, "start_failures": starts})),
+            )];
+            if capped {
+                let id = crate::new_id();
+                let notice = crate::notice::NewNotice {
+                    detail: UntrustedData::text(
+                        format!("notice:{id}"),
+                        format!("file: {file_name}\nsha256: {sha256}"),
+                    ),
+                    id,
+                    kind: NOTICE_LOAD_PARSER_NOT_STARTED.into(),
+                    title: format!(
+                        "A file in Source `{source_id}` is not loaded: parser failed to start {START_FAILURES_MAX} times"
+                    ),
+                    body: format!(
+                        "The parser failed to start {START_FAILURES_MAX} times on this file, so later loads no longer try it. It stays in the drop folder and is held: the same file is never tried again. Check the Doctor, then take the file out and drop it again (or a changed one), and the next load tries it. The detail names the file."
+                    ),
+                };
+                entries.push(crate::notice::raise(tx, actor, &notice, now)?);
+            }
+            Ok(entries)
         }
         LoadCommand::Finish {
             run_id,
@@ -543,7 +617,48 @@ pub(crate) fn apply(
             };
             Ok(vec![crate::notice::raise(tx, actor, &notice, now)?])
         }
+        LoadCommand::DuplicateLeft {
+            source_id,
+            file_name,
+            why,
+        } => {
+            system_only(actor, "raises a duplicate notice")?;
+            let names = format!("file: {file_name}\n");
+            let open: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM notices WHERE kind = ?1 AND status = 'open' AND title = ?2 AND detail = ?3)",
+                params![
+                    NOTICE_LOAD_DUPLICATE_LEFT,
+                    duplicate_title(source_id),
+                    format!("{names}why: {why}")
+                ],
+                |r| r.get(0),
+            )?;
+            if open {
+                return Ok(vec![(
+                    "load.duplicate_left".into(),
+                    source_id.clone(),
+                    Some(json!({"notice": "open already"})),
+                )]);
+            }
+            let id = crate::new_id();
+            let notice = crate::notice::NewNotice {
+                detail: UntrustedData::text(format!("notice:{id}"), format!("{names}why: {why}")),
+                id,
+                kind: NOTICE_LOAD_DUPLICATE_LEFT.into(),
+                title: duplicate_title(source_id),
+                body: "A file whose content was loaded already could not be moved to the Source's archive folder. It was left in the drop folder and is not loaded again; move or remove it yourself. The detail names the file and why.".into(),
+            };
+            Ok(vec![crate::notice::raise(tx, actor, &notice, now)?])
+        }
     }
+}
+
+fn mtime_ns(stamp: &am_domain::FileStamp) -> i64 {
+    i64::try_from(stamp.modified_ns).unwrap_or(i64::MAX)
+}
+
+fn duplicate_title(source_id: &str) -> String {
+    format!("A copy of loaded content was left in the drop folder of Source `{source_id}`")
 }
 
 const RECORD_COLUMNS: &str = "seq, id, source_id, connector, kind, file_name, sha256, size, media_type, text, notice, record_path, load_run_id, fetched_at, taint";
@@ -607,20 +722,31 @@ impl Reader {
 
     /// The claim of `sha256` in `source`, with whether its load runs.
     pub fn claim_of(&self, source: &str, sha256: &str) -> Result<Option<ClaimState>, StoreError> {
-        let row: Option<(String, u32, Option<String>, String, bool, String)> = self
+        type Row = (String, u32, Option<String>, String, bool, String);
+        type Held = (Option<i64>, Option<i64>, Option<i64>);
+        let row: Option<(Row, Held)> = self
             .conn
             .query_row(
-                "SELECT p.state, p.claims, p.reason, r.status, p.retry, p.file_name FROM processed_files p JOIN runs r ON r.id = p.load_run_id WHERE p.source_id = ?1 AND p.sha256 = ?2",
+                "SELECT p.state, p.claims, p.reason, r.status, p.retry, p.file_name, p.held_dev, p.held_ino, p.held_mtime_ns FROM processed_files p JOIN runs r ON r.id = p.load_run_id WHERE p.source_id = ?1 AND p.sha256 = ?2",
                 params![source, sha256],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                |r| {
+                    Ok((
+                        (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?),
+                        (r.get(6)?, r.get(7)?, r.get(8)?),
+                    ))
+                },
             )
             .optional()?;
         Ok(row.map(
-            |(state, claims, reason, status, retry, file_name)| match state.as_str() {
+            |((state, claims, reason, status, retry, file_name), held)| match state.as_str() {
                 "loaded" => ClaimState::Loaded { file_name },
                 "failed" => ClaimState::Failed {
                     reason: reason.unwrap_or_default(),
                     retry,
+                    held: match held {
+                        (Some(d), Some(i), Some(m)) => Some((d as u64, i as u64, i128::from(m))),
+                        _ => None,
+                    },
                 },
                 _ => ClaimState::Claimed {
                     claims,

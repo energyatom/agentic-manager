@@ -82,3 +82,9 @@ New tests: `a_child_stopped_before_it_began_is_not_blamed_on_the_file`, `the_rea
 ## Red run (final review round)
 
 `a_child_refusal_before_the_mark_is_not_blamed_on_the_file` (rule_14_extract_caps), `every_identical_redrop_is_archived` and `a_kept_file_replaced_by_a_redrop_is_a_copy` (connectors_cleanup) fail; the child unit test `the_mark_comes_only_after_the_whole_input` passes (a guard on the order).
+
+## Red run (owner answers to Q-A..Q-D, 2026-12-14)
+
+`a_parser_that_fails_to_start_three_times_is_not_retried_again` (sandbox_load_isolated: no `load_parser_not_started` notice after the third start failure) and `a_copy_whose_archive_move_fails_raises_a_notice` (connectors_cleanup: no `load_duplicate_left` notice) fail before any `src/` change.
+
+Review of this change (one round, over 100 lines), red first: the re-drop step added to `a_parser_that_fails_to_start_three_times_is_not_retried_again` (the same content dropped again as a new file is skipped for good) and `a_parser_that_cannot_be_spawned_is_never_counted` (a spawn failure counts towards the cap) fail.

@@ -209,7 +209,14 @@ pub enum Refusal {
     #[error(
         "the file was not read: the parser stopped before it began on the file ({reason}); nothing was kept, and a later try may read it"
     )]
-    NotStarted { reason: String },
+    NotStarted {
+        reason: String,
+        /// The child was running with its input when it stopped (a kill, a
+        /// stop or an exit before its mark); false when it could not be
+        /// launched at all (a fault of the Mac, never of the file).
+        #[serde(default)]
+        launched: bool,
+    },
     #[error(
         "the file was refused: the parser's answer passed the {cap}-byte limit and was stopped; nothing was kept"
     )]

@@ -669,9 +669,16 @@ impl Extractor {
     ) -> Result<Output, Refusal> {
         let failed = |reason: String| Refusal::ChildFailed { reason };
         // Before the child has the file, an end is never the file's.
-        let not_started = |reason: String| Refusal::NotStarted { reason };
+        let not_launched = |reason: String| Refusal::NotStarted {
+            reason,
+            launched: false,
+        };
+        let not_started = |reason: String| Refusal::NotStarted {
+            reason,
+            launched: true,
+        };
         let cwd = tempfile::tempdir()
-            .map_err(|e| not_started(format!("no working folder could be made for it: {e}")))?;
+            .map_err(|e| not_launched(format!("no working folder could be made for it: {e}")))?;
         let mut command = tokio::process::Command::new(&self.command.program);
         // Its own process group, so a kill reaches anything it started.
         #[cfg(unix)]
@@ -691,7 +698,7 @@ impl Extractor {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| not_started(format!("it could not be started: {e}")))?;
+            .map_err(|e| not_launched(format!("it could not be started: {e}")))?;
         let header = Header {
             v: VERSION,
             kind,
@@ -699,20 +706,20 @@ impl Extractor {
             len: bytes.len() as u64,
         };
         let mut request = serde_json::to_vec(&header)
-            .map_err(|e| not_started(format!("the request could not be written: {e}")))?;
+            .map_err(|e| not_launched(format!("the request could not be written: {e}")))?;
         request.push(b'\n');
         let mut stdin = child
             .stdin
             .take()
-            .ok_or_else(|| not_started("it has no input".into()))?;
+            .ok_or_else(|| not_launched("it has no input".into()))?;
         let mut stdout = child
             .stdout
             .take()
-            .ok_or_else(|| not_started("it has no output".into()))?;
+            .ok_or_else(|| not_launched("it has no output".into()))?;
         let stderr = child
             .stderr
             .take()
-            .ok_or_else(|| not_started("it has no error output".into()))?;
+            .ok_or_else(|| not_launched("it has no error output".into()))?;
         // Drained beside the read, so a child that writes there cannot
         // block; only the tail is kept, and only for `heap_exhausted`.
         let tail = tokio::spawn(stderr_tail(stderr));

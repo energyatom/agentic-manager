@@ -381,6 +381,12 @@ impl am_domain::FileExtract for ChildExtract {
                 .await
                 .map_err(|refusal| am_domain::ExtractRefused {
                     words: refusal.to_string(),
+                    // Counted only when the child ran with the file's input; a
+                    // launch failure is the Mac's and retried without limit.
+                    start_failed: matches!(
+                        refusal,
+                        am_extract::Refusal::NotStarted { launched: true, .. }
+                    ),
                     // The parser never began on the file (its input could
                     // not be handed over, or it ended before its mark):
                     // nothing was learnt of the file, so a later load tries
@@ -405,6 +411,7 @@ impl am_domain::FileExtract for ChildExtract {
                             "the parser gave {other} where text was asked for; nothing was kept"
                         ),
                         retry: false,
+                        start_failed: false,
                     });
                 }
             };
@@ -425,7 +432,13 @@ impl am_domain::FileExtract for RefusedExtract {
         // The parser could not be isolated: once the Mac is fixed, the
         // next load tries the file again.
         let words = self.0.clone();
-        Box::pin(async move { Err(am_domain::ExtractRefused { words, retry: true }) })
+        Box::pin(async move {
+            Err(am_domain::ExtractRefused {
+                words,
+                retry: true,
+                start_failed: false,
+            })
+        })
     }
 }
 
