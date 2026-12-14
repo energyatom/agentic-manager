@@ -3,14 +3,26 @@
 //! where `unsafe_code = "forbid"` lives), carry `#![forbid(unsafe_code)]` in
 //! each crate root (`src/lib.rs`, `src/main.rs`, `src/bin/*.rs`, `build.rs`),
 //! and contain no `unsafe` keyword outside comments and string literals.
+//!
+//! DR-345 (owner, 2026-12-13): `global_allocator` appears in code only in
+//! the extract binary (`agentic-extract`, whose counting allocator holds the
+//! child's hard heap limit) and in am-e2e's test build of it, whose code
+//! must be the same; the `agentic` server and everything else keep the
+//! system allocator.
 
 use crate::Failure;
 use crate::walk::{files, is_word, rel};
 use std::path::{Path, PathBuf};
 
+/// The one binary that declares the counting allocator (DR-345).
+pub const EXTRACT_BINARY: &str = "crates/am-app/src/bin/agentic-extract.rs";
+/// am-e2e's build of it for the rule_14 tests: the same code.
+pub const TEST_CHILD: &str = "crates/am-e2e/src/bin/extract_child.rs";
+
 pub fn run(root: &Path) -> Result<String, Failure> {
     let crates = crate_dirs(root);
     let mut findings = Vec::new();
+    let mut stripped = Vec::new();
     for dir in &crates {
         let manifest = dir.join("Cargo.toml");
         let text = std::fs::read_to_string(&manifest).unwrap_or_default();
@@ -31,6 +43,7 @@ pub fn run(root: &Path) -> Result<String, Failure> {
                 findings.push(finding);
             }
             let code = strip_comments_and_strings(&src);
+            stripped.push((rel(root, &path), code.clone()));
             if is_crate_root(dir, &path) && !forbids_unsafe(&code) {
                 findings.push(format!(
                     "{}: crate root lacks `#![forbid(unsafe_code)]`",
@@ -45,11 +58,78 @@ pub fn run(root: &Path) -> Result<String, Failure> {
             }
         }
     }
+    findings.extend(allocator_findings(&stripped));
     if findings.is_empty() {
-        Ok(format!("{} crates forbid unsafe code", crates.len()))
+        Ok(format!(
+            "{} crates forbid unsafe code; the counting allocator only in the extract binary",
+            crates.len()
+        ))
     } else {
         Err(Failure::Findings(findings))
     }
+}
+
+/// DR-345: `files` are (repo-relative path, code with comments and strings
+/// blanked). `global_allocator` as a word in code is allowed only in
+/// [`EXTRACT_BINARY`] (which must have it) and [`TEST_CHILD`] (which must
+/// hold the same code, whitespace aside).
+fn allocator_findings(files: &[(String, String)]) -> Vec<String> {
+    let mut findings = Vec::new();
+    let flat = |code: &str| code.split_whitespace().collect::<String>();
+    for (path, code) in files {
+        if path == EXTRACT_BINARY || path == TEST_CHILD {
+            continue;
+        }
+        if let Some(line) = word_lines(code, "global_allocator").first() {
+            findings.push(format!(
+                "{path}:{line}: `global_allocator` only in {EXTRACT_BINARY} (DR-345: the server keeps the system allocator)"
+            ));
+        }
+    }
+    let find = |p: &str| files.iter().find(|(path, _)| path == p).map(|(_, c)| c);
+    // A tree without am-app (or am-e2e), such as a test fixture tree, has
+    // no extract binary (or test build) to require.
+    let has = |krate: &str| files.iter().any(|(path, _)| path.starts_with(krate));
+    let (has_app, has_e2e) = (has("crates/am-app/"), has("crates/am-e2e/"));
+    match find(EXTRACT_BINARY) {
+        Some(code) if !word_lines(code, "global_allocator").is_empty() => {}
+        Some(_) => findings.push(format!(
+            "{EXTRACT_BINARY}: does not declare the counting allocator (DR-345)"
+        )),
+        None if has_app => findings.push(format!("{EXTRACT_BINARY}: missing (DR-345)")),
+        None => {}
+    }
+    match (find(EXTRACT_BINARY), find(TEST_CHILD)) {
+        (Some(a), Some(b)) if flat(a) == flat(b) => {}
+        (Some(_), Some(_)) => findings.push(format!(
+            "{TEST_CHILD}: its code differs from {EXTRACT_BINARY} (the rule_14 tests must run the same child)"
+        )),
+        (_, None) if has_e2e => findings.push(format!("{TEST_CHILD}: missing (DR-345)")),
+        _ => {}
+    }
+    findings
+}
+
+/// 1-based line numbers holding `word` as a whole word.
+fn word_lines(code: &str, word: &str) -> Vec<usize> {
+    let mut lines = Vec::new();
+    for (n, line) in code.lines().enumerate() {
+        let mut rest = line;
+        let mut offset = 0;
+        while let Some(i) = rest.find(word) {
+            let start = offset + i;
+            let end = start + word.len();
+            let before = line[..start].chars().next_back();
+            let after = line[end..].chars().next();
+            if !before.is_some_and(is_word) && !after.is_some_and(is_word) {
+                lines.push(n + 1);
+                break;
+            }
+            offset = end;
+            rest = &line[end..];
+        }
+    }
+    lines
 }
 
 fn crate_dirs(root: &Path) -> Vec<PathBuf> {
@@ -381,5 +461,71 @@ mod tests {
             "[lints.rust]\nworkspace = true\n"
         ));
         assert!(!inherits_workspace_lints("[package]\nname = \"a\"\n"));
+    }
+
+    const BIN: &str = "#![forbid(unsafe_code)]\n#[global_allocator]\nstatic HEAP: am_extract::Heap = am_extract::child_heap();\nfn main() { std::process::exit(am_extract::child::run_binary(&HEAP)); }\n";
+
+    fn files(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(p, src)| (p.to_string(), strip_comments_and_strings(src)))
+            .collect()
+    }
+
+    /// DR-345 (owner, 2026-12-13): the counting allocator only in the
+    /// extract binary and its test build, which hold the same code.
+    #[test]
+    fn the_allocator_is_declared_only_in_the_extract_binary() {
+        let ok = files(&[
+            (EXTRACT_BINARY, BIN),
+            (TEST_CHILD, &format!("//! other docs\n{BIN}")),
+            (
+                "crates/am-app/src/main.rs",
+                "fn main() {} // global_allocator in a comment\n",
+            ),
+        ]);
+        assert_eq!(allocator_findings(&ok), Vec::<String>::new());
+
+        let server = files(&[
+            (EXTRACT_BINARY, BIN),
+            (TEST_CHILD, BIN),
+            (
+                "crates/am-app/src/main.rs",
+                "#[global_allocator]\nstatic H: X = X;\nfn main() {}\n",
+            ),
+        ]);
+        let f = allocator_findings(&server);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(f[0].starts_with("crates/am-app/src/main.rs:1:"), "{f:?}");
+
+        let spaced = files(&[
+            (EXTRACT_BINARY, BIN),
+            (TEST_CHILD, BIN),
+            (
+                "crates/x/src/lib.rs",
+                "#[cfg_attr(all(), global_allocator)]\nstatic H: X = X;\n",
+            ),
+        ]);
+        assert_eq!(allocator_findings(&spaced).len(), 1);
+    }
+
+    #[test]
+    fn the_extract_binary_must_declare_it_and_the_test_build_must_match() {
+        let missing = files(&[
+            (EXTRACT_BINARY, "#![forbid(unsafe_code)]\nfn main() {}\n"),
+            (TEST_CHILD, BIN),
+        ]);
+        let f = allocator_findings(&missing);
+        assert!(f.iter().any(|m| m.contains("does not declare")), "{f:?}");
+
+        let differs = files(&[
+            (EXTRACT_BINARY, BIN),
+            (TEST_CHILD, &BIN.replace("child_heap", "unlimited_heap")),
+        ]);
+        let f = allocator_findings(&differs);
+        assert!(f.iter().any(|m| m.contains("differs")), "{f:?}");
+
+        let absent = files(&[(EXTRACT_BINARY, BIN), ("crates/am-e2e/tests/t.rs", "")]);
+        let f = allocator_findings(&absent);
+        assert!(f.iter().any(|m| m.contains(TEST_CHILD)), "{f:?}");
     }
 }

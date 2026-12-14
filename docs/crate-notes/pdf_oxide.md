@@ -12,6 +12,31 @@ with the legacy RC4/MD5 scheme is refused as unreadable. Used only in
   per page, with the deadline checked before each page.
 - Pages joined with a form feed between them. A document whose text is
   only whitespace is `NoTextLayer` (a scan without OCR).
+- The page check (DR-345): `extract_text` returns an empty page, not an
+  error, when the page's content stream fails to decode
+  (`extract_spans_raw` logs and returns no spans). So before each page the
+  child calls `get_page_content_data(index)`, which returns that failure as
+  an error (a single content stream, or a `/Contents` reference that cannot
+  be loaded) and caches the decoded bytes `extract_text` reads next: an
+  error refuses the file (`PageNotDecoded { page }`). A page that decodes
+  but gives no text is listed in `PartialText` (or the document is
+  `NoTextLayer`). `get_page_content_data` clones the bytes: one more copy
+  of the page's content for a moment, inside the heap limit.
+- Reader warnings (owner, 2026-12-13): an element of a `/Contents` array
+  that fails is skipped, a Form XObject, font or other resource that fails
+  is skipped, a Flate stream is cut short by "partial recovery", a CID
+  font's glyph that cannot be mapped to Unicode is dropped; pdf_oxide
+  reports these only through `log::warn!` / `log::error!` (0.3.78 has about 240
+  warn and 19 error sites), not in `structured_warnings()`.
+  The child counts every warn and error record (`am_extract::pdf_log`, the
+  process's one logger; messages are never formatted). Every page's
+  content is decoded first, in order: a record then refuses the file
+  naming the page (`PageNotReadWhole`). The text pass (`extract_text`)
+  reads more than its page: on its first call its running header and
+  footer detection reads every page with their fonts and Forms, so a
+  record there refuses the file without a page (`DocumentNotReadWhole`),
+  as does one while the document opens. Measured on ordinary PDFs: see
+  docs/crate-notes/log.md.
 - Reading order: with two even columns the left column reads whole before
   the right one (`fixtures/extract/two-column-public-domain.pdf`). A short
   line below the end of the other column is placed after it, as a
@@ -49,8 +74,32 @@ only).
   `BrotliDecode` read to the end with no limit, and nothing lets a caller
   pass one (`ParserOptions` limits apply only to `decode_stream_with_options`,
   which the document's own paths do not call). `ASCIIHexDecode` and
-  `ASCII85Decode` expand at most 4 times their input. The image filters
-  (`DCTDecode`, `JPXDecode`, `JBIG2Decode`, `CCITTFaxDecode`) were not
-  checked for a limit.
-- Those paths are stopped only by the parent's memory watchdog, which is
-  soft on macOS: owner must-close before v0.1.
+  `ASCII85Decode` expand at most 4 times their input.
+- Image filters (checked 2026-12-13): in the `StreamDecoder` path,
+  `DCTDecode`, `JPXDecode`, `JBIG2Decode` and `CCITTFaxDecode` copy their
+  input unchanged; text extraction skips image XObjects and inline images;
+  the real image decoders run only from `extract_images`, `classify_page`,
+  `to_markdown` and `to_html`, which we do not call.
+  `rule_14_heap_cap.rs` (`image_filters_are_not_decoded_on_the_text_path`)
+  draws a 65,000 x 65,000 image under each filter, as an XObject and
+  inline, and fails if a version bump starts decoding them.
+- DR-345 (owner, 2026-12-13): every path is bounded in total by the extract
+  child's hard heap limit (`am_extract::CHILD_HEAP_LIMIT`, 512 MiB;
+  docs/crate-notes/cap.md). LZW and RunLength grow `Vec`s and abort the
+  child at the limit (`MemoryLimit`); Flate and Brotli read through
+  `read_to_end`, whose refused allocation is an error: `PageNotDecoded`
+  for a page's own single content stream, except that Flate's "partial
+  recovery" (`decoders/flate.rs`, `looks_like_real_stream`) returns the
+  prefix as a success, and failures in `/Contents` array elements, Form
+  XObjects and fonts are skipped; each logs a warning, which refuses the
+  file (above). The
+  memory watchdog stays as a second layer.
+- Operator cap: a content stream past 1,000,000 operators is truncated and
+  reported as `OperatorCapExceeded` in `take_structured_warnings()`; the
+  child drains them after each page and refuses the file
+  (`PageNotDecoded`). The bail-out after 1,024 consecutive parse errors
+  logs a warning, which refuses the file.
+- Heap measured 2026-12-13 (cap's `stats` in a scratch build, not
+  shipped): a 500-page PDF giving 55 MB of text peaks at 345 MiB with its
+  27 MiB input; one page with a 60 MiB vector content stream at 309 MiB;
+  a 500-page, 1,000-words-a-page PDF at 26 MiB.

@@ -4,10 +4,13 @@
 //! its size against the cap, and checks again after opening it that the
 //! opened file is the one the path names and still lies inside the folder.
 //! It then starts the child with an empty environment, a fresh empty
-//! working folder, stderr discarded and stdio as the only channel
+//! working folder, stderr read only for Rust's allocation-failure line
+//! (its last 4 KiB kept, never shown) and stdio as the only channel
 //! (am-app's command goes through `agentic __exec-clean`, which closes
 //! every other descriptor). It caps what it reads back, kills the child at
-//! the time limit, and words a crash, a hang or garbage as a [`Refusal`].
+//! the time limit, and words a crash, a hang or garbage as a [`Refusal`]:
+//! an answer counts only with a clean exit, so a child that dies after
+//! answering is refused too, never a partial success.
 //! What comes back is `UntrustedData`, labelled with its source.
 
 use std::fmt;
@@ -34,8 +37,17 @@ pub struct ChildCommand {
 /// What a parse produced; every piece of content is `UntrustedData`.
 #[derive(Debug, Clone)]
 pub enum Extraction {
-    /// Decoded text or a PDF's text layer.
+    /// Decoded text or a PDF's whole text layer.
     Text(UntrustedData),
+    /// A PDF where some pages gave no text (DR-345): not the whole
+    /// document. `without_text` lists those pages (from 1, ascending) out
+    /// of `pages`; [`Extraction::notice`] says it in words. A page counts
+    /// as not read whether it is blank, scanned or failed to decode.
+    PartialText {
+        text: UntrustedData,
+        pages: u32,
+        without_text: Vec<u32>,
+    },
     /// A PDF whose pages hold no text (a scan): a result, not an error.
     NoTextLayer { pages: u32 },
     /// One part per sheet (csv and tsv: one), its rows as a JSON array of
@@ -49,11 +61,74 @@ impl fmt::Display for Extraction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Extraction::Text(_) => write!(f, "text"),
+            Extraction::PartialText {
+                pages,
+                without_text,
+                ..
+            } => write!(
+                f,
+                "text, incomplete ({} of {pages} pages with no text read)",
+                without_text.len()
+            ),
             Extraction::NoTextLayer { .. } => write!(f, "no text layer"),
             Extraction::Sheets(s) => write!(f, "{} sheets", s.len()),
             Extraction::Entries(e) => write!(f, "{} entries", e.len()),
         }
     }
+}
+
+impl Extraction {
+    /// What is missing from this extract, in words, for whoever uses it:
+    /// the pages with no text read. `None` when nothing is known missing.
+    pub fn notice(&self) -> Option<String> {
+        match self {
+            Extraction::PartialText {
+                pages,
+                without_text,
+                ..
+            } => {
+                let which = if without_text.len() == 1 {
+                    "page"
+                } else {
+                    "pages"
+                };
+                Some(format!(
+                    "incomplete: no text read from {which} {} of {pages}; they are blank or scanned, or a part of them could not be decoded, and any text on them is missing",
+                    page_ranges(without_text)
+                ))
+            }
+            Extraction::NoTextLayer { pages } => Some(if *pages == 1 {
+                "no text read from its one page; it is blank or scanned, or a part of it could not be decoded"
+                    .to_string()
+            } else {
+                format!(
+                    "no text read from any of its {pages} pages; they are blank or scanned, or parts of them could not be decoded"
+                )
+            }),
+            Extraction::Text(_) | Extraction::Sheets(_) | Extraction::Entries(_) => None,
+        }
+    }
+}
+
+/// Ascending page numbers as ranges: `2-4, 7, 10-11`.
+fn page_ranges(pages: &[u32]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < pages.len() {
+        let start = pages[i];
+        let mut end = start;
+        while i + 1 < pages.len() && pages[i + 1] == end + 1 {
+            i += 1;
+            end = pages[i];
+        }
+        parts.push(if start == end {
+            start.to_string()
+        } else {
+            format!("{start}-{end}")
+        });
+        i += 1;
+    }
+    parts.join(", ")
 }
 
 /// The rows of one sheet part of [`Extraction::Sheets`].
@@ -216,6 +291,33 @@ fn check_answer(output: &Output, kind: ExtractKind, caps: &ExtractCaps) -> Resul
                 return Err(too_big());
             }
         }
+        (
+            ExtractKind::PdfText,
+            Output::PartialText {
+                text,
+                pages,
+                without_text,
+            },
+        ) => {
+            if text.len() as u64 > caps.max_expanded_bytes {
+                return Err(too_big());
+            }
+            if *pages > caps.max_pages {
+                return Err(Refusal::TooManyPages {
+                    pages: u64::from(*pages),
+                    cap: caps.max_pages,
+                });
+            }
+            let ascending = without_text.windows(2).all(|w| w[0] < w[1]);
+            let in_range = without_text.iter().all(|p| (1..=*pages).contains(p));
+            if without_text.is_empty()
+                || without_text.len() >= *pages as usize
+                || !ascending
+                || !in_range
+            {
+                return Err(not_understood());
+            }
+        }
         (ExtractKind::PdfText, Output::NoTextLayer { pages }) => {
             if *pages > caps.max_pages {
                 return Err(Refusal::TooManyPages {
@@ -273,8 +375,18 @@ fn check_answer(output: &Output, kind: ExtractKind, caps: &ExtractCaps) -> Resul
 
 /// A refusal from the child, rebuilt from its kind alone: only numbers and
 /// fixed words pass, never text the child (or the file) chose.
-fn from_child(refusal: Refusal, kind: ExtractKind) -> Refusal {
+fn from_child(refusal: Refusal, kind: ExtractKind, caps: &ExtractCaps) -> Refusal {
+    let pdf = kind == ExtractKind::PdfText;
+    let page_ok = |page: u32| pdf && page >= 1 && page <= caps.max_pages;
     match refusal {
+        // A PDF refusal is believed only for a PDF request, naming a page
+        // between 1 and the page cap (review round 2).
+        r @ (Refusal::PageNotDecoded { page } | Refusal::PageNotReadWhole { page })
+            if page_ok(page) =>
+        {
+            r
+        }
+        r @ (Refusal::DocumentNotReadWhole | Refusal::ReaderWarningsNotWatched) if pdf => r,
         r @ (Refusal::TooLarge { .. }
         | Refusal::ExpandedTooLarge { .. }
         | Refusal::TooManyEntries { .. }
@@ -364,10 +476,11 @@ async fn memory_watch(pid: Option<u32>, cap: u64) -> Refusal {
     }
 }
 
-/// Stop the child and anything it started: it leads its own process group.
-async fn kill_all(child: &mut tokio::process::Child) {
+/// Stop the child and anything it started: it leads its own process group
+/// (`group`, its pid taken at spawn, so a reaped child's group is reached).
+async fn kill_all(child: &mut tokio::process::Child, group: Option<u32>) {
     #[cfg(unix)]
-    if let Some(pid) = child.id() {
+    if let Some(pid) = group {
         let _ = tokio::process::Command::new("/bin/kill")
             .args(["-KILL", "--", &format!("-{pid}")])
             .env_clear()
@@ -377,6 +490,8 @@ async fn kill_all(child: &mut tokio::process::Child) {
             .status()
             .await;
     }
+    #[cfg(not(unix))]
+    let _ = group;
     let _ = child.kill().await;
 }
 
@@ -481,7 +596,7 @@ impl Extractor {
             .current_dir(cwd.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| failed(format!("it could not be started: {e}")))?;
@@ -502,6 +617,13 @@ impl Extractor {
             .stdout
             .take()
             .ok_or_else(|| failed("it has no output".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| failed("it has no error output".into()))?;
+        // Drained beside the read, so a child that writes there cannot
+        // block; only the tail is kept, and only for `heap_exhausted`.
+        let tail = tokio::spawn(stderr_tail(stderr));
         // The input is written beside the read, so a child that answers
         // before it has read everything cannot block on a full pipe.
         let writer = tokio::spawn(async move {
@@ -511,7 +633,8 @@ impl Extractor {
         });
         let cap = crate::answer_cap(&self.caps);
         let memory = self.caps.max_child_memory;
-        let watch = memory_watch(child.id(), memory);
+        let group = child.id();
+        let watch = memory_watch(group, memory);
         let work = async {
             let mut answer = Vec::new();
             (&mut stdout)
@@ -538,21 +661,40 @@ impl Extractor {
         writer.abort();
         let (answer, status) = match outcome {
             Err(_) => {
-                kill_all(&mut child).await;
+                tail.abort();
+                kill_all(&mut child, group).await;
                 return Err(timed_out(self.caps.time_limit));
             }
             Ok(Err(refusal)) => {
-                kill_all(&mut child).await;
+                tail.abort();
+                kill_all(&mut child, group).await;
                 return Err(refusal);
             }
             Ok(Ok(done)) => done,
         };
         if !status.success() {
+            // Anything the child started may still hold stderr open: wait
+            // for its tail briefly, then go on without it.
+            let abort = tail.abort_handle();
+            let tail = match tokio::time::timeout(STDERR_WAIT, tail).await {
+                Ok(Ok(t)) => t,
+                _ => Vec::new(),
+            };
+            // Anything it started and left behind goes too.
+            abort.abort();
+            kill_all(&mut child, group).await;
+            if heap_exhausted(&status, &tail) {
+                return Err(Refusal::MemoryLimit {
+                    cap: crate::CHILD_HEAP_LIMIT,
+                });
+            }
             return Err(failed(match status.code() {
+                Some(crate::child::HEAP_NOT_SET) => "its memory limit could not be set".into(),
                 Some(code) => format!("it exited with code {code}"),
                 None => exit_signal(&status),
             }));
         }
+        tail.abort();
         let line = answer.strip_suffix(b"\n").unwrap_or(&answer);
         if line.contains(&b'\n') {
             return Err(failed("its answer was not understood".into()));
@@ -565,10 +707,62 @@ impl Extractor {
                 check_answer(&output, kind, &self.caps)?;
                 Ok(output)
             }
-            Ok(Answer::Refused(refusal)) => Err(from_child(refusal, kind)),
+            Ok(Answer::Refused(refusal)) => Err(from_child(refusal, kind, &self.caps)),
             Err(_) => Err(failed("its answer was not understood".into())),
         }
     }
+}
+
+/// How long the parent waits for the end of a failed child's stderr.
+const STDERR_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+/// How much of the end of the child's stderr is kept.
+const STDERR_TAIL: usize = 4096;
+
+/// Read `stderr` to its end, keeping only its last [`STDERR_TAIL`] bytes.
+async fn stderr_tail(mut stderr: tokio::process::ChildStderr) -> Vec<u8> {
+    let mut tail = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match stderr.read(&mut buf).await {
+            Ok(0) | Err(_) => return tail,
+            Ok(n) => {
+                tail.extend_from_slice(&buf[..n]);
+                if tail.len() > STDERR_TAIL {
+                    tail.drain(..tail.len() - STDERR_TAIL);
+                }
+            }
+        }
+    }
+}
+
+/// The child died on an allocation past its heap limit: Rust's default
+/// allocation-error handler writes `memory allocation of N bytes failed`
+/// on stderr (then a `note: run with RUST_BACKTRACE=1 ...` line) and
+/// aborts (SIGABRT). Only this shape, as the last line but such notes, is
+/// read from stderr; its text is never passed on.
+#[cfg(unix)]
+fn heap_exhausted(status: &std::process::ExitStatus, tail: &[u8]) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    const SIGABRT: i32 = 6;
+    if status.signal() != Some(SIGABRT) {
+        return false;
+    }
+    let text = String::from_utf8_lossy(tail);
+    let Some(last) = text
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty() && !l.starts_with("note: "))
+    else {
+        return false;
+    };
+    last.strip_prefix("memory allocation of ")
+        .and_then(|rest| rest.strip_suffix(" bytes failed"))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[cfg(not(unix))]
+fn heap_exhausted(_status: &std::process::ExitStatus, _tail: &[u8]) -> bool {
+    false
 }
 
 #[cfg(unix)]
@@ -588,6 +782,15 @@ fn exit_signal(_status: &std::process::ExitStatus) -> String {
 fn label_output(label: &str, output: Output) -> Extraction {
     match output {
         Output::Text { text, .. } => Extraction::Text(UntrustedData::text(label, text)),
+        Output::PartialText {
+            text,
+            pages,
+            without_text,
+        } => Extraction::PartialText {
+            text: UntrustedData::text(label, text),
+            pages,
+            without_text,
+        },
         Output::NoTextLayer { pages } => Extraction::NoTextLayer { pages },
         Output::Sheets(sheets) => Extraction::Sheets(
             sheets

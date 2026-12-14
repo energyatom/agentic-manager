@@ -33,3 +33,16 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = []
+
+# DR-345 (owner, 2026-12-13): the extract child refuses a PDF when the PDF
+# reader logs a warning or an error, so those records must be compiled in:
+# no feature anywhere in the graph may lower log's static maximum level
+# below warn (the child also checks `log::STATIC_MAX_LEVEL` at run time).
+[[bans.features]]
+crate = "log"
+deny = [
+    "max_level_off",
+    "max_level_error",
+    "release_max_level_off",
+    "release_max_level_error",
+]

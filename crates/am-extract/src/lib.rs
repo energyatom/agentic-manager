@@ -12,6 +12,17 @@
 //!   reads back and kills it at the time cap. A crash, a hang or garbage is
 //!   a worded [`Refusal`]; the caller keeps running.
 //!
+//! - [`Heap`]: the hard heap limit (DR-345, AD-30). Only the
+//!   `agentic-extract` binary (and am-e2e's test build of it, the same
+//!   code) declares a [`Heap`] as its global allocator, already limited to
+//!   [`CHILD_HEAP_LIMIT`] from the process's first allocation
+//!   ([`child_heap`]); [`child::main`] checks the limit and that this
+//!   [`Heap`] is the process allocator before it reads. The `agentic`
+//!   server keeps the system allocator (owner, 2026-12-13; `xtask
+//!   check-forbid` refuses the attribute anywhere else). Every heap
+//!   allocation of every parser is checked before memory is touched. Past it, the allocation fails and Rust aborts the child,
+//!   which the parent words as [`Refusal::MemoryLimit`].
+//!
 //! Everything extracted is `UntrustedData`. No docx, pptx or xlsx-to-text
 //! reader and no OCR exist here (AD-30, AD-31).
 #![forbid(unsafe_code)]
@@ -20,6 +31,7 @@ mod archive;
 pub mod child;
 mod parent;
 mod pdf;
+mod pdf_log;
 mod sheet;
 mod text;
 
@@ -29,6 +41,34 @@ use serde::{Deserialize, Serialize};
 
 pub use parent::{ChildCommand, Extraction, Extractor, resolve, sheet_rows};
 pub use pdf::{FLATE_LIMIT_ENV, flate_limit_mib};
+
+/// The counting allocator a binary that runs the extract child declares as
+/// its `#[global_allocator]` (docs/crate-notes/cap.md): the system
+/// allocator behind one atomic count and a limit.
+pub type Heap = cap::Cap<std::alloc::System>;
+
+/// The value of the extract binary's `#[global_allocator]` static: limited
+/// to [`CHILD_HEAP_LIMIT`] from the first allocation, before `main`.
+pub const fn child_heap() -> Heap {
+    cap::Cap::new(std::alloc::System, CHILD_HEAP_LIMIT as usize)
+}
+
+/// A [`Heap`] with no limit, for the unit test that a [`Heap`] which is
+/// not the process allocator fails closed. Never a global allocator.
+pub const fn unlimited_heap() -> Heap {
+    cap::Cap::new(std::alloc::System, usize::MAX)
+}
+
+/// The most heap the extract child may hold at once (DR-345): all its Rust
+/// allocations together, the input, its copies, the parsers' caches and the
+/// answer included, counted in requested bytes (the system allocator's own
+/// overhead is not counted: many tiny allocations can take several times
+/// their count in resident memory, which `max_child_memory` bounds).
+/// Measured for legitimate files at the default caps in the DR-345 plan
+/// (worst 351 MiB); it is fixed, so raising `max_input_bytes`,
+/// `max_expanded_bytes` or `max_pages` far past their defaults can refuse
+/// legitimate files at this limit.
+pub const CHILD_HEAP_LIMIT: u64 = 512 * 1024 * 1024;
 
 /// The hard limits of one parse (conservative defaults; raising one is the
 /// caller's decision, AD-30).
@@ -50,8 +90,9 @@ pub struct ExtractCaps {
     /// Wall-clock time of one parse, child start included.
     pub time_limit: Duration,
     /// Resident memory of the child: the parent watches it and stops the
-    /// child past it (a PDF stream filter can expand before any size check
-    /// in the PDF library runs).
+    /// child past it. A second layer behind the child's hard heap limit
+    /// ([`CHILD_HEAP_LIMIT`]), which stops every heap allocation first; this
+    /// one also sees memory the heap limit does not count.
     pub max_child_memory: u64,
 }
 
@@ -117,10 +158,26 @@ pub enum Refusal {
     UnsafeEntry { entry: u64, problem: EntryProblem },
     #[error("the PDF has {pages} pages, over the {cap}-page limit; no text was extracted")]
     TooManyPages { pages: u64, cap: u32 },
+    #[error(
+        "the file was refused: page {page} could not be decoded (it is damaged, or it expands past the parser's limits); nothing was kept"
+    )]
+    PageNotDecoded { page: u32 },
+    #[error(
+        "the file was refused: the PDF reader reported a problem reading page {page}, so part of its text may be missing; nothing was kept"
+    )]
+    PageNotReadWhole { page: u32 },
+    #[error(
+        "the file was refused: the PDF reader reported a problem reading the document outside any one page, so part of its text may be missing; nothing was kept"
+    )]
+    DocumentNotReadWhole,
+    #[error(
+        "the file was refused: the PDF reader's problem reports cannot be watched in this process, so missing text could go unseen; nothing was kept"
+    )]
+    ReaderWarningsNotWatched,
     #[error("the file has more than {cap} rows, the limit; nothing was kept")]
     TooManyRows { cap: u64 },
     #[error(
-        "parsing took longer than the {seconds} s time limit and was stopped; nothing was kept"
+        "the file was refused: parsing took longer than the {seconds} s time limit and was stopped; nothing was kept"
     )]
     TimedOut { seconds: f64 },
     #[error("the file does not hold text (it has NUL bytes); nothing was kept")]
@@ -132,12 +189,16 @@ pub enum Refusal {
     #[error("the file could not be read: {reason}")]
     Unreadable { reason: String },
     #[error(
-        "the parser used more than the {cap}-byte memory limit and was stopped; nothing was kept"
+        "the file was refused: the parser needed more than its {cap}-byte memory limit and was stopped; nothing was kept"
     )]
     MemoryLimit { cap: u64 },
-    #[error("the parser stopped without an answer ({reason}); nothing was kept")]
+    #[error(
+        "the file was refused: the parser stopped without an answer ({reason}); nothing was kept"
+    )]
     ChildFailed { reason: String },
-    #[error("the parser's answer passed the {cap}-byte limit and was stopped; nothing was kept")]
+    #[error(
+        "the file was refused: the parser's answer passed the {cap}-byte limit and was stopped; nothing was kept"
+    )]
     OutputTooLarge { cap: u64 },
 }
 
@@ -170,8 +231,20 @@ pub enum EntryProblem {
 /// The raw result of a parse, before the parent labels it as untrusted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Output {
-    Text { text: String, encoding: String },
-    NoTextLayer { pages: u32 },
+    Text {
+        text: String,
+        encoding: String,
+    },
+    /// A PDF where some pages gave no text (DR-345): the text read, the
+    /// page count, and the pages (from 1, ascending) with no text read.
+    PartialText {
+        text: String,
+        pages: u32,
+        without_text: Vec<u32>,
+    },
+    NoTextLayer {
+        pages: u32,
+    },
     Sheets(Vec<Sheet>),
     Entries(Vec<Entry>),
 }
