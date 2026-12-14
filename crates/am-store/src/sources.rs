@@ -523,7 +523,7 @@ pub(crate) fn apply(
                     // check): a move through another disk is a new file,
                     // and a held file whose content loads from another file
                     // becomes a copy of loaded content.
-                    body: "The parser could not start on this file three times, so no load tries this file again. While its content is not loaded, a copy of the file put in the drop folder is tried. Moving or renaming this file on the same disk does not make it a new file. The file is left in the drop folder; if the same content is later loaded from another file, this file is handled as a copy of loaded content (moved to the archive folder when the Source archives, otherwise left). Check the Doctor first. The detail names the file and the reason.".into(),
+                    body: "The parser could not start on this file three times, so no load tries this file again. While its content has neither loaded nor failed for good, a copy of the file put in the drop folder is tried. Moving or renaming this file on the same disk does not make it a new file. The file is left in the drop folder; if the same content is later loaded from another file, this file is handled as a copy of loaded content (moved to the archive folder when the Source archives, otherwise left). Check the Doctor first. The detail names the file and the reason.".into(),
                 };
                 entries.push(crate::notice::raise(tx, actor, &notice, now)?);
             }
