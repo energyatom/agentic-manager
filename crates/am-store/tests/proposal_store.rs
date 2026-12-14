@@ -19,8 +19,7 @@
 //! am_store::Reader::proposal(&self, id: &str) -> Result<Option<ProposalRow>, StoreError>
 //! am_store::Reader::proposal_by_item(&self, item_id: &str) -> Result<Option<ProposalRow>, StoreError>
 //! am_store::Reader::approvable_proposals(&self) -> Result<Vec<ProposalRow>, StoreError>
-//! am_store::Writer::mark_proposal_applied(&self, by: HumanActor, item_id: &str,
-//!     history_ids: Vec<String>) -> Result<(), StoreError>
+//! (round 2: no command marks a Proposal applied in part 1)
 //! am_domain::Decision::Apply ("apply"); Decision::allowed_for(Proposal) == [Apply, Dismiss]
 //! am_store::SCHEMA_VERSION == 46 (migration 0046_proposals.sql)
 //! ```
@@ -647,120 +646,7 @@ fn a_person_dismisses_and_the_generic_resolve_refuses_apply() {
     assert_eq!(r.reader().proposal(&p.id).unwrap().unwrap(), p);
 }
 
-/// Matrix row "Mark applied (store)": an ordinary open item is marked
-/// applied by a person with its History ids audited.
-#[test]
-fn a_person_marks_an_ordinary_proposal_applied() {
-    let r = rig();
-    let a = r.begin(Taint::Clean);
-    let p = r.propose(&a, &[]);
-    // Review fix: the History ids must be entries this store recorded, and
-    // there is at least one; each refusal writes nothing.
-    for (what, ids) in [
-        ("no History id", vec![]),
-        ("an id History does not hold", vec![new_id()]),
-    ] {
-        let before = r.state();
-        let words = r
-            .store
-            .writer()
-            .mark_proposal_applied(owner(), &p.item_id, ids)
-            .expect_err(what)
-            .to_string();
-        assert!(!words.trim().is_empty(), "{what}");
-        assert_eq!(r.state(), before, "{what}");
-    }
-    let history = vec![r.history_entry(1), r.history_entry(2)];
-    r.store
-        .writer()
-        .mark_proposal_applied(owner(), &p.item_id, history.clone())
-        .expect("an ordinary open Proposal");
-    let item = r.reader().inbox_item(&p.item_id).unwrap().unwrap();
-    assert_eq!(item.status, "resolved");
-    assert_eq!(item.decision, Some(Decision::Apply));
-    assert!(matches!(item.resolver(), Some(Actor::Human { .. })));
-    let all = serde_json::to_string(&r.audit()).unwrap();
-    for h in &history {
-        assert!(all.contains(h.as_str()), "history id {h} audited");
-    }
-    // A closed item is refused.
-    let before = r.state();
-    assert!(
-        r.store
-            .writer()
-            .mark_proposal_applied(owner(), &p.item_id, vec![history[0].clone()])
-            .is_err()
-    );
-    assert_eq!(r.state(), before);
-}
-
-/// Matrix row "Apply refused": `mark_proposal_applied` refuses a
-/// tainted-origin Proposal in words naming why and the own edit; and a
-/// dismissed item.
-#[test]
-fn mark_applied_refuses_tainted_origin_and_closed_items() {
-    let r = rig();
-    let a = r.begin(Taint::Tainted);
-    let p = r.propose(&a, &[]);
-    let before = r.state();
-    let words = r
-        .store
-        .writer()
-        .mark_proposal_applied(owner(), &p.item_id, vec![new_id()])
-        .expect_err("a tainted-origin Proposal is never applied")
-        .to_string();
-    assert!(words.contains("untrusted"), "{words}");
-    assert!(words.contains("Start my own edit from this"), "{words}");
-    assert_eq!(r.state(), before);
-
-    let b = r.begin(Taint::Clean);
-    let q = r.propose_in_new_run(&b);
-    r.store
-        .writer()
-        .resolve_inbox_item(owner(), &q.item_id, Decision::Dismiss, None)
-        .unwrap();
-    let before = r.state();
-    assert!(
-        r.store
-            .writer()
-            .mark_proposal_applied(owner(), &q.item_id, vec![new_id()])
-            .is_err(),
-        "a dismissed item"
-    );
-    assert_eq!(r.state(), before);
-}
-
 impl Rig {
-    /// Records one config History entry through the store's adapter (as
-    /// the config writer does): its id.
-    fn history_entry(&self, n: u32) -> String {
-        use am_domain::{ConfigHistory, HistoryKind, NewIntent};
-        use sha2::{Digest, Sha256};
-        let sha = |b: &[u8]| hex::encode(Sha256::digest(b));
-        let file = "seats/a-seat.yaml";
-        let before = format!("name: A{n}\n").into_bytes();
-        let after = format!("name: B{n}\n").into_bytes();
-        let history = am_store::StoreConfigHistory::new(&self.store).unwrap();
-        let person: Actor = owner().into();
-        let id = history
-            .begin_intent(
-                person.clone(),
-                NewIntent {
-                    file: file.into(),
-                    kind: HistoryKind::Edit,
-                    ref_entry: None,
-                    before_sha256: sha(&before),
-                    after_sha256: sha(&after),
-                    diff: format!("--- a/{file}\n+++ b/{file}\n"),
-                    before,
-                    after,
-                    audit: Vec::new(),
-                },
-            )
-            .unwrap();
-        history.commit_entry(person, id).unwrap().id
-    }
-
     /// A writing attempt of a new run, granted the table [`TABLE`], whose
     /// call `seq` (reserved with `taint`) is an issued `table_write`.
     fn write_row(&self, a: &Attempt, seq: i64, taint: Taint, op: RowOp) {
@@ -835,23 +721,36 @@ impl Rig {
             id: row.id,
         }
     }
-
-    fn propose_in_new_run(&self, a: &Attempt) -> ProposalRow {
-        self.propose(a, &[])
-    }
 }
 
-/// `mark_proposal_applied` takes a person by type.
+/// Round 2 (coordinator's independent review, 2026-12-15): part 1 has no
+/// command that marks a Proposal applied. Apply arrives in part 2, bound to
+/// this Proposal's own History entry and the UI session's token; until then
+/// the store holds no such path, and the generic resolve refuses Apply.
 #[test]
-fn mark_applied_has_a_compile_fail_doctest() {
-    let src = include_str!("../src/lib.rs");
-    let at = src
-        .find("pub fn mark_proposal_applied")
-        .expect("Writer::mark_proposal_applied exists");
-    let before = &src[..at];
-    let doc_start = before.rfind("\n\n").unwrap_or(0);
+fn no_store_command_marks_a_proposal_applied_in_part_1() {
+    for (name, src) in [
+        ("lib.rs", include_str!("../src/lib.rs")),
+        ("proposal.rs", include_str!("../src/proposal.rs")),
+    ] {
+        for needle in [
+            "mark_proposal_applied",
+            "fn mark_applied",
+            "MarkProposalApplied",
+        ] {
+            assert!(!src.contains(needle), "{name} holds {needle}");
+        }
+    }
+    let r = rig();
+    let a = r.begin(Taint::Clean);
+    let p = r.propose(&a, &[]);
+    let before = r.state();
     assert!(
-        before[doc_start..].contains("compile_fail"),
-        "a compile_fail doctest above mark_proposal_applied"
+        r.store
+            .writer()
+            .resolve_inbox_item(owner(), &p.item_id, Decision::Apply, None)
+            .is_err(),
+        "the generic resolve refuses Apply"
     );
+    assert_eq!(r.state(), before);
 }

@@ -1809,9 +1809,6 @@ pub(crate) enum Command {
     /// A person's Approve once, which only [`Writer::approve_once`] sends
     /// (story 4.8).
     ApproveOnce(approval::ApproveOnce),
-    /// A person's mark of a Proposal applied, which only
-    /// [`Writer::mark_proposal_applied`] sends (story 4.10).
-    MarkApplied(proposal::MarkApplied),
 }
 
 /// A person's decision on an Inbox item, as [`Writer::resolve_inbox_item`]
@@ -2104,38 +2101,6 @@ impl Writer {
         )
     }
 
-    /// Story 4.10 (AD-15, AD-24, AD-28): a person marks the open Proposal
-    /// item `item_id` applied, with the History ids of the config change
-    /// that applied it: the item `resolved` with `apply`; audited
-    /// `proposal.applied` (the History ids) and `inbox.resolved` as the
-    /// person. No file changes here. Refused, with nothing written, for an
-    /// item that is not an open Proposal, and for a tainted-origin Proposal
-    /// (it is never applied: its words offer "Start my own edit from
-    /// this"), and without History ids or with an id this store's config
-    /// History does not hold. No `WriteCommand` and no other path marks one
-    /// applied.
-    /// Its actor is a person by type:
-    ///
-    /// ```compile_fail
-    /// # fn f(w: am_store::Writer) -> Result<(), am_store::StoreError> {
-    /// w.mark_proposal_applied(am_domain::Actor::System { component: "engine".into() }, "i", vec!["h".to_string()])
-    /// # }
-    /// ```
-    pub fn mark_proposal_applied(
-        &self,
-        by: HumanActor,
-        item_id: &str,
-        history_ids: Vec<String>,
-    ) -> Result<(), StoreError> {
-        self.send(
-            Actor::from(by),
-            Command::MarkApplied(proposal::MarkApplied {
-                item_id: item_id.to_string(),
-                history_ids,
-            }),
-        )
-    }
-
     pub fn apply_row_write(&self, actor: Actor, write: RowWrite) -> Result<(), StoreError> {
         self.send(actor, Command::Row(write))
     }
@@ -2255,9 +2220,6 @@ impl Store {
                         Command::Budget(answer) => budget::apply_answer(&mut conn, &actor, answer),
                         Command::ApproveOnce(a) => {
                             approval::apply_approve_once(&mut conn, &actor, a)
-                        }
-                        Command::MarkApplied(m) => {
-                            proposal::apply_mark_applied(&mut conn, &actor, m)
                         }
                     };
                     let _ = reply.send(r);
@@ -5323,8 +5285,9 @@ fn resolved_from(kind: InboxKind) -> Option<&'static str> {
     match kind {
         // Story 3.21 (owner Q8): a Draft is dismissed, by a person only;
         // story 4.8: an Approval through its own handlers; story 4.10: a
-        // Proposal is dismissed here and applied only through
-        // `Writer::mark_proposal_applied`.
+        // Proposal is dismissed here; part 1 has no apply (round 2: the
+        // apply arrives in part 2, bound to its own History entry and the
+        // UI session's token).
         InboxKind::Proposal
         | InboxKind::Approval
         | InboxKind::Review

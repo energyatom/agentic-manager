@@ -79,9 +79,9 @@ pub enum Decision {
     /// An Approval denied (story 4.8): the held call never runs; the model
     /// gets a tool error.
     Deny,
-    /// A Proposal applied (story 4.10): only through the store's Human-only
-    /// `mark_proposal_applied`, never a plain resolve; never a
-    /// tainted-origin Proposal.
+    /// A Proposal applied (story 4.10): never a plain resolve and never a
+    /// tainted-origin Proposal; part 1 has no command that applies one
+    /// (the apply arrives in part 2).
     Apply,
 }
 

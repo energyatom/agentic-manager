@@ -7,9 +7,10 @@
 //! class is set here, from the attempt's committed taint (`tainted_origin`
 //! or `ordinary`), never from what it cites; each cited source is stored
 //! with the taint it has now. An attempt makes one. Nothing ever changes a
-//! Proposal (triggers); a person dismisses its item (the generic resolve)
-//! or marks it applied ([`crate::Writer::mark_proposal_applied`], typed
-//! `HumanActor`), which refuses a tainted-origin Proposal. The audit holds
+//! Proposal (triggers); a person dismisses its item (the generic resolve).
+//! Part 1 has no command that marks one applied (round 2, 2026-12-15): part
+//! 2's apply binds the History entry to this Proposal's own change, made
+//! after it was created, and needs the UI session's token. The audit holds
 //! ids, the class and counts, never the model's summary or patches.
 //!
 //! [`parse_proposal_args`] is the one parse of a `propose_change` call's
@@ -19,7 +20,7 @@
 use am_domain::proposal::{
     ConfigPatch, PatchOp, ProposalArgs, ProposalClass, SourceKind, SourceRef,
 };
-use am_domain::{Actor, Decision, InboxKind, StepStatus, Taint};
+use am_domain::{Actor, InboxKind, StepStatus, Taint};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Map, Value, json};
 
@@ -60,13 +61,6 @@ pub struct ProposalRow {
     pub estimate_micro: Option<i64>,
     pub predecessor_id: Option<String>,
     pub created_at: String,
-}
-
-/// A person's mark of a Proposal applied, which only
-/// [`crate::Writer::mark_proposal_applied`] sends.
-pub(crate) struct MarkApplied {
-    pub(crate) item_id: String,
-    pub(crate) history_ids: Vec<String>,
 }
 
 fn refused(why: String) -> StoreError {
@@ -580,118 +574,4 @@ pub(crate) fn raise(
             })),
         ),
     ])
-}
-
-// ---------------------------------------------------------------- apply
-
-/// A person marks the open, ordinary Proposal of item `item_id` applied
-/// with the History ids of its config change; its entries.
-fn mark_applied(
-    tx: &Transaction,
-    actor: &Actor,
-    m: &MarkApplied,
-    now: &str,
-) -> Result<Vec<Entry>, StoreError> {
-    if !matches!(actor, Actor::Human { .. }) {
-        return Err(refused(format!(
-            "only a person applies a Proposal (AD-15, AD-28); {} cannot",
-            actor.describe()
-        )));
-    }
-    let Some(item) = crate::item_of(tx, &m.item_id)? else {
-        return Err(refused(format!("there is no Inbox item {}", m.item_id)));
-    };
-    if item.kind != InboxKind::Proposal {
-        return Err(refused(format!(
-            "Inbox item {} is a {}, not a Proposal",
-            item.id,
-            item.kind.title()
-        )));
-    }
-    if let Some(words) = crate::closed_words(&item) {
-        return Err(refused(words));
-    }
-    if item.status != "open" {
-        return Err(refused(format!(
-            "Inbox item {} was decided already (`{}`); a Proposal is decided once",
-            item.id,
-            item.decision.map(Decision::as_str).unwrap_or("?")
-        )));
-    }
-    let Some(proposal) = of_item(tx, &item.id)? else {
-        return Err(refused(format!("Inbox item {} holds no Proposal", item.id)));
-    };
-    if proposal.class == ProposalClass::TaintedOrigin {
-        return Err(refused(format!(
-            "Proposal {} was made by a step that read untrusted content, so it can never be applied; dismiss it, or use \"Start my own edit from this\" to make the change yourself",
-            proposal.id
-        )));
-    }
-    // The config change that applied it is in History: at least one
-    // entry, each one this store recorded.
-    if m.history_ids.is_empty() {
-        return Err(refused(format!(
-            "Proposal {} is marked applied only with the History entries of the config change that applied it, and none was given",
-            proposal.id
-        )));
-    }
-    for h in &m.history_ids {
-        let known: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM config_history WHERE id = ?1)",
-            params![h],
-            |r| r.get(0),
-        )?;
-        if !known {
-            return Err(refused(format!(
-                "Proposal {} is marked applied only with History entries this project recorded, and one of those given is not",
-                proposal.id
-            )));
-        }
-    }
-    let by = serde_json::to_string(actor).map_err(|e| StoreError::Invalid(e.to_string()))?;
-    let n = tx.execute(
-        "UPDATE inbox_items SET status = 'resolved', decision = ?2, resolved_by = ?3, resolved_at = ?4 WHERE id = ?1 AND status = 'open'",
-        params![item.id, Decision::Apply.as_str(), by, now],
-    )?;
-    if n != 1 {
-        return Err(refused(format!("Inbox item {} is no longer open", item.id)));
-    }
-    Ok(vec![
-        (
-            "proposal.applied".into(),
-            proposal.id.clone(),
-            Some(json!({
-                "history": m.history_ids,
-                "item": item.id,
-            })),
-        ),
-        (
-            "inbox.resolved".into(),
-            item.id.clone(),
-            Some(json!({
-                "decision": Decision::Apply.as_str(),
-                "kind": item.kind.as_str(),
-                "note_sha256": Value::Null,
-                "step_run_id": item.step_run_id,
-                "taint": flag(item.taint),
-            })),
-        ),
-    ])
-}
-
-/// The writer's apply of a person's mark, in its own transaction with its
-/// audit entries.
-pub(crate) fn apply_mark_applied(
-    conn: &mut Connection,
-    actor: &Actor,
-    m: &MarkApplied,
-) -> Result<(), StoreError> {
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let now = crate::now_ts();
-    let entries = mark_applied(&tx, actor, m, &now)?;
-    for (action, target, args) in &entries {
-        crate::audit::append(&tx, actor, action, target, "ok", args.as_ref(), &now)?;
-    }
-    tx.commit()?;
-    Ok(())
 }

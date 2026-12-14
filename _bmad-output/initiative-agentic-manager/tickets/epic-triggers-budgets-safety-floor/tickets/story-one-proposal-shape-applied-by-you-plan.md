@@ -32,7 +32,7 @@ deferred:
     location: >-
       crates/am-store/src/proposal.rs ProposalRow
     severity: medium
-source_seal: c02dc6d07115a9ae51923b9a2711f577a892eaa6ab6e2c1c9dc360bc65b1a238
+source_seal: 4ac23d6ff231c6194b8668ba30b9ddce374cc32380d62d5202bc61c6fee832d9
 ---
 
 # Plan: story 4.10, one Proposal shape (part 1)
@@ -211,6 +211,26 @@ Verified: full `cargo nextest run` (4058 tests; the one failure above fixed and 
 - Changed with: Python replace scripts, one `sed -i` (dropping a redundant `&` that clippy flagged in proposal_shape.rs), Edit for this note, and `cargo fmt --all`.
 - Ran: am-store `proposal_store` and `proposal_shape` (18/18); am-store doctests; am-domain tests (110/110); am-server `inbox` tests (3/3); clippy `-D warnings` on am-store, am-domain and am-server (all targets); `cargo xtask runtime-paths`.
 
+## Round 2 (coordinator's independent review of PR 194, 2026-12-15)
+
+No critical or high. Directed: (1) MEDIUM: `Writer::mark_proposal_applied` is a public path that accepts any History id (another Proposal's, or one older than this Proposal), with no token or session check, and nothing calls it in part 1. Conservative: removed with its command until part 2, which must bind the History entry to this Proposal's own change made after it was created and require the UI session's token. (2) Register rows DR-367..DR-369. (3) PR questions 7 and 8.
+
+Tests changed first (manager, by python replace scripts): `crates/am-store/tests/proposal_store.rs` drops the two mark-applied tests, the compile_fail-doctest check and the `history_entry` helper (they tested the removed command) and adds `no_store_command_marks_a_proposal_applied_in_part_1` (no mark-applied path in am-store's source; the generic resolve still refuses Apply, nothing written); `crates/am-e2e/tests/trust/proposal_human_only.rs` replaces its "typed Human" signature check with "no am-store source holds a mark-applied path".
+
+### Red run (round 2)
+
+```
+$ export CARGO_TARGET_DIR=~/cargo-target/agentic-worktrees && cargo nextest run -p am-store --test proposal_store -p am-e2e --test proposal_human_only --no-fail-fast
+        FAIL [   0.012s] ( 1/14) am-store::proposal_store no_store_command_marks_a_proposal_applied_in_part_1
+    thread 'no_store_command_marks_a_proposal_applied_in_part_1' (9712209) panicked at crates/am-store/tests/proposal_store.rs:741:13:
+    lib.rs holds mark_proposal_applied
+        FAIL [   0.016s] ( 2/14) am-e2e::proposal_human_only no_write_command_resolves_or_applies_a_proposal
+    thread 'no_write_command_resolves_or_applies_a_proposal' (9712207) panicked at crates/am-e2e/tests/trust/proposal_human_only.rs:137:9:
+    /Users/hiteshmamgain/Developer/agentic-manager/.claude/worktrees/s410/crates/am-e2e/../am-store/src/proposal.rs holds a mark-applied path
+     Summary [   0.404s] 14 tests run: 12 passed, 2 failed, 0 skipped
+error: test run failed
+```
+
 ## Plan Change Log
 
 - 2026-12-15 (manager, after the red run, before any src change): the plan put `ProposalArgs::parse` (JSON) in am-domain, but am-domain may use no JSON crate (xtask `DOMAIN_EXTERNALS`, AD-4; adding one is a dependency change). Corrected to the binding rule: the domain keeps the types and `ProposalArgs::check`; `am_store::parse_proposal_args` parses. The test file moved unchanged in substance to `crates/am-store/tests/proposal_shape.rs` with `ProposalArgs::parse(` replaced by `am_store::parse_proposal_args(` (git mv + sed). The red run above still stands (the domain types are missing either way).
@@ -242,6 +262,8 @@ Verified: full `cargo nextest run` (4058 tests; the one failure above fixed and 
 4. One Proposal per attempt (inbox UNIQUE). Recommendation: keep.
 5. Review finding (deferred): a Proposal commits before its call finishes. Recommendation: part 2 journals the call and the Proposal together before any apply exists.
 6. Review finding (deferred): the summary and patches are plain strings on reader rows. Recommendation: part 2's card carries them as `UntrustedText`.
+7. `agentic stop` leaves a stopped run's ordinary Proposal open and approvable later: close it on stop, or keep it and show its origin? Recommendation: keep it open and say on the card that its run was stopped (nothing can apply in part 1).
+8. The cited-source existence check tells the model whether an id exists, other teams' included. Recommendation: keep; ids are UUIDv7.
 
 ## Verification
 
@@ -262,3 +284,12 @@ Verified: full `cargo nextest run` (4058 tests; the one failure above fixed and 
 ## Finishes
 
 - finished 2026-12-14T23:28:49Z, source c02dc6d07115
+
+### Round 2 result (manager, 2026-12-15)
+
+- Built: `Writer::mark_proposal_applied`, its `Command::MarkApplied`, `proposal::MarkApplied` and `apply_mark_applied` removed (lib.rs, proposal.rs, by python replace scripts; one `sed -i` dropped the unused `Decision` import); doc lines in `am-domain/src/inbox.rs` and `resolved_from` say part 1 has no apply. `Decision::Apply` stays and the generic resolve still refuses it. The unused test helper `propose_in_new_run` removed. `cargo fmt --all`.
+- Register: DR-367 (Q5 atomicity), DR-368 (`PauseStep`/`FailWithItem` can make a Proposal item with no row), DR-369 (part-2 apply restricts targets to am-config-owned files and bounds sizes; `check_file` accepts `.git/...`), each target 4.10, must close yes; `cargo xtask register` passes.
+- PR questions 7 and 8 added.
+- Verification: `cargo clippy --workspace --all-targets -- -D warnings` clean; am-store proposal_store/proposal_shape/inbox_resolve, am-e2e proposal_human_only/taint_proposal_class/rule_08_injection_pack, am-app gate_proposal: 59/59; am-store doctests ok. `just check` runs in the commit's pre-commit.
+- Note: one stray `git commit --dry-run` in a compound command was refused by the Claude commit hook (it cannot place a commit outside `git -C <worktree> commit` alone); nothing ran, and it was not needed.
+- finished 2026-12-14T23:43:45Z, source 4ac23d6ff231

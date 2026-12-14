@@ -3,8 +3,8 @@
 //! over the API):
 //!
 //! - no `WriteCommand` resolves, applies or marks applied a Proposal: the
-//!   only command naming one is `RaiseProposal`; `mark_proposal_applied`
-//!   takes a `HumanActor`; no engine code calls it or the resolve;
+//!   only command naming one is `RaiseProposal`; no store code marks one
+//!   applied in part 1 (round 2); no engine code resolves one;
 //! - on a real open Proposal item, the engine's `ApplyResolution` from
 //!   every non-Human actor is refused and the item stays open;
 //!   `RaiseProposal` from System, Human or Assistant is refused;
@@ -130,25 +130,15 @@ fn no_write_command_resolves_or_applies_a_proposal() {
         .collect();
     assert_eq!(named, vec!["RaiseProposal".to_string()], "{named:?}");
 
-    let lib = std::fs::read_to_string(format!(
-        "{}/../am-store/src/lib.rs",
-        env!("CARGO_MANIFEST_DIR")
-    ))
-    .unwrap();
-    let at = lib
-        .find("pub fn mark_proposal_applied(")
-        .expect("Writer::mark_proposal_applied");
-    let signature: String = lib[at..]
-        .split(')')
-        .next()
-        .unwrap()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(
-        signature.contains("by: HumanActor"),
-        "typed Human: {signature}"
-    );
+    // Round 2 (coordinator's review, 2026-12-15): part 1 has no command
+    // that marks a Proposal applied, in any crate.
+    let store = Path::new(env!("CARGO_MANIFEST_DIR")).join("../am-store/src");
+    for (path, text) in sources(&store) {
+        assert!(
+            !text.contains("mark_proposal_applied") && !text.contains("fn mark_applied"),
+            "{path} holds a mark-applied path"
+        );
+    }
 
     let engine = Path::new(env!("CARGO_MANIFEST_DIR")).join("../am-engine/src");
     for (path, text) in sources(&engine) {
