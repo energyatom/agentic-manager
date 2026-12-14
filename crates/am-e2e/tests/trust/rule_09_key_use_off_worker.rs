@@ -41,7 +41,10 @@ use am_app::cli::{AccountsContext, accounts};
 use am_app::egress::ProjectDirectory;
 use am_app::runtime::Places;
 use am_domain::net::EgressDirectory;
-use am_domain::{AuditSink, AuthScheme, EgressClient, EgressError, HttpResponse, SecretStore};
+use am_domain::{
+    Actor, AuditSink, AuthScheme, ConfigHistory, EgressClient, EgressError, HistoryKind,
+    HttpResponse, NewIntent, SecretStore,
+};
 use am_net::{NetEgress, Seams};
 use am_store::user::UserStore;
 use am_testkit::{CollectAudit, FakeProjectIdentity, FakeSecretStore, FakeTerminal};
@@ -320,6 +323,226 @@ fn key_use_does_not_block_the_runtime_while_the_lock_is_held() {
     assert_eq!(hops[0].addr.to_string(), "127.0.0.1:8080");
     assert!(!hops[0].carries_a_credential(), "a keyless call");
     assert!(audit.events().is_empty(), "nothing blocked");
+}
+
+/// A FIFO with owner-only mode put where `file` is: a read of it ends only
+/// when the test closes its write end.
+fn fifo_at(file: &Path) {
+    let fifo = file.with_extension("dr357-fifo");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success(), "mkfifo");
+    std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::rename(&fifo, file).unwrap();
+}
+
+/// `bytes` put where `file` is as an owner-only regular file, by rename (a
+/// reader that has the FIFO open keeps reading it).
+fn regular_at(file: &Path, bytes: &[u8]) {
+    let back = file.with_extension("dr357-back");
+    std::fs::write(&back, bytes).unwrap();
+    std::fs::set_permissions(&back, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::rename(&back, file).unwrap();
+}
+
+/// The FIFO at `file` opened for writing: returns once the check has opened
+/// it to read (bounded: a check that never reads it fails here).
+fn reader_opened(file: &Path) -> std::fs::File {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let file = file.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = tx.send(std::fs::OpenOptions::new().write(true).open(&file));
+    });
+    rx.recv_timeout(Duration::from_secs(20))
+        .expect("the check opens the Accounts file")
+        .unwrap()
+}
+
+/// `lab`'s send on its own thread and runtime. Bounded without hanging: a
+/// check still blocked on the FIFO when the send times out is left behind
+/// (`shutdown_timeout`), and the answer is awaited with a timeout.
+fn send_lab(egress: NetEgress) -> std::sync::mpsc::Receiver<Result<HttpResponse, EgressError>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let answer = rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                egress.send(post(account("lab"), LAB_COMPLETIONS)),
+            )
+            .await
+        });
+        rt.shutdown_timeout(Duration::from_secs(1));
+        if let Ok(answer) = answer {
+            let _ = tx.send(answer);
+        }
+    });
+    rx
+}
+
+/// The send's answer, at most 40 s away.
+fn answer_of(
+    rx: std::sync::mpsc::Receiver<Result<HttpResponse, EgressError>>,
+) -> Result<HttpResponse, EgressError> {
+    rx.recv_timeout(Duration::from_secs(40))
+        .expect("send answers within its 30 s bound")
+}
+
+/// DR-357 (Linux CI of PR 184): a write that finishes between the check's
+/// read of the Accounts file and its probe of `user.lock` is a write in
+/// flight, never a change made outside the app, and the Account is never
+/// "not known". Deterministic: the Accounts file is a FIFO, so the check's
+/// read ends only when the writer closes it, and the writer has by then put
+/// the file back and released the lock. The check must see that the store
+/// moved, wait, check again and let the request through as today.
+#[test]
+fn a_write_that_finishes_while_the_file_is_read_is_not_an_outside_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let setup = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (places, keychain) = setup.block_on(this_mac(tmp.path()));
+    drop(setup);
+    let file = places.user.accounts_file();
+    let original = std::fs::read(&file).unwrap();
+    let mut in_flight = original.clone();
+    in_flight.extend_from_slice(b"# a write in flight\n");
+
+    // The writer takes the lock and puts a FIFO where the file is.
+    let guard = UserStore::locked(&places.user, Duration::from_secs(10)).unwrap();
+    fifo_at(&file);
+
+    let (egress, transport, audit) = client(&places, &keychain);
+    let answer = send_lab(egress);
+    let mut pipe = reader_opened(&file);
+    // The check reads the in-flight bytes ...
+    std::io::Write::write_all(&mut pipe, &in_flight).unwrap();
+    // ... and before its read ends the write finishes: the file is back as
+    // its History entry wrote it and the lock is released.
+    regular_at(&file, &original);
+    drop(guard);
+    drop(pipe);
+
+    let resp: HttpResponse =
+        support::allowed(answer_of(answer), "lab after a write that raced its read");
+    assert_eq!(resp.status, 200);
+    let hops = transport.hops();
+    assert_eq!(hops.len(), 1, "one hop");
+    assert_eq!(hops[0].addr.to_string(), "127.0.0.1:8080");
+    assert!(!hops[0].carries_a_credential(), "a keyless call");
+    assert!(audit.events().is_empty(), "nothing blocked");
+}
+
+/// DR-357 (security review of PR 189): the History half of "moved". The
+/// check reads the bytes of an app write whose History entry is not
+/// committed yet, with the lock free; the writer then takes the lock,
+/// commits that entry through the user store and releases it, after the
+/// check's lock probe and before its second read of the file. That read
+/// gives the same bytes, so only the latest entry's sequence moved: still a
+/// write in flight, and the check run once more lets the request through.
+/// The check's second open of the FIFO is the rendezvous: it comes after
+/// its first History read and its lock probe.
+#[test]
+fn a_history_entry_committed_after_the_read_is_a_write_in_flight() {
+    let tmp = tempfile::tempdir().unwrap();
+    let setup = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (places, keychain) = setup.block_on(this_mac(tmp.path()));
+    drop(setup);
+    let file = places.user.accounts_file();
+    let before = std::fs::read(&file).unwrap();
+    let mut after = before.clone();
+    after.extend_from_slice(b"# an app write\n");
+
+    fifo_at(&file);
+    let (egress, transport, audit) = client(&places, &keychain);
+    let answer = send_lab(egress);
+
+    // First read: the new bytes, whose History entry is not there yet.
+    let mut pipe = reader_opened(&file);
+    std::io::Write::write_all(&mut pipe, &after).unwrap();
+    drop(pipe);
+
+    // The check opens the file again: its History read and lock probe are
+    // done. The app write commits its entry now, under the lock.
+    let mut pipe = reader_opened(&file);
+    {
+        let store = UserStore::locked(&places.user, Duration::from_secs(10)).unwrap();
+        let actor = Actor::Human {
+            person: "owner".into(),
+            hat: "Owner".into(),
+        };
+        let intent = store
+            .begin_intent(
+                actor.clone(),
+                NewIntent {
+                    file: am_config::USER_ACCOUNTS_FILE.into(),
+                    kind: HistoryKind::Edit,
+                    ref_entry: None,
+                    before_sha256: am_config::sha256_hex(&before),
+                    after_sha256: am_config::sha256_hex(&after),
+                    before: before.clone(),
+                    after: after.clone(),
+                    diff: String::new(),
+                    audit: Vec::new(),
+                },
+            )
+            .unwrap();
+        store.commit_entry(actor, intent).unwrap();
+    }
+    // The same bytes again; the file stays as the entry wrote it.
+    regular_at(&file, &after);
+    std::io::Write::write_all(&mut pipe, &after).unwrap();
+    drop(pipe);
+
+    let resp: HttpResponse = support::allowed(
+        answer_of(answer),
+        "lab after a History entry committed during its check",
+    );
+    assert_eq!(resp.status, 200);
+    let hops = transport.hops();
+    assert_eq!(hops.len(), 1, "one hop");
+    assert_eq!(hops[0].addr.to_string(), "127.0.0.1:8080");
+    assert!(!hops[0].carries_a_credential(), "a keyless call");
+    assert!(audit.events().is_empty(), "nothing blocked");
+}
+
+/// DR-357: a file that really was changed outside the app is still refused
+/// when nothing writes it, with the check's words (tamper detection is not
+/// weakened by waiting for a write in flight).
+#[test]
+fn a_file_changed_outside_the_app_is_still_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let setup = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (places, keychain) = setup.block_on(this_mac(tmp.path()));
+    let file = places.user.accounts_file();
+    let mut edited = std::fs::read(&file).unwrap();
+    edited.extend_from_slice(b"# a hand edit\n");
+    std::fs::write(&file, &edited).unwrap();
+    let (egress, transport, audit) = client(&places, &keychain);
+    let result = setup.block_on(egress.send(post(account("lab"), LAB_COMPLETIONS)));
+    let words = match result {
+        Err(EgressError::Blocked(words)) => words,
+        Err(e) => panic!("a file changed outside the app is refused, got {e:?}"),
+        Ok(resp) => panic!("a file changed outside the app was sent ({})", resp.status),
+    };
+    assert!(
+        words.contains("changed on disk outside the app"),
+        "the check's words: {words}"
+    );
+    assert!(transport.hops().is_empty(), "nothing sent");
+    assert_eq!(audit.events().len(), 1, "the refusal is audited");
 }
 
 // ------------------------------------------------------------- row 43
