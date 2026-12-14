@@ -2,8 +2,8 @@
 //! of the `agentic-extract` binary (am-app `src/bin/agentic-extract.rs`). It reads one request
 //! from stdin (a JSON header line, then exactly `len` raw input bytes),
 //! parses under the request's caps, and writes one JSON answer line to
-//! stdout: `{"ok": <Output>}` or `{"refused": <Refusal>}`. It opens no file,
-//! no socket and no other descriptor of its own, reads no environment and
+//! stdout: `{"ok": <Output>}` or `{"refused": <Refusal>}`. In this mode it
+//! opens no file, no socket and no other descriptor of its own, reads no environment and
 //! writes nothing else. A panic inside a parser is caught and answered as
 //! a refusal; anything worse ends the process, which the parent words as
 //! a refusal.
@@ -14,6 +14,16 @@
 //! the process's allocator, before it reads anything. If either fails it
 //! exits with [`HEAP_NOT_SET`] and no answer: the child never parses
 //! without the limit.
+//!
+//! The isolation check (story 4.16, AD-13): the same binary started as
+//! `agentic-extract __isolation-check open <path> | tcp <addr> | udp <addr>`
+//! tries that one thing and prints one line of fixed words, `reached <n>`
+//! (bytes read, at most 64, never shown; or bytes sent) or `refused <os
+//! error>`, then exits 0. It reads no stdin, parses nothing and never
+//! prints what it read. The sandbox self-test starts it on a canary file
+//! in the app data dir and passes only when the open is refused with EPERM;
+//! the trust tests also start it on sockets. [`crate::isolation_probe`] is
+//! the parent side.
 
 use std::io::{BufRead, Read, Write};
 
@@ -54,13 +64,95 @@ pub const WRONG_COMMAND_LINE: i32 = 2;
 /// line says so on stderr and returns [`WRONG_COMMAND_LINE`] without
 /// reading stdin or answering.
 pub fn run_binary(heap: &'static Heap) -> i32 {
-    let mut args = std::env::args_os().skip(1);
-    let mode = args.next();
-    if mode.as_deref() != Some(std::ffi::OsStr::new(MODE)) || args.next().is_some() {
-        eprintln!("agentic-extract: started by agentic only (agentic-extract __extract)");
-        return WRONG_COMMAND_LINE;
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [mode] if mode == MODE => main(heap),
+        [mode, what, arg] if mode == ISOLATION_CHECK => {
+            if arm(heap).is_err() {
+                return HEAP_NOT_SET;
+            }
+            isolation_check(what, arg)
+        }
+        _ => wrong_command_line(),
     }
-    main(heap)
+}
+
+fn wrong_command_line() -> i32 {
+    eprintln!("agentic-extract: started by agentic only (agentic-extract __extract)");
+    WRONG_COMMAND_LINE
+}
+
+/// The helper's second mode (story 4.16): `__isolation-check <what> <arg>`.
+pub const ISOLATION_CHECK: &str = "__isolation-check";
+
+/// The most a file probe reads; the count is all it reports.
+const PROBE_READ: usize = 64;
+/// How long a TCP probe waits for its connection.
+const PROBE_CONNECT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Try the one thing `what` names and print one line of fixed words.
+fn isolation_check(what: &std::ffi::OsStr, arg: &std::ffi::OsStr) -> i32 {
+    let addr = || {
+        arg.to_str()
+            .and_then(|a| a.parse::<std::net::SocketAddr>().ok())
+    };
+    let line = match what.to_str() {
+        Some("open") => probe_open(std::path::Path::new(arg)),
+        Some("tcp") => match addr() {
+            Some(a) => probe_tcp(a),
+            None => return wrong_command_line(),
+        },
+        Some("udp") => match addr() {
+            Some(a) => probe_udp(a),
+            None => return wrong_command_line(),
+        },
+        _ => return wrong_command_line(),
+    };
+    let mut out = std::io::stdout().lock();
+    match writeln!(out, "{line}").and_then(|_| out.flush()) {
+        Ok(()) => 0,
+        Err(_) => 4,
+    }
+}
+
+/// `refused <os error>`, or `refused 0` for an error without one.
+fn refused(e: &std::io::Error) -> String {
+    format!("refused {}", e.raw_os_error().unwrap_or(0))
+}
+
+fn probe_open(path: &std::path::Path) -> String {
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => return refused(&e),
+    };
+    let mut buf = [0u8; PROBE_READ];
+    match file.read(&mut buf) {
+        Ok(n) => format!("reached {n}"),
+        Err(e) => refused(&e),
+    }
+}
+
+fn probe_tcp(addr: std::net::SocketAddr) -> String {
+    match std::net::TcpStream::connect_timeout(&addr, PROBE_CONNECT) {
+        Ok(_) => "reached 0".into(),
+        Err(e) => refused(&e),
+    }
+}
+
+fn probe_udp(addr: std::net::SocketAddr) -> String {
+    let local: std::net::SocketAddr = if addr.is_ipv4() {
+        ([127, 0, 0, 1], 0).into()
+    } else {
+        (std::net::Ipv6Addr::LOCALHOST, 0).into()
+    };
+    let socket = match std::net::UdpSocket::bind(local) {
+        Ok(s) => s,
+        Err(e) => return refused(&e),
+    };
+    match socket.send_to(b"x", addr) {
+        Ok(n) => format!("reached {n}"),
+        Err(e) => refused(&e),
+    }
 }
 
 /// The exit code of a child whose heap limit could not be set.

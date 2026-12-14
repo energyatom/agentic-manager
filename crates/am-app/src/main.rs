@@ -32,6 +32,9 @@
 //!   persists Stop everything; exit 0, 1 refused, 2 usage) and `agentic
 //!   stop --release [--project <folder>]` (story 4.4: a person releases it,
 //!   on a terminal only)
+//! - `agentic doctor --sandbox` (story 4.16, AD-13: the sandbox self-test;
+//!   exit 0 the parser is isolated, 1 it is not or not supported here, 2
+//!   usage)
 //! - `agentic spike c3 --db PATH [--cron EXPR] [--tz ZONE]` (sleep/wake demo)
 //! - `agentic spike c7` (Keychain store, read, refused overwrite and delete
 //!   of a fresh canary, inside am-secrets: `am_secrets::self_test`)
@@ -199,6 +202,10 @@ async fn app_main() {
             let code = schedules(&argv[1..]);
             std::process::exit(code);
         }
+        Some("doctor") => {
+            let code = doctor(&argv[1..]).await;
+            std::process::exit(code);
+        }
         Some("__spike-run") => spike_run(&args).await,
         Some("spike") => match argv.get(1).map(String::as_str) {
             Some("c3") => c3(&args).await,
@@ -211,10 +218,35 @@ async fn app_main() {
         Some("--version") => say(&format!("agentic {}", env!("CARGO_PKG_VERSION"))),
         _ => {
             warn(
-                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic resume | agentic status | agentic lineage <id> | agentic gate [<item id>] | agentic smoke-local | agentic golden-local <template> <workflow> | agentic stop [--release] | agentic schedules list|pause <id>|resume <id> | agentic spike c3|c7",
+                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic resume | agentic status | agentic lineage <id> | agentic gate [<item id>] | agentic smoke-local | agentic golden-local <template> <workflow> | agentic stop [--release] | agentic schedules list|pause <id>|resume <id> | agentic doctor --sandbox | agentic spike c3|c7",
             );
             std::process::exit(2);
         }
+    }
+}
+
+/// `agentic doctor --sandbox` (story 4.16, AD-13): the sandbox self-test
+/// on this Mac's app data dir; it prints the Doctor lines.
+async fn doctor(args: &[String]) -> i32 {
+    if args != ["--sandbox"] {
+        warn("usage: agentic doctor --sandbox");
+        return 2;
+    }
+    let places = match am_app::runtime::Places::from_env() {
+        Ok(p) => p,
+        Err(e) => {
+            warn(&format!("agentic: {e}"));
+            return 1;
+        }
+    };
+    let isolation = am_app::extract::self_test_current(&places.app_data).await;
+    for line in isolation.doctor_lines() {
+        say(&line);
+    }
+    if isolation == am_app::extract::Isolation::Isolated {
+        0
+    } else {
+        1
     }
 }
 
@@ -728,6 +760,21 @@ async fn serve(args: &Args) -> i32 {
         "agentic: the CLI token for this launch is in {} (owner-only; removed at exit)",
         token_file.display()
     ));
+    // Story 4.16 (AD-13): the sandbox self-test at start, beside serving;
+    // when the parser cannot be isolated, the Doctor lines on stderr.
+    // Nothing here extracts yet (story 4.7 builds each Extractor through
+    // `am_app::extract::isolated_command`, which runs it again).
+    {
+        let app_data = places.app_data.clone();
+        tokio::spawn(async move {
+            let isolation = am_app::extract::self_test_current(&app_data).await;
+            if isolation != am_app::extract::Isolation::Isolated {
+                for line in isolation.doctor_lines() {
+                    warn(&format!("agentic: {line}"));
+                }
+            }
+        });
+    }
     // The pairing code, on this terminal only.
     let _ = am_server::print_pairing_code(
         &state,

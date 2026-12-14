@@ -25,10 +25,14 @@
 //!   the `agentic` binary can never be given one (`xtask/tests/release_deps.rs`).
 //! - [`leak_scan`]: the canary leak scan (story 2.5), also the `leak-scan`
 //!   command `just leak-scan` runs over the owner's folders.
+//! - [`sandbox`]: an extract helper copy, ad hoc signed into the App
+//!   Sandbox in a folder of its own, or left unsigned as the control
+//!   (story 4.16, macOS only).
 #![forbid(unsafe_code)]
 
 pub mod crash;
 pub mod leak_scan;
+pub mod sandbox;
 
 use std::collections::HashMap;
 use std::path::PathBuf;

@@ -11,6 +11,8 @@
 //! the ticket tree, its `(assumed)` entries listed as warnings (the normal
 //! mode, in `just check`); its release mode (`--release --gate <epic>.<id>`)
 //! is for the release gate stories 4.13 and 11.8.
+//! Story 4.16 adds `sign-helpers` (AD-13: the extract helper signed into
+//! the App Sandbox, macOS only).
 //! Later stories add `gen-types` and `bundle-services`. Every check is
 //! offline; `just check` runs them.
 #![forbid(unsafe_code)]
@@ -23,6 +25,7 @@ mod register;
 mod runtime_paths;
 mod seam_guard;
 mod shipped;
+mod sign;
 mod stories;
 mod walk;
 
@@ -37,6 +40,7 @@ const USAGE: &str = "usage: cargo xtask <task> [options]
   runtime-paths [--root <dir>]                      AD-32 runtime paths only in RuntimeLayout
   fixed-hosts  [--root <dir>]                       AD-12 fixed hosts only from the named list
   seam-guard   [--root <dir>]                       test-only seams (NetEgress::with_seams, router_with_fixture) only in tests
+  sign-helpers [--release] [--identity <name>]     macOS: sign agentic-extract into the App Sandbox (AD-13; ad hoc by default)
   register     [--root <dir>] [--register <file>] [--tickets <dir>] [--release --gate <epic>.<id>]
                                                     deferred register checked against the ticket tree; --release: the gate's refusals";
 
@@ -74,6 +78,12 @@ fn main() -> ExitCode {
         "runtime-paths" => runtime_paths::run(&opts.root.clone().unwrap_or_else(repo_root)),
         "fixed-hosts" => fixed_hosts::run(&opts.root.clone().unwrap_or_else(repo_root)),
         "seam-guard" => seam_guard::run(&opts.root.clone().unwrap_or_else(repo_root)),
+        "sign-helpers" => {
+            let root = repo_root();
+            let cwd = std::env::current_dir().unwrap_or_else(|_| root.clone());
+            let target = sign::target_dir(&root, &cwd, std::env::var_os("CARGO_TARGET_DIR"));
+            sign::run(&root, &target, opts.release, opts.identity.as_deref())
+        }
         "register" => {
             let root = opts.root.clone().unwrap_or_else(repo_root);
             let release = match register::gate(opts.release, opts.gate.as_deref()) {
@@ -127,6 +137,7 @@ fn flags(task: &str) -> Option<&'static [&'static str]> {
         "denylist" => &["--root", "--list"],
         "check-forbid" | "runtime-paths" | "fixed-hosts" | "seam-guard" => &["--root"],
         "register" => &["--root", "--register", "--tickets", "--release", "--gate"],
+        "sign-helpers" => &["--release", "--identity"],
         _ => return None,
     })
 }
@@ -146,6 +157,7 @@ struct Options {
     tickets: Option<PathBuf>,
     release: bool,
     gate: Option<String>,
+    identity: Option<String>,
 }
 
 impl Options {
@@ -175,6 +187,7 @@ impl Options {
                 "--register" => o.register = Some(value()?.into()),
                 "--tickets" => o.tickets = Some(value()?.into()),
                 "--gate" => o.gate = Some(value()?),
+                "--identity" => o.identity = Some(value()?),
                 "--release" => o.release = true,
                 other => return Err(format!("unknown option `{other}`")),
             }

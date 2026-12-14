@@ -94,6 +94,21 @@ impl AppDataLayout {
         self.serving_dir().join(format!("{pid}.token"))
     }
 
+    /// A sandbox self-test's canary (story 4.16, AD-13):
+    /// `sandbox-canary-<id>`, owner-only, written fresh for one self-test
+    /// and removed after it. The extract helper is given this one path in
+    /// the app data dir and must be refused when it opens it.
+    pub fn sandbox_canary(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{SANDBOX_CANARY}{id}"))
+    }
+
+    /// Whether `name`, a file name in the app data dir, is a sandbox
+    /// self-test's canary (a stale one is removed by the next self-test).
+    pub fn is_sandbox_canary(&self, name: &str) -> bool {
+        name.strip_prefix(SANDBOX_CANARY)
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+    }
+
     /// One project's `agentic accounts migrate` backups (story 2.13, AD-15
     /// *Migrate*): `backups/accounts-migrate/<project-id>/`, one copy of the
     /// old `models/accounts.yaml` and its manifest per run, never pruned.
@@ -108,6 +123,9 @@ impl AppDataLayout {
         self.dir.join("backups").join("accounts-migrate")
     }
 }
+
+/// The file name prefix of a sandbox self-test's canary.
+const SANDBOX_CANARY: &str = "sandbox-canary-";
 
 /// A project's id (UUIDv7), kept as `project_id` in `company.yaml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

@@ -26,8 +26,9 @@ use crate::child::{Answer, Header, VERSION};
 use crate::{ExtractCaps, ExtractKind, Output, Refusal, timed_out};
 
 /// The program and arguments that start the child. am-app gives
-/// `agentic __exec-clean <dir>/agentic-extract __extract` (story 16 signs
-/// `agentic-extract` with the App Sandbox entitlement on macOS).
+/// `agentic __exec-clean <dir>/agentic-extract __extract` (story 4.16 signs
+/// `agentic-extract` into the App Sandbox on macOS and gives the command
+/// only after its self-test, `am_app::extract::isolated_command`).
 #[derive(Debug, Clone)]
 pub struct ChildCommand {
     pub program: PathBuf,
@@ -711,6 +712,101 @@ impl Extractor {
             Err(_) => Err(failed("its answer was not understood".into())),
         }
     }
+}
+
+/// What the child's isolation check found (story 4.16, AD-13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Probe {
+    /// It opened and read the file (`bytes` read, at most 64), connected,
+    /// or sent (`bytes` sent).
+    Reached { bytes: u64 },
+    /// The OS refused it: `os_error` is the error number (EPERM, 1, from
+    /// the App Sandbox), 0 when the error had none.
+    Refused { os_error: i32 },
+}
+
+/// The isolation check's answer and the line it printed (fixed words and
+/// numbers only; the trust tests check no content is in it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeAnswer {
+    pub outcome: Probe,
+    pub output: String,
+}
+
+/// The most of the isolation check's output that is read.
+const PROBE_OUTPUT: usize = 256;
+
+/// Start `command` (the helper's `__isolation-check <what> <arg>`, through
+/// whatever launcher the caller puts in front) the way a parse starts: an
+/// empty environment, a fresh empty working folder, its own process group,
+/// stdin closed, stderr discarded; kill it at `limit`. `Err` says in words
+/// why there is no answer: it could not start, it did not answer in time,
+/// it exited badly (a crash, such as a sandboxed helper without its
+/// Info.plist) or it printed anything but one line of the expected words.
+pub async fn isolation_probe(
+    command: &ChildCommand,
+    limit: std::time::Duration,
+) -> Result<ProbeAnswer, String> {
+    let cwd = tempfile::tempdir()
+        .map_err(|e| format!("no working folder could be made for the helper: {e}"))?;
+    let mut cmd = tokio::process::Command::new(&command.program);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd
+        .args(&command.args)
+        .env_clear()
+        .current_dir(cwd.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("the helper could not be started: {e}"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "the helper has no output".to_string())?;
+    let work = async {
+        // At most one byte past the limit is read, so a helper that
+        // prints on and on is refused, not buffered.
+        let mut answer = Vec::new();
+        (&mut stdout)
+            .take(PROBE_OUTPUT as u64 + 1)
+            .read_to_end(&mut answer)
+            .await
+            .map_err(|e| format!("the helper's answer could not be read: {e}"))?;
+        if answer.len() > PROBE_OUTPUT {
+            return Err("the helper's answer was not understood".to_string());
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| format!("the helper could not be waited for: {e}"))?;
+        Ok((answer, status))
+    };
+    let (stdout, status) = tokio::time::timeout(limit, work)
+        .await
+        .map_err(|_| format!("the helper did not answer within {} s", limit.as_secs_f64()))??;
+    if !status.success() {
+        return Err(match status.code() {
+            Some(code) => format!("the helper exited with code {code}"),
+            None => format!("the helper exited: {}", exit_signal(&status)),
+        });
+    }
+    let output = String::from_utf8_lossy(&stdout).into_owned();
+    let not_understood = || "the helper's answer was not understood".to_string();
+    let line = output.strip_suffix('\n').ok_or_else(not_understood)?;
+    let (word, number) = line.split_once(' ').ok_or_else(not_understood)?;
+    let outcome = match word {
+        "reached" => Probe::Reached {
+            bytes: number.parse().map_err(|_| not_understood())?,
+        },
+        "refused" => Probe::Refused {
+            os_error: number.parse().map_err(|_| not_understood())?,
+        },
+        _ => return Err(not_understood()),
+    };
+    Ok(ProbeAnswer { outcome, output })
 }
 
 /// How long the parent waits for the end of a failed child's stderr.
