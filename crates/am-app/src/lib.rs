@@ -52,6 +52,7 @@ pub mod schedules;
 pub mod serve_driver;
 pub mod serving;
 pub mod smoke;
+pub mod sources;
 mod spend;
 pub mod spike;
 pub mod stop_hold;

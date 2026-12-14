@@ -315,6 +315,24 @@ impl RuntimeLayout {
         self.dir.join("records")
     }
 
+    /// Story 4.7 (AD-30, AD-39): the drop folder of the Local Repository
+    /// Source `source`.
+    pub fn drop(&self, source: &str) -> PathBuf {
+        self.drops().join(source)
+    }
+
+    /// Story 4.7 (AD-32, amended 2026-12-14, owner): where a load moves
+    /// `source`'s dropped files after their records committed, beside the
+    /// drop folders and never inside one.
+    pub fn drop_archive(&self, source: &str) -> PathBuf {
+        self.dir.join("drop-archive").join(source)
+    }
+
+    /// Story 4.7 (AD-30): `source`'s file records, content-addressed.
+    pub fn records_of(&self, source: &str) -> PathBuf {
+        self.records().join(source)
+    }
+
     /// `knowledge/`, holding `<seat-id>/` and `team-<team-id>/`.
     pub fn knowledge_dir(&self) -> PathBuf {
         self.dir.join("knowledge")

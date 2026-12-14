@@ -849,3 +849,64 @@ pub fn schedules(
     }
     EXIT_OK
 }
+
+/// Story 4.7: `agentic sources load <source-id> [--project <folder>]`: 0 when the
+/// load succeeded, 1 for a load that left files and for every refusal, 2
+/// for bad usage. Prints one line per file, then `load <run-id> <status>:
+/// <counts>`.
+pub async fn sources(
+    args: &[String],
+    ctx: crate::sources::SourcesContext,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let mut out = crate::logging::Redacting::new(out);
+    let mut err = crate::logging::Redacting::new(err);
+    if args.first().map(String::as_str) != Some("load") {
+        return crate::run::usage(
+            &mut err,
+            crate::sources::SOURCES_USAGE,
+            "give `load <source-id>`",
+        );
+    }
+    let (id, project) = match crate::run::parse(&args[1..]) {
+        Ok((positional, project)) => match positional.as_slice() {
+            [id] => (id.clone(), project),
+            _ => {
+                return crate::run::usage(
+                    &mut err,
+                    crate::sources::SOURCES_USAGE,
+                    "give exactly one Source id",
+                );
+            }
+        },
+        Err(why) => return crate::run::usage(&mut err, crate::sources::SOURCES_USAGE, &why),
+    };
+    match crate::sources::load(&id, &project, ctx, &mut out).await {
+        Ok(outcome) => {
+            let _ = writeln!(
+                out,
+                "load {} {}: {} loaded, {} skipped, {} failed, {} left for later",
+                outcome.run_id,
+                outcome.status,
+                outcome.loaded,
+                outcome.skipped,
+                outcome.failed,
+                outcome.left
+            );
+            if outcome.status == "succeeded" {
+                EXIT_OK
+            } else {
+                let _ = writeln!(
+                    err,
+                    "agentic: the load left files in the drop folder; its Failure item names each and why"
+                );
+                EXIT_ERRORS
+            }
+        }
+        Err(words) => {
+            let _ = writeln!(err, "agentic: {words}");
+            EXIT_ERRORS
+        }
+    }
+}

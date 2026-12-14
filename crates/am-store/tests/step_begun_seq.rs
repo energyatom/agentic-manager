@@ -90,7 +90,7 @@ fn the_migration_numbers_every_begun_attempt_per_run_in_begin_order() {
 
     drop(Store::open(&path).expect("migrates"));
 
-    assert_eq!(SCHEMA_VERSION, 42);
+    assert_eq!(SCHEMA_VERSION, 43);
     let c = Connection::open(&path).unwrap();
     assert_eq!(
         seq(&c, "d-failed"),
@@ -167,7 +167,7 @@ fn an_attempts_place_never_changes() {
 fn a_place_is_never_set_but_as_the_trigger_sets_it() {
     let (_dir, path) = db_at_40();
     drop(Store::open(&path).expect("migrates"));
-    assert_eq!(SCHEMA_VERSION, 42);
+    assert_eq!(SCHEMA_VERSION, 43);
     let c = Connection::open(&path).unwrap();
     c.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
 

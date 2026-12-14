@@ -85,7 +85,11 @@ fn write_commands() -> Vec<String> {
 /// pauses), `RecordRefusal` (System(server); audit only). None resumes a
 /// schedule but `ResumeTrigger` (Human only); none raises a cap (Raise
 /// once is `Writer::raise_once`, typed Human).
+/// Story 4.7 adds `Load` (a Local Repository load: `Begin` by its caller,
+/// every other step System-only; it raises a Failure item and a cleanup
+/// notice, never resumes a schedule or raises a cap).
 const KNOWN: &[&str] = &[
+    "Load",
     "CreateRun",
     "StartStep",
     "StartAttempt",

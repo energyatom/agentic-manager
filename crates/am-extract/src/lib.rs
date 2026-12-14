@@ -201,6 +201,22 @@ pub enum Refusal {
         "the file was refused: the parser stopped without an answer ({reason}); nothing was kept"
     )]
     ChildFailed { reason: String },
+    /// Owner, 2026-12-14 (PR 184, question 2): the child ended before it
+    /// began on the file (it could not be started, was killed at start, or
+    /// exited before it read its input and wrote its mark). Nothing of the
+    /// file was learnt, so the file is not blamed and a later try may read
+    /// it. Only the parent says this: a child's own answer never can.
+    #[error(
+        "the file was not read: the parser stopped before it began on the file ({reason}); nothing was kept, and a later try may read it"
+    )]
+    NotStarted {
+        reason: String,
+        /// The child was running with its input when it stopped (a kill, a
+        /// stop or an exit before its mark); false when it could not be
+        /// launched at all (a fault of the Mac, never of the file).
+        #[serde(default)]
+        launched: bool,
+    },
     #[error(
         "the file was refused: the parser's answer passed the {cap}-byte limit and was stopped; nothing was kept"
     )]

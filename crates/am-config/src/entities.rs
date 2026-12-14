@@ -706,6 +706,13 @@ pub struct Source {
     pub trigger: Option<Trigger>,
     pub limits: SourceLimits,
     pub output: SourceOutput,
+    /// Story 4.7 (AD-30, AD-39): what a load does with a dropped file
+    /// after its records committed (local-repository only; `archive` when
+    /// absent). For story 4.17's classifier (AD-15, owner 2026-12-14):
+    /// switching it to `delete` is privilege-widening, confirmed by typing
+    /// the Source id; every other change is a plain edit. Until then the
+    /// loader refuses `delete`.
+    pub cleanup: am_domain::CleanupPolicy,
     /// Render pages built by scripts (http-reader and crawler only).
     pub render: bool,
     /// The date the owner checked the site's terms (`YYYY-MM-DD`).

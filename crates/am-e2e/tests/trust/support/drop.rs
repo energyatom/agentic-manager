@@ -1,0 +1,257 @@
+//! The drop-folder rig (story 4.7, AD-39, AD-30): a stream copy of
+//! `fixtures/projects/drop-folder` opened once (so its runtime folder
+//! exists), files put in a Source's drop folder with a settled modified
+//! time, and `agentic sources load <id>` run in process with am-testkit's
+//! interactive `FakeTerminal`. The extract child is am-e2e's
+//! `extract_child` (the same body as `agentic-extract`), handed to the
+//! load as an `IsolatedCommand` made for tests; the load still builds
+//! each extractor through `checked_for(<drop folder>)`. No network, no
+//! model.
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use am_app::extract::IsolatedCommand;
+use am_app::runtime::{OpenRequest, Opened, Places, Prompt, open_project};
+use am_domain::RuntimeLayout;
+use am_store::Reader;
+use am_testkit::{FakeProjectIdentity, FakeTerminal};
+
+pub const HOST: &str = "Test Mac";
+
+struct NoPrompt;
+
+impl Prompt for NoPrompt {
+    fn interactive(&self) -> bool {
+        false
+    }
+    fn ask(&mut self, _question: &str) -> bool {
+        false
+    }
+}
+
+#[derive(Debug)]
+pub struct Ran {
+    pub code: i32,
+    pub out: String,
+    pub err: String,
+}
+
+impl Ran {
+    pub fn all(&self) -> String {
+        format!("{}\n{}", self.out, self.err)
+    }
+    /// The load run's id, from the `load <id> <status>` line.
+    pub fn run_id(&self) -> String {
+        self.out
+            .lines()
+            .find_map(|l| l.strip_prefix("load ")?.split_whitespace().next())
+            .unwrap_or_else(|| panic!("no `load <id>` line: {}", self.all()))
+            .to_string()
+    }
+}
+
+/// The extract child binary built beside these tests.
+pub fn child() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_extract_child"))
+}
+
+/// The test's isolated command: the extract child, tied to the file at
+/// `helper` (its own folder is the one `checked_for` keeps a load out of).
+pub fn isolated(helper: &Path) -> IsolatedCommand {
+    IsolatedCommand::for_tests(
+        helper.to_path_buf(),
+        vec![am_extract::child::MODE.into()],
+        helper.to_path_buf(),
+    )
+    .expect("the helper is a file")
+}
+
+pub struct Env {
+    pub dir: tempfile::TempDir,
+    pub places: Places,
+    pub root: PathBuf,
+    pub layout: RuntimeLayout,
+    pub helper: PathBuf,
+}
+
+impl Env {
+    /// The fixture project with its home in a fresh temporary folder.
+    pub fn new() -> Env {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        Env::with_home(dir, home, child())
+    }
+
+    /// The fixture project with its home at `home` (inside `dir`), and the
+    /// load's extract helper `helper`.
+    pub fn with_home(dir: tempfile::TempDir, home: PathBuf, helper: PathBuf) -> Env {
+        std::fs::create_dir_all(&home).unwrap();
+        let places = Places::under(&home.join("Library/Application Support"), &home);
+        let root = dir.path().join("projects").join("drop-folder");
+        am_testkit::copy_tree(&am_testkit::fixture("projects/drop-folder"), &root);
+        let root = root.canonicalize().unwrap();
+        let opened = open(&places, &root);
+        let layout = opened.layout.clone();
+        drop(opened);
+        Env {
+            dir,
+            places,
+            root,
+            layout,
+            helper,
+        }
+    }
+
+    pub fn open(&self) -> Opened {
+        open(&self.places, &self.root)
+    }
+
+    pub fn reader(&self) -> Reader {
+        Reader::open(&self.layout.state_db()).unwrap()
+    }
+
+    pub fn drop_dir(&self, source: &str) -> PathBuf {
+        self.layout.drop(source)
+    }
+
+    pub fn archive_dir(&self, source: &str) -> PathBuf {
+        self.layout.drop_archive(source)
+    }
+
+    /// Writes `name` in `source`'s drop folder, modified a minute ago (a
+    /// file whose writing has finished).
+    pub fn put(&self, source: &str, name: &str, bytes: &[u8]) -> PathBuf {
+        let dir = self.drop_dir(source);
+        private_dir(&dir);
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        settle(&path);
+        path
+    }
+
+    /// `agentic sources load <source> --project <root>`, in process.
+    pub async fn load(&self, source: &str) -> Ran {
+        self.load_with(source, Ok(isolated(&self.helper)), FakeTerminal::new())
+            .await
+    }
+
+    pub async fn load_with(
+        &self,
+        source: &str,
+        extract: Result<IsolatedCommand, String>,
+        term: FakeTerminal,
+    ) -> Ran {
+        let argv: Vec<String> = vec![
+            "load".into(),
+            source.into(),
+            "--project".into(),
+            self.root.to_string_lossy().into_owned(),
+        ];
+        let ctx = am_app::sources::SourcesContext {
+            places: self.places.clone(),
+            identity: Arc::new(FakeProjectIdentity::new(HOST)),
+            terminal: Box::new(term),
+            extract,
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = am_app::sources::sources(&argv, ctx, &mut out, &mut err).await;
+        Ran {
+            code,
+            out: String::from_utf8(out).unwrap(),
+            err: String::from_utf8(err).unwrap(),
+        }
+    }
+
+    /// The names left in a folder (none when it does not exist).
+    pub fn names(&self, dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = match std::fs::read_dir(dir) {
+            Ok(entries) => entries
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        names.sort();
+        names
+    }
+
+    /// The records of `source`, oldest first.
+    pub fn records(&self, source: &str) -> Vec<am_store::SourceRecordRow> {
+        self.reader().source_records(source).unwrap()
+    }
+
+    /// The open Inbox items of a run.
+    pub fn items(&self, run_id: &str) -> Vec<am_store::InboxItemRow> {
+        self.reader().inbox_items(run_id).unwrap()
+    }
+}
+
+pub fn open(places: &Places, root: &Path) -> Opened {
+    open_project(
+        places,
+        &FakeProjectIdentity::new(HOST),
+        &OpenRequest {
+            root: root.to_path_buf(),
+            confirm_move: false,
+            take_over: false,
+        },
+        &mut NoPrompt,
+    )
+    .unwrap()
+}
+
+/// A folder made owner-only, as the runtime folder's are.
+pub fn private_dir(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+/// Sets a file's modified time a minute back.
+pub fn settle(path: &Path) {
+    let f = std::fs::File::options().write(true).open(path).unwrap();
+    f.set_modified(SystemTime::now() - Duration::from_secs(60))
+        .unwrap();
+}
+
+/// sha256 hex of `bytes`.
+pub fn sha256(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+/// The five kinds the ticket names, as bytes: a PDF with a text layer,
+/// an xlsx, a docx (a zip package), a PNG and a text file.
+pub fn five(tag: &str) -> Vec<(String, Vec<u8>)> {
+    vec![
+        (
+            "report.pdf".into(),
+            super::extract::pdf_pages(&[&format!("pdf text {tag}")]),
+        ),
+        (
+            "sheet.xlsx".into(),
+            super::extract::xlsx(&[&["ref", tag], &["a", "b"]]),
+        ),
+        (
+            "letter.docx".into(),
+            super::extract::zip_of(&[("word/document.xml", format!("<w>{tag}</w>").as_bytes())]),
+        ),
+        ("picture.png".into(), png(tag)),
+        (
+            "notes.txt".into(),
+            format!("plain notes {tag}\n").into_bytes(),
+        ),
+    ]
+}
+
+/// A PNG's signature followed by `tag` (the load never parses it).
+pub fn png(tag: &str) -> Vec<u8> {
+    let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
+    b.extend_from_slice(tag.as_bytes());
+    b
+}

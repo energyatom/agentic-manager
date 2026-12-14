@@ -221,13 +221,15 @@ async fn every_child_death_is_a_refused_file_with_no_text() {
     linked.write("a.txt", b"x");
     let answer = r#"{"ok":{"Text":{"text":"leaked words","encoding":"utf-8"}}}"#;
     let cases = [
-        ("abort", "cat >/dev/null; kill -ABRT $$".to_string()),
+        // `\006`: the child's mark that it read its input and began on
+        // the file (PR 184, question 2); a death after it is the file's.
+        ("abort", "cat >/dev/null; printf '\\006'; kill -ABRT $$".to_string()),
         (
             "panic exit",
-            "cat >/dev/null; echo \"thread 'main' panicked at x.rs:1:1\" >&2; exit 101".into(),
+            "cat >/dev/null; printf '\\006'; echo \"thread 'main' panicked at x.rs:1:1\" >&2; exit 101".into(),
         ),
-        ("SIGKILL", "cat >/dev/null; kill -KILL $$".into()),
-        ("non-zero exit", "cat >/dev/null; exit 3".into()),
+        ("SIGKILL", "cat >/dev/null; printf '\\006'; kill -KILL $$".into()),
+        ("non-zero exit", "cat >/dev/null; printf '\\006'; exit 3".into()),
         ("empty answer", "cat >/dev/null; exit 0".into()),
         (
             "cut answer",
@@ -262,6 +264,37 @@ async fn every_child_death_is_a_refused_file_with_no_text() {
     still_up(&extractor(caps()), &linked).await;
 }
 
+/// Owner, 2026-12-14 (PR 184, question 2): a child that died before it
+/// began on the file (killed at start, its heap limit not set, an exit
+/// before it read its input) is a start failure, not the file's: a
+/// `NotStarted` refusal that says so, with no text, and nothing kept.
+#[tokio::test]
+async fn a_child_that_died_before_it_began_is_not_blamed_on_the_file() {
+    let linked = Linked::new();
+    linked.write("a.txt", b"x");
+    for (case, script) in [
+        ("SIGKILL at start", "kill -KILL $$"),
+        ("abort at start", "kill -ABRT $$"),
+        ("exit before reading", "exit 5"),
+        (
+            "read, then SIGKILL before the mark",
+            "cat >/dev/null; kill -KILL $$",
+        ),
+    ] {
+        let ex = Extractor::new(shell(script), caps());
+        let err = ex
+            .extract_file(&linked.root, "a.txt", ExtractKind::Text)
+            .await
+            .expect_err(case);
+        assert!(matches!(err, Refusal::NotStarted { .. }), "{case}: {err:?}");
+        let words = err.to_string();
+        assert!(words.contains("before it began"), "{case}: {words}");
+        assert!(words.contains("nothing was kept"), "{case}: {words}");
+        assert!(!words.contains("file was refused"), "{case}: {words}");
+    }
+    still_up(&extractor(caps()), &linked).await;
+}
+
 /// A child that died on an allocation past its heap limit (Rust's own
 /// last words on stderr, then SIGABRT) is the memory limit, worded.
 #[tokio::test]
@@ -285,7 +318,9 @@ async fn an_allocation_failure_is_the_memory_limit_in_words() {
     assert_worded("allocation failure", &err);
     // The same words on stderr without the abort are not believed.
     let ex = Extractor::new(
-        shell("cat >/dev/null; echo 'memory allocation of 1 bytes failed' >&2; exit 3"),
+        shell(
+            "cat >/dev/null; printf '\\006'; echo 'memory allocation of 1 bytes failed' >&2; exit 3",
+        ),
         caps(),
     );
     let err = ex

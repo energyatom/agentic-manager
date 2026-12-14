@@ -462,6 +462,20 @@ fn from_child(refusal: Refusal, kind: ExtractKind, caps: &ExtractCaps) -> Refusa
     }
 }
 
+/// Whether the stopped child had sent anything not yet read (its mark, say):
+/// a byte already in the pipe means it began on the file before the stop.
+async fn sent_anything(stdout: &mut tokio::process::ChildStdout) -> bool {
+    let mut byte = [0u8; 1];
+    matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            stdout.read(&mut byte)
+        )
+        .await,
+        Ok(Ok(1))
+    )
+}
+
 /// The child's resident memory in bytes, or `None` once it is gone.
 #[cfg(target_os = "macos")]
 async fn resident_bytes(pid: u32) -> Option<u64> {
@@ -654,8 +668,17 @@ impl Extractor {
         deadline: tokio::time::Instant,
     ) -> Result<Output, Refusal> {
         let failed = |reason: String| Refusal::ChildFailed { reason };
+        // Before the child has the file, an end is never the file's.
+        let not_launched = |reason: String| Refusal::NotStarted {
+            reason,
+            launched: false,
+        };
+        let not_started = |reason: String| Refusal::NotStarted {
+            reason,
+            launched: true,
+        };
         let cwd = tempfile::tempdir()
-            .map_err(|e| failed(format!("no working folder could be made for it: {e}")))?;
+            .map_err(|e| not_launched(format!("no working folder could be made for it: {e}")))?;
         let mut command = tokio::process::Command::new(&self.command.program);
         // Its own process group, so a kill reaches anything it started.
         #[cfg(unix)]
@@ -675,7 +698,7 @@ impl Extractor {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| failed(format!("it could not be started: {e}")))?;
+            .map_err(|e| not_launched(format!("it could not be started: {e}")))?;
         let header = Header {
             v: VERSION,
             kind,
@@ -683,20 +706,20 @@ impl Extractor {
             len: bytes.len() as u64,
         };
         let mut request = serde_json::to_vec(&header)
-            .map_err(|e| failed(format!("the request could not be written: {e}")))?;
+            .map_err(|e| not_launched(format!("the request could not be written: {e}")))?;
         request.push(b'\n');
         let mut stdin = child
             .stdin
             .take()
-            .ok_or_else(|| failed("it has no input".into()))?;
+            .ok_or_else(|| not_launched("it has no input".into()))?;
         let mut stdout = child
             .stdout
             .take()
-            .ok_or_else(|| failed("it has no output".into()))?;
+            .ok_or_else(|| not_launched("it has no output".into()))?;
         let stderr = child
             .stderr
             .take()
-            .ok_or_else(|| failed("it has no error output".into()))?;
+            .ok_or_else(|| not_launched("it has no error output".into()))?;
         // Drained beside the read, so a child that writes there cannot
         // block; only the tail is kept, and only for `heap_exhausted`.
         let tail = tokio::spawn(stderr_tail(stderr));
@@ -711,14 +734,29 @@ impl Extractor {
         let memory = self.caps.max_child_memory;
         let group = child.id();
         let watch = memory_watch(group, memory);
+        // Set once the child's first byte (its mark, or anything) arrives:
+        // a stop before it (the time limit, the memory watch) is not the
+        // file's (PR 184, question 2).
+        let began = std::sync::atomic::AtomicBool::new(false);
         let work = async {
             let mut answer = Vec::new();
-            (&mut stdout)
-                .take(cap + 1)
-                .read_to_end(&mut answer)
+            let mut first = [0u8; 1];
+            let n = stdout
+                .read(&mut first)
                 .await
                 .map_err(|e| failed(format!("its answer could not be read: {e}")))?;
-            if answer.len() as u64 > cap {
+            if n == 1 {
+                began.store(true, std::sync::atomic::Ordering::SeqCst);
+                answer.push(first[0]);
+                // One more byte for the child's `BEGAN` mark.
+                (&mut stdout)
+                    .take(cap + 1)
+                    .read_to_end(&mut answer)
+                    .await
+                    .map_err(|e| failed(format!("its answer could not be read: {e}")))?;
+            }
+            let marked = usize::from(answer.first() == Some(&crate::child::BEGAN));
+            if (answer.len() - marked) as u64 > cap {
                 return Err(Refusal::OutputTooLarge { cap });
             }
             let status = stop_and_reap(&mut child, group)
@@ -728,24 +766,48 @@ impl Extractor {
         };
         let outcome = tokio::time::timeout_at(deadline, async {
             tokio::select! {
+                // The child's answer first: a mark already sent is read
+                // before a stop is believed (PR 184 final review).
+                biased;
                 done = work => done,
                 refusal = watch => Err(refusal),
             }
         })
         .await;
         writer.abort();
+        let mut had_begun = began.load(std::sync::atomic::Ordering::SeqCst);
         let (answer, status) = match outcome {
             Err(_) => {
                 tail.abort();
                 kill_all(&mut child, group).await;
+                had_begun = had_begun || sent_anything(&mut stdout).await;
+                if !had_begun {
+                    return Err(not_started(format!(
+                        "it had not begun on the file when the {} s time limit passed",
+                        self.caps.time_limit.as_secs_f64()
+                    )));
+                }
                 return Err(timed_out(self.caps.time_limit));
             }
             Ok(Err(refusal)) => {
                 tail.abort();
                 kill_all(&mut child, group).await;
+                had_begun = had_begun || sent_anything(&mut stdout).await;
+                if !had_begun {
+                    return Err(not_started(format!(
+                        "it was stopped before it began on the file: {refusal}"
+                    )));
+                }
                 return Err(refusal);
             }
             Ok(Ok(done)) => done,
+        };
+        // The child began on the file when it wrote its mark, or anything.
+        let began = !answer.is_empty();
+        let marked = answer.first() == Some(&crate::child::BEGAN);
+        let answer = match answer.split_first() {
+            Some((&crate::child::BEGAN, rest)) => rest.to_vec(),
+            _ => answer,
         };
         if !status.success() {
             // Its group was killed before the reap, so nothing should hold
@@ -761,11 +823,29 @@ impl Extractor {
                     cap: crate::CHILD_HEAP_LIMIT,
                 });
             }
-            return Err(failed(match status.code() {
+            let reason = match status.code() {
                 Some(crate::child::HEAP_NOT_SET) => "its memory limit could not be set".into(),
                 Some(code) => format!("it exited with code {code}"),
                 None => exit_signal(&status),
-            }));
+            };
+            // Before its mark, the launcher's own codes (it could not become
+            // the helper) and the helper's codes from before it reads its
+            // input (a wrong command line, no memory limit) are launch
+            // failures: never the file's, never counted against it. The
+            // helper never exits with the launcher's codes
+            // (`child::EXIT_CODES`, tested).
+            let before_input = status.code().is_some_and(|c| {
+                crate::child::LAUNCHER_CODES.contains(&c)
+                    || c == crate::child::WRONG_COMMAND_LINE
+                    || c == crate::child::HEAP_NOT_SET
+            });
+            return Err(if began {
+                failed(reason)
+            } else if before_input {
+                not_launched(reason)
+            } else {
+                not_started(reason)
+            });
         }
         tail.abort();
         let line = answer.strip_suffix(b"\n").unwrap_or(&answer);
@@ -779,6 +859,11 @@ impl Extractor {
             Ok(Answer::Ok(output)) => {
                 check_answer(&output, kind, &self.caps)?;
                 Ok(output)
+            }
+            // The child's own refusals before its mark (a header from
+            // another build, input that ended early) are not the file's.
+            Ok(Answer::Refused(Refusal::ChildFailed { reason })) if !marked => {
+                Err(not_launched(format!("it refused the request: {reason}")))
             }
             Ok(Answer::Refused(refusal)) => Err(from_child(refusal, kind, &self.caps)),
             Err(_) => Err(failed("its answer was not understood".into())),

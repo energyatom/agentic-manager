@@ -130,6 +130,11 @@ dependencies = [
 [[package]]
 name = "am-connectors"
 version = "0.0.1"
+dependencies = [
+ "am-domain",
+ "hex",
+ "sha2 0.11.1",
+]
 
 [[package]]
 name = "am-desktop"
@@ -157,6 +162,7 @@ dependencies = [
  "am-api",
  "am-app",
  "am-config",
+ "am-connectors",
  "am-domain",
  "am-engine",
  "am-extract",

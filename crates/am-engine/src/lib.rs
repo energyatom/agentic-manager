@@ -39,6 +39,7 @@ pub mod run;
 pub mod schedule_words;
 pub mod scheduler;
 pub mod schema;
+pub mod sources;
 pub mod stop;
 pub mod structured;
 pub mod toolgate;

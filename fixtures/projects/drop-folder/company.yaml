@@ -1,0 +1,7 @@
+schema_version: 2
+name: Drop Folder Project
+timezone: UTC
+currency: EUR
+teams:
+  - id: core
+    name: Core team

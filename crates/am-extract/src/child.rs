@@ -51,8 +51,9 @@ pub(crate) enum Answer {
 
 /// The request and answer format; 2 since DR-351 added the text marks, 3
 /// since the part-unread mark (owner, 2026-12-14), so a helper from another
-/// build is refused, never half understood.
-pub(crate) const VERSION: u32 = 3;
+/// build is refused, never half understood. Public for the trust test that
+/// drives the real child (PR 184).
+pub const VERSION: u32 = 3;
 /// The longest header line the child reads.
 const MAX_HEADER: u64 = 64 * 1024;
 
@@ -114,7 +115,7 @@ fn isolation_check(what: &std::ffi::OsStr, arg: &std::ffi::OsStr) -> i32 {
     let mut out = std::io::stdout().lock();
     match writeln!(out, "{line}").and_then(|_| out.flush()) {
         Ok(()) => 0,
-        Err(_) => 4,
+        Err(_) => NOT_SENT,
     }
 }
 
@@ -160,6 +161,31 @@ fn probe_udp(addr: std::net::SocketAddr) -> String {
 
 /// The exit code of a child whose heap limit could not be set.
 pub const HEAP_NOT_SET: i32 = 5;
+/// Exit code when the answer could not be written as JSON.
+pub const ANSWER_NOT_WRITTEN: i32 = 3;
+/// Exit code when the mark or the answer could not be sent.
+pub const NOT_SENT: i32 = 4;
+/// Every code the helper's own `run_binary` returns (a panic that escaped
+/// would be Rust's 101; an abort or a kill is a signal, not a code).
+pub const EXIT_CODES: [i32; 6] = [
+    0,
+    WRONG_COMMAND_LINE,
+    ANSWER_NOT_WRITTEN,
+    NOT_SENT,
+    HEAP_NOT_SET,
+    101,
+];
+/// The launcher's (`agentic __exec-clean`) own codes when it could not
+/// become the helper: 126 (its descriptors could not be closed), 127 (the
+/// exec failed). None is in [`EXIT_CODES`], so either one ending a child
+/// before its mark is a launch failure, never the file's.
+pub const LAUNCHER_CODES: [i32; 2] = [126, 127];
+
+/// The one byte the child writes on stdout once it has read its whole
+/// input and begins on the file, before its answer (PR 184, question 2):
+/// a child that ends without it began on nothing, so its end is not the
+/// file's.
+pub const BEGAN: u8 = 0x06;
 
 /// Set `heap` to the child's limit (a no-op when it already holds it),
 /// then check that it is the allocator
@@ -194,11 +220,19 @@ pub fn main(heap: &'static Heap) -> i32 {
     std::panic::set_hook(Box::new(|_| {}));
     let stdin = std::io::stdin();
     let mut caps = None;
-    let answer = serve(&mut stdin.lock(), &mut caps);
+    let answer = serve(&mut stdin.lock(), &mut caps, &mut || {
+        let mut out = std::io::stdout().lock();
+        // A mark that cannot be sent: stop before the parse, so a crash
+        // can never follow an unsent mark (it would read as a start
+        // failure and be retried).
+        if out.write_all(&[BEGAN]).and_then(|_| out.flush()).is_err() {
+            std::process::exit(NOT_SENT);
+        }
+    });
     let mut out = std::io::stdout().lock();
     let mut line = match serde_json::to_string(&answer) {
         Ok(l) => l,
-        Err(_) => return 3,
+        Err(_) => return ANSWER_NOT_WRITTEN,
     };
     // An answer past the parent's read limit (text heavy with escaped
     // control characters, say) is refused here, in words.
@@ -209,7 +243,7 @@ pub fn main(heap: &'static Heap) -> i32 {
             cap: caps.max_expanded_bytes,
         })) {
             Ok(l) => l,
-            Err(_) => return 3,
+            Err(_) => return ANSWER_NOT_WRITTEN,
         };
     }
     match out
@@ -218,7 +252,7 @@ pub fn main(heap: &'static Heap) -> i32 {
         .and_then(|_| out.flush())
     {
         Ok(()) => 0,
-        Err(_) => 4,
+        Err(_) => NOT_SENT,
     }
 }
 
@@ -229,7 +263,12 @@ fn bad(reason: &str) -> Answer {
 }
 
 /// Read one request from `input` and answer it.
-pub(crate) fn serve(input: &mut dyn BufRead, caps: &mut Option<ExtractCaps>) -> Answer {
+/// `began` is called once the whole input is read, just before the parse.
+pub(crate) fn serve(
+    input: &mut dyn BufRead,
+    caps: &mut Option<ExtractCaps>,
+    began: &mut dyn FnMut(),
+) -> Answer {
     let mut line = Vec::new();
     if input.take(MAX_HEADER).read_until(b'\n', &mut line).is_err() || !line.ends_with(b"\n") {
         return bad("the request header was missing or too long");
@@ -252,6 +291,7 @@ pub(crate) fn serve(input: &mut dyn BufRead, caps: &mut Option<ExtractCaps>) -> 
     if input.take(header.len).read_to_end(&mut bytes).is_err() || bytes.len() as u64 != header.len {
         return bad("the input ended early");
     }
+    began();
     match std::panic::catch_unwind(|| parse(header.kind, &header.caps, &bytes)) {
         Ok(Ok(output)) => Answer::Ok(output),
         Ok(Err(refusal)) => Answer::Refused(refusal),
@@ -268,6 +308,43 @@ mod tests {
     /// A `Heap` that is not the process's allocator is caught: the child
     /// would otherwise parse with no limit at all. (Unit tests run on the
     /// system allocator; the trust tests prove the armed limit.)
+    /// PR 184 final review (finding 2): every exit code the helper itself
+    /// returns differs from the launcher's own 126 and 127 (exec failed),
+    /// so the parent can tell a launch failure from the helper's end.
+    #[test]
+    fn the_helper_never_exits_with_the_launchers_codes() {
+        for code in EXIT_CODES {
+            assert!(!LAUNCHER_CODES.contains(&code), "{code}");
+        }
+    }
+
+    /// PR 184 final review: the mark is given only once the whole input
+    /// is read: never for a short input or a bad header.
+    #[test]
+    fn the_mark_comes_only_after_the_whole_input() {
+        let header = |len: usize| {
+            let h = serde_json::json!({
+                "v": VERSION, "kind": ExtractKind::Text,
+                "caps": ExtractCaps::default(), "len": len,
+            });
+            format!("{h}\n").into_bytes()
+        };
+        let run = |input: Vec<u8>| {
+            let mut marked = 0;
+            let answer = serve(&mut input.as_slice(), &mut None, &mut || marked += 1);
+            (marked, answer)
+        };
+        let mut whole = header(5);
+        whole.extend_from_slice(b"hello");
+        let (marked, answer) = run(whole);
+        assert_eq!(marked, 1);
+        assert!(matches!(answer, Answer::Ok(_)), "{answer:?}");
+        let mut short = header(10);
+        short.extend_from_slice(b"hello");
+        assert_eq!(run(short).0, 0);
+        assert_eq!(run(b"not a header\n".to_vec()).0, 0);
+    }
+
     #[test]
     fn a_heap_that_is_not_the_allocator_fails_closed() {
         static NOT_THE_ALLOCATOR: Heap = crate::unlimited_heap();
