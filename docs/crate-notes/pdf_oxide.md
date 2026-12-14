@@ -110,7 +110,11 @@ Owner, 2026-12-14: truncation and resource warnings refuse, as built; a
 missing-character warning keeps the text, marked "incomplete: some
 characters couldn't be decoded"; a Type0 font with no ToUnicode keeps the
 text, marked "incomplete: text may be inaccurate (font has no character
-map)" (both marks can apply). `am_extract::pdf_log` tells the sites apart
+map)" (both marks can apply). Owner, 2026-12-14, later: "Mark that warning
+"incomplete: part of the file may not have been read" instead of refusing.
+Keep refusing real resource and truncation failures and the corrupt-object
+case, and keep the missing-page check" (the warning is `object` 291 below;
+any mark can apply with the others). `am_extract::pdf_log` tells the sites apart
 by the record's static metadata only (level Warn, `module_path_static`,
 `line`, target equal to the module path), never by its message. The sites,
 read in 0.3.78's source:
@@ -120,10 +124,28 @@ read in 0.3.78's source:
 | `fonts::font_dict` 4882 | a CID "could not be mapped to Unicode" (U+FFFD, then dropped) | missing character |
 | `fonts::unicode_decode` 194 | a code "is not a valid Unicode code point" ("?" in its place) | missing character |
 | `fonts::font_dict` 1091 | a Type0 font "has no ToUnicode entry!" (CIDs then read as code points) | no character map |
-| every other warn, any error | resource, truncation, corrupt object, ... | refuse |
+| `object` 291 | "Dictionary used where Stream expected, treating as empty stream" | part of the file may not have been read |
+| every other warn, any error | resource, truncation, corrupt object (`document` 3679), ... | refuse |
+
+`object` 291 is not a resource failure (PR 183 called it one; that was
+wrong): `decode_stream_data` met a dictionary where it expected a stream
+and returned no bytes. In the Hindi licence the caller is the writing-mode
+probe (`fonts::font_dict` ~2347), which decodes every non-name font
+`/Encoding` as a stream; its fonts have an inline `/Encoding /Differences`
+dictionary, which `parse_encoding` still applies, so the text is whole. A
+page whose `/Contents` is a dictionary reaches the same line: the page
+gives no text and the missing-page check names it beside the mark. Any
+other caller's loss is not visible to us, hence the owner's wording. Expect the mark often: any font whose
+`/Encoding` is an inline dictionary (common in LaTeX and word-processor
+output) logs 291 with nothing lost, and static metadata cannot tell that
+case from a real loss. The mark is for the file, not a page: a 291 during
+page N's content decode (one `/Contents` array element that is a
+dictionary) no longer refuses naming page N; the page is named only if it
+gives no text.
 
 On a version bump, re-read these lines: a moved line refuses again (fail
-closed). For 4882 and 1091 `rule_14_page_check`'s mark tests then turn red;
+closed). For 4882, 1091 and object 291 `rule_14_page_check`'s mark tests
+then turn red;
 no hand-built PDF reaches 194 (pdf_oxide maps an invalid code to U+FFFD
 before it in the paths we found), so only the `pdf_log` unit test names it
 and a moved 194 would refuse silently. Still silent: a
@@ -136,3 +158,11 @@ characters; Japanese and Korean: no character map), 2 refused (the Hindi
 licence and the ENERGY STAR guide: `object` 291 "Dictionary used where
 Stream expected"; the guide also `document` 3679, a corrupt object read as
 Null).
+
+Remeasured 2026-12-14 after the `object` 291 mark: 50 read (42 text, 2 no
+text layer, 6 kept and marked: the five above and the Hindi licence, "part
+of the file may not have been read", no page missing), 1 refused (the
+ENERGY STAR guide, `document` 3679, a corrupt object). `rule_14_page_check`
+reads the Hindi licence from `/Library/Documentation/License.lpdf` when it
+is present (skipped elsewhere, e.g. Linux CI); Apple's PDF is never copied
+into the repo.

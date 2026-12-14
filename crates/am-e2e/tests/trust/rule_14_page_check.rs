@@ -511,7 +511,8 @@ async fn a_missing_character_warning_keeps_the_text_and_marks_it() {
         marks,
         TextMarks {
             chars_missing: true,
-            no_char_map: false
+            no_char_map: false,
+            part_unread: false
         }
     );
     assert_eq!(notice, CHARS_MISSING);
@@ -529,7 +530,8 @@ async fn a_font_without_a_character_map_keeps_the_text_and_marks_it() {
         marks,
         TextMarks {
             chars_missing: false,
-            no_char_map: true
+            no_char_map: true,
+            part_unread: false
         }
     );
     assert_eq!(notice, NO_CHAR_MAP);
@@ -546,7 +548,8 @@ async fn both_character_marks_can_apply_at_once() {
         marks,
         TextMarks {
             chars_missing: true,
-            no_char_map: true
+            no_char_map: true,
+            part_unread: false
         }
     );
     assert!(notice.contains(CHARS_MISSING), "{notice}");
@@ -590,6 +593,113 @@ async fn a_mark_and_missing_pages_are_said_together() {
     }
 }
 
+// Owner, 2026-12-14: "Mark that warning "incomplete: part of the file may
+// not have been read" instead of refusing. Keep refusing real resource and
+// truncation failures and the corrupt-object case, and keep the
+// missing-page check. Add the Hindi licence to the test set as an expected
+// "incomplete" read." The warning is pdf_oxide 0.3.78 `object` 291,
+// "Dictionary used where Stream expected, treating as empty stream".
+
+const PART_UNREAD: &str = "incomplete: part of the file may not have been read";
+
+/// A one-page PDF drawing `(Hello world)` in a Type1 font whose /Encoding is
+/// an inline /Differences dictionary, not a stream: pdf_oxide 0.3.78's
+/// writing-mode probe (`fonts::font_dict` ~2347) decodes it as a stream and
+/// logs `object` 291. The Differences still apply, so the text is whole.
+fn differences_encoding_pdf() -> Vec<u8> {
+    extract::pdf_of(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Fd 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [ 72 /H 101 /e ] >> >>".to_vec(),
+        extract::stream_obj("", b"BT /Fd 12 Tf 72 720 Td (Hello world) Tj ET"),
+    ])
+}
+
+/// The dictionary-as-stream warning keeps the whole text, marked in the
+/// owner's words.
+#[tokio::test]
+async fn a_dictionary_read_as_a_stream_keeps_the_text_and_marks_it() {
+    let got = extract_pdf(differences_encoding_pdf()).await;
+    let (text, marks, notice) = kept_and_marked("inline /Differences encoding", got);
+    assert!(text.contains("Hello world"), "{text}");
+    assert_eq!(
+        marks,
+        TextMarks {
+            chars_missing: false,
+            no_char_map: false,
+            part_unread: true
+        }
+    );
+    assert_eq!(notice, PART_UNREAD);
+}
+
+/// A page whose /Contents is a dictionary, not a stream: the same warning
+/// marks the extract, and the missing-page check still names the page that
+/// gave no text.
+#[tokio::test]
+async fn a_dictionary_page_content_is_marked_and_its_page_named() {
+    let pdf = three_pages_with_middle(b"<< /Note (not a stream) >>".to_vec());
+    match extract_pdf(pdf).await {
+        Ok(
+            ref e @ Extraction::PartialText {
+                pages: 3,
+                ref without_text,
+                marks,
+                ..
+            },
+        ) => {
+            assert_eq!(without_text, &vec![2]);
+            assert!(
+                marks.part_unread && !marks.chars_missing && !marks.no_char_map,
+                "{marks:?}"
+            );
+            let notice = e.notice().unwrap();
+            assert!(notice.starts_with(PART_UNREAD), "{notice}");
+            assert!(notice.contains("no text read from page 2 of 3"), "{notice}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The macOS licence in Hindi (its fonts have inline /Differences
+/// encodings) reads as incomplete with that mark, not refused. Apple's PDF
+/// is never copied into the repo: read from the system path when present
+/// (macOS), skipped where absent (Linux CI).
+#[tokio::test]
+async fn the_hindi_licence_reads_as_incomplete() {
+    let path = std::path::Path::new(
+        "/Library/Documentation/License.lpdf/Contents/Resources/hi.lproj/License.pdf",
+    );
+    let Ok(pdf) = std::fs::read(path) else {
+        eprintln!("skipped: {} is not present here", path.display());
+        return;
+    };
+    match extract_pdf(pdf).await {
+        Ok(
+            ref e @ Extraction::PartialText {
+                ref text,
+                ref without_text,
+                marks,
+                ..
+            },
+        ) => {
+            assert!(without_text.is_empty(), "{without_text:?}");
+            let UntrustedContent::Text(t) = text.content() else {
+                panic!("{text:?}");
+            };
+            assert!(
+                t.chars().any(|c| ('\u{900}'..='\u{97f}').contains(&c)),
+                "no Devanagari read"
+            );
+            assert!(marks.part_unread, "{marks:?}");
+            let notice = e.notice().unwrap();
+            assert!(notice.contains(PART_UNREAD), "{notice}");
+        }
+        other => panic!("not an incomplete read: {other:?}"),
+    }
+}
+
 /// The marks cross the wire checked: a child's partial answer with a mark
 /// and no missing page is accepted; one with neither a mark nor a missing
 /// page is refused (it would be whole text claiming to be partial).
@@ -597,23 +707,29 @@ async fn a_mark_and_missing_pages_are_said_together() {
 async fn a_child_answer_with_a_mark_and_no_missing_page_is_accepted() {
     let linked = Linked::new();
     linked.write("a.pdf", b"%PDF");
-    let answer = |chars: bool, map: bool| {
+    let answer = |chars: bool, map: bool, unread: bool| {
         format!(
-            r#"{{"ok":{{"PartialText":{{"text":"x","pages":2,"without_text":[],"marks":{{"chars_missing":{chars},"no_char_map":{map}}}}}}}}}"#
+            r#"{{"ok":{{"PartialText":{{"text":"x","pages":2,"without_text":[],"marks":{{"chars_missing":{chars},"no_char_map":{map},"part_unread":{unread}}}}}}}}}"#
         )
     };
-    for (chars, map) in [(true, false), (false, true), (true, true)] {
+    for (chars, map, unread) in [
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+        (false, false, true),
+        (true, true, true),
+    ] {
         let ex = Extractor::new(
             shell(&format!(
                 "cat >/dev/null; printf '%s\\n' '{}'",
-                answer(chars, map)
+                answer(chars, map, unread)
             )),
             ExtractCaps::default(),
         );
         let got = ex
             .extract_file(&linked.root, "a.pdf", ExtractKind::PdfText)
             .await
-            .unwrap_or_else(|e| panic!("{chars} {map}: {e:?}"));
+            .unwrap_or_else(|e| panic!("{chars} {map} {unread}: {e:?}"));
         let Extraction::PartialText { marks, .. } = got else {
             panic!("{got:?}");
         };
@@ -621,14 +737,15 @@ async fn a_child_answer_with_a_mark_and_no_missing_page_is_accepted() {
             marks,
             TextMarks {
                 chars_missing: chars,
-                no_char_map: map
+                no_char_map: map,
+                part_unread: unread
             }
         );
     }
     let ex = Extractor::new(
         shell(&format!(
             "cat >/dev/null; printf '%s\\n' '{}'",
-            answer(false, false)
+            answer(false, false, false)
         )),
         ExtractCaps::default(),
     );

@@ -3,7 +3,9 @@
 //! incomplete naming the page"; DR-351, owner, 2026-12-14: "split warnings
 //! into truncation/resource (refuse, as built) and missing-character (keep
 //! the text, mark the extract ...)", and a font with no character map keeps
-//! its text under its own mark).
+//! its text under its own mark; owner, 2026-12-14: "Mark that warning
+//! "incomplete: part of the file may not have been read" instead of
+//! refusing", for a dictionary read as an empty stream).
 //!
 //! pdf_oxide 0.3.78 reports some losses only through `log::warn!` and
 //! `log::error!`: a `/Contents` array element, a Form XObject, a font or
@@ -11,7 +13,7 @@
 //! cut short ("partial recovery"), a content stream it gave up on, a
 //! character code it could not turn into a character. This module is the
 //! process's one `log::Log`: it sorts every record at warn or error,
-//! whatever its target, into one of three counts:
+//! whatever its target, into one of four counts:
 //!
 //! - [`chars_missing`]: a warning from one of [`CHARS_MISSING_SITES`], the
 //!   pdf_oxide 0.3.78 call sites that say one character code could not be
@@ -19,6 +21,10 @@
 //! - [`no_char_map`]: a warning from [`NO_CHAR_MAP_SITE`], a Type0 font with
 //!   no ToUnicode map (pdf_oxide then reads each code as a code point, so
 //!   the text may be wrong, not only short);
+//! - [`part_unread`]: a warning from [`DICT_AS_STREAM_SITE`], a dictionary
+//!   found where a stream was expected and read as an empty stream (an
+//!   inline `/Encoding` dictionary probed for its writing mode, or a page's
+//!   `/Contents` that is a dictionary; what it held may not have been read);
 //! - [`refusing`]: every other warn or error record, from pdf_oxide or, more
 //!   conservatively, any other crate (in the child only the parsers run).
 //!
@@ -30,13 +36,14 @@
 //! counts move. A record missing any of these, an `error!`, another line
 //! of the same module, or a target set apart from the module path refuses.
 //! The lines are pdf_oxide 0.3.78's: a version that moves them makes those
-//! warnings refuse again (fail closed); for font_dict 4882 and 1091 the
-//! trust tests in `rule_14_page_check` turn red, which forces a re-read
+//! warnings refuse again (fail closed); for font_dict 4882 and 1091 and
+//! object 291 the trust tests in `rule_14_page_check` turn red, which
+//! forces a re-read
 //! (docs/crate-notes/pdf_oxide.md; no test PDF reaches unicode_decode 194).
 //!
 //! `crate::pdf` reads the counts around the document's opening and around
 //! each page and refuses the file when the refusing count moved, naming
-//! the page when it can; the other two only mark the extract.
+//! the page when it can; the other three only mark the extract.
 //!
 //! The child runs one parse at a time on one thread, so a count that moved
 //! during a page belongs to that page. Fail closed: when this logger is
@@ -65,12 +72,19 @@ pub(crate) const CHARS_MISSING_SITES: &[(&str, u32)] = &[
 /// "text may be inaccurate (font has no character map)".
 pub(crate) const NO_CHAR_MAP_SITE: (&str, u32) = ("pdf_oxide::fonts::font_dict", 1091);
 
+/// pdf_oxide 0.3.78's warning "Dictionary used where Stream expected,
+/// treating as empty stream" (`object` 291). Owner, 2026-12-14: keep the
+/// text, marked "incomplete: part of the file may not have been read".
+pub(crate) const DICT_AS_STREAM_SITE: (&str, u32) = ("pdf_oxide::object", 291);
+
 /// Warn and error records that refuse, seen since the process started.
 static REFUSING: AtomicU64 = AtomicU64::new(0);
 /// Records from [`CHARS_MISSING_SITES`].
 static CHARS_MISSING: AtomicU64 = AtomicU64::new(0);
 /// Records from [`NO_CHAR_MAP_SITE`].
 static NO_CHAR_MAP: AtomicU64 = AtomicU64::new(0);
+/// Records from [`DICT_AS_STREAM_SITE`].
+static PART_UNREAD: AtomicU64 = AtomicU64::new(0);
 
 /// Whether `set_logger` installed [`WATCH`] (decided once).
 static INSTALLED: OnceLock<bool> = OnceLock::new();
@@ -94,6 +108,8 @@ fn count_for(record: &Record) -> &'static AtomicU64 {
         &CHARS_MISSING
     } else if (module, line) == NO_CHAR_MAP_SITE {
         &NO_CHAR_MAP
+    } else if (module, line) == DICT_AS_STREAM_SITE {
+        &PART_UNREAD
     } else {
         &REFUSING
     }
@@ -141,6 +157,11 @@ pub(crate) fn chars_missing() -> u64 {
 /// No-character-map warnings seen so far.
 pub(crate) fn no_char_map() -> u64 {
     NO_CHAR_MAP.load(Ordering::SeqCst)
+}
+
+/// Dictionary-read-as-a-stream warnings seen so far.
+pub(crate) fn part_unread() -> u64 {
+    PART_UNREAD.load(Ordering::SeqCst)
 }
 
 #[cfg(test)]
@@ -235,6 +256,33 @@ mod tests {
         assert_eq!(
             (refusing(), chars_missing(), no_char_map()),
             (r + 6, c + 2, n + 1)
+        );
+    }
+
+    /// Owner, 2026-12-14: pdf_oxide 0.3.78 `object` 291 marks; the same
+    /// module's other lines, an error there, another target, and the
+    /// corrupt-object warning (`document` 3679) still refuse.
+    #[test]
+    fn the_dictionary_as_stream_site_marks_and_its_neighbours_refuse() {
+        assert!(watching());
+        let (r, c, n, u) = (refusing(), chars_missing(), no_char_map(), part_unread());
+        let object = "pdf_oxide::object";
+        let document = "pdf_oxide::document";
+        emit_at(Level::Warn, object, object, 291);
+        assert_eq!(
+            (refusing(), chars_missing(), no_char_map(), part_unread()),
+            (r, c, n, u + 1)
+        );
+        // Each of these refuses.
+        emit_at(Level::Warn, object, object, 290);
+        emit_at(Level::Warn, object, object, 292);
+        emit_at(Level::Error, object, object, 291);
+        emit_at(Level::Warn, "pdf_oxide", object, 291);
+        emit_at(Level::Warn, document, document, 3679);
+        emit_at(Level::Warn, document, document, 291);
+        assert_eq!(
+            (refusing(), chars_missing(), no_char_map(), part_unread()),
+            (r + 6, c, n, u + 1)
         );
     }
 
