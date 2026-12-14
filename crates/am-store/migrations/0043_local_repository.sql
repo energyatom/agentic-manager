@@ -29,6 +29,9 @@ CREATE TABLE processed_files (
     claims INTEGER NOT NULL DEFAULT 1 CHECK (claims IN (1, 2)),
     load_run_id TEXT NOT NULL REFERENCES runs(id),
     reason TEXT CHECK ((state = 'failed') = (reason IS NOT NULL)),
+    -- A failure whose cause was outside the file: the next load claims the
+    -- content again (as a first claim).
+    retry INTEGER NOT NULL DEFAULT 0 CHECK (retry IN (0, 1) AND (retry = 0 OR state = 'failed')),
     claimed_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (source_id, sha256)
@@ -40,6 +43,14 @@ BEGIN SELECT RAISE(ABORT, 'a loaded claim never changes'); END;
 
 CREATE TRIGGER processed_files_kept BEFORE DELETE ON processed_files
 BEGIN SELECT RAISE(ABORT, 'a claim is never deleted'); END;
+
+CREATE TRIGGER processed_files_by_a_load BEFORE INSERT ON processed_files
+WHEN (SELECT kind FROM runs WHERE id = NEW.load_run_id) IS NOT 'load'
+BEGIN SELECT RAISE(ABORT, 'only a load run claims a file'); END;
+
+CREATE TRIGGER processed_files_reclaimed_by_a_load BEFORE UPDATE OF load_run_id ON processed_files
+WHEN (SELECT kind FROM runs WHERE id = NEW.load_run_id) IS NOT 'load'
+BEGIN SELECT RAISE(ABORT, 'only a load run claims a file'); END;
 
 -- Source records (AD-39, AD-10): untrusted at rest (`taint` is 1 on every
 -- row), with their provenance; a text record holds its text, a file record
@@ -73,12 +84,16 @@ BEGIN SELECT RAISE(ABORT, 'a source record never changes'); END;
 CREATE TRIGGER source_records_kept BEFORE DELETE ON source_records
 BEGIN SELECT RAISE(ABORT, 'a source record is never deleted'); END;
 
+CREATE TRIGGER source_records_by_a_load BEFORE INSERT ON source_records
+WHEN (SELECT kind FROM runs WHERE id = NEW.load_run_id) IS NOT 'load'
+BEGIN SELECT RAISE(ABORT, 'only a load run stores a source record'); END;
+
 -- Each item a Source has seen (AD-39 incremental state): for a Local
 -- Repository, a file name and the content last loaded under it.
 CREATE TABLE source_items (
     source_id TEXT NOT NULL,
     item_key TEXT NOT NULL,
-    sha256 TEXT NOT NULL,
+    sha256 TEXT NOT NULL CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
     last_load_run TEXT NOT NULL REFERENCES runs(id),
     first_seen_at TEXT NOT NULL,
     last_seen_at TEXT NOT NULL,

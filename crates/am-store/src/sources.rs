@@ -54,12 +54,15 @@ pub enum LoadCommand {
         run_id: String,
         record: Box<NewSourceRecord>,
     },
-    /// The claim `failed` with `reason` (fixed words; the file stays).
+    /// The claim `failed` with `reason` (fixed words; the file stays);
+    /// `retry` when the cause was outside the file, so the next load claims
+    /// the content again.
     Fail {
         run_id: String,
         source_id: String,
         sha256: String,
         reason: String,
+        retry: bool,
     },
     /// The load's step and run finish: `failed` with one Failure item when
     /// `failure` is given, otherwise `succeeded`. `output` is the step's
@@ -228,6 +231,17 @@ pub(crate) fn apply(
             source_id,
             origin,
         } => {
+            // The origin follows the actor: only a person's load is
+            // `manual` (and passes Stop everything); the app's is `trigger`.
+            match (actor, origin.as_str()) {
+                (Actor::Human { .. }, "manual") | (Actor::System { .. }, "trigger") => {}
+                _ => {
+                    return Err(refused(format!(
+                        "{} cannot start a load with origin `{origin}`: a person's load is manual, the app's is trigger",
+                        actor.describe()
+                    )));
+                }
+            }
             crate::stop_flag::refuse_unless_a_persons(tx, origin)?;
             let busy: Option<String> = tx
                 .query_row(
@@ -270,11 +284,11 @@ pub(crate) fn apply(
             hash_ok(sha256)?;
             running_load(tx, run_id, source_id)?;
             let size = i64::try_from(*size).map_err(|_| refused("the file is too large".into()))?;
-            let prior: Option<(String, u32, String)> = tx
+            let prior: Option<(String, u32, String, bool)> = tx
                 .query_row(
-                    "SELECT p.state, p.claims, r.status FROM processed_files p JOIN runs r ON r.id = p.load_run_id WHERE p.source_id = ?1 AND p.sha256 = ?2",
+                    "SELECT p.state, p.claims, r.status, p.retry FROM processed_files p JOIN runs r ON r.id = p.load_run_id WHERE p.source_id = ?1 AND p.sha256 = ?2",
                     params![source_id, sha256],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?;
             let claims = match prior {
@@ -285,14 +299,21 @@ pub(crate) fn apply(
                     )?;
                     1
                 }
-                Some((state, 1, status)) if state == "claimed" && status != "running" => {
+                Some((state, _, _, true)) if state == "failed" => {
+                    tx.execute(
+                        "UPDATE processed_files SET state = 'claimed', claims = 1, retry = 0, reason = NULL, load_run_id = ?3, file_name = ?4, size = ?5, updated_at = ?6 WHERE source_id = ?1 AND sha256 = ?2",
+                        params![source_id, sha256, run_id, file_name, size, now],
+                    )?;
+                    1
+                }
+                Some((state, 1, status, _)) if state == "claimed" && status != "running" => {
                     tx.execute(
                         "UPDATE processed_files SET claims = 2, load_run_id = ?3, file_name = ?4, updated_at = ?5 WHERE source_id = ?1 AND sha256 = ?2",
                         params![source_id, sha256, run_id, file_name, now],
                     )?;
                     2
                 }
-                Some((state, claims, _)) => {
+                Some((state, claims, _, _)) => {
                     return Err(refused(format!(
                         "this content of Source {source_id} is {state} already (claimed {claims} times)"
                     )));
@@ -381,13 +402,14 @@ pub(crate) fn apply(
             source_id,
             sha256,
             reason,
+            retry,
         } => {
             system_only(actor, "fails a claim")?;
             hash_ok(sha256)?;
             running_load(tx, run_id, source_id)?;
             let n = tx.execute(
-                "UPDATE processed_files SET state = 'failed', reason = ?4, load_run_id = ?3, updated_at = ?5 WHERE source_id = ?1 AND sha256 = ?2 AND state = 'claimed'",
-                params![source_id, sha256, run_id, reason, now],
+                "UPDATE processed_files SET state = 'failed', reason = ?4, retry = ?6, load_run_id = ?3, updated_at = ?5 WHERE source_id = ?1 AND sha256 = ?2 AND state = 'claimed'",
+                params![source_id, sha256, run_id, reason, now, retry],
             )?;
             if n != 1 {
                 return Err(refused(format!(
@@ -397,7 +419,7 @@ pub(crate) fn apply(
             Ok(vec![(
                 "load.claim_failed".into(),
                 run_id.clone(),
-                Some(json!({"sha256": sha256})),
+                Some(json!({"sha256": sha256, "retry": retry})),
             )])
         }
         LoadCommand::Finish {
@@ -458,13 +480,16 @@ pub(crate) fn apply(
             system_only(actor, "raises a cleanup notice")?;
             let id = crate::new_id();
             let notice = crate::notice::NewNotice {
-                detail: UntrustedData::text(format!("notice:{id}"), format!("file: {file_name}")),
+                // The file's name, and the words that may hold it, only in
+                // the untrusted detail.
+                detail: UntrustedData::text(
+                    format!("notice:{id}"),
+                    format!("file: {file_name}\nwhy: {why}"),
+                ),
                 id,
                 kind: NOTICE_LOAD_CLEANUP_FAILED.into(),
                 title: format!("A loaded file was left in the drop folder of Source `{source_id}`"),
-                body: format!(
-                    "The file's records were stored, then its cleanup failed: {why}. The file was left where it was and is not loaded again; move or remove it yourself."
-                ),
+                body: "The file's records were stored, then its cleanup failed. The file was left where it was and is not loaded again; move or remove it yourself. The detail names the file and why.".into(),
             };
             Ok(vec![crate::notice::raise(tx, actor, &notice, now)?])
         }
@@ -532,26 +557,40 @@ impl Reader {
 
     /// The claim of `sha256` in `source`, with whether its load runs.
     pub fn claim_of(&self, source: &str, sha256: &str) -> Result<Option<ClaimState>, StoreError> {
-        let row: Option<(String, u32, Option<String>, String)> = self
+        let row: Option<(String, u32, Option<String>, String, bool)> = self
             .conn
             .query_row(
-                "SELECT p.state, p.claims, p.reason, r.status FROM processed_files p JOIN runs r ON r.id = p.load_run_id WHERE p.source_id = ?1 AND p.sha256 = ?2",
+                "SELECT p.state, p.claims, p.reason, r.status, p.retry FROM processed_files p JOIN runs r ON r.id = p.load_run_id WHERE p.source_id = ?1 AND p.sha256 = ?2",
                 params![source, sha256],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
-        Ok(
-            row.map(|(state, claims, reason, status)| match state.as_str() {
+        Ok(row.map(
+            |(state, claims, reason, status, retry)| match state.as_str() {
                 "loaded" => ClaimState::Loaded,
                 "failed" => ClaimState::Failed {
                     reason: reason.unwrap_or_default(),
+                    retry,
                 },
                 _ => ClaimState::Claimed {
                     claims,
                     running: status == "running",
                 },
-            }),
-        )
+            },
+        ))
+    }
+
+    /// The content hash of `source`'s item for the file `name`, as its last
+    /// committed load stored it.
+    pub fn loaded_as(&self, source: &str, name: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT sha256 FROM source_items WHERE source_id = ?1 AND item_key = ?2",
+                params![source, format!("file:{name}")],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     /// The load runs of `source`, oldest first.
@@ -604,6 +643,12 @@ impl SourceState for StoreSourceState {
         self.store
             .reader()
             .and_then(|r| r.claim_of(source, sha256))
+            .map_err(|e| e.to_string())
+    }
+    fn loaded_as(&self, source: &str, name: &str) -> Result<Option<String>, String> {
+        self.store
+            .reader()
+            .and_then(|r| r.loaded_as(source, name))
             .map_err(|e| e.to_string())
     }
 }

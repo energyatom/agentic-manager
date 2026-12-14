@@ -108,12 +108,34 @@ fn is_sha256(h: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Puts a file set aside back under its own name, never over a file there
+/// now; the words say where it is.
+fn put_back(aside: &Path, name: &Path) -> String {
+    match fs::hard_link(aside, name) {
+        Ok(()) => {
+            let _ = fs::remove_file(aside);
+            "the file was put back as it was".into()
+        }
+        Err(_) => {
+            "the file was left in the drop folder under a hidden name starting `.loaded-`".into()
+        }
+    }
+}
+
+/// `Keep` returns before a file is set aside; were it reached, the file
+/// goes back.
+fn unreachable_keep(aside: &Path, name: &Path) -> Result<CleanupDone, String> {
+    let _ = put_back(aside, name);
+    Ok(CleanupDone::Kept)
+}
+
 fn stamp(meta: &Metadata) -> FileStamp {
     FileStamp {
         dev: meta.dev(),
         ino: meta.ino(),
         len: meta.len(),
         modified_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
+        changed_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
     }
 }
 
@@ -363,13 +385,8 @@ impl Connector for LocalRepository {
         if !meta.file_type().is_file() || stamp(&meta) != item.stamp || meta.nlink() > 1 {
             return Err("the file changed after it was loaded, so it was left as it is".into());
         }
-        match policy {
-            CleanupPolicy::Keep => Ok(CleanupDone::Kept),
-            CleanupPolicy::Delete => {
-                fs::remove_file(from.absolute())
-                    .map_err(|e| format!("the file could not be removed ({e})"))?;
-                Ok(CleanupDone::Deleted)
-            }
+        // The archive folder and its names, before the file is touched.
+        let targets = match policy {
             CleanupPolicy::Archive => {
                 let archive = GrantRoot::new(
                     format!("drop-archive:{}", self.source),
@@ -377,27 +394,64 @@ impl Connector for LocalRepository {
                     Access::ReadWrite,
                 );
                 let short = &item.sha256[..12];
-                let mut last = String::new();
-                for name in [item.name.clone(), format!("{short}-{}", item.name)] {
-                    let to = WorkspacePath::confine(&archive, &name, archive.path().join(&name))
+                let mut to = Vec::new();
+                for name in [
+                    item.name.clone(),
+                    format!("{short}-{}", item.name),
+                    format!("{}-{}", item.sha256, item.name),
+                ] {
+                    let path = WorkspacePath::confine(&archive, &name, archive.path().join(&name))
                         .map_err(|e| e.to_string())?;
+                    to.push((name, path));
+                }
+                to
+            }
+            _ => Vec::new(),
+        };
+        // Take the file out of the drop folder's view under a private
+        // (hidden, so never acquired) name, then check it is the very file
+        // the load hashed: a file renamed over it meanwhile is put back.
+        let aside_name = format!(".loaded-{}", item.sha256);
+        let aside = self.in_drop(&aside_name)?;
+        fs::rename(from.absolute(), aside.absolute())
+            .map_err(|e| format!("the file could not be moved ({e})"))?;
+        let same = fs::symlink_metadata(aside.absolute())
+            .map(|m| {
+                m.file_type().is_file() && m.dev() == item.stamp.dev && m.ino() == item.stamp.ino
+            })
+            .unwrap_or(false);
+        if !same {
+            return Err(put_back(aside.absolute(), from.absolute()));
+        }
+        match policy {
+            CleanupPolicy::Keep => unreachable_keep(aside.absolute(), from.absolute()),
+            CleanupPolicy::Delete => {
+                fs::remove_file(aside.absolute())
+                    .map_err(|e| format!("the file could not be removed ({e})"))?;
+                Ok(CleanupDone::Deleted)
+            }
+            CleanupPolicy::Archive => {
+                for (name, to) in targets {
                     // A hard link never replaces a file already there.
-                    match fs::hard_link(from.absolute(), to.absolute()) {
+                    match fs::hard_link(aside.absolute(), to.absolute()) {
                         Ok(()) => {
-                            if let Err(e) = fs::remove_file(from.absolute()) {
+                            if let Err(e) = fs::remove_file(aside.absolute()) {
                                 let _ = fs::remove_file(to.absolute());
-                                return Err(format!("the file could not be moved ({e})"));
+                                let back = put_back(aside.absolute(), from.absolute());
+                                return Err(format!("the file could not be moved ({e}); {back}"));
                             }
                             return Ok(CleanupDone::Archived(name));
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                            last = format!("{name} is in the archive already");
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(e) => {
+                            let back = put_back(aside.absolute(), from.absolute());
+                            return Err(format!("the file could not be moved ({e}); {back}"));
                         }
-                        Err(e) => return Err(format!("the file could not be moved ({e})")),
                     }
                 }
                 Err(format!(
-                    "the file could not be moved to the archive: {last}"
+                    "the archive holds other files under each name tried; {}",
+                    put_back(aside.absolute(), from.absolute())
                 ))
             }
         }

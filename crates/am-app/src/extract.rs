@@ -361,7 +361,7 @@ impl am_domain::FileExtract for ChildExtract {
         kind: am_domain::ExtractAs,
         label: String,
         bytes: Vec<u8>,
-    ) -> am_domain::BoxFuture<Result<am_domain::Extracted, String>> {
+    ) -> am_domain::BoxFuture<Result<am_domain::Extracted, am_domain::ExtractRefused>> {
         let extractor = self.extractor.clone();
         Box::pin(async move {
             let as_kind = match kind {
@@ -379,16 +379,29 @@ impl am_domain::FileExtract for ChildExtract {
             let got = extractor
                 .extract_untrusted(&input, as_kind)
                 .await
-                .map_err(|refusal| refusal.to_string())?;
+                .map_err(|refusal| am_domain::ExtractRefused {
+                    words: refusal.to_string(),
+                    // The parser could not be reached or started: nothing
+                    // was learnt of the file, so a later load tries again.
+                    retry: matches!(
+                        refusal,
+                        am_extract::Refusal::Path(_)
+                            | am_extract::Refusal::NotAFile { .. }
+                            | am_extract::Refusal::ChildFailed { .. }
+                    ),
+                })?;
             let notice = got.notice();
             let text = match got {
                 am_extract::Extraction::Text(t)
                 | am_extract::Extraction::PartialText { text: t, .. } => Some(t),
                 am_extract::Extraction::NoTextLayer { .. } => None,
                 other => {
-                    return Err(format!(
-                        "the parser gave {other} where text was asked for; nothing was kept"
-                    ));
+                    return Err(am_domain::ExtractRefused {
+                        words: format!(
+                            "the parser gave {other} where text was asked for; nothing was kept"
+                        ),
+                        retry: false,
+                    });
                 }
             };
             Ok(am_domain::Extracted { text, notice })
@@ -404,9 +417,11 @@ impl am_domain::FileExtract for RefusedExtract {
         _kind: am_domain::ExtractAs,
         _label: String,
         _bytes: Vec<u8>,
-    ) -> am_domain::BoxFuture<Result<am_domain::Extracted, String>> {
+    ) -> am_domain::BoxFuture<Result<am_domain::Extracted, am_domain::ExtractRefused>> {
+        // The parser could not be isolated: once the Mac is fixed, the
+        // next load tries the file again.
         let words = self.0.clone();
-        Box::pin(async move { Err(words) })
+        Box::pin(async move { Err(am_domain::ExtractRefused { words, retry: true }) })
     }
 }
 

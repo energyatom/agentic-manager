@@ -77,6 +77,12 @@ async fn a_failed_self_test_leaves_each_file_to_parse_with_the_doctor_sentence()
     assert_eq!(env.names(&env.drop_dir("drops")), vec!["notes.txt"]);
     let items = env.items(&ran.run_id());
     assert!(items[0].body.words().contains(PAUSED), "{items:?}");
+    // Review round 1: the cause was outside the file, so once the parser
+    // is isolated again the next load loads it.
+    let again = env.load("drops").await;
+    assert_eq!(again.code, 0, "{}", again.all());
+    assert_eq!(env.records("drops").len(), 1);
+    assert!(env.names(&env.drop_dir("drops")).is_empty());
 }
 
 #[tokio::test]

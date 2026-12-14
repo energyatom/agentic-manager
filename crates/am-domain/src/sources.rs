@@ -87,6 +87,9 @@ pub struct FileStamp {
     pub len: u64,
     /// Modified time, nanoseconds since the Unix epoch.
     pub modified_ns: i128,
+    /// Status-change time (ctime), nanoseconds since the Unix epoch: an
+    /// in-place rewrite that restores the length and mtime still moves it.
+    pub changed_ns: i128,
 }
 
 /// One item a connector acquired: for a Local Repository, a dropped file,
@@ -168,8 +171,12 @@ pub enum ClaimState {
         running: bool,
     },
     Loaded,
+    /// Failed; `retry` when the cause was outside the file (the parser
+    /// could not run, the store refused a write, a read failed), so the
+    /// next load claims the content again.
     Failed {
         reason: String,
+        retry: bool,
     },
 }
 
@@ -177,6 +184,9 @@ pub enum ClaimState {
 /// claims an item.
 pub trait SourceState: Send + Sync {
     fn claim_of(&self, source: &str, sha256: &str) -> Result<Option<ClaimState>, String>;
+    /// The content hash the Source's item for the file named `name` was
+    /// last loaded with (`None` when no load of that name committed).
+    fn loaded_as(&self, source: &str, name: &str) -> Result<Option<String>, String>;
 }
 
 /// What to extract a file as.
@@ -196,16 +206,24 @@ pub struct Extracted {
     pub notice: Option<String>,
 }
 
+/// Why an extract gave nothing: `words` carry nothing of the file;
+/// `retry` when the cause was outside the file (the parser could not be
+/// isolated or started), so a later load may try the content again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractRefused {
+    pub words: String,
+    pub retry: bool,
+}
+
 /// The text extractor as a port (AD-30, AD-13): am-app builds it from the
-/// isolated extract child; a refusal is in words that carry nothing of the
-/// file.
+/// isolated extract child.
 pub trait FileExtract: Send + Sync {
     fn extract(
         &self,
         kind: ExtractAs,
         label: String,
         bytes: Vec<u8>,
-    ) -> BoxFuture<Result<Extracted, String>>;
+    ) -> BoxFuture<Result<Extracted, ExtractRefused>>;
 }
 
 #[cfg(test)]

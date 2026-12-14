@@ -373,3 +373,116 @@ async fn a_load_runs_only_in_an_interactive_terminal() {
     assert!(ran.err.contains("interactive terminal"), "{}", ran.all());
     assert!(env.records("drops").is_empty());
 }
+
+/// Review round 1: a load that committed but whose cleanup never ran (the
+/// process stopped between them; here, a `keep` load) is cleaned up by the
+/// next load, which stores nothing twice.
+#[tokio::test]
+async fn a_committed_file_whose_cleanup_never_ran_is_archived_by_the_next_load() {
+    let env = Env::new();
+    env.put("drops", "late.txt", b"committed, never archived\n");
+    {
+        let opened = env.open();
+        let spec = SourceSpec {
+            id: "drops".into(),
+            connector: "local-repository".into(),
+            owner_seat: "keeper".into(),
+            cleanup: CleanupPolicy::Keep,
+            table_output: false,
+            limits: LoadLimits::default(),
+        };
+        let deps = am_engine::sources::LoadDeps {
+            connector: Arc::new(am_connectors::LocalRepository::new(&opened.layout, "drops")),
+            extract: am_app::extract::file_extract(
+                &drop_rig::isolated(&env.helper),
+                &env.drop_dir("drops"),
+            ),
+        };
+        let outcome = am_engine::sources::run_load(&opened.store, owner(), &spec, &deps)
+            .await
+            .unwrap();
+        assert_eq!(outcome.loaded, 1, "{outcome:?}");
+    }
+    assert_eq!(env.names(&env.drop_dir("drops")), vec!["late.txt"]);
+    let ran = env.load("drops").await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert!(
+        env.names(&env.drop_dir("drops")).is_empty(),
+        "{}",
+        ran.all()
+    );
+    assert_eq!(env.names(&env.archive_dir("drops")), vec!["late.txt"]);
+    assert_eq!(env.records("drops").len(), 1);
+}
+
+/// Review round 1: an archive move never replaces a file already in the
+/// archive under the same name; the loaded file takes the next name.
+#[tokio::test]
+async fn an_archive_name_already_taken_is_never_overwritten() {
+    let env = Env::new();
+    std::fs::create_dir_all(env.archive_dir("drops")).unwrap();
+    std::fs::write(env.archive_dir("drops").join("same.txt"), b"older\n").unwrap();
+    let bytes = b"newer content\n".to_vec();
+    env.put("drops", "same.txt", &bytes);
+    let ran = env.load("drops").await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert_eq!(
+        std::fs::read(env.archive_dir("drops").join("same.txt")).unwrap(),
+        b"older\n"
+    );
+    let moved = format!("{}-same.txt", &sha256(&bytes)[..12]);
+    assert_eq!(
+        std::fs::read(env.archive_dir("drops").join(&moved)).unwrap(),
+        bytes
+    );
+    assert!(env.names(&env.drop_dir("drops")).is_empty());
+}
+
+/// Review round 1: only a person starts a `manual` load and only the app a
+/// `trigger` one; a seat, the Assistant, or the app claiming `manual` (to
+/// pass Stop everything) is refused and starts nothing.
+#[test]
+fn a_load_starts_only_with_the_origin_of_its_actor() {
+    let env = Env::new();
+    let opened = env.open();
+    let w = opened.store.writer();
+    let refused = [
+        (engine(), "manual"),
+        (owner(), "trigger"),
+        (
+            Actor::Seat {
+                seat: "keeper".into(),
+                run: uuid::Uuid::now_v7(),
+                step: "work".into(),
+            },
+            "manual",
+        ),
+        (
+            Actor::Assistant {
+                proposal: uuid::Uuid::now_v7(),
+            },
+            "manual",
+        ),
+    ];
+    for (actor, origin) in refused {
+        let r = w.exec(
+            actor.clone(),
+            WriteCommand::Load(LoadCommand::Begin {
+                run_id: am_store::new_id(),
+                step_run_id: am_store::new_id(),
+                source_id: "drops".into(),
+                origin: origin.into(),
+            }),
+        );
+        assert!(r.is_err(), "{actor:?} started a {origin} load");
+    }
+    assert!(
+        opened
+            .store
+            .reader()
+            .unwrap()
+            .load_runs("drops")
+            .unwrap()
+            .is_empty()
+    );
+}

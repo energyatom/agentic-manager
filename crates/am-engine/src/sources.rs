@@ -127,11 +127,20 @@ async fn blocking<T: Send + 'static>(
 
 /// Reads, extracts and copies one claimed file into its record (and the
 /// copy it made, to forget if the commit fails).
+/// Why a file was not stored, and whether the cause was outside the file
+/// (so the next load claims its content again).
+type Refused = (String, bool);
+
+/// A failure outside the file: a read, a copy or the store.
+fn outside(why: String) -> Refused {
+    (why, true)
+}
+
 async fn record_of(
     spec: &SourceSpec,
     deps: &LoadDeps,
     item: &Acquired,
-) -> Result<(NewSourceRecord, Option<KeptCopy>), String> {
+) -> Result<(NewSourceRecord, Option<KeptCopy>), Refused> {
     let (how, media) = kind_of(&item.name);
     let label = format!("source:{}/{}@{}", spec.id, item.name, item.sha256);
     let mut record = NewSourceRecord {
@@ -154,12 +163,16 @@ async fn record_of(
     };
     match how {
         Kind::Text => {
-            let bytes = read(deps).await?;
-            let got = deps.extract.extract(ExtractAs::Text, label, bytes).await?;
+            let bytes = read(deps).await.map_err(outside)?;
+            let got = deps
+                .extract
+                .extract(ExtractAs::Text, label, bytes)
+                .await
+                .map_err(|r| (r.words, r.retry))?;
             record.kind = "text".into();
             record.text = Some(
                 got.text
-                    .ok_or_else(|| "the parser gave no text for it".to_string())?,
+                    .ok_or_else(|| ("the parser gave no text for it".to_string(), false))?,
             );
             record.notice = got.notice;
             Ok((record, None))
@@ -167,12 +180,18 @@ async fn record_of(
         Kind::Pdf | Kind::File => {
             let connector = deps.connector.clone();
             let it = item.clone();
-            let copy = blocking(move || connector.keep_copy(&it)).await?;
+            let copy = blocking(move || connector.keep_copy(&it))
+                .await
+                .map_err(outside)?;
             record.record_path = Some(copy.path.clone());
             if how == Kind::Pdf {
                 let parsed = match read(deps).await {
-                    Ok(bytes) => deps.extract.extract(ExtractAs::PdfText, label, bytes).await,
-                    Err(e) => Err(e),
+                    Ok(bytes) => deps
+                        .extract
+                        .extract(ExtractAs::PdfText, label, bytes)
+                        .await
+                        .map_err(|r| (r.words, r.retry)),
+                    Err(e) => Err(outside(e)),
                 };
                 match parsed {
                     Ok(got) => {
@@ -186,6 +205,40 @@ async fn record_of(
                 }
             }
             Ok((record, Some(copy)))
+        }
+    }
+}
+
+/// The Source's cleanup of `item`, after its load committed; a failure is
+/// said and raises a notice.
+async fn cleanup(
+    spec: &SourceSpec,
+    deps: &LoadDeps,
+    item: &Acquired,
+    exec: &dyn Fn(LoadCommand) -> Result<(), am_store::StoreError>,
+    out: &mut LoadOutcome,
+) {
+    let name = &item.name;
+    let connector = deps.connector.clone();
+    let it = item.clone();
+    let policy = spec.cleanup;
+    match blocking(move || connector.cleanup(&it, policy)).await {
+        Ok(CleanupDone::Archived(to)) => out.lines.push(format!(
+            "{name}: moved to the Source's archive folder as {to}"
+        )),
+        Ok(CleanupDone::Deleted) => out.lines.push(format!("{name}: deleted")),
+        Ok(CleanupDone::Kept) => {}
+        Err(why) => {
+            out.lines
+                .push(format!("{name}: left in the drop folder: {why}"));
+            if let Err(e) = exec(LoadCommand::CleanupFailed {
+                source_id: spec.id.clone(),
+                file_name: name.clone(),
+                why,
+            }) {
+                out.lines
+                    .push(format!("{name}: the cleanup notice was not raised: {e}"));
+            }
         }
     }
 }
@@ -210,7 +263,7 @@ pub async fn run_load(
             spec.connector
         ));
     }
-    let state = am_store::StoreSourceState::new(store);
+    let states = am_store::StoreSourceState::new(store);
     if let Some(max) = spec.limits.max_loads_per_day {
         let since = am_store::ts(am_store::now() - jiff::SignedDuration::from_hours(24));
         let n = store
@@ -269,17 +322,28 @@ pub async fn run_load(
     let (mut claimed, mut bytes) = (0u32, 0u64);
     for item in &found.items {
         let name = &item.name;
-        let state = state.claim_of(id, &item.sha256)?;
+        let state = states.claim_of(id, &item.sha256)?;
         let short = &item.sha256[..12];
         match state {
             Some(ClaimState::Loaded) => {
                 out.skipped += 1;
-                out.lines.push(format!(
-                    "{name}: skipped: its content was loaded already (sha256 {short}…)"
-                ));
+                // The very file whose load committed (its name holds this
+                // content): a cleanup that never ran (the process stopped
+                // between the commit and it) runs now.
+                if states.loaded_as(id, name)?.as_deref() == Some(item.sha256.as_str()) {
+                    out.lines.push(format!(
+                        "{name}: loaded already (sha256 {short}…); its cleanup runs now"
+                    ));
+                    cleanup(spec, deps, item, &exec, &mut out).await;
+                } else {
+                    out.lines.push(format!(
+                        "{name}: skipped: its content was loaded already (sha256 {short}…)"
+                    ));
+                }
                 continue;
             }
-            Some(ClaimState::Failed { reason }) => {
+            Some(ClaimState::Failed { retry: true, .. }) => {}
+            Some(ClaimState::Failed { reason, .. }) => {
                 out.skipped += 1;
                 out.lines.push(format!(
                     "{name}: skipped: this content failed before ({reason}); it stays in the drop folder"
@@ -313,6 +377,7 @@ pub async fn run_load(
                 source_id: id.clone(),
                 sha256: item.sha256.clone(),
                 reason: why.clone(),
+                retry: false,
             }) {
                 Ok(()) => {
                     out.failed += 1;
@@ -348,12 +413,21 @@ pub async fn run_load(
                     record: Box::new(record),
                 }) {
                     Ok(()) => Ok((kind, notice)),
-                    Err(e) => {
-                        if let Some(copy) = &copy {
-                            let _ = deps.connector.forget_copy(copy);
+                    // The writer may answer with an error after its
+                    // transaction committed (its reply lost): the copy goes
+                    // only when the claim is not loaded.
+                    Err(e) => match states.claim_of(id, &item.sha256) {
+                        Ok(Some(ClaimState::Loaded)) => Ok((kind, notice)),
+                        Ok(_) => {
+                            if let Some(copy) = &copy {
+                                let _ = deps.connector.forget_copy(copy);
+                            }
+                            Err(outside(format!("its record could not be stored ({e})")))
                         }
-                        Err(format!("its record could not be stored ({e})"))
-                    }
+                        Err(_) => Err(outside(format!(
+                            "its record may not have been stored ({e}); its copy was kept"
+                        ))),
+                    },
                 }
             }
             Err(why) => Err(why),
@@ -366,30 +440,9 @@ pub async fn run_load(
                     line.push_str(&format!("; {n}"));
                 }
                 out.lines.push(line);
-                let connector = deps.connector.clone();
-                let it = item.clone();
-                let policy = spec.cleanup;
-                match blocking(move || connector.cleanup(&it, policy)).await {
-                    Ok(CleanupDone::Archived(to)) => out.lines.push(format!(
-                        "{name}: moved to the Source's archive folder as {to}"
-                    )),
-                    Ok(CleanupDone::Deleted) => out.lines.push(format!("{name}: deleted")),
-                    Ok(CleanupDone::Kept) => {}
-                    Err(why) => {
-                        out.lines
-                            .push(format!("{name}: left in the drop folder: {why}"));
-                        if let Err(e) = exec(LoadCommand::CleanupFailed {
-                            source_id: id.clone(),
-                            file_name: name.clone(),
-                            why,
-                        }) {
-                            out.lines
-                                .push(format!("{name}: the cleanup notice was not raised: {e}"));
-                        }
-                    }
-                }
+                cleanup(spec, deps, item, &exec, &mut out).await;
             }
-            Err(why) => {
+            Err((why, retry)) => {
                 out.failed += 1;
                 out.lines.push(format!("{name}: failed: {why}"));
                 let _ = exec(LoadCommand::Fail {
@@ -397,6 +450,7 @@ pub async fn run_load(
                     source_id: id.clone(),
                     sha256: item.sha256.clone(),
                     reason: why.clone(),
+                    retry,
                 });
                 failures.push((name.clone(), why));
             }
