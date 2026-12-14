@@ -37,8 +37,9 @@ SETTINGS = os.path.join(os.path.dirname(os.path.dirname(HOOK)), "settings.json")
 PLENTY = "10**15"
 WORKTREE_DIR = "~/cargo-target/agentic-worktrees"
 # What a scratch repo commits so that git's pre-commit is installed.
+PLAN_GATE = os.path.join(os.path.dirname(HOOK), "plan_gate.py")
 HOOK_FILES = ((".githooks/pre-commit", PRE_COMMIT), (".claude/hooks/gate_lock.py", GATE_LOCK),
-              (".claude/worktree-target-dir", CONFIG))
+              (".claude/hooks/plan_gate.py", PLAN_GATE), (".claude/worktree-target-dir", CONFIG))
 
 FAKE_JUST = """#!/bin/sh
 printf '%s|%s\\n' "$PWD" "${CARGO_TARGET_DIR:-}" >> "$FAKE_JUST_LOG"
@@ -160,6 +161,7 @@ class Hook(unittest.TestCase):
         shutil.copy(WRAPPER, os.path.join(hooks, "check-before-commit.sh"))
         os.chmod(os.path.join(hooks, "check-before-commit.sh"), 0o755)
         shutil.copy(PRE_COMMIT, os.path.join(root, ".githooks", "pre-commit"))
+        shutil.copy(PLAN_GATE, os.path.join(hooks, "plan_gate.py"))
         lock = os.path.join(hooks, "gate_lock.py")
         if os.path.exists(lock):
             os.remove(lock)
@@ -451,7 +453,8 @@ class Hook(unittest.TestCase):
     def test_a_changed_or_stale_pre_commit_or_its_helper_refuses(self):
         # Relative core.hooksPath: the worktree's own copy runs, so it must be
         # the main checkout's committed one.
-        for rel in (".githooks/pre-commit", ".claude/hooks/gate_lock.py", ".claude/worktree-target-dir"):
+        for rel in (".githooks/pre-commit", ".claude/hooks/gate_lock.py", ".claude/hooks/plan_gate.py",
+                    ".claude/worktree-target-dir"):
             main, wt = self.new_repo()
             with open(os.path.join(wt, rel), "a") as f:
                 f.write("\nexit 0\n")

@@ -69,3 +69,16 @@ Recorded as a verify line (a `-cloud` / `:cloud` model on a local Account counts
 - 4.17, the classifier: it decides the folder widening for a seat on a cloud model.
 
 The reviewer-on-cloud-model test is in (commit b9cfacf).
+
+## DR-360 and the earlier stories
+
+The owner's words, verbatim:
+
+> #187: merge on all-green after one step: show the new reviewer-on-cloud-model test failing once (temporarily break the code it covers, then restore), and record that in the PR. Before the next story starts, close DR-360 at commit time: the commit hook refuses source changes made after a plan is marked finished unless the plan was reopened, and requires real failing-test output under "Red run", not just the heading. Add to AGENTS.md: "A builder's report lists every way files were changed, including scripts." Then check stories 4.6, 4.16, 4.7a and 4.31 read-only for the same pattern and report in one line each. Approved: this one read-only search may avoid the commit hook's trigger word if needed. Short reports only.
+
+The check read the builders' session records (source files written by shell command, set against the plan's status and the first red run). Reviewers wrote no source.
+
+- 4.6: yes. One product file (`am-domain/src/workspace.rs`) and a test-helper binary were written by script before the red run was logged, when the editor would have refused.
+- 4.16: no. The red run was seen and logged before any source changed; every script write was with the plan open.
+- 4.7a: yes, once. While the editor was refusing (the plan had no header yet), `am-domain/src/lib.rs` and `runtime.rs` were written by script; the red run was already logged. The manager also edited `am-store/src/sources.rs` by script in the wrap-up, with the plan open.
+- 4.31: yes. After the plan was marked built, the owner-answer round changed `am-store` and `am-engine` source by script without reopening it; its tests failed first, but the red run was logged after the first source changes.
