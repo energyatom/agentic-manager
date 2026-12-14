@@ -90,7 +90,7 @@ fn the_migration_numbers_every_begun_attempt_per_run_in_begin_order() {
 
     drop(Store::open(&path).expect("migrates"));
 
-    assert_eq!(SCHEMA_VERSION, 41);
+    assert_eq!(SCHEMA_VERSION, 42);
     let c = Connection::open(&path).unwrap();
     assert_eq!(
         seq(&c, "d-failed"),
@@ -157,4 +157,68 @@ fn an_attempts_place_never_changes() {
         "a place is fixed once given"
     );
     assert_eq!(seq(&c, "a-model"), Some(3));
+}
+
+/// DR-340 (migration 0042): only the trigger's numbering sets a place. An
+/// insert carrying one is refused, and so is a write that sets it on a row
+/// that has not begun or sets any number but the run's next; nothing is
+/// changed.
+#[test]
+fn a_place_is_never_set_but_as_the_trigger_sets_it() {
+    let (_dir, path) = db_at_40();
+    drop(Store::open(&path).expect("migrates"));
+    assert_eq!(SCHEMA_VERSION, 42);
+    let c = Connection::open(&path).unwrap();
+    c.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+
+    assert!(
+        c.execute(
+            "INSERT INTO step_runs (id, run_id, step_key, seq, attempt, status, taint, updated_at, begun_seq)
+             VALUES ('x-new', 'r1', 'x', 0, 1, 'queued', 0, ?1, 1)",
+            [T3],
+        )
+        .is_err(),
+        "an insert carrying a place is refused"
+    );
+    assert!(
+        c.execute(
+            "UPDATE step_runs SET begun_seq = 5 WHERE id = 'e-queued'",
+            []
+        )
+        .is_err(),
+        "a queued row has not begun"
+    );
+    assert_eq!(seq(&c, "e-queued"), None);
+    assert!(
+        c.execute(
+            "UPDATE step_runs SET begun_seq = 5 WHERE id = 'f-cancelled'",
+            []
+        )
+        .is_err(),
+        "a row cancelled while queued never began"
+    );
+    assert_eq!(seq(&c, "f-cancelled"), None);
+    for wrong in [1, 4, 6] {
+        assert!(
+            c.execute(
+                "UPDATE step_runs SET status = 'running', begun_seq = ?1, updated_at = ?2 WHERE id = 'e-queued'",
+                rusqlite::params![wrong, T3],
+            )
+            .is_err(),
+            "{wrong} is not the run's next place (5)"
+        );
+        assert_eq!(seq(&c, "e-queued"), None, "{wrong}");
+    }
+
+    // The trigger's own numbering still runs, and setting the very number
+    // it would give, with the status, is the same write.
+    set(&c, "e-queued", "running");
+    assert_eq!(seq(&c, "e-queued"), Some(5));
+    row(&c, "l-next", "r1", "next", "queued", T3, None);
+    c.execute(
+        "UPDATE step_runs SET status = 'running', begun_seq = 6, updated_at = ?1 WHERE id = 'l-next'",
+        [T3],
+    )
+    .unwrap();
+    assert_eq!(seq(&c, "l-next"), Some(6));
 }
