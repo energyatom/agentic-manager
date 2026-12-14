@@ -878,7 +878,16 @@ async fn a_child_refusal_before_the_mark_is_not_blamed_on_the_file() {
         .extract_file(&linked.root, "a.txt", ExtractKind::Text)
         .await
         .unwrap_err();
-    assert!(matches!(err, Refusal::NotStarted { .. }), "{err:?}");
+    assert!(
+        matches!(
+            err,
+            Refusal::NotStarted {
+                launched: false,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
     let marked = Extractor::new(
         shell(&format!("cat >/dev/null; printf '\\006%s\\n' '{refusal}'")),
         caps(),

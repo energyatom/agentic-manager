@@ -184,9 +184,15 @@ async fn a_parser_that_fails_to_start_three_times_is_not_retried_again() {
     };
     assert!(detail.contains("stubborn.txt"), "{detail}");
     assert!(
-        format!("{} {}", notice.title, notice.body).contains("parser failed to start 3 times"),
-        "{notice:?}"
+        detail.contains("parser failed to start 3 times"),
+        "{detail}"
     );
+    // PR 184 verify check: the reason and the file name only in the
+    // untrusted detail; the body's words true in every case.
+    let shown = format!("{} {}", notice.title, notice.body);
+    assert!(!shown.contains("parser failed to start 3 times"), "{shown}");
+    assert!(!shown.contains("stubborn.txt"), "{shown}");
+    assert_eq!(notice.body, HELD_BODY);
     // The real parser would read it now, but the content is not retried.
     let later = env.load("drops").await;
     assert_eq!(later.code, 0, "{}", later.all());
@@ -334,3 +340,46 @@ async fn a_file_with_an_mtime_past_the_store_range_is_held_and_skipped_cleanly()
     assert_eq!(starts(&count), 3);
     assert_eq!(held_notices(&env).len(), 1);
 }
+
+/// PR 184 review: a parser that could not be started at all (its program
+/// missing: a fault of the Mac, never of the file) is retried on every
+/// load and never counted towards the three start failures (restored
+/// after the per-file count; a `launched: false` failure adds no count).
+#[tokio::test]
+async fn a_parser_that_cannot_be_spawned_is_never_counted() {
+    let env = Env::new();
+    env.put(
+        "drops",
+        "waiting.txt",
+        b"the parser cannot even be launched\n",
+    );
+    let missing = am_app::extract::IsolatedCommand::for_tests(
+        env.helper.join("no-such-program"),
+        Vec::new(),
+        env.helper.clone(),
+    )
+    .unwrap();
+    for n in 1..=4 {
+        let ran = env
+            .load_with(
+                "drops",
+                Ok(missing.clone()),
+                am_testkit::FakeTerminal::new(),
+            )
+            .await;
+        assert_eq!(ran.code, 1, "spawn failure {n}: {}", ran.all());
+    }
+    assert!(
+        !env.reader()
+            .open_notices()
+            .unwrap()
+            .iter()
+            .any(|x| x.kind == "load_parser_not_started")
+    );
+    let later = env.load("drops").await;
+    assert_eq!(later.code, 0, "{}", later.all());
+    assert_eq!(env.records("drops").len(), 1, "{}", later.all());
+}
+
+/// The notice body for a held file (PR 184 verify check, finding 3).
+const HELD_BODY: &str = "The parser could not start on this file three times, so no load tries this file again. While its content is not loaded, a copy of the file put in the drop folder is tried. Moving or renaming this file on the same disk does not make it a new file. The file is left in the drop folder; if the same content is later loaded from another file, this file is handled as a copy of loaded content (moved to the archive folder when the Source archives, otherwise left). Check the Doctor first. The detail names the file and the reason.";

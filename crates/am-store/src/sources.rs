@@ -518,12 +518,12 @@ pub(crate) fn apply(
                     ),
                     id,
                     kind: NOTICE_LOAD_PARSER_NOT_STARTED.into(),
-                    title: format!(
-                        "A file in Source `{source_id}` is not loaded: parser failed to start {START_FAILURES_MAX} times"
-                    ),
-                    body: format!(
-                        "The parser failed to start {START_FAILURES_MAX} times on this file, so no later load starts it on this file again. The file stays in the drop folder. Moving it out and back does not change that; a copy of it put in the drop folder (or a changed file) is a new file and is tried. Check the Doctor first. The detail names the file."
-                    ),
+                    title: format!("A file in Source `{source_id}` is no longer tried by loads"),
+                    // Every sentence true in every case (owner's verify
+                    // check): a move through another disk is a new file,
+                    // and a held file whose content loads from another file
+                    // becomes a copy of loaded content.
+                    body: "The parser could not start on this file three times, so no load tries this file again. While its content is not loaded, a copy of the file put in the drop folder is tried. Moving or renaming this file on the same disk does not make it a new file. The file is left in the drop folder; if the same content is later loaded from another file, this file is handled as a copy of loaded content (moved to the archive folder when the Source archives, otherwise left). Check the Doctor first. The detail names the file and the reason.".into(),
                 };
                 entries.push(crate::notice::raise(tx, actor, &notice, now)?);
             }
