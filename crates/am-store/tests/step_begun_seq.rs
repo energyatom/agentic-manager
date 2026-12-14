@@ -222,3 +222,38 @@ fn a_place_is_never_set_but_as_the_trigger_sets_it() {
     .unwrap();
     assert_eq!(seq(&c, "l-next"), Some(6));
 }
+
+/// The backfill counts a cancelled attempt that had begun: one cancelled
+/// after it started, and a fan-in cancelled while it waited on its branches
+/// (it has a join deadline); one cancelled while queued it skips.
+#[test]
+fn the_migration_numbers_a_cancelled_attempt_that_had_begun() {
+    let (_dir, path) = db_at_40();
+    let c = Connection::open(&path).unwrap();
+    c.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+    row(&c, "m-started", "r3", "draft", "cancelled", T1, Some(T1));
+    row(&c, "n-join", "r3", "merge", "queued", T2, None);
+    c.execute(
+        "UPDATE step_runs SET status = 'waiting_branches', join_deadline = ?1 WHERE id = 'n-join'",
+        [T3],
+    )
+    .unwrap();
+    c.execute(
+        "UPDATE step_runs SET status = 'cancelled' WHERE id = 'n-join'",
+        [],
+    )
+    .unwrap();
+    row(&c, "o-never", "r3", "later", "cancelled", T0, None);
+    drop(c);
+
+    drop(Store::open(&path).expect("migrates"));
+
+    let c = Connection::open(&path).unwrap();
+    assert_eq!(seq(&c, "m-started"), Some(1), "cancelled after it started");
+    assert_eq!(
+        seq(&c, "n-join"),
+        Some(2),
+        "a fan-in cancelled while it waited on its branches"
+    );
+    assert_eq!(seq(&c, "o-never"), None, "cancelled while queued");
+}

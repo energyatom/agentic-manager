@@ -530,3 +530,109 @@ async fn a_count_cap_is_not_raised_once() {
         .unwrap();
     assert_eq!(item.status, "open");
 }
+
+/// The step cap counts attempts in the order they begin: a fan-in begins
+/// when it starts waiting on its branches, before they start, so with a cap
+/// of four (first, the fan-in, three branches: five attempts) a branch is
+/// stopped, not the fan-in.
+#[tokio::test]
+async fn a_fan_in_takes_its_place_when_it_begins_waiting_on_its_branches() {
+    let p = project();
+    let mut plan = fanout::three(
+        [
+            fanout::answers("one"),
+            fanout::answers("two"),
+            fanout::answers("three"),
+        ],
+        fanout::all(&fanout::SEATS),
+        fanout::answers("gathered"),
+    );
+    plan.money = am_engine::run::RunMoney {
+        budgets: counts(None, Some(4)),
+        ..support::money()
+    };
+    plan.workflow = WF.into();
+
+    let outcome = run_plan(&p.store, owner(), "manual", &plan, CancellationToken::new())
+        .await
+        .expect("the run is journaled");
+
+    let j = journal(&p.db);
+    let breaches = p
+        .store
+        .reader()
+        .unwrap()
+        .budget_breaches(&outcome.run_id)
+        .unwrap();
+    assert_eq!(breaches.len(), 1, "{breaches:#?}");
+    assert_eq!(breaches[0].scope, CapScope::Step.as_str());
+    assert_eq!((breaches[0].spend_micro, breaches[0].cap_micro), (4, 4));
+    assert_ne!(
+        breaches[0].step_run_id,
+        fanout::gather_row(&j).id,
+        "the fan-in began second, inside the cap"
+    );
+    assert!(
+        j.attempts(fanout::FAN)
+            .iter()
+            .any(|b| b.id == breaches[0].step_run_id),
+        "a branch, the fifth attempt to begin, is stopped: {breaches:#?}"
+    );
+}
+
+/// A gate held at the step cap begins there: its start is journaled
+/// (`step.started`, with its inputs) before it waits on the Budget ask.
+#[tokio::test]
+async fn a_held_gates_start_is_journaled() {
+    let p = project();
+    let llm = texts(&["done"]);
+    let gate = StepPlan {
+        hand_off: HandOff::Gate { max_returns: 1 },
+        ..step("check", llm.clone())
+    };
+    let plan = plan_of(
+        vec![step("draft", llm.clone()), gate],
+        counts(None, Some(1)),
+    );
+
+    let outcome = run_plan(&p.store, owner(), "manual", &plan, CancellationToken::new())
+        .await
+        .expect("the run is journaled");
+
+    assert_eq!(outcome.status, "waiting_human", "{outcome:?}");
+    let j = journal(&p.db);
+    let held = j.attempt("check", 1);
+    let started: Vec<_> = j
+        .entries("step.started")
+        .into_iter()
+        .filter(|e| e["target"] == held.id.as_str())
+        .collect();
+    assert_eq!(started.len(), 1, "{:#?}", j.audit);
+    assert_eq!(
+        started[0]["args"]["inputs"], 1,
+        "its input edge is journaled: {}",
+        started[0]
+    );
+}
+
+/// The ask of an attempt past the step cap counts the attempts begun before
+/// it (every attempt counts, with or without a model call), not those
+/// started.
+#[tokio::test]
+async fn a_step_cap_ask_counts_the_attempts_begun_before_it() {
+    let p = project();
+    let llm = texts(&["done"]);
+    let plan = plan_of(many_steps(2, llm.clone()), counts(None, Some(1)));
+
+    let outcome = run_plan(&p.store, owner(), "manual", &plan, CancellationToken::new())
+        .await
+        .expect("the run is journaled");
+
+    assert_eq!(outcome.status, "waiting_human", "{outcome:?}");
+    let (ask, _) = the_ask(&p, &outcome.run_id);
+    let words = ask.body.words();
+    assert!(
+        words.contains("this run has 1 step attempts begun before this one"),
+        "{words}"
+    );
+}
