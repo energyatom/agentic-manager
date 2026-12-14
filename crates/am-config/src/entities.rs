@@ -503,6 +503,13 @@ pub struct Step {
     /// privilege-widening, applied unchecked until epic 4 story 17
     /// classifies it (owner Q5, DR-258).
     pub handoff: Option<HandOffDecl>,
+    /// Story 4.32 (AD-39, AD-10): `inputs: [source:<id>]`, the Local
+    /// Repository Sources whose records (since the step's cursor) the step
+    /// reads, each tainting it. Each names a Source of type
+    /// `local-repository` writing records, owned by the step's seat; not on
+    /// a gate or a fan-out step. Adding one is a read the step did not have
+    /// before; epic 4 story 17 classifies it.
+    pub sources: Vec<String>,
 }
 
 /// Story 3.15 (AD-41): a step's hand-off. `to_step` names the next step of

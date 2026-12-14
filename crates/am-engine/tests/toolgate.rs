@@ -323,6 +323,7 @@ async fn duplicate_manifest_ids_are_refused() {
             price: Some(am_domain::money::CallPrice::local()),
             display: String::new(),
             fallbacks: vec![],
+            source_inputs: None,
         }],
         clock: am_testkit::FakeClock::at("2026-11-24T10:00:00Z"),
         row_tool: None,

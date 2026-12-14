@@ -270,6 +270,36 @@ pub trait FileExtract: Send + Sync {
     ) -> BoxFuture<Result<Extracted, ExtractRefused>>;
 }
 
+/// Story 4.32 (AD-43): the label of a Source record a step reads,
+/// `source:<source id>/<file name>@<sha256>`: what its `record` input, its
+/// prompt part and its fence name. The file name is untrusted text (a
+/// fence escapes it); the store parses a label back by its last `@`.
+pub fn record_label(source: &str, file_name: &str, sha256: &str) -> String {
+    format!("source:{source}/{file_name}@{sha256}")
+}
+
+/// The (Source id, file name, sha256) a [`record_label`] names; `None`
+/// when it is not one.
+pub fn parse_record_label(label: &str) -> Option<(String, String, String)> {
+    let rest = label.strip_prefix("source:")?;
+    let (source, rest) = rest.split_once('/')?;
+    let (name, sha) = rest.rsplit_once('@')?;
+    let hex = sha.len() == 64
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    (!source.is_empty() && hex).then(|| (source.to_string(), name.to_string(), sha.to_string()))
+}
+
+/// The owner-only copies of file records (story 4.32, AD-30, AD-39): the
+/// engine reads a file record's bytes through this port when it attaches
+/// the record to a step's request, never by a path.
+pub trait RecordFiles: Send + Sync {
+    /// The bytes of `source`'s record copy of the content `sha256`, at most
+    /// `max`, refused unless they hash to `sha256`.
+    fn read_copy(&self, source: &str, sha256: &str, max: u64) -> Result<Vec<u8>, String>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

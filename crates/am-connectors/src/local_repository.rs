@@ -33,6 +33,9 @@ use sha2::{Digest, Sha256};
 /// written and is left for a later load.
 pub const SETTLE: Duration = Duration::from_secs(2);
 
+/// Why a file modified within [`SETTLE`] is not an item yet.
+const STILL_WRITTEN: &str = "it is still being written; a later load takes it";
+
 /// Name endings of downloads that have not finished.
 const UNFINISHED: [&str; 3] = [".part", ".crdownload", ".download"];
 
@@ -45,6 +48,9 @@ pub struct LocalRepository {
 }
 
 impl LocalRepository {
+    /// The Source type this connector serves.
+    pub const KIND: &'static str = "local-repository";
+
     /// The connector of the Source `source` in the runtime folder `layout`.
     pub fn new(layout: &RuntimeLayout, source: &str) -> LocalRepository {
         LocalRepository {
@@ -79,6 +85,58 @@ impl LocalRepository {
         }
         dir.canonicalize()
             .map_err(|e| format!("cannot resolve the folder {}: {e}", dir.display()))
+    }
+
+    /// Story 4.32: how many files in the drop folder are still being
+    /// written (regular files, not hidden, modified within [`SETTLE`]): a
+    /// watch looks again once they settle. Nothing is followed or opened.
+    pub fn settling(&self) -> Result<u32, String> {
+        let entries = match fs::read_dir(&self.drop) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(format!("cannot list the drop folder: {e}")),
+        };
+        let now = SystemTime::now();
+        let mut n = 0;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("cannot list the drop folder: {e}"))?;
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if meta.file_type().is_file()
+                && not_an_item(&name.to_string_lossy(), &meta, now) == Some(STILL_WRITTEN)
+            {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    /// Story 4.32: the hidden `.loaded-<sha256>` files a crash during a
+    /// cleanup left in the drop folder (names only, sorted); none when the
+    /// folder does not exist. Nothing is followed or opened.
+    pub fn leftovers(&self) -> Result<Vec<String>, String> {
+        let entries = match fs::read_dir(&self.drop) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("cannot list the drop folder: {e}")),
+        };
+        let mut out = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("cannot list the drop folder: {e}"))?;
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if name.strip_prefix(".loaded-").is_some_and(is_sha256) {
+                out.push(name);
+            }
+        }
+        out.sort();
+        Ok(out)
     }
 
     /// The drop folder's file `name`, confined to it.
@@ -165,7 +223,7 @@ fn not_an_item(name: &str, meta: &Metadata, now: SystemTime) -> Option<&'static 
         );
     match now.duration_since(modified) {
         Ok(age) if age >= SETTLE => None,
-        _ => Some("it is still being written; a later load takes it"),
+        _ => Some(STILL_WRITTEN),
     }
 }
 
@@ -217,7 +275,7 @@ fn stream(
 
 impl Connector for LocalRepository {
     fn kind(&self) -> &'static str {
-        "local-repository"
+        Self::KIND
     }
 
     fn acquire(&self) -> Result<Acquisition, String> {
@@ -469,5 +527,59 @@ impl Connector for LocalRepository {
                 ))
             }
         }
+    }
+}
+
+/// Story 4.32 (AD-30, AD-39): the owner-only record copies of a project's
+/// runtime folder, `records/<source-id>/<sha256>`, as the engine reads them
+/// for a step's request. A copy is read only when it is a regular file with
+/// one name (no link followed), no larger than asked, and its bytes hash
+/// to its name.
+pub struct RecordCopies {
+    layout: RuntimeLayout,
+}
+
+impl RecordCopies {
+    pub fn new(layout: &RuntimeLayout) -> RecordCopies {
+        RecordCopies {
+            layout: layout.clone(),
+        }
+    }
+}
+
+impl am_domain::RecordFiles for RecordCopies {
+    fn read_copy(&self, source: &str, sha256: &str, max: u64) -> Result<Vec<u8>, String> {
+        if !is_sha256(sha256) || !am_domain::config_names::is_config_id(source) {
+            return Err("the record copy is not named by a Source and a sha256".into());
+        }
+        let path = self.layout.records_of(source).join(sha256);
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("its record copy could not be read ({e})"))?;
+        if !meta.file_type().is_file() || meta.nlink() > 1 {
+            return Err("its record copy's place holds something else".into());
+        }
+        if meta.len() > max {
+            return Err(format!(
+                "its record copy is {} bytes, over the {max}-byte limit",
+                meta.len()
+            ));
+        }
+        let mut f =
+            File::open(&path).map_err(|e| format!("its record copy could not be read ({e})"))?;
+        let opened = f
+            .metadata()
+            .map_err(|e| format!("its record copy could not be read ({e})"))?;
+        if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
+            return Err("its record copy changed while it was opened".into());
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+        Read::by_ref(&mut f)
+            .take(max.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("its record copy could not be read ({e})"))?;
+        if bytes.len() as u64 > max || hex::encode(Sha256::digest(&bytes)) != sha256 {
+            return Err("its record copy does not hold the content its record names".into());
+        }
+        Ok(bytes)
     }
 }

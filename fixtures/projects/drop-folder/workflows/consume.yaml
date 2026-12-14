@@ -1,0 +1,10 @@
+schema_version: 2
+name: Read drops
+team: core
+description: One step that reads what was dropped in the Source drops (story 4.32).
+steps:
+  - id: read
+    seat: keeper
+    instruction: Summarise in one line what was dropped.
+    inputs:
+      - source:drops

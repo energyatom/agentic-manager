@@ -173,9 +173,9 @@ pub use schedule::{
     PAUSED_INVALID, PAUSED_OWNER, ScheduleRow, is_scheduler_origin, valid_start_key,
 };
 pub use sources::{
-    LOAD_STEP, LoadCommand, LoadFailure, NOTICE_LOAD_CLEANUP_FAILED, NOTICE_LOAD_DUPLICATE_LEFT,
-    NOTICE_LOAD_PARSER_NOT_STARTED, NewSourceRecord, ProcessedFileRow, START_FAILURES_MAX,
-    SourceRecordRow, StoreSourceState,
+    ABOUT_PREFIX, HeldFileRow, LOAD_STEP, LoadCommand, LoadFailure, NOTICE_LOAD_CLEANUP_FAILED,
+    NOTICE_LOAD_DUPLICATE_LEFT, NOTICE_LOAD_PARSER_NOT_STARTED, NewSourceRecord, ProcessedFileRow,
+    START_FAILURES_MAX, SourceRecordRow, StoreSourceState,
 };
 pub use stop::{StopBy, StopCall};
 pub use stop_flag::{GlobalStop, HeldFire, PAUSED_STOP};
@@ -3784,7 +3784,7 @@ fn raise_taint(
 
 /// The kinds of input stories 3.3, 3.4 and 3.22 journal (AD-43; story 3.17
 /// adds the rest).
-const INPUT_KINDS: [&str; 9] = [
+const INPUT_KINDS: [&str; 10] = [
     "step_output",
     "loop_back",
     "untrusted",
@@ -3794,6 +3794,8 @@ const INPUT_KINDS: [&str; 9] = [
     "branch_missing",
     "handoff",
     "review_note",
+    // Story 4.32: a Source record.
+    "record",
 ];
 
 /// Journals `inputs` of the attempt `step` and returns the attempt's taint
@@ -3869,6 +3871,17 @@ fn journal_inputs(
             tx.execute(
                 "INSERT INTO step_inputs (step_run_id, kind, from_step_run, from_item, from_row, label, taint, created_at) VALUES (?1, 'row', NULL, NULL, ?2, ?3, ?4, ?5)",
                 params![step.id, input.from_row, input.label, flag(input_taint), now],
+            )?;
+            continue;
+        }
+        // Story 4.32 (AD-10, AD-39, AD-43): a Source record, named by its
+        // own label; always tainted, and it taints the attempt.
+        if input.kind == "record" {
+            let seq = sources::record_input(tx, input)?;
+            attempt = attempt.raise(Taint::Tainted);
+            tx.execute(
+                "INSERT INTO step_inputs (step_run_id, kind, from_record, label, taint, created_at) VALUES (?1, 'record', ?2, ?3, 1, ?4)",
+                params![step.id, seq, input.label, now],
             )?;
             continue;
         }
@@ -4582,6 +4595,12 @@ fn check_attempt_prompt(
             // by `review::check_prompt`; the review journals no copy.
             // Story 4.28 (DR-294): so is a held row of a rows payload,
             // checked against the held delivery's rows.
+        } else if part.kind == PromptKind::Untrusted
+            && part.text.is_none()
+            && sources::about_a_record(tx, step_run_id, &part.label)?
+        {
+            // Story 4.32: a file record's description (`about:<label>`),
+            // beside the file part that carries the record's own label.
         } else if matches!(part.kind, PromptKind::Trusted | PromptKind::Untrusted) {
             // The input's journaled taint decides the kind: a clean input is
             // a trusted part, a tainted one is fenced (AD-10).

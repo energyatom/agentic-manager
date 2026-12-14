@@ -105,6 +105,22 @@ pub enum LoadCommand {
         file_name: String,
         why: String,
     },
+    /// Story 4.32 (owner, 2026-12-14, PR 184): a person releases every file
+    /// of `source_id` held after [`START_FAILURES_MAX`] start failures
+    /// (`agentic sources load <id> --retry-held` on an interactive
+    /// terminal): each gets its own release, audited, on which its next
+    /// [`START_FAILURES_MAX`] start failures are counted. 4.7's count is
+    /// never reset or deleted. Human only.
+    ReleaseHeld { source_id: String },
+}
+
+/// A file held after [`START_FAILURES_MAX`] start failures (and no open
+/// release): its content and identity, and how many releases it had.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldFileRow {
+    pub sha256: String,
+    pub releases: u32,
+    pub updated_at: String,
 }
 
 /// The Failure item of a load that left files in the drop folder.
@@ -495,11 +511,22 @@ pub(crate) fn apply(
                 stamp.mtime_key(),
                 now
             ];
-            let failures: Option<u32> = tx.query_row(
+            let mut failures: Option<u32> = tx.query_row(
                 "INSERT INTO start_failures (source_id, sha256, file_dev, file_ino, file_mtime_ns, failures, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6) ON CONFLICT (source_id, sha256, file_dev, file_ino, file_mtime_ns) DO UPDATE SET failures = failures + 1, updated_at = ?6 WHERE failures < 3 RETURNING failures",
                 file,
                 |r| r.get(0),
             ).optional()?;
+            // Story 4.32: a released file's start failures are counted on
+            // its open release (the count above stays 3).
+            if failures.is_none() {
+                failures = tx
+                    .query_row(
+                        "UPDATE start_failure_releases SET failures = failures + 1, updated_at = ?6 WHERE id = (SELECT MAX(id) FROM start_failure_releases WHERE source_id = ?1 AND sha256 = ?2 AND file_dev = ?3 AND file_ino = ?4 AND file_mtime_ns = ?5) AND failures < 3 RETURNING failures",
+                        file,
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+            }
             entries.push((
                 "load.start_failed".into(),
                 run_id.clone(),
@@ -652,7 +679,89 @@ pub(crate) fn apply(
             };
             Ok(vec![crate::notice::raise(tx, actor, &notice, now)?])
         }
+        LoadCommand::ReleaseHeld { source_id } => {
+            if !matches!(actor, Actor::Human { .. }) {
+                return Err(refused(format!(
+                    "only a person releases a held file, on an interactive terminal; {} cannot",
+                    actor.describe()
+                )));
+            }
+            let held: Vec<(String, i64, i64, i64)> = {
+                let mut st = tx.prepare(&format!(
+                    "SELECT f.sha256, f.file_dev, f.file_ino, f.file_mtime_ns FROM start_failures f WHERE f.source_id = ?1 AND {HELD_WHERE} ORDER BY f.updated_at, f.rowid"
+                ))?;
+                st.query_map(params![source_id, START_FAILURES_MAX], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
+                .collect::<Result<_, _>>()?
+            };
+            let mut entries = Vec::new();
+            for (sha256, dev, ino, mtime) in held {
+                tx.execute(
+                    "INSERT INTO start_failure_releases (source_id, sha256, file_dev, file_ino, file_mtime_ns, failures, released_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)",
+                    params![source_id, sha256, dev, ino, mtime, now],
+                )?;
+                entries.push((
+                    "load.held_released".into(),
+                    source_id.clone(),
+                    Some(json!({"sha256": sha256, "tries": START_FAILURES_MAX})),
+                ));
+            }
+            Ok(entries)
+        }
     }
+}
+
+/// A `start_failures` row `f` (with `?2` = [`START_FAILURES_MAX`]) that is
+/// held: its count is full and it has no open release.
+const HELD_WHERE: &str = "f.failures >= ?2 AND NOT EXISTS (SELECT 1 FROM start_failure_releases x WHERE x.source_id = f.source_id AND x.sha256 = f.sha256 AND x.file_dev = f.file_dev AND x.file_ino = f.file_ino AND x.file_mtime_ns = f.file_mtime_ns AND x.failures < ?2)";
+
+/// Story 4.32 (AD-43): the `seq` of the Source record a `record` input
+/// names by its own label; it comes from nothing else.
+pub(crate) fn record_input(tx: &Transaction, input: &crate::StepInput) -> Result<i64, StoreError> {
+    if input.from_step_run.is_some() || input.from_item.is_some() || input.from_row.is_some() {
+        return Err(refused(
+            "a `record` input names its Source record by its label only, with no producer, item or row".into(),
+        ));
+    }
+    let Some((source, name, sha)) = am_domain::parse_record_label(&input.label) else {
+        return Err(refused(
+            "a `record` input's label is `source:<source id>/<file name>@<sha256>`".into(),
+        ));
+    };
+    let found: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT seq, file_name FROM source_records WHERE source_id = ?1 AND sha256 = ?2",
+            params![source, sha],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match found {
+        Some((seq, stored)) if stored == name => Ok(seq),
+        _ => Err(refused(format!(
+            "Source {source} holds no record of the content {sha}"
+        ))),
+    }
+}
+
+/// Story 4.32: the label prefix of a file record's description part.
+pub const ABOUT_PREFIX: &str = "about:";
+
+/// Whether `label` is `about:<label>` of a `record` input the attempt
+/// `step_run_id` journaled.
+pub(crate) fn about_a_record(
+    tx: &Transaction,
+    step_run_id: &str,
+    label: &str,
+) -> Result<bool, StoreError> {
+    let Some(record) = label.strip_prefix(ABOUT_PREFIX) else {
+        return Ok(false);
+    };
+    Ok(tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM step_inputs WHERE step_run_id = ?1 AND label = ?2 AND kind = 'record' AND taint = 1)",
+        params![step_run_id, record],
+        |r| r.get(0),
+    )?)
 }
 
 fn duplicate_title(source_id: &str) -> String {
@@ -782,17 +891,85 @@ impl Reader {
         stamp: &am_domain::FileStamp,
     ) -> Result<bool, StoreError> {
         Ok(self.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM start_failures WHERE source_id = ?1 AND sha256 = ?2 AND file_dev = ?3 AND file_ino = ?4 AND file_mtime_ns = ?5 AND failures >= ?6)",
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM start_failures f WHERE f.source_id = ?1 AND f.sha256 = ?3 AND f.file_dev = ?4 AND f.file_ino = ?5 AND f.file_mtime_ns = ?6 AND {HELD_WHERE})"
+            ),
             params![
                 source,
+                START_FAILURES_MAX,
                 sha256,
                 stamp.dev as i64,
                 stamp.ino as i64,
                 stamp.mtime_key(),
-                START_FAILURES_MAX
             ],
             |r| r.get(0),
         )?)
+    }
+
+    /// Story 4.32: the files of `source` held now (no open release), oldest
+    /// first.
+    pub fn held_files(&self, source: &str) -> Result<Vec<HeldFileRow>, StoreError> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT f.sha256, (SELECT COUNT(*) FROM start_failure_releases x WHERE x.source_id = f.source_id AND x.sha256 = f.sha256 AND x.file_dev = f.file_dev AND x.file_ino = f.file_ino AND x.file_mtime_ns = f.file_mtime_ns), f.updated_at FROM start_failures f WHERE f.source_id = ?1 AND {HELD_WHERE} ORDER BY f.updated_at, f.rowid"
+        ))?;
+        let rows = st.query_map(params![source, START_FAILURES_MAX], |r| {
+            Ok(HeldFileRow {
+                sha256: r.get(0)?,
+                releases: r.get(1)?,
+                updated_at: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Story 4.32: the last record `seq` of `source` the step `step_key` of
+    /// `workflow` read in an attempt that succeeded; 0 when none did.
+    pub fn source_cursor(
+        &self,
+        workflow: &str,
+        step_key: &str,
+        source: &str,
+    ) -> Result<i64, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT last_seq FROM source_cursors WHERE workflow = ?1 AND step_key = ?2 AND source_id = ?3",
+                params![workflow, step_key, source],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    /// Story 4.32: the records of `source` after `seq`, oldest first.
+    pub fn records_after(
+        &self,
+        source: &str,
+        seq: i64,
+    ) -> Result<Vec<SourceRecordRow>, StoreError> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {RECORD_COLUMNS} FROM source_records WHERE source_id = ?1 AND seq > ?2 ORDER BY seq"
+        ))?;
+        let rows = st.query_map(params![source, seq], record_of)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Story 4.32: the record a `record` input's label names.
+    pub fn record_named(&self, label: &str) -> Result<Option<SourceRecordRow>, StoreError> {
+        let Some((source, name, sha)) = am_domain::parse_record_label(label) else {
+            return Ok(None);
+        };
+        let row = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {RECORD_COLUMNS} FROM source_records WHERE source_id = ?1 AND sha256 = ?2"
+                ),
+                params![source, sha],
+                record_of,
+            )
+            .optional()?;
+        Ok(row.filter(|r| r.file_name == name))
     }
 
     /// The load runs of `source`, oldest first.

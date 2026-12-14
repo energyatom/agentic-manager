@@ -71,6 +71,20 @@ fn expected() -> Vec<RouteSpec> {
         spec("GET", "/api/v1/notices", RouteClass::CliClass, false),
         // Story 4.2 (AD-9): the caps' meters and 80% alerts, a read.
         spec("GET", "/api/v1/budgets", RouteClass::CliClass, false),
+        // Story 4.32 (AD-39): a Source's drop-folder status, a read; the
+        // held-file release, refused to every caller in its handler.
+        spec(
+            "GET",
+            "/api/v1/sources/{id}/status",
+            RouteClass::CliClass,
+            false,
+        ),
+        spec(
+            "POST",
+            "/api/v1/sources/{id}/retry-held",
+            RouteClass::CliClass,
+            true,
+        ),
         spec("GET", "/api/v1/runs/{id}", RouteClass::CliClass, false),
         spec("GET", "/api/v1/events", RouteClass::CliClass, false),
         // Story 3.17: the lineage of an output, computed from the journal.

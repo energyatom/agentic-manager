@@ -240,7 +240,7 @@ async fn cleanup(
     deps: &LoadDeps,
     item: &Acquired,
     policy: CleanupPolicy,
-    exec: &dyn Fn(LoadCommand) -> Result<(), am_store::StoreError>,
+    exec: &(dyn Fn(LoadCommand) -> Result<(), am_store::StoreError> + Sync),
     out: &mut LoadOutcome,
 ) {
     let run_id = out.run_id.clone();

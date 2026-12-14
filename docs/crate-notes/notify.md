@@ -1,8 +1,9 @@
 # notify 8.2.2
 
 Pinned `=8.2.2` with default features in `[workspace.dependencies]` (Stack),
-linked from `am-config` for the config watcher (epic 1 story 9, AD-16); AD-39's
-drop folders use it later.
+linked from `am-config` for the config watcher (epic 1 story 9, AD-16) and
+from `am-app` for `agentic serve`'s drop-folder watch (epic 4 story 32,
+AD-39).
 
 ## Licence
 
@@ -40,7 +41,15 @@ fails `cargo deny check licenses`
 - Dropping the watcher stops it and closes the handler's channel, which ends
   the session's worker thread.
 
+- Story 4.32 (`am-app/src/drop_watch.rs`): one `recommended_watcher` on
+  each Local Repository Source's drop folder, `RecursiveMode::NonRecursive`;
+  `Access` events are ignored and an event only says which Source to look
+  at (the watch lists the folder itself, as a load does). The ticket's
+  periodic rescan beside it is the drop folders' own (a file dropped while
+  `agentic serve` was stopped), not a fallback for the config watcher.
+
 ## Do not
 
-- Do not add a polling fallback or a second watcher (story 1.9 Never).
+- Do not add a polling fallback or a second watcher to the config session
+  (story 1.9 Never).
 - Do not let notify types into `am-domain` or a port signature.

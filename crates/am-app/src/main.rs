@@ -776,6 +776,15 @@ async fn serve(args: &Args) -> i32 {
             .budget_source(Arc::new(am_app::budgets::ProjectBudgets::new(
                 PathBuf::from(p),
                 am_app::cli::system_clock(),
+            )))
+            // Story 4.32 (AD-39): each Local Repository Source's drop folder.
+            .source_status(Arc::new(am_app::sources::ProjectSourceStatus::new(
+                places.clone(),
+                PathBuf::from(p)
+                    .canonicalize()
+                    .unwrap_or_else(|_| PathBuf::from(p)),
+                o.layout.clone(),
+                o.store.handle(),
             )));
     }
     let state = builder.build();
@@ -865,6 +874,26 @@ async fn serve(args: &Args) -> i32 {
     // Run status changes (also from `agentic run` in another process)
     // become events, once a second.
     let watcher = am_server::watch_runs(&state, Duration::from_secs(1));
+    // Story 4.32 (AD-39): each Local Repository Source's drop folder is
+    // watched, and a waiting file is loaded as the app's load.
+    let drop_stop = tokio_util::sync::CancellationToken::new();
+    let drop_watch = match (&opened, &project) {
+        (Some(o), Some(p)) => Some(tokio::spawn(am_app::drop_watch::serve_watch(
+            places.clone(),
+            PathBuf::from(p)
+                .canonicalize()
+                .unwrap_or_else(|_| PathBuf::from(p)),
+            o.layout.clone(),
+            o.store.handle(),
+            Arc::new(|line: &str| {
+                use std::io::Write;
+                let mut out = am_app::logging::Redacting::new(std::io::stdout());
+                let _ = writeln!(out, "{line}");
+            }),
+            drop_stop.clone(),
+        ))),
+        _ => None,
+    };
     let schedules = schedules.map(am_server::run_schedules);
     // Story 3.4: the state holds the project's writer (and the pin check,
     // which holds one too) for the Inbox's resolve; both are released
@@ -878,6 +907,12 @@ async fn serve(args: &Args) -> i32 {
         }
     };
     watcher.abort();
+    // Story 4.32: the drop-folder watch ends (a running load finishes)
+    // before the project is dropped.
+    drop_stop.cancel();
+    if let Some(task) = drop_watch {
+        let _ = task.await;
+    }
     // Story 4.1: the loop (and with it its store handle and driver) ends
     // before the project is dropped.
     if let Some(schedules) = schedules {

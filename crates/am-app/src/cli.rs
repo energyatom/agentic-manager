@@ -850,7 +850,8 @@ pub fn schedules(
     EXIT_OK
 }
 
-/// Story 4.7: `agentic sources load <source-id> [--project <folder>]`: 0 when the
+/// Story 4.7: `agentic sources load <source-id> [--retry-held] [--project
+/// <folder>]` (story 4.32 adds `--retry-held`): 0 when the
 /// load succeeded, 1 for a load that left files and for every refusal, 2
 /// for bad usage. Prints one line per file, then `load <run-id> <status>:
 /// <counts>`.
@@ -869,7 +870,19 @@ pub async fn sources(
             "give `load <source-id>`",
         );
     }
-    let (id, project) = match crate::run::parse(&args[1..]) {
+    // Story 4.32: `--retry-held`, once, anywhere after `load`.
+    let mut rest: Vec<String> = args[1..].to_vec();
+    let before = rest.len();
+    rest.retain(|a| a != crate::sources::RETRY_HELD);
+    let retry_held = rest.len() < before;
+    if before - rest.len() > 1 {
+        return crate::run::usage(
+            &mut err,
+            crate::sources::SOURCES_USAGE,
+            "give `--retry-held` once",
+        );
+    }
+    let (id, project) = match crate::run::parse(&rest) {
         Ok((positional, project)) => match positional.as_slice() {
             [id] => (id.clone(), project),
             _ => {
@@ -882,7 +895,7 @@ pub async fn sources(
         },
         Err(why) => return crate::run::usage(&mut err, crate::sources::SOURCES_USAGE, &why),
     };
-    match crate::sources::load(&id, &project, ctx, &mut out).await {
+    match crate::sources::load(&id, &project, retry_held, ctx, &mut out).await {
         Ok(outcome) => {
             let _ = writeln!(
                 out,

@@ -317,6 +317,35 @@ pub struct StepPlan {
     /// which makes no call; any other step without one is refused before
     /// any row.
     pub price: Option<CallPrice>,
+    /// Story 4.32 (AD-39, AD-10): the Local Repository Sources whose
+    /// records the step reads at each attempt's start (its config's
+    /// `inputs: [source:<id>]`), new since its cursor; `None`: none.
+    pub source_inputs: Option<SourceInputs>,
+}
+
+/// Story 4.32 (AD-31): a request holding only `data`, to ask a provider's
+/// own `check_file_parts` whether `model` reads it natively; never sent.
+pub(crate) fn file_probe(model: &str, data: UntrustedData) -> am_domain::ChatRequest {
+    am_domain::ChatRequest {
+        model: model.to_string(),
+        system: Vec::new(),
+        messages: vec![am_domain::Message {
+            role: am_domain::Role::User,
+            parts: vec![Part::Untrusted(data)],
+        }],
+        tools: Vec::new(),
+        max_output_tokens: 1,
+        context_window: am_domain::CheckedWindow::no_window_checked(),
+    }
+}
+
+/// Story 4.32 (AD-39, AD-30, AD-31): the Sources a step reads, and the
+/// record copies a file record's bytes come from.
+#[derive(Clone)]
+pub struct SourceInputs {
+    /// Source ids, in config order.
+    pub sources: Vec<String>,
+    pub files: Arc<dyn am_domain::RecordFiles>,
 }
 
 /// Story 3.8 (AD-19; owner Q1): one Account › Model link of a seat's
@@ -2536,6 +2565,37 @@ impl Run<'_> {
                     for read in reads {
                         inputs.taint = inputs.taint.raise(Taint::Tainted);
                         inputs.add(read.input, Part::from(read.part));
+                    }
+                }
+                Err(why) => {
+                    inputs.refused = Some(why);
+                    return Ok(inputs);
+                }
+            }
+        }
+        // Story 4.32 (AD-39, AD-10): the records of the step's Sources new
+        // since its cursor (as journaled, on a resume); each fenced, each a
+        // `record` edge, each tainting the attempt. A record that could
+        // reach a cloud model stops the attempt before it starts.
+        if let Some(sources) = &step_plan.source_inputs {
+            let read = crate::source_inputs::read(
+                &*self.read()?,
+                &self.plan.workflow,
+                step_plan,
+                sources,
+                at,
+            )?;
+            match read {
+                Ok(records) => {
+                    for record in records {
+                        inputs.taint = inputs.taint.raise(Taint::Tainted);
+                        let mut parts = record.parts.into_iter();
+                        if let Some(first) = parts.next() {
+                            inputs.add(record.input, first);
+                        }
+                        for part in parts {
+                            inputs.place(Taint::Tainted, part);
+                        }
                     }
                 }
                 Err(why) => {
@@ -6088,6 +6148,7 @@ mod tests {
                 document: None,
                 row_inputs: vec![],
                 price: Some(CallPrice::local()),
+                source_inputs: None,
             }],
             clock: am_testkit::FakeClock::at("2026-11-24T10:00:00Z"),
             row_tool: None,

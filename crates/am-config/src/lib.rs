@@ -77,6 +77,7 @@ mod schema_check;
 mod session;
 mod skills;
 mod snapshot;
+mod step_sources;
 pub mod user_accounts;
 mod writer;
 mod writes;
@@ -942,6 +943,8 @@ impl Loader {
             &self.workflows,
             &mut self.reports,
         );
+        // Story 4.32 (AD-39): each step's `source:<id>` input.
+        step_sources::check(&self.refs.step_sources, &self.sources, &mut self.reports);
         migrate::word_blocked(&self.places.project, &mut self.reports, &self.files);
         let mut findings: Vec<Finding> = self
             .reports
