@@ -17,7 +17,7 @@ am-extract's `pdf_log` module, in the extract child.
   `log::STATIC_MAX_LEVEL`) would drop warn records. Nothing else in the
   child installs a logger: `agentic-extract` runs only `child::main`.
   `agentic`'s own logger lives in the other binary.
-- DR-351 (owner, 2026-12-14): three pdf_oxide 0.3.78 sites mark the
+- DR-351 (owner, 2026-12-14): four pdf_oxide 0.3.78 sites mark the
   extract instead of refusing it (docs/crate-notes/pdf_oxide.md, "Warnings
   that mark"); they are told apart by `module_path_static()`, `line()`,
   `target()` and `level()` only, static values the macro sets at compile
@@ -30,7 +30,7 @@ am-extract's `pdf_log` module, in the extract child.
   logs". It never calls `record.args()`: a message can quote the file, and
   none is formatted, stored, written to stderr or passed to the parent.
   Only the counts move (`pdf_log::refusing()`, `chars_missing()`,
-  `no_char_map()`).
+  `no_char_map()`, `part_unread()`).
 - `pdf.rs` compares the count around the document's opening, around each
   page's content decode (names the page) and around each page's text
   extraction (does not, see docs/crate-notes/pdf_oxide.md).
@@ -65,7 +65,11 @@ decoded", the Japanese and Korean ones "text may be inaccurate (font has
 no character map)". The Hindi licence was in fact refused for "Dictionary
 used where Stream expected" (`pdf_oxide::object` 291), not a missing
 character, and stays refused with the ENERGY STAR guide: 49 read, 2
-refused.
+refused. That warning is not a resource failure (PR 183 said so in error):
+the owner had it marked instead, "incomplete: part of the file may not have
+been read" (2026-12-14). Remeasured: 50 read (the Hindi licence kept and
+marked), 1 refused (the ENERGY STAR guide, `document` 3679, a corrupt
+object).
 
 ## Do not
 
