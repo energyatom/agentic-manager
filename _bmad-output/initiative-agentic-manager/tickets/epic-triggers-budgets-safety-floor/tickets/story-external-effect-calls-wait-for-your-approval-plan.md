@@ -7,7 +7,7 @@ status: built
 baseline_revision: '3c876a1'
 route: full
 risk: high
-source_seal: d548e706ab9099bcca7f6729b392f76d48859d4aebd5ba4673e2dd5d7abc60f9
+source_seal: 3f279db1142d8e3630ab406ee8033f569e4ebb05c42d64067026288cc79c9122
 ---
 
 # Plan: story 4.8, external-effect calls wait for your approval
@@ -283,3 +283,75 @@ HTTP/1.1 202 Accepted
   RULE-10 suites (34) and `gate_approval` green; clippy `-D warnings`, fmt, check-deps,
   seam-guard, fixed-hosts, denylist and register clean.
 - finished 2026-12-14T19:51:26Z, source d548e706ab90
+
+## Review round 2 (2026-12-15): reopened
+
+- Medium: Approve once's call runs in a `tokio::spawn` task that owns its finish, its return
+  and its `approvals_running` entry; the handler awaits the task's handle, so a client that
+  leaves never drops the call. Tests: a client leaves while a slow tool runs, and the outcome is
+  still journaled (`done`); Stop everything still reaches a call whose client left (returned).
+- Low 1: a call returned while `approved` (never begun) says it did not run (store words
+  `RETURNED_UNRUN`, and an item that does not say "may or may not"). Test: a stop after
+  approve.
+- Low 2: a call returned after Stop everything cancelled it keeps the tool's own error words as
+  its result (`ReturnApprovedCall` gains `result`). Test: Stop everything while the tool runs.
+- Low 3: `check_runnable` refuses a tool its runner declares twice (test added; the gate
+  already left it out).
+- Low 4: `run_approved` checks the run's pin again before the call begins, through a run check
+  the server puts on its `ApprovalTools` (`with_run_check`); a pin that no longer holds returns
+  the call unrun. Test: a failing run check.
+- Low 5: the comment on the checks before the token is corrected.
+- am-testkit `ExternalTool::delayed`.
+
+## Red run (review round 2, 2026-12-15)
+
+Before any source change of round 2, `cargo nextest run -p am-e2e --test rule_10_approval_edges --test rule_10_approve_once_confirm_token --no-fail-fast`:
+
+```text
+error[E0425]: cannot find value `RETURNED_UNRUN` in crate `am_store`
+error[E0599]: no associated function or constant named `delayed` found for struct `ExternalTool` in the current scope
+error[E0599]: no method named `with_run_check` found for struct `ApprovalTools` in the current scope
+error: could not compile `am-e2e` (test "rule_10_approve_once_confirm_token") due to 1 previous error
+error: could not compile `am-e2e` (test "rule_10_approval_edges") due to 2 previous errors
+error: command `/Users/hiteshmamgain/.rustup/toolchains/1.100.0-aarch64-apple-darwin/bin/cargo '--color=auto' test --no-run '--message-format=json-render-diagnostics' '--package=am-e2e' '--test=rule_1
+```
+
+Then, after only the API scaffolding the tests name (am-testkit `ExternalTool::delayed`, the store constant `RETURNED_UNRUN`, `ApprovalTools::with_run_check` storing a check nothing reads) and before any behaviour change, the same run:
+
+```text
+FAIL [   0.395s] ( 1/20) am-e2e::rule_10_approval_edges a_stop_returns_an_approved_call_to_the_inbox
+FAIL [   0.424s] ( 4/20) am-e2e::rule_10_approval_edges a_pin_that_no_longer_holds_at_run_time_returns_the_call_unrun
+FAIL [   0.478s] ( 9/20) am-e2e::rule_10_approval_edges stop_everything_while_the_tool_runs_returns_the_call
+FAIL [   9.358s] (19/20) am-e2e::rule_10_approve_once_confirm_token a_call_whose_client_left_is_still_journaled
+FAIL [   9.538s] (20/20) am-e2e::rule_10_approve_once_confirm_token stop_everything_reaches_a_call_whose_client_left
+Summary [   9.964s] 20 tests run: 15 passed, 5 failed, 0 skipped
+thread 'a_stop_returns_an_approved_call_to_the_inbox' (7809091) panicked at crates/am-e2e/tests/trust/rule_10_approval_edges.rs:125:9:
+names "did not run": The approved call of fixture_send was returned to you Step `send` had your approval to call the external-effect tool fixture_send on effect.invalid once (Approval item 01a2762b-33b8-7124-ad84-8f565ca
+
+thread 'a_pin_that_no_longer_holds_at_run_time_returns_the_call_unrun' (7809100) panicked at crates/am-e2e/tests/trust/rule_10_approval_edges.rs:457:5:
+never run
+
+thread 'stop_everything_while_the_tool_runs_returns_the_call' (7809098) panicked at crates/am-e2e/tests/trust/rule_10_approval_edges.rs:133:5:
+"the fixture send was cancelled" in This approved call did not finish before Agentic Manager stopped, so it was returned to you and not run again; it may or may not have taken effect.
+
+thread 'a_call_whose_client_left_is_still_journaled' (7809103) panicked at crates/am-e2e/tests/trust/rule_10_approve_once_confirm_token.rs:346:5:
+assertion `left == right` failed: the outcome is journaled
+left: "running"
+right: "done"
+thread 'stop_everything_reaches_a_call_whose_client_left' (7809141) panicked at crates/am-e2e/tests/trust/rule_10_approve_once_confirm_token.rs:383:5:
+assertion `left == right` failed: Stop everything reached the call
+left: "running"
+right: "returned"
+```
+
+## Review round 2: built and verified
+
+- Built as planned. `run_approved` now reads everything it needs before the tool runs, so it
+  holds no database connection across the await, and its future can run in the server's spawned
+  task. The server's run check reuses `still_pinned`.
+- Low 3 needed no code change: `ToolGate::approving` already leaves out a tool declared twice,
+  so `check_runnable` refuses it. The new test pins that behaviour.
+- RULE-10 suites (37 tests with `gate_approval`) are green. clippy `-D warnings`, fmt,
+  seam-guard, check-deps, fixed-hosts, denylist and register are clean. The full workspace runs
+  in the commit's gate.
+- finished 2026-12-14T20:10:16Z, source 3f279db1142d

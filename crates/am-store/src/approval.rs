@@ -34,6 +34,10 @@ use crate::{Entry, InboxItemRow, NewInboxItem, StoreError, UntrustedText, flag, 
 /// The words a denied call gives the model as its result.
 pub const DENIED: &str = "You denied this call in the Inbox, so it was not run. Do not try it again in this step; say what is left undone instead.";
 
+/// Review round 2: the words a call returned before it began is finished
+/// with.
+pub const RETURNED_UNRUN: &str = "This approved call was returned to you before it began, so it did not run; it is not run again.";
+
 /// The words a returned call is finished with.
 pub const RETURNED: &str = "This approved call did not finish before Agentic Manager stopped, so it was returned to you and not run again; it may or may not have taken effect.";
 
@@ -596,46 +600,67 @@ pub(crate) fn finish(
 /// `step_key` to the person, in the engine's words: the tool, its host and
 /// the Approval item (whose payload holds the exact arguments), and that it
 /// may or may not have taken effect. `taint` is the Approval item's.
+/// Review round 2: a call still `approved` never began, so its item says
+/// it did not run.
 pub fn returned_item(held: &ToolApprovalRow, step_key: &str, taint: Taint) -> NewInboxItem {
     let host = held.host.as_deref().unwrap_or("a host it does not name");
+    let body = if held.status == "approved" {
+        format!(
+            "Step `{step_key}` had your approval to call the external-effect tool {} on {host} once (Approval item {}), and its run stopped before that call began. It was returned to you: it did not run, and it is not run again. Its exact arguments are on the Approval item.",
+            held.tool, held.item_id
+        )
+    } else {
+        format!(
+            "Step `{step_key}` had your approval to call the external-effect tool {} on {host} once (Approval item {}), and its run stopped before that call finished. It was returned to you and not run again: it may or may not have taken effect, so check {host} before you run this workflow again. Its exact arguments are on the Approval item.",
+            held.tool, held.item_id
+        )
+    };
     NewInboxItem {
         id: new_id(),
         kind: InboxKind::Failure,
         payload: Some(held.step_run_id.clone()),
         taint,
         title: format!("The approved call of {} was returned to you", held.tool),
-        body: format!(
-            "Step `{step_key}` had your approval to call the external-effect tool {} on {host} once (Approval item {}), and its run stopped before that call finished. It was returned to you and not run again: it may or may not have taken effect, so check {host} before you run this workflow again. Its exact arguments are on the Approval item.",
-            held.tool, held.item_id
-        ),
+        body,
         max_returns: None,
     }
 }
 
 /// Returns `held` (approved or running): the call journaled at its place
-/// if it was not begun, finished `failed` with [`RETURNED`], the row
-/// `returned`, and the Failure `item` raised on its attempt.
+/// if it was not begun, finished `failed` with `result` (the tool's own
+/// words) or else [`RETURNED_UNRUN`] (never begun) or [`RETURNED`], the
+/// row `returned`, and the Failure `item` raised on its attempt.
 fn give_back(
     tx: &Transaction,
     held: &ToolApprovalRow,
     item: &NewInboxItem,
+    result: Option<&UntrustedText>,
     now: &str,
 ) -> Result<Vec<Entry>, StoreError> {
     let mut entries = Vec::new();
-    match held.status.as_str() {
-        "approved" => entries.push(issue(tx, held, now)?),
-        "running" => {}
+    let words = match held.status.as_str() {
+        "approved" => {
+            entries.push(issue(tx, held, now)?);
+            RETURNED_UNRUN
+        }
+        "running" => RETURNED,
         other => {
             return Err(refused(format!(
                 "the call of Inbox item {} is {other}; only an approved or running call is returned",
                 held.item_id
             )));
         }
-    }
-    let result = UntrustedText {
-        text: RETURNED.into(),
-        taint: Taint::Tainted,
-        label: None,
+    };
+    let result = match result {
+        Some(r) => UntrustedText {
+            taint: Taint::Tainted,
+            ..r.clone()
+        },
+        None => UntrustedText {
+            text: words.into(),
+            taint: Taint::Tainted,
+            label: None,
+        },
     };
     if let Some(e) = finish_call(tx, &held.tool_call_id, "failed", Some(&result), now)? {
         entries.push(e);
@@ -668,7 +693,7 @@ pub(crate) fn return_on_stop(
             .map(|i| i.taint)
             .unwrap_or(Taint::Tainted);
         let item = returned_item(&held, &step.step_key, taint);
-        entries.extend(give_back(tx, &held, &item, now)?);
+        entries.extend(give_back(tx, &held, &item, None, now)?);
     }
     Ok(entries)
 }
@@ -680,6 +705,7 @@ pub(crate) fn return_call(
     actor: &Actor,
     item_id: &str,
     item: &NewInboxItem,
+    result: Option<&UntrustedText>,
     now: &str,
 ) -> Result<Vec<Entry>, StoreError> {
     engine_only(actor, "returns an approved call")?;
@@ -692,7 +718,7 @@ pub(crate) fn return_call(
     let held = approval_of(tx, item_id)?;
     let step = crate::step_of(tx, &held.step_run_id)?;
     crate::require(&step, &[StepStatus::Running], "fails")?;
-    let mut entries = give_back(tx, &held, item, now)?;
+    let mut entries = give_back(tx, &held, item, result, now)?;
     crate::finish_step(tx, &held.step_run_id, "failed", &None, now)?;
     entries.push((
         "step.finished".into(),

@@ -114,16 +114,14 @@ fn failure_of(p: &support::Project, run: &str) -> am_store::InboxItemRow {
     items.into_iter().next().unwrap()
 }
 
-fn assert_returned(p: &support::Project, run: &str, item: &str) {
+/// The call came back: the approval `returned`, one Failure item naming
+/// the tool, the host and the Approval item and saying `said`, and the
+/// call journaled failed with a result containing `result`.
+fn returned_as(p: &support::Project, run: &str, item: &str, said: &str, result: &str) {
     assert_eq!(approval_of(&p.store, item).status, "returned");
     let failure = failure_of(p, run);
     let words = format!("{} {}", failure.title, failure.body.words());
-    for needle in [
-        ExternalTool::NAME,
-        ExternalTool::HOST,
-        item,
-        "may or may not have taken effect",
-    ] {
+    for needle in [ExternalTool::NAME, ExternalTool::HOST, item, said] {
         assert!(words.contains(needle), "names {needle:?}: {words}");
     }
     let call = tool_calls(&p.store, run)
@@ -131,7 +129,30 @@ fn assert_returned(p: &support::Project, run: &str, item: &str) {
         .find(|c| c.tool == ExternalTool::NAME)
         .expect("the call is journaled");
     assert_eq!(call.status, "failed");
-    assert_eq!(call.result_text.as_deref(), Some(am_store::RETURNED));
+    let text = call.result_text.unwrap_or_default();
+    assert!(text.contains(result), "{result:?} in {text}");
+}
+
+/// A begun call came back: it may or may not have taken effect.
+fn assert_returned(p: &support::Project, run: &str, item: &str) {
+    returned_as(
+        p,
+        run,
+        item,
+        "may or may not have taken effect",
+        am_store::RETURNED,
+    );
+}
+
+/// Review round 2: a call returned before it began did not run, and says so.
+fn assert_returned_unrun(p: &support::Project, run: &str, item: &str) {
+    returned_as(p, run, item, "did not run", am_store::RETURNED_UNRUN);
+    let failure = failure_of(p, run);
+    assert!(
+        !failure.body.words().contains("may or may not"),
+        "{}",
+        failure.body.words()
+    );
 }
 
 // ------------------------------------------------------------------ H1
@@ -197,7 +218,7 @@ async fn a_stop_returns_an_approved_call_to_the_inbox() {
     let (run, item) = held(&p.store, ARGS, tool.clone()).await;
     p.store.writer().approve_once(person(), &item.id).unwrap();
     stop(&p, &run);
-    assert_returned(&p, &run, &item.id);
+    assert_returned_unrun(&p, &run, &item.id);
     let r = p.store.reader().unwrap().run(&run).unwrap().unwrap();
     assert_eq!(r.status, "cancelled");
     // Nothing runs it after the stop.
@@ -281,7 +302,14 @@ async fn stop_everything_while_the_tool_runs_returns_the_call() {
         .unwrap();
     token.cancel();
     let _ = task.await.unwrap();
-    assert_returned(&p, &run, &item.id);
+    // Review round 2: the tool's own words are kept as the call's result.
+    returned_as(
+        &p,
+        &run,
+        &item.id,
+        "may or may not have taken effect",
+        "the fixture send was cancelled",
+    );
     let r = p.store.reader().unwrap().run(&run).unwrap().unwrap();
     assert_eq!(r.status, "failed");
 }
@@ -375,4 +403,58 @@ async fn a_call_whose_tool_names_no_host_is_a_tool_error_not_an_approval() {
         "{call:#?}"
     );
     assert!(tool.calls().is_empty());
+}
+
+// ------------------------------------------------------------- round 2
+
+/// Review round 2: a runner that declares its tool twice.
+struct Twice(Arc<ExternalTool>);
+
+impl am_domain::ToolRunner for Twice {
+    fn manifests(&self) -> Vec<am_domain::tool_manifest::ToolManifest> {
+        let mut m = self.0.manifests();
+        m.extend(self.0.manifests());
+        m
+    }
+    fn host(&self, tool: &str) -> Option<String> {
+        self.0.host(tool)
+    }
+    fn run(
+        &self,
+        call: am_domain::ToolCall,
+        cancel: Arc<dyn CancelSignal>,
+    ) -> am_domain::BoxFuture<Result<am_domain::UntrustedData, String>> {
+        self.0.run(call, cancel)
+    }
+}
+
+#[tokio::test]
+async fn a_tool_declared_twice_is_not_runnable() {
+    let p = project();
+    let (_run, item) = held(&p.store, ARGS, ExternalTool::new()).await;
+    let tool = ExternalTool::new();
+    let tools = approval_tools_with(Arc::new(Twice(tool.clone())));
+    let held = approval_of(&p.store, &item.id);
+    assert!(am_engine::approval::check_runnable(&tools, &held).is_err());
+    p.store.writer().approve_once(person(), &item.id).unwrap();
+    let ran = run_approved(&p.store.writer(), &p.db, &tools, &item.id, never()).await;
+    assert!(ran.is_err());
+    assert!(tool.calls().is_empty());
+}
+
+/// Review round 2: the run's pin is checked again when the call runs; a
+/// call whose pin no longer holds is returned unrun, never run.
+#[tokio::test]
+async fn a_pin_that_no_longer_holds_at_run_time_returns_the_call_unrun() {
+    let p = project();
+    let tool = ExternalTool::new();
+    let (run, item) = held(&p.store, ARGS, ExternalTool::new()).await;
+    p.store.writer().approve_once(person(), &item.id).unwrap();
+    let tools =
+        approval_tools_with(tool.clone()).with_run_check(Arc::new(|_run: &am_store::RunRow| {
+            Err("the project's config changed".to_string())
+        }));
+    let _ = run_approved(&p.store.writer(), &p.db, &tools, &item.id, never()).await;
+    assert!(tool.calls().is_empty(), "never run");
+    assert_returned_unrun(&p, &run, &item.id);
 }

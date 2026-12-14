@@ -206,6 +206,16 @@ enum Refusal {
 }
 
 impl Refusal {
+    /// Story 4.8, review round 2: a pin refusal's words, for the check an
+    /// approved call makes as it begins.
+    fn words(&self) -> String {
+        match self {
+            Refusal::ConfigChanged(words) | Refusal::NotContinuable(words) => words.clone(),
+            Refusal::NotFound => "the run is gone".into(),
+            _ => "the run's pin no longer holds".into(),
+        }
+    }
+
     /// Why the closed value `closed` refuses a decision.
     fn closed(closed: &str) -> Refusal {
         if closed == am_store::CLOSED_REVIEW_REFUSED {
@@ -1031,8 +1041,10 @@ async fn resolve_approval(
             // Review round 1 (M2, L1; AD-11, AD-16): Approve once only for a
             // call this server runs exactly as it was held and shown, on the
             // config and Accounts the run pinned (the grants and limits it
-            // was admitted under); checked before the token and before the
-            // record, so an approval is never stranded.
+            // was admitted under). Checked at both calls: before the token
+            // is issued, and again before the person's approval is recorded.
+            // Round 2: `run_approved` checks the pin a third time as the call
+            // begins, and returns the call unrun if it no longer holds.
             if approve {
                 if let Err(why) = am_engine::approval::check_runnable(&tools, &held) {
                     return Ok(ApprovalChecked::Refused(envelope::decision_not_allowed(
@@ -1104,27 +1116,50 @@ async fn resolve_approval(
             None => envelope::websocket_required(),
         },
         ApprovalChecked::Recorded => {
-            // Approve once: the stored arguments run once, here; the run
-            // goes on with `agentic resume`.
+            // Approve once: the stored arguments run once, in a task of
+            // their own (review round 2): it owns the call's finish or
+            // return and its entry in the running calls, so a client that
+            // leaves never drops the call, and Stop everything still reaches
+            // it. The handler waits for it; the run goes on with `agentic
+            // resume`.
             let mut applied = true;
             if approve {
                 let running = Arc::new(crate::approval::Running::default());
                 state.approvals_running().push(running.clone());
-                let ran = am_engine::approval::run_approved(
-                    &writer,
-                    &db,
-                    &state.approval_tools(),
-                    &id,
-                    Arc::new(crate::approval::Signal(running.clone())),
-                )
-                .await;
-                state
-                    .approvals_running()
-                    .retain(|r| !Arc::ptr_eq(r, &running));
-                if let Err(e) = ran {
-                    tracing::warn!(error = %e, "an approved call did not run");
-                    applied = false;
-                }
+                let pin = state.pin_check();
+                let pin_db = db.clone();
+                let tools = state.approval_tools().with_run_check(Arc::new(
+                    move |run: &am_store::RunRow| {
+                        let reader = Reader::open(&pin_db).map_err(|e| e.to_string())?;
+                        match still_pinned(&reader, run, pin.as_deref()) {
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(refusal)) => Err(refusal.words()),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    },
+                ));
+                let task = {
+                    let (state, writer, db, id) =
+                        (state.clone(), writer.clone(), db.clone(), id.clone());
+                    tokio::spawn(async move {
+                        let ran = am_engine::approval::run_approved(
+                            &writer,
+                            &db,
+                            &tools,
+                            &id,
+                            Arc::new(crate::approval::Signal(running.clone())),
+                        )
+                        .await;
+                        state
+                            .approvals_running()
+                            .retain(|r| !Arc::ptr_eq(r, &running));
+                        if let Err(e) = &ran {
+                            tracing::warn!(error = %e, "an approved call did not run");
+                        }
+                        ran.is_ok()
+                    })
+                };
+                applied = task.await.unwrap_or(false);
             }
             let read = tokio::task::spawn_blocking(move || -> Result<ResolutionDto, StoreError> {
                 let reader = Reader::open(&db)?;

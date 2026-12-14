@@ -393,6 +393,7 @@ async fn resume_on(
             WriteCommand::ReturnApprovedCall {
                 item_id: a.item_id.clone(),
                 item,
+                result: None,
             },
         )?;
         returned.push((a.tool_call_id, key, failure));

@@ -313,3 +313,79 @@ async fn a_call_the_server_cannot_run_as_shown_is_not_approved() {
     }
     assert!(elsewhere.calls().is_empty());
 }
+
+/// Review round 2 (medium): the approved call runs in a task of its own,
+/// not in the request. A client that leaves while the tool runs does not
+/// drop the call: its outcome is still journaled.
+#[tokio::test]
+async fn a_call_whose_client_left_is_still_journaled() {
+    let tool = ExternalTool::delayed(Duration::from_millis(600));
+    let rig = with(
+        am_engine::run::approval_tools_with(tool.clone()),
+        inbox::PINNED,
+    )
+    .await;
+    let (_run, item) = held_on(&rig).await;
+    let s = rig.sign_in().await;
+    let mut ws = rig.events_with_session(&s, None).await;
+    let token = issue(&rig, &s, &mut ws, &item.id).await;
+    let left = tokio::time::timeout(
+        Duration::from_millis(150),
+        resolve(&rig, &s, &item.id, &approve_with(&token.token)),
+    )
+    .await;
+    assert!(left.is_err(), "the client left while the tool ran");
+    let mut status = String::new();
+    for _ in 0..500 {
+        status = status_of(&rig, &item.id);
+        if status == "done" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(status, "done", "the outcome is journaled");
+    assert_eq!(tool.calls(), vec![ARGS.to_string()]);
+}
+
+/// Review round 2 (medium): Stop everything still reaches an approved call
+/// whose client left: the call is returned to the person.
+#[tokio::test]
+async fn stop_everything_reaches_a_call_whose_client_left() {
+    let tool = ExternalTool::until_cancelled();
+    let rig = with(
+        am_engine::run::approval_tools_with(tool.clone()),
+        inbox::PINNED,
+    )
+    .await;
+    let (run, item) = held_on(&rig).await;
+    let s = rig.sign_in().await;
+    let mut ws = rig.events_with_session(&s, None).await;
+    let token = issue(&rig, &s, &mut ws, &item.id).await;
+    let left = tokio::time::timeout(
+        Duration::from_millis(300),
+        resolve(&rig, &s, &item.id, &approve_with(&token.token)),
+    )
+    .await;
+    assert!(left.is_err(), "the client left while the tool ran");
+    assert_eq!(tool.calls().len(), 1, "the tool began");
+    let r = rig
+        .send("POST", "/api/v1/stop", &[(TOKEN_HEADER, rig.token())], "{}")
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let mut status = String::new();
+    for _ in 0..500 {
+        status = status_of(&rig, &item.id);
+        if status == "returned" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(status, "returned", "Stop everything reached the call");
+    let failures = reader(&rig)
+        .inbox_items(&run)
+        .unwrap()
+        .into_iter()
+        .filter(|i| i.kind == am_domain::InboxKind::Failure)
+        .count();
+    assert_eq!(failures, 1);
+}

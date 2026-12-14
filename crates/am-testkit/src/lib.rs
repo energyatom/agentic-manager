@@ -917,6 +917,8 @@ pub struct ExternalTool {
     /// Review round 1: after its effect, it waits for its cancel and then
     /// fails.
     until_cancelled: bool,
+    /// Review round 2: after its effect, it takes this long to answer.
+    delay: Option<std::time::Duration>,
 }
 
 impl ExternalTool {
@@ -935,7 +937,16 @@ impl ExternalTool {
             host: Some(ExternalTool::HOST.to_string()),
             result: None,
             until_cancelled: false,
+            delay: None,
         }
+    }
+
+    /// A tool that records its effect, then takes `delay` to answer.
+    pub fn delayed(delay: std::time::Duration) -> Arc<ExternalTool> {
+        Arc::new(ExternalTool {
+            delay: Some(delay),
+            ..ExternalTool::plain()
+        })
     }
 
     pub fn new() -> Arc<ExternalTool> {
@@ -1037,7 +1048,11 @@ impl am_domain::ToolRunner for ExternalTool {
             .clone()
             .unwrap_or_else(|| ExternalTool::RESULT.to_string());
         let wait = self.until_cancelled;
+        let delay = self.delay;
         Box::pin(async move {
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
             if wait {
                 cancel.cancelled().await;
                 return Err("the fixture send was cancelled".to_string());

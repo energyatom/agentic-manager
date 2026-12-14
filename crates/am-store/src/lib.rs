@@ -134,7 +134,9 @@ mod stop_request;
 mod tries;
 pub mod user;
 
-pub use approval::{DENIED, HeldCall, RETURNED, ToolApprovalRow, first_record, returned_item};
+pub use approval::{
+    DENIED, HeldCall, RETURNED, RETURNED_UNRUN, ToolApprovalRow, first_record, returned_item,
+};
 pub use audit::{ChainBreak, ChainOk, ConfigNote, verify_jsonl};
 pub use budget::{
     BreachKind, BudgetAlert, BudgetBreachRow, BudgetLine, BudgetRaiseRow, Budgets, CallCaps,
@@ -746,6 +748,9 @@ pub enum WriteCommand {
     ReturnApprovedCall {
         item_id: String,
         item: NewInboxItem,
+        /// Review round 2: the tool's own words when it failed (untrusted),
+        /// kept as the call's result; `None`: the store's returned words.
+        result: Option<UntrustedText>,
     },
     /// Story 3.3 (AD-8, AD-11): a tool call a `running` step's model asked
     /// for, journaled `issued` before the tool runs or `refused` (by
@@ -3046,8 +3051,19 @@ pub(crate) fn execute(
                 &now,
             )?);
         }
-        WriteCommand::ReturnApprovedCall { item_id, item } => {
-            built = Some(approval::return_call(tx, actor, item_id, item, &now)?);
+        WriteCommand::ReturnApprovedCall {
+            item_id,
+            item,
+            result,
+        } => {
+            built = Some(approval::return_call(
+                tx,
+                actor,
+                item_id,
+                item,
+                result.as_ref(),
+                &now,
+            )?);
         }
         WriteCommand::RecordToolCall {
             tool_call_id,

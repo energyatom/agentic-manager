@@ -907,12 +907,30 @@ pub async fn run_plan_probed(
 #[derive(Clone)]
 pub struct ApprovalTools {
     gate: Option<Arc<ToolGate>>,
+    /// Review round 2: the check of the run's pin made again when the call
+    /// runs (the server's); `Err` says why it no longer holds.
+    run_check: Option<RunCheck>,
 }
+
+/// Review round 2: a check of a run made before its approved call begins.
+pub type RunCheck = Arc<dyn Fn(&am_store::RunRow) -> Result<(), String> + Send + Sync>;
 
 impl ApprovalTools {
     /// The binary's: no runner, so no external-effect tool to run.
     pub fn shipped() -> ApprovalTools {
-        ApprovalTools { gate: None }
+        ApprovalTools {
+            gate: None,
+            run_check: None,
+        }
+    }
+
+    /// These tools, with `check` made on the run before an approved call
+    /// begins.
+    pub fn with_run_check(self, check: RunCheck) -> ApprovalTools {
+        ApprovalTools {
+            run_check: Some(check),
+            ..self
+        }
     }
 }
 
@@ -930,6 +948,7 @@ pub fn approval_tools_with(runner: Arc<dyn ToolRunner>) -> ApprovalTools {
             runner,
             Arc::new(Refusals::default()),
         ))),
+        run_check: None,
     }
 }
 
@@ -951,14 +970,58 @@ pub async fn run_approved(
     item_id: &str,
     cancel: Arc<dyn am_domain::CancelSignal>,
 ) -> Result<(), StoreError> {
-    let reader = Reader::open(db)?;
-    let held = reader.tool_approval(item_id)?.ok_or_else(|| {
-        StoreError::Invalid(format!(
-            "refused: Inbox item {item_id} holds no external-effect call; nothing was run"
-        ))
-    })?;
+    // Read up front: no connection is held across the tool's await, so the
+    // call can run in a task of its own (review round 2).
+    let (held, key, taint, run) = {
+        let reader = Reader::open(db)?;
+        let held = reader.tool_approval(item_id)?.ok_or_else(|| {
+            StoreError::Invalid(format!(
+                "refused: Inbox item {item_id} holds no external-effect call; nothing was run"
+            ))
+        })?;
+        let key = reader
+            .steps(&held.run_id)?
+            .into_iter()
+            .find(|s| s.id == held.step_run_id)
+            .map(|s| s.step_key)
+            .unwrap_or_default();
+        let taint = reader
+            .inbox_item(item_id)?
+            .map(|i| i.taint)
+            .unwrap_or(Taint::Tainted);
+        let run = reader.run(&held.run_id)?;
+        (held, key, taint, run)
+    };
     let gate = runnable(tools, &held)
         .map_err(|why| StoreError::Invalid(format!("refused: {why}; nothing was run")))?;
+    // The returned call's Failure item, in the store's words.
+    let give_back = |held: &am_store::ToolApprovalRow,
+                     result: Option<UntrustedText>|
+     -> Result<(), StoreError> {
+        writer.exec(
+            engine(),
+            WriteCommand::ReturnApprovedCall {
+                item_id: item_id.to_string(),
+                item: am_store::returned_item(held, &key, taint),
+                result,
+            },
+        )
+    };
+    // Review round 2: the run's pin is checked again as the call is about
+    // to begin; one that no longer holds returns the call unrun.
+    if let Some(check) = &tools.run_check {
+        let run = run.ok_or_else(|| {
+            StoreError::Invalid(format!("refused: there is no run {}", held.run_id))
+        })?;
+        if let Err(why) = check(&run) {
+            if held.status == "approved" {
+                give_back(&held, None)?;
+            }
+            return Err(StoreError::Invalid(format!(
+                "refused: {why}; the approved call was returned to you and not run"
+            )));
+        }
+    }
     writer.exec(
         engine(),
         WriteCommand::BeginApprovedCall {
@@ -973,24 +1036,19 @@ pub async fn run_approved(
     let ran = gate.run_approved(call, cancel.clone()).await;
     // Review round 1 (M1): a call Stop everything cancelled while it ran
     // may or may not have taken effect: it goes back to the person.
+    // Review round 2: the tool's own words are kept as the call's result.
     if cancel.is_cancelled() && ran.is_err() {
-        let key = reader
-            .steps(&held.run_id)?
-            .into_iter()
-            .find(|s| s.id == held.step_run_id)
-            .map(|s| s.step_key)
-            .unwrap_or_default();
-        let taint = reader
-            .inbox_item(item_id)?
-            .map(|i| i.taint)
-            .unwrap_or(Taint::Tainted);
-        return writer.exec(
-            engine(),
-            WriteCommand::ReturnApprovedCall {
-                item_id: item_id.to_string(),
-                item: am_store::returned_item(&held, &key, taint),
-            },
-        );
+        let words = match &ran {
+            Err(GateError::Tool(why)) if why.len() <= JOURNAL_ENTRY_LIMIT => Some(UntrustedText {
+                text: why.clone(),
+                taint: Taint::Tainted,
+                label: Some(format!("tool:{}", held.tool)),
+            }),
+            _ => None,
+        };
+        let mut begun = held.clone();
+        begun.status = "running".into();
+        return give_back(&begun, words);
     }
     // Review round 1 (L2): a call that succeeded is recorded succeeded,
     // with these words when its result cannot be journaled, so nobody
