@@ -944,7 +944,12 @@ impl Loader {
             &mut self.reports,
         );
         // Story 4.32 (AD-39): each step's `source:<id>` input.
-        step_sources::check(&self.refs.step_sources, &self.sources, &mut self.reports);
+        step_sources::check(
+            &self.refs.step_sources,
+            &self.sources,
+            &self.seats,
+            &mut self.reports,
+        );
         migrate::word_blocked(&self.places.project, &mut self.reports, &self.files);
         let mut findings: Vec<Finding> = self
             .reports

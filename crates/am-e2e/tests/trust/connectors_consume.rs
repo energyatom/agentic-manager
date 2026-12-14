@@ -172,3 +172,48 @@ async fn a_failed_step_does_not_advance_its_cursor() {
         "the next run reads the record again"
     );
 }
+
+/// Review round 1: the real endpoint-to-local mapping, through `agentic
+/// run` and this Mac's Accounts file (never a price set by hand). The seat
+/// on an `openai-compatible` Account pinned at `http://127.0.0.1` is on
+/// this Mac, so its step reads the records and the model is called; the
+/// same seat on an Account pinned at a host off this Mac is refused, and
+/// nothing of any record is sent.
+#[tokio::test]
+async fn the_pinned_endpoint_decides_whether_a_record_is_sent() {
+    let env = Env::new();
+    env.put(SOURCE, "one.txt", b"words for the pinned endpoint\n");
+    assert_eq!(env.load(SOURCE).await.code, 0);
+    let file = env.places.user.accounts_file();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &file,
+        "schema_version: 2\naccounts:\n  - id: box\n    provider: openai-compatible\n    name: A server on this Mac\n    base_url: http://127.0.0.1:8080/v1\n  - id: hosted\n    provider: openai-compatible\n    name: A hosted server\n    base_url: https://models.example/v1\n",
+    )
+    .unwrap();
+    let seat = env.root.join("seats/keeper.md");
+    let original = std::fs::read_to_string(&seat).unwrap();
+    let on = |account: &str| {
+        std::fs::write(
+            &seat,
+            original.replace("account: local-lmstudio", &format!("account: {account}")),
+        )
+        .unwrap();
+    };
+
+    on("hosted");
+    let llm = answers("read");
+    let refused = run_read(&env, &llm).await;
+    assert_ne!(refused.code, 0, "{}", refused.all());
+    assert_eq!(llm.calls(), 0, "nothing is sent off this Mac");
+    assert!(!refused.all().contains("words for the pinned endpoint"));
+
+    on("box");
+    let sent = run_read(&env, &llm).await;
+    assert_eq!(sent.code, 0, "{}", sent.all());
+    assert_eq!(llm.calls(), 1);
+    assert_eq!(
+        record_labels(&llm, 0),
+        vec![label("one.txt", b"words for the pinned endpoint\n")]
+    );
+}

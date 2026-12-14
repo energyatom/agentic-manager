@@ -905,6 +905,10 @@ name = "rule_08_drop_folder"
 path = "tests/trust/rule_08_drop_folder.rs"
 
 [[test]]
+name = "rule_08_derived_records"
+path = "tests/trust/rule_08_derived_records.rs"
+
+[[test]]
 name = "connectors_consume"
 path = "tests/trust/connectors_consume.rs"
 

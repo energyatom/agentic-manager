@@ -137,3 +137,87 @@ Changes from the shape above, made while building:
 Green: `cargo nextest run -p am-e2e --test rule_08_drop_folder --test
 connectors_consume --test connectors_watch --test connectors_retry_held`
 (13 tests) and `-p am-config --test step_sources` (6 tests); the changed crates' own suites (1,479 tests), clippy `-D warnings`, fmt and the denylist. The fixture workflow is `consume` (a kebab-case stem would be denylisted vocabulary).
+
+## Review round 1 fixes
+
+Round 1 (independent Opus, on ad212ac) found three mediums and three lows.
+The fixes, tests first:
+
+1. Content made from a record reaches a cloud model one step later. Until
+   story 4.17, an attempt whose inputs trace back through the journal to a
+   `record` edge (step outputs, loop-backs, review notes, hand-offs into a
+   step or another run with their output, document or rows payloads, a
+   review's payload, rows by the step run that wrote them) does not start
+   on a non-local model or fallback; a cloud AI reviewer of such a hand-off
+   fails the gate. Same worded refusal, zero bytes, no file name. Computed
+   on read by one recursive query over `step_inputs`, `handoff_deliveries`,
+   `review_inputs`, `review_verdicts`, `document_versions` and
+   `row_history`; nothing stored twice.
+2. A loop-back's or a person's Return's new attempt of the step reads the
+   records its run's first started attempt of that step journaled, never
+   newer ones; the cursor still moves in the step's commit.
+3. The watch: a file over the Source's `max_bytes_per_load` is not waiting
+   (the status's `tooLarge` counts it); after a load that took nothing, no
+   load starts until the waiting files change, and a failure tried again
+   later waits 1 minute, doubling to 1 hour, so one Failure item per try,
+   not per look.
+4. A folder still settling is looked at again on its own, its wait
+   doubling from `SETTLE` + 100 ms to 60 s.
+5. Until story 4.9, an attempt that holds or derives from a record is
+   offered only this Mac's built-in local tools (never `ask_seat`, a
+   network tool or a runner's tool), and a call to another is refused
+   naming story 4.9; `agentic validate` refuses a reading step on a seat
+   granted one.
+6. Overlapping runs of one workflow read the same new records: registered
+   (DR-358, low).
+7. A test drives the real endpoint-to-local mapping through `agentic run`.
+
+### Red run (round 1 fixes)
+
+2026-12-14, before any src change: `cargo nextest run -p am-e2e --test
+rule_08_derived_records --test connectors_consume --test connectors_watch`:
+17 run, 10 failed. The later cloud step, the cloud fallback, the cloud
+reviewer, the cloud receiver in another run and the cloud step reading the
+record step's rows all ran (`succeeded` or `waiting_human`, the cloud
+model called); the loop-back's second attempt read no record; the Return's
+second attempt read only the newer record; the record step was offered
+the fixture tool; the over-limit file counted as waiting; the took-nothing
+load ran 11 times in 3 s. The endpoint test passed (the mapping exists; it
+pins it). `-p am-config --test step_sources`: the new off-Mac tools test
+failed (no error). `-p am-app --lib drop_watch`: does not compile (no
+`Looks`, `may_load`, `after_nothing`, `SETTLE_FIRST`, `SETTLE_MAX`,
+`RETRY_FIRST`, `RETRY_MAX`).
+
+### Built (round 1 fixes)
+
+Production code about 540 lines added, 86 removed (am-app 220, am-store 97
+with the recursive query, am-engine 176, am-config 31, am-domain 13, am-api
+3); tests about 680 (a new trust target `rule_08_derived_records` with 9
+tests, 2 watch tests, 1 consume test, 1 config test, 2 am-app unit tests).
+The story's production code is now about 2,100 lines.
+
+- The trace is `Reader::records_upstream(TraceSeeds)`, one `WITH RECURSIVE`
+  query over the journal; the engine seeds it with the attempt, the step
+  runs and row images its inputs name and the delivery it reads, at the end
+  of `inputs_of` (every early return there is a refusal) and, for an AI
+  review, before the review step starts. A gate makes no call and is not
+  checked.
+- The tool rule is `am_domain::tool_manifest::keeps_records_on_this_mac`:
+  a built-in tool with no network need, apart from `ask_seat`, `remember`,
+  `workspace_write` and `write_file` (their effect leaves the journal).
+  `Run::step_facts` drops the other grants of an attempt that traces to a
+  record; a call to one fails the step naming story 4.9. `agentic
+  validate` refuses a reading step on a seat granted one.
+- `check-deps` reserves a call named `derived(`, so the engine's function
+  is `made_from_records`; the trace check runs inside `inputs_of`, the one
+  site `read_rows` may sit.
+
+Paths the journal cannot trace (none is implemented yet, so nothing flows
+through them today; each is closed for a record-holding attempt by the tool
+rule): workspace files (`workspace_write`), linked-folder writes
+(`write_file`), a seat's memory (`remember`) and `ask_seat`. An event
+trigger carries no payload (only its chain's taint), so it is no path.
+
+Green: the four targets above plus `rule_08_drop_folder`,
+`connectors_retry_held`, `-p am-config --test step_sources`, `-p am-app
+--lib drop_watch`; clippy `-D warnings`, fmt and the xtask guards.

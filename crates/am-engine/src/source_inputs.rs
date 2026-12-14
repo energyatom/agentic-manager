@@ -22,9 +22,17 @@
 //! to read and whose model or any fallback is not local does not start:
 //! its Failure names the Sources, the count and each record's sha256
 //! prefix (never a file name, which is untrusted), and nothing is sent.
+//!
+//! Review round 1: so does any attempt, and any AI review, whose inputs
+//! trace back through the journal to a `record` edge ([`made_from_records`],
+//! `Reader::records_upstream`, computed on read); until story 4.9 such an
+//! attempt keeps only the tools that keep a record on this Mac and in the
+//! journal ([`tool_withheld`] words a refused call). A later attempt of the
+//! step in the same run (a loop-back's, a person's Return's) reads the
+//! records its first started attempt read.
 
 use am_domain::{FilePart, Part, Taint, UntrustedData, record_label};
-use am_store::{Reader, SourceRecordRow, StepInput, StoreError};
+use am_store::{Reader, SourceRecordRow, StepInput, StoreError, TraceSeeds};
 
 use crate::run::{SourceInputs, StepPlan};
 
@@ -42,20 +50,34 @@ pub(crate) struct RecordRead {
 /// start. `journaled`: a resumed attempt's inputs (it reads what it read).
 pub(crate) fn read(
     reader: &Reader,
-    workflow: &str,
+    at: (&str, &str),
     step: &StepPlan,
     sources: &SourceInputs,
     journaled: Option<&[StepInput]>,
 ) -> Result<Result<Vec<RecordRead>, String>, StoreError> {
-    let records = match journaled {
-        Some(inputs) => {
+    let (workflow, run_id) = at;
+    // Review round 1, item 2: a later attempt of the step in this run (a
+    // loop-back's, a person's Return's) reads what its first started
+    // attempt read, never newer records.
+    let named = match journaled {
+        Some(inputs) => Some(
+            inputs
+                .iter()
+                .filter(|i| i.kind == "record")
+                .map(|i| i.label.clone())
+                .collect::<Vec<_>>(),
+        ),
+        None => reader.records_of_first_attempt(run_id, &step.key)?,
+    };
+    let records = match named {
+        Some(labels) => {
             let mut out = Vec::new();
-            for input in inputs.iter().filter(|i| i.kind == "record") {
-                match reader.record_named(&input.label)? {
+            for label in &labels {
+                match reader.record_named(label)? {
                     Some(r) => out.push(r),
                     None => {
                         return Ok(Err(
-                            "a record it read before it was interrupted is no longer in the store"
+                            "a record an earlier attempt of the step read is no longer in the store"
                                 .into(),
                         ));
                     }
@@ -75,8 +97,12 @@ pub(crate) fn read(
     if records.is_empty() {
         return Ok(Ok(Vec::new()));
     }
-    if let Some(why) = leaves_this_mac(step, &records) {
-        return Ok(Err(why));
+    if !on_this_mac(step) {
+        let held: Vec<(String, String)> = records
+            .iter()
+            .map(|r| (r.source_id.clone(), r.sha256.clone()))
+            .collect();
+        return Ok(Err(cloud_refusal(&held, false)));
     }
     Ok(Ok(records
         .iter()
@@ -84,28 +110,72 @@ pub(crate) fn read(
         .collect()))
 }
 
-/// The words of the refusal when a record could reach a model off this Mac.
-fn leaves_this_mac(step: &StepPlan, records: &[SourceRecordRow]) -> Option<String> {
-    let own_local = step.price.as_ref().is_some_and(|p| p.local);
-    let fallbacks_local = step.fallbacks.iter().all(|f| f.price.local);
-    if own_local && fallbacks_local {
-        return None;
+/// Whether the step's model and every fallback run on this Mac (decided
+/// from the plan's prices, which am-app sets from each Account's pinned
+/// endpoint).
+pub(crate) fn on_this_mac(step: &StepPlan) -> bool {
+    step.price.as_ref().is_some_and(|p| p.local) && step.fallbacks.iter().all(|f| f.price.local)
+}
+
+/// Review round 1, item 1 (until story 4.17): the words why `step` must
+/// not start, when it runs off this Mac and anything in `seeds` comes from
+/// a record; `None` otherwise.
+pub(crate) fn made_from_records(
+    reader: &Reader,
+    step: &StepPlan,
+    seeds: &TraceSeeds,
+) -> Result<Option<String>, StoreError> {
+    if on_this_mac(step) {
+        return Ok(None);
     }
-    let mut sources: Vec<&str> = records.iter().map(|r| r.source_id.as_str()).collect();
+    let records = reader.records_upstream(seeds)?;
+    Ok((!records.is_empty()).then(|| cloud_refusal(&records, true)))
+}
+
+/// Review round 1, item 5 (until story 4.9): the words of the refusal of
+/// a call to `tool` (a config id the step's seat is granted) in an attempt
+/// that holds or derives from a record.
+pub(crate) fn tool_withheld(tool: &str) -> String {
+    format!(
+        "it asked for the tool `{tool}`, which is not given to a step that reads a dropped file or what was made from one until story 4.9: it could carry the file off this Mac or out of the journal"
+    )
+}
+
+/// The most record hashes a refusal names.
+const NAMED_MAX: usize = 5;
+
+/// The words of the refusal when `records` (Source id, sha256), or what was
+/// made from them (`made`), could reach a model off this Mac: the Sources,
+/// the count and each record's sha256 prefix, never a file name.
+fn cloud_refusal(records: &[(String, String)], made: bool) -> String {
+    let mut sources: Vec<&str> = records.iter().map(|r| r.0.as_str()).collect();
     sources.sort_unstable();
     sources.dedup();
-    let hashes: Vec<String> = records
+    let mut hashes: Vec<String> = records
         .iter()
-        .map(|r| format!("{}…", &r.sha256[..12]))
+        .take(NAMED_MAX)
+        .map(|r| format!("{}…", &r.1[..12]))
         .collect();
+    if records.len() > NAMED_MAX {
+        hashes.push(format!("and {} more", records.len() - NAMED_MAX));
+    }
     let named: Vec<String> = sources.iter().map(|s| format!("`{s}`")).collect();
-    Some(format!(
-        "it reads {} record{} of Source {} (sha256 {}), and its model or a fallback runs on a cloud Account; a dropped file reaches a cloud model only after the two-step folder confirmation, which this version does not have yet, so 0 bytes of any record were sent. Run the step on a model on this Mac",
+    let (what, which) = if made {
+        (
+            "what was made from",
+            "a dropped file, or anything made from one,",
+        )
+    } else {
+        ("", "a dropped file")
+    };
+    format!(
+        "it reads {what}{}{} record{} of Source {} (sha256 {}), and its model or a fallback runs on a cloud Account; {which} reaches a cloud model only after the two-step folder confirmation, which this version does not have yet, so 0 bytes of any record were sent. Run the step on a model on this Mac",
+        if made { " " } else { "" },
         records.len(),
         if records.len() == 1 { "" } else { "s" },
         named.join(", "),
         hashes.join(", ")
-    ))
+    )
 }
 
 /// The fenced parts of one record, and its `record` input.

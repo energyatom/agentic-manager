@@ -175,7 +175,7 @@ pub use schedule::{
 pub use sources::{
     ABOUT_PREFIX, HeldFileRow, LOAD_STEP, LoadCommand, LoadFailure, NOTICE_LOAD_CLEANUP_FAILED,
     NOTICE_LOAD_DUPLICATE_LEFT, NOTICE_LOAD_PARSER_NOT_STARTED, NewSourceRecord, ProcessedFileRow,
-    START_FAILURES_MAX, SourceRecordRow, StoreSourceState,
+    START_FAILURES_MAX, SourceRecordRow, StoreSourceState, TraceSeeds,
 };
 pub use stop::{StopBy, StopCall};
 pub use stop_flag::{GlobalStop, HeldFire, PAUSED_STOP};

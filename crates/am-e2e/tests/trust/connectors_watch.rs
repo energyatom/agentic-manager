@@ -41,12 +41,22 @@ use server::{Rig, T0, TOKEN_HEADER, any_envelope};
 
 /// The watch on `opened`, its rescan every `rescan`.
 fn watch(env: &Env, opened: &Opened, rescan: Duration) -> DropWatch {
+    watch_with(env, opened, rescan, Ok(isolated(&env.helper)))
+}
+
+/// [`watch`] with the extract helper `extract`.
+fn watch_with(
+    env: &Env,
+    opened: &Opened,
+    rescan: Duration,
+    extract: Result<am_app::extract::IsolatedCommand, String>,
+) -> DropWatch {
     am_app::drop_watch::spawn(WatchParts {
         places: env.places.clone(),
         root: env.root.clone(),
         layout: opened.layout.clone(),
         store: opened.store.handle(),
-        extract: Ok(isolated(&env.helper)),
+        extract,
         rescan,
         debounce: Duration::from_millis(200),
         say: Arc::new(|_: &str| {}),
@@ -204,4 +214,60 @@ async fn the_status_route_reports_files_waiting_and_the_last_load() {
     );
     assert!(last["finishedAt"].as_str().is_some(), "{after}");
     assert_eq!(after["leftovers"], serde_json::json!([leftover]), "{after}");
+}
+
+/// Review round 1, item 3: a file over the Source's `max_bytes_per_load`
+/// can never be taken as it is, so it is not waiting and the watch starts
+/// no load for it however often it looks; the status says why.
+#[tokio::test]
+async fn a_file_over_the_byte_limit_is_not_waiting_and_starts_no_load() {
+    let env = Env::new();
+    let yaml = env.root.join("sources/kept.yaml");
+    let text = std::fs::read_to_string(&yaml).unwrap();
+    std::fs::write(&yaml, format!("{text}limits:\n  max_bytes_per_load: 16\n")).unwrap();
+    env.put("kept", "large.txt", &[b'x'; 64]);
+    let opened = env.open();
+    let (rig, _stop) = status_rig(&env, &opened).await;
+    let now = status(&rig, "kept").await;
+    assert_eq!(now["filesWaiting"], 0, "{now}");
+    assert_eq!(now["tooLarge"], 1, "{now}");
+    let w = watch(&env, &opened, Duration::from_millis(200));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    w.stop().await;
+    assert!(env.reader().load_runs("kept").unwrap().is_empty());
+}
+
+/// Review round 1, item 3: a load that took nothing (here the parser
+/// cannot be isolated, a failure tried again later) starts no other load
+/// on later looks while the folder is as it was, and raises one Failure
+/// item, not one per look; a new file starts a load at once.
+#[tokio::test]
+async fn a_load_that_took_nothing_waits_for_the_folder_to_change() {
+    let env = Env::new();
+    env.put("kept", "a.txt", b"words the parser never reads\n");
+    let opened = env.open();
+    let w = watch_with(
+        &env,
+        &opened,
+        Duration::from_millis(200),
+        Err("the parser cannot be isolated on this Mac".into()),
+    );
+    until("the first load", || {
+        env.reader().load_runs("kept").unwrap().len() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let runs = env.reader().load_runs("kept").unwrap();
+    assert_eq!(runs.len(), 1, "no load per look");
+    let failures = runs
+        .iter()
+        .flat_map(|r| env.items(&r.id))
+        .filter(|i| i.kind == am_domain::InboxKind::Failure)
+        .count();
+    assert_eq!(failures, 1);
+    // The folder changes: a load starts, and takes the new file.
+    env.put("kept", "picture.png", &drop_rig::png("watch"));
+    until("the second load", || env.records("kept").len() == 1).await;
+    assert_eq!(env.reader().load_runs("kept").unwrap().len(), 2);
+    w.stop().await;
 }

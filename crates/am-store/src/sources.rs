@@ -114,6 +114,16 @@ pub enum LoadCommand {
     ReleaseHeld { source_id: String },
 }
 
+/// Story 4.32, review round 1: where a trace through the journal starts
+/// ([`Reader::records_upstream`]): step runs, hand-off deliveries and row
+/// after-images (`row_history.seq`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TraceSeeds {
+    pub step_runs: Vec<String>,
+    pub deliveries: Vec<String>,
+    pub rows: Vec<i64>,
+}
+
 /// A file held after [`START_FAILURES_MAX`] start failures (and no open
 /// release): its content and identity, and how many releases it had.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -951,6 +961,92 @@ impl Reader {
             "SELECT {RECORD_COLUMNS} FROM source_records WHERE source_id = ?1 AND seq > ?2 ORDER BY seq"
         ))?;
         let rows = st.query_map(params![source, seq], record_of)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Story 4.32, review round 1 (item 2): the `record` labels the first
+    /// started attempt of step `step_key` in run `run_id` journaled, in
+    /// journal order; `None` when no attempt of it started in the run.
+    pub fn records_of_first_attempt(
+        &self,
+        run_id: &str,
+        step_key: &str,
+    ) -> Result<Option<Vec<String>>, StoreError> {
+        let first: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM step_runs WHERE run_id = ?1 AND step_key = ?2 AND started_at IS NOT NULL ORDER BY attempt, rowid LIMIT 1",
+                params![run_id, step_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(first) = first else {
+            return Ok(None);
+        };
+        let mut st = self.conn.prepare(
+            "SELECT label FROM step_inputs WHERE step_run_id = ?1 AND kind = 'record' ORDER BY id",
+        )?;
+        let labels = st.query_map(params![first], |r| r.get(0))?;
+        Ok(Some(labels.collect::<Result<_, _>>()?))
+    }
+
+    /// Story 4.32, review round 1 (item 1; AD-10, AD-43): the records
+    /// (Source id, sha256), oldest first, that anything in `seeds` comes
+    /// from, computed on read from the journal: each step run's inputs (a
+    /// producer's output, a loop-back, a branch, a review note's review step
+    /// run, the step run that wrote a row it read, a hand-off it read), a
+    /// review step run's producer and payload, and a hand-off's sender and
+    /// payload (its output, the step run that wrote its document version,
+    /// the step runs that wrote its table's rows up to its snapshot).
+    pub fn records_upstream(
+        &self,
+        seeds: &TraceSeeds,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        let json = |v: serde_json::Value| v.to_string();
+        let mut st = self.conn.prepare(
+            "WITH RECURSIVE walk(kind, id) AS (
+               SELECT 's', value FROM json_each(?1)
+               UNION SELECT 'd', value FROM json_each(?2)
+               UNION SELECT 's', step_run_id FROM row_history
+                      WHERE seq IN (SELECT value FROM json_each(?3)) AND step_run_id IS NOT NULL
+               UNION SELECT 's', i.from_step_run FROM walk w JOIN step_inputs i ON i.step_run_id = w.id
+                      WHERE w.kind = 's' AND i.from_step_run IS NOT NULL
+               UNION SELECT 'd', i.from_delivery FROM walk w JOIN step_inputs i ON i.step_run_id = w.id
+                      WHERE w.kind = 's' AND i.from_delivery IS NOT NULL
+               UNION SELECT 's', h.step_run_id FROM walk w JOIN step_inputs i ON i.step_run_id = w.id
+                      JOIN row_history h ON h.seq = i.from_row
+                      WHERE w.kind = 's' AND h.step_run_id IS NOT NULL
+               UNION SELECT 's', v.review_step_run_id FROM walk w JOIN step_inputs i ON i.step_run_id = w.id
+                      JOIN review_verdicts v ON v.id = i.from_verdict
+                      WHERE w.kind = 's' AND v.review_step_run_id IS NOT NULL
+               UNION SELECT 'd', r.delivery_id FROM walk w JOIN review_inputs r ON r.step_run_id = w.id
+                      WHERE w.kind = 's'
+               UNION SELECT 's', s.review_of FROM walk w JOIN step_runs s ON s.id = w.id
+                      WHERE w.kind = 's' AND s.review_of IS NOT NULL
+               UNION SELECT 's', d.from_step_run FROM walk w JOIN handoff_deliveries d ON d.id = w.id
+                      WHERE w.kind = 'd'
+               UNION SELECT 's', d.payload_step_run FROM walk w JOIN handoff_deliveries d ON d.id = w.id
+                      WHERE w.kind = 'd' AND d.payload_step_run IS NOT NULL
+               UNION SELECT 's', v.step_run_id FROM walk w JOIN handoff_deliveries d ON d.id = w.id
+                      JOIN document_versions v ON v.id = d.payload_document_version
+                      WHERE w.kind = 'd'
+               UNION SELECT 's', h.step_run_id FROM walk w JOIN handoff_deliveries d ON d.id = w.id
+                      JOIN row_history h ON h.table_id = d.payload_table AND h.seq <= d.snapshot_seq
+                      WHERE w.kind = 'd' AND h.step_run_id IS NOT NULL
+             )
+             SELECT source_id, sha256 FROM source_records WHERE seq IN (
+               SELECT i.from_record FROM walk w JOIN step_inputs i ON i.step_run_id = w.id
+                WHERE w.kind = 's' AND i.from_record IS NOT NULL)
+             ORDER BY seq",
+        )?;
+        let rows = st.query_map(
+            params![
+                json(serde_json::json!(seeds.step_runs)),
+                json(serde_json::json!(seeds.deliveries)),
+                json(serde_json::json!(seeds.rows)),
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 

@@ -152,6 +152,9 @@ pub struct BudgetsDto {
 pub struct SourceStatusDto {
     pub source: String,
     pub files_waiting: u32,
+    /// Files over the Source's bytes a load: never taken as they are, so
+    /// not waiting (story 4.32, review round 1).
+    pub too_large: u32,
     pub held: Vec<String>,
     pub leftovers: Vec<String>,
     pub last_load: Option<LastLoadDto>,

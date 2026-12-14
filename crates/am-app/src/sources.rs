@@ -202,28 +202,49 @@ pub(crate) fn deps_of(
 /// Story 4.32: how many files in Source `id`'s drop folder a load would
 /// take now: listed (hashed) like a load lists them, whose content is
 /// neither loaded nor failed for good, and not held.
+/// Review round 1, item 3: a file over `max_bytes` (the Source's bytes a
+/// load) can never be taken as it is, so it is not waiting; it is counted
+/// as too large.
 pub(crate) fn files_waiting(
     layout: &am_domain::RuntimeLayout,
     store: &am_store::Store,
     id: &str,
-) -> Result<u32, String> {
+    max_bytes: u64,
+) -> Result<Waiting, String> {
     use am_domain::{ClaimState, Connector, SourceState};
     let connector = am_connectors::LocalRepository::new(layout, id);
     let found = connector.acquire()?;
     let states = am_store::StoreSourceState::new(store);
-    let mut n = 0;
+    let mut out = Waiting::default();
     for item in &found.items {
-        let open = match states.claim_of(id, &item.sha256)? {
-            None => true,
-            Some(ClaimState::Failed { retry, .. }) => retry,
-            Some(ClaimState::Claimed { running, .. }) => !running,
-            Some(ClaimState::Loaded { .. }) => false,
+        let (open, retry) = match states.claim_of(id, &item.sha256)? {
+            None => (true, false),
+            Some(ClaimState::Failed { retry, .. }) => (retry, retry),
+            Some(ClaimState::Claimed { running, .. }) => (!running, false),
+            Some(ClaimState::Loaded { .. }) => (false, false),
         };
-        if open && !states.held(id, &item.sha256, &item.stamp)? {
-            n += 1;
+        if !open || states.held(id, &item.sha256, &item.stamp)? {
+            continue;
         }
+        if item.size > max_bytes {
+            out.too_large += 1;
+            continue;
+        }
+        out.files.push(item.sha256.clone());
+        out.retry |= retry;
     }
-    Ok(n)
+    out.files.sort();
+    Ok(out)
+}
+
+/// The files of a drop folder a load would take now (their sha256,
+/// sorted), whether one of them failed before for a cause outside it (to be
+/// tried again), and how many are over the Source's bytes a load.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Waiting {
+    pub(crate) files: Vec<String>,
+    pub(crate) retry: bool,
+    pub(crate) too_large: u32,
 }
 
 /// Story 4.32 (AD-39): `GET /api/v1/sources/{id}/status` over the project:
@@ -299,9 +320,16 @@ impl am_server::SourceStatus for ProjectSourceStatus {
                     run_id: run.id,
                 }
             });
+        let waiting = files_waiting(
+            &self.layout,
+            &self.store,
+            id,
+            spec_of(source).limits.max_bytes,
+        )?;
         Ok(Some(am_api::SourceStatusDto {
             source: id.to_string(),
-            files_waiting: files_waiting(&self.layout, &self.store, id)?,
+            files_waiting: u32::try_from(waiting.files.len()).unwrap_or(u32::MAX),
+            too_large: waiting.too_large,
             held,
             leftovers: connector.leftovers()?,
             last_load,

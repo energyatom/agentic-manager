@@ -100,3 +100,46 @@ fn a_gate_step_reads_no_source() {
         "{errors:#?}"
     );
 }
+
+/// Review round 1, item 5 (until story 4.9): a step that reads records
+/// runs on a seat granted no tool that could send data off this Mac. Web
+/// search, the Browse tools, an MCP tool and `ask_seat` are each an error
+/// naming the step and story 4.9; the local built-ins are not.
+#[test]
+fn a_reading_seat_has_no_tool_that_leaves_this_mac() {
+    for (capability, word) in [
+        (
+            "web_search:\n    on: true\n    provider: builtin",
+            "web_search",
+        ),
+        ("browse:\n    on: true", "read_url"),
+        ("handoff_ask:\n    on: true", "ask_seat"),
+    ] {
+        let dir = copy_of("drop-folder");
+        edit(
+            dir.path(),
+            "seats/keeper.md",
+            "team: core\n",
+            &format!("team: core\ncapabilities:\n  {capability}\n"),
+        );
+        let errors = errors_of(dir.path());
+        let hit: Vec<&String> = errors
+            .iter()
+            .filter(|e| e.starts_with(WF) && e.contains("4.9") && e.contains(word))
+            .collect();
+        assert_eq!(hit.len(), 1, "{capability}: {errors:#?}");
+    }
+    // The local built-ins are kept.
+    let dir = copy_of("drop-folder");
+    edit(
+        dir.path(),
+        "seats/keeper.md",
+        "team: core\n",
+        "team: core\ncapabilities:\n  calculate:\n    on: true\n",
+    );
+    assert!(
+        errors_of(dir.path()).is_empty(),
+        "{:#?}",
+        errors_of(dir.path())
+    );
+}

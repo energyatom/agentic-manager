@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::entities::{Source, SourceOutput};
+use crate::entities::{Seat, Source, SourceOutput};
 use crate::finding::Report;
 use crate::refs::StepSourceLine;
 
@@ -16,6 +16,7 @@ pub(crate) const LOCAL_REPOSITORY: &str = "local-repository";
 pub(crate) fn check(
     lines: &[StepSourceLine],
     sources: &BTreeMap<String, Source>,
+    seats: &BTreeMap<String, Seat>,
     reports: &mut BTreeMap<String, Report>,
 ) {
     for l in lines {
@@ -62,6 +63,29 @@ pub(crate) fn check(
                 "give the Source `output: { records: true }`, or remove the input",
             );
             continue;
+        }
+        // Review round 1, item 5 (until story 4.9): no tool on the reading
+        // seat could carry a record off this Mac or out of the journal.
+        if let Some(seat) = seats.get(&l.seat) {
+            let off: Vec<String> = seat
+                .grants
+                .iter()
+                .filter(|g| !am_domain::tool_manifest::keeps_records_on_this_mac(g))
+                .map(|g| format!("`{g}`"))
+                .collect();
+            if !off.is_empty() {
+                rep.error(
+                    l.line,
+                    format!(
+                        "step '{}' reads the Source '{}' on the seat '{}', which is granted {}; until story 4.9 a step that reads dropped files runs on a seat with no tool that could carry them off this Mac or out of the journal (a network or MCP tool, `ask_seat`, memory, or workspace and folder writes)",
+                        l.step,
+                        l.source,
+                        l.seat,
+                        off.join(", ")
+                    ),
+                    "turn those capabilities or tools off for the seat, or read the Source on a seat without them",
+                );
+            }
         }
         if source.owner_seat != l.seat {
             rep.error(
