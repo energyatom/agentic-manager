@@ -685,3 +685,100 @@ async fn a_flate_then_lzw_chain_is_stopped_in_the_stream() {
     let pdf = page_with_content("[/FlateDecode /LZWDecode]", &inner);
     assert_capped_by_heap("Flate then LZW", pdf).await;
 }
+
+/// DR-350 (owner, 2026-12-14: "Kill the child's process group before
+/// reaping, not after"). Whether `pid` is still running.
+fn running(pid: &str) -> bool {
+    std::process::Command::new("/bin/kill")
+        .args(["-0", pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// A child that starts a process in the background (holding neither stdout
+/// nor stderr), answers, and exits `code`; the started process's pid is in
+/// `pidfile`.
+fn starts_a_process_then_answers(pidfile: &std::path::Path, code: i32) -> Extractor {
+    Extractor::new(
+        shell(&format!(
+            "cat >/dev/null; /bin/sleep 60 >/dev/null 2>&1 </dev/null & echo $! > '{}'; printf '%s\\n' '{{\"ok\":{{\"Text\":{{\"text\":\"done\",\"encoding\":\"utf-8\"}}}}}}'; exit {code}",
+            pidfile.display()
+        )),
+        caps(),
+    )
+}
+
+/// The group is killed after a successful parse too: nothing the child
+/// started outlives it.
+#[tokio::test]
+async fn a_process_the_child_started_is_gone_after_a_successful_parse() {
+    let linked = Linked::new();
+    linked.write("a.txt", b"x");
+    let pidfile = linked.dir.path().join("bg.pid");
+    let got = starts_a_process_then_answers(&pidfile, 0)
+        .extract_file(&linked.root, "a.txt", ExtractKind::Text)
+        .await;
+    assert!(matches!(got, Ok(Extraction::Text(_))), "{got:?}");
+    let pid = std::fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .to_string();
+    // The kill is sent before the parse returns; give the system a moment
+    // to deliver it.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !running(&pid),
+        "the background process {pid} is still running"
+    );
+}
+
+/// And after a failed exit (refused, never a partial success).
+#[tokio::test]
+async fn a_process_the_child_started_is_gone_after_a_failed_exit() {
+    let linked = Linked::new();
+    linked.write("a.txt", b"x");
+    let pidfile = linked.dir.path().join("bg.pid");
+    let err = starts_a_process_then_answers(&pidfile, 3)
+        .extract_file(&linked.root, "a.txt", ExtractKind::Text)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Refusal::ChildFailed { .. }), "{err:?}");
+    let pid = std::fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .to_string();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !running(&pid),
+        "the background process {pid} is still running"
+    );
+}
+
+/// A child that closes its stdout early and keeps running is not waited
+/// for: the group kill ends it, and its signal exit is a refusal.
+#[tokio::test]
+async fn a_child_that_closes_its_output_and_runs_on_is_refused() {
+    let linked = Linked::new();
+    linked.write("a.txt", b"x");
+    let ex = Extractor::new(
+        shell(
+            "cat >/dev/null; printf '%s\\n' '{\"ok\":{\"Text\":{\"text\":\"x\",\"encoding\":\"utf-8\"}}}'; exec >&- 2>&-; /bin/sleep 60",
+        ),
+        ExtractCaps {
+            time_limit: Duration::from_secs(20),
+            ..caps()
+        },
+    );
+    let start = Instant::now();
+    let err = ex
+        .extract_file(&linked.root, "a.txt", ExtractKind::Text)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Refusal::ChildFailed { .. }), "{err:?}");
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "it was waited for"
+    );
+}

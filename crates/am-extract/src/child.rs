@@ -49,7 +49,9 @@ pub(crate) enum Answer {
     Refused(Refusal),
 }
 
-pub(crate) const VERSION: u32 = 1;
+/// The request and answer format; 2 since DR-351 added the text marks, so
+/// a helper from another build is refused, never half understood.
+pub(crate) const VERSION: u32 = 2;
 /// The longest header line the child reads.
 const MAX_HEADER: u64 = 64 * 1024;
 
