@@ -21,3 +21,22 @@ Question numbers are those of the overnight report (`owner-questions-2026-12-14.
 - Story 11.16 does not mention placing `agentic-extract` in the app bundle, though 4.16 sends that there.
 - AD-13 says a child is given no path to the app data dir, with no exception in that sentence for the self-test canary. The architecture was not edited.
 - The AGENTS.md exception for that canary (question 19) is written but not committed: it needs the full commit gate, which needs 50 GB free. The wording to add, in the hostile-input children rule, after "a path to the app data dir": "(except AD-13's self-test canary)".
+
+## Story 4.7's plan and the extract fixes (final)
+
+Answers to the 4.7 plan's questions, verbatim:
+
+- **Cloud models:** "drop-folder files sent to a cloud model need the same two-step confirmation as linked folders."
+- **Archive folder:** "add drop-archive/ to the runtime layout, as an owner-approved AD change."
+- **Default cleanup:** "Default after loading is move to drop-archive/, not delete; delete is an option the owner chooses."
+- **Config change:** "Switching the cleanup setting to delete needs a typed confirmation, since it enables permanent deletion; other changes need none. Show every change."
+- **Records:** "Keep all loaded records for now; register a retention setting." Registered as DR-352 (low, not must-close).
+- **Split:** "Split approved: 4.7a then 4.7b, each its own PR." Ticket ids are integers, so 4.7a keeps id 4.7 (load core) and 4.7b is new entry 4.32 (consume and watch), right after 4.7 in the table. Both merge only after the DR-350/DR-351 PR.
+
+Architecture amended (AD ids unchanged): AD-15 (switching a Source's `cleanup` to `delete` is widening, confirmed by typing the Source id; a step reading a drop-folder Source on a cloud model is the folder widening), AD-30, AD-32 (`drop-archive/<source-id>/`) and AD-39.
+
+For the extract fixes (DR-351):
+
+- A font with no character map: the text is kept and the extract marked "incomplete: text may be inaccurate (font has no character map)".
+- A character replaced by "?": the extract is marked incomplete.
+
