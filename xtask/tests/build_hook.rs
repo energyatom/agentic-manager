@@ -46,6 +46,7 @@ fn calls(bin: &Path) -> String {
 }
 
 const HELPER: &str = ".claude/hooks/gate_lock.py";
+const PLAN_GATE: &str = ".claude/hooks/plan_gate.py";
 const PLENTY: &str = "10**15";
 
 fn chmod_x(path: &Path) {
@@ -62,6 +63,7 @@ fn hook_tree(root: &Path, config: Option<&str>, free: &str) {
         ".claude/hooks/check_before_commit.py",
         GIT_HOOK,
         HELPER,
+        PLAN_GATE,
     ] {
         let mut text = std::fs::read_to_string(repo_root().join(file)).unwrap();
         if file == HELPER {
@@ -435,7 +437,7 @@ fn scratch_repo_with_linked_worktree(scratch: &Path) -> (std::path::PathBuf, std
     git_in(&main, &["init", "-q"]);
     // git's pre-commit installed as `just install-hooks` does it, with the
     // files it runs and reads committed.
-    for file in [GIT_HOOK, HELPER, ".claude/worktree-target-dir"] {
+    for file in [GIT_HOOK, HELPER, PLAN_GATE, ".claude/worktree-target-dir"] {
         let text = std::fs::read_to_string(repo_root().join(file)).unwrap();
         write(&main, file, &text);
     }
@@ -456,6 +458,17 @@ fn scratch_repo_with_linked_worktree(scratch: &Path) -> (std::path::PathBuf, std
         ],
     );
     (main.canonicalize().unwrap(), linked.canonicalize().unwrap())
+}
+
+/// The plan gate's own cases (DR-360): git's pre-commit refuses story source
+/// without pasted failing output, or changed after the plan was finished.
+#[test]
+fn the_plan_gate_refuses_what_it_should() {
+    let out = Command::new("python3")
+        .arg(repo_root().join(".claude/hooks/test_plan_gate.py"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
 }
 
 #[test]

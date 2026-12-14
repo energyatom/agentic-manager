@@ -41,8 +41,9 @@
 # - git's pre-commit is not installed: the effective core.hooksPath of the
 #   target must resolve to the .githooks of that worktree or of the main
 #   checkout, its pre-commit must be an executable file, and that pre-commit,
-#   the gate_lock.py and worktree-target-dir beside it must equal the main
-#   checkout's committed ones (a stale or edited copy would gate nothing);
+#   the gate_lock.py, plan_gate.py (DR-360) and worktree-target-dir beside it
+#   must equal the main checkout's committed ones (a stale or edited copy would
+#   gate nothing);
 # - it skips git's hooks (`--no-verify`, `-n` in any cluster, any unique
 #   prefix of `--no-verify`) unless every file it could take in is a document:
 #   all of `git status` (staged, unstaged and untracked: `-a`, pathspecs,
@@ -992,7 +993,8 @@ def main_checkout(target):
 
 
 # The files git's pre-commit runs or reads, beside its folder.
-HOOK_FILES = (".githooks/pre-commit", ".claude/hooks/gate_lock.py", ".claude/worktree-target-dir")
+HOOK_FILES = (".githooks/pre-commit", ".claude/hooks/gate_lock.py", ".claude/hooks/plan_gate.py",
+              ".claude/worktree-target-dir")
 INSTALL = " Run `just install-hooks` in the main checkout (core.hooksPath = .githooks). Commit refused."
 
 

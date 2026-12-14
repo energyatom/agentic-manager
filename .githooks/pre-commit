@@ -5,7 +5,19 @@
 # Owner, 2026-12-13: this is the only place `just check` runs for a commit;
 # the Claude hook (.claude/hooks/check_before_commit.py) refuses an agent's
 # commit that would not reach it, or that runs a copy of this file, its
-# gate_lock.py or worktree-target-dir that differs from main's committed one.
+# gate_lock.py, plan_gate.py or worktree-target-dir that differs from main's
+# committed one.
+#
+# Owner, 2026-12-14 (DR-360): first, on a story branch, the plan gate: source
+# needs failing-test output under the plan's "Red run", and none may change
+# after the plan is finished unless it was reopened. It reads the index being
+# committed, so it runs before GIT_INDEX_FILE is dropped below.
+plan_gate="$(dirname "$0")/../.claude/hooks/plan_gate.py"
+if ! command -v python3 >/dev/null 2>&1 || [ ! -f "$plan_gate" ]; then
+    echo "pre-commit: the plan gate cannot run (python3 or $plan_gate is missing); commit refused." >&2
+    exit 1
+fi
+python3 -I "$plan_gate" check || { echo "pre-commit: commit refused." >&2; exit 1; }
 #
 # git runs hooks with GIT_DIR and GIT_INDEX_FILE set; in a linked worktree
 # GIT_DIR is the absolute .git/worktrees/<name>. A test that runs `git init`
