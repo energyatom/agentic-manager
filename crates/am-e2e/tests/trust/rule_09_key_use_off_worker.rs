@@ -446,8 +446,8 @@ fn a_write_that_finishes_while_the_file_is_read_is_not_an_outside_change() {
 /// check's lock probe and before its second read of the file. That read
 /// gives the same bytes, so only the latest entry's sequence moved: still a
 /// write in flight, and the check run once more lets the request through.
-/// The check's second open of the FIFO is the rendezvous: it comes after
-/// its first History read and its lock probe.
+/// The check's second open, of a second FIFO, is the rendezvous: it comes
+/// after its first History read and its lock probe.
 #[test]
 fn a_history_entry_committed_after_the_read_is_a_write_in_flight() {
     let tmp = tempfile::tempdir().unwrap();
@@ -466,9 +466,13 @@ fn a_history_entry_committed_after_the_read_is_a_write_in_flight() {
     let (egress, transport, audit) = client(&places, &keychain);
     let answer = send_lab(egress);
 
-    // First read: the new bytes, whose History entry is not there yet.
+    // First read: the new bytes, whose History entry is not there yet. A
+    // second FIFO takes the path before the first one's write end closes: the
+    // check may still hold the first one open when this thread runs on, and
+    // opening that one for writing would return at once.
     let mut pipe = reader_opened(&file);
     std::io::Write::write_all(&mut pipe, &after).unwrap();
+    fifo_at(&file);
     drop(pipe);
 
     // The check opens the file again: its History read and lock probe are
