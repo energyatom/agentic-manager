@@ -1,14 +1,15 @@
 # The plan gate (owner, 2026-12-14, DR-360). git's pre-commit runs `check`; a
 # builder marks a plan finished with `finish <plan>`, never by editing it.
 #
-# On a `story/...` branch, a commit that changes source (crates/*/src/,
-# xtask/src/, web/src/, web/app.js, web/index.html, a build.rs) is refused
-# unless the story's plan, as committed:
+# On a `story/...` branch, a commit that changes source (what is built into the
+# app: crates/*/src/ and migrations/, xtask/src/, web/src/, web/app.js,
+# web/index.html, templates/, a build.rs) is refused unless the story's plan, as
+# committed:
 # - holds real failing-test output under a "Red run" heading (a heading alone,
 #   a placeholder or a summary in prose is not output), and
-# - is open (any status but built, done or dropped), or was finished by
-#   `finish` with exactly this source. A change after finishing needs the plan
-#   reopened (status: in-review).
+# - is open, or was finished by `finish` with exactly this source. A finished
+#   plan (built, done, or sealed by `finish`) stays finished until it is
+#   reopened (status: in-review or in-progress).
 # It reads what is committed, so it does not matter how a file was written.
 # In a merge of origin/main only what the commit changes beyond git's own
 # merge is judged. A merge, cherry-pick or rebase that runs no pre-commit, and
@@ -24,9 +25,9 @@ import subprocess
 import sys
 import tempfile
 
-FINISHED = ("built", "done", "dropped")
 TICKETS = "_bmad-output/initiative-agentic-manager/tickets"
-SOURCE = re.compile(r"(?:crates/[^/]+/src|xtask/src|web/src)/|(?:web/(?:app\.js|index\.html)|(?:crates/[^/]+|xtask)/build\.rs)$")
+SOURCE = re.compile(r"(?:crates/[^/]+/(?:src|migrations)|xtask/src|web/src|templates)/"
+                    r"|(?:web/(?:app\.js|index\.html)|(?:crates/[^/]+|xtask)/build\.rs)$")
 RED = re.compile(r"\bred[- ]run\b", re.I)
 # A line a test run or the compiler printed, matched from its first character.
 OUTPUT = re.compile("|".join((
@@ -34,7 +35,7 @@ OUTPUT = re.compile("|".join((
     r"Summary \[[^\]]*\] +\d+ tests? run:.*\b[1-9]\d* (?:failed|timed out)",
     r"test \S.* \.\.\. FAILED",  # libtest
     r"test result: FAILED",
-    r"error\[E\d{4}\]",  # a test that does not compile yet
+    r"(?:\S+:\d+:\d+: )?error\[E\d{4}\]",  # a test that does not compile yet
     r"error: could not compile ",
     r"(?:FAIL|ERROR): test\w*",  # unittest
     r"FAILED \((?:failures|errors)=[1-9]",
@@ -73,9 +74,11 @@ def seal_of_worktree(top):
     index = git("rev-parse", "--git-path", "index", cwd=top, env=env).strip()
     with tempfile.TemporaryDirectory() as tmp:
         copy = os.path.join(tmp, "index")
-        shutil.copy(os.path.join(top, index), copy)
+        # copy2 keeps the index's own time: by it git knows to read a file again
+        # that changed in the tick the index was written.
+        shutil.copy2(os.path.join(top, index), copy)
         env["GIT_INDEX_FILE"] = copy
-        roots = [d for d in ("crates", "xtask", "web")
+        roots = [d for d in ("crates", "xtask", "web", "templates")
                  if os.path.isdir(os.path.join(top, d)) or git("ls-files", "--", d, cwd=top, env=env)]
         if roots:
             git("add", "-A", "--", *roots, cwd=top, env=env)
@@ -86,6 +89,14 @@ def front(text, key):
     fm = re.match(r"---\n(.*?)\n---\n", text, re.S)
     found = fm and re.search(r"^%s:\s*['\"]?([\w-]+)" % key, fm.group(1), re.M)
     return found.group(1) if found else ""
+
+
+def is_finished(text):
+    """built or done, or sealed by `finish` and not reopened since."""
+    status = front(text, "status").lower()
+    if status in ("built", "done"):
+        return True
+    return bool(front(text, "source_seal")) and status not in ("in-review", "in-progress", "dropped")
 
 
 def has_red_output(text):
@@ -163,15 +174,18 @@ def check():
     if git("diff", "--name-only", "--", *paths).strip():
         raise Refused("stage the plan: the commit must hold %s as it is on disk." % ", ".join(paths))
     # A finished plan decides, whatever other plans the story also has.
-    finished = [p for p in plans if front(p[1], "status") in ("built", "done")]
+    finished = [p for p in plans if is_finished(p[1])]
     live = finished or [p for p in plans if front(p[1], "status") != "dropped"]
     if not live:
         raise Refused("%s is dropped, so no source is committed for story %s.%s." % (paths[0], epic, story))
     red = [p for p in live if has_red_output(p[1])]
     if not red:
+        hint = ""
+        if finished and any(p not in finished and front(p[1], "status") != "dropped" for p in plans):
+            hint = " It is finished, so it decides; if another plan replaces it, mark it dropped (status: dropped)."
         raise Refused("no failing-test output under a \"Red run\" heading in %s. Paste what the test run printed "
-                      "(a FAIL line, a compile error): a heading, a placeholder or a summary is not output."
-                      % live[0][0])
+                      "(a FAIL line, a compile error): a heading, a placeholder or a summary is not output.%s"
+                      % (live[0][0], hint))
     if not finished:
         return
     now = seal()
@@ -196,7 +210,7 @@ def finish(plan):
     if status == "dropped":
         raise Refused("%s is dropped." % plan)
     now = seal_of_worktree(top)
-    if status in FINISHED:
+    if is_finished(text):
         if front(text, "source_seal") == now:
             print("already finished with this source")
             return

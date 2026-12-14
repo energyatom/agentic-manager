@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HOOKS = os.path.dirname(os.path.abspath(__file__))
@@ -25,6 +26,7 @@ OUTPUTS = {
     "compile": 'error[E0599]: no method named `checked` found\nerror: could not compile `am-x` (test "t") due to 1 error\n',
     "libtest": "test a_test ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n",
     "vitest": " FAIL  src/thing.test.tsx > shows it\n      Tests  1 failed | 3 passed (4)\n",
+    "short": "crates/am-x/tests/t.rs:4:5: error[E0425]: cannot find value `x` in this scope\n",
 }
 
 
@@ -136,7 +138,7 @@ class PlanGate(unittest.TestCase):
 
     def test_web_and_xtask_sources_count(self):
         for rel in ("web/src/a.ts", "xtask/src/main.rs", "web/app.js", "web/index.html", "crates/am-x/build.rs",
-                    "xtask/build.rs"):
+                    "xtask/build.rs", "crates/am-x/migrations/user/0001.sql", "templates/roles/x/seats/x.md"):
             with self.subTest(rel):
                 self.change_source("x\n", rel)
                 self.assert_refused(self.commit(), "no plan")
@@ -238,6 +240,42 @@ class PlanGate(unittest.TestCase):
         self.write(PLAN.replace("thing", "draft"), plan(status="draft"))
         self.change_source("pub fn three() {}\n")
         self.assert_refused(self.commit(), "after the plan was finished")
+
+    def test_finish_seals_what_is_on_disk(self):
+        # A same-size edit in the tick of the last index write ("racy git"):
+        # only the index's own time tells git to read the file again.
+        self.git("config", "core.trustctime", "false", cwd=self.wt)
+        then = time.time_ns() - 100 * 10**9
+        lib = os.path.join(self.wt, LIB)
+        self.write(PLAN, plan())
+        self.change_source("pub fn aaa() {}\n")
+        os.utime(lib, ns=(then, then))
+        self.git("add", "-A", cwd=self.wt)
+        self.change_source("pub fn bbb() {}\n")
+        os.utime(lib, ns=(then, then))
+        index = subprocess.run(["git", "rev-parse", "--git-path", "index"], cwd=self.wt, env=self.env, check=True,
+                               stdout=subprocess.PIPE, universal_newlines=True).stdout.strip()
+        os.utime(os.path.join(self.wt, index), ns=(then, then))
+        self.assert_ok(self.finish())
+        self.assert_ok(self.commit())
+
+    def test_a_sealed_plan_stays_finished_unless_reopened(self):
+        self.write(PLAN, plan())
+        self.change_source()
+        self.assert_ok(self.finish())
+        self.change_source("pub fn three() {}\n")
+        for status in ("review", "Done", "complete", "ready"):
+            with self.subTest(status):
+                self.set_status(status)
+                self.assert_refused(self.commit(), "after the plan was finished")
+        self.set_status("in-progress")
+        self.assert_ok(self.commit())
+
+    def test_an_old_finished_plan_says_what_to_do(self):
+        self.write(PLAN.replace("thing", "old"), plan(status="done", red=""))
+        self.write(PLAN, plan())
+        self.change_source()
+        self.assert_refused(self.commit(), "mark it dropped")
 
     # Branch names.
     def test_a_suffixed_story_branch_is_the_storys(self):
