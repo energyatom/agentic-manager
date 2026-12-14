@@ -701,6 +701,12 @@ impl FakeLlm {
             caps: ModelCapabilities::default(),
         }
     }
+    /// Story 4.32: the file types the model reads natively (its chips);
+    /// none by default.
+    pub fn with_capabilities(mut self, caps: ModelCapabilities) -> Self {
+        self.caps = caps;
+        self
+    }
     /// How many times `stream` was called.
     pub fn calls(&self) -> usize {
         self.next.load(Ordering::SeqCst)

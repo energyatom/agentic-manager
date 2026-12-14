@@ -43,6 +43,7 @@ mod redacted;
 mod routes;
 mod runs;
 mod secret;
+mod sources;
 mod state;
 mod stop;
 
@@ -58,7 +59,7 @@ pub use inbox::PinCheck;
 pub use pairing::{PairingCode, PairingLocked, pairing_terminal, print_pairing_code};
 pub use routes::{RouteClass, RouteSpec, route_table, router};
 pub use secret::CliToken;
-pub use state::{AppState, AppStateBuilder, BudgetSource};
+pub use state::{AppState, AppStateBuilder, BudgetSource, SourceStatus};
 
 pub const LAUNCH_CODE_TTL: Duration = Duration::from_secs(60);
 pub const PAIRING_CODE_TTL: Duration = Duration::from_secs(60);

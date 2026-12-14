@@ -131,6 +131,19 @@ pub(crate) struct Refs {
     /// Story 4.15: each workflow event trigger's file, `on` and line, for
     /// the cycle check across files (AD-44).
     pub event_lines: Vec<EventLine>,
+    /// Story 4.32: each step's `source:<id>` input, for the check against
+    /// the Sources (`crate::step_sources`).
+    pub step_sources: Vec<StepSourceLine>,
+}
+
+/// Story 4.32: a step's `source:<id>` input and where it is written.
+#[derive(Debug, Clone)]
+pub(crate) struct StepSourceLine {
+    pub file: String,
+    pub line: u32,
+    pub step: String,
+    pub seat: String,
+    pub source: String,
 }
 
 /// Story 4.15: where a workflow's event trigger is written.
@@ -178,6 +191,17 @@ impl Refs {
             to_line,
             line,
             review_seat_line,
+        });
+    }
+
+    /// Story 4.32: a step's `source:<id>` input.
+    pub fn step_source(&mut self, rep: &Report, line: u32, step: &str, seat: &str, source: &str) {
+        self.step_sources.push(StepSourceLine {
+            file: rep.file.clone(),
+            line,
+            step: step.to_string(),
+            seat: seat.to_string(),
+            source: source.to_string(),
         });
     }
 

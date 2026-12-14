@@ -105,6 +105,32 @@ pub enum LoadCommand {
         file_name: String,
         why: String,
     },
+    /// Story 4.32 (owner, 2026-12-14, PR 184): a person releases every file
+    /// of `source_id` held after [`START_FAILURES_MAX`] start failures
+    /// (`agentic sources load <id> --retry-held` on an interactive
+    /// terminal): each gets its own release, audited, on which its next
+    /// [`START_FAILURES_MAX`] start failures are counted. 4.7's count is
+    /// never reset or deleted. Human only.
+    ReleaseHeld { source_id: String },
+}
+
+/// Story 4.32, review round 1: where a trace through the journal starts
+/// ([`Reader::records_upstream`]): step runs, hand-off deliveries and row
+/// after-images (`row_history.seq`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TraceSeeds {
+    pub step_runs: Vec<String>,
+    pub deliveries: Vec<String>,
+    pub rows: Vec<i64>,
+}
+
+/// A file held after [`START_FAILURES_MAX`] start failures (and no open
+/// release): its content and identity, and how many releases it had.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldFileRow {
+    pub sha256: String,
+    pub releases: u32,
+    pub updated_at: String,
 }
 
 /// The Failure item of a load that left files in the drop folder.
@@ -495,11 +521,22 @@ pub(crate) fn apply(
                 stamp.mtime_key(),
                 now
             ];
-            let failures: Option<u32> = tx.query_row(
+            let mut failures: Option<u32> = tx.query_row(
                 "INSERT INTO start_failures (source_id, sha256, file_dev, file_ino, file_mtime_ns, failures, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6) ON CONFLICT (source_id, sha256, file_dev, file_ino, file_mtime_ns) DO UPDATE SET failures = failures + 1, updated_at = ?6 WHERE failures < 3 RETURNING failures",
                 file,
                 |r| r.get(0),
             ).optional()?;
+            // Story 4.32: a released file's start failures are counted on
+            // its open release (the count above stays 3).
+            if failures.is_none() {
+                failures = tx
+                    .query_row(
+                        "UPDATE start_failure_releases SET failures = failures + 1, updated_at = ?6 WHERE id = (SELECT MAX(id) FROM start_failure_releases WHERE source_id = ?1 AND sha256 = ?2 AND file_dev = ?3 AND file_ino = ?4 AND file_mtime_ns = ?5) AND failures < 3 RETURNING failures",
+                        file,
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+            }
             entries.push((
                 "load.start_failed".into(),
                 run_id.clone(),
@@ -652,7 +689,89 @@ pub(crate) fn apply(
             };
             Ok(vec![crate::notice::raise(tx, actor, &notice, now)?])
         }
+        LoadCommand::ReleaseHeld { source_id } => {
+            if !matches!(actor, Actor::Human { .. }) {
+                return Err(refused(format!(
+                    "only a person releases a held file, on an interactive terminal; {} cannot",
+                    actor.describe()
+                )));
+            }
+            let held: Vec<(String, i64, i64, i64)> = {
+                let mut st = tx.prepare(&format!(
+                    "SELECT f.sha256, f.file_dev, f.file_ino, f.file_mtime_ns FROM start_failures f WHERE f.source_id = ?1 AND {HELD_WHERE} ORDER BY f.updated_at, f.rowid"
+                ))?;
+                st.query_map(params![source_id, START_FAILURES_MAX], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
+                .collect::<Result<_, _>>()?
+            };
+            let mut entries = Vec::new();
+            for (sha256, dev, ino, mtime) in held {
+                tx.execute(
+                    "INSERT INTO start_failure_releases (source_id, sha256, file_dev, file_ino, file_mtime_ns, failures, released_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)",
+                    params![source_id, sha256, dev, ino, mtime, now],
+                )?;
+                entries.push((
+                    "load.held_released".into(),
+                    source_id.clone(),
+                    Some(json!({"sha256": sha256, "tries": START_FAILURES_MAX})),
+                ));
+            }
+            Ok(entries)
+        }
     }
+}
+
+/// A `start_failures` row `f` (with `?2` = [`START_FAILURES_MAX`]) that is
+/// held: its count is full and it has no open release.
+const HELD_WHERE: &str = "f.failures >= ?2 AND NOT EXISTS (SELECT 1 FROM start_failure_releases x WHERE x.source_id = f.source_id AND x.sha256 = f.sha256 AND x.file_dev = f.file_dev AND x.file_ino = f.file_ino AND x.file_mtime_ns = f.file_mtime_ns AND x.failures < ?2)";
+
+/// Story 4.32 (AD-43): the `seq` of the Source record a `record` input
+/// names by its own label; it comes from nothing else.
+pub(crate) fn record_input(tx: &Transaction, input: &crate::StepInput) -> Result<i64, StoreError> {
+    if input.from_step_run.is_some() || input.from_item.is_some() || input.from_row.is_some() {
+        return Err(refused(
+            "a `record` input names its Source record by its label only, with no producer, item or row".into(),
+        ));
+    }
+    let Some((source, name, sha)) = am_domain::parse_record_label(&input.label) else {
+        return Err(refused(
+            "a `record` input's label is `source:<source id>/<file name>@<sha256>`".into(),
+        ));
+    };
+    let found: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT seq, file_name FROM source_records WHERE source_id = ?1 AND sha256 = ?2",
+            params![source, sha],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match found {
+        Some((seq, stored)) if stored == name => Ok(seq),
+        _ => Err(refused(format!(
+            "Source {source} holds no record of the content {sha}"
+        ))),
+    }
+}
+
+/// Story 4.32: the label prefix of a file record's description part.
+pub const ABOUT_PREFIX: &str = "about:";
+
+/// Whether `label` is `about:<label>` of a `record` input the attempt
+/// `step_run_id` journaled.
+pub(crate) fn about_a_record(
+    tx: &Transaction,
+    step_run_id: &str,
+    label: &str,
+) -> Result<bool, StoreError> {
+    let Some(record) = label.strip_prefix(ABOUT_PREFIX) else {
+        return Ok(false);
+    };
+    Ok(tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM step_inputs WHERE step_run_id = ?1 AND label = ?2 AND kind = 'record' AND taint = 1)",
+        params![step_run_id, record],
+        |r| r.get(0),
+    )?)
 }
 
 fn duplicate_title(source_id: &str) -> String {
@@ -782,17 +901,171 @@ impl Reader {
         stamp: &am_domain::FileStamp,
     ) -> Result<bool, StoreError> {
         Ok(self.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM start_failures WHERE source_id = ?1 AND sha256 = ?2 AND file_dev = ?3 AND file_ino = ?4 AND file_mtime_ns = ?5 AND failures >= ?6)",
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM start_failures f WHERE f.source_id = ?1 AND f.sha256 = ?3 AND f.file_dev = ?4 AND f.file_ino = ?5 AND f.file_mtime_ns = ?6 AND {HELD_WHERE})"
+            ),
             params![
                 source,
+                START_FAILURES_MAX,
                 sha256,
                 stamp.dev as i64,
                 stamp.ino as i64,
                 stamp.mtime_key(),
-                START_FAILURES_MAX
             ],
             |r| r.get(0),
         )?)
+    }
+
+    /// Story 4.32: the files of `source` held now (no open release), oldest
+    /// first.
+    pub fn held_files(&self, source: &str) -> Result<Vec<HeldFileRow>, StoreError> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT f.sha256, (SELECT COUNT(*) FROM start_failure_releases x WHERE x.source_id = f.source_id AND x.sha256 = f.sha256 AND x.file_dev = f.file_dev AND x.file_ino = f.file_ino AND x.file_mtime_ns = f.file_mtime_ns), f.updated_at FROM start_failures f WHERE f.source_id = ?1 AND {HELD_WHERE} ORDER BY f.updated_at, f.rowid"
+        ))?;
+        let rows = st.query_map(params![source, START_FAILURES_MAX], |r| {
+            Ok(HeldFileRow {
+                sha256: r.get(0)?,
+                releases: r.get(1)?,
+                updated_at: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Story 4.32: the last record `seq` of `source` the step `step_key` of
+    /// `workflow` read in an attempt that succeeded; 0 when none did.
+    pub fn source_cursor(
+        &self,
+        workflow: &str,
+        step_key: &str,
+        source: &str,
+    ) -> Result<i64, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT last_seq FROM source_cursors WHERE workflow = ?1 AND step_key = ?2 AND source_id = ?3",
+                params![workflow, step_key, source],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    /// Story 4.32: the records of `source` after `seq`, oldest first.
+    pub fn records_after(
+        &self,
+        source: &str,
+        seq: i64,
+    ) -> Result<Vec<SourceRecordRow>, StoreError> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {RECORD_COLUMNS} FROM source_records WHERE source_id = ?1 AND seq > ?2 ORDER BY seq"
+        ))?;
+        let rows = st.query_map(params![source, seq], record_of)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Story 4.32, review round 1 (item 2): the `record` labels the first
+    /// started attempt of step `step_key` in run `run_id` journaled, in
+    /// journal order; `None` when no attempt of it started in the run.
+    pub fn records_of_first_attempt(
+        &self,
+        run_id: &str,
+        step_key: &str,
+    ) -> Result<Option<Vec<String>>, StoreError> {
+        let first: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM step_runs WHERE run_id = ?1 AND step_key = ?2 AND started_at IS NOT NULL ORDER BY attempt, rowid LIMIT 1",
+                params![run_id, step_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(first) = first else {
+            return Ok(None);
+        };
+        let mut st = self.conn.prepare(
+            "SELECT label FROM step_inputs WHERE step_run_id = ?1 AND kind = 'record' ORDER BY id",
+        )?;
+        let labels = st.query_map(params![first], |r| r.get(0))?;
+        Ok(Some(labels.collect::<Result<_, _>>()?))
+    }
+
+    /// Story 4.32, review round 1 (item 1; AD-10, AD-43): the records
+    /// (Source id, sha256), oldest first, that anything in `seeds` comes
+    /// from, computed on read from the journal: each step run's inputs (a
+    /// producer's output, a loop-back, a branch, a review note's review step
+    /// run, the step run that wrote a row it read, a hand-off it read), a
+    /// review step run's producer and payload, and a hand-off's sender and
+    /// payload (its output, the step run that wrote its document version,
+    /// the step runs that wrote its table's rows up to its snapshot).
+    pub fn records_upstream(
+        &self,
+        seeds: &TraceSeeds,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        let json = |v: serde_json::Value| v.to_string();
+        let mut st = self.conn.prepare(
+            "WITH RECURSIVE walk(kind, id) AS (
+               SELECT 's', value FROM json_each(?1)
+               UNION SELECT 'd', value FROM json_each(?2)
+               UNION SELECT 's', step_run_id FROM row_history
+                      WHERE seq IN (SELECT value FROM json_each(?3)) AND step_run_id IS NOT NULL
+               UNION SELECT 's', i.from_step_run FROM walk w JOIN step_inputs i ON i.step_run_id = w.id
+                      WHERE w.kind = 's' AND i.from_step_run IS NOT NULL
+               UNION SELECT 'd', i.from_delivery FROM walk w JOIN step_inputs i ON i.step_run_id = w.id
+                      WHERE w.kind = 's' AND i.from_delivery IS NOT NULL
+               UNION SELECT 's', h.step_run_id FROM walk w JOIN step_inputs i ON i.step_run_id = w.id
+                      JOIN row_history h ON h.seq = i.from_row
+                      WHERE w.kind = 's' AND h.step_run_id IS NOT NULL
+               UNION SELECT 's', v.review_step_run_id FROM walk w JOIN step_inputs i ON i.step_run_id = w.id
+                      JOIN review_verdicts v ON v.id = i.from_verdict
+                      WHERE w.kind = 's' AND v.review_step_run_id IS NOT NULL
+               UNION SELECT 'd', r.delivery_id FROM walk w JOIN review_inputs r ON r.step_run_id = w.id
+                      WHERE w.kind = 's'
+               UNION SELECT 's', s.review_of FROM walk w JOIN step_runs s ON s.id = w.id
+                      WHERE w.kind = 's' AND s.review_of IS NOT NULL
+               UNION SELECT 's', d.from_step_run FROM walk w JOIN handoff_deliveries d ON d.id = w.id
+                      WHERE w.kind = 'd'
+               UNION SELECT 's', d.payload_step_run FROM walk w JOIN handoff_deliveries d ON d.id = w.id
+                      WHERE w.kind = 'd' AND d.payload_step_run IS NOT NULL
+               UNION SELECT 's', v.step_run_id FROM walk w JOIN handoff_deliveries d ON d.id = w.id
+                      JOIN document_versions v ON v.id = d.payload_document_version
+                      WHERE w.kind = 'd'
+               UNION SELECT 's', h.step_run_id FROM walk w JOIN handoff_deliveries d ON d.id = w.id
+                      JOIN row_history h ON h.table_id = d.payload_table AND h.seq <= d.snapshot_seq
+                      WHERE w.kind = 'd' AND h.step_run_id IS NOT NULL
+             )
+             SELECT source_id, sha256 FROM source_records WHERE seq IN (
+               SELECT i.from_record FROM walk w JOIN step_inputs i ON i.step_run_id = w.id
+                WHERE w.kind = 's' AND i.from_record IS NOT NULL)
+             ORDER BY seq",
+        )?;
+        let rows = st.query_map(
+            params![
+                json(serde_json::json!(seeds.step_runs)),
+                json(serde_json::json!(seeds.deliveries)),
+                json(serde_json::json!(seeds.rows)),
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Story 4.32: the record a `record` input's label names.
+    pub fn record_named(&self, label: &str) -> Result<Option<SourceRecordRow>, StoreError> {
+        let Some((source, name, sha)) = am_domain::parse_record_label(label) else {
+            return Ok(None);
+        };
+        let row = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {RECORD_COLUMNS} FROM source_records WHERE source_id = ?1 AND sha256 = ?2"
+                ),
+                params![source, sha],
+                record_of,
+            )
+            .optional()?;
+        Ok(row.filter(|r| r.file_name == name))
     }
 
     /// The load runs of `source`, oldest first.

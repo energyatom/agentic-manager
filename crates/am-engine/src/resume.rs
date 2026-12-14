@@ -46,7 +46,7 @@ use crate::prompt::{self, Slots};
 use crate::run::{
     Attempt, CommitProbe, Commits, FirstTry, HandOff, MAX_TRIES, ModelLink, Progress, Run,
     RunError, RunOutcome, RunPlan, StepEnd, Tooling, check_prices, check_writes, compile_schemas,
-    engine, links_of, step_tools, tooling_for,
+    engine, links_of, tooling_for,
 };
 use crate::toolgate::is_engine_written;
 
@@ -1011,7 +1011,7 @@ impl Run<'_> {
         }
         let mut carry = rebuilt.carry;
         if let Some(turn) = rebuilt.pending {
-            let facts = step_tools(step);
+            let facts = self.step_facts(step, row)?;
             let seat = self.seat_of(step);
             let (mut results, mut untrusted) = (turn.results, turn.untrusted);
             for (call, issued) in &turn.todo {

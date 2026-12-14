@@ -42,3 +42,30 @@ For the extract fixes (DR-351):
 
 
 Drop-folder wording (final): "Sofia updates FR-19 and the initiative notes to \"move\"", and "keep the Source id as the typed word for delete-after-loading".
+
+## PR 187 (story 4.32, final)
+
+The owner's answers to the PR's questions 1–19, verbatim:
+
+> #187: accept all recommendations, including (19) a verify-only check of the last fixes before merging. (17/18) Apply the -cloud name refusal to linked folders now, not in 4.17, with a test; 4.17 adds the check of what Ollama reports. Hook bypass: verify from git history yourself that the script edit was fully reverted and the redo went through the hook. Add to AGENTS.md: "If a hook blocks you, stop and report; never work around it by another route." Register the script-write route as a hook gap to close. Then merge #187 on all-green, and do the Account-check race as its own small PR.
+
+Applied:
+
+- Story 4.17's ticket: Source inputs are widening, its per-Source confirmation lifts the derived-content rule, and it checks what Ollama reports (`/api/show`). DR-359 is its to close.
+- Register: DR-357 is a small PR of its own; DR-360 is the hook gap; DR-361 holds the accepted follow-ups.
+- AGENTS.md: the hook rule.
+- The verify-only check of findings 1, 2 and 6 passed.
+
+Applying the name refusal to linked folders: no code path decides today whether a linked-folder file may go to a model off this Mac (the only user of `FolderAccess` outside am-tools is the spike's criterion 4). The owner's answer, verbatim:
+
+> Record the -cloud refusal as a verify line on the stories that first send linked-folder files to a model; not on the spike tool.
+>
+> Then merge #187 on all-green once the reviewer-on-cloud-model test is in.
+
+Recorded as a verify line (a `-cloud` / `:cloud` model on a local Account counts as off this Mac, with a test) on:
+
+- 12.22, Folder access: it wires `read_file` and folder file parts into runs.
+- 12.23, fan-out over a folder: it sends the folder's files to each branch seat.
+- 4.17, the classifier: it decides the folder widening for a seat on a cloud model.
+
+The reviewer-on-cloud-model test is in (commit b9cfacf).

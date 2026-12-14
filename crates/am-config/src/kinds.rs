@@ -3355,6 +3355,7 @@ pub(crate) fn workflow(
         allowed.extend_from_slice(RUN_GRAPH_KEYS);
         allowed.extend_from_slice(FAN_OUT_KEYS);
         allowed.push(HAND_OFF_KEY);
+        allowed.push("inputs");
         s.allow_except(rep, &allowed, &["review"]);
         // Story 3.16 (D12, AD-41): a review belongs to the hand-off it
         // gates, never to the step.
@@ -3486,6 +3487,17 @@ pub(crate) fn workflow(
         if let Some(d) = &document {
             document_checks(rep, &s, d, gate.is_some() || !s.absent("gate"), fan_out);
         }
+        // Story 4.32 (AD-39): the Sources whose records the step reads,
+        // checked against the Sources once every file is read.
+        let sources = step_sources(
+            rep,
+            refs,
+            &s,
+            &step_name,
+            gate.is_some() || !s.absent("gate"),
+            fan_out,
+            seat.as_ref().map(|t| t.value.as_str()),
+        );
         // Story 3.15 (AD-41): the hand-off's own shape, here; its target,
         // its receiving teams' `accepts` and the cycle check once every
         // file is read.
@@ -3547,6 +3559,7 @@ pub(crate) fn workflow(
                 join,
                 max_parallel,
                 handoff,
+                sources,
             });
         }
     }
@@ -3562,6 +3575,75 @@ pub(crate) fn workflow(
         caps,
         steps,
     })
+}
+
+/// Story 4.32 (AD-39): a step's `inputs:`, each `source:<id>`. A gate or a
+/// fan-out step reads no Source (an error at the `inputs:` line); an entry
+/// of another form is an error at its line. The rest are recorded for the
+/// check across files (`crate::step_sources`).
+fn step_sources(
+    rep: &mut Report,
+    refs: &mut Refs,
+    s: &Fields,
+    step: &str,
+    gate: bool,
+    fan_out: bool,
+    seat: Option<&str>,
+) -> Vec<String> {
+    let Some(line) = line_of_key(s, "inputs") else {
+        return Vec::new();
+    };
+    let entries = s.texts(rep, "inputs");
+    for (place, why) in [
+        (
+            gate,
+            "a gate step makes no model call, so it reads no Source's records",
+        ),
+        (
+            fan_out,
+            "a fan-out step's branches would each read the records; v1 reads them on one seat",
+        ),
+    ] {
+        if place {
+            rep.error(
+                line,
+                format!("step '{step}' declares `inputs:`; {why}"),
+                "remove `inputs:`, or read the Source in a step with one `seat:` and no `gate:`",
+            );
+            return Vec::new();
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for e in entries {
+        let Some(id) = e
+            .value
+            .strip_prefix("source:")
+            .filter(|id| crate::checks::is_kebab(id))
+        else {
+            rep.error(
+                e.line,
+                format!(
+                    "step '{step}' lists the input '{}'; an input is written `source:<id>`, naming a Source in sources/",
+                    shown(&e.value)
+                ),
+                "write the input as `source:<source-id>`",
+            );
+            continue;
+        };
+        if out.iter().any(|o| o == id) {
+            rep.error(
+                e.line,
+                format!("step '{step}' lists the Source '{id}' twice in `inputs:`"),
+                "list each Source once",
+            );
+            continue;
+        }
+        out.push(id.to_string());
+        if let Some(seat) = seat {
+            refs.step_source(rep, e.line, step, seat, id);
+        }
+    }
+    out
 }
 
 fn trigger(rep: &mut Report, refs: &mut Refs, node: &Node) -> Option<Trigger> {

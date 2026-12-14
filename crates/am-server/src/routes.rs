@@ -23,6 +23,7 @@ use crate::inbox;
 use crate::lineage;
 use crate::pairing::Attempt;
 use crate::runs;
+use crate::sources;
 use crate::state::AppState;
 use crate::stop;
 use crate::{EVENTS_PATH, WS_PROTOCOL_PREFIX};
@@ -147,6 +148,16 @@ fn shipped() -> Vec<Route> {
         Route::read("/api/v1/notices", CliClass, runs::notices),
         // Story 4.2 (AD-9): every cap's meter and the 80% alerts, read only.
         Route::read("/api/v1/budgets", CliClass, runs::budgets),
+        // Story 4.32 (AD-39): a Local Repository Source's drop folder.
+        Route::read("/api/v1/sources/{id}/status", CliClass, sources::status),
+        // Story 4.32 (owner, 2026-12-14): releasing held files is a
+        // person's, on an interactive terminal only: refused here to every
+        // caller, the CLI token and a session alike.
+        Route::change(
+            "/api/v1/sources/{id}/retry-held",
+            CliClass,
+            sources::retry_held,
+        ),
         Route::read(EVENTS_PATH, CliClass, event_stream),
         // Story 3.17 (AD-43): the lineage of a document version, Inbox item,
         // run or step run, computed from the journal on read.

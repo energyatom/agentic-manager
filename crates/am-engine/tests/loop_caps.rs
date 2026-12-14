@@ -90,6 +90,7 @@ fn step(provider: Arc<dyn LlmProvider>, limits: Limits) -> StepPlan {
         price: Some(am_domain::money::CallPrice::local()),
         display: String::new(),
         fallbacks: vec![],
+        source_inputs: None,
     }
 }
 

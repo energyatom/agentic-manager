@@ -512,6 +512,7 @@ pub fn step_on(
         document: None,
         row_inputs: vec![],
         price: Some(price),
+        source_inputs: None,
     }
 }
 

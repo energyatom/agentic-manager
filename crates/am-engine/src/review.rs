@@ -260,6 +260,21 @@ impl Run<'_> {
                         progress,
                     );
                 }
+                // Story 4.32, review round 1 (item 1; until story 4.17): an
+                // AI reviewer off this Mac never reviews a hand-off that
+                // traces back to a Source record; the gate fails in words.
+                if let Some(reviewer) = plan.reviewer.as_ref() {
+                    let seeds = am_store::TraceSeeds {
+                        step_runs: vec![producer.id.clone()],
+                        deliveries: vec![d.id.clone()],
+                        rows: Vec::new(),
+                    };
+                    let refused =
+                        crate::source_inputs::made_from_records(&*self.read()?, reviewer, &seeds)?;
+                    if let Some(why) = refused {
+                        return self.refuse_review(producer, plan, &why, None, progress);
+                    }
+                }
                 let id = new_id();
                 self.exec(
                     engine(),

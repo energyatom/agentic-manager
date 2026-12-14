@@ -117,6 +117,16 @@ pub fn reserved_local_account(account: &str) -> Option<Endpoint> {
     })
 }
 
+/// Story 4.32, review round 2 (finding 6): whether a model id names a
+/// local server's cloud model, which forwards the prompt off this Mac
+/// though the server's endpoint is loopback: Ollama names them with a
+/// `-cloud` or `:cloud` tag. Decided from the name alone (the app reads no
+/// model info at plan time); a localhost proxy cannot be told apart.
+pub fn forwards_off_this_mac(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m.ends_with("-cloud") || m.ends_with(":cloud")
+}
+
 /// An Account's confirmation as a directory states it (AD-15 *Key use*):
 /// the endpoint it is confirmed for, a version naming the Accounts file's
 /// hash and the latest confirmation record, and whether it is confirmed

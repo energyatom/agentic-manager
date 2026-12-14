@@ -108,6 +108,7 @@ fn step(
         price: Some(am_domain::money::CallPrice::local()),
         display: String::new(),
         fallbacks: vec![],
+        source_inputs: None,
     }
 }
 

@@ -4,4 +4,4 @@
 
 pub mod local_repository;
 
-pub use local_repository::LocalRepository;
+pub use local_repository::{LocalRepository, RecordCopies};

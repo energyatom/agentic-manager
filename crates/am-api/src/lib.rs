@@ -142,6 +142,38 @@ pub struct BudgetsDto {
     pub alerts: Vec<BudgetAlertDto>,
 }
 
+/// Story 4.32 (AD-39): `GET /api/v1/sources/{id}/status`, one Local
+/// Repository Source's drop folder: how many files a load would take now,
+/// the held files (by sha256), the hidden `.loaded-<sha256>` files a crash
+/// during a cleanup left, and the last load. File names are untrusted and
+/// are not given here (a load's Failure item names them).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceStatusDto {
+    pub source: String,
+    pub files_waiting: u32,
+    /// Files over the Source's bytes a load: never taken as they are, so
+    /// not waiting (story 4.32, review round 1).
+    pub too_large: u32,
+    pub held: Vec<String>,
+    pub leftovers: Vec<String>,
+    pub last_load: Option<LastLoadDto>,
+}
+
+/// Story 4.32: a Source's last load run and its counts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LastLoadDto {
+    pub run_id: String,
+    pub status: String,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    pub loaded: u32,
+    pub skipped: u32,
+    pub failed: u32,
+    pub left: u32,
+}
+
 /// One cap's meter: `scope` is the scope's id (`run`, `seat_week`, …),
 /// `key` the seat, workflow or run it applies to (empty for the company),
 /// `period` its week, month or run; amounts in company micro-units.

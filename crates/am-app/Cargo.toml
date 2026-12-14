@@ -51,6 +51,10 @@ tracing.workspace = true
 # ids as UUIDs (workspace crates already in the Stack).
 serde_json.workspace = true
 uuid.workspace = true
+# Story 4.32 (AD-39): `agentic serve` watches each Local Repository Source's
+# drop folder (the workspace pin, already linked by am-config; see
+# docs/crate-notes/notify.md).
+notify.workspace = true
 
 # Story 2.1 (AD-15, Stack): termios through nix's `term` feature, to read
 # the Account key with echo off (`terminal.rs`, Unix only); the `^C` test

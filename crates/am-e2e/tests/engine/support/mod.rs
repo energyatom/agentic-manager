@@ -107,6 +107,7 @@ pub fn step(key: &str, provider: Arc<dyn LlmProvider>) -> StepPlan {
         price: Some(CallPrice::local()),
         display: String::new(),
         fallbacks: vec![],
+        source_inputs: None,
     }
 }
 

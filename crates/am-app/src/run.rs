@@ -641,6 +641,34 @@ fn schema_of(
 /// Story 3.13: the extra rows a step reads in a test-support build (the
 /// golden run's tainted-row variant, `agentic run` passing no row inputs
 /// until epic 4); always none in the binary.
+/// Story 4.32 (AD-39, AD-32): the Sources `step` reads, with the record
+/// copies of the project's runtime folder; `None` when it reads none.
+fn source_inputs_of(
+    snapshot: &ConfigSnapshot,
+    places: &Places,
+    step: &am_config::Step,
+) -> Result<Option<am_engine::run::SourceInputs>, String> {
+    if step.sources.is_empty() {
+        return Ok(None);
+    }
+    let Some(id) = snapshot
+        .company()
+        .project_id
+        .as_deref()
+        .and_then(am_domain::ProjectId::parse)
+    else {
+        return Err(format!(
+            "step `{}` reads a Source's records, and the project has no project id yet; open it once with `agentic serve`",
+            step.id
+        ));
+    };
+    let layout = places.base.project(&id);
+    Ok(Some(am_engine::run::SourceInputs {
+        sources: step.sources.clone(),
+        files: Arc::new(am_connectors::RecordCopies::new(&layout)),
+    }))
+}
+
 fn extra_row_inputs(step: &str) -> Vec<am_domain::rows::RowInput> {
     #[cfg(feature = "test-support")]
     {
@@ -837,6 +865,7 @@ pub(crate) async fn plan_of(
                     // yet (epic 7 story 2 fills the slot).
                     // Story 3.7: a gate makes no call, so it has no price.
                     price: None,
+                    source_inputs: None,
                 });
                 continue;
             }
@@ -986,6 +1015,9 @@ pub(crate) async fn plan_of(
                 // Story 4.22: no config key names a document a step reads
                 // yet (epic 7 story 2 fills the slot).
                 price: Some(price),
+                // Story 4.32 (AD-39): the Sources whose records it reads,
+                // through the project's record copies.
+                source_inputs: source_inputs_of(snapshot, places, step)?,
             });
         }
         if index >= wf_len {
@@ -1232,6 +1264,7 @@ fn reviews_of(
                 join: None,
                 max_parallel: 0,
                 handoff: None,
+                sources: Vec::new(),
             });
         }
         let reach = reach_of(snapshot, &r.seat);

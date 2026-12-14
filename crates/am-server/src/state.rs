@@ -58,6 +58,7 @@ struct Shared {
     pin_check: Mutex<Option<Arc<dyn PinCheck>>>,
     run_driver: Mutex<Option<Arc<dyn am_domain::RunDriver>>>,
     budget_source: Option<Arc<dyn BudgetSource>>,
+    source_status: Option<Arc<dyn SourceStatus>>,
     events: EventLog,
     cli_token: CliToken,
     auth: Mutex<Auth>,
@@ -86,6 +87,7 @@ pub struct AppStateBuilder {
     pin_check: Option<Arc<dyn PinCheck>>,
     run_driver: Option<Arc<dyn am_domain::RunDriver>>,
     budget_source: Option<Arc<dyn BudgetSource>>,
+    source_status: Option<Arc<dyn SourceStatus>>,
     extra_origins: Vec<String>,
 }
 
@@ -98,7 +100,20 @@ pub trait BudgetSource: Send + Sync {
     fn budgets(&self) -> Result<(am_store::Budgets, String, String, String), String>;
 }
 
+/// Story 4.32 (AD-39): one Local Repository Source's drop-folder status,
+/// for `GET /api/v1/sources/{id}/status`. am-app implements it; without
+/// one, the route refuses in words. `Ok(None)`: no such Source.
+pub trait SourceStatus: Send + Sync {
+    fn status(&self, source: &str) -> Result<Option<am_api::SourceStatusDto>, String>;
+}
+
 impl AppStateBuilder {
+    /// Story 4.32: the drop-folder status of the project's Sources.
+    pub fn source_status(mut self, source: Arc<dyn SourceStatus>) -> Self {
+        self.source_status = Some(source);
+        self
+    }
+
     /// Story 4.2: the source of the project's caps for the budgets route.
     pub fn budget_source(mut self, source: Arc<dyn BudgetSource>) -> Self {
         self.budget_source = Some(source);
@@ -164,6 +179,7 @@ impl AppStateBuilder {
                 pin_check: Mutex::new(self.pin_check),
                 run_driver: Mutex::new(self.run_driver),
                 budget_source: self.budget_source,
+                source_status: self.source_status,
                 events: EventLog::new(self.event_window),
                 cli_token: CliToken::generate(),
                 auth: Mutex::new(Auth::default()),
@@ -189,6 +205,7 @@ impl AppState {
             pin_check: None,
             run_driver: None,
             budget_source: None,
+            source_status: None,
             extra_origins: Vec::new(),
         }
     }
@@ -270,6 +287,10 @@ impl AppState {
 
     pub(crate) fn budget_source(&self) -> Option<Arc<dyn BudgetSource>> {
         self.shared.budget_source.clone()
+    }
+
+    pub(crate) fn source_status(&self) -> Option<Arc<dyn SourceStatus>> {
+        self.shared.source_status.clone()
     }
 
     pub(crate) fn pin_check(&self) -> Option<Arc<dyn PinCheck>> {

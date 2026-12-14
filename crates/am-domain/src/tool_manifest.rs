@@ -131,6 +131,19 @@ pub fn builtin_tool_ids() -> Vec<String> {
     BUILTINS.iter().map(|row| row.0.to_string()).collect()
 }
 
+/// Built-in local tools whose effect the journal cannot follow (another
+/// seat's model, the seat's memory, workspace and linked-folder files).
+const UNTRACED: [&str; 4] = ["ask_seat", "remember", "workspace_write", "write_file"];
+
+/// Story 4.32, review round 1 (until story 4.9): whether an attempt that
+/// holds or derives from a dropped file's record may be given `tool`: a
+/// built-in tool that needs no network and whose writes the journal
+/// follows. Any other (a network tool, a runner's or MCP tool, one of
+/// [`UNTRACED`]) could carry the record off this Mac or out of the trace.
+pub fn keeps_records_on_this_mac(tool: &str) -> bool {
+    !UNTRACED.contains(&tool) && builtin_tool(tool).is_some_and(|m| m.network == NetworkNeed::None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

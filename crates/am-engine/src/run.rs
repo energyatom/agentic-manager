@@ -317,6 +317,35 @@ pub struct StepPlan {
     /// which makes no call; any other step without one is refused before
     /// any row.
     pub price: Option<CallPrice>,
+    /// Story 4.32 (AD-39, AD-10): the Local Repository Sources whose
+    /// records the step reads at each attempt's start (its config's
+    /// `inputs: [source:<id>]`), new since its cursor; `None`: none.
+    pub source_inputs: Option<SourceInputs>,
+}
+
+/// Story 4.32 (AD-31): a request holding only `data`, to ask a provider's
+/// own `check_file_parts` whether `model` reads it natively; never sent.
+pub(crate) fn file_probe(model: &str, data: UntrustedData) -> am_domain::ChatRequest {
+    am_domain::ChatRequest {
+        model: model.to_string(),
+        system: Vec::new(),
+        messages: vec![am_domain::Message {
+            role: am_domain::Role::User,
+            parts: vec![Part::Untrusted(data)],
+        }],
+        tools: Vec::new(),
+        max_output_tokens: 1,
+        context_window: am_domain::CheckedWindow::no_window_checked(),
+    }
+}
+
+/// Story 4.32 (AD-39, AD-30, AD-31): the Sources a step reads, and the
+/// record copies a file record's bytes come from.
+#[derive(Clone)]
+pub struct SourceInputs {
+    /// Source ids, in config order.
+    pub sources: Vec<String>,
+    pub files: Arc<dyn am_domain::RecordFiles>,
 }
 
 /// Story 3.8 (AD-19; owner Q1): one Account › Model link of a seat's
@@ -1944,6 +1973,9 @@ pub(crate) struct Inputs {
     /// am-app's fixed `Instruction`s, each with its part's label, for the
     /// step slot right after the step instruction.
     pub(crate) missing: Vec<(String, Instruction)>,
+    /// Story 4.32, review round 1: the hand-off delivery the attempt reads,
+    /// where a trace to a record goes on.
+    pub(crate) delivery: Option<String>,
 }
 
 impl Inputs {
@@ -1956,6 +1988,7 @@ impl Inputs {
             previous: None,
             refused: None,
             missing: Vec::new(),
+            delivery: None,
         }
     }
 
@@ -2353,9 +2386,33 @@ impl Run<'_> {
         )
     }
 
+    /// Story 4.32, review round 1 (item 1; AD-10, AD-43; until story
+    /// 4.17): `inputs` of step `i`'s attempt `row`, refused when the step
+    /// runs a model or fallback off this Mac and they trace back through
+    /// the journal to a Source record (a gate makes no model call).
+    fn refuse_made_from_records(
+        &self,
+        i: usize,
+        row: &StepRow,
+        mut inputs: Inputs,
+    ) -> Result<Inputs, StoreError> {
+        let step = self.plan_of(i, row)?;
+        if inputs.refused.is_none() && !matches!(step.hand_off, HandOff::Gate { .. }) {
+            let seeds = am_store::TraceSeeds {
+                step_runs: std::iter::once(row.id.clone())
+                    .chain(inputs.rows.iter().filter_map(|r| r.from_step_run.clone()))
+                    .collect(),
+                deliveries: inputs.delivery.iter().cloned().collect(),
+                rows: inputs.rows.iter().filter_map(|r| r.from_row).collect(),
+            };
+            inputs.refused = crate::source_inputs::made_from_records(&*self.read()?, step, &seeds)?;
+        }
+        Ok(inputs)
+    }
+
     /// Step `i`'s inputs for its attempt `row`, from the journal `rows`:
     /// every producer's text and taint as committed (AD-10: never
-    /// recomputed).
+    /// recomputed). Every early return is a refusal.
     pub(crate) fn inputs_of(
         &self,
         i: usize,
@@ -2386,7 +2443,9 @@ impl Run<'_> {
             .is_some_and(|p| self.fan_out_of(&self.plan.steps[p].key).is_some());
         // Story 3.15 (AD-41, D4): a step a hand-off delivers into reads the
         // delivered payload instead of its previous step's output.
-        match self.delivery_into(i, &mut inputs)? {
+        let delivered = self.delivery_into(i, &mut inputs)?;
+        inputs.delivery = delivered.as_ref().map(|d| d.id.clone());
+        match delivered {
             Some(d) if self.hand_off_input(&d, &mut inputs)? => return Ok(inputs),
             None if inputs.refused.is_some() => return Ok(inputs),
             _ => {}
@@ -2544,6 +2603,37 @@ impl Run<'_> {
                 }
             }
         }
+        // Story 4.32 (AD-39, AD-10): the records of the step's Sources new
+        // since its cursor (as journaled, on a resume); each fenced, each a
+        // `record` edge, each tainting the attempt. A record that could
+        // reach a cloud model stops the attempt before it starts.
+        if let Some(sources) = &step_plan.source_inputs {
+            let read = crate::source_inputs::read(
+                &*self.read()?,
+                (&self.plan.workflow, self.run_id),
+                step_plan,
+                sources,
+                at,
+            )?;
+            match read {
+                Ok(records) => {
+                    for record in records {
+                        inputs.taint = inputs.taint.raise(Taint::Tainted);
+                        let mut parts = record.parts.into_iter();
+                        if let Some(first) = parts.next() {
+                            inputs.add(record.input, first);
+                        }
+                        for part in parts {
+                            inputs.place(Taint::Tainted, part);
+                        }
+                    }
+                }
+                Err(why) => {
+                    inputs.refused = Some(why);
+                    return Ok(inputs);
+                }
+            }
+        }
         // Story 4.15 (AD-10): a run a tainted trigger or hand-off chain
         // started runs every attempt tainted (the store raises it too).
         if let Some(chain) = self.read()?.run_chain(self.run_id)? {
@@ -2563,7 +2653,7 @@ impl Run<'_> {
                 taint: Taint::Tainted,
             });
         }
-        Ok(inputs)
+        self.refuse_made_from_records(i, row, inputs)
     }
 
     /// Story 3.14 (D17): the fan-in's inputs from the branches of `fan`: a `branch_output` input per succeeded branch (its latest
@@ -2853,6 +2943,31 @@ impl Run<'_> {
         })
     }
 
+    /// What ToolGate needs of `step` for its started attempt `row`. Story
+    /// 4.32, review round 1 (item 5; until story 4.9): an attempt that
+    /// holds or derives from a Source record (traced through the journal)
+    /// keeps only the grants that keep a record on this Mac and in the
+    /// journal, so it is offered no other tool.
+    pub(crate) fn step_facts(
+        &self,
+        step: &StepPlan,
+        row: &StepRow,
+    ) -> Result<StepTools, StoreError> {
+        let mut facts = step_tools(step);
+        let keeps = am_domain::tool_manifest::keeps_records_on_this_mac;
+        if facts.grants.iter().all(|g| keeps(g)) {
+            return Ok(facts);
+        }
+        let seeds = am_store::TraceSeeds {
+            step_runs: vec![row.id.clone()],
+            ..Default::default()
+        };
+        if !self.read()?.records_upstream(&seeds)?.is_empty() {
+            facts.grants.retain(|g| keeps(g));
+        }
+        Ok(facts)
+    }
+
     /// Step `i`'s attempt `row` does not start: the run stops with one
     /// Failure item in the engine's words (`why`), never an input's text,
     /// and the attempt stays queued.
@@ -3056,7 +3171,7 @@ impl Run<'_> {
         let seat = self.seat_of(step);
         // Story 3.6 (AD-46): what this step is offered, and ToolGate's view
         // of it.
-        let facts = step_tools(step);
+        let facts = self.step_facts(step, row)?;
         let offered = self.tools.gate.offered(&facts);
         // Story 3.13 (AD-8): the offer is fixed for the attempt, so its
         // names are journaled once (insert-or-ignore on a resumed turn) and
@@ -3646,6 +3761,14 @@ impl Run<'_> {
                 Cap::ToolCalls(step.limits.tool_calls),
                 progress,
             )?;
+            return Ok(ToolEnd::Stopped(end));
+        }
+        // Story 4.32, review round 1 (item 5): a granted tool the attempt
+        // was not given, as it holds or derives from a record.
+        if step.grants.contains(&name) && !facts.grants.contains(&name) {
+            self.exec(engine(), record("refused"))?;
+            let why = crate::source_inputs::tool_withheld(&name);
+            let end = self.fail(step, row, None, why, progress)?;
             return Ok(ToolEnd::Stopped(end));
         }
         let admitted = tools.gate.admit(seat, facts, &place, call);
@@ -6088,6 +6211,7 @@ mod tests {
                 document: None,
                 row_inputs: vec![],
                 price: Some(CallPrice::local()),
+                source_inputs: None,
             }],
             clock: am_testkit::FakeClock::at("2026-11-24T10:00:00Z"),
             row_tool: None,

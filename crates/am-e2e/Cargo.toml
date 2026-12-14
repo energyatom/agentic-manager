@@ -899,6 +899,27 @@ path = "tests/trust/connectors_pdf_warnings.rs"
 name = "sandbox_load_isolated"
 path = "tests/trust/sandbox_load_isolated.rs"
 
+# Story 4.32 (4.7b): records reach the consuming step; the folder is watched.
+[[test]]
+name = "rule_08_drop_folder"
+path = "tests/trust/rule_08_drop_folder.rs"
+
+[[test]]
+name = "rule_08_derived_records"
+path = "tests/trust/rule_08_derived_records.rs"
+
+[[test]]
+name = "connectors_consume"
+path = "tests/trust/connectors_consume.rs"
+
+[[test]]
+name = "connectors_watch"
+path = "tests/trust/connectors_watch.rs"
+
+[[test]]
+name = "connectors_retry_held"
+path = "tests/trust/connectors_retry_held.rs"
+
 # Story 4.6: the extract child binary (src/bin/extract_child.rs).
 [dependencies]
 am-extract.workspace = true
