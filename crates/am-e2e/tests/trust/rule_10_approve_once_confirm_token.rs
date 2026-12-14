@@ -268,3 +268,48 @@ async fn arguments_the_app_cannot_show_exactly_are_not_approved() {
     assert_eq!(status_of(&rig, &item.id), "denied");
     assert!(tool.calls().is_empty());
 }
+
+/// Review round 1 (M2, L1): Approve once is refused before its token is
+/// issued, and nothing is written or run, when the server's gate cannot run
+/// the call as it was held and shown: its tool reaches another host, the
+/// server has no runner for it, or the project's config is no longer the
+/// snapshot the run pinned (the grants and limits it was admitted under).
+#[tokio::test]
+async fn a_call_the_server_cannot_run_as_shown_is_not_approved() {
+    let elsewhere = ExternalTool::with_host(Some("elsewhere.invalid"));
+    let other_pin = "ff".repeat(32);
+    let cases = [
+        (
+            "another host",
+            with(
+                am_engine::run::approval_tools_with(elsewhere.clone()),
+                inbox::PINNED,
+            )
+            .await,
+        ),
+        (
+            "no runner",
+            with(am_engine::approval::ApprovalTools::shipped(), inbox::PINNED).await,
+        ),
+        (
+            "a changed config",
+            with(
+                am_engine::run::approval_tools_with(ExternalTool::new()),
+                &other_pin,
+            )
+            .await,
+        ),
+    ];
+    for (case, rig) in cases {
+        let (_run, item) = held_on(&rig).await;
+        let s = rig.sign_in().await;
+        let mut ws = rig.events_with_session(&s, None).await;
+        let r = resolve(&rig, &s, &item.id, APPROVE).await;
+        refused_in_words(&r);
+        assert!(confirm_frame(&mut ws, QUIET).await.is_none(), "{case}");
+        assert_eq!(status_of(&rig, &item.id), "held", "{case}");
+        let it = reader(&rig).inbox_item(&item.id).unwrap().unwrap();
+        assert_eq!(it.status, "open", "{case}");
+    }
+    assert!(elsewhere.calls().is_empty());
+}

@@ -7,7 +7,7 @@ status: built
 baseline_revision: '3c876a1'
 route: full
 risk: high
-source_seal: 3b8c4bf543165714dcfd077efcd9d681faff4a198559938b8b945a29b6d905d2
+source_seal: d548e706ab9099bcca7f6729b392f76d48859d4aebd5ba4673e2dd5d7abc60f9
 ---
 
 # Plan: story 4.8, external-effect calls wait for your approval
@@ -183,3 +183,103 @@ rerun green); the RULE-10 suite (rule_10_*, 21 tests), `gate_approval` (3), clip
 ## Finishes
 
 - finished 2026-12-14T19:13:33Z, source 3b8c4bf54316
+
+## Review round 1 (2026-12-15): reopened
+
+Fixes, tests first (new red run below):
+
+- H1: an Approval's wait (item created to resolved) is not counted against the attempt's wall
+  clock on resume (`resume.rs` `waits`). Tests: Approve once and Deny decided 20 minutes after
+  the hold (writer clock), then resume: the run succeeds and the model gets the result or the
+  tool error.
+- M1: a stop of a run (`StopRun`) returns each `approved` or `running` approval in the same
+  transaction: the call finished `failed` with the returned words, the row `returned`, one
+  Failure item (tool, host, the Approval item, "may or may not have taken effect"). Stop
+  everything during `run_approved` (the tool cancelled) returns the call the same way
+  (`ReturnApprovedCall`), and a finish after a return is refused without losing the item.
+  Tests: stop after approve, stop after begin, Stop everything while the tool runs.
+- M2 and L1: before Approve once is recorded (and before its token is issued) the server checks
+  the call can run as held: the tool is an external-effect tool of its gate, the gate's host
+  equals the held host, and the project's config and Accounts are still the run's pin (so the
+  grants and limits the call was admitted under hold). `run_approved` checks the host again.
+  What the hold cannot record cheaply (the seat's allow-list against the host, a time limit on
+  the approved call, a budget reservation for paid use) goes to a must-close register row
+  targeting 9.6, the first story with a real external-effect runner (MCP). Tests: a different
+  host, no runner, a changed config: refused in words, no token, nothing written or run.
+- L2: a call that succeeded but whose result cannot be journaled is recorded `succeeded` with
+  the engine's words, never `failed`. Test: a result over the journal's limit.
+- L3: an external-effect call whose tool names no host is never held: the call is journaled
+  `failed` with words and the model gets a tool error. Test: a hostless tool; the run goes on.
+- L5: register row for AD-37 (no approval from a dry run), target 10.1.
+- am-testkit `ExternalTool` gains `with_host`, `returning` and `until_cancelled`.
+
+## Red run (review round 1, 2026-12-15)
+
+Before any source change of round 1, `cargo nextest run -p am-e2e --test rule_10_approval_edges --test rule_10_approve_once_confirm_token --test rule_10_approval_hold --test rule_10_approve_once_owner_child --no-fail-fast`:
+
+```text
+error[E0599]: no associated function or constant named `until_cancelled` found for struct `ExternalTool` in the current scope
+error[E0599]: no associated function or constant named `with_host` found for struct `ExternalTool` in the current scope
+error[E0599]: no associated function or constant named `with_host` found for struct `ExternalTool` in the current scope
+error[E0599]: no associated function or constant named `returning` found for struct `ExternalTool` in the current scope
+error[E0599]: no associated function or constant named `with_host` found for struct `ExternalTool` in the current scope
+error: could not compile `am-e2e` (test "rule_10_approve_once_confirm_token") due to 1 previous error
+error: could not compile `am-e2e` (test "rule_10_approval_edges") due to 4 previous errors
+error: command `/Users/hiteshmamgain/.rustup/toolchains/1.100.0-aarch64-apple-darwin/bin/cargo '--color=auto' test --no-run '--message-format=json-render-diagnostics' '--package=am-e2e' '--test=rule_1
+```
+
+Then, after only the am-testkit constructors (`with_host`, `returning`, `until_cancelled`) and before any engine, store or server change, the same run (behaviour):
+
+```text
+FAIL [   0.649s] ( 1/16) am-e2e::rule_10_approval_edges a_call_whose_tool_names_no_host_is_a_tool_error_not_an_approval
+FAIL [   0.664s] ( 2/16) am-e2e::rule_10_approval_edges the_approving_gate_never_runs_the_call_to_another_host
+FAIL [   0.664s] ( 3/16) am-e2e::rule_10_approval_edges a_stop_returns_a_running_call_and_a_late_finish_is_refused
+FAIL [   0.664s] ( 4/16) am-e2e::rule_10_approval_edges a_stop_returns_an_approved_call_to_the_inbox
+FAIL [   0.675s] ( 5/16) am-e2e::rule_10_approval_edges a_result_too_big_to_journal_is_recorded_succeeded
+FAIL [   0.677s] ( 6/16) am-e2e::rule_10_approval_edges stop_everything_while_the_tool_runs_returns_the_call
+FAIL [   0.677s] ( 7/16) am-e2e::rule_10_approval_edges a_deny_decided_past_the_wall_clock_still_goes_on
+FAIL [   0.686s] ( 9/16) am-e2e::rule_10_approval_edges an_approve_once_decided_past_the_wall_clock_still_goes_on
+FAIL [   1.217s] (16/16) am-e2e::rule_10_approve_once_confirm_token a_call_the_server_cannot_run_as_shown_is_not_approved
+Summary [   1.218s] 16 tests run: 7 passed, 9 failed, 0 skipped
+thread 'a_call_whose_tool_names_no_host_is_a_tool_error_not_an_approval' (7529974) panicked at crates/am-e2e/tests/trust/rule_10_approval_edges.rs:347:5:
+assertion `left == right` failed: RunOutcome { run_id: "01a27613-5f06-7006-a261-bf08652542e8", status: "waiting_human", reason: None, item: Some("01a27613-6031-7225-afdb-d4a1d8f214f9") }
+left: "waiting_human"
+thread 'the_approving_gate_never_runs_the_call_to_another_host' (7529970) panicked at crates/am-e2e/tests/trust/rule_10_approval_edges.rs:305:21:
+refused: ()
+thread 'a_stop_returns_a_running_call_and_a_late_finish_is_refused' (7529975) panicked at crates/am-e2e/tests/trust/rule_10_approval_edges.rs:118:5:
+assertion `left == right` failed
+left: "running"
+thread 'a_stop_returns_an_approved_call_to_the_inbox' (7529978) panicked at crates/am-e2e/tests/trust/rule_10_approval_edges.rs:118:5:
+assertion `left == right` failed
+left: "approved"
+thread 'a_result_too_big_to_journal_is_recorded_succeeded' (7529982) panicked at crates/am-e2e/tests/trust/rule_10_approval_edges.rs:335:5:
+assertion `left == right` failed: a real effect is never failed
+left: "failed"
+thread 'stop_everything_while_the_tool_runs_returns_the_call' (7529971) panicked at crates/am-e2e/tests/trust/rule_10_approval_edges.rs:118:5:
+assertion `left == right` failed
+left: "done"
+thread 'a_deny_decided_past_the_wall_clock_still_goes_on' (7529976) panicked at crates/am-e2e/tests/trust/rule_10_approval_edges.rs:172:5:
+assertion `left == right` failed: RunOutcome { run_id: "01a27613-5f12-7379-a82b-df5b94131e95", status: "failed", reason: Some("step `send` failed: it reached its wall_clock cap of 10m (limits.wall_clo
+left: "failed"
+thread 'an_approve_once_decided_past_the_wall_clock_still_goes_on' (7529979) panicked at crates/am-e2e/tests/trust/rule_10_approval_edges.rs:157:5:
+assertion `left == right` failed: RunOutcome { run_id: "01a27613-5f17-767f-b4e3-4590fa8c7e59", status: "failed", reason: Some("step `send` failed: it reached its wall_clock cap of 10m (limits.wall_clo
+left: "failed"
+thread 'a_call_the_server_cannot_run_as_shown_is_not_approved' (7529977) panicked at crates/am-e2e/tests/trust/support/confirm.rs:176:5:
+HTTP/1.1 202 Accepted
+```
+
+## Review round 1: built and verified
+
+- Built as planned above. The returned call's words moved into the store
+  (`am_store::returned_item`), shared by resume, the stop and `run_approved`; they now say "its
+  run stopped before that call finished".
+- `am-engine/tests/loop_caps.rs` (`a_tool_whose_class_is_not_read_is_refused_and_never_runs`)
+  changed after the code: its runner names no host, so its external-effect call is now a tool
+  error and the run succeeds (L3), still never run.
+- Register: DR-364 (AD-11's allow-list, time limit and budget checks on the approved call;
+  must close; 9.6) and DR-365 (AD-37, no approval from a dry run; must close; 10.1).
+- Workspace nextest: 3,965 run, 3,963 passed; 2 failed: the `loop_caps` case above (fixed) and
+  `rule_09_key_use_off_worker` (a broken pipe under load, from #189; passed alone on rerun).
+  RULE-10 suites (34) and `gate_approval` green; clippy `-D warnings`, fmt, check-deps,
+  seam-guard, fixed-hosts, denylist and register clean.
+- finished 2026-12-14T19:51:26Z, source d548e706ab90

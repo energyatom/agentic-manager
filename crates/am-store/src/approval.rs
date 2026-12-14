@@ -592,6 +592,87 @@ pub(crate) fn finish(
     Ok(vec![finished, moved(&held, "done")])
 }
 
+/// The Failure item that returns the approved call `held` of step
+/// `step_key` to the person, in the engine's words: the tool, its host and
+/// the Approval item (whose payload holds the exact arguments), and that it
+/// may or may not have taken effect. `taint` is the Approval item's.
+pub fn returned_item(held: &ToolApprovalRow, step_key: &str, taint: Taint) -> NewInboxItem {
+    let host = held.host.as_deref().unwrap_or("a host it does not name");
+    NewInboxItem {
+        id: new_id(),
+        kind: InboxKind::Failure,
+        payload: Some(held.step_run_id.clone()),
+        taint,
+        title: format!("The approved call of {} was returned to you", held.tool),
+        body: format!(
+            "Step `{step_key}` had your approval to call the external-effect tool {} on {host} once (Approval item {}), and its run stopped before that call finished. It was returned to you and not run again: it may or may not have taken effect, so check {host} before you run this workflow again. Its exact arguments are on the Approval item.",
+            held.tool, held.item_id
+        ),
+        max_returns: None,
+    }
+}
+
+/// Returns `held` (approved or running): the call journaled at its place
+/// if it was not begun, finished `failed` with [`RETURNED`], the row
+/// `returned`, and the Failure `item` raised on its attempt.
+fn give_back(
+    tx: &Transaction,
+    held: &ToolApprovalRow,
+    item: &NewInboxItem,
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
+    let mut entries = Vec::new();
+    match held.status.as_str() {
+        "approved" => entries.push(issue(tx, held, now)?),
+        "running" => {}
+        other => {
+            return Err(refused(format!(
+                "the call of Inbox item {} is {other}; only an approved or running call is returned",
+                held.item_id
+            )));
+        }
+    }
+    let result = UntrustedText {
+        text: RETURNED.into(),
+        taint: Taint::Tainted,
+        label: None,
+    };
+    if let Some(e) = finish_call(tx, &held.tool_call_id, "failed", Some(&result), now)? {
+        entries.push(e);
+    }
+    tx.execute(
+        "UPDATE tool_approvals SET status = 'returned', finished_at = ?2 WHERE id = ?1",
+        params![held.id, now],
+    )?;
+    entries.push(moved(held, "returned"));
+    let step = crate::step_of(tx, &held.step_run_id)?;
+    entries.push(crate::create_item_with(tx, &step, item, None, now)?);
+    Ok(entries)
+}
+
+/// Review round 1 (M1): a stop of the run `run_id` returns each of its
+/// approved or running calls to the person in the stop's transaction (the
+/// stop then ends the attempt and the run `cancelled`).
+pub(crate) fn return_on_stop(
+    tx: &Transaction,
+    run_id: &str,
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
+    let mut entries = Vec::new();
+    for held in of_run(tx, run_id)?
+        .into_iter()
+        .filter(|a| matches!(a.status.as_str(), "approved" | "running"))
+    {
+        let step = crate::step_of(tx, &held.step_run_id)?;
+        let taint = crate::item_of(tx, &held.item_id)?
+            .map(|i| i.taint)
+            .unwrap_or(Taint::Tainted);
+        let item = returned_item(&held, &step.step_key, taint);
+        entries.extend(give_back(tx, &held, &item, now)?);
+    }
+    Ok(entries)
+}
+
 /// [`crate::WriteCommand::ReturnApprovedCall`]: engine only; the call, its
 /// attempt and its run fail, with the Failure `item`.
 pub(crate) fn return_call(
@@ -609,38 +690,15 @@ pub(crate) fn return_call(
         )));
     }
     let held = approval_of(tx, item_id)?;
-    let mut entries = Vec::new();
-    match held.status.as_str() {
-        "approved" => entries.push(issue(tx, &held, now)?),
-        "running" => {}
-        other => {
-            return Err(refused(format!(
-                "the call of Inbox item {item_id} is {other}; only an approved or running call is returned"
-            )));
-        }
-    }
-    let result = UntrustedText {
-        text: RETURNED.into(),
-        taint: Taint::Tainted,
-        label: None,
-    };
-    if let Some(e) = finish_call(tx, &held.tool_call_id, "failed", Some(&result), now)? {
-        entries.push(e);
-    }
-    tx.execute(
-        "UPDATE tool_approvals SET status = 'returned', finished_at = ?2 WHERE id = ?1",
-        params![held.id, now],
-    )?;
-    entries.push(moved(&held, "returned"));
     let step = crate::step_of(tx, &held.step_run_id)?;
     crate::require(&step, &[StepStatus::Running], "fails")?;
+    let mut entries = give_back(tx, &held, item, now)?;
     crate::finish_step(tx, &held.step_run_id, "failed", &None, now)?;
     entries.push((
         "step.finished".into(),
         held.step_run_id.clone(),
         Some(json!({"output_sha256": serde_json::Value::Null, "status": "failed"})),
     ));
-    entries.push(crate::create_item_with(tx, &step, item, None, now)?);
     crate::finish_run(tx, &held.run_id, "failed", now)?;
     entries.push((
         "run.finished".into(),

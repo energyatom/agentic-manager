@@ -439,6 +439,27 @@ fn ready_to_go_on(
     let Some(run) = reader.run(&item.run_id)? else {
         return Ok(Err(Refusal::NotFound));
     };
+    if let Err(refusal) = still_pinned(reader, &run, pin)? {
+        return Ok(Err(refusal));
+    }
+    match am_engine::run::ready_to_go_on(reader, &item.run_id) {
+        Ok(_) => Ok(Ok(())),
+        Err(am_engine::run::RunError::NotContinuable(words)) => Ok(Err(Refusal::NotContinuable(
+            format!("Run {}: {words}.", run.id),
+        ))),
+        Err(am_engine::run::RunError::Store(e)) => Err(e),
+        Err(e) => Err(StoreError::Invalid(e.to_string())),
+    }
+}
+
+/// Review R1 and story 4.25: the project's config and this Mac's Accounts
+/// file are still the ones `run` pinned (none fails closed). Story 4.8
+/// review round 1: Approve once checks it too.
+fn still_pinned(
+    reader: &Reader,
+    run: &am_store::RunRow,
+    pin: Option<&dyn PinCheck>,
+) -> Result<Result<(), Refusal>, StoreError> {
     let pinned = run.config_hash.as_deref().unwrap_or("no snapshot");
     let Some(pin) = pin else {
         return Ok(Err(Refusal::ConfigChanged(
@@ -481,14 +502,7 @@ fn ready_to_go_on(
             }
         }
     }
-    match am_engine::run::ready_to_go_on(reader, &item.run_id) {
-        Ok(_) => Ok(Ok(())),
-        Err(am_engine::run::RunError::NotContinuable(words)) => Ok(Err(Refusal::NotContinuable(
-            format!("Run {}: {words}.", run.id),
-        ))),
-        Err(am_engine::run::RunError::Store(e)) => Err(e),
-        Err(e) => Err(StoreError::Invalid(e.to_string())),
-    }
+    Ok(Ok(()))
 }
 
 /// `POST /api/v1/inbox/{id}/resolve`: the guard has checked the session,
@@ -976,6 +990,7 @@ async fn resolve_approval(
     };
     let blocking = {
         let (db, writer, id) = (db.clone(), writer.clone(), id.clone());
+        let (tools, pin) = (state.approval_tools(), state.pin_check());
         tokio::task::spawn_blocking(move || -> Result<ApprovalChecked, StoreError> {
             let reader = Reader::open(&db)?;
             let Some(item) = reader.inbox_item(&id)? else {
@@ -1012,6 +1027,26 @@ async fn resolve_approval(
             };
             if approve && reader.global_stop()?.is_some() {
                 return Ok(ApprovalChecked::Refused(stop_holds()));
+            }
+            // Review round 1 (M2, L1; AD-11, AD-16): Approve once only for a
+            // call this server runs exactly as it was held and shown, on the
+            // config and Accounts the run pinned (the grants and limits it
+            // was admitted under); checked before the token and before the
+            // record, so an approval is never stranded.
+            if approve {
+                if let Err(why) = am_engine::approval::check_runnable(&tools, &held) {
+                    return Ok(ApprovalChecked::Refused(envelope::decision_not_allowed(
+                        &redacted::text(&format!(
+                            "This call cannot be approved: {why}. Deny it. Nothing was written."
+                        )),
+                    )));
+                }
+                let Some(run) = reader.run(&item.run_id)? else {
+                    return Ok(ApprovalChecked::Refused(envelope::not_found()));
+                };
+                if let Err(refusal) = still_pinned(&reader, &run, pin.as_deref())? {
+                    return Ok(ApprovalChecked::Refused(refusal.response()));
+                }
             }
             // AD-17 vs. the exact payload: the app never shows a value shaped
             // like a secret, so arguments holding one were not shown exactly,

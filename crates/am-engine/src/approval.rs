@@ -8,4 +8,4 @@
 //! returned to the person by the next resume (`resume.rs`), never run
 //! again. No engine path approves a call (AD-24, AD-28).
 
-pub use crate::run::{ApprovalTools, run_approved};
+pub use crate::run::{ApprovalTools, check_runnable, run_approved};

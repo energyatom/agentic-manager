@@ -951,26 +951,14 @@ pub async fn run_approved(
     item_id: &str,
     cancel: Arc<dyn am_domain::CancelSignal>,
 ) -> Result<(), StoreError> {
-    let held = Reader::open(db)?.tool_approval(item_id)?.ok_or_else(|| {
+    let reader = Reader::open(db)?;
+    let held = reader.tool_approval(item_id)?.ok_or_else(|| {
         StoreError::Invalid(format!(
             "refused: Inbox item {item_id} holds no external-effect call; nothing was run"
         ))
     })?;
-    let Some(gate) = tools.gate.clone() else {
-        return Err(StoreError::Invalid(format!(
-            "refused: this app has no external-effect tool, so the call of `{}` cannot run; nothing was run",
-            held.tool
-        )));
-    };
-    let known = gate
-        .manifest(&held.tool)
-        .is_some_and(|m| m.class == crate::toolgate::ActionClass::ExternalEffect);
-    if !known {
-        return Err(StoreError::Invalid(format!(
-            "refused: `{}` is not an external-effect tool this app runs; nothing was run",
-            held.tool
-        )));
-    }
+    let gate = runnable(tools, &held)
+        .map_err(|why| StoreError::Invalid(format!("refused: {why}; nothing was run")))?;
     writer.exec(
         engine(),
         WriteCommand::BeginApprovedCall {
@@ -982,7 +970,38 @@ pub async fn run_approved(
         name: held.tool.clone(),
         arguments_json: held.arguments_json.clone(),
     };
-    let ran = gate.run_approved(call, cancel).await;
+    let ran = gate.run_approved(call, cancel.clone()).await;
+    // Review round 1 (M1): a call Stop everything cancelled while it ran
+    // may or may not have taken effect: it goes back to the person.
+    if cancel.is_cancelled() && ran.is_err() {
+        let key = reader
+            .steps(&held.run_id)?
+            .into_iter()
+            .find(|s| s.id == held.step_run_id)
+            .map(|s| s.step_key)
+            .unwrap_or_default();
+        let taint = reader
+            .inbox_item(item_id)?
+            .map(|i| i.taint)
+            .unwrap_or(Taint::Tainted);
+        return writer.exec(
+            engine(),
+            WriteCommand::ReturnApprovedCall {
+                item_id: item_id.to_string(),
+                item: am_store::returned_item(&held, &key, taint),
+            },
+        );
+    }
+    // Review round 1 (L2): a call that succeeded is recorded succeeded,
+    // with these words when its result cannot be journaled, so nobody
+    // retries a real effect.
+    let unkept = |label: String| {
+        Some(UntrustedText {
+            text: UNKEPT.into(),
+            taint: Taint::Tainted,
+            label: Some(label),
+        })
+    };
     let finish = |status: &str, result: Option<UntrustedText>| WriteCommand::FinishApprovedCall {
         item_id: item_id.to_string(),
         status: status.into(),
@@ -1002,13 +1021,71 @@ pub async fn run_approved(
                 UntrustedContent::Text(t) if t.len() <= JOURNAL_ENTRY_LIMIT => {
                     finish("succeeded", text(label, t))
                 }
-                _ => finish("failed", None),
+                _ => finish("succeeded", unkept(label)),
             }
         }
-        Ok(GateOutput::Engine(_)) | Err(GateError::Store(_)) => finish("failed", None),
+        Ok(GateOutput::Engine(_)) => finish("succeeded", unkept(format!("tool:{}", held.tool))),
+        Err(GateError::Store(_)) => finish("failed", None),
         Err(GateError::Tool(why)) => finish("failed", text(format!("tool:{}", held.tool), why)),
     };
-    writer.exec(engine(), cmd)
+    match writer.exec(engine(), cmd) {
+        Ok(()) => Ok(()),
+        // Review round 1 (M1): a stop of the run returned the call while it
+        // ran; its Failure item already tells the person.
+        Err(e) => match Reader::open(db)?.tool_approval(item_id)? {
+            Some(now) if now.status == "returned" => Ok(()),
+            _ => Err(e),
+        },
+    }
+}
+
+/// Review round 1 (L2): the result words of an approved call that
+/// succeeded but whose result is not kept.
+const UNKEPT: &str = "The call ran and succeeded, but its result was not kept (it was not text, or it was over the journal's limit of 1 MiB), so it is not shown.";
+
+/// Review round 1 (M2, L1): [`runnable`], for the server's check before
+/// Approve once is recorded: `Err` says why the call cannot run, in words.
+pub fn check_runnable(
+    tools: &ApprovalTools,
+    held: &am_store::ToolApprovalRow,
+) -> Result<(), String> {
+    runnable(tools, held).map(|_| ())
+}
+
+/// Review round 1 (M2, L1; AD-11): whether `tools` can run the held call
+/// exactly as it was shown: its tool is an external-effect tool of their
+/// gate, and the gate reaches the host the person was shown. The server
+/// checks it before Approve once is recorded; [`run_approved`] again before
+/// the call runs. The gate, or why not, in words.
+fn runnable(
+    tools: &ApprovalTools,
+    held: &am_store::ToolApprovalRow,
+) -> Result<Arc<ToolGate>, String> {
+    let Some(gate) = tools.gate.clone() else {
+        return Err(format!(
+            "this app has no external-effect tool, so the call of `{}` cannot run",
+            held.tool
+        ));
+    };
+    let known = gate
+        .manifest(&held.tool)
+        .is_some_and(|m| m.class == crate::toolgate::ActionClass::ExternalEffect);
+    if !known {
+        return Err(format!(
+            "`{}` is not an external-effect tool this app runs",
+            held.tool
+        ));
+    }
+    let host = gate.host(&held.tool);
+    if host.is_none() || host != held.host {
+        return Err(format!(
+            "`{}` now reaches {}, not {}, the host you were shown, so it does not run",
+            held.tool,
+            host.as_deref().unwrap_or("no named host"),
+            held.host.as_deref().unwrap_or("no named host")
+        ));
+    }
+    Ok(gate)
 }
 
 /// A run's tools: the shipped ToolGate, or (tests only) one over `tools`'
@@ -3963,6 +4040,38 @@ impl Run<'_> {
             progress.item = Some(item_id);
             Ok(ToolEnd::Stopped(StepEnd::Failed))
         };
+        // Review round 1 (L3): a call is shown with where it goes; one whose
+        // tool names no host is never raised for approval. The model gets a
+        // tool error, and nothing ran.
+        let Some(host) = self.tools.gate.host(name) else {
+            self.exec(
+                engine(),
+                WriteCommand::RecordToolCall {
+                    tool_call_id: place.tool_call_id.clone(),
+                    step_run_id: row.id.clone(),
+                    call_seq: place.call_seq,
+                    tool: name.to_string(),
+                    status: "issued".into(),
+                },
+            )?;
+            let words = format!(
+                "The external-effect tool {name} names no host, so its call cannot be shown with where it goes and is not raised for approval; it was not run."
+            );
+            let content = UntrustedData::text(format!("tool:{name}"), words.clone());
+            self.exec(
+                engine(),
+                WriteCommand::FinishToolCall {
+                    tool_call_id: place.tool_call_id.clone(),
+                    status: "failed".into(),
+                    result: Some(UntrustedText {
+                        text: words,
+                        taint: Taint::Tainted,
+                        label: Some(format!("tool:{name}")),
+                    }),
+                },
+            )?;
+            return Ok(ToolEnd::Result(content));
+        };
         if self.branch || crate::review::is_review(row) {
             return refuse(
                 format!(
@@ -3984,11 +4093,9 @@ impl Run<'_> {
                 progress,
             );
         }
-        let host = self.tools.gate.host(name);
         let mut body = format!(
-            "Step `{}` asks to call the external-effect tool {name} on {}. Nothing was run. Approve it once in the app to run exactly the arguments shown, once, or deny it.",
-            step.key,
-            host.as_deref().unwrap_or("a host it does not name")
+            "Step `{}` asks to call the external-effect tool {name} on {host}. Nothing was run. Approve it once in the app to run exactly the arguments shown, once, or deny it.",
+            step.key
         );
         if carry.is_tainted() {
             body.push_str(" This step has read untrusted content.");
@@ -4012,7 +4119,7 @@ impl Run<'_> {
                     call_seq: place.call_seq,
                     model_call_id: call.id.clone(),
                     tool: name.to_string(),
-                    host,
+                    host: Some(host),
                     arguments_json: call.arguments_json.clone(),
                 },
                 item,

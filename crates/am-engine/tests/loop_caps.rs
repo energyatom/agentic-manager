@@ -803,8 +803,9 @@ async fn a_fresh_attempt_started_just_before_a_second_boundary_waits_the_full_ca
 /// refused and journaled `refused`, the step fails in words, and the runner
 /// is never asked to run it. Story 3.6: still so for a granted runner tool;
 /// of the local-write class only `table_write` runs. Story 4.8 (DR-139): an
-/// external-effect call is held for a person instead (the run waits; RULE-10
-/// tests in am-e2e), and never runs here either.
+/// external-effect call is held for a person instead (RULE-10 tests in
+/// am-e2e), and never runs here either; one whose tool names no host is a
+/// tool error (review round 1, L3), as here.
 #[tokio::test]
 async fn a_tool_whose_class_is_not_read_is_refused_and_never_runs() {
     {
@@ -828,9 +829,11 @@ async fn a_tool_whose_class_is_not_read_is_refused_and_never_runs() {
         )
         .await
         .unwrap();
-        assert!(tools.ran().is_empty(), "held, never run");
-        assert_eq!(outcome.status, "waiting_human", "{outcome:?}");
-        assert_eq!(llm.calls(), 1);
+        // Review round 1 (L3): this runner names no host, so the call is
+        // never held: the model gets a tool error and goes on.
+        assert!(tools.ran().is_empty(), "never run");
+        assert_eq!(outcome.status, "succeeded", "{outcome:?}");
+        assert_eq!(llm.calls(), 2);
     }
     for class in [ManifestClass::LocalWrite] {
         let p = project();

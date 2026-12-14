@@ -910,6 +910,13 @@ pub struct ExternalTool {
     calls: Mutex<Vec<String>>,
     file: Option<PathBuf>,
     park: Option<PathBuf>,
+    /// The host its manifest names (review round 1: another, or none).
+    host: Option<String>,
+    /// The text of its result ([`ExternalTool::RESULT`] by default).
+    result: Option<String>,
+    /// Review round 1: after its effect, it waits for its cancel and then
+    /// fails.
+    until_cancelled: bool,
 }
 
 impl ExternalTool {
@@ -920,29 +927,59 @@ impl ExternalTool {
     /// The text of every result.
     pub const RESULT: &str = "The fixture send recorded the call.";
 
-    pub fn new() -> Arc<ExternalTool> {
-        Arc::new(ExternalTool {
+    fn plain() -> ExternalTool {
+        ExternalTool {
             calls: Mutex::new(Vec::new()),
             file: None,
             park: None,
+            host: Some(ExternalTool::HOST.to_string()),
+            result: None,
+            until_cancelled: false,
+        }
+    }
+
+    pub fn new() -> Arc<ExternalTool> {
+        Arc::new(ExternalTool::plain())
+    }
+
+    /// A tool whose manifest names `host` instead (`None`: no host).
+    pub fn with_host(host: Option<&str>) -> Arc<ExternalTool> {
+        Arc::new(ExternalTool {
+            host: host.map(str::to_string),
+            ..ExternalTool::plain()
+        })
+    }
+
+    /// A tool whose result is `result`.
+    pub fn returning(result: String) -> Arc<ExternalTool> {
+        Arc::new(ExternalTool {
+            result: Some(result),
+            ..ExternalTool::plain()
+        })
+    }
+
+    /// A tool that records its effect, then waits until it is cancelled and
+    /// fails.
+    pub fn until_cancelled() -> Arc<ExternalTool> {
+        Arc::new(ExternalTool {
+            until_cancelled: true,
+            ..ExternalTool::plain()
         })
     }
 
     /// A tool that also appends each run's arguments to `file`.
     pub fn recording(file: PathBuf) -> Arc<ExternalTool> {
         Arc::new(ExternalTool {
-            calls: Mutex::new(Vec::new()),
             file: Some(file),
-            park: None,
+            ..ExternalTool::plain()
         })
     }
 
     /// A tool that writes `marker` and parks for ever before any effect.
     pub fn parked(marker: PathBuf) -> Arc<ExternalTool> {
         Arc::new(ExternalTool {
-            calls: Mutex::new(Vec::new()),
-            file: None,
             park: Some(marker),
+            ..ExternalTool::plain()
         })
     }
 
@@ -963,13 +1000,17 @@ impl am_domain::ToolRunner for ExternalTool {
     }
 
     fn host(&self, tool: &str) -> Option<String> {
-        (tool == ExternalTool::NAME).then(|| ExternalTool::HOST.to_string())
+        if tool == ExternalTool::NAME {
+            self.host.clone()
+        } else {
+            None
+        }
     }
 
     fn run(
         &self,
         call: ToolCall,
-        _cancel: Arc<dyn CancelSignal>,
+        cancel: Arc<dyn CancelSignal>,
     ) -> BoxFuture<Result<am_domain::UntrustedData, String>> {
         if let Some(marker) = &self.park {
             crash::hold_here(marker);
@@ -991,10 +1032,19 @@ impl am_domain::ToolRunner for ExternalTool {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push(call.arguments_json);
+        let result = self
+            .result
+            .clone()
+            .unwrap_or_else(|| ExternalTool::RESULT.to_string());
+        let wait = self.until_cancelled;
         Box::pin(async move {
+            if wait {
+                cancel.cancelled().await;
+                return Err("the fixture send was cancelled".to_string());
+            }
             Ok(am_domain::UntrustedData::text(
                 format!("tool:{}", ExternalTool::NAME),
-                ExternalTool::RESULT,
+                result,
             ))
         })
     }

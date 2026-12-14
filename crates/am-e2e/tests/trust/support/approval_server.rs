@@ -20,6 +20,13 @@ use crate::server::{Rig, T0, private_dir};
 /// The rig and the external tool its server runs approved calls with.
 pub async fn with_tool() -> (Rig, Arc<ExternalTool>) {
     let tool = ExternalTool::new();
+    let rig = with(am_engine::run::approval_tools_with(tool.clone()), PINNED).await;
+    (rig, tool)
+}
+
+/// Review round 1: the rig with `tools` as the server's approving tools and
+/// a pin check that finds `pinned`.
+pub async fn with(tools: am_engine::approval::ApprovalTools, pinned: &str) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let clock = FakeClock::at(T0);
     let (listener, port) = bind(0).await.unwrap();
@@ -31,26 +38,23 @@ pub async fn with_tool() -> (Rig, Arc<ExternalTool>) {
         .clock(clock.clone() as Arc<dyn Clock>)
         .project_db(layout.state_db())
         .project_writer(store.writer())
-        .pin_check(FakePin::new(PINNED) as Arc<dyn PinCheck>)
-        .approval_tools(am_engine::run::approval_tools_with(tool.clone()))
+        .pin_check(FakePin::new(pinned) as Arc<dyn PinCheck>)
+        .approval_tools(tools)
         .build();
     let fixture = FixtureRoute::new();
     let router = router_with_fixture(state.clone(), fixture.clone());
     tokio::spawn(async move {
         let _ = serve_router(listener, router, std::future::pending()).await;
     });
-    (
-        Rig {
-            state,
-            port,
-            clock,
-            fixture,
-            store: Some(store),
-            runtime: Some(layout),
-            dir,
-        },
-        tool,
-    )
+    Rig {
+        state,
+        port,
+        clock,
+        fixture,
+        store: Some(store),
+        runtime: Some(layout),
+        dir,
+    }
 }
 
 /// A run on the rig's project held at its external call (made with a tool

@@ -273,6 +273,14 @@ async fn resume_on(
                     .and_then(|i| i.resolved_at.clone());
                 (b.created_at.clone(), answered)
             }))
+            // Story 4.8, review round 1 (H1): nor the time it waited for a
+            // person to approve or deny its external-effect call.
+            .chain(
+                items
+                    .iter()
+                    .filter(|i| i.step_run_id == s.id && i.kind == InboxKind::Approval)
+                    .map(|a| (a.created_at.clone(), a.resolved_at.clone())),
+            )
             .collect();
         // Story 4.23: measured from the start's writer-clock time, the
         // clock every other time here is written on (`started_at` is now
@@ -378,21 +386,7 @@ async fn resume_on(
             .find(|i| i.id == a.item_id)
             .map(|i| i.taint)
             .unwrap_or(Taint::Tainted);
-        let item = am_store::NewInboxItem {
-            id: am_store::new_id(),
-            kind: InboxKind::Failure,
-            payload: Some(a.step_run_id.clone()),
-            taint,
-            title: format!("The approved call of {} was returned to you", a.tool),
-            body: format!(
-                "Step `{key}` had your approval to call the external-effect tool {} on {} once (Approval item {}), and Agentic Manager stopped before that call finished. It was returned to you and not run again: it may or may not have taken effect, so check {} before you run this workflow again. Its exact arguments are on the Approval item.",
-                a.tool,
-                a.host.as_deref().unwrap_or("a host it does not name"),
-                a.item_id,
-                a.host.as_deref().unwrap_or("the tool's host")
-            ),
-            max_returns: None,
-        };
+        let item = am_store::returned_item(&a, &key, taint);
         let failure = item.id.clone();
         exec(
             resumer(),

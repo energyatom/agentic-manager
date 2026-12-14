@@ -134,7 +134,7 @@ mod stop_request;
 mod tries;
 pub mod user;
 
-pub use approval::{DENIED, HeldCall, RETURNED, ToolApprovalRow, first_record};
+pub use approval::{DENIED, HeldCall, RETURNED, ToolApprovalRow, first_record, returned_item};
 pub use audit::{ChainBreak, ChainOk, ConfigNote, verify_jsonl};
 pub use budget::{
     BreachKind, BudgetAlert, BudgetBreachRow, BudgetLine, BudgetRaiseRow, Budgets, CallCaps,
