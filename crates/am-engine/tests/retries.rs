@@ -266,6 +266,40 @@ async fn blocked_egress_never_retries() {
     assert_settled_once(&p.db, &outcome.run_id);
 }
 
+/// DR-205: a Keychain refusal is named in the run's words (the left try's
+/// line and the Failure item), in the engine's own fixed words: not as a
+/// network failure, and without the store's words.
+#[tokio::test(start_paused = true)]
+async fn a_keychain_refusal_is_named_in_the_run_words() {
+    const NAMED: &str =
+        "could not be called (the Keychain did not give the key, so nothing was sent)";
+    for fallback in [true, false] {
+        let p = project();
+        let zero = Scripted::new("local-a", vec![Act::Keychain]);
+        let spare = Scripted::new("local-b", vec![ok("done")]);
+        let fallbacks = if fallback {
+            vec![link(&spare, "model-1", "Link One", local())]
+        } else {
+            vec![]
+        };
+        let plan = plan(vec![step(&zero, fallbacks)], limits_with(Ceiling));
+
+        let outcome = run(&p, &plan).await;
+
+        assert_eq!(zero.calls(), 1, "no retry");
+        let j = journal(&p.db, &outcome.run_id);
+        let left = j.calls[0].left_words.as_ref().map(am_store::person_words);
+        assert!(left.is_some_and(|w| w.contains(NAMED)), "{left:?}");
+        if !fallback {
+            let item = format!("{:?}", j.failure());
+            assert!(item.contains(NAMED), "{item}");
+        }
+        let said = format!("{left:?} {:?} {:?}", j.items, outcome.reason);
+        assert!(!said.contains("network"), "{said}");
+        assert!(!said.contains("canary-store-words"), "{said}");
+    }
+}
+
 /// Row 4: `retry-after: 7` makes the next try wait at least 7 s (the
 /// jitter is zero here, so the wait is the header's); a 120 s header is
 /// capped at 60 s.
