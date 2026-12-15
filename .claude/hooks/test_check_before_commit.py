@@ -35,7 +35,8 @@ WRAPPER = os.path.join(os.path.dirname(HOOK), "check-before-commit.sh")
 JUSTFILE = os.path.join(os.path.dirname(PRE_COMMIT), "..", "justfile")
 SETTINGS = os.path.join(os.path.dirname(os.path.dirname(HOOK)), "settings.json")
 PLENTY = "10**15"
-WORKTREE_DIR = "~/cargo-target/agentic-worktrees"
+# Owner, 2026-12-15: the base; a linked worktree builds into <base>/<its folder name>.
+BASE = "~/cargo-target"
 # What a scratch repo commits so that git's pre-commit is installed.
 PLAN_GATE = os.path.join(os.path.dirname(HOOK), "plan_gate.py")
 HOOK_FILES = ((".githooks/pre-commit", PRE_COMMIT), (".claude/hooks/gate_lock.py", GATE_LOCK),
@@ -70,11 +71,11 @@ def git(*args, cwd):
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def scratch_repo(root, hooks_path=".githooks"):
+def scratch_repo(root, hooks_path=".githooks", name="wt"):
     """A repo at root/main with the hook files committed, core.hooksPath set
-    to `hooks_path` (None: unset) and a linked worktree at root/wt."""
+    to `hooks_path` (None: unset) and a linked worktree at root/<name>."""
     main = os.path.join(root, "main")
-    wt = os.path.join(root, "wt")
+    wt = os.path.join(root, name)
     os.makedirs(main)
     git("init", "-q", cwd=main)
     for rel, src in HOOK_FILES:
@@ -184,14 +185,14 @@ class Hook(unittest.TestCase):
     def hook_with_config(self, name, config):
         return self.tree("hooks-" + name, config)
 
-    def new_repo(self, hooks_path=".githooks"):
+    def new_repo(self, hooks_path=".githooks", name="wt"):
         Hook.repos += 1
         root = os.path.join(self.t, "repo-%d" % Hook.repos)
         os.makedirs(root)
-        return scratch_repo(root, hooks_path)
+        return scratch_repo(root, hooks_path, name)
 
-    def worktree_dir(self):
-        return os.path.join(self.home, "cargo-target", "agentic-worktrees")
+    def worktree_dir(self, name="wt"):
+        return os.path.join(self.home, "cargo-target", name)
 
     def gate_runs(self):
         if not os.path.exists(self.log):
@@ -479,11 +480,12 @@ class Hook(unittest.TestCase):
             f.write("# a change under review\n")
         self.assert_gated("git -C %s commit -m x" % wt, cwd=wt)
 
-    # The worktree build dir (DR-326, owner 2026-12-12), named in
-    # .claude/worktree-target-dir, never the shared dir: checked here at once.
-    def test_the_repo_names_the_one_worktree_dir(self):
+    # The worktree build dir (owner, 2026-12-15): <base>/<worktree folder
+    # name>, the base named in .claude/worktree-target-dir; never the shared
+    # dir, the base itself or the old shared worktree dir: checked here at once.
+    def test_the_repo_names_the_base(self):
         with open(CONFIG) as f:
-            self.assertEqual(f.read().strip(), WORKTREE_DIR)
+            self.assertEqual(f.read().strip(), BASE)
 
     # Owner, 2026-12-13: an agent never runs the gate in the main checkout.
     def test_an_agent_commit_in_the_main_checkout_is_refused(self):
@@ -521,6 +523,184 @@ class Hook(unittest.TestCase):
         if not os.path.lexists(link):
             os.symlink(self.shared, link)
         self.assert_worktree_refused("symlink", link, "shared")
+        # A base inside a shared dir, or the old shared worktree dir.
+        self.assert_worktree_refused("inside-shared", self.shared + "/sub", "shared")
+        self.assert_worktree_refused("inside-default", "~/cargo-target/agentic-manager/x", "shared")
+        self.assert_worktree_refused("old-shared", "~/cargo-target/agentic-worktrees", "shared")
+        self.assert_worktree_refused("case-shared", "~/CARGO-TARGET/AGENTIC-MANAGER", "shared")
+        self.assert_worktree_refused("case-old", "~/Cargo-Target/Agentic-Worktrees/x", "shared")
+        self.assert_worktree_refused("case-inherited", self.shared.upper() + "/x", "shared")
+        self.assert_worktree_refused("inside-old", "~/cargo-target/agentic-worktrees/x", "shared")
+
+    def test_a_base_inside_the_repository_is_refused(self):
+        self.assert_worktree_refused("in-main", self.main + "/.build", "inside the repository")
+        self.assert_worktree_refused("is-main", self.main, "inside the repository")
+        self.assert_worktree_refused("in-wt", self.wt + "/.build", "inside the repository")
+        self.assert_worktree_refused("root", "/", "root")
+
+    def test_a_base_inside_another_worktree_is_refused(self):
+        main, wt = self.new_repo()
+        other = os.path.join(os.path.dirname(wt), "other")
+        git("worktree", "add", "-q", "-b", "other", other, cwd=main)
+        config = other + "/.build"
+        hook = self.hook_with_config("in-other", config)
+        self.assert_refused("git -C %s commit -m x" % wt, "inside a worktree of the repository", cwd=wt, hook=hook)
+        self.setUp()
+        pre = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(hook))), ".githooks", "pre-commit")
+        r = subprocess.run(["/bin/sh", pre], cwd=wt, env=self.hook_env(), stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, universal_newlines=True)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("inside a worktree of the repository", r.stderr)
+        self.assertEqual(self.gate_runs(), [])
+
+    def pre_commit_with(self, name, config, cwd):
+        hook = self.tree("pre-" + name, config)
+        pre = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(hook))), ".githooks", "pre-commit")
+        r = subprocess.run(["/bin/sh", pre], cwd=cwd, env=self.hook_env(), stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, universal_newlines=True)
+        return r.returncode, r.stderr
+
+    def test_pre_commit_refuses_a_bad_base(self):
+        cases = (("missing", None, "cannot read"), ("empty", "", "empty"), ("two-lines", "/a\n/b\n", "one line"),
+                 ("relative", "cargo-target", "absolute"), ("dots", "/a/../b", ".."), ("root", "/", "root"),
+                 ("shared", "~/cargo-target/agentic-manager", "shared"),
+                 ("inside-shared", "~/cargo-target/agentic-manager/x", "shared"),
+                 ("old-shared", "~/cargo-target/agentic-worktrees", "shared"),
+                 ("in-main", self.main + "/.build", "inside the repository"),
+                 ("in-wt", self.wt + "/.build", "inside the repository"),
+                 # The three hooks agree: the inherited CARGO_TARGET_DIR is shared too.
+                 ("inside-inherited", self.shared + "/x", "shared"),
+                 # APFS ignores case.
+                 ("case-shared", "~/CARGO-TARGET/AGENTIC-MANAGER", "shared"),
+                 ("case-old", "~/Cargo-Target/Agentic-Worktrees/x", "shared"))
+        for name, config, why in cases:
+            self.setUp()
+            rc, err = self.pre_commit_with(name, config, self.wt)
+            self.assertEqual(rc, 1, "%s: %s" % (name, err))
+            self.assertIn(why, err, name)
+            self.assertEqual(self.gate_runs(), [], name)
+            # A person in the main checkout keeps the inherited dir.
+            self.setUp()
+            rc, err = self.pre_commit_with(name, config, self.main)
+            self.assertEqual(rc, 0, "%s in main: %s" % (name, err))
+            self.assertEqual(self.gate_runs(), [(self.main, self.shared)], name)
+
+    # Each worktree its own dir and its own lock.
+    def test_each_worktree_has_its_own_dir_and_lock(self):
+        main, alpha = self.new_repo(name="alpha")
+        beta = os.path.join(os.path.dirname(alpha), "beta")
+        git("worktree", "add", "-q", "-b", "beta", beta, cwd=main)
+        lock = os.path.realpath(self.worktree_dir("alpha")) + ".lock"
+        os.makedirs(os.path.dirname(lock), exist_ok=True)
+        with open(lock, "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            rc, err = self.run_hook("git -C %s commit -m x" % alpha, cwd=alpha, full=True)
+            self.assertEqual(rc, 2, err)
+            self.assertIn(BUSY, err)
+            self.assertIn(self.worktree_dir("alpha"), err)
+            # beta's dir is another one, so alpha's gate does not hold it.
+            rc, err = self.run_hook("git -C %s commit -m x" % beta, cwd=beta, full=True)
+            self.assertEqual(rc, 0, err)
+            self.setUp()
+            rc, err = self.pre_commit(beta)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(self.gate_runs(), [(beta, self.worktree_dir("beta"))])
+            self.setUp()
+            rc, err = self.pre_commit(alpha)
+            self.assertEqual(rc, 1, err)
+            self.assertIn(BUSY, err)
+            self.assertEqual(self.gate_runs(), [])
+        self.setUp()
+        rc, err = self.pre_commit(alpha)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.gate_runs(), [(alpha, self.worktree_dir("alpha"))])
+
+    def test_a_worktree_inside_the_main_checkout_uses_its_folder_name(self):
+        main, _ = self.new_repo()
+        inner = os.path.join(main, ".claude", "worktrees", "s431")
+        git("worktree", "add", "-q", "-b", "s431", inner, cwd=main)
+        rc, err = self.run_hook("git -C %s commit -m x" % inner, cwd=inner, full=True)
+        self.assertEqual(rc, 0, err)
+        rc, err = self.pre_commit(inner)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.gate_runs(), [(inner, self.worktree_dir("s431"))])
+
+    def assert_both_refuse(self, wt, why):
+        self.setUp()
+        rc, err = self.run_hook("git -C '%s' commit -m x" % wt, cwd=wt, full=True)
+        self.assertEqual(rc, 2, "%s: %s" % (wt, err))
+        self.assertIn(why, err, wt)
+        self.setUp()
+        rc, err = self.pre_commit(wt)
+        self.assertEqual(rc, 1, "%s: %s" % (wt, err))
+        self.assertIn(why, err, wt)
+        self.assertEqual(self.gate_runs(), [], wt)
+
+    def test_unsafe_worktree_names_are_refused(self):
+        # Each for its own reason (APFS ignores case).
+        for name, why in ((".hidden", "unsafe"), ("a b", "unsafe"), ("w\u00e9", "unsafe"), ("x;y", "unsafe"),
+                          ("agentic-worktrees", "ignoring case"), ("agentic-manager", "ignoring case"),
+                          ("Agentic-Manager", "ignoring case"), ("AGENTIC-WORKTREES", "ignoring case"),
+                          ("x.lock", ".lock"), ("Y.LOCK", ".lock")):
+            main, wt = self.new_repo(name=name)
+            self.assert_both_refuse(wt, why)
+
+    def test_two_worktrees_with_one_folder_name_are_refused(self):
+        for first, second in (("foo", "foo"), ("Bar", "bar")):
+            main, wt = self.new_repo(name=first)
+            other = os.path.join(os.path.dirname(wt), "other", second)
+            git("worktree", "add", "-q", "-b", "other", other, cwd=main)
+            self.assert_both_refuse(wt, "another worktree")
+            self.assert_both_refuse(other, "another worktree")
+
+    # Round 2 (5): a session that exports the worktree's own dir (AGENTS.md)
+    # commits there; the inherited dir is shared only when it is not its own.
+    def test_an_inherited_own_dir_is_allowed(self):
+        for own in (self.worktree_dir(), self.worktree_dir().upper()):
+            self.setUp()
+            rc, err = self.run_hook("git -C %s commit -m x" % self.wt, full=True, extra={"CARGO_TARGET_DIR": own})
+            self.assertEqual(rc, 0, err)
+            rc, err = self.pre_commit(self.wt, extra={"CARGO_TARGET_DIR": own})
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(self.gate_runs(), [(self.wt, self.worktree_dir())])
+        # Another worktree's dir, inherited, does not stop this one either.
+        self.setUp()
+        other = os.path.join(self.home, "cargo-target", "else")
+        rc, err = self.pre_commit(self.wt, extra={"CARGO_TARGET_DIR": other})
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.gate_runs(), [(self.wt, self.worktree_dir())])
+
+    def test_a_worktree_dir_that_is_a_file_is_refused(self):
+        main, wt = self.new_repo(name="filey")
+        os.makedirs(os.path.join(self.home, "cargo-target"), exist_ok=True)
+        with open(self.worktree_dir("filey"), "w") as f:
+            f.write("x")
+        self.assert_both_refuse(wt, "not a folder")
+
+    def test_a_symlink_at_the_top_of_the_worktree_dir_is_refused(self):
+        main, wt = self.new_repo(name="innerlink")
+        own = self.worktree_dir("innerlink")
+        os.makedirs(own, exist_ok=True)
+        os.makedirs(os.path.join(self.t, "innerlink-target"), exist_ok=True)
+        if not os.path.lexists(os.path.join(own, "debug")):
+            os.symlink(os.path.join(self.t, "innerlink-target"), os.path.join(own, "debug"))
+        self.assert_both_refuse(wt, "symbolic link")
+
+    def test_a_symlinked_worktree_dir_is_refused(self):
+        main, wt = self.new_repo(name="linky")
+        os.makedirs(os.path.join(self.t, "linky-target"), exist_ok=True)
+        os.makedirs(os.path.join(self.home, "cargo-target"), exist_ok=True)
+        link = self.worktree_dir("linky")
+        if not os.path.lexists(link):
+            os.symlink(os.path.join(self.t, "linky-target"), link)
+        rc, err = self.run_hook("git -C %s commit -m x" % wt, cwd=wt, full=True)
+        self.assertEqual(rc, 2, err)
+        self.assertIn("symbolic link", err)
+        self.setUp()
+        rc, err = self.pre_commit(wt)
+        self.assertEqual(rc, 1, err)
+        self.assertIn("symbolic link", err)
+        self.assertEqual(self.gate_runs(), [])
 
     def test_a_missing_empty_or_unreadable_worktree_dir_is_refused(self):
         self.assert_worktree_refused("missing", None, "cannot read")
@@ -531,8 +711,9 @@ class Hook(unittest.TestCase):
         self.assert_worktree_refused("dots", "/a/../shared-target/agentic-manager", "..")
 
     def test_a_good_config_copy_probes_its_lock(self):
-        other = os.path.join(self.t, "somewhere", "else", "wt-target")
-        hook = self.hook_with_config("good", "  %s  \n" % other)
+        base = os.path.join(self.t, "somewhere", "else", "wt-target")
+        other = os.path.join(base, "wt")
+        hook = self.hook_with_config("good", "  %s  \n" % base)
         self.setUp()
         os.makedirs(os.path.dirname(other), exist_ok=True)
         with open(other + ".lock", "a") as f:
@@ -595,7 +776,7 @@ class Hook(unittest.TestCase):
         self.assertIn("cannot lock", err)
 
     def test_a_missing_lock_helper_refuses(self):
-        hook = self.hook_with_config("no-helper", WORKTREE_DIR)
+        hook = self.hook_with_config("no-helper", BASE)
         os.remove(os.path.join(os.path.dirname(hook), "gate_lock.py"))
         rc, err = self.worktree_commit(hook=hook)
         self.assertEqual(rc, 2, err)

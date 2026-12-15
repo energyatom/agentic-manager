@@ -387,25 +387,25 @@ fn git_in(dir: &Path, args: &[&str]) {
     assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
 }
 
-/// The one worktree build dir (DR-326, owner 2026-12-12) under `home`, as
-/// `.claude/worktree-target-dir` names it (`~/cargo-target/agentic-worktrees`).
+/// The scratch worktree's own build dir under `home` (owner, 2026-12-15):
+/// `<base>/<worktree folder name>`, the base named in
+/// `.claude/worktree-target-dir` (`~/cargo-target`); the scratch worktree's
+/// folder is `linked`.
 fn worktree_dir(home: &Path) -> String {
-    home.join("cargo-target/agentic-worktrees")
-        .display()
-        .to_string()
+    home.join("cargo-target/linked").display().to_string()
 }
 
 #[test]
-fn the_repo_names_one_worktree_dir_for_both_hooks() {
+fn the_repo_names_the_worktree_base_for_both_hooks() {
     let text = std::fs::read_to_string(repo_root().join(".claude/worktree-target-dir"))
         .expect(".claude/worktree-target-dir exists");
-    assert_eq!(text.trim(), "~/cargo-target/agentic-worktrees");
+    assert_eq!(text.trim(), "~/cargo-target");
 }
 
-/// The Claude hook probes the one worktree dir's lock (never waits on it)
+/// The Claude hook probes the worktree's own dir's lock (never waits on it)
 /// and leaves it free.
 #[test]
-fn claude_hook_probes_the_one_worktree_dirs_lock() {
+fn claude_hook_probes_the_worktrees_own_dir_lock() {
     let s = scratch();
     let bin = stub_just(0);
     let lock = format!("{}.lock", worktree_dir(&s.home));
@@ -472,7 +472,7 @@ fn the_plan_gate_refuses_what_it_should() {
 }
 
 #[test]
-fn git_pre_commit_uses_the_one_worktree_dir_in_a_linked_worktree() {
+fn git_pre_commit_uses_the_worktrees_own_dir_in_a_linked_worktree() {
     let s = scratch();
     let bin = stub_just(0);
     let out = s.git_hook(&s.linked, bin.path());
@@ -507,7 +507,9 @@ fn git_pre_commit_refuses_a_missing_empty_or_shared_worktree_dir() {
     std::os::unix::fs::symlink(&shared, &link).unwrap();
     let shared_abs = shared.display().to_string();
     let link_abs = link.display().to_string();
-    let cases: [(&str, Option<&str>, &str); 10] = [
+    let old = s.home.join("cargo-target/agentic-worktrees");
+    let old_abs = old.display().to_string();
+    let cases: [(&str, Option<&str>, &str); 12] = [
         ("missing", None, "cannot read"),
         ("empty", Some(""), "empty"),
         ("blank", Some("  \n\n"), "empty"),
@@ -522,6 +524,8 @@ fn git_pre_commit_refuses_a_missing_empty_or_shared_worktree_dir() {
             Some("~/Library/Caches/agentic-manager/target/"),
             "shared",
         ),
+        ("old-shared", Some(&old_abs), "shared"),
+        ("root", Some("/"), "root"),
     ];
     for (name, config, why) in cases {
         let root = s.root.join(format!("hook-{name}"));
@@ -545,9 +549,10 @@ fn git_pre_commit_refuses_a_missing_empty_or_shared_worktree_dir() {
 fn git_pre_commit_uses_a_good_config_copy() {
     let s = scratch();
     // The lock file is made beside the dir, so it must be a writable place.
-    let other = s.root.join("else/wt-target").display().to_string();
+    let base = s.root.join("else/wt-target").display().to_string();
+    let other = format!("{base}/linked");
     let root = s.root.join("hook-good");
-    hook_tree(&root, Some(&format!("  {other}  \n")), PLENTY);
+    hook_tree(&root, Some(&format!("  {base}  \n")), PLENTY);
     let bin = stub_just(0);
     let out = s
         .command(&root.join(GIT_HOOK), &s.linked, bin.path())
