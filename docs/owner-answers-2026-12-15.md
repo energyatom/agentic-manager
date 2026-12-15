@@ -24,11 +24,17 @@ Later: "Keep Auto-fix off on story and security PRs; you handle CI under the usu
 
 ## Story 4.10 split (REPLAN, Sofia)
 
-Story 10 is now part 1 (PR 194: the Proposal entity, its class and Inbox item, Dismiss; no apply path), with its description and verify narrowed to that. New story **4.33** is part 2, right after 4.10 in the build order, `after = [10]`: the UI-class apply route with story 3's confirm token; apply through the config writer with History and Undo, refusing when a touched file changed and offering to re-propose; 'Start my own edit from this'; Human re-proposal (never a lower class than its predecessor; tainted-origin never re-proposed); and the `inbox_items` rebuild described above. Apply binds the History entry to the Proposal's own change made after it was created and requires the UI-session token; patches may target only files am-config owns, with bounded count and size.
+Story 10 is now part 1 (PR 194: the Proposal entity, its class and Inbox item, Dismiss; no apply path), with its description and verify narrowed to that.
 
-Stories that apply a Proposal now also wait on 4.33: 4.17, 4.11, the sweep (4.12), and 6.8, 8.5 and 12.19 in other epics. Stories 4.18 and 4.19 wait on it through 4.17 and 4.11.
+**Answers to the part 2 plan** (owner approved the plan as proposed: all eight recommendations):
+
+- **Split:** part 2 is two stories, each its own PR. Story **4.33** ('4.33a', `after = [10]`) is the floor under apply: DR-367 journaling and `UntrustedText` as MUST-FIX, size bounds, the `inbox_items` and `proposals` rebuild in ONE transaction with row counts checked before and after, abort on mismatch and a survival test, and Human re-proposal with its class rule; no apply. Story **4.34** ('4.33b', `after = [33]`) is apply on the resolve route with the confirm token, the History entry bound to the Proposal's own change, Undo, 'Start my own edit from this' and the changed-since refusal with a re-propose offer.
+- **Question 1:** single-file Proposals only in v0.1; a multi-file one is refused at apply with 'Start my own edit from this'.
+- **Questions 2 to 7:** accepted as recommended (rebuild `proposals` too, Undo takes the token until 4.17, the predecessor item resolves `repropose`, no file-creating Proposals, size bounds at creation too, the split).
+- **Question 8** (general schema checks for a run-less item): accepted, with the owner's addition: a test that the Rust reader refuses a run-less Proposal row (in 4.33's verify).
+- **Dependencies:** the stories that apply a Proposal (4.17, 4.11, the sweep 4.12, and 6.8, 8.5 and 12.19 in other epics, whose dependencies the owner keeps) wait on 4.34, not 4.33. Stories 4.18 and 4.19 wait on it through 4.17 and 4.11.
 
 ## Pending
 
-- Story 4.10 part 2 (4.33): its plan awaits the owner's approval before any code.
+- Story 4.10 part 2: the plan is approved (as 4.33 and 4.34); the build follows in ticket order.
 - Register edits wait for a separate docs commit by the manager: DR-364 (must-close before the first external-effect tool), DR-367 (journal the Proposal and its call together; now a must-fix verify line of 4.33), and a new row for the untestable half of the 4.6 open-time check (one half cannot fail on its own, so its test pins the value).

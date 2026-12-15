@@ -92,7 +92,7 @@ title = "Approvals and proposals in the Inbox"
 description = "Approval items show tool, host, exact arguments, size and first record in a payload well (View all opens the full payload read-only), the untrusted consequence line when the step read untrusted content, and Approve once (Return) or Deny, with no always-allow; Proposal items show the diff, effect line and source references (tainted ones flagged) with Apply, Edit (opens the affected sheet prefilled) or Dismiss, and privilege-widening ones are flagged 'High risk · widens access' and applied only through the two-step confirmation; Apply needs a real pointer or key event and the confirm token (epic 4 story 3, through epic 5's dialog); built on epic 4's Proposal shape (4.10); epic 8 extends this proposal card, including its Run now? card. Matches key-inbox.html §2 and the proposal card of key-assistant.html."
 verify = "Playwright approves the fixture external-effect tool once and the executed arguments equal the well byte for byte; Deny gives the step a tool error; an import Proposal applies as one History entry; a privilege-widening one keeps current access on Return and applies only through the named button; a script and an image in a payload render as text with no network request."
 covers = ["R8"]
-after = [7, "4.8", "4.10", "4.33"]
+after = [7, "4.8", "4.10", "4.34"]
 hitl = false
 risk = "high"
 
