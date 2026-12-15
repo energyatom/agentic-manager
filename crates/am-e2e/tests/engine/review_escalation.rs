@@ -83,7 +83,9 @@ fn review_items(j: &Journal, key: &str) -> Vec<InboxItemRow> {
     let ids: Vec<String> = j.attempts(key).into_iter().map(|s| s.id).collect();
     j.items
         .iter()
-        .filter(|i| i.kind == InboxKind::Review && ids.contains(&i.step_run_id))
+        .filter(|i| {
+            i.kind == InboxKind::Review && i.step_run_id.as_ref().is_some_and(|s| ids.contains(s))
+        })
         .cloned()
         .collect()
 }
@@ -149,7 +151,10 @@ async fn the_all_9b_case_escalates_and_a_persons_approve_completes_the_run() {
     let items = review_items(&j, PRODUCER);
     assert_eq!(items.len(), 1, "{:#?}", j.items);
     let item = items[0].clone();
-    assert_eq!(item.step_run_id, j.attempt(PRODUCER, 3).id);
+    assert_eq!(
+        item.step_run_id.as_deref(),
+        Some(&j.attempt(PRODUCER, 3).id[..])
+    );
     assert_eq!(item.status, "open");
     assert!(item.taint.is_tainted());
     assert_eq!(waiting.item.as_deref(), Some(item.id.as_str()));
@@ -276,7 +281,7 @@ async fn a_persons_return_runs_the_step_again_and_its_next_draft_goes_to_the_per
     assert_eq!(items.len(), 2, "{:#?}", j.items);
     let second = items
         .iter()
-        .find(|i| i.step_run_id == tries[2].id)
+        .find(|i| i.step_run_id.as_deref() == Some(&tries[2].id[..]))
         .expect("a Review item on draft 3");
     assert_eq!(second.status, "open");
     assert!(second.taint.is_tainted());

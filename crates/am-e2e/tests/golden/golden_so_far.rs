@@ -220,7 +220,9 @@ async fn the_owners_gate_is_answered_by_a_scripted_agentic_gate() {
     let reviews: Vec<_> = j
         .items
         .iter()
-        .filter(|i| i.step_run_id == gated[0].id && i.kind.as_str() == "review")
+        .filter(|i| {
+            i.step_run_id.as_deref() == Some(&gated[0].id[..]) && i.kind.as_str() == "review"
+        })
         .collect();
     assert_eq!(reviews.len(), 1, "{reviews:#?}");
     assert_eq!(reviews[0].status, "resolved");
@@ -708,7 +710,7 @@ async fn a_failed_branch_makes_the_fan_in_ask_and_the_run_wait() {
     let asked_at = j
         .steps
         .iter()
-        .find(|s| s.id == questions[0].step_run_id)
+        .find(|s| Some(s.id.as_str()) == questions[0].step_run_id.as_deref())
         .unwrap();
     assert_eq!(asked_at.step_key, fan_in.id, "the fan-in asks");
     let after: Vec<&str> = real

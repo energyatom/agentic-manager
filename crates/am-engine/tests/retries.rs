@@ -190,7 +190,7 @@ async fn transient_past_the_maximum_fails_with_a_failure_item() {
     assert_eq!(j.calls.len(), 3);
     let item = j.failure();
     assert_eq!(item.status, "open");
-    assert_eq!(item.step_run_id, j.steps[0].id);
+    assert_eq!(item.step_run_id.as_deref(), Some(&j.steps[0].id[..]));
     assert_eq!(outcome.item.as_deref(), Some(item.id.as_str()));
     assert!(
         item.body.words().contains("HTTP 503"),

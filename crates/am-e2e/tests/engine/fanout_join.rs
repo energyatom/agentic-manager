@@ -255,7 +255,11 @@ async fn all_branches_hung_the_timeout_fails_the_run_under_fail_naming_the_missi
             "{what}: one Failure item: {:#?}",
             j.items
         );
-        assert_eq!(failures[0].step_run_id, g.id, "{what}: on the fan-in");
+        assert_eq!(
+            failures[0].step_run_id.as_deref(),
+            Some(&g.id[..]),
+            "{what}: on the fan-in"
+        );
         for seat in SEATS {
             assert!(
                 failures[0].body.words().contains(&format!("branch:{seat}")),
@@ -317,7 +321,7 @@ async fn all_branches_hung_the_timeout_raises_a_question_under_ask_naming_the_mi
         .collect();
     assert_eq!(questions.len(), 1, "{:#?}", j.items);
     let q = questions[0];
-    assert_eq!(q.step_run_id, g.id);
+    assert_eq!(q.step_run_id.as_deref(), Some(&g.id[..]));
     assert_eq!(q.status, "open");
     assert_eq!(q.choices, fan_in_choices());
     for seat in SEATS {

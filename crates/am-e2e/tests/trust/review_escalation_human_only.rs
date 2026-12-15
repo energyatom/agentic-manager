@@ -168,7 +168,7 @@ async fn only_a_persons_decision_resolves_the_escalated_item() {
 async fn no_ai_review_or_verdict_after_the_escalation() {
     let p = project();
     let (_plan, run, item) = escalated(&p).await;
-    let held = item_row(&p.db, &item).step_run_id;
+    let held = item_row(&p.db, &item).step_run_id.expect("a step run");
     let w = p.store.writer();
     for actor in [seat(&run), system("scheduler"), owner()] {
         let start = w.exec(

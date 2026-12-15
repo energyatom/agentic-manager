@@ -264,7 +264,7 @@ async fn a_second_invalid_message_fails_with_a_failure_item_in_words() {
     assert_eq!(j.items.len(), 1, "{:#?}", j.items);
     let item = &j.items[0];
     assert_eq!(item.kind, am_domain::InboxKind::Failure);
-    assert_eq!(item.step_run_id, row.id);
+    assert_eq!(item.step_run_id.as_deref(), Some(&row.id[..]));
     assert_eq!(outcome.item.as_deref(), Some(item.id.as_str()));
     let words = format!("{} {}", item.title, item.body.words());
     for word in ["write", "line", "string"] {

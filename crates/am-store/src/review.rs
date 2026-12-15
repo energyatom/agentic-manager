@@ -1522,7 +1522,8 @@ fn insert_review_item(
 /// it: its producer still waits and it never expired. `Ok(false)` for an
 /// item that is no hand-off's.
 pub(crate) fn resolvable(tx: &Transaction, item_id: &str, now: &str) -> Result<bool, StoreError> {
-    let found: Option<(Option<String>, Option<String>, String, String)> = tx
+    type Found = (Option<String>, Option<String>, Option<String>, String);
+    let found: Option<Found> = tx
         .query_row(
             "SELECT review_delivery, expired_at, step_run_id, created_at FROM inbox_items WHERE id = ?1",
             params![item_id],
@@ -1537,6 +1538,13 @@ pub(crate) fn resolvable(tx: &Transaction, item_id: &str, now: &str) -> Result<b
             "Inbox item {item_id} expired: its review's time ran out, so it is never resolved (Q3)"
         )));
     }
+    // Story 4.33a: only a re-proposal's item has no step run, and it is no
+    // hand-off's.
+    let Some(producer) = producer else {
+        return Err(refused(format!(
+            "the hand-off Inbox item {item_id} names no producing step run"
+        )));
+    };
     if held_of(tx, &producer)?.is_none() {
         return Err(refused(format!(
             "the hand-off Inbox item {item_id} reviews is no longer held"
@@ -1603,7 +1611,7 @@ fn hand_off_item(
     if delivery.is_none() {
         return Ok(None);
     }
-    let producer = crate::step_of(tx, &item.step_run_id)?;
+    let producer = crate::step_of(tx, item.step_run()?)?;
     Ok(Some((item, producer)))
 }
 

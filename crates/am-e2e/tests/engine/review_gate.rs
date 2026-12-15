@@ -90,7 +90,7 @@ fn gate_item(j: &Journal) -> am_store::InboxItemRow {
     let items: Vec<_> = j
         .items
         .iter()
-        .filter(|i| i.kind == InboxKind::Review && i.step_run_id == gate.id)
+        .filter(|i| i.kind == InboxKind::Review && i.step_run_id.as_deref() == Some(&gate.id[..]))
         .cloned()
         .collect();
     assert_eq!(items.len(), 1, "{:#?}", j.items);
@@ -265,7 +265,7 @@ async fn returns_past_max_returns_escalate_to_one_review_item() {
     let items: Vec<_> = j
         .items
         .iter()
-        .filter(|i| i.kind == InboxKind::Review && i.step_run_id == third.id)
+        .filter(|i| i.kind == InboxKind::Review && i.step_run_id.as_deref() == Some(&third.id[..]))
         .collect();
     assert_eq!(items.len(), 1, "{:#?}", j.items);
     assert_eq!(out.item.as_deref(), Some(items[0].id.as_str()));
@@ -562,7 +562,7 @@ async fn a_person_reviewer_gets_a_review_item_that_the_inbox_resolves_as_you_rev
         .cloned()
         .collect();
     assert_eq!(items.len(), 1, "{:#?}", j.items);
-    assert_eq!(items[0].step_run_id, made.id);
+    assert_eq!(items[0].step_run_id.as_deref(), Some(&made.id[..]));
     assert_eq!(items[0].max_returns, Some(2));
     assert_eq!(waiting.item.as_deref(), Some(items[0].id.as_str()));
     assert!(never_started(&j, GATE));

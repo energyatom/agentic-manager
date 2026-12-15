@@ -326,7 +326,7 @@ fn schema_is_version_18_and_left_reason_has_window() {
     // Story 2.9 adds 0026 (file probes).
     // Story 4.22 adds 0027 (what a review is shown).
     // Story 4.28 adds 0030 (untrusted words); story 4.1 adds 0031 (schedules).
-    assert_eq!(SCHEMA_VERSION, 46);
+    assert_eq!(SCHEMA_VERSION, 47);
     assert_eq!(LeftReason::Window.as_str(), "window");
     assert_eq!(QuestionChoice::SplitInput.as_str(), "split_input");
     assert_eq!(QuestionChoice::UseFallback.as_str(), "use_fallback");
@@ -353,7 +353,7 @@ fn the_pause_waits_with_one_question_and_one_record() {
     assert_eq!(item.status, "open");
     assert_eq!(item.choices, both());
     assert_eq!(item.choice, None);
-    assert_eq!(item.step_run_id, work.id);
+    assert_eq!(item.step_run_id.as_deref(), Some(work.id.as_str()));
     let o = r
         .reader()
         .overflow_of(&work.id)

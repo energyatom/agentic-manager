@@ -829,7 +829,7 @@ fn schema_is_version_21() {
     // Story 2.9 adds 0026 (file probes).
     // Story 4.22 adds 0027 (what a review is shown).
     // Story 4.28 adds 0030 (untrusted words); story 4.1 adds 0031 (schedules).
-    assert_eq!(SCHEMA_VERSION, 46);
+    assert_eq!(SCHEMA_VERSION, 47);
 }
 
 // ------------------------------------------------------------ the delivery row (S2 to S7)
@@ -2349,7 +2349,7 @@ fn assert_refused_delivery(r: &Rig, run: &str, step: &str, reason: &str) {
         .inbox_items(run)
         .unwrap()
         .into_iter()
-        .filter(|i| i.kind == InboxKind::Failure && i.step_run_id == step)
+        .filter(|i| i.kind == InboxKind::Failure && i.step_run_id.as_deref() == Some(step))
         .collect();
     assert_eq!(
         items.len(),
@@ -2727,7 +2727,10 @@ fn refuse_queued_run_cancels_it_with_a_failure_item_on_the_declaring_step() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].id, item);
     assert_eq!(items[0].kind, InboxKind::Failure);
-    assert_eq!(items[0].step_run_id, r.latest(&queued, "produce").id);
+    assert_eq!(
+        items[0].step_run_id.as_deref(),
+        Some(&r.latest(&queued, "produce").id[..])
+    );
     assert!(format!("{} {}", items[0].title, items[0].body.words()).contains(TEAM_RIGHT));
     assert_eq!(r.entries("handoff.refused").len(), 1);
     // Not queued any more: refused.
@@ -2891,7 +2894,7 @@ fn a_later_success_after_the_receiving_run_started_makes_no_second_run() {
         .inbox_items(&run)
         .unwrap()
         .into_iter()
-        .filter(|i| i.kind == InboxKind::Failure && i.step_run_id == again)
+        .filter(|i| i.kind == InboxKind::Failure && i.step_run_id.as_deref() == Some(&again[..]))
         .collect();
     assert_eq!(items.len(), 1, "{items:#?}");
     assert!(
@@ -3145,7 +3148,7 @@ fn a_re_run_after_its_child_was_refused_is_refused_in_words() {
             .inbox_items(&run)
             .unwrap()
             .iter()
-            .any(|i| i.kind == InboxKind::Failure && i.step_run_id == again)
+            .any(|i| i.kind == InboxKind::Failure && i.step_run_id.as_deref() == Some(&again[..]))
     );
 }
 
@@ -3178,7 +3181,7 @@ fn a_re_run_after_a_person_stopped_its_child_is_refused_receiver_cancelled() {
         .inbox_items(&run)
         .unwrap()
         .into_iter()
-        .find(|i| i.kind == InboxKind::Failure && i.step_run_id == again)
+        .find(|i| i.kind == InboxKind::Failure && i.step_run_id.as_deref() == Some(&again[..]))
         .expect("a Failure item");
     assert!(
         item.body.words().contains("stopped"),

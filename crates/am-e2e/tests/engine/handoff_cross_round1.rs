@@ -122,7 +122,7 @@ async fn a_queued_manual_run_whose_hand_off_is_no_longer_accepted_is_cancelled_w
     assert_eq!(items.len(), 1, "{items:#?}");
     assert_eq!(items[0].kind, InboxKind::Failure);
     let declaring = steps.iter().find(|s| s.step_key == SENDER).unwrap();
-    assert_eq!(items[0].step_run_id, declaring.id);
+    assert_eq!(items[0].step_run_id.as_deref(), Some(&declaring.id[..]));
     assert_eq!(journal(&p.db).entries("handoff.refused").len(), 1);
 }
 

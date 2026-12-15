@@ -63,7 +63,7 @@ pub(crate) fn unapplied_item(reader: &Reader, run_id: &str) -> Result<Option<Str
     for item in reader.inbox_items(run_id)? {
         if item.kind == InboxKind::Review
             && item.status == "resolved"
-            && holds(reader, run_id, &item.step_run_id)?
+            && holds(reader, run_id, item.step_run()?)?
         {
             return Ok(Some(item.id));
         }
@@ -177,7 +177,9 @@ impl Run<'_> {
         let (review_id, item) = {
             let reader = self.read()?;
             let item = reader.inbox_items(self.run_id)?.into_iter().find(|it| {
-                it.step_run_id == producer.id && it.kind == InboxKind::Review && it.status == "open"
+                it.step_run_id.as_deref() == Some(producer.id.as_str())
+                    && it.kind == InboxKind::Review
+                    && it.status == "open"
             });
             (reader.review_step_of(&producer.id)?, item)
         };
@@ -951,7 +953,10 @@ impl Run<'_> {
                 .read()?
                 .inbox_items(self.run_id)?
                 .into_iter()
-                .rfind(|i| i.kind == InboxKind::Failure && i.step_run_id == producer.id);
+                .rfind(|i| {
+                    i.kind == InboxKind::Failure
+                        && i.step_run_id.as_deref() == Some(producer.id.as_str())
+                });
             // DR-307: the store drops the escalation for either of two causes
             // (the review was shown another attempt's inputs, or not the
             // held version); its Failure item's own words name the one.

@@ -21,7 +21,7 @@
 //! am_store::Reader::approvable_proposals(&self) -> Result<Vec<ProposalRow>, StoreError>
 //! (round 2: no command marks a Proposal applied in part 1)
 //! am_domain::Decision::Apply ("apply"); Decision::allowed_for(Proposal) == [Apply, Dismiss]
-//! am_store::SCHEMA_VERSION == 46 (migration 0046_proposals.sql)
+//! am_store::SCHEMA_VERSION == 47 (4.33a: migration 0047 rebuilds the two tables)
 //! ```
 //!
 //! Written before migration 0046 or any of it exists.
@@ -249,8 +249,10 @@ impl Rig {
                 step_run_id: a.id.clone(),
                 tool_call_id: tool_call_id.into(),
                 call_seq: seq,
+                proposal_id: new_id(),
                 args,
                 snapshot_hash: HASH.into(),
+                receipt: "Proposal recorded.".into(),
             },
         )
     }
@@ -324,10 +326,10 @@ impl Rig {
 }
 
 #[test]
-fn the_schema_is_version_46() {
-    assert_eq!(SCHEMA_VERSION, 46);
+fn the_schema_is_version_47() {
+    assert_eq!(SCHEMA_VERSION, 47);
     let r = rig();
-    assert_eq!(r.reader().schema_version().unwrap(), 46);
+    assert_eq!(r.reader().schema_version().unwrap(), 47);
 }
 
 /// Matrix row "Clean propose" (store half): one ordinary Proposal with the
@@ -340,14 +342,14 @@ fn a_clean_attempts_proposal_is_ordinary_with_one_open_item() {
     let p = r.propose(&a, &[]);
     assert_eq!(p.class, ProposalClass::Ordinary);
     assert_eq!(p.run_id, a.run);
-    assert_eq!(p.step_run_id, a.id);
-    assert_eq!(p.call_seq, 1);
+    assert_eq!(p.step_run_id.as_deref(), Some(a.id.as_str()));
+    assert_eq!(p.call_seq, Some(1));
     assert_eq!(p.snapshot_hash, HASH);
     assert!(p.privilege_widening, "true for every Proposal until 4.17");
     assert_eq!(p.estimate_micro, Some(1200));
     assert_eq!(p.predecessor_id, None);
     assert_eq!(p.patches.len(), 1);
-    assert_eq!(p.patches[0].file, "seats/a-seat.yaml");
+    assert_eq!(p.patches.edit_ops()[0].file, "seats/a-seat.yaml");
 
     let item = r
         .reader()
@@ -356,7 +358,7 @@ fn a_clean_attempts_proposal_is_ordinary_with_one_open_item() {
         .expect("its item");
     assert_eq!(item.kind, InboxKind::Proposal);
     assert_eq!(item.status, "open");
-    assert_eq!(item.step_run_id, a.id);
+    assert_eq!(item.step_run_id.as_deref(), Some(a.id.as_str()));
     assert_eq!(item.taint, Taint::Clean);
     assert_eq!(item.title, "A proposed change waits for you");
     assert!(
@@ -619,7 +621,7 @@ fn a_person_dismisses_and_the_generic_resolve_refuses_apply() {
     assert_eq!(Decision::parse("apply"), Some(Decision::Apply));
     assert_eq!(
         Decision::allowed_for(InboxKind::Proposal),
-        &[Decision::Apply, Decision::Dismiss]
+        &[Decision::Apply, Decision::Dismiss, Decision::Repropose]
     );
     let r = rig();
     let a = r.begin(Taint::Clean);

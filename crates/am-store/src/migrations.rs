@@ -79,6 +79,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0044_record_inputs.sql"),
     include_str!("../migrations/0045_tool_approvals.sql"),
     include_str!("../migrations/0046_proposals.sql"),
+    include_str!("../migrations/0047_proposal_items.sql"),
 ];
 
 /// The schema version this binary knows.
@@ -512,6 +513,21 @@ fn backup_into(
         return Err(e.into());
     }
     Ok(path)
+}
+
+/// Story 4.33a (test hook): migrates the database at `path` with every
+/// migration but the last, then `last` in its place, through the
+/// migrator's own steps (backup, one transaction, foreign-key count).
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn migrate_with_last(
+    path: &Path,
+    backups: &Path,
+    last: &str,
+) -> Result<OpenReport, StoreError> {
+    let mut chain: Vec<&str> = MIGRATIONS[..MIGRATIONS.len() - 1].to_vec();
+    chain.push(last);
+    let mut conn = Connection::open(path)?;
+    migrate_with(&mut conn, backups, &chain, "state", None, None)
 }
 
 /// Builds a database at `version` from the first `version` migrations, with

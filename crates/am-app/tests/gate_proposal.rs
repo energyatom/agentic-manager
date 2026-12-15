@@ -12,8 +12,13 @@
 //! - `d` records the Dismiss as a person; `a`, `apply`, `approve` and
 //!   Review's keys write nothing (Dismiss and skip only).
 //!
+//! Story 4.33a (T14): a step-run-less item (a person's re-proposal) is
+//! shown, saying a person re-proposed it; an ordinary Proposal points to
+//! the app ("Apply or re-propose it in the app's Inbox; Dismiss works
+//! here."); still Dismiss only.
+//!
 //! No network, no real model. Written before the API exists (tester,
-//! 2026-12-15).
+//! 2026-12-15; 4.33a's tests 2026-12-16).
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
@@ -34,6 +39,8 @@ const SEAT: &str = "first";
 const HASH: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9";
 const TAINTED_LINE: &str = "Made by a step that read untrusted content, so it can never be applied; dismiss it, or start your own edit from it in the app.";
 const TITLE: &str = "A proposed change waits for you";
+const ORDINARY_LINE: &str = "Apply or re-propose it in the app's Inbox; Dismiss works here.";
+const REPROPOSED: &str = "re-proposed by a person";
 
 struct NoPrompt;
 
@@ -211,8 +218,10 @@ impl Env {
                 step_run_id: draft,
                 tool_call_id: call,
                 call_seq: 1,
+                proposal_id: new_id(),
                 args,
                 snapshot_hash: HASH.into(),
+                receipt: "Proposal recorded.".into(),
             },
         )
         .unwrap();
@@ -319,4 +328,78 @@ async fn apply_and_other_kinds_keys_write_nothing_in_the_gate() {
             assert_eq!(it.status, "open", "{taint:?} {typed}: {}", ran.all());
         }
     }
+}
+
+/// Story 4.33a (T14): an ordinary Proposal points to the app.
+#[tokio::test]
+async fn an_ordinary_proposal_points_to_the_app() {
+    let env = env();
+    let root = env.copy();
+    let item = env.proposed(&root, Taint::Clean);
+    let t = FakeTerminal::new();
+    t.line("s");
+    let ran = env.gate(&root, &t).await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert!(ran.shown.contains(&item), "{}", ran.all());
+    assert!(ran.shown.contains(ORDINARY_LINE), "{}", ran.all());
+    let env2 = self::env();
+    let root2 = env2.copy();
+    env2.proposed(&root2, Taint::Tainted);
+    let t = FakeTerminal::new();
+    t.line("s");
+    let ran = env2.gate(&root2, &t).await;
+    assert!(!ran.shown.contains(ORDINARY_LINE), "{}", ran.all());
+}
+
+/// Story 4.33a (T14): a person's re-proposal (an item with no step run) is
+/// shown and dismissed like any Proposal; apply keys write nothing.
+#[tokio::test]
+async fn a_step_run_less_item_is_shown_and_still_dismiss_only() {
+    let env = env();
+    let root = env.copy();
+    let old = env.proposed(&root, Taint::Clean);
+    let item = {
+        let store = am_store::Store::open(&env.layout(&root).state_db()).unwrap();
+        let id = store
+            .writer()
+            .repropose(
+                am_domain::HumanActor::new("owner", am_domain::REVIEWER_HAT),
+                &old,
+                HASH,
+            )
+            .expect("a person re-proposes");
+        store
+            .reader()
+            .unwrap()
+            .proposal(&id)
+            .unwrap()
+            .unwrap()
+            .item_id
+    };
+    assert_eq!(
+        env.reader(&root)
+            .inbox_item(&item)
+            .unwrap()
+            .unwrap()
+            .step_run_id,
+        None
+    );
+    for typed in ["a", "apply", "approve"] {
+        let t = FakeTerminal::new();
+        t.line(typed);
+        let ran = env.gate(&root, &t).await;
+        assert!(ran.shown.contains(&item), "{typed}: {}", ran.all());
+        assert!(ran.shown.contains(REPROPOSED), "{typed}: {}", ran.all());
+        assert_eq!(
+            env.reader(&root).inbox_item(&item).unwrap().unwrap().status,
+            "open",
+            "{typed}"
+        );
+    }
+    let t = FakeTerminal::new();
+    t.line("d");
+    let ran = env.gate(&root, &t).await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let it = env.reader(&root).inbox_item(&item).unwrap().unwrap();
+    assert_eq!(it.decision, Some(Decision::Dismiss), "{}", ran.all());
 }

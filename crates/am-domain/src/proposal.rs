@@ -21,6 +21,17 @@ pub const MAX_PATH_SEGMENTS: usize = 32;
 pub const MAX_SUMMARY_CHARS: usize = 2000;
 /// The most sources one Proposal cites.
 pub const MAX_SOURCES: usize = 50;
+/// Story 4.33a (DR-369; owner, 2026-12-15): the most ops in one patch.
+pub const MAX_OPS_PER_PATCH: usize = 50;
+/// The most ops in one Proposal, over all its patches.
+pub const MAX_OPS: usize = 200;
+/// The largest value of one `set` op (bytes of its JSON text).
+pub const MAX_VALUE_BYTES: usize = 65_536;
+/// The largest size of all patches together (bytes of their files, path
+/// segments and values).
+pub const MAX_PATCHES_BYTES: usize = 262_144;
+/// The longest path segment (bytes).
+pub const MAX_SEGMENT_BYTES: usize = 256;
 
 /// A Proposal's class (AD-10): fixed at creation from the creating
 /// attempt's committed taint.
@@ -154,15 +165,47 @@ impl ProposalArgs {
                 self.patches.len()
             ));
         }
+        let (mut ops, mut bytes) = (0usize, 0usize);
         for (i, patch) in self.patches.iter().enumerate() {
             check_file(&patch.file).map_err(|why| format!("patch {}: {why}", i + 1))?;
             if patch.ops.is_empty() {
                 return Err(format!("patch {} has no ops", i + 1));
             }
+            if patch.ops.len() > MAX_OPS_PER_PATCH {
+                return Err(format!(
+                    "patch {} carries {} ops, and a patch carries at most {MAX_OPS_PER_PATCH}",
+                    i + 1,
+                    patch.ops.len()
+                ));
+            }
+            ops += patch.ops.len();
+            bytes += patch.file.len();
             for (j, op) in patch.ops.iter().enumerate() {
                 check_path(op.path())
                     .map_err(|why| format!("patch {}, op {}: {why}", i + 1, j + 1))?;
+                bytes += op.path().iter().map(String::len).sum::<usize>();
+                if let PatchOp::Set { value_json, .. } = op {
+                    if value_json.len() > MAX_VALUE_BYTES {
+                        return Err(format!(
+                            "patch {}, op {}: its value is {} bytes, and a value is at most {MAX_VALUE_BYTES}",
+                            i + 1,
+                            j + 1,
+                            value_json.len()
+                        ));
+                    }
+                    bytes += value_json.len();
+                }
             }
+        }
+        if ops > MAX_OPS {
+            return Err(format!(
+                "a Proposal carries at most {MAX_OPS} ops in all, and this one carries {ops}"
+            ));
+        }
+        if bytes > MAX_PATCHES_BYTES {
+            return Err(format!(
+                "a Proposal's patches are at most {MAX_PATCHES_BYTES} bytes in all, and these are {bytes}"
+            ));
         }
         let chars = self.summary.chars().count();
         if self.summary.trim().is_empty() || chars > MAX_SUMMARY_CHARS {
@@ -187,8 +230,9 @@ impl ProposalArgs {
 }
 
 /// A patch's file: a project-relative forward-slash path of at most
-/// [`MAX_FILE_BYTES`] bytes, with no `..` segment, no leading `/` and no
-/// segment naming the legacy runtime folder.
+/// [`MAX_FILE_BYTES`] bytes, with no `..` segment, no leading `/`, no
+/// segment naming the legacy runtime folder and (story 4.33a) no segment
+/// starting with `.` (a hidden file or folder is never a config file).
 fn check_file(file: &str) -> Result<(), String> {
     if file.is_empty() {
         return Err("its file is empty".to_string());
@@ -216,11 +260,18 @@ fn check_file(file: &str) -> Result<(), String> {
         if crate::runtime::is_legacy_component(segment) {
             return Err("its file is inside the app's runtime folder".to_string());
         }
+        if segment.starts_with('.') {
+            return Err(
+                "its file holds a segment that starts with `.`; a hidden file or folder is never proposed"
+                    .to_string(),
+            );
+        }
     }
     Ok(())
 }
 
-/// An op's path: 1 to [`MAX_PATH_SEGMENTS`] non-empty segments.
+/// An op's path: 1 to [`MAX_PATH_SEGMENTS`] non-empty segments of at most
+/// [`MAX_SEGMENT_BYTES`] bytes.
 fn check_path(path: &[String]) -> Result<(), String> {
     if path.is_empty() || path.len() > MAX_PATH_SEGMENTS {
         return Err(format!(
@@ -230,6 +281,12 @@ fn check_path(path: &[String]) -> Result<(), String> {
     }
     if path.iter().any(|s| s.is_empty()) {
         return Err("a path segment is empty".to_string());
+    }
+    if let Some(long) = path.iter().find(|s| s.len() > MAX_SEGMENT_BYTES) {
+        return Err(format!(
+            "a path segment is {} bytes, and a segment is at most {MAX_SEGMENT_BYTES}",
+            long.len()
+        ));
     }
     Ok(())
 }

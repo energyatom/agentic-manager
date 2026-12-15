@@ -145,6 +145,12 @@
 //!   engine id and version outside its fence, is named in shipped code only
 //!   in am-domain and in am-engine's two row-reading modules
 //!   ([`ROW_TEXT_SITES`]); `#[cfg(test)]` items are exempt.
+//!
+//! Story 4.33a, MUST-FIX (b) (AD-10, AD-15): a Proposal's typed patches,
+//! `UntrustedPatches::edit_ops` ([`EDIT_OPS`]), are named in shipped code
+//! only in am-store and in am-app's applier module ([`EDIT_OPS_SITES`]);
+//! every other reader shows the patches as untrusted text. `#[cfg(test)]`
+//! items are exempt.
 
 use crate::Failure;
 use crate::forbid::{string_literals, strip_comments_and_strings, unterminated_finding};
@@ -193,6 +199,15 @@ const UNTRUSTED_NAMES: [&str; 6] = [
 /// The types no file in `crates/` may rename (review R3): an alias would
 /// carry them past the site rule above.
 const ALIASED_TYPES: [&str; 3] = ["UntrustedData", "UntrustedContent", "TrustedInput"];
+
+/// Story 4.33a (AD-10): the typed-patch accessor of a Proposal's untrusted
+/// patches, and where shipped code may name it: am-store, and the applier
+/// (story 4.33b's module in am-app).
+const EDIT_OPS: &str = "edit_ops";
+const EDIT_OPS_SITES: [&str; 2] = [
+    "crates/am-store/src/",
+    "crates/am-app/src/proposal_apply.rs",
+];
 
 /// The shipped files whose `#[cfg(test)]` items (only) may call it: the
 /// engine driver's own unit tests build plans with it.
@@ -869,8 +884,33 @@ fn call_site_findings(root: &Path) -> Vec<String> {
         findings.extend(route_redaction_findings(&source.name, &code, &tests));
         findings.extend(derived_findings(&source.name, &code));
         findings.extend(structured_findings(&source.name, &code, &tests));
+        findings.extend(edit_ops_findings(&source.name, &code, &tests));
     }
     findings
+}
+
+/// Story 4.33a (AD-10): [`EDIT_OPS`] outside [`EDIT_OPS_SITES`], in shipped
+/// code.
+fn edit_ops_findings(name: &str, code: &str, tests: &[(usize, usize)]) -> Vec<String> {
+    if EDIT_OPS_SITES
+        .iter()
+        .any(|site| name == *site || (site.ends_with('/') && name.starts_with(site)))
+    {
+        return Vec::new();
+    }
+    let lines: BTreeSet<usize> = token_offsets(code, EDIT_OPS)
+        .into_iter()
+        .map(|at| line_at(code, at))
+        .filter(|line| !in_ranges(tests, *line))
+        .collect();
+    lines
+        .into_iter()
+        .map(|line| {
+            format!(
+                "{name}:{line}: names {EDIT_OPS}, a Proposal's typed patches; they are model text, so shipped code names them only in am-store and in am-app's proposal_apply module, and every other reader shows them as untrusted text (AD-10)"
+            )
+        })
+        .collect()
 }
 
 /// Story 4.24: where am-engine's shipped code holds its JSON parses.

@@ -946,6 +946,24 @@ path = "tests/trust/taint_proposal_class.rs"
 name = "proposal_human_only"
 path = "tests/trust/proposal_human_only.rs"
 
+# Story 4.33a: the floor under apply (DR-367 journaling, untrusted text,
+# bounds, the re-proposal and the card).
+[[test]]
+name = "proposal_journal_atomic"
+path = "tests/trust/proposal_journal_atomic.rs"
+
+[[test]]
+name = "proposal_bounds"
+path = "tests/trust/proposal_bounds.rs"
+
+[[test]]
+name = "proposal_repropose"
+path = "tests/trust/proposal_repropose.rs"
+
+[[test]]
+name = "proposal_card_sources"
+path = "tests/trust/proposal_card_sources.rs"
+
 [[test]]
 name = "rule_08_injection_pack"
 path = "tests/trust/rule_08_injection_pack.rs"

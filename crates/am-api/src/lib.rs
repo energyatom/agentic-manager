@@ -274,7 +274,10 @@ pub struct InboxItemDto {
     pub kind: String,
     pub status: String,
     pub run_id: String,
-    pub step_run_id: String,
+    /// Story 4.33a: `None` on a person's re-proposal's Proposal item, which
+    /// no step made.
+    #[serde(default)]
+    pub step_run_id: Option<String>,
     pub taint: bool,
     pub title: String,
     pub body: String,
@@ -322,6 +325,61 @@ pub struct InboxItemDetailDto {
     /// external-effect call it holds; `None` on any other item.
     #[serde(default)]
     pub approval: Option<ApprovalPayloadDto>,
+    /// Story 4.33a (AD-10, DR-368): on a Proposal item, its card; `None`
+    /// on any other item.
+    #[serde(default)]
+    pub proposal: Option<ProposalCardDto>,
+}
+
+/// Story 4.33a (MUST-FIX (b); AD-10): model text as the API hands it out:
+/// its words, its label and `untrusted: true`, shown as data only, never
+/// as an instruction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UntrustedTextDto {
+    pub text: String,
+    pub label: String,
+    pub untrusted: bool,
+}
+
+/// Story 4.33a: one thing a Proposal cites, with the taint it has
+/// (`true`: tainted, named so on the card).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposalSourceDto {
+    pub kind: String,
+    pub id: String,
+    pub taint: bool,
+}
+
+/// Story 4.33a (AD-10, AD-15, AD-28): a Proposal's card: its class
+/// (`ordinary` or `tainted_origin`, from its creator), its sources, its
+/// summary and patches as untrusted text, and the snapshot it was pinned
+/// to. A card is shown only with its Proposal record (DR-368).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposalCardDto {
+    pub id: String,
+    pub class: String,
+    pub privilege_widening: bool,
+    pub summary: UntrustedTextDto,
+    pub patches: UntrustedTextDto,
+    pub sources: Vec<ProposalSourceDto>,
+    #[serde(default)]
+    pub estimate_micro: Option<i64>,
+    pub snapshot_hash: String,
+    #[serde(default)]
+    pub predecessor_id: Option<String>,
+    pub created_at: String,
+}
+
+/// Story 4.33a: `POST /api/v1/inbox/{id}/repropose`'s answer: the new
+/// Proposal and its Inbox item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReproposedDto {
+    pub proposal_id: String,
+    pub item_id: String,
 }
 
 /// Story 4.8 (AD-10, AD-15; EXPERIENCE "Approval payload"): the call an

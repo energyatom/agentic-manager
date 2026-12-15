@@ -259,7 +259,10 @@ async fn return_queues_the_producer_and_the_gate_with_one_gate_note_input() {
     assert_eq!(new.kind, InboxKind::Review);
     assert_eq!(new.status, "open");
     assert_eq!(new.max_returns, Some(2));
-    assert_eq!(new.step_run_id, j.attempt("approve", 2).id);
+    assert_eq!(
+        new.step_run_id.as_deref(),
+        Some(&j.attempt("approve", 2).id[..])
+    );
     assert_eq!(
         new.payload.as_deref(),
         Some(j.attempt("draft", 2).id.as_str())
@@ -408,7 +411,7 @@ async fn past_max_returns_the_gate_fails_with_one_failure_item() {
         .collect();
     assert_eq!(failures.len(), 1, "{:#?}", j.items);
     let failure = failures[0];
-    assert_eq!(failure.step_run_id, gate.id);
+    assert_eq!(failure.step_run_id.as_deref(), Some(&gate.id[..]));
     assert_eq!(failure.status, "open");
     assert_eq!(outcome.item.as_deref(), Some(failure.id.as_str()));
     for word in ["approve", "max_returns"] {

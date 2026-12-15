@@ -921,7 +921,7 @@ fn schema_is_version_20() {
     // Story 2.9 adds 0026 (file probes).
     // Story 4.22 adds 0027 (what a review is shown).
     // Story 4.28 adds 0030 (untrusted words); story 4.1 adds 0031 (schedules).
-    assert_eq!(SCHEMA_VERSION, 46);
+    assert_eq!(SCHEMA_VERSION, 47);
     assert_eq!(
         QuestionChoice::ContinueWithFinished.as_str(),
         "continue_with_finished"
@@ -1528,7 +1528,11 @@ fn end_join_fails_the_fan_in_and_the_run_with_one_failure_item_naming_the_missin
     assert_eq!(items.len(), 1, "{items:#?}");
     assert_eq!(items[0].id, id);
     assert_eq!(items[0].kind, InboxKind::Failure);
-    assert_eq!(items[0].step_run_id, fan.gather.id, "raised on the fan-in");
+    assert_eq!(
+        items[0].step_run_id.as_deref(),
+        Some(fan.gather.id.as_str()),
+        "raised on the fan-in"
+    );
     for seat in SEATS {
         assert!(
             items[0].body.words().contains(&format!("branch:{seat}")),
@@ -1613,7 +1617,7 @@ fn end_join_ask_raises_one_question_offering_continue_retry_and_fail() {
     let q = r.item(&id);
     assert_eq!(q.kind, InboxKind::Question);
     assert_eq!(q.status, "open");
-    assert_eq!(q.step_run_id, fan.gather.id);
+    assert_eq!(q.step_run_id.as_deref(), Some(fan.gather.id.as_str()));
     assert_eq!(q.choices, fan_in_choices());
     let ended = r.entries("join.ended");
     assert_eq!(ended.len(), 1);

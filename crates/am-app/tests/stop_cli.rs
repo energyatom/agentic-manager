@@ -796,7 +796,7 @@ fn assert_cancelled_at_its_gate(env: &Env, root: &Path, run: &str, before: &Inbo
         .steps(run)
         .unwrap()
         .into_iter()
-        .find(|s| s.id == before.step_run_id)
+        .find(|s| Some(s.id.as_str()) == before.step_run_id.as_deref())
         .unwrap();
     assert_eq!(step.status, "cancelled", "{step:?}");
     let item = env.item(root, &before.id);

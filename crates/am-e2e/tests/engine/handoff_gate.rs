@@ -78,7 +78,7 @@ async fn a_gate_waits_with_one_review_item_and_no_model_call() {
     assert_eq!(item.kind, InboxKind::Review);
     assert_eq!(item.status, "open");
     assert_eq!(item.run_id, j.runs[0].id);
-    assert_eq!(item.step_run_id, approve.id);
+    assert_eq!(item.step_run_id.as_deref(), Some(&approve.id[..]));
     assert_eq!(item.payload.as_deref(), Some(draft.id.as_str()));
     assert_eq!(item.taint, Taint::Clean);
     assert!(!item.title.trim().is_empty() && !item.body.words().trim().is_empty());

@@ -922,7 +922,7 @@ async fn agentic_status_shows_waiting_review_on_the_reviewer() {
         .collect();
     assert_eq!(items.len(), 1, "{items:#?}");
     assert_eq!(items[0].status, "open");
-    assert_eq!(items[0].step_run_id, make[0].id);
+    assert_eq!(items[0].step_run_id.as_deref(), Some(&make[0].id[..]));
     assert_eq!(
         env.deliveries(&root, &sender.id),
         vec![("pending".to_string(), Some("held".to_string()))]

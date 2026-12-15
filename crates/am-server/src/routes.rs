@@ -168,6 +168,8 @@ fn shipped() -> Vec<Route> {
         Route::read("/api/v1/inbox", CliClass, inbox::list),
         Route::read("/api/v1/inbox/{id}", CliClass, inbox::one),
         Route::change("/api/v1/inbox/{id}/resolve", UiClass, inbox::resolve),
+        // Story 4.33a: a person's re-proposal of a Proposal, UI class.
+        Route::change("/api/v1/inbox/{id}/repropose", UiClass, inbox::repropose),
     ]
 }
 

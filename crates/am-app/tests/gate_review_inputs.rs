@@ -483,7 +483,7 @@ fn leave_behind(db: &Path, item: &InboxItemRow) {
     )
     .unwrap();
     drop(c);
-    let producer = item.step_run_id.clone();
+    let producer = item.step_run_id.clone().expect("a step run");
     am_store::Store::open(db)
         .unwrap()
         .writer()
