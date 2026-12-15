@@ -48,7 +48,7 @@ WRAPPER_VALUE_OPTS = {
     "exec": {"-a"},
     "timeout": {"-s", "--signal", "-k", "--kill-after"},
     "caffeinate": {"-t", "-w"},
-    "arch": {"-e", "-d", "-arch"},
+    "arch": {"-e", "-d", "-arch"},  # -c (clear) and -arm64/-x86_64 take none
 }
 # Options of a shell that take the next word as their value.
 SHELL_VALUE_OPTS = {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}
@@ -392,20 +392,39 @@ def pending_root(d, main):
     return None
 
 
-def config_target(values):
-    """(dir, unreadable) named by cargo's `--config` values: `build.target-dir=X`
-    gives X; any other mention of target-dir, or a config file, cannot be
-    followed."""
-    found, unreadable = None, False
-    for v in values:
-        m = re.match(r"\s*build\.target-dir\s*=\s*(.*?)\s*\Z", v)
-        if m:
-            found = m.group(1)
-            if len(found) >= 2 and found[0] == found[-1] and found[0] in "'\"":
-                found = found[1:-1]
-        elif "target-dir" in v or not re.match(r"\s*[A-Za-z0-9_.-]+\s*=", v):
-            unreadable = True
-    return found, unreadable
+# cargo subcommands that build (a `--config` file there may name target-dir).
+BUILD_SUBCOMMANDS = {"build", "b", "check", "c", "test", "t", "run", "r", "bench", "doc", "d", "clippy",
+                     "nextest", "install", "rustc", "rustdoc", "fix", "package", "publish"}
+CARGO_VALUE_OPTS = {"--config", "-Z", "-C", "--color", "--manifest-path", "--target-dir", "--explain"}
+
+
+def config_refusal(cmd, args):
+    """Why cargo's `--config` makes the build dir unknown, or None. Its value
+    is never read: cargo ranks the CARGO_TARGET_DIR env var above
+    build.target-dir, and TOML has escapes. Any `--config` naming target-dir
+    blocks; a config file blocks on a subcommand that builds."""
+    values = opt_value(args, ["--config"])
+    if not values:
+        return None
+    if any("target-dir" in v for v in values):
+        return "a `--config` names target-dir, which this check does not read"
+    files = [v for v in values if not re.match(r"\s*[A-Za-z0-9_.\"'-]+\s*=", v)]
+    if not files:
+        return None
+    sub = None
+    j = 0
+    while j < len(args):
+        a = args[j]
+        if a in CARGO_VALUE_OPTS:
+            j += 2
+            continue
+        if not a.startswith("-"):
+            sub = a
+            break
+        j += 1
+    if cmd != "cargo" or sub in BUILD_SUBCOMMANDS:
+        return "a `--config` file may name target-dir, which this check does not read"
+    return None
 
 
 def check_command(cmd, args, st, seg_env, main, problems):
@@ -413,21 +432,16 @@ def check_command(cmd, args, st, seg_env, main, problems):
     env.update(seg_env)
     dirs = []
     base = st.cwd
+    config_why = None
     if cmd == "cargo" or cmd == "cargo-nextest" or cmd == "nextest":
         for d in opt_value(args, ["-C"]):
             base = os.path.join(base, d) if base else UNKNOWN
         dirs.append(base)
         for m in opt_value(args, ["--manifest-path"]):
             dirs.append(os.path.dirname(os.path.join(st.cwd, m)) if st.cwd else UNKNOWN)
-        found, unreadable = config_target(opt_value(args, ["--config"]))
-        if unreadable:
-            env["CARGO_TARGET_DIR"] = UNREADABLE
-        elif found is not None:
-            env["CARGO_TARGET_DIR"] = found
-            env["CARGO_BUILD_TARGET_DIR"] = None
+        config_why = config_refusal(cmd, args)
         for t in opt_value(args, ["--target-dir"]):
             env["CARGO_TARGET_DIR"] = t
-            env["CARGO_BUILD_TARGET_DIR"] = None
     elif cmd == "just":
         wd = opt_value(args, ["--working-directory", "-d"])
         jf = opt_value(args, ["--justfile", "-f"])
@@ -450,22 +464,26 @@ def check_command(cmd, args, st, seg_env, main, problems):
         value = env["CARGO_TARGET_DIR"]
     else:
         value = os.environ.get("CARGO_TARGET_DIR")
-    # cargo also reads CARGO_BUILD_TARGET_DIR; used alone it names the dir,
-    # beside another CARGO_TARGET_DIR it cannot be followed.
-    build_dir = env["CARGO_BUILD_TARGET_DIR"] if "CARGO_BUILD_TARGET_DIR" in env else \
-        os.environ.get("CARGO_BUILD_TARGET_DIR")
-    if build_dir and value != UNREADABLE:
-        if not value:
-            value = build_dir
-        elif fold(resolve(value, st.cwd) or "\0") != fold(resolve(build_dir, st.cwd) or ""):
-            value = UNREADABLE
+    # cargo also reads CARGO_BUILD_TARGET_DIR (and the justfile's exported
+    # CARGO_TARGET_DIR beats it): set or inherited in any form, it blocks.
+    if "CARGO_BUILD_TARGET_DIR" in env:
+        build_set = env["CARGO_BUILD_TARGET_DIR"] is not None
+    else:
+        build_set = "CARGO_BUILD_TARGET_DIR" in os.environ
+    unknown_why = None
+    if value == UNREADABLE:
+        unknown_why = ("CARGO_TARGET_DIR is set in a form this check cannot follow (`+=`, `declare`, `typeset`, "
+                       "`local`, `readonly`, `printf -v` or `read`)")
+    elif build_set:
+        unknown_why = "CARGO_BUILD_TARGET_DIR is set or inherited, which this check does not read"
+    elif config_why:
+        unknown_why = config_why
     for d in dirs:
         top = worktree_of(d, main) if d is not UNKNOWN else None
         root = pending_root(d, main) if d is not UNKNOWN and not top else None
-        if value == UNREADABLE and not (d is not UNKNOWN and not top and not root and inside(d, main)):
+        if unknown_why and not (d is not UNKNOWN and not top and not root and inside(d, main)):
             where = d if d is not UNKNOWN else "a directory that cannot be resolved"
-            problems.append((cmd, where, "CARGO_TARGET_DIR is set in a form this check cannot follow (`+=`, "
-                             "`declare`, `typeset`, `local`, `readonly`, `printf -v` or `read`)"))
+            problems.append((cmd, where, unknown_why))
         elif top:
             own, why = own_dir(top, main)
             if why:
@@ -491,6 +509,14 @@ def check_command(cmd, args, st, seg_env, main, problems):
                 problems.append((cmd, where, "outside the main checkout it never builds against " + why))
 
 
+def clear_env(seg_env):
+    """Nothing inherited survives: the dir variables are unset unless set
+    again."""
+    seg_env.clear()
+    for name in DIR_VARS:
+        seg_env[name] = None
+
+
 def wrapper_options(w, tokens, i, seg_env):
     """Skips the options (and their values) of the wrapper `w` from tokens[i];
     `env -i`/`-u NAME` drop variables, `env -C` changes the folder and
@@ -498,6 +524,7 @@ def wrapper_options(w, tokens, i, seg_env):
     duration. Returns (next index, the folder is unknown); may splice
     `tokens`."""
     lost_cwd = False
+    preserve = False
     takes = WRAPPER_VALUE_OPTS.get(w, set())
     while i < len(tokens):
         t = tokens[i]
@@ -523,8 +550,7 @@ def wrapper_options(w, tokens, i, seg_env):
             # value only makes this stricter.
             if t in ("-", "--ignore-environment") or (not t.startswith("--") and "i" in t[1:]):
                 # Nothing inherited survives: the dir is unset unless set again.
-                seg_env.clear()
-                seg_env["CARGO_TARGET_DIR"] = None
+                clear_env(seg_env)
             if t.startswith("--unset="):
                 seg_env[t[len("--unset="):]] = None
             elif t.startswith("-u") and len(t) > 2:
@@ -533,18 +559,45 @@ def wrapper_options(w, tokens, i, seg_env):
                 seg_env[tokens[i + 1]] = None
             if t.startswith("--chdir") or t.startswith("-C"):
                 lost_cwd = True
+        if w == "arch":
+            if t == "-c":
+                clear_env(seg_env)
+            elif t == "-e" and i + 1 < len(tokens) and "=" in tokens[i + 1]:
+                name, _, val = tokens[i + 1].partition("=")
+                seg_env[name] = val
+            elif t == "-d" and i + 1 < len(tokens):
+                seg_env[tokens[i + 1]] = None
+        if w == "sudo" and (t == "-E" or t.startswith("--preserve-env")):
+            preserve = True
         if t in takes and i + 1 < len(tokens):
             i += 2
         else:
+            i += 1
+    if w == "sudo":
+        # sudo resets the environment unless -E; `sudo VAR=val cmd` sets one.
+        if not preserve:
+            clear_env(seg_env)
+        while i < len(tokens) and ASSIGN.match(tokens[i]):
+            name, _, val = tokens[i].partition("=")
+            seg_env[name] = val
             i += 1
     if w == "timeout" and i < len(tokens):
         i += 1  # the duration
     return i, lost_cwd
 
 
-def names_target(words):
-    """A word list sets CARGO_TARGET_DIR (`NAME`, `NAME=`, `NAME+=`)."""
-    return any(re.match(r"CARGO_TARGET_DIR(\+?=|\Z)", w) for w in words)
+# The variables that name the build dir; set in a form the check cannot
+# follow, the first becomes UNREADABLE and the second blocks whatever it holds.
+DIR_VARS = ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR")
+
+
+def names_var(words, name):
+    """A word list sets `name` (`NAME`, `NAME=`, `NAME+=`)."""
+    return any(re.match(re.escape(name) + r"(\+?=|\Z)", w) for w in words)
+
+
+def mark_unfollowable(env, name):
+    env[name] = UNREADABLE
 
 
 def run_segment(tokens, st, main, problems):
@@ -557,8 +610,8 @@ def run_segment(tokens, st, main, problems):
     while i < len(tokens) and (ASSIGN.match(tokens[i]) or APPEND.match(tokens[i])):
         if APPEND.match(tokens[i]):
             name = tokens[i].split("+=", 1)[0]
-            if name == "CARGO_TARGET_DIR":
-                seg_env[name] = UNREADABLE
+            if name in DIR_VARS:
+                mark_unfollowable(seg_env, name)
         else:
             name, _, val = tokens[i].partition("=")
             seg_env[name] = val
@@ -587,17 +640,19 @@ def run_segment(tokens, st, main, problems):
     args = tokens[i + 1:]
     if cmd == "export":
         for a in args:
-            if APPEND.match(a) and a.startswith("CARGO_TARGET_DIR+="):
-                st.env["CARGO_TARGET_DIR"] = UNREADABLE
+            if APPEND.match(a) and a.split("+=", 1)[0] in DIR_VARS:
+                mark_unfollowable(st.env, a.split("+=", 1)[0])
             elif ASSIGN.match(a):
                 name, _, val = a.partition("=")
                 st.env[name] = val
     elif cmd in ("declare", "typeset", "local", "readonly", "read", "mapfile", "readarray"):
-        if names_target(args):
-            st.env["CARGO_TARGET_DIR"] = UNREADABLE
+        for name in DIR_VARS:
+            if names_var(args, name):
+                mark_unfollowable(st.env, name)
     elif cmd == "printf":
-        if "CARGO_TARGET_DIR" in opt_value(args, ["-v"]):
-            st.env["CARGO_TARGET_DIR"] = UNREADABLE
+        for name in DIR_VARS:
+            if name in opt_value(args, ["-v"]):
+                mark_unfollowable(st.env, name)
     elif cmd == "unset":
         for a in args:
             st.env[a] = None

@@ -58,8 +58,9 @@ class Hook(unittest.TestCase):
         return os.path.join(self.home, "cargo-target", name)
 
     def run_hook(self, command, cwd=None, project=None, target=SHARED, home=None, hook=HOOK, full=False,
-                 path=None):
-        env = {k: v for k, v in os.environ.items() if k != "CARGO_TARGET_DIR"}
+                 path=None, extra=None):
+        env = {k: v for k, v in os.environ.items() if k not in ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR")}
+        env.update(extra or {})
         env["HOME"] = home or self.home
         if path:
             env["PATH"] = path
@@ -299,24 +300,58 @@ class Hook(unittest.TestCase):
         own = self.own("wt")
         self.assertEqual(self.run_hook("arch -arch arm64 cargo build --target-dir %s" % own, cwd=self.wt), 0)
 
-    # Verify check: cargo's other ways to name the build dir.
-    def test_cargo_config_and_build_target_dir_are_read(self):
+    # Verify check 2: cargo's other ways to name the build dir are not read,
+    # only blocked (cargo puts the CARGO_TARGET_DIR env var before
+    # build.target-dir, and the justfile exports CARGO_TARGET_DIR).
+    def test_config_target_dir_and_build_target_dir_block(self):
         own = self.own("wt")
         export = "export CARGO_TARGET_DIR=%s && " % own
-        for cmd in (export + "cargo build --config build.target-dir=/elsewhere",
-                    export + "cargo build --config 'build.target-dir=\"/elsewhere\"'",
-                    export + "cargo --config=build.target-dir=/elsewhere build",
+        for cmd in ("cargo build --config 'build.target-dir=\"%s\"'" % own,
+                    "cargo build --config build.target-dir=%s" % own,
+                    "cargo --config=build.target-dir=%s build" % own,
+                    "cargo build --config 'build.target-dir=\"/a\\u0062\"'",
+                    export + "cargo build --config 'build.target-dir=\"%s\"'" % own,
                     export + "cargo build --config other.toml",
-                    export + "CARGO_BUILD_TARGET_DIR=/elsewhere cargo build",
-                    export + "export CARGO_BUILD_TARGET_DIR=/elsewhere; cargo build"):
-            self.assertEqual(self.run_hook(cmd, cwd=self.wt), 2, cmd)
-        for cmd in ("cargo build --config build.target-dir=%s" % own,
-                    "cargo build --config 'build.target-dir=\"%s\"'" % own,
-                    export + "cargo build --config build.jobs=4",
-                    "CARGO_BUILD_TARGET_DIR=%s cargo build" % own):
-            self.assertEqual(self.run_hook(cmd, cwd=self.wt, target=None), 0, cmd)
-        self.assertEqual(self.run_hook("cargo build --config build.target-dir=/x", cwd=self.copy), 0)
-        self.assertEqual(self.run_hook("cargo build --config build.target-dir=~/cargo-target/wt", cwd=self.copy), 2)
+                    export + "cargo test --config other.toml",
+                    "CARGO_BUILD_TARGET_DIR=%s just check" % own,
+                    "CARGO_BUILD_TARGET_DIR=%s cargo build" % own,
+                    export + "CARGO_BUILD_TARGET_DIR=%s cargo build" % own,
+                    export + "export CARGO_BUILD_TARGET_DIR=%s; cargo build" % own,
+                    export + "CARGO_BUILD_TARGET_DIR+=/x cargo build",
+                    export + "declare -x CARGO_BUILD_TARGET_DIR=/x; cargo build",
+                    export + "typeset -x CARGO_BUILD_TARGET_DIR=/x; cargo build",
+                    export + "printf -v CARGO_BUILD_TARGET_DIR %s /x; cargo build",
+                    export + "read CARGO_BUILD_TARGET_DIR < f; cargo build",
+                    export + "env CARGO_BUILD_TARGET_DIR=/x cargo build",
+                    export + "arch -e CARGO_BUILD_TARGET_DIR=/x cargo build"):
+            for cwd in (self.wt, self.copy):
+                self.assertEqual(self.run_hook(cmd, cwd=cwd), 2, "%s in %s" % (cmd, cwd))
+        # Inherited from the session.
+        rc = self.run_hook(export + "cargo build", cwd=self.wt, extra={"CARGO_BUILD_TARGET_DIR": own})
+        self.assertEqual(rc, 2)
+        # What stays allowed.
+        for cmd in (export + "cargo build --config build.jobs=4",
+                    export + "cargo deny --config deny.toml check",
+                    export + "unset CARGO_BUILD_TARGET_DIR; cargo build"):
+            self.assertEqual(self.run_hook(cmd, cwd=self.wt), 0, cmd)
+        self.assertEqual(self.run_hook("cargo build --config build.target-dir=/x"), 0)
+        self.assertEqual(self.run_hook("CARGO_BUILD_TARGET_DIR=/x cargo build"), 0)
+
+    # Verify check 2: arch and sudo change the environment too.
+    def test_arch_and_sudo_environment_forms(self):
+        export = "export CARGO_TARGET_DIR=%s && " % self.own("wt")
+        for cmd in ("arch -e CARGO_TARGET_DIR=/x cargo build",
+                    "arch -d CARGO_TARGET_DIR cargo build",
+                    "arch -c cargo build",
+                    "arch -c -arm64 cargo build",
+                    "sudo CARGO_TARGET_DIR=/x cargo build",
+                    "sudo cargo build"):
+            self.assertEqual(self.run_hook(export + cmd, cwd=self.wt), 2, cmd)
+        own = self.own("wt")
+        for cmd in ("arch -e CARGO_TARGET_DIR=%s cargo build" % own,
+                    "sudo CARGO_TARGET_DIR=%s cargo build" % own,
+                    "arch -arm64 cargo build"):
+            self.assertEqual(self.run_hook(export + cmd, cwd=self.wt), 0, cmd)
 
     # Round 2 (2): the wrappers the commit hook knows, and a few more.
     def test_more_wrappers_are_read(self):
