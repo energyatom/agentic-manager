@@ -23,28 +23,47 @@
 # check_before_commit.py runs no build, so it never reaches here. Unparseable
 # text without a build tool token is allowed; with one, in a linked worktree or
 # outside the main checkout, it is blocked.
+import functools
 import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 
 BUILD = {"cargo", "cargo-nextest", "nextest", "just", "rustc", "rustdoc"}
 WRAPPERS = {"env", "command", "exec", "time", "nice", "nohup", "sudo", "builtin", "xargs"}
 SHELLS = {"bash", "sh", "zsh"}
+# Options of a wrapper that take the next word as their value.
+WRAPPER_VALUE_OPTS = {
+    "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-P"},
+    "nice": {"-n", "--adjustment"},
+    "sudo": {"-u", "--user", "-g", "--group", "-C", "-D", "--chdir", "-h", "--host", "-p", "--prompt", "-U",
+             "-r", "-t"},
+    "xargs": {"-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a"},
+    "time": {"-f", "-o"},
+    "exec": {"-a"},
+}
+KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "{"}
 SEPS = {";", "&&", "||", "|", "&", "|&"}
 ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 TOKEN_RE = re.compile(r"\b(cargo|cargo-nextest|nextest|just|rustc|rustdoc)\b")
 DEFAULT_SHARED = os.path.expanduser("~/cargo-target/agentic-manager")
-# The main checkout's dirs (the fixed default and the justfile's fallback) and
-# the old shared worktree dir (DR-326, replaced on 2026-12-15).
+# What counts as shared, the same in all three hooks (check_before_commit.py
+# and .githooks/pre-commit too): the main checkout's dirs (the fixed default
+# and the justfile's fallback), the old shared worktree dir (DR-326, replaced
+# on 2026-12-15) and the inherited CARGO_TARGET_DIR. APFS ignores case, so
+# paths and names are compared case-folded.
 SHARED_DIRS = ("~/cargo-target/agentic-manager", "~/Library/Caches/agentic-manager/target",
                "~/cargo-target/agentic-worktrees")
-OLD_WORKTREE_NAME = "agentic-worktrees"
+RESERVED_NAMES = ("agentic-manager", "agentic-worktrees")
 SAFE_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*\Z")
 CONFIG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "worktree-target-dir")
 UNKNOWN = None
+# Seconds the hook may take before it blocks; the settings give it 30, and a
+# hook past its timeout lets the command run.
+DEADLINE = 15
 
 
 def block(reason):
@@ -52,19 +71,33 @@ def block(reason):
     sys.exit(2)
 
 
+def out_of_time(signum, frame):
+    block("the build-folder check ran out of time (its own %d s deadline), so the command is blocked. Split "
+          "it into shorter commands." % DEADLINE)
+
+
 def rp(path):
     return os.path.realpath(path)
 
 
-def main_checkout(start):
+def fold(path):
+    return path.casefold()
+
+
+def git(args):
+    """(exit code, stdout) of git; (1, "") when it cannot run."""
     try:
-        r = subprocess.run(
-            ["git", "-C", start, "rev-parse", "--git-common-dir"],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True)
+        r = subprocess.run(["git"] + args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           universal_newlines=True)
     except OSError:
-        return rp(start)
-    out = r.stdout.strip()
-    if r.returncode != 0 or not out:
+        return 1, ""
+    return r.returncode, r.stdout
+
+
+def main_checkout(start):
+    rc, out = git(["-C", start, "rev-parse", "--git-common-dir"])
+    out = out.strip()
+    if rc != 0 or not out:
         return rp(start)
     common = rp(os.path.join(start, out))
     if os.path.basename(common) == ".git":
@@ -73,21 +106,24 @@ def main_checkout(start):
 
 
 def inside(path, root):
-    path = rp(path)
-    return path == root or path.startswith(root + os.sep)
+    """`path` (made real) is `root` or inside it, ignoring case."""
+    path = fold(rp(path))
+    root = fold(root).rstrip("/")
+    return path == root or path.startswith(root + "/")
 
 
-def fixed_shared():
-    return {rp(os.path.expanduser(p)) for p in SHARED_DIRS}
-
-
+@functools.lru_cache(maxsize=None)
 def shared_paths():
     paths = {rp(DEFAULT_SHARED)}
-    paths.update(fixed_shared())
+    paths.update(rp(os.path.expanduser(p)) for p in SHARED_DIRS)
     inherited = os.environ.get("CARGO_TARGET_DIR")
     if inherited:
         paths.add(rp(inherited))
-    return paths
+    return frozenset(paths)
+
+
+def is_one_of_shared(real):
+    return fold(real) in {fold(p) for p in shared_paths()}
 
 
 def expand(value, cwd):
@@ -117,12 +153,12 @@ def is_shared(value, cwd):
     if not value:
         return True  # unset: the repo's justfile default is the shared dir
     value = expand(value, cwd)
-    shared = shared_paths()
     if "$" in value:
-        return any(p in value for p in shared)
-    return rp(os.path.join(cwd or os.getcwd(), value)) in shared
+        return any(fold(p) in fold(value) for p in shared_paths())
+    return is_one_of_shared(rp(os.path.join(cwd or os.getcwd(), value)))
 
 
+@functools.lru_cache(maxsize=None)
 def worktree_base():
     """(the real base path, None), or (None, why it is refused)."""
     try:
@@ -148,37 +184,90 @@ def worktree_base():
     real = rp(value)
     if real == "/":
         return None, CONFIG + " names the root folder"
-    for shared in fixed_shared():
+    for shared in shared_paths():
         if inside(real, shared):
             return None, CONFIG + " names the shared target dir " + shared + " or a folder inside it"
     return real, None
 
 
-def worktree_of(path, main):
-    """The top folder of the linked worktree of this repository that holds
-    `path` (or its nearest existing parent), or None."""
+def existing(path):
     p = rp(path)
     while not os.path.isdir(p):
         parent = os.path.dirname(p)
         if parent == p:
             return None
         p = parent
-    try:
-        r = subprocess.run(
-            ["git", "-C", p, "rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel"],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True)
-    except OSError:
+    return p
+
+
+@functools.lru_cache(maxsize=None)
+def git_info(folder):
+    """(git dir, common dir, top) of the checkout holding `folder`, or None."""
+    rc, out = git(["-C", folder, "rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel"])
+    lines = out.splitlines()
+    if rc != 0 or len(lines) != 3:
         return None
-    lines = r.stdout.splitlines()
-    if r.returncode != 0 or len(lines) != 3:
+    return rp(os.path.join(folder, lines[0])), rp(os.path.join(folder, lines[1])), rp(lines[2])
+
+
+def worktree_of(path, main):
+    """The top folder of the linked worktree of this repository that holds
+    `path` (or its nearest existing parent), or None."""
+    p = existing(path)
+    info = git_info(p) if p else None
+    if not info:
         return None
-    git_dir = rp(os.path.join(p, lines[0]))
-    common = rp(os.path.join(p, lines[1]))
+    git_dir, common, top = info
     if git_dir == common or common != os.path.join(main, ".git"):
         return None
-    return rp(lines[2])
+    return top
 
 
+@functools.lru_cache(maxsize=None)
+def worktree_tops(main):
+    rc, out = git(["-C", main, "worktree", "list", "--porcelain", "-z"])
+    if rc != 0:
+        return None
+    return tuple(rp(f[len("worktree "):]) for f in out.split("\0") if f.startswith("worktree "))
+
+
+def name_refusal(name, top, main):
+    if not name or name.startswith(".") or not SAFE_NAME.match(name):
+        return "the worktree folder name %r is unsafe for a build dir (only A-Z a-z 0-9 . _ -, no leading dot)" % name
+    if fold(name).endswith(".lock"):
+        return "the worktree folder name %r ends in .lock, a gate lock's name" % name
+    if fold(name) in RESERVED_NAMES:
+        return ("the worktree folder name %r is the main checkout's dir name or the old shared worktree dir's "
+                "(ignoring case)" % name)
+    tops = worktree_tops(main)
+    if tops is None:
+        return "git cannot list the worktrees of " + main
+    for other in tops:
+        if other != top and other != main and fold(os.path.basename(other)) == fold(name):
+            return ("another worktree of this repository (%s) has the folder name %r, ignoring case, so they "
+                    "would share one build dir" % (other, name))
+    return None
+
+
+def dir_refusal(path):
+    """Why the build dir `path` cannot be used as it stands, or None: a
+    symbolic link, something that is not a folder, or a folder holding a
+    symbolic link at its top (cargo would build through it)."""
+    if os.path.islink(path):
+        return "the worktree build dir " + path + " is a symbolic link"
+    if os.path.lexists(path) and not os.path.isdir(path):
+        return "the worktree build dir " + path + " is not a folder"
+    if os.path.isdir(path):
+        try:
+            for entry in os.scandir(path):
+                if entry.is_symlink():
+                    return "the worktree build dir " + path + " holds a symbolic link at its top: " + entry.name
+        except OSError as e:
+            return "cannot read the worktree build dir " + path + ": " + str(e)
+    return None
+
+
+@functools.lru_cache(maxsize=None)
 def own_dir(top, main):
     """(the real build dir of the linked worktree at `top`, None), or (None,
     why it has none)."""
@@ -192,15 +281,14 @@ def own_dir(top, main):
     if other:
         return None, CONFIG + " names " + base + ", inside the repository's worktree " + other
     name = os.path.basename(top)
-    if not name or name.startswith(".") or not SAFE_NAME.match(name):
-        return None, ("the worktree folder name %r is unsafe for a build dir (only A-Z a-z 0-9 . _ -, no "
-                      "leading dot)" % name)
-    if name == OLD_WORKTREE_NAME:
-        return None, "the worktree folder name %r is the old shared worktree dir's" % name
+    why = name_refusal(name, top, main)
+    if why:
+        return None, why
     path = os.path.join(base, name)
-    if os.path.islink(path):
-        return None, "the worktree build dir " + path + " is a symbolic link"
-    if rp(path) in fixed_shared() or os.path.dirname(rp(path)) != base:
+    why = dir_refusal(path)
+    if why:
+        return None, why
+    if is_one_of_shared(rp(path)) or fold(os.path.dirname(rp(path))) != fold(base):
         return None, "the worktree build dir " + path + " is the shared target dir"
     return rp(path), None
 
@@ -214,7 +302,7 @@ def foreign_dir(value, cwd):
     base, _ = worktree_base()
     if real is not None and base is not None and inside(real, base):
         return "the worktree base " + base + " or a worktree's own dir"
-    if real is None and base is not None and base in expand(value, cwd):
+    if real is None and base is not None and fold(base) in fold(expand(value, cwd)):
         return "the worktree base " + base + " or a worktree's own dir"
     return None
 
@@ -281,7 +369,7 @@ def check_command(cmd, args, st, seg_env, main, problems):
             own, why = own_dir(top, main)
             if why:
                 problems.append((cmd, d, why + ", so nothing builds in this worktree"))
-            elif resolve(value, st.cwd) != own:
+            elif fold(resolve(value, st.cwd) or "") != fold(own):
                 problems.append((cmd, d, "a linked worktree builds only with CARGO_TARGET_DIR=" + own +
                                  " (its own dir), not " + str(value)))
         elif d is not UNKNOWN and inside(d, main):
@@ -293,9 +381,52 @@ def check_command(cmd, args, st, seg_env, main, problems):
                 problems.append((cmd, where, "outside the main checkout it never builds against " + why))
 
 
+def wrapper_options(w, tokens, i, seg_env):
+    """Skips the options (and their values) of the wrapper `w` from tokens[i];
+    `env -i`/`-u NAME` drop variables and `env -C` changes the folder.
+    Returns (next index, the folder is unknown)."""
+    lost_cwd = False
+    takes = WRAPPER_VALUE_OPTS.get(w, set())
+    while i < len(tokens):
+        t = tokens[i]
+        if w == "env" and ASSIGN.match(t):
+            name, _, val = t.partition("=")
+            seg_env[name] = val
+            i += 1
+            continue
+        if t == "--":
+            i += 1
+            break
+        if not t.startswith("-") or t == "-" and w != "env":
+            break
+        if w == "env":
+            # `-i` alone or in a cluster (`-iv`); a stray `i` in an attached
+            # value only makes this stricter.
+            if t in ("-", "--ignore-environment") or (not t.startswith("--") and "i" in t[1:]):
+                # Nothing inherited survives: the dir is unset unless set again.
+                seg_env.clear()
+                seg_env["CARGO_TARGET_DIR"] = None
+            if t.startswith("--unset="):
+                seg_env[t[len("--unset="):]] = None
+            elif t.startswith("-u") and len(t) > 2:
+                seg_env[t[2:]] = None
+            elif t in ("-u", "--unset") and i + 1 < len(tokens):
+                seg_env[tokens[i + 1]] = None
+            if t.startswith("--chdir") or t.startswith("-C"):
+                lost_cwd = True
+        if t in takes and i + 1 < len(tokens):
+            i += 2
+        else:
+            i += 1
+    return i, lost_cwd
+
+
 def run_segment(tokens, st, main, problems):
     i = 0
     seg_env = {}
+    # Shell keywords that lead a command: `then cargo test`, `do just check`.
+    while i < len(tokens) and tokens[i] in KEYWORDS:
+        i += 1
     while i < len(tokens) and ASSIGN.match(tokens[i]):
         name, _, val = tokens[i].partition("=")
         seg_env[name] = val
@@ -303,16 +434,15 @@ def run_segment(tokens, st, main, problems):
     if i >= len(tokens):
         st.env.update(seg_env)  # bare VAR=x sets it for the shell
         return
+    lost_cwd = False
     while i < len(tokens) and os.path.basename(tokens[i]) in WRAPPERS:
         w = os.path.basename(tokens[i])
-        i += 1
-        while i < len(tokens) and (tokens[i].startswith("-") or (w == "env" and ASSIGN.match(tokens[i]))):
-            if ASSIGN.match(tokens[i]):
-                name, _, val = tokens[i].partition("=")
-                seg_env[name] = val
-            i += 1
+        i, lost = wrapper_options(w, tokens, i + 1, seg_env)
+        lost_cwd = lost_cwd or lost
     if i >= len(tokens):
         return
+    if lost_cwd:
+        st = State(UNKNOWN, st.env)
     cmd = os.path.basename(tokens[i])
     args = tokens[i + 1:]
     if cmd == "export":
@@ -329,8 +459,18 @@ def run_segment(tokens, st, main, problems):
             st.cwd = UNKNOWN if targets or args else os.path.expanduser("~")
         elif st.cwd is not UNKNOWN or os.path.isabs(os.path.expanduser(targets[0])):
             st.cwd = os.path.join(st.cwd or "/", os.path.expanduser(targets[0]))
-    elif cmd in SHELLS and "-c" in args and args.index("-c") + 1 < len(args):
-        scan(args[args.index("-c") + 1], State(st.cwd, dict(st.env)), main, problems)
+    elif cmd in SHELLS:
+        # `bash -c`, `bash -lc`, `sh -ec`: the text after the option cluster
+        # that holds `c` is a command line of its own.
+        for j, a in enumerate(args):
+            if a.startswith("-") and not a.startswith("--") and "c" in a[1:]:
+                if j + 1 < len(args):
+                    sub = State(st.cwd, dict(st.env))
+                    sub.env.update(seg_env)
+                    scan(args[j + 1], sub, main, problems)
+                break
+            if not a.startswith("-") and not a.startswith("+"):
+                break
     elif cmd in BUILD:
         check_command(cmd, args, st, seg_env, main, problems)
 
@@ -370,6 +510,8 @@ def scan(text, st, main, problems):
 
 
 def main_():
+    signal.signal(signal.SIGALRM, out_of_time)
+    signal.alarm(DEADLINE)
     try:
         payload = json.loads(sys.stdin.read())
     except Exception:

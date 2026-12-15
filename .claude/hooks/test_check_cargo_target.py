@@ -6,11 +6,13 @@
 # (`~/cargo-target`); never another worktree's dir, the base itself, the old
 # shared worktree dir (agentic-worktrees) or the main checkout's dir.
 import json
+import shlex
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HOOK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "check_cargo_target.py")
@@ -55,16 +57,24 @@ class Hook(unittest.TestCase):
     def own(self, name):
         return os.path.join(self.home, "cargo-target", name)
 
-    def run_hook(self, command, cwd=None, project=None, target=SHARED, home=None, hook=HOOK):
+    def run_hook(self, command, cwd=None, project=None, target=SHARED, home=None, hook=HOOK, full=False,
+                 path=None):
         env = {k: v for k, v in os.environ.items() if k != "CARGO_TARGET_DIR"}
         env["HOME"] = home or self.home
+        if path:
+            env["PATH"] = path
         if target:
             env["CARGO_TARGET_DIR"] = target
         env["CLAUDE_PROJECT_DIR"] = project or self.main
         p = {"cwd": cwd or self.main, "tool_input": {"command": command}}
         r = subprocess.run([sys.executable, "-I", hook], input=json.dumps(p),
                            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
-        return r.returncode
+        return (r.returncode, r.stderr) if full else r.returncode
+
+    def blocked_for(self, why, command, **kw):
+        rc, err = self.run_hook(command, full=True, **kw)
+        self.assertEqual(rc, 2, "%s: %s" % (command, err))
+        self.assertIn(why, err, command)
 
     def hook_with_config(self, name, config):
         """A copy of the hook whose .claude/worktree-target-dir holds `config`
@@ -119,8 +129,8 @@ class Hook(unittest.TestCase):
                         "export CARGO_TARGET_DIR=$HOME/cargo-target/%s && cargo test" % name,
                         "export CARGO_TARGET_DIR=${HOME}/cargo-target/%s && cargo test" % name,
                         "cargo test --target-dir %s" % self.own(name),
-                        "rustc --version"):
-                code = self.run_hook(cmd, cwd=wt, target=self.own(name) if cmd.startswith("rustc") else SHARED)
+                        "CARGO_TARGET_DIR=%s rustc --version" % self.own(name)):
+                code = self.run_hook(cmd, cwd=wt)
                 self.assertEqual(code, 0, "%s in %s" % (cmd, name))
 
     def test_a_worktree_inside_the_main_checkout_is_judged_as_a_worktree(self):
@@ -169,21 +179,127 @@ class Hook(unittest.TestCase):
             self.assertEqual(self.run_hook(cmd), 2, cmd)
 
     def test_unsafe_worktree_names_are_blocked(self):
-        # Each name maps to no usable dir, so every build there is blocked,
-        # its would-be dir included.
-        for name in (".hidden", "agentic-worktrees", "agentic-manager", "a b", "wé", "x;y"):
-            wt = self.add_worktree(os.path.join(self.t, "odd", name))
-            for target in (os.path.join(self.home, "cargo-target", name), SHARED,
-                           os.path.join(self.t, "elsewhere")):
-                self.assertEqual(self.run_hook("cargo test", cwd=wt, target=target), 2, "%r %s" % (name, target))
+        # Each name maps to no usable dir, so a build there is blocked even
+        # with its would-be dir, for the name's own reason.
+        for name, why in ((".hidden", "unsafe"), ("a b", "unsafe"), ("w\u00e9", "unsafe"), ("x;y", "unsafe"),
+                          ("agentic-worktrees", "ignoring case"), ("agentic-manager", "ignoring case"),
+                          ("Agentic-Manager", "ignoring case"), ("AGENTIC-WORKTREES", "ignoring case"),
+                          ("x.lock", ".lock"), ("Y.LOCK", ".lock")):
+            # Its own parent: APFS would take Agentic-Manager for agentic-manager.
+            wt = self.add_worktree(os.path.join(self.t, "odd", str(abs(hash(name))), name))
+            self.blocked_for(why, "CARGO_TARGET_DIR=%s cargo test" % shlex.quote(self.own(name)), cwd=wt)
 
     def test_a_symlinked_worktree_dir_is_blocked(self):
+        # The link points at an ordinary folder: only the link check blocks it.
         home = os.path.join(self.t, "home-link")
-        os.makedirs(os.path.join(home, "cargo-target", "agentic-manager"), exist_ok=True)
+        os.makedirs(os.path.join(self.t, "plain-target"), exist_ok=True)
+        os.makedirs(os.path.join(home, "cargo-target"), exist_ok=True)
         link = os.path.join(home, "cargo-target", "wt")
         if not os.path.lexists(link):
-            os.symlink(os.path.join(home, "cargo-target", "agentic-manager"), link)
-        self.assertEqual(self.run_hook("CARGO_TARGET_DIR=~/cargo-target/wt cargo test", cwd=self.wt, home=home), 2)
+            os.symlink(os.path.join(self.t, "plain-target"), link)
+        self.blocked_for("symbolic link", "CARGO_TARGET_DIR=~/cargo-target/wt cargo test", cwd=self.wt, home=home)
+
+    def test_a_symlink_at_the_top_of_the_worktree_dir_is_blocked(self):
+        home = os.path.join(self.t, "home-inner-link")
+        own = os.path.join(home, "cargo-target", "wt")
+        os.makedirs(own, exist_ok=True)
+        os.makedirs(os.path.join(self.t, "plain-target-2"), exist_ok=True)
+        if not os.path.lexists(os.path.join(own, "debug")):
+            os.symlink(os.path.join(self.t, "plain-target-2"), os.path.join(own, "debug"))
+        self.blocked_for("symbolic link", "CARGO_TARGET_DIR=~/cargo-target/wt cargo test", cwd=self.wt, home=home)
+
+    def test_a_worktree_dir_that_is_a_file_is_blocked(self):
+        home = os.path.join(self.t, "home-file")
+        os.makedirs(os.path.join(home, "cargo-target"), exist_ok=True)
+        with open(os.path.join(home, "cargo-target", "wt"), "w") as f:
+            f.write("x")
+        self.blocked_for("not a folder", "CARGO_TARGET_DIR=~/cargo-target/wt cargo test", cwd=self.wt, home=home)
+
+    def test_two_worktrees_with_one_folder_name_are_blocked(self):
+        # APFS ignores case, so Bar and bar are one folder name too.
+        for a, b in (("wts/foo", "other/foo"), ("x/Bar", "y/bar")):
+            first = self.add_worktree(os.path.join(self.t, "same", a))
+            second = self.add_worktree(os.path.join(self.t, "same", b))
+            for wt in (first, second):
+                own = self.own(os.path.basename(wt))
+                self.blocked_for("another worktree", "CARGO_TARGET_DIR=%s cargo test" % own, cwd=wt)
+
+    def test_case_spellings_of_a_shared_or_worktree_dir_are_blocked_in_a_copy(self):
+        # APFS: ~/CARGO-TARGET/AGENTIC-MANAGER is the main checkout's dir.
+        for target in ("~/CARGO-TARGET/AGENTIC-MANAGER", "~/Cargo-Target/Agentic-Worktrees", "~/CARGO-TARGET/wt",
+                       "~/Cargo-Target", "~/library/caches/agentic-manager/TARGET"):
+            cmd = "CARGO_TARGET_DIR=%s cargo test" % target
+            self.assertEqual(self.run_hook(cmd, cwd=self.copy), 2, cmd)
+
+    def test_case_spellings_of_shared_dirs_are_blocked_in_a_worktree(self):
+        for target in ("~/CARGO-TARGET/AGENTIC-MANAGER", "~/cargo-target/Agentic-Worktrees", "~/CARGO-TARGET",
+                       "~/cargo-target/ALPHA"):
+            cmd = "CARGO_TARGET_DIR=%s cargo test" % target
+            self.assertEqual(self.run_hook(cmd, cwd=self.wt), 2, cmd)
+
+    # M3: shell forms the parser now reads.
+    def test_compound_and_wrapper_forms_are_judged(self):
+        own = "CARGO_TARGET_DIR=~/cargo-target/wt"
+        for cmd in ("if true; then cargo test; fi",
+                    "for x in 1; do cargo test; done",
+                    "while false; do :; done; until true; do cargo test; done",
+                    "if false; then :; else cargo test; fi",
+                    "if false; then :; elif true; then just check; fi",
+                    "nice -n 5 cargo test",
+                    "export %s && env -u CARGO_TARGET_DIR just check" % own,
+                    "export %s && env -i PATH=/usr/bin just check" % own,
+                    "env -i PATH=/usr/bin just check",
+                    "bash -lc 'cargo test'",
+                    "sh -ec 'cargo test'"):
+            self.assertEqual(self.run_hook(cmd, cwd=self.wt), 2, cmd)
+        for cmd in ("if true; then %s cargo test; fi" % own,
+                    "for x in 1; do %s cargo test; done" % own,
+                    "nice -n 5 cargo test --target-dir %s" % self.own("wt"),
+                    "env -i PATH=/usr/bin %s just check" % own,
+                    "bash -lc '%s cargo test'" % own):
+            self.assertEqual(self.run_hook(cmd, cwd=self.wt), 0, cmd)
+
+    # M2: the hook has its own deadline, after which it blocks, and reads git
+    # once per folder, not once per command.
+    def fake_git(self, name, body):
+        folder = os.path.join(self.t, "fake-git-" + name)
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "git")
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\n" + body)
+        os.chmod(path, 0o755)
+        return folder + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin")
+
+    def test_the_hook_blocks_past_its_own_deadline(self):
+        with open(HOOK) as f:
+            text = f.read()
+        self.assertIn("signal.alarm(DEADLINE)", text)
+        deadline = [line for line in text.splitlines() if line.startswith("DEADLINE = ")]
+        self.assertEqual(len(deadline), 1)
+        self.assertLessEqual(int(deadline[0].split("=")[1]), 20, "well under the 30 s hook timeout")
+        root = os.path.join(self.t, "tree-deadline", ".claude", "hooks")
+        os.makedirs(root, exist_ok=True)
+        hook = os.path.join(root, "check_cargo_target.py")
+        with open(hook, "w") as f:
+            f.write(text.replace(deadline[0], "DEADLINE = 1"))
+        with open(os.path.join(os.path.dirname(root), "worktree-target-dir"), "w") as f:
+            f.write("~/cargo-target\n")
+        path = self.fake_git("slow", 'sleep 5\nexec "%s" "$@"\n' % shutil.which("git"))
+        start = time.monotonic()
+        rc, err = self.run_hook("CARGO_TARGET_DIR=~/cargo-target/wt cargo test", cwd=self.wt, hook=hook, full=True,
+                                path=path)
+        self.assertEqual(rc, 2, err)
+        self.assertIn("time", err)
+        self.assertLess(time.monotonic() - start, 5)
+
+    def test_git_is_read_once_per_folder(self):
+        log = os.path.join(self.t, "git-calls.log")
+        path = self.fake_git("count", 'echo x >> "%s"\nexec "%s" "$@"\n' % (log, shutil.which("git")))
+        one = "cd %s && CARGO_TARGET_DIR=~/cargo-target/alpha cargo test" % self.alpha
+        rc, err = self.run_hook("; ".join([one] * 300), full=True, path=path)
+        self.assertEqual(rc, 0, err)
+        with open(log) as f:
+            self.assertLessEqual(len(f.read().splitlines()), 10)
 
     def test_a_missing_or_odd_config_blocks_every_worktree_build(self):
         cases = (("missing", None), ("empty", ""), ("blank", "  \n\n"), ("two-lines", "~/a\n~/b\n"),

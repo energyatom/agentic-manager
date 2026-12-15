@@ -83,6 +83,9 @@ canon() {
         printf '%s\n' "$1" | sed -e 's#//*#/#g' -e 's#\(.\)/$#\1#'
     fi
 }
+lc() {
+    printf '%s' "$1" | LC_ALL=C tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz'
+}
 stop() {
     echo "pre-commit: $1; commit refused." >&2
     exit 1
@@ -106,12 +109,21 @@ if [ -n "$linked" ]; then
     esac
     c=$(canon "$base")
     [ "$c" != "/" ] || refuse "$conf names the root folder"
-    # The main checkout's dirs and the old shared worktree dir.
+    # What counts as shared, as in the two Claude hooks: the main checkout's
+    # dirs, the old shared worktree dir and the inherited CARGO_TARGET_DIR.
+    # APFS ignores case, so paths and names are compared lower-cased.
+    inherited="${CARGO_TARGET_DIR:-}"
+    case "$inherited" in
+        "" | /*) ;;
+        *) inherited="$(pwd -P)/$inherited" ;;
+    esac
+    lc_c=$(lc "$c")
     for shared in "$HOME/cargo-target/agentic-manager" "$HOME/Library/Caches/agentic-manager/target" \
-        "$HOME/cargo-target/agentic-worktrees"; do
+        "$HOME/cargo-target/agentic-worktrees" "$inherited"; do
+        [ -n "$shared" ] || continue
         s=$(canon "$shared")
-        case "$c/" in
-            "$s"/*) refuse "$conf names the shared target dir $s or a folder inside it" ;;
+        case "$lc_c/" in
+            "$(lc "$s")"/*) refuse "$conf names the shared target dir $s or a folder inside it" ;;
         esac
     done
     top=$(git rev-parse --show-toplevel 2>/dev/null) || top=""
@@ -121,8 +133,8 @@ if [ -n "$linked" ]; then
     [ "$(basename "$cd_")" != ".git" ] || main_top=$(dirname "$cd_")
     [ -n "$main_top" ] || refuse "git cannot say where the main checkout is"
     for root in "$top" "$main_top"; do
-        case "$c/" in
-            "$root"/*) refuse "$conf names $c, inside the repository $root" ;;
+        case "$lc_c/" in
+            "$(lc "$root")"/*) refuse "$conf names $c, inside the repository $root" ;;
         esac
     done
     # Inside any other worktree of the repository, too.
@@ -136,12 +148,38 @@ if [ -n "$linked" ]; then
     case "$name" in
         "" | .* | *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]*) refuse "the worktree folder name '$name' is unsafe for a build dir (only A-Z a-z 0-9 . _ -, no leading dot)" ;;
     esac
-    [ "$name" != "agentic-worktrees" ] || refuse "the worktree folder name '$name' is the old shared worktree dir's"
+    lc_name=$(lc "$name")
+    case "$lc_name" in
+        *.lock) refuse "the worktree folder name '$name' ends in .lock, a gate lock's name" ;;
+        agentic-manager | agentic-worktrees) refuse "the worktree folder name '$name' is the main checkout's dir name or the old shared worktree dir's (ignoring case)" ;;
+    esac
+    # Two worktrees with one folder name would share one build dir.
+    list=$(git worktree list --porcelain 2>/dev/null) || refuse "git cannot list this repository's worktrees"
+    while IFS= read -r line; do
+        case "$line" in
+            "worktree "*) other="${line#worktree }" ;;
+            *) continue ;;
+        esac
+        oc=$(canon "$other")
+        [ "$oc" != "$top" ] && [ "$oc" != "$main_top" ] || continue
+        [ "$(lc "$(basename "$oc")")" != "$lc_name" ] || refuse "another worktree of this repository ($oc) has the folder name '$name', ignoring case, so they would share one build dir"
+    done <<EOF_LIST
+$list
+EOF_LIST
     wtd="$c/$name"
     [ ! -L "$wtd" ] || refuse "the worktree build dir $wtd is a symbolic link"
-    cw=$(canon "$wtd")
-    for shared in "$HOME/cargo-target/agentic-manager" "$HOME/Library/Caches/agentic-manager/target"; do
-        [ "$cw" != "$(canon "$shared")" ] || refuse "the worktree build dir $wtd is the shared target dir"
+    if [ -e "$wtd" ] && [ ! -d "$wtd" ]; then
+        refuse "the worktree build dir $wtd is not a folder"
+    fi
+    if [ -d "$wtd" ]; then
+        for entry in "$wtd"/* "$wtd"/.[!.]* "$wtd"/..?*; do
+            [ ! -L "$entry" ] || refuse "the worktree build dir $wtd holds a symbolic link at its top: $(basename "$entry")"
+        done
+    fi
+    lc_cw=$(lc "$(canon "$wtd")")
+    for shared in "$HOME/cargo-target/agentic-manager" "$HOME/Library/Caches/agentic-manager/target" "$inherited"; do
+        [ -n "$shared" ] || continue
+        [ "$lc_cw" != "$(lc "$(canon "$shared")")" ] || refuse "the worktree build dir $wtd is the shared target dir"
     done
     lock_dir="$wtd"
 else

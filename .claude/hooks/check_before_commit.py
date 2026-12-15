@@ -933,21 +933,58 @@ WORKTREE_CONFIG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(_
                                "worktree-target-dir")
 SHARED_DIRS = ("~/cargo-target/agentic-manager", "~/Library/Caches/agentic-manager/target",
                "~/cargo-target/agentic-worktrees")
-OLD_WORKTREE_NAME = "agentic-worktrees"
+# The main checkout's dir name and the old shared worktree dir's. APFS ignores
+# case, so names and paths are compared case-folded; check_cargo_target.py
+# and .githooks/pre-commit count the same dirs as shared.
+RESERVED_NAMES = ("agentic-manager", "agentic-worktrees")
 SAFE_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*\Z")
 
 
 def within(path, root):
-    return path == root or path.startswith(root.rstrip("/") + "/")
+    """`path` is `root` or inside it, ignoring case."""
+    path = path.casefold()
+    root = root.casefold().rstrip("/")
+    return path == root or path.startswith(root + "/")
 
 
-def name_refusal(name):
+def name_refusal(name, top, main):
     """Why a worktree folder name cannot name a build dir, or None."""
     if not name or name in (".", "..") or name.startswith(".") or not SAFE_NAME.match(name):
         return ("the worktree folder name %r is unsafe for a build dir (only A-Z a-z 0-9 . _ -, no leading "
                 "dot)" % name)
-    if name == OLD_WORKTREE_NAME:
-        return "the worktree folder name %r is the old shared worktree dir's" % name
+    if name.casefold().endswith(".lock"):
+        return "the worktree folder name %r ends in .lock, a gate lock's name" % name
+    if name.casefold() in RESERVED_NAMES:
+        return ("the worktree folder name %r is the main checkout's dir name or the old shared worktree dir's "
+                "(ignoring case)" % name)
+    rc, out = run_git(["-C", main, "worktree", "list", "--porcelain", "-z"])
+    if rc != 0:
+        return "git cannot list the worktrees of " + main
+    for field in out.split("\0"):
+        if not field.startswith("worktree "):
+            continue
+        other = os.path.realpath(field[len("worktree "):])
+        if other not in (top, main) and os.path.basename(other).casefold() == name.casefold():
+            return ("another worktree of this repository (%s) has the folder name %r, ignoring case, so they "
+                    "would share one build dir" % (other, name))
+    return None
+
+
+def dir_refusal(path):
+    """Why the build dir `path` cannot be used as it stands, or None: a
+    symbolic link, something that is not a folder, or a folder holding a
+    symbolic link at its top (cargo would build through it)."""
+    if os.path.islink(path):
+        return "the worktree build dir " + path + " is a symbolic link"
+    if os.path.lexists(path) and not os.path.isdir(path):
+        return "the worktree build dir " + path + " is not a folder"
+    if os.path.isdir(path):
+        try:
+            for entry in os.scandir(path):
+                if entry.is_symlink():
+                    return "the worktree build dir " + path + " holds a symbolic link at its top: " + entry.name
+        except OSError as e:
+            return "cannot read the worktree build dir " + path + ": " + str(e)
     return None
 
 
@@ -974,16 +1011,17 @@ def worktree_target_dir(target):
     if git_path(probe, "--git-common-dir") == common:
         return None, WORKTREE_CONFIG + " names " + real_base + ", inside a worktree of the repository"
     name = os.path.basename(top)
-    why = name_refusal(name)
+    why = name_refusal(name, top, main)
     if why:
         return None, why
     path = os.path.join(base, name)
-    if os.path.islink(path):
-        return None, "the worktree build dir " + path + " is a symbolic link"
+    why = dir_refusal(path)
+    if why:
+        return None, why
     real = os.path.realpath(path)
-    if real in shared_dirs():
+    if real.casefold() in {p.casefold() for p in shared_dirs()}:
         return None, "the worktree build dir " + path + " is the shared target dir " + real
-    if os.path.dirname(real) != real_base:
+    if os.path.dirname(real).casefold() != real_base.casefold():
         return None, "the worktree build dir " + path + " does not resolve inside " + real_base
     return path, None
 
