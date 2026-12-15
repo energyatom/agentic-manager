@@ -170,6 +170,18 @@ fn shipped() -> Vec<Route> {
         Route::change("/api/v1/inbox/{id}/resolve", UiClass, inbox::resolve),
         // Story 4.33a: a person's re-proposal of a Proposal, UI class.
         Route::change("/api/v1/inbox/{id}/repropose", UiClass, inbox::repropose),
+        // Story 4.33b: Undo of an applied Proposal (two calls, the confirm
+        // token) and "Start my own edit from this" (writes nothing).
+        Route::change(
+            "/api/v1/inbox/{id}/undo-apply",
+            UiClass,
+            crate::proposal::undo,
+        ),
+        Route::change(
+            "/api/v1/inbox/{id}/own-edit",
+            UiClass,
+            crate::proposal::own_edit,
+        ),
     ]
 }
 

@@ -107,6 +107,7 @@ pub(crate) fn begin(
     actor: &Actor,
     id: &str,
     i: &NewIntent,
+    proposal: Option<&str>,
     now: &str,
 ) -> Result<AuditTriple, StoreError> {
     if id.is_empty() || id.contains('\0') {
@@ -187,6 +188,10 @@ pub(crate) fn begin(
             }
         }
     }
+    // Story 4.33b: an intent bound to a Proposal is checked against it.
+    if let Some(proposal) = proposal {
+        crate::proposal::check_binding(tx, actor, i, proposal)?;
+    }
     let actor_json =
         serde_json::to_string(actor).map_err(|e| StoreError::Invalid(e.to_string()))?;
     tx.execute(
@@ -207,6 +212,14 @@ pub(crate) fn begin(
             notes
         ],
     )?;
+    // Story 4.33b: only the project store binds an intent to a Proposal
+    // (the user store's intents have no such column).
+    if let Some(proposal) = proposal {
+        tx.execute(
+            "UPDATE config_intents SET proposal_id = ?2 WHERE id = ?1",
+            params![id, proposal],
+        )?;
+    }
     Ok((
         "config.intent_opened".into(),
         id.to_string(),
@@ -232,11 +245,30 @@ struct Summary {
     notes: String,
     /// The intent's Actor, as stored (JSON).
     actor: String,
+    /// Story 4.33b: the Proposal the intent applies, if any.
+    proposal: Option<String>,
+}
+
+/// Story 4.33b: whether this store's intents can name a Proposal (the
+/// project store's can; the user store's cannot).
+fn binds_proposals(tx: &Transaction) -> Result<bool, StoreError> {
+    Ok(tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('config_intents') WHERE name = 'proposal_id')",
+        [],
+        |r| r.get(0),
+    )?)
 }
 
 fn summary(tx: &Transaction, id: &str) -> Result<Summary, StoreError> {
+    let proposal = if binds_proposals(tx)? {
+        "proposal_id"
+    } else {
+        "NULL"
+    };
     tx.query_row(
-        "SELECT file, kind, ref_entry, before_sha256, after_sha256, audit_notes, actor FROM config_intents WHERE id = ?1",
+        &format!(
+            "SELECT file, kind, ref_entry, before_sha256, after_sha256, audit_notes, actor, {proposal} FROM config_intents WHERE id = ?1"
+        ),
         params![id],
         |r| {
             Ok(Summary {
@@ -247,6 +279,7 @@ fn summary(tx: &Transaction, id: &str) -> Result<Summary, StoreError> {
                 after: r.get(4)?,
                 notes: r.get(5)?,
                 actor: r.get(6)?,
+                proposal: r.get(7)?,
             })
         },
     )
@@ -269,7 +302,7 @@ pub(crate) fn complete(
     let s = summary(tx, id)?;
     let notes = notes_of(&s.notes)
         .map_err(|e| invalid(format!("the intent's audit notes cannot be read: {e}")))?;
-    let notes: Vec<(Actor, AuditTriple)> = if notes.is_empty() {
+    let mut notes: Vec<(Actor, AuditTriple)> = if notes.is_empty() {
         Vec::new()
     } else {
         // A note records who confirmed the change: the intent's Actor.
@@ -287,6 +320,15 @@ pub(crate) fn complete(
         params![id, now],
     )?;
     tx.execute("DELETE FROM config_intents WHERE id = ?1", params![id])?;
+    // Story 4.33b: the application of the Proposal this intent applied, in
+    // this same transaction, naming exactly the entry it just made.
+    if let Some(proposal) = &s.proposal {
+        let asked: Actor = serde_json::from_str(&s.actor)
+            .map_err(|e| invalid(format!("the intent's actor cannot be read: {e}")))?;
+        for entry in crate::proposal::record_application(tx, proposal, id, &s.actor, now)? {
+            notes.push((asked.clone(), entry));
+        }
+    }
     let action = if reconciled {
         "config.reconciled"
     } else {
@@ -334,6 +376,34 @@ pub(crate) fn drop_intent(tx: &Transaction, id: &str) -> Result<AuditTriple, Sto
             &s.after,
         )),
     ))
+}
+
+/// A person's config intent bound to a Proposal, as
+/// [`crate::Writer::begin_proposal_intent`] sends it (crate-private: no
+/// other caller can build one, and no `WriteCommand` binds an intent).
+pub(crate) struct ProposalIntent {
+    pub(crate) id: String,
+    pub(crate) intent: NewIntent,
+    pub(crate) proposal_id: String,
+}
+
+/// [`crate::Writer::begin_proposal_intent`]'s transaction: the intent and
+/// its `config.intent_opened` entry (naming the Proposal).
+pub(crate) fn apply_proposal_intent(
+    conn: &mut rusqlite::Connection,
+    actor: &Actor,
+    p: &ProposalIntent,
+) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let now = crate::now_ts();
+    let (action, target, mut args) =
+        begin(&tx, actor, &p.id, &p.intent, Some(&p.proposal_id), &now)?;
+    if let Some(Value::Object(m)) = args.as_mut() {
+        m.insert("proposal".into(), p.proposal_id.clone().into());
+    }
+    crate::audit::append(&tx, actor, &action, &target, "ok", args.as_ref(), &now)?;
+    tx.commit()?;
+    Ok(())
 }
 
 // ------------------------------------------------------------------ reads
@@ -539,5 +609,18 @@ impl ConfigHistory for StoreConfigHistory {
 
     fn entry(&self, id: String) -> Result<Option<HistoryEntry>, HistoryError> {
         self.read(|r| r.config_entry(&id))
+    }
+
+    fn begin_proposal_intent(
+        &self,
+        by: Actor,
+        intent: NewIntent,
+        proposal_id: String,
+    ) -> Result<String, HistoryError> {
+        let id = new_id();
+        self.writer
+            .begin_proposal_intent(by, &id, intent, &proposal_id)
+            .map_err(history_error)?;
+        Ok(id)
     }
 }

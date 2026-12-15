@@ -475,7 +475,7 @@ fn redaction_findings(name: &str, code: &str) -> Vec<String> {
 /// like `expose_secret`, they are named only where a sink or a check calls
 /// them today (the tester's grep of 2026-11-26, recorded in the plan), and
 /// in their definitions. A site is allowed by its file.
-pub const REDACTION_CHECK_SITES: [&str; 18] = [
+pub const REDACTION_CHECK_SITES: [&str; 19] = [
     "crates/am-domain/src/redaction.rs",
     "crates/am-config/src/lib.rs",
     "crates/am-config/src/checks.rs",
@@ -501,6 +501,9 @@ pub const REDACTION_CHECK_SITES: [&str; 18] = [
     "crates/am-server/src/events.rs",
     // Story 4.4: the Stop everything routes read the stop flag.
     "crates/am-server/src/stop.rs",
+    // Story 4.33b: the Proposal apply, Undo and own-edit routes read the
+    // project store and answer through `redacted::json`.
+    "crates/am-server/src/proposal.rs",
 ];
 
 /// Story 3.27 (AD-17; plan R3): the am-server files, where a route that

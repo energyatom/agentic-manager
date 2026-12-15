@@ -43,6 +43,7 @@ pub mod key_use;
 pub mod lineage;
 pub mod logging;
 mod prices;
+pub mod proposal_apply;
 pub mod providers;
 pub mod raw_stream;
 pub mod resume;

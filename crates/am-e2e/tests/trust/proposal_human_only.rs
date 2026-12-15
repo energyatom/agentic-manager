@@ -9,7 +9,7 @@
 //!   every non-Human actor is refused and the item stays open;
 //!   `RaiseProposal` from System, Human or Assistant is refused;
 //! - over the API: a UI session dismisses (200, resolved `dismiss`);
-//!   `apply` is 409 `proposal-apply-later` in words, nothing written; the
+//!   `apply` on a server with no applier is 409 `proposal-apply-unavailable` in words, nothing written; the
 //!   CLI token alone is 403 `ui-class-only` for both.
 //!
 //! API pinned in `support/proposal.rs`. FakeLlm only; written before the
@@ -236,11 +236,13 @@ async fn over_the_api_a_session_dismisses_and_apply_is_refused_in_words() {
         assert_eq!(item_status(&store, &item).0, "open");
     }
 
-    // Apply: 409 in words, nothing written.
+    // Apply on a server with no applier: 409 in words, nothing written.
+    let _ws = rig.events_with_session(&s, None).await;
     let before = journal(&db);
     let r = inbox::resolve(&rig, &s, &item, r#"{"decision":"apply"}"#).await;
-    let e = envelope(&r, 409, "proposal-apply-later");
-    assert!(e.message.contains("dismiss"), "{}", e.message);
+    let e = envelope(&r, 409, "proposal-apply-unavailable");
+    assert!(e.message.contains("Nothing was written"), "{}", e.message);
+    assert!(e.message.contains("Dismiss"), "{}", e.message);
     let after = journal(&db);
     assert_eq!(after.items, before.items);
     assert_eq!(
@@ -258,4 +260,42 @@ async fn over_the_api_a_session_dismisses_and_apply_is_refused_in_words() {
     let resolved = journal(&db).entries("inbox.resolved");
     assert_eq!(resolved.len(), 1, "{resolved:#?}");
     assert_eq!(resolved[0]["actor"]["kind"], "human", "{resolved:#?}");
+}
+
+/// Story 4.33b (plan T8): the Proposal applier port is named only in
+/// am-server's handlers and state (and its re-export), implemented and
+/// wired only in am-app; no engine, tool, schedule or provider crate holds
+/// it, and no am-server code but the UI-class handlers calls it.
+#[test]
+fn the_applier_port_is_held_only_by_the_ui_class_handlers() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let allowed = [
+        "am-server/src/proposal.rs",
+        "am-server/src/state.rs",
+        "am-server/src/lib.rs",
+        "am-app/src/proposal_apply.rs",
+        "am-app/src/main.rs",
+    ];
+    for (path, text) in sources(&crates) {
+        if !path.contains("/src/") || path.contains("/tests/") {
+            continue;
+        }
+        if text.contains("ProposalApplier") || text.contains("proposal_applier") {
+            assert!(
+                allowed.iter().any(|a| path.ends_with(a)),
+                "{path} names the Proposal applier"
+            );
+        }
+    }
+    let server = std::fs::read_to_string(crates.join("am-server/src/proposal.rs")).unwrap();
+    for call in [".apply(Actor::from(owner())", ".undo(Actor::from(owner())"] {
+        assert_eq!(server.matches(call).count(), 1, "{call}");
+    }
+    let routes: String = std::fs::read_to_string(crates.join("am-server/src/routes.rs"))
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    for route in ["undo-apply\",UiClass,", "own-edit\",UiClass,"] {
+        assert!(routes.contains(route), "{route}");
+    }
 }
