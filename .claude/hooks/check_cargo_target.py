@@ -3,15 +3,26 @@
 # payload (JSON) on stdin; exit 2 blocks and shows stderr to the agent, exit 0
 # allows.
 #
-# Blocks a command that runs cargo, cargo-nextest, just, rustc or rustdoc when
-# the directory (or --manifest-path) it builds is outside the main checkout and
-# the effective CARGO_TARGET_DIR is the shared one (inline prefix, `export`,
-# `--target-dir`, else the inherited environment; unset counts as shared because
-# the justfile defaults to it). check_before_commit.py sets its own target in a
-# linked worktree, so it never reaches here. The builders' one worktree dir
-# (~/cargo-target/agentic-worktrees, DR-326) is not shared, so it is allowed;
-# `~` and `$HOME` are expanded before the comparison. Unparseable text without a build
-# tool token is allowed; with one, outside the main checkout, it is blocked.
+# Judges a command that runs cargo, cargo-nextest, just, rustc or rustdoc by
+# the directory (or --manifest-path) it builds and the effective
+# CARGO_TARGET_DIR (inline prefix, `export`, `--target-dir`, else the
+# inherited environment; unset counts as shared because the justfile defaults
+# to it); `~`, `$HOME` and `$PWD` are expanded before the comparison.
+# - In a linked worktree of this repository (wherever it sits, the manager's
+#   .claude/worktrees/ inside the main checkout included), owner 2026-12-15:
+#   allowed only with CARGO_TARGET_DIR exactly that worktree's own dir,
+#   <base>/<worktree folder name>, the base named in
+#   .claude/worktree-target-dir beside this folder. A base that is missing,
+#   odd, shared or inside the repository, an unsafe folder name (only A-Z a-z
+#   0-9 . _ -, no leading dot, not the old shared `agentic-worktrees`), a dir
+#   that is a symbolic link or the main checkout's dir blocks every build there.
+# - Elsewhere in the main checkout: allowed.
+# - Outside it (a scratch copy) or in a folder that cannot be resolved: blocked
+#   when the dir is the shared one, the old shared worktree dir, the base or a
+#   folder inside the base (another worktree's dir).
+# check_before_commit.py runs no build, so it never reaches here. Unparseable
+# text without a build tool token is allowed; with one, in a linked worktree or
+# outside the main checkout, it is blocked.
 import json
 import os
 import re
@@ -26,6 +37,13 @@ SEPS = {";", "&&", "||", "|", "&", "|&"}
 ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 TOKEN_RE = re.compile(r"\b(cargo|cargo-nextest|nextest|just|rustc|rustdoc)\b")
 DEFAULT_SHARED = os.path.expanduser("~/cargo-target/agentic-manager")
+# The main checkout's dirs (the fixed default and the justfile's fallback) and
+# the old shared worktree dir (DR-326, replaced on 2026-12-15).
+SHARED_DIRS = ("~/cargo-target/agentic-manager", "~/Library/Caches/agentic-manager/target",
+               "~/cargo-target/agentic-worktrees")
+OLD_WORKTREE_NAME = "agentic-worktrees"
+SAFE_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*\Z")
+CONFIG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "worktree-target-dir")
 UNKNOWN = None
 
 
@@ -59,28 +77,146 @@ def inside(path, root):
     return path == root or path.startswith(root + os.sep)
 
 
+def fixed_shared():
+    return {rp(os.path.expanduser(p)) for p in SHARED_DIRS}
+
+
 def shared_paths():
     paths = {rp(DEFAULT_SHARED)}
+    paths.update(fixed_shared())
     inherited = os.environ.get("CARGO_TARGET_DIR")
     if inherited:
         paths.add(rp(inherited))
     return paths
 
 
-def is_shared(value, cwd):
-    if not value:
-        return True  # unset: the repo's justfile default is the shared dir
+def expand(value, cwd):
+    """The text of a CARGO_TARGET_DIR value with `~`, `$PWD` and `$HOME`
+    expanded (a `$` may remain)."""
     base = cwd or os.getcwd()
     value = os.path.expanduser(value).replace("${PWD}", base).replace("$PWD", base)
-    # `$HOME/...` names the same dir as `~/...` (DR-326: builders export
-    # $HOME/cargo-target/agentic-worktrees; the shared dir by $HOME stays blocked).
+    # `$HOME/...` names the same dir as `~/...`.
     home = os.environ.get("HOME")
     if home:
         value = value.replace("${HOME}", home).replace("$HOME", home)
+    return value
+
+
+def resolve(value, cwd):
+    """The real path a CARGO_TARGET_DIR value names, or None when unset or it
+    cannot be resolved."""
+    if not value:
+        return None
+    value = expand(value, cwd)
+    if "$" in value or "`" in value:
+        return None
+    return rp(os.path.join(cwd or os.getcwd(), value))
+
+
+def is_shared(value, cwd):
+    if not value:
+        return True  # unset: the repo's justfile default is the shared dir
+    value = expand(value, cwd)
     shared = shared_paths()
     if "$" in value:
         return any(p in value for p in shared)
-    return rp(os.path.join(base, value)) in shared
+    return rp(os.path.join(cwd or os.getcwd(), value)) in shared
+
+
+def worktree_base():
+    """(the real base path, None), or (None, why it is refused)."""
+    try:
+        if not os.path.isfile(CONFIG):
+            return None, "cannot read " + CONFIG + " as a regular file"
+        with open(CONFIG, "rb") as f:
+            value = f.read(4096).decode("utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None, "cannot read " + CONFIG
+    if not value:
+        return None, CONFIG + " is empty"
+    if "\n" in value or "\r" in value:
+        return None, CONFIG + " holds more than one line"
+    if value == "~" or value.startswith("~/"):
+        home = os.environ.get("HOME")
+        if not home:
+            return None, "HOME is not set, so " + CONFIG + " cannot be read"
+        value = home + value[1:]
+    if not os.path.isabs(value):
+        return None, CONFIG + " does not name an absolute path"
+    if any(part in (".", "..") for part in value.split("/")):
+        return None, CONFIG + " holds a '.' or '..' part"
+    real = rp(value)
+    if real == "/":
+        return None, CONFIG + " names the root folder"
+    for shared in fixed_shared():
+        if inside(real, shared):
+            return None, CONFIG + " names the shared target dir " + shared + " or a folder inside it"
+    return real, None
+
+
+def worktree_of(path, main):
+    """The top folder of the linked worktree of this repository that holds
+    `path` (or its nearest existing parent), or None."""
+    p = rp(path)
+    while not os.path.isdir(p):
+        parent = os.path.dirname(p)
+        if parent == p:
+            return None
+        p = parent
+    try:
+        r = subprocess.run(
+            ["git", "-C", p, "rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True)
+    except OSError:
+        return None
+    lines = r.stdout.splitlines()
+    if r.returncode != 0 or len(lines) != 3:
+        return None
+    git_dir = rp(os.path.join(p, lines[0]))
+    common = rp(os.path.join(p, lines[1]))
+    if git_dir == common or common != os.path.join(main, ".git"):
+        return None
+    return rp(lines[2])
+
+
+def own_dir(top, main):
+    """(the real build dir of the linked worktree at `top`, None), or (None,
+    why it has none)."""
+    base, why = worktree_base()
+    if why:
+        return None, why
+    for root in (top, main):
+        if inside(base, root):
+            return None, CONFIG + " names " + base + ", inside the repository " + root
+    other = worktree_of(base, main)
+    if other:
+        return None, CONFIG + " names " + base + ", inside the repository's worktree " + other
+    name = os.path.basename(top)
+    if not name or name.startswith(".") or not SAFE_NAME.match(name):
+        return None, ("the worktree folder name %r is unsafe for a build dir (only A-Z a-z 0-9 . _ -, no "
+                      "leading dot)" % name)
+    if name == OLD_WORKTREE_NAME:
+        return None, "the worktree folder name %r is the old shared worktree dir's" % name
+    path = os.path.join(base, name)
+    if os.path.islink(path):
+        return None, "the worktree build dir " + path + " is a symbolic link"
+    if rp(path) in fixed_shared() or os.path.dirname(rp(path)) != base:
+        return None, "the worktree build dir " + path + " is the shared target dir"
+    return rp(path), None
+
+
+def foreign_dir(value, cwd):
+    """Why a copy or an unresolved folder may not build into `value`, or None:
+    the shared dir, the old shared worktree dir, the base or a worktree's dir."""
+    if is_shared(value, cwd):
+        return "the shared CARGO_TARGET_DIR"
+    real = resolve(value, cwd)
+    base, _ = worktree_base()
+    if real is not None and base is not None and inside(real, base):
+        return "the worktree base " + base + " or a worktree's own dir"
+    if real is None and base is not None and base in expand(value, cwd):
+        return "the worktree base " + base + " or a worktree's own dir"
+    return None
 
 
 def tokenize(text):
@@ -135,16 +271,26 @@ def check_command(cmd, args, st, seg_env, main, problems):
             dirs.append(st.cwd)
     else:
         dirs.append(st.cwd)
-    outside = [d for d in dirs if d is UNKNOWN or not inside(d, main)]
-    if not outside:
-        return
     if "CARGO_TARGET_DIR" in env:
         value = env["CARGO_TARGET_DIR"]
     else:
         value = os.environ.get("CARGO_TARGET_DIR")
-    if is_shared(value, st.cwd):
-        where = outside[0] if outside[0] is not UNKNOWN else "an directory that cannot be resolved"
-        problems.append((cmd, where))
+    for d in dirs:
+        top = worktree_of(d, main) if d is not UNKNOWN else None
+        if top:
+            own, why = own_dir(top, main)
+            if why:
+                problems.append((cmd, d, why + ", so nothing builds in this worktree"))
+            elif resolve(value, st.cwd) != own:
+                problems.append((cmd, d, "a linked worktree builds only with CARGO_TARGET_DIR=" + own +
+                                 " (its own dir), not " + str(value)))
+        elif d is not UNKNOWN and inside(d, main):
+            continue
+        else:
+            why = foreign_dir(value, st.cwd)
+            if why:
+                where = d if d is not UNKNOWN else "a directory that cannot be resolved"
+                problems.append((cmd, where, "outside the main checkout it never builds against " + why))
 
 
 def run_segment(tokens, st, main, problems):
@@ -193,9 +339,16 @@ def scan(text, st, main, problems):
     try:
         toks = tokenize(text)
     except ValueError:
-        if TOKEN_RE.search(text) and (st.cwd is UNKNOWN or not inside(st.cwd, main)):
-            if is_shared(st.env.get("CARGO_TARGET_DIR", os.environ.get("CARGO_TARGET_DIR")), st.cwd):
-                problems.append(("a build command", st.cwd or "an unresolved directory"))
+        if not TOKEN_RE.search(text):
+            return
+        where = st.cwd or "an unresolved directory"
+        if st.cwd is not UNKNOWN and worktree_of(st.cwd, main):
+            problems.append(("a build command", where, "text that cannot be read, in a linked worktree"))
+        elif st.cwd is UNKNOWN or not inside(st.cwd, main):
+            why = foreign_dir(st.env.get("CARGO_TARGET_DIR", os.environ.get("CARGO_TARGET_DIR")), st.cwd)
+            if why:
+                problems.append(("a build command", where, "outside the main checkout it never builds against " +
+                                 why))
         return
     stack = []
     seg = []
@@ -237,13 +390,13 @@ def main_():
     problems = []
     scan(cmd, State(cwd, {}), main, problems)
     if problems:
-        tool, where = problems[0]
+        tool, where, why = problems[0]
         block(
-            "'" + tool + "' would build " + str(where) + ", outside the main checkout " + main +
-            ", against the shared CARGO_TARGET_DIR. A copy's path crates overwrite this checkout's "
-            "artifacts (owner rule 'Shared build cache', AGENTS.md). Prefix the command with its own "
-            "build folder, for example CARGO_TARGET_DIR=<copy>/target cargo ... (<copy> is the folder "
-            "you build in), or run it in the main checkout.")
+            "'" + tool + "' would build " + str(where) + " (main checkout " + main + "): " + why + ". "
+            "Another checkout's crates overwrite a shared dir's artifacts (owner rule 'Shared build "
+            "cache', AGENTS.md). In a linked worktree prefix the command with its own dir, "
+            "CARGO_TARGET_DIR=~/cargo-target/<worktree folder name> (the base is in "
+            ".claude/worktree-target-dir); in a scratch copy use CARGO_TARGET_DIR=<copy>/target.")
     sys.exit(0)
 
 
