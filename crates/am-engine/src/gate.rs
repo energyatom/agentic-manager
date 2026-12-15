@@ -183,13 +183,9 @@ pub(crate) fn apply_resolution_with(
                 past_max = Some(failure);
             }
         }
-        Decision::Approve
-        | Decision::Answer
-        | Decision::Dismiss
-        | Decision::LeaveStopped
-        | Decision::RaiseOnce
-        | Decision::ApproveOnce
-        | Decision::Deny => {}
+        // Every other decision (story 4.10: a Proposal's too, which the
+        // engine never applies) raises no Failure item here.
+        _ => {}
     }
     exec(
         engine(),

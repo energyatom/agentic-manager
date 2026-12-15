@@ -50,6 +50,7 @@ pub mod local;
 pub mod mcp;
 pub mod money;
 pub mod net;
+pub mod proposal;
 pub mod redaction;
 pub mod routing;
 pub mod rows;

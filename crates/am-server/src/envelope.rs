@@ -195,6 +195,17 @@ pub(crate) fn no_project() -> Response {
     )
 }
 
+/// Story 4.10, part 1: a Proposal's apply arrives with the story's next
+/// part; until then it is refused here, nothing written.
+pub(crate) fn proposal_apply_later() -> Response {
+    error(
+        StatusCode::CONFLICT,
+        "proposal-apply-later",
+        "Applying a Proposal arrives with the next part of this story; dismiss it, or make the edit yourself. Nothing was written.",
+        Some("Dismiss the Proposal, or change the config yourself."),
+    )
+}
+
 pub(crate) fn item_resolved() -> Response {
     error(
         StatusCode::CONFLICT,

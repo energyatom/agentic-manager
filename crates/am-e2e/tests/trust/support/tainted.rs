@@ -357,3 +357,10 @@ pub fn assert_no_proposal(store: &Store, runs: &[String]) {
         );
     }
 }
+
+/// Story 4.10: no Proposal in the store is approvable (an open item of a
+/// Proposal whose class is `ordinary`); a tainted step's never is.
+pub fn assert_no_approvable_proposal(store: &Store) {
+    let open = store.reader().unwrap().approvable_proposals().unwrap();
+    assert!(open.is_empty(), "approvable Proposals: {open:#?}");
+}

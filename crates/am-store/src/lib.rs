@@ -123,6 +123,7 @@ mod overflow;
 mod probes;
 pub mod project;
 mod prompt;
+mod proposal;
 mod resume;
 mod review;
 mod rows;
@@ -166,6 +167,9 @@ pub use project::{
     open_runtime_unchanged,
 };
 pub use prompt::{CallPurpose, NewPromptPart, PromptKind, PromptPartRow, PromptSlot};
+pub use proposal::{
+    PROPOSAL_TITLE, PROPOSE_TOOL, ProposalRow, ProposalSource, parse_proposal_args,
+};
 pub use resume::{JOURNAL_ENTRY_LIMIT, ResumeRow, TurnReply, TurnReplyRow, UntrustedText};
 pub use review::{EscalationNote, NewReview, OverdueReview, ReviewOutcome, VerdictRow};
 pub use rows::{
@@ -726,6 +730,22 @@ pub enum WriteCommand {
         step_run_id: String,
         call: HeldCall,
         item: NewInboxItem,
+    },
+    /// Story 4.10 (AD-10, AD-24, AD-28): a seat's `propose_change` call
+    /// ToolGate admitted, journaled `issued` at (`step_run_id`, `call_seq`)
+    /// as `tool_call_id`: in one transaction one `proposals` row (`args`,
+    /// the run's config `snapshot_hash`, its class from the attempt's
+    /// committed taint, each cited source with its taint now) and its
+    /// Proposal Inbox item. Only the running attempt's own `Actor::Seat`
+    /// sends it, once per attempt. Audited `inbox.created` and
+    /// `proposal.raised` (ids, class, counts; never the summary or the
+    /// patches).
+    RaiseProposal {
+        step_run_id: String,
+        tool_call_id: String,
+        call_seq: i64,
+        args: am_domain::proposal::ProposalArgs,
+        snapshot_hash: String,
     },
     /// Story 4.8 (AD-8): the approved call of Approval item `item_id`
     /// journaled `issued` before its one run; refused unless it is
@@ -1446,6 +1466,7 @@ impl WriteCommand {
             | WriteCommand::PauseStep { .. }
             | WriteCommand::FailWithItem { .. }
             | WriteCommand::HoldExternalCall { .. }
+            | WriteCommand::RaiseProposal { .. }
             | WriteCommand::BeginApprovedCall { .. }
             | WriteCommand::FinishApprovedCall { .. }
             | WriteCommand::ReturnApprovedCall { .. }
@@ -3033,6 +3054,24 @@ pub(crate) fn execute(
             item,
         } => {
             built = Some(approval::hold(tx, actor, step_run_id, call, item, &now)?);
+        }
+        WriteCommand::RaiseProposal {
+            step_run_id,
+            tool_call_id,
+            call_seq,
+            args,
+            snapshot_hash,
+        } => {
+            built = Some(proposal::raise(
+                tx,
+                actor,
+                step_run_id,
+                tool_call_id,
+                *call_seq,
+                args,
+                snapshot_hash,
+                &now,
+            )?);
         }
         WriteCommand::BeginApprovedCall { item_id } => {
             built = Some(approval::begin(tx, actor, item_id, &now)?);
@@ -5244,10 +5283,13 @@ fn check_note(decision: Decision, note: Option<&str>) -> Result<(), StoreError> 
 /// does not resolve (story 3.4, Question 3).
 fn resolved_from(kind: InboxKind) -> Option<&'static str> {
     match kind {
-        InboxKind::Proposal => Some("4.10"),
         // Story 3.21 (owner Q8): a Draft is dismissed, by a person only;
-        // story 4.8: an Approval through its own handlers.
-        InboxKind::Approval
+        // story 4.8: an Approval through its own handlers; story 4.10: a
+        // Proposal is dismissed here; part 1 has no apply (round 2: the
+        // apply arrives in part 2, bound to its own History entry and the
+        // UI session's token).
+        InboxKind::Proposal
+        | InboxKind::Approval
         | InboxKind::Review
         | InboxKind::Question
         | InboxKind::Failure
@@ -5342,6 +5384,14 @@ fn resolve_item(
                 other.as_str()
             ))),
         };
+    }
+    // Story 4.10: a Proposal's apply carries its History, so it is never
+    // a plain resolve.
+    if item.kind == InboxKind::Proposal && r.decision == Decision::Apply {
+        return Err(StoreError::Invalid(format!(
+            "refused: applying a Proposal carries its History (the config change it made), so it is not a plain resolve: dismiss it, or make the edit yourself; Inbox item {} stays open and nothing was written",
+            item.id
+        )));
     }
     if let Some(story) = resolved_from(item.kind) {
         return Err(StoreError::Invalid(format!(
@@ -5602,7 +5652,8 @@ fn apply_resolution(
         | Decision::LeaveStopped
         | Decision::RaiseOnce
         | Decision::ApproveOnce
-        | Decision::Deny => refuse(format!(
+        | Decision::Deny
+        | Decision::Apply => refuse(format!(
             "a Review item is not decided `{}`",
             decision.as_str()
         )),
@@ -6620,6 +6671,27 @@ impl Reader {
     /// holds, with its payload exactly as the model sent it.
     pub fn tool_approval(&self, item_id: &str) -> Result<Option<ToolApprovalRow>, StoreError> {
         approval::of_item(&self.conn, item_id)
+    }
+
+    /// Story 4.10: every Proposal of the run `run_id`, oldest first.
+    pub fn proposals(&self, run_id: &str) -> Result<Vec<ProposalRow>, StoreError> {
+        proposal::of_run(&self.conn, run_id)
+    }
+
+    /// Story 4.10: the Proposal `id`, if any.
+    pub fn proposal(&self, id: &str) -> Result<Option<ProposalRow>, StoreError> {
+        proposal::by_id(&self.conn, id)
+    }
+
+    /// Story 4.10: the Proposal of the Inbox item `item_id`, if any.
+    pub fn proposal_by_item(&self, item_id: &str) -> Result<Option<ProposalRow>, StoreError> {
+        proposal::of_item(&self.conn, item_id)
+    }
+
+    /// Story 4.10: every Proposal a person may still apply: its item open
+    /// and its class `ordinary` (a tainted-origin one never is).
+    pub fn approvable_proposals(&self) -> Result<Vec<ProposalRow>, StoreError> {
+        proposal::approvable(&self.conn)
     }
 
     /// Story 4.8: every external-effect call `run_id` held, oldest first.

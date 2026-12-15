@@ -579,14 +579,18 @@ fn run_is_manual(reader: &Reader, run_id: &str) -> bool {
         .is_none_or(|o| o.origin == "manual")
 }
 
+/// Story 4.10: the line a tainted-origin Proposal is shown with.
+const TAINTED_ORIGIN_LINE: &str = "Made by a step that read untrusted content, so it can never be applied; dismiss it, or start your own edit from it in the app.";
+
 /// The story a kind's decisions arrive with (Question 3).
 fn later_story(kind: InboxKind) -> Option<&'static str> {
     match kind {
-        InboxKind::Proposal => Some("4.10"),
         // Story 3.21 (owner Q8): a Draft is dismissed, as a Failure is;
         // story 4.3: a Budget ask is left stopped here, raised in the app;
-        // story 4.8: an Approval is denied here, approved in the app.
-        InboxKind::Approval
+        // story 4.8: an Approval is denied here, approved in the app; story
+        // 4.10: a Proposal is dismissed here, never applied.
+        InboxKind::Proposal
+        | InboxKind::Approval
         | InboxKind::Review
         | InboxKind::Question
         | InboxKind::Failure
@@ -1060,6 +1064,15 @@ impl Gate<'_> {
 ",
             );
         }
+        // Story 4.10 (AD-10): a tainted-origin Proposal is never applied.
+        if item.kind == InboxKind::Proposal {
+            let made = reader
+                .proposal_by_item(&item.id)
+                .map_err(|e| format!("the Proposal could not be read: {e}"))?;
+            if made.is_some_and(|p| p.class == am_domain::proposal::ProposalClass::TaintedOrigin) {
+                text.push_str(&format!("  {TAINTED_ORIGIN_LINE}\n"));
+            }
+        }
         // Story 3.10 (decision 1): a Question's offered choices, with their keys.
         for choice in &item.choices {
             text.push_str(&format!("  {}  {}\n", choice_key(*choice), choice.label()));
@@ -1121,7 +1134,16 @@ impl Gate<'_> {
                 self.answer_choice(reader, item, &run, &key, queue).await
             }
             (InboxKind::Question, "answer") => self.answer(item, &key),
-            (InboxKind::Failure | InboxKind::Draft, "d") => self.dismiss(item),
+            (InboxKind::Failure | InboxKind::Draft | InboxKind::Proposal, "d") => {
+                self.dismiss(item)
+            }
+            // Story 4.10, part 1: a Proposal is never applied from here.
+            (InboxKind::Proposal, "a" | "apply" | "approve" | "approve_once") => {
+                self.show(
+                    "A Proposal is not applied here: dismiss it, or make the edit yourself; nothing was written.\n",
+                );
+                Ok(Next::Go)
+            }
             (InboxKind::BudgetAsk, "l") => self.leave_stopped(item),
             (InboxKind::Approval, "deny") if held.is_some() => self.deny(item),
             (InboxKind::Approval, "a" | "approve" | "approve_once") => {

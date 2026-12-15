@@ -31,6 +31,7 @@ pub mod lineage;
 mod parts;
 pub mod probe;
 pub mod prompt;
+pub mod proposal_writer;
 pub mod resume;
 pub mod review;
 pub mod review_inputs;
