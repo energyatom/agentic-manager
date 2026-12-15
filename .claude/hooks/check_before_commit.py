@@ -505,6 +505,8 @@ class Seen:
         self.unknown_subs = []  # (`-C` paths, subcommand) that may be an alias
         self.not_plain = []  # why a commit command is not in the accepted plain form
         self.dirs = dirs  # folders the command may be in; None: cannot tell
+        self.env = {}  # variables the command sets, with their values
+        self.risky = []  # config or variables that make any git command run a program
 
 
 S = Seen({cwd})
@@ -665,7 +667,7 @@ CONFIG_ENV = {"HOME", "XDG_CONFIG_HOME", "PREFIX"}
 SAFE_NEIGHBOURS = {"true", "false", ":", "echo", "printf", "cat", "head", "tail", "grep", "wc"}
 # Programs that run code given as their words, a file or stdin (DR-360).
 INTERPRETERS = {"python", "python3", "perl", "ruby", "node", "osascript", "php", "lua", "tclsh", "awk", "gawk",
-                "nawk"}
+                "nawk", "tcsh", "csh", "fish"}
 CODE_OPTIONS = {"-c", "-e", "-E", "-r", "-p", "--eval", "--print", "--command"}
 VALUE_OPTIONS = {"-W", "-X", "-I", "-M", "-v", "-F", "--require", "--import"}
 # Programs that run a command line given as one of their words.
@@ -680,6 +682,7 @@ GIT_ANSWERS = {"--version", "-v", "--help", "-h", "--exec-path", "--html-path", 
 
 def note_assignment(word):
     name, value = word.split("=", 1) if "=" in word else (word, "")
+    S.env[name] = value
     if name in GIT_REDIRECTS:
         S.redirected.append(word)
     if (name.startswith("GIT_") and name not in SAFE_GIT_ENV) or name in CONFIG_ENV:
@@ -703,8 +706,8 @@ def commit_in(words, depth, stdin=None):
             note_assignment(w.raw if w.dynamic else w)
             i += 1
             continue
-        if w in WRAPPERS and not w.dynamic:
-            name = w
+        if os.path.basename(w) in WRAPPERS and not w.dynamic:
+            name = os.path.basename(w)  # `/usr/bin/env` is env
             if name in UNSAFE_WRAPPERS:
                 S.neighbours.append(name)
             if name == "xargs":
@@ -727,8 +730,8 @@ def commit_in(words, depth, stdin=None):
                 if name == "env" and (opt.startswith("--ignore-environment") or opt.startswith("--unset")
                                       or (not opt.startswith("--") and ("i" in opt or "u" in opt))):
                     S.skipping.append("env " + opt)
-                if name == "xargs" and (opt.startswith("-I") or opt.startswith("--replace")):
-                    reps.add(opt[2:] if opt.startswith("-I") and len(opt) > 2 else
+                if name == "xargs" and (opt[:2] in ("-I", "-J") or opt.startswith("--replace")):
+                    reps.add(opt[2:] if opt[:2] in ("-I", "-J") and len(opt) > 2 else
                              opt.split("=", 1)[1] if "=" in opt else words[i] if i < len(words) else "{}")
                 # Options with a value of their own.
                 if opt in WRAPPER_VALUES.get(name, ()):
@@ -739,6 +742,10 @@ def commit_in(words, depth, stdin=None):
         break
     if i >= len(words):
         return
+    if reps:
+        # Words xargs fills in from its input are not what the hook reads.
+        words = words[:i] + [new_word(x, x.raw, True, x.runs) if any(r in x for r in reps) else x
+                             for x in words[i:]]
     w, rest = words[i], words[i + 1:]
     if w.dynamic:
         S.hidden.append("the program %s, named by an expansion" % w.raw)
@@ -785,24 +792,52 @@ def commit_in(words, depth, stdin=None):
         interpreter_in(cmd, rest, stdin)
     elif cmd in ("just", "make", "gmake"):
         recipe_file(cmd, rest)
-    elif "/" in w:
-        script_file(w)
     elif cmd == "find":
         find_in(rest, depth)
-    elif cmd not in SAFE_NEIGHBOURS:
-        # Another program running git (`caffeinate git commit`, `stdbuf git
-        # commit`; any word, in case a wrapper's options were misread) or a
-        # command line (`watch 'git commit'`): a commit the hook cannot read.
-        others = words[:i] + rest
-        for k, x in enumerate(others):
-            if not x.dynamic and os.path.basename(x).casefold() in ("git", "git-commit"):
-                if may_commit(lambda: commit_in(others[k:], depth + 1)):
-                    S.hidden.append(cmd + " running git")
-                break
-        if cmd in RUNNERS:
-            for x in rest:
-                if x.dynamic or (" " in x and may_commit(lambda: analyze(lex(x), depth + 1), x)):
-                    S.hidden.append(cmd + " running " + x.raw)
+    elif cmd == "enable" or (cmd == "hash" and any("=" in x or x == "-p" for x in rest)):
+        # A builtin loaded, or a name bound to a program (`hash zz=git`).
+        S.hidden.append(cmd + " " + " ".join(x.raw for x in rest))
+    else:
+        if "/" in w:
+            script_file(w)  # a compiled program is not read, its words are
+        data = cmd in DATA_PROGRAMS and (cmd != "gh" or rest[:1] in [[s] for s in GH_DATA])
+        if cmd not in SAFE_NEIGHBOURS and not data:
+            other_program(cmd, words[:i] + rest, rest, depth, stdin)
+
+
+# Programs whose words are data: they run no command line of their own.
+# Not rg, sort, tar, less, cargo: options of theirs run a program.
+DATA_PROGRAMS = {"gh", "ls", "mkdir", "rm", "rmdir", "touch", "diff", "uniq", "cut", "tr", "jq", "tee", "cp", "mv",
+                 "ln", "chmod", "date", "basename", "dirname", "realpath", "stat", "file", "xxd", "od", "column",
+                 "nl", "paste", "comm", "cmp", "sleep", "test", "[", "read", "curl", "wget", "which", "type", "pwd",
+                 "du", "df"}
+# gh's own commands (any other word may be an alias, which can run a shell).
+GH_DATA = {"pr", "issue", "repo", "run", "api", "release", "workflow", "auth", "browse", "search", "label",
+           "status", "gist", "cache"}
+
+
+def other_program(cmd, others, rest, depth, stdin):
+    """Any other program may run what its words or input say (`caffeinate
+    git commit`, `watch 'git commit'`, `m4 <<< 'syscmd(...)'`, a copy of git
+    under another name): refused when they could make a commit."""
+    for k, x in enumerate(others):
+        if not x.dynamic and os.path.basename(x).casefold() in ("git", "git-commit"):
+            if may_commit(lambda: commit_in(others[k:], depth + 1)):
+                S.hidden.append(cmd + " running git")
+            break
+    if cmd in RUNNERS:
+        for x in rest:
+            if x.dynamic or (" " in x and may_commit(lambda: analyze(lex(x), depth + 1), x)):
+                S.hidden.append(cmd + " running " + x.raw)
+    if any(not x.dynamic and x.casefold() == "commit" for x in rest):
+        S.hidden.append(cmd + " given the word commit")
+    text = " ".join(x.raw for x in rest)
+    if stdin and stdin[0] == "text":
+        text += " " + stdin[1]
+    elif stdin and stdin[0] == "pipe":
+        text = command  # what the pipe carries is somewhere in the command
+    if mentions(text):
+        S.hidden.append(cmd + " given words or input that name git and commit")
 
 
 def change_dirs(cmd, rest):
@@ -970,7 +1005,10 @@ def find_in(rest, depth):
             while end < len(rest) and rest[end] not in (";", "+"):
                 end += 1
             run = rest[k + 1:end]
-            if run and ("{}" in run[0] or may_commit(lambda: commit_in(run, depth + 1))):
+            # `{}` is a found path, so any word holding it is read as an
+            # expansion (`git -C x {} -n`, run on a folder named commit).
+            run = [new_word(x, x.raw, True, x.runs) if "{}" in x else x for x in run]
+            if run and (run[0].dynamic or may_commit(lambda: commit_in(run, depth + 1))):
                 S.hidden.append("find " + rest[k] + " " + run[0].raw)
             k = end
         k += 1
@@ -1036,13 +1074,16 @@ def committed_on_main(path, data):
 
 
 # Read-only git subcommands: allowed beside a commit and never an alias
-# (owner, 2026-12-14, DR-347). Not fetch, pull, push, checkout, reset, merge.
-READ_ONLY_GIT = {"status", "log", "diff", "show", "ls-remote", "rev-parse", "merge-base", "ls-files", "ls-tree",
+# (owner, 2026-12-14, DR-347). Not fetch, pull, push, checkout, reset, merge;
+# not ls-remote, grep or archive (review 2026-12-16): options of theirs run a
+# program or write a file.
+READ_ONLY_GIT = {"status", "log", "diff", "show", "rev-parse", "merge-base", "ls-files", "ls-tree",
                  "cat-file", "rev-list", "describe", "blame", "shortlog", "for-each-ref", "show-ref", "name-rev",
                  "cherry", "count-objects", "var", "check-ignore", "check-attr", "diff-tree", "diff-index",
-                 "diff-files", "version", "whatchanged", "show-branch", "archive", "grep"}
+                 "diff-files", "version", "whatchanged", "show-branch"}
 LISTING = {"branch": ("dDmMcCfu", {"--delete", "--move", "--copy", "--force", "--set-upstream-to", "--unset-upstream",
-                                   "--edit-description", "--track", "--no-track", "--create-reflog"}),
+                                   "--edit-description", "--track", "--no-track", "--create-reflog",
+                                   "--set-upstream"}),
            "tag": ("dasufmFe", {"--delete", "--annotate", "--sign", "--local-user", "--force", "--message",
                                 "--file", "--edit"})}
 LIST_VALUES = {"--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--format", "--sort"}
@@ -1050,13 +1091,26 @@ CONFIG_READS = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list"
                 "--get-colorbool"}
 CONFIG_WRITES = {"--add", "--unset", "--unset-all", "--replace-all", "--rename-section", "--remove-section", "-e",
                  "--edit"}
+# `git config` options that take the next word as their value.
+CONFIG_VALUES = {"-f", "--file", "--blob", "--type", "--default", "--value", "--comment", "--url", "-t"}
+
+
+def first_word(args, value_options):
+    """The first word that is no option nor an option's value."""
+    k = 0
+    while k < len(args):
+        a = args[k]
+        if not a.startswith("-"):
+            return a
+        k += 2 if a in value_options else 1
+    return None
 
 
 def read_only(sub, args):
     """`git <sub> <args>` only reads."""
     if sub in READ_ONLY_GIT:
-        return not (sub == "grep" and any(a.startswith("-O") or a.startswith("--open-files") for a in args))
-    first = next((a for a in args if not a.startswith("-")), None)
+        return True
+    first = first_word(args, CONFIG_VALUES if sub == "config" else ())
     if sub in LISTING:
         short, long = LISTING[sub]
         listing, positional, k = False, False, 0
@@ -1066,7 +1120,9 @@ def read_only(sub, args):
             if a in ("-l", "--list", "--show-current"):
                 listing = True
             elif a.startswith("--"):
-                if a.split("=", 1)[0] in long:
+                name = a.split("=", 1)[0]
+                # A write option or git's abbreviation of one (`--set-u=`).
+                if name not in LIST_VALUES and takes_value(name, long):
                     return False
                 if a in LIST_VALUES:
                     k += 1
@@ -1133,10 +1189,13 @@ def git_in(prefix, git_word, rest, depth, reps):
         if key in PROGRAM_KEYS or key.startswith("pager.") or key.endswith(PROGRAM_KEY_ENDS):
             # A config value git runs as a shell command (`core.pager=...`).
             run_line("git -c " + key, value.split("=", 1)[1] if "=" in value else "", depth)
+    if any(a.startswith("ext::") or a.startswith("fd::") for a in rest):
+        S.hidden.append("git with an ext:: or fd:: address")  # the address is a command
     if j >= len(rest):
-        if rest and not all(w in GIT_ANSWERS for w in rest):
-            # Nothing names the subcommand (`xargs git -C x`): it comes from
-            # elsewhere. A bare `git` is only a mention (`command -v git`).
+        if reps or (rest and not all(w in GIT_ANSWERS for w in rest)):
+            # Nothing names the subcommand (`xargs git`, `xargs git -C x`):
+            # it comes from elsewhere. A bare `git` is only a mention
+            # (`command -v git`).
             S.hidden.append("git " + " ".join(x.raw for x in rest))
         return
     sub, args = rest[j], rest[j + 1:]
@@ -1145,13 +1204,27 @@ def git_in(prefix, git_word, rest, depth, reps):
         return
     if sub.casefold() == "commit":
         flags = commit_flags(args)
-        if flags["dry_run"] and sub == "commit" and not any(a.dynamic for a in args):
-            return  # `git commit --dry-run` makes no commit
+        before = len(S.not_plain)
         if sub.raw != "commit":
             S.not_plain.append("the subcommand " + sub.raw)
         plain_commit(prefix, git_word, rest[:j], args, depth)
+        if flags["dry_run"] and len(S.not_plain) == before and not configs and not S.skipping \
+                and not S.redirected:
+            del S.not_plain[before:]
+            return  # a plain `git commit --dry-run` makes no commit
         S.commits.append((paths, flags))
         return
+    # Config or environment that runs programs on any git command, not only
+    # a commit (review 2026-12-16). A commit's own are refused by the plain
+    # form.
+    for name in PROGRAM_ENV:
+        if name in S.env:
+            run_line(name, S.env[name], depth)  # `PAGER='...' git log` runs it
+    S.risky += ["-c " + v.split("=", 1)[0] for v in configs if risky_key(v.split("=", 1)[0].lower())]
+    S.risky += [n for n in S.env if (n.startswith("GIT_") and n not in SAFE_GIT_ENV) or n in CONFIG_ENV]
+    if sub == "config" and not read_only(sub, args) \
+            and any(a.dynamic or risky_key(a.split("=", 1)[0].lower()) for a in args):
+        S.risky.append("git config " + " ".join(a.raw for a in args))
     safe = sub == "add" or read_only(sub, args)
     if not safe:
         S.neighbours.append("git " + sub)
@@ -1165,25 +1238,34 @@ def git_in(prefix, git_word, rest, depth, reps):
         S.forced_adds.append(" ".join(rest))
     # Options whose value git runs as a command line.
     options = SUB_EXEC.get(sub, set())
+    # Matched by git's abbreviations too (`--upload-pa=`, `rebase --exe`).
+    longs = {o for o in options if o.startswith("--")}
     for k, a in enumerate(args):
         name = a.split("=", 1)[0]
-        if name in options and "=" in a:
-            run_line("git %s %s" % (sub, name), new_word(a.split("=", 1)[1], a.raw, a.dynamic, []), depth)
-        elif a in options and k + 1 < len(args):
+        if a.startswith("--") and takes_value(name, longs):
+            if "=" in a:
+                run_line("git %s %s" % (sub, name), new_word(a.split("=", 1)[1], a.raw, a.dynamic, []), depth)
+            elif sub not in OPTIONAL_VALUE and k + 1 < len(args):
+                run_line("git %s %s" % (sub, a), args[k + 1], depth)
+        elif a in options and sub not in OPTIONAL_VALUE and k + 1 < len(args):
             run_line("git %s %s" % (sub, a), args[k + 1], depth)
         elif a[:2] in options and len(a) > 2 and not a.startswith("--"):
             run_line("git %s %s" % (sub, a[:2]), new_word(a[2:], a.raw, a.dynamic, []), depth)
     if sub in ("submodule", "bisect") and args[:1] in (["foreach"], ["run"]):
+        line = [a for a in args[1:] if a not in ("--recursive", "-q", "--quiet")]
         if any(a.dynamic for a in args):
             S.hidden.append("git " + sub + " of an expansion")
-        else:
-            analyze(lex(" ".join(a for a in args[1:] if a not in ("--recursive", "-q", "--quiet"))), depth + 1)
+        elif line:
+            # One word is a shell line; several are a command and its
+            # arguments, rebuilt quoted (`bisect run sh -c '...'`).
+            analyze(lex(line[0] if len(line) == 1 else shlex.join(line)), depth + 1)
 
 
 # git options and config keys whose value git runs as a shell command line.
 SUB_EXEC = {"rebase": {"-x", "--exec"}, "difftool": {"-x", "--extcmd"}, "clone": {"-u", "--upload-pack"},
-            "ls-remote": {"--upload-pack"}, "fetch": {"--upload-pack"}, "pull": {"--upload-pack"},
+            "ls-remote": {"--upload-pack", "--exec"}, "fetch": {"--upload-pack"}, "pull": {"--upload-pack"},
             "push": {"--receive-pack", "--exec"}, "archive": {"--exec"},
+            "grep": {"-O", "--open-files-in-pager"},
             "filter-branch": {"--setup", "--env-filter", "--tree-filter", "--index-filter", "--parent-filter",
                               "--msg-filter", "--commit-filter", "--tag-name-filter"}}
 PROGRAM_KEYS = {"core.fsmonitor", "core.pager", "core.editor", "sequence.editor", "core.sshcommand",
@@ -1191,6 +1273,18 @@ PROGRAM_KEYS = {"core.fsmonitor", "core.pager", "core.editor", "sequence.editor"
                 "uploadpack.packobjectshook"}
 PROGRAM_KEY_ENDS = (".command", ".textconv", ".program", ".helper", ".cmd", ".sshcommand", ".driver", ".clean",
                     ".smudge", ".process", ".receivepack", ".uploadpack")
+# Subcommands whose program option takes only an attached value (`grep -O`).
+OPTIONAL_VALUE = {"grep"}
+# Variables whose value git runs as a command line.
+PROGRAM_ENV = ("PAGER", "GIT_PAGER", "EDITOR", "VISUAL", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_SSH",
+               "GIT_SSH_COMMAND", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_EXTERNAL_DIFF", "LESSOPEN", "LESSCLOSE")
+
+
+def risky_key(key):
+    """A config key whose value runs a program, names other config, hooks or
+    templates, or allows the ext:: transport."""
+    return (key in PROGRAM_KEYS or key.endswith(PROGRAM_KEY_ENDS) or key == "core.hookspath"
+            or key.startswith(("pager.", "alias.", "include.", "includeif.", "protocol.", "init.templatedir")))
 
 
 def run_line(what, line, depth):
@@ -1253,7 +1347,7 @@ def check_alias(folder, sub, known, depth=0):
 SAFE_COMMIT_ENV = {"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE", "GIT_COMMITTER_NAME",
                    "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE"}
 SAFE_COMMIT_CONFIG = {"user.name", "user.email"}
-COMMIT_NOVALUE = {"--all", "--no-verify", "--verify", "--amend", "--quiet", "--allow-empty",
+COMMIT_NOVALUE = {"--all", "--no-verify", "--verify", "--amend", "--quiet", "--allow-empty", "--dry-run",
                   "--allow-empty-message", "--signoff", "--no-signoff", "--no-edit", "--only", "--include",
                   "--reset-author", "--no-gpg-sign", "--verbose"}
 COMMIT_VALUE = {"--message", "--file", "--author", "--date", "--cleanup", "--trailer", "--fixup", "--squash",
@@ -1350,6 +1444,12 @@ def is_prefix(word, option, shortest):
     return len(word) >= len(shortest) and option.startswith(word)
 
 
+def takes_value(name, options):
+    """`name` is one of `options` or an abbreviation git may read as one
+    (review 2026-12-16: `--mess` takes the next word as its value)."""
+    return len(name) > 2 and any(o.startswith(name) for o in options)
+
+
 def commit_flags(args):
     """{"no_verify", "amend"} of a commit's own options: `--no-verify`, `-n`
     (also inside a short cluster such as `-anm`) and any prefix of
@@ -1378,8 +1478,8 @@ def commit_flags(args):
                 amend = True
             elif is_prefix(name, "--no-amend", "--no-am"):
                 amend = False
-            elif w in COMMIT_LONG_VALUE:
-                i += 1
+            elif "=" not in w and takes_value(name, COMMIT_LONG_VALUE):
+                i += 1  # git's abbreviation (`--mess`) takes the next word too
         elif w.startswith("-") and len(w) > 1:
             for k, c in enumerate(w[1:], 1):
                 if c == "n":
@@ -1589,7 +1689,11 @@ if unknown_subs:
             block("git's help.autocorrect is %r, so the unknown subcommand %r may run as another one, such "
                   "as commit. Command refused." % (value.strip(), sub))
 
+RISKY = ("this command sets %s, which makes git run a program or read other config, so the hook cannot tell "
+         "whether it commits. Command refused.")
 if not commits:
+    if S.risky:
+        block(RISKY % ", ".join(dict.fromkeys(S.risky)))
     sys.exit(0)
 
 # Review round 2 (M1): the terminal tool's shell keeps exports and aliases
@@ -1611,13 +1715,15 @@ if not_plain or why_not:
     block(PLAIN + "This command has %s. Commit refused." % ", ".join(sorted(set(not_plain + why_not))))
 
 ALONE = ("git's pre-commit hook gates this commit while the command runs, so a commit runs alone in its "
-         "command: only `git add`, read-only git commands (status, log, diff, show, ls-remote, rev-parse, "
+         "command: only `git add`, read-only git commands (status, log, diff, show, rev-parse, "
          "merge-base, branch --list, worktree list, remote -v, config --get, ...), `echo`, `printf`, `cat` and "
          "`true` may sit beside it, with no output written to a file. ")
 if neighbours:
     block(ALONE + "This one also runs %s. Commit refused." % ", ".join(sorted(set(neighbours))))
 if writes:
     block(ALONE + "This one writes %s. Commit refused." % ", ".join(writes))
+if S.risky:
+    block(RISKY % ", ".join(dict.fromkeys(S.risky)))
 
 # One check per tree; most commands commit once.
 targets, any_no_verify, any_gated, any_amend = [], {}, {}, {}
