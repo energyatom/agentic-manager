@@ -64,6 +64,19 @@
 //! after a person's Approve once does [`ToolGate::run_approved`] run the
 //! stored call, on a gate built [`ToolGate::approving`] over the runner,
 //! and only for an external-effect tool that gate holds.
+//!
+//! Story 4.9 (AD-10, AD-11's tainted-read rule as amended 2026-11-18,
+//! AD-12): a read-class network call (a manifest of class Read whose
+//! network need is not `None`) made by a tainted attempt runs only when its
+//! arguments are exactly one `url`, byte-identical to a URL recorded for the
+//! step run ([`StepNet::trusted_urls`], or returned to it by a
+//! `SearchProvider` tool) on a host one of the seat's patterns admits, or,
+//! for a search, exactly one `query` whose every word is a word of the
+//! attempt's instructions ([`StepNet::instruction_words`]). Any other such
+//! call is admitted as a hold ([`HoldKind::TaintedRead`]) and never run. A
+//! call [`ToolGate::run`] runs goes to [`ToolRunner::run_at`] with the seat
+//! and, for a tainted attempt, the step run's recorded URL set, which the
+//! tool hands the egress client (`Caller::TaintedSeat`).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -76,9 +89,10 @@ use am_domain::rows::{
     DeclaredTable, PreparedRow, RowOp, RowStatus, RowTool, RowWrite, RowWriteError, RowWriter,
     RowWritten,
 };
+use am_domain::tool_manifest::{NetworkNeed, ToolPlace};
 use am_domain::{
-    Actor, AuditEvent, AuditSink, BoxFuture, CancelSignal, EngineResult, Taint, ToolCall,
-    ToolRunner, ToolSpec, UntrustedData,
+    Actor, AuditEvent, AuditSink, BoxFuture, CancelSignal, EngineResult, Instruction, Message,
+    Part, Taint, ToolCall, ToolRunner, ToolSpec, UntrustedData,
 };
 use am_store::{Reader, StoreError};
 
@@ -129,6 +143,8 @@ pub struct ToolManifest {
     pub class: ActionClass,
     /// How many times one step may call this tool; 0 means never.
     pub max_uses_per_step: u32,
+    /// Story 4.9: what the tool needs from the network (AD-12).
+    pub network: NetworkNeed,
 }
 
 impl ToolManifest {
@@ -137,6 +153,7 @@ impl ToolManifest {
             name: m.id,
             class: ActionClass::of(m.class),
             max_uses_per_step: m.max_uses_per_step,
+            network: m.network,
         }
     }
 }
@@ -152,13 +169,207 @@ pub enum GateDecision {
 /// What the gate needs to know of the step a call is made in (story 3.6):
 /// the seat's grants (its capabilities' expansion, AD-46: nothing else
 /// grants a tool), the seat's team, the one table the step declares and
-/// (story 3.20) the one document it declares.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// (story 3.20) the one document it declares; (story 4.9) what its attempt
+/// recorded for the tainted-read rule.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StepTools {
     pub grants: BTreeSet<String>,
     pub seat_team: String,
     pub table: Option<DeclaredTable>,
     pub document: Option<String>,
+    pub net: StepNet,
+}
+
+/// Story 4.9 (AD-11's tainted-read rule): what an attempt's trusted parts
+/// give its read-class network calls. `trusted_urls`: every URL in the text
+/// of its `Part::Trusted` parts; `instruction_runs`: the words of each of
+/// its Instruction parts on AD-11's list (role instructions, goal,
+/// backstory, attached skills, CEO goals, unexpired guidance notes and the
+/// step instruction; round 2), one run per part, in order. An untrusted
+/// part, a tool result, the model's own text and any other Instruction part
+/// (a memory note, reference file names, saved links, the Today, author or
+/// fence line) add nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StepNet {
+    pub trusted_urls: BTreeSet<String>,
+    pub instruction_runs: Vec<Vec<String>>,
+}
+
+impl StepNet {
+    /// The attempt's recorded URLs and instruction runs: `instructions` are
+    /// its Instruction parts on AD-11's list
+    /// ([`crate::prompt::Assembled::ad11`]); `messages` give only the URLs
+    /// of their trusted parts.
+    pub fn of(instructions: &[Instruction], messages: &[Message]) -> StepNet {
+        let mut net = StepNet::default();
+        for instruction in instructions {
+            let run: Vec<String> = words_of(instruction.text()).collect();
+            if !run.is_empty() {
+                net.instruction_runs.push(run);
+            }
+        }
+        for part in messages.iter().flat_map(|m| m.parts.iter()) {
+            if let Part::Trusted(input) = part {
+                net.trusted_urls.extend(urls_in(input.text()));
+            }
+        }
+        net
+    }
+}
+
+/// Story 4.9: the words of an Instruction part as the search rule reads
+/// them: split on whitespace, each with leading and trailing ASCII
+/// punctuation trimmed; a word that becomes empty is dropped.
+fn words_of(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split_whitespace()
+        .map(|w| w.trim_matches(|c: char| c.is_ascii_punctuation()))
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+}
+
+/// Story 4.9: the URLs in `text`: tokens split on whitespace and
+/// `<>"'()[]{}` and the backtick that start `http://` or `https://`, each
+/// as found and also with trailing `.,;:!?` trimmed.
+fn urls_in(text: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    for token in text.split(|c: char| c.is_whitespace() || "<>\"'()[]{}`".contains(c)) {
+        if !(token.starts_with("http://") || token.starts_with("https://")) {
+            continue;
+        }
+        urls.push(token.to_string());
+        let trimmed = token.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        if trimmed != token {
+            urls.push(trimmed.to_string());
+        }
+    }
+    urls
+}
+
+/// Story 4.9: the scheme, host and port of `url` as the gate reads it:
+/// `http://` or `https://`, then the authority up to the first `/`, `?` or
+/// `#`. `None` for any other scheme, a URL holding whitespace, a control
+/// character or `\`, an authority holding `@` or `[`, an empty host or a
+/// port that is not a number from 1 to 65535.
+fn url_parts(url: &str) -> Option<(&'static str, &str, u16)> {
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return None;
+    }
+    let (scheme, rest, default) = if let Some(rest) = url.strip_prefix("https://") {
+        ("https", rest, 443)
+    } else {
+        ("http", url.strip_prefix("http://")?, 80)
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains(['@', '[', ']']) {
+        return None;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            match port.parse::<u16>() {
+                Ok(p) if p > 0 => (host, p),
+                _ => return None,
+            }
+        }
+        None => (authority, default),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme, host, port))
+}
+
+/// Story 4.9: the one argument the tainted-read rule reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolArgument {
+    /// A fetch's `url`.
+    Url,
+    /// A search's `query`.
+    Query,
+}
+
+/// Story 4.9 (round 2, LOW 4): the one string of a tool call's arguments
+/// (never the model's reply text) when they are a JSON object of exactly
+/// one key, `argument`'s, written once, whose value is a string; otherwise
+/// `None`. Returns only that string, never a parsed value.
+fn single_argument(arguments_json: &str, argument: ToolArgument) -> Option<String> {
+    let key = match argument {
+        ToolArgument::Url => "url",
+        ToolArgument::Query => "query",
+    };
+    let serde_json::Value::Object(object) = serde_json::from_str(arguments_json).ok()? else {
+        return None;
+    };
+    // Round 2, LOW 3: a key written twice is kept once by the parser, so
+    // the object's keys are counted in the text too.
+    if object.len() != 1 || top_level_keys(arguments_json) != 1 {
+        return None;
+    }
+    object.get(key)?.as_str().map(str::to_string)
+}
+
+/// The number of keys written in the top-level object of `json` (valid
+/// JSON): its `:` outside strings at depth one.
+fn top_level_keys(json: &str) -> usize {
+    let (mut depth, mut in_string, mut escaped, mut keys) = (0usize, false, false, 0usize);
+    for b in json.bytes() {
+        if in_string {
+            match (escaped, b) {
+                (true, _) => escaped = false,
+                (false, b'\\') => escaped = true,
+                (false, b'"') => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            b':' if depth == 1 => keys += 1,
+            _ => {}
+        }
+    }
+    keys
+}
+
+/// Story 4.9: the host a held read's arguments name, when they are one
+/// `url` the gate's parser reads; otherwise `None`.
+pub fn read_host(arguments_json: &str) -> Option<String> {
+    let url = single_argument(arguments_json, ToolArgument::Url)?;
+    url_parts(&url).map(|(_, host, _)| host.to_string())
+}
+
+/// Story 4.9 (round 2): a tainted search's arguments are exactly one
+/// `query`, byte-identical to a contiguous run of one Instruction part's
+/// words joined by single ASCII spaces (case kept): no added punctuation,
+/// other whitespace, reordering, repetition or words from two parts.
+fn query_passes(step: &StepTools, arguments_json: &str) -> bool {
+    let Some(query) = single_argument(arguments_json, ToolArgument::Query) else {
+        return false;
+    };
+    let words: Vec<&str> = query.split(' ').collect();
+    step.net.instruction_runs.iter().any(|run| {
+        run.windows(words.len())
+            .any(|w| w.iter().zip(&words).all(|(a, b)| a == b))
+    })
+}
+
+/// Why a call that ToolGate admitted is held instead of run (story 4.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldKind {
+    /// Story 4.8: an external-effect call, run only after a person's
+    /// Approve once.
+    External,
+    /// Story 4.9: a tainted attempt's read-class network call that is not
+    /// a recorded URL on an allowed host (or a search of the step's
+    /// instruction words); never run.
+    TaintedRead,
 }
 
 /// Where a call stands in the journal (story 3.6): its attempt's step run,
@@ -206,15 +417,23 @@ pub struct Permit {
     /// The document the call writes (`write_document` only).
     document: Option<String>,
     /// Story 4.8: an external-effect call, which runs only after a
-    /// person's Approve once (never through [`ToolGate::run`]).
-    approval: bool,
+    /// person's Approve once (never through [`ToolGate::run`]); story 4.9:
+    /// or a tainted read that breaks the tainted-read rule, never run.
+    hold: Option<HoldKind>,
+    /// Story 4.9: the step run's recorded URL set, for a tainted attempt.
+    recorded_urls: Option<Vec<String>>,
 }
 
 impl Permit {
-    /// Story 4.8: whether the admitted call is an external-effect call,
-    /// held for a person's Approve once instead of run.
+    /// Story 4.8: whether the admitted call is held for a person instead of
+    /// run (an external-effect call, or story 4.9's held tainted read).
     pub fn needs_approval(&self) -> bool {
-        self.approval
+        self.hold.is_some()
+    }
+
+    /// Story 4.9: why the admitted call is held, if it is.
+    pub fn hold(&self) -> Option<HoldKind> {
+        self.hold
     }
 }
 
@@ -273,6 +492,9 @@ pub struct ToolGate {
     duplicates: Vec<String>,
     /// Built-in ids the runner declared too: the built-in's manifest stands.
     shadowing: Vec<String>,
+    /// Story 4.9: the URLs a `SearchProvider` tool returned, per step run
+    /// id, in this process.
+    recorded: Arc<Mutex<HashMap<String, BTreeSet<String>>>>,
 }
 
 impl ToolGate {
@@ -293,6 +515,7 @@ impl ToolGate {
             id: NEXT_GATE.fetch_add(1, Ordering::Relaxed),
             duplicates: Vec::new(),
             shadowing: Vec::new(),
+            recorded: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -579,10 +802,11 @@ impl ToolGate {
         match self.decide(actor, &place.step_run_id, step, Some(place.taint), &call) {
             GateDecision::Allow => Ok(Permit {
                 gate: self.id,
-                approval: self
-                    .manifests
-                    .get(&call.name)
-                    .is_some_and(|m| m.class == ActionClass::ExternalEffect),
+                hold: self.hold_of(actor, step, place, &call),
+                recorded_urls: place
+                    .taint
+                    .is_tainted()
+                    .then(|| self.recorded_set(step, &place.step_run_id)),
                 table: (call.name == TABLE_WRITE)
                     .then(|| step.table.clone())
                     .flatten(),
@@ -595,6 +819,93 @@ impl ToolGate {
             }),
             GateDecision::Refuse(why) => Err(why),
         }
+    }
+
+    /// Story 4.9: the URLs recorded for the step run `step_run_id`: its
+    /// attempt's trusted URLs and those a search returned to it.
+    fn recorded_set(&self, step: &StepTools, step_run_id: &str) -> Vec<String> {
+        let mut set = step.net.trusted_urls.clone();
+        let recorded = self.recorded.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(returned) = recorded.get(step_run_id) {
+            set.extend(returned.iter().cloned());
+        }
+        set.into_iter().collect()
+    }
+
+    /// Story 4.8 and 4.9: why an allowed call is held, if it is: an
+    /// external-effect call always; a tainted attempt's read-class network
+    /// call that breaks the tainted-read rule.
+    fn hold_of(
+        &self,
+        actor: &Actor,
+        step: &StepTools,
+        place: &CallPlace,
+        call: &ToolCall,
+    ) -> Option<HoldKind> {
+        let manifest = self.manifests.get(&call.name)?;
+        if manifest.class == ActionClass::ExternalEffect {
+            return Some(HoldKind::External);
+        }
+        if !place.taint.is_tainted() {
+            return None;
+        }
+        // Round 2, MEDIUM 3: a runner's tool is the runner's word for what
+        // it reaches, so in a tainted attempt one that declares no network
+        // is checked as a fetch; a runner's local write is held.
+        let runner_tool = self.runs.contains(&call.name);
+        if runner_tool && manifest.class != ActionClass::Read {
+            return Some(HoldKind::TaintedRead);
+        }
+        let network = match manifest.network {
+            NetworkNeed::None if runner_tool => NetworkNeed::AllowListedHosts,
+            network => network,
+        };
+        if manifest.class != ActionClass::Read || network == NetworkNeed::None {
+            return None;
+        }
+        let passes = match network {
+            NetworkNeed::None => true,
+            NetworkNeed::AllowListedHosts => {
+                self.url_passes(actor, step, &place.step_run_id, &call.arguments_json)
+            }
+            NetworkNeed::SearchProvider => query_passes(step, &call.arguments_json),
+        };
+        (!passes).then_some(HoldKind::TaintedRead)
+    }
+
+    /// Story 4.9: a tainted fetch's arguments are exactly one `url`,
+    /// recorded for the step run byte for byte, whose scheme, host and port
+    /// one of the seat's patterns admits.
+    fn url_passes(
+        &self,
+        actor: &Actor,
+        step: &StepTools,
+        step_run_id: &str,
+        arguments_json: &str,
+    ) -> bool {
+        let Some(url) = single_argument(arguments_json, ToolArgument::Url) else {
+            return false;
+        };
+        let recorded = step.net.trusted_urls.contains(&url)
+            || self
+                .recorded
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(step_run_id)
+                .is_some_and(|set| set.contains(&url));
+        if !recorded {
+            return false;
+        }
+        let Some((scheme, host, port)) = url_parts(&url) else {
+            return false;
+        };
+        let Actor::Seat { seat, .. } = actor else {
+            return false;
+        };
+        let Some(patterns) = self.runner.as_ref().and_then(|r| r.seat_hosts(seat)) else {
+            return false;
+        };
+        patterns.iter().any(|p| p.admits(scheme, host, port))
     }
 
     /// Runs an admitted call: `table_write` through the row tool and the
@@ -614,14 +925,25 @@ impl ToolGate {
             });
         }
         // Story 4.8 (AD-15): an external-effect call never runs before a
-        // person's Approve once.
-        if permit.approval {
-            return Box::pin(async {
-                Err(GateError::Store(
-                    "an external-effect call runs only after a person's Approve once, so it was not run"
-                        .to_string(),
-                ))
-            });
+        // person's Approve once; story 4.9: a held tainted read never runs.
+        match permit.hold {
+            Some(HoldKind::External) => {
+                return Box::pin(async {
+                    Err(GateError::Store(
+                        "an external-effect call runs only after a person's Approve once, so it was not run"
+                            .to_string(),
+                    ))
+                });
+            }
+            Some(HoldKind::TaintedRead) => {
+                return Box::pin(async {
+                    Err(GateError::Store(
+                        "the read was held because its step read untrusted content, so it was not run"
+                            .to_string(),
+                    ))
+                });
+            }
+            None => {}
         }
         if permit.call.name == TABLE_WRITE {
             let written = self.write(permit);
@@ -633,12 +955,35 @@ impl ToolGate {
         }
         match &self.runner {
             Some(runner) => {
-                let running = runner.run(permit.call, cancel);
+                let at = ToolPlace {
+                    seat: match &permit.actor {
+                        Actor::Seat { seat, .. } => seat.clone(),
+                        _ => String::new(),
+                    },
+                    recorded_urls: permit.recorded_urls,
+                };
+                // Story 4.9: the URLs a search provider's tool returned are
+                // recorded for the step run that made the call.
+                let records = self
+                    .manifests
+                    .get(&permit.call.name)
+                    .is_some_and(|m| m.network == NetworkNeed::SearchProvider)
+                    .then(|| permit.place.step_run_id.clone());
+                let running = runner.run_at(permit.call, at, cancel);
+                let recorded = self.recorded.clone();
                 Box::pin(async move {
-                    running
-                        .await
-                        .map(GateOutput::Untrusted)
-                        .map_err(GateError::Tool)
+                    let ran = running.await.map_err(GateError::Tool)?;
+                    if let Some(step_run_id) = records
+                        && !ran.returned_urls.is_empty()
+                    {
+                        recorded
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .entry(step_run_id)
+                            .or_default()
+                            .extend(ran.returned_urls);
+                    }
+                    Ok(GateOutput::Untrusted(ran.data))
                 })
             }
             None => {
@@ -1048,6 +1393,7 @@ mod tests {
             name: name.to_string(),
             class: ActionClass::Read,
             max_uses_per_step: max,
+            network: NetworkNeed::None,
         }
     }
 
@@ -1058,6 +1404,7 @@ mod tests {
             seat_team: "core".to_string(),
             table: None,
             document: None,
+            net: StepNet::default(),
         }
     }
 

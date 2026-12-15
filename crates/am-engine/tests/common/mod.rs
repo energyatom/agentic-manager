@@ -173,11 +173,15 @@ pub fn ok_usage(text: &str, input_tokens: u64, output_tokens: u64) -> Act {
     }
 }
 
-/// A turn that asks for the fixture tool once.
+/// A turn that asks for the fixture tool once (story 4.9, round 2: with
+/// arguments a tainted attempt's search passes with).
 pub fn asks_tool() -> Act {
     Act::Reply {
         text: "let me look".into(),
-        tool: Some((am_testkit::FixtureTool::NAME.into(), "{\"n\":1}".into())),
+        tool: Some((
+            am_testkit::FixtureTool::NAME.into(),
+            am_testkit::FixtureTool::QUERY_ARGS.into(),
+        )),
         usage: Some(Usage {
             input_tokens: 10,
             output_tokens: 2,

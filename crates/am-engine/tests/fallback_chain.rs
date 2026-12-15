@@ -49,7 +49,9 @@ async fn run_tools(p: &Project, plan: &RunPlan) -> RunOutcome {
         "manual",
         plan,
         CancellationToken::new(),
-        FixtureTool::new(),
+        // Story 4.9, round 2: a turn after a tool result is tainted, so the
+        // fixture is a search of the step's instruction words.
+        FixtureTool::searching(),
     )
     .await
     .unwrap()

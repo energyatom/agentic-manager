@@ -928,6 +928,20 @@ path = "tests/trust/rule_08_drop_folder.rs"
 name = "rule_08_derived_records"
 path = "tests/trust/rule_08_derived_records.rs"
 
+# Story 4.9: untrusted content taints the step (AD-11's tainted-read rule,
+# AD-12's recorded URL set, the injection pack).
+[[test]]
+name = "rule_08_tainted_reads"
+path = "tests/trust/rule_08_tainted_reads.rs"
+
+[[test]]
+name = "rule_08_egress_recorded"
+path = "tests/trust/rule_08_egress_recorded.rs"
+
+[[test]]
+name = "rule_08_injection_pack"
+path = "tests/trust/rule_08_injection_pack.rs"
+
 [[test]]
 name = "connectors_consume"
 path = "tests/trust/connectors_consume.rs"

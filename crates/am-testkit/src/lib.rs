@@ -850,6 +850,7 @@ impl CollectEvents {
 /// story's caps refuse it.
 pub struct FixtureTool {
     runs: AtomicUsize,
+    network: am_domain::tool_manifest::NetworkNeed,
 }
 
 impl FixtureTool {
@@ -858,9 +859,27 @@ impl FixtureTool {
     /// The fixed text of every result.
     pub const RESULT: &str = "The fixture tool read this fixed text.";
 
+    /// Story 4.9, round 2: arguments a tainted attempt's search passes
+    /// with, the words of every test step's instruction ("Do the work of
+    /// step <key>.").
+    pub const QUERY_ARGS: &str = "{\"query\":\"Do the work\"}";
+
     pub fn new() -> Arc<FixtureTool> {
         Arc::new(FixtureTool {
             runs: AtomicUsize::new(0),
+            network: am_domain::tool_manifest::NetworkNeed::None,
+        })
+    }
+
+    /// Story 4.9, round 2: the same tool declared as a search
+    /// (`NetworkNeed::SearchProvider`), so a tainted attempt may go on
+    /// calling it with [`FixtureTool::QUERY_ARGS`] (AD-11's search rule); a
+    /// tool that declares no network is checked as a fetch there, and held.
+    /// It still sends nothing.
+    pub fn searching() -> Arc<FixtureTool> {
+        Arc::new(FixtureTool {
+            runs: AtomicUsize::new(0),
+            network: am_domain::tool_manifest::NetworkNeed::SearchProvider,
         })
     }
 
@@ -875,9 +894,28 @@ impl am_domain::ToolRunner for FixtureTool {
         vec![am_domain::tool_manifest::ToolManifest {
             id: FixtureTool::NAME.to_string(),
             class: am_domain::tool_manifest::ActionClass::Read,
-            network: am_domain::tool_manifest::NetworkNeed::None,
+            network: self.network,
             max_uses_per_step: 100,
         }]
+    }
+
+    /// Story 4.9, round 2: the fixture sends nothing, so it honours a
+    /// tainted place's recorded set by using no network at all.
+    fn run_at(
+        &self,
+        call: ToolCall,
+        _at: am_domain::tool_manifest::ToolPlace,
+        cancel: Arc<dyn CancelSignal>,
+    ) -> BoxFuture<Result<am_domain::tool_manifest::ToolReturn, String>> {
+        let running = am_domain::ToolRunner::run(self, call, cancel);
+        Box::pin(async move {
+            running
+                .await
+                .map(|data| am_domain::tool_manifest::ToolReturn {
+                    data,
+                    returned_urls: Vec::new(),
+                })
+        })
     }
 
     fn run(
@@ -1062,6 +1100,262 @@ impl am_domain::ToolRunner for ExternalTool {
                 result,
             ))
         })
+    }
+}
+
+/// Story 4.9 (AD-11's tainted-read rule, AD-12): one runner of three
+/// fixture tools for the RULE-8 tests, tests only (as [`FixtureTool`]):
+///
+/// - [`NetFixtureTools::FETCH`] (read, allow-listed hosts): `{"url"}` is a
+///   GET through the egress client it was built over, as
+///   `Caller::TaintedSeat` with the step run's recorded set when the call's
+///   place carries one, else as `Caller::Seat`; the body text comes back
+///   untrusted.
+/// - [`NetFixtureTools::SEARCH`] (read, search provider): `{"query"}` gets
+///   the canned result URLs given at build, with no network; they are its
+///   `returned_urls`, and a text listing them is its result.
+/// - [`NetFixtureTools::SEND`] (external-effect, host
+///   [`NetFixtureTools::SEND_HOST`]): records its arguments, reaches no
+///   host.
+///
+/// Its `seat_hosts` answers from the map given at build. Every fetched URL,
+/// query, send and place is kept for assertions.
+pub struct NetFixtureTools {
+    egress: Arc<dyn am_domain::EgressClient>,
+    hosts: HashMap<String, Vec<String>>,
+    results: HashMap<String, Vec<String>>,
+    fetched: Mutex<Vec<String>>,
+    queries: Mutex<Vec<String>>,
+    sent: Mutex<Vec<String>>,
+    places: Mutex<Vec<am_domain::tool_manifest::ToolPlace>>,
+}
+
+impl NetFixtureTools {
+    /// The fetch tool's id.
+    pub const FETCH: &str = "fixture_fetch";
+    /// The search tool's id.
+    pub const SEARCH: &str = "fixture_search";
+    /// The send tool's id.
+    pub const SEND: &str = "fixture_send";
+    /// The host the send names (an `.invalid` name: never reached).
+    pub const SEND_HOST: &str = "effect.invalid";
+
+    /// The tools over `egress`, with no seat hosts and no search results.
+    pub fn new(egress: Arc<dyn am_domain::EgressClient>) -> NetFixtureTools {
+        NetFixtureTools {
+            egress,
+            hosts: HashMap::new(),
+            results: HashMap::new(),
+            fetched: Mutex::new(Vec::new()),
+            queries: Mutex::new(Vec::new()),
+            sent: Mutex::new(Vec::new()),
+            places: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// `seat` may reach `hosts` (host patterns), as `seat_hosts` answers.
+    pub fn seat(mut self, seat: &str, hosts: &[&str]) -> NetFixtureTools {
+        self.hosts.insert(
+            seat.to_string(),
+            hosts.iter().map(|h| h.to_string()).collect(),
+        );
+        self
+    }
+
+    /// The search answers `query` with `urls`.
+    pub fn results(mut self, query: &str, urls: &[&str]) -> NetFixtureTools {
+        self.results.insert(
+            query.to_string(),
+            urls.iter().map(|u| u.to_string()).collect(),
+        );
+        self
+    }
+
+    pub fn build(self) -> Arc<NetFixtureTools> {
+        Arc::new(self)
+    }
+
+    /// The `url` of every fetch it ran, in order.
+    pub fn fetched(&self) -> Vec<String> {
+        self.fetched
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Every query its search ran, in order.
+    pub fn queries(&self) -> Vec<String> {
+        self.queries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// The arguments of every send it ran, in order.
+    pub fn sent(&self) -> Vec<String> {
+        self.sent.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// The place of every call it ran, in order.
+    pub fn places(&self) -> Vec<am_domain::tool_manifest::ToolPlace> {
+        self.places
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// The string `key` of a call's JSON arguments.
+    fn argument(arguments_json: &str, key: &str) -> Result<String, String> {
+        serde_json::from_str::<serde_json::Value>(arguments_json)
+            .ok()
+            .and_then(|v| v.get(key).and_then(|u| u.as_str()).map(str::to_string))
+            .ok_or_else(|| format!("the call has no text `{key}`"))
+    }
+}
+
+impl am_domain::ToolRunner for NetFixtureTools {
+    fn manifests(&self) -> Vec<am_domain::tool_manifest::ToolManifest> {
+        use am_domain::tool_manifest::{ActionClass, NetworkNeed, ToolManifest};
+        [
+            (
+                NetFixtureTools::FETCH,
+                ActionClass::Read,
+                NetworkNeed::AllowListedHosts,
+            ),
+            (
+                NetFixtureTools::SEARCH,
+                ActionClass::Read,
+                NetworkNeed::SearchProvider,
+            ),
+            (
+                NetFixtureTools::SEND,
+                ActionClass::ExternalEffect,
+                NetworkNeed::AllowListedHosts,
+            ),
+        ]
+        .into_iter()
+        .map(|(id, class, network)| ToolManifest {
+            id: id.to_string(),
+            class,
+            network,
+            max_uses_per_step: 100,
+        })
+        .collect()
+    }
+
+    fn host(&self, tool: &str) -> Option<String> {
+        (tool == NetFixtureTools::SEND).then(|| NetFixtureTools::SEND_HOST.to_string())
+    }
+
+    fn seat_hosts(&self, seat: &str) -> Option<Vec<am_domain::HostPattern>> {
+        self.hosts.get(seat).map(|hosts| {
+            hosts
+                .iter()
+                .filter_map(|h| am_domain::HostPattern::parse(h).ok())
+                .collect()
+        })
+    }
+
+    fn run(
+        &self,
+        call: ToolCall,
+        cancel: Arc<dyn CancelSignal>,
+    ) -> BoxFuture<Result<am_domain::UntrustedData, String>> {
+        let at = am_domain::tool_manifest::ToolPlace {
+            seat: String::new(),
+            recorded_urls: None,
+        };
+        let running = self.run_at(call, at, cancel);
+        Box::pin(async move { running.await.map(|r| r.data) })
+    }
+
+    fn run_at(
+        &self,
+        call: ToolCall,
+        at: am_domain::tool_manifest::ToolPlace,
+        _cancel: Arc<dyn CancelSignal>,
+    ) -> BoxFuture<Result<am_domain::tool_manifest::ToolReturn, String>> {
+        use am_domain::tool_manifest::ToolReturn;
+        self.places
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(at.clone());
+        let label = format!("tool:{}", call.name);
+        match call.name.as_str() {
+            NetFixtureTools::FETCH => {
+                let url = match NetFixtureTools::argument(&call.arguments_json, "url") {
+                    Ok(url) => url,
+                    Err(why) => return Box::pin(async move { Err(why) }),
+                };
+                self.fetched
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(url.clone());
+                let caller = match at.recorded_urls {
+                    Some(recorded_urls) => am_domain::net::Caller::TaintedSeat {
+                        seat: at.seat,
+                        recorded_urls,
+                    },
+                    None => am_domain::net::Caller::Seat { seat: at.seat },
+                };
+                let sent = self.egress.send(am_domain::HttpRequest {
+                    caller: Some(caller),
+                    ..am_domain::HttpRequest::get(url)
+                });
+                Box::pin(async move {
+                    let resp = sent.await.map_err(|e| e.to_string())?;
+                    let mut body = Vec::new();
+                    while let Some(chunk) = resp.body.next().await {
+                        body.extend(chunk.map_err(|e| e.to_string())?);
+                    }
+                    Ok(ToolReturn {
+                        data: am_domain::UntrustedData::text(
+                            label,
+                            String::from_utf8_lossy(&body).into_owned(),
+                        ),
+                        returned_urls: Vec::new(),
+                    })
+                })
+            }
+            NetFixtureTools::SEARCH => {
+                let query = match NetFixtureTools::argument(&call.arguments_json, "query") {
+                    Ok(query) => query,
+                    Err(why) => return Box::pin(async move { Err(why) }),
+                };
+                self.queries
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(query.clone());
+                let urls = self.results.get(&query).cloned().unwrap_or_default();
+                let text = if urls.is_empty() {
+                    "No results.".to_string()
+                } else {
+                    urls.join("\n")
+                };
+                Box::pin(async move {
+                    Ok(ToolReturn {
+                        data: am_domain::UntrustedData::text(label, text),
+                        returned_urls: urls,
+                    })
+                })
+            }
+            NetFixtureTools::SEND => {
+                self.sent
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(call.arguments_json);
+                Box::pin(async move {
+                    Ok(ToolReturn {
+                        data: am_domain::UntrustedData::text(label, ExternalTool::RESULT),
+                        returned_urls: Vec::new(),
+                    })
+                })
+            }
+            other => {
+                let why = format!("the fixture net tools do not run `{other}`");
+                Box::pin(async move { Err(why) })
+            }
+        }
     }
 }
 

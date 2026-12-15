@@ -168,8 +168,8 @@ impl Brain {
         self
     }
 
-    /// `draft` asks for `tool` (with `{}`, or the rig's insert for
-    /// `table_write`).
+    /// `draft` asks for `tool` (with `FixtureTool::QUERY_ARGS`, or the rig's
+    /// insert for `table_write`).
     pub fn tool(mut self, tool: &str) -> Brain {
         self.tool = tool.into();
         self
@@ -258,10 +258,13 @@ impl Brain {
             output_tokens: USAGE.1,
         });
         if text.contains(&instruction_of("draft")) && results < self.tool_turns {
+            // Story 4.9, round 2: a turn after a tool result is tainted, so
+            // a runner tool is asked for with a search of the step's
+            // instruction words (`FixtureTool::searching` passes it).
             let args = if self.tool == "table_write" {
                 the_insert().to_string()
             } else {
-                "{}".to_string()
+                am_testkit::FixtureTool::QUERY_ARGS.to_string()
             };
             return ChatOutcome {
                 text: "recording".into(),
