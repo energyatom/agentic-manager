@@ -18,7 +18,7 @@ context:
   - '{project-root}/docs/owner-answers-2026-12-15.md'
   - 'story-one-proposal-shape-part-2a-the-floor-under-apply-plan.md (4.33a, PR 201)'
 warnings: [stacked-on-pr-201]
-source_seal: c48c373e1cf55d795e674925d714135b6cd4c90d074b3b0c6cffffab4f6ff7a2
+source_seal: abeaf744643d1920d804a8424ae0af46d9b92cf6ee9619a331d7148438a54d77
 ---
 
 # Plan: story 4.33b, one Proposal shape (part 2b: apply, Undo, start my own edit)
@@ -120,7 +120,7 @@ Built the most conservative way; the build did not stop for them.
 3. **The snapshot time of a seat's Proposal** is its run's `created_at` (earlier than the Proposal), so an edit made while the run ran also refuses. *Recommend: keep.*
 4. **Undo of an applied Proposal** keeps the item resolved `apply`; the card shows `undoneHistoryId`. A second apply after Undo is not offered (re-propose is not either, the item being resolved). *Recommend: keep;* the owner can start their own edit from it.
 5. **Own edit on any item state** (open, resolved, closed) writes nothing and is offered for both classes. *Recommend: keep.*
-6. **Where the person is proved by type.** AD-15's guard allows `HumanActor` only in the Inbox route and `agentic gate`, so the apply chain below the route takes `Actor` and refuses a non-person at run time (writer, store, trigger) rather than by type. *Recommend: keep;* widening `RESOLVE_SITES` to the five chain files would bring back the compile-time proof, but that is the owner's call.
+6. **Where the person is proved by type.** AD-15's guard allows `HumanActor` only in the Inbox route and `agentic gate`, so the apply chain below the route takes `Actor` and refuses a non-person at run time (writer, store, trigger) rather than by type. Round 2 (H1) narrowed who can reach that chain: a new check-deps rule allows `begin_proposal_intent` and `apply_proposal` only on the chain (History port, store adapter and Writer, config writer, am-app applier, plus am-store's tests), and the person comes only from `inbox.rs`'s private `owner()`, handed to the Proposal handlers. A holder of a store `Writer` inside the chain files could still pass a forged `Actor::Human`; the compile-time proof (widening `RESOLVE_SITES` to those files) remains the owner's call. *Recommend: keep the rule; decide the compile-time proof with 4.17.*
 7. **Undo of an applied Proposal needs the confirm token** until 4.17 classifies widening, even when Undo only narrows. *Recommend: keep until 4.17.*
 
 ## Verification
@@ -197,6 +197,37 @@ error: could not compile `am-e2e` (test "proposal_apply_ui") due to 3 previous e
 error: could not compile `am-e2e` (test "proposal_apply_owner_child") due to 3 previous errors
 ```
 
+### Red run, round 2
+
+Coordinator's round-2 review of 6e81906 (H1, M1, L1..L5, T-a..T-c). Run 2026-12-16 before any round-2 source change. `an_open_item_of_a_cancelled_run_refuses_the_binding` (T-b) and `the_apply_chain_passes` pass already: they cover branches that existed but had no test.
+
+```text
+$ cargo nextest run -p am-store --test proposal_apply_binding --no-fail-fast   (CARGO_TARGET_DIR=~/cargo-target/s434)
+        FAIL [   0.313s] ( 6/11) am-store::proposal_apply_binding a_clock_behind_the_proposal_refuses_the_binding_before_any_write
+        FAIL [   0.316s] ( 7/11) am-store::proposal_apply_binding a_file_changed_since_the_snapshot_refuses_the_binding
+        FAIL [   0.332s] ( 9/11) am-store::proposal_apply_binding the_trigger_refuses_a_tainted_proposal_and_another_persons_application
+     Summary [   0.352s] 11 tests run: 8 passed, 3 failed, 0 skipped
+    called `Result::unwrap_err()` on an `Ok` value: "01a27bae-298c-7516-9f3c-cce40d9de551"
+    called `Result::unwrap_err()` on an `Ok` value: "01a27bae-2994-7561-97cf-883601657b12"
+    a tainted-origin Proposal's application was accepted
+
+$ cargo nextest run -p am-e2e --test proposal_apply_bounds --test proposal_human_only --no-fail-fast
+        FAIL [   0.126s] ( 2/10) am-e2e::proposal_human_only the_applier_port_is_held_only_by_the_ui_class_handlers
+        FAIL [   0.629s] ( 3/10) am-e2e::proposal_apply_bounds refusals_never_echo_model_text
+        FAIL [   0.630s] ( 4/10) am-e2e::proposal_apply_bounds an_open_item_of_a_cancelled_run_offers_no_apply
+        FAIL [   0.635s] ( 5/10) am-e2e::proposal_apply_bounds two_patches_of_one_file_are_refused_in_true_words
+     Summary [   0.731s] 10 tests run: 6 passed, 4 failed, 0 skipped
+    proposal.rs builds a person
+    ...: the refusal echoes model text: {"code":"proposal-target-refused","message":"A Proposal does not change this file: refused: notes-zq-model-canary-7f3a.txt: not a config file the app writes ...
+      left: ["apply", "dismiss", "own_edit", "repropose"]
+    This Proposal changes 1 files, and only a single-file Proposal is applied (owner, 2026-12-15). ...
+
+$ cargo nextest run -p xtask --test check_deps_proposal --no-fail-fast
+        FAIL [   0.537s] (3/4) xtask::check_deps_proposal the_binding_methods_elsewhere_are_a_finding
+     Summary [   0.546s] 4 tests run: 3 passed, 1 failed, 0 skipped
+    the engine: must fail:
+```
+
 ### After the red run
 
 - Two tests were added after the red run, not shown failing above: `proposal_apply_bounds::a_run_less_proposal_record_is_refused_in_words` (L5) and `proposal_human_only::the_applier_port_is_held_only_by_the_ui_class_handlers` (T8's port scan). Both passed on their first run.
@@ -206,6 +237,18 @@ error: could not compile `am-e2e` (test "proposal_apply_owner_child") due to 3 p
 
 - AD-15's source guard (`xtask` `resolve_findings`) allows `HumanActor` only in `RESOLVE_SITES` (the API's Inbox route `inbox.rs` and `agentic gate`). The first build carried the type down the chain (am-domain trait, am-config writer, am-store adapter, am-server `proposal.rs`, am-app applier), and check-deps failed. That list was not widened, because it is an owner decision. Instead the person is proved by type up to `inbox.rs`'s `owner()`; below it the chain takes `Actor`, and a non-person is refused three times: am-config `apply_proposal` (`AgentWrite`), the store's `check_binding` ("only a person applies a Proposal") and the application trigger. `Writer::begin_proposal_intent`'s `compile_fail` doctest went with it; the new test `proposal_apply_binding::only_a_person_binds_an_apply` covers that refusal instead. See PR question 6.
 - `crates/am-server/src/proposal.rs` was added to `REDACTION_CHECK_SITES` (xtask), which brings it under the route redaction check; it answers through `redacted::json`.
+
+### Round 2 (coordinator's review of 6e81906)
+
+- H1: the new check-deps rule (`apply_binding_findings`, xtask/src/deps.rs) and its tests (xtask/tests/check_deps_proposal.rs); `owner()` is private again; `inbox::undo_apply` hands the person to `proposal::undo`, and `resolve` hands it to `proposal::resolve_apply`; the T8 scan checks both.
+- M1: am-app reads and hashes the file before the History and outside-change checks; `check_binding` refuses, inside the intent's transaction, a file with a History entry at or after the snapshot time.
+- M2: not small (am-config cannot see am-server's registry); registered as DR-375, target 4.17.
+- L1: the application trigger also requires `p.class = 'ordinary'` and the same person and hat as the entry's actor.
+- L2: `check_binding` refuses a clock behind the Proposal's creation before anything is written.
+- L3: the card offers no apply or re-propose on an open item of a cancelled run. The other run-cancel paths (hand-off, schedule, resume) do not close Proposal items; apply is refused there anyway (server and store). Recorded as a residual, not built.
+- L4: refusal words are fixed (no writer words, path segments or `args.check` reasons); `ApplyPreview`'s Debug prints the diff's length only.
+- L5: true words for several patches of one file; a failed write whose Proposal another request applied meanwhile answers 409 `item-resolved` in its own words.
+- T-a, T-b, T-c: as listed in the round-2 red run.
 
 ### Line counts (against 6098619)
 
@@ -219,3 +262,4 @@ Code about 1,810 lines added (am-server 690, am-app 384, am-store 540 including 
 ## Finishes
 
 - finished 2026-12-15T21:33:10Z, source c48c373e1cf5
+- finished 2026-12-15T21:58:19Z, source abeaf744643d

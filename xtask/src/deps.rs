@@ -209,6 +209,20 @@ const EDIT_OPS_SITES: [&str; 2] = [
     "crates/am-app/src/proposal_apply.rs",
 ];
 
+/// Story 4.33b, round 2 (AD-15): binding a config write to a Proposal and
+/// the writer's apply of one. Below the API's Inbox route they take an
+/// `Actor` (the person is proved by type only up to that route,
+/// [`RESOLVE_SITES`]), so they are named in shipped code only on the apply
+/// chain, and in am-store's `#[cfg(test)]` items.
+const APPLY_BINDING_TOKENS: [&str; 2] = ["begin_proposal_intent", "apply_proposal"];
+const APPLY_BINDING_SITES: [&str; 5] = [
+    "crates/am-domain/src/config_history.rs",
+    "crates/am-store/src/config_history.rs",
+    "crates/am-store/src/lib.rs",
+    "crates/am-config/src/writer.rs",
+    "crates/am-app/src/proposal_apply.rs",
+];
+
 /// The shipped files whose `#[cfg(test)]` items (only) may call it: the
 /// engine driver's own unit tests build plans with it.
 pub const INSTRUCTION_TEST_SITES: [&str; 1] = ["crates/am-engine/src/run.rs"];
@@ -888,6 +902,7 @@ fn call_site_findings(root: &Path) -> Vec<String> {
         findings.extend(derived_findings(&source.name, &code));
         findings.extend(structured_findings(&source.name, &code, &tests));
         findings.extend(edit_ops_findings(&source.name, &code, &tests));
+        findings.extend(apply_binding_findings(&source.name, &code, &tests));
     }
     findings
 }
@@ -911,6 +926,33 @@ fn edit_ops_findings(name: &str, code: &str, tests: &[(usize, usize)]) -> Vec<St
         .map(|line| {
             format!(
                 "{name}:{line}: names {EDIT_OPS}, a Proposal's typed patches; they are model text, so shipped code names them only in am-store and in am-app's proposal_apply module, and every other reader shows them as untrusted text (AD-10)"
+            )
+        })
+        .collect()
+}
+
+/// Story 4.33b, round 2 (AD-15): [`APPLY_BINDING_TOKENS`] outside
+/// [`APPLY_BINDING_SITES`] in shipped code (am-store's `#[cfg(test)]`
+/// items excepted). Each finding names its line and the method.
+fn apply_binding_findings(name: &str, code: &str, tests: &[(usize, usize)]) -> Vec<String> {
+    if APPLY_BINDING_SITES.contains(&name) {
+        return Vec::new();
+    }
+    let mut found: BTreeSet<(usize, &str)> = BTreeSet::new();
+    for token in APPLY_BINDING_TOKENS {
+        for at in token_offsets(code, token) {
+            let line = line_at(code, at);
+            if name.starts_with(RESOLVE_TEST_CRATE) && in_ranges(tests, line) {
+                continue;
+            }
+            found.insert((line, token));
+        }
+    }
+    found
+        .into_iter()
+        .map(|(line, token)| {
+            format!(
+                "{name}:{line}: names {token}; a config write is bound to a Proposal, and a Proposal applied, only on the apply chain (the History port, am-store's adapter and Writer, the config writer and am-app's proposal_apply), which a person reaches only through the API's Inbox route (AD-15: no engine, tool, MCP or other code path applies a Proposal)"
             )
         })
         .collect()

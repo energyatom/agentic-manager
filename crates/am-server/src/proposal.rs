@@ -39,7 +39,7 @@ use serde_json::json;
 
 use crate::envelope;
 use crate::guard::Authed;
-use crate::inbox::{card_refusal, owner};
+use crate::inbox::card_refusal;
 use crate::redacted;
 use crate::state::AppState;
 
@@ -50,10 +50,20 @@ const UNDO: &str = "undo_apply";
 
 /// What an apply or an Undo would write, for the person to read before
 /// confirming: the diff (untrusted: it holds model text) and the words.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Its Debug never prints the diff (round 2, L4).
+#[derive(Clone, PartialEq, Eq)]
 pub struct ApplyPreview {
     pub diff: String,
     pub words: String,
+}
+
+impl std::fmt::Debug for ApplyPreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApplyPreview")
+            .field("diff_bytes", &self.diff.len())
+            .field("words", &self.words)
+            .finish()
+    }
 }
 
 /// Why am-app's applier refused, as the route answers it.
@@ -77,6 +87,9 @@ pub enum ApplyRefusalKind {
     Undone,
     /// Undo refused: the file no longer holds what the apply wrote.
     UndoChanged,
+    /// Another request applied (or is applying) this Proposal meanwhile;
+    /// this one wrote nothing (round 2, L5).
+    AppliedMeanwhile,
     /// Anything else, after which nothing is known to be written.
     Failed,
 }
@@ -148,6 +161,12 @@ fn refusal_response(r: ApplyRefusal) -> Response {
             "proposal-undo-changed",
             &words,
             Some("Read the file's History; change it back yourself if you want to."),
+        ),
+        ApplyRefusalKind::AppliedMeanwhile => envelope::error(
+            StatusCode::CONFLICT,
+            "item-resolved",
+            &words,
+            Some("Read the item again."),
         ),
         ApplyRefusalKind::Failed => envelope::error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -271,14 +290,16 @@ fn session_of(authed: Option<Extension<Authed>>) -> Option<String> {
     }
 }
 
-/// One exchange (apply or Undo) of item `id` for session `sid`, with the
-/// token `token` presented or not. `decision` names the exchange.
+/// One exchange (apply or Undo) of item `id` for session `sid` by person
+/// `by` (handed in by the Inbox route, AD-15's one source of a person),
+/// with the token `token` presented or not. `decision` names the exchange.
 async fn exchange(
     state: AppState,
     id: String,
     sid: Option<String>,
     token: Option<String>,
     decision: &'static str,
+    by: Actor,
 ) -> Response {
     let burn = |state: &AppState| {
         if let Some(t) = &token {
@@ -313,9 +334,9 @@ async fn exchange(
             let (applier, item) = (applier.clone(), id.clone());
             let checked = tokio::task::spawn_blocking(move || {
                 if decision == APPLY {
-                    applier.check(Actor::from(owner()), &item)
+                    applier.check(by, &item)
                 } else {
-                    applier.check_undo(Actor::from(owner()), &item)
+                    applier.check_undo(by, &item)
                 }
             })
             .await;
@@ -350,11 +371,11 @@ async fn exchange(
             let done = tokio::task::spawn_blocking(move || {
                 if decision == APPLY {
                     applier
-                        .apply(Actor::from(owner()), &item)
+                        .apply(by, &item)
                         .map(|a| serde_json::to_value(a).unwrap_or_default())
                 } else {
                     applier
-                        .undo(Actor::from(owner()), &item)
+                        .undo(by, &item)
                         .map(|u| serde_json::to_value(u).unwrap_or_default())
                 }
             })
@@ -369,12 +390,14 @@ async fn exchange(
 }
 
 /// `POST /api/v1/inbox/{id}/resolve {"decision":"apply"}`: the guard has
-/// checked the session, its CSRF value and the Origin (UI class).
+/// checked the session, its CSRF value and the Origin (UI class); the
+/// Inbox route hands in the person `by`.
 pub(crate) async fn resolve_apply(
     state: AppState,
     id: String,
     body: ResolveBody,
     sid: Option<String>,
+    by: Actor,
 ) -> Response {
     if body.note.is_some()
         || body.choice.is_some()
@@ -389,16 +412,18 @@ pub(crate) async fn resolve_apply(
             "An apply carries no note, choice, confirmItemId or amount; its second call carries `confirmToken` only. Nothing was written.",
         );
     }
-    exchange(state, id, sid, body.confirm_token, APPLY).await
+    exchange(state, id, sid, body.confirm_token, APPLY, by).await
 }
 
 /// `POST /api/v1/inbox/{id}/undo-apply {confirmToken?}` (UI class): Undo of
-/// an applied Proposal, in two calls.
+/// an applied Proposal, in two calls, by the person `by` the Inbox route
+/// (`inbox::undo_apply`) hands in.
 pub(crate) async fn undo(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
+    state: AppState,
+    id: String,
     authed: Option<Extension<Authed>>,
     body: Bytes,
+    by: Actor,
 ) -> Response {
     let body: UndoApplyBody = if body.is_empty() {
         UndoApplyBody::default()
@@ -413,7 +438,7 @@ pub(crate) async fn undo(
             }
         }
     };
-    exchange(state, id, session_of(authed), body.confirm_token, UNDO).await
+    exchange(state, id, session_of(authed), body.confirm_token, UNDO, by).await
 }
 
 /// `POST /api/v1/inbox/{id}/own-edit` (UI class): "Start my own edit from

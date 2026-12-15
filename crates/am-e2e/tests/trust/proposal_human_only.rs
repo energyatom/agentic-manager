@@ -287,9 +287,36 @@ fn the_applier_port_is_held_only_by_the_ui_class_handlers() {
             );
         }
     }
+    // Round 2, H1: the person comes only from the Inbox route's private
+    // `owner()`; the Proposal handlers are handed it and never build one.
     let server = std::fs::read_to_string(crates.join("am-server/src/proposal.rs")).unwrap();
-    for call in [".apply(Actor::from(owner())", ".undo(Actor::from(owner())"] {
-        assert_eq!(server.matches(call).count(), 1, "{call}");
+    assert!(!server.contains("owner()"), "proposal.rs builds a person");
+    let inbox = std::fs::read_to_string(crates.join("am-server/src/inbox.rs")).unwrap();
+    assert!(
+        inbox.contains("\nfn owner() -> HumanActor"),
+        "inbox.rs's owner() is private"
+    );
+    // Round 2, H1: the binding methods are named in shipped code only on
+    // the apply chain (port, store adapter, store, writer, applier).
+    let chain = [
+        "am-domain/src/config_history.rs",
+        "am-store/src/config_history.rs",
+        "am-store/src/lib.rs",
+        "am-config/src/writer.rs",
+        "am-app/src/proposal_apply.rs",
+    ];
+    for (path, text) in sources(&crates) {
+        if !path.contains("/src/") || path.contains("/tests/") {
+            continue;
+        }
+        for name in ["begin_proposal_intent", "apply_proposal("] {
+            if text.contains(name) {
+                assert!(
+                    chain.iter().any(|c| path.ends_with(c)),
+                    "{path} names {name}"
+                );
+            }
+        }
     }
     let routes: String = std::fs::read_to_string(crates.join("am-server/src/routes.rs"))
         .unwrap()

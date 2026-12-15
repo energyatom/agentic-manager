@@ -1090,11 +1090,19 @@ pub(crate) fn apply_pending(conn: &Connection, item_id: &str) -> Result<bool, St
 /// `ordinary`, single-file and names that file; its item is open and not
 /// closed; its run is there and not stopped; and no other intent or
 /// application of it exists.
+///
+/// Round 2: also refused here, before anything is written, a clock behind
+/// the Proposal's creation (L2: its commit could never record the
+/// application) and a file with a History entry at or after the
+/// Proposal's snapshot, its run's start or a re-proposal's creation (M1,
+/// AD-16), so an edit landing after the applier's own check is caught in
+/// the intent's transaction.
 pub(crate) fn check_binding(
     tx: &Transaction,
     actor: &Actor,
     i: &NewIntent,
     proposal_id: &str,
+    now: &str,
 ) -> Result<(), StoreError> {
     if !matches!(actor, Actor::Human { .. }) {
         return Err(refused(format!(
@@ -1139,25 +1147,45 @@ pub(crate) fn check_binding(
             p.item_id
         )));
     }
-    let run: Option<String> = tx
+    let run: Option<(String, String)> = tx
         .query_row(
-            "SELECT status FROM runs WHERE id = ?1",
+            "SELECT status, created_at FROM runs WHERE id = ?1",
             params![p.run_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    match run.as_deref() {
+    let run_started = match run {
         None => {
             return Err(refused(format!(
                 "Proposal {proposal_id} has no run, so it is not applied"
             )));
         }
-        Some("cancelled") => {
+        Some((status, _)) if status == "cancelled" => {
             return Err(refused(format!(
                 "the run of Proposal {proposal_id} was stopped, so it is never applied"
             )));
         }
-        Some(_) => {}
+        Some((_, created_at)) => created_at,
+    };
+    if now < p.created_at.as_str() {
+        return Err(refused(format!(
+            "this Mac's clock reads earlier than Proposal {proposal_id} was made, so its apply could not be recorded; nothing was written. Check the clock, then apply it again"
+        )));
+    }
+    let since = if p.predecessor_id.is_some() {
+        p.created_at.clone()
+    } else {
+        run_started
+    };
+    let changed: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM config_history WHERE file = ?1 AND at >= ?2)",
+        params![i.file, since],
+        |r| r.get(0),
+    )?;
+    if changed {
+        return Err(refused(format!(
+            "the file Proposal {proposal_id} changes was changed since it was made, so it is not applied on a config it was not made from (AD-16); re-propose it"
+        )));
     }
     if p.patches.file_count() != 1 {
         return Err(refused(format!(

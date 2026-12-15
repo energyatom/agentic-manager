@@ -7,8 +7,9 @@
 -- into its History entry records the application in the same transaction.
 -- An application names exactly the History entry its own intent made: the
 -- triggers refuse any row whose entry is not an `edit` of a file the
--- Proposal names, made by a person at or after the Proposal was created,
--- and an application is never changed or deleted. An Undo is a later
+-- Proposal names, made by a person at or after the Proposal was created;
+-- the Proposal is `ordinary` and the application's person is the entry's.
+-- An application is never changed or deleted. An Undo is a later
 -- `undo` History entry naming the applied one; it is read from History,
 -- never stored twice.
 
@@ -32,12 +33,15 @@ WHEN NOT EXISTS (
     WHERE h.id = NEW.history_id
       AND p.id = NEW.proposal_id
       AND p.item_id = NEW.item_id
+      AND p.class = 'ordinary'
       AND h.kind = 'edit'
       AND h.ref_entry IS NULL
       AND json_valid(h.actor)
       AND json_extract(h.actor, '$.kind') = 'human'
       AND json_valid(NEW.applied_by)
       AND json_extract(NEW.applied_by, '$.kind') = 'human'
+      AND json_extract(NEW.applied_by, '$.person') IS json_extract(h.actor, '$.person')
+      AND json_extract(NEW.applied_by, '$.hat') IS json_extract(h.actor, '$.hat')
       AND h.at >= p.created_at
       AND EXISTS (
           SELECT 1 FROM json_each(p.patches_json) f

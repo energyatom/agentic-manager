@@ -141,12 +141,15 @@ fn the_intent_is_refused_outside_the_approved_shape() {
     let e = bind(&bad.id, FILE, HistoryKind::Edit, None).unwrap_err();
     assert!(e.to_string().contains("untrusted"), "{e}");
 
+    // An entry of the file from before the Proposal's run (round 2, M1:
+    // one made after it refuses every binding).
+    let earlier = entry(&r, person(), FILE, HistoryKind::Edit, None);
+    std::thread::sleep(std::time::Duration::from_millis(5));
     let p = r.propose(&r.begin(Taint::Clean), &[]);
     // A file it does not name.
     let e = bind(&p.id, "seats/other.yaml", HistoryKind::Edit, None).unwrap_err();
     assert!(e.to_string().contains("does not name"), "{e}");
     // An undo.
-    let earlier = entry(&r, person(), FILE, HistoryKind::Edit, None);
     assert!(bind(&p.id, FILE, HistoryKind::Undo, Some(earlier)).is_err());
     // No such Proposal.
     assert!(bind(&am_store::new_id(), FILE, HistoryKind::Edit, None).is_err());
@@ -195,7 +198,7 @@ fn a_raw_application_of_a_foreign_entry_is_aborted_and_applications_never_change
     let insert = |history_id: &str| {
         c.execute(
             "INSERT INTO proposal_applications (proposal_id, item_id, history_id, applied_by, applied_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![p.id, p.item_id, history_id, r#"{"kind":"human","person":"owner","hat":"Owner"}"#, am_store::ts(am_store::now())],
+            params![p.id, p.item_id, history_id, serde_json::to_string(&person()).unwrap(), am_store::ts(am_store::now())],
         )
     };
     for (what, id) in [
@@ -327,14 +330,19 @@ fn only_a_person_binds_an_apply() {
     let r = rig();
     let p = r.propose(&r.begin(Taint::Clean), &[]);
     let h = history(&r);
-    let seat: Actor = serde_json::from_value(serde_json::json!({
-        "kind": "seat", "seat": "s", "run": "00000000-0000-7000-8000-000000000000"
-    }))
-    .unwrap_or_else(|_| Actor::System {
-        component: "engine".into(),
-    });
+    // Round 2, T-a: each kind built directly.
     for actor in [
-        seat,
+        Actor::Seat {
+            seat: "s".into(),
+            run: uuid::Uuid::now_v7(),
+            step: "propose".into(),
+        },
+        Actor::Assistant {
+            proposal: uuid::Uuid::now_v7(),
+        },
+        Actor::Import {
+            source: "a test import".into(),
+        },
         Actor::System {
             component: "engine".into(),
         },
@@ -349,4 +357,118 @@ fn only_a_person_binds_an_apply() {
     }
     assert!(r.reader().proposal_application(&p.id).unwrap().is_none());
     assert!(!r.reader().proposal_apply_pending(&p.item_id).unwrap());
+}
+
+// ------------------------------------------------------------ round 2
+
+/// Round 2, M1 (AD-16): inside the intent's own transaction the store
+/// refuses a binding once the file has a History entry at or after the
+/// Proposal's snapshot (its run's start), so an edit landing between the
+/// applier's check and its write is refused, nothing written.
+#[test]
+fn a_file_changed_since_the_snapshot_refuses_the_binding() {
+    let r = rig();
+    let p = r.propose(&r.begin(Taint::Clean), &[]);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let _landed = entry(&r, person(), FILE, HistoryKind::Edit, None);
+    let e = history(&r)
+        .begin_proposal_intent(
+            person(),
+            intent(FILE, HistoryKind::Edit, None),
+            p.id.clone(),
+        )
+        .unwrap_err();
+    assert!(e.to_string().contains("changed since"), "{e}");
+    assert!(!r.reader().proposal_apply_pending(&p.item_id).unwrap());
+    assert_eq!(applications(&r.db), 0);
+}
+
+/// Round 2, T-b: an open item whose run was cancelled by another path (no
+/// Stop closed it) is refused at the binding.
+#[test]
+fn an_open_item_of_a_cancelled_run_refuses_the_binding() {
+    let r = rig();
+    let a = r.begin(Taint::Clean);
+    let p = r.propose(&a, &[]);
+    Connection::open(&r.db)
+        .unwrap()
+        .execute(
+            "UPDATE runs SET status = 'cancelled' WHERE id = ?1",
+            params![a.run],
+        )
+        .unwrap();
+    let item = r.reader().inbox_item(&p.item_id).unwrap().unwrap();
+    assert_eq!(
+        (item.status.as_str(), item.closed.as_deref()),
+        ("open", None)
+    );
+    let e = history(&r)
+        .begin_proposal_intent(
+            person(),
+            intent(FILE, HistoryKind::Edit, None),
+            p.id.clone(),
+        )
+        .unwrap_err();
+    assert!(e.to_string().contains("was stopped"), "{e}");
+    assert!(!r.reader().proposal_apply_pending(&p.item_id).unwrap());
+}
+
+/// Round 2, L2: a clock stepped back behind the Proposal's creation is
+/// refused at the binding, before anything is written, so no intent is
+/// left pending that its commit (the application trigger) could never
+/// record.
+#[test]
+fn a_clock_behind_the_proposal_refuses_the_binding_before_any_write() {
+    let r = rig();
+    let p = r.propose(&r.begin(Taint::Clean), &[]);
+    let c = Connection::open(&r.db).unwrap();
+    c.execute_batch(&format!(
+        "DROP TRIGGER proposals_never_change;
+         UPDATE proposals SET created_at = '2999-01-01T00:00:00.000Z' WHERE id = '{}';",
+        p.id
+    ))
+    .unwrap();
+    let e = history(&r)
+        .begin_proposal_intent(
+            person(),
+            intent(FILE, HistoryKind::Edit, None),
+            p.id.clone(),
+        )
+        .unwrap_err();
+    assert!(e.to_string().contains("clock"), "{e}");
+    assert_eq!(r.reader().config_intents().unwrap().len(), 0);
+}
+
+/// Round 2, L1: the application trigger also refuses a tainted-origin
+/// Proposal, and an application whose person is not the entry's.
+#[test]
+fn the_trigger_refuses_a_tainted_proposal_and_another_persons_application() {
+    let r = rig();
+    let bad = r.propose(&r.begin(Taint::Tainted), &[]);
+    let p = r.propose(&r.begin(Taint::Clean), &[]);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let mine = entry(&r, person(), FILE, HistoryKind::Edit, None);
+    let c = Connection::open(&r.db).unwrap();
+    let insert = |proposal: &str, item: &str, by: &str| {
+        c.execute(
+            "INSERT INTO proposal_applications (proposal_id, item_id, history_id, applied_by, applied_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![proposal, item, mine, by, am_store::ts(am_store::now())],
+        )
+    };
+    let owner_json = serde_json::to_string(&person()).unwrap();
+    assert!(
+        insert(&bad.id, &bad.item_id, &owner_json).is_err(),
+        "a tainted-origin Proposal's application was accepted"
+    );
+    assert!(
+        insert(
+            &p.id,
+            &p.item_id,
+            r#"{"kind":"human","person":"mallory","hat":"Owner"}"#
+        )
+        .is_err(),
+        "another person's application was accepted"
+    );
+    assert_eq!(applications(&r.db), 0);
+    insert(&p.id, &p.item_id, &owner_json).unwrap();
 }

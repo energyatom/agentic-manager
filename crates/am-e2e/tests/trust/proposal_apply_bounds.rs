@@ -152,3 +152,98 @@ async fn a_run_less_proposal_record_is_refused_in_words() {
     envelope(&r, 409, "proposal-no-run");
     assert_eq!(written(&a), was);
 }
+
+// ------------------------------------------------------------ round 2
+
+/// A text no refusal or debug print may echo (it stands for model text).
+const MODEL_CANARY: &str = "zq-model-canary-7f3a";
+
+/// Round 2, L4: a refusal's words never echo model text (the file name and
+/// path segments a Proposal names), and an `ApplyPreview`'s Debug never
+/// prints its diff.
+#[tokio::test]
+async fn refusals_never_echo_model_text() {
+    let a = applying().await;
+    let rig = &a.rig;
+    let s = rig.sign_in().await;
+    let _ws = rig.events_with_session(&s, None).await;
+    for patches in [
+        json!([{"file": format!("notes-{MODEL_CANARY}.txt"), "ops": [
+            {"op": "set", "path": ["x"], "value": 1}]}]),
+        json!([{"file": format!("seats/{MODEL_CANARY}.md"), "ops": [
+            {"op": "set", "path": ["name"], "value": "x"}]}]),
+        json!([{"file": SEAT, "ops": [
+            {"op": "set", "path": ["budget", MODEL_CANARY, "deeper"], "value": 1}]}]),
+    ] {
+        let made = proposed_with(&a, patches.clone(), false).await;
+        let r = inbox::resolve(rig, &s, &made.item_id, APPLY).await;
+        assert!(r.status >= 400, "{patches}: {}", r.text());
+        assert!(
+            !r.body.contains(MODEL_CANARY),
+            "{patches}: the refusal echoes model text: {}",
+            r.body
+        );
+    }
+    let preview = am_server::ApplyPreview {
+        diff: MODEL_CANARY.into(),
+        words: "w".into(),
+    };
+    let shown = format!("{preview:?}");
+    assert!(!shown.contains(MODEL_CANARY), "{shown}");
+    assert!(shown.contains("ApplyPreview"), "{shown}");
+}
+
+/// Round 2, L5: two patches naming one file are refused in words that say
+/// so (not "changes 1 files"), still offering my own edit.
+#[tokio::test]
+async fn two_patches_of_one_file_are_refused_in_true_words() {
+    let a = applying().await;
+    let rig = &a.rig;
+    let made = proposed_with(
+        &a,
+        json!([
+            {"file": SEAT, "ops": [{"op": "set", "path": ["budget", "per_run"], "value": 2}]},
+            {"file": SEAT, "ops": [{"op": "set", "path": ["budget", "per_week"], "value": 9}]}
+        ]),
+        false,
+    )
+    .await;
+    let s = rig.sign_in().await;
+    let _ws = rig.events_with_session(&s, None).await;
+    let was = written(&a);
+    let r = inbox::resolve(rig, &s, &made.item_id, APPLY).await;
+    let e = envelope(&r, 422, "proposal-multi-file");
+    assert!(!e.message.contains("1 files"), "{}", e.message);
+    assert!(e.message.contains("separate changes"), "{}", e.message);
+    assert_eq!(details(&r)["ownEditOffered"], true, "{}", r.body);
+    assert_eq!(written(&a), was);
+}
+
+/// Round 2, L3: an item still open whose run was cancelled by a path that
+/// did not close it offers no apply or re-propose, and apply is refused.
+#[tokio::test]
+async fn an_open_item_of_a_cancelled_run_offers_no_apply() {
+    let a = applying().await;
+    let rig = &a.rig;
+    let made = proposed(&a).await;
+    rusqlite::Connection::open(a.db())
+        .unwrap()
+        .execute(
+            "UPDATE runs SET status = 'cancelled' WHERE id = ?1",
+            rusqlite::params![made.run_id],
+        )
+        .unwrap();
+    let s = rig.sign_in().await;
+    let _ws = rig.events_with_session(&s, None).await;
+    let r = rig.get(&inbox::item_path(&made.item_id), &s.auth()).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let item: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+    let mut actions: Vec<String> =
+        serde_json::from_value(item["proposal"]["actions"].clone()).unwrap();
+    actions.sort();
+    assert_eq!(actions, vec!["dismiss", "own_edit"], "{}", r.body);
+    let was = written(&a);
+    let r = inbox::resolve(rig, &s, &made.item_id, APPLY).await;
+    envelope(&r, 409, "run-cancelled");
+    assert_eq!(written(&a), was);
+}

@@ -190,7 +190,7 @@ pub(crate) fn begin(
     }
     // Story 4.33b: an intent bound to a Proposal is checked against it.
     if let Some(proposal) = proposal {
-        crate::proposal::check_binding(tx, actor, i, proposal)?;
+        crate::proposal::check_binding(tx, actor, i, proposal, now)?;
     }
     let actor_json =
         serde_json::to_string(actor).map_err(|e| StoreError::Invalid(e.to_string()))?;

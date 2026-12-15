@@ -148,18 +148,33 @@ impl Applier {
                 .collect(),
             estimate_micro: p.estimate_micro,
         };
-        if let Err(why) = args.check() {
+        // Round 2, L4: the words name no model text (its reason may quote
+        // a path or file the Proposal names).
+        if args.check().is_err() {
             return Err(refuse(
                 ApplyRefusalKind::EditRefused,
-                format!("This Proposal is outside the shape a Proposal may take: {why}. {KEPT}."),
+                format!(
+                    "This Proposal is outside the shape a Proposal may take (its patches, summary or sources). {KEPT}."
+                ),
             ));
         }
-        if p.patches.file_count() != 1 || p.patches.len() != 1 {
+        // Round 2, L5: true words for several files and for several
+        // patches of one file.
+        if p.patches.file_count() != 1 {
             return Err(refuse(
                 ApplyRefusalKind::MultiFile,
                 format!(
                     "This Proposal changes {} files, and only a single-file Proposal is applied (owner, 2026-12-15). {KEPT}. Choose \"Start my own edit from this\" to make the change yourself.",
                     p.patches.file_count()
+                ),
+            ));
+        }
+        if p.patches.len() != 1 {
+            return Err(refuse(
+                ApplyRefusalKind::MultiFile,
+                format!(
+                    "This Proposal holds {} separate changes to one file, and only a Proposal with a single change is applied (owner, 2026-12-15). {KEPT}. Choose \"Start my own edit from this\" to make the change yourself.",
+                    p.patches.len()
                 ),
             ));
         }
@@ -169,10 +184,10 @@ impl Applier {
             ops.push(match op {
                 PatchOp::Set { path, value_json } => EditOp::Set {
                     path: path.clone(),
-                    value: serde_json::from_str(value_json).map_err(|e| {
+                    value: serde_json::from_str(value_json).map_err(|_| {
                         refuse(
                             ApplyRefusalKind::EditRefused,
-                            format!("A value of this Proposal cannot be read: {e}. {KEPT}."),
+                            format!("A value of this Proposal cannot be read. {KEPT}."),
                         )
                     })?,
                 },
@@ -185,16 +200,22 @@ impl Applier {
             body: None,
         };
         let writer = self.writer()?;
-        writer.check_proposal_target(&edit).map_err(|e| {
+        writer.check_proposal_target(&edit).map_err(|_| {
             refuse(
                 ApplyRefusalKind::Target,
-                format!("A Proposal does not change this file: {e}. {KEPT}."),
+                format!(
+                    "A Proposal does not change this file: it is not an existing config file the app writes, or it is an Accounts file or the project's identity. {KEPT}."
+                ),
             )
         })?;
+        // Round 2, M1: the bytes are read (and hashed) before the History
+        // and outside-change checks, so an edit landing after them changes
+        // the hash the writer checks; the store checks History again in
+        // the intent's own transaction.
+        let before = std::fs::read(self.root.join(&edit.file))
+            .map_err(|_| failed("the file it changes cannot be read"))?;
         self.no_outside_change()?;
         self.not_changed_since(&reader, &p, &edit.file)?;
-        let before = std::fs::read(self.root.join(&edit.file))
-            .map_err(|e| failed(format!("{} cannot be read: {e}", edit.file)))?;
         Ok(Prepared {
             before_sha256: sha256_hex(&before),
             proposal: p,
@@ -223,7 +244,7 @@ impl Applier {
             refuse(
                 ApplyRefusalKind::ChangedSince,
                 format!(
-                    "{file} changed since this Proposal was made, so it is not applied on a config it was not made from (AD-16). {KEPT}. Re-propose it to pin it to the config as it is now."
+                    "The file this Proposal changes was changed since it was made, so it is not applied on a config it was not made from (AD-16). {KEPT}. Re-propose it to pin it to the config as it is now."
                 ),
             )
         };
@@ -248,6 +269,27 @@ impl Applier {
         Ok(())
     }
 
+    /// Round 2, L5: a failed write whose Proposal another request applied
+    /// meanwhile (or is applying) says so, not that the file changed
+    /// outside the app.
+    fn raced_or(&self, p: &ProposalRow, refusal: ApplyRefusal) -> ApplyRefusal {
+        let Ok(reader) = self.store.reader() else {
+            return refusal;
+        };
+        let applied = reader
+            .proposal_application(&p.id)
+            .is_ok_and(|a| a.is_some());
+        let pending = reader.proposal_apply_pending(&p.item_id).unwrap_or(false);
+        if applied || pending {
+            refuse(
+                ApplyRefusalKind::AppliedMeanwhile,
+                "Another request applied this Proposal while you confirmed, so this one wrote nothing more. Read the item again to see its apply.",
+            )
+        } else {
+            refusal
+        }
+    }
+
     /// The application of item `item_id`'s Proposal, undoable now.
     fn undoable(&self, item_id: &str) -> Result<(ProposalRow, ProposalApplication), ApplyRefusal> {
         let reader = self.reader()?;
@@ -268,44 +310,63 @@ impl Applier {
     }
 }
 
-/// A writer refusal of an apply or an Undo, in its kind.
+/// A writer refusal of an apply or an Undo, in its kind, in fixed words
+/// (round 2, L4: a writer's words can quote a path or value the Proposal
+/// names, which is model text).
 fn written_refusal(e: WriteError, undo: bool) -> ApplyRefusal {
-    let words = format!("{e}. {KEPT}.");
-    match e {
-        WriteError::ChangedOnDisk { .. } => refuse(
+    let (kind, words) = match e {
+        WriteError::ChangedOnDisk { .. } => (
             ApplyRefusalKind::OutsideChange,
-            format!(
-                "{words} The file changed on disk outside the app while you confirmed; Reload takes the change in, then re-propose."
-            ),
+            "The file changed on disk outside the app while you confirmed. Reload takes the change in; then re-propose it.",
         ),
-        WriteError::ChangedSince { .. } if undo => refuse(ApplyRefusalKind::UndoChanged, words),
-        WriteError::ChangedSince { .. } => refuse(ApplyRefusalKind::ChangedSince, words),
-        WriteError::BadPath { .. } | WriteError::NotOwner { .. } => {
-            refuse(ApplyRefusalKind::Target, words)
+        WriteError::ChangedSince { .. } if undo => (
+            ApplyRefusalKind::UndoChanged,
+            "The file changed since this Proposal was applied, so Undo would throw that change away.",
+        ),
+        WriteError::ChangedSince { .. } => (
+            ApplyRefusalKind::ChangedSince,
+            "The file this Proposal changes was changed since it was made (AD-16); re-propose it.",
+        ),
+        WriteError::BadPath { .. } | WriteError::NotOwner { .. } => (
+            ApplyRefusalKind::Target,
+            "A Proposal does not change this file: it is not an existing config file the app writes, or it is an Accounts file or the project's identity.",
+        ),
+        WriteError::AgentWrite { .. } => (
+            ApplyRefusalKind::EditRefused,
+            "Only a person applies a Proposal (AD-15).",
+        ),
+        WriteError::Secret { .. } => (
+            ApplyRefusalKind::EditRefused,
+            "The change would put a secret-looking value into the config; secrets live only in the keychain.",
+        ),
+        WriteError::Interrupted(_) | WriteError::Io { .. } => {
+            return refuse(
+                ApplyRefusalKind::Failed,
+                "The write did not finish. Read the file's History: the change may be pending until the next start reconciles it.",
+            );
         }
-        WriteError::Interrupted(_) | WriteError::Io { .. } => refuse(
-            ApplyRefusalKind::Failed,
-            format!(
-                "{e}. Read the file's History: the change may be pending until the next start reconciles it."
-            ),
+        WriteError::History(_) => (
+            ApplyRefusalKind::EditRefused,
+            "The store refused to record this apply: the Proposal's item was decided, closed or stopped, the file changed since it was made, or an apply of it is under way or done.",
         ),
-        _ => refuse(ApplyRefusalKind::EditRefused, words),
-    }
+        _ => (
+            ApplyRefusalKind::EditRefused,
+            "The change does not apply to the file as it is, or it would leave the config with an error.",
+        ),
+    };
+    refuse(kind, format!("{words} {KEPT}."))
 }
 
 impl ProposalApplier for Applier {
     fn check(&self, _by: Actor, item_id: &str) -> Result<ApplyPreview, ApplyRefusal> {
         let prepared = self.prepare(item_id)?;
-        let file = prepared.edit.file.clone();
         let diff = self
             .writer()?
             .preview_edit(prepared.edit, &prepared.before_sha256)
             .map_err(|e| written_refusal(e, false))?;
         Ok(ApplyPreview {
             diff,
-            words: format!(
-                "Applying writes this change to {file} as one History entry by you, and Undo puts the file back. Every Proposal counts as widening privileges until story 4.17 classifies it, so you confirm it a second time (AD-15, AD-16)."
-            ),
+            words: "Applying writes the change shown as one History entry by you, and Undo puts the file back. Every Proposal counts as widening privileges until story 4.17 classifies it, so you confirm it a second time (AD-15, AD-16).".to_string(),
         })
     }
 
@@ -319,7 +380,7 @@ impl ProposalApplier for Applier {
                 &prepared.before_sha256,
                 &prepared.proposal.id,
             )
-            .map_err(|e| written_refusal(e, false))?;
+            .map_err(|e| self.raced_or(&prepared.proposal, written_refusal(e, false)))?;
         Ok(ProposalAppliedDto {
             item_id: prepared.proposal.item_id,
             proposal_id: prepared.proposal.id,

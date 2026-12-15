@@ -153,7 +153,12 @@ pub(crate) async fn one(State(state): State<AppState>, Path(id): Path<String>) -
             match r.proposal_card(&item.id) {
                 Ok(p) => {
                     let applied = r.proposal_application(&p.id)?;
-                    Some(Ok((p, applied)))
+                    // Round 2, L3: an item still open on a stopped run
+                    // offers no apply or re-proposal.
+                    let stopped = r
+                        .run(&p.run_id)?
+                        .is_none_or(|run| run.status == "cancelled");
+                    Some(Ok((p, applied, stopped)))
                 }
                 Err(StoreError::Invalid(words)) => Some(Err(card_refusal(&words))),
                 Err(e) => return Err(e),
@@ -169,7 +174,7 @@ pub(crate) async fn one(State(state): State<AppState>, Path(id): Path<String>) -
         Ok(Some((item, payload, notes, approval, card))) => {
             let card = card
                 .and_then(Result::ok)
-                .map(|(p, applied)| card_dto(p, &item, applied));
+                .map(|(p, applied, stopped)| card_dto(p, &item, applied, stopped));
             let note = item.note.clone();
             let review_notes = notes
                 .into_iter()
@@ -212,15 +217,17 @@ fn card_dto(
     p: am_store::ProposalRow,
     item: &InboxItemRow,
     applied: Option<am_store::ProposalApplication>,
+    run_stopped: bool,
 ) -> ProposalCardDto {
     let waits = item.status == "open" && item.closed.is_none();
+    let decidable = waits && !run_stopped;
     let tainted = p.class == am_domain::proposal::ProposalClass::TaintedOrigin;
     let mut actions: Vec<&str> = Vec::new();
     match &applied {
         Some(a) if a.undone_by.is_none() => actions.push("undo"),
         Some(_) => {}
-        None if waits && tainted => actions.push("dismiss"),
-        None if waits => actions.extend(["apply", "dismiss", "repropose"]),
+        None if waits && (tainted || run_stopped) => actions.push("dismiss"),
+        None if decidable => actions.extend(["apply", "dismiss", "repropose"]),
         None => {}
     }
     actions.push("own_edit");
@@ -256,6 +263,18 @@ fn card_dto(
         applied_history_id,
         undone_history_id,
     }
+}
+
+/// Story 4.33b (round 2, H1): `POST /api/v1/inbox/{id}/undo-apply` (UI
+/// class): the person comes from this route's private [`owner`] (AD-15),
+/// and [`crate::proposal::undo`] runs the two-call exchange.
+pub(crate) async fn undo_apply(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    authed: Option<Extension<Authed>>,
+    body: axum::body::Bytes,
+) -> Response {
+    crate::proposal::undo(state, id, authed, body, am_domain::Actor::from(owner())).await
 }
 
 /// Story 4.33b (PR 201 review L5): a card refusal's response: a run-less
@@ -739,7 +758,14 @@ pub(crate) async fn resolve(
             Some(Authed::Session { sid, .. }) => Some(sid.clone()),
             _ => None,
         };
-        return crate::proposal::resolve_apply(state, id, body, sid).await;
+        return crate::proposal::resolve_apply(
+            state,
+            id,
+            body,
+            sid,
+            am_domain::Actor::from(owner()),
+        )
+        .await;
     }
     // Story 4.8: an Approval's decisions take their own path.
     if is_approval_decision(&body) {
@@ -925,7 +951,7 @@ enum Answered {
 }
 
 /// The owner as the person who answers a Budget ask.
-pub(crate) fn owner() -> HumanActor {
+fn owner() -> HumanActor {
     HumanActor::new("owner", "Owner")
 }
 
