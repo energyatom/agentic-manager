@@ -329,14 +329,24 @@ async fn a_call_whose_client_left_is_still_journaled() {
     let s = rig.sign_in().await;
     let mut ws = rig.events_with_session(&s, None).await;
     let token = issue(&rig, &s, &mut ws, &item.id).await;
-    let left = tokio::time::timeout(
-        Duration::from_millis(150),
-        resolve(&rig, &s, &item.id, &approve_with(&token.token)),
-    )
+    // The client leaves only once the tool has started: a fixed time could
+    // run out before the request reached the call under a loaded machine.
+    let started = async {
+        while tool.calls().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let body = approve_with(&token.token);
+    let left = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::select! {
+            _ = resolve(&rig, &s, &item.id, &body) => false,
+            _ = started => true,
+        }
+    })
     .await;
-    assert!(left.is_err(), "the client left while the tool ran");
+    assert_eq!(left, Ok(true), "the client left while the tool ran");
     let mut status = String::new();
-    for _ in 0..500 {
+    for _ in 0..3000 {
         status = status_of(&rig, &item.id);
         if status == "done" {
             break;
