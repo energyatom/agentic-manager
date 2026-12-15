@@ -48,7 +48,7 @@ WRAPPER_VALUE_OPTS = {
     "exec": {"-a"},
     "timeout": {"-s", "--signal", "-k", "--kill-after"},
     "caffeinate": {"-t", "-w"},
-    "arch": {"-e", "-d"},
+    "arch": {"-e", "-d", "-arch"},
 }
 # Options of a shell that take the next word as their value.
 SHELL_VALUE_OPTS = {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}
@@ -375,6 +375,39 @@ def new_folder_dir(d, main):
     return rp(path), None
 
 
+def pending_root(d, main):
+    """The root of the worktree `d` may belong to before git lists it, or
+    None: for a folder under the main checkout's .claude/worktrees/, the
+    folder right under it (made earlier, or not yet); for a folder that does
+    not exist, its first missing folder (what `git worktree add` makes)."""
+    wtdir = rp(os.path.join(main, ".claude", "worktrees"))
+    real = rp(d)
+    if inside(real, wtdir) and fold(real) != fold(wtdir):
+        return os.path.join(wtdir, real[len(wtdir) + 1:].split("/")[0])
+    if not os.path.exists(real):
+        have = existing(real)
+        if have is None:
+            return real
+        return os.path.join(have, real[len(have):].lstrip("/").split("/")[0])
+    return None
+
+
+def config_target(values):
+    """(dir, unreadable) named by cargo's `--config` values: `build.target-dir=X`
+    gives X; any other mention of target-dir, or a config file, cannot be
+    followed."""
+    found, unreadable = None, False
+    for v in values:
+        m = re.match(r"\s*build\.target-dir\s*=\s*(.*?)\s*\Z", v)
+        if m:
+            found = m.group(1)
+            if len(found) >= 2 and found[0] == found[-1] and found[0] in "'\"":
+                found = found[1:-1]
+        elif "target-dir" in v or not re.match(r"\s*[A-Za-z0-9_.-]+\s*=", v):
+            unreadable = True
+    return found, unreadable
+
+
 def check_command(cmd, args, st, seg_env, main, problems):
     env = dict(st.env)
     env.update(seg_env)
@@ -386,8 +419,15 @@ def check_command(cmd, args, st, seg_env, main, problems):
         dirs.append(base)
         for m in opt_value(args, ["--manifest-path"]):
             dirs.append(os.path.dirname(os.path.join(st.cwd, m)) if st.cwd else UNKNOWN)
+        found, unreadable = config_target(opt_value(args, ["--config"]))
+        if unreadable:
+            env["CARGO_TARGET_DIR"] = UNREADABLE
+        elif found is not None:
+            env["CARGO_TARGET_DIR"] = found
+            env["CARGO_BUILD_TARGET_DIR"] = None
         for t in opt_value(args, ["--target-dir"]):
             env["CARGO_TARGET_DIR"] = t
+            env["CARGO_BUILD_TARGET_DIR"] = None
     elif cmd == "just":
         wd = opt_value(args, ["--working-directory", "-d"])
         jf = opt_value(args, ["--justfile", "-f"])
@@ -410,9 +450,19 @@ def check_command(cmd, args, st, seg_env, main, problems):
         value = env["CARGO_TARGET_DIR"]
     else:
         value = os.environ.get("CARGO_TARGET_DIR")
+    # cargo also reads CARGO_BUILD_TARGET_DIR; used alone it names the dir,
+    # beside another CARGO_TARGET_DIR it cannot be followed.
+    build_dir = env["CARGO_BUILD_TARGET_DIR"] if "CARGO_BUILD_TARGET_DIR" in env else \
+        os.environ.get("CARGO_BUILD_TARGET_DIR")
+    if build_dir and value != UNREADABLE:
+        if not value:
+            value = build_dir
+        elif fold(resolve(value, st.cwd) or "\0") != fold(resolve(build_dir, st.cwd) or ""):
+            value = UNREADABLE
     for d in dirs:
         top = worktree_of(d, main) if d is not UNKNOWN else None
-        if value == UNREADABLE and not (d is not UNKNOWN and not top and os.path.exists(d) and inside(d, main)):
+        root = pending_root(d, main) if d is not UNKNOWN and not top else None
+        if value == UNREADABLE and not (d is not UNKNOWN and not top and not root and inside(d, main)):
             where = d if d is not UNKNOWN else "a directory that cannot be resolved"
             problems.append((cmd, where, "CARGO_TARGET_DIR is set in a form this check cannot follow (`+=`, "
                              "`declare`, `typeset`, `local`, `readonly`, `printf -v` or `read`)"))
@@ -423,13 +473,14 @@ def check_command(cmd, args, st, seg_env, main, problems):
             elif fold(resolve(value, st.cwd) or "") != fold(own):
                 problems.append((cmd, d, "a linked worktree builds only with CARGO_TARGET_DIR=" + own +
                                  " (its own dir), not " + str(value)))
-        elif d is not UNKNOWN and not os.path.exists(d):
-            # Not made yet: it may be a worktree made earlier in this command.
-            own, why = new_folder_dir(d, main)
+        elif root:
+            # Not listed by git yet: it may be a worktree made earlier in this
+            # command; it takes the name of that worktree's root.
+            own, why = new_folder_dir(root, main)
             if why:
-                problems.append((cmd, d, "the folder does not exist yet and " + why))
+                problems.append((cmd, d, "git does not list " + root + " as a worktree yet and " + why))
             elif fold(resolve(value, st.cwd) or "") != fold(own):
-                problems.append((cmd, d, "the folder does not exist yet, so it may be a new worktree; it builds "
+                problems.append((cmd, d, "git does not list " + root + " as a worktree yet, so it may be a new one; it builds "
                                  "only with CARGO_TARGET_DIR=" + own + ", not " + str(value)))
         elif d is not UNKNOWN and inside(d, main):
             continue
@@ -590,7 +641,7 @@ def scan(text, st, main, problems):
         if not TOKEN_RE.search(text):
             return
         where = st.cwd or "an unresolved directory"
-        if st.cwd is not UNKNOWN and (worktree_of(st.cwd, main) or not os.path.exists(st.cwd)):
+        if st.cwd is not UNKNOWN and (worktree_of(st.cwd, main) or pending_root(st.cwd, main)):
             problems.append(("a build command", where, "text that cannot be read, in a linked worktree"))
         elif st.cwd is UNKNOWN or not inside(st.cwd, main):
             why = foreign_dir(st.env.get("CARGO_TARGET_DIR", os.environ.get("CARGO_TARGET_DIR")), st.cwd)

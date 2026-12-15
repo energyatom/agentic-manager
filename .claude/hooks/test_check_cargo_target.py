@@ -264,6 +264,60 @@ class Hook(unittest.TestCase):
         twin = os.path.join(self.main, "elsewhere", "alpha")
         self.assertEqual(self.run_hook("cd %s && CARGO_TARGET_DIR=~/cargo-target/alpha cargo build" % twin), 2)
 
+    # Verify check (4a): a folder already inside main's .claude/worktrees that
+    # git does not list as a worktree is not the main checkout.
+    def test_an_unlisted_folder_in_the_worktrees_folder_is_not_main(self):
+        q = os.path.join(self.main, ".claude", "worktrees", "q")
+        os.makedirs(os.path.join(q, "sub"), exist_ok=True)
+        made = "git worktree add %s && cd %s && " % (q, q)
+        self.assertEqual(self.run_hook(made + "cargo build"), 2)
+        self.assertEqual(self.run_hook("cd %s/sub && cargo build" % q), 2)
+        self.assertEqual(self.run_hook("cargo build --manifest-path %s/Cargo.toml" % q), 2)
+        self.assertEqual(self.run_hook("just -d %s check" % q), 2)
+        self.assertEqual(self.run_hook(made + "CARGO_TARGET_DIR=~/cargo-target/q cargo build"), 0)
+        self.assertEqual(self.run_hook("cd %s/sub && CARGO_TARGET_DIR=~/cargo-target/q cargo build" % q), 0)
+        self.assertEqual(self.run_hook("cd %s/sub && CARGO_TARGET_DIR=~/cargo-target/sub cargo build" % q), 2)
+        # The rest of the main checkout is still the main checkout.
+        self.assertEqual(self.run_hook("cd %s/.claude && cargo build" % self.main), 0)
+
+    # Verify check (4b): a subfolder of a new worktree takes the worktree's name.
+    def test_a_subfolder_of_a_new_worktree_takes_the_worktrees_name(self):
+        new = os.path.join(self.main, ".claude", "worktrees", "fresh")
+        self.assertEqual(self.run_hook("cd %s/crates/x && CARGO_TARGET_DIR=~/cargo-target/fresh cargo build" % new), 0)
+        self.assertEqual(self.run_hook("cd %s/crates/x && CARGO_TARGET_DIR=~/cargo-target/x cargo build" % new), 2)
+        outside = os.path.join(self.t, "made-later", "deep")
+        self.assertEqual(self.run_hook("cd %s/a/b && CARGO_TARGET_DIR=~/cargo-target/made-later cargo build"
+                                       % os.path.dirname(outside)), 0)
+        self.assertEqual(self.run_hook("cd %s/a/b && CARGO_TARGET_DIR=~/cargo-target/b cargo build"
+                                       % os.path.dirname(outside)), 2)
+
+    # Verify check (2): macOS arch's `-arch NAME` and `-arm64`.
+    def test_arch_forms_are_read(self):
+        for cmd in ("arch -arch arm64 cargo build", "arch -arm64 cargo build", "arch -x86_64 -e A=b cargo build",
+                    "arch -arch x86_64 -arch arm64 just check"):
+            self.assertEqual(self.run_hook(cmd, cwd=self.wt), 2, cmd)
+        own = self.own("wt")
+        self.assertEqual(self.run_hook("arch -arch arm64 cargo build --target-dir %s" % own, cwd=self.wt), 0)
+
+    # Verify check: cargo's other ways to name the build dir.
+    def test_cargo_config_and_build_target_dir_are_read(self):
+        own = self.own("wt")
+        export = "export CARGO_TARGET_DIR=%s && " % own
+        for cmd in (export + "cargo build --config build.target-dir=/elsewhere",
+                    export + "cargo build --config 'build.target-dir=\"/elsewhere\"'",
+                    export + "cargo --config=build.target-dir=/elsewhere build",
+                    export + "cargo build --config other.toml",
+                    export + "CARGO_BUILD_TARGET_DIR=/elsewhere cargo build",
+                    export + "export CARGO_BUILD_TARGET_DIR=/elsewhere; cargo build"):
+            self.assertEqual(self.run_hook(cmd, cwd=self.wt), 2, cmd)
+        for cmd in ("cargo build --config build.target-dir=%s" % own,
+                    "cargo build --config 'build.target-dir=\"%s\"'" % own,
+                    export + "cargo build --config build.jobs=4",
+                    "CARGO_BUILD_TARGET_DIR=%s cargo build" % own):
+            self.assertEqual(self.run_hook(cmd, cwd=self.wt, target=None), 0, cmd)
+        self.assertEqual(self.run_hook("cargo build --config build.target-dir=/x", cwd=self.copy), 0)
+        self.assertEqual(self.run_hook("cargo build --config build.target-dir=~/cargo-target/wt", cwd=self.copy), 2)
+
     # Round 2 (2): the wrappers the commit hook knows, and a few more.
     def test_more_wrappers_are_read(self):
         for cmd in ("timeout 60 cargo build", "timeout -s KILL 60 cargo build", "caffeinate -i cargo build",
