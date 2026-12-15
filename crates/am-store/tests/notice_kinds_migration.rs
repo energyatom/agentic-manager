@@ -141,7 +141,7 @@ fn engine() -> Actor {
 
 #[test]
 fn the_schema_holds_0034_to_0036() {
-    assert_eq!(SCHEMA_VERSION, 44);
+    assert_eq!(SCHEMA_VERSION, 45);
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
     for f in [
         "0034_budget_raises.sql",

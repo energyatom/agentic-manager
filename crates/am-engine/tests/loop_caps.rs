@@ -799,14 +799,43 @@ async fn a_fresh_attempt_started_just_before_a_second_boundary_waits_the_full_ca
     );
 }
 
-/// P2: ToolGate refuses every action class but `Read` on this path (a
-/// local-write or external-effect tool waits for stories 3.6 and 4.8): the
-/// call is refused and journaled `refused`, the step fails in words, and
-/// the runner is never asked to run it. Story 3.6: still so for a granted
-/// runner tool; of the local-write class only `table_write` runs.
+/// P2: ToolGate refuses a local-write runner tool on this path: the call is
+/// refused and journaled `refused`, the step fails in words, and the runner
+/// is never asked to run it. Story 3.6: still so for a granted runner tool;
+/// of the local-write class only `table_write` runs. Story 4.8 (DR-139): an
+/// external-effect call is held for a person instead (RULE-10 tests in
+/// am-e2e), and never runs here either; one whose tool names no host is a
+/// tool error (review round 1, L3), as here.
 #[tokio::test]
 async fn a_tool_whose_class_is_not_read_is_refused_and_never_runs() {
-    for class in [ManifestClass::LocalWrite, ManifestClass::ExternalEffect] {
+    {
+        let p = project();
+        let tools = Tools::new(vec![Tool {
+            class: ManifestClass::ExternalEffect,
+            ..Tool::read("act_on_it")
+        }]);
+        let llm = Arc::new(FakeLlm::new(vec![
+            ScriptedTurn::text("doing it").tool_call("act_on_it", "{}"),
+            ScriptedTurn::text("never reached"),
+        ]));
+        let plan = plan(vec![step(llm.clone(), Limits::default())]);
+        let outcome = run_plan_with_tools(
+            &p.store,
+            owner(),
+            "manual",
+            &plan,
+            CancellationToken::new(),
+            tools.clone(),
+        )
+        .await
+        .unwrap();
+        // Review round 1 (L3): this runner names no host, so the call is
+        // never held: the model gets a tool error and goes on.
+        assert!(tools.ran().is_empty(), "never run");
+        assert_eq!(outcome.status, "succeeded", "{outcome:?}");
+        assert_eq!(llm.calls(), 2);
+    }
+    for class in [ManifestClass::LocalWrite] {
         let p = project();
         let tools = Tools::new(vec![Tool {
             class,

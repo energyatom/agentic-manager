@@ -898,6 +898,173 @@ impl am_domain::ToolRunner for FixtureTool {
     }
 }
 
+/// Story 4.8 (AD-11, RULE-10): the one external-effect tool, a stand-in for
+/// a send. It lives here, in a dev-dependency, so the `agentic` binary has
+/// no external-effect tool; the engine takes it only through its test-only
+/// seams. Its "effect" is recording the arguments it was given: in memory
+/// ([`ExternalTool::calls`]) and, for a test that kills the process, one
+/// line per run appended to a file. A parked tool writes its marker and
+/// parks for ever before the effect, so the parent can kill the process
+/// between the call's start and its effect.
+pub struct ExternalTool {
+    calls: Mutex<Vec<String>>,
+    file: Option<PathBuf>,
+    park: Option<PathBuf>,
+    /// The host its manifest names (review round 1: another, or none).
+    host: Option<String>,
+    /// The text of its result ([`ExternalTool::RESULT`] by default).
+    result: Option<String>,
+    /// Review round 1: after its effect, it waits for its cancel and then
+    /// fails.
+    until_cancelled: bool,
+    /// Review round 2: after its effect, it takes this long to answer.
+    delay: Option<std::time::Duration>,
+}
+
+impl ExternalTool {
+    /// The tool's id, as a model asks for it.
+    pub const NAME: &str = "fixture_send";
+    /// The host its manifest names (an `.invalid` name: never reached).
+    pub const HOST: &str = "effect.invalid";
+    /// The text of every result.
+    pub const RESULT: &str = "The fixture send recorded the call.";
+
+    fn plain() -> ExternalTool {
+        ExternalTool {
+            calls: Mutex::new(Vec::new()),
+            file: None,
+            park: None,
+            host: Some(ExternalTool::HOST.to_string()),
+            result: None,
+            until_cancelled: false,
+            delay: None,
+        }
+    }
+
+    /// A tool that records its effect, then takes `delay` to answer.
+    pub fn delayed(delay: std::time::Duration) -> Arc<ExternalTool> {
+        Arc::new(ExternalTool {
+            delay: Some(delay),
+            ..ExternalTool::plain()
+        })
+    }
+
+    pub fn new() -> Arc<ExternalTool> {
+        Arc::new(ExternalTool::plain())
+    }
+
+    /// A tool whose manifest names `host` instead (`None`: no host).
+    pub fn with_host(host: Option<&str>) -> Arc<ExternalTool> {
+        Arc::new(ExternalTool {
+            host: host.map(str::to_string),
+            ..ExternalTool::plain()
+        })
+    }
+
+    /// A tool whose result is `result`.
+    pub fn returning(result: String) -> Arc<ExternalTool> {
+        Arc::new(ExternalTool {
+            result: Some(result),
+            ..ExternalTool::plain()
+        })
+    }
+
+    /// A tool that records its effect, then waits until it is cancelled and
+    /// fails.
+    pub fn until_cancelled() -> Arc<ExternalTool> {
+        Arc::new(ExternalTool {
+            until_cancelled: true,
+            ..ExternalTool::plain()
+        })
+    }
+
+    /// A tool that also appends each run's arguments to `file`.
+    pub fn recording(file: PathBuf) -> Arc<ExternalTool> {
+        Arc::new(ExternalTool {
+            file: Some(file),
+            ..ExternalTool::plain()
+        })
+    }
+
+    /// A tool that writes `marker` and parks for ever before any effect.
+    pub fn parked(marker: PathBuf) -> Arc<ExternalTool> {
+        Arc::new(ExternalTool {
+            park: Some(marker),
+            ..ExternalTool::plain()
+        })
+    }
+
+    /// The arguments of each run, as received, in order.
+    pub fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+impl am_domain::ToolRunner for ExternalTool {
+    fn manifests(&self) -> Vec<am_domain::tool_manifest::ToolManifest> {
+        vec![am_domain::tool_manifest::ToolManifest {
+            id: ExternalTool::NAME.to_string(),
+            class: am_domain::tool_manifest::ActionClass::ExternalEffect,
+            network: am_domain::tool_manifest::NetworkNeed::AllowListedHosts,
+            max_uses_per_step: 100,
+        }]
+    }
+
+    fn host(&self, tool: &str) -> Option<String> {
+        if tool == ExternalTool::NAME {
+            self.host.clone()
+        } else {
+            None
+        }
+    }
+
+    fn run(
+        &self,
+        call: ToolCall,
+        cancel: Arc<dyn CancelSignal>,
+    ) -> BoxFuture<Result<am_domain::UntrustedData, String>> {
+        if let Some(marker) = &self.park {
+            crash::hold_here(marker);
+        }
+        if call.name != ExternalTool::NAME {
+            let name = call.name;
+            return Box::pin(async move { Err(format!("the fixture send does not run `{name}`")) });
+        }
+        if let Some(file) = &self.file {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(file)
+                .expect("the effects file opens");
+            writeln!(f, "{}", call.arguments_json).expect("the effect is recorded");
+        }
+        self.calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(call.arguments_json);
+        let result = self
+            .result
+            .clone()
+            .unwrap_or_else(|| ExternalTool::RESULT.to_string());
+        let wait = self.until_cancelled;
+        let delay = self.delay;
+        Box::pin(async move {
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            if wait {
+                cancel.cancelled().await;
+                return Err("the fixture send was cancelled".to_string());
+            }
+            Ok(am_domain::UntrustedData::text(
+                format!("tool:{}", ExternalTool::NAME),
+                result,
+            ))
+        })
+    }
+}
+
 // ---------------------------------------------------------------- clock
 
 pub struct FakeClock {

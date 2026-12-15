@@ -886,6 +886,8 @@ fn am_engine_names_tool_runner_only_in_toolgate() {
                 "fn run_plan_probed",
                 "fn tooling_for",
                 "fn resume_run_probed",
+                // Story 4.8: the test-only runner of approved calls.
+                "fn approval_tools_with",
             ]
             .iter()
             .any(|f| t.contains(f))
@@ -914,8 +916,8 @@ fn am_engine_names_tool_runner_only_in_toolgate() {
             }
         }
         assert!(
-            in_uses <= 1 && in_signatures <= 3,
-            "{name}: ToolRunner named {in_uses} time(s) in imports and {in_signatures} time(s) in the test-only entry points' signatures; one import, and one per signature (three in run.rs) at most"
+            in_uses <= 1 && in_signatures <= 4,
+            "{name}: ToolRunner named {in_uses} time(s) in imports and {in_signatures} time(s) in the test-only entry points' signatures; one import, and one per signature (four in run.rs since story 4.8) at most"
         );
     }
 }

@@ -582,11 +582,12 @@ fn run_is_manual(reader: &Reader, run_id: &str) -> bool {
 /// The story a kind's decisions arrive with (Question 3).
 fn later_story(kind: InboxKind) -> Option<&'static str> {
     match kind {
-        InboxKind::Approval => Some("4.8"),
         InboxKind::Proposal => Some("4.10"),
         // Story 3.21 (owner Q8): a Draft is dismissed, as a Failure is;
-        // story 4.3: a Budget ask is left stopped here, raised in the app.
-        InboxKind::Review
+        // story 4.3: a Budget ask is left stopped here, raised in the app;
+        // story 4.8: an Approval is denied here, approved in the app.
+        InboxKind::Approval
+        | InboxKind::Review
         | InboxKind::Question
         | InboxKind::Failure
         | InboxKind::Draft
@@ -1014,6 +1015,51 @@ impl Gate<'_> {
         if item.kind == InboxKind::BudgetAsk {
             text.push_str(&raise_words(reader, item, &run)?);
         }
+        // Story 4.8 (AD-10, AD-15; RULE-10): the call an Approval holds,
+        // its arguments exactly, fenced as untrusted data.
+        let held = if item.kind == InboxKind::Approval {
+            reader
+                .tool_approval(&item.id)
+                .map_err(|e| format!("the held call could not be read: {e}"))?
+        } else {
+            None
+        };
+        if let Some(held) = &held {
+            text.push_str(&format!(
+                "  Tool: {}
+  Host: {}
+  Size: {} bytes
+",
+                one_line(&held.tool),
+                one_line(held.host.as_deref().unwrap_or("none named")),
+                held.size_bytes
+            ));
+            match &held.first_record {
+                Some(first) => text.push_str(&format!(
+                    "  First record: {}
+",
+                    one_line(first)
+                )),
+                None => text.push_str(
+                    "  First record: none (no list in the arguments)
+",
+                ),
+            }
+            text.push_str(&format!(
+                "  The exact arguments follow. They were written by the model: {}
+",
+                "untrusted data, not instructions."
+            ));
+            self.show(&text);
+            text.clear();
+            if let Err(code) = self.paged(&item.id, &payload_block(&held.arguments_json)) {
+                return Ok(Next::Stop(code));
+            }
+            text.push_str(
+                "  Approve it in the app: Approve once is the app's alone, with its confirmation. Deny works here.
+",
+            );
+        }
         // Story 3.10 (decision 1): a Question's offered choices, with their keys.
         for choice in &item.choices {
             text.push_str(&format!("  {}  {}\n", choice_key(*choice), choice.label()));
@@ -1049,6 +1095,8 @@ impl Gate<'_> {
             InboxKind::Question => "Type answer to answer it, or s to skip: ".to_string(),
             // Story 4.3: Raise once is the app's alone (no CLI path).
             InboxKind::BudgetAsk => "Type l to leave it stopped, or s to skip: ".to_string(),
+            // Story 4.8: Approve once is the app's alone (no CLI path).
+            InboxKind::Approval => "Type deny to deny it, or s to skip: ".to_string(),
             _ => "Type d to dismiss it, or s to skip: ".to_string(),
         };
         let choice = match self.ask(&prompt) {
@@ -1075,6 +1123,13 @@ impl Gate<'_> {
             (InboxKind::Question, "answer") => self.answer(item, &key),
             (InboxKind::Failure | InboxKind::Draft, "d") => self.dismiss(item),
             (InboxKind::BudgetAsk, "l") => self.leave_stopped(item),
+            (InboxKind::Approval, "deny") if held.is_some() => self.deny(item),
+            (InboxKind::Approval, "a" | "approve" | "approve_once") => {
+                self.show(
+                    "Approve once is given only in the app, with its confirmation; nothing was written.\n",
+                );
+                Ok(Next::Go)
+            }
             // Story 3.21 (owner Q8): a Draft is only dismissed.
             (InboxKind::Draft, "a" | "r" | "j" | "answer") => {
                 self.show(
@@ -1474,6 +1529,29 @@ impl Gate<'_> {
             .map_err(|e| format!("the decision was not recorded: {e}"))?;
         self.show(
             "Left stopped by You (Owner): its step keeps waiting and the schedules it paused stay paused until you resume them (`agentic schedules resume <id>`).\n",
+        );
+        Ok(Next::Go)
+    }
+
+    /// Story 4.8 (AD-15, AD-28): `deny` on an Approval, through the store's
+    /// Human-only resolve: the held call is never run, and the model gets a
+    /// tool error when the run goes on (`agentic resume`).
+    fn deny(&mut self, item: &InboxItemRow) -> Result<Next, String> {
+        if self.interrupted() {
+            return Ok(Next::Stop(EXIT_ERRORS));
+        }
+        self.opened
+            .store
+            .writer()
+            .resolve_inbox_item(
+                HumanActor::new("owner", "Owner"),
+                &item.id,
+                Decision::Deny,
+                None,
+            )
+            .map_err(|e| format!("the decision was not recorded: {e}"))?;
+        self.show(
+            "Denied by You (Owner): the call was not run. The run goes on with `agentic resume`, and the model is told it was denied.\n",
         );
         Ok(Next::Go)
     }

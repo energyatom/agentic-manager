@@ -318,6 +318,29 @@ pub struct InboxItemDetailDto {
     /// as data only, fenced and escaped, never as an instruction.
     #[serde(default)]
     pub review_notes: Vec<ReviewNoteDto>,
+    /// Story 4.8 (UX "Approval payload"): on an Approval item, the
+    /// external-effect call it holds; `None` on any other item.
+    #[serde(default)]
+    pub approval: Option<ApprovalPayloadDto>,
+}
+
+/// Story 4.8 (AD-10, AD-15; EXPERIENCE "Approval payload"): the call an
+/// Approval item holds: the tool, its host (`None` when its manifest names
+/// none), the arguments exactly as the model sent them (untrusted: shown as
+/// data only, fenced and escaped, read-only), their size in bytes, the
+/// first element of their first top-level array (`None` when none), and
+/// `held`, `approved`, `denied`, `running`, `done` or `returned`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalPayloadDto {
+    pub tool: String,
+    #[serde(default)]
+    pub host: Option<String>,
+    pub arguments_json: String,
+    pub size_bytes: i64,
+    #[serde(default)]
+    pub first_record: Option<String>,
+    pub status: String,
 }
 
 /// Story 4.26: one AI reviewer's return shown on an escalated Review item:

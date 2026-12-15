@@ -56,6 +56,11 @@ const LISTED: &[(&str, Option<u16>, &str)] = &[
         Some(443),
         "the JSON Schema reference named in the words of a schema fix (am-config); never contacted",
     ),
+    (
+        "effect.invalid",
+        None,
+        "story 4.8: the host am-testkit's external-effect test tool (ExternalTool, a dev-dependency) names in its manifest; a reserved `.invalid` name (RFC 6761), never resolved or contacted, and no built-in tool names it",
+    ),
 ];
 
 /// Top-level domains a bare name is read as a host by: the common generic

@@ -154,6 +154,9 @@ pub(crate) fn stop_run(
             Some(Value::Object(args)),
         ));
     }
+    // Story 4.8, review round 1 (M1): an approved or running
+    // external-effect call goes back to the person, with its Failure item.
+    entries.extend(crate::approval::return_on_stop(tx, run_id, now)?);
     // Issued tool calls fail, their result untrusted (AD-10); a finished
     // one keeps its status and result.
     let issued: Vec<String> = {

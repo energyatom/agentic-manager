@@ -437,7 +437,9 @@ fn toolgate_labels_the_names_it_audits() {
     // Names a manifest holds, and built-in ids, stay as themselves.
     let audit = CollectAudit::new();
     let gate = ToolGate::over(
-        Runner::new(vec![("lookup", Declared::ExternalEffect)]),
+        // Story 4.8: a local-write tool (an external-effect one is now
+        // admitted to be held), so the refusal is still the class's.
+        Runner::new(vec![("lookup", Declared::LocalWrite)]),
         Rows::none(),
         None,
         audit.clone(),
@@ -647,11 +649,11 @@ fn another_teams_table_is_refused() {
     assert!(rows.asked().is_empty());
 }
 
-/// Row 10 (AD-11; external effects wait for 4.8, the other local-write
-/// tools for their stories): a granted `draft_message` or
-/// `workspace_write`, and a runner's granted local-write or external-effect
-/// tool, are refused by class in words naming the tool and its class; none
-/// runs. Story 3.20 (plan matrix row 27) lifts `write_document` out of this
+/// Row 10 (AD-11; the other local-write tools wait for their stories): a
+/// granted `draft_message` or `workspace_write`, and a runner's granted
+/// local-write tool, are refused by class in words naming the tool and its
+/// class; none runs. Story 4.8 (DR-139): a runner's external-effect tool is
+/// admitted to be held for a person, and its permit never runs. Story 3.20 (plan matrix row 27) lifts `write_document` out of this
 /// list (`toolgate_documents.rs`).
 #[tokio::test]
 async fn other_local_write_and_external_effect_tools_stay_refused() {
@@ -680,20 +682,31 @@ async fn other_local_write_and_external_effect_tools_stay_refused() {
         ("send_it", Declared::ExternalEffect),
     ]);
     let gate = ToolGate::over(runner.clone(), Rows::none(), None, CollectAudit::new());
-    for (id, class) in [("save_it", "local-write"), ("send_it", "external-effect")] {
-        let refused = gate
-            .admit(
-                &seat(),
-                &granted(&["save_it", "send_it"]),
-                &place(),
-                &call(id),
-            )
-            .expect_err("refused by class");
-        assert!(
-            refused.contains(id) && refused.contains(class),
-            "{id}: {refused}"
-        );
-    }
+    let refused = gate
+        .admit(
+            &seat(),
+            &granted(&["save_it", "send_it"]),
+            &place(),
+            &call("save_it"),
+        )
+        .expect_err("refused by class");
+    assert!(
+        refused.contains("save_it") && refused.contains("local-write"),
+        "{refused}"
+    );
+    // Story 4.8 (DR-139): an external-effect call is admitted, held for a
+    // person's Approve once; its permit never runs through `run`.
+    let permit = gate
+        .admit(
+            &seat(),
+            &granted(&["save_it", "send_it"]),
+            &place(),
+            &call("send_it"),
+        )
+        .expect("admitted, to be held");
+    assert!(permit.needs_approval());
+    let ran = gate.run(permit, cancel()).await;
+    assert!(ran.is_err(), "held, never run");
     assert!(runner.ran().is_empty(), "nothing ran");
 }
 

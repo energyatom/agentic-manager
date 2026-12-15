@@ -55,6 +55,15 @@
 //! success result itself with [`EngineResult::document_written`] from the
 //! declared id and the call sequence only, never the Markdown. Every error
 //! stays words for the model, untrusted.
+//!
+//! Story 4.8 (AD-8, AD-10, AD-11, AD-15; RULE-10, DR-139): the class comes
+//! from the tool's manifest. An external-effect tool its runner runs is
+//! admitted after every other check, but its [`Permit`] needs a person's
+//! approval: [`ToolGate::run`] refuses it, so the drive holds the call
+//! (an Approval item with the exact payload) instead of running it. Only
+//! after a person's Approve once does [`ToolGate::run_approved`] run the
+//! stored call, on a gate built [`ToolGate::approving`] over the runner,
+//! and only for an external-effect tool that gate holds.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -196,6 +205,17 @@ pub struct Permit {
     table: Option<DeclaredTable>,
     /// The document the call writes (`write_document` only).
     document: Option<String>,
+    /// Story 4.8: an external-effect call, which runs only after a
+    /// person's Approve once (never through [`ToolGate::run`]).
+    approval: bool,
+}
+
+impl Permit {
+    /// Story 4.8: whether the admitted call is an external-effect call,
+    /// held for a person's Approve once instead of run.
+    pub fn needs_approval(&self) -> bool {
+        self.approval
+    }
 }
 
 /// The ids of the gates made so far, so each gate has its own.
@@ -338,6 +358,73 @@ impl ToolGate {
         }
     }
 
+    /// Story 4.8: a gate over `runner` that runs only the approved
+    /// external-effect calls a person let go ([`ToolGate::run_approved`]):
+    /// no built-in tool, no row or document writer; a runner id that is a
+    /// built-in's, or declared twice, is never run.
+    pub fn approving(runner: Arc<dyn ToolRunner>, audit: Arc<dyn AuditSink>) -> Self {
+        let builtins = builtin_names();
+        let mut seen = BTreeSet::new();
+        let declared = runner.manifests();
+        let duplicates: BTreeSet<String> = declared
+            .iter()
+            .filter(|m| !seen.insert(m.id.clone()))
+            .map(|m| m.id.clone())
+            .collect();
+        let manifests: Vec<ToolManifest> = declared
+            .into_iter()
+            .filter(|m| !duplicates.contains(&m.id) && !builtins.contains(&m.id))
+            .map(ToolManifest::of)
+            .collect();
+        ToolGate {
+            runner: Some(runner),
+            duplicates: duplicates.into_iter().collect(),
+            ..ToolGate::new(manifests, audit)
+        }
+    }
+
+    /// Story 4.8 (UX "Approval payload"): the host an external-effect call
+    /// of `tool` reaches, as its runner names it.
+    pub fn host(&self, tool: &str) -> Option<String> {
+        if !self.runs.contains(tool) {
+            return None;
+        }
+        self.runner.as_ref().and_then(|r| r.host(tool))
+    }
+
+    /// Story 4.8 (AD-8, AD-15): runs a call a person approved once, exactly
+    /// as it was held: only an external-effect tool this gate's runner
+    /// runs; anything else is refused before the runner is reached.
+    pub fn run_approved(
+        &self,
+        call: ToolCall,
+        cancel: Arc<dyn CancelSignal>,
+    ) -> BoxFuture<Result<GateOutput, GateError>> {
+        let known = self
+            .manifests
+            .get(&call.name)
+            .is_some_and(|m| m.class == ActionClass::ExternalEffect)
+            && self.runs.contains(&call.name)
+            && !self.duplicates.contains(&call.name);
+        match (&self.runner, known) {
+            (Some(runner), true) => {
+                let running = runner.run(call, cancel);
+                Box::pin(async move {
+                    running
+                        .await
+                        .map(GateOutput::Untrusted)
+                        .map_err(GateError::Tool)
+                })
+            }
+            _ => Box::pin(async {
+                Err(GateError::Store(
+                    "this app has no external-effect tool by that name, so the approved call was not run"
+                        .to_string(),
+                ))
+            }),
+        }
+    }
+
     /// This gate, writing `write_document` through `writer` with `tool`
     /// (story 3.20, D7). A gate without them refuses `write_document`.
     pub fn with_documents(
@@ -395,7 +482,9 @@ impl ToolGate {
             .manifests()
             .into_iter()
             .filter(|m| {
-                m.class == ActionClass::Read
+                // Story 4.8: an external-effect tool is offered too; its
+                // call is held for a person, never run by the drive.
+                matches!(m.class, ActionClass::Read | ActionClass::ExternalEffect)
                     && self.runs.contains(&m.name)
                     && step.grants.contains(&m.name)
             })
@@ -490,6 +579,10 @@ impl ToolGate {
         match self.decide(actor, &place.step_run_id, step, Some(place.taint), &call) {
             GateDecision::Allow => Ok(Permit {
                 gate: self.id,
+                approval: self
+                    .manifests
+                    .get(&call.name)
+                    .is_some_and(|m| m.class == ActionClass::ExternalEffect),
                 table: (call.name == TABLE_WRITE)
                     .then(|| step.table.clone())
                     .flatten(),
@@ -516,6 +609,16 @@ impl ToolGate {
             return Box::pin(async {
                 Err(GateError::Store(
                     "the permit was admitted by another ToolGate, so this one runs nothing"
+                        .to_string(),
+                ))
+            });
+        }
+        // Story 4.8 (AD-15): an external-effect call never runs before a
+        // person's Approve once.
+        if permit.approval {
+            return Box::pin(async {
+                Err(GateError::Store(
+                    "an external-effect call runs only after a person's Approve once, so it was not run"
                         .to_string(),
                 ))
             });
@@ -676,16 +779,15 @@ impl ToolGate {
             ));
         }
         // Of the local-write class only `table_write` and `write_document`
-        // run, until the other tools' stories; external effects wait for
-        // story 4.8 (review P2).
+        // run, until the other tools' stories (review P2); story 4.8: an
+        // external-effect call is admitted, to be held for a person.
         let runs = match manifest.class {
-            ActionClass::Read => true,
+            ActionClass::Read | ActionClass::ExternalEffect => true,
             ActionClass::LocalWrite => is_engine_written(tool),
-            ActionClass::ExternalEffect => false,
         };
         if !runs {
             return refuse(format!(
-                "Tool \"{tool}\" was refused: it is a {} tool, and this version runs read tools, table_write and write_document only.",
+                "Tool \"{tool}\" was refused: it is a {} tool, and this version runs read tools, table_write and write_document, and holds external-effect calls for your approval.",
                 manifest.class.words()
             ));
         }

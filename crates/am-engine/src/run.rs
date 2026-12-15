@@ -898,6 +898,254 @@ pub async fn run_plan_probed(
     .await
 }
 
+/// Story 4.8 (AD-8, AD-11, AD-15): the tools an approved external-effect
+/// call is run with, outside any drive: a ToolGate built
+/// [`ToolGate::approving`] over a runner, or none. The binary's
+/// ([`ApprovalTools::shipped`]) has none, as the binary has no
+/// external-effect tool (AD-11: v1 registers no send tool), so it runs no
+/// approved call.
+#[derive(Clone)]
+pub struct ApprovalTools {
+    gate: Option<Arc<ToolGate>>,
+    /// Review round 2: the check of the run's pin made again when the call
+    /// runs (the server's); `Err` says why it no longer holds.
+    run_check: Option<RunCheck>,
+}
+
+/// Review round 2: a check of a run made before its approved call begins.
+pub type RunCheck = Arc<dyn Fn(&am_store::RunRow) -> Result<(), String> + Send + Sync>;
+
+impl ApprovalTools {
+    /// The binary's: no runner, so no external-effect tool to run.
+    pub fn shipped() -> ApprovalTools {
+        ApprovalTools {
+            gate: None,
+            run_check: None,
+        }
+    }
+
+    /// These tools, with `check` made on the run before an approved call
+    /// begins.
+    pub fn with_run_check(self, check: RunCheck) -> ApprovalTools {
+        ApprovalTools {
+            run_check: Some(check),
+            ..self
+        }
+    }
+}
+
+impl Default for ApprovalTools {
+    fn default() -> Self {
+        ApprovalTools::shipped()
+    }
+}
+
+/// Story 4.8 (tests only): [`ApprovalTools`] over `runner`. Shipped code
+/// never names it (`cargo xtask seam-guard`).
+pub fn approval_tools_with(runner: Arc<dyn ToolRunner>) -> ApprovalTools {
+    ApprovalTools {
+        gate: Some(Arc::new(ToolGate::approving(
+            runner,
+            Arc::new(Refusals::default()),
+        ))),
+        run_check: None,
+    }
+}
+
+/// Story 4.8 (AD-8, AD-10, AD-11, AD-15, AD-20; RULE-10): runs the call a
+/// person approved once on the Approval item `item_id`, exactly as it was
+/// held: the stored arguments, byte for byte, through ToolGate, once. The
+/// tool must be an external-effect tool `tools` holds (refused before
+/// anything is written otherwise). The call is journaled `issued` before
+/// the tool runs (`BeginApprovedCall`, refused unless the call is
+/// `approved`, once its run ended and while Stop everything holds) and
+/// finished with its untrusted result. The attempt goes on only with
+/// `agentic resume` (AD-8: nothing resumes a run on its own). A process
+/// that ends before the finish leaves the call `running`; the next resume
+/// returns it to the person, never runs it again.
+pub async fn run_approved(
+    writer: &am_store::Writer,
+    db: &std::path::Path,
+    tools: &ApprovalTools,
+    item_id: &str,
+    cancel: Arc<dyn am_domain::CancelSignal>,
+) -> Result<(), StoreError> {
+    // Read up front: no connection is held across the tool's await, so the
+    // call can run in a task of its own (review round 2).
+    let (held, key, taint, run) = {
+        let reader = Reader::open(db)?;
+        let held = reader.tool_approval(item_id)?.ok_or_else(|| {
+            StoreError::Invalid(format!(
+                "refused: Inbox item {item_id} holds no external-effect call; nothing was run"
+            ))
+        })?;
+        let key = reader
+            .steps(&held.run_id)?
+            .into_iter()
+            .find(|s| s.id == held.step_run_id)
+            .map(|s| s.step_key)
+            .unwrap_or_default();
+        let taint = reader
+            .inbox_item(item_id)?
+            .map(|i| i.taint)
+            .unwrap_or(Taint::Tainted);
+        let run = reader.run(&held.run_id)?;
+        (held, key, taint, run)
+    };
+    let gate = runnable(tools, &held)
+        .map_err(|why| StoreError::Invalid(format!("refused: {why}; nothing was run")))?;
+    // The returned call's Failure item, in the store's words.
+    let give_back = |held: &am_store::ToolApprovalRow,
+                     result: Option<UntrustedText>|
+     -> Result<(), StoreError> {
+        writer.exec(
+            engine(),
+            WriteCommand::ReturnApprovedCall {
+                item_id: item_id.to_string(),
+                item: am_store::returned_item(held, &key, taint),
+                result,
+            },
+        )
+    };
+    // Review round 2: the run's pin is checked again as the call is about
+    // to begin; one that no longer holds returns the call unrun.
+    if let Some(check) = &tools.run_check {
+        let run = run.ok_or_else(|| {
+            StoreError::Invalid(format!("refused: there is no run {}", held.run_id))
+        })?;
+        if let Err(why) = check(&run) {
+            if held.status == "approved" {
+                give_back(&held, None)?;
+            }
+            return Err(StoreError::Invalid(format!(
+                "refused: {why}; the approved call was returned to you and not run"
+            )));
+        }
+    }
+    writer.exec(
+        engine(),
+        WriteCommand::BeginApprovedCall {
+            item_id: item_id.to_string(),
+        },
+    )?;
+    let call = ToolCall {
+        id: held.model_call_id.clone(),
+        name: held.tool.clone(),
+        arguments_json: held.arguments_json.clone(),
+    };
+    let ran = gate.run_approved(call, cancel.clone()).await;
+    // Review round 1 (M1): a call Stop everything cancelled while it ran
+    // may or may not have taken effect: it goes back to the person.
+    // Review round 2: the tool's own words are kept as the call's result.
+    if cancel.is_cancelled() && ran.is_err() {
+        let words = match &ran {
+            Err(GateError::Tool(why)) if why.len() <= JOURNAL_ENTRY_LIMIT => Some(UntrustedText {
+                text: why.clone(),
+                taint: Taint::Tainted,
+                label: Some(format!("tool:{}", held.tool)),
+            }),
+            _ => None,
+        };
+        let mut begun = held.clone();
+        begun.status = "running".into();
+        return give_back(&begun, words);
+    }
+    // Review round 1 (L2): a call that succeeded is recorded succeeded,
+    // with these words when its result cannot be journaled, so nobody
+    // retries a real effect.
+    let unkept = |label: String| {
+        Some(UntrustedText {
+            text: UNKEPT.into(),
+            taint: Taint::Tainted,
+            label: Some(label),
+        })
+    };
+    let finish = |status: &str, result: Option<UntrustedText>| WriteCommand::FinishApprovedCall {
+        item_id: item_id.to_string(),
+        status: status.into(),
+        result,
+    };
+    let text = |label: String, text: String| {
+        (text.len() <= JOURNAL_ENTRY_LIMIT).then_some(UntrustedText {
+            text,
+            taint: Taint::Tainted,
+            label: Some(label),
+        })
+    };
+    let cmd = match ran {
+        Ok(GateOutput::Untrusted(content)) => {
+            let label = content.label().to_string();
+            match content.into_content() {
+                UntrustedContent::Text(t) if t.len() <= JOURNAL_ENTRY_LIMIT => {
+                    finish("succeeded", text(label, t))
+                }
+                _ => finish("succeeded", unkept(label)),
+            }
+        }
+        Ok(GateOutput::Engine(_)) => finish("succeeded", unkept(format!("tool:{}", held.tool))),
+        Err(GateError::Store(_)) => finish("failed", None),
+        Err(GateError::Tool(why)) => finish("failed", text(format!("tool:{}", held.tool), why)),
+    };
+    match writer.exec(engine(), cmd) {
+        Ok(()) => Ok(()),
+        // Review round 1 (M1): a stop of the run returned the call while it
+        // ran; its Failure item already tells the person.
+        Err(e) => match Reader::open(db)?.tool_approval(item_id)? {
+            Some(now) if now.status == "returned" => Ok(()),
+            _ => Err(e),
+        },
+    }
+}
+
+/// Review round 1 (L2): the result words of an approved call that
+/// succeeded but whose result is not kept.
+const UNKEPT: &str = "The call ran and succeeded, but its result was not kept (it was not text, or it was over the journal's limit of 1 MiB), so it is not shown.";
+
+/// Review round 1 (M2, L1): [`runnable`], for the server's check before
+/// Approve once is recorded: `Err` says why the call cannot run, in words.
+pub fn check_runnable(
+    tools: &ApprovalTools,
+    held: &am_store::ToolApprovalRow,
+) -> Result<(), String> {
+    runnable(tools, held).map(|_| ())
+}
+
+/// Review round 1 (M2, L1; AD-11): whether `tools` can run the held call
+/// exactly as it was shown: its tool is an external-effect tool of their
+/// gate, and the gate reaches the host the person was shown. The server
+/// checks it before Approve once is recorded; [`run_approved`] again before
+/// the call runs. The gate, or why not, in words.
+fn runnable(
+    tools: &ApprovalTools,
+    held: &am_store::ToolApprovalRow,
+) -> Result<Arc<ToolGate>, String> {
+    let Some(gate) = tools.gate.clone() else {
+        return Err(format!(
+            "this app has no external-effect tool, so the call of `{}` cannot run",
+            held.tool
+        ));
+    };
+    let known = gate
+        .manifest(&held.tool)
+        .is_some_and(|m| m.class == crate::toolgate::ActionClass::ExternalEffect);
+    if !known {
+        return Err(format!(
+            "`{}` is not an external-effect tool this app runs",
+            held.tool
+        ));
+    }
+    let host = gate.host(&held.tool);
+    if host.is_none() || host != held.host {
+        return Err(format!(
+            "`{}` now reaches {}, not {}, the host you were shown, so it does not run",
+            held.tool,
+            host.as_deref().unwrap_or("no named host"),
+            held.host.as_deref().unwrap_or("no named host")
+        ));
+    }
+    Ok(gate)
+}
+
 /// A run's tools: the shipped ToolGate, or (tests only) one over `tools`'
 /// runner; its row writes counted in `commits`. A runner that declares one
 /// tool id twice, or a built-in's id, is refused before any run is created.
@@ -3781,10 +4029,163 @@ impl Run<'_> {
                 return Ok(ToolEnd::Stopped(end));
             }
         };
+        // Story 4.8 (AD-8, AD-10, AD-11, AD-15): an external-effect call is
+        // never run by the drive: it is held for a person's Approve once.
+        if permit.needs_approval() {
+            drop(permit);
+            return self.hold_external(step, row, &name, &place, call, carry, progress);
+        }
         // Committed before the tool runs (AD-8).
         self.exec(engine(), record("issued"))?;
         self.run_admitted(step, row, &name, &place, permit, carry, deadline, progress)
             .await
+    }
+
+    /// Story 4.8 (AD-8, AD-10, AD-11, AD-28; RULE-10): the external-effect
+    /// call ToolGate admitted at `place`, held: its attempt waits with one
+    /// Approval item and the call's payload exactly as the model sent it
+    /// (`HoldExternalCall`); nothing runs. A fan-out branch and an AI
+    /// review step never wait for a person, and an attempt asks one
+    /// approval: such a call is journaled `refused` and fails the step
+    /// with a Failure item, in words; it was not run.
+    #[allow(clippy::too_many_arguments)]
+    fn hold_external(
+        &self,
+        step: &StepPlan,
+        row: &StepRow,
+        name: &str,
+        place: &CallPlace,
+        call: &ToolCall,
+        carry: Taint,
+        progress: &mut Progress,
+    ) -> Result<ToolEnd, StoreError> {
+        let refuse = |why: String, progress: &mut Progress| -> Result<ToolEnd, StoreError> {
+            self.exec(
+                engine(),
+                WriteCommand::RecordToolCall {
+                    tool_call_id: place.tool_call_id.clone(),
+                    step_run_id: row.id.clone(),
+                    call_seq: place.call_seq,
+                    tool: name.to_string(),
+                    status: "refused".into(),
+                },
+            )?;
+            if self.branch || crate::review::is_review(row) {
+                return Ok(ToolEnd::Stopped(self.fail(step, row, None, why, progress)?));
+            }
+            progress.reason = Some(format!("step `{}` failed: {why}", step.key));
+            let item = NewInboxItem {
+                id: new_id(),
+                kind: InboxKind::Failure,
+                payload: Some(row.id.clone()),
+                taint: carry,
+                title: format!("Step {} could not call {name}", step.key),
+                body: format!("Step `{}` failed: {why}", step.key),
+                max_returns: None,
+            };
+            let item_id = item.id.clone();
+            progress.finishing = Some("failed");
+            self.exec(
+                engine(),
+                WriteCommand::FailWithItem {
+                    step_run_id: row.id.clone(),
+                    settle: None,
+                    output: None,
+                    item,
+                },
+            )?;
+            progress.open_step = None;
+            progress.item = Some(item_id);
+            Ok(ToolEnd::Stopped(StepEnd::Failed))
+        };
+        // Review round 1 (L3): a call is shown with where it goes; one whose
+        // tool names no host is never raised for approval. The model gets a
+        // tool error, and nothing ran.
+        let Some(host) = self.tools.gate.host(name) else {
+            self.exec(
+                engine(),
+                WriteCommand::RecordToolCall {
+                    tool_call_id: place.tool_call_id.clone(),
+                    step_run_id: row.id.clone(),
+                    call_seq: place.call_seq,
+                    tool: name.to_string(),
+                    status: "issued".into(),
+                },
+            )?;
+            let words = format!(
+                "The external-effect tool {name} names no host, so its call cannot be shown with where it goes and is not raised for approval; it was not run."
+            );
+            let content = UntrustedData::text(format!("tool:{name}"), words.clone());
+            self.exec(
+                engine(),
+                WriteCommand::FinishToolCall {
+                    tool_call_id: place.tool_call_id.clone(),
+                    status: "failed".into(),
+                    result: Some(UntrustedText {
+                        text: words,
+                        taint: Taint::Tainted,
+                        label: Some(format!("tool:{name}")),
+                    }),
+                },
+            )?;
+            return Ok(ToolEnd::Result(content));
+        };
+        if self.branch || crate::review::is_review(row) {
+            return refuse(
+                format!(
+                    "it asked for the external-effect tool {name}, whose call waits for your approval, and a fan-out branch or a review step never waits for a person; the call was not run"
+                ),
+                progress,
+            );
+        }
+        let asked = self
+            .read()?
+            .tool_approvals(self.run_id)?
+            .into_iter()
+            .any(|a| a.step_run_id == row.id);
+        if asked {
+            return refuse(
+                format!(
+                    "it asked for a second external-effect call ({name}) in one attempt, and an attempt asks your approval once; the call was not run"
+                ),
+                progress,
+            );
+        }
+        let mut body = format!(
+            "Step `{}` asks to call the external-effect tool {name} on {host}. Nothing was run. Approve it once in the app to run exactly the arguments shown, once, or deny it.",
+            step.key
+        );
+        if carry.is_tainted() {
+            body.push_str(" This step has read untrusted content.");
+        }
+        let item = NewInboxItem {
+            id: new_id(),
+            kind: InboxKind::Approval,
+            payload: None,
+            taint: carry,
+            title: format!("Approve the call of {name}?"),
+            body,
+            max_returns: None,
+        };
+        let item_id = item.id.clone();
+        self.exec(
+            engine(),
+            WriteCommand::HoldExternalCall {
+                step_run_id: row.id.clone(),
+                call: am_store::HeldCall {
+                    tool_call_id: place.tool_call_id.clone(),
+                    call_seq: place.call_seq,
+                    model_call_id: call.id.clone(),
+                    tool: name.to_string(),
+                    host: Some(host),
+                    arguments_json: call.arguments_json.clone(),
+                },
+                item,
+            },
+        )?;
+        progress.open_step = None;
+        progress.item = Some(item_id);
+        Ok(ToolEnd::Stopped(StepEnd::Waiting))
     }
 
     /// Story 3.9 (AD-8, P5): a `table_write` the journal holds `issued` and

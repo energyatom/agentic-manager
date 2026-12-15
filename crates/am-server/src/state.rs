@@ -64,6 +64,11 @@ struct Shared {
     auth: Mutex<Auth>,
     /// Story 4.3: the sessions' event sockets and Raise once's tokens.
     confirm: Mutex<crate::confirm::Registry>,
+    /// Story 4.8: the tools an approved external-effect call runs with
+    /// (the binary's: none), and the approved calls running now, which
+    /// Stop everything cancels.
+    approval_tools: am_engine::approval::ApprovalTools,
+    approvals_running: Mutex<Vec<Arc<crate::approval::Running>>>,
 }
 
 /// The server's state; clones share it (the allowed origins excepted,
@@ -88,6 +93,7 @@ pub struct AppStateBuilder {
     run_driver: Option<Arc<dyn am_domain::RunDriver>>,
     budget_source: Option<Arc<dyn BudgetSource>>,
     source_status: Option<Arc<dyn SourceStatus>>,
+    approval_tools: am_engine::approval::ApprovalTools,
     extra_origins: Vec<String>,
 }
 
@@ -108,6 +114,14 @@ pub trait SourceStatus: Send + Sync {
 }
 
 impl AppStateBuilder {
+    /// Story 4.8 (AD-11): the tools an approved external-effect call runs
+    /// with. `agentic serve` gives the binary's (`ApprovalTools::shipped`,
+    /// none); only tests give a runner (`am_engine::run::approval_tools_with`).
+    pub fn approval_tools(mut self, tools: am_engine::approval::ApprovalTools) -> Self {
+        self.approval_tools = tools;
+        self
+    }
+
     /// Story 4.32: the drop-folder status of the project's Sources.
     pub fn source_status(mut self, source: Arc<dyn SourceStatus>) -> Self {
         self.source_status = Some(source);
@@ -184,6 +198,8 @@ impl AppStateBuilder {
                 cli_token: CliToken::generate(),
                 auth: Mutex::new(Auth::default()),
                 confirm: Mutex::new(crate::confirm::Registry::default()),
+                approval_tools: self.approval_tools,
+                approvals_running: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -206,6 +222,7 @@ impl AppState {
             run_driver: None,
             budget_source: None,
             source_status: None,
+            approval_tools: am_engine::approval::ApprovalTools::shipped(),
             extra_origins: Vec::new(),
         }
     }
@@ -323,6 +340,20 @@ impl AppState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+    }
+
+    /// Story 4.8: the tools an approved call runs with.
+    pub(crate) fn approval_tools(&self) -> am_engine::approval::ApprovalTools {
+        self.shared.approval_tools.clone()
+    }
+
+    /// Story 4.8: the approved calls running now (Stop everything cancels
+    /// them).
+    pub(crate) fn approvals_running(&self) -> MutexGuard<'_, Vec<Arc<crate::approval::Running>>> {
+        self.shared
+            .approvals_running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Story 4.3: the confirm registry.

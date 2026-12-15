@@ -41,7 +41,7 @@ fn a_breach_from_before_reads_money_and_a_count_is_accepted() {
 
     drop(Store::open(&path).expect("migrates"));
 
-    assert_eq!(SCHEMA_VERSION, 44);
+    assert_eq!(SCHEMA_VERSION, 45);
     let c = Connection::open(&path).unwrap();
     let (unit, spend, cap): (String, i64, i64) = c
         .query_row(

@@ -73,10 +73,16 @@ pub enum Decision {
     LeaveStopped,
     /// A Budget ask raised once (story 4.3): an amount and a confirmation.
     RaiseOnce,
+    /// An Approval approved once (story 4.8, AD-15): the held call runs its
+    /// stored arguments once; only in the app, with the confirm token.
+    ApproveOnce,
+    /// An Approval denied (story 4.8): the held call never runs; the model
+    /// gets a tool error.
+    Deny,
 }
 
 impl Decision {
-    pub const ALL: [Decision; 7] = [
+    pub const ALL: [Decision; 9] = [
         Decision::Approve,
         Decision::Return,
         Decision::Reject,
@@ -84,6 +90,8 @@ impl Decision {
         Decision::Dismiss,
         Decision::LeaveStopped,
         Decision::RaiseOnce,
+        Decision::ApproveOnce,
+        Decision::Deny,
     ];
 
     /// The decision as the journal spells it.
@@ -96,6 +104,8 @@ impl Decision {
             Decision::Dismiss => "dismiss",
             Decision::LeaveStopped => "leave_stopped",
             Decision::RaiseOnce => "raise_once",
+            Decision::ApproveOnce => "approve_once",
+            Decision::Deny => "deny",
         }
     }
 
@@ -108,15 +118,17 @@ impl Decision {
     /// approved, returned (with a note) or rejected; a Question is answered;
     /// a Failure is dismissed; since story 3.6b a Draft is dismissed (owner
     /// Q8: only a person, through the Human-only resolve); since story 4.3
-    /// a Budget ask is left stopped or raised once. An Approval and a
-    /// Proposal still take none until their stories.
+    /// a Budget ask is left stopped or raised once; since story 4.8 an
+    /// Approval is approved once or denied (no always-allow). A Proposal
+    /// still takes none until its story.
     pub fn allowed_for(kind: InboxKind) -> &'static [Decision] {
         match kind {
             InboxKind::Review => &[Decision::Approve, Decision::Return, Decision::Reject],
             InboxKind::Question => &[Decision::Answer],
             InboxKind::Failure | InboxKind::Draft => &[Decision::Dismiss],
             InboxKind::BudgetAsk => &[Decision::LeaveStopped, Decision::RaiseOnce],
-            InboxKind::Approval | InboxKind::Proposal => &[],
+            InboxKind::Approval => &[Decision::ApproveOnce, Decision::Deny],
+            InboxKind::Proposal => &[],
         }
     }
 

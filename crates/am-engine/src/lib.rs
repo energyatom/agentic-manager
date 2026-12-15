@@ -18,6 +18,7 @@
 //! from its journal, sending again only the call in flight at a kill (AD-8).
 #![forbid(unsafe_code)]
 
+pub mod approval;
 pub mod cancel;
 pub mod count;
 pub mod document_writer;

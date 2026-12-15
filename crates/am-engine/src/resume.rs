@@ -273,6 +273,14 @@ async fn resume_on(
                     .and_then(|i| i.resolved_at.clone());
                 (b.created_at.clone(), answered)
             }))
+            // Story 4.8, review round 1 (H1): nor the time it waited for a
+            // person to approve or deny its external-effect call.
+            .chain(
+                items
+                    .iter()
+                    .filter(|i| i.step_run_id == s.id && i.kind == InboxKind::Approval)
+                    .map(|a| (a.created_at.clone(), a.resolved_at.clone())),
+            )
             .collect();
         // Story 4.23: measured from the start's writer-clock time, the
         // clock every other time here is written on (`started_at` is now
@@ -359,12 +367,47 @@ async fn resume_on(
             },
         )?;
     }
+    // Story 4.8 (AD-8; RULE-10): an external-effect call approved or begun
+    // when its process ended is never run again: it comes back to the
+    // person as a Failure item, and its attempt and run fail.
+    let mut returned = Vec::new();
+    for a in reader
+        .tool_approvals(run_id)?
+        .into_iter()
+        .filter(|a| matches!(a.status.as_str(), "approved" | "running"))
+    {
+        let key = steps
+            .iter()
+            .find(|s| s.id == a.step_run_id)
+            .map(|s| s.step_key.clone())
+            .unwrap_or_default();
+        let taint = items
+            .iter()
+            .find(|i| i.id == a.item_id)
+            .map(|i| i.taint)
+            .unwrap_or(Taint::Tainted);
+        let item = am_store::returned_item(&a, &key, taint);
+        let failure = item.id.clone();
+        exec(
+            resumer(),
+            WriteCommand::ReturnApprovedCall {
+                item_id: a.item_id.clone(),
+                item,
+                result: None,
+            },
+        )?;
+        returned.push((a.tool_call_id, key, failure));
+    }
     // AD-8: a tool call in flight never runs again. A running attempt's
     // `table_write` or `write_document` (story 3.20) stays issued, to be
     // written once at its own place (its write and its finish commit
     // together, so none committed).
     for (running, t) in issued {
         if running && is_engine_written(&t.tool) {
+            continue;
+        }
+        // Story 4.8: a returned call was finished with its return.
+        if returned.iter().any(|(id, _, _)| id == &t.id) {
             continue;
         }
         exec(
@@ -393,6 +436,21 @@ async fn resume_on(
         .last()
         .map(|r| r.id.clone())
         .unwrap_or_default();
+    // Story 4.8: a returned call failed its attempt and its run.
+    if let Some((_, key, failure)) = returned.into_iter().next() {
+        return Ok(Resumed {
+            outcome: RunOutcome {
+                run_id: run_id.to_string(),
+                status: "failed".into(),
+                reason: Some(format!(
+                    "step `{key}` failed: its approved external-effect call did not finish before Agentic Manager stopped, so it was returned to you and not run again"
+                )),
+                item: Some(failure),
+            },
+            resume_id,
+            lost,
+        });
+    }
     let mut progress = Progress::default();
     if let Some(item) = decided {
         let applied = crate::gate::apply_resolution(&store.writer(), &reader, &item)?;
