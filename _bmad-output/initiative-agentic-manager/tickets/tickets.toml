@@ -80,7 +80,7 @@ covers = ["R31", "R32", "R33", "R34", "R35", "R36", "R63", "R73", "R74", "R75", 
 risk = "medium"
 after = [
   { epic = 3, needs = "Human resolve command, journal events, rows reaching steps and document versions, cancellation (3.2, 3.4, 3.21, 3.22, 3.9, 3.11)" },
-  { epic = 4, needs = "schedule read-back, run-start, Budget asks, Approval items, the Proposal shape and confirm token (4.3, 4.5, 4.8, 4.10)" },
+  { epic = 4, needs = "schedule read-back, run-start, Budget asks, Approval items, the Proposal shape and confirm token (4.3, 4.5, 4.8, 4.10, 4.33)" },
   { epic = 5, needs = "app shell, sidebar, toolbar, ⌘K, design tokens, estimate line, privilege-widening dialog and the Agent card's section layout (5.17)" },
 ]
 
