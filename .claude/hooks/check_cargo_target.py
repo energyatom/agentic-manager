@@ -33,7 +33,9 @@ import subprocess
 import sys
 
 BUILD = {"cargo", "cargo-nextest", "nextest", "just", "rustc", "rustdoc"}
-WRAPPERS = {"env", "command", "exec", "time", "nice", "nohup", "sudo", "builtin", "xargs"}
+# The commit hook's wrappers, and two more that run the rest of the line.
+WRAPPERS = {"env", "command", "exec", "time", "nice", "nohup", "sudo", "builtin", "xargs", "timeout",
+            "caffeinate", "arch"}
 SHELLS = {"bash", "sh", "zsh"}
 # Options of a wrapper that take the next word as their value.
 WRAPPER_VALUE_OPTS = {
@@ -44,10 +46,18 @@ WRAPPER_VALUE_OPTS = {
     "xargs": {"-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a"},
     "time": {"-f", "-o"},
     "exec": {"-a"},
+    "timeout": {"-s", "--signal", "-k", "--kill-after"},
+    "caffeinate": {"-t", "-w"},
+    "arch": {"-e", "-d"},
 }
+# Options of a shell that take the next word as their value.
+SHELL_VALUE_OPTS = {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}
 KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "{"}
 SEPS = {";", "&&", "||", "|", "&", "|&"}
 ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+APPEND = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+=")
+# A CARGO_TARGET_DIR set in a form this check cannot follow.
+UNREADABLE = "\0unreadable"
 TOKEN_RE = re.compile(r"\b(cargo|cargo-nextest|nextest|just|rustc|rustdoc)\b")
 DEFAULT_SHARED = os.path.expanduser("~/cargo-target/agentic-manager")
 # What counts as shared, the same in all three hooks (check_before_commit.py
@@ -84,12 +94,16 @@ def fold(path):
     return path.casefold()
 
 
+GIT_MISSING = []
+
+
 def git(args):
     """(exit code, stdout) of git; (1, "") when it cannot run."""
     try:
         r = subprocess.run(["git"] + args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                            universal_newlines=True)
     except OSError:
+        GIT_MISSING.append(True)
         return 1, ""
     return r.returncode, r.stdout
 
@@ -112,10 +126,13 @@ def inside(path, root):
     return path == root or path.startswith(root + "/")
 
 
+def fixed_shared():
+    return {rp(DEFAULT_SHARED)} | {rp(os.path.expanduser(p)) for p in SHARED_DIRS}
+
+
 @functools.lru_cache(maxsize=None)
 def shared_paths():
-    paths = {rp(DEFAULT_SHARED)}
-    paths.update(rp(os.path.expanduser(p)) for p in SHARED_DIRS)
+    paths = set(fixed_shared())
     inherited = os.environ.get("CARGO_TARGET_DIR")
     if inherited:
         paths.add(rp(inherited))
@@ -288,7 +305,9 @@ def own_dir(top, main):
     why = dir_refusal(path)
     if why:
         return None, why
-    if is_one_of_shared(rp(path)) or fold(os.path.dirname(rp(path))) != fold(base):
+    # The inherited CARGO_TARGET_DIR is shared only when it is not this
+    # worktree's own dir (a session may export its own dir, as AGENTS.md says).
+    if fold(rp(path)) in {fold(p) for p in fixed_shared()} or fold(os.path.dirname(rp(path))) != fold(base):
         return None, "the worktree build dir " + path + " is the shared target dir"
     return rp(path), None
 
@@ -331,7 +350,29 @@ def opt_value(args, names):
                 out.append(args[i + 1])
             elif n.startswith("--") and a.startswith(n + "="):
                 out.append(a[len(n) + 1:])
+            elif not n.startswith("--") and len(n) == 2 and a.startswith(n) and len(a) > 2:
+                out.append(a[2:])  # attached: -fFILE, -dDIR, -CDIR
     return out
+
+
+def new_folder_dir(d, main):
+    """(the build dir a folder that does not exist yet would own as a new
+    worktree, None), or (None, why it would own none)."""
+    base, why = worktree_base()
+    if why:
+        return None, why
+    real = rp(d)
+    name = os.path.basename(real)
+    why = name_refusal(name, real, main)
+    if why:
+        return None, why
+    path = os.path.join(base, name)
+    why = dir_refusal(path)
+    if why:
+        return None, why
+    if fold(rp(path)) in {fold(p) for p in fixed_shared()}:
+        return None, "the build dir " + path + " is the shared target dir"
+    return rp(path), None
 
 
 def check_command(cmd, args, st, seg_env, main, problems):
@@ -352,9 +393,15 @@ def check_command(cmd, args, st, seg_env, main, problems):
         jf = opt_value(args, ["--justfile", "-f"])
         for d in wd:
             dirs.append(os.path.join(st.cwd, d) if st.cwd else UNKNOWN)
-        if not wd:
-            for f in jf:
-                dirs.append(os.path.dirname(os.path.join(st.cwd, f)) if st.cwd else UNKNOWN)
+        for f in jf:
+            dirs.append(os.path.dirname(os.path.join(st.cwd, f)) if st.cwd else UNKNOWN)
+        # `just a/b/check` and `just a/b/` run the justfile found from a/b.
+        for a in args:
+            if a == "--":
+                break
+            if not a.startswith("-") and "/" in a:
+                search = a if a.endswith("/") else os.path.dirname(a)
+                dirs.append(os.path.join(st.cwd, search) if st.cwd else UNKNOWN)
         if not wd and not jf:
             dirs.append(st.cwd)
     else:
@@ -365,13 +412,25 @@ def check_command(cmd, args, st, seg_env, main, problems):
         value = os.environ.get("CARGO_TARGET_DIR")
     for d in dirs:
         top = worktree_of(d, main) if d is not UNKNOWN else None
-        if top:
+        if value == UNREADABLE and not (d is not UNKNOWN and not top and os.path.exists(d) and inside(d, main)):
+            where = d if d is not UNKNOWN else "a directory that cannot be resolved"
+            problems.append((cmd, where, "CARGO_TARGET_DIR is set in a form this check cannot follow (`+=`, "
+                             "`declare`, `typeset`, `local`, `readonly`, `printf -v` or `read`)"))
+        elif top:
             own, why = own_dir(top, main)
             if why:
                 problems.append((cmd, d, why + ", so nothing builds in this worktree"))
             elif fold(resolve(value, st.cwd) or "") != fold(own):
                 problems.append((cmd, d, "a linked worktree builds only with CARGO_TARGET_DIR=" + own +
                                  " (its own dir), not " + str(value)))
+        elif d is not UNKNOWN and not os.path.exists(d):
+            # Not made yet: it may be a worktree made earlier in this command.
+            own, why = new_folder_dir(d, main)
+            if why:
+                problems.append((cmd, d, "the folder does not exist yet and " + why))
+            elif fold(resolve(value, st.cwd) or "") != fold(own):
+                problems.append((cmd, d, "the folder does not exist yet, so it may be a new worktree; it builds "
+                                 "only with CARGO_TARGET_DIR=" + own + ", not " + str(value)))
         elif d is not UNKNOWN and inside(d, main):
             continue
         else:
@@ -383,8 +442,10 @@ def check_command(cmd, args, st, seg_env, main, problems):
 
 def wrapper_options(w, tokens, i, seg_env):
     """Skips the options (and their values) of the wrapper `w` from tokens[i];
-    `env -i`/`-u NAME` drop variables and `env -C` changes the folder.
-    Returns (next index, the folder is unknown)."""
+    `env -i`/`-u NAME` drop variables, `env -C` changes the folder and
+    `env -S STRING` splits STRING into words. `timeout` also skips its
+    duration. Returns (next index, the folder is unknown); may splice
+    `tokens`."""
     lost_cwd = False
     takes = WRAPPER_VALUE_OPTS.get(w, set())
     while i < len(tokens):
@@ -400,6 +461,13 @@ def wrapper_options(w, tokens, i, seg_env):
         if not t.startswith("-") or t == "-" and w != "env":
             break
         if w == "env":
+            if t in ("-S", "--split-string") and i + 1 < len(tokens):
+                try:
+                    words = tokenize(tokens[i + 1])
+                except ValueError:
+                    words = [tokens[i + 1]]
+                tokens[i:i + 2] = words
+                continue
             # `-i` alone or in a cluster (`-iv`); a stray `i` in an attached
             # value only makes this stricter.
             if t in ("-", "--ignore-environment") or (not t.startswith("--") and "i" in t[1:]):
@@ -418,27 +486,48 @@ def wrapper_options(w, tokens, i, seg_env):
             i += 2
         else:
             i += 1
+    if w == "timeout" and i < len(tokens):
+        i += 1  # the duration
     return i, lost_cwd
 
 
+def names_target(words):
+    """A word list sets CARGO_TARGET_DIR (`NAME`, `NAME=`, `NAME+=`)."""
+    return any(re.match(r"CARGO_TARGET_DIR(\+?=|\Z)", w) for w in words)
+
+
 def run_segment(tokens, st, main, problems):
+    tokens = list(tokens)
     i = 0
     seg_env = {}
     # Shell keywords that lead a command: `then cargo test`, `do just check`.
     while i < len(tokens) and tokens[i] in KEYWORDS:
         i += 1
-    while i < len(tokens) and ASSIGN.match(tokens[i]):
-        name, _, val = tokens[i].partition("=")
-        seg_env[name] = val
+    while i < len(tokens) and (ASSIGN.match(tokens[i]) or APPEND.match(tokens[i])):
+        if APPEND.match(tokens[i]):
+            name = tokens[i].split("+=", 1)[0]
+            if name == "CARGO_TARGET_DIR":
+                seg_env[name] = UNREADABLE
+        else:
+            name, _, val = tokens[i].partition("=")
+            seg_env[name] = val
         i += 1
     if i >= len(tokens):
         st.env.update(seg_env)  # bare VAR=x sets it for the shell
         return
     lost_cwd = False
-    while i < len(tokens) and os.path.basename(tokens[i]) in WRAPPERS:
+    while i < len(tokens):
         w = os.path.basename(tokens[i])
-        i, lost = wrapper_options(w, tokens, i + 1, seg_env)
-        lost_cwd = lost_cwd or lost
+        if w in WRAPPERS:
+            i, lost = wrapper_options(w, tokens, i + 1, seg_env)
+            lost_cwd = lost_cwd or lost
+        elif w == "rustup" and i + 1 < len(tokens) and tokens[i + 1] == "run":
+            i += 2
+            while i < len(tokens) and tokens[i].startswith("-"):
+                i += 1
+            i += 1  # the toolchain
+        else:
+            break
     if i >= len(tokens):
         return
     if lost_cwd:
@@ -447,9 +536,17 @@ def run_segment(tokens, st, main, problems):
     args = tokens[i + 1:]
     if cmd == "export":
         for a in args:
-            if ASSIGN.match(a):
+            if APPEND.match(a) and a.startswith("CARGO_TARGET_DIR+="):
+                st.env["CARGO_TARGET_DIR"] = UNREADABLE
+            elif ASSIGN.match(a):
                 name, _, val = a.partition("=")
                 st.env[name] = val
+    elif cmd in ("declare", "typeset", "local", "readonly", "read", "mapfile", "readarray"):
+        if names_target(args):
+            st.env["CARGO_TARGET_DIR"] = UNREADABLE
+    elif cmd == "printf":
+        if "CARGO_TARGET_DIR" in opt_value(args, ["-v"]):
+            st.env["CARGO_TARGET_DIR"] = UNREADABLE
     elif cmd == "unset":
         for a in args:
             st.env[a] = None
@@ -460,17 +557,28 @@ def run_segment(tokens, st, main, problems):
         elif st.cwd is not UNKNOWN or os.path.isabs(os.path.expanduser(targets[0])):
             st.cwd = os.path.join(st.cwd or "/", os.path.expanduser(targets[0]))
     elif cmd in SHELLS:
-        # `bash -c`, `bash -lc`, `sh -ec`: the text after the option cluster
-        # that holds `c` is a command line of its own.
-        for j, a in enumerate(args):
+        # `bash -c`, `bash -lc`, `sh -ec`, `bash -o pipefail -c`: the text
+        # after the option cluster that holds `c` is a command line of its own.
+        j = 0
+        while j < len(args):
+            a = args[j]
             if a.startswith("-") and not a.startswith("--") and "c" in a[1:]:
                 if j + 1 < len(args):
                     sub = State(st.cwd, dict(st.env))
                     sub.env.update(seg_env)
                     scan(args[j + 1], sub, main, problems)
                 break
+            if a in SHELL_VALUE_OPTS:
+                j += 2
+                continue
             if not a.startswith("-") and not a.startswith("+"):
                 break
+            j += 1
+    elif cmd == "find":
+        # `find ... -exec cargo build \;`: the words after -exec run.
+        for j, a in enumerate(args):
+            if a in ("-exec", "-execdir", "-ok", "-okdir") and j + 1 < len(args):
+                run_segment(args[j + 1:], State(st.cwd, dict(st.env)), main, problems)
     elif cmd in BUILD:
         check_command(cmd, args, st, seg_env, main, problems)
 
@@ -482,7 +590,7 @@ def scan(text, st, main, problems):
         if not TOKEN_RE.search(text):
             return
         where = st.cwd or "an unresolved directory"
-        if st.cwd is not UNKNOWN and worktree_of(st.cwd, main):
+        if st.cwd is not UNKNOWN and (worktree_of(st.cwd, main) or not os.path.exists(st.cwd)):
             problems.append(("a build command", where, "text that cannot be read, in a linked worktree"))
         elif st.cwd is UNKNOWN or not inside(st.cwd, main):
             why = foreign_dir(st.env.get("CARGO_TARGET_DIR", os.environ.get("CARGO_TARGET_DIR")), st.cwd)
@@ -529,6 +637,8 @@ def main_():
     if not isinstance(cwd, str) or not cwd:
         cwd = project
     main = main_checkout(project)
+    if GIT_MISSING:
+        block("git cannot run, so whether this builds a linked worktree cannot be told; fail closed.")
     problems = []
     scan(cmd, State(cwd, {}), main, problems)
     if problems:

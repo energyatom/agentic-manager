@@ -86,6 +86,8 @@ fn facts(grants: &[&str], document: Option<&str>) -> StepTools {
         seat_team: "core".into(),
         table: None,
         document: document.map(str::to_string),
+        // Story 4.9: the step's recorded URLs and instruction words.
+        net: Default::default(),
     }
 }
 

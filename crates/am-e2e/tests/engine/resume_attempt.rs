@@ -432,7 +432,7 @@ async fn a_committed_table_write_is_rebuilt_from_its_receipt() {
 #[tokio::test]
 async fn another_issued_tool_fails_interrupted_by_a_restart() {
     let (_dir, db) = fresh_db();
-    let tool = FixtureTool::new();
+    let tool = FixtureTool::searching();
     let run = kill_when(
         &db,
         &reading_plan(
@@ -449,7 +449,7 @@ async fn another_issued_tool_fails_interrupted_by_a_restart() {
     .await;
     let ran_before = tool.calls();
 
-    let again = FixtureTool::new();
+    let again = FixtureTool::searching();
     let brain = Brain::new().tool(FixtureTool::NAME).arc();
     let done = resume_with(
         &db,
@@ -749,7 +749,7 @@ async fn the_lost_try_uses_no_turn_and_the_cap_counts_from_the_journal() {
         iterations: 3,
         ..Limits::default()
     };
-    let tool = FixtureTool::new();
+    let tool = FixtureTool::searching();
     let first = Brain::new()
         .tool(FixtureTool::NAME)
         .tool_turns(2)
@@ -769,7 +769,7 @@ async fn the_lost_try_uses_no_turn_and_the_cap_counts_from_the_journal() {
         &db,
         &run,
         &reading_plan(brain.clone(), three),
-        FixtureTool::new(),
+        FixtureTool::searching(),
     )
     .await
     .unwrap();
@@ -808,13 +808,18 @@ async fn the_lost_try_uses_no_turn_and_the_cap_counts_from_the_journal() {
         &db2,
         &reading_plan(first.clone(), three),
         &first,
-        Some(FixtureTool::new()),
+        Some(FixtureTool::searching()),
     )
     .await;
     let brain = Brain::new().tool(FixtureTool::NAME).tool_turns(2).arc();
-    let done = resume_with(&db2, &run2, &reading_plan(brain, three), FixtureTool::new())
-        .await
-        .unwrap();
+    let done = resume_with(
+        &db2,
+        &run2,
+        &reading_plan(brain, three),
+        FixtureTool::searching(),
+    )
+    .await
+    .unwrap();
     assert_eq!(done.outcome.status, "succeeded", "{:?}", done.outcome);
 }
 
@@ -846,14 +851,19 @@ async fn the_down_time_does_not_count_against_the_wall_clock() {
         &db,
         &reading_plan(first.clone(), cap),
         &first,
-        Some(FixtureTool::new()),
+        Some(FixtureTool::searching()),
     )
     .await;
     tokio::time::sleep(Duration::from_millis(3_500)).await;
     let brain = Brain::new().tool(FixtureTool::NAME).tool_turns(2).arc();
-    let done = resume_with(&db, &run, &reading_plan(brain, cap), FixtureTool::new())
-        .await
-        .unwrap();
+    let done = resume_with(
+        &db,
+        &run,
+        &reading_plan(brain, cap),
+        FixtureTool::searching(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         done.outcome.status, "succeeded",
         "down-time is not counted: {:?}",
@@ -873,7 +883,7 @@ async fn the_down_time_does_not_count_against_the_wall_clock() {
         &db2,
         &reading_plan(first.clone(), cap),
         &first,
-        Some(FixtureTool::new()),
+        Some(FixtureTool::searching()),
     )
     .await;
     tokio::time::sleep(Duration::from_millis(3_500)).await;
@@ -883,9 +893,14 @@ async fn the_down_time_does_not_count_against_the_wall_clock() {
         .hang_before(1)
         .arc();
     let started = tokio::time::Instant::now();
-    let done = resume_with(&db2, &run2, &reading_plan(hanging, cap), FixtureTool::new())
-        .await
-        .unwrap();
+    let done = resume_with(
+        &db2,
+        &run2,
+        &reading_plan(hanging, cap),
+        FixtureTool::searching(),
+    )
+    .await
+    .unwrap();
     let took = started.elapsed();
     assert_eq!(done.outcome.status, "failed", "{:?}", done.outcome);
     assert!(

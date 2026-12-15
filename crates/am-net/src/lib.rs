@@ -138,7 +138,7 @@ impl Limits {
     /// The time limits of `caller`'s kind.
     pub fn timeouts(&self, caller: &Caller) -> Timeouts {
         match caller {
-            Caller::Seat { .. } => self.seat,
+            Caller::Seat { .. } | Caller::TaintedSeat { .. } => self.seat,
             Caller::Account { .. } => self.account,
             Caller::McpServer { .. } => self.mcp,
         }
@@ -399,7 +399,7 @@ pub fn check_caller(
     let mut own_ports = directory.own_ports();
     own_ports.push(own_port);
     match caller {
-        Caller::Seat { seat } => {
+        Caller::Seat { seat } | Caller::TaintedSeat { seat, .. } => {
             let Some(patterns) = directory.seat_hosts(seat) else {
                 return Err(format!("the seat {seat} is not known"));
             };
@@ -606,8 +606,40 @@ fn credential_is_callers(auth: &AuthRef, caller: &Caller) -> bool {
         Caller::Account { account, .. } => {
             *account == auth.account_id && reserved_local_account(account).is_none()
         }
-        Caller::Seat { .. } | Caller::McpServer { .. } => false,
+        Caller::Seat { .. } | Caller::TaintedSeat { .. } | Caller::McpServer { .. } => false,
     }
+}
+
+/// Why a tainted step's redirect is refused (no path or query).
+const TAINTED_REDIRECT_WORDS: &str =
+    "the step read untrusted content, and the redirect's location is not a URL recorded for it";
+
+/// Story 4.9 (AD-12): why a tainted step's request is refused, if it is: a
+/// URL not byte-identical to one recorded for the step, a method other than
+/// GET, or a body. The words never repeat the URL's path or query.
+fn tainted_refusal(recorded_urls: &[String], req: &HttpRequest) -> Option<String> {
+    if !recorded_urls.contains(&req.url) {
+        return Some(
+            "the step read untrusted content, and the URL is not one recorded for it".into(),
+        );
+    }
+    if req.method != HttpMethod::Get {
+        return Some("the step read untrusted content, so it sends GET requests only".into());
+    }
+    if !req.body.is_empty() {
+        return Some("the step read untrusted content, so its request carries no body".into());
+    }
+    // Review: a header could carry data off too; only `accept` is kept.
+    if req
+        .headers
+        .iter()
+        .any(|(k, _)| !k.eq_ignore_ascii_case("accept"))
+    {
+        return Some(
+            "the step read untrusted content, so its request sets no header but accept".into(),
+        );
+    }
+    None
 }
 
 fn is_redirect(status: u16) -> bool {
@@ -644,7 +676,9 @@ impl Inner {
         }
         put("reason", reason.to_string());
         match caller {
-            Some(Caller::Seat { seat }) => put("seat", seat.clone()),
+            Some(Caller::Seat { seat }) | Some(Caller::TaintedSeat { seat, .. }) => {
+                put("seat", seat.clone())
+            }
             Some(Caller::Account { account, seat }) => {
                 put("account", account.clone());
                 put("seat", seat.clone().unwrap_or_default());
@@ -773,6 +807,13 @@ impl Inner {
                 },
             ));
         };
+        // Story 4.9 (AD-12): a tainted step's request goes only to a URL
+        // recorded for it, byte for byte, as a GET with no body.
+        if let Caller::TaintedSeat { recorded_urls, .. } = &caller
+            && let Some(reason) = tainted_refusal(recorded_urls, &req)
+        {
+            return Err(self.refuse(Some(&caller), Refused { target, reason }));
+        }
         if let Some(name) = forbidden_header(&req.headers) {
             return Err(self.refuse(
                 Some(&caller),
@@ -955,6 +996,13 @@ impl Inner {
                     refuse_at("the redirect's location cannot be read".into()),
                 ));
             };
+            // Story 4.9 (AD-12): a tainted step follows a redirect only to a
+            // location (after joining) recorded for it.
+            if let Caller::TaintedSeat { recorded_urls, .. } = &caller
+                && !recorded_urls.iter().any(|u| u == next_url.as_str())
+            {
+                return Err(self.refuse(Some(&caller), refuse_at(TAINTED_REDIRECT_WORDS.into())));
+            }
             addr = match self.checked_addr(&caller, &next).await? {
                 Ok(a) => a,
                 Err(refused) => return Err(self.refuse(Some(&caller), refused)),
@@ -1404,6 +1452,55 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// Story 4.9: a tainted seat's caller rule is the seat's.
+    #[test]
+    fn a_tainted_seats_host_rule_is_the_seats() {
+        let tainted = || Caller::TaintedSeat {
+            seat: "s".into(),
+            recorded_urls: Vec::new(),
+        };
+        assert!(check(tainted(), "https://docs.example.org/a").is_ok());
+        assert!(check(tainted(), "https://evil.example/").is_err());
+        assert!(!credential_is_callers(
+            &AuthRef {
+                scheme: AuthScheme::Bearer,
+                account_id: "a".into(),
+            },
+            &tainted()
+        ));
+    }
+
+    /// Story 4.9: only a GET with no body to a recorded URL, byte for byte.
+    #[test]
+    fn a_tainted_request_goes_only_to_a_recorded_url() {
+        let set = vec!["https://docs.example.org/a?id=1".to_string()];
+        let get = |url: &str| HttpRequest::get(url);
+        assert_eq!(tainted_refusal(&set, &get(&set[0])), None);
+        for url in [
+            "https://docs.example.org/a?id=2",
+            "https://DOCS.example.org/a?id=1",
+            "https://docs.example.org/a?id=1 ",
+        ] {
+            let why = tainted_refusal(&set, &get(url)).expect(url);
+            assert!(!why.contains("id="), "{why}");
+        }
+        assert!(tainted_refusal(&[], &get(&set[0])).is_some());
+        let post = HttpRequest::post_json(set[0].clone(), Vec::new());
+        assert!(tainted_refusal(&set, &post).is_some());
+        let body = HttpRequest {
+            body: b"x".to_vec(),
+            ..get(&set[0])
+        };
+        assert!(tainted_refusal(&set, &body).is_some());
+        let header = |name: &str| HttpRequest {
+            headers: vec![(name.to_string(), "canary-header-1".to_string())],
+            ..get(&set[0])
+        };
+        let why = tainted_refusal(&set, &header("x-note")).expect("a header");
+        assert!(!why.contains("canary-header-1"), "{why}");
+        assert_eq!(tainted_refusal(&set, &header("Accept")), None);
     }
 
     #[test]

@@ -257,6 +257,12 @@ pub struct Assembled {
     pub user: Vec<Part>,
     /// One record per request part, in order, for `StartAttempt`.
     pub parts: Vec<NewPromptPart>,
+    /// Story 4.9, round 2 (AD-11): the Instruction parts a tainted search
+    /// may draw its words from, in order: role, goal, backstory, skills, CEO
+    /// goals, unexpired guidance notes and the step instruction (never a
+    /// memory note, reference file names, saved links, the Today line, a
+    /// missing-branch line, the author's instruction or the fence line).
+    pub ad11: Vec<Instruction>,
 }
 
 fn instruction_record(slot: PromptSlot, label: &str, text: &Instruction) -> NewPromptPart {
@@ -285,6 +291,7 @@ pub fn assemble(slots: Slots, now: jiff::Timestamp) -> Assembled {
     } = slots;
     let mut system: Vec<Instruction> = Vec::new();
     let mut parts: Vec<NewPromptPart> = Vec::new();
+    let mut ad11: Vec<Instruction> = Vec::new();
     let mut put = |slot: PromptSlot, label: &str, text: Instruction| {
         // The body is what follows the part's heading (a bare part, the role
         // text, is all body); a part with nothing in it is no part.
@@ -296,6 +303,12 @@ pub fn assemble(slots: Slots, now: jiff::Timestamp) -> Assembled {
             return;
         }
         parts.push(instruction_record(slot, label, &text));
+        if !matches!(
+            slot,
+            PromptSlot::Memory | PromptSlot::ReferenceFiles | PromptSlot::SavedLinks
+        ) {
+            ad11.push(text.clone());
+        }
         system.push(text);
     };
     for text in role {
@@ -337,6 +350,7 @@ pub fn assemble(slots: Slots, now: jiff::Timestamp) -> Assembled {
 
     let mut user: Vec<Part> = Vec::new();
     parts.push(instruction_record(PromptSlot::Step, STEP, &step));
+    ad11.push(step.clone());
     user.push(Part::Instruction(step));
     // The step slot's own lines (AD-27, AD-42, 2026-12-09): the author's
     // instruction, then the fence line last; [`with_missing`] puts its
@@ -364,6 +378,7 @@ pub fn assemble(slots: Slots, now: jiff::Timestamp) -> Assembled {
         system,
         user,
         parts,
+        ad11,
     }
 }
 

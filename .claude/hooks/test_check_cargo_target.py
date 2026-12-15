@@ -236,6 +236,79 @@ class Hook(unittest.TestCase):
                        "~/cargo-target/ALPHA"):
             cmd = "CARGO_TARGET_DIR=%s cargo test" % target
             self.assertEqual(self.run_hook(cmd, cwd=self.wt), 2, cmd)
+        # APFS: another spelling of the worktree's own dir is that dir.
+        for target in ("~/CARGO-TARGET/wt", "~/Cargo-Target/WT"):
+            cmd = "CARGO_TARGET_DIR=%s cargo test" % target
+            self.assertEqual(self.run_hook(cmd, cwd=self.wt), 0, cmd)
+
+    # Round 2 (5): a session that exports the worktree's own dir, as
+    # AGENTS.md says, builds there; it is shared only for others.
+    def test_an_inherited_own_dir_is_allowed(self):
+        own = self.own("wt")
+        self.assertEqual(self.run_hook("CARGO_TARGET_DIR=%s cargo build" % own, cwd=self.wt, target=own), 0)
+        self.assertEqual(self.run_hook("cargo build", cwd=self.wt, target=own), 0)
+        self.assertEqual(self.run_hook("cargo build", cwd=self.alpha, target=own), 2)
+        self.assertEqual(self.run_hook("cargo build", cwd=self.copy, target=own), 2)
+        self.assertEqual(self.run_hook("cargo build", target=own), 0)
+
+    # Round 2 (4): a folder that does not exist yet is not judged by its parent.
+    def test_a_worktree_made_in_the_same_command_needs_its_own_dir(self):
+        new = os.path.join(self.main, ".claude", "worktrees", "newone")
+        made = "git worktree add %s && cd %s && " % (new, new)
+        self.assertEqual(self.run_hook(made + "cargo build"), 2)
+        self.assertEqual(self.run_hook(made + "CARGO_TARGET_DIR=~/cargo-target/agentic-worktrees cargo build"), 2)
+        self.assertEqual(self.run_hook(made + "cargo build --manifest-path %s/Cargo.toml" % new), 2)
+        self.assertEqual(self.run_hook(made + "CARGO_TARGET_DIR=~/cargo-target/newone cargo build"), 0)
+        bad = os.path.join(self.main, ".claude", "worktrees", "x.lock")
+        self.assertEqual(self.run_hook("cd %s && CARGO_TARGET_DIR=~/cargo-target/x.lock cargo build" % bad), 2)
+        twin = os.path.join(self.main, "elsewhere", "alpha")
+        self.assertEqual(self.run_hook("cd %s && CARGO_TARGET_DIR=~/cargo-target/alpha cargo build" % twin), 2)
+
+    # Round 2 (2): the wrappers the commit hook knows, and a few more.
+    def test_more_wrappers_are_read(self):
+        for cmd in ("timeout 60 cargo build", "timeout -s KILL 60 cargo build", "caffeinate -i cargo build",
+                    "caffeinate -t 5 cargo build", "arch -arm64 cargo build", "rustup run stable cargo build",
+                    "find . -maxdepth 0 -exec cargo build \\;", "env -S 'cargo build'",
+                    "bash -o pipefail -c 'cargo build'", "sh +o errexit -c 'cargo build'"):
+            self.assertEqual(self.run_hook(cmd, cwd=self.wt), 2, cmd)
+        own = self.own("wt")
+        for cmd in ("timeout 60 cargo build --target-dir %s" % own, "caffeinate -i cargo build --target-dir %s" % own,
+                    "rustup run stable cargo build --target-dir %s" % own):
+            self.assertEqual(self.run_hook(cmd, cwd=self.wt), 0, cmd)
+
+    # Round 2 (9): without git, a worktree cannot be told apart: blocked.
+    def test_no_git_blocks(self):
+        empty = os.path.join(self.t, "no-git-bin")
+        os.makedirs(empty, exist_ok=True)
+        for wt, name in ((self.alpha, "alpha"), (self.wt, "wt")):
+            rc, err = self.run_hook("CARGO_TARGET_DIR=~/cargo-target/%s cargo build" % name, cwd=wt, full=True,
+                                    path=empty)
+            self.assertEqual(rc, 2, err)
+            self.assertIn("git", err)
+
+    # Round 2 (3): assignment forms the hook cannot follow block the build.
+    def test_unreadable_assignments_block(self):
+        own = "export CARGO_TARGET_DIR=~/cargo-target/wt; "
+        for cmd in ("CARGO_TARGET_DIR+=/x; cargo build",
+                    "CARGO_TARGET_DIR+=/x cargo build",
+                    "export CARGO_TARGET_DIR+=/x && cargo build",
+                    "declare -x CARGO_TARGET_DIR=/elsewhere; cargo build",
+                    "typeset -x CARGO_TARGET_DIR=/elsewhere; cargo build",
+                    "local CARGO_TARGET_DIR=/elsewhere; cargo build",
+                    "readonly CARGO_TARGET_DIR=/elsewhere; cargo build",
+                    "printf -v CARGO_TARGET_DIR %s /elsewhere; cargo build",
+                    "read CARGO_TARGET_DIR < f; cargo build"):
+            self.assertEqual(self.run_hook(own + cmd, cwd=self.wt), 2, cmd)
+            self.assertEqual(self.run_hook(own + cmd, cwd=self.copy), 2, cmd)
+
+    # Round 2 (1): just's path forms run another folder's justfile.
+    def test_just_path_forms_are_judged_where_they_build(self):
+        rel = os.path.relpath(self.alpha, self.main)
+        for cmd in ("just %s/check" % rel, "just %s/" % rel, "just -f%s/justfile check" % self.alpha,
+                    "just -d%s check" % self.alpha, "just --justfile=%s/justfile check" % self.alpha,
+                    "just --working-directory=%s check" % self.alpha):
+            self.assertEqual(self.run_hook(cmd), 2, cmd)
+            self.assertEqual(self.run_hook("CARGO_TARGET_DIR=~/cargo-target/alpha " + cmd), 0, cmd)
 
     # M3: shell forms the parser now reads.
     def test_compound_and_wrapper_forms_are_judged(self):

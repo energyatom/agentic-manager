@@ -176,9 +176,11 @@ EOF_LIST
             [ ! -L "$entry" ] || refuse "the worktree build dir $wtd holds a symbolic link at its top: $(basename "$entry")"
         done
     fi
+    # The inherited CARGO_TARGET_DIR is shared only when it is not this
+    # worktree's own dir (a session may export its own dir, as AGENTS.md says).
     lc_cw=$(lc "$(canon "$wtd")")
-    for shared in "$HOME/cargo-target/agentic-manager" "$HOME/Library/Caches/agentic-manager/target" "$inherited"; do
-        [ -n "$shared" ] || continue
+    for shared in "$HOME/cargo-target/agentic-manager" "$HOME/Library/Caches/agentic-manager/target" \
+        "$HOME/cargo-target/agentic-worktrees"; do
         [ "$lc_cw" != "$(lc "$(canon "$shared")")" ] || refuse "the worktree build dir $wtd is the shared target dir"
     done
     lock_dir="$wtd"

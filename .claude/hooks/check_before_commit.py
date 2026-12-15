@@ -1019,7 +1019,10 @@ def worktree_target_dir(target):
     if why:
         return None, why
     real = os.path.realpath(path)
-    if real.casefold() in {p.casefold() for p in shared_dirs()}:
+    # The inherited CARGO_TARGET_DIR is shared only when it is not this
+    # worktree's own dir (a session may export its own dir, as AGENTS.md says).
+    fixed = {os.path.realpath(os.path.expanduser(p)).casefold() for p in SHARED_DIRS}
+    if real.casefold() in fixed:
         return None, "the worktree build dir " + path + " is the shared target dir " + real
     if os.path.dirname(real).casefold() != real_base.casefold():
         return None, "the worktree build dir " + path + " does not resolve inside " + real_base

@@ -71,9 +71,31 @@ impl ToolRunner for Looping {
         vec![ToolManifest {
             id: LOOP_TOOL.to_string(),
             class: ActionClass::Read,
-            network: NetworkNeed::None,
+            // Story 4.9, round 2: every turn after the first is tainted by
+            // the last result, so the loop is a search of the step's
+            // instruction words (a tool declaring no network is checked as
+            // a fetch there, and held).
+            network: NetworkNeed::SearchProvider,
             max_uses_per_step: 1_000_000,
         }]
+    }
+
+    /// It sends nothing, so it honours a tainted place's recorded set.
+    fn run_at(
+        &self,
+        call: ToolCall,
+        _at: am_domain::tool_manifest::ToolPlace,
+        cancel: Arc<dyn CancelSignal>,
+    ) -> BoxFuture<Result<am_domain::tool_manifest::ToolReturn, String>> {
+        let running = self.run(call, cancel);
+        Box::pin(async move {
+            running
+                .await
+                .map(|data| am_domain::tool_manifest::ToolReturn {
+                    data,
+                    returned_urls: Vec::new(),
+                })
+        })
     }
 
     fn run(
@@ -93,7 +115,7 @@ impl ToolRunner for Looping {
 /// A model that asks for [`LOOP_TOOL`] on every turn, forever.
 fn forever() -> Arc<FakeLlm> {
     Arc::new(FakeLlm::new(vec![
-        ScriptedTurn::text("").tool_call(LOOP_TOOL, "{}"),
+        ScriptedTurn::text("").tool_call(LOOP_TOOL, am_testkit::FixtureTool::QUERY_ARGS),
     ]))
 }
 

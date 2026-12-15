@@ -653,6 +653,23 @@ class Hook(unittest.TestCase):
             self.assert_both_refuse(wt, "another worktree")
             self.assert_both_refuse(other, "another worktree")
 
+    # Round 2 (5): a session that exports the worktree's own dir (AGENTS.md)
+    # commits there; the inherited dir is shared only when it is not its own.
+    def test_an_inherited_own_dir_is_allowed(self):
+        for own in (self.worktree_dir(), self.worktree_dir().upper()):
+            self.setUp()
+            rc, err = self.run_hook("git -C %s commit -m x" % self.wt, full=True, extra={"CARGO_TARGET_DIR": own})
+            self.assertEqual(rc, 0, err)
+            rc, err = self.pre_commit(self.wt, extra={"CARGO_TARGET_DIR": own})
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(self.gate_runs(), [(self.wt, self.worktree_dir())])
+        # Another worktree's dir, inherited, does not stop this one either.
+        self.setUp()
+        other = os.path.join(self.home, "cargo-target", "else")
+        rc, err = self.pre_commit(self.wt, extra={"CARGO_TARGET_DIR": other})
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.gate_runs(), [(self.wt, self.worktree_dir())])
+
     def test_a_worktree_dir_that_is_a_file_is_refused(self):
         main, wt = self.new_repo(name="filey")
         os.makedirs(os.path.join(self.home, "cargo-target"), exist_ok=True)

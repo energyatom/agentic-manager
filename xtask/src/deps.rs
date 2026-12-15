@@ -884,7 +884,7 @@ const STRUCTURED_HOME: &str = "crates/am-engine/src/";
 /// trusts a non-reply site by name: such a fn must never be handed a
 /// model's reply text; one that comes to read it becomes a reply site
 /// (round-2 review note).
-const STRUCTURED_SITES: [(&str, &str, bool); 10] = [
+const STRUCTURED_SITES: [(&str, &str, bool); 11] = [
     ("crates/am-engine/src/schema.rs", "check", true),
     ("crates/am-engine/src/verdict.rs", "read_clear", true),
     ("crates/am-engine/src/run.rs", "reasons_in", true),
@@ -898,6 +898,8 @@ const STRUCTURED_SITES: [(&str, &str, bool); 10] = [
         "document_binding",
         false,
     ),
+    // Story 4.9: the tainted-read rule reads a call's arguments.
+    ("crates/am-engine/src/toolgate.rs", "single_argument", false),
     ("crates/am-engine/src/scheduler.rs", "next_after", false),
 ];
 
