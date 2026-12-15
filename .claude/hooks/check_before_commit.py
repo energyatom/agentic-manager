@@ -9,16 +9,26 @@
 # makes reaches that gate: a Mac sleep made the old in-hook `just check` pass
 # the harness timeout, and a timed-out hook lets the command run.
 #
-# It judges a command only when it runs `git ... commit`: the command is
-# tokenized with shlex, split into simple commands at `;`, `&`, `&&`, `||`,
-# `|`, newlines, `(`, `)`, `$(` and backticks; env-var prefixes and wrappers
-# (`env`, `command`, `exec`, `nohup`, `time`, `sudo`, `xargs`, `nice`,
-# `timeout`) are skipped, and git's options before the subcommand (`-C <dir>`,
-# `-c k=v`, `--git-dir`, ...) are read. `bash|sh|zsh|dash|ksh -c "<script>"`
-# and `eval <words>` are parsed in turn. Words such as `gh run list --commit`
-# or `git worktree` are not a commit (2026-12-03 false positives). A command
-# shlex cannot parse, one nested too deep, or a payload with no `command`
-# string is refused whenever its text holds the words `git` and `commit`.
+# DR-347 (owner, 2026-12-15): a commit is what runs `git commit`, never the
+# words. A small shell lexer (Lexer) reads quotes, escapes, `$...`
+# expansions, `$(...)`, backticks, `<(...)`, here-documents and here-strings,
+# comments and operators; a walker (analyze) finds each simple command and how
+# deeply it is nested (substitutions, subshells, groups, functions, if and
+# loop bodies). Prefixes and wrappers (`env`, `command`, `exec`, `nohup`,
+# `time`, `sudo`, `xargs`, `nice`, `timeout`) are skipped and git's options
+# before the subcommand (`-C <dir>`, `-c k=v`, `--git-dir`, ...) read; `sh -c`,
+# `eval`, `trap`, a shell reading a here-document or here-string, `find
+# -exec`, `git rebase --exec` and `git submodule foreach` are walked in turn.
+# Quoted text, here-document bodies, file arguments and other programs' words
+# are data. `git commit --dry-run` makes no commit. Whatever could run a commit
+# the hook cannot see is refused (HIDDEN): a program, git subcommand or option
+# named by an expansion; another program running git (`caffeinate git ...`); a
+# shell reading a pipe; code an interpreter runs (`python -c`, a file, stdin)
+# or a script file run by a shell, `source`, a path, `just` or `make` (DR-360)
+# that names git and commit, unless it is the main checkout's committed copy,
+# or that cannot be found or is written by the same command; a function named
+# git. A command it cannot lex (unclosed quotes, `case`, an unended
+# here-document) is refused when it names git or commit at all (UNREAD).
 #
 # Review round 2 (2026-12-13) made it an allow-list: a commit is accepted only
 # in plain form (see PLAIN below) from the Bash tool, at the top level, with no
@@ -31,8 +41,9 @@
 #   without an absolute `git -C`, `--git-dir`, `GIT_DIR=`, a substitution in
 #   place of git's folder or subcommand, a terminal tool commit without an
 #   absolute `git -C`), or it is in the main checkout (owner, 2026-12-13);
-# - anything else runs beside it, other than `git add`, a few git reads,
-#   `echo`, `printf`, `cat` and `true`, or output goes to a file: the gate runs
+# - anything else runs beside it, other than `git add`, read-only git commands
+#   (READ_ONLY_GIT, `branch --list`, `config --get`, ...; DR-347), `echo`,
+#   `printf`, `cat` and `true`, or output goes to a file: the gate runs
 #   while the command runs, so a neighbour could change what it gates;
 # - it sets config or environment that can skip git's hooks or change which
 #   hooks run (`-c core.hooksPath=`, `--config-env`, `include.*`,
@@ -65,6 +76,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import stat
 import subprocess
@@ -147,28 +159,499 @@ def run_git(args, text=True):
     return r.returncode, out
 
 
-def words_match(text):
-    return bool(re.search(r"\bgit\b", text) and re.search(r"\bcommit\b", text))
+def mentions(text):
+    """True when `text` may spell git and commit: both words once case,
+    quotes, spaces and punctuation are dropped (`'com''mit'`, `"g"+"it"`).
+    Used only where the hook does not parse: code an interpreter runs,
+    script files, config values."""
+    flat = re.sub(r"[^a-z0-9]", "", text.lower())
+    return "git" in flat and "commit" in flat
 
 
 class Unparsed(Exception):
-    """The command cannot be read; the caller falls back to the words."""
+    """The command cannot be read with certainty."""
 
 
-SEPARATORS = {";", "&", "&&", "||", "|", "|&", ";;", "\n", "(", ")", "`"}
+# DR-347 (owner, 2026-12-15): a small shell lexer and walker in place of
+# shlex and word matching. A Word's text is its value after quote removal or,
+# when it holds an expansion, its source text (so a `$` stays visible).
+class Word(str):
+    pass
+
+
+def new_word(value, raw, dynamic, runs):
+    w = Word(raw if dynamic else value)
+    w.raw, w.dynamic, w.runs = raw, dynamic, runs
+    return w
+
+
+OPERATORS = sorted(("&&", "||", ";;&", ";;", ";&", "|&", "<<<", "<<-", "<<", ">>", "&>>", "&>", ">&", "<&", ">|",
+                    "<>", ";", "&", "|", "(", ")", "<", ">"), key=len, reverse=True)
+REDIRECTS = {"<", ">", ">>", "<<<", ">&", "<&", "&>", "&>>", ">|", "<>"}
+WRITE_OPS = {">", ">>", ">&", "&>", "&>>", ">|", "<>"}
+COMMAND_START = {"then", "do", "else", "elif", "if", "while", "until", "{", "!", "time"}
+GLOB_OR_BRACE = re.compile(r"[*?]|\[.*\]|\{[^{}]*(,|\.\.)[^{}]*\}")
+
+
+def starts_command(toks):
+    if not toks:
+        return True
+    kind, value = toks[-1][0], toks[-1][1]
+    if kind == "op":
+        return value not in REDIRECTS
+    return kind == "word" and value.raw in COMMAND_START
+
+
+class Lexer:
+    """Tokens of shell text: ("op", text), ("word", Word) and ("heredoc",
+    op, info) with info's body read at the next newline. `features` lists
+    the expansions outside single quotes (the plain-form check)."""
+
+    def __init__(self, text, at=0):
+        self.s, self.i = text, at
+        self.features = []
+        self.pending = []
+
+    def feature(self, why):
+        self.features.append(why)
+
+    def all(self):
+        toks = self.lex()
+        if self.pending:
+            raise Unparsed()
+        return toks
+
+    def lex(self, closing=False):
+        """Tokens to the end, or (closing) to the `)` that ends a `$(`,
+        `<(` or `>(`."""
+        s, toks, depth = self.s, [], 0
+        while True:
+            if self.i >= len(s):
+                if closing or self.pending:
+                    raise Unparsed()
+                return toks
+            c = s[self.i]
+            if c in " \t\r":
+                self.i += 1
+            elif s.startswith("\\\n", self.i):
+                self.i += 2
+            elif c == "#":
+                end = s.find("\n", self.i)
+                self.i = len(s) if end < 0 else end
+            elif c == "\n":
+                self.i += 1
+                toks.append(("op", "\n"))
+                self.read_bodies()
+            elif c in ";&|()<>" and not (c in "<>" and s.startswith("(", self.i + 1)):
+                op = next(o for o in OPERATORS if s.startswith(o, self.i))
+                self.i += len(op)
+                if op == "(":
+                    depth += 1
+                elif op == ")":
+                    if closing and depth == 0:
+                        if self.pending:
+                            raise Unparsed()
+                        return toks
+                    depth -= 1
+                if op in ("<<", "<<-"):
+                    toks.append(self.heredoc(op))
+                else:
+                    toks.append(("op", op))
+            else:
+                w = self.word()
+                if w.raw.isdigit() and s[self.i:self.i + 1] in ("<", ">"):
+                    continue  # a file descriptor number: `2>&1`
+                if w.raw in ("case", "esac", "select") and starts_command(toks):
+                    raise Unparsed()
+                toks.append(("word", w))
+
+    def heredoc(self, op):
+        while self.s[self.i:self.i + 1] in (" ", "\t"):
+            self.i += 1
+        delim = self.word()
+        if delim.dynamic or not delim:
+            raise Unparsed()
+        info = {"delim": str(delim), "strip": op == "<<-", "body": None, "runs": [],
+                "quoted": any(ch in delim.raw for ch in "'\"\\")}
+        self.pending.append(info)
+        return ("heredoc", op, info)
+
+    def read_bodies(self):
+        s = self.s
+        for info in self.pending:
+            lines = []
+            while True:
+                if self.i >= len(s):
+                    raise Unparsed()
+                end = s.find("\n", self.i)
+                line = s[self.i:] if end < 0 else s[self.i:end]
+                self.i = len(s) if end < 0 else end + 1
+                if (line.lstrip("\t") if info["strip"] else line) == info["delim"]:
+                    break
+                lines.append(line)
+            info["body"] = "\n".join(lines)
+            if not info["quoted"]:
+                # An unquoted end word: the body's $ and backticks expand.
+                body = Lexer(info["body"])
+                body.quoted(info["runs"], end=None)
+                if body.features:
+                    self.feature("a here-document with an unquoted end word holding $ or a backtick")
+        self.pending = []
+
+    def word(self):
+        s, start, parts, dynamic, runs, bare = self.s, self.i, [], False, [], []
+        while self.i < len(s):
+            c = s[self.i]
+            if c in "<>" and s.startswith("(", self.i + 1):
+                self.i += 2
+                runs.append(self.sub().lex(closing=True))
+                self.i = self.last.i
+                self.feature("a process substitution")
+                dynamic = True
+            elif c in " \t\r\n;&|()<>":
+                break
+            elif c == "'":
+                end = s.find("'", self.i + 1)
+                if end < 0:
+                    raise Unparsed()
+                parts.append(s[self.i + 1:end])
+                self.i = end + 1
+            elif c == '"':
+                self.i += 1
+                text, d = self.quoted(runs)
+                parts.append(text)
+                dynamic = dynamic or d
+            elif c == "\\":
+                if s.startswith("\\\n", self.i):
+                    self.i += 2
+                else:
+                    parts.append(s[self.i + 1:self.i + 2])
+                    self.i += 2
+            elif c == "$":
+                if self.dollar(runs, False):
+                    dynamic = True
+                else:
+                    parts.append("$")
+            elif c == "`":
+                self.backtick(runs)
+                dynamic = True
+            else:
+                if c in "*?[{}":
+                    self.feature("a " + c)
+                parts.append(c)
+                bare.append(c)
+                self.i += 1
+        # Unquoted glob or brace expansion (`gi?`, `{git,}`) changes the word.
+        if GLOB_OR_BRACE.search("".join(bare)):
+            dynamic = True
+        return new_word("".join(parts), s[start:self.i], dynamic, runs)
+
+    def sub(self):
+        self.last = Lexer(self.s, self.i)
+        return self.last
+
+    def quoted(self, runs, end='"'):
+        """Double-quoted text (or, with end None, an unquoted here-document
+        body) from here: (its value, whether it holds an expansion)."""
+        s, parts, dynamic = self.s, [], False
+        while True:
+            if self.i >= len(s):
+                if end is None:
+                    return "".join(parts), dynamic
+                raise Unparsed()
+            c = s[self.i]
+            if c == end:
+                self.i += 1
+                return "".join(parts), dynamic
+            if c == "\\":
+                n = s[self.i + 1:self.i + 2]
+                if n == "\n":
+                    self.i += 2
+                elif n in ("$", "`", "\\") or (n == '"' and end):
+                    parts.append(n)
+                    self.i += 2
+                else:
+                    parts.append("\\")
+                    self.i += 1
+            elif c == "$":
+                if self.dollar(runs, True):
+                    dynamic = True
+                else:
+                    parts.append("$")
+            elif c == "`":
+                self.backtick(runs)
+                dynamic = True
+            else:
+                parts.append(c)
+                self.i += 1
+
+    def dollar(self, runs, in_quotes):
+        """Reads the expansion at a `$`: True, or False for a literal `$`."""
+        s, i = self.s, self.i
+        nxt = s[i + 1:i + 2]
+        self.feature("a $ expansion")
+        if nxt == "'" and not in_quotes:
+            j = i + 2
+            while j < len(s) and s[j] != "'":
+                j += 2 if s[j] == "\\" else 1
+            if j >= len(s):
+                raise Unparsed()
+            self.i = j + 1
+            return True
+        if nxt == '"' and not in_quotes:
+            self.i += 2
+            self.quoted(runs)
+            return True
+        if s.startswith("$((", i):
+            j, depth = i + 3, 2
+            while j < len(s) and depth:
+                depth += {"(": 1, ")": -1}.get(s[j], 0)
+                j += 1
+            if depth or "$(" in s[i + 3:j] or "`" in s[i + 3:j]:
+                raise Unparsed()
+            self.i = j
+            return True
+        if nxt == "(":
+            self.features.pop()
+            self.i += 2
+            toks = self.sub().lex(closing=True)
+            self.i = self.last.i
+            runs.append(toks)
+            # The one substitution the plain form allows: a double-quoted
+            # `"$(cat <<'EOF' ... EOF)"` message.
+            if not (in_quotes and cat_heredoc(toks) and not self.last.features):
+                self.feature("a $ expansion")
+            return True
+        if nxt == "{":
+            self.i += 2
+            while True:
+                if self.i >= len(s):
+                    raise Unparsed()
+                c = s[self.i]
+                if c == "}":
+                    self.i += 1
+                    return True
+                if c == "\\":
+                    self.i += 2
+                elif c == "'" and not in_quotes:
+                    end = s.find("'", self.i + 1)
+                    if end < 0:
+                        raise Unparsed()
+                    self.i = end + 1
+                elif c == '"':
+                    self.i += 1
+                    self.quoted(runs)
+                elif c == "$":
+                    self.dollar(runs, True)
+                elif c == "`":
+                    self.backtick(runs)
+                else:
+                    self.i += 1
+        if nxt.isdigit() or nxt in ("@", "*", "#", "?", "$", "!", "-"):
+            self.i += 2
+            return True
+        m = re.compile(r"[A-Za-z_][A-Za-z0-9_]*").match(s, i + 1)
+        if m:
+            self.i = m.end()
+            return True
+        self.i += 1
+        return False
+
+    def backtick(self, runs):
+        s, j, buf = self.s, self.i + 1, []
+        while j < len(s) and s[j] != "`":
+            if s[j] == "\\" and s[j + 1:j + 2] in ("$", "`", "\\"):
+                buf.append(s[j + 1])
+                j += 2
+            else:
+                buf.append(s[j])
+                j += 1
+        if j >= len(s):
+            raise Unparsed()
+        self.i = j + 1
+        self.feature("a backtick")
+        runs.append(Lexer("".join(buf)).all())
+
+
+def cat_heredoc(toks):
+    """`toks` is one `cat` reading a quoted here-document, nothing else
+    (redirections aside)."""
+    words = [t[1] for t in toks if t[0] == "word"]
+    docs = [t for t in toks if t[0] == "heredoc"]
+    ops = [t[1] for t in toks if t[0] == "op"]
+    redirects = sum(1 for o in ops if o in REDIRECTS)
+    return (bool(words) and words[0].raw == "cat" and bool(docs) and all(d[2]["quoted"] for d in docs)
+            and len(words) == 1 + redirects and all(o in REDIRECTS or o == "\n" for o in ops))
+
+
+def lex(text):
+    return Lexer(text).all()
+
+
+class Seen:
+    """What the walk found."""
+
+    def __init__(self, dirs):
+        self.commits = []  # (`-C` paths, commit flags) of each commit
+        self.moved = []  # not empty: the command changes folder
+        self.redirected = []  # not empty: the command points git at another repository
+        self.hidden = []  # what may commit where the hook cannot see
+        self.skipping = []  # config or environment that can skip git's hooks
+        self.neighbours = []  # commands that may not run beside a commit
+        self.writes = []  # output redirected to a file
+        self.written = set()  # names of the files written
+        self.scripts = []  # names of the script files run
+        self.forced_adds = []  # `git add` forms that can take in ignored files
+        self.unknown_subs = []  # (`-C` paths, subcommand) that may be an alias
+        self.not_plain = []  # why a commit command is not in the accepted plain form
+        self.dirs = dirs  # folders the command may be in; None: cannot tell
+
+
+S = Seen({cwd})
+MAX_DEPTH = 8
+
+
+def may_commit(run, text=""):
+    """True when `run()`, walked on its own, finds a commit or something
+    hidden (or, unreadable, `text` mentions git and commit)."""
+    global S
+    outer = S
+    S = Seen(outer.dirs)
+    try:
+        run()
+        return bool(S.commits or S.hidden)
+    except Unparsed:
+        return mentions(text)
+    finally:
+        S = outer
+
+
+KEYWORDS = {"{", "}", "if", "then", "else", "elif", "fi", "while", "until", "do", "done", "for", "!", "function"}
+OPENERS = {"{": "}", "if": "fi", "while": "done", "until": "done", "for": "done"}
+
+
+def analyze(toks, depth):
+    """Walks tokens: each simple command, at what depth (substitutions,
+    subshells, groups, function bodies and loop or if bodies are nested)."""
+    if depth > MAX_DEPTH:
+        raise Unparsed()
+    stack, words, redirs, piped, header = [], [], [], False, False
+    k = 0
+
+    def flush(next_piped):
+        nonlocal words, redirs, piped
+        if words or redirs:
+            simple(words, redirs, depth + len(stack), piped)
+        words, redirs, piped = [], [], next_piped
+
+    while k < len(toks):
+        kind, value = toks[k][0], toks[k][1]
+        k += 1
+        if kind == "heredoc":
+            redirs.append(toks[k - 1])
+            continue
+        if kind == "op":
+            if value in REDIRECTS:
+                if k >= len(toks) or toks[k][0] != "word":
+                    raise Unparsed()
+                redirs.append(("redir", value, toks[k][1]))
+                k += 1
+            elif value == "(":
+                if header:
+                    raise Unparsed()
+                if len(words) == 1 and not redirs and toks[k:k + 1] == [("op", ")")]:
+                    define(words[0])
+                    words = []
+                    k += 1
+                    continue
+                if words:
+                    raise Unparsed()
+                flush(False)
+                stack.append("(")
+            elif value == ")":
+                flush(False)
+                if not stack or stack.pop() != "(":
+                    raise Unparsed()
+            else:
+                flush(value in ("|", "|&"))
+                header = False
+            continue
+        if header:
+            for t in value.runs:
+                analyze(t, depth + len(stack) + 1)
+            continue
+        if not words and not redirs and not value.dynamic and value.raw in KEYWORDS:
+            kw = value.raw
+            if kw in OPENERS:
+                stack.append(kw)
+                header = kw == "for"
+            elif kw in ("}", "fi", "done"):
+                if not stack or OPENERS.get(stack.pop()) != kw:
+                    raise Unparsed()
+            elif kw == "function":
+                if k >= len(toks) or toks[k][0] != "word":
+                    raise Unparsed()
+                define(toks[k][1])
+                k += 1
+                if toks[k:k + 2] == [("op", "("), ("op", ")")]:
+                    k += 2
+            continue
+        words.append(value)
+    flush(False)
+    if stack:
+        raise Unparsed()
+
+
+def define(name):
+    """A shell function: its body is walked where it stands (nested)."""
+    S.neighbours.append("a function definition")
+    if name.dynamic or os.path.basename(name).casefold() in ("git", "git-commit") or name in WRAPPERS \
+            or name in SHELLS or name in ("cd", "eval", "source", "."):
+        S.hidden.append("a shell function named %s" % name.raw)
+
+
+def simple(words, redirs, depth, piped):
+    """One simple command: its substitutions run first, then the command."""
+    for w in words:
+        for t in w.runs:
+            analyze(t, depth + 1)
+    stdin = ("pipe", None) if piped else None
+    for r in redirs:
+        if r[0] == "heredoc":
+            for t in r[2]["runs"]:
+                analyze(t, depth + 1)
+            stdin = ("text", r[2]["body"])
+            continue
+        op, target = r[1], r[2]
+        for t in target.runs:
+            analyze(t, depth + 1)
+        if op == "<<<":
+            stdin = ("text", target)
+        elif op == "<":
+            stdin = ("file", target)
+        elif op in WRITE_OPS and not (target == "/dev/null" or (op in (">&",) and (target.isdigit() or target == "-"))):
+            S.writes.append(op + " " + target)
+            S.written.add(os.path.basename(target))
+    if words:
+        commit_in(words, depth, stdin)
+
+
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
 # Words that run the rest of the line as a command (their own options and,
 # for `timeout`, its duration, are skipped).
-WRAPPERS = {"env", "command", "builtin", "exec", "nohup", "time", "sudo", "xargs", "nice", "timeout",
-            "!", "{", "}", "then", "do", "else", "elif", "if", "while", "until"}
+WRAPPERS = {"env", "command", "builtin", "exec", "nohup", "time", "sudo", "xargs", "nice", "timeout", "!"}
 # Wrappers that change what the commit is given (xargs adds arguments from
 # stdin, sudo another user's config): not allowed beside a commit.
 UNSAFE_WRAPPERS = {"xargs", "sudo"}
+# Each wrapper's options that take the next word as their value.
+WRAPPER_VALUES = {"sudo": {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T"},
+                  "xargs": {"-I", "-L", "-P", "-s", "-d", "-a", "-E", "-n", "-J", "-R", "-S"},
+                  "nice": {"-n"}, "env": {"-u", "-C", "-S", "-P"}, "timeout": {"-s", "-k"},
+                  "exec": {"-a"}}
 # git's global options that take the next word as their value.
 GIT_VALUE_OPTIONS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env",
                      "--super-prefix", "--exec-path", "--list-cmds", "--attr-source"}
 ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-MAX_DEPTH = 6
 # What makes a commit's checkout unreadable from the command text.
 FOLDER_CHANGES = {"cd", "chdir", "pushd", "popd", "source", "."}
 GIT_REDIRECTS = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"}
@@ -179,169 +662,30 @@ SAFE_GIT_ENV = {"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE", "GIT_C
 # Other variables that decide which config git reads.
 CONFIG_ENV = {"HOME", "XDG_CONFIG_HOME", "PREFIX"}
 # What may run beside a commit in one command.
-SAFE_NEIGHBOURS = {"true", "false", ":", "echo", "printf", "cat", "head", "tail", "grep", "wc", "fi", "done",
-                   "esac"}
-# Programs that run a command line given as their own words or text.
-INTERPRETERS = {"python", "python3", "perl", "ruby", "node", "osascript", "php", "lua", "tclsh", "awk"}
-SAFE_GIT = {None, "add", "status", "log", "diff", "show", "rev-parse"}
-moved = []  # not empty: the command changes folder
-redirected = []  # not empty: the command points git at another repository
-hidden = []  # not empty: a git command whose subcommand cannot be read
-skipping = []  # config or environment that can skip git's hooks
-neighbours = []  # commands that may not run beside a commit
-writes = []  # output redirected to a file
-forced_adds = []  # `git add` forms that can take in ignored files
-unknown_subs = []  # (`-C` paths, subcommand) that may be an alias
-not_plain = []  # why a commit command is not in the accepted plain form
-opaque = []  # a command word built by expansion, followed by `commit`
+SAFE_NEIGHBOURS = {"true", "false", ":", "echo", "printf", "cat", "head", "tail", "grep", "wc"}
+# Programs that run code given as their words, a file or stdin (DR-360).
+INTERPRETERS = {"python", "python3", "perl", "ruby", "node", "osascript", "php", "lua", "tclsh", "awk", "gawk",
+                "nawk"}
+CODE_OPTIONS = {"-c", "-e", "-E", "-r", "-p", "--eval", "--print", "--command"}
+VALUE_OPTIONS = {"-W", "-X", "-I", "-M", "-v", "-F", "--require", "--import"}
+# Programs that run a command line given as one of their words.
+RUNNERS = {"watch", "su", "script", "ssh", "parallel", "tmux", "screen", "flock", "sandbox-exec", "unbuffer",
+           "chronic", "launchctl", "osascript"}
+# Programs that write the files their words name (a script it then runs
+# would not be the one the hook read).
+COPIERS = {"tee", "cp", "mv", "ln", "install", "rsync", "ditto", "dd", "curl", "wget"}
 # git options that answer by themselves, with no subcommand.
 GIT_ANSWERS = {"--version", "-v", "--help", "-h", "--exec-path", "--html-path", "--man-path", "--info-path"}
-REDIRECT = re.compile(r"^\d*(<|>|>>|<<|<<<|>&|<&|&>|&>>|>\||<>)$")
-WRITE_OPS = {">", ">>", ">&", "&>", "&>>", ">|", "<>"}
-
-
-def tokens_of(text):
-    """shlex tokens of `text`, operators as their own tokens; newlines,
-    `$(` and backticks outside quotes become separators."""
-    # Backticks and `$(` open a command; mark them outside single quotes so
-    # shlex keeps them apart. A backtick inside double quotes still runs.
-    lex = shlex.shlex(text, posix=True, punctuation_chars=";&|()<>\n`")
-    lex.whitespace = " \t\r"
-    lex.whitespace_split = True
-    lex.commenters = ""
-    try:
-        out = []
-        for tok in lex:
-            out.append(tok)
-        return out
-    except ValueError:
-        raise Unparsed()
-
-
-def split_commands(tokens):
-    commands, current = [], []
-    for tok in tokens:
-        # A punctuation run such as `&&(` or `);` comes as one token.
-        if tok and (all(c in ";&|()\n`" for c in tok)
-                    or (all(c in ";&|()<>\n`" for c in tok) and "(" in tok)):
-            # `<(` and `>(` open a process substitution: a command too.
-            if current:
-                commands.append(current)
-            current = []
-            continue
-        if tok in ("<", ">", ">>", "<<", "<<<", ">&", "<&", "&>", "&>>", ">|", "<>"):
-            current.append(tok)
-            continue
-        if tok.endswith("$"):
-            # `$` directly before `(`: a command substitution starts there.
-            tok = tok[:-1]
-            if not tok:
-                continue
-        current.append(tok)
-    if current:
-        commands.append(current)
-    return commands
-
-
-def strip_redirections(words):
-    out, skip = [], False
-    for w in words:
-        if skip:
-            skip = False
-            continue
-        if REDIRECT.match(w):
-            skip = True
-            continue
-        out.append(w)
-    return out
-
-
-def note_writes(words):
-    """Output redirected to anything but /dev/null or another descriptor."""
-    for k, w in enumerate(words):
-        m = REDIRECT.match(w)
-        if not m or m.group(1) not in WRITE_OPS:
-            continue
-        target = words[k + 1] if k + 1 < len(words) else ""
-        if target == "/dev/null" or (m.group(1) in (">&",) and (target.isdigit() or target == "-")):
-            continue
-        writes.append(w + " " + target)
 
 
 def note_assignment(word):
-    name = word.split("=", 1)[0]
+    name, value = word.split("=", 1) if "=" in word else (word, "")
     if name in GIT_REDIRECTS:
-        redirected.append(word)
+        S.redirected.append(word)
     if (name.startswith("GIT_") and name not in SAFE_GIT_ENV) or name in CONFIG_ENV:
-        skipping.append(name)
-
-
-def commit_targets(text, depth=0):
-    """(`-C` paths, commit flags) of every `git ... commit` in `text`: one
-    entry per commit."""
-    if depth > MAX_DEPTH:
-        raise Unparsed()
-    found = []
-    text, bodies = split_heredocs(text)
-    for line, body in bodies:
-        # A here-document is data, unless a shell or eval reads it.
-        try:
-            words = shlex.split(line)
-        except ValueError:
-            words = line.split()
-        if any(os.path.basename(w) in SHELLS or w in ("eval", "source", ".") for w in words):
-            found.extend(commit_targets(body, depth + 1))
-    for words in split_commands(tokens_of(text)):
-        note_writes(words)
-        found.extend(commit_in(strip_redirections(words), depth, "<<" in words or "<<-" in words))
-        # A `$( … )` or backtick inside a quoted word still runs.
-        for w in words:
-            for inner in substitutions(w):
-                found.extend(commit_targets(inner, depth + 1))
-    return found
-
-
-HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
-
-
-def split_heredocs(text):
-    """`text` with each here-document's body lines taken out, and the
-    bodies, each with the line that opened it. A body whose end line never
-    comes cannot be read (fail-closed)."""
-    lines = text.split("\n")
-    kept, bodies, i = [], [], 0
-    while i < len(lines):
-        line = lines[i]
-        kept.append(line)
-        i += 1
-        for m in HEREDOC.finditer(line):
-            dash, delim = m.group(1) == "-", m.group(3)
-            body, ended = [], False
-            while i < len(lines):
-                body_line = lines[i]
-                i += 1
-                if (body_line.lstrip("\t") if dash else body_line) == delim:
-                    ended = True
-                    break
-                body.append(body_line)
-            # No end line: unreadable, unless nothing follows (a substitution
-            # whose body the outer pass already took out).
-            if not ended and any(b.strip() for b in body):
-                raise Unparsed()
-            bodies.append((line, "\n".join(body)))
-    return "\n".join(kept), bodies
-
-
-def substitutions(word):
-    """The command text of each `$(` or backtick substitution left inside
-    one (double-quoted) word; shlex leaves those whole."""
-    out = []
-    if "$(" in word:
-        inner = word[word.index("$(") + 2:]
-        out.append(inner[:-1] if inner.endswith(")") else inner)
-    if word.count("`") >= 2:
-        out.append(word.split("`")[1])
-    return out
+        S.skipping.append(name)
+    if name.startswith("GIT_") and mentions(value):
+        S.hidden.append("the setting " + name)
 
 
 def config_key_skips(key):
@@ -350,105 +694,431 @@ def config_key_skips(key):
             or key.startswith("alias."))
 
 
-def commit_in(words, depth, heredoc=False):
-    i = 0
+def commit_in(words, depth, stdin=None):
+    i, reps = 0, None
     # Assignments and wrappers before the command word.
     while i < len(words):
         w = words[i]
-        if ASSIGNMENT.match(w):
-            note_assignment(w)
+        if ASSIGNMENT.match(w.raw):
+            note_assignment(w.raw if w.dynamic else w)
             i += 1
             continue
-        if w in WRAPPERS:
+        if w in WRAPPERS and not w.dynamic:
             name = w
             if name in UNSAFE_WRAPPERS:
-                neighbours.append(name)
+                S.neighbours.append(name)
+            if name == "xargs":
+                reps = {"{}"}
             i += 1
             while i < len(words) and words[i].startswith("-"):
                 opt = words[i]
                 i += 1
                 if name == "env" and (opt.startswith("--chdir")
                                       or (not opt.startswith("--") and "C" in opt)):
-                    moved.append(opt)
+                    S.moved.append(opt)
+                    S.dirs = None
                     # The folder is the next word, unless attached.
                     if opt == "--chdir" or (opt != "-C" and opt.endswith("C")):
                         i += 1
                 if name == "env" and (opt.startswith("--split-string")
                                       or (not opt.startswith("--") and "S" in opt)):
                     # `env -S '<command line>'`: a command the hook cannot read.
-                    hidden.append(opt)
+                    S.hidden.append("env " + opt)
                 if name == "env" and (opt.startswith("--ignore-environment") or opt.startswith("--unset")
                                       or (not opt.startswith("--") and ("i" in opt or "u" in opt))):
-                    skipping.append("env " + opt)
+                    S.skipping.append("env " + opt)
+                if name == "xargs" and (opt.startswith("-I") or opt.startswith("--replace")):
+                    reps.add(opt[2:] if opt.startswith("-I") and len(opt) > 2 else
+                             opt.split("=", 1)[1] if "=" in opt else words[i] if i < len(words) else "{}")
                 # Options with a value of their own.
-                if name in ("sudo", "nice", "xargs", "env", "timeout") and opt in (
-                        "-u", "-g", "-n", "-I", "-L", "-P", "-s", "-E", "-d", "-a", "-C", "-S", "-k", "-s"):
+                if opt in WRAPPER_VALUES.get(name, ()):
                     i += 1
             if name == "timeout" and i < len(words):
                 i += 1  # the duration
             continue
         break
     if i >= len(words):
-        return []
-    cmd = os.path.basename(words[i])
-    rest = words[i + 1:]
-    if ("$" in words[i] or "`" in words[i]) and "commit" in rest:
-        # `$G commit`, `"$(command -v git)" commit`: git through a variable.
-        opaque.append(words[i])
+        return
+    w, rest = words[i], words[i + 1:]
+    if w.dynamic:
+        S.hidden.append("the program %s, named by an expansion" % w.raw)
+        return
+    cmd = os.path.basename(w)
+    if cmd.casefold() in ("git", "git-commit"):
+        return git_in(words[:i], w, rest, depth, reps)
+    if reps and (cmd in SHELLS or cmd in INTERPRETERS or cmd.startswith("python") or "/" in w
+                 or cmd in ("eval", "source", ".", "just", "make", "env")):
+        # xargs adds words the hook cannot see: a script or `-c` code.
+        S.hidden.append("xargs " + cmd)
+        return
+    if cmd in ("source", "."):
+        if rest:
+            script_file(rest[0])
+        S.moved.append(cmd)
+        S.dirs = None  # the script may change folder
+        return
     if cmd in FOLDER_CHANGES:
-        moved.append(cmd)
-    if cmd == "export":
-        for w in rest:
-            note_assignment(w)
-    if cmd in SHELLS:
-        j = 0
-        while j < len(rest):
-            w = rest[j]
-            if w.startswith("-") and not w.startswith("--") and "c" in w[1:]:
-                if j + 1 < len(rest):
-                    return commit_targets(rest[j + 1], depth + 1)
-                return []
-            if w in ("-o", "+o", "-O", "+O"):
-                j += 2
-                continue
-            if not (w.startswith("-") or w.startswith("+")):
+        S.moved.append(cmd)
+        change_dirs(cmd, rest)
+    if cmd in ("export", "declare", "typeset", "local", "readonly"):
+        for x in rest:
+            if ASSIGNMENT.match(x.raw):
+                note_assignment(x.raw if x.dynamic else x)
+        return
+    if cmd not in SAFE_NEIGHBOURS:
+        S.neighbours.append(cmd)
+    if cmd in COPIERS:
+        S.written.update(os.path.basename(x) for x in rest if not x.startswith("-"))
+    if cmd == "alias":
+        if any(x.dynamic or mentions(x) for x in rest):
+            S.hidden.append("an alias")
+    elif cmd in SHELLS:
+        shell_in(cmd, rest, depth, stdin)
+    elif cmd in ("eval", "trap"):
+        args = rest if cmd == "eval" else rest[:1]
+        if args and not args[0].startswith("-"):
+            if any(x.dynamic for x in args):
+                S.hidden.append(cmd + " of an expansion")
+            else:
+                analyze(lex(" ".join(args)), depth + 1)
+    elif cmd in INTERPRETERS or cmd.startswith("python"):
+        interpreter_in(cmd, rest, stdin)
+    elif cmd in ("just", "make", "gmake"):
+        recipe_file(cmd, rest)
+    elif "/" in w:
+        script_file(w)
+    elif cmd == "find":
+        find_in(rest, depth)
+    elif cmd not in SAFE_NEIGHBOURS:
+        # Another program running git (`caffeinate git commit`, `stdbuf git
+        # commit`; any word, in case a wrapper's options were misread) or a
+        # command line (`watch 'git commit'`): a commit the hook cannot read.
+        others = words[:i] + rest
+        for k, x in enumerate(others):
+            if not x.dynamic and os.path.basename(x).casefold() in ("git", "git-commit"):
+                if may_commit(lambda: commit_in(others[k:], depth + 1)):
+                    S.hidden.append(cmd + " running git")
                 break
+        if cmd in RUNNERS:
+            for x in rest:
+                if x.dynamic or (" " in x and may_commit(lambda: analyze(lex(x), depth + 1), x)):
+                    S.hidden.append(cmd + " running " + x.raw)
+
+
+def change_dirs(cmd, rest):
+    """Where the command may be after `cd`: each folder it was in, joined
+    with a plain path (the change may fail), or unknown."""
+    args = [a for a in rest if not a.startswith("-") or a == "-"]
+    if S.dirs is not None and cmd in ("cd", "chdir", "pushd") and len(args) == 1 and not args[0].dynamic \
+            and args[0] != "-":
+        path = os.path.expanduser(args[0])
+        S.dirs = S.dirs | {os.path.normpath(os.path.join(d, path)) for d in S.dirs}
+    else:
+        S.dirs = None
+
+
+def shell_in(cmd, rest, depth, stdin):
+    j = 0
+    while j < len(rest):
+        w = rest[j]
+        if w.dynamic:
+            S.hidden.append("%s %s" % (cmd, w.raw))
+            return
+        if w.startswith("-") and not w.startswith("--") and "c" in w[1:]:
+            if j + 1 < len(rest):
+                if rest[j + 1].dynamic:
+                    S.hidden.append("%s -c %s" % (cmd, rest[j + 1].raw))
+                else:
+                    analyze(lex(rest[j + 1]), depth + 1)
+            return
+        if w in ("-o", "+o", "-O", "+O"):
+            j += 2
+            continue
+        if w == "--":
             j += 1
-        # A shell reading a here-document the hook has parsed runs nothing
-        # else; one reading a script file or a pipe runs what the hook cannot
-        # see.
-        if j < len(rest) or not heredoc:
-            neighbours.append(cmd)
-        return []
-    if cmd == "eval":
-        return commit_targets(" ".join(rest), depth + 1)
-    if cmd != "git":
-        if cmd not in SAFE_NEIGHBOURS:
-            neighbours.append(cmd)
-            # Another program running git (`caffeinate git commit`, `find
-            # -exec git commit`, `python3 -c "...git...commit..."`): a commit
-            # the hook cannot read.
-            names = [os.path.basename(w) for w in rest]
-            if "git" in names and "commit" in names[names.index("git"):]:
-                hidden.append(cmd)
-            if (cmd in INTERPRETERS or cmd.startswith("python")) and words_match(" ".join(rest)):
-                hidden.append(cmd)
-        return []
+            break
+        if not (w.startswith("-") or w.startswith("+")):
+            break
+        j += 1
+    if j < len(rest):
+        script_file(rest[j])
+    else:
+        read_stdin(cmd, stdin, depth, shell=True)
+
+
+def read_stdin(cmd, stdin, depth, shell):
+    """Code a shell or interpreter reads on stdin: a here-document or
+    here-string (walked, or for an interpreter read for the words), a file
+    (read) or a pipe (cannot be seen)."""
+    if stdin is None:
+        return
+    kind, value = stdin
+    if kind == "pipe":
+        S.hidden.append(cmd + " reading a pipe")
+    elif kind == "file":
+        script_file(value)
+    elif getattr(value, "dynamic", False):
+        S.hidden.append(cmd + " reading " + value.raw)
+    elif shell:
+        analyze(lex(value), depth + 1)
+    elif mentions(value):
+        S.hidden.append(cmd + " code that names git and commit")
+
+
+def interpreter_in(cmd, rest, stdin):
+    """Code an interpreter runs: given as an option's value (`-c`, `-e`,
+    ...), a file (the first word that is no option), a module (`python -m`)
+    or stdin. Read for the words git and commit."""
+    awk, python = cmd in ("awk", "gawk", "nawk"), cmd.startswith("python")
+    j, code_seen = 0, False
+    while j < len(rest):
+        w = rest[j]
+        if w.dynamic:
+            S.hidden.append("%s %s" % (cmd, w.raw))
+            return
+        name = w.split("=", 1)[0]
+        code = None
+        if name in CODE_OPTIONS and not (awk and name != "-e"):
+            if "=" in w:
+                code = w.split("=", 1)[1]
+            else:
+                code = rest[j + 1] if j + 1 < len(rest) else ""
+                j += 1
+                if code and code.dynamic:
+                    S.hidden.append("%s %s %s" % (cmd, w, code.raw))
+                    return
+        elif w[:2] in ("-c", "-e", "-E") and len(w) > 2 and not awk:
+            code = w[2:]
+        if code is not None:
+            code_seen = True
+            if mentions(code):
+                S.hidden.append(cmd + " code that names git and commit")
+            j += 1
+            continue
+        if code_seen and not w.startswith("-"):
+            return  # the code's own arguments
+        if w == "-f":
+            if j + 1 < len(rest):
+                script_file(rest[j + 1])
+            return
+        if w == "-m" and cmd.startswith("python"):
+            module = rest[j + 1] if j + 1 < len(rest) else ""
+            for d in S.dirs or ():
+                for rel in (module.replace(".", "/") + ".py", module.replace(".", "/") + "/__main__.py"):
+                    if os.path.isfile(os.path.join(d, rel)):
+                        script_file(new_word(os.path.join(d, rel), os.path.join(d, rel), False, []))
+            # A module that runs a file it is given (`-m unittest x.py`,
+            # `-m pdb x.py`, `-m runpy`): each file named is read too.
+            for a in rest[j + 2:]:
+                if a.dynamic or ("/" in a or a.endswith(".py")) and not a.startswith("-"):
+                    script_file(a)
+            return
+        if w == "-":
+            break
+        if w.startswith("-"):
+            j += 2 if w in (("-W", "-X") if python else VALUE_OPTIONS) else 1
+            continue
+        if awk:
+            if mentions(w):
+                S.hidden.append(cmd + " code that names git and commit")
+        else:
+            script_file(w)
+        return
+    if not code_seen:
+        read_stdin(cmd, stdin, 0, shell=False)
+
+
+def recipe_file(cmd, rest):
+    """The justfile or makefile a `just` or `make` runs."""
+    j, folder = 0, None
+    while j < len(rest):
+        w, j = rest[j], j + 1
+        if w in ("-f", "--justfile", "--file", "--makefile"):
+            if j < len(rest):
+                script_file(rest[j])
+            return
+        for prefix in ("--justfile=", "--file=", "--makefile="):
+            if w.startswith(prefix):
+                script_file(new_word(w[len(prefix):], w[len(prefix):], w.dynamic, []))
+                return
+        if cmd != "just" and w.startswith("-f") and len(w) > 2:
+            script_file(new_word(w[2:], w[2:], w.dynamic, []))
+            return
+        if cmd != "just" and w == "-C" and j < len(rest):
+            folder = rest[j]
+    if S.dirs is None or (folder is not None and folder.dynamic):
+        S.hidden.append(cmd + " in a folder the hook cannot tell")
+        return
+    names = ("justfile", "Justfile", ".justfile") if cmd == "just" else ("GNUmakefile", "makefile", "Makefile")
+    for d in sorted(S.dirs):
+        d = os.path.join(d, folder) if folder else d
+        while True:
+            found = [os.path.join(d, n) for n in names if os.path.isfile(os.path.join(d, n))]
+            if found:
+                script_file(new_word(found[0], found[0], False, []))
+                break
+            if cmd != "just" or os.path.dirname(d) == d:
+                break
+            d = os.path.dirname(d)
+
+
+def find_in(rest, depth):
+    k = 0
+    while k < len(rest):
+        if rest[k] in ("-exec", "-execdir", "-ok", "-okdir"):
+            end = k + 1
+            while end < len(rest) and rest[end] not in (";", "+"):
+                end += 1
+            run = rest[k + 1:end]
+            if run and ("{}" in run[0] or may_commit(lambda: commit_in(run, depth + 1))):
+                S.hidden.append("find " + rest[k] + " " + run[0].raw)
+            k = end
+        k += 1
+
+
+def script_file(w):
+    """A script the command runs (DR-360): refused when the hook cannot find
+    or read it, or when it names git and commit and is not the main
+    checkout's committed copy. A compiled program is not read."""
+    if w.dynamic:
+        S.hidden.append("the script %s, named by an expansion" % w.raw)
+        return
+    path = os.path.expanduser(w)
+    if os.path.isabs(path):
+        found = [path]
+    elif S.dirs is None:
+        S.hidden.append("the script %s, in a folder the hook cannot tell" % w)
+        return
+    else:
+        found = [os.path.join(d, path) for d in sorted(S.dirs)]
+    S.scripts.append(os.path.basename(path))
+    found = [p for p in found if os.path.isfile(p)]
+    if not found:
+        S.hidden.append("the script %s, which the hook cannot find" % w)
+    for p in found:
+        why = script_risk(p)
+        if why:
+            S.hidden.append("the script %s, %s" % (p, why))
+
+
+def script_risk(path):
+    try:
+        if os.path.getsize(path) > 4 * 2 ** 20:
+            return "too large to read"
+    except OSError:
+        return "which cannot be read"
+    data = read_regular(path)
+    if data is None:
+        return "which cannot be read"
+    if b"\0" in data[:8192]:
+        return None
+    if mentions(data.decode("utf-8", "replace")) and not committed_on_main(path, data):
+        return "which names git and commit and is not the main checkout's committed copy"
+    return None
+
+
+def committed_on_main(path, data):
+    """`path` holds what the main checkout's HEAD holds at the same place in
+    its repository: reviewed code, not a script an agent wrote."""
+    real = os.path.realpath(path)
+    rc, top = run_git(["-C", os.path.dirname(real), "rev-parse", "--show-toplevel"])
+    if rc != 0 or not top.strip():
+        return False
+    rc, out = run_git(["-C", top.strip(), "worktree", "list", "--porcelain", "-z"])
+    field = out.split("\0")[0] if rc == 0 else ""
+    if not field.startswith("worktree "):
+        return False
+    rel = os.path.relpath(real, os.path.realpath(top.strip()))
+    if rel.startswith(".."):
+        return False
+    rc, blob = run_git(["-C", field[len("worktree "):], "cat-file", "blob", "HEAD:" + rel], text=False)
+    return rc == 0 and blob == data
+
+
+# Read-only git subcommands: allowed beside a commit and never an alias
+# (owner, 2026-12-14, DR-347). Not fetch, pull, push, checkout, reset, merge.
+READ_ONLY_GIT = {"status", "log", "diff", "show", "ls-remote", "rev-parse", "merge-base", "ls-files", "ls-tree",
+                 "cat-file", "rev-list", "describe", "blame", "shortlog", "for-each-ref", "show-ref", "name-rev",
+                 "cherry", "count-objects", "var", "check-ignore", "check-attr", "diff-tree", "diff-index",
+                 "diff-files", "version", "whatchanged", "show-branch", "archive", "grep"}
+LISTING = {"branch": ("dDmMcCfu", {"--delete", "--move", "--copy", "--force", "--set-upstream-to", "--unset-upstream",
+                                   "--edit-description", "--track", "--no-track", "--create-reflog"}),
+           "tag": ("dasufmFe", {"--delete", "--annotate", "--sign", "--local-user", "--force", "--message",
+                                "--file", "--edit"})}
+LIST_VALUES = {"--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--format", "--sort"}
+CONFIG_READS = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l", "--get-color",
+                "--get-colorbool"}
+CONFIG_WRITES = {"--add", "--unset", "--unset-all", "--replace-all", "--rename-section", "--remove-section", "-e",
+                 "--edit"}
+
+
+def read_only(sub, args):
+    """`git <sub> <args>` only reads."""
+    if sub in READ_ONLY_GIT:
+        return not (sub == "grep" and any(a.startswith("-O") or a.startswith("--open-files") for a in args))
+    first = next((a for a in args if not a.startswith("-")), None)
+    if sub in LISTING:
+        short, long = LISTING[sub]
+        listing, positional, k = False, False, 0
+        while k < len(args):
+            a = args[k]
+            k += 1
+            if a in ("-l", "--list", "--show-current"):
+                listing = True
+            elif a.startswith("--"):
+                if a.split("=", 1)[0] in long:
+                    return False
+                if a in LIST_VALUES:
+                    k += 1
+            elif a.startswith("-"):
+                if set(a[1:]) & set(short):
+                    return False
+            else:
+                positional = True
+        return listing or not positional
+    if sub == "config":
+        if any(a.split("=", 1)[0] in CONFIG_WRITES for a in args):
+            return False
+        return first in ("get", "list") or any(a in CONFIG_READS for a in args)
+    if sub == "worktree":
+        return first == "list"
+    if sub == "remote":
+        return first in (None, "get-url", "show")
+    if sub in ("stash", "notes"):
+        return first in ("list", "show")
+    if sub == "reflog":
+        return first in (None, "show")
+    return False
+
+
+def git_in(prefix, git_word, rest, depth, reps):
+    """A `git` (or `git-commit`) command: its global options, subcommand and
+    what that runs."""
+    if os.path.basename(git_word).casefold() == "git-commit":
+        plain_commit(prefix, git_word, [], rest, depth)
+        S.commits.append(([], commit_flags(rest)))
+        return
     paths, configs = [], []
     j = 0
     while j < len(rest):
         w = rest[j]
-        if not w.startswith("-"):
+        if not w.startswith("-") and not w.dynamic:
             break
+        if w.dynamic:
+            S.hidden.append("git " + w.raw)
+            return
         name = w.split("=", 1)[0]
         if name in ("--git-dir", "--work-tree", "--bare"):
-            redirected.append(w)
+            S.redirected.append(w)
         if name == "--exec-path" and "=" in w:
-            skipping.append("--exec-path")
+            S.skipping.append("--exec-path")
         if name in GIT_VALUE_OPTIONS and "=" not in w:
-            value = rest[j + 1] if j + 1 < len(rest) else ""
+            value = rest[j + 1] if j + 1 < len(rest) else new_word("", "", False, [])
             if w == "-C":
                 paths.append(value)
+            elif value.dynamic:
+                S.hidden.append("git %s %s" % (w, value.raw))
+                return
             if w in ("-c", "--config-env"):
                 configs.append(value)
             j += 2
@@ -458,29 +1128,78 @@ def commit_in(words, depth, heredoc=False):
         j += 1
     for value in configs:
         if config_key_skips(value):
-            skipping.append("-c " + value)
-    sub = None
-    if j < len(rest):
-        sub = rest[j]
-        if "$" in rest[j] or "`" in rest[j]:
-            hidden.append(rest[j])
-    elif rest and not all(w in GIT_ANSWERS for w in rest):
-        # A substitution split off the subcommand (or an option's value). A
-        # bare `git` is only a mention (`command -v git`, a backticked word).
-        hidden.append(cmd)
-    if sub == "commit":
-        plain_commit(words[:i], words[i], rest[:j], rest[j + 1:], depth)
-        return [(paths, commit_flags(rest[j + 1:]))]
-    if sub not in SAFE_GIT:
-        neighbours.append("git " + sub)
-    # `--output=<file>` and git's abbreviations of it (`--outp=`) write a file.
-    if any(w.startswith("--out") for w in rest[j + 1:]):
-        writes.append("git %s --output" % sub)
-    if sub and sub not in COMMON_GIT:
-        unknown_subs.append((paths, sub))
-    if sub == "add" and (configs or adds_ignored(rest[j + 1:])):
-        forced_adds.append(" ".join(rest))
-    return []
+            S.skipping.append("-c " + value)
+        key = value.split("=", 1)[0].lower()
+        if key in PROGRAM_KEYS or key.startswith("pager.") or key.endswith(PROGRAM_KEY_ENDS):
+            # A config value git runs as a shell command (`core.pager=...`).
+            run_line("git -c " + key, value.split("=", 1)[1] if "=" in value else "", depth)
+    if j >= len(rest):
+        if rest and not all(w in GIT_ANSWERS for w in rest):
+            # Nothing names the subcommand (`xargs git -C x`): it comes from
+            # elsewhere. A bare `git` is only a mention (`command -v git`).
+            S.hidden.append("git " + " ".join(x.raw for x in rest))
+        return
+    sub, args = rest[j], rest[j + 1:]
+    if reps and any(r in sub for r in reps):
+        S.hidden.append("xargs git " + sub.raw)
+        return
+    if sub.casefold() == "commit":
+        flags = commit_flags(args)
+        if flags["dry_run"] and sub == "commit" and not any(a.dynamic for a in args):
+            return  # `git commit --dry-run` makes no commit
+        if sub.raw != "commit":
+            S.not_plain.append("the subcommand " + sub.raw)
+        plain_commit(prefix, git_word, rest[:j], args, depth)
+        S.commits.append((paths, flags))
+        return
+    safe = sub == "add" or read_only(sub, args)
+    if not safe:
+        S.neighbours.append("git " + sub)
+    # `--output=<file>` and git's abbreviations of it (`--outp=`) write a
+    # file, as does `git archive -o`.
+    if any(a.startswith("--out") for a in args) or (sub == "archive" and any(a.startswith("-o") for a in args)):
+        S.writes.append("git %s --output" % sub)
+    if sub not in COMMON_GIT and sub not in READ_ONLY_GIT:
+        S.unknown_subs.append((paths, sub))
+    if sub == "add" and (configs or adds_ignored(args)):
+        S.forced_adds.append(" ".join(rest))
+    # Options whose value git runs as a command line.
+    options = SUB_EXEC.get(sub, set())
+    for k, a in enumerate(args):
+        name = a.split("=", 1)[0]
+        if name in options and "=" in a:
+            run_line("git %s %s" % (sub, name), new_word(a.split("=", 1)[1], a.raw, a.dynamic, []), depth)
+        elif a in options and k + 1 < len(args):
+            run_line("git %s %s" % (sub, a), args[k + 1], depth)
+        elif a[:2] in options and len(a) > 2 and not a.startswith("--"):
+            run_line("git %s %s" % (sub, a[:2]), new_word(a[2:], a.raw, a.dynamic, []), depth)
+    if sub in ("submodule", "bisect") and args[:1] in (["foreach"], ["run"]):
+        if any(a.dynamic for a in args):
+            S.hidden.append("git " + sub + " of an expansion")
+        else:
+            analyze(lex(" ".join(a for a in args[1:] if a not in ("--recursive", "-q", "--quiet"))), depth + 1)
+
+
+# git options and config keys whose value git runs as a shell command line.
+SUB_EXEC = {"rebase": {"-x", "--exec"}, "difftool": {"-x", "--extcmd"}, "clone": {"-u", "--upload-pack"},
+            "ls-remote": {"--upload-pack"}, "fetch": {"--upload-pack"}, "pull": {"--upload-pack"},
+            "push": {"--receive-pack", "--exec"}, "archive": {"--exec"},
+            "filter-branch": {"--setup", "--env-filter", "--tree-filter", "--index-filter", "--parent-filter",
+                              "--msg-filter", "--commit-filter", "--tag-name-filter"}}
+PROGRAM_KEYS = {"core.fsmonitor", "core.pager", "core.editor", "sequence.editor", "core.sshcommand",
+                "diff.external", "gpg.program", "credential.helper", "core.askpass", "interactive.difffilter",
+                "uploadpack.packobjectshook"}
+PROGRAM_KEY_ENDS = (".command", ".textconv", ".program", ".helper", ".cmd", ".sshcommand", ".driver", ".clean",
+                    ".smudge", ".process", ".receivepack", ".uploadpack")
+
+
+def run_line(what, line, depth):
+    """A command line git runs (an option's or config's value): walked, or
+    refused when an expansion builds it."""
+    if getattr(line, "dynamic", False):
+        S.hidden.append("%s %s" % (what, line.raw))
+    elif line:
+        analyze(lex(line), depth + 1)
 
 
 # Common git commands, never an alias (git ignores an alias named like one);
@@ -493,8 +1212,8 @@ COMMON_GIT = {"add", "status", "log", "diff", "show", "rev-parse", "commit", "pu
               "show-ref", "version", "help", "gc", "fsck", "notes", "submodule", "bisect", "shortlog"}
 
 
-def git_commands():
-    rc, out = run_git(["--list-cmds=builtins,main,others"])
+def git_commands(kinds):
+    rc, out = run_git(["--list-cmds=" + kinds])
     if rc != 0:
         block("cannot list git's commands, so a git alias in this command cannot be checked. Command refused.")
     return set(out.split())
@@ -549,8 +1268,9 @@ PLAIN = ("Write an agent commit in the plain form: git -C <absolute worktree pat
 
 
 def plain_commit(prefix, git_word, global_opts, args, depth):
+    not_plain = S.not_plain
     if depth:
-        not_plain.append("a commit inside a shell, eval, here-document or substitution")
+        not_plain.append("a commit inside a shell, eval, here-document, substitution, group, function or loop")
     for w in prefix:
         if ASSIGNMENT.match(w):
             name, value = w.split("=", 1)
@@ -558,8 +1278,10 @@ def plain_commit(prefix, git_word, global_opts, args, depth):
                 not_plain.append("the setting " + name)
         elif w != "env":
             not_plain.append("the wrapper " + w)
-    if os.path.basename(git_word) != "git" or not (git_word == "git" or os.path.isabs(git_word)):
-        not_plain.append("git as " + git_word)
+    # DR-347: git spelled plainly (`'git'`, `g\it`, `GIT`, `git-commit` are not).
+    if os.path.basename(git_word) != "git" or not (git_word == "git" or os.path.isabs(git_word)) \
+            or git_word.raw != git_word:
+        not_plain.append("git as " + git_word.raw)
     k = 0
     while k < len(global_opts):
         w = global_opts[k]
@@ -598,55 +1320,6 @@ def plain_commit(prefix, git_word, global_opts, args, depth):
                     break
 
 
-def inert_text(text):
-    """Why `text` (a whole command with a commit) holds an expansion outside
-    single quotes, or None. The one substitution allowed is a double-quoted
-    `"$(cat <<'EOF' ... EOF)"` message whose here-document is quoted."""
-    try:
-        outer, bodies = split_heredocs(text)
-    except Unparsed:
-        return "an unreadable here-document"
-    for line, body in bodies:
-        for m in HEREDOC.finditer(line):
-            if not m.group(2) and ("$" in body or "`" in body):
-                return "a here-document with an unquoted end word holding $ or a backtick"
-    state, i = None, 0
-    while i < len(outer):
-        c = outer[i]
-        if state == "s":
-            if c == "'":
-                state = None
-        elif state == "d":
-            if c == "\\":
-                i += 1
-            elif c == '"':
-                state = None
-            elif c == "`":
-                return "a backtick"
-            elif c == "$":
-                if not outer.startswith("$(cat <<", i):
-                    return "a $ expansion"
-                end = outer.find(")", i)
-                if end < 0:
-                    return "an unclosed substitution"
-                i = end
-        else:
-            if c == "'":
-                state = "s"
-            elif c == '"':
-                state = "d"
-            elif c == "\\":
-                i += 1
-            elif c == "$":
-                return "a $ expansion"
-            elif c == "`":
-                return "a backtick"
-            elif c in "{}*?[":
-                return "a " + c
-        i += 1
-    return None
-
-
 def adds_ignored(args):
     """True when `git add` may take in an ignored file: `-f` in any short
     cluster or a prefix of `--force`."""
@@ -682,8 +1355,10 @@ def commit_flags(args):
     (also inside a short cluster such as `-anm`) and any prefix of
     `--no-verify` down to `--no-v` (over-counted on purpose), undone only by a
     later `--verify` spelled at least `--veri`; `--amend` down to `--am`.
-    Option values are skipped, so a message of `-n` does not count."""
-    no_verify, amend, i = False, False, 0
+    Option values are skipped, so a message of `-n` does not count. DR-347:
+    "dry_run" only for `--dry-run` spelled in full and not undone by a later
+    prefix of `--no-dry-run`."""
+    no_verify, amend, dry_run, i = False, False, False, 0
     while i < len(args):
         w = args[i]
         i += 1
@@ -691,7 +1366,11 @@ def commit_flags(args):
             break
         if w.startswith("--"):
             name = w.split("=", 1)[0]
-            if is_prefix(name, "--no-verify", "--no-v"):
+            if w == "--dry-run":
+                dry_run = True
+            elif is_prefix(name, "--no-dry-run", "--no-d"):
+                dry_run = False
+            elif is_prefix(name, "--no-verify", "--no-v"):
                 no_verify = True
             elif is_prefix(name, "--verify", "--veri"):
                 no_verify = False
@@ -709,7 +1388,7 @@ def commit_flags(args):
                     if k == len(w) - 1:
                         i += 1  # the value is the next word
                     break
-    return {"no_verify": no_verify, "amend": amend}
+    return {"no_verify": no_verify, "amend": amend, "dry_run": dry_run}
 
 
 DOC_ROOTS = ("docs/", "_bmad-output/")
@@ -811,16 +1490,38 @@ command = tool_input.get("command") if isinstance(tool_input, dict) else None
 UNPLACED = ("the hook cannot tell which checkout this commit is for, so it cannot be checked. Commit from a "
             "linked worktree, with the commit command alone: git -C <absolute worktree path> commit ... . "
             "Commit refused.")
+UNREAD = ("the hook cannot read this command (%s), and it names git or commit, so the hook cannot tell whether "
+          "it makes a git commit. Write it in plain shell. Command refused.")
+HIDDEN = ("the hook cannot tell whether this command makes a git commit: it runs %s. Run git commit yourself, "
+          "in plain form and alone, and run a script only when it is the main checkout's committed copy or "
+          "names no git commit. Command refused.")
 
+
+def unreadable_mention(text):
+    """For text the hook cannot parse: it names git or commit at all, or
+    holds an escaped byte that could spell them (`\\x67`, `\\u0067`, `\\147`).
+    Stricter than mentions(): an alias such as `git ci` names no commit."""
+    flat = re.sub(r"[^a-z0-9]", "", text.lower())
+    return "git" in flat or "commit" in flat or bool(re.search(r"\\(x[0-9a-f]|u[0-9a-f]|[0-7]{3})", text.lower()))
+
+
+top = Lexer("")
 if isinstance(command, str):
     try:
-        commits = commit_targets(command)
-    except (Unparsed, RecursionError):
-        if words_match(command):
-            block(UNPLACED)
-        commits = []
-    if (hidden and words_match(command)) or opaque:
-        block(UNPLACED)
+        top = Lexer(command)
+        analyze(top.all(), 0)
+        # A script the command also writes is not the one the hook read.
+        for name in S.scripts:
+            if name in S.written:
+                S.hidden.append("the script %s, which this command also writes" % name)
+    except (Unparsed, RecursionError) as e:
+        if unreadable_mention(command):
+            block(UNREAD % ("too deeply nested" if isinstance(e, RecursionError) else
+                            "unclosed quotes, a case statement, an unended here-document or unbalanced brackets"))
+        S = Seen({cwd})
+        top = Lexer("")
+    if S.hidden:
+        block(HIDDEN % "; ".join(dict.fromkeys(S.hidden)))
 else:
     strings = []
 
@@ -837,17 +1538,32 @@ else:
     collect(tool_input)
     if not strings:
         block("the hook payload has no tool_input text, so this command cannot be checked for a git commit.")
-    if any(words_match(s) for s in strings):
+    if any(mentions(s) for s in strings):
         block(UNPLACED)
-    commits = []
+commits, moved, redirected, skipping = S.commits, S.moved, S.redirected, S.skipping
+neighbours, writes, forced_adds, unknown_subs, not_plain = (S.neighbours, S.writes, S.forced_adds, S.unknown_subs,
+                                                            S.not_plain)
 
 # A subcommand that is not one of git's own may be an alias for a commit
-# (review, 2026-12-13): look each up where it runs.
+# (review, 2026-12-13): look each up where it runs. git runs its own commands
+# (builtins and main) before an alias and before a git-<name> program on PATH
+# (`others`), which is a script the hook reads (DR-347).
 TERMINAL = ("an agent never commits from the terminal tool: its shell keeps state from earlier commands "
             "(exports, aliases) that the hook cannot see. Commit with the Bash tool: git -C <absolute worktree "
             "path> commit ... . Command refused.")
 SKIPPING = ("this command sets %s, which could skip git's hooks or change which hooks run, so the commit would "
             "not be gated. Commit refused.")
+if unknown_subs:
+    core = git_commands("builtins,main")
+    unknown_subs = [(paths, sub) for paths, sub in unknown_subs if sub not in core]
+if unknown_subs:
+    others = git_commands("others")
+    for paths, sub in unknown_subs:
+        program = shutil.which("git-" + sub) if sub in others else None
+        why = script_risk(program) if program else None
+        if why:
+            block(HIDDEN % ("git %s, the program %s, %s" % (sub, program, why)))
+    unknown_subs = [(paths, sub) for paths, sub in unknown_subs if sub not in others]
 if unknown_subs:
     if skipping:
         block(SKIPPING % ", ".join(sorted(set(skipping))))
@@ -858,22 +1574,20 @@ if unknown_subs:
         block("this command runs a git subcommand that may be an alias (%s) beside other commands or in another "
               "folder, so the hook cannot tell whether it commits. Run it alone. Command refused."
               % ", ".join(sorted({s for _, s in unknown_subs})))
-    known = git_commands()
-    if payload.get("tool_name") != "Bash" and [s for _, s in unknown_subs if s not in known]:
+    if payload.get("tool_name") != "Bash":
         block(TERMINAL)
     for paths, sub in unknown_subs:
-        if any("$" in p or "`" in p for p in paths):
+        if any(p.dynamic for p in paths):
             block(UNPLACED)
         folder = cwd
         for p in paths:
             folder = os.path.join(folder, p)
-        check_alias(folder, sub, known)
-        if sub not in known and sub not in COMMON_GIT:
-            # help.autocorrect would run the command git guesses (`git comit`).
-            rc, value = run_git(["-C", folder, "config", "--get", "help.autocorrect"])
-            if rc == 0 and value.strip().lower() not in ("0", "false", "no", "off", "never", "show"):
-                block("git's help.autocorrect is %r, so the unknown subcommand %r may run as another one, such "
-                      "as commit. Command refused." % (value.strip(), sub))
+        check_alias(folder, sub, core)
+        # help.autocorrect would run the command git guesses (`git comit`).
+        rc, value = run_git(["-C", folder, "config", "--get", "help.autocorrect"])
+        if rc == 0 and value.strip().lower() not in ("0", "false", "no", "off", "never", "show"):
+            block("git's help.autocorrect is %r, so the unknown subcommand %r may run as another one, such "
+                  "as commit. Command refused." % (value.strip(), sub))
 
 if not commits:
     sys.exit(0)
@@ -882,23 +1596,24 @@ if not commits:
 # from earlier commands, so no commit runs there.
 if payload.get("tool_name") != "Bash":
     block(TERMINAL)
-cwd_known = True
 for paths, _ in commits:
     absolute = any(os.path.isabs(p) for p in paths)
-    if redirected or ((moved or not cwd_known) and not absolute) or any("$" in p or "`" in p for p in paths):
+    if redirected or (moved and not absolute) or any(p.dynamic for p in paths):
         block(UNPLACED)
 
 if skipping:
     block(SKIPPING % ", ".join(sorted(set(skipping))))
 
-why_not = inert_text(command)
+# The plain form: no expansion outside single quotes anywhere in the command
+# (the lexer's features), one double-quoted `"$(cat <<'EOF' ... EOF)"` aside.
+why_not = top.features[:1]
 if not_plain or why_not:
-    block(PLAIN + "This command has %s. Commit refused." % ", ".join(sorted(set(not_plain + [why_not] if why_not
-                                                                                else not_plain))))
+    block(PLAIN + "This command has %s. Commit refused." % ", ".join(sorted(set(not_plain + why_not))))
 
 ALONE = ("git's pre-commit hook gates this commit while the command runs, so a commit runs alone in its "
-         "command: only `git add`, `git status`, `git log`, `git diff`, `git show`, `git rev-parse`, `echo`, "
-         "`printf`, `cat` and `true` may sit beside it, with no output written to a file. ")
+         "command: only `git add`, read-only git commands (status, log, diff, show, ls-remote, rev-parse, "
+         "merge-base, branch --list, worktree list, remote -v, config --get, ...), `echo`, `printf`, `cat` and "
+         "`true` may sit beside it, with no output written to a file. ")
 if neighbours:
     block(ALONE + "This one also runs %s. Commit refused." % ", ".join(sorted(set(neighbours))))
 if writes:
