@@ -146,6 +146,9 @@ fn no_write_command_resolves_or_applies_a_proposal() {
             "mark_proposal_applied",
             "resolve_inbox_item",
             "Decision::Apply",
+            // Story 4.33a: no engine path re-proposes a Proposal either.
+            "repropose",
+            "Decision::Repropose",
         ] {
             assert!(!text.contains(needle), "{path} holds {needle}");
         }
@@ -194,11 +197,13 @@ async fn no_actor_but_a_person_resolves_and_no_non_seat_raises() {
                 .exec(
                     actor.clone(),
                     WriteCommand::RaiseProposal {
-                        step_run_id: made.step_run_id.clone(),
+                        step_run_id: made.step_run_id.clone().expect("a step run"),
                         tool_call_id: new_id(),
                         call_seq: 9,
+                        proposal_id: new_id(),
                         args: args.clone(),
                         snapshot_hash: HASH.into(),
+                        receipt: "Proposal recorded.".into(),
                     },
                 )
                 .is_err(),

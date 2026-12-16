@@ -686,7 +686,7 @@ pub fn open_review(db: &Path, gate_key: &str) -> Option<am_store::InboxItemRow> 
             && i.kind.as_str() == "review"
             && j.steps
                 .iter()
-                .any(|s| s.id == i.step_run_id && s.step_key == gate_key)
+                .any(|s| Some(s.id.as_str()) == i.step_run_id.as_deref() && s.step_key == gate_key)
     })
 }
 
@@ -1245,7 +1245,11 @@ pub fn render_journal(
             Some(text) => format!("output {}", one_line(text)),
             None => "output (none)".into(),
         });
-        let items: Vec<_> = j.items.iter().filter(|i| i.step_run_id == s.id).collect();
+        let items: Vec<_> = j
+            .items
+            .iter()
+            .filter(|i| i.step_run_id.as_deref() == Some(s.id.as_str()))
+            .collect();
         if items.is_empty() {
             put("item (none)".into());
         }
@@ -1365,7 +1369,8 @@ pub fn render_journal(
             i.kind.as_str(),
             i.id,
             i.status,
-            keys.get(i.step_run_id.as_str()).unwrap_or(&"-"),
+            keys.get(i.step_run_id.as_deref().unwrap_or("-"))
+                .unwrap_or(&"-"),
             taint(i.taint),
             one_line(&i.title)
         ));
@@ -1454,7 +1459,8 @@ pub fn compact(name: &str, codes: &[(&str, i32)], db: &Path, workflow: &str) -> 
                 "{tag}: item {} {} step {} taint {}",
                 i.kind.as_str(),
                 i.status,
-                keys.get(i.step_run_id.as_str()).unwrap_or(&"-"),
+                keys.get(i.step_run_id.as_deref().unwrap_or("-"))
+                    .unwrap_or(&"-"),
                 taint(i.taint)
             ));
         }

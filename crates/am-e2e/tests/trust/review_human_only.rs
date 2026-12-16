@@ -228,6 +228,105 @@ fn seed_waiting(store: &Store, kind: InboxKind, workflow: &str) -> String {
     item
 }
 
+/// Story 4.33a (DR-368): a run of its own whose step raised an open
+/// Proposal through its `propose_change` call (a Proposal item is made
+/// only with its record, never by `PauseStep`).
+fn seed_proposal(store: &Store) -> String {
+    let run = create_run(store, "seeded-proposal", &["hold"]);
+    let hold = store.reader().unwrap().steps(&run).unwrap()[0].id.clone();
+    let seat = "seat-hold";
+    let w = store.writer();
+    w.exec(
+        engine(),
+        WriteCommand::StartAttempt {
+            step_run_id: hold.clone(),
+            inputs: vec![],
+            taint: Taint::Clean,
+            prompt: vec![],
+            writes: AttemptWrites {
+                seat: seat.into(),
+                table: None,
+                document: None,
+            },
+            started_at: am_store::now(),
+        },
+    )
+    .unwrap();
+    w.exec(
+        engine(),
+        WriteCommand::ReserveCall {
+            step_run_id: hold.clone(),
+            call_id: new_id(),
+            call_seq: 1,
+            price: am_domain::money::CallPrice::local(),
+            rate: am_domain::money::Rate::none("EUR"),
+            counted_input_tokens: 0,
+            max_output_tokens: 0,
+            week: "2026-11-23".into(),
+            team: "core".into(),
+            taint: Taint::Clean,
+            purpose: am_store::CallPurpose::Turn,
+            prompt: vec![],
+            account: "test-account".into(),
+            model: "test-model".into(),
+            turn: 1,
+            try_kind: am_store::TryKind::First,
+            window: None,
+            caps: am_store::CallCaps::none("2026-11".to_string()),
+        },
+    )
+    .unwrap();
+    let call = new_id();
+    w.exec(
+        engine(),
+        WriteCommand::RecordToolCall {
+            tool_call_id: call.clone(),
+            step_run_id: hold.clone(),
+            call_seq: 1,
+            tool: "propose_change".into(),
+            status: "issued".into(),
+        },
+    )
+    .unwrap();
+    let args = am_store::parse_proposal_args(
+        &json!({
+            "patches": [{"file": "seats/a-seat.yaml", "ops": [
+                {"op": "set", "path": ["limits", "max_turns"], "value": 3}
+            ]}],
+            "summary": "Raise the cap.",
+            "sources": [],
+            "estimate_micro": 0
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let proposal = new_id();
+    w.exec(
+        Actor::Seat {
+            seat: seat.into(),
+            run: run.parse().unwrap(),
+            step: "hold".into(),
+        },
+        WriteCommand::RaiseProposal {
+            step_run_id: hold,
+            tool_call_id: call,
+            call_seq: 1,
+            proposal_id: proposal.clone(),
+            args,
+            snapshot_hash: "seeded-snapshot".into(),
+            receipt: "Proposal recorded.".into(),
+        },
+    )
+    .unwrap_or_else(|e| panic!("seed Proposal: {e}"));
+    store
+        .reader()
+        .unwrap()
+        .proposal(&proposal)
+        .unwrap()
+        .expect("its row")
+        .item_id
+}
+
 /// A run of its own that failed with an open Failure item.
 fn seed_failure(store: &Store) -> String {
     let run = create_run(store, "seeded-failure", &["hold"]);
@@ -350,10 +449,7 @@ async fn seed_all(store: &Store) -> Seeded {
             "budget ask".to_string(),
             seed_waiting(store, InboxKind::BudgetAsk, "seeded-budget"),
         ),
-        (
-            "proposal".to_string(),
-            seed_waiting(store, InboxKind::Proposal, "seeded-proposal"),
-        ),
+        ("proposal".to_string(), seed_proposal(store)),
         (
             "question".to_string(),
             seed_waiting(store, InboxKind::Question, "seeded-question"),
@@ -667,7 +763,7 @@ async fn an_ai_approve_resolves_no_downstream_human_gate_review_item() {
     let gate_item = j
         .items
         .iter()
-        .find(|i| i.step_run_id == g.id)
+        .find(|i| i.step_run_id.as_deref() == Some(&g.id[..]))
         .expect("the gate's Review item");
     assert_eq!(gate_item.kind, InboxKind::Review);
     assert_eq!(gate_item.status, "open");
@@ -778,7 +874,8 @@ async fn a_person_reviewers_item_is_never_resolved_by_a_review_step() {
     assert_eq!(h.item.kind, InboxKind::Review);
     assert_eq!(h.item.status, "open");
     assert_eq!(
-        h.item.step_run_id, h.producer.id,
+        h.item.step_run_id.as_deref(),
+        Some(h.producer.id.as_str()),
         "on the producing attempt"
     );
     assert!(

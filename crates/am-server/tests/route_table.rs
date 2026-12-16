@@ -11,7 +11,7 @@
 //! `POST runs` (CLI class, changes state) and `schedules` (CLI class, a
 //! read); its Q8 addendum adds `notices` (CLI class, a read). Story 4.3
 //! adds `schedules/{id}/pause` and `schedules/{id}/resume` (CLI class,
-//! POST).
+//! POST). Story 4.33a adds `inbox/{id}/repropose` (UI class, POST).
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
@@ -102,6 +102,12 @@ fn expected() -> Vec<RouteSpec> {
         spec(
             "POST",
             "/api/v1/inbox/{id}/resolve",
+            RouteClass::UiClass,
+            true,
+        ),
+        spec(
+            "POST",
+            "/api/v1/inbox/{id}/repropose",
             RouteClass::UiClass,
             true,
         ),

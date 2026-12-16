@@ -1047,7 +1047,7 @@ fn a_persons_reject_raises_one_failure_item_naming_the_reviewer_and_the_note() {
         Taint::Tainted,
         "at least the Review item's taint"
     );
-    assert_eq!(f[0].step_run_id, held.producer);
+    assert_eq!(f[0].step_run_id.as_deref(), Some(held.producer.as_str()));
 }
 
 // ------------------------------------------------------------ item 10

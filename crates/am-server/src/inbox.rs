@@ -47,7 +47,8 @@
 //! call issues no token and the writer refuses the second.
 
 use am_api::{
-    ApprovalPayloadDto, InboxItemDetailDto, InboxItemDto, ResolutionDto, ResolveBody, ReviewNoteDto,
+    ApprovalPayloadDto, InboxItemDetailDto, InboxItemDto, ProposalCardDto, ProposalSourceDto,
+    ReproposedDto, ResolutionDto, ResolveBody, ReviewNoteDto, UntrustedTextDto,
 };
 use am_domain::{Decision, HumanActor, InboxKind, QuestionChoice, REVIEWER_HAT, StepStatus};
 use am_store::{InboxItemRow, Reader, StoreError};
@@ -146,11 +147,23 @@ pub(crate) async fn one(State(state): State<AppState>, Path(id): Path<String>) -
         let notes = r.escalation_notes(&item.id)?;
         // Story 4.8: an Approval's held call, its payload exactly.
         let approval = r.tool_approval(&item.id)?;
-        Ok(Some((item, payload, notes, approval)))
+        // Story 4.33a (DR-368): a Proposal item's card, or none when it
+        // holds no Proposal record (refused below).
+        let card = if item.kind == InboxKind::Proposal {
+            match r.proposal_card(&item.id) {
+                Ok(p) => Some(Some(p)),
+                Err(StoreError::Invalid(_)) => Some(None),
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+        Ok(Some((item, payload, notes, approval, card)))
     })
     .await;
     match found {
-        Ok(Some((item, payload, notes, approval))) => {
+        Ok(Some((_, _, _, _, Some(None)))) => envelope::proposal_record_missing(),
+        Ok(Some((item, payload, notes, approval, card))) => {
             let note = item.note.clone();
             let review_notes = notes
                 .into_iter()
@@ -177,10 +190,127 @@ pub(crate) async fn one(State(state): State<AppState>, Path(id): Path<String>) -
                         first_record: a.first_record,
                         status: a.status,
                     }),
+                    proposal: card.flatten().map(card_dto),
                 },
             )
         }
         Ok(None) => envelope::not_found(),
+        Err(refused) => refused(),
+    }
+}
+
+/// Story 4.33a (MUST-FIX (b); AD-10): a Proposal's card: the summary and
+/// the patches as untrusted text, each source with its taint.
+fn card_dto(p: am_store::ProposalRow) -> ProposalCardDto {
+    let untrusted = |t: am_store::UntrustedText| UntrustedTextDto {
+        text: t.text,
+        label: t.label.unwrap_or_default(),
+        untrusted: true,
+    };
+    ProposalCardDto {
+        class: p.class.as_str().to_string(),
+        privilege_widening: p.privilege_widening,
+        patches: untrusted(p.patches.text()),
+        summary: untrusted(p.summary),
+        sources: p
+            .sources
+            .into_iter()
+            .map(|s| ProposalSourceDto {
+                kind: s.kind.as_str().to_string(),
+                id: s.id,
+                taint: s.taint.is_tainted(),
+            })
+            .collect(),
+        estimate_micro: p.estimate_micro,
+        snapshot_hash: p.snapshot_hash,
+        predecessor_id: p.predecessor_id,
+        created_at: p.created_at,
+        id: p.id,
+    }
+}
+
+/// Story 4.33a (AD-10, AD-15, AD-28; owner, 2026-12-15, questions 4 and
+/// 8): `POST /api/v1/inbox/{id}/repropose` (UI class: the guard checked
+/// the session, its CSRF value and the Origin). A person re-proposes an
+/// open Proposal, pinned to the snapshot the project's config gives now
+/// ([`PinCheck`]; none, or a config that cannot be used, is refused
+/// `config-changed`), through the store's one Human-only command. A
+/// tainted-origin Proposal is refused `proposal-tainted-origin`; a resolved
+/// or closed item as a resolve is. Nothing is applied. Every refusal
+/// writes nothing.
+pub(crate) async fn repropose(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let lookup = id.clone();
+    let found = read(&state, move |r| {
+        let Some(item) = r.inbox_item(&lookup)? else {
+            return Ok(None);
+        };
+        let card = match r.proposal_card(&item.id) {
+            Ok(p) => Some(p),
+            Err(StoreError::Invalid(_)) => None,
+            Err(e) => return Err(e),
+        };
+        Ok(Some((item, card)))
+    })
+    .await;
+    let (item, card) = match found {
+        Ok(Some(found)) => found,
+        Ok(None) => return envelope::not_found(),
+        Err(refused) => return refused(),
+    };
+    if let Some(closed) = &item.closed {
+        return Refusal::closed(closed).response();
+    }
+    if item.status == "resolved" {
+        return envelope::item_resolved();
+    }
+    if item.kind != InboxKind::Proposal {
+        return envelope::decision_not_allowed(&format!(
+            "A {} item is not re-proposed; only a Proposal is.",
+            item.kind.title()
+        ));
+    }
+    let Some(card) = card else {
+        return envelope::proposal_record_missing();
+    };
+    if card.class == am_domain::proposal::ProposalClass::TaintedOrigin {
+        return envelope::proposal_tainted_origin();
+    }
+    let Some(pin) = state.pin_check() else {
+        return envelope::config_changed(
+            "This server cannot read the project's config snapshot, so a Proposal is not re-proposed (fail closed). Nothing was written.",
+        );
+    };
+    let snapshot = match pin.current_snapshot() {
+        Ok(hash) => hash,
+        Err(why) => {
+            return envelope::config_changed(&redacted::text(&format!(
+                "The project's config cannot be used for a re-proposal: {why}. Nothing was written."
+            )));
+        }
+    };
+    let Some(writer) = state.project_writer() else {
+        return envelope::no_project();
+    };
+    let item_id = item.id.clone();
+    let done =
+        tokio::task::spawn_blocking(move || writer.repropose(owner(), &item_id, &snapshot)).await;
+    let proposal_id = match done {
+        Ok(Ok(proposal_id)) => proposal_id,
+        Ok(Err(StoreError::Invalid(words))) => {
+            return envelope::decision_not_allowed(&redacted::text(&words));
+        }
+        Ok(Err(_)) | Err(_) => return envelope::internal(),
+    };
+    let lookup = proposal_id.clone();
+    match read(&state, move |r| r.proposal(&lookup)).await {
+        Ok(Some(p)) => redacted::json(
+            StatusCode::OK,
+            &ReproposedDto {
+                proposal_id,
+                item_id: p.item_id,
+            },
+        ),
+        Ok(None) => envelope::internal(),
         Err(refused) => refused(),
     }
 }
@@ -301,7 +431,7 @@ fn check(
     }
     let Some(decision) = Decision::parse(&body.decision) else {
         return Err(Refusal::Bad(
-            "`decision` is one of approve, return, reject, answer, dismiss, leave_stopped, raise_once, approve_once, deny or apply.".into(),
+            "`decision` is one of approve, return, reject, answer, dismiss, leave_stopped, raise_once, approve_once, deny, apply or repropose.".into(),
         ));
     };
     // Story 4.30: `dismiss` closes the Review item a refused review left
@@ -321,6 +451,12 @@ fn check(
     // the story's next part.
     if item.kind == InboxKind::Proposal && decision == Decision::Apply {
         return Err(Refusal::ProposalApplyLater);
+    }
+    // Story 4.33a: a re-proposal has its own route, never a plain resolve.
+    if decision == Decision::Repropose {
+        return Err(Refusal::NotAllowed(
+            "A re-proposal makes a new Proposal, so it is not a plain resolve: POST /api/v1/inbox/{id}/repropose. Nothing was written.".into(),
+        ));
     }
     if let Some(story) = later_story(item.kind) {
         return Err(Refusal::NotAllowed(format!(
@@ -378,7 +514,10 @@ fn check(
             .steps(&item.run_id)
             .map_err(|_| Refusal::NotWaiting)?
             .into_iter()
-            .any(|s| s.id == item.step_run_id && s.status == StepStatus::WaitingHuman.as_str());
+            .any(|s| {
+                Some(s.id.as_str()) == item.step_run_id.as_deref()
+                    && s.status == StepStatus::WaitingHuman.as_str()
+            });
         if !waiting {
             return Err(Refusal::NotWaiting);
         }
@@ -395,7 +534,7 @@ fn check(
 fn holds_a_version(reader: &Reader, item: &InboxItemRow) -> bool {
     let held_delivery = match reader.deliveries_of_run(&item.run_id) {
         Ok(ds) => ds.into_iter().any(|d| {
-            d.from_step_run == item.step_run_id
+            Some(d.from_step_run.as_str()) == item.step_run_id.as_deref()
                 && d.review.as_deref() == Some("held")
                 && (d.payload_document.is_some() || d.payload_document_version.is_some())
         }),
@@ -404,7 +543,8 @@ fn holds_a_version(reader: &Reader, item: &InboxItemRow) -> bool {
     if held_delivery {
         return true;
     }
-    std::iter::once(&item.step_run_id)
+    item.step_run_id
+        .iter()
         .chain(item.payload.as_ref())
         .any(|step_run| match reader.document_version_of(step_run) {
             Ok(v) => v.is_some_and(|v| v.review == "awaiting_review"),
@@ -440,7 +580,10 @@ fn check_choice(
         .steps(&item.run_id)
         .map_err(|_| Refusal::NotWaiting)?
         .into_iter()
-        .any(|s| s.id == item.step_run_id && s.status == StepStatus::WaitingHuman.as_str());
+        .any(|s| {
+            Some(s.id.as_str()) == item.step_run_id.as_deref()
+                && s.status == StepStatus::WaitingHuman.as_str()
+        });
     if !waiting {
         return Err(Refusal::NotWaiting);
     }

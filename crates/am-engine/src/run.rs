@@ -178,7 +178,7 @@ use crate::row_inputs;
 use crate::row_writer::StoreRowWriter;
 use crate::schema::{self, Compiled, OutputSchema};
 use crate::toolgate::{
-    CallPlace, GateError, GateOutput, HoldKind, StepNet, StepTools, ToolGate, is_engine_written,
+    CallPlace, GateError, GateOutput, HoldKind, StepNet, StepTools, ToolGate, is_store_finished,
 };
 
 /// How long a call cancelled at its wall-clock cap may take to stop before
@@ -1985,7 +1985,7 @@ pub fn ready_to_go_on(reader: &Reader, run_id: &str) -> Result<Option<String>, R
         let mut resolved = None;
         for item in items
             .iter()
-            .filter(|i| i.step_run_id == row.id && i.status == "resolved")
+            .filter(|i| i.step_run_id.as_deref() == Some(row.id.as_str()) && i.status == "resolved")
         {
             let decided = match item.kind {
                 InboxKind::Review => true,
@@ -2488,7 +2488,9 @@ impl Run<'_> {
         Ok(reader
             .inbox_items(self.run_id)?
             .into_iter()
-            .find(|i| i.status == "open" && waiting.contains(&i.step_run_id))
+            .find(|i| {
+                i.status == "open" && i.step_run_id.as_ref().is_some_and(|s| waiting.contains(s))
+            })
             .map(|i| i.id))
     }
 
@@ -3163,7 +3165,10 @@ impl Run<'_> {
             .read()?
             .inbox_items(self.run_id)?
             .into_iter()
-            .find(|item| item.step_run_id == prev.id && item.kind == InboxKind::Review)
+            .find(|item| {
+                item.step_run_id.as_deref() == Some(prev.id.as_str())
+                    && item.kind == InboxKind::Review
+            })
             .and_then(|item| item.payload);
         Ok(payload.and_then(|id| rows.iter().find(|r| r.id == id).cloned()))
     }
@@ -4458,12 +4463,16 @@ impl Run<'_> {
         let tools = self.tools;
         let child = self.cancel.child_token();
         let running = tools.gate.run(permit, TokenSignal::signal(child.clone()));
-        let result = if is_engine_written(name) {
-            // The row or document write commits on the store's writer before
-            // the gate answers: its outcome is reported as it is, never
-            // raced.
+        let result = if is_store_finished(name) {
+            // The row or document write (or, story 4.33a, DR-367, the
+            // Proposal and its call's finish) commits on the store's writer
+            // before the gate answers: its outcome is reported as it is,
+            // never raced.
             let written = running.await;
-            if matches!(written, Ok(GateOutput::Engine(_))) {
+            if matches!(
+                written,
+                Ok(GateOutput::Engine(_)) | Ok(GateOutput::Untrusted(_))
+            ) {
                 tools.commits.committed();
             }
             Some(written)
@@ -4517,6 +4526,11 @@ impl Run<'_> {
             // Finished `succeeded`, result kind `engine`, by the row
             // command's own transaction (AD-10 as amended).
             Some(Ok(GateOutput::Engine(result))) => Ok(ToolEnd::Engine(result)),
+            // Story 4.33a (DR-367): a raised Proposal's call was finished
+            // `succeeded`, with this receipt, by the Proposal's own commit.
+            Some(Ok(GateOutput::Untrusted(content))) if is_store_finished(name) => {
+                Ok(ToolEnd::Result(content))
+            }
             Some(Ok(GateOutput::Untrusted(content))) => match journaled(&content) {
                 Ok(text) => {
                     self.exec(engine(), finish("succeeded", text))?;

@@ -5,11 +5,14 @@
 //! as they came, which the store parses (its one parse site) and checks,
 //! and the run's config snapshot hash. Nothing here resolves, applies or
 //! marks applied a Proposal.
-
-use std::sync::Mutex;
+//!
+//! Story 4.33a (DR-367): the writer mints the Proposal's id and its
+//! receipt (the model's tool result) before it sends the command, and the
+//! store finishes the call with that receipt in the Proposal's own
+//! transaction, so nothing is read back after the commit.
 
 use am_domain::Actor;
-use am_store::{Reader, Store, StoreError, WriteCommand, Writer};
+use am_store::{Store, StoreError, WriteCommand, Writer, new_id};
 
 /// Why a Proposal was not raised.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,35 +32,44 @@ pub struct ProposalPlace {
     pub tool_call_id: String,
 }
 
+/// A raised Proposal: its id and the receipt its call was finished with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Raised {
+    pub proposal_id: String,
+    pub receipt: String,
+}
+
+/// The receipt a raised Proposal's call is finished with (and the model
+/// is given): engine words naming the Proposal.
+pub fn receipt_of(proposal_id: &str) -> String {
+    format!(
+        "Proposal {proposal_id} was recorded and waits for a person in the Inbox; nothing is applied until a person decides. Do not propose another change in this step."
+    )
+}
+
 /// The Proposal-writer port ToolGate raises a Proposal through.
 pub trait ProposalWriter: Send + Sync {
     /// Raises the Proposal of the call at `place`, made by `actor` with
-    /// `arguments_json`, pinned to `snapshot_hash`: its id.
+    /// `arguments_json`, pinned to `snapshot_hash`, and finishes the call
+    /// with its receipt in the same commit.
     fn raise(
         &self,
         actor: Actor,
         place: ProposalPlace,
         arguments_json: &str,
         snapshot_hash: &str,
-    ) -> Result<String, ProposalWriteError>;
+    ) -> Result<Raised, ProposalWriteError>;
 }
 
 /// The Proposal-writer port over a project's store.
 pub struct StoreProposalWriter {
     writer: Writer,
-    /// A read-only connection for the new Proposal's id, or why it did not
-    /// open (then every raise fails in those words, before anything is
-    /// sent).
-    reader: Result<Mutex<Reader>, String>,
 }
 
 impl StoreProposalWriter {
     pub fn new(store: &Store) -> StoreProposalWriter {
         StoreProposalWriter {
             writer: store.writer(),
-            reader: store.reader().map(Mutex::new).map_err(|e| {
-                format!("the journal could not be read for a Proposal's receipt: {e}")
-            }),
         }
     }
 }
@@ -69,27 +81,23 @@ impl ProposalWriter for StoreProposalWriter {
         place: ProposalPlace,
         arguments_json: &str,
         snapshot_hash: &str,
-    ) -> Result<String, ProposalWriteError> {
-        let reader = self
-            .reader
-            .as_ref()
-            .map_err(|e| ProposalWriteError::Failed(e.clone()))?;
+    ) -> Result<Raised, ProposalWriteError> {
         let args = am_store::parse_proposal_args(arguments_json).map_err(|why| {
             ProposalWriteError::Refused(format!("Your proposed change was not recorded: {why}."))
         })?;
-        let run_id = match &actor {
-            Actor::Seat { run, .. } => run.to_string(),
-            _ => String::new(),
-        };
+        let proposal_id = new_id();
+        let receipt = receipt_of(&proposal_id);
         self.writer
             .exec(
                 actor,
                 WriteCommand::RaiseProposal {
-                    step_run_id: place.step_run_id.clone(),
-                    tool_call_id: place.tool_call_id.clone(),
+                    step_run_id: place.step_run_id,
+                    tool_call_id: place.tool_call_id,
                     call_seq: place.call_seq,
+                    proposal_id: proposal_id.clone(),
                     args,
                     snapshot_hash: snapshot_hash.to_string(),
+                    receipt: receipt.clone(),
                 },
             )
             .map_err(|e| match e {
@@ -98,18 +106,9 @@ impl ProposalWriter for StoreProposalWriter {
                 )),
                 other => ProposalWriteError::Failed(other.to_string()),
             })?;
-        let reader = reader.lock().unwrap_or_else(|p| p.into_inner());
-        reader
-            .proposals(&run_id)
-            .map_err(|e| ProposalWriteError::Failed(e.to_string()))?
-            .into_iter()
-            .find(|p| p.step_run_id == place.step_run_id)
-            .map(|p| p.id)
-            .ok_or_else(|| {
-                ProposalWriteError::Failed(format!(
-                    "the Proposal of call {} of step run {} committed, and the journal holds no record of it",
-                    place.call_seq, place.step_run_id
-                ))
-            })
+        Ok(Raised {
+            proposal_id,
+            receipt,
+        })
     }
 }

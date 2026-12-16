@@ -454,7 +454,7 @@ async fn a_person_review_shown_an_input_is_tainted_and_recorded() {
     let item = j
         .items
         .iter()
-        .find(|i| i.kind == InboxKind::Review && i.step_run_id == made.id)
+        .find(|i| i.kind == InboxKind::Review && i.step_run_id.as_deref() == Some(&made.id[..]))
         .cloned()
         .expect("the Review item");
     assert_eq!(item.taint, Taint::Tainted, "an input is shown");

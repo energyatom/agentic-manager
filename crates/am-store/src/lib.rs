@@ -168,7 +168,8 @@ pub use project::{
 };
 pub use prompt::{CallPurpose, NewPromptPart, PromptKind, PromptPartRow, PromptSlot};
 pub use proposal::{
-    PROPOSAL_TITLE, PROPOSE_TOOL, ProposalRow, ProposalSource, parse_proposal_args,
+    PROPOSAL_TITLE, PROPOSE_TOOL, ProposalRow, ProposalSource, UntrustedPatches,
+    parse_proposal_args,
 };
 pub use resume::{JOURNAL_ENTRY_LIMIT, ResumeRow, TurnReply, TurnReplyRow, UntrustedText};
 pub use review::{EscalationNote, NewReview, OverdueReview, ReviewOutcome, VerdictRow};
@@ -739,13 +740,19 @@ pub enum WriteCommand {
     /// Proposal Inbox item. Only the running attempt's own `Actor::Seat`
     /// sends it, once per attempt. Audited `inbox.created` and
     /// `proposal.raised` (ids, class, counts; never the summary or the
-    /// patches).
+    /// patches). Story 4.33a (DR-367): the engine mints `proposal_id` (a
+    /// UUID) and its `receipt` (the model's tool result), and the call is
+    /// finished `succeeded` with that receipt, untrusted and tainted, in
+    /// the same transaction (audited `tool_call.finished`): both or
+    /// neither.
     RaiseProposal {
         step_run_id: String,
         tool_call_id: String,
         call_seq: i64,
+        proposal_id: String,
         args: am_domain::proposal::ProposalArgs,
         snapshot_hash: String,
+        receipt: String,
     },
     /// Story 4.8 (AD-8): the approved call of Approval item `item_id`
     /// journaled `issued` before its one run; refused unless it is
@@ -1809,6 +1816,9 @@ pub(crate) enum Command {
     /// A person's Approve once, which only [`Writer::approve_once`] sends
     /// (story 4.8).
     ApproveOnce(approval::ApproveOnce),
+    /// A person's re-proposal, which only [`Writer::repropose`] sends
+    /// (story 4.33a).
+    Repropose(proposal::Repropose),
 }
 
 /// A person's decision on an Inbox item, as [`Writer::resolve_inbox_item`]
@@ -2101,6 +2111,42 @@ impl Writer {
         )
     }
 
+    /// Story 4.33a (AD-10, AD-15, AD-28; owner, 2026-12-15, questions 4
+    /// and 8): a person re-proposes the open Proposal of item `item_id`,
+    /// pinned to the project's config snapshot `snapshot_hash` now: in one
+    /// transaction a new Proposal of the same patches (its class never
+    /// lower than the predecessor's, no step run or call, `predecessor_id`
+    /// the old one), its open Proposal item, and the old item resolved
+    /// `repropose` by the person; audited `inbox.resolved`,
+    /// `inbox.created` and `proposal.reproposed` (ids, class, counts).
+    /// Returns the new Proposal's id. Refused, nothing written, for a
+    /// `tainted_origin` Proposal, an item that is not an open Proposal
+    /// item, or one without its record. Nothing is applied. Its actor is a
+    /// person by type:
+    ///
+    /// ```compile_fail
+    /// # fn f(w: am_store::Writer) -> Result<String, am_store::StoreError> {
+    /// w.repropose(am_domain::Actor::System { component: "engine".into() }, "i", "h")
+    /// # }
+    /// ```
+    pub fn repropose(
+        &self,
+        by: HumanActor,
+        item_id: &str,
+        snapshot_hash: &str,
+    ) -> Result<String, StoreError> {
+        let proposal_id = new_id();
+        self.send(
+            Actor::from(by),
+            Command::Repropose(proposal::Repropose {
+                item_id: item_id.to_string(),
+                proposal_id: proposal_id.clone(),
+                snapshot_hash: snapshot_hash.to_string(),
+            }),
+        )?;
+        Ok(proposal_id)
+    }
+
     pub fn apply_row_write(&self, actor: Actor, write: RowWrite) -> Result<(), StoreError> {
         self.send(actor, Command::Row(write))
     }
@@ -2221,6 +2267,7 @@ impl Store {
                         Command::ApproveOnce(a) => {
                             approval::apply_approve_once(&mut conn, &actor, a)
                         }
+                        Command::Repropose(r) => proposal::apply_repropose(&mut conn, &actor, r),
                     };
                     let _ = reply.send(r);
                 }
@@ -3059,8 +3106,10 @@ pub(crate) fn execute(
             step_run_id,
             tool_call_id,
             call_seq,
+            proposal_id,
             args,
             snapshot_hash,
+            receipt,
         } => {
             built = Some(proposal::raise(
                 tx,
@@ -3068,8 +3117,10 @@ pub(crate) fn execute(
                 step_run_id,
                 tool_call_id,
                 *call_seq,
+                proposal_id,
                 args,
                 snapshot_hash,
+                receipt,
                 &now,
             )?);
         }
@@ -5152,6 +5203,13 @@ pub(crate) fn create_item_with(
     choices: Option<&str>,
     now: &str,
 ) -> Result<Entry, StoreError> {
+    // Story 4.33a (DR-368): a Proposal item is made only with its
+    // Proposal record, by the Proposal module's own insert.
+    if item.kind == InboxKind::Proposal {
+        return Err(StoreError::Invalid(
+            "refused: a Proposal item is made only together with its Proposal record; nothing was written".into(),
+        ));
+    }
     // Review round 2 (AD-28, AD-29): a Draft is raised only with the
     // version its attempt wrote.
     if item.kind == InboxKind::Draft {
@@ -5393,6 +5451,14 @@ fn resolve_item(
             item.id
         )));
     }
+    // Story 4.33a: a re-proposal makes a new Proposal, so it is never a
+    // plain resolve either.
+    if r.decision == Decision::Repropose {
+        return Err(StoreError::Invalid(format!(
+            "refused: a re-proposal makes a new Proposal, so it is not a plain resolve: re-propose it in the app; Inbox item {} stays open and nothing was written",
+            item.id
+        )));
+    }
     if let Some(story) = resolved_from(item.kind) {
         return Err(StoreError::Invalid(format!(
             "refused: a {} item is resolved from story {story} on, not in this version; Inbox item {} stays open and nothing was written",
@@ -5446,7 +5512,7 @@ fn resolve_item(
             params![item.step_run_id, now],
         )?;
         if moved != 1 {
-            let step = step_of(tx, &item.step_run_id)?;
+            let step = step_of(tx, item.step_run()?)?;
             return Err(StoreError::Invalid(format!(
                 "refused: step `{}` attempt {} of Inbox item {} is {}, not waiting_human, so the item has nothing to resolve (AD-8); nothing was changed",
                 step.step_key,
@@ -5534,7 +5600,7 @@ fn apply_resolution(
     if let Some(entries) = review::apply_person(tx, item_id, past_max, now)? {
         return Ok(entries);
     }
-    let gate = step_of(tx, &item.step_run_id)?;
+    let gate = step_of(tx, item.step_run()?)?;
     if gate.status != StepStatus::Running {
         return refuse(format!(
             "the decision `{}` on Inbox item {item_id} was applied already: step `{}` attempt {} is {}",
@@ -5653,7 +5719,8 @@ fn apply_resolution(
         | Decision::RaiseOnce
         | Decision::ApproveOnce
         | Decision::Deny
-        | Decision::Apply => refuse(format!(
+        | Decision::Apply
+        | Decision::Repropose => refuse(format!(
             "a Review item is not decided `{}`",
             decision.as_str()
         )),
@@ -5739,6 +5806,35 @@ pub mod testing {
     type Clock = Box<dyn Fn() -> jiff::Timestamp + Send>;
     static CLOCK: std::sync::Mutex<Option<Clock>> = std::sync::Mutex::new(None);
 
+    /// Story 4.33a: the Proposal raise fails after its inserts (a fail point
+    /// inside its one transaction), and how long a raise waits first.
+    static PROPOSAL_FAILS: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static PROPOSAL_DELAY: std::sync::Mutex<Option<std::time::Duration>> =
+        std::sync::Mutex::new(None);
+
+    /// Story 4.33a: while `on`, every Proposal raise fails after its
+    /// inserts (and the call's finish), before it commits.
+    pub fn fail_proposal_after_insert(on: bool) {
+        PROPOSAL_FAILS.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn proposal_fails_after_insert() -> bool {
+        PROPOSAL_FAILS.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Story 4.33a: every Proposal raise waits `delay` on the writer
+    /// before it starts (`None`: none).
+    pub fn delay_proposal_raise(delay: Option<std::time::Duration>) {
+        if let Ok(mut d) = PROPOSAL_DELAY.lock() {
+            *d = delay;
+        }
+    }
+
+    pub(crate) fn proposal_raise_delay() -> Option<std::time::Duration> {
+        PROPOSAL_DELAY.lock().ok().and_then(|d| *d)
+    }
+
     /// Story 4.7: content hashes whose load commit fails before it writes.
     static FAILED_COMMITS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
@@ -5780,6 +5876,16 @@ pub mod testing {
     /// that `user_version`.
     pub fn database_at_version(path: &Path, version: i64) -> Result<(), StoreError> {
         crate::migrations::database_at_version(path, version)
+    }
+
+    /// Story 4.33a: migrates `path` with every migration but the last, then
+    /// `last` in its place, through the migrator (a lossy rebuild's test).
+    pub fn migrate_with_last(
+        path: &Path,
+        backups: &Path,
+        last: &str,
+    ) -> Result<crate::OpenReport, StoreError> {
+        crate::migrations::migrate_with_last(path, backups, last)
     }
 
     pub use crate::fsx::testing::{refuse_clone_of, stream_copies_of_refused};
@@ -5973,7 +6079,9 @@ pub struct InboxItemRow {
     /// `open` or `resolved` (story 3.4).
     pub status: String,
     pub run_id: String,
-    pub step_run_id: String,
+    /// The attempt the item waits on; `None` on a person's re-proposal's
+    /// Proposal item (story 4.33a, migration 0047), which no step made.
+    pub step_run_id: Option<String>,
     pub payload: Option<String>,
     pub taint: Taint,
     pub title: String,
@@ -6005,6 +6113,17 @@ pub struct InboxItemRow {
 }
 
 impl InboxItemRow {
+    /// The attempt the item waits on; refused in words for an item no step
+    /// made (story 4.33a: a person's re-proposal's Proposal item).
+    pub fn step_run(&self) -> Result<&str, StoreError> {
+        self.step_run_id.as_deref().ok_or_else(|| {
+            StoreError::Invalid(format!(
+                "refused: Inbox item {} was made by no step, so it has no step run; nothing was changed",
+                self.id
+            ))
+        })
+    }
+
     /// Who resolved the item, as committed in `resolved_by` (story 3.4);
     /// `None` while it is open, or when the column holds no actor.
     pub fn resolver(&self) -> Option<Actor> {
@@ -6023,6 +6142,9 @@ const ITEM_COLUMNS: &str = "id, kind, status, run_id, step_run_id, payload, tain
 /// An item row as SQLite holds it, before its kind and decision are read.
 struct RawItem {
     row: InboxItemRow,
+    /// Story 4.33a: the schema allows a run-less item (epic 8's
+    /// Assistant); this version refuses to read one.
+    run_id: Option<String>,
     kind: String,
     decision: Option<String>,
     choices: Option<String>,
@@ -6043,7 +6165,7 @@ fn raw_item(r: &rusqlite::Row) -> rusqlite::Result<RawItem> {
             id,
             kind: InboxKind::Review,
             status: r.get(2)?,
-            run_id: r.get(3)?,
+            run_id: String::new(),
             step_run_id: r.get(4)?,
             payload: r.get(5)?,
             taint: taint_of(r.get(6)?),
@@ -6061,6 +6183,7 @@ fn raw_item(r: &rusqlite::Row) -> rusqlite::Result<RawItem> {
             closed_at: r.get(18)?,
             closed_by: r.get(19)?,
         },
+        run_id: r.get(3)?,
         kind: r.get(1)?,
         decision: r.get(12)?,
         choices: r.get(15)?,
@@ -6072,11 +6195,20 @@ impl RawItem {
     fn parse(self) -> Result<InboxItemRow, StoreError> {
         let RawItem {
             mut row,
+            run_id,
             kind,
             decision,
             choices,
             choice,
         } = self;
+        // Story 4.33a: a run-less item is refused, never read with an empty
+        // run.
+        row.run_id = run_id.ok_or_else(|| {
+            StoreError::Invalid(format!(
+                "Inbox item {} has no run, and this version reads no item without a run",
+                row.id
+            ))
+        })?;
         row.choices = overflow::parse_choices(choices.as_deref())
             .map_err(|why| StoreError::Invalid(format!("Inbox item {}: {why}", row.id)))?;
         row.choice = match choice {
@@ -6686,6 +6818,13 @@ impl Reader {
     /// Story 4.10: the Proposal of the Inbox item `item_id`, if any.
     pub fn proposal_by_item(&self, item_id: &str) -> Result<Option<ProposalRow>, StoreError> {
         proposal::of_item(&self.conn, item_id)
+    }
+
+    /// Story 4.33a (DR-368): the Proposal of the Proposal item `item_id`,
+    /// for its card; refused when the item is not a Proposal item or holds
+    /// no Proposal record (never shown as a card).
+    pub fn proposal_card(&self, item_id: &str) -> Result<ProposalRow, StoreError> {
+        proposal::card(&self.conn, item_id)
     }
 
     /// Story 4.10: every Proposal a person may still apply: its item open

@@ -94,7 +94,7 @@ async fn a_document_step_leaves_one_version_and_one_draft() {
     let draft = &j.items[0];
     assert_eq!(draft.kind, InboxKind::Draft);
     assert_eq!(draft.status, "open");
-    assert_eq!(draft.step_run_id, attempt.id);
+    assert_eq!(draft.step_run_id.as_deref(), Some(&attempt.id[..]));
     assert_eq!(draft.payload.as_deref(), Some(attempt.id.as_str()));
     assert_eq!(draft.taint, Taint::Clean);
     let words = format!("{}\n{}", draft.title, draft.body.words());
@@ -242,7 +242,11 @@ async fn an_empty_document_fails_with_a_failure_item() {
         assert_eq!(attempt.status, "failed", "{what}");
         let kinds: Vec<InboxKind> = j.items.iter().map(|i| i.kind).collect();
         assert_eq!(kinds, [InboxKind::Failure], "{what}: {:#?}", j.items);
-        assert_eq!(j.items[0].step_run_id, attempt.id, "{what}");
+        assert_eq!(
+            j.items[0].step_run_id.as_deref(),
+            Some(&attempt.id[..]),
+            "{what}"
+        );
         assert!(j.entries("document.versioned").is_empty(), "{what}");
     }
 }

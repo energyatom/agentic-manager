@@ -60,7 +60,10 @@ async fn a_breaching_call_is_not_made_and_the_step_waits_with_one_budget_ask() {
     assert_eq!(asks.len(), 1, "{:#?}", j.items);
     let ask = &asks[0];
     assert_eq!(ask.status, "open");
-    assert_eq!(ask.step_run_id, j.attempt("work", 1).id);
+    assert_eq!(
+        ask.step_run_id.as_deref(),
+        Some(&j.attempt("work", 1).id[..])
+    );
     assert_eq!(ask.title, "Step work stopped at its budget");
     let body = ask.body.words();
     for needle in [
@@ -81,7 +84,10 @@ async fn a_breaching_call_is_not_made_and_the_step_waits_with_one_budget_ask() {
         .unwrap();
     assert_eq!(breaches.len(), 1, "{breaches:#?}");
     assert_eq!(breaches[0].item_id, ask.id);
-    assert_eq!(breaches[0].step_run_id, ask.step_run_id);
+    assert_eq!(
+        Some(breaches[0].step_run_id.as_str()),
+        ask.step_run_id.as_deref()
+    );
     assert_eq!(breaches[0].cap_micro, RI / 2);
     assert_eq!(breaches[0].reservation_micro, RI);
 }

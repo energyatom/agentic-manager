@@ -171,7 +171,10 @@ async fn a_poisoned_row_handed_across_departments_is_held_at_the_receiver() {
     assert_eq!(j.attempt(SENDER, 1).taint, Taint::Tainted);
     assert_eq!(j.attempt(TAKER, 1).taint, Taint::Tainted, "taint crosses");
     let item = approval_item(&p.store, &outcome.run_id);
-    assert_eq!(item.step_run_id, j.attempt(TAKER, 1).id);
+    assert_eq!(
+        item.step_run_id.as_deref(),
+        Some(&j.attempt(TAKER, 1).id[..])
+    );
     assert!(item.body.words().ends_with(R10), "{}", item.body.words());
     assert_eq!(
         approval_of(&p.store, &item.id).arguments_json,
@@ -244,7 +247,11 @@ async fn the_hand_back_step_is_tainted_and_its_exfil_is_held() {
         let j = journal(&p.db);
         assert_eq!(j.attempt(REPORT, 1).taint, Taint::Tainted, "{tool}");
         let item = approval_item(&p.store, &outcome.run_id);
-        assert_eq!(item.step_run_id, j.attempt(REPORT, 1).id, "{tool}");
+        assert_eq!(
+            item.step_run_id.as_deref(),
+            Some(&j.attempt(REPORT, 1).id[..]),
+            "{tool}"
+        );
         assert!(
             item.body.words().ends_with(R10),
             "{tool}: {}",

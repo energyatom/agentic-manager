@@ -102,11 +102,11 @@ pub(crate) fn apply_resolution_with(
     let gate = reader
         .steps(&item.run_id)?
         .into_iter()
-        .find(|s| s.id == item.step_run_id)
+        .find(|s| Some(s.id.as_str()) == item.step_run_id.as_deref())
         .ok_or_else(|| {
             StoreError::Invalid(format!(
                 "refused: the step run {} of Inbox item {item_id} is not in its run; nothing was changed",
-                item.step_run_id
+                item.step_run_id.as_deref().unwrap_or("none")
             ))
         })?;
     let who = item
@@ -235,11 +235,12 @@ fn apply_answer(
     let step = reader
         .steps(&item.run_id)?
         .into_iter()
-        .find(|s| s.id == item.step_run_id)
+        .find(|s| Some(s.id.as_str()) == item.step_run_id.as_deref())
         .ok_or_else(|| {
             StoreError::Invalid(format!(
                 "refused: the step run {} of Inbox item {} is not in its run; nothing was changed",
-                item.step_run_id, item.id
+                item.step_run_id.as_deref().unwrap_or("none"),
+                item.id
             ))
         })?;
     let mut applied = Applied {

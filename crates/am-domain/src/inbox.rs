@@ -83,10 +83,14 @@ pub enum Decision {
     /// tainted-origin Proposal; part 1 has no command that applies one
     /// (the apply arrives in part 2).
     Apply,
+    /// Story 4.33a (AD-10, AD-15): a person re-proposed the Proposal (only
+    /// through its own Human-only command): a new Proposal of the same
+    /// patches, never of a lower class, replaces it.
+    Repropose,
 }
 
 impl Decision {
-    pub const ALL: [Decision; 10] = [
+    pub const ALL: [Decision; 11] = [
         Decision::Approve,
         Decision::Return,
         Decision::Reject,
@@ -97,6 +101,7 @@ impl Decision {
         Decision::ApproveOnce,
         Decision::Deny,
         Decision::Apply,
+        Decision::Repropose,
     ];
 
     /// The decision as the journal spells it.
@@ -112,6 +117,7 @@ impl Decision {
             Decision::ApproveOnce => "approve_once",
             Decision::Deny => "deny",
             Decision::Apply => "apply",
+            Decision::Repropose => "repropose",
         }
     }
 
@@ -127,7 +133,8 @@ impl Decision {
     /// a Budget ask is left stopped or raised once; since story 4.8 an
     /// Approval is approved once or denied (no always-allow); since story
     /// 4.10 a Proposal is applied (only through its own Human-only command)
-    /// or dismissed.
+    /// or dismissed, and since story 4.33a re-proposed (its own Human-only
+    /// command too).
     pub fn allowed_for(kind: InboxKind) -> &'static [Decision] {
         match kind {
             InboxKind::Review => &[Decision::Approve, Decision::Return, Decision::Reject],
@@ -135,7 +142,7 @@ impl Decision {
             InboxKind::Failure | InboxKind::Draft => &[Decision::Dismiss],
             InboxKind::BudgetAsk => &[Decision::LeaveStopped, Decision::RaiseOnce],
             InboxKind::Approval => &[Decision::ApproveOnce, Decision::Deny],
-            InboxKind::Proposal => &[Decision::Apply, Decision::Dismiss],
+            InboxKind::Proposal => &[Decision::Apply, Decision::Dismiss, Decision::Repropose],
         }
     }
 

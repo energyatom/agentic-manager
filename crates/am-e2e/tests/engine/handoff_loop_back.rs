@@ -219,7 +219,7 @@ async fn looping_past_the_maximum_fails_with_one_failure_item() {
     assert_eq!(item.kind, InboxKind::Failure);
     assert_eq!(item.status, "open");
     assert_eq!(item.run_id, j.runs[0].id);
-    assert_eq!(item.step_run_id, last.id);
+    assert_eq!(item.step_run_id.as_deref(), Some(&last.id[..]));
     assert!(
         item.body.words().contains("check"),
         "names the step: {}",
@@ -276,7 +276,10 @@ async fn a_maximum_of_zero_fails_on_the_first_ask() {
     );
     assert_eq!(j.items.len(), 1, "{:#?}", j.items);
     assert_eq!(j.items[0].kind, InboxKind::Failure);
-    assert_eq!(j.items[0].step_run_id, j.attempt("check", 1).id);
+    assert_eq!(
+        j.items[0].step_run_id.as_deref(),
+        Some(&j.attempt("check", 1).id[..])
+    );
     assert!(
         names_number(j.items[0].body.words(), 0),
         "{}",

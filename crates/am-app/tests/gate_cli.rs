@@ -306,7 +306,7 @@ impl Env {
             .steps(&item.run_id)
             .unwrap()
             .into_iter()
-            .find(|s| s.id == item.step_run_id)
+            .find(|s| Some(s.id.as_str()) == item.step_run_id.as_deref())
             .unwrap();
         if item.kind == InboxKind::Review {
             assert_eq!(step.status, "waiting_human");
