@@ -605,11 +605,16 @@ fn writer_runs_one_edit_at_a_time() {
     let handles: Vec<_> = (0..8)
         .map(|i| {
             let w = w.clone();
+            // A change that widens nothing (story 4.17, review round 1): a
+            // consent holds the amounts it was shown, so racing raises of
+            // one cap would each be refused as a change since their list.
             std::thread::spawn(move || {
-                common::confirmed::apply(
-                    &w,
+                w.apply(
                     reviewer(),
-                    edit(SEAT, vec![set(&["budget", "per_week"], json!(20 + i))]),
+                    edit(
+                        SEAT,
+                        vec![set(&["description"], json!(format!("Gathers {i}.")))],
+                    ),
                 )
                 .unwrap()
             })

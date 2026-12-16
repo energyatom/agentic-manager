@@ -385,6 +385,9 @@ fn compatible_url(rep: &mut Report, t: &Text) -> bool {
 
 /// `company.yaml`. A `project_id` (AD-32) must be a UUIDv7; a template or
 /// fixture (`template`) carries none.
+/// An event-trigger chain's depth when `company.yaml` names none (AD-44).
+pub(crate) const DEFAULT_MAX_CHAIN_DEPTH: u8 = 3;
+
 pub(crate) fn company(
     rep: &mut Report,
     refs: &mut Refs,
@@ -430,7 +433,9 @@ pub(crate) fn company(
     });
     let week_start =
         value(f.choice(rep, "week_start", WEEKDAYS)).unwrap_or_else(|| "monday".into());
-    let max_chain_depth = f.int(rep, "max_chain_depth", 1, 5).unwrap_or(3) as u8;
+    let max_chain_depth = f
+        .int(rep, "max_chain_depth", 1, 5)
+        .unwrap_or(i64::from(DEFAULT_MAX_CHAIN_DEPTH)) as u8;
     // Story 4.15 (AD-9, AD-44): the chain cap, in company-currency units.
     let max_chain_spend = f.micros(rep, "max_chain_spend");
     // Story 4.2 (AD-9): the company week cap, in company-currency units.

@@ -1197,13 +1197,30 @@ impl ConfigWriter {
             return Err(left_behind(&why));
         }
         let errors_now = self.errors(BTreeMap::new())?;
-        let errors_after = self.errors(overrides)?;
+        let old_loads = errors_now.is_empty();
+        let errors_after = self.errors(overrides.clone())?;
         let new_errors = added_errors(errors_now, errors_after);
         if let Some(first) = new_errors.first() {
             return Err(WriteError::Invalid {
                 file: first.file.clone(),
                 findings: new_errors,
             });
+        }
+        // Story 4.17 (AD-15 *Migrate*; review round 1): a migration whose
+        // old side loads is classified snapshot to snapshot, and a widening
+        // one refused (no consent reaches an accept). Today the old side
+        // never loads (a file with an offer is an error, so the project
+        // builds no snapshot); such an accept is trusted because each offer
+        // was just checked to be exactly the app's own registered step of
+        // the whole project's current bytes (`check_offers`), a residual
+        // the PR names for the owner.
+        if old_loads {
+            let now = self.scan();
+            let mut then = now.clone();
+            then.extend(overrides.clone());
+            let label = overrides.keys().cloned().collect::<Vec<_>>().join(", ");
+            let found = self.classify_files(&label, now, then, &Patch::plain())?;
+            self.consented(found, None)?;
         }
         // Once more after the validation, before the first write: an edit
         // made meanwhile refuses the accept with nothing written.
@@ -1410,20 +1427,28 @@ impl ConfigWriter {
         // Story 4.17 (AD-15 *Migrate*): an Account renamed here is the same
         // Account, so a reference renamed with it is not widening; anything
         // else the migration widens is refused (no consent reaches a
-        // migration). A schema migration whose old files do not load is
-        // trusted: each offer was checked to be the app's own migration of
-        // exactly those bytes (plan question Q6).
-        if !self.user && self.errors_exact(disk.clone())?.is_empty() {
+        // migration). The old Accounts file is never parsed (an error by
+        // design, granting nothing), so it is left out of both sides; any
+        // other error fails closed as one `unclassified` widening, refused
+        // like the rest (review round 1).
+        {
             let patch = Patch {
                 renames: renames.iter().cloned().collect(),
                 ..Patch::default()
             };
-            let label = planned
+            let mut label = planned
                 .iter()
                 .map(|r| r.file.clone())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let found = self.classify_files(&label, disk.clone(), after.clone(), &patch)?;
+            if label.is_empty() {
+                label = LEGACY_ACCOUNTS_FILE.to_string();
+            }
+            let mut now = disk.clone();
+            now.remove(LEGACY_ACCOUNTS_FILE);
+            let mut then = after.clone();
+            then.remove(LEGACY_ACCOUNTS_FILE);
+            let found = self.classify_files(&label, now, then, &patch)?;
             self.consented(found, None)?;
         }
         let mut entries: Vec<HistoryEntry> = Vec::with_capacity(planned.len() + 1);

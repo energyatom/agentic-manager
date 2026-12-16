@@ -26,16 +26,34 @@ pub struct ConfigSnapshot {
 }
 
 impl ConfigSnapshot {
-    /// Story 4.17 (AD-15 *Create*): this project's own settings with no
-    /// seat, workflow, table, dashboard, Source, schema or skill: the side
-    /// a Blank project's first files are compared against.
-    pub(crate) fn bare(&self) -> ConfigSnapshot {
+    /// Story 4.17 (AD-15 *Create*; review round 1): the empty grant set a
+    /// created `company.yaml` is compared against: no team, `accepts`,
+    /// default model, budget, search provider, tool setting, MCP server,
+    /// price, rate, seat, workflow, table, dashboard, Source, schema or
+    /// skill, and the loader's default caps. Only words and facts that
+    /// grant nothing are this snapshot's own (the company's name, time
+    /// zone, currency and week start; the model capability facts).
+    pub(crate) fn empty_grants(&self) -> ConfigSnapshot {
+        let c = &self.company;
         ConfigSnapshot {
             hash: String::new(),
-            company: self.company.clone(),
-            prices: self.prices.clone(),
+            company: Company {
+                project_id: c.project_id.clone(),
+                name: c.name.clone(),
+                description: c.description.clone(),
+                timezone: c.timezone.clone(),
+                currency: c.currency.clone(),
+                week_start: c.week_start.clone(),
+                max_chain_depth: crate::kinds::DEFAULT_MAX_CHAIN_DEPTH,
+                max_chain_spend: None,
+                teams: Vec::new(),
+                hats: Vec::new(),
+                default_model: None,
+                budget: None,
+            },
+            prices: Prices::default(),
             capabilities: self.capabilities.clone(),
-            tools: self.tools.clone(),
+            tools: ToolsConfig::default(),
             seats: BTreeMap::new(),
             workflows: BTreeMap::new(),
             tables: BTreeMap::new(),

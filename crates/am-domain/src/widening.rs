@@ -87,6 +87,9 @@ pub enum WideningKind {
     PriceLowered,
     /// A currency rate lowered.
     RateLowered,
+    /// The company currency changed: every cap and budget keeps its number
+    /// in the new currency (review round 1).
+    CurrencyChanged,
     /// A skill folder created (a skill import).
     SkillAdded,
     /// An Account added to this Mac's list.
@@ -133,6 +136,7 @@ impl WideningKind {
             WideningKind::CleanupDelete => "cleanup_delete",
             WideningKind::PriceLowered => "price_lowered",
             WideningKind::RateLowered => "rate_lowered",
+            WideningKind::CurrencyChanged => "currency_changed",
             WideningKind::SkillAdded => "skill_added",
             WideningKind::AccountAdded => "account_added",
             WideningKind::AccountMoved => "account_moved",
@@ -167,16 +171,22 @@ pub struct Widening {
 }
 
 impl Widening {
-    /// What a consent compares: kind, file, subject and value.
-    fn key(&self) -> (WideningKind, String, String, String) {
+    /// What a consent compares: kind, file, subject, value and the
+    /// sentence shown (which holds the amounts: a consent to raise a cap to
+    /// 3 never covers raising it to 300).
+    fn key(&self) -> Key {
         (
             self.kind,
             self.file.clone(),
             self.subject.clone(),
             self.value.clone(),
+            self.sentence.clone(),
         )
     }
 }
+
+/// A consent's key of one widening.
+type Key = (WideningKind, String, String, String, String);
 
 /// A fingerprint of `widenings` (their keys, in order): the confirm token
 /// of an apply is bound to it, so a token issued for one list never
@@ -185,11 +195,12 @@ pub fn fingerprint(widenings: &[Widening]) -> String {
     let mut out = String::new();
     for w in widenings {
         out.push_str(&format!(
-            "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1e}",
+            "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1e}",
             w.kind.as_str(),
             w.file,
             w.subject,
-            w.value
+            w.value,
+            w.sentence
         ));
     }
     out
@@ -199,7 +210,7 @@ pub fn fingerprint(widenings: &[Widening]) -> String {
 #[derive(Clone, PartialEq, Eq)]
 enum Scope {
     /// Exactly this list, as shown before the confirm token was taken.
-    Listed(Vec<(WideningKind, String, String, String)>),
+    Listed(Vec<Key>),
     /// Every Account widening of these Account ids, and nothing else.
     Accounts(BTreeSet<String>),
 }

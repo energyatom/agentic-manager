@@ -970,6 +970,8 @@ fn consent_findings(name: &str, code: &str) -> Vec<String> {
     for at in token_offsets(code, CONSENT_TYPE) {
         let rest = &code[at + CONSENT_TYPE.len()..];
         let trimmed = rest.trim_start();
+        // A qualified path, `<WideningConsent>::listed` (review round 1).
+        let trimmed = trimmed.strip_prefix('>').map_or(trimmed, str::trim_start);
         let Some(after) = trimmed.strip_prefix("::") else {
             continue;
         };

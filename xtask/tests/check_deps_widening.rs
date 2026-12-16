@@ -108,6 +108,20 @@ fn a_consent_built_elsewhere_is_a_finding() {
             3,
         ),
         (
+            "a qualified path (review round 1)",
+            "crates/am-engine/src/driver.rs",
+            "fn sneak(w: &[Widening]) {\n    let _ = <WideningConsent>::listed(w);\n}\n",
+            "listed",
+            2,
+        ),
+        (
+            "a qualified path split over lines",
+            "crates/am-engine/src/step.rs",
+            "fn sneak() {\n    let _ = < am_domain::widening::WideningConsent >\n        ::typed_account_ids(vec![]);\n}\n",
+            "typed_account_ids",
+            3,
+        ),
+        (
             "listed from the CLI",
             "crates/am-app/src/accounts.rs",
             "fn sneak(w: &[Widening]) {\n    let _ = WideningConsent::listed(w);\n}\n",

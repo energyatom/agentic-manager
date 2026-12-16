@@ -19,7 +19,7 @@ context:
   - 'docs/deferred-register.md rows targeting 4.17 (DR-038, DR-053, DR-066, DR-095, DR-106, DR-133, DR-134, DR-177, DR-189, DR-229, DR-258, DR-263, DR-277, DR-282, DR-300, DR-301, DR-312, DR-338, DR-359, DR-375)'
   - 'story-one-proposal-shape-part-2b-apply-undo-own-edit-plan.md (4.33b, questions 6 and 7)'
 warnings: [split-proposed, owner-gates-open]
-source_seal: 2f91f7142cd35f99a2e8194e77e9abf4e95f70214170b8ebd08e8951610a6b64
+source_seal: 24cf0e9ee1175c9cf8bf0b6dd8e1bdf9a4029366a41bcb57921c79e3630431fe
 ---
 
 # Plan: story 4.17, one privilege-widening classifier (part a)
@@ -126,13 +126,18 @@ Built the most conservative way; the build did not stop for them. The PR stays u
 3. **No new dev-dependency**: the compile-fail test is a rustdoc `compile_fail` doctest plus a source scan, and the property test is a seeded generator, instead of `trybuild` and `proptest`. *Recommend: keep; adding either is your call.*
 4. **`cleanup: delete` stays refused** by the loader until part b, because until story 18 holds Reload a hand edit to `delete` would apply unchecked once lifted. *Recommend: keep until 4.18 ships, lift in 4.17b behind the typed Source id.*
 5. **4.32's refusal of a cloud-model step reading a drop folder stays** until a per-Source confirmation can be stored (the approved grant set, story 18). *Recommend: keep.*
-6. **A schema migration (story 1.10) whose old files do not load** is trusted, because the writer checks each offer is exactly the app's own migration; one whose old side loads is classified, and a widening one is refused. *Recommend: keep.*
+6. **A schema migration (story 1.10) whose old files do not load** is trusted, because the writer checks each offer is exactly the app's own migration; one whose old side loads is classified, and a widening one is refused. (Review round 1: the classification was missing from `accept_migrations` and is added; the old side never loads today, so this is question 14, DR-376.) *Recommend: keep.*
 7. **Every Proposal keeps the two-call exchange** (4.33b Q7), a non-widening one showing "no widening". *Recommend: keep until the UI (epic 6) decides the one-call flow.*
 8. **`text_fallback` switched on** is classified as widening (it sends file text that was refused with zero bytes before). AD-15 does not list it. *Recommend: keep, and add it to AD-15.*
 9. **A Source's `owner_seat`, type, output, render switch and scope** are classified as widening (`source_changed`); AD-15 names only Source limits. *Recommend: keep.*
 10. **A project with an error** classifies every write as `unclassified` (one confirmation), since no snapshot loads. *Recommend: keep.*
 11. **Cloud is decided without the Accounts list**: only the two reserved local Accounts, with no `-cloud`/`:cloud` model tag, count as on this Mac; a keyless loopback Account counts as cloud until story 18 gives the classifier the confirmed destinations. *Recommend: keep.*
 12. **4.33b question 6 (RESOLVE_SITES)**: the person stays proved by type only up to the Inbox route; the new consent makes the writer refuse a widening apply without the confirmation, which closes DR-375, but a holder of the store `Writer` on the apply chain could still pass a forged `Actor::Human`. *Recommend: keep RESOLVE_SITES as is.*
+13. **An empty `include:`** on a linked folder is every file, and a `config.widened` entry carries a `value` arg. *Recommend: keep.*
+14. **(Review round 1) Schema migrations are trusted in practice** (DR-376): their old side never loads, so ticket 17's snapshot-to-snapshot comparison would need a loader for the older schema. *Recommend: accept for v1; the architect records it in AD-15.*
+15. **(Review round 1, low 7) A seat's `team:` move** is not widening on its own; its effects are judged where they happen (a declared document's owner, a trigger edge, a review seat). *Recommend: keep.*
+16. **(Review round 1) `currency_changed`** is a new kind, not in AD-15. *Recommend: keep and add it to AD-15.*
+17. **(Review round 1) The approved grant set** (ticket 17: "a versioned record with its hash") is written by neither 4.17a nor 4.17b; ticket 18 carries the fingerprint on each committed apply, the baseline and the first-load hold (DR-377). *Recommend: 4.18 owns the whole record; Sofia moves the clause.*
 
 ## Verification
 
@@ -201,6 +206,51 @@ error: could not compile `am-e2e` (test "widening_proposal_classified") due to 4
 - T1: `tables/others.yaml` is already on team `side`; the case now moves it to `core`.
 - T1: a folder inside the project is linked read-only by the loader, so the write switch is tried on a `~/` folder; an empty `include` list reads every file, so dropping the last include pattern is `folder_include_widened`.
 
+## Review round 1 (security, PR 209 at a712dcd)
+
+Fixes, tests first: (1) a company `currency` change is widening (new kind `currency_changed`, naming both currencies and that every cap keeps its number); (2) a step on a seat the workflow did not run on before (a new step id, or a fan-out step made plain), and a new step's `max_tokens`/`max_returns` above the workflow's before ceiling; (3) every event-trigger edge is re-judged across files, so a workflow's or the producing workflow's `team:` change that makes a trigger cross teams is `trigger_into_team`; (4) a created `company.yaml` (and a re-create after a hand delete) is compared against an empty grant set (`ConfigSnapshot::empty`), caps against the loader's defaults; (5) `accept_migrations` classifies when its old side loads and refuses a widening one; when it does not load (always, today: a project with an offer builds no snapshot) it is trusted and recorded as a residual (owner question); (6) the Account migration classifies with the never-parsed `models/accounts.yaml` left out of both sides and fails closed as `unclassified` on any other error; lows: (8) a built-in tool's effective `max_uses_per_step` (override or manifest default) raised, in both directions of an override; (9) `capability_on` names its provider and `folder_linked` its access, and a consent's key holds the sentence (so the amounts shown); (10) a service price's `unit` change is `price_lowered`; (11) check-deps matches `<WideningConsent>::` qualified paths. (7) a seat's `team:` move stays not widening on its own (owner question). Ticket 17 says a rate added is not widening, so an added `rates:` entry stays unflagged; the currency change covers adding a new currency with its rate.
+
+### Red run (review round 1)
+
+Run 2026-12-16 before any source change of this round (`CARGO_TARGET_DIR=~/cargo-target/s417`):
+
+```text
+$ cargo nextest run -p am-config --test widening_review --no-fail-fast
+    thread 'a_created_company_is_compared_against_an_empty_grant_set' panicked at crates/am-config/tests/widening_review.rs:225:5:
+    []
+    thread 'an_account_migration_of_a_project_with_another_error_fails_closed' panicked at crates/am-config/tests/widening_review.rs:275:10:
+    called `Result::unwrap_err()` on an `Ok` value: [HistoryEntry { ... file: "models/accounts.yaml", kind: Removal, ...
+    thread 'a_fan_out_step_turned_into_a_plain_step_on_another_seat_is_widening' panicked at crates/am-config/tests/widening_review.rs:166:5:
+    []
+    thread 'a_company_re_created_after_a_hand_delete_is_compared_against_an_empty_grant_set' panicked at crates/am-config/tests/widening_review.rs:246:5:
+    [Widening { kind: CapabilityOn, file: "seats/alpha.md", subject: "alpha", value: "web_search", ... (no default_model_account, no accepts_added)
+    thread 'a_company_currency_change_is_widening_naming_both_currencies' panicked at crates/am-config/tests/widening_review.rs:92:28:
+    currency_changed: []
+    thread 'a_built_in_tool_cap_override_removed_or_set_past_its_default_is_widening' panicked at crates/am-config/tests/widening_review.rs:324:5:
+    []
+    thread 'a_service_price_unit_change_is_widening' panicked at crates/am-config/tests/widening_review.rs:374:5:
+    []
+    thread 'a_capability_sentence_names_its_provider_and_a_folder_sentence_its_access' panicked at crates/am-config/tests/widening_review.rs:407:5:
+    Switches browse on for seat beta.
+    thread 'a_consent_shown_one_amount_does_not_cover_another' panicked at crates/am-config/tests/widening_review.rs:427:57:
+    called `Result::unwrap_err()` on an `Ok` value: HistoryEntry { ... file: "seats/alpha.md", kind: Edit, ...
+    thread 'a_step_replaced_by_one_on_a_seat_the_workflow_did_not_use_is_widening' panicked at crates/am-config/tests/widening_review.rs:126:5:
+    []
+    thread 'a_team_change_that_makes_a_trigger_cross_teams_is_widening' panicked at crates/am-config/tests/widening_review.rs:190:5:
+    []
+     Summary [   0.478s] 12 tests run: 1 passed, 11 failed, 0 skipped
+
+$ cargo nextest run -p xtask --test check_deps_widening
+    thread 'a_consent_built_elsewhere_is_a_finding' panicked at xtask/tests/check_deps_widening.rs:134:9:
+    a qualified path (review round 1): must fail
+     Summary [   0.421s] 2 tests run: 1 passed, 1 failed, 0 skipped
+```
+
+The one test that passed in the red run, `an_account_migration_of_a_project_whose_only_error_is_the_old_file_applies`, guards the fix of item 6 (the old file's own error must not refuse the migration). Test corrections while writing the red run (fixture errors made the first cases `unclassified`): the fan-out case uses `rows-documents` with a new seat that may write tables, and the trigger case moves workflows created in the test instead of `digest`, whose team another team's `accepts` names.
+
+After the fix: `writer_runs_one_edit_at_a_time` (tests/writer.rs) raced eight raises of one cap through classify-then-confirm; with the amounts in the consent key each later raise is refused as changed since its list, so the test now races eight non-widening edits (its point is the writer's one-at-a-time order).
+
 ## Finishes
 
 - finished 2026-12-16T12:24:24Z, source 2f91f7142cd3
+- finished 2026-12-16T12:58:09Z, source 24cf0e9ee117

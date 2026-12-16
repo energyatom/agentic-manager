@@ -113,6 +113,7 @@ pub fn is_widening(
     // Schemas describe output shapes only: no host, tool, cap or file.
     let _schemas = &a.schemas;
     cx.owning_teams();
+    cx.trigger_edges();
     cx.cloud_moves();
     cx.gate_seats();
     cx.done()
@@ -314,7 +315,8 @@ impl Cx<'_> {
             name: _,
             description: _,
             timezone: _,
-            currency: _,
+            // Every cap and budget is counted in it (review round 1).
+            currency,
             week_start: _,
             max_chain_depth,
             max_chain_spend,
@@ -324,6 +326,18 @@ impl Cx<'_> {
             budget,
         } = &self.a.company;
         let b = &self.b.company;
+        if *currency != b.currency {
+            self.push(
+                WideningKind::CurrencyChanged,
+                f,
+                f,
+                currency,
+                format!(
+                    "Changes the company currency from {} to {currency}: every cap and budget keeps its number, now counted in {currency}, so a cap may allow much more spending.",
+                    b.currency
+                ),
+            );
+        }
         self.count(
             f,
             f,
@@ -465,9 +479,10 @@ impl Cx<'_> {
                 unit,
                 micros_per_unit,
             } = s;
-            if let Some(old) = b.services.iter().find(|o| &o.id == id)
-                && *micros_per_unit < old.micros_per_unit
-            {
+            let Some(old) = b.services.iter().find(|o| &o.id == id) else {
+                continue;
+            };
+            if *micros_per_unit < old.micros_per_unit {
                 self.push(
                     WideningKind::PriceLowered,
                     f,
@@ -476,6 +491,20 @@ impl Cx<'_> {
                     format!(
                         "Lowers the price of {id} from {} to {} USD per {unit}.",
                         money(old.micros_per_unit),
+                        money(*micros_per_unit)
+                    ),
+                );
+            }
+            // Another unit may count the same use as less spending.
+            if *unit != old.unit {
+                self.push(
+                    WideningKind::PriceLowered,
+                    f,
+                    id,
+                    unit,
+                    format!(
+                        "Changes the unit of {id}'s price from {} to {unit} (at {} USD each), so the same use may count as less spending.",
+                        old.unit,
                         money(*micros_per_unit)
                     ),
                 );
@@ -556,23 +585,22 @@ impl Cx<'_> {
                 format!("Sends the project's searches to the Account {p}."),
             );
         }
+        // A tool's cap is its override, or its manifest's default with
+        // none (review round 1): an override removed, or set past the
+        // default, raises it.
+        let mut ids: BTreeSet<String> = b.builtin.iter().map(|o| o.id.clone()).collect();
         for t in builtin {
             let BuiltinToolSetting {
                 id,
-                max_uses_per_step,
+                // Judged through `tool_cap` below.
+                max_uses_per_step: _,
             } = t;
-            let old = b
-                .builtin
-                .iter()
-                .find(|o| &o.id == id)
-                .and_then(|o| o.max_uses_per_step);
-            self.cap(
-                f,
-                id,
-                "max_uses_per_step",
-                old.map(|v| i64::from(v) * 1_000_000),
-                max_uses_per_step.map(|v| i64::from(v) * 1_000_000),
-            );
+            ids.insert(id.clone());
+        }
+        for id in &ids {
+            if let (Some(old), Some(new)) = (tool_cap(&b.builtin, id), tool_cap(builtin, id)) {
+                self.count(f, id, "max_uses_per_step", u64::from(old), u64::from(new));
+            }
         }
         for s in mcp_servers {
             let McpServer {
@@ -732,7 +760,10 @@ impl Cx<'_> {
                     &f,
                     id,
                     name,
-                    format!("Switches {name} on for seat {id}."),
+                    format!(
+                        "Switches {name} on for seat {id}, run by {}.",
+                        provider_words(provider)
+                    ),
                 );
             }
             let old_provider = old.map(|o| self.renamed(&o.provider));
@@ -813,7 +844,10 @@ impl Cx<'_> {
                     &f,
                     id,
                     fid,
-                    format!("Links the folder {fid} ({path}) to seat {id}."),
+                    format!(
+                        "Links the folder {fid} ({path}) to seat {id}, {}.",
+                        access_words(*access)
+                    ),
                 );
                 continue;
             };
@@ -873,12 +907,10 @@ impl Cx<'_> {
             caps,
             steps,
         } = a;
-        let old_on: BTreeSet<String> = b
-            .map(|w| w.triggers.iter().filter_map(event_on).collect())
-            .unwrap_or_default();
-        for t in triggers {
-            self.trigger(&f, id, team, t, &old_on);
-        }
+        // Event triggers are judged across files with the team they start
+        // (`trigger_edges`); a schedule starts this workflow's own runs,
+        // under its caps.
+        let _judged_across_files = (team, triggers);
         let old = b.and_then(|w| w.caps.clone()).unwrap_or_default();
         let had = b.is_some_and(|w| w.caps.is_some());
         let Caps {
@@ -918,7 +950,7 @@ impl Cx<'_> {
         );
         for s in steps {
             let old = b.and_then(|w| w.steps.iter().find(|o| o.id == s.id));
-            self.step(&f, id, old, s);
+            self.step(&f, id, b, old, s);
         }
         // A step with a human gate removed with its step removes the gate.
         if let Some(bw) = b {
@@ -942,50 +974,12 @@ impl Cx<'_> {
         // edit judged at Reload (story 4.18). Nothing runs from it.
     }
 
-    fn trigger(&mut self, f: &str, id: &str, team: &str, t: &Trigger, old_on: &BTreeSet<String>) {
-        match t {
-            // A schedule starts this workflow's own runs, under its caps.
-            Trigger::Schedule {
-                cron: _,
-                timezone: _,
-                catch_up: _,
-            } => {}
-            Trigger::Event { on, only_if: _ } => {
-                if old_on.contains(on) {
-                    return;
-                }
-                if let Some(from) = self.event_team(on)
-                    && from != team
-                {
-                    self.push(
-                        WideningKind::TriggerIntoTeam,
-                        f,
-                        id,
-                        on,
-                        format!("Lets {on}, work of team {from}, start {id} of team {team}."),
-                    );
-                }
-            }
-        }
-    }
-
-    /// The team whose work an event names.
-    fn event_team(&self, on: &str) -> Option<String> {
-        let (kind, rest) = on.split_once(':')?;
-        let a = self.a;
-        match kind {
-            "workflow_completed" => a.workflows.get(rest).map(|w| w.team.clone()),
-            "step_completed" => {
-                let (wf, _) = rest.split_once('/')?;
-                a.workflows.get(wf).map(|w| w.team.clone())
-            }
-            "document_updated" => document_owners(a).get(rest).cloned(),
-            // Another event names no team's work.
-            _other => None,
-        }
-    }
-
-    fn step(&mut self, f: &str, wf: &str, b: Option<&Step>, a: &Step) {
+    /// A step of workflow `wf`: `b` is the step of the same id before, and
+    /// `wfb` the workflow before (`None`: a created workflow). A new step
+    /// of an existing workflow is compared with every step it had (review
+    /// round 1): a seat none of them ran on, or a `max_tokens` or
+    /// `max_returns` past all of theirs, is widening.
+    fn step(&mut self, f: &str, wf: &str, wfb: Option<&Workflow>, b: Option<&Step>, a: &Step) {
         let Step {
             id,
             seat,
@@ -1042,25 +1036,34 @@ impl Cx<'_> {
             old_limits.wall_clock.as_secs(),
             wall_clock.as_secs(),
         );
-        let old_tokens = b.and_then(|o| o.max_tokens);
-        if let Some(n) = max_tokens
-            && old_tokens.is_none_or(|o| *n > o)
-            && b.is_some()
+        // What this step is compared with: its own earlier self, or, new in
+        // an existing workflow, every step the workflow had.
+        let peers: Vec<&Step> = match (b, wfb) {
+            (Some(o), _) => vec![o],
+            (None, Some(w)) => w.steps.iter().collect(),
+            (None, None) => Vec::new(),
+        };
+        if !peers.is_empty()
+            && peers
+                .iter()
+                .all(|o| tokens_raised(o.max_tokens, *max_tokens))
         {
+            let to =
+                max_tokens.map_or_else(|| "the engine's own choice".to_string(), |n| n.to_string());
             self.push(
                 WideningKind::CapRaised,
                 f,
                 wf,
                 &what("max_tokens"),
-                format!("Raises {wf}'s step {id} max_tokens to {n}."),
+                format!("Raises {wf}'s step {id} max_tokens to {to}."),
             );
         }
-        if let Some(o) = b {
+        if let Some(most) = peers.iter().map(|o| o.max_returns).max() {
             self.count(
                 f,
                 wf,
                 &what("max_returns"),
-                u64::from(o.max_returns),
+                u64::from(most),
                 u64::from(*max_returns),
             );
         }
@@ -1142,30 +1145,26 @@ impl Cx<'_> {
                 format!("Moves the human gate {s} to a seat with a model, so a model stands where a person reviewed."),
             );
         }
-        // The seat.
-        if let Some(old) = b
-            && old.seat.is_some()
-            && seat.is_some()
-            && old.seat != *seat
-        {
-            let to = seat.clone().unwrap_or_default();
-            self.push(
-                WideningKind::StepSeat,
-                f,
-                s,
-                &to,
-                format!("Moves {s} to seat {to}, which gains its instruction and inputs."),
-            );
-        }
-        // Fan-out seats: a seat the step did not run on before.
-        if !seats.is_empty() {
-            let mut before: BTreeSet<&String> = BTreeSet::new();
-            if let Some(o) = b {
-                before.extend(o.seats.iter());
-                before.extend(o.seat.iter());
+        // The seats: one the step (or, for a new step, the workflow) did not
+        // run on before gains its instruction and inputs.
+        if !peers.is_empty() {
+            let before: BTreeSet<&String> = peers
+                .iter()
+                .flat_map(|o| o.seat.iter().chain(o.seats.iter()))
+                .collect();
+            if let Some(to) = seat
+                && !before.contains(to)
+            {
+                self.push(
+                    WideningKind::StepSeat,
+                    f,
+                    s,
+                    to,
+                    format!("Moves {s} to seat {to}, which gains its instruction and inputs."),
+                );
             }
             for x in seats {
-                if !before.contains(x) && b.is_some() {
+                if !before.contains(x) {
                     self.push(
                         WideningKind::FanOutSeat,
                         f,
@@ -1577,20 +1576,9 @@ impl Cx<'_> {
                 );
             }
         }
-        if let Some(t) = trigger {
-            let old_on: BTreeSet<String> = b
-                .and_then(|o| o.trigger.as_ref())
-                .and_then(event_on)
-                .into_iter()
-                .collect();
-            let team = self
-                .a
-                .seats
-                .get(owner_seat)
-                .map(|x| x.team.clone())
-                .unwrap_or_default();
-            self.trigger(&f, id, &team, t, &old_on);
-        }
+        // An event trigger is judged across files with its owner seat's
+        // team (`trigger_edges`).
+        let _judged_across_files = trigger;
         let delete = match cleanup {
             am_domain::CleanupPolicy::Delete => true,
             am_domain::CleanupPolicy::Archive | am_domain::CleanupPolicy::Keep => false,
@@ -1681,6 +1669,28 @@ impl Cx<'_> {
                     ),
                 );
             }
+        }
+    }
+
+    /// Every event trigger that starts one team's work from another's
+    /// (review round 1), judged on both sides across files: a trigger
+    /// added, a workflow's `team:` changed, the producing workflow's team
+    /// changed or a Source's owner seat moved each counts when the edge
+    /// crosses teams after the write and did not cross the same way before.
+    fn trigger_edges(&mut self) {
+        let before: BTreeSet<Edge> = edges(self.b).into_iter().map(|(_, e)| e).collect();
+        for (file, e) in edges(self.a) {
+            let (subject, on, from, to) = &e;
+            if from == to || before.contains(&e) {
+                continue;
+            }
+            self.push(
+                WideningKind::TriggerIntoTeam,
+                &file,
+                subject,
+                on,
+                format!("Lets {on}, work of team {from}, start {subject} of team {to}."),
+            );
         }
     }
 
@@ -1798,15 +1808,98 @@ impl Cx<'_> {
     }
 }
 
-/// The `on` of an event trigger.
-fn event_on(t: &Trigger) -> Option<String> {
-    match t {
-        Trigger::Event { on, only_if: _ } => Some(on.clone()),
+/// An event trigger's edge: (the workflow or Source it starts, its `on`,
+/// the team whose work `on` names, the team it starts).
+type Edge = (String, String, String, String);
+
+/// Every event trigger of `snap` whose `on` names a team's work, with its
+/// file.
+fn edges(snap: &ConfigSnapshot) -> Vec<(String, Edge)> {
+    let mut out = Vec::new();
+    let mut add = |file: String, subject: &str, t: &Trigger, to: &str| match t {
+        Trigger::Event { on, only_if: _ } => {
+            if let Some(from) = event_team(snap, on) {
+                out.push((
+                    file,
+                    (subject.to_string(), on.clone(), from, to.to_string()),
+                ));
+            }
+        }
+        // A schedule starts the workflow's own runs, under its caps.
         Trigger::Schedule {
             cron: _,
             timezone: _,
             catch_up: _,
-        } => None,
+        } => {}
+    };
+    for (id, wf) in &snap.workflows {
+        for t in &wf.triggers {
+            add(workflow_file(id), id, t, &wf.team);
+        }
+    }
+    for (id, src) in &snap.sources {
+        if let Some(t) = &src.trigger {
+            let to = snap
+                .seats
+                .get(&src.owner_seat)
+                .map(|x| x.team.clone())
+                .unwrap_or_default();
+            add(format!("sources/{id}.yaml"), id, t, &to);
+        }
+    }
+    out
+}
+
+/// The team whose work an event names.
+fn event_team(snap: &ConfigSnapshot, on: &str) -> Option<String> {
+    let (kind, rest) = on.split_once(':')?;
+    match kind {
+        "workflow_completed" => snap.workflows.get(rest).map(|w| w.team.clone()),
+        "step_completed" => {
+            let (wf, _) = rest.split_once('/')?;
+            snap.workflows.get(wf).map(|w| w.team.clone())
+        }
+        "document_updated" => document_owners(snap).get(rest).cloned(),
+        // Another event names no team's work.
+        _other => None,
+    }
+}
+
+/// A built-in tool's `max_uses_per_step` under `settings`: its override,
+/// or its manifest's default (`None`: not a built-in tool).
+fn tool_cap(settings: &[BuiltinToolSetting], id: &str) -> Option<u32> {
+    settings
+        .iter()
+        .find(|o| o.id == id)
+        .and_then(|o| o.max_uses_per_step)
+        .or_else(|| am_domain::tool_manifest::builtin_tool(id).map(|m| m.max_uses_per_step))
+}
+
+/// A step's `max_tokens` from `old` to `new` is raised: a larger number,
+/// or one set or unset where the engine's own choice (`None`) may be
+/// larger or smaller.
+fn tokens_raised(old: Option<u32>, new: Option<u32>) -> bool {
+    match (old, new) {
+        (Some(o), Some(n)) => n > o,
+        (Some(_), None) | (None, Some(_)) => true,
+        (None, None) => false,
+    }
+}
+
+/// Who runs a capability, for its sentence.
+fn provider_words(provider: &str) -> String {
+    if provider == am_domain::capability::BUILTIN_PROVIDER {
+        "the app's built-in provider".to_string()
+    } else {
+        format!("the Account {provider}")
+    }
+}
+
+/// A linked folder's access, for its sentence.
+fn access_words(access: Access) -> &'static str {
+    match access {
+        Access::Read => "to read only (access: read)",
+        Access::ReadWrite => "to read and write (access: read_write)",
     }
 }
 

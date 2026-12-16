@@ -40,9 +40,9 @@ impl ConfigWriter {
 
     /// The widenings of a write that takes the tracked files from `now` to
     /// `then`. A project with no `company.yaml` before (a Blank project
-    /// being made) is compared against the new project's own settings with
-    /// no seat, workflow, table, Source or skill: everything those grant is
-    /// new.
+    /// being made, or one whose `company.yaml` was deleted by hand) is
+    /// compared against an empty grant set (AD-15 *Create*): everything the
+    /// project grants is new, caps against the loader's defaults.
     pub(super) fn classify_files(
         &self,
         label: &str,
@@ -68,7 +68,7 @@ impl ConfigWriter {
         let before = self.snapshot_of(now)?;
         let after = self.snapshot_of(then)?;
         let before = match (before, &after) {
-            (None, Some(a)) if blank => Some(a.bare()),
+            (None, Some(a)) if blank => Some(a.empty_grants()),
             (b, _) => b,
         };
         Ok(is_widening(before.as_ref(), after.as_ref(), label, patch))
