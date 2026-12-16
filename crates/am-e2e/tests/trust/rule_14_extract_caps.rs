@@ -284,11 +284,17 @@ async fn a_parse_past_the_time_cap_is_stopped() {
 async fn a_child_that_hangs_is_killed_at_the_time_cap() {
     let linked = Linked::new();
     linked.write("a.txt", b"x");
+    // The cap is long enough that a loaded machine starts the shell and has
+    // it write its mark well inside it (a 0.5 s cap was passed before the
+    // shell had begun, which is `NotStarted`, not the file's; found under
+    // load 2026-12-15, DR-373). What is proved is unchanged: the cap, not
+    // the child's own `sleep 30`, ends it, and it is the file's.
+    let cap = Duration::from_secs(5);
     // `\006`: it began on the file, then hung (PR 184, question 2).
     let ex = Extractor::new(
         shell("cat >/dev/null; printf '\\006'; sleep 30"),
         ExtractCaps {
-            time_limit: Duration::from_millis(500),
+            time_limit: cap,
             ..caps()
         },
     );
@@ -297,10 +303,14 @@ async fn a_child_that_hangs_is_killed_at_the_time_cap() {
         .extract_file(&linked.root, "a.txt", ExtractKind::Text)
         .await
         .unwrap_err();
+    let took = started.elapsed();
     assert!(matches!(err, Refusal::TimedOut { .. }), "{err:?}");
+    // Not before the cap (it hangs; nothing else ended it) ...
+    assert!(took >= cap, "ended before the cap: {took:?}");
+    // ... and not at the child's own end (30 s): killed, not waited for.
     assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "killed, not waited for"
+        took < Duration::from_secs(20),
+        "killed, not waited for: {took:?}"
     );
     still_up(&extractor(caps()), &linked).await;
 }
