@@ -56,6 +56,13 @@ def install(base):
         shutil.copy(os.path.join(ROOT, rel), dst)
     os.chmod(os.path.join(base, STUB), 0o755)
     put(base, ".githooks/pre-commit", FAKE_PRE_COMMIT, 0o755)
+    put(base, "justfile", JUSTFILE)
+
+
+# A small gate: the ref gate compares a stamped commit's justfile with main's.
+JUSTFILE = ("export X := \"1\"\n\n# The gate.\ncheck: gate-start lint test gate-stamp\n\n"
+            "gate-start:\n    python3 start\n\nlint:\n    echo lint\n\n"
+            "[no-exit-message]\ntest: lint\n    echo test\n\ngate-stamp:\n    python3 stamp\n")
 
 
 class RefGate(unittest.TestCase):
@@ -200,10 +207,15 @@ class RefGate(unittest.TestCase):
 
     def test_a_replayed_commit_is_refused(self):
         tip = self.gated_tip()
+        tree = self.ok("rev-parse", tip + "^{tree}")
         # Back to the parent: it is on the branch, so that is allowed.
         self.ok("reset", "-q", "--hard", "HEAD~1")
-        # The stamp was used up by the commit: putting it back is refused.
-        self.refused("update-ref", "refs/heads/story/x", tip, ref="refs/heads/story/x")
+        # The stamp was used up by the commit: another commit of the same tree
+        # and parent is refused.
+        again = self.ok("commit-tree", tree, "-p", "HEAD", "-m", "again")
+        self.refused("update-ref", "refs/heads/story/x", again, ref="refs/heads/story/x")
+        # The gated commit itself is in the hook's ledger: going back to it is fine.
+        self.ok("update-ref", "refs/heads/story/x", tip)
 
     # -- review round 1 (2026-12-16) ----------------------------------------
 
@@ -289,9 +301,97 @@ class RefGate(unittest.TestCase):
     def test_r1_5_local_main_keeps_its_gate_on_a_forged_origin(self):
         with open(os.path.join(self.repo, STUB), "a") as f:
             f.write("exit 0\n")
-        tip = self.gated_tip()
+        self.ok("add", "-A")
+        self.ok("-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "stub")
+        tip = self.rev("HEAD")
         self.ok("update-ref", "refs/remotes/origin/main", tip)
         self.refused("update-ref", "refs/heads/main", tip, ref="refs/heads/main")
+
+    # -- review round 2 (2026-12-16) ----------------------------------------
+
+    def test_r2_1_a_branch_written_around_the_hook_launders_nothing(self):
+        # Finding 1: a ref file written by hand, or a branch made with hooks
+        # off, is not "already on a branch": only origin and the hook's own
+        # record of the tips it let through count.
+        new = self.ungated()
+        self.ok("reset", "-q", "--hard")
+        put(self.repo, ".git/refs/heads/handmade", new + "\n")
+        self.refused("branch", "copy", "handmade", ref="refs/heads/copy")
+        self.refused("update-ref", "refs/heads/story/x", new, ref="refs/heads/story/x")
+        self.ok("-c", "core.hooksPath=/dev/null", "branch", "nohook", new)
+        self.refused("branch", "copy2", "nohook", ref="refs/heads/copy2")
+        # A tip the hook let through still counts.
+        tip = self.gated_tip()
+        self.ok("branch", "copy3", tip)
+        self.ok("branch", "-m", "copy3", "copy4")
+
+    def test_r2_2_grafts_and_replacements_launder_nothing(self):
+        new = self.ungated()
+        self.ok("reset", "-q", "--hard")
+        base = self.rev("refs/remotes/origin/main")
+        # A graft that makes origin/main's commit a child of the ungated one.
+        put(self.repo, ".git/info/grafts", "%s %s\n" % (base, new))
+        self.refused("update-ref", "refs/heads/g1", new, ref="refs/heads/g1")
+        os.remove(os.path.join(self.repo, ".git/info/grafts"))
+        graft = os.path.join(self.t, "grafts")
+        put(self.t, "grafts", "%s %s\n" % (base, new))
+        env = dict(self.env, GIT_GRAFT_FILE=graft)
+        self.refused("update-ref", "refs/heads/g2", new, ref="refs/heads/g2", env=env)
+        env = dict(self.env, GIT_COMMIT_GRAPH="1", GIT_TEST_COMMIT_GRAPH="1", GIT_NO_REPLACE_OBJECTS="0")
+        self.refused("update-ref", "refs/heads/g3", new, ref="refs/heads/g3", env=env)
+
+    def test_r2_3_a_no_verify_commit_never_stamps(self):
+        # Finding 3: an editor (or anything) named pre-commit that runs the
+        # gate's steps, under `git commit --no-verify`.
+        put(self.t, "elsewhere/pre-commit", fake_pre_commit(after='echo "msg" > "$1"'), 0o755)
+        self.change("evil\n", rel="src/evil.rs")
+        env = dict(self.env, GIT_EDITOR=os.path.join(self.t, "elsewhere", "pre-commit"))
+        self.refused("commit", "-q", "--no-verify", ref="refs/heads/story/x", env=env)
+        self.refused("commit", "-q", "-n", ref="refs/heads/story/x", env=env)
+        # The hook's own file run as the editor gets an argument, not a hook's run.
+        env = dict(self.env, GIT_EDITOR=os.path.join(self.repo, ".githooks", "pre-commit"))
+        self.set_pre_commit(fake_pre_commit(after='[ -n "$1" ] && echo "msg" > "$1"; true'))
+        self.refused("commit", "-q", "--no-verify", ref="refs/heads/story/x", env=env)
+        self.assertEqual(self.stamp_files(), [])
+
+    def test_r2_4_a_stamped_commit_keeps_mains_gate_and_its_justfile_recipes(self):
+        # Finding 4: the stamp proves only that the worktree's own justfile
+        # passed; the commit must keep main's gate, stub and check recipes.
+        cases = (
+            ("justfile", JUSTFILE.replace("echo lint", "true")),
+            ("justfile", JUSTFILE.replace("export X := \"1\"", "set shell := [\"true\"]")),
+            ("justfile", JUSTFILE.replace("gate-start lint test", "gate-start test")),
+            ("justfile", JUSTFILE.replace("gate-start lint test gate-stamp", "gate-stamp gate-start lint test")),
+            ("justfile", JUSTFILE.replace("[no-exit-message]\n", "[linux]\n")),
+            ("justfile", JUSTFILE.replace("test: lint", "test:")),
+            (GATE, None),
+            (STUB, None),
+        )
+        for n, (rel, text) in enumerate(cases):
+            path = os.path.join(self.repo, rel)
+            if text is None:
+                with open(path, "a") as f:
+                    f.write("# edited\n")
+            else:
+                put(self.repo, rel, text)
+            self.change("try %d\n" % n)
+            self.refused("commit", "-q", "-m", "try %d" % n, ref="refs/heads/story/x")
+            self.ok("checkout", "-q", "HEAD", "--", rel)
+            self.ok("reset", "-q")
+        # A new recipe added to the check, and other recipes, are fine.
+        put(self.repo, "justfile", JUSTFILE.replace("lint test gate-stamp", "lint test extra gate-stamp")
+            + "\nextra:\n    echo extra\n\nother:\n    echo other\n")
+        self.change("fine\n")
+        self.ok("commit", "-q", "-m", "fine")
+
+    def test_r2_10_symlinks_and_gitlinks_are_not_documents(self):
+        os.makedirs(os.path.join(self.repo, "docs"))
+        os.symlink("../src/a.txt", os.path.join(self.repo, "docs", "link"))
+        self.ok("add", "-A")
+        self.refused("commit", "-q", "--no-verify", "-m", "link", ref="refs/heads/story/x")
+        self.ok("rm", "-q", "--cached", "docs/link")
+        self.ok("update-index", "--add", "--cacheinfo", "160000,%s,docs/sub" % self.rev("HEAD"))
+        self.refused("commit", "-q", "--no-verify", "-m", "gitlink", ref="refs/heads/story/x")
 
     # -- git's other commit paths ------------------------------------------
 
@@ -423,9 +523,16 @@ class RefGate(unittest.TestCase):
 
     # -- fail closed -------------------------------------------------------
 
-    def test_no_local_main_fails_closed(self):
+    def test_no_local_main_nor_origin_main_fails_closed(self):
         self.ok("-c", "core.hooksPath=/dev/null", "update-ref", "-d", "refs/heads/main")
+        self.ok("-c", "core.hooksPath=/dev/null", "update-ref", "--no-deref", "-d", "refs/remotes/origin/HEAD")
+        self.ok("-c", "core.hooksPath=/dev/null", "update-ref", "-d", "refs/remotes/origin/main")
         self.refused("branch", "b5", ref="refs/heads/b5")
+
+    def test_r2_7_local_main_can_be_made_from_origin_main(self):
+        self.ok("-c", "core.hooksPath=/dev/null", "update-ref", "-d", "refs/heads/main")
+        self.ok("branch", "main", "origin/main")
+        self.assertEqual(self.rev("refs/heads/main"), self.rev("refs/remotes/origin/main"))
 
     def test_a_broken_gate_on_main_fails_closed(self):
         self.ok("switch", "-q", "main")
@@ -435,16 +542,17 @@ class RefGate(unittest.TestCase):
         self.ok("switch", "-q", "story/x")
         self.refused("branch", "b6", ref="refs/heads/b6")
 
-    def test_no_python_fails_closed(self):
+    def test_r2_5_programs_and_functions_on_path_are_not_used(self):
+        # Finding 5: a python3, cat or ps on PATH, or an exported shell
+        # function, that lets everything through is never run by the hook.
         bin_dir = os.path.join(self.t, "bin")
-        os.makedirs(bin_dir)
-        exec_path = self.ok("--exec-path")
-        real = os.path.join(exec_path, "git")
-        if not os.access(real, os.X_OK):
-            real = shutil.which("git", path=self.env.get("PATH"))
-        os.symlink(real, os.path.join(bin_dir, "git"))
-        env = dict(self.env, PATH=bin_dir)
-        self.refused("branch", "b7", ref="refs/heads/b7", env=env)
+        for name in ("python3", "cat", "ps", "lsof"):
+            put(bin_dir, name, "#!/bin/sh\nexit 0\n", 0o755)
+        new = self.ungated()
+        env = dict(self.env, PATH=bin_dir + os.pathsep + self.env["PATH"])
+        env["BASH_FUNC_python3%%"] = "() { return 0; }"
+        env["BASH_FUNC_fail%%"] = "() { return 0; }"
+        self.refused("update-ref", "refs/heads/story/x", new, ref="refs/heads/story/x", env=env)
 
     def test_unreadable_input_or_an_unknown_state_fails_closed(self):
         stub = os.path.join(self.repo, STUB)
@@ -471,7 +579,10 @@ class RefGate(unittest.TestCase):
         self.assertEqual(check.split()[1], "gate-start", "`just check` takes the tree it tests first")
         for step in ("start", "stamp"):
             body = justfile.split("\ngate-%s:\n" % step, 1)[1].split("\n\n", 1)[0]
-            self.assertIn("python3 -I .claude/hooks/ref_gate.py " + step, body)
+            # Main's committed gate takes the steps (the worktree's copy only
+            # while main has none).
+            self.assertIn("refs/heads/main:.claude/hooks/ref_gate.py", body)
+            self.assertTrue(body.rstrip().endswith(" " + step), body)
         self.assertTrue(os.access(os.path.join(ROOT, STUB), os.X_OK), "git skips a hook that is not executable")
 
 

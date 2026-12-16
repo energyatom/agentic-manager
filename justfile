@@ -140,13 +140,14 @@ hook-tests:
 # to be tested (the working tree, as `git add -A` would stage it);
 # `gate-stamp`, after every other check is green, stamps it for this branch,
 # tip and `git commit` process if it is unchanged, so that commit may put it
-# on the branch (single use, 10 minutes). Outside git commit's pre-commit
-# (CI, a run by hand) both write nothing.
+# on the branch (single use, 10 minutes). Outside a plain git commit's own
+# pre-commit (CI, a run by hand) both write nothing. Both run main's
+# committed gate (the worktree's copy only while main has none).
 gate-start:
-    python3 -I .claude/hooks/ref_gate.py start
+    python3 -I -c "$(git cat-file blob refs/heads/main:.claude/hooks/ref_gate.py 2>/dev/null || cat .claude/hooks/ref_gate.py)" start
 
 gate-stamp:
-    python3 -I .claude/hooks/ref_gate.py stamp
+    python3 -I -c "$(git cat-file blob refs/heads/main:.claude/hooks/ref_gate.py 2>/dev/null || cat .claude/hooks/ref_gate.py)" stamp
 
 # Sign the built extract helper into the App Sandbox (macOS, ad hoc).
 sign-helpers:

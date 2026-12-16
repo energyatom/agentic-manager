@@ -3,27 +3,30 @@
 # for every ref update that is not plainly a tag, remote-tracking ref, stash or
 # git's own; in the "prepared" state a non-zero exit aborts the update.
 #
+# Not a wall against a program running as the same user: it can write ref
+# files, the stamp folder or git's config directly. CI on every PR and main's
+# protection are the wall; this keeps ungated commits off branches by every
+# git route (owner, 2026-12-16).
+#
 # Refs: only HEAD-like names, refs/heads/, refs/tags/, refs/remotes/,
 # refs/notes/, refs/bisect/, refs/rewritten/, refs/worktree/, refs/prefetch/
-# and refs/stash, spelled exactly (a case variant such as refs/Heads/main names
-# the same file on a case-insensitive disk); refs/replace/ and anything else are
-# refused. A branch may not share a name, ignoring case, with another branch.
+# and refs/stash, spelled exactly; a branch may not equal another branch or
+# main ignoring case; refs/replace/ and anything else are refused. git runs
+# with a scrubbed environment, no grafts, no replacements, no commit-graph.
 #
 # A branch may move only to:
 # - local main: an ancestor of origin/main that keeps main's ref gate and stub
-#   byte for byte (a gate change is taken by the owner with hooks off); main is
-#   never deleted;
-# - a commit already on a local branch or on origin (refs/remotes/origin/*);
-# - a documents-only change of its tip (docs/, _bmad-output/) whose parents are
-#   exactly the tip, or the tip's own (an amend);
+#   byte for byte; main is never deleted;
+# - a commit on origin (refs/remotes/origin/*) or below a tip this hook let
+#   onto a branch (its ledger), never merely "on a local branch";
+# - a documents-only change of its tip (regular files under docs/ or
+#   _bmad-output/) whose parents are exactly the tip, or the tip's own;
 # - a commit whose tree the gate tested on this branch and tip, in this same
-#   `git commit` process: `just check` starts with `ref_gate.py start` (the tree
-#   it is about to test) and ends with `ref_gate.py stamp` (the tree unchanged),
-#   both only inside git commit's pre-commit hook; the stamp names that git
-#   process, is single use and at most TTL seconds old, and every parent but the
-#   first must already be on a branch or origin.
-# Any error refuses (fail closed). Same user, same files: a program that sets
-# out to forge a stamp or a remote-tracking ref is not stopped (DR-376).
+#   `git commit` process (start and stamp run only in that process's real
+#   pre-commit hook, the tree unchanged between them); single use, at most TTL
+#   seconds old; every parent but the first already known; and, once main
+#   holds the gate, the commit keeps main's gate, stub and `just check`.
+# Any error refuses (fail closed).
 import hashlib
 import json
 import os
@@ -35,24 +38,39 @@ import time
 
 TTL = 600
 STAMPS = "am-ref-gate"
+LEDGER_MAX = 3000
 MAIN = "refs/heads/main"
 ORIGIN_MAIN = "refs/remotes/origin/main"
-KEPT_ON_MAIN = (".claude/hooks/ref_gate.py", ".githooks/reference-transaction")
+GATE = ".claude/hooks/ref_gate.py"
+STUB = ".githooks/reference-transaction"
+KEPT_ON_MAIN = (GATE, STUB)
 DOCS = ("docs/", "_bmad-output/")
 OTHER_REFS = ("refs/tags/", "refs/remotes/", "refs/notes/", "refs/bisect/", "refs/rewritten/", "refs/worktree/",
               "refs/prefetch/")
 PSEUDO = re.compile(r"(?:worktrees/[^/]+/|main-worktree/)?[A-Z][A-Z_]*")
+GIT, PS, LSOF = "/usr/bin/git", "/bin/ps", "/usr/sbin/lsof"
 HELP = ("A branch moves only to a commit the gate passed (plain `git commit` with everything staged: git's "
         "pre-commit runs `just check`, which stamps the tree it tested), a documents-only commit (docs/, "
-        "_bmad-output/), or a commit already on a local branch or origin. For a merge use `git merge --no-commit "
-        "<x>` then `git commit`; redo a cherry-pick or revert with `--no-commit` then `git commit`, and a rebase "
-        "as a merge. Local main moves only to origin/main, keeping its ref gate (`git pull --ff-only`). (DR-376)")
+        "_bmad-output/), or a commit already on origin or let onto a branch by this hook. For a merge use "
+        "`git merge --no-commit <x>` then `git commit`; redo a cherry-pick or revert with `--no-commit` then "
+        "`git commit`, and a rebase as a merge. Local main moves only to origin/main, keeping its ref gate "
+        "(`git pull --ff-only`). (DR-376)")
 
 
-def git(*args, env=None, cwd=None, check=True):
-    env = dict(os.environ if env is None else env, GIT_NO_REPLACE_OBJECTS="1")
-    p = subprocess.run(["git", *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                       stderr=subprocess.PIPE, env=env, cwd=cwd)
+def clean_env(extra=None):
+    """No inherited GIT_* (grafts, object dirs, config) and a fixed PATH."""
+    env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C", "GIT_NO_REPLACE_OBJECTS": "1",
+           "GIT_GRAFT_FILE": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+    if os.environ.get("HOME"):
+        env["HOME"] = os.environ["HOME"]
+    env.update(extra or {})
+    return env
+
+
+def git(*args, extra=None, cwd=None, check=True, input=None):
+    p = subprocess.run([GIT, "-c", "core.commitGraph=false", *args], input=input, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, env=clean_env(extra), cwd=cwd,
+                       stdin=None if input is not None else subprocess.DEVNULL)
     if check and p.returncode != 0:
         raise RuntimeError("git %s failed: %s" % (" ".join(args[:2]), p.stderr.decode("utf-8", "replace").strip()))
     return p
@@ -81,23 +99,69 @@ def parents(oid):
     return out("rev-list", "--parents", "-n", "1", oid).split()[1:]
 
 
-def known(oid):
-    """On a local branch or on origin already."""
-    return not out("rev-list", "-n", "1", oid, "--not", "--branches", "--remotes=origin")
-
-
 def blob(commit, path):
     p = git("rev-parse", "-q", "--verify", "%s:%s" % (commit, path), check=False)
     return p.stdout.decode().strip() if p.returncode == 0 else None
 
 
-# -- the git process that runs this gate -----------------------------------
+def blob_text(commit, path):
+    oid = blob(commit, path)
+    return None if oid is None else git("cat-file", "blob", oid).stdout.decode("utf-8", "replace")
+
+
+def stamp_dir():
+    return os.path.join(os.path.abspath(out("rev-parse", "--git-common-dir")), STAMPS)
+
+
+# -- the ledger: the branch tips this hook let through ------------------------
+
+def ledger_path():
+    return os.path.join(stamp_dir(), "ledger")
+
+
+def ledger():
+    try:
+        with open(ledger_path()) as f:
+            oids = [l.strip() for l in f if is_oid(l.strip())]
+    except FileNotFoundError:
+        return []
+    if not oids:
+        return []
+    check = git("cat-file", "--batch-check", input=("\n".join(oids) + "\n").encode()).stdout.decode()
+    return [l.split()[0] for l in check.splitlines() if l.split()[1:2] == ["commit"]]
+
+
+def record(oids):
+    if not oids:
+        return
+    os.makedirs(stamp_dir(), exist_ok=True)
+    kept = []
+    try:
+        with open(ledger_path()) as f:
+            kept = [l.strip() for l in f if is_oid(l.strip())]
+    except FileNotFoundError:
+        pass
+    for oid in oids:
+        if oid in kept:
+            kept.remove(oid)
+        kept.append(oid)
+    part = "%s.%d.part" % (ledger_path(), os.getpid())
+    with open(part, "w") as f:
+        f.write("\n".join(kept[-LEDGER_MAX:]) + "\n")
+    os.replace(part, ledger_path())
+
+
+def known(oid):
+    """On origin, or below a tip this hook let onto a branch."""
+    return not out("rev-list", "-n", "1", oid, *["^" + t for t in ledger()], "--not", "--remotes=origin")
+
+
+# -- the git process that runs the gate -------------------------------------
 
 def process(pid):
     """(parent pid, start time, argument words) of a running process."""
-    p = subprocess.run(["ps", "-o", "ppid=", "-o", "lstart=", "-o", "args=", "-p", str(pid)],
-                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                       env=dict(os.environ, LC_ALL="C"))
+    p = subprocess.run([PS, "-ww", "-o", "ppid=", "-o", "lstart=", "-o", "args=", "-p", str(pid)],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=clean_env())
     words = p.stdout.decode("utf-8", "replace").split()
     if p.returncode != 0 or len(words) < 7 or not words[0].isdigit():
         raise RuntimeError("cannot read process %s" % pid)
@@ -108,38 +172,127 @@ def cwd_of(pid):
     proc = "/proc/%d/cwd" % pid
     if os.path.exists(proc):
         return os.path.realpath(proc)
-    p = subprocess.run(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"], stdin=subprocess.DEVNULL,
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p = subprocess.run([LSOF, "-a", "-p", str(pid), "-d", "cwd", "-Fn"], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=clean_env())
     for line in p.stdout.decode("utf-8", "replace").splitlines():
         if line.startswith("n/"):
             return os.path.realpath(line[1:])
     raise RuntimeError("cannot read the working folder of process %d" % pid)
 
 
+def a_plain_commit(args):
+    """git's words name `commit` as its command, without --no-verify or -n."""
+    words = iter(args[1:])
+    for w in words:
+        if w in ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"):
+            next(words, None)
+        elif not w.startswith("-"):
+            if w != "commit":
+                return False
+            break
+    else:
+        return False
+    return not any(w.startswith("--no-v") or re.fullmatch(r"-[A-Za-z]*n[A-Za-z]*", w) for w in words)
+
+
 def committing_git():
-    """(pid, start) of the `git commit` whose pre-commit hook runs this, in this
-    worktree (git runs its hooks from the worktree's top), or None."""
-    pid, hook = os.getppid(), False
+    """(pid, start) of the plain `git commit` whose own pre-commit hook (this
+    worktree's hooks folder, run with no arguments, a direct child of git, git
+    working in this worktree) runs this; None anywhere else."""
+    top = os.path.realpath(out("rev-parse", "--show-toplevel"))
+    hooks = out("config", "--path", "--get", "core.hooksPath", check=False, cwd=top) or \
+        out("rev-parse", "--git-path", "hooks", cwd=top)
+    hook = os.path.realpath(os.path.join(top, hooks, "pre-commit"))
+    pid = os.getppid()
     for _ in range(64):
         if pid <= 1:
             return None
         ppid, start, args = process(pid)
-        if any(os.path.basename(a) == "pre-commit" for a in args):
-            hook = True
-        elif os.path.basename(args[0]) == "git":
-            if not hook or "commit" not in args[1:]:
-                return None
-            top = os.path.realpath(out("rev-parse", "--show-toplevel"))
-            return (pid, start) if cwd_of(pid) == top else None
+        script = args[1:] if len(args) == 2 and os.path.basename(args[0]) in ("sh", "bash", "dash", "zsh") else args
+        if len(script) == 1 and os.path.realpath(os.path.join(top, script[0])) == hook:
+            _, git_start, git_args = process(ppid)
+            if (os.path.basename(git_args[0]) == "git" and a_plain_commit(git_args)
+                    and cwd_of(ppid) == top):
+                return ppid, git_start
+            return None
+        if os.path.basename(args[0]) == "git":
+            return None
         pid = ppid
     return None
 
 
+# -- what a stamped commit must keep from main --------------------------------
+
+def parse_justfile(text):
+    """(settings and variables, {recipe: block with its attributes})."""
+    pre, recipes, attrs, cur = [], {}, [], None
+    for line in text.split("\n"):
+        if line[:1] in (" ", "\t"):
+            (recipes[cur] if cur else pre).append(line.rstrip())
+            continue
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("["):
+            attrs.append(s)
+            cur = None
+            continue
+        m = re.match(r"@?([A-Za-z_][A-Za-z0-9_-]*)[^:=]*:(?!=)", line)
+        if m:
+            cur = m.group(1)
+            recipes[cur] = attrs + [line.rstrip()]
+        else:
+            pre.append(line.rstrip())
+            cur = None
+        attrs = []
+    return pre, recipes
+
+
+def deps(block):
+    header = [l for l in block if not l.startswith("[") and not l[:1].isspace()][0]
+    return [w for w in header.split(":", 1)[1].split() if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", w)]
+
+
+def justfile_refusal(main_text, new_text):
+    mp, mr = parse_justfile(main_text)
+    np_, nr = parse_justfile(new_text or "")
+    if np_ != mp:
+        return "its justfile's settings or variables differ from main's"
+    if "check" not in nr:
+        return "its justfile has no check recipe"
+    md, nd = deps(mr["check"]), deps(nr["check"])
+    it = iter(nd)
+    if nd[:1] != md[:1] or nd[-1:] != md[-1:] or not all(d in it for d in md):
+        return "its `just check` does not run main's checks in main's order, first and last"
+    if [l for l in nr["check"] if l.startswith("[") or l[:1].isspace()] != \
+            [l for l in mr["check"] if l.startswith("[") or l[:1].isspace()]:
+        return "its check recipe differs from main's"
+    todo, seen = list(md), set()
+    while todo:
+        name = todo.pop()
+        if name in seen or name not in mr:
+            continue
+        seen.add(name)
+        if nr.get(name) != mr[name]:
+            return "its justfile recipe %s differs from main's" % name
+        todo.extend(deps(mr[name]))
+    return None
+
+
+def keeps_main(new):
+    """Why a stamped commit does not keep main's gate, or None."""
+    if blob(MAIN, GATE) is None:
+        return None  # main has no gate yet (installing it)
+    for path in KEPT_ON_MAIN:
+        if blob(new, path) != blob(MAIN, path):
+            return "it changes %s, which runs this gate; a gate change is the owner's" % path
+    main_just = blob_text(MAIN, "justfile")
+    if main_just is not None and "gate-stamp" in main_just:
+        return justfile_refusal(main_just, blob_text(new, "justfile"))
+    return None
+
+
 # -- the judge ---------------------------------------------------------------
-
-def stamp_dir():
-    return os.path.join(os.path.abspath(out("rev-parse", "--git-common-dir")), STAMPS)
-
 
 def stamp_path(branch, head, tree):
     key = hashlib.sha256(("%s\0%s\0%s" % (branch, head or "none", tree)).encode()).hexdigest()
@@ -155,22 +308,27 @@ def documents_only(cur, new, new_parents):
         return False
     if new_parents != [cur] and not amend_of(new_parents, cur):
         return False
-    names = git("diff-tree", "-r", "-z", "--no-renames", "--name-only", cur, new).stdout.decode("utf-8", "replace")
-    return all(n.startswith(DOCS) for n in names.split("\0") if n)
+    raw = git("diff-tree", "-r", "-z", "--no-renames", cur, new).stdout.decode("utf-8", "replace").split("\0")
+    for meta, name in zip(raw[0::2], raw[1::2]):
+        modes = meta.lstrip(":").split()[:2]
+        if not name.startswith(DOCS) or any(m in ("120000", "160000") for m in modes):
+            return False
+    return True
 
 
-def stamp_refusal(path, ref, cur, tree, new_parents, gitpid):
+def stamp_refusal(path, ref, cur, tree, new, new_parents, gitpid):
     """Why the stamp at `path` does not let this commit on, or None."""
     if not os.path.exists(path):
         return "the gate has not stamped this tree for this branch and tip"
     with open(path) as f:
-        record = json.load(f)
-    if (record.get("v") != 2 or record.get("branch") != ref or record.get("head") != (cur or "none")
-            or record.get("tree") != tree):
+        record_ = json.load(f)
+    if (record_.get("v") != 2 or record_.get("branch") != ref or record_.get("head") != (cur or "none")
+            or record_.get("tree") != tree):
         return "the stamp does not match this branch, tip and tree"
-    if not gitpid.isdigit() or record.get("git_pid") != int(gitpid) or record.get("git_start") != process(gitpid)[1]:
+    if not gitpid.isdigit() or record_.get("git_pid") != int(gitpid) or \
+            record_.get("git_start") != process(int(gitpid))[1]:
         return "the stamp was not made by the pre-commit of the git commit making this update"
-    age = time.time() - float(record["time"])
+    age = time.time() - float(record_["time"])
     if age < -60 or age > TTL:
         return "the gate's stamp is older than %d minutes" % (TTL // 60)
     if not cur:
@@ -178,8 +336,8 @@ def stamp_refusal(path, ref, cur, tree, new_parents, gitpid):
     else:
         ok = amend_of(new_parents, cur) or (new_parents[:1] == [cur] and all(known(p) for p in new_parents[1:]))
     if not ok:
-        return "the commit's parents are not the tip the gate ran on (and commits already on a branch)"
-    return None
+        return "the commit's parents are not the tip the gate ran on (and commits already known)"
+    return keeps_main(new)
 
 
 def judge(ref, new, used, gitpid):
@@ -223,7 +381,7 @@ def judge(ref, new, used, gitpid):
         return None
     tree = out("rev-parse", new + "^{tree}")
     path = stamp_path(ref, cur, tree)
-    why = stamp_refusal(path, ref, cur, tree, new_parents, gitpid)
+    why = stamp_refusal(path, ref, cur, tree, new, new_parents, gitpid)
     if why is None:
         used.append(path)
     return why
@@ -233,7 +391,7 @@ def txn(state, gitpid):
     if state in ("preparing", "committed", "aborted"):
         return 0
     data = sys.stdin.buffer.read().decode("utf-8")
-    used, refusals, seen = [], [], set()
+    used, refusals, seen, tips = [], [], set(), []
     for line in data.splitlines():
         if not line:
             continue
@@ -247,11 +405,14 @@ def txn(state, gitpid):
         why = judge(ref, new, used, gitpid)
         if why:
             refusals.append("%s -> %s: %s" % (ref, new[:12], why))
+        elif ref.startswith("refs/heads/") and is_oid(new) and set(new) != {"0"}:
+            tips.append(new)
     if refusals:
         sys.stderr.write("ref gate: refused " + "; ".join(refusals) + ". " + HELP + "\n")
         return 1
     for path in used:
         os.unlink(path)  # single use
+    record(tips)
     return 0
 
 
@@ -261,21 +422,21 @@ def worktree_tree():
     """The tree of the working tree, as `git add -A` would stage it."""
     top = out("rev-parse", "--show-toplevel")
     head = current("HEAD")
-    env = {k: v for k, v in os.environ.items() if k != "GIT_INDEX_FILE"}
     with tempfile.TemporaryDirectory() as tmp:
-        env["GIT_INDEX_FILE"] = os.path.join(tmp, "index")
-        git("read-tree", *([head] if head else ["--empty"]), env=env, cwd=top)
-        git("add", "-A", "--", ".", ":(exclude).claude/worktrees", env=env, cwd=top)
-        return out("write-tree", env=env, cwd=top)
+        extra = {"GIT_INDEX_FILE": os.path.join(tmp, "index")}
+        git("read-tree", *([head] if head else ["--empty"]), extra=extra, cwd=top)
+        git("add", "-A", "--", ".", ":(exclude).claude/worktrees", extra=extra, cwd=top)
+        return out("write-tree", extra=extra, cwd=top)
 
 
 def step(mode):
     """`start` records the tree the gate is about to test; `stamp`, after every
-    check is green, stamps it if it is unchanged. Only inside git commit's
-    pre-commit; anywhere else (CI, a run by hand) nothing is written."""
+    check is green, stamps it if it is unchanged. Only inside a plain git
+    commit's own pre-commit hook; anywhere else (CI, a run by hand, an editor
+    named pre-commit, --no-verify) nothing is written."""
     git_proc = committing_git()
     if git_proc is None:
-        print("ref gate: not inside git commit's pre-commit, so nothing is stamped")
+        print("ref gate: not inside a git commit's own pre-commit hook, so nothing is stamped")
         return 0
     pid, start = git_proc
     d = stamp_dir()
@@ -296,7 +457,7 @@ def step(mode):
         raise RuntimeError("the working tree changed while the gate ran, so the tree it tested is not stamped")
     for name in os.listdir(d):
         try:
-            if time.time() - os.path.getmtime(os.path.join(d, name)) > 2 * TTL:
+            if name != "ledger" and time.time() - os.path.getmtime(os.path.join(d, name)) > 2 * TTL:
                 os.unlink(os.path.join(d, name))
         except OSError:
             pass
@@ -304,11 +465,11 @@ def step(mode):
     sym = git("symbolic-ref", "-q", "HEAD", check=False)
     branch = sym.stdout.decode().strip() if sym.returncode == 0 else "HEAD"
     path = stamp_path(branch, head, tree)
-    record = {"v": 2, "branch": branch, "head": head or "none", "tree": tree, "time": time.time(),
-              "git_pid": pid, "git_start": start}
+    rec = {"v": 2, "branch": branch, "head": head or "none", "tree": tree, "time": time.time(),
+           "git_pid": pid, "git_start": start}
     part = "%s.%d.part" % (path, os.getpid())
     with open(part, "w") as f:
-        json.dump(record, f)
+        json.dump(rec, f)
     os.replace(part, path)
     print("ref gate: stamped tree %s for %s at %s" % (tree[:12], branch, (head or "none")[:12]))
     return 0

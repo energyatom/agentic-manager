@@ -3,16 +3,24 @@
 # update, whatever command asked for it. In the "prepared" state a non-zero
 # exit aborts the update. A branch (refs/heads/*) may move only to a commit
 # the gate stamped, a documents-only change of its tip, or a commit already on
-# a local branch or origin; .claude/hooks/ref_gate.py decides.
+# origin or let onto a branch by this hook; .claude/hooks/ref_gate.py decides.
+#
+# It first runs itself again with an empty environment and absolute programs
+# (/usr/bin/env, /bin/sh, /usr/bin/git, /usr/bin/python3), so nothing on PATH,
+# no exported shell function and no GIT_* variable (grafts, replacements,
+# object folders) takes part. Only `case` and `exec` run before that.
 #
 # The gate's code is taken from local main's committed blob, so an edited
-# worktree copy changes nothing until it is reviewed, merged and pulled. Until
-# main holds the file (the PR that adds it), the worktree's own copy runs. No
-# local main, no python3, an unreadable blob or any other error refuses the
-# update (fail closed). Replacement objects (refs/replace) are never used.
-LC_ALL=C
-GIT_NO_REPLACE_OBJECTS=1
-export LC_ALL GIT_NO_REPLACE_OBJECTS
+# worktree copy changes nothing until it is reviewed, merged and pulled. While
+# main exists without it (the PR that adds it) the worktree's own copy runs;
+# with no local main, origin/main's (to make main from it). Otherwise, and on
+# any error, the update is refused (fail closed).
+case "${1:-}" in
+    --clean) ;;
+    *) exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C HOME="${HOME:-/}" \
+        GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null GIT_CONFIG_NOSYSTEM=1 /bin/sh "$0" --clean "$@" ;;
+esac
+shift
 fail() {
     echo "ref gate: $1; ref update refused (fail closed, DR-376)." >&2
     exit 1
@@ -20,7 +28,7 @@ fail() {
 case "${1:-}" in
     preparing | committed | aborted) exit 0 ;;
 esac
-lines=$(cat) || fail "cannot read the updates"
+lines=$(/bin/cat) || fail "cannot read the updates"
 [ -n "$lines" ] || exit 0
 # Only updates of tags, remote-tracking refs, notes, stash and git's own
 # all-capitals refs (HEAD, ORIG_HEAD, ...), spelled exactly, end here; the
@@ -37,16 +45,20 @@ done <<EOF
 $lines
 EOF
 [ -n "$judge" ] || exit 0
-command -v python3 >/dev/null 2>&1 || fail "python3 is not available"
+git=/usr/bin/git
+py=/usr/bin/python3
+[ -x "$py" ] || fail "$py is not available"
 rel=.claude/hooks/ref_gate.py
-if git cat-file -e "refs/heads/main:$rel" </dev/null 2>/dev/null; then
-    code=$(git cat-file blob "refs/heads/main:$rel" </dev/null) || fail "cannot read $rel from local main"
-elif git rev-parse -q --verify "refs/heads/main^{commit}" </dev/null >/dev/null 2>&1; then
-    top=$(git rev-parse --show-toplevel </dev/null) || fail "cannot find this worktree"
+if $git cat-file -e "refs/heads/main:$rel" </dev/null 2>/dev/null; then
+    code=$($git cat-file blob "refs/heads/main:$rel" </dev/null) || fail "cannot read $rel from local main"
+elif $git rev-parse -q --verify "refs/heads/main^{commit}" </dev/null >/dev/null 2>&1; then
+    top=$($git rev-parse --show-toplevel </dev/null) || fail "cannot find this worktree"
     [ -f "$top/$rel" ] || fail "$top/$rel is missing"
-    code=$(cat "$top/$rel") || fail "cannot read $top/$rel"
+    code=$(/bin/cat "$top/$rel") || fail "cannot read $top/$rel"
+elif $git cat-file -e "refs/remotes/origin/main:$rel" </dev/null 2>/dev/null; then
+    code=$($git cat-file blob "refs/remotes/origin/main:$rel" </dev/null) || fail "cannot read $rel from origin/main"
 else
     fail "this repository has no local main branch, so the gate cannot be loaded"
 fi
 [ -n "$code" ] || fail "$rel is empty"
-printf '%s\n' "$lines" | python3 -I -c "$code" txn "${1:-}" "$PPID" || fail "the gate did not accept this update"
+printf '%s\n' "$lines" | $py -I -c "$code" txn "${1:-}" "$PPID" || fail "the gate did not accept this update"

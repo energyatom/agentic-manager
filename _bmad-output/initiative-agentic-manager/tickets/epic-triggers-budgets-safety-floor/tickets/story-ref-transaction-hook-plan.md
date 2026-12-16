@@ -11,6 +11,11 @@ manager; follows DR-372 (its review round 2 recommendation). One story, no new
 crate, no new dependency. Nothing in `.claude/hooks/check_before_commit.py`
 is relaxed here.
 
+**Owner decision (2026-12-16):** the ref gate is not a wall against an agent
+running as the same user (it can write ref files, the stamp folder or git's
+config directly). CI on every PR plus main's branch protection is the real
+wall; the ref gate keeps ungated commits off branches by every git route.
+
 ## Why
 
 `check_before_commit.py` recognises a commit from the Bash command's text.
@@ -387,6 +392,107 @@ ref gate: RuntimeError: usage: ref_gate.py txn <state> | stamp; refused (fail cl
 (13 more fail the same way: the fake pre-commit's new `start` step does not exist yet)
 Ran 31 tests in 17.027s
 FAILED (failures=17)
+error: recipe `hook-tests` failed with exit code 1
+pre-commit: 'just check' is red; commit refused. Fix it and commit again.
+```
+
+## Review round 2 (2026-12-16, independent review of 7f602e7)
+
+Owner decision relayed with it: the stamp cannot be unforgeable by a
+same-user agent; CI plus main's protection is the wall (now at the top of this
+plan and of DR-376).
+
+Fixed:
+
+1. (high) Direct ref writes: a ref file written by hand (or packed-refs, or a
+   branch made with hooks off) can no longer launder a commit through rule 7.
+   Rule 7 now trusts only commits on `refs/remotes/origin/*` or below a tip
+   this hook let onto a branch, kept in its ledger
+   (`.git/am-ref-gate/ledger`, the last 3000 tips, each checked to be a
+   commit). Writing the ref itself, or the ledger, is accepted residual (k).
+   Normal flows keep working: branches made from origin, from a gated tip,
+   renames of hook-made branches, resets to known commits. This also narrows
+   residual (g): branches that predate the hook are trusted only for what is
+   on origin.
+2. (high) Grafts, replacements and commit-graph: every git call of the gate
+   and stub runs with a scrubbed environment (no inherited `GIT_*`, fixed
+   PATH), `GIT_GRAFT_FILE=/dev/null`, `GIT_NO_REPLACE_OBJECTS=1`,
+   `GIT_CONFIG_NOSYSTEM=1` and `-c core.commitGraph=false`.
+3. (high) `--no-verify` stamping: the stamping chain must contain the hooks
+   folder's own `pre-commit` (`core.hooksPath`, or git's hooks path), run
+   with no arguments (alone or after `sh`/`bash`), whose parent is the
+   nearest git, which must be `git ... commit` (first non-option word),
+   without `--no-verify` (or any abbreviation `--no-v...`) or a short flag
+   group holding `n`, working in this worktree. An editor named pre-commit,
+   or the hook file run as an editor (it gets an argument), writes nothing.
+4. (medium) What the stamp proves: once main holds the gate, a stamped commit
+   must keep main's `ref_gate.py` and stub byte for byte, its justfile's
+   settings and variables, `check`'s first and last steps and main's steps in
+   main's order (new steps may be added), and every recipe `check` runs from
+   main, with its attributes and dependencies, byte for byte. The
+   `gate-start` and `gate-stamp` recipes run main's committed gate (the
+   worktree's copy only while main has none). Owner question (10): stories
+   that need to change such a recipe are refused until the owner commits
+   with hooks off.
+5. (medium) The stub re-runs itself first: `exec /usr/bin/env -i PATH=...
+   /bin/sh "$0" --clean ...` (only `case` and `exec` before it), then uses
+   `/usr/bin/git`, `/usr/bin/python3`, `/bin/cat`; the gate uses `/bin/ps -ww`
+   and `/usr/sbin/lsof` (Linux: `/proc`).
+6. (low) Recorded (l): a refused rename has already deleted the old name.
+7. (low) Local main may be made from origin/main when it is missing: with no
+   local main, the stub loads origin/main's gate, and the gate allows main at
+   an ancestor of origin/main (there is no old gate to keep).
+8. (low) Recorded (m): the tree is compared only at the gate's start and end.
+9. (low) Recorded (n): a stamp is used up at `prepared`.
+10. (low) Symlinks (`120000`) and gitlinks (`160000`) are never documents.
+
+Tests added: `test_r2_1` (a hand-written ref file and a branch made with
+hooks off launder nothing; hook-made tips still count), `test_r2_2` (a graft
+file in the repository and `GIT_GRAFT_FILE`), `test_r2_3` (an editor named
+pre-commit under `--no-verify` and `-n`; the hook file as editor),
+`test_r2_4` (eight justfile, gate and stub changes refused; a new step and new
+recipes allowed), `test_r2_5` (fake `python3`, `cat`, `ps`, `lsof` on PATH and
+exported shell functions), `test_r2_7` (make main from origin/main),
+`test_r2_10` (a symlink and a gitlink under docs/); reworked: no local main
+nor origin/main fails closed; the forged-origin test commits its stub change
+with hooks off; the justfile test checks that the steps load main's gate.
+
+Green run note: the first gate run with the fix failed one test,
+`test_a_replayed_commit_is_refused`. With the ledger, putting a branch back
+on a commit the gate already let through is allowed (that tree was gated);
+the test now replays the used stamp the way it matters, a new commit of the
+same tree and parent, which is refused, and checks that returning to the
+gated commit is allowed.
+
+### Red run (review round 2)
+
+The sanctioned red run: a commit attempt with only the tests staged, the
+round-1 gate in the working tree; the other hook test files 124, 41 and 28
+OK.
+
+```
+hook-tests: .claude/hooks/test_ref_gate.py
+......................FFFFFFF...F....
+FAIL: test_r2_10_symlinks_and_gitlinks_are_not_documents (__main__.RefGate.test_r2_10_symlinks_and_gitlinks_are_not_documents)
+AssertionError: 0 == 0 : git commit -q --no-verify -m link was accepted:
+FAIL: test_r2_1_a_branch_written_around_the_hook_launders_nothing (__main__.RefGate.test_r2_1_a_branch_written_around_the_hook_launders_nothing)
+AssertionError: 0 == 0 : git branch copy handmade was accepted:
+FAIL: test_r2_2_grafts_and_replacements_launder_nothing (__main__.RefGate.test_r2_2_grafts_and_replacements_launder_nothing)
+AssertionError: 0 == 0 : git update-ref refs/heads/g1 62fd8ba6622712184f8953b650da7009546b30f5 was accepted:
+FAIL: test_r2_3_a_no_verify_commit_never_stamps (__main__.RefGate.test_r2_3_a_no_verify_commit_never_stamps)
+AssertionError: 0 == 0 : git commit -q --no-verify was accepted:
+ref gate: stamped tree 41006713ca2c for refs/heads/story/x at 2f10747d454b
+FAIL: test_r2_4_a_stamped_commit_keeps_mains_gate_and_its_justfile_recipes (__main__.RefGate.test_r2_4_a_stamped_commit_keeps_mains_gate_and_its_justfile_recipes)
+AssertionError: 0 == 0 : git commit -q -m try 0 was accepted:
+FAIL: test_r2_5_programs_and_functions_on_path_are_not_used (__main__.RefGate.test_r2_5_programs_and_functions_on_path_are_not_used)
+AssertionError: 0 == 0 : git update-ref refs/heads/story/x 6f08bbc18b8cb9bbfe19d0c67471111b1e800d16 was accepted:
+FAIL: test_r2_7_local_main_can_be_made_from_origin_main (__main__.RefGate.test_r2_7_local_main_can_be_made_from_origin_main)
+AssertionError: 128 != 0 : git branch main origin/main failed:
+ref gate: this repository has no local main branch, so the gate cannot be loaded; ref update refused (fail closed, DR-376).
+FAIL: test_the_gate_ends_with_the_stamp_and_the_hook_is_executable (__main__.RefGate.test_the_gate_ends_with_the_stamp_and_the_hook_is_executable)
+AssertionError: 'refs/heads/main:.claude/hooks/ref_gate.py' not found in '    python3 -I .claude/hooks/ref_gate.py start'
+Ran 37 tests in 32.004s
+FAILED (failures=8)
 error: recipe `hook-tests` failed with exit code 1
 pre-commit: 'just check' is red; commit refused. Fix it and commit again.
 ```
