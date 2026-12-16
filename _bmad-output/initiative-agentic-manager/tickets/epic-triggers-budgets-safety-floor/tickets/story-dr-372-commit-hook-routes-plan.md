@@ -223,4 +223,38 @@ error: recipe `hook-tests` failed with exit code 1
 pre-commit: 'just check' is red; commit refused. Fix it and commit again.
 ```
 
+## Verify-only check of round 2 (2026-12-16)
+
+Items 1, 2, 4 verified; item 3 had one more medium in the same family: in
+a command the hook cannot parse, a script path built by a `$` expansion
+or a glob was not read. Fix (`unreadable_script`, fail closed): a word
+with `$` and `/`, a glob word (`[..]`, `?`, `*` beside other characters),
+or any backtick refuses. Cost: an unparsable command with such a word (a
+case pattern such as `foo*)`, say) is refused. Not independently reviewed
+(no further review round).
+
+### Red run (verify fixes)
+
+Commit attempt with only the test file staged; the gate's `hook-tests`
+step (temporary paths shortened to TMP; the backtick row was already
+refused):
+
+```
+hook-tests: .claude/hooks/test_check_before_commit.py
+FAIL: test_dr372_verify_unparsed_built_paths (__main__.Hook.test_dr372_verify_unparsed_built_paths)
+First list contains 8 additional elements.
+refused: 'sh $PWD/y2; case a in a) :;; esac' -> 0
+refused: 'sh "$PWD/y2" \'x' -> 0
+refused: "sh ${PWD}/y2 'x" -> 0
+refused: "$PWD/y2 'x" -> 0
+refused: '"$PWD"/y2; case a in a) :;; esac' -> 0
+refused: 'sh y[2]; case a in a) :;; esac' -> 0
+refused: ". y[2] 'x" -> 0
+refused: 'sh y?; case a in a) :;; esac' -> 0
+Ran 124 tests in 46.258s
+FAILED (failures=1)
+error: recipe `hook-tests` failed with exit code 1
+pre-commit: 'just check' is red; commit refused. Fix it and commit again.
+```
+
 status: in-review

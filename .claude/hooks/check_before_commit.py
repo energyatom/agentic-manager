@@ -1862,9 +1862,20 @@ def unreadable_script(text):
     checkout's committed copy); a path with a `/` that does not exist is
     refused (the command may write it). URLs and words with `$` are left
     out. Cost: an unparsable command naming such a path is refused."""
+    if "`" in text:
+        # Verify-only check (DR-372): a path built by a substitution.
+        return "a backtick substitution"
     for tok in re.split(r"[\s;|&()<>`]+", text):
         for t in {re.sub(r"['\"\\]", "", tok), re.sub(r"['\"\\]", "", tok).rsplit("=", 1)[-1]}:
-            if not t or t.startswith("-") or "://" in t or "$" in t:
+            if not t or t.startswith("-") or "://" in t:
+                continue
+            # Verify-only check: a path built by an expansion (`$PWD/y`,
+            # `${D}/y`) or a glob (`y[2]`, `y?`, `y*`) cannot be read.
+            if "$" in t and "/" in t:
+                return "the path %s, built by an expansion" % t
+            if re.search(r"\[[^\]]+\]|[*?]", t) and t.strip("*?") and not t.startswith("$"):
+                return "the word %s, a glob that may name a script" % t
+            if "$" in t:
                 continue
             path = os.path.expanduser(t)
             full = path if os.path.isabs(path) else os.path.join(cwd, path)

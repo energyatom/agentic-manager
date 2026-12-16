@@ -1946,6 +1946,28 @@ class Hook(unittest.TestCase):
             ("free", "gh repo create x --private"),
         ], cwd=here)
 
+    # DR-372 verify-only check of round 2 (2026-12-16): in a command the hook
+    # cannot parse, a path built by an expansion, a substitution or a glob.
+    def test_dr372_verify_unparsed_built_paths(self):
+        here = os.path.join(self.t, "r3")
+        os.makedirs(here, exist_ok=True)
+        with open(os.path.join(here, "y2"), "w") as f:
+            f.write("#!/bin/sh\n# stand-in, never run\ngit -C /nowhere commit --no-verify -m probe\n")
+        os.chmod(os.path.join(here, "y2"), 0o755)
+        self.run_corpus([
+            ("refused", "sh $PWD/y2; case a in a) :;; esac"),
+            ("refused", "sh \"$PWD/y2\" 'x"),
+            ("refused", "sh ${PWD}/y2 'x"),
+            ("refused", "$PWD/y2 'x"),
+            ("refused", "\"$PWD\"/y2; case a in a) :;; esac"),
+            ("refused", "sh y[2]; case a in a) :;; esac"),
+            ("refused", ". y[2] 'x"),
+            ("refused", "sh y?; case a in a) :;; esac"),
+            ("refused", "sh `pwd`/y2 'x"),
+            ("free", "case a in a) echo hi;; esac"),
+            ("free", "case a in *) echo hi;; esac"),
+        ], cwd=here)
+
     def test_dr347_a_committed_script_of_the_main_checkout_is_trusted(self):
         main, _ = self.new_repo()
         os.makedirs(os.path.join(main, "tools"))
