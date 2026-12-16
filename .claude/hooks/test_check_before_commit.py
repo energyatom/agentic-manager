@@ -1890,6 +1890,62 @@ class Hook(unittest.TestCase):
         self.assertNotIn("AttributeError", err)
         self.assertNotIn("unexpected error", err)
 
+    # DR-372 review round 2 (2026-12-16).
+    def test_dr372_review2_findings(self):
+        here = os.path.join(self.t, "r2")
+        os.makedirs(here, exist_ok=True)
+        with open(os.path.join(here, "y2"), "w") as f:
+            f.write("#!/bin/sh\n# stand-in, never run\ngit -C /nowhere commit --no-verify -m probe\n")
+        os.chmod(os.path.join(here, "y2"), 0o755)
+        with open(os.path.join(here, "notes.txt"), "w") as f:
+            f.write("plain text\n")
+        self.run_corpus([
+            # 1. Quoted or escaped names given to export, declare, local, readonly and env.
+            ("refused", "export \"GIT_CONFIG_PARAMETERS='core.hooksPath=/dev/null'\"; git -C WT commit -m x"),
+            ("refused", "export \"BASH_ENV=./y2\"; bash -c true"),
+            ("refused", "declare -x \"GIT_DIR=/tmp/x\"; git -C WT status"),
+            ("refused", "export \"HOME=/tmp\"; git -C WT status"),
+            ("refused", "export \"PATH=/tmp/fake\"; git -C WT status"),
+            ("refused", "export 'BASH_ENV'=./y2; bash -c true"),
+            ("refused", "export B\\ASH_ENV=./y2; bash -c true"),
+            ("refused", "export \"ZDOTDIR=.\"; zsh -c true"),
+            ("refused", "f() { local \"BASH_ENV=./y2\"; bash -c true; }; f"),
+            ("refused", "readonly \"BASH_ENV=./y2\"; bash -c true"),
+            ("refused", "env \"BASH_ENV=./y2\" bash -c true"),
+            ("refused", "env 'GIT_DIR=/tmp/x' git -C WT status"),
+            ("refused", "export \"$V\"; bash -c true"),
+            ("free", "export \"FOO=bar\"; echo ok"),
+            # 2. AppleScript, Automator, Shortcuts and terminal apps run command lines.
+            ("refused", "osascript -e 'do shell script \"sh ./y2\"'"),
+            ("refused", "osascript -e 'tell app \"Terminal\" to do script \"./y2\"'"),
+            ("refused", "osascript -l JavaScript -e 'x'"),
+            ("refused", "automator TMP/x.workflow"),
+            ("refused", "shortcuts run zz"),
+            ("refused", "open -a Terminal y2"),
+            ("refused", "open -a iTerm ."),
+            ("refused", "open TMP/x.command"),
+            ("refused", "open -b com.apple.Terminal TMP/r2"),
+            ("free", "open https://github.com/o/r/pull/1"),
+            ("free", "shortcuts list"),
+            # 3. A script named in text the hook cannot parse.
+            ("refused", "./y2; case a in a) :;; esac"),
+            ("refused", "./y2 'unclosed"),
+            ("refused", "sh y2; case a in a) :;; esac"),
+            ("refused", ". ./y2; case a in a) :;; esac"),
+            ("refused", "make -f y2; case a in a) :;; esac"),
+            ("refused", "python3 y2 'x"),
+            ("refused", "xargs sh < y2; case a in a) :;; esac"),
+            ("refused", "./missing; case a in a) :;; esac"),
+            ("free", "case a in a) echo hi;; esac"),
+            ("free", "cat notes.txt; case a in a) :;; esac"),
+            # 4. gh repo create --clone and recursive clones.
+            ("refused", "gh repo create x --clone -- -c core.hooksPath=/dev/null"),
+            ("refused", "gh repo clone o/r d -- --recurse-submodules"),
+            ("refused", "git -C TMP clone --recurse-submodules o d"),
+            ("refused", "git -C TMP clone --recursive o d"),
+            ("free", "gh repo create x --private"),
+        ], cwd=here)
+
     def test_dr347_a_committed_script_of_the_main_checkout_is_trusted(self):
         main, _ = self.new_repo()
         os.makedirs(os.path.join(main, "tools"))

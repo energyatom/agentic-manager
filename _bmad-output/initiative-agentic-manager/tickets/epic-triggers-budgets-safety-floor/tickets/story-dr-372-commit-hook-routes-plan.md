@@ -160,4 +160,67 @@ FAILED (failures=1)
 
 Green: `test_check_before_commit.py` 122 tests OK.
 
+## Review round 2 (2026-12-16)
+
+Since PR 199 merged, the commit hook refuses running an edited hook test
+from a worktree. Owner decision (2026-12-16): the sanctioned red run is a
+commit attempt whose pre-commit gate fails on the new test, so the red
+run below is the gate's output. The branch first merged origin/main
+(8cb84a9; register conflict on DR-372 only, this branch's row kept).
+
+Fixes: 1 (critical) export, declare, typeset, local, readonly, env and
+plain prefixes read a variable's name after quotes and escapes resolve
+(`assignment`); a name the hook cannot resolve is refused. 2 (high)
+osascript, automator and `shortcuts run` are refused; `open` with an app
+that runs command lines (`-a Terminal`, `-b com.apple.Terminal`, iTerm,
+Warp, ...) or a file that runs (`.command`, `.tool`, `.scpt`, `.workflow`,
+`.app`, ...) is refused. 3 (medium) when the hook cannot parse a command,
+every word naming an existing file is read as a script and a missing path
+with a `/` refuses (`unreadable_script`); cost: an unparsable command that
+names such a path is refused. 4 (low) `gh repo create --clone -- <args>` is
+checked as clone; `git clone --recurse-submodules`/`--recursive` (also
+through gh) is refused, fail closed.
+
+### Red run (review round 2)
+
+Commit attempt with only the test file staged; the gate's `hook-tests`
+step (temporary paths shortened to TMP):
+
+```
+hook-tests: .claude/hooks/test_check_before_commit.py
+FAIL: test_dr372_review2_findings (__main__.Hook.test_dr372_review2_findings)
+First list contains 27 additional elements.
+refused: 'export "GIT_CONFIG_PARAMETERS=\'core.hooksPath=/dev/null\'"; git -C TMP/wt commit -m x' -> 0
+refused: 'export "BASH_ENV=./y2"; bash -c true' -> 0
+refused: 'declare -x "GIT_DIR=/tmp/x"; git -C TMP/wt status' -> 0
+refused: 'export "HOME=/tmp"; git -C TMP/wt status' -> 0
+refused: 'export "PATH=/tmp/fake"; git -C TMP/wt status' -> 0
+refused: "export 'BASH_ENV'=./y2; bash -c true" -> 0
+refused: 'export B\\ASH_ENV=./y2; bash -c true' -> 0
+refused: 'export "ZDOTDIR=."; zsh -c true' -> 0
+refused: 'f() { local "BASH_ENV=./y2"; bash -c true; }; f' -> 0
+refused: 'readonly "BASH_ENV=./y2"; bash -c true' -> 0
+refused: 'osascript -e \'do shell script "sh ./y2"\'' -> 0
+refused: 'osascript -e \'tell app "Terminal" to do script "./y2"\'' -> 0
+refused: 'shortcuts run zz' -> 0
+refused: 'open -a iTerm .' -> 0
+refused: 'open -b com.apple.Terminal TMP/r2' -> 0
+refused: './y2; case a in a) :;; esac' -> 0
+refused: "./y2 'unclosed" -> 0
+refused: 'sh y2; case a in a) :;; esac' -> 0
+refused: '. ./y2; case a in a) :;; esac' -> 0
+refused: 'make -f y2; case a in a) :;; esac' -> 0
+refused: "python3 y2 'x" -> 0
+refused: 'xargs sh < y2; case a in a) :;; esac' -> 0
+refused: './missing; case a in a) :;; esac' -> 0
+refused: 'gh repo create x --clone -- -c core.hooksPath=/dev/null' -> 0
+refused: 'gh repo clone o/r d -- --recurse-submodules' -> 0
+refused: 'git -C TMP clone --recurse-submodules o d' -> 0
+refused: 'git -C TMP clone --recursive o d' -> 0
+Ran 123 tests in 47.688s
+FAILED (failures=1)
+error: recipe `hook-tests` failed with exit code 1
+pre-commit: 'just check' is red; commit refused. Fix it and commit again.
+```
+
 status: in-review
