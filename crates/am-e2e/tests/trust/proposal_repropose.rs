@@ -123,9 +123,10 @@ async fn a_session_reproposes_an_ordinary_proposal() {
     assert!(detail["item"]["stepRunId"].is_null(), "{detail}");
     assert_eq!(detail["proposal"]["id"], new_id.as_str());
 
-    // Apply is still refused (4.33b).
+    // Apply needs the applier, which this server has none of.
+    let _ws = rig.events_with_session(&s, None).await;
     let r = inbox::resolve(&rig, &s, &new_item, r#"{"decision":"apply"}"#).await;
-    envelope(&r, 409, "proposal-apply-later");
+    envelope(&r, 409, "proposal-apply-unavailable");
 }
 
 #[tokio::test]

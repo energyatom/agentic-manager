@@ -508,6 +508,96 @@ impl ConfigWriter {
         self.step_checks(&file, &before, &after)
     }
 
+    /// Story 4.33b (AD-15, AD-16; owner, 2026-12-15): whether `edit` is in
+    /// the shape a Proposal may take: an existing config file this writer
+    /// owns (exact name, no link), not an Accounts file, and not the
+    /// project's identity (`project_id` in `company.yaml`). Nothing is
+    /// read past the path checks, nothing written.
+    pub fn check_proposal_target(&self, edit: &ConfigEdit) -> Result<(), WriteError> {
+        let refuse = |reason: &str| WriteError::BadPath {
+            file: edit.file.clone(),
+            reason: reason.to_string(),
+        };
+        if edit.file == LEGACY_ACCOUNTS_FILE || edit.file == USER_ACCOUNTS_FILE {
+            return Err(refuse(
+                "an Accounts file; a Proposal never changes Accounts (AD-15, AD-19), so change it yourself",
+            ));
+        }
+        self.resolve(&edit.file)?;
+        let identity = |path: &[String]| path.first().is_some_and(|k| k == "project_id");
+        if edit.file == "company.yaml"
+            && edit.ops.iter().any(|op| match op {
+                EditOp::Set { path, .. } | EditOp::Remove { path } => identity(path),
+            })
+        {
+            return Err(refuse(
+                "the project's identity (`project_id`), which a Proposal never changes",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Story 4.33b: every check [`ConfigWriter::apply_proposal`] runs
+    /// before it writes ([`ConfigWriter::check_edit`]'s), writing and
+    /// recording nothing; returns the diff the apply would make, for the
+    /// person to read before they confirm.
+    pub fn preview_edit(
+        &self,
+        edit: ConfigEdit,
+        before_sha256: &str,
+    ) -> Result<String, WriteError> {
+        let _one = self.serial()?;
+        let (file, before, after) = self.edited(edit, Some(before_sha256))?;
+        let lines = secret_lines_of(self.kind_of(&file), &file, &after);
+        if !lines.is_empty() {
+            return Err(WriteError::Secret { file, lines });
+        }
+        self.step_checks(&file, &before, &after)?;
+        Ok(linediff::unified(&file, &before, &after))
+    }
+
+    /// Story 4.33b (AD-15, AD-16, AD-28): applies `edit`, a person's
+    /// confirmed apply of Proposal `proposal_id`, through the one apply
+    /// order, its intent bound to that Proposal (the History port records
+    /// the application with the commit). Applied only while the file still
+    /// holds the bytes whose sha256 is `before_sha256`; a secret-looking
+    /// value after the edit is refused. Any actor but a person is refused
+    /// before anything is read (AD-15; the store checks it again).
+    pub fn apply_proposal(
+        &self,
+        by: Actor,
+        edit: ConfigEdit,
+        before_sha256: &str,
+        proposal_id: &str,
+    ) -> Result<HistoryEntry, WriteError> {
+        if !matches!(by, Actor::Human { .. }) {
+            return Err(WriteError::AgentWrite {
+                actor: by.describe(),
+            });
+        }
+        self.check_proposal_target(&edit)?;
+        let actor = by.clone();
+        let _one = self.serial()?;
+        let (file, before, after) = self.edited(edit, Some(before_sha256))?;
+        let lines = secret_lines_of(self.kind_of(&file), &file, &after);
+        if !lines.is_empty() {
+            return Err(WriteError::Secret { file, lines });
+        }
+        self.step_checks(&file, &before, &after)?;
+        self.write_step_bound(
+            actor,
+            &file,
+            Change {
+                kind: HistoryKind::Edit,
+                ref_entry: None,
+                before,
+                after,
+                audit: Vec::new(),
+            },
+            Some((by, proposal_id)),
+        )
+    }
+
     fn apply_checked(
         &self,
         actor: Actor,
@@ -1723,6 +1813,18 @@ impl ConfigWriter {
         file: &str,
         change: Change,
     ) -> Result<HistoryEntry, WriteError> {
+        self.write_step_bound(actor, file, change, None)
+    }
+
+    /// [`ConfigWriter::write_step`], its intent bound to a person's apply
+    /// of a Proposal when `bound` names one (story 4.33b).
+    fn write_step_bound(
+        &self,
+        actor: Actor,
+        file: &str,
+        change: Change,
+        bound: Option<(Actor, &str)>,
+    ) -> Result<HistoryEntry, WriteError> {
         Self::refuse_agent(&actor)?;
         let Change {
             kind,
@@ -1759,7 +1861,13 @@ impl ConfigWriter {
             }
         }
         let before_now = intent.before.clone();
-        let id = self.history.begin_intent(actor.clone(), intent)?;
+        let id = match bound {
+            Some((by, proposal)) => {
+                self.history
+                    .begin_proposal_intent(by, intent, proposal.to_string())?
+            }
+            None => self.history.begin_intent(actor.clone(), intent)?,
+        };
         // The file is read again here, after the (slow) validation and the
         // durable intent: a save made outside the app since the change was
         // built is never overwritten or left out of History, and the intent

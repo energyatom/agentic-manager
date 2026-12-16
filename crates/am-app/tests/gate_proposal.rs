@@ -14,7 +14,7 @@
 //!
 //! Story 4.33a (T14): a step-run-less item (a person's re-proposal) is
 //! shown, saying a person re-proposed it; an ordinary Proposal points to
-//! the app ("Apply or re-propose it in the app's Inbox; Dismiss works
+//! the app ("Only a signed-in app window can apply or re-propose it (Inbox); Dismiss works
 //! here."); still Dismiss only.
 //!
 //! No network, no real model. Written before the API exists (tester,
@@ -39,7 +39,8 @@ const SEAT: &str = "first";
 const HASH: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9";
 const TAINTED_LINE: &str = "Made by a step that read untrusted content, so it can never be applied; dismiss it, or start your own edit from it in the app.";
 const TITLE: &str = "A proposed change waits for you";
-const ORDINARY_LINE: &str = "Apply or re-propose it in the app's Inbox; Dismiss works here.";
+const ORDINARY_LINE: &str =
+    "Only a signed-in app window can apply or re-propose it (Inbox); Dismiss works here.";
 const REPROPOSED: &str = "re-proposed by a person";
 
 struct NoPrompt;

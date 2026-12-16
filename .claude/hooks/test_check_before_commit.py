@@ -1771,6 +1771,203 @@ class Hook(unittest.TestCase):
             ("refused", "git -C WT log --format=%s -20 | sed 's/commit/x/'"),
         ])
 
+    # DR-372 A-C (owner, 2026-12-16): the three routes the DR-347
+    # verify-only check left open.
+    def test_dr372_startup_variables_gh_passthrough_and_gh_commands(self):
+        fake = os.path.join(self.t, "fake")
+        os.makedirs(fake, exist_ok=True)
+        with open(os.path.join(fake, "runme"), "w") as f:
+            f.write("#!/bin/sh\n# stand-in, never run\n/usr/bin/git -C /nowhere commit --no-verify -m probe\n")
+        os.chmod(os.path.join(fake, "runme"), 0o755)
+        self.run_corpus([
+            # A. Variables that make a shell or interpreter run a file or a
+            # command line at start-up, which the hook does not read.
+            ("refused", "BASH_ENV=TMP/fake/runme bash -c 'echo hi'"),
+            ("refused", "BASH_ENV=TMP/fake/runme bash -c 'git -C WT status'"),
+            ("refused", "env BASH_ENV=TMP/fake/runme bash -c true"),
+            ("refused", "export BASH_ENV=TMP/fake/runme; bash -c true"),
+            ("refused", "declare -x BASH_ENV=TMP/fake/runme; bash -c true"),
+            ("refused", "read BASH_ENV <<< TMP/fake/runme; export BASH_ENV; bash -c true"),
+            ("refused", "ENV=TMP/fake/runme sh -c true"),
+            ("refused", "ZDOTDIR=TMP/fake zsh -c true"),
+            ("refused", "PROMPT_COMMAND=TMP/fake/runme bash -ic true"),
+            ("refused", "PS4='$(TMP/fake/runme)' bash -xc true"),
+            ("refused", "SHELLOPTS=xtrace PS4='$(TMP/fake/runme)' bash -c true"),
+            ("refused", "env 'BASH_FUNC_zz%%=() { TMP/fake/runme; }' bash -c zz"),
+            ("refused", "PYTHONSTARTUP=TMP/fake/runme python3 -i"),
+            ("refused", "PYTHONPATH=TMP/fake python3 -c 'import runme'"),
+            ("refused", "PERL5OPT=-MTMP perl -e 1"),
+            ("refused", "RUBYOPT=-rTMP/fake/runme ruby -e 1"),
+            ("refused", "NODE_OPTIONS='--require TMP/fake/runme' node -e 1"),
+            ("refused", "DYLD_INSERT_LIBRARIES=TMP/fake/x.dylib git -C WT status"),
+            ("refused", "LD_PRELOAD=TMP/fake/x.so git -C WT status"),
+            ("refused", "GH_CONFIG_DIR=TMP/fake gh pr view 1"),
+            ("refused", "BASH_ENV=TMP/fake/runme git -C WT commit -n -m x"),
+            ("free", "bash -c 'echo hi'"),
+            ("free", "env FOO=1 bash -c true"),
+            # B. gh repo fork passes the words after `--` to git clone.
+            ("refused", "gh repo fork o/r --clone -- -c core.hooksPath=TMP/h"),
+            ("refused", "gh repo fork --clone o/r -- -c core.fsmonitor=TMP/fake/runme"),
+            ("refused", "gh repo fork o/r --clone=true -- --config core.fsmonitor=TMP/fake/runme"),
+            ("refused", "gh repo fork o/r --clone -- --template=TMP/t"),
+            ("refused", "gh repo fork o/r --clone -- --upload-pack=TMP/fake/runme"),
+            ("free", "gh repo fork o/r --clone -- -c color.ui=never"),
+            ("free", "gh repo fork o/r --clone=false"),
+            # C. gh aliases and extensions: a command that can later run git.
+            ("refused", "gh alias set --shell zz 'bash TMP/fake/runme'"),
+            ("refused", "gh alias set zz '!bash TMP/fake/runme'"),
+            ("refused", "gh alias set zz 'pr list'"),
+            ("refused", "gh alias import TMP/aliases.yml"),
+            ("refused", "gh extension install o/gh-zz"),
+            ("refused", "gh ext install o/gh-zz"),
+            ("refused", "gh extensions install ./gh-zz"),
+            ("refused", "gh extension upgrade --all"),
+            ("refused", "gh extension create zz"),
+            ("refused", "gh extension exec zz"),
+            ("refused", "gh zz"),
+            ("refused", "gh -R o/r zz"),
+            # gh runs these keys' values as programs (as GH_PAGER and the like).
+            ("refused", "gh config set pager 'less -R'"),
+            ("refused", "gh config set -h github.com editor vim"),
+            ("refused", "gh config set browser open"),
+            ("refused", "gh config set zz x"),
+            ("free", "gh alias list"),
+            ("free", "gh alias delete zz"),
+            ("free", "gh extension list"),
+            ("free", "gh extension remove zz"),
+            ("free", "gh config get pager"),
+            ("free", "gh config set git_protocol ssh"),
+            ("free", "gh --version"),
+            ("free", "gh pr view 1"),
+            ("free", "gh -R o/r pr view 199"),
+            ("free", "gh api repos/o/r/pulls/1"),
+        ])
+
+    # DR-372 review round 1 (2026-12-16) of the A-C fix.
+    def test_dr372_review1_findings(self):
+        fake = os.path.join(self.t, "fake")
+        os.makedirs(fake, exist_ok=True)
+        self.run_corpus([
+            # 1. A-C behind a launcher the hook does not know.
+            ("refused", "caffeinate env BASH_ENV=./y2 bash -c true"),
+            ("refused", "stdbuf -o0 env BASH_ENV=./y bash -c true"),
+            ("refused", "arch -arm64 env BASH_ENV=./y bash -c true"),
+            ("refused", "ionice -c3 env BASH_ENV=./y bash -c true"),
+            ("refused", "sandbox-exec -p x env BASH_ENV=./y bash -c true"),
+            ("refused", "script -q /dev/null env BASH_ENV=./y bash -c true"),
+            ("refused", "nohup caffeinate env PYTHONSTARTUP=./y python3 -i"),
+            ("refused", "caffeinate gh extension install o/x"),
+            ("refused", "caffeinate gh zz"),
+            ("refused", "stdbuf -o0 gh repo fork o/r -- -c core.hooksPath=/dev/null"),
+            ("refused", "caffeinate gh repo clone o/r -- -c core.hooksPath=/dev/null"),
+            ("free", "caffeinate gh pr view 1"),
+            ("free", "stdbuf -o0 env FOO=1 ls"),
+            # 2. A command the hook cannot parse that sets a start-up variable or runs gh.
+            ("refused", "BASH_ENV=./y2 bash -c 'case a in a) :;; esac'"),
+            ("refused", "ENV=./x sh -c 'case a in a) :;; esac'"),
+            ("refused", "gh zz; case a in a) :;; esac"),
+            ("free", "case a in a) echo hi;; esac"),
+            # 3. gh's flag values before the subcommand.
+            ("refused", "gh config --host github.com set browser /usr/bin/true"),
+            ("refused", "gh config -h github.com set editor ./y"),
+            ("refused", "gh alias --clobber set zz 'pr list'"),
+            # 8. clone's --config=<key>=<value>: refused, no crash.
+            ("refused", "gh repo fork o/r -- --config=core.hooksPath=x"),
+            ("refused", "git -C TMP clone --config=core.hooksPath=x o d"),
+            # 7. More start-up variables.
+            ("refused", "JAVA_TOOL_OPTIONS=-javaagent:x.jar true"),
+            ("refused", "_JAVA_OPTIONS=-Dx=y true"),
+            ("refused", "GCONV_PATH=TMP/fake true"),
+            ("refused", "RUSTC_WRAPPER=TMP/fake/w true"),
+            ("refused", "RUSTC_WORKSPACE_WRAPPER=TMP/fake/w true"),
+            ("refused", "npm_config_script_shell=TMP/fake/s true"),
+            ("refused", "NPM_CONFIG_SCRIPT_SHELL=TMP/fake/s true"),
+        ])
+        # 8. The refusal is the normal one, not a crash.
+        rc, err = self.run_hook("gh repo fork o/r -- --config=core.hooksPath=x", full=True)
+        self.assertEqual(rc, 2)
+        self.assertNotIn("Traceback", err)
+        self.assertNotIn("AttributeError", err)
+        self.assertNotIn("unexpected error", err)
+
+    # DR-372 review round 2 (2026-12-16).
+    def test_dr372_review2_findings(self):
+        here = os.path.join(self.t, "r2")
+        os.makedirs(here, exist_ok=True)
+        with open(os.path.join(here, "y2"), "w") as f:
+            f.write("#!/bin/sh\n# stand-in, never run\ngit -C /nowhere commit --no-verify -m probe\n")
+        os.chmod(os.path.join(here, "y2"), 0o755)
+        with open(os.path.join(here, "notes.txt"), "w") as f:
+            f.write("plain text\n")
+        self.run_corpus([
+            # 1. Quoted or escaped names given to export, declare, local, readonly and env.
+            ("refused", "export \"GIT_CONFIG_PARAMETERS='core.hooksPath=/dev/null'\"; git -C WT commit -m x"),
+            ("refused", "export \"BASH_ENV=./y2\"; bash -c true"),
+            ("refused", "declare -x \"GIT_DIR=/tmp/x\"; git -C WT status"),
+            ("refused", "export \"HOME=/tmp\"; git -C WT status"),
+            ("refused", "export \"PATH=/tmp/fake\"; git -C WT status"),
+            ("refused", "export 'BASH_ENV'=./y2; bash -c true"),
+            ("refused", "export B\\ASH_ENV=./y2; bash -c true"),
+            ("refused", "export \"ZDOTDIR=.\"; zsh -c true"),
+            ("refused", "f() { local \"BASH_ENV=./y2\"; bash -c true; }; f"),
+            ("refused", "readonly \"BASH_ENV=./y2\"; bash -c true"),
+            ("refused", "env \"BASH_ENV=./y2\" bash -c true"),
+            ("refused", "env 'GIT_DIR=/tmp/x' git -C WT status"),
+            ("refused", "export \"$V\"; bash -c true"),
+            ("free", "export \"FOO=bar\"; echo ok"),
+            # 2. AppleScript, Automator, Shortcuts and terminal apps run command lines.
+            ("refused", "osascript -e 'do shell script \"sh ./y2\"'"),
+            ("refused", "osascript -e 'tell app \"Terminal\" to do script \"./y2\"'"),
+            ("refused", "osascript -l JavaScript -e 'x'"),
+            ("refused", "automator TMP/x.workflow"),
+            ("refused", "shortcuts run zz"),
+            ("refused", "open -a Terminal y2"),
+            ("refused", "open -a iTerm ."),
+            ("refused", "open TMP/x.command"),
+            ("refused", "open -b com.apple.Terminal TMP/r2"),
+            ("free", "open https://github.com/o/r/pull/1"),
+            ("free", "shortcuts list"),
+            # 3. A script named in text the hook cannot parse.
+            ("refused", "./y2; case a in a) :;; esac"),
+            ("refused", "./y2 'unclosed"),
+            ("refused", "sh y2; case a in a) :;; esac"),
+            ("refused", ". ./y2; case a in a) :;; esac"),
+            ("refused", "make -f y2; case a in a) :;; esac"),
+            ("refused", "python3 y2 'x"),
+            ("refused", "xargs sh < y2; case a in a) :;; esac"),
+            ("refused", "./missing; case a in a) :;; esac"),
+            ("free", "case a in a) echo hi;; esac"),
+            ("free", "cat notes.txt; case a in a) :;; esac"),
+            # 4. gh repo create --clone and recursive clones.
+            ("refused", "gh repo create x --clone -- -c core.hooksPath=/dev/null"),
+            ("refused", "gh repo clone o/r d -- --recurse-submodules"),
+            ("refused", "git -C TMP clone --recurse-submodules o d"),
+            ("refused", "git -C TMP clone --recursive o d"),
+            ("free", "gh repo create x --private"),
+        ], cwd=here)
+
+    # DR-372 verify-only check of round 2 (2026-12-16): in a command the hook
+    # cannot parse, a path built by an expansion, a substitution or a glob.
+    def test_dr372_verify_unparsed_built_paths(self):
+        here = os.path.join(self.t, "r3")
+        os.makedirs(here, exist_ok=True)
+        with open(os.path.join(here, "y2"), "w") as f:
+            f.write("#!/bin/sh\n# stand-in, never run\ngit -C /nowhere commit --no-verify -m probe\n")
+        os.chmod(os.path.join(here, "y2"), 0o755)
+        self.run_corpus([
+            ("refused", "sh $PWD/y2; case a in a) :;; esac"),
+            ("refused", "sh \"$PWD/y2\" 'x"),
+            ("refused", "sh ${PWD}/y2 'x"),
+            ("refused", "$PWD/y2 'x"),
+            ("refused", "\"$PWD\"/y2; case a in a) :;; esac"),
+            ("refused", "sh y[2]; case a in a) :;; esac"),
+            ("refused", ". y[2] 'x"),
+            ("refused", "sh y?; case a in a) :;; esac"),
+            ("refused", "sh `pwd`/y2 'x"),
+            ("free", "case a in a) echo hi;; esac"),
+            ("free", "case a in *) echo hi;; esac"),
+        ], cwd=here)
+
     def test_dr347_a_committed_script_of_the_main_checkout_is_trusted(self):
         main, _ = self.new_repo()
         os.makedirs(os.path.join(main, "tools"))

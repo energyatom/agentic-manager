@@ -29,6 +29,13 @@
 # or that cannot be found or is written by the same command; a function named
 # git. A command it cannot lex (unclosed quotes, `case`, an unended
 # here-document) is refused when it names git or commit at all (UNREAD).
+# DR-372 A-C (2026-12-16): also refused, whatever the command runs, a
+# start-up variable (STARTUP_ENV: `BASH_ENV`, `PS4`, `LD_PRELOAD`, ...), a gh
+# alias or extension made or run, and `gh config set` of a program key;
+# `gh repo fork -- <args>` is checked as git clone (gh_in). Review round 2:
+# names are read after quotes resolve (`export "BASH_ENV=x"`); osascript,
+# automator, `shortcuts run` and `open` of a terminal app or runnable file
+# are refused; an unparsable command's words are read as scripts.
 #
 # Review round 2 (2026-12-13) made it an allow-list: a commit is accepted only
 # in plain form (see PLAIN below) from the Bash tool, at the top level, with no
@@ -688,9 +695,42 @@ COPIERS = {"tee", "cp", "mv", "ln", "install", "rsync", "ditto", "dd", "curl", "
 GIT_ANSWERS = {"--version", "-v", "--help", "-h", "--exec-path", "--html-path", "--man-path", "--info-path"}
 
 
+# DR-372 A (owner, 2026-12-16): variables that make a shell, interpreter or
+# loader run a file, module or command line at start-up, which the hook does
+# not read (`BASH_ENV=x bash -c ...`, `PS4='$(x)' bash -x`, `LD_PRELOAD`).
+# Setting one refuses the command, whatever it runs.
+STARTUP_ENV = {"BASH_ENV", "ENV", "ZDOTDIR", "PROMPT_COMMAND", "PS0", "PS1", "PS2", "PS3", "PS4", "SHELLOPTS",
+               "BASHOPTS", "BASH_LOADABLES_PATH", "FPATH", "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME",
+               "PYTHONUSERBASE", "PERL5OPT", "PERL5LIB", "PERLLIB", "PERL5DB", "RUBYOPT", "RUBYLIB",
+               "NODE_OPTIONS", "NODE_PATH", "LUA_INIT", "LUA_PATH", "PHPRC", "PHP_INI_SCAN_DIR", "TCLLIBPATH",
+               "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+               "DYLD_FRAMEWORK_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "GH_CONFIG_DIR", "JAVA_TOOL_OPTIONS",
+               "_JAVA_OPTIONS", "GCONV_PATH", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "npm_config_script_shell",
+               "NPM_CONFIG_SCRIPT_SHELL"}
+
+
+def startup_name(name):
+    return name in STARTUP_ENV or name.startswith(("LUA_INIT_", "BASH_FUNC_"))
+
+
+def assignment(w):
+    """The `NAME=value` a word sets, or None. Review round 2 (DR-372): the
+    name is read after quotes and escapes are resolved (`export
+    "BASH_ENV=x"`, `export B\\ASH_ENV=x`, `env 'GIT_DIR=x'`); a word with an
+    expansion keeps its raw text, and one whose name the hook cannot resolve
+    is no assignment, so `export` notes it by name (refused when dynamic)."""
+    if ASSIGNMENT.match(w.raw):
+        return w.raw if w.dynamic else w
+    if not w.dynamic and ASSIGNMENT.match(w):
+        return w
+    return None
+
+
 def note_assignment(word):
     name, value = word.split("=", 1) if "=" in word else (word, "")
     S.env[name] = value
+    if startup_name(name):
+        S.hidden.append("the variable %s, which makes a shell or program run code the hook does not read" % name)
     if name in GIT_REDIRECTS:
         S.redirected.append(word)
     if (name.startswith("GIT_") and name not in SAFE_GIT_ENV) or name in CONFIG_ENV:
@@ -710,8 +750,13 @@ def commit_in(words, depth, stdin=None):
     # Assignments and wrappers before the command word.
     while i < len(words):
         w = words[i]
-        if ASSIGNMENT.match(w.raw):
-            note_assignment(w.raw if w.dynamic else w)
+        if assignment(w):
+            note_assignment(assignment(w))
+            i += 1
+            continue
+        if w.startswith("BASH_FUNC_") and "=" in w:
+            # `env 'BASH_FUNC_name%%=() { ...; }' bash`: an exported function.
+            note_assignment(w.split("=", 1)[0])
             i += 1
             continue
         if os.path.basename(w) in WRAPPERS and not w.dynamic:
@@ -778,8 +823,8 @@ def commit_in(words, depth, stdin=None):
         change_dirs(cmd, rest)
     if cmd in ("export", "declare", "typeset", "local", "readonly"):
         for x in rest:
-            if ASSIGNMENT.match(x.raw):
-                note_assignment(x.raw if x.dynamic else x)
+            if assignment(x):
+                note_assignment(assignment(x))
             elif not x.startswith("-"):
                 note_name(x)  # `export NAME`: a value set some other way
         return
@@ -798,6 +843,15 @@ def commit_in(words, depth, stdin=None):
     if cmd == "alias":
         if any(x.dynamic or mentions(x) for x in rest):
             S.hidden.append("an alias")
+    elif cmd in ("osascript", "automator") or (cmd == "shortcuts" and "run" in rest):
+        # Review round 2 (DR-372): AppleScript (`do shell script`, `tell app
+        # "Terminal" to do script`, System Events keystrokes), JavaScript for
+        # Automation, workflows and shortcuts run command lines the hook
+        # cannot read.
+        S.hidden.append("%s, which can run a command line the hook cannot read" % cmd)
+    elif cmd == "open" and open_runs(rest):
+        S.hidden.append("open %s, which can run a command line the hook cannot read"
+                        % " ".join(x.raw for x in rest))
     elif cmd in SHELLS:
         shell_in(cmd, rest, depth, stdin)
     elif cmd in ("eval", "trap"):
@@ -826,12 +880,33 @@ def commit_in(words, depth, stdin=None):
         if "/" in w:
             script_file(w)  # a compiled program is not read, its words are
         data = cmd in DATA_PROGRAMS and (cmd != "gh" or rest[:1] in [[s] for s in GH_DATA])
-        if cmd == "gh" and rest[:2] == ["repo", "clone"] and "--" in rest:
-            # `gh repo clone <repo> [<dir>] -- <git clone options>`
-            git = new_word("git", "git", False, [])
-            git_in([], git, [new_word("clone", "clone", False, [])] + rest[rest.index("--") + 1:], depth, None)
+        if cmd == "gh":
+            gh_in(rest, depth)
         if cmd not in SAFE_NEIGHBOURS and not data:
             other_program(cmd, words[:i] + rest, rest, depth, stdin)
+
+
+# Review round 2 (DR-372): apps that run what they are given or typed into
+# them (matched in an app name or bundle id), and files `open` runs.
+RUNNING_APPS = ("terminal", "iterm", "warp", "kitty", "alacritty", "wezterm", "ghostty", "hyper", "tabby",
+                "scripteditor", "script editor", "automator", "shortcuts", "xcode")
+RUNNING_FILES = (".command", ".tool", ".sh", ".bash", ".zsh", ".scpt", ".scptd", ".applescript", ".workflow",
+                 ".shortcut", ".terminal", ".app")
+
+
+def open_runs(rest):
+    """`open` with an app that runs command lines (`-a Terminal`, `-b
+    com.apple.Terminal`), or given a file that runs (`x.command`)."""
+    for k, x in enumerate(rest):
+        if x.dynamic:
+            return True
+        if x in ("-a", "-b") and k + 1 < len(rest):
+            app = rest[k + 1]
+            if app.dynamic or any(n in app.lower().replace("-", "").replace(".app", "") for n in RUNNING_APPS):
+                return True
+        if not x.startswith("-") and x.lower().rstrip("/").endswith(RUNNING_FILES):
+            return True
+    return False
 
 
 def trusted_git(w):
@@ -888,17 +963,85 @@ GH_DATA = {"pr", "issue", "repo", "run", "api", "release", "workflow", "auth", "
            "status", "gist", "cache"}
 
 
+# DR-372 C (owner, 2026-12-16): gh's built-in commands. Any other word is an
+# alias or an extension, which can run a shell; it is refused, never looked up.
+GH_BUILTIN = GH_DATA | {"codespace", "org", "project", "secret", "ssh-key", "variable", "gpg-key", "completion",
+                        "help", "ruleset", "attestation", "version", "preview", "config", "alias", "extension",
+                        "ext", "extensions", "agent-task"}
+# gh config keys a command may set; gh runs the values of others (`pager`,
+# `editor`, `browser`) as programs.
+GH_SAFE_CONFIG = {"git_protocol", "prompt", "prefer_editor_prompt", "spinner", "color_labels", "accessible_colors",
+                  "accessible_prompter"}
+
+
+def gh_words(args, values):
+    """The words of a gh command that are no option or option value."""
+    out, k = [], 0
+    while k < len(args):
+        a = args[k]
+        if a == "--":
+            break
+        if a.startswith("-"):
+            k += 2 if a in values else 1
+            continue
+        out.append(a)
+        k += 1
+    return out
+
+
+def gh_in(rest, depth):
+    """gh: aliases and extensions (a command the hook cannot read later),
+    config that names a program, and the git clone options that `gh repo
+    clone` and `gh repo fork` pass on after `--` (DR-372 B, C)."""
+    words = gh_words(rest, {"-R", "--repo"})
+    if not words:
+        return
+    sub = words[0]
+    act = words[1] if len(words) > 1 else None
+    if sub.dynamic or (act is not None and act.dynamic and sub in ("alias", "extension", "ext", "extensions",
+                                                                    "config", "repo")):
+        S.hidden.append("gh with a command named by an expansion")
+        return
+    # Review 1: a flag's value (`gh config --host h set`) may stand before the
+    # verb, so the verbs that make something are looked for in every word.
+    verbs = set(words[1:])
+    if sub not in GH_BUILTIN:
+        S.hidden.append("gh %s, a command the hook does not know (a gh alias or extension may run a shell)" % sub.raw)
+    elif sub == "alias" and (act not in (None, "list", "ls", "delete", "rm") or verbs & {"set", "import"}):
+        S.hidden.append("gh alias %s, which makes a command the hook cannot read when it later runs" % act.raw)
+    elif sub in ("extension", "ext", "extensions") and (
+            act not in (None, "list", "ls", "search", "browse", "remove", "rm")
+            or verbs & {"install", "upgrade", "create", "exec"}):
+        S.hidden.append("gh %s %s, which installs or runs a program the hook cannot read" % (sub.raw, act.raw))
+    elif sub == "config" and "set" in verbs:
+        keys = gh_words(rest[rest.index("set") + 1:], {"-h", "--host"})
+        if not keys or keys[0] not in GH_SAFE_CONFIG:
+            S.hidden.append("gh config set %s, a setting that may name a program gh runs"
+                            % (keys[0].raw if keys else ""))
+    elif sub == "repo" and act in ("clone", "fork", "create") and "--" in rest:
+        # `gh repo clone|fork|create --clone ... -- <git clone options>`
+        git = new_word("git", "git", False, [])
+        git_in([], git, [new_word("clone", "clone", False, [])] + rest[rest.index("--") + 1:], depth, None)
+
+
 def other_program(cmd, others, rest, depth, stdin):
     """Any other program may run what its words or input say (`caffeinate
     git commit`, `watch 'git commit'`, `m4 <<< 'syscmd(...)'`, a copy of git
     under another name): refused when they could make a commit."""
+    # DR-372 review 1: a launcher the hook does not know (`caffeinate`,
+    # `stdbuf`, `arch`, ...) may run git, env or gh, or set a start-up
+    # variable, from its words: those are walked as a command of their own.
+    for x in rest:
+        if not x.dynamic and (assignment(x) or x.startswith("BASH_FUNC_")) \
+                and startup_name(x.split("=", 1)[0]):
+            S.hidden.append("%s given the variable %s" % (cmd, x.split("=", 1)[0]))
     for k, x in enumerate(others):
-        if not x.dynamic and os.path.basename(x).casefold() in ("git", "git-commit"):
+        if not x.dynamic and os.path.basename(x).casefold() in ("git", "git-commit", "env", "gh"):
             for y in others[:k]:
-                if ASSIGNMENT.match(y.raw):
-                    note_assignment(y.raw if y.dynamic else y)  # `caffeinate env X=1 git ...`
+                if assignment(y):
+                    note_assignment(assignment(y))  # `caffeinate env X=1 git ...`
             if may_commit(lambda: commit_in(others[k:], depth + 1)):
-                S.hidden.append(cmd + " running git")
+                S.hidden.append("%s running %s" % (cmd, os.path.basename(x)))
             break
     if cmd in RUNNERS:
         for x in rest:
@@ -1324,9 +1467,17 @@ def git_in(prefix, git_word, rest, depth, reps):
             elif not (a.startswith("-c") and len(a) > 2) and name not in ("--config",):
                 if takes_value(name, {"--template", "--separate-git-dir"}) and a.startswith("--"):
                     S.risky.append("git %s %s" % (sub, name))
+                if sub == "clone" and a.startswith("--") and takes_value(name, {"--recurse-submodules",
+                                                                                 "--recursive"}):
+                    # Review round 2 (DR-372): submodules cloned and checked
+                    # out from someone else's repository (fail closed; git
+                    # bugs have run hooks from them, CVE-2024-32002).
+                    S.risky.append("git clone %s" % name)
                 continue
             else:
-                a = a[2:] if a.startswith("-c") and not a.startswith("--") else a.split("=", 1)[1]
+                # A Word again (DR-372 review 1: `--config=<key>=<value>` crashed).
+                a = new_word(a[2:] if a.startswith("-c") and not a.startswith("--") else a.split("=", 1)[1],
+                             a.raw, a.dynamic, [])
             if a.dynamic or not safe_key(a.split("=", 1)[0].lower()):
                 S.risky.append("git %s -c %s" % (sub, a.raw))
     safe = sub == "add" or read_only(sub, args)
@@ -1685,6 +1836,58 @@ def unreadable_mention(text):
     return "git" in flat or "commit" in flat or bool(re.search(r"\\(x[0-9a-f]|u[0-9a-f]|[0-7]{3})", text.lower()))
 
 
+UNREAD_STARTUP = ("the hook cannot read this command (unclosed quotes, a case statement, an unended here-document "
+                  "or unbalanced brackets), and it runs gh or sets a variable that makes a shell or program run "
+                  "code (DR-372), so the hook cannot tell whether it makes a git commit. Write it in plain shell. "
+                  "Command refused.")
+STARTUP_WORD = re.compile(r"(?<![A-Za-z0-9_])(%s|BASH_FUNC_[^\s=]*|LUA_INIT_\w*)=" % "|".join(sorted(STARTUP_ENV)))
+GH_WORD = re.compile(r"(?<![A-Za-z0-9_./-])gh(?![A-Za-z0-9_.-])")
+
+
+def unreadable_startup(text):
+    """DR-372 review 1: for text the hook cannot parse, it sets a start-up
+    variable or names gh."""
+    return bool(STARTUP_WORD.search(text) or GH_WORD.search(text))
+
+
+UNREAD_SCRIPT = ("the hook cannot read this command (unclosed quotes, a case statement, an unended here-document "
+                 "or unbalanced brackets), and it names %s, so the hook cannot tell whether it runs a git commit "
+                 "(DR-372). Write it in plain shell. Command refused.")
+
+
+def unreadable_script(text):
+    """Review round 2 (DR-372): for text the hook cannot parse, any word
+    could be a script it runs. A word naming an existing file is read as a
+    script (refused when it names git and commit and is not the main
+    checkout's committed copy); a path with a `/` that does not exist is
+    refused (the command may write it). URLs and words with `$` are left
+    out. Cost: an unparsable command naming such a path is refused."""
+    if "`" in text:
+        # Verify-only check (DR-372): a path built by a substitution.
+        return "a backtick substitution"
+    for tok in re.split(r"[\s;|&()<>`]+", text):
+        for t in {re.sub(r"['\"\\]", "", tok), re.sub(r"['\"\\]", "", tok).rsplit("=", 1)[-1]}:
+            if not t or t.startswith("-") or "://" in t:
+                continue
+            # Verify-only check: a path built by an expansion (`$PWD/y`,
+            # `${D}/y`) or a glob (`y[2]`, `y?`, `y*`) cannot be read.
+            if "$" in t and "/" in t:
+                return "the path %s, built by an expansion" % t
+            if re.search(r"\[[^\]]+\]|[*?]", t) and t.strip("*?") and not t.startswith("$"):
+                return "the word %s, a glob that may name a script" % t
+            if "$" in t:
+                continue
+            path = os.path.expanduser(t)
+            full = path if os.path.isabs(path) else os.path.join(cwd, path)
+            if os.path.isfile(full):
+                why = script_risk(full)
+                if why:
+                    return "the script %s, %s" % (t, why)
+            elif "/" in t and not os.path.exists(full):
+                return "the path %s, which does not exist yet" % t
+    return None
+
+
 top = Lexer("")
 if isinstance(command, str):
     try:
@@ -1703,6 +1906,11 @@ if isinstance(command, str):
             if name in S.written:
                 S.hidden.append("the script %s, which this command also writes" % name)
     except (Unparsed, RecursionError) as e:
+        if unreadable_startup(command):
+            block(UNREAD_STARTUP)
+        why = unreadable_script(command)
+        if why:
+            block(UNREAD_SCRIPT % why)
         if unreadable_mention(command):
             block(UNREAD % ("too deeply nested" if isinstance(e, RecursionError) else
                             "unclosed quotes, a case statement, an unended here-document or unbalanced brackets"))

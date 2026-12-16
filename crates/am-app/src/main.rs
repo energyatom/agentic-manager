@@ -771,6 +771,13 @@ async fn serve(args: &Args) -> i32 {
                 &PathBuf::from(p),
                 &o.store,
             ))
+            // Story 4.33b (AD-15, AD-16, AD-28): a person's apply, Undo
+            // and own edit of a Proposal, through the UI-class routes only.
+            .proposal_applier(am_app::proposal_apply::applier(
+                &places,
+                &PathBuf::from(p),
+                &o.store,
+            ))
             // Story 4.2 (AD-9): the caps the budgets route shows, from the
             // project's current config.
             .budget_source(Arc::new(am_app::budgets::ProjectBudgets::new(

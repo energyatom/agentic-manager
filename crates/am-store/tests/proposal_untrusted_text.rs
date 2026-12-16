@@ -187,3 +187,24 @@ fn a_proposal_id_is_the_engines_uuid_and_never_reused() {
         assert_eq!(r.state(), before, "{id}");
     }
 }
+
+/// Review L3 (4.33b): an `UntrustedText`'s `Debug` shows its label, taint
+/// and length, never its text, so a `{:?}` of a row or a refusal cannot
+/// carry model text into a log.
+#[test]
+fn untrusted_texts_debug_shows_no_text() {
+    let r = rig();
+    let p = r.propose(&r.begin(Taint::Clean), &[]);
+    for debug in [
+        format!("{:?}", p.summary),
+        format!("{:?}", p.patches.text()),
+        format!("{p:?}"),
+    ] {
+        assert!(!debug.contains(SUMMARY_CANARY), "{debug}");
+        assert!(!debug.contains(PATCH_CANARY), "{debug}");
+    }
+    let debug = format!("{:?}", p.summary);
+    assert!(debug.contains("UntrustedText"), "{debug}");
+    assert!(debug.contains("summary"), "the label shows: {debug}");
+    assert!(debug.contains("Tainted"), "{debug}");
+}
