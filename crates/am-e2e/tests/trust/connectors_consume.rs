@@ -175,14 +175,19 @@ async fn a_failed_step_does_not_advance_its_cursor() {
 
 /// Review round 1: the real endpoint-to-local mapping, through `agentic
 /// run` and this Mac's Accounts file (never a price set by hand). The seat
-/// on an `openai-compatible` Account pinned at `http://127.0.0.1` is on
-/// this Mac, so its step reads the records and the model is called. The
-/// same seat on an Account pinned at a host off this Mac is refused, and
+/// on an Account pinned at a host off this Mac is refused, and
 /// nothing of any record is sent: until 4.18 that refusal is the run
 /// plan's (`callable_before_4_18`), not 4.32's, so this part only pins the
 /// mapping. Round 2, finding 6, is 4.32's own: the reserved `local-ollama`
 /// Account (loopback) serving an Ollama cloud model (`:cloud` tag) is
 /// callable, and the records are refused to it with zero bytes sent.
+///
+/// Story 4.17b, PR 211 review round 1, item 2 (owner question 12): a
+/// keyless `openai-compatible` Account at `http://127.0.0.1:<port>` (not a
+/// reserved one) now counts as off this Mac for records too, since the app
+/// cannot check what such a server forwards to: it is refused with 0 bytes
+/// and never called. The reserved `local-lmstudio` (the fixture's own seat)
+/// still reads the records.
 #[tokio::test]
 async fn the_pinned_endpoint_decides_whether_a_record_is_sent() {
     let env = Env::new();
@@ -225,7 +230,24 @@ async fn the_pinned_endpoint_decides_whether_a_record_is_sent() {
     assert!(forwarded.all().contains("0 bytes"), "{}", forwarded.all());
     assert_eq!(llm.calls(), 0, "nothing is sent to a forwarding model");
 
+    // Review round 1 of PR 211, item 2: a keyless loopback Account is a
+    // server on this Mac whose model the app cannot check.
     on("box");
+    let unchecked = run_read(&env, &llm).await;
+    assert_ne!(unchecked.code, 0, "{}", unchecked.all());
+    assert!(unchecked.all().contains("0 bytes"), "{}", unchecked.all());
+    assert!(
+        unchecked
+            .all()
+            .contains("or a server on this Mac whose model the app cannot check"),
+        "the refusal names the unchecked server: {}",
+        unchecked.all()
+    );
+    assert!(!unchecked.all().contains("words for the pinned endpoint"));
+    assert_eq!(llm.calls(), 0, "nothing is sent to an unchecked server");
+
+    // The reserved Account, the fixture's own seat.
+    std::fs::write(&seat, &original).unwrap();
     let sent = run_read(&env, &llm).await;
     assert_eq!(sent.code, 0, "{}", sent.all());
     assert_eq!(llm.calls(), 1);

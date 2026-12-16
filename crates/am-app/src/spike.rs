@@ -32,6 +32,9 @@ impl LlmProvider for DelayProvider {
     fn account_id(&self) -> String {
         "spike-delay".into()
     }
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn capabilities(&self, _model: &str) -> ModelCapabilities {
         ModelCapabilities::default()
     }

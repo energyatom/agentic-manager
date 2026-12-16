@@ -731,6 +731,9 @@ impl LlmProvider for FakeLlm {
     fn account_id(&self) -> String {
         "fake".into()
     }
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn capabilities(&self, _model: &str) -> ModelCapabilities {
         self.caps
     }

@@ -325,6 +325,9 @@ async fn a_local_call_costs_nothing_and_keeps_tokens_and_time() {
 struct CutOff;
 
 impl LlmProvider for CutOff {
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn account_id(&self) -> String {
         "cut-off".into()
     }
@@ -535,6 +538,9 @@ struct MovesTheClock {
 }
 
 impl LlmProvider for MovesTheClock {
+    fn reports_off_this_mac(&self, model: &str) -> bool {
+        self.llm.reports_off_this_mac(model)
+    }
     fn account_id(&self) -> String {
         "moves-the-clock".into()
     }
@@ -807,6 +813,9 @@ struct FinishesItsOwnStep {
 }
 
 impl LlmProvider for FinishesItsOwnStep {
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn account_id(&self) -> String {
         "finishes-its-own-step".into()
     }

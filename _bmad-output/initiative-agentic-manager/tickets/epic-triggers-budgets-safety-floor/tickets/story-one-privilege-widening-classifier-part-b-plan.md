@@ -17,22 +17,8 @@ context:
   - '{project-root}/AGENTS.md'
   - '{project-root}/_bmad-output/initiative-agentic-manager/tickets/epic-triggers-budgets-safety-floor/tickets/story-one-privilege-widening-classifier-part-a-plan.md'
 warnings: [owner-gates-open]
-deferred:
-  - summary: >-
-      No test drives wired_step, ollama_place, with_place and the LocalWords pass-through end to end with a remote /api/show answer.
-    evidence: |-
-      connectors_ollama_remote injects its own provider through am_app::cli::fixed; removing the pass-through would leave tests green. Settled by a wired drop-folder run on a fake transport.
-    location: >-
-      crates/am-app/src/providers.rs
-    severity: medium (unverified)
-  - summary: >-
-      A fallback reported off this Mac is not tested.
-    evidence: |-
-      The tests-only Deferred answers false for an untried fallback; production builds every fallback through wired_step. Settled by the same wired rig with a local primary and a remote fallback.
-    location: >-
-      crates/am-engine/src/source_inputs.rs
-    severity: medium (unverified)
-source_seal: 2267752e32ba644fe573f15e0461d2db920aa134bdc99c36fdb79fc9a73750cd
+deferred: []
+source_seal: aa26cda40d06fc7333816d849e9ef1887dd12ae5ec9b8805651c6f25d795e069
 ---
 
 # Plan: story 4.17b, the rest of ticket 17
@@ -204,9 +190,71 @@ Files changed (Edit tool, `python3` find-and-replace scripts run from the shell,
 
 Verification: the plan's am-config, am-providers and am-e2e commands pass (72, 36 and 19 tests); fmt is clean. `cargo nextest run --workspace` ran 4242 tests: 4241 passed and 1 failed. The failing test is `am-e2e::rule_09_run_egress a_run_reaches_only_its_pinned_loopback_endpoint`, an older trust test that pins a wired `local-ollama` run's exact hop list as `/api/tags, /api/ps, /api/chat`. The plan's `wired_step` change adds `/api/show` first, to the same pinned endpoint. The test disagrees with the plan and is not named in the plan, so it was left unchanged and the build stopped here. Clippy was not run.
 
+### Red run (PR 211 review round 1)
+
+Run 2026-12-17 before any source change of this round (`export CARGO_TARGET_DIR=~/cargo-target/s417b`, in the worktree). Tests written: `crates/am-e2e/tests/trust/connectors_ollama_wired.rs` (new, with `[[test]]` in `crates/am-e2e/Cargo.toml`; item 1: (a), (b) and (c) through `wired_providers` on a real `NetEgress` over `support/egress.rs`'s scripted seams); `crates/am-providers/tests/ollama_remote.rs` gains item 4's edge answers and item 1's per-adapter reports (Anthropic always off this Mac, OpenAI-compatible never by itself); the older `connectors_consume.rs` `the_pinned_endpoint_decides_whether_a_record_is_sent` is rewritten for item 2 (the keyless loopback `box` Account is now refused with 0 bytes, no call, and the words "or a server on this Mac whose model the app cannot check"; the fixture's own `local-lmstudio` seat still reads the record). No test impl of `LlmProvider` was given `reports_off_this_mac` (that rig change comes with the source change).
+
+```text
+$ cargo nextest run -p am-providers --test ollama_remote --no-fail-fast
+        FAIL [   0.017s] (13/16) am-providers::ollama_remote the_anthropic_adapter_reports_every_model_off_this_mac
+    test the_anthropic_adapter_reports_every_model_off_this_mac ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 15 filtered out; finished in 0.00s
+    thread 'the_anthropic_adapter_reports_every_model_off_this_mac' (11037432) panicked at crates/am-providers/tests/ollama_remote.rs:308:5:
+    assertion failed: p.reports_off_this_mac("example-large")
+     Summary [   0.118s] 16 tests run: 15 passed, 1 failed, 0 skipped
+        FAIL [   0.017s] (13/16) am-providers::ollama_remote the_anthropic_adapter_reports_every_model_off_this_mac
+error: test run failed
+
+$ cargo nextest run -p am-e2e --test connectors_ollama_wired --test connectors_consume --no-fail-fast
+        PASS [   0.900s] (1/6) am-e2e::connectors_ollama_wired a_wired_run_refuses_records_to_a_model_ollama_reports_as_remote
+        PASS [   0.904s] (2/6) am-e2e::connectors_ollama_wired a_wired_run_refuses_records_when_a_fallback_is_reported_remote
+        PASS [   0.907s] (3/6) am-e2e::connectors_ollama_wired a_wired_run_sends_records_to_a_model_ollama_reports_on_this_mac
+        PASS [   0.960s] (4/6) am-e2e::connectors_consume a_failed_step_does_not_advance_its_cursor
+        FAIL [   0.980s] (5/6) am-e2e::connectors_consume the_pinned_endpoint_decides_whether_a_record_is_sent
+    test the_pinned_endpoint_decides_whether_a_record_is_sent ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.97s
+    thread 'the_pinned_endpoint_decides_whether_a_record_is_sent' (11037557) panicked at crates/am-e2e/tests/trust/connectors_consume.rs:237:5:
+    assertion `left != right` failed: agentic: project /private/var/folders/lg/918txq0s3vx0bvss7zd33lph0000gn/T/.tmpeCV7Fu/projects/drop-folder: database at version 48
+    run 01a280b5-27bf-76a4-bcee-8335f3d5c105 succeeded
+      left: 0
+     right: 0
+        PASS [   1.082s] (6/6) am-e2e::connectors_consume a_second_run_with_no_new_file_reads_zero_records
+     Summary [   1.082s] 6 tests run: 5 passed, 1 failed, 0 skipped
+        FAIL [   0.980s] (5/6) am-e2e::connectors_consume the_pinned_endpoint_decides_whether_a_record_is_sent
+error: test run failed
+```
+
+The new failures are what this round changes: the Anthropic adapter's report (item 1) and the keyless loopback Account's records (item 2; the run read the record, exit 0). Tests that pass already guard behaviour built at 8f3d8a0: all three `connectors_ollama_wired` cases (the wired chain `wired_step` → `ollama_place` → `with_place` → `LocalWords` and the fallback built through `wired_step` exist; (a) and (c) differ only in the `/api/show` answer, so (a)'s refusal comes from the report, which settles the two frontmatter `deferred` items); item 4's six edge-answer tests (`a_timeout_is_not_read`, `an_answer_over_the_size_cap_is_not_read`, `a_redirect_answer_is_not_read`, `an_answer_that_is_not_an_object_is_not_read`, `an_odd_remote_value_is_remote`, `a_blank_remote_value_is_on_this_mac`); and `the_openai_compatible_adapter_reports_nothing_itself` (today's default). Item 1's "required, no default body" is a compile-time property with no failing test. `cargo fmt --all --check` is clean and `cargo clippy -p am-providers --test ollama_remote -p am-e2e --test connectors_ollama_wired --test connectors_consume -- -D warnings` passes.
+
+### Build (PR 211 review round 1)
+
+Items 1, 2 and 4 built (4 is tests only and was already green at the red run); 3 and 5 are residuals, named in `docs/deferred-register.md`'s DR-359 row. No test from the red run was changed.
+
+Decisions:
+- Item 1: `LlmProvider::reports_off_this_mac` has no default body. `AnthropicProvider` answers `true`; `OpenAiCompatProvider`, `FakeLlm`, `NoModelAtGate`, `DelayProvider` (spike) and am-engine's test `CutOff` answer `false`; `OllamaNativeProvider`, `LocalWords` and `Deferred` keep their 8f3d8a0 bodies. Every test impl under `crates/*/tests` (35) gained an explicit method: those that wrap one provider (`self.inner` / `self.llm` with `capabilities(model)` delegated) delegate; the rest, including the routers that pick among several fakes (`golden_local` `Model`, `Producer`, golden `Router`), answer `false`.
+- Item 2: a new `Unchecked` wrapper in `crates/am-app/src/run.rs` passes every call through and answers `reports_off_this_mac` `true`; `at_place` wraps the provider of every `Place::Listed` link (the step's own, after it is built in any of the three provider modes, and `fallback_link`'s), and leaves `Place::Reserved` unchanged. It is placed in run.rs and not in `wired_step`, so the tests' fixed providers get it too (`connectors_consume` runs on them). The refusal words in `am-engine/src/source_inputs.rs` now read "(a cloud Account, a local server's cloud model, a model Ollama reports as running elsewhere or whose model information could not be read, or a server on this Mac whose model the app cannot check)".
+- `docs/deferred-register.md` DR-359: the row's text names what 4.17b built for (4), owner question 12, and residuals 3 and 5; status and target columns unchanged.
+
+Files changed and how:
+- Edit tool: `crates/am-domain/src/llm.rs`, `crates/am-providers/tests/ollama_remote.rs` (header comment only: "default false" became "required"), `docs/deferred-register.md`, this plan.
+- `python3` find-and-replace run from the shell: `crates/am-providers/src/anthropic.rs`, `crates/am-providers/src/openai_compat.rs`, `crates/am-testkit/src/lib.rs`, `crates/am-app/src/spike.rs`, `crates/am-engine/src/run.rs`, `crates/am-app/src/run.rs` (method on `NoModelAtGate`, `Unchecked`, `at_place`, its two calls), `crates/am-engine/src/source_inputs.rs`.
+- A `python3 -I` script (written with the Write tool to the scratchpad, then run) inserted the method into every test impl in `crates/am-app/tests`, `crates/am-e2e/tests` and `crates/am-engine/tests` (files listed by `git diff --stat`). A first attempt that wrote and ran the script in one shell command was refused by the commit hook ("the hook cannot tell whether this command makes a git commit"); the script was then written with Write and run alone.
+- `cargo fmt --all`.
+
+Lines (this round's build, not the red run's tests): code +77 / -8 in `crates/*/src`; test rigs +105 (35 impls) and 1 comment line.
+
+Verification (2026-12-17, `CARGO_TARGET_DIR=~/cargo-target/s417b`, after the last source change): `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` exit 0; `cargo nextest run --workspace --no-fail-fast` 4253 passed, 8 skipped (including `ollama_remote` 16/16, `connectors_ollama_wired` 3/3, `connectors_consume`, `connectors_ollama_remote`, `rule_08_derived_records`, `rule_09_run_egress`).
+
 ## Plan Change Log
 
 - 2026-12-17 (coordinator, after phase 2): the plan said no older test needed rewriting, but `crates/am-e2e/tests/trust/rule_09_run_egress.rs` (`a_run_reaches_only_its_pinned_loopback_endpoint`) pins a wired `local-ollama` run's exact request list. The plan's own DR-359 (4) read adds one `POST /api/show` first, to the same pinned endpoint (127.0.0.1:11434, no credential). The expected list now starts with `OLLAMA_SHOW`; the test's assertions that every hop goes to the pinned endpoint with no other host and no credential are unchanged. KEEP: the synchronous report on the adapter (no lazy read).
+- 2026-12-17, PR 211 review round 1 (coordinator; reopened at 8f3d8a0). The round's spec, tests first:
+  1. (medium) `LlmProvider::reports_off_this_mac` becomes **required** (no default body) in `crates/am-domain/src/llm.rs`, so every impl decides: `OllamaNativeProvider` as now; `OpenAiCompatProvider` `false` (the reserved LM Studio server and keyless loopback servers; item 2 decides those in am-app); `AnthropicProvider` `true` (always a cloud endpoint); `FakeLlm` `false`; am-app's `LocalWords` and `Deferred` pass through; `NoModelAtGate` `false` (no call); `DelayProvider` (spike) and am-engine's `CutOff` delegate or `false`; every test impl in `crates/*/tests` adds an explicit method (rig only, `false` or delegating). New test `crates/am-e2e/tests/trust/connectors_ollama_wired.rs` (+ `[[test]]`): the drop rig (`support/drop.rs`) run through `am_app::cli::wired_providers` over a real `am_net::NetEgress` on `support/egress.rs`'s scripted resolver and transport (as `rule_09_run_egress.rs`'s `Wire`): (a) the seat on `local-ollama` with the untagged model and `/api/show` answering `ollama/show_remote.json`: the run is refused naming 0 bytes and no `/api/chat` hop is made; (b) the seat's model on this Mac (`local-lmstudio` with a loaded model, as its fixtures allow) with a `fallback:` on `local-ollama` whose `/api/show` answers remote: refused the same way, no chat hop to either server; (c) a control where `/api/show` answers with neither field and the records reach the call.
+  2. (medium) A keyless `openai-compatible` Account at `http://127.0.0.1:<port>` (`Place::Listed` with a loopback endpoint, `prices.rs`) counts as off this Mac for drop-folder records and anything made from them: no owner confirmation of what such a server forwards to exists, so `crates/am-app/src/run.rs` (the step's link and `fallback_link`) wraps the provider of every `Place::Listed` link so `reports_off_this_mac` is `true`; the reserved `local-lmstudio` and `local-ollama` are unchanged. Refusal words add "or a server on this Mac whose model the app cannot check". Calls without records are unaffected. Test first: in `crates/am-e2e/tests/trust/connectors_consume.rs`, `the_pinned_endpoint_decides_whether_a_record_is_sent`'s `box` case (keyless loopback) now expects the refusal, 0 bytes, no call (an older test rewritten to the new rule), and the reserved Account case (`local-lmstudio`, the fixture's own seat) still reads the records. Owner question 12.
+  3. (low) Re-reading `/api/show` just before the first record-bearing call: **residual**, not built (a model swapped to a cloud one between plan and call is read at the next run's plan); in the PR body and DR-359's row.
+  4. (low) `crates/am-providers/tests/ollama_remote.rs` adds: a timeout (an egress client that answers `EgressError` for a timeout), an answer over the size cap, a 3xx answer, a body `[]`, `remote_host` `true` and `{}` (both `Remote`), a whitespace-only `remote_host` (`OnThisMac`). Each `NotRead` except as named.
+  5. (low) Sequential per-link reads: **residual**, not built (each read is bounded by `Limits::default().per_request`, as the window read already is per link); in the PR body and DR-359's row.
+  `docs/deferred-register.md` DR-359 row text names what 4.17b built and items 2, 3 and 5 (docs line only).
 
 ## Review Triage Log
 
@@ -219,6 +267,8 @@ Verification: the plan's am-config, am-providers and am-e2e commands pass (72, 3
   - `[maybe-false]` `[defer]` A fallback reported off this Mac is untested, and the tests-only `Deferred` answers `false` for an untried fallback — production builds every fallback through `wired_step`, so the adapter carries its place; settled by the same wired test with a local primary and a reported-remote fallback (medium, unverified).
   - `[low]` `[patch]` The added service price's sentence claimed uses "refused for having no price can now run", which nothing builds — reworded to "…, which had none: its use is now counted at that price." (the test asserts only the id).
   - `[medium]` `[reject]` rule_09's expected hop list was changed after the red run — the change is the plan's own DR-359 (4) request on the same pinned endpoint, recorded in the Plan Change Log; called out in the PR body, no code change.
+
+- 2026-12-17, PR 211 review round 1 (coordinator): items 1, 2 and 4 built tests first; items 3 (no re-read of `/api/show` before the first record-bearing call) and 5 (sequential per-link reads, each bounded by the per-request limit) kept as residuals in DR-359. The frontmatter's two deferred items are settled by `connectors_ollama_wired` (a: remote report through `wired_step`; b: remote fallback). Verification: fmt clean, clippy -D warnings exit 0, nextest workspace 4253 passed, 8 skipped.
 
 ## Owner questions (built the conservative way; recommendation each)
 
@@ -233,6 +283,7 @@ Verification: the plan's am-config, am-providers and am-e2e commands pass (72, 3
 9. **DR-301** (an Undo of an Account remove does not restore its `call_timeouts`): triaged "record it, change no guard"; unchanged. *Recommend: close as won't-fix in v1 (the UI Undo of a remove arrives with 5.5).*
 10. **DR-359 (1) to (3)** stay open: the read tools and table-output Sources they guard are not built. *Recommend: keep the row open for 4.9 and table-output Sources.*
 11. **Ticket 17's verify line** "a patch adding a model or a rate ... not widening" is refined by Q18 here; Sofia owes the verify text. *Recommend: Sofia amends it.*
+12. **(PR 211 round 1) A keyless loopback Account** (`openai-compatible` at `http://127.0.0.1:<port>`, not a reserved one) gets no drop-folder records, nor anything made from them, since the app cannot tell what such a server forwards to and no owner confirmation for it exists. *Recommend: keep until an owner confirmation per Account exists (with story 18's destinations or the Account card, 5.5).*
 
 ## Auto Run Result
 
@@ -246,3 +297,4 @@ Verification: the plan's am-config, am-providers and am-e2e commands pass (72, 3
 ## Finishes
 
 - finished 2026-12-16T20:57:16Z, source 2267752e32ba
+- finished 2026-12-16T21:25:12Z, source aa26cda40d06

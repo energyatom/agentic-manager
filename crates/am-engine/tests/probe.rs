@@ -338,6 +338,9 @@ struct Thinker {
 }
 
 impl LlmProvider for Thinker {
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn account_id(&self) -> String {
         "local-lmstudio".into()
     }
@@ -472,6 +475,9 @@ fn says(text: &str) -> Result<ChatOutcome, ProviderError> {
 }
 
 impl LlmProvider for FileReader {
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn account_id(&self) -> String {
         "local-lmstudio".into()
     }

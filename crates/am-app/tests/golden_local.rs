@@ -415,6 +415,9 @@ fn asks_for_a_verdict(request: &ChatRequest) -> bool {
 }
 
 impl LlmProvider for Model {
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn account_id(&self) -> String {
         OLLAMA.into()
     }
@@ -1666,6 +1669,9 @@ impl Producer {
 }
 
 impl LlmProvider for Producer {
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn account_id(&self) -> String {
         OLLAMA.into()
     }

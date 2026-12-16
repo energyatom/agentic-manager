@@ -588,6 +588,9 @@ struct CtrlCOnCall {
 }
 
 impl LlmProvider for CtrlCOnCall {
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn account_id(&self) -> String {
         "local-lmstudio".into()
     }

@@ -304,6 +304,9 @@ fn cancelled() -> ChatOutcome {
 }
 
 impl LlmProvider for Brain {
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn account_id(&self) -> String {
         self.account.clone()
     }

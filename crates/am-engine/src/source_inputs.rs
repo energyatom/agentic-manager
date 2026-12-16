@@ -117,7 +117,9 @@ pub(crate) fn read(
 /// endpoint). Review round 2 (finding 6): a local server's cloud model
 /// (`am_domain::net::forwards_off_this_mac`) does not, whatever its price;
 /// nor does a model its provider reports as running elsewhere (DR-359 (4):
-/// Ollama's `/api/show`, or a report that could not be read).
+/// Ollama's `/api/show`, or a report that could not be read), nor a keyless
+/// loopback Account's server, which am-app reports off this Mac (PR 211
+/// review round 1, item 2).
 pub(crate) fn on_this_mac(step: &StepPlan) -> bool {
     let stays = |model: &str, provider: &Arc<dyn LlmProvider>| {
         !am_domain::net::forwards_off_this_mac(model) && !provider.reports_off_this_mac(model)
@@ -182,7 +184,7 @@ fn cloud_refusal(records: &[(String, String)], made: bool) -> String {
         ("", "a dropped file")
     };
     format!(
-        "it reads {what}{}{} record{} of Source {} (sha256 {}), and its model or a fallback runs off this Mac (a cloud Account, a local server's cloud model, or a model Ollama reports as running elsewhere, or whose model information could not be read); {which} reaches a cloud model only after the two-step folder confirmation, which this version does not have yet, so 0 bytes of any record were sent. Run the step on a model on this Mac",
+        "it reads {what}{}{} record{} of Source {} (sha256 {}), and its model or a fallback runs off this Mac (a cloud Account, a local server's cloud model, a model Ollama reports as running elsewhere or whose model information could not be read, or a server on this Mac whose model the app cannot check); {which} reaches a cloud model only after the two-step folder confirmation, which this version does not have yet, so 0 bytes of any record were sent. Run the step on a model on this Mac",
         if made { " " } else { "" },
         records.len(),
         if records.len() == 1 { "" } else { "s" },

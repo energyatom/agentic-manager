@@ -927,6 +927,9 @@ struct CancelsOnStream {
 }
 
 impl am_domain::LlmProvider for CancelsOnStream {
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn account_id(&self) -> String {
         "cloud-a".into()
     }

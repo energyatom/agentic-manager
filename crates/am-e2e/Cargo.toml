@@ -990,6 +990,12 @@ path = "tests/trust/widening_prices_added.rs"
 name = "connectors_ollama_remote"
 path = "tests/trust/connectors_ollama_remote.rs"
 
+# Story 4.17b, PR 211 review round 1 (DR-359 (4)): the wired chain end to
+# end, a reported-remote model and a reported-remote fallback refused.
+[[test]]
+name = "connectors_ollama_wired"
+path = "tests/trust/connectors_ollama_wired.rs"
+
 [[test]]
 name = "proposal_apply_owner_child"
 path = "tests/trust/proposal_apply_owner_child.rs"

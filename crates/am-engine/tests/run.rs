@@ -271,6 +271,9 @@ impl Spy {
 }
 
 impl LlmProvider for Spy {
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn account_id(&self) -> String {
         "spy".into()
     }
@@ -811,6 +814,9 @@ struct SettlesItsOwnCall {
 }
 
 impl LlmProvider for SettlesItsOwnCall {
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn account_id(&self) -> String {
         "saboteur".into()
     }
@@ -954,6 +960,9 @@ impl Thinker {
 }
 
 impl LlmProvider for Thinker {
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn account_id(&self) -> String {
         "thinker".into()
     }

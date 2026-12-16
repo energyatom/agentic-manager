@@ -14,8 +14,14 @@
 //! am_providers::local::ollama_place(egress: Arc<dyn EgressClient>, model: &str, limits: Limits) -> OllamaPlace   // async
 //! am_providers::local::OllamaPlace::{Remote, OnThisMac, NotRead}
 //! am_providers::OllamaNativeProvider::with_place(self, model: &str, place: OllamaPlace) -> Self
-//! am_domain::LlmProvider::reports_off_this_mac(&self, model: &str) -> bool   // default false
+//! am_domain::LlmProvider::reports_off_this_mac(&self, model: &str) -> bool   // required (PR 211 round 1)
 //! ```
+//!
+//! PR 211 review round 1: item 4 adds the edge answers (a timeout, an
+//! answer over the size cap, a 3xx, a body that is not an object, odd and
+//! blank `remote_*` values); item 1 pins each adapter's own report (the
+//! Anthropic adapter always off this Mac, the OpenAI-compatible one never
+//! by itself).
 //!
 //! On am-testkit's `FakeEgress` and the derived `/api/show` fixtures
 //! (`fixtures/http/ollama/NOTE.md`). No network. Written before the API
@@ -23,9 +29,12 @@
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use am_domain::net::Caller;
-use am_domain::{EgressClient, HttpMethod, HttpRequest, LlmProvider};
+use am_domain::{
+    BoxFuture, EgressClient, EgressError, HttpMethod, HttpRequest, HttpResponse, LlmProvider,
+};
 use am_providers::OllamaNativeProvider;
 use am_providers::local::{Limits, OllamaPlace, ollama_place};
 use am_testkit::{FakeEgress, FakeResponse};
@@ -132,6 +141,121 @@ async fn a_failed_read_is_not_read() {
     assert!(is_not_read(&place_on(&egress).await), "not JSON: NotRead");
 }
 
+// ------------------------- PR 211 review round 1, item 4: edge answers
+
+/// `ollama_place` on `egress` within `limits`.
+async fn place_within(egress: Arc<dyn EgressClient>, limits: Limits) -> OllamaPlace {
+    ollama_place(egress, MODEL, limits).await
+}
+
+/// Ollama answering `/api/show` with `status` and `body`.
+fn answering(status: u16, body: &str) -> Arc<FakeEgress> {
+    let egress = FakeEgress::new();
+    egress.respond(SHOW, FakeResponse::json(status, body));
+    egress
+}
+
+/// An egress client whose every request ends in the client's own timeout
+/// error (as am-net words a connection or read that timed out).
+struct TimesOut;
+
+impl EgressClient for TimesOut {
+    fn send(&self, _request: HttpRequest) -> BoxFuture<Result<HttpResponse, EgressError>> {
+        Box::pin(async { Err(EgressError::Network("operation timed out".into())) })
+    }
+}
+
+#[tokio::test]
+async fn a_timeout_is_not_read() {
+    // The client answers a timeout error.
+    let place = place_within(Arc::new(TimesOut), Limits::default()).await;
+    assert!(is_not_read(&place), "timeout error: NotRead, got {place:?}");
+    // The head arrives but the body never ends: the read's own limit.
+    let egress = FakeEgress::new();
+    egress.respond(SHOW, FakeResponse::json(200, "{").hanging());
+    let limits = Limits {
+        per_request: Duration::from_millis(100),
+        ..Limits::default()
+    };
+    let place = place_within(egress.clone() as Arc<dyn EgressClient>, limits).await;
+    assert!(
+        is_not_read(&place),
+        "no answer in time: NotRead, got {place:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_answer_over_the_size_cap_is_not_read() {
+    // A remote answer, but past the cap: nothing of it is believed.
+    let body = format!(
+        r#"{{"remote_host":"https://ollama.com:443","pad":"{}"}}"#,
+        "x".repeat(256)
+    );
+    let egress = answering(200, &body);
+    let limits = Limits {
+        max_body: 64,
+        ..Limits::default()
+    };
+    let place = place_within(egress.clone() as Arc<dyn EgressClient>, limits).await;
+    assert!(is_not_read(&place), "over the cap: NotRead, got {place:?}");
+    // And one that would say "on this Mac", past the default cap.
+    let body = format!(r#"{{"pad":"{}"}}"#, "x".repeat((1 << 20) + 16));
+    let egress = answering(200, &body);
+    let place = place_on(&egress).await;
+    assert!(is_not_read(&place), "over 1 MiB: NotRead, got {place:?}");
+}
+
+#[tokio::test]
+async fn a_redirect_answer_is_not_read() {
+    for status in [301, 302, 307, 308] {
+        let egress = FakeEgress::new();
+        let mut reply = FakeResponse::json(status, r#"{"capabilities":["completion"]}"#);
+        reply
+            .headers
+            .push(("location".into(), "http://127.0.0.1:11434/api/tags".into()));
+        egress.respond(SHOW, reply);
+        let place = place_on(&egress).await;
+        assert!(is_not_read(&place), "HTTP {status}: NotRead, got {place:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_answer_that_is_not_an_object_is_not_read() {
+    for body in ["[]", "null", "\"remote_host\"", "42"] {
+        let place = place_on(&answering(200, body)).await;
+        assert!(is_not_read(&place), "{body}: NotRead, got {place:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_odd_remote_value_is_remote() {
+    for body in [
+        r#"{"remote_host":true}"#,
+        r#"{"remote_host":{}}"#,
+        r#"{"remote_model":1}"#,
+        r#"{"remote_model":[]}"#,
+    ] {
+        let egress = answering(200, body);
+        let place = place_on(&egress).await;
+        assert!(is_remote(&place), "{body}: Remote, got {place:?}");
+        assert_one_bare_show(&egress.requests());
+    }
+}
+
+#[tokio::test]
+async fn a_blank_remote_value_is_on_this_mac() {
+    for body in [
+        r#"{"remote_host":"   "}"#,
+        r#"{"remote_host":" \t\n","remote_model":""}"#,
+        r#"{"remote_host":null,"remote_model":null}"#,
+    ] {
+        let egress = answering(200, body);
+        let place = place_on(&egress).await;
+        assert!(is_local(&place), "{body}: OnThisMac, got {place:?}");
+        assert_one_bare_show(&egress.requests());
+    }
+}
+
 // ------------------------------------------------- the adapter's report
 
 fn adapter() -> OllamaNativeProvider {
@@ -169,4 +293,30 @@ async fn the_adapter_reports_any_model_but_the_checked_one_off_this_mac() {
 #[test]
 fn with_no_place_the_adapter_reports_nothing() {
     assert!(!adapter().reports_off_this_mac(MODEL));
+}
+
+// ---------- PR 211 review round 1, item 1: every adapter decides its report
+
+/// The Anthropic adapter always calls a cloud endpoint, so it reports
+/// every model off this Mac.
+#[test]
+fn the_anthropic_adapter_reports_every_model_off_this_mac() {
+    let p = am_providers::AnthropicProvider::new(
+        FakeEgress::new() as Arc<dyn EgressClient>,
+        "anthropic",
+    );
+    assert!(p.reports_off_this_mac("example-large"));
+    assert!(p.reports_off_this_mac(MODEL));
+}
+
+/// The OpenAI-compatible adapter reports nothing itself: am-app decides a
+/// listed loopback Account (item 2); the reserved LM Studio stays on this
+/// Mac.
+#[test]
+fn the_openai_compatible_adapter_reports_nothing_itself() {
+    let egress = FakeEgress::new() as Arc<dyn EgressClient>;
+    let reserved = am_providers::OpenAiCompatProvider::lm_studio(egress.clone());
+    assert!(!reserved.reports_off_this_mac("example-local"));
+    let listed = am_providers::OpenAiCompatProvider::new(egress, "box", "http://127.0.0.1:8080/v1");
+    assert!(!listed.reports_off_this_mac("example-local"));
 }
