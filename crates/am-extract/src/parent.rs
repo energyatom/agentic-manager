@@ -198,6 +198,13 @@ pub fn resolve(root: &GrantRoot, rel: &str) -> Result<WorkspacePath, Refusal> {
     WorkspacePath::confine(root, rel, canonical).map_err(|e| Refusal::Path(e.to_string()))
 }
 
+/// Story 4.11 (AD-30): resolve `rel` inside `root` ([`resolve`]) and read
+/// it as [`Extractor`] reads a file, under `cap` bytes, with no parse: a
+/// regular file with one link, still the confined path once opened.
+pub fn read_confined(root: &GrantRoot, rel: &str, cap: u64) -> Result<Vec<u8>, Refusal> {
+    read_confined_path(&resolve(root, rel)?, cap)
+}
+
 /// Read a confined file under the size cap. Before opening: a regular file
 /// (not followed through a link) with one link, under the cap. After
 /// opening, the opened file itself (fstat) must be a regular file with one
@@ -205,7 +212,7 @@ pub fn resolve(root: &GrantRoot, rel: &str) -> Result<WorkspacePath, Refusal> {
 /// inside its folder and name that same file (device and inode): a folder
 /// on the path swapped for a link while it was opened, and swapped back,
 /// is caught because the file opened is not the one the path now names.
-fn read_confined(path: &WorkspacePath, cap: u64) -> Result<Vec<u8>, Refusal> {
+fn read_confined_path(path: &WorkspacePath, cap: u64) -> Result<Vec<u8>, Refusal> {
     let shown = path.relative().to_string();
     let io = |e: std::io::Error| Refusal::Unreadable {
         reason: format!("{shown} could not be opened ({e})"),
@@ -620,7 +627,7 @@ impl Extractor {
         let cap = self.caps.max_input_bytes;
         // One time limit covers the read and the parse together.
         let deadline = tokio::time::Instant::now() + self.caps.time_limit;
-        let read = tokio::task::spawn_blocking(move || read_confined(&owned, cap));
+        let read = tokio::task::spawn_blocking(move || read_confined_path(&owned, cap));
         let bytes = tokio::time::timeout_at(deadline, read)
             .await
             .map_err(|_| timed_out(self.caps.time_limit))?

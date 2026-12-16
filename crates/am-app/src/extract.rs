@@ -345,6 +345,41 @@ pub fn file_extract(
     }
 }
 
+/// Story 4.11 (AD-30, AD-13): the file entries of the zip at `zip`, read
+/// only by the extract child built from `isolated` through
+/// [`IsolatedCommand::checked_for`] the zip's folder, under `caps`: each
+/// entry's archive path and bytes, or the child's refusal in its words.
+pub async fn zip_entries(
+    isolated: &IsolatedCommand,
+    zip: &Path,
+    caps: am_extract::ExtractCaps,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let (Some(folder), Some(name)) = (zip.parent(), zip.file_name()) else {
+        return Err(format!("{} is not a file in a folder", zip.display()));
+    };
+    let folder = folder
+        .canonicalize()
+        .map_err(|e| format!("the folder of {} cannot be resolved: {e}", zip.display()))?;
+    let command = isolated.checked_for(&folder)?;
+    let root = am_domain::GrantRoot::new("import", folder, am_domain::workspace::Access::Read);
+    let extractor = am_extract::Extractor::new(command, caps);
+    let name = name.to_string_lossy();
+    match extractor
+        .extract_file(&root, &name, am_extract::ExtractKind::Zip)
+        .await
+    {
+        Ok(am_extract::Extraction::Entries(parts)) => Ok(parts
+            .into_iter()
+            .filter_map(|part| match part.content() {
+                am_domain::UntrustedContent::File(f) => Some((f.name.clone(), f.bytes.clone())),
+                am_domain::UntrustedContent::Text(_) => None,
+            })
+            .collect()),
+        Ok(other) => Err(format!("{name} gave {other}, not the entries of a zip")),
+        Err(refusal) => Err(format!("{name}: {refusal}")),
+    }
+}
+
 /// An extractor that refuses every file in `words` (no isolated command
 /// could be made: the self-test failed).
 pub fn refused_extract(words: String) -> std::sync::Arc<dyn am_domain::FileExtract> {

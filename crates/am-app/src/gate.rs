@@ -458,6 +458,12 @@ fn segmented(text: &str) -> (String, usize) {
     (out, hidden)
 }
 
+/// Untrusted text as the terminal shows it, redacted first and then
+/// [`segmented`] behind [`PAYLOAD_PREFIX`] (story 4.11: an import's text).
+pub(crate) fn untrusted_lines(text: &str) -> String {
+    segmented(&am_domain::redaction::redact(text)).0
+}
+
 /// Model text as the terminal shows it ([`segmented`]), then the end of
 /// the output and, when any character was escaped, one line saying how
 /// many. Story 2.5, review round 1, I4 (AD-17): the text is redacted before

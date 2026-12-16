@@ -3,6 +3,7 @@
 //! `writer`, so it reads the writer's private state.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use am_domain::widening::{Widening, WideningConsent};
 use am_domain::{Actor, AuditNote, HistoryEntry};
@@ -26,18 +27,35 @@ fn gone(e: LoadError) -> WriteError {
     }
 }
 
-impl ConfigWriter {
-    /// The project loaded from exactly `files` (its snapshot when it has no
-    /// error).
-    fn snapshot_of(
-        &self,
-        files: BTreeMap<String, Vec<u8>>,
-    ) -> Result<Option<ConfigSnapshot>, WriteError> {
-        Ok(load_exact(&self.root, files, LoadOptions::default())
-            .map_err(gone)?
-            .snapshot)
-    }
+/// The widenings of taking the project at `root` from the tracked files
+/// `now` to `then`, read from exactly those bytes (story 4.11 shares it
+/// with the import's diff, which has no store-backed writer). A project
+/// with no `company.yaml` before (a Blank project being made, or one whose
+/// `company.yaml` was deleted by hand) is compared against an empty grant
+/// set (AD-15 *Create*): everything the project grants is new, caps
+/// against the loader's defaults.
+pub(crate) fn classify_project(
+    root: &Path,
+    label: &str,
+    now: BTreeMap<String, Vec<u8>>,
+    then: BTreeMap<String, Vec<u8>>,
+    patch: &Patch,
+) -> Result<Vec<Widening>, LoadError> {
+    let snapshot_of =
+        |files: BTreeMap<String, Vec<u8>>| -> Result<Option<ConfigSnapshot>, LoadError> {
+            Ok(load_exact(root, files, LoadOptions::default())?.snapshot)
+        };
+    let blank = !now.contains_key("company.yaml");
+    let before = snapshot_of(now)?;
+    let after = snapshot_of(then)?;
+    let before = match (before, &after) {
+        (None, Some(a)) if blank => Some(a.empty_grants()),
+        (b, _) => b,
+    };
+    Ok(is_widening(before.as_ref(), after.as_ref(), label, patch))
+}
 
+impl ConfigWriter {
     /// The widenings of a write that takes the tracked files from `now` to
     /// `then`. A project with no `company.yaml` before (a Blank project
     /// being made, or one whose `company.yaml` was deleted by hand) is
@@ -64,14 +82,7 @@ impl ConfigWriter {
             };
             return Ok(accounts_widening(&accounts(&now), &accounts(&then), label));
         }
-        let blank = !now.contains_key("company.yaml");
-        let before = self.snapshot_of(now)?;
-        let after = self.snapshot_of(then)?;
-        let before = match (before, &after) {
-            (None, Some(a)) if blank => Some(a.empty_grants()),
-            (b, _) => b,
-        };
-        Ok(is_widening(before.as_ref(), after.as_ref(), label, patch))
+        classify_project(&self.root, label, now, then, patch).map_err(gone)
     }
 
     /// The widenings of writing `after` into `file`.

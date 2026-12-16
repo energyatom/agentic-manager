@@ -212,6 +212,16 @@ async fn app_main() {
             let code = doctor(&argv[1..]).await;
             std::process::exit(code);
         }
+        Some("export") => {
+            // Story 4.11: with any stdin; it opens no store.
+            let code = department(&argv[1..], false).await;
+            std::process::exit(code);
+        }
+        Some("import") => {
+            // Story 4.11 part a: the diff only; it writes nothing.
+            let code = department(&argv[1..], true).await;
+            std::process::exit(code);
+        }
         Some("__spike-run") => spike_run(&args).await,
         Some("spike") => match argv.get(1).map(String::as_str) {
             Some("c3") => c3(&args).await,
@@ -224,7 +234,7 @@ async fn app_main() {
         Some("--version") => say(&format!("agentic {}", env!("CARGO_PKG_VERSION"))),
         _ => {
             warn(
-                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic resume | agentic status | agentic lineage <id> | agentic gate [<item id>] | agentic smoke-local | agentic golden-local <template> <workflow> | agentic stop [--release] | agentic schedules list|pause <id>|resume <id> | agentic sources load <id> | agentic doctor --sandbox | agentic spike c3|c7",
+                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic resume | agentic status | agentic lineage <id> | agentic gate [<item id>] | agentic smoke-local | agentic golden-local <template> <workflow> | agentic stop [--release] | agentic schedules list|pause <id>|resume <id> | agentic sources load <id> | agentic export <team> --out <path> | agentic import <folder|file.zip> | agentic doctor --sandbox | agentic spike c3|c7",
             );
             std::process::exit(2);
         }
@@ -558,6 +568,43 @@ async fn sources(args: &[String]) -> i32 {
         extract,
     };
     am_app::sources::sources(args, ctx, &mut std::io::stdout(), &mut std::io::stderr()).await
+}
+
+/// `agentic export` and `agentic import` (story 4.11): this Mac's places
+/// and the owner's terminal; for an import on an interactive terminal, the
+/// isolated extract command (its sandbox self-test first, AD-13) that alone
+/// reads a zip, under the default caps.
+async fn department(args: &[String], import: bool) -> i32 {
+    let am_app::cli::OwnerSide {
+        places, terminal, ..
+    } = match owner_side() {
+        Ok(owner) => owner,
+        Err(code) => return code,
+    };
+    // The self-test starts a process: only for an import the terminal allows.
+    let extract = if import && terminal.interactive() {
+        match std::env::current_exe() {
+            Ok(exe) => am_app::extract::isolated_command(&exe, &places.app_data).await,
+            Err(e) => Err(format!(
+                "{} (cannot find the running agentic binary: {e})",
+                am_app::extract::PAUSED
+            )),
+        }
+    } else {
+        Err(am_app::extract::PAUSED.to_string())
+    };
+    let ctx = am_app::cli::DepartmentContext {
+        places,
+        terminal,
+        extract,
+        caps: am_extract::ExtractCaps::default(),
+    };
+    let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+    if import {
+        am_app::cli::import(args, ctx, &mut out, &mut err).await
+    } else {
+        am_app::cli::export(args, ctx, &mut out, &mut err)
+    }
 }
 
 /// `agentic status` (epic 3 story 1): reads the project's runs without its

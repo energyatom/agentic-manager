@@ -63,6 +63,7 @@ mod base_url;
 mod canon;
 mod checks;
 mod cron;
+pub mod department;
 pub mod entities;
 mod fields;
 mod finding;
@@ -463,6 +464,18 @@ pub(crate) fn load_exact(
     load_inner(root, BTreeMap::new(), Some(files), opts)
 }
 
+/// [`load_exact`] that also returns the entities read, whether or not a
+/// file had an error (story 4.11: an import's diff names what it adds even
+/// when the overlay does not load). `None` when `company.yaml` itself did
+/// not read. Only for listing: never pinned, run or classified.
+pub(crate) fn load_exact_parts(
+    root: &Path,
+    files: BTreeMap<String, Vec<u8>>,
+    opts: LoadOptions,
+) -> Result<(Vec<Finding>, Option<ConfigSnapshot>), LoadError> {
+    Ok(loader_for(root, BTreeMap::new(), Some(files), opts)?.finish_parts())
+}
+
 fn load_full(
     root: &Path,
     overrides: BTreeMap<String, Vec<u8>>,
@@ -477,6 +490,16 @@ fn load_inner(
     exact: Option<BTreeMap<String, Vec<u8>>>,
     opts: LoadOptions,
 ) -> Result<Loaded, LoadError> {
+    Ok(loader_for(root, overrides, exact, opts)?.finish())
+}
+
+/// A loader that has read every file of `root` (see [`load_inner`]).
+fn loader_for(
+    root: &Path,
+    overrides: BTreeMap<String, Vec<u8>>,
+    exact: Option<BTreeMap<String, Vec<u8>>>,
+    opts: LoadOptions,
+) -> Result<Loader, LoadError> {
     if !root.exists() {
         return Err(LoadError::NotFound(root.to_path_buf()));
     }
@@ -497,7 +520,7 @@ fn load_inner(
         ..Loader::default()
     };
     loader.read_all(root);
-    Ok(loader.finish())
+    Ok(loader)
 }
 
 /// The owner's home folder from `HOME`, when set.
@@ -904,7 +927,18 @@ impl Loader {
         self.report(&file).findings.extend(rep.findings);
     }
 
-    fn finish(mut self) -> Loaded {
+    fn finish(self) -> Loaded {
+        let (findings, parts) = self.finish_parts();
+        let has_error = findings.iter().any(|f| f.severity == Severity::Error);
+        Loaded {
+            findings,
+            snapshot: if has_error { None } else { parts },
+        }
+    }
+
+    /// The findings, and the entities read whenever `company.yaml` read
+    /// (errors or not); [`Loader::finish`] keeps them only with no error.
+    fn finish_parts(mut self) -> (Vec<Finding>, Option<ConfigSnapshot>) {
         let mut known = std::mem::take(&mut self.declared);
         known.builtin_tools = am_domain::tool_manifest::builtin_tool_ids();
         // Story 3.6: what a step's `table:` is checked against.
@@ -963,25 +997,21 @@ impl Loader {
                 .cmp(&(&b.file, b.line, b.severity, &b.message))
         });
         findings.dedup();
-        let has_error = findings.iter().any(|f| f.severity == Severity::Error);
-        let snapshot = match (has_error, self.company) {
-            (false, Some(company)) => Some(ConfigSnapshot {
-                hash: snapshot::content_hash(&self.files),
-                company,
-                prices: self.prices,
-                capabilities: self.capabilities,
-                tools: self.tools,
-                seats: self.seats,
-                workflows: self.workflows,
-                tables: self.tables,
-                schemas: self.schemas,
-                dashboards: self.dashboards,
-                sources: self.sources,
-                skills: self.skills,
-            }),
-            _ => None,
-        };
-        Loaded { findings, snapshot }
+        let snapshot = self.company.map(|company| ConfigSnapshot {
+            hash: snapshot::content_hash(&self.files),
+            company,
+            prices: self.prices,
+            capabilities: self.capabilities,
+            tools: self.tools,
+            seats: self.seats,
+            workflows: self.workflows,
+            tables: self.tables,
+            schemas: self.schemas,
+            dashboards: self.dashboards,
+            sources: self.sources,
+            skills: self.skills,
+        });
+        (findings, snapshot)
     }
 }
 

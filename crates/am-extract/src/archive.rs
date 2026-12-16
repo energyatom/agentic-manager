@@ -7,7 +7,7 @@
 //! get past the cap. Nested archives are never opened: they come back as
 //! entries like any other file. The xlsx reader runs the same walk first.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Cursor, Read};
 
 use am_domain::{PathError, WorkspacePath};
@@ -34,6 +34,34 @@ pub(crate) fn check(
         .into_iter()
         .map(|e| e.path)
         .collect())
+}
+
+/// Story 4.11: one zip of `files` (archive path to bytes) in path order,
+/// each a regular file stored uncompressed with a fixed time (1980-01-01)
+/// and mode, so the same files always give the same bytes. A path the
+/// archive reader would refuse (absolute, `..`, a backslash, empty) is
+/// refused here first.
+pub fn pack_zip(files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+    let mut buf = Cursor::new(Vec::new());
+    let mut w = zip::ZipWriter::new(&mut buf);
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored)
+        .last_modified_time(zip::DateTime::default())
+        .unix_permissions(0o644);
+    for (path, bytes) in files {
+        WorkspacePath::check_relative(path).map_err(|e| e.to_string())?;
+        if path.is_empty() || path.contains(['\\', '\0']) || path.ends_with('/') {
+            return Err(format!("{path} is not a file path an archive can hold"));
+        }
+        w.start_file(path.as_str(), opts)
+            .map_err(|e| format!("{path} could not be added to the archive: {e}"))?;
+        w.write_all(bytes)
+            .map_err(|e| format!("{path} could not be added to the archive: {e}"))?;
+    }
+    w.finish()
+        .map_err(|e| format!("the archive could not be finished: {e}"))?;
+    Ok(buf.into_inner())
 }
 
 fn unsafe_entry(entry: usize, problem: EntryProblem) -> Refusal {

@@ -79,6 +79,7 @@ use crate::account_migration::{ConfigMigration, MigrationStep, plan_renames};
 use crate::widening::Patch;
 
 mod guard;
+
 use crate::canon::{self, FileKind};
 use crate::finding::Report;
 use crate::migrate::{self, MigrationOffer};
@@ -87,6 +88,7 @@ use crate::{
     FOLDERS, Finding, LoadError, LoadOptions, MODEL_FILES, Severity, checks, linediff, load_exact,
     load_with,
 };
+pub(crate) use guard::classify_project;
 
 /// One change to a file's tree. A path names mapping keys, and list items by
 /// their number from 0 (`["teams", "1", "name"]`).
