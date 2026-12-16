@@ -2480,7 +2480,8 @@ const FAN_OUT_SEATS: std::ops::RangeInclusive<usize> = 2..=8;
 
 /// A join's longest `timeout` (AD-40), and its default.
 const JOIN_TIMEOUT_MAX: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
-const JOIN_TIMEOUT_DEFAULT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+pub(crate) const JOIN_TIMEOUT_DEFAULT: std::time::Duration =
+    std::time::Duration::from_secs(30 * 60);
 
 /// A step's hand-off and loop keys (story 3.3, AD-36, AD-11): `loop_back`,
 /// `gate` and `limits`, and story 3.4's `max_returns` beside `gate`. They
@@ -2489,7 +2490,7 @@ const STEP_LOOP_KEYS: &[&str] = &["loop_back", "gate", "limits", "max_returns"];
 
 /// How many returns a gate takes when it names no `max_returns` (story
 /// 3.4, Decision 1).
-const DEFAULT_MAX_RETURNS: u32 = 2;
+pub(crate) const DEFAULT_MAX_RETURNS: u32 = 2;
 
 /// Story 3.14 (AD-40; Q3's owner condition): a fan-out step's `seats:`, 2
 /// to 8 distinct config ids, each a known seat with a model (checked once

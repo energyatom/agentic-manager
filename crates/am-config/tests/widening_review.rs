@@ -127,9 +127,10 @@ fn a_step_replaced_by_one_on_a_seat_the_workflow_did_not_use_is_widening() {
         .classify_edit(&edit("workflows/digest.yaml", vec![set(&["steps"], steps)]))
         .unwrap();
     assert!(has(&found, "step_seat", "gamma"), "{found:?}");
-    // Swapping the two existing seats' order brings no seat in.
+    // Changing the words of the two existing steps brings no seat in (a
+    // renamed step is a new step since review round 2).
     let same = json!([
-        {"id": "collect", "seat": "alpha", "instruction": "List the items added since the last run."},
+        {"id": "gather", "seat": "alpha", "instruction": "List the new items.", "max_tokens": 4096},
         {"id": "summarise", "seat": "beta", "instruction": "Write the summary.", "output_schema": "summary"}
     ]);
     let found = w

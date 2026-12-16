@@ -19,7 +19,7 @@ context:
   - 'docs/deferred-register.md rows targeting 4.17 (DR-038, DR-053, DR-066, DR-095, DR-106, DR-133, DR-134, DR-177, DR-189, DR-229, DR-258, DR-263, DR-277, DR-282, DR-300, DR-301, DR-312, DR-338, DR-359, DR-375)'
   - 'story-one-proposal-shape-part-2b-apply-undo-own-edit-plan.md (4.33b, questions 6 and 7)'
 warnings: [split-proposed, owner-gates-open]
-source_seal: 24cf0e9ee1175c9cf8bf0b6dd8e1bdf9a4029366a41bcb57921c79e3630431fe
+source_seal: ebdfd342f7a4d08dccbbeafd8be1c2643d8c4c59ae9f7a282e2bb482131e5a55
 ---
 
 # Plan: story 4.17, one privilege-widening classifier (part a)
@@ -135,9 +135,12 @@ Built the most conservative way; the build did not stop for them. The PR stays u
 12. **4.33b question 6 (RESOLVE_SITES)**: the person stays proved by type only up to the Inbox route; the new consent makes the writer refuse a widening apply without the confirmation, which closes DR-375, but a holder of the store `Writer` on the apply chain could still pass a forged `Actor::Human`. *Recommend: keep RESOLVE_SITES as is.*
 13. **An empty `include:`** on a linked folder is every file, and a `config.widened` entry carries a `value` arg. *Recommend: keep.*
 14. **(Review round 1) Schema migrations are trusted in practice** (DR-376): their old side never loads, so ticket 17's snapshot-to-snapshot comparison would need a loader for the older schema. *Recommend: accept for v1; the architect records it in AD-15.*
-15. **(Review round 1, low 7) A seat's `team:` move** is not widening on its own; its effects are judged where they happen (a declared document's owner, a trigger edge, a review seat). *Recommend: keep.*
+15. **(Review round 1, low 7; round 2, M1) A seat's `team:` move** is built as widening (`seat_team_changed`), since the seat then reaches that team's tables and granted tables and an AI reviewer reads them. *Recommend: keep; the owner may relax it.*
 16. **(Review round 1) `currency_changed`** is a new kind, not in AD-15. *Recommend: keep and add it to AD-15.*
 17. **(Review round 1) The approved grant set** (ticket 17: "a versioned record with its hash") is written by neither 4.17a nor 4.17b; ticket 18 carries the fingerprint on each committed apply, the baseline and the first-load hold (DR-377). *Recommend: 4.18 owns the whole record; Sofia moves the clause.*
+18. **(Review round 2, M2; money) An added price or rate** is not widening per ticket 17, yet it can unblock a refused cloud model or currency at a tiny price and void every cap (DR-378). *Recommend: classify a price or rate that newly makes a refused model or currency usable as widening, naming it and the price; the ticket text must change first.*
+19. **(Review round 2, M3) A step id new in an existing workflow** is a new step: every seat it names is `step_seat`/`fan_out_seat`, so renaming a step needs a confirmation (this replaces question 2's "a new step is not"). *Recommend: keep.*
+20. **(Review round 2, L3) A created workflow's `max_tokens`** counts as raised against the engine's own choice, so a created workflow that sets it needs the confirmation. *Recommend: keep; relax if noisy.*
 
 ## Verification
 
@@ -250,7 +253,43 @@ The one test that passed in the red run, `an_account_migration_of_a_project_whos
 
 After the fix: `writer_runs_one_edit_at_a_time` (tests/writer.rs) raced eight raises of one cap through classify-then-confirm; with the amounts in the consent key each later raise is refused as changed since its list, so the test now races eight non-widening edits (its point is the writer's one-at-a-time order).
 
+## Review round 2 (independent review of ee383df)
+
+Fixes, tests first: (M1) a seat's `team:` change is widening (new kind `seat_team_changed`, naming both teams and the tables it now reaches); (M3) a step id new in an existing workflow is a new step: its seats are `step_seat`/`fan_out_seat` whatever ran before, and its hand-off review by a seat with a model is `gate_weakened` when the workflow before had any review by a person; (L1) the join timeout, Source limit, `max_depth`, `rate_per_host_ms` sentences name both amounts and the MCP sentence names what changed; (L2) the confirm-token fingerprint is length-prefixed; (L3) a created workflow's step caps are compared with the loader's defaults, and a join timeout past the default is widening when the join is new; (L6) `is_widening` destructures `ConfigSnapshot`; (L8) a racing confirmed-widening test. (M2) an added price or rate stays not widening (ticket 17), raised as an owner question; L4, L5, L7 are register residuals.
+
+### Red run (review round 2)
+
+Run 2026-12-16 before any source change of this round (`CARGO_TARGET_DIR=~/cargo-target/s417`):
+
+```text
+$ cargo nextest run -p am-config --test widening_review_two --no-fail-fast
+    thread 'a_source_limit_sentence_names_both_amounts' panicked at crates/am-config/tests/widening_review_two.rs:196:5:
+    Raises the Source docs's max_items_per_load.
+    thread 'a_created_workflows_step_caps_are_compared_with_the_loaders_defaults' panicked at crates/am-config/tests/widening_review_two.rs:56:28:
+    cap_raised step approve max_returns: []
+    thread 'a_join_given_a_timeout_past_its_default_is_widening' panicked at crates/am-config/tests/widening_review_two.rs:161:5:
+    Raises gathered's step gather join timeout.
+    thread 'a_step_renamed_while_its_review_moves_to_a_model_is_gate_weakening' panicked at crates/am-config/tests/widening_review_two.rs:56:28:
+    gate_weakened checker: [Widening { kind: HandOffAdded, file: "workflows/personal.yaml", subject: "personal/make-two", value: "right/inbound", sentence: "Hands personal/make-two's work to right/inbound." }]
+    thread 'a_step_deleted_and_re_added_on_a_seat_the_workflow_uses_is_a_seat_move' panicked at crates/am-config/tests/widening_review_two.rs:56:28:
+    step_seat beta: []
+    thread 'a_seat_moved_to_another_team_is_widening_naming_both_teams' panicked at crates/am-config/tests/widening_review_two.rs:56:28:
+    seat_team_changed core: []
+        PASS (7/7) am-config::widening_review_two confirmed_widening_writes_that_race_apply_only_what_was_shown
+     Summary [   0.525s] 7 tests run: 1 passed, 6 failed, 0 skipped
+
+$ cargo nextest run -p am-domain --test widening_fingerprint --no-fail-fast
+    thread 'fields_split_at_another_place_give_another_fingerprint' panicked at crates/am-domain/tests/widening_fingerprint.rs:23:5:
+      left: "host_added\u{1f}seats/s.md\u{1f}s\u{1f}x\u{1f}v\u{1f}\u{1e}"
+     right: "host_added\u{1f}seats/s.md\u{1f}s\u{1f}x\u{1f}v\u{1f}\u{1e}"
+    thread 'one_widening_holding_a_record_separator_is_not_two' panicked at crates/am-domain/tests/widening_fingerprint.rs:34:5:
+     Summary [   0.010s] 2 tests run: 0 passed, 2 failed, 0 skipped
+```
+
+The racing test (L8) passes already: it guards round 1's sentence-bound consent. Test corrections: the created-workflow case needed a step before the gate step (a lone gate step is a load error); round 1's "no seat brought in" case kept its step ids, since a renamed step is now a new step.
+
 ## Finishes
 
 - finished 2026-12-16T12:24:24Z, source 2f91f7142cd3
 - finished 2026-12-16T12:58:09Z, source 24cf0e9ee117
+- finished 2026-12-16T16:51:09Z, source ebdfd342f7a4

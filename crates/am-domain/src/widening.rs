@@ -90,6 +90,9 @@ pub enum WideningKind {
     /// The company currency changed: every cap and budget keeps its number
     /// in the new currency (review round 1).
     CurrencyChanged,
+    /// A seat moved to another team: it reaches that team's tables and the
+    /// tables granted to it (review round 2).
+    SeatTeamChanged,
     /// A skill folder created (a skill import).
     SkillAdded,
     /// An Account added to this Mac's list.
@@ -137,6 +140,7 @@ impl WideningKind {
             WideningKind::PriceLowered => "price_lowered",
             WideningKind::RateLowered => "rate_lowered",
             WideningKind::CurrencyChanged => "currency_changed",
+            WideningKind::SeatTeamChanged => "seat_team_changed",
             WideningKind::SkillAdded => "skill_added",
             WideningKind::AccountAdded => "account_added",
             WideningKind::AccountMoved => "account_moved",
@@ -192,16 +196,14 @@ type Key = (WideningKind, String, String, String, String);
 /// of an apply is bound to it, so a token issued for one list never
 /// confirms another. Held in memory only.
 pub fn fingerprint(widenings: &[Widening]) -> String {
+    // Each field is prefixed by its length in bytes, so no field's text can
+    // be read as a separator (review round 2).
     let mut out = String::new();
     for w in widenings {
-        out.push_str(&format!(
-            "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1e}",
-            w.kind.as_str(),
-            w.file,
-            w.subject,
-            w.value,
-            w.sentence
-        ));
+        for field in [w.kind.as_str(), &w.file, &w.subject, &w.value, &w.sentence] {
+            out.push_str(&format!("{}:{field}", field.len()));
+        }
+        out.push('\n');
     }
     out
 }

@@ -77,6 +77,22 @@ pub fn is_widening(
             ),
         }];
     };
+    // Every part of a snapshot is walked below, so a new part does not
+    // compile until it is (review round 2). The hash names the files.
+    let ConfigSnapshot {
+        hash: _,
+        company: _,
+        prices: _,
+        capabilities: _,
+        tools: _,
+        seats: _,
+        workflows: _,
+        tables: _,
+        schemas: _,
+        dashboards: _,
+        sources: _,
+        skills: _,
+    } = a;
     let mut cx = Cx {
         b,
         a,
@@ -626,26 +642,34 @@ impl Cx<'_> {
                 );
                 continue;
             };
-            let changed = &old.transport != transport
-                || &old.command != command
-                || &old.args != args
-                || &old.env != env
-                || &old.url != url
-                || &old.version != version
-                || &old.network != network
-                || old
-                    .tools
-                    .iter()
-                    .map(|t| &t.name)
-                    .ne(tools.iter().map(|t| &t.name));
-            if changed {
+            let parts: Vec<&str> = [
+                ("transport", &old.transport != transport),
+                ("command", &old.command != command),
+                ("args", &old.args != args),
+                ("env", &old.env != env),
+                ("url", &old.url != url),
+                ("version", &old.version != version),
+                ("network", &old.network != network),
+                (
+                    "tools",
+                    old.tools
+                        .iter()
+                        .map(|t| &t.name)
+                        .ne(tools.iter().map(|t| &t.name)),
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(name, changed)| changed.then_some(name))
+            .collect();
+            if !parts.is_empty() {
                 self.push(
                     WideningKind::McpServerChanged,
                     f,
                     id,
                     id,
                     format!(
-                        "Changes the MCP server {id} (its command, address, environment or tools), so it is approved again: its tools may run commands on this Mac."
+                        "Changes the MCP server {id} ({}), so it is approved again: its tools may run commands on this Mac.",
+                        parts.join(", ")
                     ),
                 );
             }
@@ -682,8 +706,9 @@ impl Cx<'_> {
             // Words, the org chart and the avatar: no access.
             name: _,
             role: _,
-            // Its effect on owners is judged across files (owning_teams).
-            team: _,
+            // Judged here (the tables it reaches) and across files (the
+            // owners of documents it declares, trigger edges).
+            team,
             description: _,
             reports_to: _,
             model,
@@ -710,6 +735,23 @@ impl Cx<'_> {
             instructions: _,
         } = a;
         if let Some(Avatar { tint: _ }) = avatar {}
+        // A seat moved to another team reads and writes that team's tables
+        // and the tables granted to it, and an AI reviewer reads them
+        // (review round 2: conservative; the owner may relax it).
+        if let Some(old) = b
+            && old.team != *team
+        {
+            self.push(
+                WideningKind::SeatTeamChanged,
+                &f,
+                id,
+                team,
+                format!(
+                    "Moves seat {id} from team {} to team {team}: it now reaches team {team}'s tables and the tables granted to that team.",
+                    old.team
+                ),
+            );
+        }
         for k in knowledge {
             let KnowledgeEntry { file: _, note: _ } = k;
         }
@@ -1038,16 +1080,22 @@ impl Cx<'_> {
         );
         // What this step is compared with: its own earlier self, or, new in
         // an existing workflow, every step the workflow had.
+        // A step of a created workflow, or the first of one that had none,
+        // is compared with the loader's defaults (review round 2).
         let peers: Vec<&Step> = match (b, wfb) {
             (Some(o), _) => vec![o],
             (None, Some(w)) => w.steps.iter().collect(),
             (None, None) => Vec::new(),
         };
-        if !peers.is_empty()
-            && peers
-                .iter()
-                .all(|o| tokens_raised(o.max_tokens, *max_tokens))
-        {
+        // A step id the workflow did not have: a new step, whatever ran
+        // before under another id (review round 2: a rename is a new step).
+        let new_step = b.is_none() && wfb.is_some();
+        let tokens_before: Vec<Option<u32>> = if peers.is_empty() {
+            vec![None]
+        } else {
+            peers.iter().map(|o| o.max_tokens).collect()
+        };
+        if tokens_before.iter().all(|o| tokens_raised(*o, *max_tokens)) {
             let to =
                 max_tokens.map_or_else(|| "the engine's own choice".to_string(), |n| n.to_string());
             self.push(
@@ -1058,15 +1106,18 @@ impl Cx<'_> {
                 format!("Raises {wf}'s step {id} max_tokens to {to}."),
             );
         }
-        if let Some(most) = peers.iter().map(|o| o.max_returns).max() {
-            self.count(
-                f,
-                wf,
-                &what("max_returns"),
-                u64::from(most),
-                u64::from(*max_returns),
-            );
-        }
+        let most = peers
+            .iter()
+            .map(|o| o.max_returns)
+            .max()
+            .unwrap_or(crate::kinds::DEFAULT_MAX_RETURNS);
+        self.count(
+            f,
+            wf,
+            &what("max_returns"),
+            u64::from(most),
+            u64::from(*max_returns),
+        );
         self.count(
             f,
             wf,
@@ -1107,14 +1158,22 @@ impl Cx<'_> {
             match on_branch_failure {
                 BranchFailure::Fail | BranchFailure::Continue | BranchFailure::Ask => {}
             }
-            let old = b.and_then(|o| o.join.as_ref()).map(|j| j.timeout);
-            if old.is_some_and(|o| *timeout > o) {
+            // A new join is compared with the default timeout (review
+            // round 2).
+            let old = b
+                .and_then(|o| o.join.as_ref())
+                .map_or(crate::kinds::JOIN_TIMEOUT_DEFAULT, |j| j.timeout);
+            if *timeout > old {
                 self.push(
                     WideningKind::CapRaised,
                     f,
                     wf,
                     &what("join timeout"),
-                    format!("Raises {wf}'s step {id} join timeout."),
+                    format!(
+                        "Raises {wf}'s step {id} join timeout from {} s to {} s.",
+                        old.as_secs(),
+                        timeout.as_secs()
+                    ),
                 );
             }
         }
@@ -1147,8 +1206,11 @@ impl Cx<'_> {
         }
         // The seats: one the step (or, for a new step, the workflow) did not
         // run on before gains its instruction and inputs.
-        if !peers.is_empty() {
-            let before: BTreeSet<&String> = peers
+        // A new step in an existing workflow brings in every seat it names
+        // (review round 2: a seat already running another step still gains
+        // this one's instruction and inputs).
+        if b.is_some() || new_step {
+            let before: BTreeSet<&String> = b
                 .iter()
                 .flat_map(|o| o.seat.iter().chain(o.seats.iter()))
                 .collect();
@@ -1247,8 +1309,36 @@ impl Cx<'_> {
             }
             if let Some(o) = old {
                 self.review(f, s, o.review.as_ref(), review.as_ref());
+            } else if new_step
+                && let Some(r) = review
+                && self.has_model(self.a, &r.seat)
+                && wfb.is_some_and(|w| self.person_reviewed(w))
+            {
+                // A step renamed while its review moved from a person to a
+                // model (review round 2).
+                self.push(
+                    WideningKind::GateWeakened,
+                    f,
+                    s,
+                    &r.seat,
+                    format!(
+                        "Has seat {}, which has a model, review {s}'s hand-off in a workflow a person reviewed.",
+                        r.seat
+                    ),
+                );
             }
         }
+    }
+
+    /// Whether a person (a seat with no model) reviewed a hand-off of
+    /// `w` before the write.
+    fn person_reviewed(&self, w: &Workflow) -> bool {
+        w.steps.iter().any(|st| {
+            st.handoff
+                .as_ref()
+                .and_then(|h| h.review.as_ref())
+                .is_some_and(|r| !self.has_model(self.b, &r.seat))
+        })
     }
 
     fn review(&mut self, f: &str, s: &str, b: Option<&ReviewDecl>, a: Option<&ReviewDecl>) {
@@ -1486,12 +1576,18 @@ impl Cx<'_> {
                 (None, Some(_)) | (None, None) => false,
             };
             if raised_depth {
+                let word =
+                    |d: Option<u32>| d.map_or_else(|| "no cap".to_string(), |v| v.to_string());
                 self.push(
                     WideningKind::CapRaised,
                     &f,
                     id,
                     "max_depth",
-                    format!("Raises the Source {id}'s max_depth."),
+                    format!(
+                        "Raises the Source {id}'s max_depth from {} to {}.",
+                        word(os.max_depth),
+                        word(*max_depth)
+                    ),
                 );
             }
         }
@@ -1551,12 +1647,22 @@ impl Cx<'_> {
                 ),
             ] {
                 if raised(old, new) {
+                    // Spend is money; the other limits are counts.
+                    let word = |v: Option<i64>| match v {
+                        None => "no cap".to_string(),
+                        Some(x) if what == "max_spend_per_load" => money(x),
+                        Some(x) => x.to_string(),
+                    };
                     self.push(
                         WideningKind::CapRaised,
                         &f,
                         id,
                         what,
-                        format!("Raises the Source {id}'s {what}."),
+                        format!(
+                            "Raises the Source {id}'s {what} from {} to {}.",
+                            word(old),
+                            word(new)
+                        ),
                     );
                 }
             }
@@ -1567,12 +1673,19 @@ impl Cx<'_> {
                 (None, Some(_)) | (None, None) => false,
             };
             if faster {
+                let word = |v: Option<u64>| {
+                    v.map_or_else(|| "the default".to_string(), |ms| format!("{ms} ms"))
+                };
                 self.push(
                     WideningKind::CapRaised,
                     &f,
                     id,
                     "rate_per_host_ms",
-                    format!("Lets the Source {id} send requests to a host more often."),
+                    format!(
+                        "Lets the Source {id} send requests to a host more often: from one every {} to one every {}.",
+                        word(ol.rate_per_host_ms),
+                        word(*rate_per_host_ms)
+                    ),
                 );
             }
         }
