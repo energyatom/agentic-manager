@@ -40,6 +40,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Map, Value, json};
 
 use crate::{Entry, StoreError, UntrustedText, flag, new_id, taint_of};
+use am_domain::{HistoryKind, NewIntent};
 
 /// The tool whose call raises a Proposal.
 pub const PROPOSE_TOOL: &str = "propose_change";
@@ -476,15 +477,39 @@ pub(crate) fn card(conn: &Connection, item_id: &str) -> Result<ProposalRow, Stor
         None => Err(StoreError::Invalid(format!(
             "there is no Inbox item {item_id}"
         ))),
-        Some("proposal") => of_item(conn, item_id)?.ok_or_else(|| {
-            StoreError::Invalid(format!(
-                "Proposal item {item_id} holds no Proposal record, so it is not shown or decided"
-            ))
-        }),
+        Some("proposal") => {
+            // Story 4.33b (PR 201 review L5): a record with no run is
+            // refused in words, not as an unreadable row.
+            let runless: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM proposals WHERE item_id = ?1 AND run_id IS NULL",
+                    params![item_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = runless {
+                return Err(StoreError::Invalid(format!(
+                    "{PROPOSAL_NO_RUN}: Proposal {id} of item {item_id} has no run"
+                )));
+            }
+            card_of(conn, item_id)
+        }
         Some(_) => Err(StoreError::Invalid(format!(
             "Inbox item {item_id} is not a Proposal item"
         ))),
     }
+}
+
+/// Story 4.33b (L5): the words that start a run-less Proposal's refusal.
+pub const PROPOSAL_NO_RUN: &str =
+    "this Proposal has no run, and this version reads no Proposal without a run";
+
+fn card_of(conn: &Connection, item_id: &str) -> Result<ProposalRow, StoreError> {
+    of_item(conn, item_id)?.ok_or_else(|| {
+        StoreError::Invalid(format!(
+            "Proposal item {item_id} holds no Proposal record, so it is not shown or decided"
+        ))
+    })
 }
 
 /// Every Proposal a person may still apply: its item open (and not
@@ -814,6 +839,9 @@ pub(crate) fn raise(
 pub(crate) struct Repropose {
     pub(crate) item_id: String,
     pub(crate) proposal_id: String,
+    /// Story 4.33b (review L4): the new item's id, minted by the writer's
+    /// caller so the route answers without a read after the commit.
+    pub(crate) new_item_id: String,
     pub(crate) snapshot_hash: String,
 }
 
@@ -887,6 +915,12 @@ fn repropose(
             r.item_id
         )));
     }
+    if apply_pending(tx, &r.item_id)? {
+        return Err(refused(format!(
+            "the Proposal of Inbox item {} is being applied, so it is not re-proposed",
+            r.item_id
+        )));
+    }
     let pred = card(tx, &r.item_id).map_err(|e| match e {
         StoreError::Invalid(words) => refused(words),
         other => other,
@@ -934,9 +968,12 @@ fn repropose(
             r.item_id
         )));
     }
-    let item_id = new_id();
+    if uuid::Uuid::parse_str(&r.new_item_id).is_err() {
+        return Err(refused("a new item's id is a UUID".to_string()));
+    }
+    let item_id = r.new_item_id.clone();
     let body = format!(
-        "A person re-proposed Proposal {}: a change to {} project file(s) in {} patch(es). It waits for a person: dismiss it, or make the edit yourself.",
+        "A person re-proposed Proposal {}: a change to {} project file(s) in {} patch(es). It waits for a person: apply it in the app, dismiss it, or make the edit yourself.",
         pred.id,
         pred.patches.file_count(),
         pred.patches.len()
@@ -991,4 +1028,247 @@ fn repropose(
             })),
         ),
     ])
+}
+
+// ------------------------------------------------------------------- apply
+
+/// Story 4.33b: a Proposal's application, as [`crate::Reader`] reads it:
+/// the History entry its own intent made, who applied it and when, and the
+/// `undo` entry naming that entry once it was undone (read from History).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposalApplication {
+    pub proposal_id: String,
+    pub item_id: String,
+    pub history_id: String,
+    pub applied_by: Actor,
+    pub applied_at: String,
+    pub undone_by: Option<String>,
+}
+
+/// Proposal `proposal_id`'s application, if any.
+pub(crate) fn application(
+    conn: &Connection,
+    proposal_id: &str,
+) -> Result<Option<ProposalApplication>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT a.proposal_id, a.item_id, a.history_id, a.applied_by, a.applied_at,
+                    (SELECT u.id FROM config_history u
+                     WHERE u.kind = 'undo' AND u.ref_entry = a.history_id
+                     ORDER BY u.seq LIMIT 1)
+             FROM proposal_applications a WHERE a.proposal_id = ?1",
+            params![proposal_id],
+            |r| {
+                let by: String = r.get(3)?;
+                Ok(ProposalApplication {
+                    proposal_id: r.get(0)?,
+                    item_id: r.get(1)?,
+                    history_id: r.get(2)?,
+                    applied_by: serde_json::from_str(&by).map_err(|_| bad_column("applied_by"))?,
+                    applied_at: r.get(4)?,
+                    undone_by: r.get(5)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Whether an apply of the Proposal of item `item_id` is pending: its
+/// intent is opened and neither committed nor dropped.
+pub(crate) fn apply_pending(conn: &Connection, item_id: &str) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM config_intents c JOIN proposals p ON p.id = c.proposal_id
+                        WHERE p.item_id = ?1)",
+        params![item_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// Story 4.33b (AD-10, AD-15, AD-16, AD-28): the checks on a config
+/// intent bound to Proposal `proposal_id`, in the intent's transaction: a
+/// person opens it; it is one `edit` of a file; the Proposal is
+/// `ordinary`, single-file and names that file; its item is open and not
+/// closed; its run is there and not stopped; and no other intent or
+/// application of it exists.
+///
+/// Round 2: also refused here, before anything is written, a clock behind
+/// the Proposal's creation (L2: its commit could never record the
+/// application) and a file with a History entry at or after the
+/// Proposal's snapshot, its run's start or a re-proposal's creation (M1,
+/// AD-16), so an edit landing after the applier's own check is caught in
+/// the intent's transaction.
+pub(crate) fn check_binding(
+    tx: &Transaction,
+    actor: &Actor,
+    i: &NewIntent,
+    proposal_id: &str,
+    now: &str,
+) -> Result<(), StoreError> {
+    if !matches!(actor, Actor::Human { .. }) {
+        return Err(refused(format!(
+            "only a person applies a Proposal (AD-15, AD-28); {} cannot",
+            actor.describe()
+        )));
+    }
+    if i.kind != HistoryKind::Edit || i.ref_entry.is_some() {
+        return Err(refused(
+            "a Proposal is applied as one edit of the file it names, never as an undo, restore, create or migration".to_string(),
+        ));
+    }
+    let p = match by_id(tx, proposal_id) {
+        Ok(Some(p)) => p,
+        Ok(None) => return Err(refused(format!("there is no Proposal {proposal_id}"))),
+        Err(StoreError::Sqlite(_)) => {
+            return Err(refused(format!(
+                "Proposal {proposal_id} cannot be read (it has no run, or a column is not one this version reads)"
+            )));
+        }
+        Err(e) => return Err(e),
+    };
+    if p.class == ProposalClass::TaintedOrigin {
+        return Err(refused(format!(
+            "Proposal {proposal_id} was made by a step that read untrusted content, so it is never applied (AD-10)"
+        )));
+    }
+    let (status, closed): (String, Option<String>) = tx.query_row(
+        "SELECT status, closed FROM inbox_items WHERE id = ?1",
+        params![p.item_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if closed.is_some() {
+        return Err(refused(format!(
+            "Inbox item {} is closed, so its Proposal is never applied",
+            p.item_id
+        )));
+    }
+    if status != "open" {
+        return Err(refused(format!(
+            "Inbox item {} was decided already, and a Proposal is applied only while it waits",
+            p.item_id
+        )));
+    }
+    let run: Option<(String, String)> = tx
+        .query_row(
+            "SELECT status, created_at FROM runs WHERE id = ?1",
+            params![p.run_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let run_started = match run {
+        None => {
+            return Err(refused(format!(
+                "Proposal {proposal_id} has no run, so it is not applied"
+            )));
+        }
+        Some((status, _)) if status == "cancelled" => {
+            return Err(refused(format!(
+                "the run of Proposal {proposal_id} was stopped, so it is never applied"
+            )));
+        }
+        Some((_, created_at)) => created_at,
+    };
+    if now < p.created_at.as_str() {
+        return Err(refused(format!(
+            "this Mac's clock reads earlier than Proposal {proposal_id} was made, so its apply could not be recorded; nothing was written. Check the clock, then apply it again"
+        )));
+    }
+    let since = if p.predecessor_id.is_some() {
+        p.created_at.clone()
+    } else {
+        run_started
+    };
+    let changed: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM config_history WHERE file = ?1 AND at >= ?2)",
+        params![i.file, since],
+        |r| r.get(0),
+    )?;
+    if changed {
+        return Err(refused(format!(
+            "the file Proposal {proposal_id} changes was changed since it was made, so it is not applied on a config it was not made from (AD-16); re-propose it"
+        )));
+    }
+    if p.patches.file_count() != 1 {
+        return Err(refused(format!(
+            "Proposal {proposal_id} changes {} files, and only a single-file Proposal is applied",
+            p.patches.file_count()
+        )));
+    }
+    if !p.patches.edit_ops().iter().any(|c| c.file == i.file) {
+        return Err(refused(format!(
+            "Proposal {proposal_id} does not name {}, so it is not applied there",
+            i.file
+        )));
+    }
+    let pending: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM config_intents WHERE proposal_id = ?1)",
+        params![proposal_id],
+        |r| r.get(0),
+    )?;
+    if pending {
+        return Err(refused(format!(
+            "an apply of Proposal {proposal_id} is pending already"
+        )));
+    }
+    let applied: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM proposal_applications WHERE proposal_id = ?1)",
+        params![proposal_id],
+        |r| r.get(0),
+    )?;
+    if applied {
+        return Err(refused(format!(
+            "Proposal {proposal_id} was applied already"
+        )));
+    }
+    Ok(())
+}
+
+/// Story 4.33b: the commit of an intent bound to Proposal `proposal_id`
+/// records its application naming `history_id` (the entry this same
+/// transaction made, by the intent's person `actor_json`) and resolves its
+/// item `apply` while it is still open; audited `inbox.resolved` (when it
+/// resolved) and `proposal.applied` (ids only, no text).
+pub(crate) fn record_application(
+    tx: &Transaction,
+    proposal_id: &str,
+    history_id: &str,
+    actor_json: &str,
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
+    let item_id: String = tx.query_row(
+        "SELECT item_id FROM proposals WHERE id = ?1",
+        params![proposal_id],
+        |r| r.get(0),
+    )?;
+    tx.execute(
+        "INSERT INTO proposal_applications (proposal_id, item_id, history_id, applied_by, applied_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![proposal_id, item_id, history_id, actor_json, now],
+    )?;
+    let resolved = tx.execute(
+        "UPDATE inbox_items SET status = 'resolved', decision = 'apply', resolved_by = ?2, resolved_at = ?3
+         WHERE id = ?1 AND status = 'open' AND closed IS NULL",
+        params![item_id, actor_json, now],
+    )? == 1;
+    let mut entries = Vec::new();
+    if resolved {
+        entries.push((
+            "inbox.resolved".into(),
+            item_id.clone(),
+            Some(json!({
+                "decision": "apply",
+                "kind": InboxKind::Proposal.as_str(),
+            })),
+        ));
+    }
+    entries.push((
+        "proposal.applied".into(),
+        proposal_id.to_string(),
+        Some(json!({
+            "entry_id": history_id,
+            "item": item_id,
+            "resolved": resolved,
+            "widening": 1,
+        })),
+    ));
+    Ok(entries)
 }

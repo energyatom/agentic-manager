@@ -35,6 +35,18 @@ pub(crate) fn error(status: StatusCode, code: &str, message: &str, fix: Option<&
     resp
 }
 
+/// Story 4.33b: [`websocket_required`] for `what` (an apply, an Undo).
+pub(crate) fn websocket_required_for(what: &str) -> Response {
+    error(
+        StatusCode::CONFLICT,
+        "websocket-required",
+        &format!(
+            "{what} is confirmed through this window's live event connection, and it has none open, so no confirmation was sent. Nothing was written."
+        ),
+        Some("Reload the app so it reconnects, then try again."),
+    )
+}
+
 /// Story 4.3: Raise once's first call needs the session's live event
 /// socket, where its confirm token is sent.
 pub(crate) fn websocket_required() -> Response {
@@ -195,14 +207,54 @@ pub(crate) fn no_project() -> Response {
     )
 }
 
-/// Story 4.10, part 1: a Proposal's apply arrives with the story's next
-/// part; until then it is refused here, nothing written.
-pub(crate) fn proposal_apply_later() -> Response {
+/// Story 4.33b: a server started without am-app's Proposal applier never
+/// applies or undoes one; nothing written.
+pub(crate) fn proposal_apply_unavailable() -> Response {
     error(
         StatusCode::CONFLICT,
-        "proposal-apply-later",
-        "Applying a Proposal arrives with the next part of this story; dismiss it, or make the edit yourself. Nothing was written.",
-        Some("Dismiss the Proposal, or change the config yourself."),
+        "proposal-apply-unavailable",
+        "This server was started without the config writer's Proposal applier, so it applies and undoes no Proposal. Nothing was written. Dismiss works here, or make the edit yourself.",
+        Some("Open the project with `agentic serve --project <folder>` to apply it."),
+    )
+}
+
+/// Story 4.33b: [`error`] with structured context (`details`), such as the
+/// offer the app shows next to the refusal.
+pub(crate) fn error_with_details(
+    status: StatusCode,
+    code: &str,
+    message: &str,
+    fix: Option<&str>,
+    details: serde_json::Value,
+) -> Response {
+    let mut e = ApiError::new(code, message).with_details(details);
+    if let Some(fix) = fix {
+        e = e.with_fix(fix);
+    }
+    let mut resp = json(status, &e);
+    resp.extensions_mut().insert(RefusalCode(code.to_string()));
+    resp
+}
+
+/// Story 4.33b (PR 201 review L5): a Proposal record with no run is never
+/// shown as a card or decided, in words.
+pub(crate) fn proposal_no_run() -> Response {
+    error(
+        StatusCode::CONFLICT,
+        "proposal-no-run",
+        "This Proposal has no run, and this version shows or decides no Proposal without a run. Nothing was written.",
+        Some("Dismiss it in the terminal with `agentic gate`."),
+    )
+}
+
+/// Story 4.33b: an apply of this Proposal is under way (its intent opened,
+/// not yet committed), so nothing else is decided on it now.
+pub(crate) fn proposal_apply_pending() -> Response {
+    error(
+        StatusCode::CONFLICT,
+        "proposal-apply-pending",
+        "An apply of this Proposal is under way, so nothing else is decided on it now. Nothing was written.",
+        Some("Read the item again in a moment."),
     )
 }
 

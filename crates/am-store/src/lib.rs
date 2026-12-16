@@ -168,8 +168,8 @@ pub use project::{
 };
 pub use prompt::{CallPurpose, NewPromptPart, PromptKind, PromptPartRow, PromptSlot};
 pub use proposal::{
-    PROPOSAL_TITLE, PROPOSE_TOOL, ProposalRow, ProposalSource, UntrustedPatches,
-    parse_proposal_args,
+    PROPOSAL_NO_RUN, PROPOSAL_TITLE, PROPOSE_TOOL, ProposalApplication, ProposalRow,
+    ProposalSource, UntrustedPatches, parse_proposal_args,
 };
 pub use resume::{JOURNAL_ENTRY_LIMIT, ResumeRow, TurnReply, TurnReplyRow, UntrustedText};
 pub use review::{EscalationNote, NewReview, OverdueReview, ReviewOutcome, VerdictRow};
@@ -1819,6 +1819,9 @@ pub(crate) enum Command {
     /// A person's re-proposal, which only [`Writer::repropose`] sends
     /// (story 4.33a).
     Repropose(proposal::Repropose),
+    /// A person's config intent bound to a Proposal, which only
+    /// [`Writer::begin_proposal_intent`] sends (story 4.33b).
+    ProposalIntent(config_history::ProposalIntent),
 }
 
 /// A person's decision on an Inbox item, as [`Writer::resolve_inbox_item`]
@@ -2135,16 +2138,67 @@ impl Writer {
         item_id: &str,
         snapshot_hash: &str,
     ) -> Result<String, StoreError> {
+        self.repropose_ids(by, item_id, snapshot_hash)
+            .map(|(proposal_id, _)| proposal_id)
+    }
+
+    /// [`Writer::repropose`], returning the new Proposal's id and its
+    /// item's id, both minted here (story 4.33b, review L4: the route
+    /// answers from them, with no read after the commit). Its actor is a
+    /// person by type:
+    ///
+    /// ```compile_fail
+    /// # fn f(w: am_store::Writer) -> Result<(String, String), am_store::StoreError> {
+    /// w.repropose_ids(am_domain::Actor::System { component: "engine".into() }, "i", "h")
+    /// # }
+    /// ```
+    pub fn repropose_ids(
+        &self,
+        by: HumanActor,
+        item_id: &str,
+        snapshot_hash: &str,
+    ) -> Result<(String, String), StoreError> {
         let proposal_id = new_id();
+        let new_item_id = new_id();
         self.send(
             Actor::from(by),
             Command::Repropose(proposal::Repropose {
                 item_id: item_id.to_string(),
                 proposal_id: proposal_id.clone(),
+                new_item_id: new_item_id.clone(),
                 snapshot_hash: snapshot_hash.to_string(),
             }),
         )?;
-        Ok(proposal_id)
+        Ok((proposal_id, new_item_id))
+    }
+
+    /// Story 4.33b (AD-15, AD-16, AD-28; owner, 2026-12-15): opens config
+    /// intent `id` (an `edit` of one file) bound to Proposal
+    /// `proposal_id`, as `BeginConfigIntent` does, after checking it: the
+    /// Proposal is `ordinary`, its item open and not closed, its run there
+    /// and not cancelled, it names exactly this one file, and no intent or
+    /// application of it exists. The commit of this intent records the
+    /// application naming exactly the entry it makes and resolves the item
+    /// `apply`. The store's `ConfigHistory` adapter is its one caller. Any
+    /// actor but a person is refused in the command's transaction (and by
+    /// the application trigger): the person is proved by type only up to
+    /// the API's Inbox route, AD-15's resolve site, so the store checks it
+    /// again.
+    pub fn begin_proposal_intent(
+        &self,
+        by: Actor,
+        id: &str,
+        intent: am_domain::NewIntent,
+        proposal_id: &str,
+    ) -> Result<(), StoreError> {
+        self.send(
+            by,
+            Command::ProposalIntent(config_history::ProposalIntent {
+                id: id.to_string(),
+                intent,
+                proposal_id: proposal_id.to_string(),
+            }),
+        )
     }
 
     pub fn apply_row_write(&self, actor: Actor, write: RowWrite) -> Result<(), StoreError> {
@@ -2268,6 +2322,9 @@ impl Store {
                             approval::apply_approve_once(&mut conn, &actor, a)
                         }
                         Command::Repropose(r) => proposal::apply_repropose(&mut conn, &actor, r),
+                        Command::ProposalIntent(p) => {
+                            config_history::apply_proposal_intent(&mut conn, &actor, p)
+                        }
                     };
                     let _ = reply.send(r);
                 }
@@ -3812,7 +3869,7 @@ pub(crate) fn execute(
         }
         WriteCommand::Audit { .. } => {}
         WriteCommand::BeginConfigIntent { id, intent } => {
-            config_entry = Some(config_history::begin(tx, actor, id, intent, &now)?);
+            config_entry = Some(config_history::begin(tx, actor, id, intent, None, &now)?);
         }
         WriteCommand::CommitConfigEntry { intent_id } => {
             let (entry, notes) = config_history::complete(tx, intent_id, false, &now)?;
@@ -5451,6 +5508,14 @@ fn resolve_item(
             item.id
         )));
     }
+    // Story 4.33b: while a person's apply of the Proposal is pending (its
+    // intent opened, the file maybe written), it is not dismissed.
+    if item.kind == InboxKind::Proposal && proposal::apply_pending(tx, &item.id)? {
+        return Err(StoreError::Invalid(format!(
+            "refused: the Proposal of Inbox item {} is being applied, so it is not dismissed now; nothing was written",
+            item.id
+        )));
+    }
     // Story 4.33a: a re-proposal makes a new Proposal, so it is never a
     // plain resolve either.
     if r.decision == Decision::Repropose {
@@ -5878,14 +5943,16 @@ pub mod testing {
         crate::migrations::database_at_version(path, version)
     }
 
-    /// Story 4.33a: migrates `path` with every migration but the last, then
-    /// `last` in its place, through the migrator (a lossy rebuild's test).
-    pub fn migrate_with_last(
+    /// Story 4.33a: migrates `path` with the migrations before `version`,
+    /// then `step` as that version's, through the migrator (a rebuild's
+    /// test; story 4.33b: no later migration is applied).
+    pub fn migrate_with_step(
         path: &Path,
         backups: &Path,
-        last: &str,
+        version: usize,
+        step: &str,
     ) -> Result<crate::OpenReport, StoreError> {
-        crate::migrations::migrate_with_last(path, backups, last)
+        crate::migrations::migrate_with_step(path, backups, version, step)
     }
 
     pub use crate::fsx::testing::{refuse_clone_of, stream_copies_of_refused};
@@ -6831,6 +6898,22 @@ impl Reader {
     /// and its class `ordinary` (a tainted-origin one never is).
     pub fn approvable_proposals(&self) -> Result<Vec<ProposalRow>, StoreError> {
         proposal::approvable(&self.conn)
+    }
+
+    /// Story 4.33b: Proposal `proposal_id`'s application, if a person
+    /// applied it: the History entry its own intent made and, once undone,
+    /// the `undo` entry naming it (read from History, never stored twice).
+    pub fn proposal_application(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Option<ProposalApplication>, StoreError> {
+        proposal::application(&self.conn, proposal_id)
+    }
+
+    /// Story 4.33b: whether an apply of the Proposal of item `item_id` is
+    /// pending (its intent opened, not yet committed or dropped).
+    pub fn proposal_apply_pending(&self, item_id: &str) -> Result<bool, StoreError> {
+        proposal::apply_pending(&self.conn, item_id)
     }
 
     /// Story 4.8: every external-effect call `run_id` held, oldest first.

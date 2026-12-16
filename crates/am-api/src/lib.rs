@@ -41,6 +41,13 @@ impl ApiError {
         self.fix = Some(fix.to_string());
         self
     }
+
+    /// Story 4.33b: the same envelope with structured context (an offer
+    /// the app shows, such as `reproposeOffered`).
+    pub fn with_details(mut self, details: serde_json::Value) -> ApiError {
+        self.details = Some(details);
+        self
+    }
 }
 
 /// One run of the open project (`GET /api/v1/runs`, newest first).
@@ -371,6 +378,78 @@ pub struct ProposalCardDto {
     #[serde(default)]
     pub predecessor_id: Option<String>,
     pub created_at: String,
+    /// Story 4.33b: what a person may do with it now, by name: `apply`,
+    /// `dismiss`, `repropose`, `own_edit` and `undo` (a tainted-origin
+    /// Proposal offers only `dismiss` and `own_edit`).
+    #[serde(default)]
+    pub actions: Vec<String>,
+    /// Story 4.33b: the History entry its apply made, once applied.
+    #[serde(default)]
+    pub applied_history_id: Option<String>,
+    /// Story 4.33b: the `undo` History entry naming that entry, once undone.
+    #[serde(default)]
+    pub undone_history_id: Option<String>,
+}
+
+/// Story 4.33b (AD-16, AD-28): what an apply or an Undo of a Proposal would
+/// write, shown before the person confirms: the diff (model text in it, so
+/// untrusted) and the engine's words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyPreviewDto {
+    pub diff: UntrustedTextDto,
+    pub words: String,
+}
+
+/// Story 4.33b: an applied Proposal: its item, itself and the History entry
+/// the apply made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposalAppliedDto {
+    pub item_id: String,
+    pub proposal_id: String,
+    pub history_id: String,
+}
+
+/// Story 4.33b: an undone apply: the new `undo` History entry and the entry
+/// it undid.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposalUndoneDto {
+    pub item_id: String,
+    pub proposal_id: String,
+    pub history_id: String,
+    pub undone_entry_id: String,
+}
+
+/// Story 4.33b ("Start my own edit from this"): a Proposal's patches as an
+/// unsaved edit to start from (untrusted text, no Proposal id), and words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnEditDto {
+    pub patches: UntrustedTextDto,
+    pub tainted_origin: bool,
+    pub words: String,
+}
+
+/// Story 4.33b: `POST /api/v1/inbox/{id}/undo-apply`'s body: empty on the
+/// first call, the confirm token on the second. `Debug` never shows it.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UndoApplyBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_token: Option<String>,
+}
+
+impl std::fmt::Debug for UndoApplyBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UndoApplyBody")
+            .field(
+                "confirm_token",
+                &self.confirm_token.as_ref().map(|_| "<token>"),
+            )
+            .finish()
+    }
 }
 
 /// Story 4.33a: `POST /api/v1/inbox/{id}/repropose`'s answer: the new
@@ -481,6 +560,9 @@ pub struct ConfirmIssuedDto {
     /// person before they confirm (a week or month cap: all runs of the seat
     /// or workflow until the period's last day, named).
     pub words: String,
+    /// Story 4.33b: an apply's or an Undo's diff, shown before confirming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<ApplyPreviewDto>,
 }
 
 /// Story 4.3: the private `confirm.token` frame's data, sent on one

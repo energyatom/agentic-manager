@@ -319,8 +319,8 @@ fn leftovers(path: &Path) -> i64 {
 }
 
 #[test]
-fn the_schema_is_version_47() {
-    assert_eq!(SCHEMA_VERSION, 47);
+fn the_schema_is_version_48() {
+    assert_eq!(SCHEMA_VERSION, 48);
 }
 
 #[test]
@@ -358,7 +358,7 @@ fn the_step_counts_every_table_that_refers_to_either_table() {
 
 #[test]
 fn every_row_index_and_trigger_survives_the_rebuild() {
-    let (_dir, path) = db_at_46();
+    let (dir, path) = db_at_46();
     assert_eq!(broken(&path), 0, "the seed is whole");
     let before = snapshot(&path);
     assert_eq!(before.version, 46);
@@ -367,7 +367,10 @@ fn every_row_index_and_trigger_survives_the_rebuild() {
         "{before:#?}"
     );
 
-    drop(Store::open(&path).expect("migrates"));
+    // Story 4.33b: through 0047 only, so 0048's additions are not counted
+    // as changes of this step.
+    am_store::testing::migrate_with_step(&path, &dir.path().join("backups"), 47, MIGRATION)
+        .expect("migrates");
 
     let after = snapshot(&path);
     assert_eq!(after.version, 47);
@@ -505,9 +508,10 @@ fn through_the_migrator_a_lossy_copy_names_the_backup_and_changes_nothing() {
     let (dir, path) = db_at_46();
     let before = snapshot(&path);
     let backups = dir.path().join("backups");
-    let e = am_store::testing::migrate_with_last(
+    let e = am_store::testing::migrate_with_step(
         &path,
         &backups,
+        47,
         &lossy("DELETE FROM inbox_items_0047 WHERE id = 'i-question';"),
     )
     .expect_err("the lossy step fails");
