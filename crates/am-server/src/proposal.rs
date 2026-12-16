@@ -28,6 +28,7 @@ use am_api::{
     UntrustedTextDto,
 };
 use am_domain::proposal::ProposalClass;
+use am_domain::widening::{Widening, WideningConsent, fingerprint};
 use am_domain::{Actor, InboxKind};
 use am_store::{ProposalRow, Reader, StoreError};
 use axum::Extension;
@@ -55,6 +56,9 @@ const UNDO: &str = "undo_apply";
 pub struct ApplyPreview {
     pub diff: String,
     pub words: String,
+    /// Story 4.17 (AD-15): what the write widens now, as the writer's
+    /// classifier finds it; the confirm token is bound to this list.
+    pub widenings: Vec<Widening>,
 }
 
 impl std::fmt::Debug for ApplyPreview {
@@ -62,6 +66,7 @@ impl std::fmt::Debug for ApplyPreview {
         f.debug_struct("ApplyPreview")
             .field("diff_bytes", &self.diff.len())
             .field("words", &self.words)
+            .field("widenings", &self.widenings.len())
             .finish()
     }
 }
@@ -109,12 +114,25 @@ pub trait ProposalApplier: Send + Sync {
     /// Every check of an apply of item `item_id`'s Proposal; the diff it
     /// would make. Writes nothing.
     fn check(&self, by: Actor, item_id: &str) -> Result<ApplyPreview, ApplyRefusal>;
-    /// The apply, after the checks again.
-    fn apply(&self, by: Actor, item_id: &str) -> Result<ProposalAppliedDto, ApplyRefusal>;
+    /// The apply, after the checks again; `consent` is the person's
+    /// confirmation of exactly the widenings they were shown (story 4.17),
+    /// minted only by this module after the confirm token bound to that
+    /// list is taken.
+    fn apply(
+        &self,
+        by: Actor,
+        item_id: &str,
+        consent: &WideningConsent,
+    ) -> Result<ProposalAppliedDto, ApplyRefusal>;
     /// Every check of an Undo of the apply; the diff it would make.
     fn check_undo(&self, by: Actor, item_id: &str) -> Result<ApplyPreview, ApplyRefusal>;
-    /// The Undo, after the checks again.
-    fn undo(&self, by: Actor, item_id: &str) -> Result<ProposalUndoneDto, ApplyRefusal>;
+    /// The Undo, after the checks again (`consent` as for an apply).
+    fn undo(
+        &self,
+        by: Actor,
+        item_id: &str,
+        consent: &WideningConsent,
+    ) -> Result<ProposalUndoneDto, ApplyRefusal>;
 }
 
 fn refusal_response(r: ApplyRefusal) -> Response {
@@ -179,6 +197,16 @@ fn refusal_response(r: ApplyRefusal) -> Response {
 
 /// The untrusted diff of a preview, as the API shows it.
 fn preview_dto(p: ApplyPreview, label: &str) -> ApplyPreviewDto {
+    let widenings = p
+        .widenings
+        .iter()
+        .enumerate()
+        .map(|(i, w)| UntrustedTextDto {
+            text: w.sentence.clone(),
+            label: format!("{label}:widening-{i}"),
+            untrusted: true,
+        })
+        .collect();
     ApplyPreviewDto {
         diff: UntrustedTextDto {
             text: p.diff,
@@ -186,7 +214,15 @@ fn preview_dto(p: ApplyPreview, label: &str) -> ApplyPreviewDto {
             untrusted: true,
         },
         words: p.words,
+        widenings,
     }
+}
+
+/// Story 4.17 (AD-15, DR-375): the confirm token's decision, bound to the
+/// widening list the person is shown, so a token issued for one list never
+/// confirms another.
+fn bound(decision: &str, widenings: &[Widening]) -> String {
+    format!("{decision}#{}", fingerprint(widenings))
 }
 
 /// What the item checks need from the store.
@@ -323,59 +359,70 @@ async fn exchange(
         burn(&state);
         return envelope::proposal_apply_unavailable();
     };
+    // Both calls classify the write as it is now (story 4.17): the token
+    // is bound to the list call 1 shows, and call 2 takes it only for the
+    // same list.
+    let (check_applier, item, check_by) = (applier.clone(), id.clone(), by.clone());
+    let checked = tokio::task::spawn_blocking(move || {
+        if decision == APPLY {
+            check_applier.check(check_by, &item)
+        } else {
+            check_applier.check_undo(check_by, &item)
+        }
+    })
+    .await;
+    let preview = match checked {
+        Ok(Ok(preview)) => preview,
+        Ok(Err(refusal)) => {
+            burn(&state);
+            return refusal_response(refusal);
+        }
+        Err(_) => {
+            burn(&state);
+            return envelope::internal();
+        }
+    };
+    let bound_decision = bound(decision, &preview.widenings);
     let req = crate::confirm::Request {
         sid: &sid,
         item_id: &id,
-        decision,
+        decision: &bound_decision,
         amount: 0,
     };
     match &token {
-        None => {
-            let (applier, item) = (applier.clone(), id.clone());
-            let checked = tokio::task::spawn_blocking(move || {
-                if decision == APPLY {
-                    applier.check(by, &item)
+        None => match state.confirm().issue(&req, state.now()) {
+            Some(mut issued) => {
+                issued.words = preview.words.clone();
+                let label = if decision == APPLY {
+                    format!("inbox:{id}:apply-diff")
                 } else {
-                    applier.check_undo(by, &item)
-                }
-            })
-            .await;
-            let preview = match checked {
-                Ok(Ok(preview)) => preview,
-                Ok(Err(refusal)) => return refusal_response(refusal),
-                Err(_) => return envelope::internal(),
-            };
-            match state.confirm().issue(&req, state.now()) {
-                Some(mut issued) => {
-                    issued.words = preview.words.clone();
-                    let label = if decision == APPLY {
-                        format!("inbox:{id}:apply-diff")
-                    } else {
-                        format!("inbox:{id}:undo-diff")
-                    };
-                    issued.preview = Some(preview_dto(preview, &label));
-                    redacted::json(StatusCode::ACCEPTED, &issued)
-                }
-                None => envelope::websocket_required_for(if decision == APPLY {
-                    "Applying a Proposal"
-                } else {
-                    "Undoing an applied Proposal"
-                }),
+                    format!("inbox:{id}:undo-diff")
+                };
+                issued.preview = Some(preview_dto(preview, &label));
+                redacted::json(StatusCode::ACCEPTED, &issued)
             }
-        }
+            None => envelope::websocket_required_for(if decision == APPLY {
+                "Applying a Proposal"
+            } else {
+                "Undoing an applied Proposal"
+            }),
+        },
         Some(token) => {
             if !state.confirm().take(token, &req, state.now()) {
                 return envelope::confirm_token_invalid();
             }
+            // The one place a Proposal's consent is made (check-deps): the
+            // list the person was shown, found again unchanged.
+            let consent = WideningConsent::listed(&preview.widenings);
             let item = id.clone();
             let done = tokio::task::spawn_blocking(move || {
                 if decision == APPLY {
                     applier
-                        .apply(by, &item)
+                        .apply(by, &item, &consent)
                         .map(|a| serde_json::to_value(a).unwrap_or_default())
                 } else {
                     applier
-                        .undo(by, &item)
+                        .undo(by, &item, &consent)
                         .map(|u| serde_json::to_value(u).unwrap_or_default())
                 }
             })

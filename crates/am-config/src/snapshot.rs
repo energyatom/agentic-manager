@@ -26,6 +26,26 @@ pub struct ConfigSnapshot {
 }
 
 impl ConfigSnapshot {
+    /// Story 4.17 (AD-15 *Create*): this project's own settings with no
+    /// seat, workflow, table, dashboard, Source, schema or skill: the side
+    /// a Blank project's first files are compared against.
+    pub(crate) fn bare(&self) -> ConfigSnapshot {
+        ConfigSnapshot {
+            hash: String::new(),
+            company: self.company.clone(),
+            prices: self.prices.clone(),
+            capabilities: self.capabilities.clone(),
+            tools: self.tools.clone(),
+            seats: BTreeMap::new(),
+            workflows: BTreeMap::new(),
+            tables: BTreeMap::new(),
+            schemas: BTreeMap::new(),
+            dashboards: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            skills: BTreeMap::new(),
+        }
+    }
+
     /// Lowercase hex sha256 of the project's config files; the same files
     /// give the same hash wherever the project folder is.
     pub fn hash(&self) -> &str {

@@ -327,6 +327,65 @@ impl ConfigSession {
         self.own_write(self.entry_file(id), |w| w.restore(actor, id))
     }
 
+    /// Story 4.17 (AD-15): what `edit` would widen, writing nothing.
+    pub fn classify_edit(
+        &self,
+        edit: &ConfigEdit,
+    ) -> Result<Vec<am_domain::widening::Widening>, WriteError> {
+        self.inner.writer.classify_edit(edit)
+    }
+
+    /// Story 4.17: what the Undo of entry `id` would widen.
+    pub fn classify_undo(
+        &self,
+        id: &str,
+    ) -> Result<Vec<am_domain::widening::Widening>, WriteError> {
+        self.inner.writer.classify_undo(id)
+    }
+
+    /// Story 4.17: what the Restore of entry `id` would widen.
+    pub fn classify_restore(
+        &self,
+        id: &str,
+    ) -> Result<Vec<am_domain::widening::Widening>, WriteError> {
+        self.inner.writer.classify_restore(id)
+    }
+
+    /// [`ConfigSession::apply`] of a widening edit the person confirmed.
+    pub fn apply_confirmed(
+        &self,
+        actor: Actor,
+        edit: ConfigEdit,
+        consent: &am_domain::widening::WideningConsent,
+    ) -> Result<HistoryEntry, WriteError> {
+        let file = edit.file.clone();
+        self.own_write(Some(file), |w| w.apply_confirmed(actor, edit, consent))
+    }
+
+    /// [`ConfigSession::undo`] of a widening Undo the person confirmed.
+    pub fn undo_confirmed(
+        &self,
+        actor: Actor,
+        id: &str,
+        consent: &am_domain::widening::WideningConsent,
+    ) -> Result<HistoryEntry, WriteError> {
+        self.own_write(self.entry_file(id), |w| {
+            w.undo_confirmed(actor, id, consent)
+        })
+    }
+
+    /// [`ConfigSession::restore`] of a widening Restore the person confirmed.
+    pub fn restore_confirmed(
+        &self,
+        actor: Actor,
+        id: &str,
+        consent: &am_domain::widening::WideningConsent,
+    ) -> Result<HistoryEntry, WriteError> {
+        self.own_write(self.entry_file(id), |w| {
+            w.restore_confirmed(actor, id, consent)
+        })
+    }
+
     /// The file History entry `id` names, if any.
     fn entry_file(&self, id: &str) -> Option<String> {
         self.inner

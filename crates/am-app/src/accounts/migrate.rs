@@ -51,6 +51,7 @@ use am_config::{
     AccountsFile, ConfigCreate, ConfigMigration, LEGACY_ACCOUNTS_FILE, LegacyAccounts,
     MigrationStep, RenamedFile, USER_ACCOUNTS_FILE, sha256_hex,
 };
+use am_domain::widening::WideningConsent;
 use am_domain::{Actor, AuditNote, ProjectId, TerminalError};
 use am_store::ConfigNote;
 
@@ -1122,8 +1123,11 @@ fn migrate(
                 .unwrap_or_default();
             let note = note(e, &opened.project_id, &references);
             let file = am_config::accounts_file(places.user.dir());
+            // Story 4.17 (AD-15 *Record*): the new id typed for this Account
+            // confirms its widening only.
+            let typed = WideningConsent::typed_account_ids([e.target.clone()]);
             let result = match (&file.sha256, file.exists) {
-                (Some(built_on), true) => locked.writer.apply_with_audit(
+                (Some(built_on), true) => locked.writer.apply_with_audit_confirmed(
                     owner(),
                     am_config::add_account_edit(
                         &file,
@@ -1136,6 +1140,7 @@ fn migrate(
                     ),
                     built_on,
                     vec![note],
+                    &typed,
                 ),
                 _ => am_config::new_accounts_file(
                     &e.target,
@@ -1145,13 +1150,14 @@ fn migrate(
                     am_config::KeyState::Stored,
                 )
                 .and_then(|bytes| {
-                    locked.writer.create(
+                    locked.writer.create_confirmed(
                         owner(),
                         ConfigCreate {
                             file: USER_ACCOUNTS_FILE.into(),
                             bytes,
                             audit: vec![note],
                         },
+                        &typed,
                     )
                 }),
             };

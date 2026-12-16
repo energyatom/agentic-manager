@@ -128,7 +128,8 @@ fn the_change_edit_sets_provider_and_base_url_only() {
     let root = dir.path();
     let w =
         ConfigWriter::for_user_accounts(root, Arc::new(InMemoryConfigHistory::default())).unwrap();
-    w.create(
+    common::confirmed::create(
+        &w,
         owner(),
         ConfigCreate {
             file: USER_ACCOUNTS_FILE.into(),
@@ -154,8 +155,14 @@ fn the_change_edit_sets_provider_and_base_url_only() {
         KeyState::Stored,
     )
     .expect("an edit for router");
-    w.apply_with_audit(owner(), edit, now.sha256.as_deref().unwrap(), Vec::new())
-        .unwrap();
+    common::confirmed::apply_with_audit(
+        &w,
+        owner(),
+        edit,
+        now.sha256.as_deref().unwrap(),
+        Vec::new(),
+    )
+    .unwrap();
     let a = accounts_file(root).accounts.remove(0);
     assert_eq!(
         (
@@ -177,8 +184,14 @@ fn the_change_edit_sets_provider_and_base_url_only() {
     let now = accounts_file(root);
     let edit =
         change_account_edit(&now, "router", "anthropic", None, KeyState::Stored).expect("an edit");
-    w.apply_with_audit(owner(), edit, now.sha256.as_deref().unwrap(), Vec::new())
-        .unwrap();
+    common::confirmed::apply_with_audit(
+        &w,
+        owner(),
+        edit,
+        now.sha256.as_deref().unwrap(),
+        Vec::new(),
+    )
+    .unwrap();
     let file = accounts_file(root);
     assert_eq!(file.problem, None);
     assert!(file.entry_errors("router").is_empty(), "{file:?}");

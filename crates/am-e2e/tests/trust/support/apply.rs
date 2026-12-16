@@ -76,6 +76,30 @@ impl Applying {
 
 /// The rig, with or without the applier.
 pub async fn applying_with(applier: bool) -> Applying {
+    if applier {
+        rig_with(|root, store, snapshot| {
+            let now = snapshot.clone();
+            Some(am_app::proposal_apply::applier_with(
+                root,
+                store,
+                Arc::new(move || now.lock().unwrap().clone()),
+            ))
+        })
+        .await
+    } else {
+        rig_with(|_, _, _| None).await
+    }
+}
+
+/// Story 4.17: the rig with the applier `make` gives (a fake one, to show
+/// what the route does with the widening list it is handed).
+pub async fn rig_with(
+    make: impl FnOnce(
+        &Path,
+        &Store,
+        &Arc<Mutex<Result<String, String>>>,
+    ) -> Option<Arc<dyn am_server::ProposalApplier>>,
+) -> Applying {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("project");
     std::fs::create_dir(&root).unwrap();
@@ -93,13 +117,8 @@ pub async fn applying_with(applier: bool) -> Applying {
         .project_db(layout.state_db())
         .project_writer(store.writer())
         .pin_check(FakePin::new(HASH) as Arc<dyn PinCheck>);
-    if applier {
-        let now = snapshot.clone();
-        builder = builder.proposal_applier(am_app::proposal_apply::applier_with(
-            &root,
-            &store,
-            Arc::new(move || now.lock().unwrap().clone()),
-        ));
+    if let Some(applier) = make(&root, &store, &snapshot) {
+        builder = builder.proposal_applier(applier);
     }
     let state = builder.build();
     let fixture = FixtureRoute::new();

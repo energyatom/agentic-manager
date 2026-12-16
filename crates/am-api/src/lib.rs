@@ -399,6 +399,11 @@ pub struct ProposalCardDto {
 pub struct ApplyPreviewDto {
     pub diff: UntrustedTextDto,
     pub words: String,
+    /// Story 4.17 (AD-15): each privilege widening the write makes, one
+    /// sentence each; it names config ids and values a model may have
+    /// written, so untrusted. Empty when it widens nothing.
+    #[serde(default)]
+    pub widenings: Vec<UntrustedTextDto>,
 }
 
 /// Story 4.33b: an applied Proposal: its item, itself and the History entry

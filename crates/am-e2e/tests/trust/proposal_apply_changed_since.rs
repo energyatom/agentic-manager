@@ -13,6 +13,10 @@
 //! FakeLlm only; written before the code.
 #![forbid(unsafe_code)]
 
+#[path = "../../../am-app/tests/support/widening.rs"]
+mod widening_confirm;
+use widening_confirm::ConfirmAll as _;
+
 #[path = "../engine/support/mod.rs"]
 mod support;
 
@@ -66,7 +70,7 @@ async fn an_app_edit_since_the_snapshot_is_refused_with_the_repropose_offer() {
     let a = applying().await;
     let rig = &a.rig;
     let made = proposed(&a).await;
-    a.writer().apply(owner(), per_week(11)).unwrap();
+    a.writer().apply_any(owner(), per_week(11)).unwrap();
     let s = rig.sign_in().await;
     let _ws = rig.events_with_session(&s, None).await;
     let was = written(&a);
@@ -118,7 +122,7 @@ async fn an_outside_change_not_yet_reloaded_is_refused_with_the_reload_words() {
     let a = applying().await;
     let rig = &a.rig;
     // The app wrote the file once (History holds it) before the run.
-    a.writer().apply(owner(), per_week(11)).unwrap();
+    a.writer().apply_any(owner(), per_week(11)).unwrap();
     let made = proposed(&a).await;
     // Then it is changed on disk outside the app.
     let mut text = String::from_utf8(a.seat()).unwrap();

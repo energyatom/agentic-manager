@@ -57,6 +57,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 
 use am_config::{AccountsFile, KeyState, USER_ACCOUNTS_FILE};
+use am_domain::widening::WideningConsent;
 use am_domain::{AuditNote, SecretString, TerminalError};
 
 use super::{
@@ -555,9 +556,15 @@ pub(super) fn change(
             None => locked
                 .writer
                 .apply_unchanged_with_audit(owner(), &built_on, notes),
-            Some(edit) => locked
-                .writer
-                .apply_with_audit(owner(), edit, &built_on, notes),
+            // Story 4.17 (AD-15): the typed id confirms this Account's
+            // widening only.
+            Some(edit) => locked.writer.apply_with_audit_confirmed(
+                owner(),
+                edit,
+                &built_on,
+                notes,
+                &WideningConsent::typed_account_ids([id.to_string()]),
+            ),
         };
         let entry = {
             match written {
@@ -685,9 +692,13 @@ pub(super) fn change(
         None => locked
             .writer
             .apply_unchanged_with_audit(owner(), &built_on, vec![added]),
-        Some(edit) => locked
-            .writer
-            .apply_with_audit(owner(), edit, &built_on, vec![added]),
+        Some(edit) => locked.writer.apply_with_audit_confirmed(
+            owner(),
+            edit,
+            &built_on,
+            vec![added],
+            &WideningConsent::typed_account_ids([id.to_string()]),
+        ),
     };
     if let Err(e) = written {
         let why = write_words(&e);

@@ -120,7 +120,7 @@ fn create_writes_a_missing_file_as_a_create_entry() {
     let bytes = canonical_bytes(FILE, ACCOUNTS.as_bytes()).unwrap();
     let (w, history) = writer(root);
 
-    let entry = w.create(owner(), create(FILE, &bytes)).unwrap();
+    let entry = common::confirmed::create(&w, owner(), create(FILE, &bytes)).unwrap();
 
     assert_eq!(std::fs::read(root.join(FILE)).unwrap(), bytes);
     assert_eq!(entry.kind, HistoryKind::Create);
@@ -151,7 +151,7 @@ fn create_makes_missing_parent_folders_inside_the_project() {
     let bytes = canonical_bytes(PRICES, &prices).unwrap();
     let (w, history) = project_writer(root);
 
-    let entry = w.create(owner(), create(PRICES, &bytes)).unwrap();
+    let entry = common::confirmed::create(&w, owner(), create(PRICES, &bytes)).unwrap();
 
     assert!(root.join("models").is_dir());
     assert_eq!(std::fs::read(root.join(PRICES)).unwrap(), bytes);
@@ -169,9 +169,8 @@ fn create_refuses_a_file_that_already_exists() {
     let before = std::fs::read(root.join(FILE)).unwrap();
     let (w, history) = writer(root);
 
-    let err = w
-        .create(owner(), create(FILE, ACCOUNTS.as_bytes()))
-        .unwrap_err();
+    let err =
+        common::confirmed::create(&w, owner(), create(FILE, ACCOUNTS.as_bytes())).unwrap_err();
 
     assert!(err.to_string().contains("already exists"), "{err}");
     assert_eq!(std::fs::read(root.join(FILE)).unwrap(), before);
@@ -251,9 +250,8 @@ fn create_refuses_a_file_that_appears_while_it_runs_and_keeps_it() {
     });
     let w = ConfigWriter::for_user_accounts(root, history).unwrap();
 
-    let err = w
-        .create(owner(), create(FILE, ACCOUNTS.as_bytes()))
-        .unwrap_err();
+    let err =
+        common::confirmed::create(&w, owner(), create(FILE, ACCOUNTS.as_bytes())).unwrap_err();
 
     assert!(err.to_string().contains("already exists"), "{err}");
     assert_eq!(
@@ -274,9 +272,8 @@ fn create_on_a_volume_without_hard_links_is_refused_in_words() {
     let (w, history) = writer(root);
     w.fail_at(Some(FailPoint::NoHardLinks));
 
-    let err = w
-        .create(owner(), create(FILE, ACCOUNTS.as_bytes()))
-        .unwrap_err();
+    let err =
+        common::confirmed::create(&w, owner(), create(FILE, ACCOUNTS.as_bytes())).unwrap_err();
 
     let words = err.to_string();
     assert!(words.contains("hard link"), "{words}");
@@ -291,12 +288,10 @@ fn undo_of_a_create_is_refused_in_words_and_keeps_the_file() {
     let dir = without_accounts();
     let root = dir.path();
     let (w, history) = writer(root);
-    let entry = w
-        .create(owner(), create(FILE, ACCOUNTS.as_bytes()))
-        .unwrap();
+    let entry = common::confirmed::create(&w, owner(), create(FILE, ACCOUNTS.as_bytes())).unwrap();
     let bytes = std::fs::read(root.join(FILE)).unwrap();
 
-    let err = w.undo(owner(), &entry.id).unwrap_err();
+    let err = common::confirmed::undo(&w, owner(), &entry.id).unwrap_err();
 
     assert!(err.to_string().contains("never deletes"), "{err}");
     assert_eq!(std::fs::read(root.join(FILE)).unwrap(), bytes);
@@ -318,9 +313,8 @@ fn create_refuses_bad_paths_and_a_linked_parent() {
         "models/accounts.yaml",
         "",
     ] {
-        let err = w
-            .create(owner(), create(file, ACCOUNTS.as_bytes()))
-            .unwrap_err();
+        let err =
+            common::confirmed::create(&w, owner(), create(file, ACCOUNTS.as_bytes())).unwrap_err();
         assert!(matches!(err, WriteError::BadPath { .. }), "{file}: {err:?}");
     }
     assert_nothing_recorded(&history);
@@ -334,7 +328,7 @@ fn create_refuses_bad_paths_and_a_linked_parent() {
         let outside = tempfile::tempdir().unwrap();
         std::fs::remove_dir_all(root.join("models")).unwrap();
         std::os::unix::fs::symlink(outside.path(), root.join("models")).unwrap();
-        let err = w.create(owner(), create(PRICES, &prices)).unwrap_err();
+        let err = common::confirmed::create(&w, owner(), create(PRICES, &prices)).unwrap_err();
         assert!(err.to_string().contains("link"), "{err}");
         assert!(
             std::fs::read_dir(outside.path()).unwrap().next().is_none(),
@@ -353,9 +347,8 @@ fn create_refuses_a_result_that_adds_an_error() {
     let (w, history) = writer(root);
     let reserved = "schema_version: 2\naccounts:\n  - id: local-ollama\n    provider: anthropic\n";
 
-    let err = w
-        .create(owner(), create(FILE, reserved.as_bytes()))
-        .unwrap_err();
+    let err =
+        common::confirmed::create(&w, owner(), create(FILE, reserved.as_bytes())).unwrap_err();
 
     assert!(matches!(err, WriteError::Invalid { .. }), "{err:?}");
     assert!(err.to_string().contains("reserved"), "{err}");
@@ -373,9 +366,7 @@ fn create_refuses_a_secret_looking_value_and_writes_nothing() {
     let (w, history) = writer(root);
     let text = format!("{ACCOUNTS}    description: {KEY}\n");
 
-    let err = w
-        .create(owner(), create(FILE, text.as_bytes()))
-        .unwrap_err();
+    let err = common::confirmed::create(&w, owner(), create(FILE, text.as_bytes())).unwrap_err();
 
     let words = err.to_string();
     assert!(words.contains("secret-looking"), "{words}");
@@ -403,16 +394,16 @@ fn create_interrupted_after_placing_is_completed_by_reconcile() {
     let bytes = canonical_bytes(FILE, ACCOUNTS.as_bytes()).unwrap();
     w.fail_at(Some(FailPoint::AfterRename));
 
-    let err = w
-        .create(
-            owner(),
-            ConfigCreate {
-                file: FILE.into(),
-                bytes: bytes.clone(),
-                audit: vec![note.clone()],
-            },
-        )
-        .unwrap_err();
+    let err = common::confirmed::create(
+        &w,
+        owner(),
+        ConfigCreate {
+            file: FILE.into(),
+            bytes: bytes.clone(),
+            audit: vec![note.clone()],
+        },
+    )
+    .unwrap_err();
 
     assert!(matches!(err, WriteError::Interrupted(_)), "{err:?}");
     assert_eq!(std::fs::read(root.join(FILE)).unwrap(), bytes);
@@ -439,9 +430,8 @@ fn create_interrupted_before_placing_leaves_no_file() {
     let (w, history) = writer(root);
     w.fail_at(Some(FailPoint::BeforeRename));
 
-    let err = w
-        .create(owner(), create(FILE, ACCOUNTS.as_bytes()))
-        .unwrap_err();
+    let err =
+        common::confirmed::create(&w, owner(), create(FILE, ACCOUNTS.as_bytes())).unwrap_err();
 
     assert!(matches!(err, WriteError::Interrupted(_)), "{err:?}");
     assert!(!root.join(FILE).exists());

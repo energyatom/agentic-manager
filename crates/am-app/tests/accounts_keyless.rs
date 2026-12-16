@@ -65,6 +65,10 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
+#[path = "support/widening.rs"]
+mod widening_confirm;
+use widening_confirm::ConfirmAll as _;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -250,7 +254,7 @@ impl Env {
             EditOp::Remove { path }
         };
         self.user_writer()
-            .apply(
+            .apply_any(
                 owner(),
                 ConfigEdit {
                     file: USER_FILE.into(),
@@ -482,7 +486,7 @@ fn listed_unconfirmed(
     let now = am_config::accounts_file(env.places.user.dir());
     match now.sha256.as_deref() {
         Some(built_on) => writer
-            .apply_with_audit(
+            .apply_with_audit_any(
                 owner(),
                 am_config::add_account_edit(&now, id, provider, None, base_url, key),
                 built_on,
@@ -490,7 +494,7 @@ fn listed_unconfirmed(
             )
             .unwrap(),
         None => writer
-            .create(
+            .create_any(
                 owner(),
                 am_config::ConfigCreate {
                     file: USER_FILE.into(),
@@ -2095,11 +2099,11 @@ async fn undo_or_restore_that_flips_a_key_state_is_refused() {
         vec![
             (
                 "Undo of keyed to keyless",
-                Box::new(|w| w.undo(owner(), &to_keyless.id)),
+                Box::new(|w| w.undo_any(owner(), &to_keyless.id)),
             ),
             (
                 "Restore of the keyed entry",
-                Box::new(|w| w.restore(owner(), &listed_keyed.id)),
+                Box::new(|w| w.restore_any(owner(), &listed_keyed.id)),
             ),
         ],
     );
@@ -2117,11 +2121,11 @@ async fn undo_or_restore_that_flips_a_key_state_is_refused() {
         vec![
             (
                 "Undo of keyless to keyed",
-                Box::new(|w| w.undo(owner(), &to_keyed.id)),
+                Box::new(|w| w.undo_any(owner(), &to_keyed.id)),
             ),
             (
                 "Restore of the entry without secret_ref",
-                Box::new(|w| w.restore(owner(), &listed_bare.id)),
+                Box::new(|w| w.restore_any(owner(), &listed_bare.id)),
             ),
         ],
     );

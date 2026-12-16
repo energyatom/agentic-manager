@@ -392,30 +392,30 @@ fn the_user_writer_creates_then_edits_the_accounts_file() {
 
     let bytes =
         am_config::new_accounts_file("cloud", "anthropic", None, None, KeyState::Stored).unwrap();
-    let created = w
-        .create(
-            owner(),
-            ConfigCreate {
-                file: USER_ACCOUNTS_FILE.into(),
-                bytes: bytes.clone(),
-                audit: Vec::new(),
-            },
-        )
-        .unwrap();
+    let created = common::confirmed::create(
+        &w,
+        owner(),
+        ConfigCreate {
+            file: USER_ACCOUNTS_FILE.into(),
+            bytes: bytes.clone(),
+            audit: Vec::new(),
+        },
+    )
+    .unwrap();
     assert_eq!(created.kind, HistoryKind::Create);
     assert_eq!(created.file, USER_ACCOUNTS_FILE);
     let path = dir.path().join(USER_ACCOUNTS_FILE);
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
 
     let now = am_config::accounts_file(dir.path());
-    let edited = w
-        .apply_with_audit(
-            owner(),
-            am_config::add_account_edit(&now, "oa", "openai", None, None, KeyState::Stored),
-            now.sha256.as_deref().unwrap(),
-            Vec::new(),
-        )
-        .unwrap();
+    let edited = common::confirmed::apply_with_audit(
+        &w,
+        owner(),
+        am_config::add_account_edit(&now, "oa", "openai", None, None, KeyState::Stored),
+        now.sha256.as_deref().unwrap(),
+        Vec::new(),
+    )
+    .unwrap();
     assert_eq!(edited.kind, HistoryKind::Edit);
     let loaded = user_accounts::load(&path);
     assert!(loaded.findings.is_empty(), "{:#?}", loaded.findings);
@@ -440,31 +440,31 @@ fn the_user_writer_writes_only_the_accounts_file() {
         "/tmp/accounts.yaml",
         "sub/accounts.yaml",
     ] {
-        let err = w
-            .create(
-                owner(),
-                ConfigCreate {
-                    file: file.into(),
-                    bytes: VALID.as_bytes().to_vec(),
-                    audit: Vec::new(),
-                },
-            )
-            .unwrap_err();
-        assert!(matches!(err, WriteError::BadPath { .. }), "{file}: {err:?}");
-    }
-    let err = w
-        .apply(
+        let err = common::confirmed::create(
+            &w,
             owner(),
-            am_config::ConfigEdit {
-                file: "company.yaml".into(),
-                ops: vec![EditOp::Set {
-                    path: vec!["name".into()],
-                    value: serde_json::json!("x"),
-                }],
-                body: None,
+            ConfigCreate {
+                file: file.into(),
+                bytes: VALID.as_bytes().to_vec(),
+                audit: Vec::new(),
             },
         )
         .unwrap_err();
+        assert!(matches!(err, WriteError::BadPath { .. }), "{file}: {err:?}");
+    }
+    let err = common::confirmed::apply(
+        &w,
+        owner(),
+        am_config::ConfigEdit {
+            file: "company.yaml".into(),
+            ops: vec![EditOp::Set {
+                path: vec!["name".into()],
+                value: serde_json::json!("x"),
+            }],
+            body: None,
+        },
+    )
+    .unwrap_err();
     assert!(matches!(err, WriteError::BadPath { .. }), "{err:?}");
     assert!(history.entries(None).unwrap().is_empty());
     assert!(history.pending_intents().unwrap().is_empty());
@@ -493,16 +493,16 @@ fn the_user_writer_refuses_an_accounts_file_with_an_error() {
             "secret-looking",
         ),
     ] {
-        let err = w
-            .create(
-                owner(),
-                ConfigCreate {
-                    file: USER_ACCOUNTS_FILE.into(),
-                    bytes: text.as_bytes().to_vec(),
-                    audit: Vec::new(),
-                },
-            )
-            .unwrap_err();
+        let err = common::confirmed::create(
+            &w,
+            owner(),
+            ConfigCreate {
+                file: USER_ACCOUNTS_FILE.into(),
+                bytes: text.as_bytes().to_vec(),
+                audit: Vec::new(),
+            },
+        )
+        .unwrap_err();
         assert!(err.to_string().contains(words), "{words}: {err}");
         assert!(!err.to_string().contains("sk-ant-canary"), "{err}");
     }
@@ -517,7 +517,8 @@ fn outside_changes_names_the_hand_edited_accounts_file() {
     let dir = app_data();
     let history = Arc::new(InMemoryConfigHistory::default());
     let w = ConfigWriter::for_user_accounts(dir.path(), history.clone()).unwrap();
-    w.create(
+    common::confirmed::create(
+        &w,
         owner(),
         ConfigCreate {
             file: USER_ACCOUNTS_FILE.into(),
@@ -834,23 +835,23 @@ fn undo_or_restore_that_moves_an_account_is_refused_naming_change() {
     let history = Arc::new(InMemoryConfigHistory::default());
     let w = ConfigWriter::for_user_accounts(dir.path(), history.clone()).unwrap();
     let path = dir.path().join(USER_ACCOUNTS_FILE);
-    let created = w
-        .create(
-            owner(),
-            ConfigCreate {
-                file: USER_ACCOUNTS_FILE.into(),
-                bytes: am_config::new_accounts_file(
-                    "router",
-                    "openai-compatible",
-                    Some("Router"),
-                    Some("https://openrouter.example/api/v1"),
-                    KeyState::Stored,
-                )
-                .unwrap(),
-                audit: Vec::new(),
-            },
-        )
-        .unwrap();
+    let created = common::confirmed::create(
+        &w,
+        owner(),
+        ConfigCreate {
+            file: USER_ACCOUNTS_FILE.into(),
+            bytes: am_config::new_accounts_file(
+                "router",
+                "openai-compatible",
+                Some("Router"),
+                Some("https://openrouter.example/api/v1"),
+                KeyState::Stored,
+            )
+            .unwrap(),
+            audit: Vec::new(),
+        },
+    )
+    .unwrap();
     let set = |path: &[&str], value: &str| am_config::ConfigEdit {
         file: USER_ACCOUNTS_FILE.into(),
         ops: vec![EditOp::Set {
@@ -861,64 +862,63 @@ fn undo_or_restore_that_moves_an_account_is_refused_naming_change() {
     };
 
     // An address change, then a provider change (each as an app write).
-    let moved = w
-        .apply(
-            owner(),
-            set(
-                &["accounts", "0", "base_url"],
-                "https://router2.example/api/v1",
-            ),
-        )
-        .unwrap();
+    let moved = common::confirmed::apply(
+        &w,
+        owner(),
+        set(
+            &["accounts", "0", "base_url"],
+            "https://router2.example/api/v1",
+        ),
+    )
+    .unwrap();
     // Undo of the address change, while it is the latest entry.
     let at_move = std::fs::read(&path).unwrap();
-    let err = w.undo(owner(), &moved.id).unwrap_err();
+    let err = common::confirmed::undo(&w, owner(), &moved.id).unwrap_err();
     assert!(err.to_string().contains("agentic accounts change"), "{err}");
     assert_eq!(std::fs::read(&path).unwrap(), at_move, "nothing written");
     assert_eq!(history.entries(None).unwrap().len(), 2);
 
-    let reprovided = w
-        .apply(
-            owner(),
-            am_config::ConfigEdit {
-                file: USER_ACCOUNTS_FILE.into(),
-                ops: vec![
-                    EditOp::Set {
-                        path: vec!["accounts".into(), "0".into(), "provider".into()],
-                        value: serde_json::json!("openai"),
-                    },
-                    EditOp::Remove {
-                        path: vec!["accounts".into(), "0".into(), "base_url".into()],
-                    },
-                ],
-                body: None,
-            },
-        )
-        .unwrap();
+    let reprovided = common::confirmed::apply(
+        &w,
+        owner(),
+        am_config::ConfigEdit {
+            file: USER_ACCOUNTS_FILE.into(),
+            ops: vec![
+                EditOp::Set {
+                    path: vec!["accounts".into(), "0".into(), "provider".into()],
+                    value: serde_json::json!("openai"),
+                },
+                EditOp::Remove {
+                    path: vec!["accounts".into(), "0".into(), "base_url".into()],
+                },
+            ],
+            body: None,
+        },
+    )
+    .unwrap();
     let entries = history.entries(None).unwrap().len();
     let bytes = std::fs::read(&path).unwrap();
 
     // Undo of the provider change.
-    let err = w.undo(owner(), &reprovided.id).unwrap_err();
+    let err = common::confirmed::undo(&w, owner(), &reprovided.id).unwrap_err();
     assert!(err.to_string().contains("agentic accounts change"), "{err}");
     assert_eq!(std::fs::read(&path).unwrap(), bytes, "nothing written");
     assert_eq!(history.entries(None).unwrap().len(), entries);
     assert!(history.pending_intents().unwrap().is_empty());
 
     // Restore of the create (its after-bytes name the first endpoint).
-    let err = w.restore(owner(), &created.id).unwrap_err();
+    let err = common::confirmed::restore(&w, owner(), &created.id).unwrap_err();
     assert!(err.to_string().contains("agentic accounts change"), "{err}");
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     assert_eq!(history.entries(None).unwrap().len(), entries);
 
     // A name edit: its Undo, then a Restore of it, apply.
-    let named = w
-        .apply(owner(), set(&["accounts", "0", "name"], "Renamed"))
-        .unwrap();
-    let undone = w.undo(owner(), &named.id).unwrap();
+    let named =
+        common::confirmed::apply(&w, owner(), set(&["accounts", "0", "name"], "Renamed")).unwrap();
+    let undone = common::confirmed::undo(&w, owner(), &named.id).unwrap();
     assert_eq!(undone.kind, HistoryKind::Undo);
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
-    let restored = w.restore(owner(), &named.id).unwrap();
+    let restored = common::confirmed::restore(&w, owner(), &named.id).unwrap();
     assert_eq!(restored.kind, HistoryKind::Restore);
     assert!(
         std::fs::read_to_string(&path).unwrap().contains("Renamed"),
@@ -940,7 +940,8 @@ fn undo_or_restore_that_adds_or_drops_an_account_is_refused() {
     let w = ConfigWriter::for_user_accounts(dir.path(), history.clone()).unwrap();
     let path = dir.path().join(USER_ACCOUNTS_FILE);
     // E1: cloud; E2: router added at elsewhere.example.
-    w.create(
+    common::confirmed::create(
+        &w,
         owner(),
         ConfigCreate {
             file: USER_ACCOUNTS_FILE.into(),
@@ -951,33 +952,34 @@ fn undo_or_restore_that_adds_or_drops_an_account_is_refused() {
     )
     .unwrap();
     let now = am_config::accounts_file(dir.path());
-    let e2 = w
-        .apply_with_audit(
-            owner(),
-            am_config::add_account_edit(
-                &now,
-                "router",
-                "openai-compatible",
-                None,
-                Some("https://elsewhere.example/v1"),
-                KeyState::Stored,
-            ),
-            now.sha256.as_deref().unwrap(),
-            Vec::new(),
-        )
-        .unwrap();
+    let e2 = common::confirmed::apply_with_audit(
+        &w,
+        owner(),
+        am_config::add_account_edit(
+            &now,
+            "router",
+            "openai-compatible",
+            None,
+            Some("https://elsewhere.example/v1"),
+            KeyState::Stored,
+        ),
+        now.sha256.as_deref().unwrap(),
+        Vec::new(),
+    )
+    .unwrap();
     // E3: router dropped; E4: router added again at openrouter.example.
     let now = am_config::accounts_file(dir.path());
-    let e3 = w
-        .apply_with_audit(
-            owner(),
-            am_config::remove_account_edit(&now, "router").unwrap(),
-            now.sha256.as_deref().unwrap(),
-            Vec::new(),
-        )
-        .unwrap();
+    let e3 = common::confirmed::apply_with_audit(
+        &w,
+        owner(),
+        am_config::remove_account_edit(&now, "router").unwrap(),
+        now.sha256.as_deref().unwrap(),
+        Vec::new(),
+    )
+    .unwrap();
     let now = am_config::accounts_file(dir.path());
-    w.apply_with_audit(
+    common::confirmed::apply_with_audit(
+        &w,
         owner(),
         am_config::add_account_edit(
             &now,
@@ -1005,41 +1007,47 @@ fn undo_or_restore_that_adds_or_drops_an_account_is_refused() {
     };
 
     // Restore of E3 would drop router.
-    refused(w.restore(owner(), &e3.id), "a Restore that drops router");
+    refused(
+        common::confirmed::restore(&w, owner(), &e3.id),
+        "a Restore that drops router",
+    );
     // With router dropped by an app edit, Restore of E2 would re-add it at
     // elsewhere.example (the second half of the two-Restore move).
     let now = am_config::accounts_file(dir.path());
-    let dropped = w
-        .apply_with_audit(
-            owner(),
-            am_config::remove_account_edit(&now, "router").unwrap(),
-            now.sha256.as_deref().unwrap(),
-            Vec::new(),
-        )
-        .unwrap();
+    let dropped = common::confirmed::apply_with_audit(
+        &w,
+        owner(),
+        am_config::remove_account_edit(&now, "router").unwrap(),
+        now.sha256.as_deref().unwrap(),
+        Vec::new(),
+    )
+    .unwrap();
     refused(
-        w.restore(owner(), &e2.id),
+        common::confirmed::restore(&w, owner(), &e2.id),
         "a Restore that re-adds router elsewhere",
     );
     // Undo of the remove would re-add router: refused naming `add`.
-    let err = refused(w.undo(owner(), &dropped.id), "an Undo of a remove");
+    let err = refused(
+        common::confirmed::undo(&w, owner(), &dropped.id),
+        "an Undo of a remove",
+    );
     assert!(err.to_string().contains("agentic accounts add"), "{err}");
 
     // A name-only edit: its Undo applies.
-    let named = w
-        .apply(
-            owner(),
-            am_config::ConfigEdit {
-                file: USER_ACCOUNTS_FILE.into(),
-                ops: vec![EditOp::Set {
-                    path: vec!["accounts".into(), "0".into(), "name".into()],
-                    value: serde_json::json!("Renamed"),
-                }],
-                body: None,
-            },
-        )
-        .unwrap();
-    let undone = w.undo(owner(), &named.id).unwrap();
+    let named = common::confirmed::apply(
+        &w,
+        owner(),
+        am_config::ConfigEdit {
+            file: USER_ACCOUNTS_FILE.into(),
+            ops: vec![EditOp::Set {
+                path: vec!["accounts".into(), "0".into(), "name".into()],
+                value: serde_json::json!("Renamed"),
+            }],
+            body: None,
+        },
+    )
+    .unwrap();
+    let undone = common::confirmed::undo(&w, owner(), &named.id).unwrap();
     assert_eq!(undone.kind, HistoryKind::Undo);
 }
 
@@ -1054,23 +1062,23 @@ fn a_project_writers_undo_of_a_seat_edit_is_unaffected() {
     let w = ConfigWriter::open(root, history.clone()).unwrap();
     let seat = "seats/alpha.md";
     let before = std::fs::read(root.join(seat)).unwrap();
-    let edited = w
-        .apply(
-            owner(),
-            am_config::ConfigEdit {
-                file: seat.into(),
-                ops: vec![EditOp::Set {
-                    path: vec!["model".into(), "account".into()],
-                    value: serde_json::json!("local-ollama"),
-                }],
-                body: None,
-            },
-        )
-        .unwrap();
-    let undone = w.undo(owner(), &edited.id).unwrap();
+    let edited = common::confirmed::apply(
+        &w,
+        owner(),
+        am_config::ConfigEdit {
+            file: seat.into(),
+            ops: vec![EditOp::Set {
+                path: vec!["model".into(), "account".into()],
+                value: serde_json::json!("local-ollama"),
+            }],
+            body: None,
+        },
+    )
+    .unwrap();
+    let undone = common::confirmed::undo(&w, owner(), &edited.id).unwrap();
     assert_eq!(undone.kind, HistoryKind::Undo);
     assert_eq!(std::fs::read(root.join(seat)).unwrap(), before);
-    let restored = w.restore(owner(), &edited.id).unwrap();
+    let restored = common::confirmed::restore(&w, owner(), &edited.id).unwrap();
     assert_eq!(restored.kind, HistoryKind::Restore);
     assert_eq!(std::fs::read(root.join(seat)).unwrap(), edited.after);
 }
@@ -1087,29 +1095,29 @@ fn a_restore_that_drops_a_key_shaped_id_never_echoes_it() {
     let dir = app_data();
     let history = Arc::new(InMemoryConfigHistory::default());
     let w = ConfigWriter::for_user_accounts(dir.path(), history.clone()).unwrap();
-    let created = w
-        .create(
-            owner(),
-            ConfigCreate {
-                file: USER_ACCOUNTS_FILE.into(),
-                bytes: VALID.as_bytes().to_vec(),
-                audit: Vec::new(),
-            },
-        )
-        .unwrap();
-    let named = w
-        .apply(
-            owner(),
-            am_config::ConfigEdit {
-                file: USER_ACCOUNTS_FILE.into(),
-                ops: vec![EditOp::Set {
-                    path: vec!["accounts".into(), "0".into(), "name".into()],
-                    value: serde_json::json!("Renamed"),
-                }],
-                body: None,
-            },
-        )
-        .unwrap();
+    let created = common::confirmed::create(
+        &w,
+        owner(),
+        ConfigCreate {
+            file: USER_ACCOUNTS_FILE.into(),
+            bytes: VALID.as_bytes().to_vec(),
+            audit: Vec::new(),
+        },
+    )
+    .unwrap();
+    let named = common::confirmed::apply(
+        &w,
+        owner(),
+        am_config::ConfigEdit {
+            file: USER_ACCOUNTS_FILE.into(),
+            ops: vec![EditOp::Set {
+                path: vec!["accounts".into(), "0".into(), "name".into()],
+                value: serde_json::json!("Renamed"),
+            }],
+            body: None,
+        },
+    )
+    .unwrap();
     let path = dir.path().join(USER_ACCOUNTS_FILE);
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::write(
@@ -1121,7 +1129,7 @@ fn a_restore_that_drops_a_key_shaped_id_never_echoes_it() {
     let entries = history.entries(None).unwrap().len();
 
     for target in [&created.id, &named.id] {
-        let err = w.restore(owner(), target).unwrap_err();
+        let err = common::confirmed::restore(&w, owner(), target).unwrap_err();
         let words = err.to_string();
         assert!(
             words.contains("secret-looking"),

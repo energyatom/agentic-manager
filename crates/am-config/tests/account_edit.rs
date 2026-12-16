@@ -27,6 +27,8 @@
 //! the retarget.
 #![forbid(unsafe_code)]
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -100,9 +102,8 @@ fn an_edit_built_on_other_bytes_is_refused_and_writes_nothing() {
     std::fs::write(file_of(root), &appeared).unwrap();
 
     let add = add_account_edit(&seen, "cloud2", "anthropic", None, None, KeyState::Stored);
-    let err = w
-        .apply_with_audit(owner(), add, &built_on, Vec::new())
-        .unwrap_err();
+    let err =
+        common::confirmed::apply_with_audit(&w, owner(), add, &built_on, Vec::new()).unwrap_err();
     assert!(
         matches!(&err, WriteError::ChangedOnDisk { files } if files == &[USER_ACCOUNTS_FILE.to_string()]),
         "{err:?}"
@@ -115,14 +116,14 @@ fn an_edit_built_on_other_bytes_is_refused_and_writes_nothing() {
 
     // Built on what the file holds now, the same add applies.
     let now = accounts_file(root);
-    let entry = w
-        .apply_with_audit(
-            owner(),
-            add_account_edit(&now, "cloud2", "anthropic", None, None, KeyState::Stored),
-            now.sha256.as_deref().unwrap(),
-            Vec::new(),
-        )
-        .unwrap();
+    let entry = common::confirmed::apply_with_audit(
+        &w,
+        owner(),
+        add_account_edit(&now, "cloud2", "anthropic", None, None, KeyState::Stored),
+        now.sha256.as_deref().unwrap(),
+        Vec::new(),
+    )
+    .unwrap();
     assert_eq!(entry.file, USER_ACCOUNTS_FILE);
     assert_eq!(ids(root), ["cloud", "other", "cloud2"]);
 }
@@ -196,7 +197,8 @@ fn an_appended_account_carries_its_base_url_only_when_given() {
     ];
     for (id, provider, name, base_url) in adds {
         let now = accounts_file(root);
-        w.apply_with_audit(
+        common::confirmed::apply_with_audit(
+            &w,
             owner(),
             add_account_edit(&now, id, provider, name, base_url, KeyState::Stored),
             now.sha256.as_deref().unwrap(),
@@ -233,7 +235,8 @@ fn an_account_set_into_an_empty_file_carries_its_base_url() {
 
     let now = accounts_file(root);
     assert!(now.ids.is_empty());
-    w.apply_with_audit(
+    common::confirmed::apply_with_audit(
+        &w,
         owner(),
         add_account_edit(
             &now,
@@ -327,16 +330,16 @@ fn the_writer_creates_a_new_accounts_file_that_holds_a_base_url() {
             KeyState::Stored,
         )
         .unwrap();
-        let entry = w
-            .create(
-                owner(),
-                ConfigCreate {
-                    file: USER_ACCOUNTS_FILE.into(),
-                    bytes: bytes.clone(),
-                    audit: Vec::new(),
-                },
-            )
-            .unwrap();
+        let entry = common::confirmed::create(
+            &w,
+            owner(),
+            ConfigCreate {
+                file: USER_ACCOUNTS_FILE.into(),
+                bytes: bytes.clone(),
+                audit: Vec::new(),
+            },
+        )
+        .unwrap();
 
         assert_eq!(entry.kind, HistoryKind::Create, "{base_url}");
         assert_eq!(std::fs::read(file_of(root)).unwrap(), bytes, "{base_url}");
@@ -416,7 +419,8 @@ fn a_keyless_item_has_no_secret_ref_and_a_change_sets_the_key_state() {
         let w =
             ConfigWriter::for_user_accounts(dir.path(), Arc::new(InMemoryConfigHistory::default()))
                 .unwrap();
-        w.create(
+        common::confirmed::create(
+            &w,
             owner(),
             ConfigCreate {
                 file: USER_ACCOUNTS_FILE.into(),
@@ -439,8 +443,14 @@ fn a_keyless_item_has_no_secret_ref_and_a_change_sets_the_key_state() {
         ConfigWriter::for_user_accounts(root, Arc::new(InMemoryConfigHistory::default())).unwrap();
     let apply = |edit: am_config::ConfigEdit| {
         let now = accounts_file(root);
-        w.apply_with_audit(owner(), edit, now.sha256.as_deref().unwrap(), Vec::new())
-            .unwrap()
+        common::confirmed::apply_with_audit(
+            &w,
+            owner(),
+            edit,
+            now.sha256.as_deref().unwrap(),
+            Vec::new(),
+        )
+        .unwrap()
     };
     apply(add_account_edit(
         &accounts_file(root),
@@ -494,14 +504,14 @@ fn a_keyless_item_has_no_secret_ref_and_a_change_sets_the_key_state() {
         KeyState::Stored,
     )
     .unwrap();
-    let entry = w
-        .apply_with_audit(
-            owner(),
-            same,
-            accounts_file(root).sha256.as_deref().unwrap(),
-            Vec::new(),
-        )
-        .map(|e| e.after);
+    let entry = common::confirmed::apply_with_audit(
+        &w,
+        owner(),
+        same,
+        accounts_file(root).sha256.as_deref().unwrap(),
+        Vec::new(),
+    )
+    .map(|e| e.after);
     match entry {
         Ok(after) => assert_eq!(String::from_utf8(after).unwrap(), before),
         Err(e) => assert!(matches!(e, WriteError::NoChange(_)), "{e:?}"),

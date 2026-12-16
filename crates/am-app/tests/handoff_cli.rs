@@ -37,6 +37,10 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
+#[path = "support/widening.rs"]
+mod widening_confirm;
+use widening_confirm::ConfirmAll as _;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1005,7 +1009,7 @@ async fn a_queued_hand_off_run_whose_accepts_entry_was_removed_is_refused_with_a
         let history = am_store::StoreConfigHistory::new(&store).unwrap();
         let writer = am_config::ConfigWriter::open(&root, Arc::new(history)).unwrap();
         writer
-            .apply(
+            .apply_any(
                 Actor::Human {
                     person: "owner".into(),
                     hat: "Owner".into(),
