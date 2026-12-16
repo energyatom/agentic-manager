@@ -701,13 +701,19 @@ STARTUP_ENV = {"BASH_ENV", "ENV", "ZDOTDIR", "PROMPT_COMMAND", "PS0", "PS1", "PS
                "PYTHONUSERBASE", "PERL5OPT", "PERL5LIB", "PERLLIB", "PERL5DB", "RUBYOPT", "RUBYLIB",
                "NODE_OPTIONS", "NODE_PATH", "LUA_INIT", "LUA_PATH", "PHPRC", "PHP_INI_SCAN_DIR", "TCLLIBPATH",
                "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
-               "DYLD_FRAMEWORK_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "GH_CONFIG_DIR"}
+               "DYLD_FRAMEWORK_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "GH_CONFIG_DIR", "JAVA_TOOL_OPTIONS",
+               "_JAVA_OPTIONS", "GCONV_PATH", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "npm_config_script_shell",
+               "NPM_CONFIG_SCRIPT_SHELL"}
+
+
+def startup_name(name):
+    return name in STARTUP_ENV or name.startswith(("LUA_INIT_", "BASH_FUNC_"))
 
 
 def note_assignment(word):
     name, value = word.split("=", 1) if "=" in word else (word, "")
     S.env[name] = value
-    if name in STARTUP_ENV or name.startswith(("LUA_INIT_", "BASH_FUNC_")):
+    if startup_name(name):
         S.hidden.append("the variable %s, which makes a shell or program run code the hook does not read" % name)
     if name in GIT_REDIRECTS:
         S.redirected.append(word)
@@ -948,15 +954,19 @@ def gh_in(rest, depth):
                                                                     "config", "repo")):
         S.hidden.append("gh with a command named by an expansion")
         return
+    # Review 1: a flag's value (`gh config --host h set`) may stand before the
+    # verb, so the verbs that make something are looked for in every word.
+    verbs = set(words[1:])
     if sub not in GH_BUILTIN:
         S.hidden.append("gh %s, a command the hook does not know (a gh alias or extension may run a shell)" % sub.raw)
-    elif sub == "alias" and act not in (None, "list", "ls", "delete", "rm"):
+    elif sub == "alias" and (act not in (None, "list", "ls", "delete", "rm") or verbs & {"set", "import"}):
         S.hidden.append("gh alias %s, which makes a command the hook cannot read when it later runs" % act.raw)
-    elif sub in ("extension", "ext", "extensions") and act not in (None, "list", "ls", "search", "browse",
-                                                                    "remove", "rm"):
+    elif sub in ("extension", "ext", "extensions") and (
+            act not in (None, "list", "ls", "search", "browse", "remove", "rm")
+            or verbs & {"install", "upgrade", "create", "exec"}):
         S.hidden.append("gh %s %s, which installs or runs a program the hook cannot read" % (sub.raw, act.raw))
-    elif sub == "config" and act == "set":
-        keys = gh_words(rest[rest.index(act) + 1:], {"-h", "--host"})
+    elif sub == "config" and "set" in verbs:
+        keys = gh_words(rest[rest.index("set") + 1:], {"-h", "--host"})
         if not keys or keys[0] not in GH_SAFE_CONFIG:
             S.hidden.append("gh config set %s, a setting that may name a program gh runs"
                             % (keys[0].raw if keys else ""))
@@ -970,13 +980,20 @@ def other_program(cmd, others, rest, depth, stdin):
     """Any other program may run what its words or input say (`caffeinate
     git commit`, `watch 'git commit'`, `m4 <<< 'syscmd(...)'`, a copy of git
     under another name): refused when they could make a commit."""
+    # DR-372 review 1: a launcher the hook does not know (`caffeinate`,
+    # `stdbuf`, `arch`, ...) may run git, env or gh, or set a start-up
+    # variable, from its words: those are walked as a command of their own.
+    for x in rest:
+        if not x.dynamic and (ASSIGNMENT.match(x.raw) or x.startswith("BASH_FUNC_")) \
+                and startup_name(x.split("=", 1)[0]):
+            S.hidden.append("%s given the variable %s" % (cmd, x.split("=", 1)[0]))
     for k, x in enumerate(others):
-        if not x.dynamic and os.path.basename(x).casefold() in ("git", "git-commit"):
+        if not x.dynamic and os.path.basename(x).casefold() in ("git", "git-commit", "env", "gh"):
             for y in others[:k]:
                 if ASSIGNMENT.match(y.raw):
                     note_assignment(y.raw if y.dynamic else y)  # `caffeinate env X=1 git ...`
             if may_commit(lambda: commit_in(others[k:], depth + 1)):
-                S.hidden.append(cmd + " running git")
+                S.hidden.append("%s running %s" % (cmd, os.path.basename(x)))
             break
     if cmd in RUNNERS:
         for x in rest:
@@ -1404,7 +1421,9 @@ def git_in(prefix, git_word, rest, depth, reps):
                     S.risky.append("git %s %s" % (sub, name))
                 continue
             else:
-                a = a[2:] if a.startswith("-c") and not a.startswith("--") else a.split("=", 1)[1]
+                # A Word again (DR-372 review 1: `--config=<key>=<value>` crashed).
+                a = new_word(a[2:] if a.startswith("-c") and not a.startswith("--") else a.split("=", 1)[1],
+                             a.raw, a.dynamic, [])
             if a.dynamic or not safe_key(a.split("=", 1)[0].lower()):
                 S.risky.append("git %s -c %s" % (sub, a.raw))
     safe = sub == "add" or read_only(sub, args)
@@ -1763,6 +1782,20 @@ def unreadable_mention(text):
     return "git" in flat or "commit" in flat or bool(re.search(r"\\(x[0-9a-f]|u[0-9a-f]|[0-7]{3})", text.lower()))
 
 
+UNREAD_STARTUP = ("the hook cannot read this command (unclosed quotes, a case statement, an unended here-document "
+                  "or unbalanced brackets), and it runs gh or sets a variable that makes a shell or program run "
+                  "code (DR-372), so the hook cannot tell whether it makes a git commit. Write it in plain shell. "
+                  "Command refused.")
+STARTUP_WORD = re.compile(r"(?<![A-Za-z0-9_])(%s|BASH_FUNC_[^\s=]*|LUA_INIT_\w*)=" % "|".join(sorted(STARTUP_ENV)))
+GH_WORD = re.compile(r"(?<![A-Za-z0-9_./-])gh(?![A-Za-z0-9_.-])")
+
+
+def unreadable_startup(text):
+    """DR-372 review 1: for text the hook cannot parse, it sets a start-up
+    variable or names gh."""
+    return bool(STARTUP_WORD.search(text) or GH_WORD.search(text))
+
+
 top = Lexer("")
 if isinstance(command, str):
     try:
@@ -1781,6 +1814,8 @@ if isinstance(command, str):
             if name in S.written:
                 S.hidden.append("the script %s, which this command also writes" % name)
     except (Unparsed, RecursionError) as e:
+        if unreadable_startup(command):
+            block(UNREAD_STARTUP)
         if unreadable_mention(command):
             block(UNREAD % ("too deeply nested" if isinstance(e, RecursionError) else
                             "unclosed quotes, a case statement, an unended here-document or unbalanced brackets"))

@@ -110,4 +110,54 @@ test run red, then the patch re-applied with `git apply`.
 - `cargo nextest run -p xtask --test gate_runs_hook_tests --test
   gate_runs_egress_scans --test register`: 30 passed.
 
+## Review round 1 (2026-12-16)
+
+Findings fixed: 1 (high) A-C behind an unknown launcher: `other_program`
+walks an unknown program's words from `env`, `gh` or `git` and refuses a
+start-up variable among them; 2 (medium) an unparsable command that sets a
+start-up variable or names gh is refused (`UNREAD_STARTUP`); 3 (medium)
+`gh config --host h set <key>`: the verbs are looked for in every word; 7
+(low) seven more start-up variables; 8 (low) clone's
+`--config=<key>=<value>` crashed (`AttributeError`), now a Word again and
+refused normally. 10: `just` pinned to 1.59.0 in the Linux job (the
+version the macOS job last installed; that job's own line stays
+unpinned). Recorded, not fixed (register DR-372): 4 gh config on disk, 5
+`gh api`, 6 shell start-up files, 9 false positives kept on purpose.
+
+### Red run (review round 1)
+
+`python3 -I .claude/hooks/test_check_before_commit.py Hook.test_dr372_review1_findings`
+before the fix (temporary paths shortened to TMP):
+
+```
+refused: 'caffeinate env BASH_ENV=./y2 bash -c true' -> 0
+refused: 'stdbuf -o0 env BASH_ENV=./y bash -c true' -> 0
+refused: 'arch -arm64 env BASH_ENV=./y bash -c true' -> 0
+refused: 'ionice -c3 env BASH_ENV=./y bash -c true' -> 0
+refused: 'sandbox-exec -p x env BASH_ENV=./y bash -c true' -> 0
+refused: 'script -q /dev/null env BASH_ENV=./y bash -c true' -> 0
+refused: 'nohup caffeinate env PYTHONSTARTUP=./y python3 -i' -> 0
+refused: 'caffeinate gh extension install o/x' -> 0
+refused: 'caffeinate gh zz' -> 0
+refused: 'stdbuf -o0 gh repo fork o/r -- -c core.hooksPath=/dev/null' -> 0
+refused: 'caffeinate gh repo clone o/r -- -c core.hooksPath=/dev/null' -> 0
+refused: "BASH_ENV=./y2 bash -c 'case a in a) :;; esac'" -> 0
+refused: "ENV=./x sh -c 'case a in a) :;; esac'" -> 0
+refused: 'gh zz; case a in a) :;; esac' -> 0
+refused: 'gh config --host github.com set browser /usr/bin/true' -> 0
+refused: 'gh repo fork o/r -- --config=core.hooksPath=x' -> 2 Blocked: the commit hook failed (AttributeError: 'str' object has no attribute 'dynamic'), so this command cannot be checked.
+refused: 'git -C TMP clone --config=core.hooksPath=x o d' -> 2 Blocked: the commit hook failed (AttributeError: 'str' object has no attribute 'dynamic'), so this command cannot be checked.
+refused: 'JAVA_TOOL_OPTIONS=-javaagent:x.jar true' -> 0
+refused: '_JAVA_OPTIONS=-Dx=y true' -> 0
+refused: 'GCONV_PATH=TMP/fake true' -> 0
+refused: 'RUSTC_WRAPPER=TMP/fake/w true' -> 0
+refused: 'RUSTC_WORKSPACE_WRAPPER=TMP/fake/w true' -> 0
+refused: 'npm_config_script_shell=TMP/fake/s true' -> 0
+refused: 'NPM_CONFIG_SCRIPT_SHELL=TMP/fake/s true' -> 0
+Ran 1 test in 0.884s
+FAILED (failures=1)
+```
+
+Green: `test_check_before_commit.py` 122 tests OK.
+
 status: in-review

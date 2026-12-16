@@ -1843,6 +1843,53 @@ class Hook(unittest.TestCase):
             ("free", "gh api repos/o/r/pulls/1"),
         ])
 
+    # DR-372 review round 1 (2026-12-16) of the A-C fix.
+    def test_dr372_review1_findings(self):
+        fake = os.path.join(self.t, "fake")
+        os.makedirs(fake, exist_ok=True)
+        self.run_corpus([
+            # 1. A-C behind a launcher the hook does not know.
+            ("refused", "caffeinate env BASH_ENV=./y2 bash -c true"),
+            ("refused", "stdbuf -o0 env BASH_ENV=./y bash -c true"),
+            ("refused", "arch -arm64 env BASH_ENV=./y bash -c true"),
+            ("refused", "ionice -c3 env BASH_ENV=./y bash -c true"),
+            ("refused", "sandbox-exec -p x env BASH_ENV=./y bash -c true"),
+            ("refused", "script -q /dev/null env BASH_ENV=./y bash -c true"),
+            ("refused", "nohup caffeinate env PYTHONSTARTUP=./y python3 -i"),
+            ("refused", "caffeinate gh extension install o/x"),
+            ("refused", "caffeinate gh zz"),
+            ("refused", "stdbuf -o0 gh repo fork o/r -- -c core.hooksPath=/dev/null"),
+            ("refused", "caffeinate gh repo clone o/r -- -c core.hooksPath=/dev/null"),
+            ("free", "caffeinate gh pr view 1"),
+            ("free", "stdbuf -o0 env FOO=1 ls"),
+            # 2. A command the hook cannot parse that sets a start-up variable or runs gh.
+            ("refused", "BASH_ENV=./y2 bash -c 'case a in a) :;; esac'"),
+            ("refused", "ENV=./x sh -c 'case a in a) :;; esac'"),
+            ("refused", "gh zz; case a in a) :;; esac"),
+            ("free", "case a in a) echo hi;; esac"),
+            # 3. gh's flag values before the subcommand.
+            ("refused", "gh config --host github.com set browser /usr/bin/true"),
+            ("refused", "gh config -h github.com set editor ./y"),
+            ("refused", "gh alias --clobber set zz 'pr list'"),
+            # 8. clone's --config=<key>=<value>: refused, no crash.
+            ("refused", "gh repo fork o/r -- --config=core.hooksPath=x"),
+            ("refused", "git -C TMP clone --config=core.hooksPath=x o d"),
+            # 7. More start-up variables.
+            ("refused", "JAVA_TOOL_OPTIONS=-javaagent:x.jar true"),
+            ("refused", "_JAVA_OPTIONS=-Dx=y true"),
+            ("refused", "GCONV_PATH=TMP/fake true"),
+            ("refused", "RUSTC_WRAPPER=TMP/fake/w true"),
+            ("refused", "RUSTC_WORKSPACE_WRAPPER=TMP/fake/w true"),
+            ("refused", "npm_config_script_shell=TMP/fake/s true"),
+            ("refused", "NPM_CONFIG_SCRIPT_SHELL=TMP/fake/s true"),
+        ])
+        # 8. The refusal is the normal one, not a crash.
+        rc, err = self.run_hook("gh repo fork o/r -- --config=core.hooksPath=x", full=True)
+        self.assertEqual(rc, 2)
+        self.assertNotIn("Traceback", err)
+        self.assertNotIn("AttributeError", err)
+        self.assertNotIn("unexpected error", err)
+
     def test_dr347_a_committed_script_of_the_main_checkout_is_trusted(self):
         main, _ = self.new_repo()
         os.makedirs(os.path.join(main, "tools"))
