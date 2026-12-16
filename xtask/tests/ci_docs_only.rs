@@ -95,6 +95,30 @@ fn a_push_or_any_other_event_keeps_macos() {
     );
 }
 
+/// A pure rename out of source into docs/ lists only its destination under
+/// rename detection, so the script must list both paths.
+#[test]
+fn a_rename_out_of_source_into_docs_keeps_macos() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    git(d, &["init", "-q", "-b", "main"]);
+    std::fs::create_dir_all(d.join("crates/x/src")).unwrap();
+    std::fs::write(d.join("crates/x/src/x.rs"), "pub fn f() {}\n".repeat(20)).unwrap();
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-q", "-m", "seed"]);
+    let seed = git(d, &["rev-parse", "HEAD"]);
+    std::fs::create_dir_all(d.join("docs")).unwrap();
+    git(d, &["mv", "crates/x/src/x.rs", "docs/x.rs"]);
+    git(d, &["commit", "-q", "-m", "move"]);
+    let out = Command::new("bash")
+        .arg(repo_root().join(".github/docs_only.sh"))
+        .args(["pull_request", &seed])
+        .current_dir(d)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "macos=true");
+}
+
 #[test]
 fn an_empty_change_list_keeps_macos() {
     assert_eq!(pr(&[]), "macos=true");
@@ -149,7 +173,8 @@ fn the_changes_job_feeds_the_macos_job_which_runs_unless_explicitly_false() {
     let macos = job(&text, "macos");
     assert!(macos.contains("name: macOS arm64 (just check)"), "{macos}");
     assert!(macos.contains("needs: changes"), "{macos}");
-    assert!(macos.contains("always()"), "{macos}");
+    assert!(macos.contains("!cancelled()"), "{macos}");
+    assert!(!macos.contains("always()"), "{macos}");
     assert!(
         macos.contains("needs.changes.outputs.macos != 'false'"),
         "{macos}"

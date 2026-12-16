@@ -65,7 +65,7 @@ jobs:
   macos:
     name: macOS arm64 (just check)
     needs: changes
-    if: ${{ always() && needs.changes.outputs.macos != 'false' }}
+    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' }}
     runs-on: macos-15
     timeout-minutes: 45
     steps:

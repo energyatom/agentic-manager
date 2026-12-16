@@ -11,7 +11,7 @@ base="${2:-}"
 if [ "$event" != "pull_request" ] || [ -z "$base" ]; then
   echo "macos=true"; exit 0
 fi
-if ! files="$(git diff --name-only "$base" HEAD 2>/dev/null)"; then
+if ! files="$(git diff --no-renames --name-only "$base" HEAD 2>/dev/null)"; then
   echo "macos=true"; exit 0
 fi
 if [ -z "$files" ]; then
