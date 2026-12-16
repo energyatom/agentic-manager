@@ -28,6 +28,11 @@ const SOURCE: &str = "drops";
 
 /// `agentic run consume` on the fixture, every model served by `llm`.
 async fn run_read(env: &Env, llm: &Arc<FakeLlm>) -> Ran {
+    run_workflow(env, llm, "consume").await
+}
+
+/// `agentic run <workflow>` on the fixture, every model served by `llm`.
+async fn run_workflow(env: &Env, llm: &Arc<FakeLlm>, workflow: &str) -> Ran {
     let served = llm.clone();
     let providers: am_app::cli::Providers =
         Arc::new(move |_model: &ModelRef| Ok(served.clone() as Arc<dyn LlmProvider>));
@@ -41,7 +46,7 @@ async fn run_read(env: &Env, llm: &Arc<FakeLlm>) -> Ran {
         raw_stream: None,
     };
     let argv = vec![
-        "consume".to_string(),
+        workflow.to_string(),
         "--project".to_string(),
         env.root.to_string_lossy().into_owned(),
     ];
@@ -188,8 +193,12 @@ async fn a_failed_step_does_not_advance_its_cursor() {
 /// cannot check what such a server forwards to: it is refused with 0 bytes
 /// and never called. The reserved `local-lmstudio` (the fixture's own seat)
 /// still reads the records.
+///
+/// PR 211 review round 2: the refusal is about records only. The same
+/// keyless loopback Account on a step with no Source input is still
+/// callable, its call on this Mac and priced 0.
 #[tokio::test]
-async fn the_pinned_endpoint_decides_whether_a_record_is_sent() {
+async fn records_reach_only_a_checked_model_on_this_mac() {
     let env = Env::new();
     env.put(SOURCE, "one.txt", b"words for the pinned endpoint\n");
     assert_eq!(env.load(SOURCE).await.code, 0);
@@ -246,13 +255,36 @@ async fn the_pinned_endpoint_decides_whether_a_record_is_sent() {
     assert!(!unchecked.all().contains("words for the pinned endpoint"));
     assert_eq!(llm.calls(), 0, "nothing is sent to an unchecked server");
 
+    // The same Account on a step with no Source input: callable, local,
+    // priced 0 (round 2).
+    std::fs::write(
+        env.root.join("workflows/plain.yaml"),
+        "schema_version: 2\nname: Plain\nteam: core\ndescription: One step with no Source input.\nsteps:\n  - id: say\n    seat: keeper\n    instruction: Say hello in one word.\n",
+    )
+    .unwrap();
+    let plain = run_workflow(&env, &llm, "plain").await;
+    assert_eq!(plain.code, 0, "{}", plain.all());
+    assert_eq!(llm.calls(), 1, "the unchecked server is still called");
+    assert!(record_labels(&llm, 0).is_empty());
+    let run_id = plain
+        .out
+        .lines()
+        .find_map(|l| l.strip_prefix("run ")?.split_whitespace().next())
+        .unwrap_or_else(|| panic!("no `run <id>` line: {}", plain.all()))
+        .to_string();
+    let ledger = env.reader().ledger_for_run(&run_id).unwrap();
+    assert_eq!(ledger.len(), 1, "{ledger:?}");
+    assert_eq!(ledger[0].local, Some(true), "{ledger:?}");
+    assert_eq!(ledger[0].reserved_micro_usd, 0, "{ledger:?}");
+    assert_eq!(ledger[0].settled_micro_usd, Some(0), "{ledger:?}");
+
     // The reserved Account, the fixture's own seat.
     std::fs::write(&seat, &original).unwrap();
     let sent = run_read(&env, &llm).await;
     assert_eq!(sent.code, 0, "{}", sent.all());
-    assert_eq!(llm.calls(), 1);
+    assert_eq!(llm.calls(), 2);
     assert_eq!(
-        record_labels(&llm, 0),
+        record_labels(&llm, 1),
         vec![label("one.txt", b"words for the pinned endpoint\n")]
     );
 }

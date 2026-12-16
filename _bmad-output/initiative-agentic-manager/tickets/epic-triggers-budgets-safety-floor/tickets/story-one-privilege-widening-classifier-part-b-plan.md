@@ -255,6 +255,10 @@ Verification (2026-12-17, `CARGO_TARGET_DIR=~/cargo-target/s417b`, after the las
   4. (low) `crates/am-providers/tests/ollama_remote.rs` adds: a timeout (an egress client that answers `EgressError` for a timeout), an answer over the size cap, a 3xx answer, a body `[]`, `remote_host` `true` and `{}` (both `Remote`), a whitespace-only `remote_host` (`OnThisMac`). Each `NotRead` except as named.
   5. (low) Sequential per-link reads: **residual**, not built (each read is bounded by `Limits::default().per_request`, as the window read already is per link); in the PR body and DR-359's row.
   `docs/deferred-register.md` DR-359 row text names what 4.17b built and items 2, 3 and 5 (docs line only).
+- 2026-12-17, PR 211 review round 2 (coordinator; reopened at 067adb8; three lows, no source change):
+  1. DR-359's row and the PR body add a residual of (4): a process on `127.0.0.1:1234` is trusted as the reserved `local-lmstudio` Account by its port alone (`OpenAiCompatProvider` reports nothing), so a proxy there that forwards to a cloud model gets drop-folder records. Owner question 13.
+  2. `connectors_consume.rs`'s `the_pinned_endpoint_decides_whether_a_record_is_sent` is renamed `records_reach_only_a_checked_model_on_this_mac` and adds: the keyless loopback Account (`box`) on a step with no Source input runs, is called once, and its ledger row is local and priced 0. This asserts behaviour already built (no red run; no new behaviour).
+  3. The PR body's Lines section covers the whole story against main, code and tests apart.
 
 ## Review Triage Log
 
@@ -269,6 +273,7 @@ Verification (2026-12-17, `CARGO_TARGET_DIR=~/cargo-target/s417b`, after the las
   - `[medium]` `[reject]` rule_09's expected hop list was changed after the red run — the change is the plan's own DR-359 (4) request on the same pinned endpoint, recorded in the Plan Change Log; called out in the PR body, no code change.
 
 - 2026-12-17, PR 211 review round 1 (coordinator): items 1, 2 and 4 built tests first; items 3 (no re-read of `/api/show` before the first record-bearing call) and 5 (sequential per-link reads, each bounded by the per-request limit) kept as residuals in DR-359. The frontmatter's two deferred items are settled by `connectors_ollama_wired` (a: remote report through `wired_step`; b: remote fallback). Verification: fmt clean, clippy -D warnings exit 0, nextest workspace 4253 passed, 8 skipped.
+- 2026-12-17, PR 211 review round 2 (coordinator): three lows, all patched without a source change (Plan Change Log). Verification: `cargo nextest run -p am-e2e --test connectors_consume` 3 passed; `cargo fmt --all --check` clean; `cargo clippy -p am-e2e --all-targets -- -D warnings` exit 0; the commit gate runs `just check`.
 
 ## Owner questions (built the conservative way; recommendation each)
 
@@ -284,6 +289,7 @@ Verification (2026-12-17, `CARGO_TARGET_DIR=~/cargo-target/s417b`, after the las
 10. **DR-359 (1) to (3)** stay open: the read tools and table-output Sources they guard are not built. *Recommend: keep the row open for 4.9 and table-output Sources.*
 11. **Ticket 17's verify line** "a patch adding a model or a rate ... not widening" is refined by Q18 here; Sofia owes the verify text. *Recommend: Sofia amends it.*
 12. **(PR 211 round 1) A keyless loopback Account** (`openai-compatible` at `http://127.0.0.1:<port>`, not a reserved one) gets no drop-folder records, nor anything made from them, since the app cannot tell what such a server forwards to and no owner confirmation for it exists. *Recommend: keep until an owner confirmation per Account exists (with story 18's destinations or the Account card, 5.5).*
+13. **(PR 211 round 2) The reserved `local-lmstudio` Account is trusted by its port** (`127.0.0.1:1234`): any process there that forwards to a cloud model gets drop-folder records; LM Studio has no `/api/show`-like report the app reads. *Recommend: keep as a DR-359 residual for v1; the owner's confirmation per Account (question 12's mechanism) should cover the reserved LM Studio Account too, or the app reads LM Studio's own model listing if it ever says where a model runs.*
 
 ## Auto Run Result
 
@@ -298,3 +304,4 @@ Verification (2026-12-17, `CARGO_TARGET_DIR=~/cargo-target/s417b`, after the las
 
 - finished 2026-12-16T20:57:16Z, source 2267752e32ba
 - finished 2026-12-16T21:25:12Z, source aa26cda40d06
+- finished 2026-12-16T21:38:27Z, source aa26cda40d06
