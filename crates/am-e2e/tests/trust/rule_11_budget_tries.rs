@@ -186,7 +186,7 @@ async fn a_persons_branch_retry_is_checked_against_the_run_cap() {
     assert_eq!(retried[1].status, "waiting_human");
     let asks = budget_asks(&j);
     assert_eq!(asks.len(), 1);
-    assert_eq!(asks[0].step_run_id, retried[1].id);
+    assert_eq!(asks[0].step_run_id.as_deref(), Some(&retried[1].id[..]));
     assert!(settled_of(&j.ledger) <= 3 * RI + RI / 2);
 }
 
@@ -232,7 +232,7 @@ async fn a_review_call_past_the_sending_runs_cap_is_not_made() {
     assert_eq!(reviews[0].status, "waiting_human");
     let asks = budget_asks(&j);
     assert_eq!(asks.len(), 1, "{:#?}", j.items);
-    assert_eq!(asks[0].step_run_id, reviews[0].id);
+    assert_eq!(asks[0].step_run_id.as_deref(), Some(&reviews[0].id[..]));
 }
 
 /// DR-265: the review call is checked against the reviewer seat's caps.

@@ -742,7 +742,7 @@ fn answered_by_a_person(
     if let Some(words) = crate::closed_words(&item) {
         return Err(refused(words));
     }
-    if item.step_run_id != fan_in.id || item.kind != InboxKind::Question {
+    if item.step_run_id.as_deref() != Some(fan_in.id.as_str()) || item.kind != InboxKind::Question {
         return Err(refused(format!(
             "Inbox item {item_id} is not the Question of the fan-in `{}`",
             fan_in.step_key
@@ -860,7 +860,7 @@ pub(crate) fn apply_fail(
     words: Option<&str>,
     now: &str,
 ) -> Result<Vec<Entry>, StoreError> {
-    let fan_in = step_of(tx, &item.step_run_id)?;
+    let fan_in = step_of(tx, item.step_run()?)?;
     let choice = item.choice;
     match choice {
         Some(QuestionChoice::FailRun) => {}

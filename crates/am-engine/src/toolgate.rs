@@ -119,12 +119,21 @@ pub const WRITE_DOCUMENT: &str = "write_document";
 pub const PROPOSE_CHANGE: &str = "propose_change";
 
 /// The argument schema `propose_change` is offered with.
-const PROPOSE_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["patches","summary"],"properties":{"patches":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","additionalProperties":false,"required":["file","ops"],"properties":{"file":{"type":"string","description":"A project-relative path with forward slashes."},"ops":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"required":["op","path"],"properties":{"op":{"type":"string","enum":["set","remove"]},"path":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1}},"value":{}}}}}}},"summary":{"type":"string","minLength":1,"maxLength":2000},"sources":{"type":"array","maxItems":50,"items":{"type":"object","additionalProperties":false,"required":["kind","id"],"properties":{"kind":{"type":"string","enum":["row","run","document"]},"id":{"type":"string"}}}},"estimate_micro":{"type":"integer","minimum":0}}}"#;
+const PROPOSE_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["patches","summary"],"properties":{"patches":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","additionalProperties":false,"required":["file","ops"],"properties":{"file":{"type":"string","maxLength":256,"description":"A project-relative path with forward slashes; no segment starts with a dot."},"ops":{"type":"array","minItems":1,"maxItems":50,"items":{"type":"object","additionalProperties":false,"required":["op","path"],"properties":{"op":{"type":"string","enum":["set","remove"]},"path":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":256}},"value":{}}}}}}},"summary":{"type":"string","minLength":1,"maxLength":2000},"sources":{"type":"array","maxItems":50,"items":{"type":"object","additionalProperties":false,"required":["kind","id"],"properties":{"kind":{"type":"string","enum":["row","run","document"]},"id":{"type":"string"}}}},"estimate_micro":{"type":"integer","minimum":0}}}"#;
 
 /// True for the tools whose success result is an [`EngineResult`] the gate
 /// builds from a committed write: `table_write` and `write_document`.
 pub fn is_engine_written(tool: &str) -> bool {
     tool == TABLE_WRITE || tool == WRITE_DOCUMENT
+}
+
+/// Story 4.33a (DR-367): true for the tools whose successful call the
+/// store finishes in its own write's transaction: the engine-written ones
+/// and `propose_change` (its Proposal and the call's finish commit
+/// together). Such a call is never raced against the deadline, and a
+/// resume keeps one that is still issued, to run it once at its place.
+pub fn is_store_finished(tool: &str) -> bool {
+    is_engine_written(tool) || tool == PROPOSE_CHANGE
 }
 
 /// The action class a tool's manifest declares (AD-11).
@@ -1151,11 +1160,11 @@ impl ToolGate {
             &permit.call.arguments_json,
             snapshot_hash,
         ) {
-            Ok(id) => Ok(GateOutput::Untrusted(UntrustedData::text(
+            // Story 4.33a (DR-367): the store finished the call with this
+            // same receipt in the Proposal's transaction.
+            Ok(raised) => Ok(GateOutput::Untrusted(UntrustedData::text(
                 format!("tool:{PROPOSE_CHANGE}"),
-                format!(
-                    "Proposal {id} was recorded and waits for a person in the Inbox; nothing is applied until a person decides. Do not propose another change in this step."
-                ),
+                raised.receipt,
             ))),
             Err(ProposalWriteError::Refused(words)) => Err(GateError::Tool(words)),
             Err(ProposalWriteError::Failed(words)) => Err(GateError::Store(words)),

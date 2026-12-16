@@ -279,7 +279,7 @@ fn answer(tx: &Transaction, actor: &Actor, a: &Answer, now: &str) -> Result<Entr
     // Owner, 2026-12-02 (verbatim): "Refuse Continue when no branch
     // succeeded; the message names Retry and Stop as the options."
     if a.choice == QuestionChoice::ContinueWithFinished
-        && crate::fanout::succeeded_branches(tx, &item.step_run_id)? == 0
+        && crate::fanout::succeeded_branches(tx, item.step_run()?)? == 0
     {
         return refuse_w(format!(
             "no branch succeeded, so Inbox item {} cannot continue with the finished branches: there are none to read; answer Retry to run the branches again, or Stop the run with `agentic stop`",
@@ -298,7 +298,7 @@ fn answer(tx: &Transaction, actor: &Actor, a: &Answer, now: &str) -> Result<Entr
         )?
     };
     if moved != 1 {
-        let step = step_of(tx, &item.step_run_id)?;
+        let step = step_of(tx, item.step_run()?)?;
         return refuse_w(format!(
             "step `{}` attempt {} of Inbox item {} is {}, not waiting_human, so the Question has nothing to answer (AD-8)",
             step.step_key,
@@ -379,7 +379,7 @@ pub(crate) fn apply(
             choice.as_str()
         ));
     }
-    let step = step_of(tx, &item.step_run_id)?;
+    let step = step_of(tx, item.step_run()?)?;
     if step.status != StepStatus::Running {
         return refuse(format!(
             "step `{}` attempt {} is {}, so the answer to Inbox item {item_id} cannot be applied",

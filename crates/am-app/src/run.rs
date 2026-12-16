@@ -3269,9 +3269,9 @@ fn what_waits(layout: &am_domain::RuntimeLayout, runs: &[RunRow]) -> String {
             r.inbox_items(&run.id).ok()?.into_iter().find(|i| {
                 i.status == "open"
                     && i.closed.is_none()
-                    && steps
-                        .iter()
-                        .any(|s| s.id == i.step_run_id && s.status == WAITING)
+                    && steps.iter().any(|s| {
+                        Some(s.id.as_str()) == i.step_run_id.as_deref() && s.status == WAITING
+                    })
             })
         });
         match waiting {

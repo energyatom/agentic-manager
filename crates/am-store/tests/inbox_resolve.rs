@@ -204,6 +204,18 @@ fn waiting_with(kind: InboxKind) -> Rig {
     let r = base(Taint::Clean);
     let approve = r.latest("approve");
     let draft = r.latest("draft");
+    // Story 4.33a (DR-368): no generic path makes a Proposal item, so this
+    // one is written directly (an open item of its kind is all this needs).
+    if kind == InboxKind::Proposal {
+        Connection::open(&r.db)
+            .unwrap()
+            .execute(
+                "INSERT INTO inbox_items (id, kind, status, run_id, step_run_id, title, body, created_at, body_untrusted) VALUES (?1, 'proposal', 'open', ?2, ?3, 'A Proposal item', 'b', '2026-12-16T00:00:00.000Z', 0)",
+                rusqlite::params![r.item, r.run, approve.id],
+            )
+            .unwrap();
+        return r;
+    }
     r.exec(WriteCommand::PauseStep {
         step_run_id: approve.id,
         inputs: vec![],
@@ -621,7 +633,8 @@ fn a_decision_must_fit_the_kind() {
             "raise_once",
             "approve_once",
             "deny",
-            "apply"
+            "apply",
+            "repropose"
         ]
     );
     for d in Decision::ALL {
@@ -661,10 +674,11 @@ fn a_decision_must_fit_the_kind() {
     );
     // Story 4.10: a Proposal is applied (only through the Human-only
     // `mark_proposal_applied`; the generic resolve refuses it in words) or
-    // dismissed (its own tests are in proposal_store.rs).
+    // dismissed (its own tests are in proposal_store.rs); story 4.33a:
+    // or re-proposed (only through `Writer::repropose`).
     assert_eq!(
         Decision::allowed_for(InboxKind::Proposal),
-        &[Decision::Apply, Decision::Dismiss]
+        &[Decision::Apply, Decision::Dismiss, Decision::Repropose]
     );
 
     let refused = |r: &Rig, tries: &[(Decision, Option<&str>)]| {
@@ -717,6 +731,7 @@ fn a_decision_must_fit_the_kind() {
         (Decision::ApproveOnce, None),
         (Decision::Deny, None),
         (Decision::Apply, None),
+        (Decision::Repropose, None),
     ] {
         let words = r
             .resolve(&r.item, decision, note)
@@ -1051,7 +1066,7 @@ fn the_return_count_is_checked_inside_the_transaction() {
         .collect();
     assert_eq!(failures.len(), 1, "{failures:#?}");
     assert_eq!(failures[0].id, failure.id);
-    assert_eq!(failures[0].step_run_id, gate.id);
+    assert_eq!(failures[0].step_run_id.as_deref(), Some(&gate.id[..]));
     assert_eq!(failures[0].status, "open");
     assert_eq!(r.run_row().status, "failed");
     assert!(r.apply(&item, Some(failure_item())).is_err(), "once");

@@ -1290,7 +1290,8 @@ fn migration_0023_recreates_the_two_triggers_and_keeps_every_other() {
         // Story 4.23: the later migration 0028 rebuilds `prompt_parts` (its
         // slot CHECK gains `today`); 0023 itself rebuilds nothing.
         // Story 4.26: the later migration 0029 rebuilds `review_verdicts`.
-        if name == "prompt_parts" || name == "review_verdicts" {
+        // Story 4.33a: the later migration 0047 rebuilds `inbox_items`.
+        if name == "prompt_parts" || name == "review_verdicts" || name == "inbox_items" {
             continue;
         }
         assert_eq!(kept.1, *root, "{name} keeps its root page: not rebuilt");
@@ -1307,7 +1308,12 @@ fn migration_0023_recreates_the_two_triggers_and_keeps_every_other() {
             .unwrap_or_else(|| panic!("index {name} is kept"));
         assert_eq!(&kept.0, sql, "index {name} keeps its SQL");
         // Story 4.23: rebuilt with its table by the later migration 0028.
-        if name.starts_with("sqlite_autoindex_prompt_parts") || name == "review_verdicts_by_run" {
+        // Story 4.33a: rebuilt with their table by the later migration 0047.
+        if name.starts_with("sqlite_autoindex_prompt_parts")
+            || name == "review_verdicts_by_run"
+            || name.starts_with("sqlite_autoindex_inbox_items")
+            || name == "inbox_items_by_status"
+        {
             continue;
         }
         assert_eq!(kept.1, *root, "index {name} keeps its root page");
@@ -1349,7 +1355,7 @@ fn schema_is_version_23() {
     // Story 4.22 adds 0027 (what a review is shown).
     // Story 4.28 adds 0030 (untrusted words); story 4.1 adds 0031 (schedules).
     // Story 4.3 adds 0034 (budget raises) and 0035 (notice kinds).
-    assert_eq!(SCHEMA_VERSION, 46);
+    assert_eq!(SCHEMA_VERSION, 47);
 }
 
 // ------------------------------------------------------------ review fixes
@@ -1428,7 +1434,9 @@ fn a_reviewed_document_producer_refused_at_its_commit_fails() {
     let failures: Vec<InboxItemRow> = r
         .items(&first.run)
         .into_iter()
-        .filter(|i| i.kind == InboxKind::Failure && i.step_run_id == second.producer)
+        .filter(|i| {
+            i.kind == InboxKind::Failure && i.step_run_id.as_deref() == Some(&second.producer[..])
+        })
         .collect();
     assert_eq!(failures.len(), 1, "exactly one Failure item: {failures:#?}");
     assert_eq!(r.version(&second.version).version, 2);
@@ -1587,7 +1595,9 @@ fn a_refusal_at_commit_that_fails_a_held_version_says_so() {
     let failures: Vec<InboxItemRow> = r
         .items(&first.run)
         .into_iter()
-        .filter(|i| i.kind == InboxKind::Failure && i.step_run_id == second.producer)
+        .filter(|i| {
+            i.kind == InboxKind::Failure && i.step_run_id.as_deref() == Some(&second.producer[..])
+        })
         .collect();
     assert_eq!(failures.len(), 1, "{failures:#?}");
     let body = &failures[0].body.words();

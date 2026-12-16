@@ -16,6 +16,21 @@
 //! [`parse_proposal_args`] is the one parse of a `propose_change` call's
 //! JSON arguments: every object refuses unknown fields, then
 //! [`ProposalArgs::check`] holds the limits.
+//!
+//! Story 4.33a (part 2a; DR-367, DR-368; owner, 2026-12-15):
+//!
+//! - The raise finishes its `propose_change` call `succeeded` with the
+//!   engine's receipt (untrusted, tainted) in the same transaction as the
+//!   Proposal and its item: both or neither (MUST-FIX (a)).
+//! - A reader row carries the summary as [`UntrustedText`] and the patches
+//!   as [`UntrustedPatches`] (MUST-FIX (b)): model text is never a plain
+//!   `String` past the store.
+//! - A Proposal item is inserted only here, with its record (DR-368);
+//!   [`crate::Reader::proposal_card`] refuses a Proposal item without one,
+//!   and every reader refuses a run-less Proposal record.
+//! - A person's re-proposal ([`apply_repropose`]), of a class never lower
+//!   than its predecessor's (a `tainted_origin` one is refused), resolves
+//!   the old item `repropose` in the same transaction.
 
 use am_domain::proposal::{
     ConfigPatch, PatchOp, ProposalArgs, ProposalClass, SourceKind, SourceRef,
@@ -24,7 +39,7 @@ use am_domain::{Actor, InboxKind, StepStatus, Taint};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Map, Value, json};
 
-use crate::{Entry, NewInboxItem, StoreError, flag, new_id, taint_of};
+use crate::{Entry, StoreError, UntrustedText, flag, new_id, taint_of};
 
 /// The tool whose call raises a Proposal.
 pub const PROPOSE_TOOL: &str = "propose_change";
@@ -41,20 +56,97 @@ pub struct ProposalSource {
     pub taint: Taint,
 }
 
+/// Story 4.33a (MUST-FIX (b); AD-10): a Proposal's patches as the reader
+/// hands them out: model text, so untrusted. [`UntrustedPatches::text`] is
+/// their canonical JSON as untrusted text, for display; the typed patches
+/// ([`UntrustedPatches::edit_ops`]) are for the store and the applier
+/// alone (the xtask dependency check holds the call sites). Its `Debug`
+/// shows counts only. It has no `Display`:
+///
+/// ```compile_fail
+/// fn f(p: &am_store::UntrustedPatches) -> String { format!("{p}") }
+/// ```
+///
+/// and is no list of patches:
+///
+/// ```compile_fail
+/// fn f(p: &am_store::UntrustedPatches) -> usize { p.iter().count() }
+/// ```
+#[derive(Clone, PartialEq, Eq)]
+pub struct UntrustedPatches {
+    patches: Vec<ConfigPatch>,
+    text: String,
+    label: String,
+}
+
+impl UntrustedPatches {
+    /// The patches' canonical JSON as untrusted text, labelled
+    /// `proposal:<id>:patches`.
+    pub fn text(&self) -> UntrustedText {
+        UntrustedText {
+            text: self.text.clone(),
+            taint: Taint::Tainted,
+            label: Some(self.label.clone()),
+        }
+    }
+
+    /// The typed patches, for the store and the applier alone.
+    pub fn edit_ops(&self) -> &[ConfigPatch] {
+        &self.patches
+    }
+
+    /// How many patches.
+    pub fn len(&self) -> usize {
+        self.patches.len()
+    }
+
+    /// True when there are none (never, for a stored Proposal).
+    pub fn is_empty(&self) -> bool {
+        self.patches.is_empty()
+    }
+
+    /// How many distinct files the patches name.
+    pub fn file_count(&self) -> usize {
+        let mut files: Vec<&str> = self.patches.iter().map(|p| p.file.as_str()).collect();
+        files.sort_unstable();
+        files.dedup();
+        files.len()
+    }
+
+    fn op_count(&self) -> usize {
+        self.patches.iter().map(|p| p.ops.len()).sum()
+    }
+}
+
+impl std::fmt::Debug for UntrustedPatches {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UntrustedPatches")
+            .field("patches", &self.len())
+            .field("files", &self.file_count())
+            .field("ops", &self.op_count())
+            .finish()
+    }
+}
+
 /// One Proposal as the reader returns it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProposalRow {
     pub id: String,
     pub item_id: String,
     pub run_id: String,
-    pub step_run_id: String,
-    pub call_seq: i64,
-    /// The creating seat, as the JSON of its `Actor`.
+    /// The attempt that made it; `None` on a person's re-proposal.
+    pub step_run_id: Option<String>,
+    /// Its `propose_change` call; `None` on a person's re-proposal.
+    pub call_seq: Option<i64>,
+    /// The creator (a seat, or a person for a re-proposal), as the JSON of
+    /// its `Actor`.
     pub created_by: String,
     pub class: ProposalClass,
-    pub patches: Vec<ConfigPatch>,
-    /// The model's effect summary: untrusted text, for display only.
-    pub summary: String,
+    /// The model's patches: untrusted (story 4.33a).
+    pub patches: UntrustedPatches,
+    /// The model's effect summary: untrusted text labelled
+    /// `proposal:<id>:summary`, for display only.
+    pub summary: UntrustedText,
     pub privilege_widening: bool,
     pub sources: Vec<ProposalSource>,
     pub snapshot_hash: String,
@@ -297,22 +389,45 @@ const COLUMNS: &str = "p.id, p.item_id, p.run_id, p.step_run_id, p.call_seq, p.c
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProposalRow> {
     let class: String = r.get(6)?;
+    let id: String = r.get(0)?;
+    // Story 4.33a: the schema allows a run-less Proposal (epic 8's
+    // Assistant); this version refuses to read one.
+    let run_id: Option<String> = r.get(2)?;
+    let run_id = run_id.ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            2,
+            rusqlite::types::Type::Null,
+            format!("Proposal {id} has no run, and this version reads no Proposal without a run")
+                .into(),
+        )
+    })?;
+    let text: String = r.get(7)?;
+    let patches = UntrustedPatches {
+        patches: patches_of(&text)?,
+        text,
+        label: format!("proposal:{id}:patches"),
+    };
+    let summary = UntrustedText {
+        text: r.get(8)?,
+        taint: Taint::Tainted,
+        label: Some(format!("proposal:{id}:summary")),
+    };
     Ok(ProposalRow {
-        id: r.get(0)?,
         item_id: r.get(1)?,
-        run_id: r.get(2)?,
+        run_id,
         step_run_id: r.get(3)?,
         call_seq: r.get(4)?,
         created_by: r.get(5)?,
         class: ProposalClass::parse(&class).ok_or_else(|| bad_column("class"))?,
-        patches: patches_of(&r.get::<_, String>(7)?)?,
-        summary: r.get(8)?,
+        patches,
+        summary,
         privilege_widening: r.get::<_, i64>(9)? != 0,
         sources: sources_of(&r.get::<_, String>(10)?)?,
         snapshot_hash: r.get(11)?,
         estimate_micro: r.get(12)?,
         predecessor_id: r.get(13)?,
         created_at: r.get(14)?,
+        id,
     })
 }
 
@@ -345,6 +460,31 @@ pub(crate) fn by_id(conn: &Connection, id: &str) -> Result<Option<ProposalRow>, 
 /// The Proposal of the Inbox item `item_id`, if any.
 pub(crate) fn of_item(conn: &Connection, item_id: &str) -> Result<Option<ProposalRow>, StoreError> {
     Ok(rows_where(conn, "", "p.item_id = ?1", Some(item_id))?.pop())
+}
+
+/// Story 4.33a (DR-368): the Proposal of the Proposal item `item_id`,
+/// refused when the item is not a Proposal item or holds no record.
+pub(crate) fn card(conn: &Connection, item_id: &str) -> Result<ProposalRow, StoreError> {
+    let kind: Option<String> = conn
+        .query_row(
+            "SELECT kind FROM inbox_items WHERE id = ?1",
+            params![item_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match kind.as_deref() {
+        None => Err(StoreError::Invalid(format!(
+            "there is no Inbox item {item_id}"
+        ))),
+        Some("proposal") => of_item(conn, item_id)?.ok_or_else(|| {
+            StoreError::Invalid(format!(
+                "Proposal item {item_id} holds no Proposal record, so it is not shown or decided"
+            ))
+        }),
+        Some(_) => Err(StoreError::Invalid(format!(
+            "Inbox item {item_id} is not a Proposal item"
+        ))),
+    }
 }
 
 /// Every Proposal a person may still apply: its item open (and not
@@ -470,8 +610,54 @@ fn source_taint(tx: &Transaction, source: &SourceRef) -> Result<Taint, StoreErro
     })
 }
 
+/// A new Proposal's id: a UUID no Proposal holds.
+fn fresh_id(tx: &Transaction, id: &str) -> Result<(), StoreError> {
+    if uuid::Uuid::parse_str(id).is_err() {
+        return Err(refused(
+            "a Proposal's id is a UUID the engine minted".to_string(),
+        ));
+    }
+    let taken: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM proposals WHERE id = ?1)",
+        params![id],
+        |r| r.get(0),
+    )?;
+    if taken {
+        return Err(refused(format!("Proposal {id} exists already")));
+    }
+    Ok(())
+}
+
+/// Story 4.33a (DR-368): the one insert of a Proposal item, made only with
+/// its record: open, on `run_id` (and the attempt `step_run_id`, none for
+/// a person's re-proposal); its `inbox.created` entry (no words).
+fn insert_item(
+    tx: &Transaction,
+    id: &str,
+    run_id: &str,
+    step_run_id: Option<&str>,
+    taint: Taint,
+    body: &str,
+    now: &str,
+) -> Result<Entry, StoreError> {
+    tx.execute(
+        "INSERT INTO inbox_items (id, kind, status, run_id, step_run_id, payload, taint, title, body, created_at, body_untrusted) VALUES (?1, 'proposal', 'open', ?2, ?3, NULL, ?4, ?5, ?6, ?7, 0)",
+        params![id, run_id, step_run_id, flag(taint), PROPOSAL_TITLE, body, now],
+    )?;
+    Ok((
+        "inbox.created".into(),
+        id.to_string(),
+        Some(json!({
+            "kind": InboxKind::Proposal.as_str(),
+            "step_run_id": step_run_id,
+            "taint": flag(taint),
+        })),
+    ))
+}
+
 /// [`crate::WriteCommand::RaiseProposal`]: the running attempt's own seat
-/// only; its entries.
+/// only; in one transaction the Proposal, its item and the call finished
+/// `succeeded` with `receipt`; its entries.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn raise(
     tx: &Transaction,
@@ -479,10 +665,16 @@ pub(crate) fn raise(
     step_run_id: &str,
     tool_call_id: &str,
     call_seq: i64,
+    proposal_id: &str,
     args: &ProposalArgs,
     snapshot_hash: &str,
+    receipt: &str,
     now: &str,
 ) -> Result<Vec<Entry>, StoreError> {
+    #[cfg(feature = "test-support")]
+    if let Some(d) = crate::testing::proposal_raise_delay() {
+        std::thread::sleep(d);
+    }
     if !matches!(actor, Actor::Seat { .. }) {
         return Err(refused(format!(
             "only the seat running a step raises a Proposal (AD-24, AD-28); {} cannot",
@@ -507,7 +699,17 @@ pub(crate) fn raise(
         )));
     }
     issued_call(tx, step_run_id, call_seq, tool_call_id)?;
+    fresh_id(tx, proposal_id)?;
     args.check().map_err(refused)?;
+    let receipt = UntrustedText {
+        text: receipt.to_string(),
+        taint: Taint::Tainted,
+        label: Some(format!("tool:{PROPOSE_TOOL}")),
+    };
+    if receipt.text.trim().is_empty() {
+        return Err(refused("a Proposal's receipt has words".to_string()));
+    }
+    crate::resume::check_result(&receipt)?;
     let mut sources = Vec::with_capacity(args.sources.len());
     for s in &args.sources {
         sources.push(ProposalSource {
@@ -521,29 +723,30 @@ pub(crate) fn raise(
     let mut files: Vec<&str> = args.patches.iter().map(|p| p.file.as_str()).collect();
     files.sort_unstable();
     files.dedup();
-    let item = NewInboxItem {
-        id: new_id(),
-        kind: InboxKind::Proposal,
-        payload: None,
-        taint: step.taint,
-        title: PROPOSAL_TITLE.to_string(),
-        body: format!(
-            "Step `{}` proposed a change to {} project file(s) in {} patch(es). It waits for a person: dismiss it, or make the edit yourself.",
-            step.step_key,
-            files.len(),
-            args.patches.len()
-        ),
-        max_returns: None,
-    };
-    let created = crate::create_item_with(tx, &step, &item, None, now)?;
-    let id = new_id();
+    let item_id = new_id();
+    let body = format!(
+        "Step `{}` proposed a change to {} project file(s) in {} patch(es). It waits for a person: dismiss it, or make the edit yourself.",
+        step.step_key,
+        files.len(),
+        args.patches.len()
+    );
+    let created = insert_item(
+        tx,
+        &item_id,
+        &step.run_id,
+        Some(step_run_id),
+        step.taint,
+        &body,
+        now,
+    )?;
+    let id = proposal_id.to_string();
     let by = serde_json::to_string(actor).map_err(|e| StoreError::Invalid(e.to_string()))?;
     tx.execute(
         "INSERT INTO proposals (id, item_id, run_id, step_run_id, call_seq, created_by, class, patches_json, summary, privilege_widening, sources_json, snapshot_hash, estimate_micro, predecessor_id, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12, NULL, ?13)",
         params![
             id,
-            item.id,
+            item_id,
             step.run_id,
             step_run_id,
             call_seq,
@@ -557,19 +760,233 @@ pub(crate) fn raise(
             now
         ],
     )?;
+    // DR-367 (MUST-FIX (a)): the call is finished in this same transaction,
+    // so a Proposal never stands behind an unfinished or failed call.
+    let n = tx.execute(
+        "UPDATE tool_calls SET status = 'succeeded', finished_at = ?2, result_kind = 'untrusted', result_label = ?3, result_text = ?4, result_taint = 1 WHERE id = ?1 AND status = 'issued'",
+        params![tool_call_id, now, receipt.label, receipt.text],
+    )?;
+    if n != 1 {
+        return Err(refused(format!(
+            "tool call {tool_call_id} is not an issued call"
+        )));
+    }
+    #[cfg(feature = "test-support")]
+    if crate::testing::proposal_fails_after_insert() {
+        return Err(StoreError::io(
+            "the test failed the Proposal's commit after its insert".to_string(),
+            std::io::Error::other("test fail point"),
+        ));
+    }
     Ok(vec![
         created,
+        (
+            "tool_call.finished".into(),
+            tool_call_id.to_string(),
+            Some(json!({
+                "status": "succeeded",
+                "result_bytes": receipt.text.len(),
+                "result_taint": 1,
+            })),
+        ),
         (
             "proposal.raised".into(),
             id,
             Some(json!({
                 "call_seq": call_seq,
                 "class": class.as_str(),
-                "item": item.id,
+                "item": item_id,
                 "patches": args.patches.len(),
                 "sources": sources.len(),
                 "step_run_id": step_run_id,
                 "tool_call_id": tool_call_id,
+                "widening": 1,
+            })),
+        ),
+    ])
+}
+
+// ---------------------------------------------------------------- repropose
+
+/// A person's re-proposal, as [`crate::Writer::repropose`] sends it
+/// (crate-private: no other caller can build one, and no `WriteCommand`
+/// re-proposes).
+pub(crate) struct Repropose {
+    pub(crate) item_id: String,
+    pub(crate) proposal_id: String,
+    pub(crate) snapshot_hash: String,
+}
+
+/// [`crate::Writer::repropose`]'s transaction.
+pub(crate) fn apply_repropose(
+    conn: &mut Connection,
+    actor: &Actor,
+    r: &Repropose,
+) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let now = crate::now_ts();
+    let entries = repropose(&tx, actor, r, &now)?;
+    for (action, target, args) in &entries {
+        crate::audit::append(&tx, actor, action, target, "ok", args.as_ref(), &now)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Story 4.33a (AD-10, AD-15, AD-28; owner, 2026-12-15, questions 4 and
+/// 8): a person re-proposes the open Proposal of item `item_id`: a new
+/// Proposal of the same patches, summary and sources (each source's taint
+/// the higher of the stored and the current one), its class never lower
+/// than the predecessor's, made by the person, on the predecessor's run
+/// with no step run or call, pinned to `snapshot_hash`; its item (taint
+/// never lower than the predecessor item's); and the predecessor item
+/// resolved `repropose`. A `tainted_origin` Proposal is refused.
+fn repropose(
+    tx: &Transaction,
+    actor: &Actor,
+    r: &Repropose,
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
+    if !matches!(actor, Actor::Human { .. }) {
+        return Err(refused(format!(
+            "only a person re-proposes a Proposal (AD-15, AD-28); {} cannot",
+            actor.describe()
+        )));
+    }
+    type ItemState = (String, String, Option<String>, Option<String>, i64);
+    let item: Option<ItemState> = tx
+        .query_row(
+            "SELECT kind, status, closed, closed_refused, taint FROM inbox_items WHERE id = ?1",
+            params![r.item_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((kind, status, closed, closed_refused, item_taint)) = item else {
+        return Err(refused(format!("there is no Inbox item {}", r.item_id)));
+    };
+    if kind != InboxKind::Proposal.as_str() {
+        return Err(refused(format!(
+            "Inbox item {} is not a Proposal item, and only a Proposal is re-proposed",
+            r.item_id
+        )));
+    }
+    if closed.is_some() || closed_refused.is_some() {
+        return Err(refused(format!("Inbox item {} is closed", r.item_id)));
+    }
+    if status != "open" {
+        return Err(refused(format!(
+            "Inbox item {} was decided already, and a Proposal is re-proposed only while it waits",
+            r.item_id
+        )));
+    }
+    let pred = card(tx, &r.item_id).map_err(|e| match e {
+        StoreError::Invalid(words) => refused(words),
+        other => other,
+    })?;
+    let class =
+        ProposalClass::for_reproposal(pred.class, ProposalClass::Ordinary).map_err(refused)?;
+    fresh_id(tx, &r.proposal_id)?;
+    let args = ProposalArgs {
+        patches: pred.patches.edit_ops().to_vec(),
+        summary: pred.summary.text.clone(),
+        sources: pred
+            .sources
+            .iter()
+            .map(|s| SourceRef {
+                kind: s.kind,
+                id: s.id.clone(),
+            })
+            .collect(),
+        estimate_micro: pred.estimate_micro,
+    };
+    args.check().map_err(refused)?;
+    let mut sources = Vec::with_capacity(args.sources.len());
+    for (s, cited) in pred.sources.iter().zip(&args.sources) {
+        let now_taint = match source_taint(tx, cited) {
+            Ok(t) => t,
+            // Gone since: its taint now is not known, so it is taken as
+            // tainted (never lower).
+            Err(StoreError::Invalid(_)) => Taint::Tainted,
+            Err(e) => return Err(e),
+        };
+        sources.push(ProposalSource {
+            kind: s.kind,
+            id: s.id.clone(),
+            taint: s.taint.raise(now_taint),
+        });
+    }
+    let by = serde_json::to_string(actor).map_err(|e| StoreError::Invalid(e.to_string()))?;
+    let n = tx.execute(
+        "UPDATE inbox_items SET status = 'resolved', decision = 'repropose', resolved_by = ?2, resolved_at = ?3 WHERE id = ?1 AND status = 'open'",
+        params![r.item_id, by, now],
+    )?;
+    if n != 1 {
+        return Err(refused(format!(
+            "Inbox item {} is no longer open",
+            r.item_id
+        )));
+    }
+    let item_id = new_id();
+    let body = format!(
+        "A person re-proposed Proposal {}: a change to {} project file(s) in {} patch(es). It waits for a person: dismiss it, or make the edit yourself.",
+        pred.id,
+        pred.patches.file_count(),
+        pred.patches.len()
+    );
+    let created = insert_item(
+        tx,
+        &item_id,
+        &pred.run_id,
+        None,
+        taint_of(item_taint),
+        &body,
+        now,
+    )?;
+    tx.execute(
+        "INSERT INTO proposals (id, item_id, run_id, step_run_id, call_seq, created_by, class, patches_json, summary, privilege_widening, sources_json, snapshot_hash, estimate_micro, predecessor_id, created_at)
+         VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            r.proposal_id,
+            item_id,
+            pred.run_id,
+            by,
+            class.as_str(),
+            pred.patches.text,
+            pred.summary.text,
+            sources_json(&sources),
+            r.snapshot_hash,
+            pred.estimate_micro,
+            pred.id,
+            now
+        ],
+    )?;
+    Ok(vec![
+        (
+            "inbox.resolved".into(),
+            r.item_id.clone(),
+            Some(json!({
+                "decision": "repropose",
+                "kind": InboxKind::Proposal.as_str(),
+            })),
+        ),
+        created,
+        (
+            "proposal.reproposed".into(),
+            r.proposal_id.clone(),
+            Some(json!({
+                "class": class.as_str(),
+                "item": item_id,
+                "patches": pred.patches.len(),
+                "predecessor": pred.id,
+                "sources": sources.len(),
                 "widening": 1,
             })),
         ),

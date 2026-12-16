@@ -549,7 +549,7 @@ async fn a_reviewed_document_producer_refused_at_its_commit_fails_the_run() {
     assert_eq!(sender_run(&p.db).status, "failed");
     let on_second: Vec<_> = failures(&j)
         .into_iter()
-        .filter(|i| i.step_run_id == second.id)
+        .filter(|i| i.step_run_id.as_deref() == Some(&second.id[..]))
         .collect();
     assert_eq!(
         on_second.len(),

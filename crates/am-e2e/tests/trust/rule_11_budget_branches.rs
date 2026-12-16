@@ -127,7 +127,7 @@ async fn the_third_branch_at_forty_percent_each_waits_alone_with_one_budget_ask(
         .map(|s| branch_row(&j, s))
         .find(|b| b.status == "waiting_human")
         .unwrap();
-    assert_eq!(asks[0].step_run_id, waiting.id);
+    assert_eq!(asks[0].step_run_id.as_deref(), Some(&waiting.id[..]));
     assert!(
         j.calls_of(&waiting.id).is_empty(),
         "no call row for the refused branch"
@@ -302,7 +302,7 @@ async fn a_budget_ask_of_a_branch_cancelled_at_its_join_says_branch_cancelled() 
     assert_eq!(third.ended_reason.as_deref(), Some("cancelled_at_join"));
     let asks = budget_asks(&j);
     assert_eq!(asks.len(), 1, "{:#?}", j.items);
-    assert_eq!(asks[0].step_run_id, third.id);
+    assert_eq!(asks[0].step_run_id.as_deref(), Some(&third.id[..]));
     assert!(
         asks[0].title.contains("branch cancelled"),
         "{}",
@@ -312,7 +312,7 @@ async fn a_budget_ask_of_a_branch_cancelled_at_its_join_says_branch_cancelled() 
     assert!(
         j.items
             .iter()
-            .filter(|i| i.step_run_id != third.id)
+            .filter(|i| i.step_run_id.as_deref() != Some(&third.id[..]))
             .all(|i| !i.title.contains("branch cancelled"))
     );
 }

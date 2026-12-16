@@ -411,7 +411,7 @@ fn creating_an_item_twice_changes_nothing() {
     assert_eq!(item.kind, InboxKind::Review);
     assert_eq!(item.status, "open");
     assert_eq!(item.run_id, r.run);
-    assert_eq!(item.step_run_id, r.approve);
+    assert_eq!(item.step_run_id.as_deref(), Some(&r.approve[..]));
     assert_eq!(item.payload.as_deref(), Some(r.draft.as_str()));
     assert_eq!(item.taint, Taint::Clean);
     assert_eq!(item.title, "Review the version");

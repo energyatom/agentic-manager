@@ -520,7 +520,7 @@ fn a_document_version_and_its_draft_commit_with_the_step() {
     assert_eq!(draft.kind, InboxKind::Draft);
     assert_eq!(draft.status, "open");
     assert_eq!(draft.payload.as_deref(), Some(a.id.as_str()));
-    assert_eq!(draft.step_run_id, a.id);
+    assert_eq!(draft.step_run_id.as_deref(), Some(&a.id[..]));
     assert_eq!(draft.taint, Taint::Clean);
     assert_eq!(r.reader().inbox_items(&r.run.id).unwrap().len(), 1);
     assert_eq!(r.entries("document.versioned").len(), 1);

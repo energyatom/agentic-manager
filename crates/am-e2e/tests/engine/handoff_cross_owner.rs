@@ -193,7 +193,8 @@ async fn a_re_run_after_the_receiving_run_started_makes_no_second_run() {
     assert!(
         j.items
             .iter()
-            .any(|i| i.kind == InboxKind::Failure && i.step_run_id == second.id),
+            .any(|i| i.kind == InboxKind::Failure
+                && i.step_run_id.as_deref() == Some(&second.id[..])),
         "a Failure item says so"
     );
 }

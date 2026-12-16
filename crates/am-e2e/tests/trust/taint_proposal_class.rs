@@ -56,7 +56,10 @@ async fn a_clean_attempts_call_makes_one_ordinary_proposal() {
     let made = &all[0];
     let j = journal(&p.db);
     assert_eq!(made.class, ProposalClass::Ordinary);
-    assert_eq!(made.step_run_id, j.attempt("a", 1).id);
+    assert_eq!(
+        made.step_run_id.as_deref(),
+        Some(j.attempt("a", 1).id.as_str())
+    );
     let run_row = j.runs.iter().find(|r| r.id == outcome.run_id).unwrap();
     assert_eq!(run_row.config_hash.as_deref(), Some(HASH));
     assert_eq!(made.snapshot_hash, HASH, "the run's config_hash");

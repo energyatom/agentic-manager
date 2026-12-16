@@ -154,7 +154,10 @@ fn held_hand_off(
         .deliveries_of_run(&item.run_id)
         .map_err(|e| e.to_string())?
         .into_iter()
-        .find(|d| d.from_step_run == item.step_run_id && d.review.as_deref() == Some("held")))
+        .find(|d| {
+            Some(d.from_step_run.as_str()) == item.step_run_id.as_deref()
+                && d.review.as_deref() == Some("held")
+        }))
 }
 
 /// The returns counted so far against a Review item's `max_returns`: its
@@ -582,6 +585,18 @@ fn run_is_manual(reader: &Reader, run_id: &str) -> bool {
 /// Story 4.10: the line a tainted-origin Proposal is shown with.
 const TAINTED_ORIGIN_LINE: &str = "Made by a step that read untrusted content, so it can never be applied; dismiss it, or start your own edit from it in the app.";
 
+/// Story 4.33a: the line an ordinary Proposal is shown with.
+const ORDINARY_PROPOSAL_LINE: &str =
+    "Apply or re-propose it in the app's Inbox; Dismiss works here.";
+
+/// Story 4.33a: the line a person's re-proposal (no step run) is shown with.
+const REPROPOSED_LINE: &str = "This Proposal was re-proposed by a person; no step made it.";
+
+/// Story 4.33a (DR-368): the line a Proposal item without its record is
+/// shown with.
+const ORPHAN_PROPOSAL_LINE: &str =
+    "This Proposal item holds no Proposal record, so its change is not shown; dismiss it.";
+
 /// The story a kind's decisions arrive with (Question 3).
 fn later_story(kind: InboxKind) -> Option<&'static str> {
     match kind {
@@ -846,7 +861,7 @@ impl Gate<'_> {
         let steps = reader.steps(&item.run_id).map_err(|e| e.to_string())?;
         let (key, attempt) = steps
             .iter()
-            .find(|s| s.id == item.step_run_id)
+            .find(|s| Some(s.id.as_str()) == item.step_run_id.as_deref())
             .map(|s| (s.step_key.clone(), s.attempt))
             .unwrap_or_else(|| ("?".into(), 0));
         let mut text = format!(
@@ -947,8 +962,12 @@ impl Gate<'_> {
             // reviewer's reach, in its own untrusted fence, escaped and in
             // pages; read through the engine's one `shown_inputs`. When they
             // cannot be shown, approve is not offered.
-            if let (true, Some(producer)) = (held, steps.iter().find(|s| s.id == item.step_run_id))
-            {
+            if let (true, Some(producer)) = (
+                held,
+                steps
+                    .iter()
+                    .find(|s| Some(s.id.as_str()) == item.step_run_id.as_deref()),
+            ) {
                 let shown = match self.plan_for(&run).await {
                     Ok(plan) => match plan.reviews.iter().find(|r| r.from_step == key) {
                         Some(review) => {
@@ -1065,12 +1084,26 @@ impl Gate<'_> {
             );
         }
         // Story 4.10 (AD-10): a tainted-origin Proposal is never applied.
+        // Story 4.33a (T14; DR-368): a person's re-proposal (no step run) is
+        // named so; an ordinary Proposal points to the app, where apply and
+        // re-propose are; a Proposal item without its record is named so,
+        // and only dismissed.
         if item.kind == InboxKind::Proposal {
-            let made = reader
-                .proposal_by_item(&item.id)
-                .map_err(|e| format!("the Proposal could not be read: {e}"))?;
-            if made.is_some_and(|p| p.class == am_domain::proposal::ProposalClass::TaintedOrigin) {
-                text.push_str(&format!("  {TAINTED_ORIGIN_LINE}\n"));
+            match reader.proposal_card(&item.id) {
+                Ok(p) => {
+                    if p.step_run_id.is_none() {
+                        text.push_str(&format!("  {REPROPOSED_LINE}\n"));
+                    }
+                    if p.class == am_domain::proposal::ProposalClass::TaintedOrigin {
+                        text.push_str(&format!("  {TAINTED_ORIGIN_LINE}\n"));
+                    } else {
+                        text.push_str(&format!("  {ORDINARY_PROPOSAL_LINE}\n"));
+                    }
+                }
+                Err(am_store::StoreError::Invalid(_)) => {
+                    text.push_str(&format!("  {ORPHAN_PROPOSAL_LINE}\n"));
+                }
+                Err(e) => return Err(format!("the Proposal could not be read: {e}")),
             }
         }
         // Story 3.10 (decision 1): a Question's offered choices, with their keys.
@@ -1208,7 +1241,11 @@ impl Gate<'_> {
         steps: &[am_store::StepRow],
     ) -> Result<String, String> {
         let mut text = String::new();
-        let payload = item.payload.as_deref().unwrap_or(&item.step_run_id);
+        let payload = item
+            .payload
+            .as_deref()
+            .or(item.step_run_id.as_deref())
+            .unwrap_or_default();
         let version = reader
             .document_version_of(payload)
             .map_err(|e| e.to_string())?;

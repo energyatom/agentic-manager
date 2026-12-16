@@ -48,7 +48,7 @@ use crate::run::{
     RunError, RunOutcome, RunPlan, StepEnd, Tooling, check_prices, check_writes, compile_schemas,
     engine, links_of, tooling_for,
 };
-use crate::toolgate::is_engine_written;
+use crate::toolgate::is_store_finished;
 
 /// The result an interrupted tool call (not a `table_write`) is finished
 /// with: untrusted words the model reads (AD-8: it never runs again).
@@ -263,7 +263,9 @@ async fn resume_on(
         let waits: Vec<(String, Option<String>)> = items
             .iter()
             .filter(|i| {
-                i.step_run_id == s.id && i.kind == InboxKind::Question && !i.choices.is_empty()
+                i.step_run_id.as_deref() == Some(s.id.as_str())
+                    && i.kind == InboxKind::Question
+                    && !i.choices.is_empty()
             })
             .map(|q| (q.created_at.clone(), q.resolved_at.clone()))
             .chain(breaches.iter().filter(|b| b.step_run_id == s.id).map(|b| {
@@ -278,7 +280,10 @@ async fn resume_on(
             .chain(
                 items
                     .iter()
-                    .filter(|i| i.step_run_id == s.id && i.kind == InboxKind::Approval)
+                    .filter(|i| {
+                        i.step_run_id.as_deref() == Some(s.id.as_str())
+                            && i.kind == InboxKind::Approval
+                    })
                     .map(|a| (a.created_at.clone(), a.resolved_at.clone())),
             )
             .collect();
@@ -322,7 +327,7 @@ async fn resume_on(
     {
         for i in items
             .iter()
-            .filter(|i| i.step_run_id == s.id && i.status == "resolved")
+            .filter(|i| i.step_run_id.as_deref() == Some(s.id.as_str()) && i.status == "resolved")
         {
             let unapplied = match i.kind {
                 InboxKind::Review => true,
@@ -399,11 +404,11 @@ async fn resume_on(
         returned.push((a.tool_call_id, key, failure));
     }
     // AD-8: a tool call in flight never runs again. A running attempt's
-    // `table_write` or `write_document` (story 3.20) stays issued, to be
-    // written once at its own place (its write and its finish commit
-    // together, so none committed).
+    // `table_write` or `write_document` (story 3.20), or `propose_change`
+    // (story 4.33a, DR-367), stays issued, to be written once at its own
+    // place (its write and its finish commit together, so none committed).
     for (running, t) in issued {
-        if running && is_engine_written(&t.tool) {
+        if running && is_store_finished(&t.tool) {
             continue;
         }
         // Story 4.8: a returned call was finished with its return.
@@ -631,7 +636,7 @@ fn rebuild(
             next_tool += 1;
             match journaled {
                 None => todo.push((asked_call.clone(), None)),
-                Some(t) if t.status == "issued" && is_engine_written(&t.tool) => {
+                Some(t) if t.status == "issued" && is_store_finished(&t.tool) => {
                     todo.push((asked_call.clone(), Some(t.clone())));
                 }
                 Some(t) if !todo.is_empty() => {

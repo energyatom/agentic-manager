@@ -206,6 +206,28 @@ pub(crate) fn proposal_apply_later() -> Response {
     )
 }
 
+/// Story 4.33a (DR-368): a Proposal item without its Proposal record is
+/// never shown as a card or decided.
+pub(crate) fn proposal_record_missing() -> Response {
+    error(
+        StatusCode::CONFLICT,
+        "proposal-record-missing",
+        "This Proposal item holds no Proposal record, so it is not shown or decided. Nothing was written.",
+        Some("Dismiss it in the terminal with `agentic gate`."),
+    )
+}
+
+/// Story 4.33a (AD-10): a Proposal made by a step that read untrusted
+/// content is never re-proposed.
+pub(crate) fn proposal_tainted_origin() -> Response {
+    error(
+        StatusCode::CONFLICT,
+        "proposal-tainted-origin",
+        "This Proposal was made by a step that read untrusted content, so it is never re-proposed or applied. Nothing was written.",
+        Some("Dismiss it, and make the edit yourself if you want it."),
+    )
+}
+
 pub(crate) fn item_resolved() -> Response {
     error(
         StatusCode::CONFLICT,

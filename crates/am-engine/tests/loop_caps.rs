@@ -205,7 +205,7 @@ fn assert_failure_item(r: &Rows, cap: &str, value: u64) {
     let item = &r.items[0];
     assert_eq!(item.kind, InboxKind::Failure);
     assert_eq!(item.status, "open");
-    assert_eq!(item.step_run_id, r.step.id);
+    assert_eq!(item.step_run_id.as_deref(), Some(&r.step.id[..]));
     assert!(
         item.body.words().contains(cap),
         "names the cap: {}",

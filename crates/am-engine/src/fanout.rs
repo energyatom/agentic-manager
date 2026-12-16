@@ -267,7 +267,7 @@ impl Run<'_> {
             .inbox_items(self.run_id)?
             .into_iter()
             .filter(|i| {
-                i.step_run_id == row.id
+                i.step_run_id.as_deref() == Some(row.id.as_str())
                     && i.kind == InboxKind::Question
                     && i.status == "resolved"
                     && i.closed.is_none()
@@ -426,11 +426,9 @@ impl Run<'_> {
 
     /// Whether the fan-in attempt `gather` asked its Question already.
     fn asked_on(&self, gather: &StepRow) -> Result<bool, StoreError> {
-        Ok(self
-            .read()?
-            .inbox_items(self.run_id)?
-            .iter()
-            .any(|i| i.step_run_id == gather.id && i.kind == InboxKind::Question))
+        Ok(self.read()?.inbox_items(self.run_id)?.iter().any(|i| {
+            i.step_run_id.as_deref() == Some(gather.id.as_str()) && i.kind == InboxKind::Question
+        }))
     }
 
     /// The branches' event loop (D15): starts queued branches up to

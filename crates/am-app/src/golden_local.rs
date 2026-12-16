@@ -505,7 +505,7 @@ fn waiting_review_item(layout: &am_domain::RuntimeLayout, workflow: &str) -> Opt
         .find(|i| {
             steps
                 .iter()
-                .find(|s| s.id == i.step_run_id)
+                .find(|s| Some(s.id.as_str()) == i.step_run_id.as_deref())
                 .is_some_and(|s| reader.review_escalated(&run, &s.step_key).unwrap_or(false))
         })
         .map(|i| i.id)

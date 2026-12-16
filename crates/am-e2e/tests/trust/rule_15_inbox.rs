@@ -795,7 +795,11 @@ fn assert_untouched(rig: &Rig, item: &str) {
     let row = j.items.iter().find(|i| i.id == item).expect("the item");
     assert_eq!(row.status, "open", "{row:?}");
     assert_eq!(row.decision, None);
-    let gate = j.steps.iter().find(|s| s.id == row.step_run_id).unwrap();
+    let gate = j
+        .steps
+        .iter()
+        .find(|s| Some(s.id.as_str()) == row.step_run_id.as_deref())
+        .unwrap();
     assert_eq!(gate.status, "waiting_human");
     assert!(j.entries("inbox.resolved").is_empty(), "{:#?}", j.audit);
 }
@@ -1351,7 +1355,7 @@ fn not_one_resolution(j: &Journal, item: &str, decision: Decision) -> Vec<String
             decision.as_str()
         ));
     }
-    let gate = row.step_run_id.as_str();
+    let gate = row.step_run_id.as_deref().unwrap_or_default();
     let moves = j
         .audit
         .iter()
