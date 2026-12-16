@@ -782,6 +782,30 @@ mod job_control {
             }
         }
 
+        /// Waits (bounded) until serve has no child process (the Enter
+        /// reader's `ps` foreground check) for several samples in a row,
+        /// then a moment more: the reader is then blocked in its read of
+        /// the terminal, not between a passing check and that read.
+        fn wait_reader_waiting_in_its_read(&mut self, pid: u32) {
+            let deadline = Instant::now() + WAIT;
+            let mut quiet = 0;
+            while quiet < 5 {
+                let children = Command::new("/usr/bin/pgrep")
+                    .args(["-P", &pid.to_string()])
+                    .output()
+                    .map(|o| !o.stdout.is_empty())
+                    .unwrap_or(true);
+                quiet = if children { 0 } else { quiet + 1 };
+                assert!(
+                    Instant::now() < deadline,
+                    "serve (pid {pid}) always had a check in flight; terminal:\n{}",
+                    self.transcript()
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+
         /// The background job's preconditions: the pseudo-terminal is
         /// serve's controlling terminal and its stdin (the Enter line is
         /// printed only for a terminal stdin), and serve's process group is
@@ -1067,6 +1091,14 @@ mod job_control {
         sh.typed("\n");
         let c1 = sh.wait_codes(2, "C1 after Enter", ENTER_WAIT)[1].clone();
         assert_ne!(c1, c0);
+
+        // The Enter reader checks the foreground (a `ps` child of serve)
+        // before each read. Ctrl-Z while that check is in flight, then `bg`,
+        // lets the read go ahead from the background and job control stops
+        // serve with SIGTTIN: the residual race `serving.rs` documents, made
+        // likely by a loaded machine (found 2026-12-15, DR-373). Wait until
+        // the check is done and the reader is back in its read.
+        sh.wait_reader_waiting_in_its_read(s.pid);
 
         // Ctrl-Z: job control stops serve and the shell prompts again.
         let mark = sh.mark();
