@@ -642,3 +642,82 @@ async fn usage_errors_exit_2() {
     assert!(EXPORT_USAGE.contains("--out"), "{EXPORT_USAGE}");
     assert!(IMPORT_USAGE.contains("agentic import"), "{IMPORT_USAGE}");
 }
+
+// ------------------------------------------------- review round 1 (M1)
+
+/// M1: an import folder entry whose name holds control characters (an ESC
+/// sequence that moves the cursor up and erases) refuses the whole import;
+/// the name is shown escaped and no raw ESC reaches the terminal.
+#[tokio::test]
+async fn a_folder_entry_named_with_control_characters_is_refused_escaped() {
+    let env = env();
+    let blank = env.blank();
+    let before = tree(&blank);
+    let folder = env.outside("escaped");
+    let refs = folder.join("skills/escaped/references");
+    std::fs::create_dir_all(&refs).unwrap();
+    std::fs::write(
+        folder.join("skills/escaped/SKILL.md"),
+        "---\nname: escaped\ndescription: A skill.\n---\nA skill.\n",
+    )
+    .unwrap();
+    std::fs::write(refs.join("\u{1b}[6A\u{1b}[Jnote.md"), "a note\n").unwrap();
+
+    let ran = env.import(&folder, &blank).await;
+
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    assert!(
+        !ran.all().contains('\u{1b}'),
+        "raw ESC printed: {:?}",
+        ran.all()
+    );
+    assert!(ran.err.contains("\\u{001B}"), "{}", ran.all());
+    assert!(!ran.all().contains("Privilege-widening"), "nothing planned");
+    assert_eq!(tree(&blank), before);
+}
+
+/// M1: control characters inside imported text and names (a seat's name,
+/// its body, a skill's text) never reach the terminal raw: every one is
+/// shown as `\u{XXXX}`, on stdout and stderr alike.
+#[tokio::test]
+async fn no_raw_escape_from_an_import_reaches_the_terminal() {
+    let env = env();
+    let blank = env.blank();
+    let source = env.copy(&sample(), "template");
+    let snap = snapshot(&source);
+    let (seat, s) = snap
+        .seats()
+        .iter()
+        .find(|(_, s)| !s.skills.is_empty())
+        .expect("a seat that attaches a skill");
+    let skill = s.skills[0].clone();
+    let rel = source.join(format!("seats/{seat}.md"));
+    let text = std::fs::read_to_string(&rel).unwrap();
+    let (front, body) = text.split_at(text.find("\n---\n").unwrap() + 5);
+    let named = front
+        .lines()
+        .map(|l| {
+            if l.starts_with("name:") {
+                "name: \"Ev\\e[2Jil\"".to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&rel, format!("{named}\n{body}\u{1b}[2J\u{1b}[H erased\n")).unwrap();
+    let skill_md = source.join(format!("skills/{skill}/SKILL.md"));
+    let mut skill_text = std::fs::read_to_string(&skill_md).unwrap();
+    skill_text.push_str("\u{1b}[6A\u{1b}[J up and erased\n");
+    std::fs::write(&skill_md, skill_text).unwrap();
+
+    let ran = env.import(&source, &blank).await;
+
+    assert!(
+        !ran.all().contains('\u{1b}'),
+        "raw ESC printed: {:?}",
+        ran.all()
+    );
+    assert!(ran.out.contains("\\u{001B}"), "{}", ran.all());
+    assert_eq!(ran.last_line(), LAST, "{}", ran.all());
+}

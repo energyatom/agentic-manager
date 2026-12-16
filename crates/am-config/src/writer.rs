@@ -79,7 +79,6 @@ use crate::account_migration::{ConfigMigration, MigrationStep, plan_renames};
 use crate::widening::Patch;
 
 mod guard;
-
 use crate::canon::{self, FileKind};
 use crate::finding::Report;
 use crate::migrate::{self, MigrationOffer};

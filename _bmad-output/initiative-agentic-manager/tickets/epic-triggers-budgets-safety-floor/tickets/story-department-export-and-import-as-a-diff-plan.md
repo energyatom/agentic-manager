@@ -17,7 +17,7 @@ context:
   - '{project-root}/AGENTS.md'
 warnings: [split-proposed, stacked-on-pr-211, owner-gates-open, oversized]
 deferred: []
-source_seal: 11b9c24f6f41d9b02b02689d5186090dcd909a80a0190ac75d455e36f03cebf0
+source_seal: e5b705b65461db9a25099b92316655b2a7454a7d9d941dd2bd5d3c36479dd8af
 ---
 
 # Plan: story 4.11, department export and import as a diff (part a)
@@ -210,8 +210,60 @@ Builder, 2026-12-17. Part a as the Code Map says: `am_config::department` (`expo
 
 ## Plan Change Log
 
+- 2026-12-17, review round 1: the import also refuses (before anything is planned) a path or folder entry name with a control or hidden character, a backslash or non-UTF-8 bytes; two import paths equal after case folding and NFC; an import path equal to a project file under another spelling; and one team or MCP server id given twice. Every imported name is printed behind `  | ` and refusal words are escaped. New: `am_glob::name_key` (NFC, lower case); no new dependency. Green after: am-glob and am-config suites 545/545, `department_cli` and `gate_cli` 65/65, clippy `-D warnings`, fmt, `denylist`, `check-deps`, `seam-guard`, `runtime-paths`, `check-forbid`.
+
 ## Review Triage Log
+
+### Round 1 (security review of PR 212, head 375ff16; plan reopened)
+
+- **M1 (fix): terminal escape injection through a name.** An import folder entry whose name holds control characters (for example ESC sequences) was read, and the CLI printed `file (what):` raw above each instruction text, so a name could erase the lines above it. Fix: the folder walk refuses any entry name the zip reader's `check_name` would refuse (control characters, backslash) and any name that is not UTF-8; `plan_import` refuses a path holding a hidden or control character too (defence in depth); every imported name and `what` is printed through the untrusted rule (behind `  | `, hidden characters escaped); entry names in refusal words are escaped.
+- **M2 (fix): case-fold and Unicode-normalisation collisions.** macOS folders fold case and normalisation, so two import paths equal after NFC and lower-casing (within the import, or one against a file the project already has under another spelling) are refused, naming both. A team id or MCP server id given twice in one import is refused. The fold uses `am_glob::name_key` (NFC, then lower case), a new function in am-glob, which already holds `unicode-normalization`: no new dependency.
+- **L1 (record):** "writes nothing" excludes the AD-13 sandbox self-test canary in the app data dir, which an interactive `agentic import` runs before reading a zip (`main.rs`, `department()`); recorded in the PR body.
+- **L2 (tests):** hidden entries skipped and listed as not imported; the collision, duplicate-id, control-character and no-raw-ESC cases above.
+- **L3 (record):** a gate the import removes is shown only by the classifier's sentence; a known rough edge in the PR body.
+- **L4 (part b):** part b adds `widening_import_*` trust tests under `crates/am-e2e/tests/trust/`, relies only on the UI confirm token (the interactive-terminal check is harmless in part a), and recomputes the plan at apply from the stored sha-pinned bytes with the same overlay function; in the PR body.
+- **L5 (fix):** the stray blank line after `mod guard;` in `writer.rs`.
+
+#### Red run (round 1 fixes, before any source change)
+
+New tests: `department_import.rs` (control character, case fold, NFC/NFD, project-file case fold, team id twice, MCP server id twice, hidden entries) and `department_cli.rs` (folder entry with control characters, no raw ESC reaches the terminal). The hidden-entries and no-raw-ESC tests pass already (guards for behaviour that holds); the other seven fail on assertions.
+
+Command: `export CARGO_TARGET_DIR=~/cargo-target/s411 && cargo nextest run -p am-config --test department_import --test department_export`
+
+```text
+        FAIL [   0.093s] ( 2/15) am-config::department_import a_team_id_given_twice_in_one_import_is_refused
+        FAIL [   0.102s] ( 3/15) am-config::department_import import_paths_equal_after_case_folding_are_refused
+        FAIL [   0.107s] ( 4/15) am-config::department_import an_mcp_server_id_given_twice_in_one_import_is_refused
+        FAIL [   0.145s] ( 6/15) am-config::department_import a_path_with_a_control_character_is_refused_and_shown_escaped
+        FAIL [   0.072s] ( 9/15) am-config::department_import import_paths_equal_after_unicode_normalisation_are_refused
+        FAIL [   0.789s] (12/15) am-config::department_import an_import_path_equal_to_a_project_file_after_case_folding_is_refused
+     Summary [   0.911s] 15 tests run: 9 passed, 6 failed, 0 skipped
+    thread 'import_paths_equal_after_case_folding_are_refused' panicked at crates/am-config/tests/department_import.rs:547:17:
+    planned, not refused: [ImportFile { path: "seats/Folded.md", change: New, .. }, ImportFile { path: "seats/folded.md", change: New, .. }]
+    thread 'a_path_with_a_control_character_is_refused_and_shown_escaped' panicked at crates/am-config/tests/department_import.rs:532:17:
+    planned, not refused: [ImportFile { path: "seats/a\u{1b}[6A\u{1b}[Jb.md", change: New, .. }]
+    thread 'import_paths_equal_after_unicode_normalisation_are_refused' panicked at crates/am-config/tests/department_import.rs:563:17:
+    planned, not refused: [ImportFile { path: "seats/cafe\u{301}.md", change: New, .. }, ImportFile { path: "seats/café.md", change: New, .. }]
+    thread 'an_mcp_server_id_given_twice_in_one_import_is_refused' panicked at crates/am-config/tests/department_import.rs:613:17:
+    planned, not refused: [ImportFile { path: "tools.yaml", change: New, .. }]
+    thread 'a_team_id_given_twice_in_one_import_is_refused' panicked at crates/am-config/tests/department_import.rs:595:17:
+    planned, not refused: [ImportFile { path: "company.yaml", change: Changed, .. "+  - id: twice\n+    name: Second\n" }]
+    thread 'an_import_path_equal_to_a_project_file_after_case_folding_is_refused' panicked at crates/am-config/tests/department_import.rs:580:17:
+    planned, not refused: [ImportFile { path: "seats/D1-E1.md", change: New, .. }]
+error: test run failed
+```
+
+Command: `export CARGO_TARGET_DIR=~/cargo-target/s411 && cargo nextest run -p am-app --test department_cli`
+
+```text
+        FAIL [   0.342s] ( 4/14) am-app::department_cli a_folder_entry_named_with_control_characters_is_refused_escaped
+    thread 'a_folder_entry_named_with_control_characters_is_refused_escaped' panicked at crates/am-app/tests/department_cli.rs:668:5:
+    assertion `left == right` failed: Import of /private/var/folders/.../out/escaped into /private/var/folders/.../projects/blank:
+     Summary [   1.975s] 14 tests run: 13 passed, 1 failed, 0 skipped
+error: test run failed
+```
 
 ## Finishes
 
 - finished 2026-12-16T22:17:28Z, source 11b9c24f6f41
+- finished 2026-12-16T22:35:45Z, source e5b705b65461

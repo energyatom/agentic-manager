@@ -43,6 +43,14 @@ fn nfc(text: &str) -> String {
     text.nfc().collect()
 }
 
+/// The key under which a case- and normalisation-insensitive file system
+/// (macOS) sees a name: NFC-normalised, lower-cased, NFC again. Two names
+/// with one key are one file there (story 4.11: an import refuses two
+/// paths that collide, or one that collides with a project file).
+pub fn name_key(name: &str) -> String {
+    nfc(&nfc(name).to_lowercase())
+}
+
 impl Glob {
     fn build(pattern: &str, case_insensitive: bool) -> Result<Glob, GlobError> {
         let glob = globset::GlobBuilder::new(&nfc(pattern))

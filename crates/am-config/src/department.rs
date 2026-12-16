@@ -329,6 +329,75 @@ pub enum ImportRefusal {
         "the import holds both department.yaml and company.yaml; an import brings its teams from one of them"
     )]
     BothCompanyFiles,
+    /// The name, with every hidden or control character escaped.
+    #[error(
+        "the import holds {0}, a name with a control or hidden character that could change what the terminal shows; nothing was planned. Rename it with plain characters"
+    )]
+    UnsafeName(String),
+    /// Two names (escaped) that one macOS folder holds as the same file.
+    #[error(
+        "the import's {first} and {second} are the same name once case and accents are folded, so on this Mac one would replace the other; nothing was planned. Give each a distinct name"
+    )]
+    NameCollision { first: String, second: String },
+    #[error(
+        "the import's {first} is this project's {second} under another spelling (case or accents), so on this Mac it would replace that file; nothing was planned. Spell it as the project does"
+    )]
+    ProjectCollision { first: String, second: String },
+    #[error(
+        "the import's {file} gives the id {id} more than once, so which one is meant is unclear; nothing was planned. Keep one entry per id"
+    )]
+    DuplicateId { file: String, id: String },
+}
+
+/// `name` as the terminal may show it: every hidden or control character,
+/// newline and tab included, written as `\u{XXXX}`.
+fn shown(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c == '\n' || c == '\t' || am_domain::text::is_hidden(c) {
+                format!("\\u{{{:04X}}}", u32::from(c))
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// Refuses an import path holding a hidden or control character, two
+/// import paths with one [`am_glob::name_key`], and an import path whose
+/// key is a project file's under another spelling.
+fn check_names(
+    files: &BTreeMap<String, Vec<u8>>,
+    project: &BTreeMap<String, Vec<u8>>,
+) -> Result<(), ImportRefusal> {
+    if let Some(bad) = files.keys().find(|p| {
+        p.chars()
+            .any(|c| c.is_control() || am_domain::text::is_hidden(c))
+    }) {
+        return Err(ImportRefusal::UnsafeName(shown(bad)));
+    }
+    let mut seen: BTreeMap<String, &String> = BTreeMap::new();
+    for path in files.keys() {
+        if let Some(first) = seen.insert(am_glob::name_key(path), path) {
+            return Err(ImportRefusal::NameCollision {
+                first: shown(first),
+                second: shown(path),
+            });
+        }
+    }
+    let on_disk: BTreeMap<String, &String> =
+        project.keys().map(|p| (am_glob::name_key(p), p)).collect();
+    for path in files.keys() {
+        if let Some(existing) = on_disk.get(&am_glob::name_key(path))
+            && *existing != path
+        {
+            return Err(ImportRefusal::ProjectCollision {
+                first: shown(path),
+                second: shown(existing),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// What `plan_import` does with one imported path.
@@ -411,6 +480,7 @@ pub fn plan_import(
         return Err(ImportRefusal::BothCompanyFiles);
     }
     let base = session::scan(root);
+    check_names(files, &base)?;
     let loaded = load_exact(root, base.clone(), LoadOptions::default())
         .map_err(|_| ImportRefusal::NotFound(root.display().to_string()))?;
     let before = loaded.snapshot.clone().ok_or_else(invalid)?;
@@ -444,7 +514,7 @@ pub fn plan_import(
                     &mut overlay,
                     &mut not_imported,
                     &mut read_errors,
-                );
+                )?;
                 merged.push(COMPANY_FILE.to_string());
             }
             Take::Tools => {
@@ -460,7 +530,7 @@ pub fn plan_import(
                     &mut overlay,
                     &mut not_imported,
                     &mut read_errors,
-                ) {
+                )? {
                     merged.push(TOOLS_FILE.to_string());
                 }
             }
@@ -582,7 +652,8 @@ impl MergeInto {
     /// Merges the items of `key` from the imported `path` into the
     /// overlay's `target` by id (replaced or appended; nothing removed);
     /// every other key is listed as not imported. False when the import
-    /// brings no item (the target is left as it is).
+    /// brings no item (the target is left as it is). Refused when one id
+    /// is given twice (case and accents folded).
     fn merge(
         &self,
         path: &str,
@@ -590,7 +661,7 @@ impl MergeInto {
         overlay: &mut BTreeMap<String, Vec<u8>>,
         not_imported: &mut Vec<(String, String)>,
         errors: &mut Vec<Finding>,
-    ) -> bool {
+    ) -> Result<bool, ImportRefusal> {
         let mut error = |message: String| {
             errors.push(Finding {
                 file: path.to_string(),
@@ -602,13 +673,13 @@ impl MergeInto {
         };
         let Ok(text) = std::str::from_utf8(bytes) else {
             error("it is not UTF-8 text".into());
-            return false;
+            return Ok(false);
         };
         let doc = match canon::parse(self.kind, text) {
             Ok(doc) => doc,
             Err(why) => {
                 error(why);
-                return false;
+                return Ok(false);
             }
         };
         for (k, _) in doc.tree.as_map().unwrap_or(&[]) {
@@ -618,7 +689,16 @@ impl MergeInto {
         }
         let items = list(&doc.tree, self.key);
         if items.is_empty() {
-            return false;
+            return Ok(false);
+        }
+        let mut ids = BTreeSet::new();
+        for id in items.iter().filter_map(id_of) {
+            if !ids.insert(am_glob::name_key(id)) {
+                return Err(ImportRefusal::DuplicateId {
+                    file: shown(path),
+                    id: shown(id),
+                });
+            }
         }
         let current = overlay.get(self.target).cloned();
         let mut target = match current
@@ -631,7 +711,7 @@ impl MergeInto {
                     "this project's {} cannot be read: {why}",
                     self.target
                 ));
-                return false;
+                return Ok(false);
             }
             None => Doc {
                 kind: self.kind,
@@ -657,10 +737,10 @@ impl MergeInto {
             }
             Err(why) => {
                 error(why);
-                return false;
+                return Ok(false);
             }
         }
-        true
+        Ok(true)
     }
 }
 

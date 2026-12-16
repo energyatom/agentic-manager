@@ -64,6 +64,17 @@ fn untrusted(text: &str) -> String {
     crate::gate::untrusted_lines(text)
 }
 
+/// An imported name in one line of words: every hidden or control
+/// character, newline and tab included, written as `\u{XXXX}`.
+fn shown(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            '\n' | '\t' => format!("\\u{{{:04X}}}", u32::from(c)),
+            c => crate::gate::neutralised(&c.to_string()),
+        })
+        .collect()
+}
+
 // ------------------------------------------------------------------ export
 
 /// The words of `agentic export`: (team, out, project).
@@ -290,12 +301,35 @@ fn read_folder(
             .map_err(|e| format!("{} cannot be listed: {e}", dir.display()))?;
         for entry in read {
             let entry = entry.map_err(|e| format!("{} cannot be listed: {e}", dir.display()))?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let child = if rel.is_empty() {
-                name.clone()
-            } else {
-                format!("{rel}/{name}")
+            let raw = entry.file_name();
+            let lossy = raw.to_string_lossy().into_owned();
+            let at = |name: &str| {
+                if rel.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{rel}/{name}")
+                }
             };
+            // As the zip reader's `check_name` does: a name that is not
+            // UTF-8, or holds a control or hidden character or a backslash,
+            // refuses the whole import (it could drive the terminal).
+            let Some(name) = raw.to_str().map(str::to_string) else {
+                return Err(format!(
+                    "the import holds {}, a name that is not UTF-8 text; nothing was read. Rename it",
+                    shown(&at(&lossy))
+                ));
+            };
+            if name.contains('\\')
+                || name
+                    .chars()
+                    .any(|c| c.is_control() || am_domain::text::is_hidden(c))
+            {
+                return Err(format!(
+                    "the import holds {}, a name with a control or hidden character or a backslash that could change what the terminal shows; nothing was read. Rename it with plain characters",
+                    shown(&at(&name))
+                ));
+            }
+            let child = at(&name);
             let meta = std::fs::symlink_metadata(entry.path())
                 .map_err(|e| format!("{child} cannot be read: {e}"))?;
             if meta.file_type().is_symlink() {
@@ -440,7 +474,10 @@ fn print_plan(out: &mut dyn Write, plan: &ImportPlan) {
     if plan.outside_instructions() {
         let _ = writeln!(out, "{OUTSIDE_HEADING}");
         for i in &plan.instructions {
-            let _ = writeln!(out, "{} ({}):", i.file, i.what);
+            // The file and what it is come from the import: behind the
+            // untrusted rule like the text itself.
+            let _ = writeln!(out, "Instruction text:");
+            let _ = write!(out, "{}", untrusted(&format!("{} ({})", i.file, i.what)));
             let _ = write!(out, "{}", untrusted(i.text.trim_end()));
         }
     }
@@ -535,14 +572,23 @@ async fn import_checked(
     let files = match read_source(source, ctx).await {
         Ok(files) => files,
         Err(words) => {
-            let _ = writeln!(err, "agentic: the import was refused: {words}");
+            // The words may quote a name from the import: escaped again.
+            let _ = writeln!(
+                err,
+                "agentic: the import was refused: {}",
+                crate::gate::neutralised(&words)
+            );
             return EXIT_ERRORS;
         }
     };
     let plan = match am_config::department::plan_import(project, &files) {
         Ok(plan) => plan,
         Err(refusal) => {
-            let _ = writeln!(err, "agentic: {refusal}");
+            let _ = writeln!(
+                err,
+                "agentic: {}",
+                crate::gate::neutralised(&refusal.to_string())
+            );
             return EXIT_ERRORS;
         }
     };

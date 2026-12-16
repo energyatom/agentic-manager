@@ -494,3 +494,157 @@ fn a_gate_moved_to_a_model_seat_is_listed_as_an_ai_seat_and_weakens_the_gate() {
     assert!(plan.privilege_widening());
     assert_eq!(tree(&root), before, "the project is unchanged");
 }
+
+// ------------------------------------------------- review round 1 (M1, M2, L2)
+
+/// The refusal of `files` as an import into `root`, in words; the project
+/// is unchanged.
+#[track_caller]
+fn refused(root: &Path, files: &BTreeMap<String, Vec<u8>>) -> String {
+    let before = tree(root);
+    let words = match plan_import(root, files) {
+        Ok(plan) => panic!("planned, not refused: {:?}", plan.files),
+        Err(e) => e.to_string(),
+    };
+    assert!(!words.contains('\u{1b}'), "no raw ESC in {words:?}");
+    assert_eq!(tree(root), before, "the project is unchanged");
+    words
+}
+
+fn seat_file(team: &str, name: &str) -> Vec<u8> {
+    format!(
+        "---\nschema_version: 2\nname: {name}\nrole: Researcher\nteam: {team}\nmodel:\n  account: local-lmstudio\n  model: example-model\n---\nA seat.\n"
+    )
+    .into_bytes()
+}
+
+/// M1: a path holding a control character (an ESC sequence that could
+/// move the terminal's cursor) is refused, its name shown escaped.
+#[test]
+fn a_path_with_a_control_character_is_refused_and_shown_escaped() {
+    let dir = tempfile::tempdir().unwrap();
+    let blank = copy(&dir, &blank_template(), "blank");
+    let team = blank_team(&blank);
+    let files = BTreeMap::from([(
+        "seats/a\u{1b}[6A\u{1b}[Jb.md".to_string(),
+        seat_file(&team, "Escaped"),
+    )]);
+    let words = refused(&blank, &files);
+    assert!(words.contains("\\u{001B}"), "{words}");
+}
+
+/// M2: two paths of one import that are the same name once case is folded
+/// are refused, naming both.
+#[test]
+fn import_paths_equal_after_case_folding_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let blank = copy(&dir, &blank_template(), "blank");
+    let team = blank_team(&blank);
+    let files = BTreeMap::from([
+        ("seats/folded.md".to_string(), seat_file(&team, "One")),
+        ("seats/Folded.md".to_string(), seat_file(&team, "Two")),
+    ]);
+    let words = refused(&blank, &files);
+    assert!(words.contains("seats/folded.md"), "{words}");
+    assert!(words.contains("seats/Folded.md"), "{words}");
+}
+
+/// M2: two paths that are the same name once Unicode-normalised (NFC and
+/// NFD spellings of one accented letter) are refused.
+#[test]
+fn import_paths_equal_after_unicode_normalisation_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let blank = copy(&dir, &blank_template(), "blank");
+    let team = blank_team(&blank);
+    let files = BTreeMap::from([
+        ("seats/caf\u{e9}.md".to_string(), seat_file(&team, "One")),
+        ("seats/cafe\u{301}.md".to_string(), seat_file(&team, "Two")),
+    ]);
+    let words = refused(&blank, &files);
+    assert!(words.contains("seats/caf"), "{words}");
+}
+
+/// M2: an import path that is a file the project already has under another
+/// spelling (case) is refused, naming both.
+#[test]
+fn an_import_path_equal_to_a_project_file_after_case_folding_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = copy(&dir, &sample(), "sample");
+    let snap = snapshot(&root);
+    let seat = snap.seats().keys().next().expect("a seat").clone();
+    let existing = format!("seats/{seat}.md");
+    let bytes = std::fs::read(root.join(&existing)).unwrap();
+    let shouted = format!("seats/{}.md", seat.to_uppercase());
+    assert_ne!(shouted, existing);
+    let files = BTreeMap::from([(shouted.clone(), bytes)]);
+    let words = refused(&root, &files);
+    assert!(words.contains(&shouted), "{words}");
+    assert!(words.contains(&existing), "{words}");
+}
+
+/// M2: a team id given twice in one import is refused, naming it.
+#[test]
+fn a_team_id_given_twice_in_one_import_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let blank = copy(&dir, &blank_template(), "blank");
+    let files = BTreeMap::from([(
+        "department.yaml".to_string(),
+        b"schema_version: 2\nteams:\n  - id: twice\n    name: First\n  - id: twice\n    name: Second\n"
+            .to_vec(),
+    )]);
+    let words = refused(&blank, &files);
+    assert!(words.contains("twice"), "{words}");
+}
+
+/// M2: an MCP server id given twice in one import is refused, naming it.
+#[test]
+fn an_mcp_server_id_given_twice_in_one_import_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let blank = copy(&dir, &blank_template(), "blank");
+    let server = |n: &str| {
+        format!(
+            "  - id: doubled\n    transport: stdio\n    command: example-{n}\n    version: 1.0.0\n    network: none\n    tools:\n      - name: list_notes\n        class: read\n"
+        )
+    };
+    let files = BTreeMap::from([(
+        "tools.yaml".to_string(),
+        format!(
+            "schema_version: 2\nmcp_servers:\n{}{}",
+            server("a"),
+            server("b")
+        )
+        .into_bytes(),
+    )]);
+    let words = refused(&blank, &files);
+    assert!(words.contains("doubled"), "{words}");
+}
+
+/// L2: hidden entries are never laid over the project; each is listed as
+/// not imported.
+#[test]
+fn hidden_entries_are_listed_as_not_imported_and_never_laid_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let blank = copy(&dir, &blank_template(), "blank");
+    let team = blank_team(&blank);
+    let before = tree(&blank);
+    let files = BTreeMap::from([
+        (".hidden.md".to_string(), b"hidden\n".to_vec()),
+        (".git/config".to_string(), b"[core]\n".to_vec()),
+        ("seats/.dot.md".to_string(), seat_file(&team, "Dot")),
+        ("seats/plain.md".to_string(), seat_file(&team, "Plain")),
+    ]);
+    let plan = plan(&blank, &files);
+    for hidden in [".hidden.md", ".git/config", "seats/.dot.md"] {
+        assert!(
+            plan.not_imported.iter().any(|(p, _)| p == hidden),
+            "{hidden} not listed: {:?}",
+            plan.not_imported
+        );
+        assert!(
+            plan.files.iter().all(|f| f.path != hidden),
+            "{hidden} laid over"
+        );
+    }
+    assert!(plan.files.iter().any(|f| f.path == "seats/plain.md"));
+    assert_eq!(tree(&blank), before);
+}
