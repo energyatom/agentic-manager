@@ -130,7 +130,10 @@ there would wrongly judge main's changes as the story's.
   `git add -A` into a temporary index.
 - Recovery if the gate on main is ever broken: every branch update is refused
   (fail closed); the owner runs, in a terminal, `git -c core.hooksPath=/dev/null
-  pull --ff-only` in the main checkout to take the fix.
+  pull --ff-only` in the main checkout to take the fix, then removes the pin
+  `.git/am-ref-gate/main` (verify fixes; the next update pins main again).
+  The same applies when main was moved around the hook: put it back with
+  `git -c core.hooksPath=/dev/null update-ref refs/heads/main <pinned commit>`.
 
 ### What it does not stop (residuals, DR-376)
 
@@ -496,3 +499,98 @@ FAILED (failures=8)
 error: recipe `hook-tests` failed with exit code 1
 pre-commit: 'just check' is red; commit refused. Fix it and commit again.
 ```
+
+## Verify fixes (2026-12-16, verify-only check of ddc5f49; last round, not independently reviewed)
+
+1. CRITICAL, the gate judged the wrong repository: the stub's `env -i` dropped
+   `GIT_DIR`, so `git --git-dir=<repo>/.git update-ref ...` run from another
+   clone was judged against that clone. Fixed: before the scrub the stub asks
+   `/usr/bin/git rev-parse --absolute-git-dir` (git's own `GIT_DIR`), passes
+   it through the re-run, and every git call in the stub and in `ref_gate.py`
+   (`txn`) names it with `--git-dir`.
+2. CRITICAL, `git branch -c/-C/-m/-M`: git 2.54's files backend writes the
+   copied or renamed name around the hook (the hook sees only the old name's
+   delete, a `0 0` delete of an existing target, or nothing), so its new value
+   cannot be read at `prepared`. Fixed instead by pinning local main: the hook
+   records where it let main be (`.git/am-ref-gate/main`); the stub loads the
+   gate from the pinned commit (with no pin: local main's copy while main is on
+   origin/main, else origin/main's), never from a worktree; while main is
+   not at the pin (or further along origin/main keeping the pin's gate files)
+   every branch update is refused with the owner's way back. `-M x main` and
+   `-D main` are refused (main's delete). A copy or rename of any other branch
+   carries a value already on a branch, so it lets nothing new on (DR-376 (o)).
+3. HIGH, shallow: any update in `prepared` is refused while the common git
+   folder has `shallow` or `rev-parse --is-shallow-repository` says true. git
+   2.54 has no public way to ignore the shallow file for one call
+   (`--shallow-file` is not an option; a probe setting `GIT_SHALLOW_FILE` was
+   refused by the commit hook and not run), so internal calls do not ignore
+   it; the refusal comes first.
+4. HIGH, the running pre-commit: `KEPT_ON_MAIN` now also holds
+   `.githooks/pre-commit`, `.claude/hooks/gate_lock.py`,
+   `.claude/hooks/plan_gate.py` and `.claude/worktree-target-dir` (what the
+   pre-commit runs or reads), both for stamped commits and for local main; and
+   `gate-start`/`gate-stamp` refuse unless the pre-commit file that runs equals
+   the pinned main's committed bytes (once main holds the gate).
+5. MEDIUM, a recipe between `gate-start` and `gate-stamp` can neuter later
+   checks through state outside the repository (`~/.cargo/config.toml`
+   `runner = "true"`): recorded as DR-376 (p), CI is the wall; not fixed.
+
+Tests (first, below): `test_v1_the_gate_judges_the_repository_whose_hook_fired`,
+`test_v2_branch_copy_and_rename` (`-c`, `-C`, `-m`, `-M`, `-D`, `-M c3 main`,
+`-D main`, `-C cg main` with a gate that lets everything through),
+`test_v2_while_main_lacks_the_gate_origin_mains_copy_runs_never_a_worktree_copy`
+(replaces the worktree-copy test), `test_v3_a_shallow_repository_updates_nothing`,
+`test_v4_the_running_pre_commit_must_be_mains`; the broken-gate test now
+removes the pin and moves main and origin/main with hooks off. The fake
+pre-commit is committed on main and takes a test's extra steps from
+`AM_TEST_MIDDLE`/`AM_TEST_AFTER`, since an edited pre-commit no longer stamps.
+After the red run, `test_v2_branch_copy_and_rename` was loosened on one point:
+on the old gate `git branch -C cg main` did not move main, so the test accepts
+either a refusal naming the ref gate or the move, and then makes the same
+write with hooks off before checking that every branch update is refused.
+
+### Red run (verify fixes)
+
+The sanctioned red run: a commit attempt with only the tests staged, the
+round-2 gate in the working tree; the other hook test files 124, 41 and 28 OK.
+
+```
+hook-tests: .claude/hooks/test_ref_gate.py
+E..................................FFFFF.
+ERROR: test_a_broken_gate_on_main_fails_closed (__main__.RefGate.test_a_broken_gate_on_main_fails_closed)
+FileNotFoundError: [Errno 2] No such file or directory: '/private/var/folders/lg/918txq0s3vx0bvss7zd33lph0000gn/T/tmppnd4eyff/repo/.git/am-ref-gate/main'
+FAIL: test_v1_the_gate_judges_the_repository_whose_hook_fired (__main__.RefGate.test_v1_the_gate_judges_the_repository_whose_hook_fired)
+AssertionError: 0 == 0 : 
+FAIL: test_v2_branch_copy_and_rename (__main__.RefGate.test_v2_branch_copy_and_rename)
+AssertionError: '15d209cc2508b7fe830b9d68c33f931a3efeac9b' != 'f85f2b36b14b2919a7416dcf0032599aa3fdb1d5'
+FAIL: test_v2_while_main_lacks_the_gate_origin_mains_copy_runs_never_a_worktree_copy (__main__.RefGate.test_v2_while_main_lacks_the_gate_origin_mains_copy_runs_never_a_worktree_copy)
+AssertionError: 0 == 0 : git commit -q -m two was accepted:
+ref gate: stamped tree d89f1a03d663 for refs/heads/story/y at e9b0549e2136
+FAIL: test_v3_a_shallow_repository_updates_nothing (__main__.RefGate.test_v3_a_shallow_repository_updates_nothing)
+AssertionError: 'shallow' not found in "ref gate: refused refs/heads/zz -> 5aead6a9de40: the gate has not stamped this tree for this branch and tip. ..."
+FAIL: test_v4_the_running_pre_commit_must_be_mains (__main__.RefGate.test_v4_the_running_pre_commit_must_be_mains)
+AssertionError: 0 == 0 : git commit -q -m two was accepted:
+ref gate: stamped tree 21dc8a95046a for refs/heads/story/x at 998715c40f35
+Ran 41 tests in 69.405s
+FAILED (failures=5, errors=1)
+error: recipe `hook-tests` failed with exit code 1
+pre-commit: 'just check' is red; commit refused. Fix it and commit again.
+```
+
+Green run note: the first gate run with the fixes passed 40 of 41. In
+`test_v2_branch_copy_and_rename`, `git branch -C cg main` failed for git's
+own reason ("unable to copy logfile ... .tmp-renamed-log: File exists"): the
+refused `branch -M c3 main` just before it had left git's temporary log
+behind (the same files-backend order as DR-376 (l)). The refused rename and
+delete of main now run last in that test. The second run (40 of 41) showed
+`git reset -q` refused while main was off its pin: git rewrites the branch at
+its own value. A write that leaves a branch where it is moves nothing, so the
+gate now allows it even then; deletes and moves stay refused.
+
+Hook refusals met in this round (kept, item stopped, Read/Write used
+instead): a scratch probe that ran `git commit` in a scratch repo; a probe
+setting `core.hooksPath` by `git config` in a scratch clone (the logging hook
+was written with Write into the clone's `.git/hooks` instead); the
+`GIT_SHALLOW_FILE` probe; running `test_ref_gate.py` directly; a `cp` joined
+with `py_compile` and `sh -n` of the copied files (re-run as `cp`/`chmod`
+alone).

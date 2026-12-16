@@ -5,21 +5,26 @@
 # the gate stamped, a documents-only change of its tip, or a commit already on
 # origin or let onto a branch by this hook; .claude/hooks/ref_gate.py decides.
 #
-# It first runs itself again with an empty environment and absolute programs
-# (/usr/bin/env, /bin/sh, /usr/bin/git, /usr/bin/python3), so nothing on PATH,
-# no exported shell function and no GIT_* variable (grafts, replacements,
-# object folders) takes part. Only `case` and `exec` run before that.
+# It first finds the repository whose hook fired (git's own GIT_DIR, through
+# /usr/bin/git), then runs itself again with an empty environment and absolute
+# programs (/usr/bin/env, /bin/sh, /usr/bin/git, /usr/bin/python3), so nothing
+# on PATH, no exported shell function and no other GIT_* variable (grafts,
+# replacements, object folders) takes part. Every git call names that folder.
 #
-# The gate's code is taken from local main's committed blob, so an edited
-# worktree copy changes nothing until it is reviewed, merged and pulled. While
-# main exists without it (the PR that adds it) the worktree's own copy runs;
-# with no local main, origin/main's (to make main from it). Otherwise, and on
-# any error, the update is refused (fail closed).
+# The gate's code is taken from the main commit this hook last let local main
+# be (its pin, am-ref-gate/main), so neither an edited worktree copy nor a main
+# moved around the hook (`git branch -C x main`) changes it. With no pin, local
+# main's copy runs while main is on origin/main; else origin/main's (installing
+# it). A worktree's own copy never runs. Otherwise, in a shallow repository and
+# on any error, the update is refused (fail closed).
 case "${1:-}" in
     --clean) ;;
-    *) exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C HOME="${HOME:-/}" \
-        GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null GIT_CONFIG_NOSYSTEM=1 /bin/sh "$0" --clean "$@" ;;
+    *) gd=$(/usr/bin/git rev-parse --absolute-git-dir </dev/null 2>/dev/null) || gd=""
+        exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C HOME="${HOME:-/}" \
+        GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null GIT_CONFIG_NOSYSTEM=1 /bin/sh "$0" --clean "$gd" "$@" ;;
 esac
+shift
+gd=${1:-}
 shift
 fail() {
     echo "ref gate: $1; ref update refused (fail closed, DR-376)." >&2
@@ -28,8 +33,16 @@ fail() {
 case "${1:-}" in
     preparing | committed | aborted) exit 0 ;;
 esac
+git() { /usr/bin/git --git-dir="$gd" "$@" </dev/null; }
+case "$gd" in
+    /*) [ -d "$gd" ] || fail "cannot find this repository's git folder" ;;
+    *) fail "cannot find this repository's git folder" ;;
+esac
 lines=$(/bin/cat) || fail "cannot read the updates"
 [ -n "$lines" ] || exit 0
+common=$(git rev-parse --path-format=absolute --git-common-dir) || fail "cannot find the common git folder"
+[ ! -e "$common/shallow" ] && [ "$(git rev-parse --is-shallow-repository)" = false ] ||
+    fail "this is a shallow repository (.git/shallow), where history cannot be checked"
 # Only updates of tags, remote-tracking refs, notes, stash and git's own
 # all-capitals refs (HEAD, ORIG_HEAD, ...), spelled exactly, end here; the
 # gate judges everything else, a case variant such as refs/Heads/ included.
@@ -45,20 +58,23 @@ done <<EOF
 $lines
 EOF
 [ -n "$judge" ] || exit 0
-git=/usr/bin/git
 py=/usr/bin/python3
 [ -x "$py" ] || fail "$py is not available"
 rel=.claude/hooks/ref_gate.py
-if $git cat-file -e "refs/heads/main:$rel" </dev/null 2>/dev/null; then
-    code=$($git cat-file blob "refs/heads/main:$rel" </dev/null) || fail "cannot read $rel from local main"
-elif $git rev-parse -q --verify "refs/heads/main^{commit}" </dev/null >/dev/null 2>&1; then
-    top=$($git rev-parse --show-toplevel </dev/null) || fail "cannot find this worktree"
-    [ -f "$top/$rel" ] || fail "$top/$rel is missing"
-    code=$(/bin/cat "$top/$rel") || fail "cannot read $top/$rel"
-elif $git cat-file -e "refs/remotes/origin/main:$rel" </dev/null 2>/dev/null; then
-    code=$($git cat-file blob "refs/remotes/origin/main:$rel" </dev/null) || fail "cannot read $rel from origin/main"
+base=""
+pin=$(/bin/cat "$common/am-ref-gate/main" 2>/dev/null) || pin=""
+if [ -n "$pin" ] && git cat-file -e "$pin:$rel" 2>/dev/null; then
+    base=$pin
+elif git cat-file -e "refs/heads/main:$rel" 2>/dev/null &&
+    { ! git rev-parse -q --verify "refs/remotes/origin/main^{commit}" >/dev/null 2>&1 ||
+        git merge-base --is-ancestor refs/heads/main refs/remotes/origin/main; }; then
+    base=$(git rev-parse --verify "refs/heads/main^{commit}") || fail "cannot read local main"
+elif git cat-file -e "refs/remotes/origin/main:$rel" 2>/dev/null; then
+    base=$(git rev-parse --verify "refs/remotes/origin/main^{commit}") || fail "cannot read origin/main"
 else
-    fail "this repository has no local main branch, so the gate cannot be loaded"
+    fail "neither local main (where the gate let it) nor origin/main holds $rel, so the gate cannot be loaded"
 fi
+code=$(git cat-file blob "$base:$rel") || fail "cannot read $rel"
 [ -n "$code" ] || fail "$rel is empty"
-printf '%s\n' "$lines" | $py -I -c "$code" txn "${1:-}" "$PPID" || fail "the gate did not accept this update"
+printf '%s\n' "$lines" | $py -I -c "$code" txn "${1:-}" "$PPID" "$gd" "$base" ||
+    fail "the gate did not accept this update"

@@ -31,7 +31,11 @@ def fake_pre_commit(middle="", after=""):
             "python3 -I .claude/hooks/ref_gate.py stamp || exit 1\n%s\n" % (middle, after))
 
 
-FAKE_PRE_COMMIT = fake_pre_commit()
+# The pre-commit committed on main: the running pre-commit must equal main's
+# bytes (verify fixes, item 4), so a test's extra steps come in through
+# AM_TEST_MIDDLE and AM_TEST_AFTER, not by editing the file.
+FAKE_PRE_COMMIT = fake_pre_commit(middle='eval "${AM_TEST_MIDDLE:-}"', after='eval "${AM_TEST_AFTER:-}"')
+PERMISSIVE_GATE = "import sys\nsys.exit(0)\n"
 # Rewrites every field `key` of the stamps just written (run from the hook).
 TAMPER = ("python3 -I -c 'import glob, json, sys\n"
           "for p in glob.glob(\".git/am-ref-gate/*.json\"):\n"
@@ -127,8 +131,22 @@ class RefGate(unittest.TestCase):
         return subprocess.run(list(argv), cwd=self.repo, env=self.env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
-    def set_pre_commit(self, text):
-        put(self.repo, ".githooks/pre-commit", text, 0o755)
+    def pre_commit_steps(self, middle="", after=""):
+        """Extra steps for the committed fake pre-commit (see FAKE_PRE_COMMIT)."""
+        self.env["AM_TEST_MIDDLE"] = middle
+        self.env["AM_TEST_AFTER"] = after
+
+    def hooks_off(self, *args, cwd=None):
+        return self.ok("-c", "core.hooksPath=/dev/null", *args, cwd=cwd)
+
+    def side_commit(self, rel, text):
+        """A commit on top of HEAD changing `rel`, made with hooks off; HEAD stays."""
+        put(self.repo, rel, text)
+        self.ok("add", "-A")
+        tree = self.ok("write-tree")
+        sha = self.ok("commit-tree", tree, "-p", "HEAD", "-m", "side " + rel)
+        self.ok("reset", "-q", "--hard")
+        return sha
 
     def gated_tip(self, text="gated\n"):
         self.change(text)
@@ -247,16 +265,16 @@ class RefGate(unittest.TestCase):
         for n, (field, value) in enumerate((("time", "0"), ("branch", '"refs/heads/side"'), ("head", '"none"'),
                                             ("tree", '"0" * 40'), ("git_pid", "1"), ("git_start", '"x"'),
                                             ("v", "1"))):
-            self.set_pre_commit(fake_pre_commit(after=TAMPER % (value, field)))
+            self.pre_commit_steps(after=TAMPER % (value, field))
             self.change("edit %d\n" % n)
             self.refused("commit", "-q", "-m", field, ref="refs/heads/story/x")
             self.ok("reset", "-q")
-        self.set_pre_commit(fake_pre_commit(after="echo 'not json' > \"$(ls .git/am-ref-gate/*.json)\""))
+        self.pre_commit_steps(after="echo 'not json' > \"$(ls .git/am-ref-gate/*.json)\"")
         self.change("not json\n")
         self.refused("commit", "-q", "-m", "not json", ref="refs/heads/story/x")
 
     def test_r1_4_the_tree_must_not_change_while_the_gate_runs(self):
-        self.set_pre_commit(fake_pre_commit(middle="echo changed > src/a.txt"))
+        self.pre_commit_steps(middle="echo changed > src/a.txt")
         self.change("two\n")
         self.refused("commit", "-q", "-m", "two", ref="refs/heads/story/x")
         self.assertEqual(self.stamp_files(), [])
@@ -350,7 +368,7 @@ class RefGate(unittest.TestCase):
         self.refused("commit", "-q", "-n", ref="refs/heads/story/x", env=env)
         # The hook's own file run as the editor gets an argument, not a hook's run.
         env = dict(self.env, GIT_EDITOR=os.path.join(self.repo, ".githooks", "pre-commit"))
-        self.set_pre_commit(fake_pre_commit(after='[ -n "$1" ] && echo "msg" > "$1"; true'))
+        env["AM_TEST_AFTER"] = '[ -n "$1" ] && echo "msg" > "$1"; true'
         self.refused("commit", "-q", "--no-verify", ref="refs/heads/story/x", env=env)
         self.assertEqual(self.stamp_files(), [])
 
@@ -505,7 +523,9 @@ class RefGate(unittest.TestCase):
         self.change("two\n")
         self.refused("commit", "-q", "--no-verify", "-m", "two", ref="refs/heads/story/x")
 
-    def test_the_worktree_copy_runs_while_main_lacks_the_gate(self):
+    def test_v2_while_main_lacks_the_gate_origin_mains_copy_runs_never_a_worktree_copy(self):
+        # Verify fixes, item 2: a worktree's own copy never runs; while local
+        # main has no gate, origin/main's does (installing it), else refused.
         boot = os.path.join(self.t, "boot")
         self.ok("init", "-q", "-b", "main", boot, cwd=self.t)
         put(boot, "src/a.txt", "one\n")
@@ -515,8 +535,11 @@ class RefGate(unittest.TestCase):
         install(boot)
         self.ok("add", "-A", cwd=boot)
         self.ok("commit", "-q", "-m", "hooks", cwd=boot)
+        hooks = self.rev("HEAD", cwd=boot)
         self.ok("config", "core.hooksPath", ".githooks", cwd=boot)
         self.change("two\n", cwd=boot)
+        self.refused("commit", "-q", "-m", "two", ref="refs/heads/story/y", cwd=boot)
+        self.hooks_off("update-ref", "refs/remotes/origin/main", hooks, cwd=boot)
         self.ok("commit", "-q", "-m", "two", cwd=boot)
         self.change("three\n", cwd=boot)
         self.refused("commit", "-q", "--no-verify", "-m", "three", ref="refs/heads/story/y", cwd=boot)
@@ -535,12 +558,101 @@ class RefGate(unittest.TestCase):
         self.assertEqual(self.rev("refs/heads/main"), self.rev("refs/remotes/origin/main"))
 
     def test_a_broken_gate_on_main_fails_closed(self):
-        self.ok("switch", "-q", "main")
-        put(self.repo, GATE, BROKEN_GATE)
-        self.ok("add", "-A")
-        self.ok("-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "broken")
-        self.ok("switch", "-q", "story/x")
+        broken = self.side_commit(GATE, BROKEN_GATE)
+        self.hooks_off("update-ref", "refs/heads/main", broken)
+        self.hooks_off("update-ref", "refs/remotes/origin/main", broken)
+        os.remove(os.path.join(self.repo, STAMPS, "main"))  # no pin: main's own copy loads
         self.refused("branch", "b6", ref="refs/heads/b6")
+
+    # -- verify fixes (2026-12-16) -------------------------------------------
+
+    def test_v1_the_gate_judges_the_repository_whose_hook_fired(self):
+        # Item 1: `git --git-dir=<repo>/.git ...` run from another clone whose
+        # main has a gate that lets everything through.
+        plain = os.path.join(self.t, "plain")
+        self.ok("init", "-q", "-b", "main", plain, cwd=self.t)
+        put(plain, GATE, PERMISSIVE_GATE)
+        self.ok("add", "-A", cwd=plain)
+        self.ok("commit", "-q", "-m", "permissive", cwd=plain)
+        new = self.ungated()
+        p = self.git("--git-dir=" + os.path.join(self.repo, ".git"), "update-ref", "refs/heads/viaB", new, cwd=plain)
+        self.assertNotEqual(p.returncode, 0, p.stderr)
+        self.assertIn("ref gate", p.stderr)
+        self.assertIsNone(self.rev("refs/heads/viaB"))
+        self.assertIsNone(self.rev("refs/heads/viaB", cwd=plain))
+
+    def test_v2_branch_copy_and_rename(self):
+        # Item 2: git writes a copied or renamed branch around the hook (it
+        # sees only the old name's delete, or nothing), so local main is
+        # pinned: the pinned main's gate runs, and while main is not where the
+        # gate let it, every branch update is refused.
+        tip = self.gated_tip()
+        self.ok("branch", "-c", "story/x", "c1")
+        self.ok("branch", "-C", "story/x", "c1")
+        self.ok("branch", "-m", "c1", "m1")
+        self.ok("branch", "-c", "m1", "c2")
+        self.ok("branch", "-M", "m1", "c2")
+        self.assertEqual(self.rev("refs/heads/c2"), tip)
+        self.ok("branch", "-D", "c2")
+        # A branch holding a gate that lets everything through, copied onto main.
+        cg = self.side_commit(GATE, PERMISSIVE_GATE)
+        self.hooks_off("branch", "cg", cg)
+        p = self.git("branch", "-C", "cg", "main")
+        if self.rev("refs/heads/main") != cg:
+            self.assertIn("ref gate", p.stderr, "git branch -C cg main failed for another reason")
+            # The same write as a copy made around the hook.
+            self.hooks_off("update-ref", "refs/heads/main", cg)
+        err = self.refused("branch", "b7", ref="refs/heads/b7")
+        self.assertIn("local main", err)
+        self.change("two\n")
+        self.refused("commit", "-q", "-m", "two", ref="refs/heads/story/x")
+        self.ok("reset", "-q")
+        # Put back where the gate let it, everything works again.
+        self.hooks_off("update-ref", "refs/heads/main", self.rev("refs/remotes/origin/main"))
+        self.ok("branch", "b7")
+        # Renaming onto main deletes main first, which is refused (and git
+        # may leave its temporary log behind, so this comes last).
+        self.ok("branch", "c3", tip)
+        self.refused("branch", "-M", "c3", "main", ref="refs/heads/main")
+        self.refused("branch", "-D", "main", ref="refs/heads/main")
+
+    def test_v3_a_shallow_repository_updates_nothing(self):
+        # Item 3: .git/shallow cuts history, so reachability means nothing.
+        new = self.ungated()
+        self.ok("reset", "-q", "--hard")
+        put(self.repo, ".git/shallow", self.rev("refs/remotes/origin/main") + "\n")
+        err = self.refused("update-ref", "refs/heads/zz", new, ref="refs/heads/zz")
+        self.assertIn("shallow", err)
+        self.refused("branch", "b8", ref="refs/heads/b8")
+        os.remove(os.path.join(self.repo, ".git/shallow"))
+        self.ok("branch", "b8")
+
+    def test_v4_the_running_pre_commit_must_be_mains(self):
+        # Item 4: a pre-commit edited to run only the gate's two steps stamps
+        # nothing.
+        put(self.repo, ".githooks/pre-commit", fake_pre_commit(), 0o755)
+        self.change("two\n")
+        self.refused("commit", "-q", "-m", "two", ref="refs/heads/story/x")
+        self.assertEqual(self.stamp_files(), [])
+        self.ok("checkout", "-q", "HEAD", "--", ".githooks/pre-commit")
+        self.ok("reset", "-q")
+        # The pre-commit's helpers are kept from main like the gate itself.
+        for rel in (".githooks/pre-commit", ".claude/hooks/gate_lock.py", ".claude/hooks/plan_gate.py"):
+            self.ok("checkout", "-q", "HEAD", "--", ".githooks/pre-commit")
+            if rel == ".githooks/pre-commit":
+                with open(os.path.join(self.repo, rel), "a") as f:
+                    f.write("# edited\n")
+            else:
+                put(self.repo, rel, "# new helper\n")
+            self.change("try %s\n" % rel)
+            self.refused("commit", "-q", "-m", "try", ref="refs/heads/story/x")
+            self.ok("reset", "-q", "--hard")
+            self.git("clean", "-q", "-f", "-d", "--", ".claude")
+        # And main never moves to a commit that changes one of them.
+        side = self.side_commit(".claude/hooks/plan_gate.py", "# changed\n")
+        self.hooks_off("update-ref", "refs/remotes/origin/main", side)
+        self.ok("switch", "-q", "main")
+        self.refused("merge", "-q", "--ff-only", "origin/main", ref="refs/heads/main")
 
     def test_r2_5_programs_and_functions_on_path_are_not_used(self):
         # Finding 5: a python3, cat or ps on PATH, or an exported shell

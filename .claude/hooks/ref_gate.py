@@ -14,9 +14,15 @@
 # main ignoring case; refs/replace/ and anything else are refused. git runs
 # with a scrubbed environment, no grafts, no replacements, no commit-graph.
 #
+# Only the repository whose hook fired is judged (the stub passes its git dir).
+# Local main is pinned (am-ref-gate/main): git writes `branch -c/-C/-m/-M`
+# around this hook, so while main is not where the gate let it (or on
+# origin/main, keeping the pinned main's gate files) every branch update is
+# refused, and the gate that runs is the pinned main's (the stub passes it).
+#
 # A branch may move only to:
-# - local main: an ancestor of origin/main that keeps main's ref gate and stub
-#   byte for byte; main is never deleted;
+# - local main: an ancestor of origin/main that keeps main's gate files
+#   (KEPT_ON_MAIN) byte for byte; main is never deleted;
 # - a commit on origin (refs/remotes/origin/*) or below a tip this hook let
 #   onto a branch (its ledger), never merely "on a local branch";
 # - a documents-only change of its tip (regular files under docs/ or
@@ -43,7 +49,12 @@ MAIN = "refs/heads/main"
 ORIGIN_MAIN = "refs/remotes/origin/main"
 GATE = ".claude/hooks/ref_gate.py"
 STUB = ".githooks/reference-transaction"
-KEPT_ON_MAIN = (GATE, STUB)
+PRE_COMMIT = ".githooks/pre-commit"
+# The gate and every file git's pre-commit runs or reads on the way to it.
+KEPT_ON_MAIN = (GATE, STUB, PRE_COMMIT, ".claude/hooks/gate_lock.py", ".claude/hooks/plan_gate.py",
+                ".claude/worktree-target-dir")
+GITDIR = None  # the repository whose hook fired (txn); None: found from the working folder
+BASE = None  # the main commit whose gate runs (txn)
 DOCS = ("docs/", "_bmad-output/")
 OTHER_REFS = ("refs/tags/", "refs/remotes/", "refs/notes/", "refs/bisect/", "refs/rewritten/", "refs/worktree/",
               "refs/prefetch/")
@@ -68,7 +79,8 @@ def clean_env(extra=None):
 
 
 def git(*args, extra=None, cwd=None, check=True, input=None):
-    p = subprocess.run([GIT, "-c", "core.commitGraph=false", *args], input=input, stdout=subprocess.PIPE,
+    where = ["--git-dir=" + GITDIR] if GITDIR else []
+    p = subprocess.run([GIT, *where, "-c", "core.commitGraph=false", *args], input=input, stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, env=clean_env(extra), cwd=cwd,
                        stdin=None if input is not None else subprocess.DEVNULL)
     if check and p.returncode != 0:
@@ -110,7 +122,66 @@ def blob_text(commit, path):
 
 
 def stamp_dir():
-    return os.path.join(os.path.abspath(out("rev-parse", "--git-common-dir")), STAMPS)
+    return os.path.join(out("rev-parse", "--path-format=absolute", "--git-common-dir"), STAMPS)
+
+
+def ancestor(a, b):
+    return git("merge-base", "--is-ancestor", a, b, check=False).returncode == 0
+
+
+def same_gate(a, b):
+    return all(blob(a, p) == blob(b, p) for p in KEPT_ON_MAIN)
+
+
+# -- local main's pin: where this hook last let main be -----------------------
+
+def pin_path():
+    return os.path.join(stamp_dir(), "main")
+
+
+def read_pin():
+    try:
+        with open(pin_path()) as f:
+            oid = f.read().strip()
+    except FileNotFoundError:
+        return ""
+    if not is_oid(oid):
+        raise RuntimeError("unreadable pin of local main %s" % pin_path())
+    return oid
+
+
+def write_pin(oid):
+    os.makedirs(stamp_dir(), exist_ok=True)
+    part = "%s.%d.part" % (pin_path(), os.getpid())
+    with open(part, "w") as f:
+        f.write(oid + "\n")
+    os.replace(part, pin_path())
+
+
+def main_misplaced(pin):
+    """Why local main is not where the gate let it, or None."""
+    cur = current(MAIN)
+    if pin:
+        if cur == pin or (cur and ancestor(cur, ORIGIN_MAIN) and (ancestor(pin, cur) or ancestor(cur, pin))
+                          and same_gate(cur, pin)):
+            return None
+    elif not cur or not current(ORIGIN_MAIN) or ancestor(cur, ORIGIN_MAIN):
+        return None
+    return ("local main is at %s, where this hook did not let it (git writes `branch -c/-C/-m/-M` around "
+            "it), so no branch moves; the owner puts main back with `git -c core.hooksPath=/dev/null "
+            "update-ref refs/heads/main %s`" % ((cur or "nothing")[:12], (pin or "origin/main")[:12]))
+
+
+def trusted_base():
+    """The main commit whose gate runs, as the stub picks it, or None."""
+    pin = read_pin()
+    if pin and blob(pin, GATE):
+        return pin
+    main = current(MAIN)
+    if main and blob(main, GATE) and (not current(ORIGIN_MAIN) or ancestor(main, ORIGIN_MAIN)):
+        return main
+    origin = current(ORIGIN_MAIN)
+    return origin if origin and blob(origin, GATE) else None
 
 
 # -- the ledger: the branch tips this hook let through ------------------------
@@ -213,7 +284,7 @@ def committing_git():
             _, git_start, git_args = process(ppid)
             if (os.path.basename(git_args[0]) == "git" and a_plain_commit(git_args)
                     and cwd_of(ppid) == top):
-                return ppid, git_start
+                return ppid, git_start, hook
             return None
         if os.path.basename(args[0]) == "git":
             return None
@@ -281,12 +352,12 @@ def justfile_refusal(main_text, new_text):
 
 def keeps_main(new):
     """Why a stamped commit does not keep main's gate, or None."""
-    if blob(MAIN, GATE) is None:
+    if blob(BASE, GATE) is None:
         return None  # main has no gate yet (installing it)
     for path in KEPT_ON_MAIN:
-        if blob(new, path) != blob(MAIN, path):
+        if blob(new, path) != blob(BASE, path):
             return "it changes %s, which runs this gate; a gate change is the owner's" % path
-    main_just = blob_text(MAIN, "justfile")
+    main_just = blob_text(BASE, "justfile")
     if main_just is not None and "gate-stamp" in main_just:
         return justfile_refusal(main_just, blob_text(new, "justfile"))
     return None
@@ -340,7 +411,7 @@ def stamp_refusal(path, ref, cur, tree, new, new_parents, gitpid):
     return keeps_main(new)
 
 
-def judge(ref, new, used, gitpid):
+def judge(ref, new, used, gitpid, pin, misplaced):
     """Why `ref` may not move to `new`, or None; a stamp it uses is added to `used`."""
     if PSEUDO.fullmatch(ref) or ref == "refs/stash" or ref.startswith(OTHER_REFS):
         return None
@@ -357,22 +428,26 @@ def judge(ref, new, used, gitpid):
     for other in out("for-each-ref", "--format=%(refname)", "refs/heads/").split("\n"):
         if other and other != ref and other.lower() == lower:
             return "this names the branch %s in other letters" % other
+    if ref == MAIN and set(new) == {"0"}:
+        return "local main is never deleted"
     if set(new) == {"0"}:
-        return "local main is never deleted" if ref == MAIN else None
+        return misplaced
     cur = current(ref)
     if new == cur:
-        return None
+        return None  # moves nothing
+    if ref != MAIN and misplaced:
+        return misplaced
     kind = out("cat-file", "-t", new)
     if kind != "commit":
         return "a branch may point only at a commit, not a %s" % kind
     if ref == MAIN:
-        if git("merge-base", "--is-ancestor", new, ORIGIN_MAIN, check=False).returncode != 0:
+        if not ancestor(new, ORIGIN_MAIN):
             return "local main moves only to a commit on origin/main"
-        for path in KEPT_ON_MAIN:
-            old = blob(cur, path) if cur else None
-            if old is not None and blob(new, path) != old:
-                return ("this would change main's %s, which runs this gate; the owner takes a gate change in a "
-                        "terminal with `git -c core.hooksPath=/dev/null pull --ff-only`" % path)
+        old = cur or pin
+        if old and blob(old, GATE) is not None and not same_gate(new, old):
+            return ("this would change one of main's gate files (%s); the owner takes a gate change in a "
+                    "terminal with `git -c core.hooksPath=/dev/null pull --ff-only`, then removes the pin "
+                    "am-ref-gate/main in the git folder" % ", ".join(KEPT_ON_MAIN))
         return None
     if known(new):
         return None
@@ -387,11 +462,17 @@ def judge(ref, new, used, gitpid):
     return why
 
 
-def txn(state, gitpid):
+def txn(state, gitpid, gitdir, base):
+    global GITDIR, BASE
     if state in ("preparing", "committed", "aborted"):
         return 0
+    if not os.path.isabs(gitdir) or not os.path.isdir(gitdir) or not is_oid(base):
+        raise RuntimeError("the hook did not name its repository and gate")
+    GITDIR, BASE = gitdir, base
     data = sys.stdin.buffer.read().decode("utf-8")
-    used, refusals, seen, tips = [], [], set(), []
+    pin = read_pin()
+    misplaced = main_misplaced(pin)
+    used, refusals, seen, tips, main_to = [], [], set(), [], None
     for line in data.splitlines():
         if not line:
             continue
@@ -402,17 +483,23 @@ def txn(state, gitpid):
         if (ref, new) in seen:
             continue
         seen.add((ref, new))
-        why = judge(ref, new, used, gitpid)
+        why = judge(ref, new, used, gitpid, pin, misplaced)
         if why:
             refusals.append("%s -> %s: %s" % (ref, new[:12], why))
         elif ref.startswith("refs/heads/") and is_oid(new) and set(new) != {"0"}:
             tips.append(new)
+            if ref == MAIN:
+                main_to = new
     if refusals:
         sys.stderr.write("ref gate: refused " + "; ".join(refusals) + ". " + HELP + "\n")
         return 1
     for path in used:
         os.unlink(path)  # single use
     record(tips)
+    if main_to is None and not misplaced and current(MAIN) != pin:
+        main_to = current(MAIN)
+    if main_to:
+        write_pin(main_to)
     return 0
 
 
@@ -438,7 +525,15 @@ def step(mode):
     if git_proc is None:
         print("ref gate: not inside a git commit's own pre-commit hook, so nothing is stamped")
         return 0
-    pid, start = git_proc
+    pid, start, hook = git_proc
+    base = trusted_base()
+    if base is not None:
+        want = git("cat-file", "blob", "%s:%s" % (base, PRE_COMMIT), check=False)
+        with open(hook, "rb") as f:
+            have = f.read()
+        if want.returncode != 0 or want.stdout != have:
+            raise RuntimeError("the pre-commit that runs (%s) is not the one committed on main, so nothing is "
+                               "stamped" % hook)
     d = stamp_dir()
     os.makedirs(d, exist_ok=True)
     run = os.path.join(d, "run-%d.start" % pid)
@@ -476,11 +571,11 @@ def step(mode):
 
 
 def main(argv):
-    if argv[:1] == ["txn"] and len(argv) == 3:
-        return txn(argv[1], argv[2])
+    if argv[:1] == ["txn"] and len(argv) == 5:
+        return txn(*argv[1:])
     if argv in (["start"], ["stamp"]):
         return step(argv[0])
-    raise RuntimeError("usage: ref_gate.py txn <state> <git pid> | start | stamp")
+    raise RuntimeError("usage: ref_gate.py txn <state> <git pid> <git dir> <main commit> | start | stamp")
 
 
 if __name__ == "__main__":
