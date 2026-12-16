@@ -16,7 +16,10 @@
 name: ci
 
 on:
+  # Owner, 2026-12-16: push runs only on main; a PR branch is covered by its
+  # pull_request run (the same job names, so the required checks still report).
   push:
+    branches: [main]
   pull_request:
 
 permissions:

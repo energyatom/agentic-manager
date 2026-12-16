@@ -186,6 +186,21 @@ fn the_changes_job_feeds_the_macos_job_which_runs_unless_explicitly_false() {
     );
 }
 
+/// Owner decision: push runs only on main; pull requests are covered by their
+/// own pull_request run, which still reports every required check.
+#[test]
+fn push_is_limited_to_main_and_pull_requests_still_run() {
+    let text = ci();
+    let on = text
+        .split("\non:\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\npermissions:").next())
+        .unwrap_or("");
+    assert!(on.contains("  pull_request:\n"), "{on}");
+    let push = on.split("  push:\n").nth(1).unwrap_or("");
+    assert!(push.contains("branches: [main]"), "{on}");
+}
+
 #[test]
 fn the_linux_jobs_always_run_and_the_linux_job_runs_the_register_check() {
     let text = ci();
