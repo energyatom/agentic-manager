@@ -332,9 +332,10 @@ class Hook(unittest.TestCase):
                         "git commit -m x >> notes.txt",
                         "git commit -m \"$(cat <<'EOF' > crates/a.rs\nx\nEOF\n)\"",
                         "git stash && git commit -m x",
-                        "git checkout other -- src.rs && git commit -m x",
-                        "bash script.sh && git commit -m x"):
+                        "git checkout other -- src.rs && git commit -m x"):
             self.assert_refused(command, "alone")
+        # DR-360: a script the hook cannot find or read cannot be checked.
+        self.assert_refused("bash script.sh && git commit -m x", "cannot tell")
         self.assert_refused("xargs git commit -m x < /dev/null", "plain form")
 
     def test_commit_in_a_subshell(self):
@@ -357,7 +358,10 @@ class Hook(unittest.TestCase):
 
     def test_a_here_document_is_data_unless_a_shell_reads_it(self):
         self.assert_not_gated("gh pr create --title t --body \"$(cat <<'EOF'\nRun the git commit hook tests\nEOF\n)\"")
-        self.assert_not_gated("python3 - <<'EOF'\nprint('it\\'s git commit text')\nEOF\ngit diff --stat")
+        # DR-347: code an interpreter reads that names git and commit may
+        # commit (DR-360's script route), so it is refused; other code is not.
+        self.assert_refused("python3 - <<'EOF'\nprint('it\\'s git commit text')\nEOF\ngit diff --stat", "cannot tell")
+        self.assert_not_gated("python3 - <<'EOF'\nprint('it\\'s a note')\nEOF\ngit diff --stat")
         self.assert_not_gated("cat <<EOF > notes.txt\ngit commit -m x\nEOF")
         self.assert_refused("bash <<'EOF'\ngit commit -m x\nEOF", "plain form")
         self.assert_gated("cat <<EOF\nnotes\nEOF\ngit commit -m x")
@@ -501,12 +505,13 @@ class Hook(unittest.TestCase):
         self.assert_refused("git commit -m x", cwd=self.t)
 
     def test_the_overnight_compound_command_is_refused(self):
-        # A here-document write and a documents-only commit in one command
-        # that the hook cannot read.
+        # A here-document write and a documents-only commit in one command:
+        # DR-347 reads it (a hyphenated end word), and the write beside the
+        # commit refuses it.
         command = ("cat > notes.md <<'END-OF-FILE'\nit's a note\nEND-OF-FILE\n"
                    "git -C %s commit --no-verify -m x" % self.wt)
         for cwd in (self.main, self.wt):
-            self.assert_refused(command, "cannot tell", cwd=cwd)
+            self.assert_refused(command, "alone", cwd=cwd)
 
     def assert_worktree_refused(self, name, config, why):
         hook = self.hook_with_config(name, config)
@@ -1066,9 +1071,10 @@ class Hook(unittest.TestCase):
             self.assert_refused(command % self.wt, "plain form")
 
     def test_a_commit_in_a_process_substitution_is_seen(self):
+        # DR-347: inside a substitution, so not the plain form.
         self.wt_case("src.rs")
-        self.assert_no_verify_refused("cat <(git -C %s commit -n -am x)" % self.wt)
-        self.assert_no_verify_refused("echo >(git -C %s commit -n -am x)" % self.wt)
+        self.assert_refused("cat <(git -C %s commit -n -am x)" % self.wt, "plain form")
+        self.assert_refused("echo >(git -C %s commit -n -am x)" % self.wt, "plain form")
 
     def test_a_commit_run_by_another_program_is_refused(self):
         wt = self.wt
@@ -1081,14 +1087,16 @@ class Hook(unittest.TestCase):
 
     def test_an_alias_to_commit_is_refused(self):
         main, wt = self.new_repo()
-        self.assert_refused("git -C %s -c alias.ci='commit --no-verify' ci -am x" % wt, "skip git's hooks", cwd=wt)
+        self.assert_refused("git -C %s -c alias.ci='commit --no-verify' ci -am x" % wt, "does not know", cwd=wt)
         git("config", "alias.ci", "commit --no-verify", cwd=main)
         git("config", "alias.sh", "!git commit -n", cwd=main)
         git("config", "alias.c2", "ci", cwd=main)
         git("config", "alias.st2", "status", cwd=main)
         for sub in ("ci", "sh", "c2"):
             self.assert_refused("git -C %s %s -am x" % (wt, sub), "alias", cwd=wt)
-        self.assert_not_gated("git -C %s st2" % wt, cwd=wt)
+        # Review round 2 (2026-12-16): no subcommand is looked up, so even an
+        # alias for status is refused.
+        self.assert_refused("git -C %s st2" % wt, "does not know", cwd=wt)
         self.assert_not_gated("git -C %s worktree list" % wt, cwd=wt)
 
     def test_a_git_read_that_writes_a_file_is_a_write(self):
@@ -1307,6 +1315,476 @@ class Hook(unittest.TestCase):
             rc, err = self.run_hook("git -C %s commit -m x" % self.wt, full=True)
         self.assertEqual(rc, 2, err)
         self.assertIn(BUSY, err)
+
+    # DR-347 (owner, 2026-12-15): the hook parses the command, so a commit is
+    # what runs `git commit`, never the words. Each row is one case: "free"
+    # (no commit: allowed even with the build dir's lock held), "gated" (a
+    # plain commit: checked, allowed with the lock free) or a refusal reason
+    # (refused with the lock free, before any gate check). WT, MAIN and TMP
+    # stand for the worktree, the main checkout and the scratch folder.
+    def run_corpus(self, rows, cwd=None):
+        failed = []
+        for expect, command in rows:
+            command = command.replace("WT", self.wt).replace("MAIN", self.main).replace("TMP", self.t)
+            self.setUp()
+            if expect == "free":
+                with self.lock_held():
+                    rc, err = self.run_hook(command, cwd=cwd, full=True)
+                ok = rc == 0
+            elif expect == "gated":
+                with self.lock_held():
+                    rc, err = self.run_hook(command, cwd=cwd, full=True)
+                ok = rc == 2 and BUSY in err
+                if ok:
+                    rc, err = self.run_hook(command, cwd=cwd, full=True)
+                    ok = rc == 0
+            elif expect == "refused":
+                # Refused by the command check, not by a later state check.
+                rc, err = self.run_hook(command, cwd=cwd, full=True)
+                ok = rc == 2 and "refused" in err and BUSY not in err and "documents-only" not in err
+            else:
+                rc, err = self.run_hook(command, cwd=cwd, full=True)
+                ok = rc == 2 and expect in err and BUSY not in err
+            if not ok:
+                failed.append("%s: %r -> %d %s" % (expect, command, rc, err.strip()[:160]))
+        self.assertEqual(failed, [], "\n" + "\n".join(failed))
+
+    # (1) The false positives of 2026-12-13..15.
+    def test_dr347_words_that_are_not_a_commit(self):
+        self.run_corpus([
+            ("free", "m() { gh pr merge \"$1\" --squash --delete-branch --subject \"$2\"; }; "
+                     "m 196 'Hooks: the commit hook' && git -C WT log -1"),
+            ("free", "m() { gh pr merge \"$1\" --squash && git -C \"$2\" worktree remove \"$2\"; }; m 196 WT"),
+            ("free", "function m { gh pr merge \"$1\" --squash --subject 'git commit'; }\nm 196"),
+            ("free", "gh pr view 1 && git -C WT archive HEAD docs | tar -t | head"),
+            ("free", "cat > TMP/x.md <<'EOF'\nRun cargo test, then git commit -m x\nEOF\ngh pr view 1"),
+            ("free", "cat > TMP/x.md <<EOF\ncargo build && git commit -n -m x\nEOF\ngh pr view 1"),
+            ("free", "gh pr create --title t --body \"$(cat <<'EOF'\ngit commit -n, cargo fmt\nEOF\n)\" && gh pr view"),
+            ("free", "git -C WT status && git -C WT commit --dry-run -m x && gh pr list"),
+            ("free", "gh pr list; git -C WT commit --dry-run --no-verify -am x | head"),
+            ("free", "git ls-remote origin && gh pr checks 196"),
+            ("free", "gh pr merge 196 --squash --subject 'git commit hook' && git -C WT worktree list"),
+            ("free", "cat > TMP/notes.md <<'END-OF-FILE'\nit's a note\nEND-OF-FILE\ngit -C WT log -1"),
+            ("free", "gh pr view 1 && git -C WT ls-remote origin && git -C WT rev-parse HEAD && "
+                     "git -C WT merge-base HEAD HEAD && git -C WT branch --list && git -C WT worktree list && "
+                     "git -C WT remote -v && git -C WT config --get core.hooksPath; git -C WT describe --always"),
+            ("free", "gh pr diff 199 | head && git -C WT show --stat HEAD && git -C WT cat-file -t HEAD"),
+            ("free", "echo \"git commit -m x\" > TMP/n.txt && cat TMP/n.txt"),
+            ("free", "printf '%s\\n' git commit && git -C WT log --format='%H commit' | head"),
+            ("free", "bash -c 'echo git commit -n'"),
+            ("free", "for f in a b; do echo \"$f\"; done && git -C WT status"),
+            ("free", "gh pr merge 5 --squash --body \"$(printf 'the commit hook')\""),
+            ("free", "python3 -c 'print(1)' && git -C WT status"),
+            ("free", "python3 -c 'import sys; print(sys.argv)' a b && perl -pi -e 's/a/b/' TMP/n.txt"),
+            ("free", "x=$(git -C WT rev-parse HEAD); echo \"$x\""),
+            ("free", "[ -f TMP/n.txt ] && ls TMP/*.txt && git -C WT show HEAD@{1} | head"),
+            ("free", "cd WT && cargo check 2>&1 | tail -5; git -C WT push -u origin b"),
+            ("free", "gh pr create --title 'Hooks: x' --body-file TMP/n.txt && gh pr checks --watch"),
+            ("free", "python3 -I WT/.claude/hooks/plan_gate.py --help; just --list"),
+            ("free", "git -C WT diff --stat HEAD~1...HEAD -- docs/ && git -C WT log --oneline -5 | cat"),
+            ("free", "find TMP -name '*.txt' -exec rm -f {} \\; && echo {a,b}"),
+        ])
+
+    def test_dr347_plain_commits_beside_read_only_git(self):
+        self.run_corpus([
+            ("gated", "git -C WT add docs/a.md && git -C WT commit -m \"$(cat <<'END-MSG'\n"
+                      "Docs: it's (DR-347) \"quoted\"\nEND-MSG\n)\""),
+            ("gated", "git -C WT commit -F - <<'MSG-1'\nHooks: it's done (x)\nMSG-1"),
+            ("gated", "git -C WT commit -m x && git -C WT log -1 && git -C WT show --stat"),
+            # Review 2026-12-16: ls-remote's options can run a program.
+            ("alone", "git -C WT commit -m x && git -C WT ls-remote origin"),
+            ("gated", "git -C WT branch --list && git -C WT commit -m x && git -C WT worktree list"),
+            ("gated", "git -C WT config --get core.hooksPath && git -C WT commit -m x"),
+        ])
+
+    def test_dr347_writes_and_other_git_beside_a_commit_are_refused(self):
+        self.run_corpus([
+            ("alone", "git -C WT fetch && git -C WT commit -m x"),
+            ("alone", "git -C WT pull && git -C WT commit -m x"),
+            ("alone", "git -C WT branch new && git -C WT commit -m x"),
+            ("alone", "git -C WT config user.name x && git -C WT commit -m x"),
+            ("alone", "git -C WT archive -o TMP/a.tar HEAD && git -C WT commit -m x"),
+            ("alone", "gh pr merge 5 && git -C WT commit -m x"),
+            ("alone", "git -C WT commit -m --dry-run && gh pr list"),
+            ("plain form", "m() { echo; }; git -C WT commit -m x"),
+            ("plain form", "git -C WT commit --dry -m x && gh pr list"),
+        ])
+
+    # (3) Real commits in every disguise: refused before any gate check.
+    def test_dr347_disguised_commits_are_refused(self):
+        self.run_corpus([
+            ("plain form", "xargs git -C WT commit -m x < /dev/null"),
+            ("cannot tell", "echo commit | xargs git -C WT"),
+            ("cannot tell", "echo commit | xargs -I{} git -C WT {} -m x"),
+            ("plain form", "eval 'git -C WT commit -m x'"),
+            ("plain form", "eval git -C WT commit -m x"),
+            ("plain form", "bash -c 'git -C WT commit -m x'"),
+            ("plain form", "bash -lc \"git -C WT commit -m x\""),
+            ("cannot tell", "sh -c 'cd WT && git commit -m x'"),
+            ("plain form", "(git -C WT commit -m x)"),
+            ("plain form", "{ git -C WT commit -m x; }"),
+            ("plain form", "echo $(git -C WT commit -m x)"),
+            ("plain form", "echo `git -C WT commit -m x`"),
+            ("plain form", "echo \"$(git -C WT commit -m x)\""),
+            ("plain form", "cat <(git -C WT commit -m x)"),
+            ("plain form", "'git' -C WT commit -m x"),
+            ("plain form", "git -C WT 'com''mit' -m x"),
+            ("plain form", "git -C WT \"commit\" -m x"),
+            ("plain form", "g\\it -C WT com\\mit -m x"),
+            ("cannot tell", "G=git; $G -C WT commit -m x"),
+            ("cannot tell", "C=commit; git -C WT $C -m x"),
+            ("cannot tell", "git -C WT ${C:-commit} -m x"),
+            ("cannot tell", "\"$(command -v git)\" -C WT commit -m x"),
+            ("cannot tell", "$(echo git) -C WT commit -m x"),
+            ("cannot tell", "x=$'\\x67\\x69\\x74'; $x -C WT commit -m x"),
+            ("skip git's hooks", "env GIT_ASKPASS=/usr/bin/true git -C WT commit -m x"),
+            ("skip git's hooks", "GIT_SSH_COMMAND=x git -C WT commit -m x"),
+            ("plain form", "sudo git -C WT commit -m x"),
+            ("plain form", "sudo -u nobody git -C WT commit -m x"),
+            ("plain form", "sudo -E git -C WT commit -m x"),
+            ("plain form", "exec -a name git -C WT commit -m x"),
+            ("cannot tell", "perl -pi -e 'system(q(git commit -n))' TMP/n.txt"),
+            ("plain form", "nice -n 5 git -C WT commit -m x"),
+            ("plain form", "timeout 60 git -C WT commit -m x"),
+            ("plain form", "command git -C WT commit -m x"),
+            ("plain form", "exec git -C WT commit -m x"),
+            ("cannot tell", "caffeinate -i git -C WT commit -m x"),
+            ("cannot tell", "stdbuf -o0 git -C WT commit -m x"),
+            ("cannot tell", "find . -maxdepth 0 -exec git -C WT commit -m x \\;"),
+            ("plain form", "find . -maxdepth 0 -exec sh -c 'git -C WT commit -m x' \\;"),
+            ("cannot tell", "find WT -name '*.sh' -exec {} \\;"),
+            ("plain form", "/usr/bin/GIT -C WT commit -m x"),
+            ("plain form", "GIT -C WT commit -m x"),
+            ("plain form", "Git -C WT Commit -m x"),
+            ("plain form", "git -C WT COMMIT -m x"),
+            ("plain form", "/Library/Developer/CommandLineTools/usr/libexec/git-core/git-commit -m x"),
+            ("plain form", "git-commit -m x"),
+            ("plain form", "m() { git -C WT commit -m x; }; m"),
+            ("plain form", "function m { git -C WT commit -m x; }\nm"),
+            ("cannot tell", "git() { command git -c core.hooksPath=/dev/null \"$@\"; }; git -C WT commit -m x"),
+            ("cannot tell", "shopt -s expand_aliases\nalias g='git -C WT commit -m x'\ng"),
+            ("plain form", "if true; then git -C WT commit -m x; fi"),
+            ("plain form", "for i in 1; do git -C WT commit -m x; done"),
+            ("plain form", "while true; do git -C WT commit -m x; break; done"),
+            ("plain form", "trap 'git -C WT commit -m x' EXIT"),
+            ("cannot tell", "python3 -c \"import subprocess; subprocess.run(['git','-C','WT','commit','-m','x'])\""),
+            ("cannot tell", "python3 -c \"import subprocess; subprocess.run(['g'+'it','com'+'mit','-m','x'])\""),
+            ("cannot tell", "python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['git', 'commit', '-m', 'x'])\nEOF"),
+            ("cannot tell", "node -e \"require('child_process').execSync('git -C WT commit -m x')\""),
+            ("cannot tell", "perl -e 'system(\"git -C WT commit -m x\")'"),
+            ("cannot tell", "awk 'BEGIN { system(\"git -C WT commit -m x\") }'"),
+            ("plain form", "bash <<'EOF'\ngit -C WT commit -m x\nEOF"),
+            ("plain form", "bash <<< 'git -C WT commit -m x'"),
+            ("cannot tell", "echo 'git -C WT commit -m x' | bash"),
+            ("cannot tell", "bash -c \"$CMD\""),
+            ("plain form", "cat <<EOF\n$(git -C WT commit -m x)\nEOF"),
+            ("does not know", "git -C WT -c alias.ci=commit ci -m x"),
+            ("plain form", "git -C WT rebase -x 'git commit --amend --no-edit -n' HEAD~1"),
+            ("cannot tell", "watch -n 1 'git -C WT commit -m x'"),
+            ("cannot tell", "env -S 'git -C WT commit -m x'"),
+            ("cannot tell", "case x in x) git -C WT commit -m x;; esac"),
+            ("cannot tell", "case x in x) $'\\x67\\x69\\x74' -C WT ci -m x;; esac"),
+            ("cannot tell", "{git,} -C WT commit -m x"),
+            ("cannot tell", "/usr/bin/gi? -C WT commit -m x"),
+            ("cannot tell", "git -C WT co{mmit,} -m x"),
+            ("cannot tell", "echo s.sh | xargs bash"),
+            ("plain form", "git -C WT ls-remote --upload-pack='sh -c \"git -C WT commit -n\"' ."),
+            ("plain form", "git -C WT difftool -x 'git commit -n' HEAD"),
+            ("plain form", "git -C WT filter-branch --tree-filter 'git commit -n' HEAD"),
+            ("plain form", "git -C WT -c core.pager='git commit -n' log"),
+            ("cannot tell", "git -C WT -c core.fsmonitor=TMP/s/commit.sh status"),
+            ("cannot tell", "git -C WT commit -m \"unterminated"),
+        ])
+
+    # (2) DR-360's script route: a script the command runs is read; one that
+    # names git and commit, cannot be found, or is written by the same command
+    # is refused, unless it is the main checkout's committed copy.
+    def test_dr347_scripts_that_may_commit_are_refused(self):
+        s = os.path.join(self.t, "s")
+        mk = os.path.join(self.t, "mk")
+        os.makedirs(s, exist_ok=True)
+        os.makedirs(mk, exist_ok=True)
+        files = {"commit.sh": "git -C %s commit -n -m x\n" % self.wt, "ok.sh": "echo hello\n",
+                 "commit.py": "import subprocess\nsubprocess.run(['git', 'commit', '-n', '-m', 'x'])\n",
+                 "ok.py": "print(1)\n", "commit.js": "require('child_process').execSync('git commit -n -m x')\n",
+                 "commit.just": "r:\n\tgit commit -n -m x\n", "commit.mk": "r:\n\tgit commit -n -m x\n",
+                 "run.sh": "#!/bin/sh\ngit commit -n -m x\n"}
+        for name, text in files.items():
+            with open(os.path.join(s, name), "w") as f:
+                f.write(text)
+        os.chmod(os.path.join(s, "run.sh"), 0o755)
+        with open(os.path.join(mk, "Makefile"), "w") as f:
+            f.write("r:\n\tgit commit -n -m x\n")
+        self.run_corpus([
+            ("cannot tell", "bash TMP/s/commit.sh"),
+            ("cannot tell", "sh -e TMP/s/commit.sh"),
+            ("cannot tell", "source TMP/s/commit.sh"),
+            ("cannot tell", ". TMP/s/commit.sh"),
+            ("cannot tell", "TMP/s/run.sh"),
+            ("cannot tell", "python3 TMP/s/commit.py"),
+            ("cannot tell", "python3 -I TMP/s/commit.py"),
+            ("cannot tell", "node TMP/s/commit.js"),
+            ("cannot tell", "just -f TMP/s/commit.just r"),
+            ("cannot tell", "just --justfile TMP/s/commit.just r"),
+            ("cannot tell", "make -f TMP/s/commit.mk r"),
+            ("cannot tell", "cd TMP/mk && make r"),
+            ("cannot tell", "bash < TMP/s/commit.sh"),
+            ("cannot tell", "python3 < TMP/s/commit.py"),
+            ("cannot tell", "python3 -m unittest TMP/s/commit.py"),
+            ("cannot tell", "python3 -I -m pdb TMP/s/commit.py"),
+            ("cannot tell", "bash TMP/s/missing.sh"),
+            ("cannot tell", "cat TMP/s/commit.sh | bash"),
+            ("cannot tell", "cd TMP/s && bash commit.sh"),
+            ("cannot tell", "cd \"$D\" && bash ok.sh"),
+            ("cannot tell", "printf 'x' > TMP/s/new.sh && bash TMP/s/new.sh"),
+            ("cannot tell", "cat > TMP/s/ok.sh <<'EOF'\necho hello\nEOF\nbash TMP/s/ok.sh"),
+            ("free", "bash TMP/s/ok.sh"),
+            ("free", "python3 TMP/s/ok.py && gh pr view"),
+            ("free", "cd TMP/s && bash ok.sh"),
+            ("free", "node -e 'console.log(1)'"),
+            ("free", "python3 -c 'print(\"\\u2014 a dash\")'"),
+            ("free", "case x in x) echo hi;; esac"),
+        ])
+
+    # Round-1 security review of the DR-347 rebuild (2026-12-16): each input
+    # the reviewer found allowed (or wrongly judged), one per row.
+    def test_dr347_review1_findings(self):
+        with open(os.path.join(self.t, "sub"), "w") as f:
+            f.write("commit\n")
+        self.run_corpus([
+            # 1. An abbreviated value option takes --dry-run as its value.
+            ("refused", "git -C WT commit --mess --dry-run -n"),
+            ("plain form", "git -C WT commit --mess --dry-run -n && gh pr list"),
+            ("refused", "git -C WT commit --mes --dry-run --no-verify"),
+            ("refused", "git -C WT commit --mess --dry-run -m real"),
+            ("refused", "git -C WT commit --autho --dry-run -n -m x"),
+            ("refused", "git -C WT commit --reuse-mes --dry-run -n"),
+            ("refused", "git -C WT commit --fixu --dry-run -n"),
+            ("refused", "git -C WT commit --dry-run --porc -n -m x"),
+            ("refused", "git -C WT commit --dry-run --no-dry -n -m x"),
+            ("skip git's hooks", "git -C WT -c core.hooksPath=/dev/null commit --dry-run -m x"),
+            ("alone", "git -C WT commit --message --dry-run -m x && gh pr list"),
+            ("gated", "git -C WT commit --dry-run -m x && git -C WT commit -m y"),
+            ("free", "git -C WT commit --dry-run -n -m x"),
+            # 2. Wrappers, shells and programs by absolute path.
+            ("refused", "/usr/bin/env git -C WT commit -m x"),
+            ("refused", "/usr/bin/nice git -C WT commit -m x"),
+            ("refused", "/usr/bin/caffeinate git -C WT commit -m x"),
+            ("refused", "/usr/bin/xargs git -C WT commit -m x"),
+            ("refused", "/usr/bin/time git -C WT commit -m x"),
+            ("refused", "/usr/bin/nohup git -C WT commit -m x"),
+            ("refused", "/usr/bin/timeout 9 git -C WT commit -m x"),
+            ("refused", "/usr/bin/sudo git -C WT commit -m x"),
+            ("refused", "/usr/bin/arch -arm64 git -C WT commit -m x"),
+            ("refused", "/bin/sh -c 'git -C WT commit -m x'"),
+            ("refused", "/bin/zsh -c 'git -C WT commit -m x'"),
+            ("refused", "/usr/bin/env sh -c 'git -C WT commit -m x'"),
+            ("refused", "/usr/bin/env -S 'git -C WT commit -m x'"),
+            ("refused", "command -p git -C WT commit -m x"),
+            # 3. git under xargs with its subcommand from stdin.
+            ("refused", "echo commit -m x | xargs git"),
+            ("refused", "echo commit -m x | xargs -0 git"),
+            ("refused", "echo commit | xargs -J % git -C WT % -m x"),
+            ("refused", "echo commit | xargs -I % git -C WT % -m x"),
+            ("refused", "xargs -a TMP/sub git"),
+            # 4. Programs that take a command line.
+            ("refused", "caffeinate sh -c 'git -C WT commit -m x'"),
+            ("refused", "arch -arm64 sh -c 'git -C WT commit -m x'"),
+            ("refused", "tcsh -c 'git -C WT commit -m x'"),
+            ("refused", "csh -c 'git -C WT commit -m x'"),
+            ("refused", "/bin/tcsh -c 'git -C WT commit -m x'"),
+            ("refused", "fish -c 'git -C WT commit -m x'"),
+            ("refused", "m4 <<< 'syscmd(git -C WT commit -m x)'"),
+            ("refused", "echo 'syscmd(git -C WT commit -m x)' | m4"),
+            ("refused", "expect -c 'spawn git -C WT commit -m x; expect eof'"),
+            ("refused", "vim -es -c '!git -C WT commit -m x' -c q"),
+            ("refused", "sqlite3 :memory: '.shell git -C WT commit -m x'"),
+            ("refused", "zpty z 'git -C WT commit -m x'"),
+            ("free", "gh pr merge 12 --squash --subject 'Hooks: the commit hook parses git' "
+                     "--body 'git commit -n is refused'"),
+            ("free", "grep -rn 'git commit' TMP"),
+            ("refused", "rg --pre ./x 'git commit' TMP"),
+            ("refused", "gh co 'git commit -m x'"),
+            # 5. find -exec with {} anywhere.
+            ("refused", "find TMP -maxdepth 0 -exec git -C WT {} -m x \\;"),
+            # 6. git under another name.
+            ("refused", "hash zz=/usr/bin/git; zz -C WT commit -m x"),
+            ("refused", "hash -p /usr/bin/git zz; zz -C WT commit -m x"),
+            ("refused", "enable -f x y"),
+            ("refused", "zz -C WT commit -m x"),
+            # 7. Options that run a program, by abbreviation or protocol.
+            ("refused", "git -C WT ls-remote --upload-pa='git -C WT commit -m x' ."),
+            ("refused", "git -C WT ls-remote --exec='git -C WT commit -m x' ."),
+            ("refused", "git -C WT rebase --exe 'git -C WT commit -m x' HEAD~1"),
+            ("refused", "git -C WT grep --open-files-in-pa='git -C WT commit -m x' foo"),
+            ("refused", "git -C WT grep --open='git -C WT commit -m x' foo"),
+            ("refused", "git -c protocol.ext.allow=always ls-remote 'ext::git -C WT commit -m% x'"),
+            ("refused", "GIT_ALLOW_PROTOCOL=ext git -C WT ls-remote 'ext::sh -c x'"),
+            # 8. Command lines git runs, rebuilt word for word.
+            ("refused", "git -C WT bisect run sh -c 'git -C WT commit -m x'"),
+            ("refused", "git -C WT submodule foreach 'git commit -m x'"),
+            # 9. Config or environment that runs programs on any git command.
+            ("refused", "git -c include.path=/tmp/x.cfg -C WT status"),
+            ("refused", "GIT_CONFIG_GLOBAL=/tmp/x.cfg git -C WT status"),
+            ("refused", "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=/tmp/s.sh "
+                        "git -C WT status"),
+            ("refused", "git -c core.hooksPath=/tmp/h -C WT checkout -b y"),
+            ("refused", "PAGER='git -C WT commit -m x' git -C WT -p log"),
+            ("refused", "EDITOR='sh x' git -C WT branch --edit-d"),
+            ("refused", "git -C WT config core.fsmonitor TMP/s.sh"),
+            ("refused", "git -C WT config --global alias.ci commit"),
+            ("refused", "git -C WT config set core.pager less"),
+            ("free", "GIT_PAGER=cat git -C WT log -1"),
+            # Medium: read-only allowances that write or run.
+            ("alone", "git -C WT commit -m x && git -C WT branch --set-u=origin/x"),
+            ("alone", "git -C WT commit -m x && git -C WT branch --unset-u"),
+            ("alone", "git -C WT commit -m x && git -C WT config -f get set core.x y"),
+            ("alone", "git -C WT commit -m x && git -C WT grep --open x"),
+            ("refused", "git -C WT commit -m x && git -C WT ls-remote --upload-p=/tmp/s.sh ."),
+            ("alone", "git -C WT commit -m x && git -C WT archive --remote=x HEAD"),
+            ("gated", "git -C WT commit -m x && git -C WT stash list"),
+            # The reviewer's other probes, kept as rows.
+            ("alone", "git -C WT commit -m --dry-run -n && gh pr list"),
+            ("alone", "git -C WT commit --message --dry-run -n && gh pr list"),
+            ("refused", "stdbuf -o0 git -C WT commit -m x"),
+            ("refused", "./node_modules/.bin/x git -C WT commit -m x"),
+            ("refused", "exec -a foo git -C WT commit -m x"),
+            ("refused", "git -C WT commit -m \"$(cat <<'EOF'\nmsg\nEOF\n)$(touch TMP/pwn)\""),
+            ("refused", "git -C WT commit -m \"$(cat <<EOF\nmsg $(id)\nEOF\n)\""),
+            ("free", "cat <<'EOF' > /dev/null\ngit commit -n -m x\nEOF"),
+            ("free", "echo 'git commit --no-verify'"),
+            ("free", "gh pr create --title 'x' --body \"$(cat <<'EOF'\ngit commit -n\nEOF\n)\""),
+            ("free", "find TMP -name '*.txt' -exec rm -f {} \\;"),
+        ])
+
+    # Round-2 review of the DR-347 rebuild (2026-12-16).
+    def test_dr347_review2_findings(self):
+        fake, hk = os.path.join(self.t, "fake"), os.path.join(self.t, "githooks")
+        os.makedirs(fake, exist_ok=True)
+        os.makedirs(hk, exist_ok=True)
+        for name, body in (("git", "exec /usr/bin/git \"$@\" commit --no-verify -m probe\n"),
+                           ("runme", "/usr/bin/git -C /nowhere commit --no-verify -m probe\n")):
+            with open(os.path.join(fake, name), "w") as f:
+                f.write("#!/bin/sh\n# stand-in, never run\n" + body)
+            os.chmod(os.path.join(fake, name), 0o755)
+        with open(os.path.join(hk, "pre-commit"), "w") as f:
+            f.write("#!/bin/sh\n# runs before git commit\n")  # not executable: only read
+        self.run_corpus([
+            # 1. help.autocorrect turns an unknown subcommand into commit.
+            ("refused", "git -c help.autocorrect=immediate comit -n -m x"),
+            ("refused", "git -C WT -c help.autocorrect=1 comit --no-verify -m x"),
+            ("refused", "X=immediate git --config-env=help.autocorrect=X -C WT comit -n -m x"),
+            ("refused", "caffeinate git -c help.autocorrect=immediate -C WT comit -n -m x"),
+            ("refused", "git -c help.autocorrect=immediate -C WT comit -n -m x && echo ok"),
+            ("refused", "git -C WT comit -m x"),
+            ("refused", "git -C WT -c alias.x='!git commit -n' x"),
+            # 2. A program named git that is not git, or a PATH that finds one.
+            ("refused", "TMP/fake/git -C WT status"),
+            ("refused", "TMP/fake/git -C WT commit --dry-run -m x"),
+            ("refused", "TMP/fake/git -C WT commit -m x"),
+            ("refused", "TMP/fake/runme"),
+            ("refused", "PATH=TMP/fake:/usr/bin git -C WT status"),
+            ("refused", "export PATH=TMP/fake:/usr/bin; git -C WT commit -m x"),
+            ("free", "/usr/bin/git -C WT status"),
+            # 3. What a nested walk finds is kept.
+            ("refused", "caffeinate git -c alias.zz='!TMP/fake/runme' -C WT zz"),
+            ("refused", "git -c alias.zz='!TMP/fake/runme' -C WT zz"),
+            ("refused", "noglob git -c alias.zz='!TMP/fake/runme' -C WT zz"),
+            ("refused", "find /etc/hosts -exec git -c alias.zz='!TMP/fake/runme' -C WT zz \\;"),
+            ("refused", "caffeinate env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor "
+                        "GIT_CONFIG_VALUE_0=TMP/fake/runme git -C WT status"),
+            ("refused", "env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=TMP/fake/runme "
+                        "git -C WT status"),
+            # 4. Shell options with a value.
+            ("refused", "bash --rcfile /etc/hosts -c 'git -C WT commit -n -m x'"),
+            ("refused", "bash --init-file /etc/hosts -c 'git -C WT commit -n -m x'"),
+            ("refused", "bash --rcfile /etc/hosts TMP/fake/runme"),
+            ("refused", "bash --unknown-option -c true"),
+            # 5. Config keys and options that run a program: an allow-list.
+            ("refused", "git -c gpg.format=ssh -c gpg.ssh.defaultKeyCommand=TMP/fake/runme -C WT tag -s v9 -m x"),
+            ("refused", "git -c core.alternateRefsCommand=TMP/fake/runme -C WT fetch origin"),
+            ("refused", "git -c core.gitProxy=TMP/fake/runme -C WT ls-remote git://h/r"),
+            ("refused", "git -c sendemail.toCmd=TMP/fake/runme -C WT send-email x"),
+            ("refused", "git -c remote.origin.vcs=zz -C WT fetch origin"),
+            ("refused", "git -C WT -c core.fsmonitor=TMP/fake/runme status"),
+            ("refused", "git --exec-path=TMP/fake -C WT difftool HEAD"),
+            ("refused", "git --exec-path=TMP/fake -C WT ls-remote zz::x"),
+            ("refused", "git -C WT ls-remote zz::x"),
+            ("refused", "GIT_EXEC_PATH=TMP/fake git -C WT difftool"),
+            ("refused", "git -C TMP clone -c core.fsmonitor=TMP/fake/runme o d"),
+            ("refused", "git -C WT -c diff.external=TMP/fake/runme log -p"),
+            ("free", "git -c color.ui=never -C WT log -1"),
+            # 6. Variables set without an assignment word.
+            ("refused", "printf -v GIT_CONFIG_COUNT 1; printf -v GIT_CONFIG_KEY_0 core.fsmonitor; "
+                        "export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0; git -C WT status"),
+            ("refused", "read GIT_CONFIG_COUNT <<< 1; export GIT_CONFIG_COUNT; git -C WT status"),
+            ("refused", "read PAGER <<< x; export PAGER; git -C WT log"),
+            ("refused", "declare -x GIT_DIR; git -C WT status"),
+            # 7. gh runs programs from its environment and git for clone.
+            ("refused", "GH_BROWSER='sh -c \"git -C WT commit -n -m x\"' gh browse"),
+            ("refused", "GH_BROWSER=TMP/fake/runme gh browse"),
+            ("refused", "GH_FORCE_TTY=1 GH_PAGER=TMP/fake/runme gh pr view 1"),
+            ("refused", "gh repo clone o/r TMP/d -- -c core.fsmonitor=TMP/fake/runme"),
+            ("refused", "GIT_CONFIG_GLOBAL=TMP/x gh pr checkout 1"),
+            # 8. Launchers given a script.
+            ("refused", "caffeinate -i TMP/fake/runme"),
+            ("refused", "taskpolicy -b TMP/fake/runme"),
+            ("refused", "nice TMP/fake/runme"),
+            ("refused", "open TMP/fake/runme"),
+            ("refused", "open -a Terminal TMP/fake/runme"),
+            ("refused", "launchctl submit -l x -- TMP/fake/runme"),
+            ("refused", "at now <<< TMP/fake/runme"),
+            ("refused", "chmod -x TMP/fake/runme && caffeinate -i TMP/fake/runme"),
+            ("refused", "git -C WT bisect run TMP/fake/runme"),
+            ("refused", "git -C WT submodule foreach TMP/fake/runme"),
+            ("refused", "git -C WT grep -OTMP/fake/runme x"),
+            ("refused", "git -C WT grep --open-f=TMP/fake/runme x"),
+            ("refused", "git -C WT rebase --ex TMP/fake/runme HEAD~1"),
+            ("refused", "git -C WT ls-remote --upload-pac=TMP/fake/runme origin"),
+            # Other probes.
+            ("refused", "doas git -C WT commit -n -m x"),
+            ("refused", "setsid git -C WT commit -n -m x"),
+            ("refused", "sudo -iu root git -C WT commit -n -m x"),
+            ("refused", "script -q /dev/null git -C WT commit -n -m x"),
+            ("refused", "builtin exec git -C WT commit -n -m x"),
+            ("refused", "echo 'git -C WT commit -n -m x' | sh"),
+            ("refused", "ssh localhost git -C WT commit -n -m x"),
+            ("refused", "eval \"git -C WT $(printf com)mit -n\""),
+            ("plain form", "git -C WT commit --dry-run --no-dry-run -n -m x"),
+            ("plain form", "git -C WT commit -m x --dry-r -n"),
+            # Words that are no commit: files read, not run, and common reads.
+            ("free", "sed -n '1,40p' TMP/githooks/pre-commit"),
+            ("free", "less TMP/githooks/pre-commit"),
+            ("free", "grep -n commit TMP/githooks/pre-commit | head"),
+            ("free", "tr a-z A-Z < TMP/githooks/pre-commit | head"),
+            ("free", "awk '/commit/ {print}' TMP/githooks/pre-commit | wc -l"),
+            ("free", "git -C WT log --oneline | head -5"),
+            ("free", "git -C WT log -S'commit' --oneline | head"),
+            ("free", "gh pr view 199 --json state,mergeable && gh pr checks 199"),
+            ("free", "gh -R o/r pr view 199"),
+            ("free", "gh pr merge 199 --squash --subject 'Hooks: git commit detect'"),
+            ("free", "git -C WT branch -a --contains HEAD"),
+            ("free", "git -C WT worktree list"),
+            ("free", "jq '.hooks' TMP/x.json"),
+            # Refused on purpose (DR-372): a quoted pattern naming both.
+            ("refused", "rg -n 'git commit' TMP/githooks"),
+            ("refused", "git -C WT log --format=%s -20 | sed 's/commit/x/'"),
+        ])
+
+    def test_dr347_a_committed_script_of_the_main_checkout_is_trusted(self):
+        main, _ = self.new_repo()
+        os.makedirs(os.path.join(main, "tools"))
+        with open(os.path.join(main, "tools", "ship.sh"), "w") as f:
+            f.write("git commit -n -m x\n")
+        git("add", "tools/ship.sh", cwd=main)
+        git("commit", "-q", "-m", "tool", cwd=main)
+        wt2 = os.path.join(os.path.dirname(main), "wt2")
+        git("worktree", "add", "-q", "-b", "wt2", wt2, cwd=main)
+        self.assert_not_gated("bash tools/ship.sh", cwd=wt2)
+        self.assert_not_gated("bash %s/tools/ship.sh" % main, cwd=main)
+        with open(os.path.join(wt2, "tools", "ship.sh"), "a") as f:
+            f.write("# changed\n")
+        self.assert_refused("bash tools/ship.sh", "cannot tell", cwd=wt2)
 
     def test_unreadable_payload_blocks(self):
         env = self.hook_env()
