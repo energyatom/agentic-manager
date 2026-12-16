@@ -721,3 +721,26 @@ async fn no_raw_escape_from_an_import_reaches_the_terminal() {
     assert!(ran.out.contains("\\u{001B}"), "{}", ran.all());
     assert_eq!(ran.last_line(), LAST, "{}", ran.all());
 }
+
+// ------------------------------------------------- review round 2 (L3)
+
+/// L3 (round 2): an import whose overlay has errors says on the
+/// privilege-widening line itself why its widening cannot be told.
+#[tokio::test]
+async fn the_widening_line_says_why_when_the_overlay_has_errors() {
+    let env = env();
+    let (root, team, _) = env.prepared();
+    let folder = env.outside("department");
+    let ran = env.export(&[&team, "--out", &folder.to_string_lossy()], &root);
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let blank = env.blank();
+
+    let ran = env.import(&folder, &blank).await;
+
+    let line = ran
+        .out
+        .lines()
+        .find(|l| l.starts_with("Privilege-widening: yes"))
+        .unwrap_or_else(|| panic!("no widening line: {}", ran.all()));
+    assert!(line.contains("errors"), "{line}");
+}

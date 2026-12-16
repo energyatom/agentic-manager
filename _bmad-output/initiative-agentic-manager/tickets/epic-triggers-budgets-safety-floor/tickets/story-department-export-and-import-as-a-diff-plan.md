@@ -17,7 +17,7 @@ context:
   - '{project-root}/AGENTS.md'
 warnings: [split-proposed, stacked-on-pr-211, owner-gates-open, oversized]
 deferred: []
-source_seal: e5b705b65461db9a25099b92316655b2a7454a7d9d941dd2bd5d3c36479dd8af
+source_seal: 038cfed12d2ad08bfeb551e7a42edc301e04f14da83bd92e23cf859404772308
 ---
 
 # Plan: story 4.11, department export and import as a diff (part a)
@@ -208,7 +208,55 @@ Builder, 2026-12-17. Part a as the Code Map says: `am_config::department` (`expo
 - `am-extract`: `pack_zip` lives in `archive.rs` (beside the reader) and is re-exported; `read_confined` in `parent.rs` wraps the renamed private `read_confined_path`.
 - Tests: two lint fixes, no assertion changed: `department_export.rs` `.err().expect(..)` became `.expect_err(..)` (clippy `err_expect`), and its `".agentic"` literal became `am_domain::runtime::LEGACY_DIR` (`xtask runtime-paths`). `cargo fmt --all` reformatted the three test files.
 
+### Round 2 (review of PR 212, head c78bbdb; plan reopened)
+
+- **M1 (fix): full case folding.** `name_key` lower-cased after NFC, so names APFS folds as one file (long s and s, sharp s and ss, final and plain sigma, ligatures, micro and mu, curled beta, Kelvin sign) got different keys. Fix, both parts: (a) the key becomes NFKC, lower case, a small table (final sigma to sigma, sharp s and capital sharp s to ss, U+0345 and U+1FBE to iota), NFKC again; (b) the conservative rule: no table can be shown complete, so **every import path must be ASCII** (refused otherwise, naming it). The key still guards an ASCII import name against a project file with a non-ASCII name (a project's long-s file against an imported `s.md`).
+- **L2 (fix):** `am_domain::text::is_hidden` also covers U+FFF9..FFFB, U+0600..0605, U+06DD, U+070F, U+08E2, U+110BD, U+110CD, U+13430..1343F and U+2800. The look-alike slashes U+2215 and U+2044 need nothing more: the ASCII rule refuses them in import names.
+- **L3 (fix):** when the overlay has errors, the `Privilege-widening: yes` line itself says why its widening cannot be told.
+
+#### Red run (round 2, before any source change)
+
+Command: `export CARGO_TARGET_DIR=~/cargo-target/s411 && cargo nextest run -p am-glob -p am-domain --test name_key --test hidden_chars`
+
+```text
+        FAIL [   0.014s] (2/3) am-glob::name_key names_one_file_on_macos_share_a_key
+    thread 'names_one_file_on_macos_share_a_key' panicked at crates/am-glob/tests/name_key.rs:23:9:
+    assertion `left == right` failed: "s.md" and "ſ.md"
+        FAIL [   0.014s] (3/3) am-domain::hidden_chars format_characters_that_hide_text_are_hidden
+    thread 'format_characters_that_hide_text_are_hidden' panicked at crates/am-domain/tests/hidden_chars.rs:15:9:
+    U+FFF9 should be hidden
+     Summary [   0.016s] 3 tests run: 1 passed, 2 failed, 0 skipped
+error: test run failed
+```
+
+Command: `export CARGO_TARGET_DIR=~/cargo-target/s411 && cargo nextest run -p am-config --test department_import`
+
+```text
+        FAIL [   0.128s] ( 4/15) am-config::department_import a_non_ascii_import_path_is_refused
+    thread 'a_non_ascii_import_path_is_refused' panicked at crates/am-config/tests/department_import.rs:702:17:
+    planned, not refused: [ImportFile { path: "seats/café.md", change: New, .. }]
+        FAIL [   0.088s] (11/15) am-config::department_import names_equal_under_full_case_folding_are_refused_within_an_import
+    thread 'names_equal_under_full_case_folding_are_refused_within_an_import' panicked at crates/am-config/tests/department_import.rs:670:21:
+    planned, not refused: [ImportFile { path: "seats/s.md", change: New, .. }, ImportFile { path: "seats/ſ.md", .. }]
+        FAIL [   0.670s] (13/15) am-config::department_import an_import_name_equal_to_a_project_file_under_full_case_folding_is_refused
+    thread 'an_import_name_equal_to_a_project_file_under_full_case_folding_is_refused' panicked at crates/am-config/tests/department_import.rs:690:17:
+    planned, not refused: [ImportFile { path: "skills/plain-report/references/s.md", change: New, .. }]
+     Summary [   0.683s] 15 tests run: 12 passed, 3 failed, 0 skipped
+```
+
+Command: `export CARGO_TARGET_DIR=~/cargo-target/s411 && cargo nextest run -p am-app --test department_cli`
+
+```text
+        FAIL [   1.385s] (10/15) am-app::department_cli the_widening_line_says_why_when_the_overlay_has_errors
+    thread 'the_widening_line_says_why_when_the_overlay_has_errors' panicked at crates/am-app/tests/department_cli.rs:745:5:
+    Privilege-widening: yes
+     Summary [   1.951s] 15 tests run: 14 passed, 1 failed, 0 skipped
+error: test run failed
+```
+
 ## Plan Change Log
+
+- 2026-12-17, review round 2: import paths must be ASCII (refused otherwise); `am_glob::name_key` folds with NFKC, lower case and the full-fold table; `is_hidden` covers the listed format characters and U+2800 (this also widens what the store's note check and `agentic gate`'s display escape: conservative); the widening line names why when the overlay has errors. Green after: am-glob, am-domain and am-config suites 665/665, `department_cli` and `gate_cli` 66/66, clippy `-D warnings`, fmt, `denylist`, `check-deps`, `check-forbid`.
 
 - 2026-12-17, review round 1: the import also refuses (before anything is planned) a path or folder entry name with a control or hidden character, a backslash or non-UTF-8 bytes; two import paths equal after case folding and NFC; an import path equal to a project file under another spelling; and one team or MCP server id given twice. Every imported name is printed behind `  | ` and refusal words are escaped. New: `am_glob::name_key` (NFC, lower case); no new dependency. Green after: am-glob and am-config suites 545/545, `department_cli` and `gate_cli` 65/65, clippy `-D warnings`, fmt, `denylist`, `check-deps`, `seam-guard`, `runtime-paths`, `check-forbid`.
 
@@ -267,3 +315,4 @@ error: test run failed
 
 - finished 2026-12-16T22:17:28Z, source 11b9c24f6f41
 - finished 2026-12-16T22:35:45Z, source e5b705b65461
+- finished 2026-12-16T22:50:22Z, source 038cfed12d2a

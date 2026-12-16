@@ -44,11 +44,25 @@ fn nfc(text: &str) -> String {
 }
 
 /// The key under which a case- and normalisation-insensitive file system
-/// (macOS) sees a name: NFC-normalised, lower-cased, NFC again. Two names
-/// with one key are one file there (story 4.11: an import refuses two
-/// paths that collide, or one that collides with a project file).
+/// (macOS) sees a name, folded at least as far as it folds: NFKC (long s,
+/// ligatures, the micro sign, curled beta, the Kelvin sign), lower case,
+/// the full case folds lower-casing misses (final sigma, sharp s, the
+/// iota subscripts), NFKC again. Two names with one key are one file there
+/// (story 4.11: an import refuses two paths that collide, or one that
+/// collides with a project file). Folding further than macOS only refuses
+/// more.
 pub fn name_key(name: &str) -> String {
-    nfc(&nfc(name).to_lowercase())
+    let lower: String = name.nfkc().collect::<String>().to_lowercase();
+    let mut folded = String::with_capacity(lower.len());
+    for c in lower.chars() {
+        match c {
+            '\u{3C2}' => folded.push('\u{3C3}'),
+            '\u{DF}' | '\u{1E9E}' => folded.push_str("ss"),
+            '\u{345}' | '\u{1FBE}' => folded.push('\u{3B9}'),
+            c => folded.push(c),
+        }
+    }
+    folded.nfkc().collect()
 }
 
 impl Glob {

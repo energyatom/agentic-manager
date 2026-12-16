@@ -339,6 +339,12 @@ pub enum ImportRefusal {
         "the import's {first} and {second} are the same name once case and accents are folded, so on this Mac one would replace the other; nothing was planned. Give each a distinct name"
     )]
     NameCollision { first: String, second: String },
+    /// The name, escaped. No fold table can be shown to match the Mac's,
+    /// so an import path must be ASCII (review round 2).
+    #[error(
+        "the import holds {0}, a name with characters outside ASCII; a Mac folder can hold two such names as one file, so nothing was planned. Rename it with ASCII letters, digits, dots, hyphens and underscores"
+    )]
+    NotAscii(String),
     #[error(
         "the import's {first} is this project's {second} under another spelling (case or accents), so on this Mac it would replace that file; nothing was planned. Spell it as the project does"
     )]
@@ -363,9 +369,10 @@ fn shown(name: &str) -> String {
         .collect()
 }
 
-/// Refuses an import path holding a hidden or control character, two
-/// import paths with one [`am_glob::name_key`], and an import path whose
-/// key is a project file's under another spelling.
+/// Refuses an import path holding a hidden or control character, one
+/// that is not ASCII, two import paths with one [`am_glob::name_key`], and
+/// an import path whose key is a project file's under another spelling
+/// (the project's names may be any Unicode, so the key still matters).
 fn check_names(
     files: &BTreeMap<String, Vec<u8>>,
     project: &BTreeMap<String, Vec<u8>>,
@@ -375,6 +382,9 @@ fn check_names(
             .any(|c| c.is_control() || am_domain::text::is_hidden(c))
     }) {
         return Err(ImportRefusal::UnsafeName(shown(bad)));
+    }
+    if let Some(wide) = files.keys().find(|p| !p.is_ascii()) {
+        return Err(ImportRefusal::NotAscii(shown(wide)));
     }
     let mut seen: BTreeMap<String, &String> = BTreeMap::new();
     for path in files.keys() {

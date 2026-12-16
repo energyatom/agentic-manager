@@ -648,3 +648,57 @@ fn hidden_entries_are_listed_as_not_imported_and_never_laid_over() {
     assert!(plan.files.iter().any(|f| f.path == "seats/plain.md"));
     assert_eq!(tree(&blank), before);
 }
+
+// ------------------------------------------------- review round 2 (M1)
+
+/// M1 (round 2): names a macOS folder holds as one file under full case
+/// folding (long s, sharp s, final sigma) are refused within one import.
+#[test]
+fn names_equal_under_full_case_folding_are_refused_within_an_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let blank = copy(&dir, &blank_template(), "blank");
+    let team = blank_team(&blank);
+    for (a, b) in [
+        ("seats/s.md", "seats/\u{17F}.md"),
+        ("seats/ss.md", "seats/\u{DF}.md"),
+        ("seats/\u{3C3}.md", "seats/\u{3C2}.md"),
+    ] {
+        let files = BTreeMap::from([
+            (a.to_string(), seat_file(&team, "One")),
+            (b.to_string(), seat_file(&team, "Two")),
+        ]);
+        let words = refused(&blank, &files);
+        assert!(words.contains("seats/"), "{a} and {b}: {words}");
+    }
+}
+
+/// M1 (round 2): an import file that a macOS folder would write over a
+/// project file spelled with a long s is refused, naming the project's.
+#[test]
+fn an_import_name_equal_to_a_project_file_under_full_case_folding_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = copy(&dir, &sample(), "sample");
+    let snap = snapshot(&root);
+    let skill = snap.skills().keys().next().expect("a skill").clone();
+    let refs = root.join(format!("skills/{skill}/references"));
+    std::fs::create_dir_all(&refs).unwrap();
+    std::fs::write(refs.join("\u{17F}.md"), "the project's own text\n").unwrap();
+    let files = BTreeMap::from([(
+        format!("skills/{skill}/references/s.md"),
+        b"replaced from outside\n".to_vec(),
+    )]);
+    let words = refused(&root, &files);
+    assert!(words.contains("\u{17F}.md"), "{words}");
+}
+
+/// M1 (round 2, the conservative rule): an import path that is not ASCII
+/// is refused, naming it, as no fold table can be shown complete.
+#[test]
+fn a_non_ascii_import_path_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let blank = copy(&dir, &blank_template(), "blank");
+    let team = blank_team(&blank);
+    let files = BTreeMap::from([("seats/caf\u{E9}.md".to_string(), seat_file(&team, "One"))]);
+    let words = refused(&blank, &files);
+    assert!(words.contains("ASCII"), "{words}");
+}

@@ -458,15 +458,16 @@ fn print_plan(out: &mut dyn Write, plan: &ImportPlan) {
     section(out, "Event triggers", &plan.event_triggers);
     section(out, "Table grants", &plan.grants);
     section(out, "Review gates", &plan.review_gates);
-    let _ = writeln!(
-        out,
-        "Privilege-widening: {}",
-        if plan.privilege_widening() {
-            "yes"
-        } else {
-            "no"
-        }
-    );
+    let verdict = if !plan.privilege_widening() {
+        "no"
+    } else if !plan.errors.is_empty() {
+        // The classifier cannot read an overlay with errors (it fails
+        // closed as `unclassified`): say so on the line itself.
+        "yes (the project with the import laid over it has errors, listed below, so what it would widen cannot be told)"
+    } else {
+        "yes"
+    };
+    let _ = writeln!(out, "Privilege-widening: {verdict}");
     let sentences: Vec<String> = plan.widenings.iter().map(|w| w.sentence.clone()).collect();
     if !sentences.is_empty() {
         let _ = write!(out, "{}", untrusted(&sentences.join("\n")));
