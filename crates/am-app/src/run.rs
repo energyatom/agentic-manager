@@ -204,6 +204,15 @@ impl LlmProvider for Deferred {
     fn check_file_parts(&self, request: &ChatRequest) -> Result<(), ProviderError> {
         self.get()?.check_file_parts(request)
     }
+    /// The tests' fake's own report once it was asked for; a fallback not
+    /// yet tried is not asked early (the tests' factory only; a wired run
+    /// builds its adapters directly).
+    fn reports_off_this_mac(&self, model: &str) -> bool {
+        match self.got.get() {
+            Some(Ok(p)) => p.reports_off_this_mac(model),
+            Some(Err(_)) | None => false,
+        }
+    }
     fn stream(
         &self,
         request: ChatRequest,

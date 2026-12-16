@@ -550,6 +550,14 @@ pub trait LlmProvider: Send + Sync {
         cancel: Arc<dyn CancelSignal>,
         sink: Arc<dyn EventSink>,
     ) -> BoxFuture<Result<ChatOutcome, ProviderError>>;
+    /// Whether the provider itself reports `model` as running off this Mac
+    /// (DR-359 (4): Ollama's `/api/show` names a remote host or model, or
+    /// could not be read). Consulted beside the name rule before a step's
+    /// drop-folder records reach a model. `false` by default.
+    fn reports_off_this_mac(&self, model: &str) -> bool {
+        let _ = model;
+        false
+    }
 }
 
 #[cfg(test)]

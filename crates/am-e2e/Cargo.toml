@@ -983,6 +983,14 @@ name = "widening_paths"
 path = "tests/trust/widening_paths.rs"
 
 [[test]]
+name = "widening_prices_added"
+path = "tests/trust/widening_prices_added.rs"
+
+[[test]]
+name = "connectors_ollama_remote"
+path = "tests/trust/connectors_ollama_remote.rs"
+
+[[test]]
 name = "proposal_apply_owner_child"
 path = "tests/trust/proposal_apply_owner_child.rs"
 

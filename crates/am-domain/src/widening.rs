@@ -87,6 +87,12 @@ pub enum WideningKind {
     PriceLowered,
     /// A currency rate lowered.
     RateLowered,
+    /// A price added for a model or paid service that had none (owner Q18,
+    /// DR-378): calls refused for having no price can now run.
+    PriceAdded,
+    /// A rate added for the company currency, which had none (owner Q18,
+    /// DR-378): cloud calls refused for having no rate can now run.
+    RateAdded,
     /// The company currency changed: every cap and budget keeps its number
     /// in the new currency (review round 1).
     CurrencyChanged,
@@ -139,6 +145,8 @@ impl WideningKind {
             WideningKind::CleanupDelete => "cleanup_delete",
             WideningKind::PriceLowered => "price_lowered",
             WideningKind::RateLowered => "rate_lowered",
+            WideningKind::PriceAdded => "price_added",
+            WideningKind::RateAdded => "rate_added",
             WideningKind::CurrencyChanged => "currency_changed",
             WideningKind::SeatTeamChanged => "seat_team_changed",
             WideningKind::SkillAdded => "skill_added",

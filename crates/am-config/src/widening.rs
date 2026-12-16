@@ -487,6 +487,20 @@ impl Cx<'_> {
                         );
                     }
                 }
+            } else {
+                // A model with no price is refused for cloud calls (epic 3
+                // story 7); a price makes it usable (owner Q18, DR-378).
+                self.push(
+                    WideningKind::PriceAdded,
+                    f,
+                    &subject,
+                    "price",
+                    format!(
+                        "Adds a price for {subject} ({} USD input, {} USD output per million tokens): calls to it that were refused for having no price can now run.",
+                        money(*input_micros_per_mtok),
+                        money(*output_micros_per_mtok)
+                    ),
+                );
             }
         }
         for s in services {
@@ -496,6 +510,19 @@ impl Cx<'_> {
                 micros_per_unit,
             } = s;
             let Some(old) = b.services.iter().find(|o| &o.id == id) else {
+                // Nothing reads a service price at run time yet; an added
+                // one is still classified, the conservative reading (PR
+                // question).
+                self.push(
+                    WideningKind::PriceAdded,
+                    f,
+                    id,
+                    "price",
+                    format!(
+                        "Adds a price for {id} ({} USD per {unit}), which had none: its use is now counted at that price.",
+                        money(*micros_per_unit)
+                    ),
+                );
                 continue;
             };
             if *micros_per_unit < old.micros_per_unit {
@@ -531,7 +558,24 @@ impl Cx<'_> {
                 currency,
                 micros_per_usd,
             } = r;
-            if let Some(old) = b.rates.iter().find(|o| &o.currency == currency)
+            let old = b.rates.iter().find(|o| &o.currency == currency);
+            // A rate for the company currency (after the write) that had
+            // none makes refused cloud calls usable (owner Q18, DR-378); a
+            // USD company needs no rate, and a rate for another currency
+            // grants nothing until the currency changes (`currency_changed`).
+            if old.is_none() && *currency == self.a.company.currency && currency != "USD" {
+                self.push(
+                    WideningKind::RateAdded,
+                    f,
+                    currency,
+                    currency,
+                    format!(
+                        "Adds a rate for the company currency {currency} ({} per USD): cloud calls that were refused for having no rate can now run.",
+                        money(*micros_per_usd)
+                    ),
+                );
+            }
+            if let Some(old) = old
                 && *micros_per_usd < old.micros_per_usd
             {
                 self.push(
@@ -994,6 +1038,9 @@ impl Cx<'_> {
             let old = b.and_then(|w| w.steps.iter().find(|o| o.id == s.id));
             self.step(&f, id, b, old, s);
         }
+        if let Some(bw) = b {
+            self.replaced_reviews(&f, id, bw, steps);
+        }
         // A step with a human gate removed with its step removes the gate.
         if let Some(bw) = b {
             for o in &bw.steps {
@@ -1327,6 +1374,64 @@ impl Cx<'_> {
                     ),
                 );
             }
+        }
+    }
+
+    /// A step new in an existing workflow whose hand-off goes where the
+    /// hand-off of a step the workflow no longer has went, reviewed by a
+    /// person, while the new one has no review (DR-380): the rename drops
+    /// the person's review.
+    fn replaced_reviews(&mut self, f: &str, wf: &str, bw: &Workflow, steps: &[Step]) {
+        let mut found = Vec::new();
+        for st in steps {
+            if bw.steps.iter().any(|o| o.id == st.id) {
+                continue;
+            }
+            let Some(h) = st.handoff.as_ref().filter(|h| h.review.is_none()) else {
+                continue;
+            };
+            for old in &bw.steps {
+                if steps.iter().any(|x| x.id == old.id) {
+                    continue;
+                }
+                let Some(oh) = old.handoff.as_ref() else {
+                    continue;
+                };
+                let same = oh.to_team == h.to_team
+                    && oh.to_workflow == h.to_workflow
+                    && oh.to_step == h.to_step;
+                let person = oh
+                    .review
+                    .as_ref()
+                    .is_some_and(|r| !self.has_model(self.b, &r.seat));
+                if same && person {
+                    let target = format!(
+                        "{}/{}{}",
+                        h.to_team,
+                        h.to_workflow,
+                        h.to_step
+                            .as_deref()
+                            .map(|x| format!("/{x}"))
+                            .unwrap_or_default()
+                    );
+                    found.push((
+                        format!("{wf}/{}", st.id),
+                        format!("{wf}/{}", old.id),
+                        target,
+                    ));
+                }
+            }
+        }
+        for (new, old, target) in found {
+            self.push(
+                WideningKind::GateWeakened,
+                f,
+                &new,
+                "review",
+                format!(
+                    "Removes the person's review of the hand-off to {target}: {new} replaces {old}, whose hand-off a person reviewed."
+                ),
+            );
         }
     }
 
@@ -1791,15 +1896,17 @@ impl Cx<'_> {
     /// changed or a Source's owner seat moved each counts when the edge
     /// crosses teams after the write and did not cross the same way before.
     fn trigger_edges(&mut self) {
-        let before: BTreeSet<Edge> = edges(self.b).into_iter().map(|(_, e)| e).collect();
-        for (file, e) in edges(self.a) {
-            let (subject, on, from, to) = &e;
-            if from == to || before.contains(&e) {
+        // An edge is known by its file too (DR-379 L5): a Source and a
+        // workflow sharing an id do not mask each other's triggers.
+        let before: BTreeSet<(String, Edge)> = edges(self.b).into_iter().collect();
+        for fe in edges(self.a) {
+            let (file, (subject, on, from, to)) = &fe;
+            if from == to || before.contains(&fe) {
                 continue;
             }
             self.push(
                 WideningKind::TriggerIntoTeam,
-                &file,
+                file,
                 subject,
                 on,
                 format!("Lets {on}, work of team {from}, start {subject} of team {to}."),
@@ -1844,16 +1951,18 @@ impl Cx<'_> {
                 if !off_mac(self.a, seat) {
                     continue;
                 }
-                let was_off = self
-                    .b
-                    .seats
-                    .get(seat_id)
-                    .is_some_and(|o| off_mac(self.b, o));
                 let old_step = self
                     .b
                     .workflows
                     .get(wid)
                     .and_then(|w| w.steps.iter().find(|o| o.id == st.id));
+                // The step's seat before the write, in the before snapshot
+                // (DR-379 L4): a step moved to a seat already on a cloud
+                // model newly sends its records off this Mac.
+                let was_off = old_step
+                    .and_then(|o| o.seat.as_ref())
+                    .and_then(|x| self.b.seats.get(x))
+                    .is_some_and(|o| off_mac(self.b, o));
                 for src in &st.sources {
                     let drop = self
                         .a

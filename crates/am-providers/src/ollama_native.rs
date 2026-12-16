@@ -43,7 +43,7 @@ use crate::common::{
     egress_error, file_label, ollama_error, render_engine_result, render_trusted,
     render_untrusted_data, send_cancellable,
 };
-use crate::local::OLLAMA_CHAT;
+use crate::local::{OLLAMA_CHAT, OllamaPlace};
 use crate::openai_compat::{IMAGE_TYPES, RAW_STREAM_CAP, is_odd, saw_tag, split_thinking};
 
 pub struct OllamaNativeProvider {
@@ -59,6 +59,9 @@ pub struct OllamaNativeProvider {
     /// Story 2.9: the merged per-model file facts; a model not listed keeps
     /// the default (`with_vision`, else text only).
     file_inputs: BTreeMap<String, FileInputs>,
+    /// DR-359 (4): the model whose place was read, and what Ollama's
+    /// `/api/show` said; `None` until one is set (nothing reported).
+    place: Option<(String, OllamaPlace)>,
 }
 
 impl OllamaNativeProvider {
@@ -76,7 +79,15 @@ impl OllamaNativeProvider {
             seat: None,
             raw_stream: None,
             file_inputs: BTreeMap::new(),
+            place: None,
         }
+    }
+
+    /// Keep where Ollama reports `model` runs ([`crate::local::ollama_place`],
+    /// DR-359 (4)). Once set, every other model is reported off this Mac.
+    pub fn with_place(mut self, model: &str, place: OllamaPlace) -> Self {
+        self.place = Some((model.to_string(), place));
+        self
     }
 
     /// Hand the adapter each model's file facts (story 2.9).
@@ -462,6 +473,21 @@ fn finish(mut st: StreamState, sink: &Arc<dyn EventSink>, cancelled: bool) -> Ch
 }
 
 impl LlmProvider for OllamaNativeProvider {
+    /// `Remote` and `NotRead` are off this Mac (fail closed), and so is any
+    /// model but the one checked once a place is set; with none, nothing.
+    fn reports_off_this_mac(&self, model: &str) -> bool {
+        match &self.place {
+            None => false,
+            Some((checked, place)) => {
+                checked != model
+                    || match place {
+                        OllamaPlace::OnThisMac => false,
+                        OllamaPlace::Remote | OllamaPlace::NotRead => true,
+                    }
+            }
+        }
+    }
+
     fn account_id(&self) -> String {
         self.account_id.clone()
     }

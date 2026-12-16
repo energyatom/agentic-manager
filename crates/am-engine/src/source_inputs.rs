@@ -31,7 +31,9 @@
 //! step in the same run (a loop-back's, a person's Return's) reads the
 //! records its first started attempt read.
 
-use am_domain::{FilePart, Part, Taint, UntrustedData, record_label};
+use std::sync::Arc;
+
+use am_domain::{FilePart, LlmProvider, Part, Taint, UntrustedData, record_label};
 use am_store::{Reader, SourceRecordRow, StepInput, StoreError, TraceSeeds};
 
 use crate::run::{SourceInputs, StepPlan};
@@ -113,15 +115,19 @@ pub(crate) fn read(
 /// Whether the step's model and every fallback run on this Mac (decided
 /// from the plan's prices, which am-app sets from each Account's pinned
 /// endpoint). Review round 2 (finding 6): a local server's cloud model
-/// (`am_domain::net::forwards_off_this_mac`) does not, whatever its price.
+/// (`am_domain::net::forwards_off_this_mac`) does not, whatever its price;
+/// nor does a model its provider reports as running elsewhere (DR-359 (4):
+/// Ollama's `/api/show`, or a report that could not be read).
 pub(crate) fn on_this_mac(step: &StepPlan) -> bool {
-    let stays = |model: &str| !am_domain::net::forwards_off_this_mac(model);
+    let stays = |model: &str, provider: &Arc<dyn LlmProvider>| {
+        !am_domain::net::forwards_off_this_mac(model) && !provider.reports_off_this_mac(model)
+    };
     step.price.as_ref().is_some_and(|p| p.local)
-        && stays(&step.model)
+        && stays(&step.model, &step.provider)
         && step
             .fallbacks
             .iter()
-            .all(|f| f.price.local && stays(&f.model))
+            .all(|f| f.price.local && stays(&f.model, &f.provider))
 }
 
 /// Review round 1, item 1 (until story 4.17): the words why `step` must
@@ -176,7 +182,7 @@ fn cloud_refusal(records: &[(String, String)], made: bool) -> String {
         ("", "a dropped file")
     };
     format!(
-        "it reads {what}{}{} record{} of Source {} (sha256 {}), and its model or a fallback runs off this Mac (a cloud Account, or a local server's cloud model); {which} reaches a cloud model only after the two-step folder confirmation, which this version does not have yet, so 0 bytes of any record were sent. Run the step on a model on this Mac",
+        "it reads {what}{}{} record{} of Source {} (sha256 {}), and its model or a fallback runs off this Mac (a cloud Account, a local server's cloud model, or a model Ollama reports as running elsewhere, or whose model information could not be read); {which} reaches a cloud model only after the two-step folder confirmation, which this version does not have yet, so 0 bytes of any record were sent. Run the step on a model on this Mac",
         if made { " " } else { "" },
         records.len(),
         if records.len() == 1 { "" } else { "s" },
