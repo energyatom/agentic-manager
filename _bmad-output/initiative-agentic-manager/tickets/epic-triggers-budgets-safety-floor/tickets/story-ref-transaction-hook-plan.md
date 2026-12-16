@@ -1,0 +1,286 @@
+---
+title: 'DR-376: the ref gate, a git reference-transaction hook that refuses an ungated branch update'
+status: in-progress
+---
+
+# DR-376: the ref gate (plan)
+
+Branch `story/ref-txn` off `origin/main` (0742ba4), worktree
+`.claude/worktrees/reftxn`. Owner-approved 2026-12-16, relayed by the
+manager; follows DR-372 (its review round 2 recommendation). One story, no new
+crate, no new dependency. Nothing in `.claude/hooks/check_before_commit.py`
+is relaxed here.
+
+## Why
+
+`check_before_commit.py` recognises a commit from the Bash command's text.
+DR-372 lists the routes that text cannot see (built names, scripts it cannot
+read, config already on disk, start-up files, `commit-tree`, `cherry-pick`,
+`rebase`, `merge`, ...). Every one of them ends the same way: a branch ref is
+moved to a commit the gate never tested. git's `reference-transaction` hook
+runs for every ref update, whatever command or program asked for it, in the
+states `preparing`, `prepared`, `committed` and `aborted`, reading
+`<old> <new> <ref>` lines; a non-zero exit in `prepared` aborts the update.
+So the check moves from "what does the command say" to "what does the branch
+get".
+
+## Design
+
+### Pieces
+
+- `.githooks/reference-transaction` (sh, executable): the stub git runs.
+  `preparing`, `committed`, `aborted`: exit 0 at once (only `prepared`
+  decides; refs are locked and symbolic refs resolved there). It reads the
+  lines; when none names a `refs/heads/` ref it exits 0 (fetch, tags, stash,
+  HEAD moves cost no python). Otherwise it loads the gate's code **from the
+  local `main` branch's committed blob** (`git cat-file blob
+  refs/heads/main:.claude/hooks/ref_gate.py`) and runs it with `python3 -I -c`.
+  So an edited worktree copy of the gate changes nothing until it is reviewed,
+  merged and pulled. Bootstrap: while local `main` exists but does not hold
+  the file yet (until this PR is merged and pulled), the worktree's own copy
+  runs. No local `main`, no python3, an unreadable blob, any error: refused
+  (fail closed), with a message that starts `ref gate:`.
+- `.claude/hooks/ref_gate.py`: two modes.
+  - `stamp` (the gate's last step): computes the tree of the working tree
+    exactly as `git add -A` would stage it (a temporary index seeded from
+    HEAD; `.claude/worktrees/` left out), and writes a stamp
+    `{v, branch, head, tree, time}` to
+    `<git common dir>/am-ref-gate/<sha256(branch, head, tree)>.json`
+    (atomic rename). `branch` is HEAD's symbolic ref (`HEAD` when detached,
+    which never matches a branch). Stamps older than 20 minutes are pruned.
+  - `txn <state>`: the judge (below). Stamps used by an accepted transaction
+    are deleted (single use) only when every line of it is accepted.
+- `justfile`: a `gate-stamp` recipe (`python3 -I .claude/hooks/ref_gate.py
+  stamp`) and `check` ends with it, so the stamp is written only after every
+  other check is green. `.githooks/pre-commit` is **not** changed (the Claude
+  commit hook refuses an agent commit whose pre-commit differs from main's);
+  it already runs `just check`, which now ends with the stamp.
+
+### The judge, per line, in `prepared`
+
+1. A ref outside `refs/heads/` (remote-tracking refs from fetch and push,
+   tags, `refs/stash`, `HEAD`, notes, bisect, rewritten): allowed.
+2. A branch made a symbolic ref (`ref:` value): refused.
+3. A branch deleted: allowed, except local `main`.
+4. The value does not change: allowed.
+5. Not a commit (a tree, blob or tag object): refused.
+6. Local `main`: only to a commit that is an ancestor of
+   `refs/remotes/origin/main` (`git pull --ff-only`, `git merge --ff-only
+   origin/main`); nothing else, stamp or not.
+7. A commit already reachable from a local branch or from
+   `refs/remotes/origin/*`: allowed (branch creation from origin/main,
+   `worktree add -b`, rename, reset back, fast-forward to another branch).
+   Every local branch tip got there through this hook, so it is gated.
+8. Documents-only: the branch exists, the new commit's parents are the
+   current tip (a commit) or the tip's parents (an amend), and every path that
+   differs from the tip is under `docs/` or `_bmad-output/` (AGENTS.md: such
+   commits use `--no-verify`).
+9. A stamp: the key (branch, current tip, the commit's tree) has a stamp, at
+   most 10 minutes old (and not from the future), whose fields match, and the
+   commit's first parent is the current tip (a commit or a merge) or its
+   parents are the tip's parents (an amend); a new branch's commit must be a
+   root commit.
+10. Anything else: refused, with what is allowed and how to redo it.
+
+### Decided cases
+
+| Route | Result | Why |
+|---|---|---|
+| `git commit` (pre-commit green) | allowed | the stamp |
+| `git commit --no-verify` / `-n` of code | refused | pre-commit did not run, no stamp |
+| `--no-verify` documents-only | allowed | rule 8, the owner's documents-only rule |
+| part-staged commit (index differs from the working tree the gate tested) | refused | another tree; stage everything |
+| `git commit --amend` through the gate | allowed | amend parents |
+| `git merge` (clean, no conflicts) | refused | git runs no pre-commit for it; use `git merge --no-commit <x>` then `git commit` |
+| `git merge --ff-only`, ff pull | allowed | rule 7 |
+| `cherry-pick`, `revert`, `rebase` with new commits, `am`, `commit-tree` + `update-ref`, `reset --hard <ungated>`, `push . X:refs/heads/y` | refused | no stamp |
+| `git fetch`, `git push` (remote-tracking refs) | allowed | rule 1 |
+| local `main` fast-forward to origin/main | allowed | rule 6 |
+| local `main` to anything else, or deleted | refused | rule 6, 3 |
+| branch create at a known commit, rename, delete, reset to a known commit | allowed | rules 3, 7 |
+| tags (light or annotated), stash | allowed | rule 1; a branch made from an ungated tag is refused |
+| `git worktree add -b x <path> origin/main`, of an existing branch | allowed | rule 7 |
+| `git fetch origin main:main` | may be refused | the remote-tracking ref is not committed yet in the same transaction; use `git pull --ff-only` |
+
+A clean `git merge` is refused rather than gated by a new `pre-merge-commit`
+hook: during `pre-merge-commit` git has not written `MERGE_HEAD` yet, and the
+plan gate needs it to judge a merge of origin/main, so running pre-commit
+there would wrongly judge main's changes as the story's.
+
+### Install and the owner
+
+- Nothing new to install: `core.hooksPath` already names `.githooks` (here the
+  main checkout's, absolute), so the hook is live in every worktree as soon as
+  the main checkout holds the stub, i.e. after this PR merges and the manager
+  pulls main (`git pull --ff-only`, which rule 6 allows).
+- Branches cut before this merges have no `gate-stamp` in their justfile, so
+  once the hook is live their next code commit is refused. Take main in with
+  `git merge --no-commit origin/main` then `git commit`: that commit's gate
+  runs the merged justfile, which stamps.
+- The gate writes stamps under the git common dir (`.git/am-ref-gate/`).
+- The first gated commit after a pull pays nothing extra: the stamp is one
+  `git add -A` into a temporary index.
+- Recovery if the gate on main is ever broken: every branch update is refused
+  (fail closed); the owner runs, in a terminal, `git -c core.hooksPath=/dev/null
+  pull --ff-only` in the main checkout to take the fix.
+
+### What it does not stop (residuals, DR-376)
+
+Same user, same files: nothing here is unforgeable by a program that sets
+out to forge it.
+
+- (a) A stamp file written by hand under `.git/am-ref-gate/`, or a
+  remote-tracking ref written by `update-ref refs/remotes/origin/...` or by a
+  fetch from a local path into `refs/remotes/origin/*` (rule 7 trusts them).
+- (b) Turning the hook off: `-c core.hooksPath=...`, `GIT_CONFIG_*`,
+  `git config core.hooksPath`, editing or removing the main checkout's
+  `.githooks/reference-transaction`, or its executable bit (git then skips
+  it silently). The text hook already refuses the first three for agents; the
+  stub file and its mode are not checked by anything yet.
+- (c) A push that never moves a local branch: `git push origin <sha>:refs/heads/x`
+  and `gh api` (a commit made on GitHub) put ungated commits on the server; CI
+  still runs on every PR, and main is protected.
+- (d) The plan gate runs only in pre-commit; a stamp from a `just check` run
+  outside a commit (an agent may run it with its own build dir) lets a commit
+  made another way (for example `commit-tree` + `update-ref`) skip the plan
+  gate, though not `just check`.
+- (e) git older than 2.28 has no reference-transaction hook.
+- (f) With a relative `core.hooksPath` (`just install-hooks` sets
+  `.githooks`), `git push . X:refs/heads/y` slips past: receive-pack runs
+  hooks from the git dir, where `.githooks` is not found. This main checkout
+  uses the absolute path, which catches it (the tests use it too). Changing
+  `install-hooks` to an absolute path is an owner question (DR-377).
+
+## Green run notes
+
+First gate run with the implementation: 21 of 24 passed. Fixed: (1) a gate
+that crashes printed only a Python traceback; the stub now adds a `ref gate:`
+line on any non-zero exit. (2) The cherry-pick test picked onto the same
+base, so git made side's own commit byte for byte, already on a branch, and
+the gate rightly allowed it; the test now diverges first. (3) `push .` found
+no hook under a relative `core.hooksPath` (residual (f)); the tests now use
+the absolute path, as the main checkout does.
+
+## What the text-matching hook can relax once this lands
+
+Recommendation only; **nothing is relaxed in this story**. Once the ref gate
+is merged and live in the main checkout, the job of
+`check_before_commit.py` shrinks from "see every commit" to "keep the ref gate
+and pre-commit switched on, and keep commits in the shape the gate needs".
+
+Can be relaxed (the ref gate refuses the outcome whatever the text says):
+
+1. Script reading for the words git and commit (DR-372 (a), finding 10): an
+   untracked or edited script, inline interpreter code, files named on an
+   unparsable line. Relaxing it also lets an agent run edited hook tests
+   directly (today only the gate can).
+2. Refusals of text the hook cannot parse (`case`, `select`, `for ((...))`,
+   nesting, backticks, `$`/glob words) when the reason is only "it might hide
+   a commit".
+3. Launcher walking for commit detection (`caffeinate`, `stdbuf`, `nohup`,
+   `script`, `osascript`, `open -a Terminal`, unknown programs given
+   `commit`), and the short list of programs allowed to see "git" and
+   "commit" (the false positives such as `git log | sed 's/commit/x/'`).
+4. Start-up variables (DR-372 A: `BASH_ENV`, `ENV`, `ZDOTDIR`, `PS4`,
+   `PYTHONSTARTUP`, `NODE_OPTIONS`, ...) and gh aliases, extensions,
+   `gh repo clone|fork|create -- <args>` checks (B, C): they mattered only as
+   ways to run a hidden commit.
+5. Git subcommands outside the hook's list (an alias such as `git st`):
+   refusing them for commit detection becomes unnecessary.
+6. `--no-verify` documents-only reading: the ref gate decides it from the
+   commit itself (rule 8), which is exact; the text check can stay as an
+   early message or go.
+
+Must stay (the ref gate depends on them, or they guard something else):
+
+- `core.hooksPath` resolving to the repository's `.githooks` and the
+  pre-commit being present, executable and equal to main's (extend it to
+  `.githooks/reference-transaction`: present, executable, equal to main's).
+- Refusing `-c`/`--config-env`/`GIT_CONFIG_*`/`git config` writes that touch
+  `core.hooksPath` or other keys that run programs, `GIT_DIR`-style variables,
+  and `PATH` changes that would swap git or python3.
+- The gate's own rules: a commit runs alone, in plain form, in a linked
+  worktree, with its own build dir, the lock and the disk floor (those are
+  about the build cache, not about seeing commits).
+- `gh api` and `git push <sha>:refs/heads/x` (residual (c)): neither hook sees
+  them today; keep whatever the text hook does there.
+- Writes into `.git/am-ref-gate/` and `refs/remotes/` (residual (a)): add,
+  not relax: refuse Edit/Write under `**/.git/**` in Claude Code's permission
+  rules and refuse Bash text that names `am-ref-gate` or writes
+  `refs/remotes/`.
+
+Recommendation: after one week of the ref gate live without a false refusal,
+relax items 1 to 5 in one owner-approved PR (it shrinks the hook by roughly
+half and removes most false positives), keep the "must stay" list, and add the
+two tightenings above in the same PR.
+
+## Owner questions (conservative default built)
+
+1. Clean `git merge` and `git pull` (non-ff) are refused; the way is
+   `git merge --no-commit` then `git commit`. Alternative: a
+   `pre-merge-commit` hook plus a plan-gate change to read the merge heads
+   from the hook's own state. Recommendation: keep the refusal.
+2. `rebase`, `cherry-pick` and `revert` are refused (their commits never ran
+   the gate). Recommendation: keep; redo as `--no-commit` plus `git commit`.
+3. Local `main` moves only to origin/main and is never deleted, even with a
+   stamp (the owner commits to main only through PRs). Recommendation: keep.
+4. A part-staged commit is refused after the full gate ran (the gate tests the
+   working tree). Recommendation: keep; an early refusal in pre-commit would
+   be an owner edit of `.githooks/pre-commit`.
+5. Should `check_before_commit.py` also require
+   `.githooks/reference-transaction` to be present, executable and equal to
+   main's? Recommendation: yes, as the first follow-up (an owner-approved hook
+   change).
+6. Should `just install-hooks` set an absolute `core.hooksPath` (residual
+   (f))? Recommendation: yes, together with question 5 (the text hook's
+   allowed set must accept it).
+
+## Tests first
+
+`.claude/hooks/test_ref_gate.py` (run by `just hook-tests` inside the gate;
+real scratch repositories, the stub and gate copied in, a fake pre-commit that
+ends with `ref_gate.py stamp` like `just check`): update without a stamp
+refused (`update-ref`, `branch`, `reset --hard`, `push .`); a stamp accepted
+once and a replay refused; a stamp for another tree, branch or parent
+refused; an expired or unreadable stamp refused; `commit --no-verify` refused;
+documents-only `--no-verify` accepted and mixed refused; part-staged
+refused; amend through the gate accepted, `--amend --no-verify` refused;
+cherry-pick, revert and rebase refused; clean merge refused, `--no-commit`
+then commit accepted; fetch, `merge --ff-only`, `pull --ff-only` of main and
+push accepted; main to anything else or deleted refused; branch create,
+rename, delete and resets to known commits accepted; tags and stash accepted,
+a branch from an ungated tag refused; `worktree add` accepted from origin and
+refused from an ungated commit, a linked worktree's commit gated the same way;
+the copy on main runs, not an edited worktree copy; the worktree copy runs
+while main lacks the gate; fail closed with no local main, a broken gate on
+main, no python3, unreadable input and an unknown state; the justfile's
+`check` ends with `gate-stamp` and the stub is executable.
+
+## Red run
+
+The sanctioned red run (owner, 2026-12-16): a commit attempt with only the
+tests and this plan staged (`git -C <worktree> commit -F <file>`); git's
+pre-commit ran `just check`, everything before `hook-tests` was green, and the
+new test file failed (24 of 24, the hook and gate do not exist yet). The other
+three hook test files: 124, 41 and 28 tests OK.
+
+```
+hook-tests: .claude/hooks/test_ref_gate.py
+EEEEEEEEEEEEEEEEEEEEEEEE
+======================================================================
+ERROR: test_a_broken_gate_on_main_fails_closed (__main__.RefGate.test_a_broken_gate_on_main_fails_closed)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File ".../reftxn/.claude/hooks/test_ref_gate.py", line 60, in setUp
+    install(self.seed)
+  File ".../reftxn/.claude/hooks/test_ref_gate.py", line 40, in install
+    shutil.copy(os.path.join(ROOT, rel), dst)
+FileNotFoundError: [Errno 2] No such file or directory: '.../reftxn/.githooks/reference-transaction'
+(the same for the other 23 tests)
+----------------------------------------------------------------------
+Ran 24 tests in 0.388s
+
+FAILED (errors=24)
+error: recipe `hook-tests` failed with exit code 1
+pre-commit: 'just check' is red; commit refused. Fix it and commit again.
+```

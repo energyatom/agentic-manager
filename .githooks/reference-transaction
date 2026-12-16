@@ -1,0 +1,38 @@
+#!/bin/sh
+# The ref gate (DR-376, owner-approved 2026-12-16): git runs this for every ref
+# update, whatever command asked for it. In the "prepared" state a non-zero
+# exit aborts the update. A branch (refs/heads/*) may move only to a commit
+# the gate stamped, a documents-only change of its tip, or a commit already on
+# a local branch or origin; .claude/hooks/ref_gate.py decides.
+#
+# The gate's code is taken from local main's committed blob, so an edited
+# worktree copy changes nothing until it is reviewed, merged and pulled. Until
+# main holds the file (the PR that adds it), the worktree's own copy runs. No
+# local main, no python3, an unreadable blob or any other error refuses the
+# update (fail closed).
+fail() {
+    echo "ref gate: $1; ref update refused (fail closed, DR-376)." >&2
+    exit 1
+}
+case "${1:-}" in
+    preparing | committed | aborted) exit 0 ;;
+esac
+lines=$(cat) || fail "cannot read the updates"
+# Only a branch update is judged: fetch, tags, stash and HEAD moves end here.
+case "$lines" in
+    *" refs/heads/"*) ;;
+    *) exit 0 ;;
+esac
+command -v python3 >/dev/null 2>&1 || fail "python3 is not available"
+rel=.claude/hooks/ref_gate.py
+if git cat-file -e "refs/heads/main:$rel" </dev/null 2>/dev/null; then
+    code=$(git cat-file blob "refs/heads/main:$rel" </dev/null) || fail "cannot read $rel from local main"
+elif git rev-parse -q --verify "refs/heads/main^{commit}" </dev/null >/dev/null 2>&1; then
+    top=$(git rev-parse --show-toplevel </dev/null) || fail "cannot find this worktree"
+    [ -f "$top/$rel" ] || fail "$top/$rel is missing"
+    code=$(cat "$top/$rel") || fail "cannot read $top/$rel"
+else
+    fail "this repository has no local main branch, so the gate cannot be loaded"
+fi
+[ -n "$code" ] || fail "$rel is empty"
+printf '%s\n' "$lines" | python3 -I -c "$code" txn "${1:-}" || fail "the gate did not accept this update"

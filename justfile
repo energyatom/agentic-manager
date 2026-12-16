@@ -8,6 +8,7 @@
 # Story 3.25: `register` checks docs/deferred-register.md (normal mode).
 # Story 4.16: `sandbox` signs the extract helper and runs the self-test (macOS).
 # DR-372: `hook-tests` runs the hook tests (.claude/hooks/test_*.py).
+# DR-376: `gate-stamp`, last, stamps the tested tree for the ref gate.
 # `just supply-chain` runs the licence, bans and sources policy (cargo-deny)
 # and cargo-audit.
 
@@ -17,7 +18,7 @@ export CARGO_TARGET_DIR := env_var_or_default("CARGO_TARGET_DIR", env_var("HOME"
 default: check
 
 # The story gate: format, lints, every offline test and the repo checks.
-check: fmt-check clippy test doctest check-deps check-forbid denylist runtime-paths fixed-hosts seam-guard register validate sandbox hook-tests
+check: fmt-check clippy test doctest check-deps check-forbid denylist runtime-paths fixed-hosts seam-guard register validate sandbox hook-tests gate-stamp
 
 fmt-check:
     cargo fmt --all -- --check
@@ -132,6 +133,14 @@ hook-tests:
         echo "hook-tests: $t"
         python3 -I "$t"
     done
+
+# DR-376: the gate's last step, so it runs only after every other check is
+# green. It stamps the tree just tested (the working tree, as `git add -A`
+# would stage it) for this branch and tip under the git dir; git's
+# reference-transaction hook (.githooks/reference-transaction) then lets one
+# commit of exactly that tree onto the branch, within 10 minutes.
+gate-stamp:
+    python3 -I .claude/hooks/ref_gate.py stamp
 
 # Sign the built extract helper into the App Sandbox (macOS, ad hoc).
 sign-helpers:
