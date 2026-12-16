@@ -41,6 +41,10 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
+#[path = "support/widening.rs"]
+mod widening_confirm;
+use widening_confirm::ConfirmAll as _;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1219,7 +1223,7 @@ async fn remove_of_an_unreferenced_account_has_history_and_undo() {
     // add`, and writes nothing; the Account is added again only by `add`.
     let text = env.user_text();
     let writer = env.user_writer();
-    let err = writer.undo(owner(), &history[0].id).unwrap_err();
+    let err = writer.undo_any(owner(), &history[0].id).unwrap_err();
     drop(writer);
     assert!(err.to_string().contains("agentic accounts add"), "{err}");
     assert_eq!(env.user_text(), text, "nothing written");
@@ -1651,7 +1655,7 @@ async fn an_add_settles_and_reports_an_interrupted_write_of_the_user_file() {
         let writer = env.user_writer();
         writer.fail_at(Some(am_config::FailPoint::AfterRename));
         writer
-            .create(
+            .create_any(
                 owner(),
                 am_config::ConfigCreate {
                     file: USER_FILE.into(),
@@ -3076,7 +3080,7 @@ fn app_edit_back(env: &Env, id: &str, provider: &str, base_url: Option<&str>) {
     let edit =
         am_config::change_account_edit(&file, id, provider, base_url, am_config::KeyState::Stored)
             .unwrap();
-    writer.apply(owner(), edit).unwrap();
+    writer.apply_any(owner(), edit).unwrap();
 }
 
 async fn remove_account(env: &Env, root: &Path, id: &str) {

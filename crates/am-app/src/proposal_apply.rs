@@ -28,6 +28,7 @@ use std::sync::Arc;
 use am_api::{ProposalAppliedDto, ProposalUndoneDto};
 use am_config::{ConfigEdit, ConfigWriter, EditOp, WriteError, sha256_hex};
 use am_domain::proposal::{PatchOp, ProposalArgs, ProposalClass, SourceRef};
+use am_domain::widening::WideningConsent;
 use am_domain::{Actor, ConfigHistory};
 use am_server::{ApplyPreview, ApplyRefusal, ApplyRefusalKind, ProposalApplier};
 use am_store::{ProposalApplication, ProposalRow, Reader, Store, StoreConfigHistory};
@@ -345,6 +346,10 @@ fn written_refusal(e: WriteError, undo: bool) -> ApplyRefusal {
                 "The write did not finish. Read the file's History: the change may be pending until the next start reconciles it.",
             );
         }
+        WriteError::Widening { .. } => (
+            ApplyRefusalKind::EditRefused,
+            "What this change widens is no longer what you confirmed (AD-15); read it again before you confirm.",
+        ),
         WriteError::History(_) => (
             ApplyRefusalKind::EditRefused,
             "The store refused to record this apply: the Proposal's item was decided, closed or stopped, the file changed since it was made, or an apply of it is under way or done.",
@@ -360,17 +365,33 @@ fn written_refusal(e: WriteError, undo: bool) -> ApplyRefusal {
 impl ProposalApplier for Applier {
     fn check(&self, _by: Actor, item_id: &str) -> Result<ApplyPreview, ApplyRefusal> {
         let prepared = self.prepare(item_id)?;
-        let diff = self
-            .writer()?
+        let writer = self.writer()?;
+        let widenings = writer
+            .classify_edit(&prepared.edit)
+            .map_err(|e| written_refusal(e, false))?;
+        let diff = writer
             .preview_edit(prepared.edit, &prepared.before_sha256)
             .map_err(|e| written_refusal(e, false))?;
+        // Story 4.17 (AD-15): the one classifier says what it widens; a
+        // Proposal is confirmed a second time either way (AD-16, AD-28).
+        let words = if widenings.is_empty() {
+            "Applying writes the change shown as one History entry by you, and Undo puts the file back. It widens nothing the project may do; you confirm it a second time, as every Proposal (AD-16)."
+        } else {
+            "Applying writes the change shown as one History entry by you, and Undo puts the file back. It widens what the project may do, as listed: confirming accepts exactly those, and each is recorded in the audit log (AD-15)."
+        };
         Ok(ApplyPreview {
             diff,
-            words: "Applying writes the change shown as one History entry by you, and Undo puts the file back. Every Proposal counts as widening privileges until story 4.17 classifies it, so you confirm it a second time (AD-15, AD-16).".to_string(),
+            words: words.to_string(),
+            widenings,
         })
     }
 
-    fn apply(&self, by: Actor, item_id: &str) -> Result<ProposalAppliedDto, ApplyRefusal> {
+    fn apply(
+        &self,
+        by: Actor,
+        item_id: &str,
+        consent: &WideningConsent,
+    ) -> Result<ProposalAppliedDto, ApplyRefusal> {
         let prepared = self.prepare(item_id)?;
         let entry = self
             .writer()?
@@ -379,6 +400,7 @@ impl ProposalApplier for Applier {
                 prepared.edit,
                 &prepared.before_sha256,
                 &prepared.proposal.id,
+                consent,
             )
             .map_err(|e| self.raced_or(&prepared.proposal, written_refusal(e, false)))?;
         Ok(ProposalAppliedDto {
@@ -407,21 +429,31 @@ impl ProposalApplier for Applier {
                 ),
             ));
         }
+        let widenings = self
+            .writer()?
+            .classify_undo(&app.history_id)
+            .map_err(|e| written_refusal(e, true))?;
         Ok(ApplyPreview {
             diff: entry.diff,
             words: format!(
                 "Undo writes {} back as it was before this change, as one new History entry by you; the change it undoes is shown.",
                 entry.file
             ),
+            widenings,
         })
     }
 
-    fn undo(&self, by: Actor, item_id: &str) -> Result<ProposalUndoneDto, ApplyRefusal> {
+    fn undo(
+        &self,
+        by: Actor,
+        item_id: &str,
+        consent: &WideningConsent,
+    ) -> Result<ProposalUndoneDto, ApplyRefusal> {
         let (p, app) = self.undoable(item_id)?;
         self.no_outside_change()?;
         let entry = self
             .writer()?
-            .undo(by, &app.history_id)
+            .undo_confirmed(by, &app.history_id, consent)
             .map_err(|e| written_refusal(e, true))?;
         Ok(ProposalUndoneDto {
             item_id: p.item_id,

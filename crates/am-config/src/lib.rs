@@ -79,6 +79,7 @@ mod skills;
 mod snapshot;
 mod step_sources;
 pub mod user_accounts;
+pub mod widening;
 mod writer;
 mod writes;
 
@@ -103,6 +104,7 @@ pub use user_accounts::{
     KeyState, LEGACY_ACCOUNTS_FILE, LOCAL_CALL_LIMIT, USER_ACCOUNTS_FILE, UserAccounts, key_ref,
     key_state,
 };
+pub use widening::{Patch, accounts_widening, is_widening};
 #[cfg(feature = "test-support")]
 pub use writer::FailPoint;
 pub use writer::{

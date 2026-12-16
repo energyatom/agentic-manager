@@ -47,6 +47,10 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
+#[path = "support/widening.rs"]
+mod widening_confirm;
+use widening_confirm::ConfirmAll as _;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1673,7 +1677,7 @@ async fn rollback_is_refused_when_it_cannot_restore_safely() {
                     .to_string();
                 let writer = env.user_writer();
                 writer
-                    .apply(
+                    .apply_any(
                         owner(),
                         am_config::ConfigEdit {
                             file: USER_FILE.into(),
@@ -1965,7 +1969,7 @@ async fn a_change_on_the_user_list_since_the_sentence_refuses() {
             None,
             am_config::KeyState::Stored,
         );
-        writer.apply(owner(), edit).unwrap();
+        writer.apply_any(owner(), edit).unwrap();
     });
     kit.term.line("spare");
 

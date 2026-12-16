@@ -13,6 +13,15 @@ use crate::entities::ModelRef;
 use crate::finding::Report;
 use crate::{frontmatter, kinds, refs::Refs, seat_fix};
 
+/// Story 4.17: the seat file of the role template `role` (its folder name)
+/// as shipped in this binary.
+pub(crate) fn seat_text(role: &str) -> Option<&'static str> {
+    ROLE_SEATS
+        .iter()
+        .find(|(stem, _)| *stem == role)
+        .map(|(_, text)| *text)
+}
+
 /// Each role template's seat file: its folder name and its bytes.
 const ROLE_SEATS: [(&str, &str); 8] = [
     (

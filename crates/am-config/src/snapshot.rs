@@ -26,6 +26,44 @@ pub struct ConfigSnapshot {
 }
 
 impl ConfigSnapshot {
+    /// Story 4.17 (AD-15 *Create*; review round 1): the empty grant set a
+    /// created `company.yaml` is compared against: no team, `accepts`,
+    /// default model, budget, search provider, tool setting, MCP server,
+    /// price, rate, seat, workflow, table, dashboard, Source, schema or
+    /// skill, and the loader's default caps. Only words and facts that
+    /// grant nothing are this snapshot's own (the company's name, time
+    /// zone, currency and week start; the model capability facts).
+    pub(crate) fn empty_grants(&self) -> ConfigSnapshot {
+        let c = &self.company;
+        ConfigSnapshot {
+            hash: String::new(),
+            company: Company {
+                project_id: c.project_id.clone(),
+                name: c.name.clone(),
+                description: c.description.clone(),
+                timezone: c.timezone.clone(),
+                currency: c.currency.clone(),
+                week_start: c.week_start.clone(),
+                max_chain_depth: crate::kinds::DEFAULT_MAX_CHAIN_DEPTH,
+                max_chain_spend: None,
+                teams: Vec::new(),
+                hats: Vec::new(),
+                default_model: None,
+                budget: None,
+            },
+            prices: Prices::default(),
+            capabilities: self.capabilities.clone(),
+            tools: ToolsConfig::default(),
+            seats: BTreeMap::new(),
+            workflows: BTreeMap::new(),
+            tables: BTreeMap::new(),
+            schemas: BTreeMap::new(),
+            dashboards: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            skills: BTreeMap::new(),
+        }
+    }
+
     /// Lowercase hex sha256 of the project's config files; the same files
     /// give the same hash wherever the project folder is.
     pub fn hash(&self) -> &str {

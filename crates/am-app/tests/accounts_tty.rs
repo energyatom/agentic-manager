@@ -23,6 +23,10 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
+#[path = "support/widening.rs"]
+mod widening_confirm;
+use widening_confirm::ConfirmAll as _;
+
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -169,7 +173,7 @@ fn unconfirmed_account(e: &Env) -> String {
         am_config::ConfigWriter::for_user_accounts(e.places.user.dir(), std::sync::Arc::new(guard))
             .unwrap();
     writer
-        .create(
+        .create_any(
             am_domain::Actor::Human {
                 person: "owner".into(),
                 hat: "Owner".into(),

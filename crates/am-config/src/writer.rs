@@ -68,6 +68,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use am_domain::widening::{Widening, WideningConsent};
 use am_domain::{
     Actor, AuditNote, ConfigHistory, HistoryEntry, HistoryError, HistoryKind, NewIntent,
     PendingIntent,
@@ -75,6 +76,9 @@ use am_domain::{
 use sha2::{Digest, Sha256};
 
 use crate::account_migration::{ConfigMigration, MigrationStep, plan_renames};
+use crate::widening::Patch;
+
+mod guard;
 use crate::canon::{self, FileKind};
 use crate::finding::Report;
 use crate::migrate::{self, MigrationOffer};
@@ -209,6 +213,13 @@ pub enum WriteError {
         Joined(.lines)
     )]
     Secret { file: String, lines: Vec<u32> },
+    /// Story 4.17 (AD-15): the write widens what the project may do, and
+    /// carries no confirmation of exactly these widenings.
+    #[error(
+        "refused: this change widens what the project may do, and needs your confirmation of exactly that; nothing was written:\n{}",
+        Widened(.widenings)
+    )]
+    Widening { widenings: Vec<Widening> },
     #[error("refused: there is no History entry {0}")]
     UnknownEntry(String),
     #[error("the write stopped: {0}")]
@@ -288,6 +299,16 @@ pub struct ReconcileReport {
     pub completed: Vec<HistoryEntry>,
     /// Ids of intents whose file was never written.
     pub dropped: Vec<String>,
+}
+
+/// Widenings, one sentence per line.
+struct Widened<'w>(&'w [Widening]);
+
+impl fmt::Display for Widened<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let lines: Vec<String> = self.0.iter().map(|w| format!("- {}", w.sentence)).collect();
+        f.write_str(&lines.join("\n"))
+    }
 }
 
 /// Line numbers, comma-separated.
@@ -472,7 +493,7 @@ impl ConfigWriter {
 
     /// Applies `edit` by `actor` and returns its History entry.
     pub fn apply(&self, actor: Actor, edit: ConfigEdit) -> Result<HistoryEntry, WriteError> {
-        self.apply_checked(actor, edit, None, Vec::new())
+        self.apply_checked(actor, edit, None, Vec::new(), None)
     }
 
     /// [`ConfigWriter::apply`] for an edit built from an earlier read of the
@@ -490,7 +511,7 @@ impl ConfigWriter {
         before_sha256: &str,
         audit: Vec<AuditNote>,
     ) -> Result<HistoryEntry, WriteError> {
-        self.apply_checked(actor, edit, Some(before_sha256), audit)
+        self.apply_checked(actor, edit, Some(before_sha256), audit, None)
     }
 
     /// Story 2.14 (review follow-up): every check [`ConfigWriter::apply_with_audit`]
@@ -563,12 +584,17 @@ impl ConfigWriter {
     /// holds the bytes whose sha256 is `before_sha256`; a secret-looking
     /// value after the edit is refused. Any actor but a person is refused
     /// before anything is read (AD-15; the store checks it again).
+    ///
+    /// Story 4.17 (AD-15): a widening edit applies only with `consent`
+    /// covering exactly what it widens now, and records one
+    /// `config.widened` audit entry per widening with its commit.
     pub fn apply_proposal(
         &self,
         by: Actor,
         edit: ConfigEdit,
         before_sha256: &str,
         proposal_id: &str,
+        consent: &WideningConsent,
     ) -> Result<HistoryEntry, WriteError> {
         if !matches!(by, Actor::Human { .. }) {
             return Err(WriteError::AgentWrite {
@@ -584,6 +610,7 @@ impl ConfigWriter {
             return Err(WriteError::Secret { file, lines });
         }
         self.step_checks(&file, &before, &after)?;
+        let audit = self.guard(&file, &after, Some(consent), &Patch::plain())?;
         self.write_step_bound(
             actor,
             &file,
@@ -592,7 +619,7 @@ impl ConfigWriter {
                 ref_entry: None,
                 before,
                 after,
-                audit: Vec::new(),
+                audit,
             },
             Some((by, proposal_id)),
         )
@@ -604,11 +631,12 @@ impl ConfigWriter {
         edit: ConfigEdit,
         before_sha256: Option<&str>,
         audit: Vec<AuditNote>,
+        consent: Option<&WideningConsent>,
     ) -> Result<HistoryEntry, WriteError> {
         Self::refuse_agent(&actor)?;
         let _one = self.serial()?;
         let (file, before, after) = self.edited(edit, before_sha256)?;
-        self.step(
+        self.step_with(
             actor,
             &file,
             Change {
@@ -618,6 +646,7 @@ impl ConfigWriter {
                 after,
                 audit,
             },
+            consent,
         )
     }
 
@@ -677,6 +706,19 @@ impl ConfigWriter {
     /// new file has an error it does not have now, and when the volume
     /// refuses hard links. Missing parent folders are created.
     pub fn create(&self, actor: Actor, create: ConfigCreate) -> Result<HistoryEntry, WriteError> {
+        self.create_with(actor, create, None, &Patch::plain())
+    }
+
+    /// [`ConfigWriter::create`], refused (story 4.17, AD-15) when the new
+    /// file widens what the project may do and `consent` does not cover
+    /// exactly that.
+    fn create_with(
+        &self,
+        actor: Actor,
+        create: ConfigCreate,
+        consent: Option<&WideningConsent>,
+        patch: &Patch,
+    ) -> Result<HistoryEntry, WriteError> {
         Self::refuse_agent(&actor)?;
         let _one = self.serial()?;
         let file = create.file;
@@ -725,13 +767,19 @@ impl ConfigWriter {
         let now = self.scan();
         let mut with = now.clone();
         with.insert(file.clone(), after.clone());
-        let new_errors = added_errors(self.errors_exact(now)?, self.errors_exact(with)?);
+        let new_errors = added_errors(
+            self.errors_exact(now.clone())?,
+            self.errors_exact(with.clone())?,
+        );
         if !new_errors.is_empty() {
             return Err(WriteError::Invalid {
                 file,
                 findings: new_errors,
             });
         }
+        let found = self.classify_files(&file, now, with, patch)?;
+        let mut audit = create.audit;
+        audit.extend(self.consented(found, consent)?);
         let after_sha256 = sha256_hex(&after);
         let intent = NewIntent {
             file: file.clone(),
@@ -742,7 +790,7 @@ impl ConfigWriter {
             diff: linediff::unified(&file, b"", &after),
             before: Vec::new(),
             after: after.clone(),
-            audit: create.audit,
+            audit,
         };
         let id = self.history.begin_intent(actor.clone(), intent)?;
         // Remembered before the file is placed, so the watcher never sees
@@ -804,7 +852,12 @@ impl ConfigWriter {
                     reason: "it has no `schema_version:` line at the top level".into(),
                 }
             })?;
-        self.step(
+        // The project's identity is never widening (AD-15: an
+        // IdentityChange), so the classifier is not run: it would find the
+        // inserted `project_id` only, and an older project's first identity
+        // must be assignable while another file has an error.
+        self.step_checks(file, &before, after.as_bytes())?;
+        self.write_step(
             actor,
             file,
             Change {
@@ -972,6 +1025,17 @@ impl ConfigWriter {
     /// Writes entry `id`'s before-bytes back, as a new `undo` entry. Refused
     /// when the file no longer holds that entry's after-bytes.
     pub fn undo(&self, actor: Actor, id: &str) -> Result<HistoryEntry, WriteError> {
+        self.undo_with(actor, id, None)
+    }
+
+    /// [`ConfigWriter::undo`], refused (story 4.17) when it widens and
+    /// `consent` does not cover exactly that.
+    fn undo_with(
+        &self,
+        actor: Actor,
+        id: &str,
+        consent: Option<&WideningConsent>,
+    ) -> Result<HistoryEntry, WriteError> {
         Self::refuse_agent(&actor)?;
         let _one = self.serial()?;
         let entry = self.entry(id)?;
@@ -992,7 +1056,7 @@ impl ConfigWriter {
             });
         }
         self.refuse_account_move(&entry, &current, &entry.before, "undo")?;
-        self.step(
+        self.step_with(
             actor,
             &entry.file,
             Change {
@@ -1002,11 +1066,23 @@ impl ConfigWriter {
                 after: entry.before,
                 audit: Vec::new(),
             },
+            consent,
         )
     }
 
     /// Writes entry `id`'s after-bytes back, as a new `restore` entry.
     pub fn restore(&self, actor: Actor, id: &str) -> Result<HistoryEntry, WriteError> {
+        self.restore_with(actor, id, None)
+    }
+
+    /// [`ConfigWriter::restore`], refused (story 4.17) when it widens and
+    /// `consent` does not cover exactly that.
+    pub(crate) fn restore_with(
+        &self,
+        actor: Actor,
+        id: &str,
+        consent: Option<&WideningConsent>,
+    ) -> Result<HistoryEntry, WriteError> {
         Self::refuse_agent(&actor)?;
         let _one = self.serial()?;
         let entry = self.entry(id)?;
@@ -1021,7 +1097,7 @@ impl ConfigWriter {
             )));
         }
         self.refuse_account_move(&entry, &current, &entry.after, "restore")?;
-        self.step(
+        self.step_with(
             actor,
             &entry.file,
             Change {
@@ -1031,6 +1107,7 @@ impl ConfigWriter {
                 after: entry.after,
                 audit: Vec::new(),
             },
+            consent,
         )
     }
 
@@ -1120,13 +1197,30 @@ impl ConfigWriter {
             return Err(left_behind(&why));
         }
         let errors_now = self.errors(BTreeMap::new())?;
-        let errors_after = self.errors(overrides)?;
+        let old_loads = errors_now.is_empty();
+        let errors_after = self.errors(overrides.clone())?;
         let new_errors = added_errors(errors_now, errors_after);
         if let Some(first) = new_errors.first() {
             return Err(WriteError::Invalid {
                 file: first.file.clone(),
                 findings: new_errors,
             });
+        }
+        // Story 4.17 (AD-15 *Migrate*; review round 1): a migration whose
+        // old side loads is classified snapshot to snapshot, and a widening
+        // one refused (no consent reaches an accept). Today the old side
+        // never loads (a file with an offer is an error, so the project
+        // builds no snapshot); such an accept is trusted because each offer
+        // was just checked to be exactly the app's own registered step of
+        // the whole project's current bytes (`check_offers`), a residual
+        // the PR names for the owner.
+        if old_loads {
+            let now = self.scan();
+            let mut then = now.clone();
+            then.extend(overrides.clone());
+            let label = overrides.keys().cloned().collect::<Vec<_>>().join(", ");
+            let found = self.classify_files(&label, now, then, &Patch::plain())?;
+            self.consented(found, None)?;
         }
         // Once more after the validation, before the first write: an edit
         // made meanwhile refuses the accept with nothing written.
@@ -1320,12 +1414,42 @@ impl ConfigWriter {
         if let Some((file, _)) = &removal {
             after.remove(file);
         }
-        let new_errors = added_errors(self.errors_exact(disk)?, self.errors_exact(after)?);
+        let new_errors = added_errors(
+            self.errors_exact(disk.clone())?,
+            self.errors_exact(after.clone())?,
+        );
         if let Some(first) = new_errors.first() {
             return Err(WriteError::Invalid {
                 file: first.file.clone(),
                 findings: new_errors,
             });
+        }
+        // Story 4.17 (AD-15 *Migrate*): an Account renamed here is the same
+        // Account, so a reference renamed with it is not widening; anything
+        // else the migration widens is refused (no consent reaches a
+        // migration). The old Accounts file is never parsed (an error by
+        // design, granting nothing), so it is left out of both sides; any
+        // other error fails closed as one `unclassified` widening, refused
+        // like the rest (review round 1).
+        {
+            let patch = Patch {
+                renames: renames.iter().cloned().collect(),
+                ..Patch::default()
+            };
+            let mut label = planned
+                .iter()
+                .map(|r| r.file.clone())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if label.is_empty() {
+                label = LEGACY_ACCOUNTS_FILE.to_string();
+            }
+            let mut now = disk.clone();
+            now.remove(LEGACY_ACCOUNTS_FILE);
+            let mut then = after.clone();
+            then.remove(LEGACY_ACCOUNTS_FILE);
+            let found = self.classify_files(&label, now, then, &patch)?;
+            self.consented(found, None)?;
         }
         let mut entries: Vec<HistoryEntry> = Vec::with_capacity(planned.len() + 1);
         let stop = |file: &str, cause: WriteError, written: bool, entries: Vec<HistoryEntry>| {
@@ -1770,8 +1894,23 @@ impl ConfigWriter {
     /// Checks the project with `after` in place of `file`, then runs the
     /// intent, write and commit sequence.
     fn step(&self, actor: Actor, file: &str, change: Change) -> Result<HistoryEntry, WriteError> {
+        self.step_with(actor, file, change, None)
+    }
+
+    /// [`ConfigWriter::step`], refused (story 4.17, AD-15) when the change
+    /// widens what the project may do and `consent` does not cover exactly
+    /// that; a covered one records one `config.widened` note per widening.
+    fn step_with(
+        &self,
+        actor: Actor,
+        file: &str,
+        mut change: Change,
+        consent: Option<&WideningConsent>,
+    ) -> Result<HistoryEntry, WriteError> {
         Self::refuse_agent(&actor)?;
         self.step_checks(file, &change.before, &change.after)?;
+        let notes = self.guard(file, &change.after, consent, &Patch::plain())?;
+        change.audit.extend(notes);
         self.write_step(actor, file, change)
     }
 

@@ -975,6 +975,14 @@ name = "widening_proposal_confirm_token"
 path = "tests/trust/widening_proposal_confirm_token.rs"
 
 [[test]]
+name = "widening_proposal_classified"
+path = "tests/trust/widening_proposal_classified.rs"
+
+[[test]]
+name = "widening_paths"
+path = "tests/trust/widening_paths.rs"
+
+[[test]]
 name = "proposal_apply_owner_child"
 path = "tests/trust/proposal_apply_owner_child.rs"
 
