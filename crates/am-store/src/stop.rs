@@ -180,7 +180,7 @@ pub(crate) fn stop_run(
     // The item a waiting step waits on, and a decision a person recorded
     // that the engine never applied: closed `run_cancelled`, deciding
     // nothing (AD-28 as amended). No other item is touched.
-    let to_close: Vec<(String, String)> = {
+    let mut to_close: Vec<(String, String)> = {
         let mut st = tx.prepare(&format!(
             "SELECT i.id, i.kind FROM inbox_items i JOIN step_runs s ON s.id = i.step_run_id
              WHERE i.run_id = ?1 AND i.closed IS NULL AND (
@@ -199,6 +199,25 @@ pub(crate) fn stop_run(
         st.query_map(params![run_id], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?
     };
+    // Story 4.33b (PR 201 builder question 3): every open Proposal item of
+    // the run, a person's re-proposal's too (it names no step run), closes
+    // with it, so a stopped run's Proposal is never applied.
+    {
+        let mut st = tx.prepare(
+            "SELECT i.id, i.kind FROM inbox_items i
+             WHERE i.run_id = ?1 AND i.kind = 'proposal' AND i.status = 'open'
+               AND i.closed IS NULL
+             ORDER BY i.rowid",
+        )?;
+        let proposals: Vec<(String, String)> = st
+            .query_map(params![run_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for p in proposals {
+            if !to_close.contains(&p) {
+                to_close.push(p);
+            }
+        }
+    }
     for (item, kind) in &to_close {
         tx.execute(
             "UPDATE inbox_items SET closed = 'run_cancelled', closed_at = ?2, closed_by = ?3 WHERE id = ?1 AND closed IS NULL",

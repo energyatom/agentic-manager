@@ -151,8 +151,16 @@ pub(crate) async fn one(State(state): State<AppState>, Path(id): Path<String>) -
         // holds no Proposal record (refused below).
         let card = if item.kind == InboxKind::Proposal {
             match r.proposal_card(&item.id) {
-                Ok(p) => Some(Some(p)),
-                Err(StoreError::Invalid(_)) => Some(None),
+                Ok(p) => {
+                    let applied = r.proposal_application(&p.id)?;
+                    // Round 2, L3: an item still open on a stopped run
+                    // offers no apply or re-proposal.
+                    let stopped = r
+                        .run(&p.run_id)?
+                        .is_none_or(|run| run.status == "cancelled");
+                    Some(Ok((p, applied, stopped)))
+                }
+                Err(StoreError::Invalid(words)) => Some(Err(card_refusal(&words))),
                 Err(e) => return Err(e),
             }
         } else {
@@ -162,8 +170,11 @@ pub(crate) async fn one(State(state): State<AppState>, Path(id): Path<String>) -
     })
     .await;
     match found {
-        Ok(Some((_, _, _, _, Some(None)))) => envelope::proposal_record_missing(),
+        Ok(Some((_, _, _, _, Some(Err(refused))))) => refused(),
         Ok(Some((item, payload, notes, approval, card))) => {
+            let card = card
+                .and_then(Result::ok)
+                .map(|(p, applied, stopped)| card_dto(p, &item, applied, stopped));
             let note = item.note.clone();
             let review_notes = notes
                 .into_iter()
@@ -190,7 +201,7 @@ pub(crate) async fn one(State(state): State<AppState>, Path(id): Path<String>) -
                         first_record: a.first_record,
                         status: a.status,
                     }),
-                    proposal: card.flatten().map(card_dto),
+                    proposal: card,
                 },
             )
         }
@@ -200,8 +211,30 @@ pub(crate) async fn one(State(state): State<AppState>, Path(id): Path<String>) -
 }
 
 /// Story 4.33a (MUST-FIX (b); AD-10): a Proposal's card: the summary and
-/// the patches as untrusted text, each source with its taint.
-fn card_dto(p: am_store::ProposalRow) -> ProposalCardDto {
+/// the patches as untrusted text, each source with its taint. Story 4.33b:
+/// what a person may do with it now, and its application.
+fn card_dto(
+    p: am_store::ProposalRow,
+    item: &InboxItemRow,
+    applied: Option<am_store::ProposalApplication>,
+    run_stopped: bool,
+) -> ProposalCardDto {
+    let waits = item.status == "open" && item.closed.is_none();
+    let decidable = waits && !run_stopped;
+    let tainted = p.class == am_domain::proposal::ProposalClass::TaintedOrigin;
+    let mut actions: Vec<&str> = Vec::new();
+    match &applied {
+        Some(a) if a.undone_by.is_none() => actions.push("undo"),
+        Some(_) => {}
+        None if waits && (tainted || run_stopped) => actions.push("dismiss"),
+        None if decidable => actions.extend(["apply", "dismiss", "repropose"]),
+        None => {}
+    }
+    actions.push("own_edit");
+    let (applied_history_id, undone_history_id) = match applied {
+        Some(a) => (Some(a.history_id), a.undone_by),
+        None => (None, None),
+    };
     let untrusted = |t: am_store::UntrustedText| UntrustedTextDto {
         text: t.text,
         label: t.label.unwrap_or_default(),
@@ -226,6 +259,31 @@ fn card_dto(p: am_store::ProposalRow) -> ProposalCardDto {
         predecessor_id: p.predecessor_id,
         created_at: p.created_at,
         id: p.id,
+        actions: actions.into_iter().map(str::to_string).collect(),
+        applied_history_id,
+        undone_history_id,
+    }
+}
+
+/// Story 4.33b (round 2, H1): `POST /api/v1/inbox/{id}/undo-apply` (UI
+/// class): the person comes from this route's private [`owner`] (AD-15),
+/// and [`crate::proposal::undo`] runs the two-call exchange.
+pub(crate) async fn undo_apply(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    authed: Option<Extension<Authed>>,
+    body: axum::body::Bytes,
+) -> Response {
+    crate::proposal::undo(state, id, authed, body, am_domain::Actor::from(owner())).await
+}
+
+/// Story 4.33b (PR 201 review L5): a card refusal's response: a run-less
+/// Proposal in its own words, otherwise a missing record.
+pub(crate) fn card_refusal(words: &str) -> fn() -> Response {
+    if words.contains(am_store::PROPOSAL_NO_RUN) {
+        envelope::proposal_no_run
+    } else {
+        envelope::proposal_record_missing
     }
 }
 
@@ -244,9 +302,11 @@ pub(crate) async fn repropose(State(state): State<AppState>, Path(id): Path<Stri
         let Some(item) = r.inbox_item(&lookup)? else {
             return Ok(None);
         };
+        #[cfg(test)]
+        tests::after_item_read(&lookup);
         let card = match r.proposal_card(&item.id) {
-            Ok(p) => Some(p),
-            Err(StoreError::Invalid(_)) => None,
+            Ok(p) => Ok(p),
+            Err(StoreError::Invalid(words)) => Err(card_refusal(&words)),
             Err(e) => return Err(e),
         };
         Ok(Some((item, card)))
@@ -269,8 +329,9 @@ pub(crate) async fn repropose(State(state): State<AppState>, Path(id): Path<Stri
             item.kind.title()
         ));
     }
-    let Some(card) = card else {
-        return envelope::proposal_record_missing();
+    let card = match card {
+        Ok(card) => card,
+        Err(refused) => return refused(),
     };
     if card.class == am_domain::proposal::ProposalClass::TaintedOrigin {
         return envelope::proposal_tainted_origin();
@@ -293,25 +354,31 @@ pub(crate) async fn repropose(State(state): State<AppState>, Path(id): Path<Stri
     };
     let item_id = item.id.clone();
     let done =
-        tokio::task::spawn_blocking(move || writer.repropose(owner(), &item_id, &snapshot)).await;
-    let proposal_id = match done {
-        Ok(Ok(proposal_id)) => proposal_id,
-        Ok(Err(StoreError::Invalid(words))) => {
-            return envelope::decision_not_allowed(&redacted::text(&words));
-        }
-        Ok(Err(_)) | Err(_) => return envelope::internal(),
-    };
-    let lookup = proposal_id.clone();
-    match read(&state, move |r| r.proposal(&lookup)).await {
-        Ok(Some(p)) => redacted::json(
+        tokio::task::spawn_blocking(move || writer.repropose_ids(owner(), &item_id, &snapshot))
+            .await;
+    match done {
+        // Review L4 (PR 201): the ids were minted before the commit, so no
+        // read after it can fail a committed re-proposal.
+        Ok(Ok((proposal_id, item_id))) => redacted::json(
             StatusCode::OK,
             &ReproposedDto {
                 proposal_id,
-                item_id: p.item_id,
+                item_id,
             },
         ),
-        Ok(None) => envelope::internal(),
-        Err(refused) => refused(),
+        Ok(Err(StoreError::Invalid(words))) => {
+            // Review L4: decided from what committed: another request won
+            // the race (a resolve, a Stop), or the store refused in words.
+            let lookup = id.clone();
+            match read(&state, move |r| r.inbox_item(&lookup)).await {
+                Ok(Some(now)) if now.closed.is_some() => {
+                    Refusal::closed(now.closed.as_deref().unwrap_or_default()).response()
+                }
+                Ok(Some(now)) if now.status == "resolved" => envelope::item_resolved(),
+                _ => envelope::decision_not_allowed(&redacted::text(&words)),
+            }
+        }
+        Ok(Err(_)) | Err(_) => envelope::internal(),
     }
 }
 
@@ -333,8 +400,9 @@ enum Refusal {
     ChoiceRequired(String),
     ChoiceNotOffered(String),
     NoteInvalid(String),
-    /// Story 4.10, part 1: a Proposal's apply is not here yet.
-    ProposalApplyLater,
+    /// Story 4.33b: a Proposal's apply takes its own exchange
+    /// ([`crate::proposal::resolve_apply`]); none reaches here.
+    ProposalApplyUnavailable,
 }
 
 impl Refusal {
@@ -379,7 +447,7 @@ impl Refusal {
                 envelope::choice_not_offered(&redacted::text(&words))
             }
             Refusal::NoteInvalid(words) => envelope::note_invalid(&redacted::text(&words)),
-            Refusal::ProposalApplyLater => envelope::proposal_apply_later(),
+            Refusal::ProposalApplyUnavailable => envelope::proposal_apply_unavailable(),
         }
     }
 }
@@ -447,10 +515,10 @@ fn check(
             )),
         };
     }
-    // Story 4.10, part 1: a Proposal is dismissed; its apply arrives with
-    // the story's next part.
+    // Story 4.33b: a Proposal's apply takes its own two-call exchange
+    // (`resolve` sends it there first); none is a plain resolve.
     if item.kind == InboxKind::Proposal && decision == Decision::Apply {
-        return Err(Refusal::ProposalApplyLater);
+        return Err(Refusal::ProposalApplyUnavailable);
     }
     // Story 4.33a: a re-proposal has its own route, never a plain resolve.
     if decision == Decision::Repropose {
@@ -683,6 +751,22 @@ pub(crate) async fn resolve(
             "The body must be JSON {\"decision\": \"<decision>\", \"note\": \"<text>\"?, \"confirmItemId\": \"<id>\"?}.",
         );
     };
+    // Story 4.33b: a Proposal's apply takes its own two-call exchange,
+    // ahead of every other path (its second call carries `confirmToken`).
+    if body.decision == Decision::Apply.as_str() {
+        let sid = match authed.as_deref() {
+            Some(Authed::Session { sid, .. }) => Some(sid.clone()),
+            _ => None,
+        };
+        return crate::proposal::resolve_apply(
+            state,
+            id,
+            body,
+            sid,
+            am_domain::Actor::from(owner()),
+        )
+        .await;
+    }
     // Story 4.8: an Approval's decisions take their own path.
     if is_approval_decision(&body) {
         let sid = match authed.as_deref() {
@@ -1979,5 +2063,145 @@ mod tests {
         )
         .unwrap();
         (rig.state.clone(), item)
+    }
+
+    /// Story 4.33b, review L4 (PR 201): a re-proposal that read the
+    /// Proposal item open, while a person's Dismiss committed, answers 409
+    /// `item-resolved` (as a resolve's lost race does), never
+    /// `decision-not-allowed` or 500; nothing more is written.
+    #[tokio::test]
+    async fn a_repropose_that_lost_the_race_to_a_dismiss_answers_item_resolved() {
+        let r = rig();
+        let (run, item) = proposal_item(&r);
+        let (w, id) = (r.store.writer(), item.clone());
+        on_item_read(&item, move || {
+            w.resolve_inbox_item(
+                HumanActor::new("owner", REVIEWER_HAT),
+                &id,
+                Decision::Dismiss,
+                None,
+            )
+            .expect("the other request dismisses");
+        });
+        let response = repropose(State(r.state.clone()), Path(item.clone())).await;
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reads_of(&item), 1, "{SEAM} (repropose)");
+        assert_eq!((status, code(&body)), (409, "item-resolved"), "{body}");
+        let reader = Reader::open(&r.db).unwrap();
+        assert_eq!(
+            reader.inbox_item(&item).unwrap().unwrap().decision,
+            Some(Decision::Dismiss)
+        );
+        assert_eq!(reader.proposals(&run).unwrap().len(), 1, "no re-proposal");
+    }
+
+    /// A clean run in `r`'s store whose step raised one ordinary Proposal:
+    /// its run and item ids.
+    fn proposal_item(r: &Rig) -> (String, String) {
+        let w = r.store.writer();
+        let run = new_id();
+        w.exec(
+            engine(),
+            WriteCommand::CreateRun {
+                run_id: run.clone(),
+                workflow: "wf-proposal".into(),
+                origin: "manual".into(),
+                steps: vec!["propose".into()],
+                config_hash: Some(PINNED.into()),
+                accounts_sha256: None,
+                destinations: Vec::new(),
+                branches: vec![],
+                hand_offs: vec![],
+            },
+        )
+        .unwrap();
+        let step = r.store.reader().unwrap().steps(&run).unwrap()[0].id.clone();
+        w.exec(
+            engine(),
+            WriteCommand::StartAttempt {
+                step_run_id: step.clone(),
+                inputs: vec![],
+                taint: Taint::Clean,
+                prompt: vec![],
+                writes: AttemptWrites {
+                    seat: "seat".into(),
+                    table: None,
+                    document: None,
+                },
+                started_at: am_store::now(),
+            },
+        )
+        .unwrap();
+        w.exec(
+            engine(),
+            WriteCommand::ReserveCall {
+                step_run_id: step.clone(),
+                call_id: new_id(),
+                call_seq: 1,
+                price: am_domain::money::CallPrice::local(),
+                rate: am_domain::money::Rate::none("EUR"),
+                counted_input_tokens: 0,
+                max_output_tokens: 0,
+                week: "2026-11-23".into(),
+                team: "core".into(),
+                taint: Taint::Clean,
+                purpose: CallPurpose::Turn,
+                prompt: vec![],
+                account: "test-account".into(),
+                model: "test-model".into(),
+                turn: 1,
+                try_kind: am_store::TryKind::First,
+                window: None,
+                caps: am_store::CallCaps::none("2026-11".into()),
+            },
+        )
+        .unwrap();
+        let call = new_id();
+        w.exec(
+            engine(),
+            WriteCommand::RecordToolCall {
+                tool_call_id: call.clone(),
+                step_run_id: step.clone(),
+                call_seq: 1,
+                tool: "propose_change".into(),
+                status: "issued".into(),
+            },
+        )
+        .unwrap();
+        let args = am_store::parse_proposal_args(
+            r#"{"patches":[{"file":"seats/a.yaml","ops":[{"op":"set","path":["k"],"value":1}]}],"summary":"s"}"#,
+        )
+        .unwrap();
+        let proposal_id = new_id();
+        let seat: Actor = serde_json::from_value(serde_json::json!(
+            {"kind": "seat", "seat": "seat", "run": run, "step": "propose"}
+        ))
+        .unwrap();
+        w.exec(
+            seat,
+            WriteCommand::RaiseProposal {
+                step_run_id: step,
+                tool_call_id: call,
+                call_seq: 1,
+                proposal_id: proposal_id.clone(),
+                args,
+                snapshot_hash: PINNED.into(),
+                receipt: "Proposal recorded; it waits for a person.".into(),
+            },
+        )
+        .unwrap();
+        let item = r
+            .store
+            .reader()
+            .unwrap()
+            .proposal(&proposal_id)
+            .unwrap()
+            .unwrap()
+            .item_id;
+        (run, item)
     }
 }

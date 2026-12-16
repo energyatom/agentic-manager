@@ -964,6 +964,32 @@ path = "tests/trust/proposal_repropose.rs"
 name = "proposal_card_sources"
 path = "tests/trust/proposal_card_sources.rs"
 
+# Story 4.33b: apply, Undo and "Start my own edit from this".
+
+[[test]]
+name = "proposal_apply_ui"
+path = "tests/trust/proposal_apply_ui.rs"
+
+[[test]]
+name = "widening_proposal_confirm_token"
+path = "tests/trust/widening_proposal_confirm_token.rs"
+
+[[test]]
+name = "proposal_apply_owner_child"
+path = "tests/trust/proposal_apply_owner_child.rs"
+
+[[test]]
+name = "proposal_apply_changed_since"
+path = "tests/trust/proposal_apply_changed_since.rs"
+
+[[test]]
+name = "proposal_apply_bounds"
+path = "tests/trust/proposal_apply_bounds.rs"
+
+[[test]]
+name = "proposal_tainted_origin_apply"
+path = "tests/trust/proposal_tainted_origin_apply.rs"
+
 [[test]]
 name = "rule_08_injection_pack"
 path = "tests/trust/rule_08_injection_pack.rs"

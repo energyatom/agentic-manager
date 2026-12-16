@@ -585,9 +585,11 @@ fn run_is_manual(reader: &Reader, run_id: &str) -> bool {
 /// Story 4.10: the line a tainted-origin Proposal is shown with.
 const TAINTED_ORIGIN_LINE: &str = "Made by a step that read untrusted content, so it can never be applied; dismiss it, or start your own edit from it in the app.";
 
-/// Story 4.33a: the line an ordinary Proposal is shown with.
+/// Story 4.33a: the line an ordinary Proposal is shown with. Story 4.33b
+/// (PR 201 review L6): it says what is true: only a signed-in app window
+/// applies or re-proposes (the UI-class routes); this terminal dismisses.
 const ORDINARY_PROPOSAL_LINE: &str =
-    "Apply or re-propose it in the app's Inbox; Dismiss works here.";
+    "Only a signed-in app window can apply or re-propose it (Inbox); Dismiss works here.";
 
 /// Story 4.33a: the line a person's re-proposal (no step run) is shown with.
 const REPROPOSED_LINE: &str = "This Proposal was re-proposed by a person; no step made it.";

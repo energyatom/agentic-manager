@@ -326,10 +326,10 @@ impl Rig {
 }
 
 #[test]
-fn the_schema_is_version_47() {
-    assert_eq!(SCHEMA_VERSION, 47);
+fn the_schema_is_version_48() {
+    assert_eq!(SCHEMA_VERSION, 48);
     let r = rig();
-    assert_eq!(r.reader().schema_version().unwrap(), 47);
+    assert_eq!(r.reader().schema_version().unwrap(), 48);
 }
 
 /// Matrix row "Clean propose" (store half): one ordinary Proposal with the
@@ -448,7 +448,12 @@ fn an_unknown_source_is_refused() {
             .raise_as(a.actor(), &a, &call, 1, args(&[(kind, &id)]))
             .expect_err("an unknown source")
             .to_string();
-        assert!(!words.trim().is_empty());
+        // Review L1 (4.33b): the words, not only that there are some.
+        assert!(
+            words.contains(&format!("a cited {kind} is not one this project holds"))
+                && words.contains("nothing was written"),
+            "{words}"
+        );
         assert_eq!(r.state(), before, "{kind}");
     }
 }
@@ -555,7 +560,10 @@ fn a_second_proposal_in_the_attempt_is_refused() {
         .raise_as(a.actor(), &a, &call, 2, args(&[]))
         .expect_err("one Proposal per attempt")
         .to_string();
-    assert!(!words.trim().is_empty());
+    assert!(
+        words.contains("proposed a change already") && words.contains("nothing was written"),
+        "{words}"
+    );
     assert_eq!(r.state(), before);
 }
 
@@ -633,7 +641,11 @@ fn a_person_dismisses_and_the_generic_resolve_refuses_apply() {
         .resolve_inbox_item(owner(), &p.item_id, Decision::Apply, None)
         .expect_err("apply carries its History")
         .to_string();
-    assert!(!words.trim().is_empty());
+    assert!(
+        words.contains("applying a Proposal carries its History")
+            && words.contains("stays open and nothing was written"),
+        "{words}"
+    );
     assert_eq!(r.state(), before);
 
     r.store

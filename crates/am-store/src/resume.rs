@@ -36,12 +36,24 @@ pub struct TurnReply {
 /// An untrusted tool result's text, journaled with its call's finish; its
 /// taint is always `Tainted` (AD-10). Review round 2, R6: `label` is the
 /// label the result had (`None`: `tool:<tool>`), journaled as the call's
-/// result label so a resume rebuilds the result as it was.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// result label so a resume rebuilds the result as it was. Story 4.33b
+/// (PR 201 review L3): its `Debug` shows the label, the taint and the
+/// length, never the text, so a `{:?}` cannot carry model text into a log.
+#[derive(Clone, PartialEq, Eq)]
 pub struct UntrustedText {
     pub text: String,
     pub taint: Taint,
     pub label: Option<String>,
+}
+
+impl std::fmt::Debug for UntrustedText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UntrustedText")
+            .field("label", &self.label)
+            .field("taint", &self.taint)
+            .field("bytes", &self.text.len())
+            .finish()
+    }
 }
 
 /// One journaled reply, as the reader returns it.

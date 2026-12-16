@@ -56,6 +56,8 @@ struct Shared {
     /// Story 3.4, review R1: the check that the project's config is still
     /// the snapshot a run pinned (am-app's), released with the writer.
     pin_check: Mutex<Option<Arc<dyn PinCheck>>>,
+    /// Story 4.33b: am-app's Proposal applier, released with the writer.
+    proposal_applier: Mutex<Option<Arc<dyn crate::proposal::ProposalApplier>>>,
     run_driver: Mutex<Option<Arc<dyn am_domain::RunDriver>>>,
     budget_source: Option<Arc<dyn BudgetSource>>,
     source_status: Option<Arc<dyn SourceStatus>>,
@@ -90,6 +92,7 @@ pub struct AppStateBuilder {
     project_db: Option<PathBuf>,
     project_writer: Option<am_store::Writer>,
     pin_check: Option<Arc<dyn PinCheck>>,
+    proposal_applier: Option<Arc<dyn crate::proposal::ProposalApplier>>,
     run_driver: Option<Arc<dyn am_domain::RunDriver>>,
     budget_source: Option<Arc<dyn BudgetSource>>,
     source_status: Option<Arc<dyn SourceStatus>>,
@@ -176,6 +179,14 @@ impl AppStateBuilder {
         self
     }
 
+    /// Story 4.33b (AD-15, AD-16, AD-28): am-app's Proposal applier, the
+    /// one way the Inbox's UI-class apply, Undo and own-edit routes reach
+    /// the config writer. Without one, apply and Undo are refused in words.
+    pub fn proposal_applier(mut self, applier: Arc<dyn crate::proposal::ProposalApplier>) -> Self {
+        self.proposal_applier = Some(applier);
+        self
+    }
+
     /// Allow another origin (the Tauri origin in desktop builds).
     pub fn allow_origin(mut self, origin: &str) -> Self {
         self.extra_origins.push(origin.to_string());
@@ -191,6 +202,7 @@ impl AppStateBuilder {
                 project_db: self.project_db,
                 project_writer: Mutex::new(self.project_writer),
                 pin_check: Mutex::new(self.pin_check),
+                proposal_applier: Mutex::new(self.proposal_applier),
                 run_driver: Mutex::new(self.run_driver),
                 budget_source: self.budget_source,
                 source_status: self.source_status,
@@ -219,6 +231,7 @@ impl AppState {
             project_db: None,
             project_writer: None,
             pin_check: None,
+            proposal_applier: None,
             run_driver: None,
             budget_source: None,
             source_status: None,
@@ -318,6 +331,15 @@ impl AppState {
             .clone()
     }
 
+    /// Story 4.33b: the Proposal applier, if the server was given one.
+    pub(crate) fn proposal_applier(&self) -> Option<Arc<dyn crate::proposal::ProposalApplier>> {
+        self.shared
+            .proposal_applier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Drops the server's handles on the open project's writer and its pin
     /// check (story 3.4), so that once `agentic serve` stops, dropping the
     /// open project releases the store's lock even while a clone of this
@@ -331,6 +353,12 @@ impl AppState {
             .take();
         self.shared
             .pin_check
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        // Story 4.33b: so does the Proposal applier.
+        self.shared
+            .proposal_applier
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();

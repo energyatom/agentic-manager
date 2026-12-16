@@ -185,4 +185,22 @@ pub trait ConfigHistory: Send + Sync {
     /// Every entry in `seq` order, or only those of one file.
     fn entries(&self, file: Option<String>) -> Result<Vec<HistoryEntry>, HistoryError>;
     fn entry(&self, id: String) -> Result<Option<HistoryEntry>, HistoryError>;
+    /// Story 4.33b (AD-15, AD-16, AD-28): commits an `edit` intent bound to
+    /// Proposal `proposal_id`, opened by a person (any other actor is
+    /// refused: the person is proved by type up to the API's Inbox route,
+    /// AD-15's one resolve site, and checked again here); its commit
+    /// records the Proposal's application naming exactly the entry it
+    /// makes, and resolves the Proposal's item `apply`. A History that
+    /// cannot bind refuses (the default), so nothing is written.
+    fn begin_proposal_intent(
+        &self,
+        by: crate::Actor,
+        intent: NewIntent,
+        proposal_id: String,
+    ) -> Result<String, HistoryError> {
+        let _ = (by, intent, proposal_id);
+        Err(HistoryError::Store(
+            "this History cannot bind a write to a Proposal, so nothing was written".into(),
+        ))
+    }
 }
