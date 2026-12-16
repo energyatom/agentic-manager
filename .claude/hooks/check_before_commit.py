@@ -29,6 +29,10 @@
 # or that cannot be found or is written by the same command; a function named
 # git. A command it cannot lex (unclosed quotes, `case`, an unended
 # here-document) is refused when it names git or commit at all (UNREAD).
+# DR-372 A-C (2026-12-16): also refused, whatever the command runs, a
+# start-up variable (STARTUP_ENV: `BASH_ENV`, `PS4`, `LD_PRELOAD`, ...), a gh
+# alias or extension made or run, and `gh config set` of a program key;
+# `gh repo fork -- <args>` is checked as git clone (gh_in).
 #
 # Review round 2 (2026-12-13) made it an allow-list: a commit is accepted only
 # in plain form (see PLAIN below) from the Bash tool, at the top level, with no
@@ -688,9 +692,23 @@ COPIERS = {"tee", "cp", "mv", "ln", "install", "rsync", "ditto", "dd", "curl", "
 GIT_ANSWERS = {"--version", "-v", "--help", "-h", "--exec-path", "--html-path", "--man-path", "--info-path"}
 
 
+# DR-372 A (owner, 2026-12-16): variables that make a shell, interpreter or
+# loader run a file, module or command line at start-up, which the hook does
+# not read (`BASH_ENV=x bash -c ...`, `PS4='$(x)' bash -x`, `LD_PRELOAD`).
+# Setting one refuses the command, whatever it runs.
+STARTUP_ENV = {"BASH_ENV", "ENV", "ZDOTDIR", "PROMPT_COMMAND", "PS0", "PS1", "PS2", "PS3", "PS4", "SHELLOPTS",
+               "BASHOPTS", "BASH_LOADABLES_PATH", "FPATH", "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME",
+               "PYTHONUSERBASE", "PERL5OPT", "PERL5LIB", "PERLLIB", "PERL5DB", "RUBYOPT", "RUBYLIB",
+               "NODE_OPTIONS", "NODE_PATH", "LUA_INIT", "LUA_PATH", "PHPRC", "PHP_INI_SCAN_DIR", "TCLLIBPATH",
+               "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+               "DYLD_FRAMEWORK_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "GH_CONFIG_DIR"}
+
+
 def note_assignment(word):
     name, value = word.split("=", 1) if "=" in word else (word, "")
     S.env[name] = value
+    if name in STARTUP_ENV or name.startswith(("LUA_INIT_", "BASH_FUNC_")):
+        S.hidden.append("the variable %s, which makes a shell or program run code the hook does not read" % name)
     if name in GIT_REDIRECTS:
         S.redirected.append(word)
     if (name.startswith("GIT_") and name not in SAFE_GIT_ENV) or name in CONFIG_ENV:
@@ -712,6 +730,11 @@ def commit_in(words, depth, stdin=None):
         w = words[i]
         if ASSIGNMENT.match(w.raw):
             note_assignment(w.raw if w.dynamic else w)
+            i += 1
+            continue
+        if w.startswith("BASH_FUNC_") and "=" in w:
+            # `env 'BASH_FUNC_name%%=() { ...; }' bash`: an exported function.
+            note_assignment(w.split("=", 1)[0])
             i += 1
             continue
         if os.path.basename(w) in WRAPPERS and not w.dynamic:
@@ -826,10 +849,8 @@ def commit_in(words, depth, stdin=None):
         if "/" in w:
             script_file(w)  # a compiled program is not read, its words are
         data = cmd in DATA_PROGRAMS and (cmd != "gh" or rest[:1] in [[s] for s in GH_DATA])
-        if cmd == "gh" and rest[:2] == ["repo", "clone"] and "--" in rest:
-            # `gh repo clone <repo> [<dir>] -- <git clone options>`
-            git = new_word("git", "git", False, [])
-            git_in([], git, [new_word("clone", "clone", False, [])] + rest[rest.index("--") + 1:], depth, None)
+        if cmd == "gh":
+            gh_in(rest, depth)
         if cmd not in SAFE_NEIGHBOURS and not data:
             other_program(cmd, words[:i] + rest, rest, depth, stdin)
 
@@ -886,6 +907,63 @@ READERS = {"sed", "less", "more", "bat", "fold", "fmt", "expand", "strings", "he
 # gh's own commands (any other word may be an alias, which can run a shell).
 GH_DATA = {"pr", "issue", "repo", "run", "api", "release", "workflow", "auth", "browse", "search", "label",
            "status", "gist", "cache"}
+
+
+# DR-372 C (owner, 2026-12-16): gh's built-in commands. Any other word is an
+# alias or an extension, which can run a shell; it is refused, never looked up.
+GH_BUILTIN = GH_DATA | {"codespace", "org", "project", "secret", "ssh-key", "variable", "gpg-key", "completion",
+                        "help", "ruleset", "attestation", "version", "preview", "config", "alias", "extension",
+                        "ext", "extensions", "agent-task"}
+# gh config keys a command may set; gh runs the values of others (`pager`,
+# `editor`, `browser`) as programs.
+GH_SAFE_CONFIG = {"git_protocol", "prompt", "prefer_editor_prompt", "spinner", "color_labels", "accessible_colors",
+                  "accessible_prompter"}
+
+
+def gh_words(args, values):
+    """The words of a gh command that are no option or option value."""
+    out, k = [], 0
+    while k < len(args):
+        a = args[k]
+        if a == "--":
+            break
+        if a.startswith("-"):
+            k += 2 if a in values else 1
+            continue
+        out.append(a)
+        k += 1
+    return out
+
+
+def gh_in(rest, depth):
+    """gh: aliases and extensions (a command the hook cannot read later),
+    config that names a program, and the git clone options that `gh repo
+    clone` and `gh repo fork` pass on after `--` (DR-372 B, C)."""
+    words = gh_words(rest, {"-R", "--repo"})
+    if not words:
+        return
+    sub = words[0]
+    act = words[1] if len(words) > 1 else None
+    if sub.dynamic or (act is not None and act.dynamic and sub in ("alias", "extension", "ext", "extensions",
+                                                                    "config", "repo")):
+        S.hidden.append("gh with a command named by an expansion")
+        return
+    if sub not in GH_BUILTIN:
+        S.hidden.append("gh %s, a command the hook does not know (a gh alias or extension may run a shell)" % sub.raw)
+    elif sub == "alias" and act not in (None, "list", "ls", "delete", "rm"):
+        S.hidden.append("gh alias %s, which makes a command the hook cannot read when it later runs" % act.raw)
+    elif sub in ("extension", "ext", "extensions") and act not in (None, "list", "ls", "search", "browse",
+                                                                    "remove", "rm"):
+        S.hidden.append("gh %s %s, which installs or runs a program the hook cannot read" % (sub.raw, act.raw))
+    elif sub == "config" and act == "set":
+        keys = gh_words(rest[rest.index(act) + 1:], {"-h", "--host"})
+        if not keys or keys[0] not in GH_SAFE_CONFIG:
+            S.hidden.append("gh config set %s, a setting that may name a program gh runs"
+                            % (keys[0].raw if keys else ""))
+    elif sub == "repo" and act in ("clone", "fork") and "--" in rest:
+        # `gh repo clone|fork ... -- <git clone options>`
+        git = new_word("git", "git", False, [])
+        git_in([], git, [new_word("clone", "clone", False, [])] + rest[rest.index("--") + 1:], depth, None)
 
 
 def other_program(cmd, others, rest, depth, stdin):

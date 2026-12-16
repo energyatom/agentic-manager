@@ -7,6 +7,7 @@
 # templates/ (story 1.5). Story 3.24: `test` runs am-e2e's `golden_so_far`.
 # Story 3.25: `register` checks docs/deferred-register.md (normal mode).
 # Story 4.16: `sandbox` signs the extract helper and runs the self-test (macOS).
+# DR-372: `hook-tests` runs the hook tests (.claude/hooks/test_*.py).
 # `just supply-chain` runs the licence, bans and sources policy (cargo-deny)
 # and cargo-audit.
 
@@ -16,7 +17,7 @@ export CARGO_TARGET_DIR := env_var_or_default("CARGO_TARGET_DIR", env_var("HOME"
 default: check
 
 # The story gate: format, lints, every offline test and the repo checks.
-check: fmt-check clippy test doctest check-deps check-forbid denylist runtime-paths fixed-hosts seam-guard register validate sandbox
+check: fmt-check clippy test doctest check-deps check-forbid denylist runtime-paths fixed-hosts seam-guard register validate sandbox hook-tests
 
 fmt-check:
     cargo fmt --all -- --check
@@ -110,6 +111,27 @@ sandbox:
     home="$(mktemp -d)"
     trap 'rm -rf "$home"' EXIT
     HOME="$home" "$CARGO_TARGET_DIR/debug/agentic" doctor --sandbox
+
+# DR-372 (owner, 2026-12-16): the tests of the Claude Code and git hooks
+# (.claude/hooks/test_*.py; python3 and git only, never cargo), in the gate
+# and in both CI jobs. An agent cannot run edited hook tests itself (the
+# commit hook refuses an edited script that names git and commit), so they
+# run here. Each test makes scratch repos with git, so git's own variables
+# (a hook's GIT_DIR, GIT_INDEX_FILE, ...) are dropped first. No python3 fails.
+hook-tests:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "hook-tests: python3 is missing, so the hook tests cannot run" >&2
+        exit 1
+    fi
+    for v in $(env | sed -n -E 's/^(GIT_[A-Za-z0-9_]*)=.*/\1/p'); do
+        unset "$v"
+    done
+    for t in .claude/hooks/test_*.py; do
+        echo "hook-tests: $t"
+        python3 -I "$t"
+    done
 
 # Sign the built extract helper into the App Sandbox (macOS, ad hoc).
 sign-helpers:

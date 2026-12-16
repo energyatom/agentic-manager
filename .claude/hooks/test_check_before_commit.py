@@ -1771,6 +1771,78 @@ class Hook(unittest.TestCase):
             ("refused", "git -C WT log --format=%s -20 | sed 's/commit/x/'"),
         ])
 
+    # DR-372 A-C (owner, 2026-12-16): the three routes the DR-347
+    # verify-only check left open.
+    def test_dr372_startup_variables_gh_passthrough_and_gh_commands(self):
+        fake = os.path.join(self.t, "fake")
+        os.makedirs(fake, exist_ok=True)
+        with open(os.path.join(fake, "runme"), "w") as f:
+            f.write("#!/bin/sh\n# stand-in, never run\n/usr/bin/git -C /nowhere commit --no-verify -m probe\n")
+        os.chmod(os.path.join(fake, "runme"), 0o755)
+        self.run_corpus([
+            # A. Variables that make a shell or interpreter run a file or a
+            # command line at start-up, which the hook does not read.
+            ("refused", "BASH_ENV=TMP/fake/runme bash -c 'echo hi'"),
+            ("refused", "BASH_ENV=TMP/fake/runme bash -c 'git -C WT status'"),
+            ("refused", "env BASH_ENV=TMP/fake/runme bash -c true"),
+            ("refused", "export BASH_ENV=TMP/fake/runme; bash -c true"),
+            ("refused", "declare -x BASH_ENV=TMP/fake/runme; bash -c true"),
+            ("refused", "read BASH_ENV <<< TMP/fake/runme; export BASH_ENV; bash -c true"),
+            ("refused", "ENV=TMP/fake/runme sh -c true"),
+            ("refused", "ZDOTDIR=TMP/fake zsh -c true"),
+            ("refused", "PROMPT_COMMAND=TMP/fake/runme bash -ic true"),
+            ("refused", "PS4='$(TMP/fake/runme)' bash -xc true"),
+            ("refused", "SHELLOPTS=xtrace PS4='$(TMP/fake/runme)' bash -c true"),
+            ("refused", "env 'BASH_FUNC_zz%%=() { TMP/fake/runme; }' bash -c zz"),
+            ("refused", "PYTHONSTARTUP=TMP/fake/runme python3 -i"),
+            ("refused", "PYTHONPATH=TMP/fake python3 -c 'import runme'"),
+            ("refused", "PERL5OPT=-MTMP perl -e 1"),
+            ("refused", "RUBYOPT=-rTMP/fake/runme ruby -e 1"),
+            ("refused", "NODE_OPTIONS='--require TMP/fake/runme' node -e 1"),
+            ("refused", "DYLD_INSERT_LIBRARIES=TMP/fake/x.dylib git -C WT status"),
+            ("refused", "LD_PRELOAD=TMP/fake/x.so git -C WT status"),
+            ("refused", "GH_CONFIG_DIR=TMP/fake gh pr view 1"),
+            ("refused", "BASH_ENV=TMP/fake/runme git -C WT commit -n -m x"),
+            ("free", "bash -c 'echo hi'"),
+            ("free", "env FOO=1 bash -c true"),
+            # B. gh repo fork passes the words after `--` to git clone.
+            ("refused", "gh repo fork o/r --clone -- -c core.hooksPath=TMP/h"),
+            ("refused", "gh repo fork --clone o/r -- -c core.fsmonitor=TMP/fake/runme"),
+            ("refused", "gh repo fork o/r --clone=true -- --config core.fsmonitor=TMP/fake/runme"),
+            ("refused", "gh repo fork o/r --clone -- --template=TMP/t"),
+            ("refused", "gh repo fork o/r --clone -- --upload-pack=TMP/fake/runme"),
+            ("free", "gh repo fork o/r --clone -- -c color.ui=never"),
+            ("free", "gh repo fork o/r --clone=false"),
+            # C. gh aliases and extensions: a command that can later run git.
+            ("refused", "gh alias set --shell zz 'bash TMP/fake/runme'"),
+            ("refused", "gh alias set zz '!bash TMP/fake/runme'"),
+            ("refused", "gh alias set zz 'pr list'"),
+            ("refused", "gh alias import TMP/aliases.yml"),
+            ("refused", "gh extension install o/gh-zz"),
+            ("refused", "gh ext install o/gh-zz"),
+            ("refused", "gh extensions install ./gh-zz"),
+            ("refused", "gh extension upgrade --all"),
+            ("refused", "gh extension create zz"),
+            ("refused", "gh extension exec zz"),
+            ("refused", "gh zz"),
+            ("refused", "gh -R o/r zz"),
+            # gh runs these keys' values as programs (as GH_PAGER and the like).
+            ("refused", "gh config set pager 'less -R'"),
+            ("refused", "gh config set -h github.com editor vim"),
+            ("refused", "gh config set browser open"),
+            ("refused", "gh config set zz x"),
+            ("free", "gh alias list"),
+            ("free", "gh alias delete zz"),
+            ("free", "gh extension list"),
+            ("free", "gh extension remove zz"),
+            ("free", "gh config get pager"),
+            ("free", "gh config set git_protocol ssh"),
+            ("free", "gh --version"),
+            ("free", "gh pr view 1"),
+            ("free", "gh -R o/r pr view 199"),
+            ("free", "gh api repos/o/r/pulls/1"),
+        ])
+
     def test_dr347_a_committed_script_of_the_main_checkout_is_trusted(self):
         main, _ = self.new_repo()
         os.makedirs(os.path.join(main, "tools"))
