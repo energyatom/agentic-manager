@@ -9,7 +9,10 @@
 # worktree copy changes nothing until it is reviewed, merged and pulled. Until
 # main holds the file (the PR that adds it), the worktree's own copy runs. No
 # local main, no python3, an unreadable blob or any other error refuses the
-# update (fail closed).
+# update (fail closed). Replacement objects (refs/replace) are never used.
+LC_ALL=C
+GIT_NO_REPLACE_OBJECTS=1
+export LC_ALL GIT_NO_REPLACE_OBJECTS
 fail() {
     echo "ref gate: $1; ref update refused (fail closed, DR-376)." >&2
     exit 1
@@ -18,11 +21,22 @@ case "${1:-}" in
     preparing | committed | aborted) exit 0 ;;
 esac
 lines=$(cat) || fail "cannot read the updates"
-# Only a branch update is judged: fetch, tags, stash and HEAD moves end here.
-case "$lines" in
-    *" refs/heads/"*) ;;
-    *) exit 0 ;;
-esac
+[ -n "$lines" ] || exit 0
+# Only updates of tags, remote-tracking refs, notes, stash and git's own
+# all-capitals refs (HEAD, ORIG_HEAD, ...), spelled exactly, end here; the
+# gate judges everything else, a case variant such as refs/Heads/ included.
+judge=""
+while IFS=' ' read -r old new ref rest; do
+    [ -z "$rest" ] || judge=1
+    case "$ref" in
+        refs/tags/?* | refs/remotes/?* | refs/notes/?* | refs/bisect/?* | refs/rewritten/?* | \
+            refs/worktree/?* | refs/prefetch/?* | refs/stash) ;;
+        "" | *[!A-Z_]*) judge=1 ;;
+    esac
+done <<EOF
+$lines
+EOF
+[ -n "$judge" ] || exit 0
 command -v python3 >/dev/null 2>&1 || fail "python3 is not available"
 rel=.claude/hooks/ref_gate.py
 if git cat-file -e "refs/heads/main:$rel" </dev/null 2>/dev/null; then
@@ -35,4 +49,4 @@ else
     fail "this repository has no local main branch, so the gate cannot be loaded"
 fi
 [ -n "$code" ] || fail "$rel is empty"
-printf '%s\n' "$lines" | python3 -I -c "$code" txn "${1:-}" || fail "the gate did not accept this update"
+printf '%s\n' "$lines" | python3 -I -c "$code" txn "${1:-}" "$PPID" || fail "the gate did not accept this update"

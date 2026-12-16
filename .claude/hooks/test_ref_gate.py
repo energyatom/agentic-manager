@@ -6,6 +6,7 @@
 # Each test drives real git in scratch repositories; a fake pre-commit stands
 # in for git's pre-commit and ends, like `just check`, with `ref_gate.py stamp`.
 # Run (inside the gate): just hook-tests
+import hashlib
 import json
 import os
 import shutil
@@ -18,8 +19,23 @@ HOOKS = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HOOKS))
 STUB = ".githooks/reference-transaction"
 GATE = ".claude/hooks/ref_gate.py"
-FAKE_PRE_COMMIT = ("#!/bin/sh\n# Stands in for git's pre-commit: `just check` is green, then its last step.\n"
-                   "unset GIT_INDEX_FILE\nexec python3 -I .claude/hooks/ref_gate.py stamp\n")
+STAMPS = os.path.join(".git", "am-ref-gate")
+
+
+def fake_pre_commit(middle="", after=""):
+    """Stands in for git's pre-commit: `just check` starts with `gate-start`,
+    runs (`middle`), is green and ends with `gate-stamp`; `after` runs once the
+    stamp is written (a test's way to tamper with it)."""
+    return ("#!/bin/sh\nunset GIT_INDEX_FILE\n"
+            "python3 -I .claude/hooks/ref_gate.py start || exit 1\n%s\n"
+            "python3 -I .claude/hooks/ref_gate.py stamp || exit 1\n%s\n" % (middle, after))
+
+
+FAKE_PRE_COMMIT = fake_pre_commit()
+# Rewrites every field `key` of the stamps just written (run from the hook).
+TAMPER = ("python3 -I -c 'import glob, json, sys\n"
+          "for p in glob.glob(\".git/am-ref-gate/*.json\"):\n"
+          "    r = json.load(open(p)); r[sys.argv[1]] = %s; json.dump(r, open(p, \"w\"))' %s")
 BROKEN_GATE = "raise RuntimeError('broken gate')\n"
 
 
@@ -99,11 +115,18 @@ class RefGate(unittest.TestCase):
         put(cwd or self.repo, rel, text)
         self.ok("add", "-A", cwd=cwd)
 
-    def stamp(self, cwd=None):
-        env = {k: v for k, v in self.env.items() if k != "GIT_INDEX_FILE"}
-        p = subprocess.run(["python3", "-I", GATE, "stamp"], cwd=cwd or self.repo, env=env,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+    def gate_step(self, *argv):
+        """`ref_gate.py start|stamp` run by hand, outside any commit."""
+        return subprocess.run(list(argv), cwd=self.repo, env=self.env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def set_pre_commit(self, text):
+        put(self.repo, ".githooks/pre-commit", text, 0o755)
+
+    def gated_tip(self, text="gated\n"):
+        self.change(text)
+        self.ok("commit", "-q", "-m", "gated")
+        return self.rev("refs/heads/story/x")
 
     def ungated(self, text="ungated\n", parent="HEAD"):
         """A commit object made from the staged tree with no gate (commit-tree)."""
@@ -175,52 +198,100 @@ class RefGate(unittest.TestCase):
         self.refused("reset", "-q", "--hard", new, ref="refs/heads/story/x")
         self.refused("push", "-q", ".", new + ":refs/heads/other", ref="refs/heads/other")
 
-    def test_a_stamp_is_accepted_once_and_a_replay_is_refused(self):
-        self.change("two\n")
-        self.stamp()
-        head = self.rev("HEAD")
-        new = self.ok("commit-tree", self.ok("write-tree"), "-p", head, "-m", "stamped")
-        self.ok("update-ref", "refs/heads/story/x", new, head)
-        self.assertEqual(self.rev("refs/heads/story/x"), new)
+    def test_a_replayed_commit_is_refused(self):
+        tip = self.gated_tip()
         # Back to the parent: it is on the branch, so that is allowed.
-        self.ok("update-ref", "refs/heads/story/x", head)
-        # The stamp was used up: the same update again is refused.
-        self.refused("update-ref", "refs/heads/story/x", new, ref="refs/heads/story/x")
+        self.ok("reset", "-q", "--hard", "HEAD~1")
+        # The stamp was used up by the commit: putting it back is refused.
+        self.refused("update-ref", "refs/heads/story/x", tip, ref="refs/heads/story/x")
 
-    def test_a_stamp_for_another_tree_branch_or_parent_is_refused(self):
-        # A gated commit first, so the parent is not a root commit.
-        self.change("two\n")
-        self.ok("commit", "-q", "-m", "two")
-        self.change("three\n")
-        self.stamp()
-        head = self.rev("HEAD")
-        tested = self.ok("write-tree")
-        self.change("four\n")
-        other_tree = self.ok("commit-tree", self.ok("write-tree"), "-p", head, "-m", "other tree")
-        self.refused("update-ref", "refs/heads/story/x", other_tree, ref="refs/heads/story/x")
-        on_root = self.ok("commit-tree", tested, "-m", "no parent")
-        self.refused("update-ref", "refs/heads/story/x", on_root, ref="refs/heads/story/x")
-        self.ok("branch", "side")
-        right = self.ok("commit-tree", tested, "-p", head, "-m", "tested tree")
-        self.refused("update-ref", "refs/heads/side", right, ref="refs/heads/side")
-        # The stamp still serves the branch and parent it was made for.
-        self.ok("update-ref", "refs/heads/story/x", right, head)
+    # -- review round 1 (2026-12-16) ----------------------------------------
 
-    def test_an_expired_or_edited_stamp_is_refused(self):
-        self.change("two\n")
-        self.stamp()
+    def test_r1_3_a_gate_step_outside_a_commit_stamps_nothing(self):
+        # Finding 3: `ref_gate.py stamp` (or `just gate-stamp`) run by hand.
+        self.change("evil\n", rel="src/evil.rs")
+        for argv in (["python3", "-I", GATE, "start"], ["python3", "-I", GATE, "stamp"],
+                     ["sh", "-c", "python3 -I %s start && python3 -I %s stamp" % (GATE, GATE)]):
+            p = self.gate_step(*argv)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.stamp_files(), [], "no stamp outside git commit's pre-commit")
+        new = self.ok("stash", "create")
+        self.refused("update-ref", "refs/heads/story/x", new, ref="refs/heads/story/x")
+        self.refused("commit", "-q", "--no-verify", "-m", "evil", ref="refs/heads/story/x")
+
+    def test_r1_3_a_hand_written_stamp_is_refused(self):
+        self.change("evil\n", rel="src/evil.rs")
         head = self.rev("HEAD")
-        new = self.ok("commit-tree", self.ok("write-tree"), "-p", head, "-m", "late")
-        [path] = self.stamp_files()
-        with open(path) as f:
-            record = json.load(f)
-        record["time"] = time.time() - 3600
-        with open(path, "w") as f:
-            json.dump(record, f)
-        self.refused("update-ref", "refs/heads/story/x", new, ref="refs/heads/story/x")
-        with open(path, "w") as f:
-            f.write("not json")
-        self.refused("update-ref", "refs/heads/story/x", new, ref="refs/heads/story/x")
+        tree = self.ok("write-tree")
+        new = self.ok("commit-tree", tree, "-p", head, "-m", "evil")
+        ref = "refs/heads/story/x"
+        key = hashlib.sha256(("%s\0%s\0%s" % (ref, head, tree)).encode()).hexdigest()
+        put(self.repo, os.path.join(STAMPS, key + ".json"), json.dumps(
+            {"v": 2, "branch": ref, "head": head, "tree": tree, "time": time.time(),
+             "git_pid": os.getpid(), "git_start": "Thu Jan  1 00:00:00 1970"}))
+        self.refused("update-ref", ref, new, ref=ref)
+
+    def test_r1_3_a_stamp_edited_after_the_gate_is_refused(self):
+        for n, (field, value) in enumerate((("time", "0"), ("branch", '"refs/heads/side"'), ("head", '"none"'),
+                                            ("tree", '"0" * 40'), ("git_pid", "1"), ("git_start", '"x"'),
+                                            ("v", "1"))):
+            self.set_pre_commit(fake_pre_commit(after=TAMPER % (value, field)))
+            self.change("edit %d\n" % n)
+            self.refused("commit", "-q", "-m", field, ref="refs/heads/story/x")
+            self.ok("reset", "-q")
+        self.set_pre_commit(fake_pre_commit(after="echo 'not json' > \"$(ls .git/am-ref-gate/*.json)\""))
+        self.change("not json\n")
+        self.refused("commit", "-q", "-m", "not json", ref="refs/heads/story/x")
+
+    def test_r1_4_the_tree_must_not_change_while_the_gate_runs(self):
+        self.set_pre_commit(fake_pre_commit(middle="echo changed > src/a.txt"))
+        self.change("two\n")
+        self.refused("commit", "-q", "-m", "two", ref="refs/heads/story/x")
+        self.assertEqual(self.stamp_files(), [])
+
+    def test_r1_2_documents_only_needs_exactly_the_tip_as_parent(self):
+        self.change("note\n", rel="docs/note.md")
+        self.ok("commit", "-q", "--no-verify", "-m", "docs")
+        put(self.repo, "docs/note.md", "note 2\n")
+        put(self.repo, "src/evil.rs", "evil\n")
+        self.ok("stash", "push", "-q", "-u")
+        w = self.rev("refs/stash")
+        self.assertEqual(len(self.ok("rev-list", "--parents", "-n", "1", w).split()), 4)
+        self.refused("update-ref", "refs/heads/story/x", w, ref="refs/heads/story/x")
+        self.refused("branch", "laundered", w + "^3", ref="refs/heads/laundered")
+
+    def test_r1_2_an_extra_parent_must_already_be_on_a_branch(self):
+        new = self.ungated("evil\n")
+        self.ok("reset", "-q", "--hard")
+        self.ok("merge", "-q", "--no-ff", "--no-commit", new)
+        self.refused("commit", "-q", "--no-edit", ref="refs/heads/story/x")
+
+    def test_r1_1_case_variant_and_unknown_refs_are_refused(self):
+        tip = self.gated_tip()
+        new = self.ungated()
+        self.ok("reset", "-q", "--hard")
+        self.refused("update-ref", "refs/HEADS/evil", new, ref="refs/HEADS/evil")
+        self.refused("update-ref", "refs/Heads/main", tip, ref="refs/heads/main")
+        self.refused("update-ref", "refs/heads/MAIN", tip, ref="refs/heads/main")
+        self.refused("update-ref", "refs/heads/Story/x", "origin/main", ref="refs/heads/story/x")
+        self.refused("update-ref", "refs/foo/bar", new, ref="refs/foo/bar")
+        self.refused("update-ref", "refs/Tags/t", new, ref="refs/Tags/t")
+        self.refused("replace", tip, new, ref="refs/replace/" + tip)
+
+    def test_r1_5_local_main_keeps_its_gate_on_a_real_fetch(self):
+        with open(os.path.join(self.seed, GATE), "a") as f:
+            f.write("# changed\n")
+        self.advance_origin()
+        self.ok("fetch", "-q")
+        self.ok("switch", "-q", "main")
+        self.refused("merge", "-q", "--ff-only", "origin/main", ref="refs/heads/main")
+
+    def test_r1_5_local_main_keeps_its_gate_on_a_forged_origin(self):
+        with open(os.path.join(self.repo, STUB), "a") as f:
+            f.write("exit 0\n")
+        tip = self.gated_tip()
+        self.ok("update-ref", "refs/remotes/origin/main", tip)
+        self.refused("update-ref", "refs/heads/main", tip, ref="refs/heads/main")
 
     # -- git's other commit paths ------------------------------------------
 
@@ -397,8 +468,10 @@ class RefGate(unittest.TestCase):
             justfile = f.read()
         check = [l for l in justfile.splitlines() if l.startswith("check:")][0]
         self.assertEqual(check.split()[-1], "gate-stamp", "`just check` stamps only after every other check")
-        body = justfile.split("\ngate-stamp:\n", 1)[1].split("\n\n", 1)[0]
-        self.assertIn("python3 -I .claude/hooks/ref_gate.py stamp", body)
+        self.assertEqual(check.split()[1], "gate-start", "`just check` takes the tree it tests first")
+        for step in ("start", "stamp"):
+            body = justfile.split("\ngate-%s:\n" % step, 1)[1].split("\n\n", 1)[0]
+            self.assertIn("python3 -I .claude/hooks/ref_gate.py " + step, body)
         self.assertTrue(os.access(os.path.join(ROOT, STUB), os.X_OK), "git skips a hook that is not executable")
 
 

@@ -70,7 +70,10 @@ get".
 7. A commit already reachable from a local branch or from
    `refs/remotes/origin/*`: allowed (branch creation from origin/main,
    `worktree add -b`, rename, reset back, fast-forward to another branch).
-   Every local branch tip got there through this hook, so it is gated.
+   Correction (review round 1): this is not true on day one. Every branch
+   that exists when the hook goes live (old `worktree-agent-*` branches
+   among them) is trusted as it stands; only later moves went through this
+   hook (residual (g)).
 8. Documents-only: the branch exists, the new commit's parents are the
    current tip (a commit) or the tip's parents (an amend), and every path that
    differs from the tip is under `docs/` or `_bmad-output/` (AGENTS.md: such
@@ -129,9 +132,13 @@ there would wrongly judge main's changes as the story's.
 Same user, same files: nothing here is unforgeable by a program that sets
 out to forge it.
 
-- (a) A stamp file written by hand under `.git/am-ref-gate/`, or a
-  remote-tracking ref written by `update-ref refs/remotes/origin/...` or by a
-  fetch from a local path into `refs/remotes/origin/*` (rule 7 trusts them).
+- (a) A remote-tracking ref written by `update-ref refs/remotes/origin/...`
+  or by a fetch from a local path into `refs/remotes/origin/*` (rule 7 trusts
+  them for any branch but main). Since review round 1 a stamp must name the
+  live `git commit` process making the update, so a file written by hand
+  needs that process's id and start time, and a process that fakes the
+  `git commit` and `pre-commit` words of its ancestors (`exec -a`) can still
+  make one (residual (h)).
 - (b) Turning the hook off: `-c core.hooksPath=...`, `GIT_CONFIG_*`,
   `git config core.hooksPath`, editing or removing the main checkout's
   `.githooks/reference-transaction`, or its executable bit (git then skips
@@ -140,16 +147,30 @@ out to forge it.
 - (c) A push that never moves a local branch: `git push origin <sha>:refs/heads/x`
   and `gh api` (a commit made on GitHub) put ungated commits on the server; CI
   still runs on every PR, and main is protected.
-- (d) The plan gate runs only in pre-commit; a stamp from a `just check` run
-  outside a commit (an agent may run it with its own build dir) lets a commit
-  made another way (for example `commit-tree` + `update-ref`) skip the plan
-  gate, though not `just check`.
+- (d) Closed in review round 1: a `just check` (or `gate-stamp`) run outside
+  git commit's pre-commit writes no stamp, so the plan gate is not skipped
+  that way.
 - (e) git older than 2.28 has no reference-transaction hook.
 - (f) With a relative `core.hooksPath` (`just install-hooks` sets
   `.githooks`), `git push . X:refs/heads/y` slips past: receive-pack runs
   hooks from the git dir, where `.githooks` is not found. This main checkout
   uses the absolute path, which catches it (the tests use it too). Changing
   `install-hooks` to an absolute path is an owner question (DR-377).
+- (g) Day one: every branch that exists when the hook goes live is trusted
+  by rule 7 as it stands (old `worktree-agent-*` branches among them).
+  Recommendation: the manager deletes stale local branches before pulling
+  this in.
+- (h) The stamp's binding to a real gate run rests on process facts the same
+  user can fake (argument words, `exec -a`); it stops `ref_gate.py stamp` or
+  `just gate-stamp` run by hand, and a stamp file written by hand, not a
+  program built to imitate the chain. Not closable without a privilege
+  boundary (another user, a keychain item behind a prompt, or the server);
+  owner question in DR-377.
+- (i) A gitignored file added with `git add -f` is left out of the stamped
+  tree (it is built from `git add -A`), so such a commit is refused (a false
+  refusal, fail closed).
+- (j) A documents-only commit may edit a plan's status or "Red run" without
+  `plan_gate.py finish`; the plan gate judges only source changes.
 
 ## Green run notes
 
@@ -234,6 +255,14 @@ two tightenings above in the same PR.
 6. Should `just install-hooks` set an absolute `core.hooksPath` (residual
    (f))? Recommendation: yes, together with question 5 (the text hook's
    allowed set must accept it).
+7. (Review round 1) The stamp cannot be made unforgeable against a program
+   running as the same user (residual (h)). Accept, or move the proof behind
+   a privilege boundary (a second macOS user owning the stamp folder, a
+   keychain item behind a prompt, a server-side check)? Recommendation:
+   accept for now; CI re-runs the gate on every PR and main is protected.
+8. (Review round 1) A gate change (`ref_gate.py` or the stub) reaches local
+   main only when the owner pulls with hooks off
+   (`git -c core.hooksPath=/dev/null pull --ff-only`). Recommendation: keep.
 
 ## Tests first
 
@@ -281,6 +310,83 @@ FileNotFoundError: [Errno 2] No such file or directory: '.../reftxn/.githooks/re
 Ran 24 tests in 0.388s
 
 FAILED (errors=24)
+error: recipe `hook-tests` failed with exit code 1
+pre-commit: 'just check' is red; commit refused. Fix it and commit again.
+```
+
+## Review round 1 (2026-12-16, security review of PR 207)
+
+Fixed:
+
+1. (critical) Case-variant ref names: on APFS `refs/Heads/main`,
+   `refs/HEADS/x` and `refs/heads/MAIN` name the same files as the real
+   branches. The stub now passes to the gate every update that is not
+   plainly a tag, remote-tracking ref, note, bisect, rewritten, worktree or
+   prefetch ref, `refs/stash` or an all-capitals ref such as `HEAD`, spelled
+   exactly (`LC_ALL=C`). The gate refuses any ref outside those namespaces
+   and `refs/heads/` (`refs/Heads/`, `refs/foo/`, `worktrees/<id>/refs/...`),
+   any branch that equals local main or another branch ignoring case, and
+   `refs/replace/` (`git replace` would swap the objects the gate reads); the
+   stub and gate run git with `GIT_NO_REPLACE_OBJECTS=1`.
+2. (high) Laundering through extra parents: documents-only now needs the
+   parents to be exactly the tip (or the tip's own, an amend); a stamped
+   commit's parents after the first must already be on a branch or origin.
+3. (high) A stamp with no gate: `start` and `stamp` write only inside git
+   commit's pre-commit, found by walking the process's ancestors: a process
+   whose words name a `pre-commit` hook, then the nearest `git` process,
+   which must be a `git commit` whose working folder is this worktree's top.
+   Anywhere else (a run by hand, `just gate-stamp`, CI) they print that
+   nothing is stamped and exit 0. The stamp records that git process's id
+   and start time, and the ref gate accepts it only from that same process
+   (the stub passes its parent's id). So a stamp is good only for the commit
+   whose pre-commit wrote it. Strongest shown, not unforgeable: residual (h),
+   owner question DR-377 (8).
+4. (medium) The tree tested: `just check` now starts with `gate-start`,
+   which records the working tree's tree; `gate-stamp` stamps only if it is
+   unchanged at the end, else the gate is red.
+5. (medium) Local main: a move must also keep main's `ref_gate.py` and stub
+   byte for byte (they run the gate), so neither a forged `origin/main` nor a
+   real fetch of a gate change switches it off. A gate change reaches local
+   main only when the owner pulls with hooks off
+   (`git -c core.hooksPath=/dev/null pull --ff-only`). When old main has no
+   gate yet (installing this PR), the move is allowed.
+6. (low) Recorded: residuals (g), (i), (j); the rule 7 correction.
+
+Tests added (`test_r1_*` and two reworked): case variants and unknown refs
+(`refs/HEADS/evil`, `refs/Heads/main`, `refs/heads/MAIN`, `refs/heads/Story/x`,
+`refs/foo/bar`, `refs/Tags/t`, `git replace`); a stash commit with three
+parents and docs-only first-parent diff, and its third parent as a branch;
+a merge whose second parent is ungated; start and stamp by hand (also under
+`sh -c`) write nothing, then `stash create` + `update-ref` and
+`--no-verify` refused; a hand-written stamp refused; a stamp edited after the
+gate (time, branch, head, tree, git process, start time, version, not JSON)
+refused; a tree changed while the gate runs refused; main refusing a real
+fetch that changes the gate and a forged origin/main that changes the stub;
+a replayed commit refused; `check` starts with `gate-start`.
+
+### Red run (review round 1)
+
+The sanctioned red run: a commit attempt with only the tests staged, the old
+gate in the working tree. Everything before `hook-tests` was green; the other
+hook test files 124, 41 and 28 OK.
+
+```
+hook-tests: .claude/hooks/test_ref_gate.py
+.F.FFFF..FFF..F.FF...FFF..FF..F
+FAIL: test_r1_2_documents_only_needs_exactly_the_tip_as_parent (__main__.RefGate.test_r1_2_documents_only_needs_exactly_the_tip_as_parent)
+AssertionError: 0 == 0 : git update-ref refs/heads/story/x 11013de4075420bfaee69a6bdd6efd1582e1367b was accepted:
+FAIL: test_r1_5_local_main_keeps_its_gate_on_a_real_fetch (__main__.RefGate.test_r1_5_local_main_keeps_its_gate_on_a_real_fetch)
+AssertionError: 0 == 0 : git merge -q --ff-only origin/main was accepted:
+FAIL: test_r1_3_a_gate_step_outside_a_commit_stamps_nothing (__main__.RefGate.test_r1_3_a_gate_step_outside_a_commit_stamps_nothing)
+AssertionError: 1 != 0 : ref gate: RuntimeError: usage: ref_gate.py txn <state> | stamp; refused (fail closed, DR-376).
+FAIL: test_the_gate_ends_with_the_stamp_and_the_hook_is_executable (__main__.RefGate.test_the_gate_ends_with_the_stamp_and_the_hook_is_executable)
+AssertionError: 'fmt-check' != 'gate-start'
+FAIL: test_a_commit_through_the_gate_is_accepted (__main__.RefGate.test_a_commit_through_the_gate_is_accepted)
+AssertionError: 1 != 0 : git commit -q -m two failed:
+ref gate: RuntimeError: usage: ref_gate.py txn <state> | stamp; refused (fail closed, DR-376).
+(13 more fail the same way: the fake pre-commit's new `start` step does not exist yet)
+Ran 31 tests in 17.027s
+FAILED (failures=17)
 error: recipe `hook-tests` failed with exit code 1
 pre-commit: 'just check' is red; commit refused. Fix it and commit again.
 ```

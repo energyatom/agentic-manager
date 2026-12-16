@@ -8,7 +8,8 @@
 # Story 3.25: `register` checks docs/deferred-register.md (normal mode).
 # Story 4.16: `sandbox` signs the extract helper and runs the self-test (macOS).
 # DR-372: `hook-tests` runs the hook tests (.claude/hooks/test_*.py).
-# DR-376: `gate-stamp`, last, stamps the tested tree for the ref gate.
+# DR-376: `gate-start`, first, and `gate-stamp`, last, stamp the tested tree
+# for the ref gate.
 # `just supply-chain` runs the licence, bans and sources policy (cargo-deny)
 # and cargo-audit.
 
@@ -18,7 +19,7 @@ export CARGO_TARGET_DIR := env_var_or_default("CARGO_TARGET_DIR", env_var("HOME"
 default: check
 
 # The story gate: format, lints, every offline test and the repo checks.
-check: fmt-check clippy test doctest check-deps check-forbid denylist runtime-paths fixed-hosts seam-guard register validate sandbox hook-tests gate-stamp
+check: gate-start fmt-check clippy test doctest check-deps check-forbid denylist runtime-paths fixed-hosts seam-guard register validate sandbox hook-tests gate-stamp
 
 fmt-check:
     cargo fmt --all -- --check
@@ -134,11 +135,16 @@ hook-tests:
         python3 -I "$t"
     done
 
-# DR-376: the gate's last step, so it runs only after every other check is
-# green. It stamps the tree just tested (the working tree, as `git add -A`
-# would stage it) for this branch and tip under the git dir; git's
-# reference-transaction hook (.githooks/reference-transaction) then lets one
-# commit of exactly that tree onto the branch, within 10 minutes.
+# DR-376: the gate's first and last steps, for git's reference-transaction
+# hook (.githooks/reference-transaction). `gate-start` records the tree about
+# to be tested (the working tree, as `git add -A` would stage it);
+# `gate-stamp`, after every other check is green, stamps it for this branch,
+# tip and `git commit` process if it is unchanged, so that commit may put it
+# on the branch (single use, 10 minutes). Outside git commit's pre-commit
+# (CI, a run by hand) both write nothing.
+gate-start:
+    python3 -I .claude/hooks/ref_gate.py start
+
 gate-stamp:
     python3 -I .claude/hooks/ref_gate.py stamp
 
