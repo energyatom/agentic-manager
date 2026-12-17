@@ -148,7 +148,7 @@ class Hook(unittest.TestCase):
         self.assertEqual(self.gate_runs(), [], "the Claude hook ran `just`: %r" % (tool_input,))
         return (r.returncode, r.stderr) if full else r.returncode
 
-    def tree(self, name, config, free=PLENTY, helper=True):
+    def tree(self, name, config, free=PLENTY, helper=True, python=None):
         """A scratch copy of both hooks: .claude/hooks/, .githooks/ and a
         .claude/worktree-target-dir holding `config` (None: no file). Its
         gate_lock.py reads `free` as the free disk space (an expression, or a
@@ -161,7 +161,25 @@ class Hook(unittest.TestCase):
         shutil.copy(HOOK, hook)
         shutil.copy(WRAPPER, os.path.join(hooks, "check-before-commit.sh"))
         os.chmod(os.path.join(hooks, "check-before-commit.sh"), 0o755)
-        shutil.copy(PRE_COMMIT, os.path.join(root, ".githooks", "pre-commit"))
+        # The pre-commit runs `just` and python3 only from fixed locations,
+        # never from PATH (owner decision 2, 2026-12-17); this copy runs the
+        # fake just (and, when given, another python3).
+        with open(PRE_COMMIT) as f:
+            text = f.read()
+        fixed = "/opt/homebrew/bin/just /usr/local/bin/just /usr/bin/just"
+        self.assertIn(fixed, text)
+        text = text.replace(fixed, '"%s"' % os.path.join(self.bin, "just"))
+        # The real pre-commit runs `just` under `env -i` with an allow-list
+        # (review of 2834cc9; test_ref_gate runs that); this copy lets the
+        # fake just see its FAKE_* settings.
+        scrub = "/usr/bin/env -i HOME="
+        self.assertIn(scrub, text)
+        text = text.replace(scrub, "/usr/bin/env HOME=")
+        if python is not None:
+            self.assertIn("\npy=/usr/bin/python3\n", text)
+            text = text.replace("\npy=/usr/bin/python3\n", "\npy=%s\n" % python)
+        with open(os.path.join(root, ".githooks", "pre-commit"), "w") as f:
+            f.write(text)
         shutil.copy(PLAN_GATE, os.path.join(hooks, "plan_gate.py"))
         lock = os.path.join(hooks, "gate_lock.py")
         if os.path.exists(lock):
@@ -839,15 +857,14 @@ class Hook(unittest.TestCase):
         self.assertEqual(self.gate_runs(), [])
 
     def test_pre_commit_refuses_without_python3(self):
-        tools = os.path.join(self.t, "tools-no-python")
-        if not os.path.isdir(tools):
-            os.makedirs(tools)
-            for name in ("git", "grep", "sed", "dirname"):
-                os.symlink(shutil.which(name), os.path.join(tools, name))
-            shutil.copy(os.path.join(self.bin, "just"), os.path.join(tools, "just"))
-        rc, err = self.pre_commit(self.wt, extra={"PATH": tools})
-        self.assertEqual(rc, 1, err)
-        self.assertIn("python3", err)
+        # python3 is /usr/bin/python3, never found on PATH (owner decision 2,
+        # 2026-12-17); a copy naming a missing one stands in for its absence.
+        hook = self.tree("no-python", self.repo_config, python=os.path.join(self.t, "missing", "python3"))
+        pre = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(hook))), ".githooks", "pre-commit")
+        r = subprocess.run(["/bin/sh", pre], cwd=self.wt, env=self.hook_env(), stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, universal_newlines=True)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("python3", r.stderr)
         self.assertEqual(self.gate_runs(), [])
 
     # The main checkout: a person's commit is gated under the lock of the dir
@@ -1197,7 +1214,9 @@ class Hook(unittest.TestCase):
             for name in bad:
                 self.assertNotIn(name, seen)
             self.assertEqual(seen.get("CARGO_TARGET_DIR"), target)
-            self.assertEqual(seen.get("CARGO_HOME"), "/keep/home")
+            # Review of 2834cc9 (owner answer to DR-384 (11)): ~/.cargo, never
+            # the inherited one.
+            self.assertEqual(seen.get("CARGO_HOME"), os.path.join(self.home, ".cargo"))
             self.assertEqual(seen.get("JUSTLOG_KEPT"), "1")
 
     def test_reading_the_commits_output_through_a_pipe_is_allowed(self):

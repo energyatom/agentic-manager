@@ -8,6 +8,8 @@
 # Story 3.25: `register` checks docs/deferred-register.md (normal mode).
 # Story 4.16: `sandbox` signs the extract helper and runs the self-test (macOS).
 # DR-372: `hook-tests` runs the hook tests (.claude/hooks/test_*.py).
+# DR-383: `gate-start`, first, and `gate-stamp`, last, stamp the tested tree
+# for the ref gate.
 # `just supply-chain` runs the licence, bans and sources policy (cargo-deny)
 # and cargo-audit.
 
@@ -17,7 +19,7 @@ export CARGO_TARGET_DIR := env_var_or_default("CARGO_TARGET_DIR", env_var("HOME"
 default: check
 
 # The story gate: format, lints, every offline test and the repo checks.
-check: fmt-check clippy test doctest check-deps check-forbid denylist runtime-paths fixed-hosts seam-guard register validate sandbox hook-tests
+check: gate-start fmt-check clippy test doctest check-deps check-forbid denylist runtime-paths fixed-hosts seam-guard register validate sandbox hook-tests gate-stamp
 
 fmt-check:
     cargo fmt --all -- --check
@@ -118,11 +120,14 @@ sandbox:
 # commit hook refuses an edited script that names git and commit), so they
 # run here. Each test makes scratch repos with git, so git's own variables
 # (a hook's GIT_DIR, GIT_INDEX_FILE, ...) are dropped first. No python3 fails.
+# Owner decision 2 (2026-12-17): python3 is /usr/bin/python3 and the tests
+# (and the git and python3 they start) run with the system dirs as PATH.
 hook-tests:
     #!/usr/bin/env bash
     set -euo pipefail
-    if ! command -v python3 >/dev/null 2>&1; then
-        echo "hook-tests: python3 is missing, so the hook tests cannot run" >&2
+    export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+    if [ ! -x /usr/bin/python3 ]; then
+        echo "hook-tests: /usr/bin/python3 is missing, so the hook tests cannot run" >&2
         exit 1
     fi
     for v in $(env | sed -n -E 's/^(GIT_[A-Za-z0-9_]*)=.*/\1/p'); do
@@ -130,8 +135,77 @@ hook-tests:
     done
     for t in .claude/hooks/test_*.py; do
         echo "hook-tests: $t"
-        python3 -I "$t"
+        /usr/bin/python3 -I "$t"
     done
+
+# DR-383: the gate's first and last steps, for git's reference-transaction
+# hook (.githooks/reference-transaction). `gate-start` records the tree about
+# to be tested (the working tree, as `git add -A` would stage it);
+# `gate-stamp`, after every other check is green, stamps it for this branch,
+# tip and `git commit` process if it is unchanged, so that commit may put it
+# on the branch (single use, 10 minutes). Outside a plain git commit's own
+# pre-commit (CI, a run by hand) both write nothing. Both run main's
+# committed gate, with /usr/bin/python3 and the system dirs as PATH (owner
+# decision 2, 2026-12-17). Review of 2834cc9: the gate is the pinned main's
+# (.git/am-ref-gate/main, as the hook loads it); with no pin (or a pin without
+# the gate) local main's while local main is on origin/main, refused while it
+# is off it, else origin/main's, else (no local main or no gate anywhere yet,
+# as in CI) the worktree's. DEVELOPER_DIR, SDKROOT and TOOLCHAINS, which steer
+# the xcode-select shims, are dropped. The two recipes are the same but for
+# their last word.
+gate-start:
+    #!/bin/sh
+    set -eu
+    PATH=/usr/bin:/bin:/usr/sbin:/sbin
+    export PATH
+    unset DEVELOPER_DIR SDKROOT TOOLCHAINS
+    rel=.claude/hooks/ref_gate.py
+    has() { /usr/bin/git cat-file -e "$1:$rel" 2>/dev/null; }
+    common=$(/usr/bin/git rev-parse --path-format=absolute --git-common-dir)
+    pin=$(/bin/cat "$common/am-ref-gate/main" 2>/dev/null || true)
+    if [ -n "$pin" ] && has "$pin"; then
+        base=$pin
+    elif /usr/bin/git rev-parse -q --verify "refs/heads/main^{commit}" >/dev/null; then
+        if /usr/bin/git rev-parse -q --verify "refs/remotes/origin/main^{commit}" >/dev/null &&
+            ! /usr/bin/git merge-base --is-ancestor refs/heads/main refs/remotes/origin/main; then
+            echo "gate-start: local main is off origin/main and there is no pin (am-ref-gate/main), so the gate's step is refused (DR-383)" >&2
+            exit 1
+        fi
+        if has refs/heads/main; then base=refs/heads/main; elif has refs/remotes/origin/main; then base=refs/remotes/origin/main; else base=""; fi
+    elif has refs/remotes/origin/main; then
+        base=refs/remotes/origin/main
+    else
+        base=""
+    fi
+    if [ -n "$base" ]; then code=$(/usr/bin/git cat-file blob "$base:$rel"); else code=$(/bin/cat "$rel"); fi
+    exec /usr/bin/python3 -I -c "$code" start
+
+gate-stamp:
+    #!/bin/sh
+    set -eu
+    PATH=/usr/bin:/bin:/usr/sbin:/sbin
+    export PATH
+    unset DEVELOPER_DIR SDKROOT TOOLCHAINS
+    rel=.claude/hooks/ref_gate.py
+    has() { /usr/bin/git cat-file -e "$1:$rel" 2>/dev/null; }
+    common=$(/usr/bin/git rev-parse --path-format=absolute --git-common-dir)
+    pin=$(/bin/cat "$common/am-ref-gate/main" 2>/dev/null || true)
+    if [ -n "$pin" ] && has "$pin"; then
+        base=$pin
+    elif /usr/bin/git rev-parse -q --verify "refs/heads/main^{commit}" >/dev/null; then
+        if /usr/bin/git rev-parse -q --verify "refs/remotes/origin/main^{commit}" >/dev/null &&
+            ! /usr/bin/git merge-base --is-ancestor refs/heads/main refs/remotes/origin/main; then
+            echo "gate-stamp: local main is off origin/main and there is no pin (am-ref-gate/main), so the gate's step is refused (DR-383)" >&2
+            exit 1
+        fi
+        if has refs/heads/main; then base=refs/heads/main; elif has refs/remotes/origin/main; then base=refs/remotes/origin/main; else base=""; fi
+    elif has refs/remotes/origin/main; then
+        base=refs/remotes/origin/main
+    else
+        base=""
+    fi
+    if [ -n "$base" ]; then code=$(/usr/bin/git cat-file blob "$base:$rel"); else code=$(/bin/cat "$rel"); fi
+    exec /usr/bin/python3 -I -c "$code" stamp
 
 # Sign the built extract helper into the App Sandbox (macOS, ad hoc).
 sign-helpers:

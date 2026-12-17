@@ -48,6 +48,7 @@ fn calls(bin: &Path) -> String {
 const HELPER: &str = ".claude/hooks/gate_lock.py";
 const PLAN_GATE: &str = ".claude/hooks/plan_gate.py";
 const PLENTY: &str = "10**15";
+const FIXED_JUST: &str = "/opt/homebrew/bin/just /usr/local/bin/just /usr/bin/just";
 
 fn chmod_x(path: &Path) {
     let status = Command::new("chmod").arg("+x").arg(path).status().unwrap();
@@ -73,6 +74,16 @@ fn hook_tree(root: &Path, config: Option<&str>, free: &str) {
                 marker,
                 &format!("def free_bytes(path):\n    return {free}\n\n\n{marker}"),
             );
+        }
+        if file == GIT_HOOK {
+            // The pre-commit runs `just` only from fixed install locations,
+            // never from PATH (owner decision 2, 2026-12-17); this copy runs
+            // the stub named by AM_TEST_JUST instead.
+            assert!(
+                text.contains(FIXED_JUST),
+                "the pre-commit's fixed just locations"
+            );
+            text = text.replace(FIXED_JUST, "\"$AM_TEST_JUST\"");
         }
         write(root, file, &text);
     }
@@ -127,6 +138,7 @@ impl Scratch {
         let mut command = Command::new(hook);
         command
             .env("PATH", path_with(bin))
+            .env("AM_TEST_JUST", bin.join("just"))
             .env("CLAUDE_PROJECT_DIR", &self.main)
             .env("CARGO_TARGET_DIR", &self.shared)
             .env("HOME", &self.home)

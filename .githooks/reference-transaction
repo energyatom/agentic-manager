@@ -1,0 +1,125 @@
+#!/bin/sh
+# The ref gate (DR-383, owner-approved 2026-12-16): git runs this for every ref
+# update, whatever command asked for it. In the "prepared" state a non-zero
+# exit aborts the update. A branch (refs/heads/*) may move only to a commit
+# the gate stamped, a documents-only change of its tip, or a commit already on
+# origin or let onto a branch by this hook; .claude/hooks/ref_gate.py decides.
+#
+# It first finds the repository whose hook fired (git's own GIT_DIR, through
+# /usr/bin/git), then runs itself again with an empty environment and absolute
+# programs (/usr/bin/env, /bin/sh, /usr/bin/git, /usr/bin/python3), so nothing
+# on PATH, no exported shell function and no other GIT_* variable (grafts,
+# replacements, object folders) takes part. Every git call names that folder.
+#
+# The gate's code is taken from the main commit this hook last let local main
+# be (its pin, am-ref-gate/main), so neither an edited worktree copy nor a main
+# moved around the hook (`git branch -C x main`) changes it. With no pin, local
+# main's copy runs while main is on origin/main; else origin/main's (installing
+# it). A worktree's own copy never runs. Otherwise, in a shallow repository and
+# on any error, the update is refused (fail closed).
+#
+# Owner decision 1 (2026-12-17): git writes branches into its common dir and
+# objects into its object dir, which GIT_COMMON_DIR and GIT_OBJECT_DIRECTORY
+# can name apart from GIT_DIR, and `env -i` drops them. So before the scrub it
+# asks git for the common dir it writes, and the common dir not being the
+# judged git dir's refuses. Review of 2834cc9 (owner-approved): before the
+# scrub it also lists every GIT_* variable (/usr/bin/env and /usr/bin/sed by
+# absolute path), and after it any outside ALLOWED refuses; /usr/bin/git is
+# an xcode-select shim on macOS, which follows DEVELOPER_DIR, SDKROOT and
+# TOOLCHAINS, so its first calls run without them.
+case "${1:-}" in
+    --clean) ;;
+    *) gd=$(/usr/bin/env -u DEVELOPER_DIR -u SDKROOT -u TOOLCHAINS /usr/bin/git rev-parse --absolute-git-dir \
+            </dev/null 2>/dev/null) || gd=""
+        cd0=$(/usr/bin/env -u DEVELOPER_DIR -u SDKROOT -u TOOLCHAINS /usr/bin/git rev-parse --path-format=absolute \
+            --git-common-dir </dev/null 2>/dev/null) || cd0=""
+        named=$(/usr/bin/env | /usr/bin/sed -n 's/^\(GIT_[^=]*\)=.*/\1/p') || named="(unreadable)"
+        exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C HOME="${HOME:-/}" \
+        GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null GIT_CONFIG_NOSYSTEM=1 /bin/sh "$0" --clean "$gd" "$cd0" \
+        "$named" "$@" ;;
+esac
+[ "$#" -ge 4 ] || exit 1
+gd=$2
+cd0=$3
+named=$4
+shift 4
+# What git 2.54 itself sets for this hook (probed over branch, update-ref,
+# push ., fetch, reset, tag, merge, worktree add and a linked worktree), git
+# commit's index, and identity and editor variables that name no repository,
+# object or config; GIT_CONFIG_NOSYSTEM only drops config. Since the owner
+# order after ddd59e6 also the transport and pager ones `git pull --ff-only`
+# may carry into its branch update: they run before this hook or show output,
+# and the gate's own git calls run without them.
+ALLOWED=" GIT_DIR GIT_WORK_TREE GIT_EXEC_PATH GIT_PREFIX GIT_REFLOG_ACTION GIT_INDEX_FILE GIT_AUTHOR_NAME \
+GIT_AUTHOR_EMAIL GIT_AUTHOR_DATE GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_COMMITTER_DATE GIT_EDITOR \
+GIT_SEQUENCE_EDITOR GIT_CONFIG_NOSYSTEM GIT_ASKPASS GIT_SSH_COMMAND GIT_TERMINAL_PROMPT GIT_PAGER "
+refused_vars=""
+set -f
+for v in $named; do
+    case "$ALLOWED" in
+        *" $v "*) ;;
+        *) refused_vars="$refused_vars $v" ;;
+    esac
+done
+set +f
+named=${refused_vars# }
+fail() {
+    echo "ref gate: $1; ref update refused (fail closed, DR-383)." >&2
+    exit 1
+}
+case "${1:-}" in
+    preparing | committed | aborted) exit 0 ;;
+esac
+git() { /usr/bin/git --git-dir="$gd" "$@" </dev/null; }
+case "$gd" in
+    /*) [ -d "$gd" ] || fail "cannot find this repository's git folder" ;;
+    *) fail "cannot find this repository's git folder" ;;
+esac
+lines=$(/bin/cat) || fail "cannot read the updates"
+[ -n "$lines" ] || exit 0
+common=$(git rev-parse --path-format=absolute --git-common-dir) || fail "cannot find the common git folder"
+c_judged=$(cd "$common" 2>/dev/null && pwd -P) || fail "cannot find the common git folder"
+c_written=$(cd "$cd0" 2>/dev/null && pwd -P) || fail "cannot find the common git folder git writes"
+[ -n "$cd0" ] && [ "$c_written" = "$c_judged" ] ||
+    fail "git writes the common git folder $c_written, not $c_judged of the repository judged"
+[ ! -e "$common/shallow" ] && [ "$(git rev-parse --is-shallow-repository)" = false ] ||
+    fail "this is a shallow repository (.git/shallow), where history cannot be checked"
+# Only updates of tags, remote-tracking refs, notes, stash and git's own
+# all-capitals refs (HEAD, ORIG_HEAD, ...), spelled exactly, end here; the
+# gate judges everything else, a case variant such as refs/Heads/ included.
+judge=""
+while IFS=' ' read -r old new ref rest; do
+    [ -z "$rest" ] || judge=1
+    case "$ref" in
+        refs/tags/?* | refs/remotes/?* | refs/notes/?* | refs/bisect/?* | refs/rewritten/?* | \
+            refs/worktree/?* | refs/prefetch/?* | refs/stash) ;;
+        "" | *[!A-Z_]*) judge=1 ;;
+    esac
+done <<EOF
+$lines
+EOF
+[ -n "$judge" ] || exit 0
+# Checked only for updates the gate judges (owner order after ddd59e6), so a
+# fetch passes whatever is set.
+[ -z "$named" ] || fail "$named is set (only git's own variables and identity ones may be), so git may write or \
+read other refs, objects or config than the gate judges"
+py=/usr/bin/python3
+[ -x "$py" ] || fail "$py is not available"
+rel=.claude/hooks/ref_gate.py
+base=""
+pin=$(/bin/cat "$common/am-ref-gate/main" 2>/dev/null) || pin=""
+if [ -n "$pin" ] && git cat-file -e "$pin:$rel" 2>/dev/null; then
+    base=$pin
+elif git cat-file -e "refs/heads/main:$rel" 2>/dev/null &&
+    { ! git rev-parse -q --verify "refs/remotes/origin/main^{commit}" >/dev/null 2>&1 ||
+        git merge-base --is-ancestor refs/heads/main refs/remotes/origin/main; }; then
+    base=$(git rev-parse --verify "refs/heads/main^{commit}") || fail "cannot read local main"
+elif git cat-file -e "refs/remotes/origin/main:$rel" 2>/dev/null; then
+    base=$(git rev-parse --verify "refs/remotes/origin/main^{commit}") || fail "cannot read origin/main"
+else
+    fail "neither local main (where the gate let it) nor origin/main holds $rel, so the gate cannot be loaded"
+fi
+code=$(git cat-file blob "$base:$rel") || fail "cannot read $rel"
+[ -n "$code" ] || fail "$rel is empty"
+printf '%s\n' "$lines" | $py -I -c "$code" txn "${1:-}" "$PPID" "$gd" "$base" ||
+    fail "the gate did not accept this update"
