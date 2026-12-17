@@ -1,0 +1,12 @@
+schema_version: 2
+name: Plugged
+team: core
+description: One step on a seat that uses a tool of the ledger MCP server.
+triggers:
+  - schedule:
+      cron: "0 10 * * 2"
+      catch_up: once
+steps:
+  - id: work
+    seat: tooled
+    instruction: Do the work.

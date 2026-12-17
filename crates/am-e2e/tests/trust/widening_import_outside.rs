@@ -39,7 +39,7 @@ const PAUSED: &[&str] = &[
 ];
 const OUTSIDE: &[&str] = &["fanned", "passer", "reviewed", "soloist", "starter"];
 /// Left active.
-const ACTIVE: &[&str] = &["loner", "trailer"];
+const ACTIVE: &[&str] = &["loner", "plugged", "practiced", "trailer"];
 
 fn system() -> Actor {
     Actor::System {
@@ -189,4 +189,41 @@ async fn the_apply_pauses_the_outside_workflows_that_reach_the_import_and_names_
         }
     }
     assert_eq!(applied.paused_schedules.len(), PAUSED.len() * 2);
+}
+
+/// Round 1 of PR 220 (1): an import that brings only a skill an outside
+/// seat attaches pauses the schedule of the workflow that runs that seat,
+/// named first; the other outside workflows stay active.
+#[tokio::test]
+async fn an_imported_skill_pauses_the_workflow_whose_seat_attaches_it() {
+    let cli = support::cli();
+    let project = repo("fixtures/projects/import-outside");
+    let source = cli.dir.path().join("import");
+    let path = "skills/checklist/SKILL.md";
+    let text = std::fs::read_to_string(project.join(path)).unwrap();
+    std::fs::create_dir_all(source.join("skills/checklist")).unwrap();
+    std::fs::write(source.join(path), format!("{text}Then check it again.\n")).unwrap();
+    let (root, id) = opened_with(&cli, &project, &source).await;
+    let p = served(&cli, &root).await;
+
+    let (schedule, event) = active_triggers(&p.store, "practiced");
+    let (other, _) = active_triggers(&p.store, "loner");
+
+    let s = p.rig.sign_in().await;
+    let mut ws = p.rig.events_with_session(&s, None).await;
+    let (issued, token) = p.call_one(&s, &mut ws, &id).await;
+    let preview = issued.preview.expect("the import's preview");
+    assert!(preview.words.contains("practiced"), "{}", preview.words);
+    assert!(
+        preview.diff.text.contains("checklist"),
+        "{}",
+        preview.diff.text
+    );
+
+    let r = p.apply(&s, &id, &with_token(&token)).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    for t in [&schedule, &event] {
+        assert_eq!(trigger_state(&p.store, t), "paused:owner");
+    }
+    assert_eq!(trigger_state(&p.store, &other), "active");
 }

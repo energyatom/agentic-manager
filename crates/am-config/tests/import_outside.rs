@@ -16,9 +16,14 @@
 //!                                       seats: Vec<(String, String, SeatUse)> }
 //! am_config::department::SeatUse { Step, Branch, Review }
 //! am_config::department::outside_reach(&BTreeMap<String, WorkflowUses>,
-//!     imported_workflows: &BTreeSet<String>, imported_seats: &BTreeSet<String>)
+//!     imported_workflows: &BTreeSet<String>,
+//!     reached_seats: &BTreeMap<String, String>)   // seat -> what it brings, in words
 //!     -> Vec<OutsidePause>
 //! ```
+//!
+//! Round 1 of PR 220: a seat is reached when the import brings it, when it
+//! attaches a skill the import brings, or when it uses a tool of an MCP
+//! server the import replaces with other settings.
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -194,7 +199,7 @@ fn the_reach_ends_on_a_cyclic_hand_off_graph() {
         ("c".to_string(), uses(&[("s1", "x")], &[])),
         ("self".to_string(), uses(&[("s1", "self")], &[])),
     ]);
-    let found = outside_reach(&graph, &set(&["c"]), &set(&[]));
+    let found = outside_reach(&graph, &set(&["c"]), &BTreeMap::new());
     let ids: Vec<&str> = found.iter().map(|o| o.workflow.as_str()).collect();
     assert_eq!(ids, vec!["p", "x", "y"]);
 }
@@ -226,8 +231,67 @@ fn every_seat_use_is_found_and_the_first_reason_is_kept() {
         ),
         ("chain".to_string(), uses(&[("s1", "branch")], &[])),
     ]);
-    let found: Vec<OutsidePause> = outside_reach(&graph, &set(&[]), &set(&["in"]));
+    let reached = BTreeMap::from([("in".to_string(), "the imported seat in".to_string())]);
+    let found: Vec<OutsidePause> = outside_reach(&graph, &set(&[]), &reached);
     let ids: Vec<&str> = found.iter().map(|o| o.workflow.as_str()).collect();
     assert_eq!(ids, vec!["branch", "chain", "review", "step"]);
     assert!(found.iter().all(|o| !o.why.is_empty()));
+    assert!(
+        found[3].why.contains("the imported seat in"),
+        "the seat's words are kept: {}",
+        found[3].why
+    );
+}
+
+/// Round 1 (1): an outside seat that attaches a skill the import brings
+/// runs imported instructions, so a workflow running that seat is named.
+#[test]
+fn a_workflow_whose_seat_attaches_an_imported_skill_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = copy(&dir);
+    let p = plan(&root, &skill_import(&root));
+    assert_eq!(named(&p), vec!["practiced"]);
+    let w = why(&p, "practiced");
+    assert!(
+        w.contains("skilled") && w.contains("checklist"),
+        "names the seat and the skill: {w}"
+    );
+}
+
+/// Round 1 (3): an import that replaces an MCP server with other settings
+/// reaches every outside seat that uses one of its tools. A server the
+/// import only adds reaches no outside seat: a seat naming a tool of a
+/// server the project does not declare fails validation, so no such
+/// project gets to apply.
+#[test]
+fn a_workflow_whose_seat_uses_a_replaced_mcp_server_is_named_and_an_added_one_names_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = copy(&dir);
+    let tools = std::fs::read_to_string(root.join("tools.yaml")).unwrap();
+    let replaced = tools.replace("127.0.0.1:8931", "127.0.0.1:8932");
+    assert_ne!(replaced, tools);
+    let p = plan(
+        &root,
+        &BTreeMap::from([("tools.yaml".to_string(), replaced.into_bytes())]),
+    );
+    assert_eq!(named(&p), vec!["plugged"]);
+    let w = why(&p, "plugged");
+    assert!(w.contains("tooled") && w.contains("ledger"), "{w}");
+
+    let added = format!(
+        "{tools}  - id: abacus\n    transport: http\n    url: http://127.0.0.1:8933\n    version: 1.0.0\n    network: none\n    tools:\n      - name: add_up\n        class: read\n"
+    );
+    let q = plan(
+        &root,
+        &BTreeMap::from([("tools.yaml".to_string(), added.into_bytes())]),
+    );
+    assert!(q.outside_paused.is_empty(), "{:#?}", q.outside_paused);
+}
+
+/// The project's checklist skill, its text edited, as an import's files.
+fn skill_import(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    let path = "skills/checklist/SKILL.md".to_string();
+    let text = std::fs::read_to_string(root.join(&path)).unwrap();
+    let edited = format!("{text}Then check it again.\n");
+    BTreeMap::from([(path, edited.into_bytes())])
 }

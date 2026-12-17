@@ -402,15 +402,80 @@ impl WorkflowUses {
     }
 }
 
+/// Story 4.38 (round 1 of PR 220): the seats that run what the import
+/// brings, each with what it is in words: every seat the import lists;
+/// every other seat that attaches a skill the import lists (any file under
+/// `skills/<id>/`); every other seat that uses a tool of an MCP server the
+/// import replaces with other settings. A server the import only adds
+/// reaches no seat: a seat naming a tool of a server the project does not
+/// declare fails validation, so such a project never gets to apply.
+fn reached_seats(
+    before: &ConfigSnapshot,
+    after: &ConfigSnapshot,
+    listed: &[ImportFile],
+    imported_seats: &BTreeSet<String>,
+) -> BTreeMap<String, String> {
+    let skills: BTreeSet<&str> = listed
+        .iter()
+        .filter_map(|f| f.path.strip_prefix("skills/")?.split_once('/'))
+        .map(|(id, _)| id)
+        .collect();
+    let servers: BTreeSet<&str> = after
+        .tools
+        .mcp_servers
+        .iter()
+        .filter(|s| {
+            before
+                .tools
+                .mcp_servers
+                .iter()
+                .any(|b| b.id == s.id && b != *s)
+        })
+        .map(|s| s.id.as_str())
+        .collect();
+    let mut out: BTreeMap<String, String> = imported_seats
+        .iter()
+        .map(|s| (s.clone(), format!("the imported seat {s}")))
+        .collect();
+    for (id, seat) in &before.seats {
+        if out.contains_key(id) {
+            continue;
+        }
+        let by_skill = seat
+            .skills
+            .iter()
+            .find(|k| skills.contains(k.as_str()))
+            .map(|k| format!("seat {id}, which attaches the imported skill {k}"));
+        let by_server = || {
+            seat.tools.iter().find_map(|t| {
+                let (server, _) = t.split_once('/')?;
+                servers.contains(server).then(|| {
+                    format!(
+                        "seat {id}, which uses {t} of the MCP server {server} the import replaces"
+                    )
+                })
+            })
+        };
+        if let Some(what) = by_skill.or_else(by_server) {
+            out.insert(id.clone(), what);
+        }
+    }
+    out
+}
+
 /// Story 4.38: every workflow of `uses` outside `imported_workflows` that
 /// runs what the import brings, sorted by workflow: one with a step that
-/// runs a seat of `imported_seats`, or that hands off to an imported
-/// workflow or to a workflow already found. A fixpoint over the hand-off
-/// edges: each round adds at least one workflow or stops, so a cycle ends.
+/// runs a seat of `reached_seats` (seat id to what it is, in words), or
+/// that hands off to an imported workflow or to a workflow already found.
+/// A fixpoint over the hand-off edges: each round adds at least one
+/// workflow or stops, so a cycle ends.
+///
+/// Follow-up (round 1 of PR 220): when `ask_seat` gets its runtime, a step
+/// that asks a seat must be added to [`WorkflowUses`] as a seat it runs.
 pub fn outside_reach(
     uses: &BTreeMap<String, WorkflowUses>,
     imported_workflows: &BTreeSet<String>,
-    imported_seats: &BTreeSet<String>,
+    reached_seats: &BTreeMap<String, String>,
 ) -> Vec<OutsidePause> {
     let outside = || {
         uses.iter()
@@ -419,14 +484,14 @@ pub fn outside_reach(
     let mut why: BTreeMap<String, String> = BTreeMap::new();
     for (id, u) in outside() {
         let by_seat = u.seats.iter().find_map(|(step, seat, how)| {
-            imported_seats.contains(seat).then(|| match how {
-                SeatUse::Step => format!("its step {step} runs the imported seat {seat}"),
+            reached_seats.get(seat).map(|what| match how {
+                SeatUse::Step => format!("its step {step} runs {what}"),
                 SeatUse::Branch => {
-                    format!("its fan-out step {step} runs the imported seat {seat} in a branch")
+                    format!("its fan-out step {step} runs {what} in a branch")
                 }
-                SeatUse::Review => format!(
-                    "the hand-off of its step {step} is reviewed by the imported seat {seat}"
-                ),
+                SeatUse::Review => {
+                    format!("the hand-off of its step {step} is reviewed by {what}")
+                }
             })
         });
         let by_hand_off = || {
@@ -866,13 +931,13 @@ pub fn plan_import(
             .collect()
     };
     let imported_workflows = stems("workflows/", ".yaml");
-    let imported_seats = stems("seats/", ".md");
     let uses: BTreeMap<String, WorkflowUses> = before
         .workflows
         .iter()
         .map(|(id, w)| (id.clone(), WorkflowUses::of(w)))
         .collect();
-    let outside_paused = outside_reach(&uses, &imported_workflows, &imported_seats);
+    let reached = reached_seats(&before, after, &listed, &stems("seats/", ".md"));
+    let outside_paused = outside_reach(&uses, &imported_workflows, &reached);
     Ok(ImportPlan {
         outside_paused,
         files: listed,

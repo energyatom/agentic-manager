@@ -1,0 +1,10 @@
+schema_version: 2
+mcp_servers:
+  - id: ledger
+    transport: http
+    url: http://127.0.0.1:8931
+    version: 1.0.0
+    network: none
+    tools:
+      - name: look_up
+        class: read

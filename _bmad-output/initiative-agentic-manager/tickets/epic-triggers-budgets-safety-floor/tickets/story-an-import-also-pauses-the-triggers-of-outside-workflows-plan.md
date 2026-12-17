@@ -18,7 +18,7 @@ context:
   - '{project-root}/_bmad-output/initiative-agentic-manager/tickets/epic-triggers-budgets-safety-floor/tickets/story-department-export-and-import-as-a-diff-part-b-plan.md'
 warnings: []
 deferred: []
-source_seal: 5aecb9b13fd4274e65295f5ea6acbc4b5af3716434c3402e7f6d2335bd1fbd09
+source_seal: 857ad35a48056eaf2e31caed796cd5f99de17722a44b4dbc0382703cc0f29e28
 ---
 
 # Plan: story 4.38, the outside workflows an import also pauses (entry 38)
@@ -119,6 +119,26 @@ The trust test alone (`cargo nextest run --no-fail-fast -p am-e2e --test widenin
      Summary [   0.455s] 1 test run: 0 passed, 1 failed, 0 skipped
 ```
 
+### Red run (PR 220 round 1)
+
+The round 1 tests, before the fixes (the fixture gained a skill `checklist`, an MCP server `ledger` in `tools.yaml`, seats `skilled` and `tooled` and workflows `practiced` and `plugged`). `cargo nextest run --no-fail-fast -p am-config --test import_outside` and `-p am-app --lib reach_tests`:
+
+```text
+error[E0308]: mismatched types
+error: could not compile `am-config` (test "import_outside") due to 2 previous errors
+error[E0432]: unresolved import `super::grown`
+error: could not compile `am-app` (lib test) due to 1 previous error
+```
+
+`cargo nextest run --no-fail-fast -p am-e2e --test widening_import_outside` (the server is `http` on 127.0.0.1: with a stdio one, `agentic import` refuses to read, as the owner-child rule says):
+
+```text
+        FAIL [   0.421s] (1/2) am-e2e::widening_import_outside an_imported_skill_pauses_the_workflow_whose_seat_attaches_it
+    thread 'an_imported_skill_pauses_the_workflow_whose_seat_attaches_it' panicked at crates/am-e2e/tests/trust/widening_import_outside.rs:216:5:
+    Applying this import writes 1 file(s) into the project exactly as imported and copies 0 seed file(s) into this Mac's runtime folder; it removes nothing. It brings instructions written outside this project: read them before applying. Every active schedule and event trigger of a workflow it brings is paused until you resume it, before anything is written: if the apply is then refused, they stay paused.
+     Summary [   0.723s] 2 tests run: 1 passed, 1 failed, 0 skipped
+```
+
 ### What was built
 
 - am-config `department.rs`: `OutsidePause`, `SeatUse`, `WorkflowUses::of`, `outside_reach` (a fixpoint over hand-off edges from the outside workflows); `ImportPlan.outside_paused`, computed in `plan_import` from the project's workflows as they are, with imported = every workflow and seat file the plan lists; the fingerprint adds one `o` line per entry (none when empty).
@@ -134,5 +154,13 @@ The trust test alone (`cargo nextest run --no-fail-fast -p am-e2e --test widenin
 
 ## Review Triage Log
 
+PR 220 round 1 (read-only review): no defect at medium or higher in the code; one medium scope gap and lows. Fixed in one commit:
+
+1. **Imported skills (medium, scope).** A seat outside the import that attaches a skill the import brings (any file under `skills/<id>/`) is now a reached seat, so every workflow that runs it is paused and named, with the seat and the skill in its reason. `outside_reach` now takes `reached_seats: seat -> what it is, in words` in place of the imported seat set; `reached_seats` in `plan_import` builds it. Tests: `a_workflow_whose_seat_attaches_an_imported_skill_is_named` (am-config) and the trust test `an_imported_skill_pauses_the_workflow_whose_seat_attaches_it`.
+2. **Reach re-checked after the pause (TOCTOU).** Right after `pause`, the applier plans again from the stored bytes. A workflow in the new reach that was not in the confirmed list refuses the apply (`Changed`), and nothing is written. The words say that the triggers the apply paused stay paused, and that applying again reads the new list. A refusal from that second plan also says the pauses stay. `grown` is unit-tested (`reach_tests`); the race itself has no hook to inject it.
+3. **MCP servers.** An MCP server the import *adds* cannot reach an outside seat through a dangling `server/tool` reference: a seat naming a tool of a server `tools.yaml` does not declare is an `unknown tool` error (refs.rs, `RefKind::Tool`), so such a project does not load and never reaches apply. A server the import *replaces with other settings* does reach the outside seats that use its tools, so those seats are reached seats too (reason names the tool and the server). Test: `a_workflow_whose_seat_uses_a_replaced_mcp_server_is_named_and_an_added_one_names_none`. The fixture's server is `http` on 127.0.0.1, because with a stdio one `agentic import` refuses to read (owner-child rule).
+4. **Follow-up: `ask_seat`.** When `ask_seat` gets its runtime, a step that asks an imported (or reached) seat must be added to `WorkflowUses` as a seat it runs. Recorded on `outside_reach`'s doc and in the PR body; not built here.
+
 ## Finishes
 - finished 2026-12-17T17:42:47Z, source 5aecb9b13fd4
+- finished 2026-12-17T18:34:35Z, source 857ad35a4805

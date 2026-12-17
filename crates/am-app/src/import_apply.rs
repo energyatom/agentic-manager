@@ -319,6 +319,18 @@ fn still_here(
     }
 }
 
+/// Round 1 of PR 220: the workflows of `now` that are not in `shown` (the
+/// list the person confirmed), in `now`'s order.
+fn grown(
+    shown: &[am_config::department::OutsidePause],
+    now: &[am_config::department::OutsidePause],
+) -> Vec<String> {
+    now.iter()
+        .filter(|n| !shown.iter().any(|s| s.workflow == n.workflow))
+        .map(|n| n.workflow.clone())
+        .collect()
+}
+
 /// The words a person reads before confirming.
 fn words(plan: &ImportPlan) -> String {
     let mut w = format!(
@@ -442,6 +454,26 @@ impl ImportApplier for Applier {
                 format!("A schedule or event trigger could not be paused ({e}), so no file was written; the schedules and event triggers paused before it stay paused."),
             )
         })?;
+        // Round 1 of PR 220: the reach again, right after the pause. A
+        // workflow that came to reach the import since the person confirmed
+        // was in no list they read, and its triggers were not paused.
+        let (_, now) = self.planned(id).map_err(|r| ImportApplyRefusal {
+            words: format!(
+                "{} The schedules and event triggers this apply paused stay paused until you resume them.",
+                r.words
+            ),
+            ..r
+        })?;
+        let new = grown(&plan.outside_paused, &now.outside_paused);
+        if !new.is_empty() {
+            return Err(refuse(
+                ImportRefusalKind::Changed,
+                format!(
+                    "While the apply ran, {} came to run what the import brings, and it was not in the list you confirmed. Nothing was written. The schedules and event triggers this apply paused stay paused until you resume them; apply the import again to read the new list.",
+                    new.join(", ")
+                ),
+            ));
+        }
         let entries = if plan.writes.is_empty() {
             Vec::new()
         } else {
@@ -545,5 +577,39 @@ mod tests {
             refused.contains("not the file the import created"),
             "{refused}"
         );
+    }
+}
+
+#[cfg(test)]
+mod reach_tests {
+    //! Round 1 of PR 220 (2): the reach is checked again right after the
+    //! pause; a workflow outside the import that reaches it now but was not
+    //! in the list the person confirmed refuses the apply.
+    use super::grown;
+    use am_config::department::OutsidePause;
+
+    fn list(ids: &[&str]) -> Vec<OutsidePause> {
+        ids.iter()
+            .map(|w| OutsidePause {
+                workflow: w.to_string(),
+                why: "a reason".into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_workflow_reaching_the_import_after_the_confirm_is_found() {
+        assert_eq!(
+            grown(&list(&["a", "b"]), &list(&["a", "b", "c"])),
+            vec!["c"]
+        );
+        assert_eq!(grown(&list(&[]), &list(&["z"])), vec!["z"]);
+    }
+
+    #[test]
+    fn the_same_or_a_smaller_reach_is_not_growth() {
+        assert!(grown(&list(&["a", "b"]), &list(&["a", "b"])).is_empty());
+        assert!(grown(&list(&["a", "b"]), &list(&["b"])).is_empty());
+        assert!(grown(&list(&[]), &list(&[])).is_empty());
     }
 }
