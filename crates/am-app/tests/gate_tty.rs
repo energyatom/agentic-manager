@@ -440,7 +440,8 @@ fn on_a_terminal_a_typed_reject_ends_the_run() {
 /// wired"): the binary now wires its providers, so this copy's continuation
 /// step `publish` is moved to the cloud Account `anthropic` (on this Mac,
 /// priced in the copy's `models/prices.yaml`). A typed `a` is refused
-/// before anything is written, in row 19's words naming epic 4 story 18:
+/// before anything is written, in row 19's words (story 4.18b: naming the
+/// unapproved destination and Reload):
 /// no Keychain read and nothing sent; nothing on this Mac is called, so no
 /// socket is opened. The item stays open, and reject still works.
 #[cfg(target_os = "macos")]
@@ -457,7 +458,7 @@ fn on_a_terminal_approve_on_a_cloud_seat_is_refused_before_anything_is_written()
     assert_eq!(ran.code, 1, "{}", ran.all());
     assert!(
         ran.out.contains(
-            "step `publish` runs on the cloud Account `anthropic` (model claude-haiku-5-5): `agentic run` does not call cloud Accounts until epic 4 story 18"
+            "step `publish` runs on the Account `anthropic` (model claude-haiku-5-5), whose calls go to anthropic at https://api.anthropic.com:443; a person has not approved that destination for this project, so no key was read and nothing was sent"
         ),
         "row 19's words: {}",
         ran.all()

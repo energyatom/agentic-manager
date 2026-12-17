@@ -70,6 +70,7 @@ pub fn compatible_base_url(text: &str) -> Result<CompatibleBaseUrl, String> {
     if authority.is_empty() {
         return Err(format!("it names no host; give {forms}"));
     }
+    path_problem(&rest[authority.len()..])?;
     // The host and the optional port. A bracketed host is an IPv6 address.
     let bracketed = authority.starts_with('[');
     let (host, port) = match authority.strip_prefix('[') {
@@ -163,6 +164,71 @@ pub fn compatible_base_url(text: &str) -> Result<CompatibleBaseUrl, String> {
         ));
     }
     Ok(accepted)
+}
+
+/// Review round 2 of PR 217 (L1): true when `text`'s path (after the
+/// scheme and the host) passes [`path_problem`], so a refusal of `text`
+/// for another reason may repeat it; false for anything else.
+pub fn base_url_path_is_plain(text: &str) -> bool {
+    let rest = text
+        .strip_prefix("https://")
+        .or_else(|| text.strip_prefix("http://"))
+        .unwrap_or(text);
+    let authority = rest.split('/').next().unwrap_or(rest);
+    path_problem(&rest[authority.len()..]).is_ok()
+}
+
+/// The longest path segment accepted (review round 2 of PR 217, L1).
+const SEGMENT_MAX: usize = 24;
+/// From this length, a segment that mixes letters and digits reads as a
+/// key or token and is refused.
+const MIXED_MAX: usize = 15;
+
+/// Review round 2 of PR 217 (L1, L4): the path of a base URL (`/…` after
+/// the host and port) is recorded in a project's state and shown in its
+/// hold, Reload and refusal words, so only a plain one passes: segments of
+/// ASCII letters, digits, `-`, `_` and `.`, each at most 24 characters,
+/// and under 16 when it mixes letters and digits (a key or token in a
+/// path); no `.` or `..` segment (a person would approve one path while
+/// the call goes to another), no `%` escape (`%2e`, `%2f`, …) and no empty
+/// segment but a trailing `/`. The words never repeat the path.
+pub(crate) fn path_problem(path: &str) -> Result<(), String> {
+    let trimmed = path.trim_end_matches('/');
+    let Some(inner) = trimmed.strip_prefix('/') else {
+        return Ok(());
+    };
+    let keep = "keep the base URL's path to plain segments such as `/v1` or `/openai/v1`; a key or token never goes in the URL (it is read into the Keychain)";
+    for segment in inner.split('/') {
+        if segment.is_empty() {
+            return Err(format!("its path has an empty segment (`//`); {keep}"));
+        }
+        if segment == "." || segment == ".." {
+            return Err(format!(
+                "its path has a `.` or `..` segment, which would send the calls to another path than the one shown; {keep}"
+            ));
+        }
+        if segment.contains('%') {
+            return Err(format!(
+                "its path has a `%` escape, which can hide a `.`, `..` or `/`; {keep}"
+            ));
+        }
+        if !segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(format!(
+                "its path has a character other than letters, digits, `-`, `_` and `.`; {keep}"
+            ));
+        }
+        let mixed = segment.bytes().any(|b| b.is_ascii_digit())
+            && segment.bytes().any(|b| b.is_ascii_alphabetic());
+        if segment.len() > SEGMENT_MAX || (mixed && segment.len() > MIXED_MAX) {
+            return Err(format!(
+                "its path has a segment that looks like a key or token (over {SEGMENT_MAX} characters, or over {MIXED_MAX} mixing letters and digits); {keep}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// True when `host` names this Mac: `localhost` or a `*.localhost` name

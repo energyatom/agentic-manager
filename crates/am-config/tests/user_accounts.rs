@@ -344,6 +344,55 @@ fn a_compatible_base_url_takes_only_the_two_accepted_forms() {
     );
 }
 
+/// Review round 2 of PR 217 (L1, L4): a base URL's path is recorded and
+/// shown, so only a plain path is accepted. A segment that looks like a key
+/// or token (over 24 characters, or 16 or more mixing letters and digits),
+/// a `.` or `..` segment, and any `%` escape or other character outside
+/// letters, digits, `-`, `_` and `.` are refused, at the file's line, in
+/// words that never repeat the path.
+#[test]
+fn a_compatible_base_url_path_that_could_hold_a_token_is_refused_unrepeated() {
+    const CANARY: &str = "gwtok9f3a7c21b8e4d6058aa17";
+    let refused = [
+        format!("https://gw.example/{CANARY}/v1"),
+        "https://gw.example/abcdefghijklmnopqrstuvwxyz/v1".to_string(),
+        "https://gw.example/k7q2m9x4p8w1z5r3/v1".to_string(),
+        "https://gw.example/tenantA/../tenantB/v1".to_string(),
+        "https://gw.example/./v1".to_string(),
+        "https://gw.example/tenantA/%2e%2e/v1".to_string(),
+        "https://gw.example/tenantA/%2E%2E/v1".to_string(),
+        "https://gw.example/tenantA%2ftenantB/v1".to_string(),
+        "https://gw.example/tenant;A/v1".to_string(),
+        "http://127.0.0.1:8080/../v1".to_string(),
+    ];
+    for url in &refused {
+        let why = am_config::compatible_base_url(url).expect_err(url);
+        assert!(!why.contains(CANARY), "{url}: never repeated: {why}");
+        assert!(!why.contains("tenantB"), "{url}: never repeated: {why}");
+        assert!(why.contains("path"), "{url}: names the path: {why}");
+    }
+    for url in [
+        "https://gw.example/v1",
+        "https://gw.example/openai/v1/",
+        "https://gw.example/tenant_A/api-v2/chat.v1",
+        "https://gw.example/chat-completions",
+        "http://127.0.0.1:1234/v1",
+        "https://gw.example",
+    ] {
+        am_config::compatible_base_url(url).unwrap_or_else(|e| panic!("{url}: {e}"));
+    }
+
+    let mut text = VALID.to_string();
+    let first = text.lines().count() as u32 + 3;
+    text.push_str(&format!(
+        "  - id: gateway\n    provider: openai-compatible\n    base_url: https://gw.example/{CANARY}/v1\n    secret_ref: gateway\n"
+    ));
+    let found = user_findings(&text);
+    let f = at_line(&found, USER_ACCOUNTS_FILE, first, "base_url");
+    assert_eq!(f.severity, Severity::Error, "{f:?}");
+    assert!(!format!("{f:?}").contains(CANARY), "{f:?}");
+}
+
 /// Moved from `validate.rs`: a compatible Account with no `base_url` is
 /// told the two forms.
 #[test]

@@ -126,3 +126,32 @@ fn the_repository_names_the_intent_steps_only_in_their_homes() {
     let out = guard(&common::repo_root());
     assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
 }
+
+/// Review round 1 of PR 217 (item 5): the startup reconcile,
+/// `ConfigHistory::reconcile_intent`, completes an intent as `commit_entry`
+/// does, so it has the same homes: named outside them, the guard fails.
+#[test]
+fn shipped_code_naming_the_reconcile_step_outside_its_homes_fails() {
+    for (what, file) in [
+        ("the grant hold", "crates/am-app/src/grant_hold.rs"),
+        ("a server route", "crates/am-server/src/reload.rs"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        homes(tmp.path());
+        write(
+            tmp.path(),
+            "crates/am-config/src/writer.rs",
+            "fn settle(h: &dyn ConfigHistory) {\n    let _ = h.reconcile_intent(owner(), id());\n}\n",
+        );
+        write(
+            tmp.path(),
+            file,
+            "fn settle(h: &dyn ConfigHistory) {\n    let _ = h.reconcile_intent(person(), id());\n}\n",
+        );
+        let out = guard(tmp.path());
+        let err = stderr(&out);
+        assert!(!out.status.success(), "{what}: must fail: {err}");
+        assert!(err.contains(file), "{what}: names the file: {err}");
+        assert!(err.contains("reconcile_intent"), "{what}: names it: {err}");
+    }
+}

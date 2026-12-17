@@ -1455,7 +1455,7 @@ async fn the_binarys_own_factory_calls_a_local_account_through_am_net() {
     assert_eq!(ran.code, 1, "{}", ran.all());
     assert!(
         ran.err.contains(
-            "step `greet` runs on the cloud Account `anthropic` (model claude-haiku-5-5): `agentic run` does not call cloud Accounts until epic 4 story 18"
+            "step `greet` runs on the Account `anthropic` (model claude-haiku-5-5), whose calls go to anthropic at https://api.anthropic.com:443; a person has not approved that destination for this project, so no key was read and nothing was sent"
         ),
         "row 19's words: {}",
         ran.all()
