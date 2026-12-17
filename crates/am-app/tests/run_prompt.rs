@@ -29,13 +29,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use am_app::cli::{RunContext, run};
+#[path = "support/first_load.rs"]
+mod first_load;
+use am_app::cli::RunContext;
 use am_app::runtime::{OpenRequest, Places, Prompt, open_project};
 use am_config::ModelRef;
 use am_domain::{LlmProvider, Part, Role, RuntimeLayout};
 use am_engine::prompt::heading;
 use am_store::{PromptPartRow, Reader};
 use am_testkit::{FakeLlm, FakeProjectIdentity, FakeTerminal, ScriptedTurn};
+use first_load::run;
 
 const GOOD: &str = r#"{"line":"hello"}"#;
 const BAD: &str = "hello there";

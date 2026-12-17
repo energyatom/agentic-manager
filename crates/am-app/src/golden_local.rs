@@ -237,6 +237,15 @@ pub async fn golden_local(
             }
         }
     }
+    // Story 4.18a (owner question 2): the scratch copy is the app's own
+    // create from the template the owner named here, so its files as made
+    // are version 1 of its approved grant set (reason `create`).
+    if let Err(words) =
+        crate::grant_hold::baseline_created(&places, identity.as_ref(), &root, "scratch project")
+    {
+        let _ = writeln!(err, "agentic golden-local: {words}");
+        return EXIT_ERRORS;
+    }
     let layout = places.base.project(&id);
     let raw = (var(RAW_OPTION).as_deref() == Some("1"))
         .then(|| Arc::new(FileRawStream::for_project(layout.clone(), id)));

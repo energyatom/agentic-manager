@@ -329,6 +329,14 @@ pub(crate) fn complete(
             notes.push((asked.clone(), entry));
         }
     }
+    // Story 4.18a (AD-15, AD-16): the approved grant set follows an app
+    // write over the bytes a person approved (or the app's create of
+    // `company.yaml`), in this same transaction, as the intent's actor.
+    let asked: Actor = serde_json::from_str(&s.actor)
+        .map_err(|e| invalid(format!("the intent's actor cannot be read: {e}")))?;
+    if let Some(entry) = crate::grant_set::follow(tx, &asked, id, now)? {
+        notes.push((asked, entry));
+    }
     let action = if reconciled {
         "config.reconciled"
     } else {

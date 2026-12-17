@@ -103,7 +103,7 @@ fn label(name: &str, bytes: &[u8]) -> String {
 
 #[tokio::test]
 async fn a_second_run_with_no_new_file_reads_zero_records() {
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put(SOURCE, "one.txt", b"first dropped words\n");
     env.put(SOURCE, "two.md", b"# second dropped words\n");
     let loaded = env.load(SOURCE).await;
@@ -150,7 +150,7 @@ async fn a_second_run_with_no_new_file_reads_zero_records() {
 
 #[tokio::test]
 async fn a_failed_step_does_not_advance_its_cursor() {
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put(SOURCE, "one.txt", b"words the step fails on\n");
     assert_eq!(env.load(SOURCE).await.code, 0);
 
@@ -199,7 +199,7 @@ async fn a_failed_step_does_not_advance_its_cursor() {
 /// callable, its call on this Mac and priced 0.
 #[tokio::test]
 async fn records_reach_only_a_checked_model_on_this_mac() {
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put(SOURCE, "one.txt", b"words for the pinned endpoint\n");
     assert_eq!(env.load(SOURCE).await.code, 0);
     let file = env.places.user.accounts_file();
@@ -211,12 +211,18 @@ async fn records_reach_only_a_checked_model_on_this_mac() {
     .unwrap();
     let seat = env.root.join("seats/keeper.md");
     let original = std::fs::read_to_string(&seat).unwrap();
+    // Story 4.18a: each hand edit below (a seat's Account, a new workflow)
+    // is a change no person approved, and a new Account is a widening the
+    // hold refuses before any Account's own check. The owner confirms each
+    // edit (`owner_confirms_files`, standing for the owner's Reload), so the
+    // runs still meet each Account's own refusal.
     let on = |account: &str| {
         std::fs::write(
             &seat,
             original.replace("account: local-lmstudio", &format!("account: {account}")),
         )
         .unwrap();
+        env.owner_confirms_files();
     };
 
     on("hosted");
@@ -234,6 +240,7 @@ async fn records_reach_only_a_checked_model_on_this_mac() {
             .replace("model: example-local", "model: gpt-oss:120b-cloud"),
     )
     .unwrap();
+    env.owner_confirms_files();
     let forwarded = run_read(&env, &llm).await;
     assert_ne!(forwarded.code, 0, "{}", forwarded.all());
     assert!(forwarded.all().contains("0 bytes"), "{}", forwarded.all());
@@ -262,6 +269,7 @@ async fn records_reach_only_a_checked_model_on_this_mac() {
         "schema_version: 2\nname: Plain\nteam: core\ndescription: One step with no Source input.\nsteps:\n  - id: say\n    seat: keeper\n    instruction: Say hello in one word.\n",
     )
     .unwrap();
+    env.owner_confirms_files();
     let plain = run_workflow(&env, &llm, "plain").await;
     assert_eq!(plain.code, 0, "{}", plain.all());
     assert_eq!(llm.calls(), 1, "the unchecked server is still called");

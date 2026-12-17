@@ -99,13 +99,15 @@ pub use base_url::{COMPATIBLE_BASE_URL_FORMS, CompatibleBaseUrl, compatible_base
 pub use entities::*;
 pub use finding::{Finding, Severity};
 pub use migrate::{MigrationOffer, accept_migrations, migration_offers};
-pub use session::{ConfigEvent, ConfigSession, ReloadError, SessionError};
+pub use session::{
+    ConfigEvent, ConfigSession, FileChange, ReloadError, SessionError, file_changes,
+};
 pub use snapshot::ConfigSnapshot;
 pub use user_accounts::{
     KeyState, LEGACY_ACCOUNTS_FILE, LOCAL_CALL_LIMIT, USER_ACCOUNTS_FILE, UserAccounts, key_ref,
     key_state,
 };
-pub use widening::{Patch, accounts_widening, is_widening};
+pub use widening::{Patch, accounts_widening, held_widenings, is_widening};
 #[cfg(feature = "test-support")]
 pub use writer::FailPoint;
 pub use writer::{
@@ -450,6 +452,29 @@ pub fn load_in(root: &Path, opts: LoadOptions) -> Result<Loaded, LoadError> {
 /// folders are still listed from disk.
 pub fn load_with(root: &Path, overrides: BTreeMap<String, Vec<u8>>) -> Result<Loaded, LoadError> {
     load_full(root, overrides, LoadOptions::default())
+}
+
+/// Story 4.18a (AD-15, AD-16): every tracked config file under `root`
+/// (the files a snapshot is read from, as the config session scans them),
+/// project-relative with forward slashes, with its bytes as on disk. What
+/// a person approves, and what a start compares with that approval.
+pub fn grant_files(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    session::scan(root)
+}
+
+/// Story 4.18a (AD-15): the `config.widened` audit note of a confirmed
+/// widening, as the config writer records it.
+pub fn widened_note(w: &am_domain::widening::Widening) -> am_domain::AuditNote {
+    writer::widened_note(w)
+}
+
+/// Story 4.18a: the project at `root` loaded from exactly `files` (default
+/// [`LoadOptions`]): a tracked file exists only when `files` names it.
+pub fn snapshot_of_files(
+    root: &Path,
+    files: BTreeMap<String, Vec<u8>>,
+) -> Result<Loaded, LoadError> {
+    load_exact(root, files, LoadOptions::default())
 }
 
 /// [`load_in`] from an exact file map (story 1.9): every tracked file (see

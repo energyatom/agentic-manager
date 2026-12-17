@@ -822,6 +822,59 @@ pub(crate) fn scan(root: &Path) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
+/// Story 4.18a (AD-16): one tracked file whose content differs between two
+/// sets of files (an empty file is the same as no file): both sides' bytes
+/// (empty when absent), the unified diff (or, when the new bytes hold a
+/// secret-looking value, the worded note that replaces it, as a Reload's
+/// announcement does) and whether they hold one.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FileChange {
+    pub file: String,
+    pub before: Vec<u8>,
+    pub after: Vec<u8>,
+    pub diff: String,
+    pub secret: bool,
+}
+
+impl std::fmt::Debug for FileChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileChange")
+            .field("file", &self.file)
+            .field("before_bytes", &self.before.len())
+            .field("after_bytes", &self.after.len())
+            .field("secret", &self.secret)
+            .finish()
+    }
+}
+
+/// Story 4.18a: every tracked file whose content differs from `before` to
+/// `after`, sorted by path.
+pub fn file_changes(
+    before: &BTreeMap<String, Vec<u8>>,
+    after: &BTreeMap<String, Vec<u8>>,
+) -> Vec<FileChange> {
+    differing(after, before)
+        .into_iter()
+        .map(|file| {
+            let b = before.get(&file).cloned().unwrap_or_default();
+            let a = after.get(&file).cloned().unwrap_or_default();
+            let secrets = secret_lines(&file, &a);
+            let diff = if secrets.is_empty() {
+                linediff::unified(&file, &b, &a)
+            } else {
+                secret_note(&secrets)
+            };
+            FileChange {
+                secret: !secrets.is_empty(),
+                file,
+                before: b,
+                after: a,
+                diff,
+            }
+        })
+        .collect()
+}
+
 /// A file's content for comparing disk with the accepted bytes: an empty
 /// file is the same as no file.
 fn content(bytes: Option<&[u8]>) -> Option<&[u8]> {

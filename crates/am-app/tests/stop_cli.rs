@@ -66,7 +66,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use am_app::cli::{GateContext, RunContext, StopContext, gate, run, stop};
+#[path = "support/first_load.rs"]
+mod first_load;
+use am_app::cli::{GateContext, RunContext, StopContext, gate, stop};
 use am_app::runtime::{OpenRequest, Places, Prompt, open_project};
 use am_config::ModelRef;
 use am_domain::{
@@ -78,6 +80,7 @@ use am_engine::limits::ExecLimits;
 use am_store::{InboxItemRow, Reader, RunRow};
 use am_testkit::crash::CrashChild;
 use am_testkit::{FakeEgress, FakeLlm, FakeProjectIdentity, FakeTerminal, ScriptedTurn};
+use first_load::run;
 
 const CLOCK: &str = "2026-12-02T09:00:00Z";
 const HOME: &str = "AM_APP_STOP_CHILD_HOME";

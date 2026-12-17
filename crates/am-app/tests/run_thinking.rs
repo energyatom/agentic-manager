@@ -22,13 +22,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use am_app::cli::{RunContext, run, wired_providers};
+#[path = "support/first_load.rs"]
+mod first_load;
+use am_app::cli::{RunContext, wired_providers};
 use am_app::runtime::Places;
 use am_domain::{
     AuditSink, Caller, EgressClient, EgressDirectory, HttpMethod, RuntimeLayout, SecretStore,
 };
 use am_store::Reader;
 use am_testkit::{FakeEgress, FakeProjectIdentity, FakeTerminal};
+use first_load::run;
 
 /// The run's clock.
 const CLOCK: &str = "2026-11-30T09:00:00Z";

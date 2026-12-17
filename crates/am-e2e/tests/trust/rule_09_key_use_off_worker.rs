@@ -37,6 +37,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
+#[path = "support/first_load.rs"]
+mod first_load;
 use am_app::cli::{AccountsContext, accounts};
 use am_app::egress::ProjectDirectory;
 use am_app::runtime::Places;
@@ -832,7 +834,7 @@ fn plan_of_key_use_does_not_block_the_runtime_while_the_lock_is_held() {
         ];
         async move {
             let (mut out, mut err) = (Vec::new(), Vec::new());
-            let code = am_app::cli::run(&argv, ctx, &mut out, &mut err).await;
+            let code = first_load::run(&argv, ctx, &mut out, &mut err).await;
             (
                 code,
                 format!(

@@ -16,12 +16,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use am_app::cli::{RunContext, RunEgress, fixed, run, status, wired_providers};
+#[path = "support/first_load.rs"]
+mod first_load;
+use am_app::cli::{RunContext, RunEgress, fixed, status, wired_providers};
 use am_app::runtime::Places;
 use am_config::ModelRef;
 use am_domain::{EgressDirectory, LlmProvider};
 use am_testkit::{FakeProjectIdentity, FakeTerminal};
 use chain::{Act, Scripted, Zero, limits_with, ok};
+use first_load::run;
 use tokio::time::Instant;
 
 const CLOCK: &str = "2026-12-08T09:00:00Z";

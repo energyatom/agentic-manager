@@ -53,8 +53,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[path = "support/first_load.rs"]
+mod first_load;
 use am_app::cli::{
-    GoldenContext, RunContext, fixed, fixed_with_discovery, golden_local, run, seed_test_rows,
+    GoldenContext, RunContext, fixed, fixed_with_discovery, golden_local, seed_test_rows,
     wired_providers,
 };
 use am_app::runtime::Places;
@@ -67,6 +69,7 @@ use am_domain::{
 };
 use am_store::Reader;
 use am_testkit::{FakeEgress, FakeLlm, FakeProjectIdentity, FakeTerminal, ScriptedTurn};
+use first_load::run;
 use sha2::{Digest, Sha256};
 
 const CLOCK: &str = "2026-12-04T09:00:00Z";

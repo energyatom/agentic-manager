@@ -37,7 +37,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use am_app::cli::{RunContext, run};
+#[path = "support/first_load.rs"]
+mod first_load;
+use am_app::cli::RunContext;
 use am_app::runtime::Places;
 use am_config::ModelRef;
 use am_domain::rows::{ColumnKind, ColumnSpec, DeclaredTable, RowTool};
@@ -45,6 +47,7 @@ use am_domain::{Actor, InboxKind, LlmProvider, RuntimeLayout};
 use am_store::Reader;
 use am_testkit::{FakeLlm, FakeProjectIdentity, FakeTerminal, ScriptedTurn};
 use am_tools::table_write::TableWrite;
+use first_load::run;
 
 const MARKDOWN: &str = "# Summary note\n\n- one entry recorded\n";
 const INSERT: &str = r#"{"table":"entries","data":{"ref":"r-1","title":"from the command line"}}"#;

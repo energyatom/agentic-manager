@@ -18,11 +18,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use am_app::cli::{RunContext, run, wired_providers};
+#[path = "support/first_load.rs"]
+mod first_load;
+use am_app::cli::{RunContext, wired_providers};
 use am_app::runtime::Places;
 use am_domain::{AuditSink, EgressClient, EgressDirectory, SecretStore};
 use am_store::Reader;
 use am_testkit::{FakeEgress, FakeProjectIdentity, FakeTerminal};
+use first_load::run;
 
 const CANARY: &str = "REASONING-CANARY-7f3a";
 

@@ -40,6 +40,7 @@ pub mod exec_clean;
 pub mod extract;
 pub mod gate;
 pub mod golden_local;
+pub mod grant_hold;
 pub mod identity;
 pub mod key_use;
 pub mod lineage;

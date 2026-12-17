@@ -158,7 +158,7 @@ async fn run_wired(env: &Env, wire: &Wire) -> Ran {
 /// The drop rig with one loaded file holding `words`, its seat `keeper`'s
 /// front matter model block replaced by `model_block`.
 async fn rig(words: &[u8], model_block: &str) -> Env {
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put(SOURCE, "one.txt", words);
     assert_eq!(env.load(SOURCE).await.code, 0);
     let seat = env.root.join("seats/keeper.md");

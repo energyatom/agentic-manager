@@ -1028,6 +1028,28 @@ path = "tests/trust/connectors_watch.rs"
 name = "connectors_retry_held"
 path = "tests/trust/connectors_retry_held.rs"
 
+# Story 4.18a (R18; AD-15, AD-16): the approved grant set, the hold on every
+# start path, the Reload's two-step confirmation and the first-load hold.
+[[test]]
+name = "widening_reload_hold"
+path = "tests/trust/widening_reload_hold.rs"
+
+[[test]]
+name = "widening_reload_first_load"
+path = "tests/trust/widening_reload_first_load.rs"
+
+[[test]]
+name = "widening_reload_gate"
+path = "tests/trust/widening_reload_gate.rs"
+
+[[test]]
+name = "widening_reload_mcp_cwd"
+path = "tests/trust/widening_reload_mcp_cwd.rs"
+
+[[test]]
+name = "widening_first_open_id_less"
+path = "tests/trust/widening_first_open_id_less.rs"
+
 # Story 4.6: the extract child binary (src/bin/extract_child.rs).
 [dependencies]
 am-extract.workspace = true

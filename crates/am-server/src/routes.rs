@@ -178,6 +178,11 @@ fn shipped() -> Vec<Route> {
             UiClass,
             crate::proposal::own_edit,
         ),
+        // Story 4.18a (AD-15, AD-16): a person takes outside config changes
+        // in (two calls and the confirm token when they widen), UI class;
+        // the hold, a read.
+        Route::change("/api/v1/config/reload", UiClass, crate::reload::reload),
+        Route::read("/api/v1/config/hold", CliClass, crate::reload::hold),
     ]
 }
 

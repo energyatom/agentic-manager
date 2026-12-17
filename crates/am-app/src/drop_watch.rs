@@ -189,7 +189,7 @@ async fn run(parts: WatchParts, cancel: CancellationToken) {
                     // Review round 1, item 4: a file still being written
                     // (or dated in the future) has its own folder looked
                     // at again, each wait longer, up to a minute.
-                    let still = look(&parts, &sources[i], i, &mut quiet).await;
+                    let still = look(&parts, &snapshot, &sources[i], i, &mut quiet).await;
                     looks.settling(i, still, Instant::now());
                 }
             }
@@ -311,6 +311,7 @@ fn after_nothing(
 /// written.
 async fn look(
     parts: &WatchParts,
+    snapshot: &am_config::ConfigSnapshot,
     source: &am_config::Source,
     i: usize,
     quiet: &mut BTreeMap<usize, Quiet>,
@@ -357,6 +358,13 @@ async fn look(
         .and_then(|r| r.global_stop())
         .is_ok_and(|s| s.is_some())
     {
+        return settling;
+    }
+    // Story 4.18a (AD-15, AD-16): the grant hold holds the watch's loads
+    // too, against the snapshot it watches with: nothing is started while
+    // that config widens beyond what a person approved on this Mac (the
+    // serve startup line and `GET /api/v1/config/hold` say why).
+    if crate::grant_hold::check(&parts.store, &parts.root, snapshot, "").is_err() {
         return settling;
     }
     // A load not started (no helper, the daily limit) is tried again

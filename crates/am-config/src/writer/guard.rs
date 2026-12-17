@@ -270,7 +270,7 @@ impl ConfigWriter {
 }
 
 /// The `config.widened` audit note of `w`.
-fn note(w: &Widening) -> AuditNote {
+pub(crate) fn note(w: &Widening) -> AuditNote {
     AuditNote {
         action: WIDENED.to_string(),
         target: w.subject.clone(),

@@ -45,7 +45,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use am_app::cli::{RunContext, StopContext, run, status, stop};
+#[path = "support/first_load.rs"]
+mod first_load;
+use am_app::cli::{RunContext, StopContext, status, stop};
 use am_app::runtime::Places;
 use am_config::ModelRef;
 use am_domain::{Actor, InboxKind, LlmProvider, RuntimeLayout};
@@ -53,6 +55,7 @@ use am_engine::limits::ExecLimits;
 use am_store::{Reader, RunRow, StepRow};
 use am_testkit::crash::CrashChild;
 use am_testkit::{FakeLlm, FakeProjectIdentity, FakeTerminal, ScriptedTurn};
+use first_load::run;
 
 const CLOCK: &str = "2026-12-02T09:00:00Z";
 const HOME: &str = "AM_APP_HANDOFF_CHILD_HOME";
@@ -1025,6 +1028,27 @@ async fn a_queued_hand_off_run_whose_accepts_entry_was_removed_is_refused_with_a
                         ],
                     }],
                     body: None,
+                },
+            )
+            .unwrap();
+        // Story 4.18a: the hand edit of the workflow file is a change no
+        // person approved, and with the app's write of company.yaml the
+        // approved set no longer loads, so the hold refuses every start
+        // (fail closed). The owner confirms the files as they now are,
+        // standing for the owner's Reload of that hand edit, so the
+        // resume below still meets the removed `accepts` entry.
+        store
+            .writer()
+            .approve_grant_set(
+                Actor::Human {
+                    person: "owner".into(),
+                    hat: "Owner".into(),
+                },
+                am_store::GrantApproval {
+                    reason: am_store::GrantReason::Reload,
+                    files: am_config::grant_files(&root),
+                    outside_edits: Vec::new(),
+                    widened: Vec::new(),
                 },
             )
             .unwrap();

@@ -41,7 +41,9 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use am_app::cli::{RunContext, StopContext, run, status, stop};
+#[path = "support/first_load.rs"]
+mod first_load;
+use am_app::cli::{RunContext, StopContext, status, stop};
 use am_app::runtime::{OpenRequest, Places, Prompt, open_project};
 use am_config::ModelRef;
 use am_domain::{Decision, HumanActor, InboxKind, LlmProvider, REVIEWER_HAT, RuntimeLayout};
@@ -49,6 +51,7 @@ use am_engine::limits::ExecLimits;
 use am_store::{Reader, RunRow};
 use am_testkit::crash::CrashChild;
 use am_testkit::{FakeLlm, FakeProjectIdentity, FakeTerminal, ScriptedTurn};
+use first_load::run;
 
 const CLOCK: &str = "2026-12-01T09:00:00Z";
 const HOME: &str = "AM_APP_RESUME_CHILD_HOME";

@@ -88,6 +88,7 @@ use crate::{
     load_with,
 };
 pub(crate) use guard::classify_project;
+pub(crate) use guard::note as widened_note;
 
 /// One change to a file's tree. A path names mapping keys, and list items by
 /// their number from 0 (`["teams", "1", "name"]`).

@@ -58,7 +58,7 @@ fn engine() -> Actor {
 /// after the load committed.
 #[tokio::test]
 async fn five_kinds_are_claimed_once_stored_untrusted_and_archived_by_default() {
-    let env = Env::new();
+    let env = Env::confirmed();
     let files = five("alpha");
     for (name, bytes) in &files {
         env.put("drops", name, bytes);
@@ -138,7 +138,7 @@ async fn five_kinds_are_claimed_once_stored_untrusted_and_archived_by_default() 
 /// `keep` leaves each file in place after its load.
 #[tokio::test]
 async fn keep_leaves_the_files_in_the_drop_folder() {
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put("kept", "notes.txt", b"kept notes\n");
     env.put("kept", "picture.png", &drop_rig::png("kept"));
     let ran = env.load("kept").await;
@@ -155,7 +155,7 @@ async fn keep_leaves_the_files_in_the_drop_folder() {
 /// each file after its load committed; its records and copies stay.
 #[tokio::test]
 async fn delete_set_through_the_engine_removes_the_files_after_commit() {
-    let env = Env::new();
+    let env = Env::confirmed();
     let files = five("delta");
     for (name, bytes) in &files {
         env.put("drops", name, bytes);
@@ -228,7 +228,7 @@ fn validate_refuses_cleanup_delete_until_story_4_17() {
 /// a Failure item naming it, and no record.
 #[tokio::test]
 async fn a_writer_failure_before_commit_leaves_the_file_with_a_failure_item() {
-    let env = Env::new();
+    let env = Env::confirmed();
     let bytes = b"commit fails for this one\n".to_vec();
     env.put("drops", "fails.txt", &bytes);
     am_store::testing::fail_load_commit_of(&sha256(&bytes));
@@ -250,7 +250,7 @@ async fn a_writer_failure_before_commit_leaves_the_file_with_a_failure_item() {
 /// after the restart loads it once.
 #[tokio::test]
 async fn an_interrupted_claim_is_loaded_once_after_restart() {
-    let env = Env::new();
+    let env = Env::confirmed();
     let bytes = b"claimed before the crash\n".to_vec();
     env.put("drops", "crash.txt", &bytes);
     {
@@ -303,7 +303,7 @@ async fn an_interrupted_claim_is_loaded_once_after_restart() {
 /// never loaded again.
 #[tokio::test]
 async fn a_cleanup_failure_after_commit_raises_a_notice_and_never_reloads() {
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put("drops", "stuck.txt", b"cleanup cannot move me\n");
     // The archive folder's place holds a file, so the move fails.
     drop_rig::private_dir(env.archive_dir("drops").parent().unwrap());
@@ -339,7 +339,7 @@ async fn a_cleanup_failure_after_commit_raises_a_notice_and_never_reloads() {
 /// kept file, so a later switch to `archive` touches only new files.
 #[tokio::test]
 async fn a_kept_file_is_never_cleaned_up_by_a_later_load() {
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put("kept", "stays.txt", b"kept by the owner\n");
     let first = env.load("kept").await;
     assert_eq!(first.code, 0, "{}", first.all());
@@ -352,7 +352,7 @@ async fn a_kept_file_is_never_cleaned_up_by_a_later_load() {
 /// A corrupt PDF stays in the drop folder with a Failure item naming it.
 #[tokio::test]
 async fn a_corrupt_pdf_stays_with_a_failure_item() {
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put("drops", "broken.pdf", b"%PDF-1.4\nthis is not a PDF body\n");
     env.put("drops", "fine.txt", b"fine\n");
     let ran = env.load("drops").await;
@@ -372,7 +372,7 @@ async fn a_corrupt_pdf_stays_with_a_failure_item() {
 /// A Source with a table output is refused by this runner, nothing read.
 #[tokio::test]
 async fn a_table_output_source_is_refused_with_table_loads_come_later() {
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put("tabled", "rows.csv", b"ref\na\n");
     let ran = env.load("tabled").await;
     assert_eq!(ran.code, 1, "{}", ran.all());
@@ -385,7 +385,7 @@ async fn a_table_output_source_is_refused_with_table_loads_come_later() {
 /// terminal, and opens nothing otherwise.
 #[tokio::test]
 async fn a_load_runs_only_in_an_interactive_terminal() {
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put("drops", "notes.txt", b"n\n");
     let ran = env
         .load_with(
@@ -404,7 +404,7 @@ async fn a_load_runs_only_in_an_interactive_terminal() {
 /// cleaned up by the next load, which stores nothing twice.
 #[tokio::test]
 async fn a_committed_file_whose_cleanup_never_ran_is_archived_by_the_next_load() {
-    let env = Env::new();
+    let env = Env::confirmed();
     let bytes = b"committed, never archived\n".to_vec();
     env.put("drops", "late.txt", &bytes);
     let hash = sha256(&bytes);
@@ -475,7 +475,7 @@ async fn a_committed_file_whose_cleanup_never_ran_is_archived_by_the_next_load()
 /// archive under the same name; the loaded file takes the next name.
 #[tokio::test]
 async fn an_archive_name_already_taken_is_never_overwritten() {
-    let env = Env::new();
+    let env = Env::confirmed();
     std::fs::create_dir_all(env.archive_dir("drops")).unwrap();
     std::fs::write(env.archive_dir("drops").join("same.txt"), b"older\n").unwrap();
     let bytes = b"newer content\n".to_vec();
@@ -499,7 +499,7 @@ async fn an_archive_name_already_taken_is_never_overwritten() {
 /// pass Stop everything) is refused and starts nothing.
 #[test]
 fn a_load_starts_only_with_the_origin_of_its_actor() {
-    let env = Env::new();
+    let env = Env::confirmed();
     let opened = env.open();
     let w = opened.store.writer();
     let refused = [
@@ -575,7 +575,7 @@ async fn engine_load(env: &Env, cleanup: CleanupPolicy) -> am_engine::sources::L
 /// it was not itself loaded).
 #[tokio::test]
 async fn under_delete_a_copy_of_loaded_content_is_left() {
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put("drops", "first.txt", b"same words\n");
     let first = engine_load(&env, CleanupPolicy::Delete).await;
     assert_eq!(first.loaded, 1, "{first:?}");
@@ -593,7 +593,7 @@ async fn under_delete_a_copy_of_loaded_content_is_left() {
 /// Only files loaded after the switch are deleted.
 #[tokio::test]
 async fn a_switch_to_delete_applies_only_to_files_loaded_after_it() {
-    let env = Env::new();
+    let env = Env::confirmed();
     let bytes = b"loaded under archive, cleanup lost in a crash\n".to_vec();
     env.put("drops", "before.txt", &bytes);
     let hash = sha256(&bytes);
@@ -663,7 +663,7 @@ async fn a_switch_to_delete_applies_only_to_files_loaded_after_it() {
 /// later switches to `archive`.
 #[tokio::test]
 async fn a_same_name_redrop_is_archived_and_a_kept_file_stays() {
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put("drops", "again.txt", b"dropped twice\n");
     assert_eq!(env.load("drops").await.code, 0);
     assert_eq!(env.names(&env.archive_dir("drops")), vec!["again.txt"]);
@@ -690,7 +690,7 @@ async fn a_same_name_redrop_is_archived_and_a_kept_file_stays() {
 /// the same name is archived every time (never left, never overwritten).
 #[tokio::test]
 async fn every_identical_redrop_is_archived() {
-    let env = Env::new();
+    let env = Env::confirmed();
     for _ in 0..5 {
         env.put("drops", "same.txt", b"dropped again and again\n");
         let ran = env.load("drops").await;
@@ -710,7 +710,7 @@ async fn every_identical_redrop_is_archived() {
 /// is a copy, archived under `archive`; the kept file itself stays.
 #[tokio::test]
 async fn a_kept_file_replaced_by_a_redrop_is_a_copy() {
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put("drops", "kept.txt", b"kept by the owner\n");
     let kept = engine_load(&env, CleanupPolicy::Keep).await;
     assert_eq!(kept.loaded, 1, "{kept:?}");
@@ -741,7 +741,7 @@ fn stamp_of(path: &std::path::Path) -> am_domain::FileStamp {
 #[tokio::test]
 async fn a_copy_whose_archive_move_fails_raises_a_notice() {
     use std::os::unix::fs::PermissionsExt;
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put("drops", "first.txt", b"one content, two names\n");
     let first = engine_load(&env, CleanupPolicy::Archive).await;
     assert_eq!(first.loaded, 1, "{first:?}");

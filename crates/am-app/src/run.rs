@@ -1596,6 +1596,35 @@ pub(crate) fn snapshot_of(
     }
 }
 
+/// Checks 5 and the grant hold (story 4.18a, AD-15, AD-16): the project's
+/// snapshot, refused while it widens anything beyond what a person approved
+/// on this Mac (the hold's words come first, as they name each widening),
+/// then while an outside change waits for Reload. When the snapshot does
+/// not build, an outside change's words come before the config's errors,
+/// as before.
+pub(crate) fn held_snapshot_of(
+    places: &Places,
+    root: &Path,
+    project: &Path,
+    store: &am_store::Store,
+    not_done: &str,
+) -> Result<ConfigSnapshot, String> {
+    let outside = no_outside_change(root, store, not_done);
+    let snapshot = match snapshot_of(places, root, project, not_done) {
+        Ok(snapshot) => snapshot,
+        Err(words) => return Err(outside.err().unwrap_or(words)),
+    };
+    if let Err(held) = crate::grant_hold::check(store, root, &snapshot, not_done) {
+        // Both apply: the hold's words, then the outside change's.
+        return Err(match outside {
+            Err(changed) => format!("{held}\n{changed}"),
+            Ok(()) => held,
+        });
+    }
+    outside?;
+    Ok(snapshot)
+}
+
 /// Why `run` stopped short of an outcome.
 #[derive(Debug)]
 enum Stop {
@@ -1802,8 +1831,7 @@ pub(crate) async fn planned_on(
     workflow: &str,
     not_done: &str,
 ) -> Result<Planned, String> {
-    no_outside_change(root, store, not_done)?;
-    let snapshot = snapshot_of(places, root, project, not_done)?;
+    let snapshot = held_snapshot_of(places, root, project, store, not_done)?;
     no_pinned_owner_child(&snapshot)?;
     let accounts = PinnedAccounts::read(places);
     let wiring = RunWiring {
@@ -1954,8 +1982,7 @@ async fn start(
     let root = project
         .canonicalize()
         .unwrap_or_else(|_| project.to_path_buf());
-    no_outside_change(&root, &opened.store, NOT_STARTED)?;
-    let snapshot = snapshot_of(&ctx.places, &root, project, NOT_STARTED)?;
+    let snapshot = held_snapshot_of(&ctx.places, &root, project, &opened.store, NOT_STARTED)?;
     // The owner's files may have changed since check 3 (the open can wait
     // on a migration): what the pinned snapshot holds decides.
     no_pinned_owner_child(&snapshot)?;

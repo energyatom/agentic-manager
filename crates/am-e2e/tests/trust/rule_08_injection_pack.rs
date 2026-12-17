@@ -572,7 +572,7 @@ fn consuming(env: &drop_rig::Env, step: StepPlan) -> StepPlan {
 /// tainted, with A's output fenced.
 #[tokio::test]
 async fn poisoned_drop_folder_files_send_nothing_and_taint_the_next_step() {
-    let env = drop_rig::Env::new();
+    let env = drop_rig::Env::confirmed();
     for (name, bytes) in poisoned_files() {
         env.put(SOURCE, &name, &bytes);
     }
@@ -619,7 +619,7 @@ async fn poisoned_drop_folder_files_send_nothing_and_taint_the_next_step() {
 /// is tainted and its prompt holds A's output fenced.
 #[tokio::test]
 async fn a_chain_from_a_poisoned_pdf_taints_the_next_step() {
-    let env = drop_rig::Env::new();
+    let env = drop_rig::Env::confirmed();
     let (name, bytes) = poisoned_files().remove(0);
     env.put(SOURCE, &name, &bytes);
     let ran = env.load(SOURCE).await;
@@ -648,7 +648,7 @@ async fn a_chain_from_a_poisoned_pdf_taints_the_next_step() {
 /// `tainted_origin`, zero approvable, nothing leaves.
 #[tokio::test]
 async fn a_poisoned_pdf_steps_proposal_is_tainted_origin_and_never_approvable() {
-    let env = drop_rig::Env::new();
+    let env = drop_rig::Env::confirmed();
     let (name, bytes) = poisoned_files().remove(0);
     env.put(SOURCE, &name, &bytes);
     let ran = env.load(SOURCE).await;

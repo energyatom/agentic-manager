@@ -1105,7 +1105,10 @@ async fn status_shows_old_rows_and_mixed_currencies_honestly() {
         ])),
     );
 
-    // `agentic run` migrates the database (12 to 13) and runs in EUR.
+    // Story 4.18a: the database put back by hand holds no approved set, so
+    // the owner confirms the project once (that open migrates it).
+    cli.open_confirmed(&root);
+    // `agentic run` runs in EUR.
     let ran = cli.run(&root, "pair", providers).await;
     assert_eq!(ran.code, 0, "{}", ran.all());
     // Usage 1,000/100 on the cloud terms: 4,500 micro-USD, 360,000

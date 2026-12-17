@@ -807,6 +807,26 @@ async fn serve(args: &Args) -> i32 {
         builder = builder.run_driver(driver);
     }
     if let (Some(o), Some(p)) = (&opened, &project) {
+        // Story 4.18a (AD-15, AD-16): a person takes outside config changes
+        // in through the UI-class Reload route; the hold is said here, at
+        // startup, beside the stop line.
+        let reloader = am_app::grant_hold::reloader(
+            &places,
+            &PathBuf::from(p),
+            Arc::new(o.store.handle()),
+            &o.project_id,
+        );
+        match reloader.hold() {
+            Ok(hold) if hold.held => say(&format!(
+                "agentic: held: nothing starts on its own or by hand until a person confirms the project's config: {}",
+                hold.words
+            )),
+            Ok(_) => {}
+            Err(e) => say(&format!(
+                "agentic: held: the approved grant set could not be read ({e}); nothing starts until it can"
+            )),
+        }
+        builder = builder.config_reloader(reloader);
         // Story 3.4: the Inbox's resolve records a person's decision and
         // applies it through the project's one writer, and runs `agentic
         // gate`'s check 5 before an approve or a return (review R1).

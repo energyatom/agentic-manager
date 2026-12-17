@@ -110,7 +110,7 @@ fn record_labels(llm: &FakeLlm, i: usize) -> Vec<String> {
 /// The drop rig with one loaded file, its seat on `local-ollama` serving
 /// the untagged model.
 async fn on_ollama(words: &[u8]) -> Env {
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put(SOURCE, "one.txt", words);
     assert_eq!(env.load(SOURCE).await.code, 0);
     let seat = env.root.join("seats/keeper.md");

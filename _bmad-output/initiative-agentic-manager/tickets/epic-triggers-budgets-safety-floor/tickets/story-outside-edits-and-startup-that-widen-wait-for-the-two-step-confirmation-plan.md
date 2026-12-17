@@ -1,0 +1,228 @@
+---
+title: 'Outside edits and startup that widen wait for the two-step confirmation (part a: the approved grant set and the hold)'
+type: feature
+ticket: '18'
+created: '2026-12-17'
+status: built
+baseline_revision: '2b0743edfe06c8026140d981c3ea95cdfeb6c719'
+route: full
+route_source: auto
+risk: high
+review: ''
+review_source: ''
+lenses_ran: []
+review_loop_iteration: 0
+followup_review_recommended: false
+context:
+  - '{project-root}/AGENTS.md'
+  - '{project-root}/_bmad-output/initiative-agentic-manager/tickets/epic-triggers-budgets-safety-floor/tickets/story-one-privilege-widening-classifier-part-b-plan.md'
+warnings: [oversized, owner-gates-open, split-proposed]
+deferred: []
+source_seal: 86c1a5e499615eacb795348f348f5fcd48ff1f62f84502c4105021ba7de60aa3
+---
+
+# Plan: story 4.18a, the approved grant set and the hold
+
+Stacked on PR 211 (story 4.17b, head 2b0743e), which holds the classifier. Story 4.17 built `am_config::is_widening(before, after, file, patch)` and the writer guard on every write path; nothing yet compares what is on disk at a start with what a person approved, so a hand edit (or a first open on this Mac) widens silently (DR-037, DR-038, DR-072, DR-106, DR-133, DR-263, DR-377). This plan builds that hold. The Account-destination record and the lifting of epic 2 story 6's cloud refusal, and the open owner questions 1 to 3 of PR 211, are proposed as part b (see Owner questions).
+
+<intent-contract>
+
+## Intent
+
+**Problem:** A Reload or a startup load never runs the classifier, and the store keeps no record of what a person approved, so an outside edit that widens (a host, a capability, a removed `gate:`, a moved owning team) and a project opened on this Mac for the first time start runs, schedule fires, event-triggered runs and Source loads with no confirmation (AD-16 "Outside edits cannot widen silently").
+
+**Approach:** The project store keeps the approved grant set as a versioned, hashed, append-only record of the config files a person approved (a superset of every field `is_widening` classifies). Every start path compares the snapshot it is about to use with that record through `is_widening` (none: against the empty grant set) and refuses while anything widens. A UI-class `POST /api/v1/config/reload` takes outside changes in: one call when nothing widens; otherwise the two-step confirmation with a confirm token bound to the widening list and the files' hash.
+
+## Boundaries & Constraints
+
+**Always:**
+- Record: `approved_grant_sets` (version 1, 2, ...; approved_at; actor JSON; reason `create` | `first_load` | `reload` | `apply`; hash) and `approved_grant_files` (version, path, bytes), append-only by triggers. Hash = sha256 over the sorted paths, each as path, NUL, 8-byte big-endian length, bytes. The reader recomputes it and refuses a set whose hash does not match (fail closed: held).
+- Who writes it: `Writer::approve_grant_set(by: HumanActor, GrantApproval)` (a typed command, not a `WriteCommand`; the store refuses any actor but a person again), one transaction with the Reload's `outside_edit` History entries, one `config.widened` audit note per confirmed widening and `config.grants_approved` (version, reason, hash, file count; never content). And, inside `config_history::complete` (commit and reconcile) of the project store only: when a set exists and the entry is not `outside_edit`, and the set's bytes for the file hash to the intent's `before_sha256` (absent and empty `before` count as equal), a new version with that file replaced (empty `after`: removed), reason `apply`; when no set exists and the entry is a `create` of `company.yaml`, version 1 holding only that file, reason `create`. Nothing else writes it: an apply never creates the first set, a `project_id` write (an `edit` of `company.yaml` with no set) writes none.
+- The hold: `am_app::grant_hold::check(store, root, snapshot, not_done)` runs `am_config::held_widenings(root, approved files or None, snapshot)` (none: `is_widening(empty_grants, snapshot)`; else `is_widening(load_exact(approved), snapshot)`; a set that does not load is `Unclassified`). Any widening, or any read error, refuses with words naming each widening sentence and "Review it in the app (Reload) before anything runs". Called after the snapshot is built in `run::planned_on` (serve's manual, scheduled, catch-up, queued and triggered starts), `run::start` (`agentic run`), `sources::load` (`agentic sources load`) and before each drop-folder load in `drop_watch` (its own snapshot). Manual starts are held too (unlike the stop flag).
+- Reload route (UI class, session only): call 1 scans the tracked files, loads them exactly, refuses a config with errors, a `project_id` that differs from the open project's (`IdentityChange`), and nothing pending (the set's hash equals the files' hash and no outside change); with no widening it applies at once (200); otherwise 202 with `ConfirmIssuedDto { preview: ApplyPreviewDto { diff, words, widenings } }` and the token on the asking session's live socket only (none: 409 `websocket-required`). Call 2 with the token re-scans; the token's decision is `reload#<files hash>#<fingerprint>`, so a file changed between the calls refuses (403 `confirm-token-invalid`). It writes, in one store transaction, an `outside_edit` History entry for each file `am_config::outside_changes` names, the notes and the new set (reason `reload`, or `first_load` when none existed).
+- `GET /api/v1/config/hold` (CLI class, read): `ConfigHoldDto { held, firstLoad, widenings: [UntrustedTextDto], changedFiles, words }`. `agentic serve` says the hold at startup beside the stop line; `agentic run` and `agentic sources load` say it in their refusal.
+- `golden-local`'s scratch copy is the app's own create from the template the owner named at the terminal: it writes version 1 (reason `create`) after the copy and the model edits, before the run (owner question 2).
+- Tests that drive runs on fixture copies confirm the first load once as the owner, in their own support code, through the same typed store command (the store's only door).
+
+**Never:** a `WriteCommand`, engine, CLI-token, Proposal, import or Assistant path that writes the set; a CLI confirmation (`agentic run` and the CLI token are refused); a second classifier (only `is_widening`); lifting `callable_before_4_18`, `cleanup: delete` or the cloud refusal of drop-folder records (part b); a new notice kind (the notices table's CHECK needs a rebuild: owner question 4); AD or ticket edits; a new crate or dependency; department nouns in `crates/`.
+
+## I/O & Edge-Case Matrix
+
+| Scenario | Input / State | Expected Output / Behavior | Error Handling |
+|----------|--------------|---------------------------|----------------|
+| Widening hand edit | set v1; child process adds a host and a capability to a seat file | manual (API), scheduled and CLI starts refused, 0 runs; GET hold lists both | refusal words name each widening |
+| CLI token / child | the child posts the reload route with every token it finds | every attempt refused (403/401); set unchanged | nothing written |
+| Two-step | session + live socket: call 1, then call 2 with token | 202 then 200; set v2 `reload`; one `config.widened` per widening; starts run | replayed / expired / other session: 403 |
+| Changed between calls | call 1, a second edit, call 2 | 403 `confirm-token-invalid`; set unchanged | burn the token |
+| Non-widening edit | goal changed in an app-written seat file | call 1 applies (200), `outside_edit` entry, set v2; run starts | — |
+| Startup / CLI | same widening edit with no server | `agentic run` exits refused, 0 runs | — |
+| First load | Company A copied into an empty runtime folder | held: every grant listed; after confirm, starts are not held | — |
+| Id-less copy | no `project_id`; first open mints it | still held; no set written by the mint | — |
+| Create baseline | `ConfigCreate` of `company.yaml` in a blank folder | set v1 `create`; a later consented seat create follows (v2 `apply`) | not held |
+| Gate / team | `gate:` removed; gate step to a model seat; table `team`; declaring seat's `team` | held at Reload and at startup | — |
+| Tampered record | a set row's hash does not match | held (`Unclassified`) | — |
+| App write over a held edit | outside widening in file A, then an app edit of A | set keeps A's approved bytes; still held | — |
+| MCP cwd | the owner-child fixture spawned through `am_mcp::stdio_command` | reports `<runtime>/workspace/mcp/<id>` | — |
+
+</intent-contract>
+
+## Code Map
+
+- `crates/am-store/migrations/0049_approved_grant_sets.sql` -- new: the two tables, append-only triggers.
+- `crates/am-store/src/grant_set.rs` -- new: `GrantApproval`, `GrantReason`, `ApprovedGrantSet`, `hash_files`, `apply_approve` (typed command), `follow` (called from `config_history::complete`), `Reader::approved_grant_set`.
+- `crates/am-store/src/lib.rs` -- `Command::ApproveGrantSet`, `Writer::approve_grant_set(HumanActor, GrantApproval)`, dispatch; re-exports.
+- `crates/am-store/src/config_history.rs` -- `complete` calls `grant_set::follow` (project store only: the table exists).
+- `crates/am-config/src/lib.rs` (+ `widening.rs`) -- `pub fn grant_files(root)` (session `scan`), `pub fn snapshot_of_files(root, files)`, `pub fn held_widenings(root, approved, current)`.
+- `crates/am-app/src/grant_hold.rs` -- new: `check`, `hold_words`; `ConfigReloader` impl (`reloader(places, root, store, project_id)`).
+- `crates/am-app/src/run.rs` -- `planned_on`, `start`: the check after `snapshot_of`.
+- `crates/am-app/src/sources.rs`, `drop_watch.rs` -- the check before a load.
+- `crates/am-app/src/golden_local.rs` -- version 1 for its scratch copy.
+- `crates/am-app/src/main.rs` -- serve: `.config_reloader(..)`, the startup hold line.
+- `crates/am-server/src/reload.rs` -- new: `ConfigReloader` trait, `ReloadPreview`, `ReloadRefusal`, the two routes; `routes.rs`, `state.rs`, `lib.rs`, `envelope.rs` wiring.
+- `crates/am-api/src/lib.rs` -- `ReloadBody`, `ConfigReloadedDto`, `ConfigHoldDto`.
+- Reuse, do not change: `is_widening`, `WideningConsent`, `fingerprint`, `confirm::Registry`, `outside_changes`, the stop-flag checks, `ConfigSession` (tests only).
+
+## Tasks & Acceptance
+
+**Execution:**
+- [ ] Tests first (red run logged): `crates/am-store/tests/grant_set.rs`, `crates/am-config/tests/held_widenings.rs`, `crates/am-e2e/tests/trust/widening_reload_{hold,first_load,gate,mcp_cwd}.rs`, `widening_first_open_id_less.rs`; owner-child `ChildPlan.edit`.
+- [ ] Store migration, module and typed command; `complete` follow-on.
+- [ ] am-config functions; am-app hold module and call sites; reloader; golden-local baseline.
+- [ ] am-server routes, am-api DTOs, serve wiring and startup line.
+- [ ] Existing tests that start runs on fixture copies: confirm the first load in their support code.
+
+**Acceptance Criteria:**
+- Given an approved set and a widening outside edit, when any start path runs, then zero runs or loads start and the words name each widening.
+- Given the CLI token or a session without the token, when the reload route is called, then nothing is written; only call 2 with the token bound to the shown list and hash writes the new version.
+- Given no approved set, when the project is first loaded, then it is held until the confirmation, except after a `ConfigCreate` of `company.yaml`.
+
+## Design Notes
+
+Whole files, not a field digest: `is_widening` needs both snapshots, so the record keeps the approved bytes (config files hold no secrets, AD-35, and History keeps the same bytes); the hash makes it a versioned, checkable record. The follow-on keeps the set in step with every confirmed app write without a second classifier; the `before_sha256` match stops an app write from laundering an outside edit of the same file into it.
+
+## Verification
+
+**Commands:**
+- `cargo nextest run -p am-store -p am-config -p am-app -p am-server -p am-e2e` -- expected: all pass.
+- `cargo clippy --workspace --all-targets -- -D warnings`; `cargo fmt --check` -- clean.
+- The commit gate (`just check`) on commit.
+
+## Implementation Notes
+
+### Red run
+
+Run 2026-12-17 before any source change (`export CARGO_TARGET_DIR=~/cargo-target/s418`, in the worktree). Tests written: `crates/am-store/tests/grant_set.rs`, `crates/am-config/tests/held_widenings.rs`, `crates/am-e2e/tests/trust/widening_reload_{hold,first_load,gate,mcp_cwd}.rs`, `widening_first_open_id_less.rs` (each with `[[test]]` in `crates/am-e2e/Cargo.toml`), the shared rig `crates/am-e2e/tests/trust/support/grant.rs` (it pins the API: store command, am-config functions, `am_app::grant_hold::{check, reloader, HOLD_FIX}`, `AppStateBuilder::config_reloader`, `POST /api/v1/config/reload`, `GET /api/v1/config/hold`, `ReloadBody`, `ConfigReloadedDto`, `ConfigHoldDto`), and `ChildPlan.edit` (`ChildEdit { file, from, to }`, serde default) in `support/owner_child.rs` with `edit: None` added to its three older users. Older tests that start runs on fixture copies are left for the build phase (they will need the first-load confirmation in their support code).
+
+```text
+$ cargo nextest run -p am-store --test grant_set --no-fail-fast
+error[E0432]: unresolved imports `am_store::ApprovedGrantSet`, `am_store::GrantApproval`, `am_store::GrantReason`, `am_store::hash_files`
+  --> crates/am-store/tests/grant_set.rs:55:5
+error[E0599]: no method named `approved_grant_set` found for struct `Reader` in the current scope
+   --> crates/am-store/tests/grant_set.rs:128:29
+error[E0599]: no method named `approve_grant_set` found for struct `Writer` in the current scope
+   --> crates/am-store/tests/grant_set.rs:236:10
+error: could not compile `am-store` (test "grant_set") due to 13 previous errors
+
+$ cargo nextest run -p am-config --test held_widenings --no-fail-fast
+error[E0432]: unresolved imports `am_config::grant_files`, `am_config::held_widenings`, `am_config::snapshot_of_files`
+  --> crates/am-config/tests/held_widenings.rs:32:17
+error: could not compile `am-config` (test "held_widenings") due to 1 previous error
+
+$ cargo nextest run -p am-e2e --test widening_reload_hold --no-fail-fast
+error[E0432]: unresolved import `am_api::ConfigHoldDto`
+  --> crates/am-e2e/tests/trust/support/grant.rs:55:14
+error[E0432]: unresolved imports `am_store::ApprovedGrantSet`, `am_store::GrantApproval`, `am_store::GrantReason`
+  --> crates/am-e2e/tests/trust/support/grant.rs:62:16
+error[E0432]: unresolved import `am_api::ConfigReloadedDto`
+  --> crates/am-e2e/tests/trust/widening_reload_hold.rs:40:5
+error[E0433]: cannot find `grant_hold` in `am_app`
+   --> crates/am-e2e/tests/trust/support/grant.rs:254:28
+error[E0425]: cannot find function `grant_files` in crate `am_config`
+   --> crates/am-e2e/tests/trust/support/grant.rs:107:35
+error[E0425]: cannot find function `snapshot_of_files` in crate `am_config`
+   --> crates/am-e2e/tests/trust/support/grant.rs:405:16
+error[E0599]: no method named `config_reloader` found for struct `AppStateBuilder` in the current scope
+   --> crates/am-e2e/tests/trust/support/grant.rs:261:10
+error[E0599]: no method named `approve_grant_set` found for struct `Writer` in the current scope
+   --> crates/am-e2e/tests/trust/support/grant.rs:103:10
+error[E0599]: no method named `approved_grant_set` found for struct `Reader` in the current scope
+   --> crates/am-e2e/tests/trust/support/grant.rs:122:31
+error: could not compile `am-e2e` (test "widening_reload_hold") due to 12 previous errors
+
+$ cargo nextest run -p am-e2e --test widening_reload_first_load --no-fail-fast
+(the same support errors, plus)
+error[E0432]: unresolved import `am_config::held_widenings`
+  --> crates/am-e2e/tests/trust/widening_reload_first_load.rs:42:45
+error[E0433]: cannot find `grant_hold` in `am_app`
+   --> crates/am-e2e/tests/trust/widening_reload_first_load.rs:156:13
+error: could not compile `am-e2e` (test "widening_reload_first_load") due to 13 previous errors
+
+$ cargo nextest run -p am-e2e --test widening_reload_gate --no-fail-fast
+(the same support errors)
+error: could not compile `am-e2e` (test "widening_reload_gate") due to 11 previous errors
+
+$ cargo nextest run -p am-e2e --test widening_first_open_id_less --no-fail-fast
+(the same support errors)
+error: could not compile `am-e2e` (test "widening_first_open_id_less") due to 11 previous errors
+
+$ cargo nextest run -p am-e2e --test widening_reload_mcp_cwd --test proposal_apply_owner_child --test rule_10_approve_once_owner_child --test rule_11_budget_ask_owner_child --no-fail-fast
+        PASS [   0.476s] (1/4) am-e2e::widening_reload_mcp_cwd a_stdio_child_works_in_the_runtime_folders_mcp_workspace
+        PASS (3 older owner-child tests, after `edit: None`)
+     Summary [   1.033s] 4 tests run: 4 passed, 0 skipped
+```
+
+Every compile error names only an API the plan adds. `widening_reload_mcp_cwd` passes already: it guards behaviour built earlier (the stdio spawn's cwd is `RuntimeLayout::mcp_workspace`), as the matrix row asks. The hand edits used (host and capability on `scheduled`'s seat, a removed `gate:`, a gate moved to `maker`, `others`' team, a declaring seat's team) were checked to load clean and classify as expected with a temporary probe test (`crates/am-config/tests/zz_probe_418.rs`, existing APIs only, run once and deleted).
+
+### Build
+
+Built 2026-12-17 (coder), in two passes: the first left four open items; the manager's decisions on them (below) were built in the second.
+
+**Files, per crate** (code = `crates/*/src` and migrations):
+- am-store: new `migrations/0049_approved_grant_sets.sql`, `src/grant_set.rs`; `src/migrations.rs` (0049 in the list, schema 49), `src/lib.rs` (`mod grant_set`, re-exports, `Command::ApproveGrantSet`, `Writer::approve_grant_set(by: Actor, ..)`; any actor but `Actor::Human` refused before anything is written), `src/config_history.rs` (`complete` calls `grant_set::follow`). Tests: 18 files pin the schema at 49 (was 48); `tests/grant_set.rs` gains `an_approval_by_anyone_but_a_person_is_refused_and_writes_nothing` (System, Seat, Import: no version, file row, audit entry or History).
+- am-config: `src/lib.rs` (`grant_files`, `snapshot_of_files`, `widened_note`, re-exports `held_widenings`, `FileChange`, `file_changes`), `src/widening.rs` (`held_widenings`), `src/session.rs` (`FileChange`, `file_changes`: a per-file diff, a secret-looking value replaced by the writer's note), `src/writer.rs` and `src/writer/guard.rs` (the guard's `config.widened` note made `pub(crate)` and re-used).
+- am-api: `ReloadBody`, `ConfigReloadedDto`, `ConfigHoldDto`.
+- am-server: new `src/reload.rs` (the `ConfigReloader` port, its `reload(by: Actor, ..)` handed `Actor::Human` owner by the route, `ReloadPreview`, `ReloadRefusal{,Kind}`, `POST /api/v1/config/reload`, `GET /api/v1/config/hold`); `routes.rs`, `state.rs` (`AppStateBuilder::config_reloader`, released with the project writer), `lib.rs`. Test: `tests/route_table.rs` lists the two routes.
+- am-app: new `src/grant_hold.rs` (`HOLD_FIX`, `hold_words`, `check`, `reloader`, `baseline_created`, `created_baseline`; the actor is `runtime::owner()`, an `Actor::Human`); `src/run.rs` (`held_snapshot_of`, used by `planned_on` and `start`), `src/sources.rs`, `src/drop_watch.rs` (the check before each load, on the watch's own snapshot), `src/golden_local.rs` and `src/smoke.rs` (version 1, reason `create`, for the project the command just made, before the run; smoke-local only when this run made it, `prepare_project` now says so), `src/main.rs` (serve: the reloader and the startup hold line), `src/lib.rs`. No shipped file outside the two command handlers names `HumanActor`.
+- Test support (first-load confirmation as the owner through `Writer::approve_grant_set`, only when no set exists): new `crates/am-app/tests/support/first_load.rs` (a `run` wrapper that confirms only when `agentic run` would open the project: well-formed arguments, an interactive terminal, a folder with no enabled or unreadable owner-run program; 24 am-app test files import it in place of `am_app::cli::run`) and its copy `crates/am-e2e/tests/trust/support/first_load.rs` (5 e2e files); `engine/support/mod.rs` (`Cli::open_confirmed`; `Cli::run` confirms a copy never opened on this Mac, so a test that called `open_once` first stays held, as the new tests need); `golden/support/mod.rs` (`run_flow` likewise); `trust/support/drop.rs` (`Env::confirmed`, `Env::confirmed_with_home`, `Env::owner_confirms_files`; 12 older files call the constructors, `Env::new` stays unconfirmed for the new test); 6 older files call `open_confirmed` in place of `open_once`; `engine/cost_ledger.rs` confirms after it puts a version-12 database back by hand.
+- Older tests adapted in setup only (decisions 3, 4): `am-app/tests/handoff_cli.rs` (the owner approves the current files after the hand edit and the app's edit, before the resume; comment says why), `am-e2e/tests/trust/connectors_consume.rs` (`env.owner_confirms_files()` after each hand edit of the seat's Account and the new workflow; comment says why). Expected outcomes unchanged.
+- Red-run files touched (type adaptation and lint only, no assertion changed): `trust/widening_reload_first_load.rs` lost a duplicated `#[allow(dead_code)]` on `mod extract` (clippy `duplicated attribute`); `am-store/tests/grant_set.rs` and `trust/support/grant.rs` `person()` now return `Actor` (`HumanActor::new(..).into()`) and their API doc comments say `Actor`; `Actor::from(person())` became `person()` in `grant_set.rs` and `trust/widening_reload_hold.rs` (clippy `useless_conversion`).
+
+**How files were changed:** Write and Edit tools; python heredocs (run inline in Bash) for `am-store/src/migrations.rs`, `am-store/src/grant_set.rs`, `am-store/src/lib.rs`, `am-config/src/lib.rs`, `am-config/src/writer/guard.rs`, `am-server/src/{lib,routes,state}.rs`; `sed -i` for the schema pins (18 am-store test files), the `Env::new()`/`Env::with_home(` swaps (12 e2e files), the `open_once` to `open_confirmed` swaps (6 files), the `load_in` line of both first-load helpers (since replaced by Edit) and the `Actor::from(person())` removals; `cp` for the e2e copy of the first-load helper; `cargo fmt`.
+
+**Decisions:**
+- The hold is checked right after the snapshot is built. When an outside change also waits, the refusal gives the hold's words, then the outside change's (older tests keep their words; the new ones see the hold).
+- A token presented on call 2 whose files are now refused (nothing pending, changed, invalid) answers 403 `confirm-token-invalid`, the token burnt (the replay case of `the_two_step_reload...`).
+- Reload refuses a config whose changed files hold a secret-looking value (422 `config-invalid`, the file named), as the writer does.
+- A set that cannot be read (hash mismatch) holds every start; the reloader then lists every grant, reason `reload`.
+- History ids in `ConfigReloadedDto` are the latest `outside_edit` entry of each file taken in.
+
+**Lines** (`git diff --numstat 2b0743e` plus untracked): code +1511 / -16; tests +2756 / -136 (of which the red run's new files 2136 with the added refusal test, the two first-load helpers 259); other +22 (am-e2e `Cargo.toml`, red run).
+
+**Verification (second pass):** `cargo fmt --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` clean; doctests (am-store 16, the removed `compile_fail` doctest stood for the old `HumanActor` signature; am-domain, am-engine) pass; `cargo xtask check-deps` passes; `check-forbid`, `denylist`, `runtime-paths`, `fixed-hosts`, `seam-guard`, `register` (warnings only) pass; `just validate` passes; `cargo nextest run --workspace`: 4284 run, 4284 passed, 8 skipped (am-store `grant_set` 9, am-config `held_widenings` 6, the five e2e files 16, `human_actor_is_built_only_in_its_two_sites` unchanged and passing).
+
+**Manager's decisions on the first pass's open items (2026-12-17):**
+1. *`HumanActor` sites (AD-15's two-site rule, xtask `RESOLVE_SITES`, trust test H11).* No site added. `Writer::approve_grant_set` takes `by: Actor`, as `Writer::begin_proposal_intent` does, and the store refuses any actor but `Actor::Human` before anything is written (the `follow` in `complete` keeps the intent's actor). The Reload route, the reloader and the create baselines pass an `Actor::Human` owner and never name `HumanActor`. Red-run call sites adapted by type only (`HumanActor::new(..).into()`); a store test was added for System, Seat and Import refusals writing nothing.
+2. *smoke-local:* its newly made project gets the same version-1 `create` baseline as golden-local (added to owner question 2).
+3. *Narrowing hand edit plus an app write* (`handoff_cli`): the hold stays (fail closed). The test's setup has the owner confirm the current files after the hand edit, standing for the owner's Reload; its expected outcome is unchanged.
+4. *A hand edit of a seat's Account* (`connectors_consume`): the test's setup has the owner confirm each hand edit before the run, so it still checks each Account's own refusal; expectations unchanged.
+
+Two hook refusals during the first pass (recorded, not worked around by another command of the same kind): running a scratch Python script that edited test imports, and an `xargs sh` count; the edits were then made with the Edit tool and `sed -i`.
+
+## Plan Change Log
+
+- 2026-12-17 (build, manager's decision 1): the store command's signature changed from `Writer::approve_grant_set(by: HumanActor, ..)` to `Writer::approve_grant_set(by: Actor, ..)`, following `Writer::begin_proposal_intent`'s precedent, because AD-15's two-site rule (only `inbox.rs` and `gate.rs` name `HumanActor`, enforced by `cargo xtask check-deps` and trust test H11) forbids the Reload route, the reloader and the create baselines from naming it. The store refuses any actor but `Actor::Human`, writing nothing. Also built: smoke-local's `create` baseline (decision 2).
+
+## Review Triage Log
+
+## Owner questions (built the conservative way; recommendation each)
+
+1. **Split.** This part builds the record, the hold on every start path, the Reload confirmation and the first-load hold. Not built, proposed as 4.18b: the per-project Account destination record and its hold (DR-093, DR-100, DR-066), lifting `callable_before_4_18` (paid-key runs; DR-224, DR-276, DR-285, DR-288, DR-236, DR-205's end-to-end check), lifting `cleanup: delete` and 4.32's cloud refusal of drop-folder records (PR 211 questions 1, 2), the last owner of an undeclared document id (PR 211 question 3), and a user Accounts file Reload. *Recommend: approve 4.18b; until then every cloud Account stays refused.*
+2. **golden-local and smoke-local** each write version 1 (reason `create`) for the scratch project the command itself just made (the app's create, the owner at the terminal). *Recommend: keep; the alternative leaves both held with no UI to confirm.*
+3. **No UI to confirm.** Only a UI-class session with a live socket confirms; v0.1 ships no page for it, so a project the owner opens from files stays held until epic 5's dialog (5.9). *Recommend: a small UI story before the v0.1 gate (13), or move 5.9's confirmation earlier.*
+4. **Inbox notice.** The hold is said in the refusal words, `agentic serve`'s startup line and `GET /api/v1/config/hold`; a notice kind needs the notices table rebuilt. *Recommend: add the kind with 4.18b's migration.*
+
+## Auto Run Result
+
+## Finishes
+
+- finished 2026-12-17T00:17:00Z, source 86c1a5e49961

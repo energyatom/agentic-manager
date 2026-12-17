@@ -33,13 +33,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use am_app::cli::{Providers, RunContext, run, status};
+#[path = "support/first_load.rs"]
+mod first_load;
+use am_app::cli::{Providers, RunContext, status};
 use am_app::runtime::Places;
 use am_config::ModelRef;
 use am_domain::money::{CallPrice, Rate};
 use am_domain::{Actor, LlmProvider, RuntimeLayout, Taint, Usage};
 use am_store::{AttemptWrites, CallPurpose, LedgerRow, Reader, Store, WriteCommand, new_id};
 use am_testkit::{FakeLlm, FakeProjectIdentity, FakeTerminal, ScriptedTurn};
+use first_load::run;
 use sha2::{Digest, Sha256};
 
 /// The week from Monday 23 November 2026 in New York (Tuesday 10:00 EST).

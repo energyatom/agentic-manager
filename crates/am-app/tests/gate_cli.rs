@@ -60,7 +60,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use am_app::cli::{GateContext, RunContext, gate, run, status};
+#[path = "support/first_load.rs"]
+mod first_load;
+use am_app::cli::{GateContext, RunContext, gate, status};
 use am_app::runtime::{OpenRequest, Opened, Places, Prompt, open_project};
 use am_config::ModelRef;
 use am_domain::runtime::open_marker;
@@ -71,6 +73,7 @@ use am_store::{
     InboxItemRow, NewInboxItem, Reader, RunRow, StepInput, StepRow, WriteCommand, new_id,
 };
 use am_testkit::{FakeLlm, FakeProjectIdentity, FakeTerminal, ScriptedTurn};
+use first_load::run;
 
 /// The provider factory of the command contexts.
 type Providers = Arc<dyn Fn(&ModelRef) -> Result<Arc<dyn LlmProvider>, String> + Send + Sync>;

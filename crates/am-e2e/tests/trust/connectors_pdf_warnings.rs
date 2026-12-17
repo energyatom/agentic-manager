@@ -53,7 +53,7 @@ fn truncated_pdf() -> Vec<u8> {
 
 #[tokio::test]
 async fn a_truncation_warning_refuses_the_pdf_and_stores_no_text() {
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put("drops", "cut.pdf", &truncated_pdf());
     let ran = env.load("drops").await;
     assert_eq!(ran.code, 1, "{}", ran.all());
@@ -70,7 +70,7 @@ async fn a_truncation_warning_refuses_the_pdf_and_stores_no_text() {
 
 #[tokio::test]
 async fn a_resource_limit_refuses_the_pdf_and_stores_no_text() {
-    let env = Env::new();
+    let env = Env::confirmed();
     // More pages than the parser's page limit.
     let pages: Vec<String> = (0..501).map(|i| format!("p{i}")).collect();
     let refs: Vec<&str> = pages.iter().map(String::as_str).collect();
@@ -85,7 +85,7 @@ async fn a_resource_limit_refuses_the_pdf_and_stores_no_text() {
 
 #[tokio::test]
 async fn a_missing_character_warning_keeps_the_text_and_marks_the_record() {
-    let env = Env::new();
+    let env = Env::confirmed();
     let map = [("0001", "0041"), ("0002", "0042"), ("0003", "0043")];
     env.put("drops", "marked.pdf", &type0_pdf(&map, "0001000200030005"));
     let ran = env.load("drops").await;

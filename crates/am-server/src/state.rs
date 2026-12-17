@@ -58,6 +58,8 @@ struct Shared {
     pin_check: Mutex<Option<Arc<dyn PinCheck>>>,
     /// Story 4.33b: am-app's Proposal applier, released with the writer.
     proposal_applier: Mutex<Option<Arc<dyn crate::proposal::ProposalApplier>>>,
+    /// Story 4.18a: am-app's config reloader, released with the writer.
+    config_reloader: Mutex<Option<Arc<dyn crate::reload::ConfigReloader>>>,
     run_driver: Mutex<Option<Arc<dyn am_domain::RunDriver>>>,
     budget_source: Option<Arc<dyn BudgetSource>>,
     source_status: Option<Arc<dyn SourceStatus>>,
@@ -93,6 +95,7 @@ pub struct AppStateBuilder {
     project_writer: Option<am_store::Writer>,
     pin_check: Option<Arc<dyn PinCheck>>,
     proposal_applier: Option<Arc<dyn crate::proposal::ProposalApplier>>,
+    config_reloader: Option<Arc<dyn crate::reload::ConfigReloader>>,
     run_driver: Option<Arc<dyn am_domain::RunDriver>>,
     budget_source: Option<Arc<dyn BudgetSource>>,
     source_status: Option<Arc<dyn SourceStatus>>,
@@ -187,6 +190,15 @@ impl AppStateBuilder {
         self
     }
 
+    /// Story 4.18a (AD-15, AD-16): am-app's config reloader, the one way
+    /// the UI-class Reload route takes outside changes in and writes the
+    /// approved grant set, and the source of `GET /api/v1/config/hold`.
+    /// Without one, both refuse in words.
+    pub fn config_reloader(mut self, reloader: Arc<dyn crate::reload::ConfigReloader>) -> Self {
+        self.config_reloader = Some(reloader);
+        self
+    }
+
     /// Allow another origin (the Tauri origin in desktop builds).
     pub fn allow_origin(mut self, origin: &str) -> Self {
         self.extra_origins.push(origin.to_string());
@@ -203,6 +215,7 @@ impl AppStateBuilder {
                 project_writer: Mutex::new(self.project_writer),
                 pin_check: Mutex::new(self.pin_check),
                 proposal_applier: Mutex::new(self.proposal_applier),
+                config_reloader: Mutex::new(self.config_reloader),
                 run_driver: Mutex::new(self.run_driver),
                 budget_source: self.budget_source,
                 source_status: self.source_status,
@@ -232,6 +245,7 @@ impl AppState {
             project_writer: None,
             pin_check: None,
             proposal_applier: None,
+            config_reloader: None,
             run_driver: None,
             budget_source: None,
             source_status: None,
@@ -340,6 +354,15 @@ impl AppState {
             .clone()
     }
 
+    /// Story 4.18a: the config reloader, if the server was given one.
+    pub(crate) fn config_reloader(&self) -> Option<Arc<dyn crate::reload::ConfigReloader>> {
+        self.shared
+            .config_reloader
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Drops the server's handles on the open project's writer and its pin
     /// check (story 3.4), so that once `agentic serve` stops, dropping the
     /// open project releases the store's lock even while a clone of this
@@ -359,6 +382,12 @@ impl AppState {
         // Story 4.33b: so does the Proposal applier.
         self.shared
             .proposal_applier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        // Story 4.18a: so does the config reloader.
+        self.shared
+            .config_reloader
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();

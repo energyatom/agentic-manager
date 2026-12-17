@@ -23,7 +23,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use am_app::cli::{AccountsContext, RunContext, RunEgress, accounts, run};
+#[path = "support/first_load.rs"]
+mod first_load;
+use am_app::cli::{AccountsContext, RunContext, RunEgress, accounts};
 use am_app::egress::{LocalAccountsOnly, ProjectDirectory};
 use am_app::runtime::Places;
 use am_domain::net::EgressDirectory;
@@ -32,6 +34,7 @@ use am_domain::{
     HttpResponse, SecretError, SecretStore, SecretString,
 };
 use am_testkit::{CollectAudit, FakeEgress, FakeProjectIdentity, FakeSecretStore, FakeTerminal};
+use first_load::run;
 
 /// Story 4.20 (AD-31): `local-ollama` calls go to Ollama's native chat API.
 const OLLAMA_CHAT: &str = "http://127.0.0.1:11434/api/chat";
