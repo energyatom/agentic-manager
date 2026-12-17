@@ -820,10 +820,18 @@ async fn serve(args: &Args) -> i32 {
             &o.project_id,
         );
         match reloader.hold() {
-            Ok(hold) if hold.held => say(&format!(
-                "agentic: held: nothing starts on its own or by hand: {}",
-                hold.words
-            )),
+            Ok(hold) if hold.held => {
+                say(&format!(
+                    "agentic: held: nothing starts on its own or by hand: {}",
+                    hold.words
+                ));
+                // Story 4.18c: the Inbox says why too (one open notice).
+                if let Err(e) = am_app::grant_hold::notice_hold(&o.store, &hold.words) {
+                    say(&format!(
+                        "agentic: the hold's Inbox notice could not be written ({e})"
+                    ));
+                }
+            }
             Ok(_) => {}
             Err(e) => say(&format!(
                 "agentic: held: the approved grant set could not be read ({e}); nothing starts until it can"

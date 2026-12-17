@@ -465,6 +465,11 @@ impl std::fmt::Debug for UndoApplyBody {
 pub struct ReloadBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm_token: Option<String>,
+    /// Story 4.18c (owner, 2026-12-17): on the second call, the id of each
+    /// Source the change sets to `cleanup: delete`, typed by the person;
+    /// such a Reload is refused without them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub typed_source_ids: Vec<String>,
 }
 
 impl std::fmt::Debug for ReloadBody {
@@ -474,6 +479,7 @@ impl std::fmt::Debug for ReloadBody {
                 "confirm_token",
                 &self.confirm_token.as_ref().map(|_| "<token>"),
             )
+            .field("typed_source_ids", &self.typed_source_ids)
             .finish()
     }
 }

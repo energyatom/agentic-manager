@@ -1057,6 +1057,10 @@ name = "widening_import_event_trigger"
 path = "tests/trust/widening_import_event_trigger.rs"
 
 [[test]]
+name = "widening_reload_cleanup_delete"
+path = "tests/trust/widening_reload_cleanup_delete.rs"
+
+[[test]]
 name = "widening_reload_gate"
 path = "tests/trust/widening_reload_gate.rs"
 

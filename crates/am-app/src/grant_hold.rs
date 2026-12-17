@@ -33,6 +33,9 @@
 //!   file's outside change, and on confirmation records both;
 //! - the hold line says held, naming the error, when the migration listing
 //!   fails.
+//!
+//! Story 4.18c: [`notice_hold`] puts the hold in the Inbox (one open
+//! `config_held` notice), raised when `agentic serve` starts held.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -60,6 +63,36 @@ fn approved_of(store: &Store) -> Result<Option<ApprovedGrantSet>, String> {
         .reader()
         .and_then(|r| r.approved_grant_set())
         .map_err(|e| e.to_string())
+}
+
+/// Story 4.18c (ticket 18: the Inbox says why; AD-16, AD-28): raises one
+/// `config_held` notice for a hold, its `words` stored as untrusted detail,
+/// unless one is open already (a person dismissed the last one, or there
+/// was none). Ok(true) when it raised one.
+pub fn notice_hold(store: &Store, words: &str) -> Result<bool, String> {
+    let reader = store.reader().map_err(|e| e.to_string())?;
+    let open = reader.open_notices().map_err(|e| e.to_string())?;
+    if open.iter().any(|n| n.kind == am_store::NOTICE_CONFIG_HELD) {
+        return Ok(false);
+    }
+    let id = am_store::new_id();
+    let notice = am_store::NewNotice {
+        id: id.clone(),
+        kind: am_store::NOTICE_CONFIG_HELD.into(),
+        title: "A file changed outside the app and gives more access".into(),
+        body: format!("Nothing runs on its own or by hand until a person confirms it. {HOLD_FIX}."),
+        detail: am_domain::UntrustedData::text(format!("notice:{id}"), words),
+    };
+    store
+        .writer()
+        .exec(
+            Actor::System {
+                component: "server".into(),
+            },
+            am_store::WriteCommand::RaiseNotice { notice },
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 /// The words of a hold: why, each widening's sentence, the fix and

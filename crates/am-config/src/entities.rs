@@ -717,8 +717,8 @@ pub struct Source {
     /// after its records committed (local-repository only; `archive` when
     /// absent). For story 4.17's classifier (AD-15, owner 2026-12-14):
     /// switching it to `delete` is privilege-widening, confirmed by typing
-    /// the Source id; every other change is a plain edit. Until then the
-    /// loader refuses `delete`.
+    /// the Source id at a Reload (story 4.18c); every other change is a
+    /// plain edit.
     pub cleanup: am_domain::CleanupPolicy,
     /// Render pages built by scripts (http-reader and crawler only).
     pub render: bool,

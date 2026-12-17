@@ -595,6 +595,7 @@ pub(crate) async fn wired_step(
                     scheme: endpoint.scheme,
                     host: endpoint.host,
                     port: endpoint.port,
+                    path: String::new(),
                     key_state: KeyState::None.recorded().to_string(),
                 },
             )
@@ -658,6 +659,7 @@ pub(crate) async fn wired_step(
                     scheme: endpoint.scheme.to_string(),
                     host: endpoint.host.clone(),
                     port: endpoint.port,
+                    path: endpoint.path(),
                     key_state: state.recorded().to_string(),
                 },
             )

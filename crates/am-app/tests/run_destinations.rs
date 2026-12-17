@@ -981,3 +981,100 @@ async fn a_base_url_path_holding_a_token_is_refused_and_never_repeated() {
         .unwrap();
     assert!(recorded.is_empty(), "nothing recorded: {recorded:?}");
 }
+
+/// Story 4.18c (PR 217 Q13): a run journals the base URL path of each
+/// Account it may call, as the approval record holds it.
+#[tokio::test]
+async fn a_run_journals_the_path_of_its_accounts_destination() {
+    let env = env();
+    let ran = env
+        .accounts(
+            &[
+                "add",
+                "tenant",
+                "--provider",
+                "openai-compatible",
+                "--base-url",
+                TENANT_A,
+            ],
+            &["tenant", TENANT_CANARY],
+        )
+        .await;
+    assert_eq!(ran.code, 0, "setup: {}", ran.all());
+    let root = env.project("journal-path");
+    std::fs::write(
+        root.join("models/prices.yaml"),
+        format!("{PRICES}  - provider: openai-compatible\n    model: m1\n    input_usd_per_mtok: 0.1\n    output_usd_per_mtok: 0.5\n"),
+    )
+    .unwrap();
+    env.seat_beta_on(&root, "tenant", "m1");
+    env.approve(
+        &root,
+        vec![ApprovedDestination {
+            account_id: "tenant".into(),
+            provider: "openai-compatible".into(),
+            scheme: "https".into(),
+            host: "models.example.test".into(),
+            port: 443,
+            path: "/tenantA/v1".into(),
+        }],
+    );
+    let fake = FakeEgress::new();
+    let handed = Arc::new(Handed::default());
+
+    let ran = env.run(&root, "cloud", maker(fake.clone(), &handed)).await;
+
+    let run_id = ran
+        .out
+        .lines()
+        .find(|l| l.starts_with("run "))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .unwrap_or_else(|| panic!("a run was created: {}", ran.all()))
+        .to_string();
+    let journaled = am_store::Reader::open(&env.db(&root))
+        .unwrap()
+        .run_destinations(&run_id)
+        .unwrap();
+    let tenant = journaled
+        .iter()
+        .find(|d| d.account_id == "tenant")
+        .unwrap_or_else(|| panic!("tenant journaled: {journaled:?}"));
+    assert_eq!(tenant.path, "/tenantA/v1");
+    assert_eq!(tenant.host, "models.example.test");
+}
+
+/// Story 4.18c (ticket 18: "the Inbox ... say[s] why"): the app raises one
+/// `config_held` notice for a hold, its words stored as untrusted detail;
+/// while it is open, another hold adds none; once a person dismissed it, the
+/// next hold raises a new one.
+#[test]
+fn the_hold_is_one_open_notice_in_the_inbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = am_store::Store::open(&dir.path().join("state.db")).unwrap();
+    let words = "the project's config on disk grants more than a person approved on this Mac:\n- Lets beta search the web.\nReview it in the app (Reload) before anything runs";
+
+    assert_eq!(am_app::grant_hold::notice_hold(&store, words), Ok(true));
+    assert_eq!(am_app::grant_hold::notice_hold(&store, words), Ok(false));
+    let open = store.reader().unwrap().open_notices().unwrap();
+    assert_eq!(open.len(), 1, "{open:?}");
+    let n = &open[0];
+    assert_eq!(n.kind, am_store::NOTICE_CONFIG_HELD);
+    assert!(n.title.contains("outside the app"), "{}", n.title);
+    assert!(n.body.contains("Reload"), "{}", n.body);
+    assert_eq!(n.detail.label(), format!("notice:{}", n.id));
+    assert!(
+        matches!(n.detail.content(), am_domain::UntrustedContent::Text(t) if t.contains("Lets beta search the web"))
+    );
+
+    store
+        .writer()
+        .exec(
+            am_domain::HumanActor::new("owner", "Owner").into(),
+            am_store::WriteCommand::DismissNotice {
+                notice_id: n.id.clone(),
+            },
+        )
+        .unwrap();
+    assert_eq!(am_app::grant_hold::notice_hold(&store, words), Ok(true));
+    assert_eq!(store.reader().unwrap().open_notices().unwrap().len(), 1);
+}

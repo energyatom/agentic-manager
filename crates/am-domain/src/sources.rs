@@ -16,7 +16,7 @@ pub enum CleanupPolicy {
     #[default]
     Archive,
     /// Remove the file: the owner's choice, confirmed by typing the
-    /// Source id (AD-15, story 4.17).
+    /// Source id at a Reload (AD-15, stories 4.17 and 4.18c).
     Delete,
     /// Leave the file where it is.
     Keep,

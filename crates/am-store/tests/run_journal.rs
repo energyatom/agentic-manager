@@ -1718,8 +1718,47 @@ fn destination(account: &str, provider: &str, port: u16) -> RunDestination {
         scheme: "http".into(),
         host: "127.0.0.1".into(),
         port,
+        path: String::new(),
         key_state: "none".into(),
     }
+}
+
+/// Story 4.18c (PR 217 Q13): the run journals each destination's base URL
+/// path, as the approval record holds it.
+#[test]
+fn a_run_journals_each_destinations_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = open_project(dir.path()).unwrap();
+    let mut gateway = destination("gateway", "openai-compatible", 443);
+    gateway.scheme = "https".into();
+    gateway.host = "models.example.test".into();
+    gateway.path = "/tenant/v1".into();
+    gateway.key_state = "stored".into();
+    store
+        .writer()
+        .exec(
+            owner(),
+            WriteCommand::CreateRun {
+                run_id: "run-path".into(),
+                workflow: "wf-1".into(),
+                origin: "manual".into(),
+                steps: vec!["a".into()],
+                config_hash: Some(HASH_A.into()),
+                accounts_sha256: Some(ACCOUNTS_SHA.into()),
+                destinations: vec![gateway.clone()],
+                branches: vec![],
+                hand_offs: vec![],
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .reader()
+            .unwrap()
+            .run_destinations("run-path")
+            .unwrap(),
+        vec![gateway]
+    );
 }
 
 /// Row 18: `CreateRun` writes the Accounts file's hash on the run row and

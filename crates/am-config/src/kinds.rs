@@ -4395,9 +4395,11 @@ pub(crate) fn source(
 }
 
 /// Story 4.7 (AD-30, AD-39, AD-15; owner, 2026-12-14): a Local
-/// Repository's `cleanup`, `archive` when absent. `delete` is refused until
-/// story 4.17's classifier gives it the typed confirmation it needs (it
-/// enables permanent deletion), so no file is deleted unconfirmed.
+/// Repository's `cleanup`, `archive` when absent. Story 4.18c (owner,
+/// 2026-12-17): `delete` loads; setting it is the `cleanup_delete`
+/// widening, held at Reload and startup and confirmed only with the Source
+/// id typed, and no app write's consent covers it, so no file is deleted
+/// unconfirmed.
 fn source_cleanup(rep: &mut Report, f: &Fields, kind: &str) -> CleanupPolicy {
     let Some(t) = f.choice(rep, "cleanup", &["archive", "delete", "keep"]) else {
         return CleanupPolicy::Archive;
@@ -4410,18 +4412,7 @@ fn source_cleanup(rep: &mut Report, f: &Fields, kind: &str) -> CleanupPolicy {
         );
         return CleanupPolicy::Archive;
     }
-    match CleanupPolicy::parse(&t.value) {
-        Some(CleanupPolicy::Delete) => {
-            rep.error(
-                t.line,
-                "cleanup: delete is not accepted yet: deleting dropped files after each load needs a typed confirmation (the Source id), which arrives with story 4.17",
-                "use `cleanup: archive` (the default: files are moved to the Source's drop-archive folder) or `cleanup: keep`",
-            );
-            CleanupPolicy::Archive
-        }
-        Some(policy) => policy,
-        None => CleanupPolicy::Archive,
-    }
+    CleanupPolicy::parse(&t.value).unwrap_or(CleanupPolicy::Archive)
 }
 
 /// `schemas/<id>.json`: valid JSON, a JSON Schema, `schema_version`.

@@ -197,6 +197,40 @@ fn bound(p: &ReloadPreview) -> String {
     format!("{RELOAD}#{}#{}", p.files_hash, fingerprint(&p.widenings))
 }
 
+/// Story 4.18c (owner, 2026-12-17): the Sources the change sets to
+/// `cleanup: delete`, each confirmed only by typing its id.
+fn deleting_sources(p: &ReloadPreview) -> Vec<String> {
+    let mut ids: Vec<String> = p
+        .widenings
+        .iter()
+        .filter(|w| w.kind == am_domain::widening::WideningKind::CleanupDelete)
+        .map(|w| w.subject.clone())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// What call 1 adds when the change sets `cleanup: delete`.
+fn type_the_ids(ids: &[String]) -> String {
+    format!(
+        " Deleting dropped files cannot be undone: to confirm, type the id of each Source that will delete them ({}) and send it with the token (typedSourceIds).",
+        ids.join(", ")
+    )
+}
+
+fn untyped_source(missing: &[String]) -> Response {
+    envelope::error(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "typed-source-id-required",
+        &redacted::text(&format!(
+            "This Reload sets the Source {} to delete each dropped file permanently after its load, and is confirmed only with that Source id typed. The confirmation is used up. Nothing was written.",
+            missing.join(", ")
+        )),
+        Some("Choose Reload again and type each Source id it names."),
+    )
+}
+
 /// The reloader's write off the async runtime.
 async fn write(reloader: std::sync::Arc<dyn ConfigReloader>, preview: ReloadPreview) -> Response {
     let done = tokio::task::spawn_blocking(move || {
@@ -231,6 +265,7 @@ pub(crate) async fn reload(
         }
     };
     let token = body.confirm_token;
+    let typed = body.typed_source_ids;
     let burn = |state: &AppState| {
         if let Some(t) = &token {
             state.confirm().burn(t);
@@ -280,6 +315,10 @@ pub(crate) async fn reload(
             match issued {
                 Some(mut issued) => {
                     issued.words = preview.words.clone();
+                    let deleting = deleting_sources(&preview);
+                    if !deleting.is_empty() {
+                        issued.words.push_str(&type_the_ids(&deleting));
+                    }
                     issued.preview = Some(preview_dto(&preview));
                     redacted::json(StatusCode::ACCEPTED, &issued)
                 }
@@ -287,6 +326,14 @@ pub(crate) async fn reload(
             }
         }
         Some(t) => {
+            let missing: Vec<String> = deleting_sources(&preview)
+                .into_iter()
+                .filter(|id| !typed.contains(id))
+                .collect();
+            if !missing.is_empty() {
+                state.confirm().burn(t);
+                return untyped_source(&missing);
+            }
             if !state.confirm().take(t, &req, state.now()) {
                 return token_invalid();
             }

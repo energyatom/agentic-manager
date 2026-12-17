@@ -27,6 +27,10 @@ pub const NOTICE_BUDGET_ALERT: &str = "budget_alert";
 /// raised by the store in the transaction that skips them.
 pub const NOTICE_FIRE_SKIPPED: &str = "fire_skipped";
 
+/// Story 4.18c (ticket 18; AD-16): the project is held, so nothing starts
+/// until a person confirms the Reload; the hold's words are its detail.
+pub const NOTICE_CONFIG_HELD: &str = "config_held";
+
 /// The fires a schedule missed: how many (a lower bound when `at_least`,
 /// the walk having stopped there) and the first and last of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,6 +262,7 @@ pub(crate) fn raise(
         NOTICE_SCHEDULE_INVALID,
         NOTICE_BUDGET_ALERT,
         NOTICE_FIRE_SKIPPED,
+        NOTICE_CONFIG_HELD,
         crate::sources::NOTICE_LOAD_CLEANUP_FAILED,
         crate::sources::NOTICE_LOAD_PARSER_NOT_STARTED,
         crate::sources::NOTICE_LOAD_DUPLICATE_LEFT,
