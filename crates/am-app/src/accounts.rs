@@ -569,9 +569,12 @@ pub(crate) fn endpoint_of(
             // plain text with no user name, password or query in it: a key
             // someone put in a URL is never printed, and neither is a
             // control character from a hand-written file.
+            // Review round 2 of PR 217 (L1): nor one whose path could hold
+            // a token.
             let plain = typed
                 .chars()
-                .all(|c| c.is_ascii_graphic() && !['@', '?', '#', '\\', '`'].contains(&c));
+                .all(|c| c.is_ascii_graphic() && !['@', '?', '#', '\\', '`'].contains(&c))
+                && am_config::base_url_path_is_plain(typed);
             let said = if plain {
                 format!("`{flag} {typed}`")
             } else {

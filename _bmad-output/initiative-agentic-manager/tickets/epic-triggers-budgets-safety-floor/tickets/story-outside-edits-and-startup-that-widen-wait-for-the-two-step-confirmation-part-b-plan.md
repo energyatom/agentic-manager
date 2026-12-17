@@ -15,7 +15,7 @@ review_loop_iteration: 0
 context:
   - '{project-root}/AGENTS.md'
   - '{project-root}/_bmad-output/initiative-agentic-manager/tickets/epic-triggers-budgets-safety-floor/tickets/story-outside-edits-and-startup-that-widen-wait-for-the-two-step-confirmation-plan.md'
-source_seal: a2ad3f1adef7b93865f5aff93aa374e8566c5e8c156e259603f427a19a070284
+source_seal: 81e7afa1c18d465d6c978468740c0283df0297d4e2b6fa69fc3f7057d83c19de
 ---
 
 # Plan: story 4.18b
@@ -182,6 +182,24 @@ FAIL am-e2e::rule_11_no_engine_raise_or_resume every_writer_command_is_classifie
     unclassified commands ["ReconcileConfigIntent"]; expected but missing []
 ```
 
+### Red run (review round 2 of PR 217)
+
+Run on 2026-12-17 in the worktree (`CARGO_TARGET_DIR=~/cargo-target/s418b`) on the unchanged source of 2a2184f; only tests and this plan were edited.
+
+```text
+FAIL am-config::user_accounts a_compatible_base_url_path_that_could_hold_a_token_is_refused_unrepeated
+    panicked at crates/am-config/tests/user_accounts.rs:369:55:
+    https://gw.example/gwtok9f3a7c21b8e4d6058aa17/v1: CompatibleBaseUrl { scheme: "https", host: "gw.example", port: 443, loopback: false }
+FAIL am-app::run_destinations a_base_url_path_holding_a_token_is_refused_and_never_repeated
+    panicked at crates/am-app/tests/run_destinations.rs:925:5:
+    assertion `left != right` failed: refused: agentic: added the Account 'tenant' (openai-compatible, https://models.example.test/gwtok9f3a7c21b8e4d6058aa17/v1) to this Mac's Accounts, ...
+FAIL am-e2e::widening_reload_destinations the_hold_says_held_while_this_macs_accounts_records_cannot_be_read
+    panicked at crates/am-e2e/tests/trust/widening_reload_destinations.rs:285:5:
+    assertion `left == right` failed: HTTP/1.1 500 Internal Server Error
+```
+
+The L2 addition to `a_planned_run_on_a_recorded_cloud_account_never_sends_a_file_part` passes before any change: it pins that the refusal is the guard's (the step's adapter, built as the run builds it, takes the PDF; the guard refuses it naming the file and "off this Mac"), so it guards rather than failing first.
+
 ### Build notes
 
 - Store: migration 0050; `ApprovedDestination`, `hash_destinations`, `Writer::approve_grant_set_with_destinations`, `Reader::{approved_destinations, approved_grant_set_at}`; `approve_grant_set` and `follow` carry the latest destinations forward (only when their rows match the hash); `config.grants_approved` gains a `destinations` count. `BeginConfigIntent`/`CommitConfigEntry` moved to the crate-private `ConfigIntent` (`Command::ConfigIntent`, `execute_config_intent`), sent only by `StoreConfigHistory` and `UserStore`.
@@ -202,6 +220,28 @@ FAIL am-e2e::rule_11_no_engine_raise_or_resume every_writer_command_is_classifie
 - Item 7: `user_change` refuses the Reload on any `Standing::read` error; no user store yet reads as no History entry (`UserReader::open` gives an empty reader), so it is not an error.
 - Item 9: a latest version with no destination record (NULL hash) reads as none (`Reader::approved_destination_record`), is carried forward as none by a plain approval and by an app write, and holds every start (and the hold line) while the project uses an Account a run calls only through the record; keyless loopback and reserved Accounts do not hold. The alternative (owner question 12) is round 1's per-step refusal.
 - Item 10: `run_providers` pins row 19's exact sentence per Account, with its destination.
+
+### Review round 2 of PR 217 (build notes)
+
+- L1 and L4, in `am_config::compatible_base_url` (`base_url.rs`, `path_problem`): a compatible base URL's path passes only as plain segments. The rules:
+  - allowed characters: ASCII letters, digits, `-`, `_` and `.`;
+  - segment length: at most 24 characters, and at most 15 when it mixes letters and digits;
+  - refused: a `.` or `..` segment, any `%` escape (`%2e`, `%2E`, `%2f`, …) and an empty inner segment.
+  
+  The refusal never repeats the path. The loader gives it at the file's line (`accounts.yaml:<line>: 'base_url' … not accepted`). `agentic accounts add` refuses it without echoing the URL: `endpoint_of` echoes a URL only when `am_config::base_url_path_is_plain` holds.
+
+  Threshold: a segment over 24 characters, or a 16-or-more-character segment that mixes letters and digits, reads as a key or token. Examples:
+  - pass: `v1`, `openai`, `tenantA`, `chat-completions`, `api-v2`;
+  - refused: a 26-character canary, or `k7q2m9x4p8w1z5r3` (16 characters, mixed).
+
+  An Account already in a file with such a path becomes a file error, so a run refuses it naming `accounts.yaml:<line>`.
+- L2: the DR-288 test also builds the step's adapter as the run does: the project's file facts on the Anthropic adapter. That adapter takes the PDF, while `off_this_mac` refuses it, naming the file and "off this Mac", and reports its calls off this Mac. So the run's refusal is the guard's. The engine's step error ("cannot read a file part …; nothing was sent") does not carry the guard's message, and no audit or journal row does either; this test shows where the refusal came from without changing the engine.
+- Verification (round 2):
+  - am-config with `test-support`: 561 passed;
+  - am-app, am-e2e and xtask: 2,445 passed;
+  - clippy `-D warnings` clean, fmt clean, and the six xtask guards pass;
+  - am-store is unchanged this round and was not rerun.
+- L3: `hold()` answers `held: true` when its look fails (this Mac's Accounts records cannot be read, for one), naming the error as the migration-listing branch does. It never returns a 500.
 
 ## Plan Change Log
 
@@ -240,3 +280,4 @@ FAIL am-e2e::rule_11_no_engine_raise_or_resume every_writer_command_is_classifie
 
 - finished 2026-12-17T07:00:54Z, source b8ba66f4faf9
 - finished 2026-12-17T07:47:51Z, source a2ad3f1adef7
+- finished 2026-12-17T08:12:18Z, source 81e7afa1c18d

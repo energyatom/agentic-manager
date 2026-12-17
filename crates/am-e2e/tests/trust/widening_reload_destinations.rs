@@ -254,3 +254,41 @@ async fn a_reload_is_refused_while_this_macs_accounts_records_cannot_be_read() {
     assert!(body.contains("Nothing was written"), "{body}");
     assert_eq!(approved(&db).expect("still there").version, before);
 }
+
+/// Review round 2 of PR 217 (L3): while this Mac's Accounts records cannot
+/// be read, the hold line answers (200) and says held, naming the error,
+/// as it does for a migration listing that fails; it is never an error
+/// page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_hold_says_held_while_this_macs_accounts_records_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let cli = support::cli();
+    add_keyless(&cli.places).await;
+    let root = cli.copy_of("scheduled");
+    hand_edit(&root, SEAT, "account: local-lmstudio", "account: llama");
+    cli.open_once(&root);
+    let db = cli.db(&root);
+    approve(&Store::open(&db).unwrap(), &root, GrantReason::FirstLoad);
+    let places = cli.places.clone();
+    let s = served_on(cli, root.clone()).await;
+    assert!(!s.hold().await.held, "setup: nothing held");
+
+    let dir = places.user.dir().to_path_buf();
+    let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let r = s
+        .rig
+        .get(HOLD, &[(server::TOKEN_HEADER, s.rig.token())])
+        .await;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+
+    assert_eq!(r.status, 200, "{}", r.text());
+    let hold: am_api::ConfigHoldDto = serde_json::from_str(&r.body).unwrap();
+    assert!(hold.held, "{hold:?}");
+    assert!(
+        hold.words
+            .contains("this Mac's Accounts records cannot be read"),
+        "{}",
+        hold.words
+    );
+}

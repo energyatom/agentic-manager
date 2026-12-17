@@ -804,7 +804,24 @@ impl ConfigReloader for Reloader {
                 });
             }
         };
-        let looked = self.look().map_err(|r| r.words)?;
+        // Review round 2 of PR 217 (L3): a look that fails (this Mac's
+        // Accounts records cannot be read, say) holds, naming the error, as
+        // a migration listing that fails does; it is never an error page.
+        let looked = match self.look() {
+            Ok(looked) => looked,
+            Err(refused) => {
+                return Ok(ConfigHoldDto {
+                    held: true,
+                    first_load: false,
+                    widenings: Vec::new(),
+                    changed_files: Vec::new(),
+                    words: format!(
+                        "The app cannot tell what waits for a Reload ({}), so nothing runs until it can. {HOLD_FIX}.",
+                        refused.words
+                    ),
+                });
+            }
+        };
         let first_load = matches!(looked.approved, Ok(None));
         let base: BTreeMap<String, Vec<u8>> = looked.approved_files().cloned().unwrap_or_default();
         let changed_files: Vec<String> = am_config::file_changes(&base, &looked.files)

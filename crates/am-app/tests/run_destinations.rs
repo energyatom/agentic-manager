@@ -760,7 +760,7 @@ async fn a_planned_run_on_a_recorded_cloud_account_never_sends_a_file_part() {
     );
 
     let ran = am_app::providers::testing::with_inputs(
-        vec![("only".to_string(), file)],
+        vec![("only".to_string(), file.clone())],
         env.run(&root, "cloud", maker(fake.clone(), &handed)),
     )
     .await;
@@ -779,6 +779,38 @@ async fn a_planned_run_on_a_recorded_cloud_account_never_sends_a_file_part() {
             .map(|r| r.url)
             .collect::<Vec<_>>()
     );
+
+    // Review round 2 of PR 217 (L2): the refusal is the off-Mac guard's,
+    // not the adapter's own file check. The step's adapter, built as the
+    // run builds it (the project's file facts on the Anthropic adapter),
+    // takes this file; only the guard refuses it, naming the file and
+    // "off this Mac", and it reports its calls off this Mac.
+    let snapshot = am_config::load(&root)
+        .unwrap()
+        .snapshot
+        .expect("the project loads");
+    let adapter: Arc<dyn am_domain::LlmProvider> = Arc::new(
+        am_app::providers::file_inputs_policy("anthropic", snapshot.capabilities())
+            .apply_anthropic(am_providers::AnthropicProvider::new(
+                FakeEgress::new() as Arc<dyn EgressClient>,
+                "anthropic",
+            )),
+    );
+    let with_file = request(vec![Part::Untrusted(file)]);
+    adapter
+        .check_file_parts(&with_file)
+        .expect("the adapter alone takes this PDF, so it is not what refused it");
+    let guarded = am_app::providers::off_this_mac(adapter);
+    let refused = guarded
+        .check_file_parts(&with_file)
+        .expect_err("the guard refuses it");
+    let words = match &refused {
+        am_domain::ProviderError::Unsupported { message, .. } => message.clone(),
+        other => panic!("a worded refusal: {other}"),
+    };
+    assert!(words.contains("report.pdf"), "{words}");
+    assert!(words.contains("off this Mac"), "{words}");
+    assert!(guarded.reports_off_this_mac("claude-haiku-5-5"));
 }
 
 /// Review round 1 of PR 217 (items 1 and 3): a keyed cloud Account the
@@ -865,4 +897,87 @@ async fn a_keyed_account_whose_recorded_destination_moved_loses_its_key() {
         assert_eq!(anthropic.as_deref(), Some(ANTHROPIC_CANARY));
         assert_eq!(tenant, None, "moved by its path: its key is never read");
     }
+}
+
+const GATEWAY_TOKEN: &str = "gwtok9f3a7c21b8e4d6058aa17";
+
+/// Review round 2 of PR 217 (L1): a base URL whose path could hold a
+/// gateway token is refused at `agentic accounts add`, and, hand-written
+/// into this Mac's Accounts file, refuses the run naming the file and its
+/// line; neither repeats the path, and nothing is recorded, read or sent.
+#[tokio::test]
+async fn a_base_url_path_holding_a_token_is_refused_and_never_repeated() {
+    let env = env();
+    let tokened = format!("https://models.example.test/{GATEWAY_TOKEN}/v1");
+    let ran = env
+        .accounts(
+            &[
+                "add",
+                "tenant",
+                "--provider",
+                "openai-compatible",
+                "--base-url",
+                &tokened,
+            ],
+            &["tenant", TENANT_CANARY],
+        )
+        .await;
+    assert_ne!(ran.code, 0, "refused: {}", ran.all());
+    assert!(!ran.all().contains(GATEWAY_TOKEN), "{}", ran.all());
+    assert!(ran.all().contains("path"), "{}", ran.all());
+
+    let ran = env
+        .accounts(
+            &[
+                "add",
+                "tenant",
+                "--provider",
+                "openai-compatible",
+                "--base-url",
+                TENANT_A,
+            ],
+            &["tenant", TENANT_CANARY],
+        )
+        .await;
+    assert_eq!(ran.code, 0, "setup: {}", ran.all());
+    let file = env.places.user.accounts_file();
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replace(TENANT_A, &tokened)).unwrap();
+    let root = env.project("token-path");
+    env.seat_beta_on(&root, "tenant", "m1");
+    env.approve(&root, Vec::new());
+    let fake = FakeEgress::new();
+    let handed = Arc::new(Handed::default());
+    let keychain = Arc::new(Counting {
+        inner: env.keychain.clone(),
+        reads: Mutex::new(Vec::new()),
+    });
+
+    let ran = env
+        .run_with(
+            &root,
+            "cloud",
+            maker(fake.clone(), &handed),
+            keychain.clone(),
+        )
+        .await;
+
+    assert_ne!(ran.code, 0, "{}", ran.all());
+    let all = ran.all();
+    assert!(!all.contains(GATEWAY_TOKEN), "never repeated: {all}");
+    assert!(
+        all.contains("accounts.yaml:"),
+        "names the file and line: {all}"
+    );
+    assert!(all.contains("base_url"), "{all}");
+    assert!(fake.requests().is_empty(), "nothing sent");
+    assert!(
+        keychain.reads.lock().unwrap().is_empty(),
+        "no Keychain read"
+    );
+    let recorded = am_store::Reader::open(&env.db(&root))
+        .unwrap()
+        .approved_destinations()
+        .unwrap();
+    assert!(recorded.is_empty(), "nothing recorded: {recorded:?}");
 }

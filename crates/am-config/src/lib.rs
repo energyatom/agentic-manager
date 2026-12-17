@@ -95,7 +95,9 @@ pub use account_migration::{
     ConfigMigration, LegacyAccounts, LegacyEntry, MigrationStep, RenamedFile, account_renames,
     legacy_accounts,
 };
-pub use base_url::{COMPATIBLE_BASE_URL_FORMS, CompatibleBaseUrl, compatible_base_url};
+pub use base_url::{
+    COMPATIBLE_BASE_URL_FORMS, CompatibleBaseUrl, base_url_path_is_plain, compatible_base_url,
+};
 pub use entities::*;
 pub use finding::{Finding, Severity};
 pub use migrate::{MigrationOffer, accept_migrations, migration_offers};
