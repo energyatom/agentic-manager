@@ -58,6 +58,16 @@ impl Patch {
     }
 }
 
+/// Whether `seat` of `snap` calls a model: its own, or the company default
+/// unless it is a Human seat. A person's seat does not (story 4.11 words a
+/// review gate's reviewer by it).
+pub(crate) fn has_model(snap: &ConfigSnapshot, seat: &str) -> bool {
+    let Some(x) = snap.seats.get(seat) else {
+        return false;
+    };
+    x.model.is_some() || (snap.company.default_model.is_some() && x.role != PERSON_ROLE)
+}
+
 /// The widenings of a write that takes the project from `before` to
 /// `after` (`None`: that side does not load).
 pub fn is_widening(
@@ -1496,10 +1506,7 @@ impl Cx<'_> {
 
     /// Whether `seat` of `snap` calls a model (a person's seat does not).
     fn has_model(&self, snap: &ConfigSnapshot, seat: &str) -> bool {
-        let Some(x) = snap.seats.get(seat) else {
-            return false;
-        };
-        x.model.is_some() || (snap.company.default_model.is_some() && x.role != PERSON_ROLE)
+        has_model(snap, seat)
     }
 
     // ---- tables, dashboards

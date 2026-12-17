@@ -18,6 +18,7 @@
 //! prices a run's steps from its pinned snapshot (`prices`) and adds spend
 //! to `agentic status` (`spend`). Story 2.5 adds [`logging`]: the
 //! redacting log sink, the panic hook and the CLI's redacting writers.
+//! Story 4.11 adds [`department`]: `agentic export` and `agentic import`.
 #![forbid(unsafe_code)]
 
 // The composition root depends on every adapter (Design Paradigm table); the
@@ -32,6 +33,7 @@ use am_services as _;
 pub mod accounts;
 pub mod budgets;
 pub mod cli;
+pub mod department;
 pub mod drop_watch;
 pub mod egress;
 pub mod exec_clean;

@@ -35,8 +35,23 @@ const DEFAULT_IGNORABLE: &[(u32, u32)] = &[
     (0xE0000, 0xE0FFF), // the tag block, VARIATION SELECTOR-17..256, reserved
 ];
 
+/// Format characters (Cf) outside Default_Ignorable_Code_Point that can
+/// still hide or forge text (story 4.11, review round 2), and the blank
+/// braille pattern, which looks like a space.
+const FORMAT_HIDING: &[(u32, u32)] = &[
+    (0x0600, 0x0605),   // ARABIC NUMBER SIGN..ARABIC NUMBER MARK ABOVE
+    (0x06DD, 0x06DD),   // ARABIC END OF AYAH
+    (0x070F, 0x070F),   // SYRIAC ABBREVIATION MARK
+    (0x08E2, 0x08E2),   // ARABIC DISPUTED END OF AYAH
+    (0x2800, 0x2800),   // BRAILLE PATTERN BLANK
+    (0xFFF9, 0xFFFB),   // INTERLINEAR ANNOTATION ANCHOR..TERMINATOR
+    (0x110BD, 0x110BD), // KAITHI NUMBER SIGN
+    (0x110CD, 0x110CD), // KAITHI NUMBER SIGN ABOVE
+    (0x13430, 0x1343F), // EGYPTIAN HIEROGLYPH FORMAT CONTROLS
+];
+
 /// True when `c` is hidden (see the module docs): Cc but newline and tab,
-/// Zl, Zp, or Default_Ignorable_Code_Point.
+/// Zl, Zp, Default_Ignorable_Code_Point, or one of [`FORMAT_HIDING`].
 pub fn is_hidden(c: char) -> bool {
     if c == '\n' || c == '\t' {
         return false;
@@ -47,6 +62,7 @@ pub fn is_hidden(c: char) -> bool {
         || n == 0x2029
         || DEFAULT_IGNORABLE
             .iter()
+            .chain(FORMAT_HIDING)
             .any(|(lo, hi)| (*lo..=*hi).contains(&n))
 }
 
