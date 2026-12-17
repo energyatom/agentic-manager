@@ -191,6 +191,10 @@ impl Applier {
     /// Story 4.38: also every active trigger of a workflow outside the
     /// import that runs what it brings (`plan.outside_paused`), listed to
     /// the person before the confirm.
+    ///
+    /// Returns every trigger of those workflows that is `paused:owner`
+    /// once it ran: those it paused and (round 2 of PR 220, L3) those
+    /// already paused, such as by an earlier attempt that was refused.
     fn pause(&self, by: &Actor, plan: &ImportPlan) -> Result<Vec<String>, String> {
         let workflows: Vec<&str> = plan
             .files
@@ -205,20 +209,22 @@ impl Applier {
         let reader = self.store.reader().map_err(|e| e.to_string())?;
         let schedules = reader.schedules().map_err(|e| e.to_string())?;
         let events = reader.event_triggers().map_err(|e| e.to_string())?;
-        let active: Vec<String> = schedules
+        let mut paused = Vec::new();
+        for (id, workflow, state) in schedules
             .into_iter()
             .map(|r| (r.id, r.workflow, r.state))
             .chain(events.into_iter().map(|r| (r.id, r.workflow, r.state)))
-            .filter(|(_, workflow, state)| {
-                state == am_store::ACTIVE && workflows.contains(&workflow.as_str())
-            })
-            .map(|(id, _, _)| id)
-            .collect();
-        let mut paused = Vec::new();
-        for id in active {
-            am_engine::scheduler::pause_trigger(&self.store, by.clone(), &id)
-                .map_err(|e| e.to_string())?;
-            paused.push(id);
+        {
+            if !workflows.contains(&workflow.as_str()) {
+                continue;
+            }
+            if state == am_store::ACTIVE {
+                am_engine::scheduler::pause_trigger(&self.store, by.clone(), &id)
+                    .map_err(|e| e.to_string())?;
+                paused.push(id);
+            } else if state == am_store::PAUSED_OWNER {
+                paused.push(id);
+            }
         }
         Ok(paused)
     }
@@ -329,6 +335,15 @@ fn grown(
         .filter(|n| !shown.iter().any(|s| s.workflow == n.workflow))
         .map(|n| n.workflow.clone())
         .collect()
+}
+
+/// Adds the ids of `more` not in `into` yet, in order.
+fn merge(into: &mut Vec<String>, more: Vec<String>) {
+    for id in more {
+        if !into.contains(&id) {
+            into.push(id);
+        }
+    }
 }
 
 /// The words a person reads before confirming.
@@ -474,6 +489,20 @@ impl ImportApplier for Applier {
                 ),
             ));
         }
+        // Round 2 of PR 220 (L1): no hook runs a pause inside the writer's
+        // lock, so the window is narrowed instead: a second sweep right
+        // before the write pauses a trigger added to a listed workflow
+        // since the first, and a third right after it (below) pauses any
+        // trigger of a workflow that reaches the import as written. What is
+        // left is recorded in the plan.
+        let mut paused = paused;
+        let again = self.pause(&by, &now).map_err(|e| {
+            refuse(
+                ImportRefusalKind::Failed,
+                format!("A schedule or event trigger could not be paused ({e}), so no file was written; the schedules and event triggers paused before it stay paused."),
+            )
+        })?;
+        merge(&mut paused, again);
         let entries = if plan.writes.is_empty() {
             Vec::new()
         } else {
@@ -488,6 +517,16 @@ impl ImportApplier for Applier {
                     refuse(kind, e.to_string())
                 })?
         };
+        // The third sweep: the reach as written (the re-plan reads the
+        // project now; on its refusal, the list checked before the write).
+        let written = self.planned(id).map(|(_, p)| p).unwrap_or(now);
+        let last = self.pause(&by, &written).map_err(|e| {
+            refuse(
+                ImportRefusalKind::Failed,
+                format!("The project's files were written, but a schedule or event trigger could not be paused after the write ({e}); the import is not marked applied. Check its workflows' schedules and event triggers before resuming any."),
+            )
+        })?;
+        merge(&mut paused, last);
         let mut copied = Vec::new();
         for seed in &seeds {
             self.copy(seed).map_err(|e| {

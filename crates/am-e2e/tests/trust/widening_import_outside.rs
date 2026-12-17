@@ -191,6 +191,45 @@ async fn the_apply_pauses_the_outside_workflows_that_reach_the_import_and_names_
     assert_eq!(applied.paused_schedules.len(), PAUSED.len() * 2);
 }
 
+/// Round 2 of PR 220 (L3): an apply refused after its pause (here the
+/// writer cannot write the workflows folder) leaves the triggers paused;
+/// the apply that then succeeds lists them among its paused triggers,
+/// though it found them paused already.
+#[tokio::test]
+async fn an_apply_after_a_refused_one_lists_the_triggers_the_refused_one_paused() {
+    use std::os::unix::fs::PermissionsExt;
+    let cli = support::cli();
+    let project = repo("fixtures/projects/import-outside");
+    let source = cli.dir.path().join("import");
+    import_folder(&project, &source);
+    let (root, id) = opened_with(&cli, &project, &source).await;
+    let p = served(&cli, &root).await;
+    let (schedule, event) = active_triggers(&p.store, "passer");
+
+    let workflows = root.join("workflows");
+    std::fs::set_permissions(&workflows, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let s = p.rig.sign_in().await;
+    let mut ws = p.rig.events_with_session(&s, None).await;
+    let (_, token) = p.call_one(&s, &mut ws, &id).await;
+    let r = p.apply(&s, &id, &with_token(&token)).await;
+    std::fs::set_permissions(&workflows, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_ne!(r.status, 200, "{}", r.text());
+    assert_eq!(trigger_state(&p.store, &schedule), "paused:owner");
+
+    let (_, token) = p.call_one(&s, &mut ws, &id).await;
+    let r = p.apply(&s, &id, &with_token(&token)).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let applied: am_api::ImportAppliedDto = serde_json::from_str(&r.body).unwrap();
+    for t in [&schedule, &event] {
+        assert_eq!(trigger_state(&p.store, t), "paused:owner");
+        assert!(
+            applied.paused_schedules.contains(t),
+            "listed though paused by the refused attempt: {:?}",
+            applied.paused_schedules
+        );
+    }
+}
+
 /// Round 1 of PR 220 (1): an import that brings only a skill an outside
 /// seat attaches pauses the schedule of the workflow that runs that seat,
 /// named first; the other outside workflows stay active.

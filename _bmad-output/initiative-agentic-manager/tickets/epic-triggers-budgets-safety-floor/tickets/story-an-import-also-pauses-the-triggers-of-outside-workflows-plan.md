@@ -18,7 +18,7 @@ context:
   - '{project-root}/_bmad-output/initiative-agentic-manager/tickets/epic-triggers-budgets-safety-floor/tickets/story-department-export-and-import-as-a-diff-part-b-plan.md'
 warnings: []
 deferred: []
-source_seal: 857ad35a48056eaf2e31caed796cd5f99de17722a44b4dbc0382703cc0f29e28
+source_seal: a2f0b77e3c07a5cabe47960ed9054ac6de8518045d90931e7f5ab8463e1a4ae1
 ---
 
 # Plan: story 4.38, the outside workflows an import also pauses (entry 38)
@@ -139,6 +139,19 @@ error: could not compile `am-app` (lib test) due to 1 previous error
      Summary [   0.723s] 2 tests run: 1 passed, 1 failed, 0 skipped
 ```
 
+### Red run (PR 220 round 2)
+
+L3's test before the fix, `cargo nextest run --no-fail-fast -p am-e2e --test widening_import_outside`:
+
+```text
+        FAIL [   0.700s] (2/3) am-e2e::widening_import_outside an_apply_after_a_refused_one_lists_the_triggers_the_refused_one_paused
+    thread 'an_apply_after_a_refused_one_lists_the_triggers_the_refused_one_paused' panicked at crates/am-e2e/tests/trust/widening_import_outside.rs:225:9:
+    listed though paused by the refused attempt: []
+     Summary [   0.820s] 3 tests run: 2 passed, 1 failed, 0 skipped
+```
+
+L1 has no test that can fail first: the window is between two calls of one function, and there is no hook to add a file or a trigger inside it.
+
 ### What was built
 
 - am-config `department.rs`: `OutsidePause`, `SeatUse`, `WorkflowUses::of`, `outside_reach` (a fixpoint over hand-off edges from the outside workflows); `ImportPlan.outside_paused`, computed in `plan_import` from the project's workflows as they are, with imported = every workflow and seat file the plan lists; the fingerprint adds one `o` line per entry (none when empty).
@@ -159,8 +172,15 @@ PR 220 round 1 (read-only review): no defect at medium or higher in the code; on
 1. **Imported skills (medium, scope).** A seat outside the import that attaches a skill the import brings (any file under `skills/<id>/`) is now a reached seat, so every workflow that runs it is paused and named, with the seat and the skill in its reason. `outside_reach` now takes `reached_seats: seat -> what it is, in words` in place of the imported seat set; `reached_seats` in `plan_import` builds it. Tests: `a_workflow_whose_seat_attaches_an_imported_skill_is_named` (am-config) and the trust test `an_imported_skill_pauses_the_workflow_whose_seat_attaches_it`.
 2. **Reach re-checked after the pause (TOCTOU).** Right after `pause`, the applier plans again from the stored bytes. A workflow in the new reach that was not in the confirmed list refuses the apply (`Changed`), and nothing is written. The words say that the triggers the apply paused stay paused, and that applying again reads the new list. A refusal from that second plan also says the pauses stay. `grown` is unit-tested (`reach_tests`); the race itself has no hook to inject it.
 3. **MCP servers.** An MCP server the import *adds* cannot reach an outside seat through a dangling `server/tool` reference: a seat naming a tool of a server `tools.yaml` does not declare is an `unknown tool` error (refs.rs, `RefKind::Tool`), so such a project does not load and never reaches apply. A server the import *replaces with other settings* does reach the outside seats that use its tools, so those seats are reached seats too (reason names the tool and the server). Test: `a_workflow_whose_seat_uses_a_replaced_mcp_server_is_named_and_an_added_one_names_none`. The fixture's server is `http` on 127.0.0.1, because with a stdio one `agentic import` refuses to read (owner-child rule).
+PR 220 round 2 (read-only review): no medium or higher; lows, fixed in one commit:
+
+- **L1, the window before the write.** The writer's lock is inside `ConfigWriter::apply_import` (am-config), and running a store pause there would need a new callback port from am-config into the store, a new abstraction. Instead the window is narrowed: the applier pauses (1), plans again and refuses on growth, pauses again with the new plan right before the write (2: a trigger added to a listed workflow since the first sweep), writes, then plans against the project as written and pauses once more (3: any trigger of a workflow that reaches the import as written, including a workflow or seat file that appeared just before the write). Residual: a trigger whose fire time falls inside the few milliseconds between sweep 2 and sweep 3 can start one run on the new content; a workflow that came to reach the import only between the re-check and the write is paused by sweep 3 but was not in the list the person confirmed (the response lists its trigger ids). No test can fail first here: there is no hook inside the window.
+- **L3, listed triggers.** `pause` now returns every trigger of the listed workflows that is `paused:owner` once it ran, so an apply after a refused one lists the triggers the refused attempt paused. Trust test `an_apply_after_a_refused_one_lists_the_triggers_the_refused_one_paused` (red run above).
+- **L2, other files not traced (owner question, not built).** Replaced table, schema, Source and dashboard files, and teams merged into `company.yaml`, are not traced to outside seats or workflows that read them. Recommendation: trace them in a follow-up story, and until then say in the confirm words that these are not traced.
+
 4. **Follow-up: `ask_seat`.** When `ask_seat` gets its runtime, a step that asks an imported (or reached) seat must be added to `WorkflowUses` as a seat it runs. Recorded on `outside_reach`'s doc and in the PR body; not built here.
 
 ## Finishes
 - finished 2026-12-17T17:42:47Z, source 5aecb9b13fd4
 - finished 2026-12-17T18:34:35Z, source 857ad35a4805
+- finished 2026-12-17T19:14:52Z, source a2f0b77e3c07
