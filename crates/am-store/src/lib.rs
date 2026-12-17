@@ -1373,6 +1373,12 @@ pub enum WriteCommand {
     DismissNotice {
         notice_id: String,
     },
+    /// Story 4.18c (verify of PR 219's round-1 commit): after a person's
+    /// confirmed Reload, once a fresh hold says not held, the open
+    /// `config_held` notices close, dismissed by that person. Refused, with
+    /// nothing written, for anyone but a person. Audited `notice.dismissed`
+    /// per notice; none open writes nothing.
+    CloseHeldNotice,
     /// Story 2.7 (AD-31, AD-35): one capability probe of an Account and
     /// model, at the writer's time, with `passed` set when both parts
     /// passed. `destination` is the Account's `<provider> <base_url>` then;
@@ -1515,6 +1521,7 @@ impl WriteCommand {
             | WriteCommand::RaiseNotice { .. }
             | WriteCommand::PauseWithNotice { .. }
             | WriteCommand::DismissNotice { .. }
+            | WriteCommand::CloseHeldNotice
             | WriteCommand::Load(_) => return None,
             WriteCommand::RecordOfferedTools { step_run_id, tools } => {
                 let mut names = tools.clone();
@@ -3996,6 +4003,9 @@ pub(crate) fn execute(
         }
         WriteCommand::DismissNotice { notice_id } => {
             built = Some(vec![notice::dismiss(tx, actor, notice_id, &now)?]);
+        }
+        WriteCommand::CloseHeldNotice => {
+            built = Some(notice::close_held(tx, actor, &now)?);
         }
         WriteCommand::RecordProbe {
             account_id,

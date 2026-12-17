@@ -315,14 +315,21 @@ pub(crate) fn raise(
     ))
 }
 
-/// Story 4.18c (review round 1 of PR 219): a person's approval of the
-/// project's grant set lifts the hold, so it closes the open hold notice,
-/// as dismissed by that person, in the approval's transaction.
+/// [`crate::WriteCommand::CloseHeldNotice`] (story 4.18c, verify of PR
+/// 219's round-1 commit): closes every open hold notice, as dismissed by
+/// the person whose confirmed Reload ended with a fresh hold saying not
+/// held. A person only; an approval alone never closes it.
 pub(crate) fn close_held(
     tx: &Transaction,
     actor: &Actor,
     now: &str,
 ) -> Result<Vec<Entry>, StoreError> {
+    if !matches!(actor, Actor::Human { .. }) {
+        return Err(refused(format!(
+            "only a person's confirmed Reload closes the hold notice; {} cannot",
+            actor.describe()
+        )));
+    }
     let ids: Vec<String> = {
         let mut st =
             tx.prepare("SELECT id FROM notices WHERE kind = ?1 AND status = 'open' ORDER BY id")?;

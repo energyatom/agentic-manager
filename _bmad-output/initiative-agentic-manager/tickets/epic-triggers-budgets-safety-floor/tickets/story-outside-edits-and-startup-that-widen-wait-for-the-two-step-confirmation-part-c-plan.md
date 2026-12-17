@@ -15,7 +15,7 @@ review_loop_iteration: 0
 context:
   - '{project-root}/AGENTS.md'
   - '{project-root}/_bmad-output/initiative-agentic-manager/tickets/epic-triggers-budgets-safety-floor/tickets/story-outside-edits-and-startup-that-widen-wait-for-the-two-step-confirmation-part-b-plan.md'
-source_seal: cc3ce7046dd03bce9840f994e2f9ba8f2688f075eb6dd0c56570cd705c2df2dd
+source_seal: f6f0f1a9caa5d05526f0fd442e80851fa8ed25426dff88afe87484eff77a1815
 ---
 
 # Plan: story 4.18c
@@ -133,6 +133,27 @@ error: could not compile `am-e2e` (test "widening_reload_cleanup_delete") due to
 
 The two am-config tests (the review's Proposal and import gaps) pass before any change: 4.18c's `covers` already refuses both, so they guard it. So does the gate unit test (`a_run_from_before_the_path_is_refused_as_moved_on_an_account_with_a_path`): the fail-closed resume was built in 4.18c and is pinned now. am-app's `mismatched types` are `notice_hold`'s new `Result<(), String>`.
 
+### Red run (verify of ee9f411)
+
+Run on 2026-12-18 in the worktree (`CARGO_TARGET_DIR=~/cargo-target/s418c`) on the unchanged source of ee9f411; only tests and this plan were edited.
+
+```text
+=== store
+error[E0599]: no variant, associated function, or constant named `CloseHeldNotice` found for enum `WriteCommand` in the current scope
+error: could not compile `am-store` (test "run_path_hold_notice") due to 2 previous errors
+=== e2e
+        FAIL [   1.261s] ( 7/13) am-e2e::widening_reload_cleanup_delete an_approval_of_files_edited_since_leaves_the_notice_open
+    assertion `left == right` failed: the approval does not close the notice of a hold that stands
+      left: 0
+     right: 1
+        PASS [   1.268s] ( 8/13) am-e2e::widening_reload_cleanup_delete a_reload_by_the_app_is_refused_and_leaves_the_notice
+        PASS [   1.280s] ( 9/13) am-e2e::widening_reload_cleanup_delete a_waiting_migration_keeps_the_notice_open_through_a_reload
+        PASS [  11.345s] (13/13) am-e2e::widening_reload_destinations a_reload_whose_take_in_fails_settles_the_notice_by_a_fresh_hold
+     Summary [  11.345s] 13 tests run: 12 passed, 1 failed, 0 skipped
+```
+
+Way (b) fails first (an approval of the files as looked, edited since, closed the notice of a hold that stands). Way (a) was probed first as "the notice stays open": it failed because after the take-in fails `hold()` says not held (the project's record holds the moved destination; Key use refuses the key until the user file is taken in, story 4.18b), so the hold does not stand there; the test now pins that the notice follows a fresh hold. Way (c) is not reachable: an older file is a load error, so `check()` and `reload()` refuse before any approval ("the config on disk has errors"); the test guards that. The non-Human Reload passes before: the writer refuses it. The store test fails to compile on the new command.
+
 ### Build notes
 
 - Store: migration 0052 (`run_accounts.path`, `notices` rebuilt with `config_held`); `RunDestination.path` written by `CreateRun` and `StartQueuedRun` and read by `run_destinations`; `NOTICE_CONFIG_HELD`, accepted by `notice::raise`. 27 schema-version pins in 20 am-store test files moved from 51 to 52 (Edit, one per file).
@@ -149,18 +170,26 @@ The two am-config tests (the review's Proposal and import gaps) pass before any 
 - Item 4 (ids repeated in words): unchanged, owner question 2.
 - Gaps: `am-config/tests/cleanup_delete_writes.rs` (a Proposal's edit and an import's batch, both refused under an exactly listed consent; they guard 4.18c's `covers`); gate's unit test for a pre-0052 run resumed on an Account with a path; the serve seam is `grant_hold::announce_hold(reloader, store, say)`, which `main.rs` now calls, driven by the e2e test.
 
+### Verify of ee9f411 (build notes)
+
+- MEDIUM: `grant_set::apply_approve` no longer closes the hold notice. The new `WriteCommand::CloseHeldNotice` (a person only; audited `notice.dismissed` per notice) closes the open `config_held` notices. am-app's `Reloader::reload`, once the approval is written, finishes the take-in (`take_in_after_approval`), then `settle_hold_notice` reads a fresh `hold()`: not held closes the notice as dismissed by the confirming person; held (or unreadable) raises or refreshes it through `RaiseNotice`'s one transaction, so a different hold after a close is raised in the same session. A write failure there is not the Reload's (the next start raises it). The trait's `hold` body moved, unchanged, to `Reloader::hold_now`.
+- NIT: the Verification run's line about the serve startup's notice call is gone.
+
 ### Verification run
 
 - `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`: clean.
 - `cargo nextest run -p am-store -p am-domain -p am-api -p am-server -p am-config -p am-app -p am-e2e --no-fail-fast`: 3,613 run, 3,611 passed; the 2 failures were this story's own migration test (below), then passed (3 of 3).
 - `cargo nextest run -p xtask -p am-engine`: 572 passed. `cargo xtask check-deps check-forbid denylist runtime-paths fixed-hosts seam-guard`: each passes.
 - Review round 1 of PR 219: fmt and clippy `-D warnings` clean; `cargo nextest run -p am-store -p am-domain -p am-api -p am-server -p am-config -p am-app -p am-e2e -p xtask`: 3,879 passed; the six xtask guards pass. The serve startup call is now driven by a test, through `announce_hold`.
-- Not run: `am-app` with `test-support`, golden-local on a real model, the am-desktop build, a UI check (no UI in this story); the serve startup's notice call is not driven by a test (its function is).
+- Verify of ee9f411: fmt and clippy `-D warnings` clean; `cargo nextest run -p am-store -p am-domain -p am-api -p am-server -p am-config -p am-app -p am-e2e -p xtask`: 3,884 run, 3,883 passed; the one failure was `rule_11_no_engine_raise_or_resume::every_writer_command_is_classified` (the new command unclassified), classified, then 4 of 4 passed; the six xtask guards pass.
+- Not run: `am-app` with `test-support`, golden-local on a real model, the am-desktop build, a UI check (no UI in this story).
 
 ## Plan Change Log
 
 - 2026-12-17: `run_path_hold_notice`'s version-51 setup inserted a `run_accounts` row with no `runs` row; foreign keys are on, so it now inserts the run first. The test's setup was wrong, not the code.
 - 2026-12-17: `connectors_cleanup::validate_refuses_cleanup_delete_until_story_4_17` pinned the loader's refusal; it is now `validate_accepts_cleanup_delete` (the owner lifted it).
+- 2026-12-18: the take-in test (way a) first expected the notice to stay open; `hold()` says not held after the take-in fails (4.18b's design), so it now pins that the notice follows a fresh hold. Way (c)'s test first probed whether `check()` offers a Reload while a migration waits; it refuses, so the test pins that.
+- 2026-12-18: `rule_11_no_engine_raise_or_resume`'s KNOWN list gains `CloseHeldNotice` (a new writer command fails it until classified).
 
 ## Review Triage Log
 
@@ -175,3 +204,4 @@ The two am-config tests (the review's Proposal and import gaps) pass before any 
 
 - finished 2026-12-17T12:53:44Z, source 961522afa0dd
 - finished 2026-12-17T18:16:50Z, source cc3ce7046dd0
+- finished 2026-12-17T19:00:12Z, source f6f0f1a9caa5

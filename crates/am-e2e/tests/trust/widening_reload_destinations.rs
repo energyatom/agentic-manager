@@ -292,3 +292,98 @@ async fn the_hold_says_held_while_this_macs_accounts_records_cannot_be_read() {
         hold.words
     );
 }
+
+fn held_notices(store: &Store) -> Vec<am_store::NoticeRow> {
+    store
+        .reader()
+        .unwrap()
+        .open_notices()
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.kind == am_store::NOTICE_CONFIG_HELD)
+        .collect()
+}
+
+/// Verify of PR 219's round-1 commit (MEDIUM, way a): the project's
+/// approval is written, then this Mac's Accounts file's take-in fails
+/// (`user.lock` held past its wait). The Reload is refused (`Failed`) and
+/// the notice then follows a fresh hold, not the approval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_whose_take_in_fails_settles_the_notice_by_a_fresh_hold() {
+    let cli = support::cli();
+    add_keyless(&cli.places).await;
+    let root = cli.copy_of("scheduled");
+    hand_edit(&root, SEAT, "account: local-lmstudio", "account: llama");
+    cli.open_once(&root);
+    let db = cli.db(&root);
+    approve(&Store::open(&db).unwrap(), &root, GrantReason::FirstLoad);
+    let places = cli.places.clone();
+    let s = served_on(cli, root.clone()).await;
+    let project_id = am_config::read_company(&root)
+        .unwrap()
+        .project_id
+        .expect("an id")
+        .to_string();
+    let reloader = am_app::grant_hold::reloader(&places, &root, s.store.clone(), &project_id);
+    let preview = reloader.check().unwrap_or_else(|r| panic!("{}", r.words));
+    reloader
+        .reload(person(), &preview.files_hash, &preview.widenings, &[])
+        .unwrap_or_else(|r| panic!("setup: {}", r.words));
+    assert_eq!(destinations(&db), vec![llama(8080)]);
+
+    let file = places.user.accounts_file();
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replace(URL, MOVED)).unwrap();
+    let mut said = Vec::new();
+    am_app::grant_hold::announce_hold(reloader.as_ref(), &s.store, &mut |l: &str| {
+        said.push(l.to_string())
+    });
+    let open = held_notices(&s.store);
+    assert_eq!(open.len(), 1, "{said:?} {open:?}");
+    let version = approved(&db).expect("approved").version;
+
+    let preview = reloader.check().unwrap_or_else(|r| panic!("{}", r.words));
+    let guard =
+        am_store::user::UserStore::locked(&places.user, std::time::Duration::from_secs(5)).unwrap();
+    let r = reloader.reload(person(), &preview.files_hash, &preview.widenings, &[]);
+    drop(guard);
+
+    let Err(refusal) = r else {
+        panic!("the take-in went through with user.lock held");
+    };
+    assert_eq!(
+        refusal.kind,
+        am_server::ReloadRefusalKind::Failed,
+        "{}",
+        refusal.words
+    );
+    assert_eq!(
+        approved(&db).expect("approved").version,
+        version + 1,
+        "the project's approval was written"
+    );
+    // The project's record now holds the moved destination, so the project
+    // is not held; Key use refuses the key while the user file is not
+    // taken in (story 4.18b). The notice follows that fresh hold: closed.
+    let hold = reloader.hold().unwrap();
+    assert!(!hold.held, "{hold:?}");
+    assert!(
+        held_notices(&s.store).is_empty(),
+        "the notice follows the hold"
+    );
+    let closed = s
+        .store
+        .reader()
+        .unwrap()
+        .notice(&open[0].id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        closed
+            .dismissed_by
+            .as_deref()
+            .unwrap_or("")
+            .contains("owner"),
+        "{closed:?}"
+    );
+}

@@ -176,3 +176,60 @@ fn only_the_app_raises_the_held_notice() {
     assert_eq!(n.kind, "config_held");
     assert_eq!(n.status, "open");
 }
+
+/// Verify of PR 219's round-1 commit (MEDIUM): a person's approval alone
+/// does not close the hold notice (the hold may still stand after it); the
+/// app closes it with its own command once a fresh hold says not held,
+/// for the confirming person only.
+#[test]
+fn an_approval_leaves_the_held_notice_and_only_a_person_closes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("state.db")).unwrap();
+    let app = Actor::System {
+        component: "server".into(),
+    };
+    let person = Actor::Human {
+        person: "owner".into(),
+        hat: "Owner".into(),
+    };
+    let id = am_store::new_id();
+    store
+        .writer()
+        .exec(
+            app.clone(),
+            WriteCommand::RaiseNotice {
+                notice: held_notice(&id),
+            },
+        )
+        .unwrap();
+    let files: std::collections::BTreeMap<String, Vec<u8>> =
+        [("company.yaml".to_string(), b"name: a\n".to_vec())].into();
+    store
+        .writer()
+        .approve_grant_set(
+            person.clone(),
+            am_store::GrantApproval {
+                reason: am_store::GrantReason::FirstLoad,
+                files,
+                outside_edits: Vec::new(),
+                widened: Vec::new(),
+            },
+        )
+        .unwrap();
+    let n = store.reader().unwrap().notice(&id).unwrap().unwrap();
+    assert_eq!(n.status, "open", "the approval leaves it: {n:?}");
+
+    let refused = store.writer().exec(app, WriteCommand::CloseHeldNotice);
+    assert!(refused.is_err(), "only a person's confirmation closes it");
+    assert_eq!(
+        store.reader().unwrap().notice(&id).unwrap().unwrap().status,
+        "open"
+    );
+    store
+        .writer()
+        .exec(person, WriteCommand::CloseHeldNotice)
+        .expect("the person's confirmation closes it");
+    let n = store.reader().unwrap().notice(&id).unwrap().unwrap();
+    assert_eq!(n.status, "dismissed");
+    assert!(n.dismissed_by.as_deref().unwrap_or("").contains("owner"));
+}

@@ -189,6 +189,10 @@ const KNOWN: &[&str] = &[
     // raises no cap, and no command applies or resolves one
     // (proposal_human_only).
     "RaiseProposal",
+    // Story 4.18c (verify of PR 219's round-1 commit): a person's confirmed
+    // Reload closes the hold notice once a fresh hold says not held; Human
+    // only, it resumes no schedule and raises no cap (run_path_hold_notice).
+    "CloseHeldNotice",
 ];
 
 /// A new writer command fails here until it is classified (does it resume

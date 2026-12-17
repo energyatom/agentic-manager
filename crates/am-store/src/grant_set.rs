@@ -362,9 +362,6 @@ pub(crate) fn apply_approve(
         destinations.as_deref(),
         &now,
     )?);
-    // Story 4.18c (review round 1 of PR 219): the hold this approval lifts
-    // leaves the Inbox with it.
-    entries.extend(crate::notice::close_held(&tx, actor, &now)?);
     for (action, target, args) in &entries {
         crate::audit::append(&tx, actor, action, target, "ok", args.as_ref(), &now)?;
     }

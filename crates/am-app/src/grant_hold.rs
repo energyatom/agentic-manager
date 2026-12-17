@@ -69,7 +69,7 @@ fn approved_of(store: &Store) -> Result<Option<ApprovedGrantSet>, String> {
 /// `config_held` notice for a hold, its `words` stored as untrusted detail.
 /// The store checks and writes in one transaction: while one is open, its
 /// detail is refreshed instead (review round 1 of PR 219); a person's
-/// approval that lifts the hold closes it.
+/// confirmed Reload closes it only when a fresh hold then says not held.
 pub fn notice_hold(store: &Store, words: &str) -> Result<(), String> {
     let id = am_store::new_id();
     let notice = am_store::NewNotice {
@@ -809,6 +809,53 @@ impl ConfigReloader for Reloader {
                 destinations,
             )
             .map_err(failed)?;
+        // Verify of PR 219's round-1 commit (MEDIUM): the approval never
+        // closes the hold notice itself; once the Reload is over (taken in
+        // or not), a fresh hold decides: not held closes it as dismissed
+        // by this person, held refreshes it with the hold's words.
+        let finished = self.take_in_after_approval(by.clone(), &looked, changed, reason, version);
+        settle_hold_notice(self, &self.store, by);
+        finished
+    }
+
+    fn hold(&self) -> Result<ConfigHoldDto, String> {
+        self.hold_now()
+    }
+}
+
+/// After a person's confirmed Reload (story 4.18c, verify of PR 219's
+/// round-1 commit): a fresh [`ConfigReloader::hold`] decides the hold
+/// notice. Not held: the open `config_held` notices close, dismissed by
+/// `by`; held (or the hold cannot be read): the notice is raised or
+/// refreshed with the hold's words. A failure to write it is not the
+/// Reload's: the next start raises it again.
+fn settle_hold_notice(reloader: &dyn ConfigReloader, store: &Store, by: Actor) {
+    let words = match reloader.hold() {
+        Ok(hold) if !hold.held => {
+            let _ = store
+                .writer()
+                .exec(by, am_store::WriteCommand::CloseHeldNotice);
+            return;
+        }
+        Ok(hold) => hold.words,
+        Err(e) => format!(
+            "The approved grant set could not be read ({e}), so nothing runs until it can. {HOLD_FIX}."
+        ),
+    };
+    let _ = notice_hold(store, &words);
+}
+
+impl Reloader {
+    /// The rest of a confirmed Reload once the project's approval is
+    /// written: this Mac's Accounts file's take-in and the History ids.
+    fn take_in_after_approval(
+        &self,
+        by: Actor,
+        looked: &Looked,
+        changed: Vec<String>,
+        reason: GrantReason,
+        version: u32,
+    ) -> Result<ConfigReloadedDto, ReloadRefusal> {
         if let Some(user) = &looked.user {
             let not_taken = "This project's approval was recorded, but this Mac's Accounts file was not taken in, so its keys stay unread until a Reload takes it in";
             let not_done = |what: String| {
@@ -848,7 +895,8 @@ impl ConfigReloader for Reloader {
         })
     }
 
-    fn hold(&self) -> Result<ConfigHoldDto, String> {
+    /// [`ConfigReloader::hold`]'s body.
+    fn hold_now(&self) -> Result<ConfigHoldDto, String> {
         // Owner, 2026-12-17: a migration listing that fails holds (fail
         // closed), naming the error; it is never read as "none waits".
         let migrations = match am_config::migration_offers(&self.root) {

@@ -18,6 +18,8 @@ mod server;
 #[path = "support/grant.rs"]
 mod grant;
 
+use std::sync::Arc;
+
 use am_store::{GrantReason, Store};
 use grant::*;
 use serde_json::json;
@@ -169,8 +171,8 @@ async fn the_reloader_itself_refuses_an_untyped_source_id() {
 
 /// Review round 1 of PR 219 (item 2 and the serve seam): serve's startup
 /// says the hold and puts one `config_held` notice in the Inbox; saying it
-/// again keeps one; the person's confirmed Reload lifts the hold and closes
-/// it in the approval's transaction.
+/// again keeps one; the person's confirmed Reload lifts the hold and, once
+/// a fresh hold says not held, closes it (verify of the round-1 commit).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn serve_startup_raises_one_notice_and_the_confirmed_reload_closes_it() {
     let s = deleting().await;
@@ -214,6 +216,124 @@ async fn serve_startup_raises_one_notice_and_the_confirmed_reload_closes_it() {
             .contains("owner"),
         "{closed:?}"
     );
+}
+
+fn reloader_of(s: &Served) -> Arc<dyn am_server::ConfigReloader> {
+    am_app::grant_hold::reloader(
+        &s.cli.places,
+        &s.root,
+        s.store.clone(),
+        &project_id(&s.root),
+    )
+}
+
+fn announce(s: &Served, reloader: &dyn am_server::ConfigReloader) -> Vec<String> {
+    let mut said = Vec::new();
+    am_app::grant_hold::announce_hold(reloader, &s.store, &mut |l: &str| said.push(l.to_string()));
+    said
+}
+
+/// Verify of PR 219's round-1 commit (MEDIUM, way b): the approval records
+/// the files as the Reload looked at them; an edit on disk after that look
+/// leaves the project held, so the approval leaves the notice open, and
+/// the hold's words refresh it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approval_of_files_edited_since_leaves_the_notice_open() {
+    let cli = support::cli();
+    let root = cli.copy_of("drop-folder");
+    cli.open_once(&root);
+    let db = cli.db(&root);
+    approve(&Store::open(&db).unwrap(), &root, GrantReason::FirstLoad);
+    let looked = am_config::grant_files(&root);
+    hand_edit(
+        root.as_path(),
+        "sources/drops.yaml",
+        "output:",
+        "cleanup: delete\noutput:",
+    );
+    let s = served_on(cli, root).await;
+    let reloader = reloader_of(&s);
+    let said = announce(&s, reloader.as_ref());
+    let open = held_notices(&s);
+    assert_eq!(open.len(), 1, "{said:?}");
+
+    s.store
+        .writer()
+        .approve_grant_set(
+            grant::person(),
+            am_store::GrantApproval {
+                reason: GrantReason::Reload,
+                files: looked,
+                outside_edits: Vec::new(),
+                widened: Vec::new(),
+            },
+        )
+        .unwrap();
+    let hold = reloader.hold().unwrap();
+    assert!(hold.held, "the edit after the look still holds: {hold:?}");
+    assert_eq!(
+        held_notices(&s).len(),
+        1,
+        "the approval does not close the notice of a hold that stands"
+    );
+    announce(&s, reloader.as_ref());
+    let still = held_notices(&s);
+    assert_eq!(still.len(), 1);
+    assert_eq!(still[0].id, open[0].id);
+}
+
+/// Verify of PR 219's round-1 commit (MEDIUM, way c): while a config
+/// migration waits, a person's Reload leaves the project held, so the
+/// notice stays open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_migration_keeps_the_notice_open_through_a_reload() {
+    let cli = support::cli();
+    let root = cli.copy_of("scheduled");
+    cli.open_once(&root);
+    let db = cli.db(&root);
+    approve(&Store::open(&db).unwrap(), &root, GrantReason::FirstLoad);
+    hand_edit(
+        &root,
+        "workflows/hello.yaml",
+        "schema_version: 2\n",
+        "schema_version: 1\n",
+    );
+    let s = served_on(cli, root).await;
+    let reloader = reloader_of(&s);
+    let said = announce(&s, reloader.as_ref());
+    assert_eq!(held_notices(&s).len(), 1, "{said:?}");
+    // An older file is a load error, so the Reload is refused before any
+    // approval: an approval cannot go through while a migration waits.
+    let Err(refused) = reloader.check() else {
+        panic!("a Reload was offered while a migration waits");
+    };
+    assert!(refused.words.contains("errors"), "{}", refused.words);
+    let r = reloader.reload(grant::person(), "", &[], &[]);
+    assert!(r.is_err(), "nothing is taken in");
+    assert_eq!(s.approved().unwrap().version, 1, "nothing written");
+    assert!(reloader.hold().unwrap().held);
+    assert_eq!(held_notices(&s).len(), 1, "the notice stays open");
+}
+
+/// A Reload by anyone but a person is refused and leaves the notice open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_by_the_app_is_refused_and_leaves_the_notice() {
+    let s = deleting().await;
+    let reloader = reloader_of(&s);
+    announce(&s, reloader.as_ref());
+    assert_eq!(held_notices(&s).len(), 1);
+    let preview = reloader.check().unwrap_or_else(|r| panic!("{}", r.words));
+    let r = reloader.reload(
+        am_domain::Actor::System {
+            component: "server".into(),
+        },
+        &preview.files_hash,
+        &preview.widenings,
+        &["drops".to_string()],
+    );
+    assert!(r.is_err(), "the app does not confirm a Reload");
+    assert_eq!(s.approved().unwrap().version, 1, "nothing written");
+    assert_eq!(held_notices(&s).len(), 1, "the notice stays open");
 }
 
 /// The body stays strict: a misspelt field is refused before anything is
