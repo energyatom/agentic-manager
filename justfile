@@ -120,11 +120,14 @@ sandbox:
 # commit hook refuses an edited script that names git and commit), so they
 # run here. Each test makes scratch repos with git, so git's own variables
 # (a hook's GIT_DIR, GIT_INDEX_FILE, ...) are dropped first. No python3 fails.
+# Owner decision 2 (2026-12-17): python3 is /usr/bin/python3 and the tests
+# (and the git and python3 they start) run with the system dirs as PATH.
 hook-tests:
     #!/usr/bin/env bash
     set -euo pipefail
-    if ! command -v python3 >/dev/null 2>&1; then
-        echo "hook-tests: python3 is missing, so the hook tests cannot run" >&2
+    export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+    if [ ! -x /usr/bin/python3 ]; then
+        echo "hook-tests: /usr/bin/python3 is missing, so the hook tests cannot run" >&2
         exit 1
     fi
     for v in $(env | sed -n -E 's/^(GIT_[A-Za-z0-9_]*)=.*/\1/p'); do
@@ -132,7 +135,7 @@ hook-tests:
     done
     for t in .claude/hooks/test_*.py; do
         echo "hook-tests: $t"
-        python3 -I "$t"
+        /usr/bin/python3 -I "$t"
     done
 
 # DR-376: the gate's first and last steps, for git's reference-transaction
@@ -142,12 +145,13 @@ hook-tests:
 # tip and `git commit` process if it is unchanged, so that commit may put it
 # on the branch (single use, 10 minutes). Outside a plain git commit's own
 # pre-commit (CI, a run by hand) both write nothing. Both run main's
-# committed gate (the worktree's copy only while main has none).
+# committed gate (the worktree's copy only while main has none), with
+# /usr/bin/python3 and the system dirs as PATH (owner decision 2, 2026-12-17).
 gate-start:
-    python3 -I -c "$(git cat-file blob refs/heads/main:.claude/hooks/ref_gate.py 2>/dev/null || cat .claude/hooks/ref_gate.py)" start
+    PATH=/usr/bin:/bin:/usr/sbin:/sbin /usr/bin/python3 -I -c "$(/usr/bin/git cat-file blob refs/heads/main:.claude/hooks/ref_gate.py 2>/dev/null || /bin/cat .claude/hooks/ref_gate.py)" start
 
 gate-stamp:
-    python3 -I -c "$(git cat-file blob refs/heads/main:.claude/hooks/ref_gate.py 2>/dev/null || cat .claude/hooks/ref_gate.py)" stamp
+    PATH=/usr/bin:/bin:/usr/sbin:/sbin /usr/bin/python3 -I -c "$(/usr/bin/git cat-file blob refs/heads/main:.claude/hooks/ref_gate.py 2>/dev/null || /bin/cat .claude/hooks/ref_gate.py)" stamp
 
 # Sign the built extract helper into the App Sandbox (macOS, ad hoc).
 sign-helpers:

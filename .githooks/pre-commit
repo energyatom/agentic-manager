@@ -12,12 +12,28 @@
 # needs failing-test output under the plan's "Red run", and none may change
 # after the plan is finished unless it was reopened. It reads the index being
 # committed, so it runs before GIT_INDEX_FILE is dropped below.
+#
+# Owner decision 2 (2026-12-17, DR-376 (p)): nothing is found on the
+# inherited PATH, where a planted ~/.local/bin/just could stamp every commit
+# with no checks. PATH is the system dirs (the cargo bin dir is appended,
+# last, below), python3 is /usr/bin/python3 and just the first executable of
+# a fixed list of install locations, never looked up; either missing refuses.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+py=/usr/bin/python3
+just_bin=""
+for j in /opt/homebrew/bin/just /usr/local/bin/just /usr/bin/just; do
+    if [ -f "$j" ] && [ -x "$j" ]; then
+        just_bin=$j
+        break
+    fi
+done
 plan_gate="$(dirname "$0")/../.claude/hooks/plan_gate.py"
-if ! command -v python3 >/dev/null 2>&1 || [ ! -f "$plan_gate" ]; then
-    echo "pre-commit: the plan gate cannot run (python3 or $plan_gate is missing); commit refused." >&2
+if [ ! -x "$py" ] || [ ! -f "$plan_gate" ]; then
+    echo "pre-commit: the plan gate cannot run ($py or $plan_gate is missing); commit refused." >&2
     exit 1
 fi
-python3 -I "$plan_gate" check || { echo "pre-commit: commit refused." >&2; exit 1; }
+"$py" -I "$plan_gate" check || { echo "pre-commit: commit refused." >&2; exit 1; }
 #
 # git runs hooks with GIT_DIR and GIT_INDEX_FILE set; in a linked worktree
 # GIT_DIR is the absolute .git/worktrees/<name>. A test that runs `git init`
@@ -52,10 +68,14 @@ if [ -z "$linked" ] && [ -n "${CLAUDECODE:-}" ]; then
     echo "pre-commit: an agent never runs the gate in the main checkout; commit from a linked worktree (git -C <worktree> commit ...); commit refused." >&2
     exit 1
 fi
-if ! command -v just >/dev/null 2>&1; then
-    echo "pre-commit: 'just' is not installed, so 'just check' cannot run; commit refused." >&2
+if [ -z "$just_bin" ]; then
+    echo "pre-commit: 'just' is not installed at /opt/homebrew/bin, /usr/local/bin or /usr/bin, so 'just check' cannot run; commit refused." >&2
     exit 1
 fi
+# cargo and its tools (rustup's proxies), after the system dirs, so nothing
+# there is found before /usr/bin's git, sh or python3.
+PATH="$PATH:${CARGO_HOME:-${HOME:-}/.cargo}/bin"
+export PATH
 # Shared build cache (owner rule 2026-11-23, structural 2026-12-01): a linked
 # worktree never runs the gate against the shared CARGO_TARGET_DIR; since the
 # owner's 2026-12-15 rule each worktree builds into its own dir,
@@ -200,10 +220,10 @@ fi
 # What is locked and measured is what is built into.
 CARGO_TARGET_DIR="$lock_dir"
 export CARGO_TARGET_DIR
-command -v python3 >/dev/null 2>&1 || stop "python3 is not available, so the target dir cannot be locked"
+[ -x "$py" ] || stop "$py is not available, so the target dir cannot be locked"
 [ -f "$helper" ] || stop "cannot lock the target dir: $helper is missing"
 rc=0
-python3 -I "$helper" "$lock_dir" just check || rc=$?
+"$py" -I "$helper" "$lock_dir" "$just_bin" check || rc=$?
 # 73, 74 and 75: no room or no lock, nothing ran; the helper has said why.
 if [ "$rc" -ge 73 ] && [ "$rc" -le 75 ]; then
     echo "pre-commit: commit refused." >&2

@@ -462,6 +462,32 @@ def judge(ref, new, used, gitpid, pin, misplaced):
     return why
 
 
+def put_back_renamed_log(deletes):
+    """Owner decision 3 (2026-12-17): `branch -m/-M` moves the old name's
+    reflog to logs/refs/.tmp-renamed-log before its transactions, and when this
+    hook refuses one git dies without moving it back, so every later
+    -c/-C/-m/-M fails until it is removed. Called only when this hook refuses
+    a transaction that deletes a branch. A deleted branch that still exists
+    with no reflog gets it back (git's own rollback); otherwise it is kept in
+    am-ref-gate/renamed-logs/. It moves a reflog only, which the gate never
+    trusts. Returns what it did, or None."""
+    common = out("rev-parse", "--path-format=absolute", "--git-common-dir")
+    tmp = os.path.join(common, "logs", "refs", ".tmp-renamed-log")
+    if not deletes or os.path.islink(tmp) or not os.path.isfile(tmp):
+        return None
+    for ref in deletes:
+        log = os.path.join(common, "logs", *ref.split("/"))
+        if current(ref) and not os.path.lexists(log):
+            os.makedirs(os.path.dirname(log), exist_ok=True)
+            os.rename(tmp, log)
+            return "git's temporary log of the rename was put back as the reflog of %s" % ref
+    keep = os.path.join(stamp_dir(), "renamed-logs")
+    os.makedirs(keep, exist_ok=True)
+    dest = os.path.join(keep, "%d.%d" % (int(time.time() * 1000), os.getpid()))
+    os.rename(tmp, dest)
+    return "git's temporary log of the rename (the old name's reflog) was kept as %s" % dest
+
+
 def txn(state, gitpid, gitdir, base):
     global GITDIR, BASE
     if state in ("preparing", "committed", "aborted"):
@@ -472,7 +498,7 @@ def txn(state, gitpid, gitdir, base):
     data = sys.stdin.buffer.read().decode("utf-8")
     pin = read_pin()
     misplaced = main_misplaced(pin)
-    used, refusals, seen, tips, main_to = [], [], set(), [], None
+    used, refusals, seen, tips, main_to, deletes = [], [], set(), [], None, []
     for line in data.splitlines():
         if not line:
             continue
@@ -480,6 +506,8 @@ def txn(state, gitpid, gitdir, base):
         if len(parts) != 3 or not parts[2]:
             raise RuntimeError("unreadable update line %r" % line)
         _, new, ref = parts
+        if ref.startswith("refs/heads/") and set(new) == {"0"} and ref not in deletes:
+            deletes.append(ref)
         if (ref, new) in seen:
             continue
         seen.add((ref, new))
@@ -492,6 +520,12 @@ def txn(state, gitpid, gitdir, base):
                 main_to = new
     if refusals:
         sys.stderr.write("ref gate: refused " + "; ".join(refusals) + ". " + HELP + "\n")
+        try:
+            did = put_back_renamed_log(deletes)
+        except Exception as e:  # the refusal stands whatever happens here
+            did = "git's temporary log of the rename could not be put back: %s" % e
+        if did:
+            sys.stderr.write("ref gate: %s.\n" % did)
         return 1
     for path in used:
         os.unlink(path)  # single use

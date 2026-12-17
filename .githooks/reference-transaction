@@ -17,15 +17,26 @@
 # main's copy runs while main is on origin/main; else origin/main's (installing
 # it). A worktree's own copy never runs. Otherwise, in a shallow repository and
 # on any error, the update is refused (fail closed).
+#
+# Owner decision 1 (2026-12-17): git writes branches into its common dir and
+# objects into its object dir, which GIT_COMMON_DIR and GIT_OBJECT_DIRECTORY
+# can name apart from GIT_DIR, and `env -i` drops them. So before the scrub it
+# notes (by expansion only) whether either is set and asks git for the common
+# dir it writes; after it, either variable set (even empty) or that common
+# dir not being the judged git dir's refuses.
 case "${1:-}" in
     --clean) ;;
     *) gd=$(/usr/bin/git rev-parse --absolute-git-dir </dev/null 2>/dev/null) || gd=""
+        cd0=$(/usr/bin/git rev-parse --path-format=absolute --git-common-dir </dev/null 2>/dev/null) || cd0=""
         exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C HOME="${HOME:-/}" \
-        GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null GIT_CONFIG_NOSYSTEM=1 /bin/sh "$0" --clean "$gd" "$@" ;;
+        GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null GIT_CONFIG_NOSYSTEM=1 /bin/sh "$0" --clean "$gd" "$cd0" \
+        "${GIT_COMMON_DIR+GIT_COMMON_DIR }${GIT_OBJECT_DIRECTORY+GIT_OBJECT_DIRECTORY}" "$@" ;;
 esac
-shift
-gd=${1:-}
-shift
+[ "$#" -ge 4 ] || exit 1
+gd=$2
+cd0=$3
+named=$4
+shift 4
 fail() {
     echo "ref gate: $1; ref update refused (fail closed, DR-376)." >&2
     exit 1
@@ -40,7 +51,12 @@ case "$gd" in
 esac
 lines=$(/bin/cat) || fail "cannot read the updates"
 [ -n "$lines" ] || exit 0
+[ -z "$named" ] || fail "$named is set, so git may write another repository's refs or objects than the one judged"
 common=$(git rev-parse --path-format=absolute --git-common-dir) || fail "cannot find the common git folder"
+c_judged=$(cd "$common" 2>/dev/null && pwd -P) || fail "cannot find the common git folder"
+c_written=$(cd "$cd0" 2>/dev/null && pwd -P) || fail "cannot find the common git folder git writes"
+[ -n "$cd0" ] && [ "$c_written" = "$c_judged" ] ||
+    fail "git writes the common git folder $c_written, not $c_judged of the repository judged"
 [ ! -e "$common/shallow" ] && [ "$(git rev-parse --is-shallow-repository)" = false ] ||
     fail "this is a shallow repository (.git/shallow), where history cannot be checked"
 # Only updates of tags, remote-tracking refs, notes, stash and git's own

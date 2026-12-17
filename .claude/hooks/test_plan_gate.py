@@ -69,7 +69,16 @@ class PlanGate(unittest.TestCase):
         marker = 'if __name__ == "__main__":'
         with open(lock, "w") as f:
             f.write(helper.replace(marker, "def free_bytes(path):\n    return 10**15\n\n\n" + marker))
-        os.chmod(os.path.join(self.main, ".githooks", "pre-commit"), 0o755)
+        # The pre-commit runs `just` only from fixed install locations, never
+        # from PATH (owner decision 2, 2026-12-17); this copy runs the stub.
+        hook = os.path.join(self.main, ".githooks", "pre-commit")
+        with open(hook) as f:
+            text = f.read()
+        fixed = "/opt/homebrew/bin/just /usr/local/bin/just /usr/bin/just"
+        self.assertIn(fixed, text)
+        with open(hook, "w") as f:
+            f.write(text.replace(fixed, '"%s"' % just))
+        os.chmod(hook, 0o755)
         self.write(TICKETS + "/tickets.toml", '[[epic]]\nid = 4\nslug = "epic-four"\n', self.main)
         self.write(LIB, "pub fn one() {}\n", self.main)
         self.write("docs/note.md", "note\n", self.main)

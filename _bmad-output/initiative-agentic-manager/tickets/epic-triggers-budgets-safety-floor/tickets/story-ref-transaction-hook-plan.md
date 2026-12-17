@@ -594,3 +594,145 @@ was written with Write into the clone's `.git/hooks` instead); the
 `GIT_SHALLOW_FILE` probe; running `test_ref_gate.py` directly; a `cp` joined
 with `py_compile` and `sh -n` of the copied files (re-run as `cp`/`chmod`
 alone).
+
+## Owner decisions (2026-12-17)
+
+1. MEDIUM, repository confusion. `GIT_DIR=<r2>/.git GIT_COMMON_DIR=<r1>/.git`
+   makes git write r1's branches while the stub's `rev-parse
+   --absolute-git-dir` names r2, and `env -i` drops `GIT_COMMON_DIR`, so the
+   gate judged r2. Fix: before its scrub the stub notes (by parameter
+   expansion only, no command) whether `GIT_COMMON_DIR` or
+   `GIT_OBJECT_DIRECTORY` is set, and asks git (`/usr/bin/git rev-parse
+   --git-common-dir`, in git's own environment) for the common dir it writes;
+   after the scrub it refuses when either variable was set (even empty, even
+   to the repository's own folders) or when that common dir, resolved, is not
+   the common dir of the git dir the gate judges.
+2. MEDIUM, PATH. `.githooks/pre-commit` and the justfile ran `just` and
+   `python3` from the inherited PATH, so a planted `~/.local/bin/just` could
+   stamp every commit with no checks. Fix: the pre-commit's first line sets
+   `PATH=/usr/bin:/bin:/usr/sbin:/sbin` (then, once HOME is known, appends
+   the cargo bin dir, `${CARGO_HOME:-$HOME/.cargo}/bin`, last, for `cargo`),
+   and runs `/usr/bin/python3` and `just` by absolute path; the justfile's
+   recipes call `/usr/bin/python3`, and `hook-tests` runs with
+   `PATH=/usr/bin:/bin:/usr/sbin:/sbin`. How the paths were chosen: never from
+   PATH, `command -v` or `which`. `python3` is `/usr/bin/python3`, the
+   SIP-protected system path on macOS and the distribution's on Linux
+   (Python 3.9 on macOS; the hook code runs on it), and the stub already uses
+   it. `just` is the first executable of a fixed list: `/opt/homebrew/bin/just`
+   (Homebrew on Apple Silicon, the v1 target, AD-47), `/usr/local/bin/just`
+   (Homebrew on Intel, a manual install), `/usr/bin/just` (a Linux package);
+   none of them is a PATH entry or a per-user folder. Either missing refuses
+   the commit. The system dirs come before the cargo bin dir, so a `git`,
+   `sh` or `python3` planted there is never found first.
+3. LOW, the rename's temporary log. git 2.54's files backend moves the old
+   name's reflog to `logs/refs/.tmp-renamed-log` before the rename's
+   transactions and, when this hook refuses one, dies without moving it back,
+   so every later `branch -c/-C/-m/-M` failed ("File exists") until it was
+   removed by hand. Fix, in the gate, only when it refuses a transaction that
+   deletes a branch (every rename's transactions do) and the temporary log
+   exists: when a branch the transaction deletes still exists with no reflog
+   (its own delete was refused), the log is put back there, as git's own
+   rollback would; otherwise (the old name is already gone, as in
+   `branch -M x main`) it is moved to `am-ref-gate/renamed-logs/` in the
+   common git dir, kept for recovery, and the refusal says where. Nothing it
+   decides changes: it moves a reflog, which the gate never trusts.
+   Residual (l) notes the remaining race.
+4. Residuals: (k) now names the pin; (p) names the PATH planting, what is
+   closed and what is not; (l) notes what decision 3 leaves.
+
+Residuals as updated (DR-376):
+
+- (k) adds: writing `.git/am-ref-gate/main` (the pin) chooses which gate code
+  runs: the stub loads `ref_gate.py` from whatever commit the pin names, so
+  a same-user write of the pin to a commit holding a gate that lets
+  everything through (made with hooks off) switches the gate off. Accepted
+  under the owner decision, like the ledger and the ref files.
+- (l) as updated: a refused rename may already have deleted the old name
+  (`branch -M x main` deletes x before main's delete is refused). Since
+  decision 3 git's temporary log no longer blocks later renames: it is put
+  back, or kept under `am-ref-gate/renamed-logs/`. Left: if another worktree
+  is renaming a branch at the very moment this hook refuses a branch delete,
+  that rename's temporary log may be moved (its reflog is kept there, the
+  rename then fails or loses its reflog); and a rename refused by something
+  other than this hook is git's own business, as before.
+- (p) as updated: before decision 2 the pre-commit and the justfile ran
+  `just` and `python3` from the inherited PATH, so a planted
+  `~/.local/bin/just` (or `python3`) ahead on PATH could stamp every commit
+  with no checks. Closed: the pre-commit sets PATH to the system dirs (cargo's
+  bin dir last), runs `/usr/bin/python3` and `just` from a fixed list
+  (`/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`), refusing when missing;
+  the justfile's recipes call `/usr/bin/python3`, and `hook-tests`,
+  `gate-start` and `gate-stamp` run with the system dirs as PATH. Not closed:
+  (1) the pre-commit that runs is the main checkout's, so this takes effect
+  only once it is on main and pulled; (2) a same-user write to the fixed
+  locations (`/opt/homebrew/bin` and `/usr/local/bin` are user-writable on a
+  Homebrew Mac) or to the cargo bin dir and the rustup toolchain; (3) the
+  inherited `CARGO_HOME` still names the cargo bin dir, and `RUSTUP_*`
+  (`RUSTUP_TOOLCHAIN`, `RUSTUP_HOME`) and `~/.cargo/config.toml` (`runner`)
+  still choose what cargo runs; (4) exported shell functions are not
+  scrubbed in the pre-commit itself (only names with a `/` are safe from
+  them); (5) a `just check` run outside a commit (CI, by hand) uses whatever
+  `just` and PATH it was given (it stamps nothing; CI is the wall); (6) a
+  recipe between `gate-start` and `gate-stamp` neutering later checks through
+  state outside the repository, as before.
+
+Green run note: the first gate run with the fix failed six
+`xtask/tests/build_hook.rs` tests (five pre-commit cases and the one that runs
+`test_plan_gate.py`): they played `just check` with a stub `just` first on
+PATH, which is the very planting decision 2 closes. As with the free-disk
+stub these tests already put into their copy of `gate_lock.py`, their copy of
+the pre-commit now names the stub in place of the fixed list (`build_hook.rs`
+through `AM_TEST_JUST`, set only for that copy; `test_plan_gate.py` and
+`test_check_before_commit.py` by the stub's literal path), and each asserts
+the fixed list is there first. The real pre-commit has no such seam.
+`test_pre_commit_refuses_without_python3` now runs a copy whose `py=` names a
+missing file, since a python3 left off PATH no longer matters.
+
+Owner question (DR-377 (11), conservative default built): the cargo bin dir
+follows the inherited `CARGO_HOME` (else `~/.cargo/bin`); pinning it to
+`~/.cargo/bin` would break a custom `CARGO_HOME`. Recommendation: keep, and
+scrub `RUSTUP_*` in a later owner-approved pre-commit change.
+
+Finding, not fixed (outside the four decisions): `step()` prunes every file
+in `am-ref-gate/` older than 20 minutes except the ledger, the pin `main`
+included, so the pin usually lasts only until the next stamp after 20 quiet
+minutes; the next update pins main again. With no pin, main moved around the
+hook is still refused unless it is an ancestor of origin/main, where an older
+main's gate would run. Owner question DR-377 (12): exclude the pin from
+pruning (recommendation: yes, one line).
+
+Tests (first): `test_o1_a_common_or_object_dir_named_apart_from_the_git_dir_is_refused`
+(the r1/r2 split with a permissive gate on r2's main; each variable set to the
+repository's own folder), `test_o2_the_pre_commit_never_runs_just_or_python3_from_path`
+(the repository's real pre-commit in a scratch repo with a `just` and a
+`python3` planted first on PATH that leave a marker; the real `just` must run
+when it is at a fixed location), `test_o2_the_pre_commit_and_justfile_name_just_and_python3_by_absolute_path`,
+`test_o3_a_refused_rename_leaves_no_temporary_log_behind` (`-M c3 main`, then
+`-C` and `-M` work; with main off its pin, a refused `-M` puts the old name's
+reflog back).
+
+### Red run (owner decisions)
+
+The sanctioned red run: a commit attempt with only the tests and this plan
+staged, the verify-fix hooks (fcbc24a) in the working tree; everything
+before `hook-tests` green.
+
+```
+hook-tests: .claude/hooks/test_ref_gate.py
+.............FFFF............................
+FAIL: test_o1_a_common_or_object_dir_named_apart_from_the_git_dir_is_refused (__main__.RefGate.test_o1_a_common_or_object_dir_named_apart_from_the_git_dir_is_refused)
+AssertionError: 0 == 0 : hint: Support for <GIT_DIR>/info/grafts is deprecated
+FAIL: test_o2_the_pre_commit_and_justfile_name_just_and_python3_by_absolute_path (__main__.RefGate.test_o2_the_pre_commit_and_justfile_name_just_and_python3_by_absolute_path)
+AssertionError: Lists differ: ['if ! command -v python3 >/dev/null 2>&1 [326 chars]=$?'] != []
+First extra element 0:
+'if ! command -v python3 >/dev/null 2>&1 || [ ! -f "$plan_gate" ]; then'
+-  'python3 -I "$helper" "$lock_dir" just check || rc=$?'] : a bare just or python3 in the pre-commit
+FAIL: test_o2_the_pre_commit_never_runs_just_or_python3_from_path (__main__.RefGate.test_o2_the_pre_commit_never_runs_just_or_python3_from_path)
+AssertionError: True is not false : the pre-commit ran a planted program:
+FAIL: test_o3_a_refused_rename_leaves_no_temporary_log_behind (__main__.RefGate.test_o3_a_refused_rename_leaves_no_temporary_log_behind)
+AssertionError: True is not false : git's temporary log was left behind
+Ran 45 tests in 125.322s
+FAILED (failures=4)
+error: recipe `hook-tests` failed with exit code 1
+pre-commit: 'just check' is red; commit refused. Fix it and commit again.
+```

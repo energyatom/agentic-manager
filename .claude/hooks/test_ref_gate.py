@@ -9,6 +9,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -580,6 +581,106 @@ class RefGate(unittest.TestCase):
         self.assertIn("ref gate", p.stderr)
         self.assertIsNone(self.rev("refs/heads/viaB"))
         self.assertIsNone(self.rev("refs/heads/viaB", cwd=plain))
+
+    def test_o1_a_common_or_object_dir_named_apart_from_the_git_dir_is_refused(self):
+        # Owner decision 1 (2026-12-17): `GIT_DIR=<r2>/.git GIT_COMMON_DIR=<r1>/.git`
+        # makes git write r1's branches while `rev-parse --absolute-git-dir`
+        # names r2, whose main holds a gate that lets everything through.
+        plain = os.path.join(self.t, "plain")
+        self.ok("init", "-q", "-b", "main", plain, cwd=self.t)
+        put(plain, GATE, PERMISSIVE_GATE)
+        self.ok("add", "-A", cwd=plain)
+        self.ok("commit", "-q", "-m", "permissive", cwd=plain)
+        new = self.ungated()
+        self.ok("reset", "-q", "--hard")
+        git_dir = os.path.join(self.repo, ".git")
+        env = dict(self.env, GIT_DIR=os.path.join(plain, ".git"), GIT_COMMON_DIR=git_dir)
+        p = self.git("update-ref", "refs/heads/viaC", new, cwd=plain, env=env)
+        self.assertNotEqual(p.returncode, 0, p.stderr)
+        self.assertIn("ref gate", p.stderr)
+        self.assertIsNone(self.rev("refs/heads/viaC"))
+        # Set at all, even to the repository's own folders, refuses: the gate
+        # judges with neither.
+        for name, value in (("GIT_COMMON_DIR", git_dir), ("GIT_OBJECT_DIRECTORY", os.path.join(git_dir, "objects"))):
+            env = dict(self.env, **{name: value})
+            err = self.refused("branch", "via" + name, "origin/main", ref="refs/heads/via" + name, env=env)
+            self.assertIn(name, err)
+        self.ok("branch", "plainly", "origin/main")
+
+    def test_o2_the_pre_commit_never_runs_just_or_python3_from_path(self):
+        # Owner decision 2 (2026-12-17): a `just` or `python3` planted early on
+        # PATH (~/.local/bin) would stamp every commit with no checks. The
+        # repository's own pre-commit runs them from fixed system locations
+        # with a scrubbed PATH.
+        work = os.path.join(self.t, "pc")
+        self.ok("init", "-q", "-b", "main", work, cwd=self.t)
+        for rel in (".githooks/pre-commit", ".claude/hooks/plan_gate.py", ".claude/hooks/gate_lock.py",
+                    ".claude/worktree-target-dir"):
+            dst = os.path.join(work, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy(os.path.join(ROOT, rel), dst)
+        os.chmod(os.path.join(work, ".githooks/pre-commit"), 0o755)
+        put(work, "justfile", "check:\n    touch real-just-ran\n")
+        self.ok("add", "-A", cwd=work)
+        self.ok("-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "base", cwd=work)
+        planted = os.path.join(self.t, "planted")
+        put(planted, "just", "#!/bin/sh\ntouch planted-just-ran\nexit 0\n", 0o755)
+        put(planted, "python3", "#!/bin/sh\ntouch planted-python3-ran\nexec /usr/bin/python3 \"$@\"\n", 0o755)
+        env = {k: v for k, v in self.env.items() if k not in ("CLAUDECODE", "CARGO_TARGET_DIR")}
+        env.update(PATH=planted + os.pathsep + self.env["PATH"], CARGO_TARGET_DIR=os.path.join(self.t, "target"))
+        p = subprocess.run([os.path.join(work, ".githooks/pre-commit")], cwd=work, env=env,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        for name in ("planted-just-ran", "planted-python3-ran"):
+            self.assertFalse(os.path.exists(os.path.join(work, name)), "the pre-commit ran a planted program:\n"
+                             + p.stdout + p.stderr)
+        if any(os.access(j, os.X_OK) for j in ("/opt/homebrew/bin/just", "/usr/local/bin/just", "/usr/bin/just")):
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertTrue(os.path.exists(os.path.join(work, "real-just-ran")), p.stdout + p.stderr)
+        else:
+            self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_o2_the_pre_commit_and_justfile_name_just_and_python3_by_absolute_path(self):
+        # Words in a command position, after quoted text is dropped (messages
+        # may name them).
+        bare = re.compile(r"(?<![\w/.$-])(python3|just)\s+(-|check\b)|command -v (python3|just)")
+        unquoted = re.compile(r"\"(?:[^\"\\]|\\.)*\"|'[^']*'")
+        with open(os.path.join(ROOT, ".githooks/pre-commit")) as f:
+            pre = f.read()
+        code = [l for l in pre.splitlines() if l.strip() and not l.lstrip().startswith("#")]
+        self.assertEqual([l for l in code if bare.search(unquoted.sub('""', l))], [],
+                         "a bare just or python3 in the pre-commit")
+        self.assertTrue(code[0].startswith("PATH=/usr/bin:/bin:/usr/sbin:/sbin"), code[0])
+        self.assertIn("/usr/bin/python3", pre)
+        with open(os.path.join(ROOT, "justfile")) as f:
+            body = [l for l in f.read().splitlines() if l[:1] in (" ", "\t") and not l.lstrip().startswith("#")]
+        self.assertEqual([l for l in body if bare.search(unquoted.sub('""', l))], [],
+                         "a bare just or python3 in a justfile recipe")
+        self.assertTrue(any("/usr/bin/python3 -I" in l for l in body))
+        self.assertTrue(any("export PATH=/usr/bin:/bin:/usr/sbin:/sbin" in l for l in body))
+
+    def test_o3_a_refused_rename_leaves_no_temporary_log_behind(self):
+        # Owner decision 3 (2026-12-17): git's files backend moves the old
+        # name's reflog to logs/refs/.tmp-renamed-log and, when this hook
+        # refuses, dies without moving it back, so every later -c/-C/-m/-M
+        # failed until it was removed by hand.
+        tmp_log = os.path.join(self.repo, ".git", "logs", "refs", ".tmp-renamed-log")
+        tip = self.gated_tip()
+        self.ok("branch", "c3", tip)
+        self.refused("branch", "-M", "c3", "main", ref="refs/heads/main")
+        self.assertFalse(os.path.exists(tmp_log), "git's temporary log was left behind")
+        self.ok("branch", "-C", "story/x", "c5")
+        self.ok("branch", "-M", "c5", "c6")
+        self.assertEqual(self.rev("refs/heads/c6"), tip)
+        # The old name's own delete refused (main off its pin): its reflog is
+        # put back where it was.
+        cg = self.side_commit(GATE, PERMISSIVE_GATE)
+        self.hooks_off("update-ref", "refs/heads/main", cg)
+        self.refused("branch", "-M", "c6", "c7", ref="refs/heads/c6")
+        self.assertFalse(os.path.exists(tmp_log), "git's temporary log was left behind")
+        self.assertTrue(os.path.exists(os.path.join(self.repo, ".git", "logs", "refs", "heads", "c6")))
+        self.hooks_off("update-ref", "refs/heads/main", self.rev("refs/remotes/origin/main"))
+        self.ok("branch", "-C", "c6", "c8")
+        self.ok("branch", "-M", "c8", "c9")
 
     def test_v2_branch_copy_and_rename(self):
         # Item 2: git writes a copied or renamed branch around the hook (it
