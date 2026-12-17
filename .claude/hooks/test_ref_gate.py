@@ -804,7 +804,7 @@ class RefGate(unittest.TestCase):
     def test_p6_git_variables_outside_the_allow_list_refuse(self):
         # Review of 2834cc9, item 6: every GIT_* variable but the ones git sets
         # for this hook (and identity and editor ones) refuses.
-        for name, value in (("GIT_TERMINAL_PROMPT", "0"), ("GIT_TRACE", "0"),
+        for name, value in (("GIT_TRACE", "0"),
                             ("GIT_ALTERNATE_OBJECT_DIRECTORIES", os.path.join(self.t, "objects")),
                             ("GIT_CONFIG_PARAMETERS", "'x.y'='1'")):
             env = dict(self.env, **{name: value})
@@ -814,6 +814,95 @@ class RefGate(unittest.TestCase):
             "--exec-path"))
         p = self.git("branch", "allowed", "origin/main", env=env)
         self.assertEqual(p.returncode, 0, p.stderr)
+
+    # -- owner order after ddd59e6 (2026-12-17) --------------------------------
+
+    def test_q1_a_stamped_commit_keeps_mains_other_build_config(self):
+        # nextest's config, cargo's legacy config, the legacy toolchain file and
+        # clippy's and rustfmt's config choose what `just check` runs and
+        # passes, so they are kept from main like `.cargo/config.toml`.
+        for rel in (".config/nextest.toml", ".cargo/config", "rust-toolchain", "clippy.toml", ".clippy.toml",
+                    "rustfmt.toml", ".rustfmt.toml"):
+            put(self.repo, rel, "# changed by a story\n")
+            self.change("try %s\n" % rel)
+            err = self.refused("commit", "-q", "-m", "try", ref="refs/heads/story/x")
+            self.assertIn(rel, err)
+            self.ok("reset", "-q")
+            os.remove(os.path.join(self.repo, rel))
+            self.ok("checkout", "-q", "--", "src/a.txt")
+
+    def test_q2_the_documented_recovery_writes_the_pin_so_a_forged_origin_loads_nothing(self):
+        # A gate change on origin: the hook refuses to take it into main and
+        # names the recovery, which writes main's new id into the pin (never
+        # removes it). With no pin, a forged origin/main plus a main written
+        # around the hook (`branch -C`) would load a gate that lets everything
+        # through.
+        with open(os.path.join(self.seed, GATE), "a") as f:
+            f.write("# v2\n")
+        self.advance_origin()
+        self.ok("fetch", "-q")
+        err = self.refused("update-ref", "refs/heads/main", "refs/remotes/origin/main", ref="refs/heads/main")
+        self.assertIn("rev-parse refs/heads/main >", err)
+        self.assertIn("am-ref-gate/main", err)
+        self.assertNotIn("remove", err)
+        # The recovery as the message gives it.
+        self.hooks_off("update-ref", "refs/heads/main", "refs/remotes/origin/main")
+        common = self.ok("rev-parse", "--path-format=absolute", "--git-common-dir")
+        put(common, "am-ref-gate/main", self.rev("refs/heads/main") + "\n")
+        # The attack: a permissive gate on top of main, fetched under another
+        # name, origin/main forged to it, main written there around the hook.
+        put(self.seed, GATE, PERMISSIVE_GATE)
+        self.ok("commit", "-q", "-a", "-m", "permissive", cwd=self.seed)
+        self.ok("push", "-q", self.origin, "HEAD:refs/heads/evil", cwd=self.seed)
+        self.ok("fetch", "-q")
+        evil = self.rev("refs/remotes/origin/evil")
+        self.ok("update-ref", "refs/remotes/origin/main", evil)
+        self.hooks_off("update-ref", "refs/heads/main", evil)
+        new = self.ungated()
+        self.ok("reset", "-q", "--hard")
+        self.refused("update-ref", "refs/heads/b9", new, ref="refs/heads/b9")
+
+    def test_q3_the_pin_never_moves_down(self):
+        # A main commit with the same gate files but a later justfile; main
+        # moved back to its parent (around the hook or through it) keeps the
+        # pin where it was, so the older justfile never becomes the reference.
+        with open(os.path.join(self.seed, "justfile"), "a") as f:
+            f.write("\nextra:\n    echo extra\n")
+        self.advance_origin()
+        self.ok("fetch", "-q")
+        self.ok("switch", "-q", "main")
+        self.ok("pull", "-q", "--ff-only")
+        later = self.rev("refs/heads/main")
+        self.ok("switch", "-q", "story/x")
+        pin = os.path.join(self.repo, STAMPS, "main")
+
+        def pinned():
+            with open(pin) as f:
+                return f.read().strip()
+
+        self.assertEqual(pinned(), later)
+        self.hooks_off("update-ref", "refs/heads/main", later + "^")
+        self.ok("branch", "b8", "origin/main")
+        self.assertEqual(pinned(), later, "a main moved down around the hook moved the pin")
+        self.hooks_off("update-ref", "refs/heads/main", later)
+        self.git("branch", "-f", "main", later + "^")
+        self.assertEqual(pinned(), later, "a main moved down through the hook moved the pin")
+
+    def test_q4_transport_variables_do_not_refuse_fetch_or_pull(self):
+        # The GIT_* allow-list is checked only for updates the gate judges, so
+        # a fetch (remote-tracking refs only) passes with any variable set; a
+        # fast-forward pull of main passes with the transport and pager ones.
+        transport = {"GIT_ASKPASS": "/usr/bin/false", "GIT_SSH_COMMAND": "/usr/bin/false",
+                     "GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat"}
+        self.advance_origin()
+        p = self.git("fetch", "-q", env=dict(self.env, GIT_TRACE="0", **transport))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.rev("refs/remotes/origin/main"), self.rev("HEAD", cwd=self.seed))
+        self.ok("switch", "-q", "main")
+        self.advance_origin(rel="src/c.txt")
+        p = self.git("pull", "-q", "--ff-only", env=dict(self.env, **transport))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.rev("refs/heads/main"), self.rev("HEAD", cwd=self.seed))
 
     def test_o2_the_pre_commit_and_justfile_name_just_and_python3_by_absolute_path(self):
         # Words in a command position, after quoted text is dropped (messages

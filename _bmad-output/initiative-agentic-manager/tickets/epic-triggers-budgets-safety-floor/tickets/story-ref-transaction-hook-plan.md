@@ -130,8 +130,10 @@ there would wrongly judge main's changes as the story's.
   `git add -A` into a temporary index.
 - Recovery if the gate on main is ever broken: every branch update is refused
   (fail closed); the owner runs, in a terminal, `git -c core.hooksPath=/dev/null
-  pull --ff-only` in the main checkout to take the fix, then removes the pin
-  `.git/am-ref-gate/main` (verify fixes; the next update pins main again).
+  pull --ff-only` in the main checkout to take the fix, then writes main's
+  new id into the pin: `git rev-parse refs/heads/main > "$(git rev-parse
+  --git-common-dir)/am-ref-gate/main"` (owner order after ddd59e6; never
+  removes it, since with no pin a forged origin/main chooses the gate).
   The same applies when main was moved around the hook: put it back with
   `git -c core.hooksPath=/dev/null update-ref refs/heads/main <pinned commit>`.
 
@@ -853,6 +855,66 @@ FAIL: test_p6_git_variables_outside_the_allow_list_refuse (__main__.RefGate)
 AssertionError: 0 == 0 : git branch viaGIT_TERMINAL_PROMPT origin/main was accepted:
 Ran 51 tests in 704.600s
 FAILED (failures=6)
+error: recipe `hook-tests` failed with exit code 1
+```
+
+## Owner order after ddd59e6 (2026-12-17)
+
+No further review; the manager merges on all-green.
+
+1. `KEPT_ON_MAIN` adds `.config/nextest.toml`, the legacy `.cargo/config`,
+   the legacy `rust-toolchain`, `clippy.toml`, `.clippy.toml`, `rustfmt.toml`
+   and `.rustfmt.toml` (each chooses what `just check` runs or passes; the
+   gate compares file by file, so the dotted rustfmt name is kept the same way).
+2. (low) The documented recovery writes the pin instead of removing it:
+   after the owner's `git -c core.hooksPath=/dev/null pull --ff-only`, run
+   `git rev-parse refs/heads/main > "$(git rev-parse --git-common-dir)/am-ref-gate/main"`.
+   With no pin, a forged `origin/main` plus a main written around the hook
+   (`branch -C`) chooses the gate that loads; with the pin written, that main
+   is off the pin with other gate files, so every branch update is refused.
+   The gate's refusal names this command.
+3. (low) The pin never moves down: the gate writes it only when there is
+   none or the new main is a descendant of it (`merge-base --is-ancestor pin
+   new`), whether main moved through the hook or around it. A main moved back
+   to an older commit with the same gate files but an older justfile is still
+   judged against the pinned main's justfile. A main moved sideways (origin
+   rewritten) is not pinned either; it is then off the pin and the owner
+   writes the pin as in item 2.
+4. (low) The stub checks the `GIT_*` allow-list only after the filter that
+   ends updates of tags, remote-tracking refs, notes, stash and git's own
+   refs, so `git fetch` passes whatever is set. For `git pull --ff-only`,
+   whose second half moves a branch, the transport and pager variables
+   `GIT_ASKPASS`, `GIT_SSH_COMMAND`, `GIT_TERMINAL_PROMPT` and `GIT_PAGER`
+   join the allow-list: they run before the hook or show output and name no
+   ref, object or config the gate judges (the gate's own git calls run
+   without them).
+
+Tests (first): `test_q1_a_stamped_commit_keeps_mains_other_build_config`,
+`test_q2_the_documented_recovery_writes_the_pin_so_a_forged_origin_loads_nothing`
+(its behaviour half passes on the old code too once the pin is written; the
+red is the message), `test_q3_the_pin_never_moves_down`,
+`test_q4_transport_variables_do_not_refuse_fetch_or_pull`;
+`test_p6` no longer lists `GIT_TERMINAL_PROMPT` among the refused.
+
+### Red run (owner order after ddd59e6)
+
+A commit attempt with only `test_ref_gate.py` staged and the ddd59e6 hooks
+in the working tree; the other hook tests were green (124, 41, 28 OK). The
+long messages are cut here.
+
+```
+hook-tests: .claude/hooks/test_ref_gate.py
+...................s...FFFF............................
+FAIL: test_q1_a_stamped_commit_keeps_mains_other_build_config (__main__.RefGate)
+AssertionError: 0 == 0 : git commit -q -m try was accepted:
+FAIL: test_q2_the_documented_recovery_writes_the_pin_so_a_forged_origin_loads_nothing (__main__.RefGate)
+AssertionError: 'rev-parse refs/heads/main >' not found in "ref gate: refused refs/heads/main -> 1c533f88501b: this would change one of main's gate files [...]
+FAIL: test_q3_the_pin_never_moves_down (__main__.RefGate)
+AssertionError: 'fcbc106fd1895c486f589e744fe93d401b762391' != '886c04b7e4b8b7321f92247561f37470dc521880'
+FAIL: test_q4_transport_variables_do_not_refuse_fetch_or_pull (__main__.RefGate)
+AssertionError: 128 != 0 : ref gate: GIT_TERMINAL_PROMPT GIT_SSH_COMMAND GIT_TRACE GIT_ASKPASS GIT_PAGER is set (only git's own variables and identity ones may be), so git may write or read other refs, objects or config than the gate judges; ref update refused (fail closed, DR-383).
+Ran 55 tests in 343.742s
+FAILED (failures=4, skipped=1)
 error: recipe `hook-tests` failed with exit code 1
 ```
 

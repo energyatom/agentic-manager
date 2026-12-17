@@ -46,10 +46,13 @@ shift 4
 # What git 2.54 itself sets for this hook (probed over branch, update-ref,
 # push ., fetch, reset, tag, merge, worktree add and a linked worktree), git
 # commit's index, and identity and editor variables that name no repository,
-# object or config; GIT_CONFIG_NOSYSTEM only drops config.
+# object or config; GIT_CONFIG_NOSYSTEM only drops config. Since the owner
+# order after ddd59e6 also the transport and pager ones `git pull --ff-only`
+# may carry into its branch update: they run before this hook or show output,
+# and the gate's own git calls run without them.
 ALLOWED=" GIT_DIR GIT_WORK_TREE GIT_EXEC_PATH GIT_PREFIX GIT_REFLOG_ACTION GIT_INDEX_FILE GIT_AUTHOR_NAME \
 GIT_AUTHOR_EMAIL GIT_AUTHOR_DATE GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_COMMITTER_DATE GIT_EDITOR \
-GIT_SEQUENCE_EDITOR GIT_CONFIG_NOSYSTEM "
+GIT_SEQUENCE_EDITOR GIT_CONFIG_NOSYSTEM GIT_ASKPASS GIT_SSH_COMMAND GIT_TERMINAL_PROMPT GIT_PAGER "
 refused_vars=""
 set -f
 for v in $named; do
@@ -74,8 +77,6 @@ case "$gd" in
 esac
 lines=$(/bin/cat) || fail "cannot read the updates"
 [ -n "$lines" ] || exit 0
-[ -z "$named" ] || fail "$named is set (only git's own variables and identity ones may be), so git may write or \
-read other refs, objects or config than the gate judges"
 common=$(git rev-parse --path-format=absolute --git-common-dir) || fail "cannot find the common git folder"
 c_judged=$(cd "$common" 2>/dev/null && pwd -P) || fail "cannot find the common git folder"
 c_written=$(cd "$cd0" 2>/dev/null && pwd -P) || fail "cannot find the common git folder git writes"
@@ -98,6 +99,10 @@ done <<EOF
 $lines
 EOF
 [ -n "$judge" ] || exit 0
+# Checked only for updates the gate judges (owner order after ddd59e6), so a
+# fetch passes whatever is set.
+[ -z "$named" ] || fail "$named is set (only git's own variables and identity ones may be), so git may write or \
+read other refs, objects or config than the gate judges"
 py=/usr/bin/python3
 [ -x "$py" ] || fail "$py is not available"
 rel=.claude/hooks/ref_gate.py

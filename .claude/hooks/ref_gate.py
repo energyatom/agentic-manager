@@ -52,9 +52,16 @@ STUB = ".githooks/reference-transaction"
 PRE_COMMIT = ".githooks/pre-commit"
 # The gate and every file git's pre-commit runs or reads on the way to it;
 # since the review of 2834cc9 also cargo's config and the toolchain pin, which
-# choose what `just check` builds and runs with.
+# choose what `just check` builds and runs with; since the owner order after
+# ddd59e6 also their legacy names and nextest's, clippy's and rustfmt's config.
 KEPT_ON_MAIN = (GATE, STUB, PRE_COMMIT, ".claude/hooks/gate_lock.py", ".claude/hooks/plan_gate.py",
-                ".claude/worktree-target-dir", ".cargo/config.toml", "rust-toolchain.toml")
+                ".claude/worktree-target-dir", ".cargo/config.toml", ".cargo/config", "rust-toolchain.toml",
+                "rust-toolchain", ".config/nextest.toml", "clippy.toml", ".clippy.toml", "rustfmt.toml",
+                ".rustfmt.toml")
+# The owner's recovery after taking a gate change with hooks off: write local
+# main's new id into the pin (never remove it: with no pin, a forged
+# origin/main plus a main written around the hook would choose the gate).
+REPIN = 'git rev-parse refs/heads/main > "$(git rev-parse --git-common-dir)/am-ref-gate/main"'
 GITDIR = None  # the repository whose hook fired (txn); None: found from the working folder
 BASE = None  # the main commit whose gate runs (txn)
 DOCS = ("docs/", "_bmad-output/")
@@ -448,8 +455,8 @@ def judge(ref, new, used, gitpid, pin, misplaced):
         old = cur or pin
         if old and blob(old, GATE) is not None and not same_gate(new, old):
             return ("this would change one of main's gate files (%s); the owner takes a gate change in a "
-                    "terminal with `git -c core.hooksPath=/dev/null pull --ff-only`, then removes the pin "
-                    "am-ref-gate/main in the git folder" % ", ".join(KEPT_ON_MAIN))
+                    "terminal with `git -c core.hooksPath=/dev/null pull --ff-only`, then writes main's new "
+                    "id into the pin am-ref-gate/main: `%s`" % (", ".join(KEPT_ON_MAIN), REPIN))
         return None
     if known(new):
         return None
@@ -534,7 +541,10 @@ def txn(state, gitpid, gitdir, base):
     record(tips)
     if main_to is None and not misplaced and current(MAIN) != pin:
         main_to = current(MAIN)
-    if main_to:
+    # The pin only moves forward (owner order after ddd59e6): a main moved back
+    # to an older commit, through the hook or around it, keeps the newer pin,
+    # so its older justfile never becomes the one stories are judged against.
+    if main_to and main_to != pin and (not pin or ancestor(pin, main_to)):
         write_pin(main_to)
     return 0
 
