@@ -481,6 +481,9 @@ fn refuse(words: String) -> BoxFuture<Result<ChatOutcome, ProviderError>> {
 }
 
 impl LlmProvider for Router {
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn account_id(&self) -> String {
         "golden-router".into()
     }
@@ -621,6 +624,11 @@ pub async fn run_flow(
     providers: Providers,
     clock: &str,
 ) -> Ran {
+    // Story 4.18a: a copy never opened on this Mac is confirmed by the
+    // owner first (a first load is held until a person confirms it).
+    if cli.layout(root).is_none() && am_config::load(root).is_ok_and(|l| l.snapshot.is_some()) {
+        cli.open_confirmed(root);
+    }
     let mut argv = vec![workflow.to_string()];
     argv.extend(project_args(root));
     let ctx = RunContext {

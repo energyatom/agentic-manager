@@ -19,7 +19,7 @@ use drop_rig::{Env, five};
 /// skipped and logged; only the first is claimed.
 #[tokio::test]
 async fn a_copy_with_the_same_content_is_skipped_and_logged() {
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put("kept", "first.txt", b"same words\n");
     env.put("kept", "second.txt", b"same words\n");
     let ran = env.load("kept").await;
@@ -41,7 +41,7 @@ async fn a_copy_with_the_same_content_is_skipped_and_logged() {
 /// with no second record; the first file is archived as usual.
 #[tokio::test]
 async fn under_archive_a_copy_of_loaded_content_is_archived_too() {
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put("drops", "first.txt", b"same words\n");
     let ran = env.load("drops").await;
     assert_eq!(ran.code, 0, "{}", ran.all());
@@ -65,7 +65,7 @@ async fn under_archive_a_copy_of_loaded_content_is_archived_too() {
 /// they stay where they are and the load says why.
 #[tokio::test]
 async fn links_and_files_being_written_are_not_claimed() {
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put("drops", "plain.txt", b"plain\n");
     let outside = env.dir.path().join("outside.txt");
     std::fs::write(&outside, b"outside the folder\n").unwrap();
@@ -97,7 +97,7 @@ async fn links_and_files_being_written_are_not_claimed() {
 /// The archive folder is never scanned: a file there is never loaded.
 #[tokio::test]
 async fn the_archive_folder_is_never_scanned() {
-    let env = Env::new();
+    let env = Env::confirmed();
     drop_rig::private_dir(&env.archive_dir("drops"));
     let archived = env.archive_dir("drops").join("old.txt");
     std::fs::write(&archived, b"already archived\n").unwrap();
@@ -115,7 +115,7 @@ async fn the_archive_folder_is_never_scanned() {
 /// loads: nothing loaded is retired.
 #[tokio::test]
 async fn records_and_copies_stay_after_later_loads() {
-    let env = Env::new();
+    let env = Env::confirmed();
     for (name, bytes) in five("one") {
         env.put("drops", &name, &bytes);
     }

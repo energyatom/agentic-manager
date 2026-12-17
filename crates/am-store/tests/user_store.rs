@@ -101,6 +101,7 @@ fn create(id: &str, notes: Vec<AuditNote>) -> NewIntent {
         diff: format!("+  - id: {id}\n"),
         after,
         audit: notes,
+        tracked_before_sha256: None,
     }
 }
 
@@ -681,6 +682,7 @@ fn edit(before: &[&str], after: &[&str], notes: Vec<AuditNote>) -> NewIntent {
         diff: "+  - id: …\n".into(),
         after,
         audit: notes,
+        tracked_before_sha256: None,
     }
 }
 

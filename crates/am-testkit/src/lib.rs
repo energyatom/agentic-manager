@@ -731,6 +731,9 @@ impl LlmProvider for FakeLlm {
     fn account_id(&self) -> String {
         "fake".into()
     }
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn capabilities(&self, _model: &str) -> ModelCapabilities {
         self.caps
     }
@@ -1479,6 +1482,8 @@ struct HistoryState {
     next: u64,
     intents: Vec<am_domain::PendingIntent>,
     entries: Vec<am_domain::HistoryEntry>,
+    /// Story 4.17: the audit notes each committed entry carried, by id.
+    audits: Vec<(String, am_domain::AuditNote)>,
 }
 
 fn history_now() -> String {
@@ -1488,6 +1493,20 @@ fn history_now() -> String {
 }
 
 impl InMemoryConfigHistory {
+    /// Story 4.17: the audit notes History entry `entry_id` committed with
+    /// it (AD-15's `config.widened` entries among them), in order.
+    pub fn audits(&self, entry_id: &str) -> Vec<am_domain::AuditNote> {
+        self.state()
+            .map(|st| {
+                st.audits
+                    .iter()
+                    .filter(|(id, _)| id == entry_id)
+                    .map(|(_, n)| n.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn state(&self) -> Result<std::sync::MutexGuard<'_, HistoryState>, am_domain::HistoryError> {
         self.state
             .lock()
@@ -1506,6 +1525,9 @@ impl InMemoryConfigHistory {
             .ok_or(am_domain::HistoryError::NoIntent(intent_id))?;
         let p = st.intents.remove(pos);
         let seq = st.entries.last().map_or(1, |e| e.seq + 1);
+        for note in &p.intent.audit {
+            st.audits.push((p.id.clone(), note.clone()));
+        }
         let entry = am_domain::HistoryEntry {
             id: p.id,
             seq,

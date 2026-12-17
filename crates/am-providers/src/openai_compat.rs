@@ -619,6 +619,13 @@ impl LlmProvider for OpenAiCompatProvider {
         self.account_id.clone()
     }
 
+    /// Nothing by itself: the reserved LM Studio server is on this Mac, and
+    /// am-app decides a listed (keyless loopback) Account's place (PR 211
+    /// review round 1).
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
+
     fn capabilities(&self, model: &str) -> ModelCapabilities {
         self.file_inputs_of(model).reads
     }

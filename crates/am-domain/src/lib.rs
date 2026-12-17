@@ -64,6 +64,7 @@ pub mod text;
 pub mod today;
 pub mod tool_manifest;
 pub mod week;
+pub mod widening;
 pub mod workspace;
 
 use std::future::Future;

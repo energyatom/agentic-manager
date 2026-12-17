@@ -1,5 +1,5 @@
 #!/bin/sh
-# The ref gate (DR-376, owner-approved 2026-12-16): git runs this for every ref
+# The ref gate (DR-383, owner-approved 2026-12-16): git runs this for every ref
 # update, whatever command asked for it. In the "prepared" state a non-zero
 # exit aborts the update. A branch (refs/heads/*) may move only to a commit
 # the gate stamped, a documents-only change of its tip, or a commit already on
@@ -38,7 +38,7 @@ cd0=$3
 named=$4
 shift 4
 fail() {
-    echo "ref gate: $1; ref update refused (fail closed, DR-376)." >&2
+    echo "ref gate: $1; ref update refused (fail closed, DR-383)." >&2
     exit 1
 }
 case "${1:-}" in

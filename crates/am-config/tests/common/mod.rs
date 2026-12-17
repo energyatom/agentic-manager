@@ -139,3 +139,48 @@ pub fn hosts_of(snap: &ConfigSnapshot, seat: &str) -> Vec<String> {
         .map(|h| h.to_string())
         .collect()
 }
+
+/// Story 4.17 (AD-15): the earlier writer tests' writes, made as the person
+/// confirming exactly what each one widens (shown the list first, as every
+/// path does), so they keep testing what they tested. A refusal of the
+/// write itself comes back as before.
+pub mod confirmed {
+    use am_config::{ConfigCreate, ConfigEdit, ConfigWriter, WriteError};
+    use am_domain::widening::WideningConsent;
+    use am_domain::{Actor, AuditNote, HistoryEntry};
+
+    fn shown(found: Result<Vec<am_domain::widening::Widening>, WriteError>) -> WideningConsent {
+        WideningConsent::listed(&found.unwrap_or_default())
+    }
+
+    pub fn apply(w: &ConfigWriter, a: Actor, e: ConfigEdit) -> Result<HistoryEntry, WriteError> {
+        let c = shown(w.classify_edit(&e));
+        w.apply_confirmed(a, e, &c)
+    }
+
+    pub fn apply_with_audit(
+        w: &ConfigWriter,
+        a: Actor,
+        e: ConfigEdit,
+        sha: &str,
+        audit: Vec<AuditNote>,
+    ) -> Result<HistoryEntry, WriteError> {
+        let c = shown(w.classify_edit(&e));
+        w.apply_with_audit_confirmed(a, e, sha, audit, &c)
+    }
+
+    pub fn create(w: &ConfigWriter, a: Actor, c: ConfigCreate) -> Result<HistoryEntry, WriteError> {
+        let consent = shown(w.classify_create(&c));
+        w.create_confirmed(a, c, &consent)
+    }
+
+    pub fn undo(w: &ConfigWriter, a: Actor, id: &str) -> Result<HistoryEntry, WriteError> {
+        let c = shown(w.classify_undo(id));
+        w.undo_confirmed(a, id, &c)
+    }
+
+    pub fn restore(w: &ConfigWriter, a: Actor, id: &str) -> Result<HistoryEntry, WriteError> {
+        let c = shown(w.classify_restore(id));
+        w.restore_confirmed(a, id, &c)
+    }
+}

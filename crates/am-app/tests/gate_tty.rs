@@ -32,13 +32,16 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use am_app::cli::{RunContext, run};
+#[path = "support/first_load.rs"]
+mod first_load;
+use am_app::cli::RunContext;
 use am_app::runtime::Places;
 use am_config::ModelRef;
 use am_domain::runtime::open_marker;
 use am_domain::{LlmProvider, RuntimeLayout};
 use am_store::Reader;
 use am_testkit::{FakeLlm, FakeTerminal, ScriptedTurn};
+use first_load::run;
 
 /// The bound on every wait for the binary.
 const WAIT: Duration = Duration::from_secs(60);

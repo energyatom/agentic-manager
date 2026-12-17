@@ -398,8 +398,20 @@ pub(crate) async fn wired_step(
                     )
                 }
                 LOCAL_OLLAMA => {
-                    let adapter = file_inputs_policy("ollama", project_caps)
-                        .apply_ollama(OllamaNativeProvider::local(client.clone()).with_seat(seat));
+                    // DR-359 (4): where Ollama itself reports the model runs,
+                    // read once per planned model from `/api/show`, so a
+                    // renamed cloud model is not taken for one on this Mac.
+                    let place = am_providers::local::ollama_place(
+                        client.clone(),
+                        &model.model,
+                        am_providers::local::Limits::default(),
+                    )
+                    .await;
+                    let adapter = file_inputs_policy("ollama", project_caps).apply_ollama(
+                        OllamaNativeProvider::local(client.clone())
+                            .with_seat(seat)
+                            .with_place(&model.model, place),
+                    );
                     let adapter = match raw_stream {
                         Some(sink) => adapter.with_raw_stream(sink.clone()),
                         None => adapter,
@@ -494,6 +506,9 @@ impl LlmProvider for LocalWords {
     }
     fn check_file_parts(&self, request: &ChatRequest) -> Result<(), ProviderError> {
         self.inner.check_file_parts(request)
+    }
+    fn reports_off_this_mac(&self, model: &str) -> bool {
+        self.inner.reports_off_this_mac(model)
     }
     fn stream(
         &self,

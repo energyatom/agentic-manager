@@ -63,6 +63,7 @@ mod base_url;
 mod canon;
 mod checks;
 mod cron;
+pub mod department;
 pub mod entities;
 mod fields;
 mod finding;
@@ -79,6 +80,7 @@ mod skills;
 mod snapshot;
 mod step_sources;
 pub mod user_accounts;
+pub mod widening;
 mod writer;
 mod writes;
 
@@ -97,12 +99,15 @@ pub use base_url::{COMPATIBLE_BASE_URL_FORMS, CompatibleBaseUrl, compatible_base
 pub use entities::*;
 pub use finding::{Finding, Severity};
 pub use migrate::{MigrationOffer, accept_migrations, migration_offers};
-pub use session::{ConfigEvent, ConfigSession, ReloadError, SessionError};
+pub use session::{
+    ConfigEvent, ConfigSession, FileChange, ReloadError, SessionError, file_changes,
+};
 pub use snapshot::ConfigSnapshot;
 pub use user_accounts::{
     KeyState, LEGACY_ACCOUNTS_FILE, LOCAL_CALL_LIMIT, USER_ACCOUNTS_FILE, UserAccounts, key_ref,
     key_state,
 };
+pub use widening::{Patch, accounts_widening, held_widenings, is_widening};
 #[cfg(feature = "test-support")]
 pub use writer::FailPoint;
 pub use writer::{
@@ -449,6 +454,47 @@ pub fn load_with(root: &Path, overrides: BTreeMap<String, Vec<u8>>) -> Result<Lo
     load_full(root, overrides, LoadOptions::default())
 }
 
+/// Story 4.18a (AD-15, AD-16): every tracked config file under `root`
+/// (the files a snapshot is read from, as the config session scans them),
+/// project-relative with forward slashes, with its bytes as on disk. What
+/// a person approves, and what a start compares with that approval.
+pub fn grant_files(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    session::scan(root)
+}
+
+/// Story 4.18a, review round 1 (AD-15, AD-16): the approved grant set's
+/// hash of `files` (lowercase hex), the formula `am_store::hash_files`
+/// uses (am-config does not depend on am-store): sha256 over the files in
+/// path order, each as path, NUL, its length as 8 bytes big-endian, then
+/// its bytes. The config writer records it over [`grant_files`] in each
+/// intent (`NewIntent::tracked_before_sha256`).
+pub fn hash_grant_files(files: &BTreeMap<String, Vec<u8>>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for (path, bytes) in files {
+        h.update(path.as_bytes());
+        h.update([0u8]);
+        h.update((bytes.len() as u64).to_be_bytes());
+        h.update(bytes);
+    }
+    hex::encode(h.finalize())
+}
+
+/// Story 4.18a (AD-15): the `config.widened` audit note of a confirmed
+/// widening, as the config writer records it.
+pub fn widened_note(w: &am_domain::widening::Widening) -> am_domain::AuditNote {
+    writer::widened_note(w)
+}
+
+/// Story 4.18a: the project at `root` loaded from exactly `files` (default
+/// [`LoadOptions`]): a tracked file exists only when `files` names it.
+pub fn snapshot_of_files(
+    root: &Path,
+    files: BTreeMap<String, Vec<u8>>,
+) -> Result<Loaded, LoadError> {
+    load_exact(root, files, LoadOptions::default())
+}
+
 /// [`load_in`] from an exact file map (story 1.9): every tracked file (see
 /// [`tracked`]) exists only when `files` names it and is read only from
 /// there, never from disk, so a snapshot holds no bytes the owner has not
@@ -459,6 +505,18 @@ pub(crate) fn load_exact(
     opts: LoadOptions,
 ) -> Result<Loaded, LoadError> {
     load_inner(root, BTreeMap::new(), Some(files), opts)
+}
+
+/// [`load_exact`] that also returns the entities read, whether or not a
+/// file had an error (story 4.11: an import's diff names what it adds even
+/// when the overlay does not load). `None` when `company.yaml` itself did
+/// not read. Only for listing: never pinned, run or classified.
+pub(crate) fn load_exact_parts(
+    root: &Path,
+    files: BTreeMap<String, Vec<u8>>,
+    opts: LoadOptions,
+) -> Result<(Vec<Finding>, Option<ConfigSnapshot>), LoadError> {
+    Ok(loader_for(root, BTreeMap::new(), Some(files), opts)?.finish_parts())
 }
 
 fn load_full(
@@ -475,6 +533,16 @@ fn load_inner(
     exact: Option<BTreeMap<String, Vec<u8>>>,
     opts: LoadOptions,
 ) -> Result<Loaded, LoadError> {
+    Ok(loader_for(root, overrides, exact, opts)?.finish())
+}
+
+/// A loader that has read every file of `root` (see [`load_inner`]).
+fn loader_for(
+    root: &Path,
+    overrides: BTreeMap<String, Vec<u8>>,
+    exact: Option<BTreeMap<String, Vec<u8>>>,
+    opts: LoadOptions,
+) -> Result<Loader, LoadError> {
     if !root.exists() {
         return Err(LoadError::NotFound(root.to_path_buf()));
     }
@@ -495,7 +563,7 @@ fn load_inner(
         ..Loader::default()
     };
     loader.read_all(root);
-    Ok(loader.finish())
+    Ok(loader)
 }
 
 /// The owner's home folder from `HOME`, when set.
@@ -902,7 +970,18 @@ impl Loader {
         self.report(&file).findings.extend(rep.findings);
     }
 
-    fn finish(mut self) -> Loaded {
+    fn finish(self) -> Loaded {
+        let (findings, parts) = self.finish_parts();
+        let has_error = findings.iter().any(|f| f.severity == Severity::Error);
+        Loaded {
+            findings,
+            snapshot: if has_error { None } else { parts },
+        }
+    }
+
+    /// The findings, and the entities read whenever `company.yaml` read
+    /// (errors or not); [`Loader::finish`] keeps them only with no error.
+    fn finish_parts(mut self) -> (Vec<Finding>, Option<ConfigSnapshot>) {
         let mut known = std::mem::take(&mut self.declared);
         known.builtin_tools = am_domain::tool_manifest::builtin_tool_ids();
         // Story 3.6: what a step's `table:` is checked against.
@@ -961,25 +1040,21 @@ impl Loader {
                 .cmp(&(&b.file, b.line, b.severity, &b.message))
         });
         findings.dedup();
-        let has_error = findings.iter().any(|f| f.severity == Severity::Error);
-        let snapshot = match (has_error, self.company) {
-            (false, Some(company)) => Some(ConfigSnapshot {
-                hash: snapshot::content_hash(&self.files),
-                company,
-                prices: self.prices,
-                capabilities: self.capabilities,
-                tools: self.tools,
-                seats: self.seats,
-                workflows: self.workflows,
-                tables: self.tables,
-                schemas: self.schemas,
-                dashboards: self.dashboards,
-                sources: self.sources,
-                skills: self.skills,
-            }),
-            _ => None,
-        };
-        Loaded { findings, snapshot }
+        let snapshot = self.company.map(|company| ConfigSnapshot {
+            hash: snapshot::content_hash(&self.files),
+            company,
+            prices: self.prices,
+            capabilities: self.capabilities,
+            tools: self.tools,
+            seats: self.seats,
+            workflows: self.workflows,
+            tables: self.tables,
+            schemas: self.schemas,
+            dashboards: self.dashboards,
+            sources: self.sources,
+            skills: self.skills,
+        });
+        (findings, snapshot)
     }
 }
 

@@ -61,6 +61,16 @@
 //! test-only runner for approved external-effect calls, is named only at its
 //! definition (and `ToolRunner` may stand in its signature); `approve_once`
 //! only in am-store and the server's Inbox route.
+//!
+//! Story 4.18a (review round 1 of PR 213; AD-15, AD-16): the store's
+//! `approve_grant_set`, which writes the approved grant set, is named only
+//! in am-store and `crates/am-app/src/grant_hold.rs`.
+//!
+//! Review round 2 of PR 213: the create baselines `baseline_created` and
+//! `created_baseline` are named only in `crates/am-app/src/grant_hold.rs`,
+//! `golden_local.rs` and `smoke.rs` (L2); the History port's intent steps
+//! `begin_intent`, `begin_proposal_intent` and `commit_entry` only in
+//! am-config, am-store, am-testkit and the port (L4).
 
 use std::path::Path;
 
@@ -88,7 +98,26 @@ struct Seam {
     why: &'static str,
 }
 
-const SEAMS: [Seam; 19] = [
+/// Story 4.18a, review round 2 of PR 213 (L2): where the app's own create
+/// baselines may be named.
+const BASELINE_HOMES: &[&str] = &[
+    "crates/am-app/src/grant_hold.rs",
+    "crates/am-app/src/golden_local.rs",
+    "crates/am-app/src/smoke.rs",
+];
+const BASELINE_WHY: &str = "names a create baseline (grant_hold::baseline_created or created_baseline) outside crates/am-app/src/grant_hold.rs, golden_local.rs and smoke.rs; a project's files are recorded as approved with no confirmation only for the two scratch projects the app itself makes (story 4.18a, review round 2 of PR 213; AD-15, AD-16)";
+
+/// Story 4.18a, review round 2 of PR 213 (L4): where the History port's
+/// intent steps may be named.
+const INTENT_HOMES: &[&str] = &[
+    "crates/am-config/src/",
+    "crates/am-store/src/",
+    "crates/am-testkit/src/",
+    "crates/am-domain/src/config_history.rs",
+];
+const INTENT_WHY: &str = "names a History intent step (begin_intent, begin_proposal_intent or commit_entry) outside the config writer (am-config), the store (am-store), the test fake (am-testkit) and the port (crates/am-domain/src/config_history.rs); each intent carries the tracked_before_sha256 the approved grant set follows, so only the writer records one (story 4.18a, review round 2 of PR 213; AD-15, AD-16)";
+
+const SEAMS: [Seam; 25] = [
     Seam {
         name: "Extractor",
         homes: &["crates/am-extract/src/", "crates/am-app/src/extract.rs"],
@@ -165,6 +194,48 @@ const SEAMS: [Seam; 19] = [
         definition: None,
         also: &[],
         why: "names the store's Approve once outside am-store and the server's Inbox route (crates/am-server/src/inbox.rs); an external-effect call is approved only by a person in the app, after the WebSocket-bound confirmation (story 4.8, AD-15, AD-28; RULE-10)",
+    },
+    Seam {
+        name: "approve_grant_set",
+        homes: &["crates/am-store/src/", "crates/am-app/src/grant_hold.rs"],
+        definition: None,
+        also: &[],
+        why: "names the store's approve_grant_set outside am-store and crates/am-app/src/grant_hold.rs; the approved grant set is written only by a person's Reload confirmation and the app's own create baselines, both in the grant hold (story 4.18a, review round 1 of PR 213; AD-15, AD-16)",
+    },
+    Seam {
+        name: "baseline_created",
+        homes: BASELINE_HOMES,
+        definition: None,
+        also: &[],
+        why: BASELINE_WHY,
+    },
+    Seam {
+        name: "created_baseline",
+        homes: BASELINE_HOMES,
+        definition: None,
+        also: &[],
+        why: BASELINE_WHY,
+    },
+    Seam {
+        name: "begin_intent",
+        homes: INTENT_HOMES,
+        definition: None,
+        also: &[],
+        why: INTENT_WHY,
+    },
+    Seam {
+        name: "begin_proposal_intent",
+        homes: INTENT_HOMES,
+        definition: None,
+        also: &[],
+        why: INTENT_WHY,
+    },
+    Seam {
+        name: "commit_entry",
+        homes: INTENT_HOMES,
+        definition: None,
+        also: &[],
+        why: INTENT_WHY,
     },
     Seam {
         name: "resume_run",

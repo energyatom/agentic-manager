@@ -30,6 +30,10 @@ pub use crate::run::{
 /// `agentic stop --release` (epic 4 story 4); see [`crate::stop_hold`].
 pub use crate::stop_hold::ReleaseContext;
 
+/// `agentic export` and `agentic import` (epic 4 story 11); see
+/// [`crate::department`].
+pub use crate::department::{DepartmentContext, EXPORT_USAGE, IMPORT_USAGE};
+
 /// `agentic golden-local` (epic 3 story 13); see [`crate::golden_local`].
 pub use crate::golden_local::{GoldenContext, golden_local, seed_test_rows};
 
@@ -74,6 +78,38 @@ pub fn release(
     let mut out = crate::logging::Redacting::new(out);
     let mut err = crate::logging::Redacting::new(err);
     crate::stop_hold::release_redacted(args, ctx, &mut out, &mut err)
+}
+
+/// `agentic export <team-id> --out <new folder | new file.zip> [--project
+/// <folder>]` (epic 4 story 11; see [`crate::department`]): with any
+/// stdin, as it decides nothing and opens no store. Returns 0, 1 (a
+/// refusal, in words; nothing written) or 2 (usage). `out` and `err` pass
+/// through the redaction layer (AD-17).
+pub fn export(
+    args: &[String],
+    ctx: DepartmentContext,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let mut out = crate::logging::Redacting::new(out);
+    let mut err = crate::logging::Redacting::new(err);
+    crate::department::export_redacted(args, ctx, &mut out, &mut err)
+}
+
+/// `agentic import <folder | file.zip> [--project <folder>]` (epic 4 story
+/// 11, part a; see [`crate::department`]): on an interactive terminal
+/// only, it prints the import's diff and writes nothing. Returns 0 when
+/// the import can be applied as it is, 1 on a refusal or when it cannot,
+/// 2 (usage). `out` and `err` pass through the redaction layer (AD-17).
+pub async fn import(
+    args: &[String],
+    ctx: DepartmentContext,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let mut out = crate::logging::Redacting::new(out);
+    let mut err = crate::logging::Redacting::new(err);
+    crate::department::import_redacted(args, ctx, &mut out, &mut err).await
 }
 
 /// Exit codes of `agentic validate`.

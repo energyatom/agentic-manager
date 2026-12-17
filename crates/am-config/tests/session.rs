@@ -322,7 +322,14 @@ fn session_own_write_raises_no_event_and_moves_the_snapshot() {
 
     let entry = run
         .session
-        .apply(reviewer(), per_run_edit(json!(2)))
+        .apply_confirmed(
+            reviewer(),
+            per_run_edit(json!(2)),
+            // Story 4.17: the raise is confirmed as the person would.
+            &am_domain::widening::WideningConsent::listed(
+                &run.session.classify_edit(&per_run_edit(json!(2))).unwrap(),
+            ),
+        )
         .expect("the edit applies");
     assert_eq!(entry.kind, HistoryKind::Edit);
     run.quiet("the app's own write raises no event");
@@ -658,7 +665,14 @@ fn session_outside_save_matching_an_earlier_app_write_is_announced() {
     let run = Run::start(root);
     let wrote = run
         .session
-        .apply(reviewer(), per_run_edit(json!(2)))
+        .apply_confirmed(
+            reviewer(),
+            per_run_edit(json!(2)),
+            // Story 4.17: the raise is confirmed as the person would.
+            &am_domain::widening::WideningConsent::listed(
+                &run.session.classify_edit(&per_run_edit(json!(2))).unwrap(),
+            ),
+        )
         .expect("the edit applies");
     run.session
         .undo(reviewer(), &wrote.id)

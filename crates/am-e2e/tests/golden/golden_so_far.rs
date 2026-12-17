@@ -741,6 +741,9 @@ struct HangAt {
 }
 
 impl LlmProvider for HangAt {
+    fn reports_off_this_mac(&self, model: &str) -> bool {
+        self.inner.reports_off_this_mac(model)
+    }
     fn account_id(&self) -> String {
         self.inner.account_id()
     }
@@ -981,7 +984,7 @@ async fn seed_tainted_row(
     snapshot: &am_config::ConfigSnapshot,
     table_id: &str,
 ) -> RowInput {
-    cli.open_once(root);
+    cli.open_confirmed(root);
     let db = cli.db(root);
     let decl = declared(snapshot, table_id);
     let data: serde_json::Map<String, serde_json::Value> = decl

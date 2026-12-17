@@ -327,6 +327,65 @@ impl ConfigSession {
         self.own_write(self.entry_file(id), |w| w.restore(actor, id))
     }
 
+    /// Story 4.17 (AD-15): what `edit` would widen, writing nothing.
+    pub fn classify_edit(
+        &self,
+        edit: &ConfigEdit,
+    ) -> Result<Vec<am_domain::widening::Widening>, WriteError> {
+        self.inner.writer.classify_edit(edit)
+    }
+
+    /// Story 4.17: what the Undo of entry `id` would widen.
+    pub fn classify_undo(
+        &self,
+        id: &str,
+    ) -> Result<Vec<am_domain::widening::Widening>, WriteError> {
+        self.inner.writer.classify_undo(id)
+    }
+
+    /// Story 4.17: what the Restore of entry `id` would widen.
+    pub fn classify_restore(
+        &self,
+        id: &str,
+    ) -> Result<Vec<am_domain::widening::Widening>, WriteError> {
+        self.inner.writer.classify_restore(id)
+    }
+
+    /// [`ConfigSession::apply`] of a widening edit the person confirmed.
+    pub fn apply_confirmed(
+        &self,
+        actor: Actor,
+        edit: ConfigEdit,
+        consent: &am_domain::widening::WideningConsent,
+    ) -> Result<HistoryEntry, WriteError> {
+        let file = edit.file.clone();
+        self.own_write(Some(file), |w| w.apply_confirmed(actor, edit, consent))
+    }
+
+    /// [`ConfigSession::undo`] of a widening Undo the person confirmed.
+    pub fn undo_confirmed(
+        &self,
+        actor: Actor,
+        id: &str,
+        consent: &am_domain::widening::WideningConsent,
+    ) -> Result<HistoryEntry, WriteError> {
+        self.own_write(self.entry_file(id), |w| {
+            w.undo_confirmed(actor, id, consent)
+        })
+    }
+
+    /// [`ConfigSession::restore`] of a widening Restore the person confirmed.
+    pub fn restore_confirmed(
+        &self,
+        actor: Actor,
+        id: &str,
+        consent: &am_domain::widening::WideningConsent,
+    ) -> Result<HistoryEntry, WriteError> {
+        self.own_write(self.entry_file(id), |w| {
+            w.restore_confirmed(actor, id, consent)
+        })
+    }
+
     /// The file History entry `id` names, if any.
     fn entry_file(&self, id: &str) -> Option<String> {
         self.inner
@@ -436,6 +495,8 @@ impl ConfigSession {
                 after,
                 diff: p.diff.clone(),
                 audit: Vec::new(),
+                // An outside edit never moves the approved grant set.
+                tracked_before_sha256: None,
             };
             match inner.history.begin_intent(actor.clone(), intent) {
                 Ok(id) => ids.push(id),
@@ -760,6 +821,59 @@ pub(crate) fn scan(root: &Path) -> BTreeMap<String, Vec<u8>> {
     rels.into_iter()
         .filter(|r| tracked(r))
         .filter_map(|r| on_disk(root, &r).map(|b| (r, b)))
+        .collect()
+}
+
+/// Story 4.18a (AD-16): one tracked file whose content differs between two
+/// sets of files (an empty file is the same as no file): both sides' bytes
+/// (empty when absent), the unified diff (or, when the new bytes hold a
+/// secret-looking value, the worded note that replaces it, as a Reload's
+/// announcement does) and whether they hold one.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FileChange {
+    pub file: String,
+    pub before: Vec<u8>,
+    pub after: Vec<u8>,
+    pub diff: String,
+    pub secret: bool,
+}
+
+impl std::fmt::Debug for FileChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileChange")
+            .field("file", &self.file)
+            .field("before_bytes", &self.before.len())
+            .field("after_bytes", &self.after.len())
+            .field("secret", &self.secret)
+            .finish()
+    }
+}
+
+/// Story 4.18a: every tracked file whose content differs from `before` to
+/// `after`, sorted by path.
+pub fn file_changes(
+    before: &BTreeMap<String, Vec<u8>>,
+    after: &BTreeMap<String, Vec<u8>>,
+) -> Vec<FileChange> {
+    differing(after, before)
+        .into_iter()
+        .map(|file| {
+            let b = before.get(&file).cloned().unwrap_or_default();
+            let a = after.get(&file).cloned().unwrap_or_default();
+            let secrets = secret_lines(&file, &a);
+            let diff = if secrets.is_empty() {
+                linediff::unified(&file, &b, &a)
+            } else {
+                secret_note(&secrets)
+            };
+            FileChange {
+                secret: !secrets.is_empty(),
+                file,
+                before: b,
+                after: a,
+                diff,
+            }
+        })
         .collect()
 }
 

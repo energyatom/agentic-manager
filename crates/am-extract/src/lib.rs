@@ -42,8 +42,10 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+pub use archive::pack_zip;
 pub use parent::{
-    ChildCommand, Extraction, Extractor, Probe, ProbeAnswer, isolation_probe, resolve, sheet_rows,
+    ChildCommand, Extraction, Extractor, Probe, ProbeAnswer, isolation_probe, read_confined,
+    resolve, sheet_rows,
 };
 pub use pdf::{FLATE_LIMIT_ENV, flate_limit_mib};
 

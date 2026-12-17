@@ -33,13 +33,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use am_app::cli::{GateContext, RunContext, StopContext, gate, run, status, stop};
+#[path = "support/first_load.rs"]
+mod first_load;
+use am_app::cli::{GateContext, RunContext, StopContext, gate, status, stop};
 use am_app::runtime::Places;
 use am_config::ModelRef;
 use am_domain::{LlmProvider, RuntimeLayout};
 use am_engine::limits::ExecLimits;
 use am_store::{Reader, RunRow};
 use am_testkit::{FakeLlm, FakeProjectIdentity, FakeTerminal, ScriptedTurn};
+use first_load::run;
 
 const CLOCK: &str = "2026-12-01T09:00:00Z";
 
@@ -588,6 +591,9 @@ struct CtrlCOnCall {
 }
 
 impl LlmProvider for CtrlCOnCall {
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn account_id(&self) -> String {
         "local-lmstudio".into()
     }

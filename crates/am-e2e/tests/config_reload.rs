@@ -9,6 +9,10 @@
 //! line and fix and not applied. Written before the session exists.
 #![forbid(unsafe_code)]
 
+#[path = "../../am-app/tests/support/widening.rs"]
+mod widening_confirm;
+use widening_confirm::SessionConfirmAll as _;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -230,7 +234,7 @@ fn config_reload_outside_edit_waits_for_reload_on_a_real_store() {
 
     // 3. The app's own write raises no event and moves the snapshot.
     let own = session
-        .apply(
+        .apply_any(
             reviewer(),
             ConfigEdit {
                 file: SEAT.into(),
@@ -318,7 +322,7 @@ fn config_reload_empty_file_created_outside_is_not_announced_or_applied() {
     assert!(history.pending_intents().unwrap().is_empty());
 
     let own = session
-        .apply(
+        .apply_any(
             reviewer(),
             ConfigEdit {
                 file: SEAT.into(),

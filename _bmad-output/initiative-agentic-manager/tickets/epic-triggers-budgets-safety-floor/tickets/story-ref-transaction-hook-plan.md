@@ -1,9 +1,9 @@
 ---
-title: 'DR-376: the ref gate, a git reference-transaction hook that refuses an ungated branch update'
+title: 'DR-383: the ref gate, a git reference-transaction hook that refuses an ungated branch update'
 status: in-progress
 ---
 
-# DR-376: the ref gate (plan)
+# DR-383: the ref gate (plan)
 
 Branch `story/ref-txn` off `origin/main` (0742ba4), worktree
 `.claude/worktrees/reftxn`. Owner-approved 2026-12-16, relayed by the
@@ -135,7 +135,7 @@ there would wrongly judge main's changes as the story's.
   The same applies when main was moved around the hook: put it back with
   `git -c core.hooksPath=/dev/null update-ref refs/heads/main <pinned commit>`.
 
-### What it does not stop (residuals, DR-376)
+### What it does not stop (residuals, DR-383)
 
 Same user, same files: nothing here is unforgeable by a program that sets
 out to forge it.
@@ -163,7 +163,7 @@ out to forge it.
   `.githooks`), `git push . X:refs/heads/y` slips past: receive-pack runs
   hooks from the git dir, where `.githooks` is not found. This main checkout
   uses the absolute path, which catches it (the tests use it too). Changing
-  `install-hooks` to an absolute path is an owner question (DR-377).
+  `install-hooks` to an absolute path is an owner question (DR-384).
 - (g) Day one: every branch that exists when the hook goes live is trusted
   by rule 7 as it stands (old `worktree-agent-*` branches among them).
   Recommendation: the manager deletes stale local branches before pulling
@@ -173,7 +173,7 @@ out to forge it.
   `just gate-stamp` run by hand, and a stamp file written by hand, not a
   program built to imitate the chain. Not closable without a privilege
   boundary (another user, a keychain item behind a prompt, or the server);
-  owner question in DR-377.
+  owner question in DR-384.
 - (i) A gitignored file added with `git add -f` is left out of the stamped
   tree (it is built from `git add -A`), so such a commit is refused (a false
   refusal, fail closed).
@@ -348,7 +348,7 @@ Fixed:
    and start time, and the ref gate accepts it only from that same process
    (the stub passes its parent's id). So a stamp is good only for the commit
    whose pre-commit wrote it. Strongest shown, not unforgeable: residual (h),
-   owner question DR-377 (8).
+   owner question DR-384 (8).
 4. (medium) The tree tested: `just check` now starts with `gate-start`,
    which records the working tree's tree; `gate-stamp` stamps only if it is
    unchanged at the end, else the gate is red.
@@ -386,12 +386,12 @@ AssertionError: 0 == 0 : git update-ref refs/heads/story/x 11013de4075420bfaee69
 FAIL: test_r1_5_local_main_keeps_its_gate_on_a_real_fetch (__main__.RefGate.test_r1_5_local_main_keeps_its_gate_on_a_real_fetch)
 AssertionError: 0 == 0 : git merge -q --ff-only origin/main was accepted:
 FAIL: test_r1_3_a_gate_step_outside_a_commit_stamps_nothing (__main__.RefGate.test_r1_3_a_gate_step_outside_a_commit_stamps_nothing)
-AssertionError: 1 != 0 : ref gate: RuntimeError: usage: ref_gate.py txn <state> | stamp; refused (fail closed, DR-376).
+AssertionError: 1 != 0 : ref gate: RuntimeError: usage: ref_gate.py txn <state> | stamp; refused (fail closed, DR-383).
 FAIL: test_the_gate_ends_with_the_stamp_and_the_hook_is_executable (__main__.RefGate.test_the_gate_ends_with_the_stamp_and_the_hook_is_executable)
 AssertionError: 'fmt-check' != 'gate-start'
 FAIL: test_a_commit_through_the_gate_is_accepted (__main__.RefGate.test_a_commit_through_the_gate_is_accepted)
 AssertionError: 1 != 0 : git commit -q -m two failed:
-ref gate: RuntimeError: usage: ref_gate.py txn <state> | stamp; refused (fail closed, DR-376).
+ref gate: RuntimeError: usage: ref_gate.py txn <state> | stamp; refused (fail closed, DR-383).
 (13 more fail the same way: the fake pre-commit's new `start` step does not exist yet)
 Ran 31 tests in 17.027s
 FAILED (failures=17)
@@ -403,7 +403,7 @@ pre-commit: 'just check' is red; commit refused. Fix it and commit again.
 
 Owner decision relayed with it: the stamp cannot be unforgeable by a
 same-user agent; CI plus main's protection is the wall (now at the top of this
-plan and of DR-376).
+plan and of DR-383).
 
 Fixed:
 
@@ -491,7 +491,7 @@ FAIL: test_r2_5_programs_and_functions_on_path_are_not_used (__main__.RefGate.te
 AssertionError: 0 == 0 : git update-ref refs/heads/story/x 6f08bbc18b8cb9bbfe19d0c67471111b1e800d16 was accepted:
 FAIL: test_r2_7_local_main_can_be_made_from_origin_main (__main__.RefGate.test_r2_7_local_main_can_be_made_from_origin_main)
 AssertionError: 128 != 0 : git branch main origin/main failed:
-ref gate: this repository has no local main branch, so the gate cannot be loaded; ref update refused (fail closed, DR-376).
+ref gate: this repository has no local main branch, so the gate cannot be loaded; ref update refused (fail closed, DR-383).
 FAIL: test_the_gate_ends_with_the_stamp_and_the_hook_is_executable (__main__.RefGate.test_the_gate_ends_with_the_stamp_and_the_hook_is_executable)
 AssertionError: 'refs/heads/main:.claude/hooks/ref_gate.py' not found in '    python3 -I .claude/hooks/ref_gate.py start'
 Ran 37 tests in 32.004s
@@ -518,7 +518,7 @@ pre-commit: 'just check' is red; commit refused. Fix it and commit again.
    not at the pin (or further along origin/main keeping the pin's gate files)
    every branch update is refused with the owner's way back. `-M x main` and
    `-D main` are refused (main's delete). A copy or rename of any other branch
-   carries a value already on a branch, so it lets nothing new on (DR-376 (o)).
+   carries a value already on a branch, so it lets nothing new on (DR-383 (o)).
 3. HIGH, shallow: any update in `prepared` is refused while the common git
    folder has `shallow` or `rev-parse --is-shallow-repository` says true. git
    2.54 has no public way to ignore the shallow file for one call
@@ -533,7 +533,7 @@ pre-commit: 'just check' is red; commit refused. Fix it and commit again.
    the pinned main's committed bytes (once main holds the gate).
 5. MEDIUM, a recipe between `gate-start` and `gate-stamp` can neuter later
    checks through state outside the repository (`~/.cargo/config.toml`
-   `runner = "true"`): recorded as DR-376 (p), CI is the wall; not fixed.
+   `runner = "true"`): recorded as DR-383 (p), CI is the wall; not fixed.
 
 Tests (first, below): `test_v1_the_gate_judges_the_repository_whose_hook_fired`,
 `test_v2_branch_copy_and_rename` (`-c`, `-C`, `-m`, `-M`, `-D`, `-M c3 main`,
@@ -581,7 +581,7 @@ Green run note: the first gate run with the fixes passed 40 of 41. In
 `test_v2_branch_copy_and_rename`, `git branch -C cg main` failed for git's
 own reason ("unable to copy logfile ... .tmp-renamed-log: File exists"): the
 refused `branch -M c3 main` just before it had left git's temporary log
-behind (the same files-backend order as DR-376 (l)). The refused rename and
+behind (the same files-backend order as DR-383 (l)). The refused rename and
 delete of main now run last in that test. The second run (40 of 41) showed
 `git reset -q` refused while main was off its pin: git rewrites the branch at
 its own value. A write that leaves a branch where it is moves nothing, so the
@@ -640,7 +640,7 @@ alone).
 4. Residuals: (k) now names the pin; (p) names the PATH planting, what is
    closed and what is not; (l) notes what decision 3 leaves.
 
-Residuals as updated (DR-376):
+Residuals as updated (DR-383):
 
 - (k) adds: writing `.git/am-ref-gate/main` (the pin) chooses which gate code
   runs: the stub loads `ref_gate.py` from whatever commit the pin names, so
@@ -688,7 +688,7 @@ the fixed list is there first. The real pre-commit has no such seam.
 `test_pre_commit_refuses_without_python3` now runs a copy whose `py=` names a
 missing file, since a python3 left off PATH no longer matters.
 
-Owner question (DR-377 (11), conservative default built): the cargo bin dir
+Owner question (DR-384 (11), conservative default built): the cargo bin dir
 follows the inherited `CARGO_HOME` (else `~/.cargo/bin`); pinning it to
 `~/.cargo/bin` would break a custom `CARGO_HOME`. Recommendation: keep, and
 scrub `RUSTUP_*` in a later owner-approved pre-commit change.
@@ -698,7 +698,7 @@ in `am-ref-gate/` older than 20 minutes except the ledger, the pin `main`
 included, so the pin usually lasts only until the next stamp after 20 quiet
 minutes; the next update pins main again. With no pin, main moved around the
 hook is still refused unless it is an ancestor of origin/main, where an older
-main's gate would run. Owner question DR-377 (12): exclude the pin from
+main's gate would run. Owner question DR-384 (12): exclude the pin from
 pruning (recommendation: yes, one line).
 
 Tests (first): `test_o1_a_common_or_object_dir_named_apart_from_the_git_dir_is_refused`

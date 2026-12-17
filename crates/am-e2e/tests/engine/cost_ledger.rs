@@ -325,6 +325,9 @@ async fn a_local_call_costs_nothing_and_keeps_tokens_and_time() {
 struct CutOff;
 
 impl LlmProvider for CutOff {
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn account_id(&self) -> String {
         "cut-off".into()
     }
@@ -535,6 +538,9 @@ struct MovesTheClock {
 }
 
 impl LlmProvider for MovesTheClock {
+    fn reports_off_this_mac(&self, model: &str) -> bool {
+        self.llm.reports_off_this_mac(model)
+    }
     fn account_id(&self) -> String {
         "moves-the-clock".into()
     }
@@ -807,6 +813,9 @@ struct FinishesItsOwnStep {
 }
 
 impl LlmProvider for FinishesItsOwnStep {
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn account_id(&self) -> String {
         "finishes-its-own-step".into()
     }
@@ -1096,7 +1105,10 @@ async fn status_shows_old_rows_and_mixed_currencies_honestly() {
         ])),
     );
 
-    // `agentic run` migrates the database (12 to 13) and runs in EUR.
+    // Story 4.18a: the database put back by hand holds no approved set, so
+    // the owner confirms the project once (that open migrates it).
+    cli.open_confirmed(&root);
+    // `agentic run` runs in EUR.
     let ran = cli.run(&root, "pair", providers).await;
     assert_eq!(ran.code, 0, "{}", ran.all());
     // Usage 1,000/100 on the cloud terms: 4,500 micro-USD, 360,000

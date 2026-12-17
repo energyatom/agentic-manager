@@ -13,6 +13,8 @@
 //! Written before the map exists.
 #![forbid(unsafe_code)]
 
+mod common;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -235,9 +237,7 @@ fn text(root: &Path) -> String {
 impl AppData {
     fn apply(&self, edit: am_config::ConfigEdit) {
         let sha = accounts_file(self.dir.path()).sha256.unwrap();
-        self.writer
-            .apply_with_audit(owner(), edit, &sha, Vec::new())
-            .unwrap();
+        common::confirmed::apply_with_audit(&self.writer, owner(), edit, &sha, Vec::new()).unwrap();
     }
 
     fn entries(&self) -> usize {
@@ -331,7 +331,7 @@ fn a_call_timeouts_change_is_written_and_undone_with_no_confirmation() {
             body: None,
         });
         let entry = data.history.entries(None).unwrap().pop().unwrap();
-        data.writer.undo(owner(), &entry.id).unwrap();
+        common::confirmed::undo(&data.writer, owner(), &entry.id).unwrap();
         assert_eq!(limit(root, "local-ollama"), Some(secs(1200)), "{value}");
     }
 }

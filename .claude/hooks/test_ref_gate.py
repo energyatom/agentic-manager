@@ -1,4 +1,4 @@
-# Tests for the ref gate (DR-376, owner-approved 2026-12-16): git's
+# Tests for the ref gate (DR-383, owner-approved 2026-12-16): git's
 # reference-transaction hook (.githooks/reference-transaction, which runs
 # .claude/hooks/ref_gate.py as committed on local main) refuses a branch
 # update unless the gate stamped that tree for that branch and parent, the
@@ -92,7 +92,7 @@ class RefGate(unittest.TestCase):
         self.ok("push", "-q", self.origin, "main", cwd=self.seed)
         self.ok("clone", "-q", self.origin, self.repo, cwd=self.t)
         # Absolute, as in the main checkout: git's receive-pack (`push .`) runs
-        # hooks from the git dir, where a relative path finds none (DR-376 (f)).
+        # hooks from the git dir, where a relative path finds none (DR-383 (f)).
         self.ok("config", "core.hooksPath", os.path.join(self.repo, ".githooks"))
         # Creating a branch at origin/main is allowed by the installed hook.
         self.ok("switch", "-q", "-c", "story/x")

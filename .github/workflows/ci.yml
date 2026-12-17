@@ -16,7 +16,10 @@
 name: ci
 
 on:
+  # Owner, 2026-12-16: push runs only on main; a PR branch is covered by its
+  # pull_request run (the same job names, so the required checks still report).
   push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -31,8 +34,41 @@ env:
   RUSTUP_MAX_RETRIES: "10"
 
 jobs:
+  # Owner, 2026-12-16: the macOS job is skipped on a pull request whose changed
+  # files are all under docs/ or _bmad-output/. It runs on every other change,
+  # on pushes and on any other event, and runs whenever this job fails or its
+  # answer is missing (the macOS `if` skips only on an explicit 'false'). A job
+  # skipped by `if` reports success to the required "macOS arm64 (just check)"
+  # check. The Linux jobs always run, and the register check runs in the Linux
+  # job, so docs pull requests still get it.
+  changes:
+    name: Changed files (docs-only pull requests skip macOS)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      macos: ${{ steps.docs.outputs.macos }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Docs-only pull request?
+        id: docs
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          base=""
+          if [ "$EVENT" = "pull_request" ]; then
+            base="$(git merge-base "origin/$BASE_REF" HEAD 2>/dev/null || true)"
+          fi
+          bash .github/docs_only.sh "$EVENT" "$base" >> "$GITHUB_OUTPUT"
+          cat "$GITHUB_OUTPUT"
+
   macos:
     name: macOS arm64 (just check)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.macos != 'false' }}
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -97,6 +133,10 @@ jobs:
         run: cargo build --workspace --exclude am-desktop --all-targets
       - name: Tests
         run: cargo nextest run --workspace --exclude am-desktop
+      # `just check` (macOS) also runs this; it is here too so a docs-only pull
+      # request, which skips macOS, still gets the deferred register check.
+      - name: Deferred register check (runs on docs-only pull requests too)
+        run: cargo xtask register
 
   # Story 3.13 (DR-112; owner, 2026-12-04): the coverage gate runs in its own
   # parallel Linux job, so the portability job runs the tests once. It fails

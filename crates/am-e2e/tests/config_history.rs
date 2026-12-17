@@ -8,6 +8,10 @@
 //! and the crash rows of the plan's matrix. Written before the writer exists.
 #![forbid(unsafe_code)]
 
+#[path = "../../am-app/tests/support/widening.rs"]
+mod widening_confirm;
+use widening_confirm::ConfirmAll as _;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -121,7 +125,10 @@ fn config_history_edit_undo_restore_through_the_store() {
     let o = open(root);
 
     // Edit.
-    let e1 = o.writer.apply(reviewer(), set_per_run(json!(2))).unwrap();
+    let e1 = o
+        .writer
+        .apply_any(reviewer(), set_per_run(json!(2)))
+        .unwrap();
     let after1 = read(root);
     assert_ne!(after1, original);
     assert_eq!(
@@ -135,24 +142,30 @@ fn config_history_edit_undo_restore_through_the_store() {
     assert!(!root.join("seats/.alpha.md.am-tmp").exists());
 
     // A second edit, so Restore has an older entry to go back to.
-    let e2 = o.writer.apply(reviewer(), set_per_run(json!(3))).unwrap();
+    let e2 = o
+        .writer
+        .apply_any(reviewer(), set_per_run(json!(3)))
+        .unwrap();
 
     // Undo the latest.
-    let e3 = o.writer.undo(reviewer(), &e2.id).unwrap();
+    let e3 = o.writer.undo_any(reviewer(), &e2.id).unwrap();
     assert_eq!(read(root), after1, "Undo writes the previous bytes back");
     assert_eq!(e3.kind, HistoryKind::Undo);
     assert_eq!(e3.ref_entry.as_deref(), Some(e2.id.as_str()));
 
     // Undo of an entry the file has moved on from is refused.
-    let err = o.writer.undo(reviewer(), &e2.id).unwrap_err();
+    let err = o.writer.undo_any(reviewer(), &e2.id).unwrap_err();
     assert!(
         err.to_string().contains("changed since this entry"),
         "{err}"
     );
 
     // Restore the first entry's state after a third edit.
-    let e4 = o.writer.apply(reviewer(), set_per_run(json!(4))).unwrap();
-    let e5 = o.writer.restore(reviewer(), &e1.id).unwrap();
+    let e4 = o
+        .writer
+        .apply_any(reviewer(), set_per_run(json!(4)))
+        .unwrap();
+    let e5 = o.writer.restore_any(reviewer(), &e1.id).unwrap();
     assert_eq!(read(root), e1.after);
     assert_eq!(e5.kind, HistoryKind::Restore);
     assert_eq!(e5.before, e4.after);
@@ -175,6 +188,9 @@ fn config_history_edit_undo_restore_through_the_store() {
     let done: Vec<(&str, &str)> = config
         .iter()
         .filter(|e| e["action"] != "config.intent_opened")
+        // Story 4.17: each raise also records its `config.widened` entry
+        // (tests/trust/widening_*.rs check those).
+        .filter(|e| e["action"] != "config.widened")
         .map(|e| (e["action"].as_str().unwrap(), e["target"].as_str().unwrap()))
         .collect();
     assert_eq!(
@@ -202,7 +218,10 @@ fn config_history_edit_undo_restore_through_the_store() {
                     "entry_id",
                     "file",
                     "kind",
-                    "ref_entry"
+                    "ref_entry",
+                    // Story 4.17: a `config.widened` entry names what was
+                    // widened (an id, host pattern or cap name), not content.
+                    "value"
                 ]
                 .contains(&k.as_str()),
                 "{k} in {e}"
@@ -231,7 +250,7 @@ fn config_history_refusals_write_nothing() {
     // An invalid result: unknown team.
     let err = o
         .writer
-        .apply(
+        .apply_any(
             reviewer(),
             ConfigEdit {
                 file: SEAT.into(),
@@ -251,7 +270,7 @@ fn config_history_refusals_write_nothing() {
     for file in ["../x.yaml", "/etc/x", "seats/missing.md"] {
         let mut edit = set_per_run(json!(2));
         edit.file = file.into();
-        let err = o.writer.apply(reviewer(), edit).unwrap_err();
+        let err = o.writer.apply_any(reviewer(), edit).unwrap_err();
         assert!(matches!(err, WriteError::BadPath { .. }), "{file}: {err:?}");
     }
 
@@ -275,7 +294,7 @@ fn config_history_crash_rows_are_reconciled_at_the_next_start() {
         o.writer.fail_at(Some(FailPoint::AfterRename));
         let err = o
             .writer
-            .apply(reviewer(), set_per_run(json!(2)))
+            .apply_any(reviewer(), set_per_run(json!(2)))
             .unwrap_err();
         assert!(matches!(err, WriteError::Interrupted(_)), "{err:?}");
     }
@@ -292,7 +311,7 @@ fn config_history_crash_rows_are_reconciled_at_the_next_start() {
         o.writer.fail_at(Some(FailPoint::BeforeRename));
         let mut edit = set_per_run(json!(3));
         edit.file = OTHER.into();
-        o.writer.apply(reviewer(), edit).unwrap_err();
+        o.writer.apply_any(reviewer(), edit).unwrap_err();
     }
     assert_eq!(read(root), renamed);
     assert_eq!(std::fs::read(root.join(OTHER)).unwrap(), other);
@@ -316,6 +335,8 @@ fn config_history_crash_rows_are_reconciled_at_the_next_start() {
     let actions: Vec<&str> = config
         .iter()
         .map(|e| e["action"].as_str().unwrap())
+        // Story 4.17: a raise's `config.widened` entry is checked elsewhere.
+        .filter(|a| *a != "config.widened")
         .collect();
     assert_eq!(
         actions,
@@ -341,10 +362,12 @@ fn config_history_pending_intent_is_settled_by_the_system_before_the_next_write(
     let o = open(root);
     o.writer.fail_at(Some(FailPoint::AfterRename));
     o.writer
-        .apply(reviewer(), set_per_run(json!(2)))
+        .apply_any(reviewer(), set_per_run(json!(2)))
         .unwrap_err();
     o.writer.fail_at(None);
-    o.writer.apply(reviewer(), set_per_run(json!(3))).unwrap();
+    o.writer
+        .apply_any(reviewer(), set_per_run(json!(3)))
+        .unwrap();
     assert!(o.history.pending_intents().unwrap().is_empty());
     assert_eq!(o.history.entries(None).unwrap().len(), 2);
 
@@ -352,6 +375,8 @@ fn config_history_pending_intent_is_settled_by_the_system_before_the_next_write(
     let actions: Vec<&str> = config
         .iter()
         .map(|e| e["action"].as_str().unwrap())
+        // Story 4.17: a raise's `config.widened` entry is checked elsewhere.
+        .filter(|a| *a != "config.widened")
         .collect();
     assert_eq!(
         actions,

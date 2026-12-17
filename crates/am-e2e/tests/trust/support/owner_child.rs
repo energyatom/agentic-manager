@@ -54,6 +54,18 @@ pub struct ChildPlan {
     pub path: String,
     pub body: String,
     pub result: PathBuf,
+    /// Story 4.18a: a hand edit the child makes, as the owner, before it
+    /// reads and tries anything (a same-user process editing a seat file).
+    #[serde(default)]
+    pub edit: Option<ChildEdit>,
+}
+
+/// One text replacement in a file (the first occurrence of `from`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChildEdit {
+    pub file: PathBuf,
+    pub from: String,
+    pub to: String,
 }
 
 /// One request the child sent and the server's answer.
@@ -244,6 +256,16 @@ fn send(
 pub fn child_main(plan: &ChildPlan) {
     let fds = open_fds();
     let cwd = std::env::current_dir().unwrap();
+    if let Some(e) = &plan.edit {
+        let text = std::fs::read_to_string(&e.file).expect("the file the child edits");
+        assert!(
+            text.contains(&e.from),
+            "{} has no `{}`",
+            e.file.display(),
+            e.from
+        );
+        std::fs::write(&e.file, text.replacen(&e.from, &e.to, 1)).unwrap();
+    }
     let env_keys: Vec<String> = std::env::vars().map(|(k, _)| k).collect();
     let mut found: Vec<String> = Vec::new();
     let mut files_read = 0;

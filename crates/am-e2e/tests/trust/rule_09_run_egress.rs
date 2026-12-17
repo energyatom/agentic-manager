@@ -23,7 +23,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use am_app::cli::{AccountsContext, RunContext, RunEgress, accounts, run};
+#[path = "support/first_load.rs"]
+mod first_load;
+use am_app::cli::{AccountsContext, RunContext, RunEgress, accounts};
 use am_app::egress::{LocalAccountsOnly, ProjectDirectory};
 use am_app::runtime::Places;
 use am_domain::net::EgressDirectory;
@@ -32,6 +34,7 @@ use am_domain::{
     HttpResponse, SecretError, SecretStore, SecretString,
 };
 use am_testkit::{CollectAudit, FakeEgress, FakeProjectIdentity, FakeSecretStore, FakeTerminal};
+use first_load::run;
 
 /// Story 4.20 (AD-31): `local-ollama` calls go to Ollama's native chat API.
 const OLLAMA_CHAT: &str = "http://127.0.0.1:11434/api/chat";
@@ -382,8 +385,12 @@ async fn a_run_reaches_only_its_pinned_loopback_endpoint() {
     assert_eq!(
         wire.hops(),
         // Story 4.20: a loaded model's window is used as reported, so
-        // `/api/show` is not read; the call is native, with `num_ctx`.
+        // `/api/show` is not read for the window; the call is native, with
+        // `num_ctx`. Story 4.17b (DR-359 (4)): the plan reads `/api/show`
+        // once first, on the same pinned endpoint, for whether Ollama
+        // reports the model as running elsewhere.
         vec![
+            OLLAMA_SHOW.to_string(),
             OLLAMA_TAGS.to_string(),
             OLLAMA_PS.to_string(),
             OLLAMA_CHAT.to_string()

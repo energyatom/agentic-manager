@@ -187,6 +187,7 @@ async fn refusals_never_echo_model_text() {
     let preview = am_server::ApplyPreview {
         diff: MODEL_CANARY.into(),
         words: "w".into(),
+        widenings: Vec::new(),
     };
     let shown = format!("{preview:?}");
     assert!(!shown.contains(MODEL_CANARY), "{shown}");

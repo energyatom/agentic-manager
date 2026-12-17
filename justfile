@@ -8,7 +8,7 @@
 # Story 3.25: `register` checks docs/deferred-register.md (normal mode).
 # Story 4.16: `sandbox` signs the extract helper and runs the self-test (macOS).
 # DR-372: `hook-tests` runs the hook tests (.claude/hooks/test_*.py).
-# DR-376: `gate-start`, first, and `gate-stamp`, last, stamp the tested tree
+# DR-383: `gate-start`, first, and `gate-stamp`, last, stamp the tested tree
 # for the ref gate.
 # `just supply-chain` runs the licence, bans and sources policy (cargo-deny)
 # and cargo-audit.
@@ -138,7 +138,7 @@ hook-tests:
         /usr/bin/python3 -I "$t"
     done
 
-# DR-376: the gate's first and last steps, for git's reference-transaction
+# DR-383: the gate's first and last steps, for git's reference-transaction
 # hook (.githooks/reference-transaction). `gate-start` records the tree about
 # to be tested (the working tree, as `git add -A` would stage it);
 # `gate-stamp`, after every other check is green, stamps it for this branch,

@@ -7168,6 +7168,9 @@ mod tests {
         fn account_id(&self) -> String {
             "local-cut".into()
         }
+        fn reports_off_this_mac(&self, _model: &str) -> bool {
+            false
+        }
         fn capabilities(&self, _model: &str) -> am_domain::ModelCapabilities {
             am_domain::ModelCapabilities::default()
         }

@@ -458,6 +458,12 @@ fn segmented(text: &str) -> (String, usize) {
     (out, hidden)
 }
 
+/// Untrusted text as the terminal shows it, redacted first and then
+/// [`segmented`] behind [`PAYLOAD_PREFIX`] (story 4.11: an import's text).
+pub(crate) fn untrusted_lines(text: &str) -> String {
+    segmented(&am_domain::redaction::redact(text)).0
+}
+
 /// Model text as the terminal shows it ([`segmented`]), then the end of
 /// the output and, when any character was escaped, one line saying how
 /// many. Story 2.5, review round 1, I4 (AD-17): the text is redacted before
@@ -1770,9 +1776,20 @@ impl Gate<'_> {
             let kept = "The answer is recorded and not applied";
             let history = am_store::StoreConfigHistory::new(&self.opened.store)
                 .map_err(|e| format!("{e}. {kept}"))?;
+            let grants = self
+                .opened
+                .store
+                .reader()
+                .map_err(|e| format!("{e}. {kept}"))?;
             let places = &self.ctx.places;
-            let now =
-                crate::serving::current_snapshot(places, self.root, self.project, &history, kept)?;
+            let now = crate::serving::current_snapshot(
+                places,
+                self.root,
+                self.project,
+                &history,
+                &grants,
+                kept,
+            )?;
             if run.config_hash.as_deref() != Some(now.hash()) {
                 return Err(format!(
                     "the project's config changed since run {} pinned it, so the Retry is not applied (AD-16). {kept}",
@@ -1979,8 +1996,9 @@ pub(crate) async fn pinned_plan(
     let kept = going.kept;
     let history =
         am_store::StoreConfigHistory::new(&opened.store).map_err(|e| format!("{e}. {kept}"))?;
+    let grants = opened.store.reader().map_err(|e| format!("{e}. {kept}"))?;
     let snapshot =
-        crate::serving::current_snapshot(planning.places, root, project, &history, kept)?;
+        crate::serving::current_snapshot(planning.places, root, project, &history, &grants, kept)?;
     let enabled = snapshot.owner_children();
     if !enabled.is_empty() {
         return Err(format!(

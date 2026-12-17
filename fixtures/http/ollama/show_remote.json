@@ -1,0 +1,1 @@
+{"parameters":"temperature 1","model_info":{"general.architecture":"gptoss","gptoss.context_length":131072},"capabilities":["completion","tools","thinking"],"remote_model":"gpt-oss:120b","remote_host":"https://ollama.com:443"}

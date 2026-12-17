@@ -49,6 +49,7 @@ fn intent(file: &str, kind: HistoryKind, ref_entry: Option<String>) -> NewIntent
         before,
         after,
         audit: vec![],
+        tracked_before_sha256: None,
     }
 }
 

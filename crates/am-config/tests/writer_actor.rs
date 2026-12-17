@@ -98,8 +98,7 @@ fn a_seat_or_assistant_actor_cannot_edit_config() {
         let before = state(root, &files, &history);
 
         for actor in agents() {
-            let refused = w
-                .apply(actor.clone(), edit.clone())
+            let refused = common::confirmed::apply(&w, actor.clone(), edit.clone())
                 .expect_err("an agent never writes config");
             let words = refused.to_string();
             assert!(words.contains("refused"), "{}: {words}", edit.file);
@@ -117,7 +116,7 @@ fn a_seat_or_assistant_actor_cannot_edit_config() {
         }
 
         // The same edit by the owner applies.
-        let entry = w.apply(owner(), edit.clone()).unwrap();
+        let entry = common::confirmed::apply(&w, owner(), edit.clone()).unwrap();
         assert_eq!(entry.file, edit.file);
         assert_ne!(state(root, &files, &history).0, before.0, "{}", edit.file);
     }
@@ -138,7 +137,7 @@ fn a_seat_or_assistant_actor_cannot_create_undo_or_restore() {
     };
     let edit = edits().remove(1);
     let files = [new_file, edit.file.as_str()];
-    let entry = w.apply(owner(), edit.clone()).unwrap();
+    let entry = common::confirmed::apply(&w, owner(), edit.clone()).unwrap();
     let before = state(root, &files, &history);
     assert!(!root.join(new_file).exists());
 
@@ -146,10 +145,16 @@ fn a_seat_or_assistant_actor_cannot_create_undo_or_restore() {
         for (what, result) in [
             (
                 "create",
-                w.create(actor.clone(), create.clone()).map(|_| ()),
+                common::confirmed::create(&w, actor.clone(), create.clone()).map(|_| ()),
             ),
-            ("undo", w.undo(actor.clone(), &entry.id).map(|_| ())),
-            ("restore", w.restore(actor.clone(), &entry.id).map(|_| ())),
+            (
+                "undo",
+                common::confirmed::undo(&w, actor.clone(), &entry.id).map(|_| ()),
+            ),
+            (
+                "restore",
+                common::confirmed::restore(&w, actor.clone(), &entry.id).map(|_| ()),
+            ),
         ] {
             let refused = result.expect_err(what);
             assert!(
@@ -161,7 +166,7 @@ fn a_seat_or_assistant_actor_cannot_create_undo_or_restore() {
         assert!(!root.join(new_file).exists());
     }
 
-    w.create(owner(), create).unwrap();
+    common::confirmed::create(&w, owner(), create).unwrap();
     assert!(root.join(new_file).exists());
-    w.undo(owner(), &entry.id).unwrap();
+    common::confirmed::undo(&w, owner(), &entry.id).unwrap();
 }

@@ -165,3 +165,19 @@ smoke tests) replay the compatible captures above (`chat_thinking*.sse` and
 the hand-written streams in the tests) re-written as native NDJSON by
 `am_testkit::ollama_native_from_sse`: **derived**, not captured. Only the
 three `chat_native_*` files are Ollama's own native output.
+
+## Where a model runs (story 4.17b, DR-359 (4))
+
+**Derived, not captured** (tester, 2026-12-17), from Ollama's "Show model
+information" answer for a cloud model, which names where the model really
+runs in `remote_model` and `remote_host`. No Ollama was asked; a real
+capture of a cloud model's `/api/show` is owed with DR-216's. The values
+are the tester's own.
+
+- `show_remote.json`: both `remote_model` (`gpt-oss:120b`) and
+  `remote_host` (`https://ollama.com:443`).
+- `show_remote_host.json`: `remote_host` only.
+- `show_remote_model.json`: `remote_model` only.
+- `show_remote_empty.json`: both present and empty (no remote report).
+
+`show_model_info.json` above has neither: a model on this Mac.

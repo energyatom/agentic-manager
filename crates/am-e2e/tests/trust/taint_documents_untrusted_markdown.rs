@@ -230,7 +230,7 @@ async fn the_cli_prints_a_draft_neutralised() {
 async fn a_tainted_draft_is_shown_as_untrusted() {
     let cli = cli();
     let root = cli.copy_of("rows-documents");
-    cli.open_once(&root);
+    cli.open_confirmed(&root);
     let db = cli.db(&root);
     let markdown = "# Note\n\nA line read from outside.\n";
     let outcome = {

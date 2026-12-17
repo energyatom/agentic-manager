@@ -54,7 +54,9 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use am_app::cli::{RunContext, RunEgress, fixed, run, status, wired_providers};
+#[path = "support/first_load.rs"]
+mod first_load;
+use am_app::cli::{RunContext, RunEgress, fixed, status, wired_providers};
 use am_app::runtime::{OpenRequest, Places, Prompt, open_project};
 use am_config::ModelRef;
 use am_domain::runtime::open_marker;
@@ -65,6 +67,7 @@ use am_domain::{
 };
 use am_store::{CallRow, Reader, RunRow, StepRow};
 use am_testkit::{FakeLlm, FakeProjectIdentity, FakeTerminal, ScriptedTurn};
+use first_load::run;
 
 /// The schema version before migration 0006 (the run's pin and the times).
 const BEFORE_RUN_PIN: i64 = 5;
@@ -682,6 +685,9 @@ struct Spy {
 }
 
 impl LlmProvider for Spy {
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn account_id(&self) -> String {
         "spy".into()
     }

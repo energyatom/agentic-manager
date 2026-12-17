@@ -89,7 +89,7 @@ async fn until(what: &str, done: impl Fn() -> bool) {
 
 #[tokio::test]
 async fn a_file_dropped_while_the_watch_runs_is_loaded_once() {
-    let env = Env::new();
+    let env = Env::confirmed();
     let opened = env.open();
     // Made before the watch starts, so the folder watch has its folder.
     drop_rig::private_dir(&env.drop_dir("kept"));
@@ -107,7 +107,7 @@ async fn a_file_dropped_while_the_watch_runs_is_loaded_once() {
 
 #[tokio::test]
 async fn a_file_dropped_while_the_watch_was_stopped_is_loaded_by_the_rescan() {
-    let env = Env::new();
+    let env = Env::confirmed();
     let opened = env.open();
     let w = watch(&env, &opened, Duration::from_millis(300));
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -181,7 +181,7 @@ async fn status(rig: &Rig, source: &str) -> serde_json::Value {
 
 #[tokio::test]
 async fn the_status_route_reports_files_waiting_and_the_last_load() {
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put("kept", "a.txt", b"first\n");
     env.put("kept", "b.txt", b"second\n");
     let ran = {
@@ -233,7 +233,7 @@ async fn the_status_route_reports_files_waiting_and_the_last_load() {
 /// no load for it however often it looks; the status says why.
 #[tokio::test]
 async fn a_file_over_the_byte_limit_is_not_waiting_and_starts_no_load() {
-    let env = Env::new();
+    let env = Env::confirmed();
     let yaml = env.root.join("sources/kept.yaml");
     let text = std::fs::read_to_string(&yaml).unwrap();
     std::fs::write(&yaml, format!("{text}limits:\n  max_bytes_per_load: 16\n")).unwrap();
@@ -259,7 +259,7 @@ async fn a_file_over_the_byte_limit_is_not_waiting_and_starts_no_load() {
 /// item, not one per look; a new file starts a load at once.
 #[tokio::test]
 async fn a_load_that_took_nothing_waits_for_the_folder_to_change() {
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put("kept", "a.txt", b"words the parser never reads\n");
     let opened = env.open();
     let w = watch_with(
@@ -305,7 +305,7 @@ fn loads_and_failures(env: &Env, source: &str) -> (usize, usize) {
 /// every look.
 #[tokio::test]
 async fn a_new_file_that_fails_for_a_cause_outside_it_is_tried_again() {
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put("kept", "a.txt", b"words the parser cannot read yet\n");
     let opened = env.open();
     let w = watch_retrying(
@@ -328,7 +328,7 @@ async fn a_new_file_that_fails_for_a_cause_outside_it_is_tried_again() {
 /// at each rescan; the retry waits its turn.
 #[tokio::test]
 async fn what_no_load_takes_does_not_start_a_load_at_every_rescan() {
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put("kept", "a.txt", b"words the parser cannot read yet\n");
     std::fs::create_dir(env.drop_dir("kept").join("inner")).unwrap();
     std::os::unix::fs::symlink(

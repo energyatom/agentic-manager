@@ -60,7 +60,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use am_app::cli::{GateContext, RunContext, gate, run, status};
+#[path = "support/first_load.rs"]
+mod first_load;
+use am_app::cli::{GateContext, RunContext, gate, status};
 use am_app::runtime::{OpenRequest, Opened, Places, Prompt, open_project};
 use am_config::ModelRef;
 use am_domain::runtime::open_marker;
@@ -71,6 +73,7 @@ use am_store::{
     InboxItemRow, NewInboxItem, Reader, RunRow, StepInput, StepRow, WriteCommand, new_id,
 };
 use am_testkit::{FakeLlm, FakeProjectIdentity, FakeTerminal, ScriptedTurn};
+use first_load::run;
 
 /// The provider factory of the command contexts.
 type Providers = Arc<dyn Fn(&ModelRef) -> Result<Arc<dyn LlmProvider>, String> + Send + Sync>;
@@ -438,6 +441,10 @@ async fn waiting(env: &Env, root: &Path, workflow: &str, llm: &Arc<FakeLlm>) -> 
 /// `approve` waits with a tainted Review item (`max_returns` 2) whose
 /// payload is that output. The run pins the current snapshot's hash.
 fn tainted_waiting(env: &Env, root: &Path, output: &str) -> (String, String) {
+    // Story 4.18a, review round 1 of PR 213 (finding 2): `agentic gate`'s
+    // check 5 is held until the owner confirms the copy's first load, as
+    // `agentic run` (the `first_load::run` wrapper) does in the other tests.
+    first_load::confirm_first_load(&env.places, &FakeProjectIdentity::new("Test Mac"), root);
     let opened = env.open(root);
     let w = opened.store.writer();
     let run = new_id();
@@ -1784,6 +1791,9 @@ const PREFIX: &str = "  | ";
 fn the_servers_pin_check_is_agentic_gates_check_5() {
     let env = env();
     let root = env.copy_of("hand-offs");
+    // Story 4.18a, review round 1 of PR 213 (finding 2): the pin check is
+    // held until the owner confirms the copy's first load.
+    first_load::confirm_first_load(&env.places, &FakeProjectIdentity::new("Test Mac"), &root);
     let opened = env.open(&root);
     let check = am_app::serving::pin_check(&env.places, &root, &opened.store);
 
@@ -2218,6 +2228,9 @@ struct CtrlCWhenCalled {
 }
 
 impl LlmProvider for CtrlCWhenCalled {
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn account_id(&self) -> String {
         "ctrl-c-when-called".into()
     }

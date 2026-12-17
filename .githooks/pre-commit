@@ -13,7 +13,7 @@
 # after the plan is finished unless it was reopened. It reads the index being
 # committed, so it runs before GIT_INDEX_FILE is dropped below.
 #
-# Owner decision 2 (2026-12-17, DR-376 (p)): nothing is found on the
+# Owner decision 2 (2026-12-17, DR-383 (p)): nothing is found on the
 # inherited PATH, where a planted ~/.local/bin/just could stamp every commit
 # with no checks. PATH is the system dirs (the cargo bin dir is appended,
 # last, below), python3 is /usr/bin/python3 and just the first executable of

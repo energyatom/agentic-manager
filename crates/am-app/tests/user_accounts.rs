@@ -15,6 +15,10 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
+#[path = "support/widening.rs"]
+mod widening_confirm;
+use widening_confirm::ConfirmAll as _;
+
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -641,7 +645,7 @@ async fn a_file_that_disagrees_with_the_confirmation_record_is_refused() {
     {
         let writer = env.user_writer();
         writer
-            .apply(
+            .apply_any(
                 owner(),
                 am_config::ConfigEdit {
                     file: USER_FILE.into(),
@@ -827,7 +831,7 @@ async fn the_same_id_added_by_another_process_meanwhile_refuses_the_add() {
         let writer =
             am_config::ConfigWriter::for_user_accounts(places.user.dir(), Arc::new(guard)).unwrap();
         writer
-            .create(
+            .create_any(
                 owner(),
                 am_config::ConfigCreate {
                     file: USER_FILE.into(),
@@ -1000,7 +1004,7 @@ async fn a_test_during_a_write_waits_for_it_and_passes() {
         writer.fail_at(Some(am_config::FailPoint::AfterRename));
         let now = am_config::accounts_file(places.user.dir());
         writer
-            .apply_with_audit(
+            .apply_with_audit_any(
                 owner(),
                 am_config::add_account_edit(
                     &now,
@@ -1333,7 +1337,7 @@ impl ChangingStore {
             am_config::ConfigWriter::for_user_accounts(self.places.user.dir(), Arc::new(guard))
                 .unwrap();
         writer
-            .apply(
+            .apply_any(
                 owner(),
                 am_config::ConfigEdit {
                     file: USER_FILE.into(),
@@ -1815,7 +1819,7 @@ async fn an_interrupted_write_is_named_as_one_and_not_as_an_outside_edit() {
         writer.fail_at(Some(am_config::FailPoint::AfterRename));
         let now = am_config::accounts_file(env.places.user.dir());
         writer
-            .apply_with_audit(
+            .apply_with_audit_any(
                 owner(),
                 am_config::add_account_edit(
                     &now,
@@ -1987,7 +1991,7 @@ async fn a_confirmation_recorded_since_the_sentence_refuses_the_add() {
         let writer =
             am_config::ConfigWriter::for_user_accounts(places.user.dir(), Arc::new(guard)).unwrap();
         writer
-            .create(
+            .create_any(
                 owner(),
                 am_config::ConfigCreate {
                     file: USER_FILE.into(),
@@ -2005,7 +2009,7 @@ async fn a_confirmation_recorded_since_the_sentence_refuses_the_add() {
             .unwrap();
         let now = am_config::accounts_file(places.user.dir());
         writer
-            .apply_with_audit(
+            .apply_with_audit_any(
                 owner(),
                 am_config::remove_account_edit(&now, "cloud").unwrap(),
                 now.sha256.as_deref().unwrap(),
@@ -2210,7 +2214,7 @@ async fn an_account_re_pointed_while_its_host_resolves_is_never_sent_to_the_old_
                     .unwrap();
             let now = am_config::accounts_file(places.user.dir());
             writer
-                .apply_with_audit(
+                .apply_with_audit_any(
                     owner(),
                     am_config::remove_account_edit(&now, "router").unwrap(),
                     now.sha256.as_deref().unwrap(),
@@ -2230,7 +2234,7 @@ async fn an_account_re_pointed_while_its_host_resolves_is_never_sent_to_the_old_
                 .unwrap();
             let now = am_config::accounts_file(places.user.dir());
             writer
-                .apply_with_audit(
+                .apply_with_audit_any(
                     owner(),
                     am_config::add_account_edit(
                         &now,
@@ -2305,7 +2309,7 @@ async fn an_account_removed_while_its_host_resolves_is_never_sent() {
                     .unwrap();
             let now = am_config::accounts_file(places.user.dir());
             writer
-                .apply_with_audit(
+                .apply_with_audit_any(
                     owner(),
                     am_config::remove_account_edit(&now, "router").unwrap(),
                     now.sha256.as_deref().unwrap(),

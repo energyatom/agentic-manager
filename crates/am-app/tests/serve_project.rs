@@ -821,6 +821,7 @@ fn serve_reconciles_interrupted_config_writes_at_start() {
             after: after.to_vec(),
             diff: String::new(),
             audit: Vec::new(),
+            tracked_before_sha256: None,
         };
         let owner = Actor::Human {
             person: "owner".into(),

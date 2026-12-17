@@ -37,7 +37,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use am_app::cli::{AccountsContext, GateContext, RunContext, RunEgress, accounts, gate, run};
+#[path = "support/first_load.rs"]
+mod first_load;
+use am_app::cli::{AccountsContext, GateContext, RunContext, RunEgress, accounts, gate};
 use am_app::runtime::Places;
 use am_domain::net::EgressDirectory;
 use am_domain::{
@@ -46,6 +48,7 @@ use am_domain::{
 };
 use am_store::{Reader, RunRow};
 use am_testkit::{FakeEgress, FakeProjectIdentity, FakeSecretStore, FakeTerminal};
+use first_load::run;
 use sha2::{Digest, Sha256};
 
 /// am-e2e's RULE-9 fakes: a scripted resolver and a scripted per-hop

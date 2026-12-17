@@ -129,12 +129,12 @@ fn writer_edit_seat_is_canonical_keeps_the_body_and_records_history() {
     let before = read(root, SEAT);
     let (w, history) = writer(root);
 
-    let entry = w
-        .apply(
-            reviewer(),
-            edit(SEAT, vec![set(&["budget", "per_run"], json!(2))]),
-        )
-        .unwrap();
+    let entry = common::confirmed::apply(
+        &w,
+        reviewer(),
+        edit(SEAT, vec![set(&["budget", "per_run"], json!(2))]),
+    )
+    .unwrap();
 
     let after = read(root, SEAT);
     let text = String::from_utf8(after.clone()).unwrap();
@@ -211,18 +211,18 @@ fn writer_undo_writes_the_old_bytes_back_as_a_new_entry() {
     let root = dir.path();
     let before = read(root, SEAT);
     let (w, history) = writer(root);
-    let e1 = w
-        .apply(
-            reviewer(),
-            edit(SEAT, vec![set(&["budget", "per_run"], json!(2))]),
-        )
-        .unwrap();
+    let e1 = common::confirmed::apply(
+        &w,
+        reviewer(),
+        edit(SEAT, vec![set(&["budget", "per_run"], json!(2))]),
+    )
+    .unwrap();
 
     let owner = Actor::Human {
         person: "owner".into(),
         hat: "Owner".into(),
     };
-    let e2 = w.undo(owner, &e1.id).unwrap();
+    let e2 = common::confirmed::undo(&w, owner, &e1.id).unwrap();
 
     assert_eq!(read(root, SEAT), before, "the old bytes come back exactly");
     assert_eq!(e2.kind, HistoryKind::Undo);
@@ -239,20 +239,21 @@ fn writer_undo_is_refused_when_the_file_changed_since() {
     let dir = copy_of("valid");
     let root = dir.path();
     let (w, history) = writer(root);
-    let e1 = w
-        .apply(
-            reviewer(),
-            edit(SEAT, vec![set(&["budget", "per_run"], json!(2))]),
-        )
-        .unwrap();
+    let e1 = common::confirmed::apply(
+        &w,
+        reviewer(),
+        edit(SEAT, vec![set(&["budget", "per_run"], json!(2))]),
+    )
+    .unwrap();
     // A later edit through the writer.
-    w.apply(
+    common::confirmed::apply(
+        &w,
         reviewer(),
         edit(SEAT, vec![set(&["budget", "per_week"], json!(12))]),
     )
     .unwrap();
     let now = read(root, SEAT);
-    let err = w.undo(reviewer(), &e1.id).unwrap_err();
+    let err = common::confirmed::undo(&w, reviewer(), &e1.id).unwrap_err();
     assert!(matches!(err, WriteError::ChangedSince { .. }), "{err:?}");
     assert!(
         err.to_string().contains("changed since this entry"),
@@ -265,7 +266,7 @@ fn writer_undo_is_refused_when_the_file_changed_since() {
     let e3 = history.entries(None).unwrap().pop().unwrap();
     let outside = format!("{}\n", String::from_utf8(now).unwrap());
     std::fs::write(root.join(SEAT), &outside).unwrap();
-    let err = w.undo(reviewer(), &e3.id).unwrap_err();
+    let err = common::confirmed::undo(&w, reviewer(), &e3.id).unwrap_err();
     assert!(
         err.to_string().contains("changed since this entry"),
         "{err}"
@@ -279,26 +280,26 @@ fn writer_restore_writes_an_older_entrys_bytes_as_a_new_entry() {
     let dir = copy_of("valid");
     let root = dir.path();
     let (w, _history) = writer(root);
-    let e1 = w
-        .apply(
-            reviewer(),
-            edit(SEAT, vec![set(&["budget", "per_run"], json!(2))]),
-        )
-        .unwrap();
-    let _e2 = w
-        .apply(
-            reviewer(),
-            edit(SEAT, vec![set(&["budget", "per_run"], json!(3))]),
-        )
-        .unwrap();
-    let e3 = w
-        .apply(
-            reviewer(),
-            edit(SEAT, vec![set(&["budget", "per_week"], json!(20))]),
-        )
-        .unwrap();
+    let e1 = common::confirmed::apply(
+        &w,
+        reviewer(),
+        edit(SEAT, vec![set(&["budget", "per_run"], json!(2))]),
+    )
+    .unwrap();
+    let _e2 = common::confirmed::apply(
+        &w,
+        reviewer(),
+        edit(SEAT, vec![set(&["budget", "per_run"], json!(3))]),
+    )
+    .unwrap();
+    let e3 = common::confirmed::apply(
+        &w,
+        reviewer(),
+        edit(SEAT, vec![set(&["budget", "per_week"], json!(20))]),
+    )
+    .unwrap();
 
-    let e4 = w.restore(reviewer(), &e1.id).unwrap();
+    let e4 = common::confirmed::restore(&w, reviewer(), &e1.id).unwrap();
     assert_eq!(read(root, SEAT), e1.after);
     assert_eq!(e4.kind, HistoryKind::Restore);
     assert_eq!(e4.ref_entry.as_deref(), Some(e1.id.as_str()));
@@ -306,11 +307,11 @@ fn writer_restore_writes_an_older_entrys_bytes_as_a_new_entry() {
     assert_eq!(e4.after, e1.after);
 
     // Restoring what the file already holds is refused in words.
-    let err = w.restore(reviewer(), &e1.id).unwrap_err();
+    let err = common::confirmed::restore(&w, reviewer(), &e1.id).unwrap_err();
     assert!(matches!(err, WriteError::NoChange { .. }), "{err:?}");
     assert!(err.to_string().contains("already"), "{err}");
 
-    let err = w.restore(reviewer(), "no-such-entry").unwrap_err();
+    let err = common::confirmed::restore(&w, reviewer(), "no-such-entry").unwrap_err();
     assert!(matches!(err, WriteError::UnknownEntry(_)), "{err:?}");
 }
 
@@ -320,12 +321,12 @@ fn writer_refuses_an_invalid_result_with_file_line_and_fix() {
     let root = dir.path();
     let before = read(root, SEAT);
     let (w, history) = writer(root);
-    let err = w
-        .apply(
-            reviewer(),
-            edit(SEAT, vec![set(&["team"], json!("no-such-team"))]),
-        )
-        .unwrap_err();
+    let err = common::confirmed::apply(
+        &w,
+        reviewer(),
+        edit(SEAT, vec![set(&["team"], json!("no-such-team"))]),
+    )
+    .unwrap_err();
     let WriteError::Invalid { findings, .. } = &err else {
         panic!("{err:?}")
     };
@@ -358,7 +359,8 @@ fn writer_allows_fixing_two_broken_files_one_at_a_time() {
     let (w, history) = writer(root);
 
     // An edit that leaves alpha broken but adds no error is allowed.
-    w.apply(
+    common::confirmed::apply(
+        &w,
         reviewer(),
         edit(SEAT, vec![set(&["name"], json!("Alpha Two"))]),
     )
@@ -366,15 +368,15 @@ fn writer_allows_fixing_two_broken_files_one_at_a_time() {
 
     // An edit that adds a new error is refused, naming only the new one.
     let before = read(root, BETA);
-    let err = w
-        .apply(
-            reviewer(),
-            edit(
-                BETA,
-                vec![set(&["model", "account"], json!("No_Such_Account"))],
-            ),
-        )
-        .unwrap_err();
+    let err = common::confirmed::apply(
+        &w,
+        reviewer(),
+        edit(
+            BETA,
+            vec![set(&["model", "account"], json!("No_Such_Account"))],
+        ),
+    )
+    .unwrap_err();
     let WriteError::Invalid { findings, .. } = &err else {
         panic!("{err:?}")
     };
@@ -391,10 +393,14 @@ fn writer_allows_fixing_two_broken_files_one_at_a_time() {
     assert_eq!(read(root, BETA), before, "nothing written");
 
     // Fix alpha while beta is still broken, then beta.
-    let fix_alpha = w
-        .apply(reviewer(), edit(SEAT, vec![set(&["team"], json!("core"))]))
-        .unwrap();
-    w.apply(
+    let fix_alpha = common::confirmed::apply(
+        &w,
+        reviewer(),
+        edit(SEAT, vec![set(&["team"], json!("core"))]),
+    )
+    .unwrap();
+    common::confirmed::apply(
+        &w,
         reviewer(),
         edit(BETA, vec![set(&["team"], json!("support"))]),
     )
@@ -407,7 +413,7 @@ fn writer_allows_fixing_two_broken_files_one_at_a_time() {
     );
 
     // Undoing alpha's fix would bring its error back into a valid project.
-    let err = w.undo(reviewer(), &fix_alpha.id).unwrap_err();
+    let err = common::confirmed::undo(&w, reviewer(), &fix_alpha.id).unwrap_err();
     assert!(matches!(err, WriteError::Invalid { .. }), "{err:?}");
     assert_eq!(history.entries(None).unwrap().len(), 3);
 }
@@ -431,9 +437,9 @@ fn writer_refuses_bad_paths_in_words() {
         "seats/.alpha.md.am-tmp",
         "",
     ] {
-        let err = w
-            .apply(reviewer(), edit(file, vec![set(&["name"], json!("X"))]))
-            .unwrap_err();
+        let err =
+            common::confirmed::apply(&w, reviewer(), edit(file, vec![set(&["name"], json!("X"))]))
+                .unwrap_err();
         assert!(matches!(err, WriteError::BadPath { .. }), "{file}: {err:?}");
         assert!(err.to_string().contains("refused"), "{file}: {err}");
     }
@@ -447,7 +453,8 @@ fn writer_body_is_replaced_only_when_asked_and_only_in_markdown() {
     let dir = copy_of("valid");
     let root = dir.path();
     let (w, _h) = writer(root);
-    w.apply(
+    common::confirmed::apply(
+        &w,
         reviewer(),
         ConfigEdit {
             file: SEAT.into(),
@@ -463,16 +470,16 @@ fn writer_body_is_replaced_only_when_asked_and_only_in_markdown() {
         "New instructions.\n"
     );
 
-    let err = w
-        .apply(
-            reviewer(),
-            ConfigEdit {
-                file: "company.yaml".into(),
-                ops: vec![],
-                body: Some("x".into()),
-            },
-        )
-        .unwrap_err();
+    let err = common::confirmed::apply(
+        &w,
+        reviewer(),
+        ConfigEdit {
+            file: "company.yaml".into(),
+            ops: vec![],
+            body: Some("x".into()),
+        },
+    )
+    .unwrap_err();
     assert!(matches!(err, WriteError::BadEdit(_)), "{err:?}");
 }
 
@@ -481,7 +488,8 @@ fn writer_edits_nested_paths_lists_and_removals() {
     let dir = copy_of("valid");
     let root = dir.path();
     let (w, _h) = writer(root);
-    w.apply(
+    common::confirmed::apply(
+        &w,
         reviewer(),
         edit(
             "company.yaml",
@@ -500,12 +508,12 @@ fn writer_edits_nested_paths_lists_and_removals() {
 
     // A path through a scalar is refused before anything is written.
     let before = read(root, "company.yaml");
-    let err = w
-        .apply(
-            reviewer(),
-            edit("company.yaml", vec![set(&["name", "x"], json!(1))]),
-        )
-        .unwrap_err();
+    let err = common::confirmed::apply(
+        &w,
+        reviewer(),
+        edit("company.yaml", vec![set(&["name", "x"], json!(1))]),
+    )
+    .unwrap_err();
     assert!(matches!(err, WriteError::BadEdit(_)), "{err:?}");
     assert_eq!(read(root, "company.yaml"), before);
 }
@@ -520,12 +528,12 @@ fn writer_interrupted_before_rename_leaves_the_file_and_no_temp() {
     let history = Arc::new(InMemoryConfigHistory::default());
     let w = ConfigWriter::open(root, history.clone()).unwrap();
     w.fail_at(Some(FailPoint::BeforeRename));
-    let err = w
-        .apply(
-            reviewer(),
-            edit(SEAT, vec![set(&["budget", "per_run"], json!(2))]),
-        )
-        .unwrap_err();
+    let err = common::confirmed::apply(
+        &w,
+        reviewer(),
+        edit(SEAT, vec![set(&["budget", "per_run"], json!(2))]),
+    )
+    .unwrap_err();
     assert!(matches!(err, WriteError::Interrupted(_)), "{err:?}");
     assert_eq!(read(root, SEAT), before, "the original is intact");
     assert!(
@@ -557,12 +565,12 @@ fn writer_crash_after_rename_is_completed_by_reconcile() {
     let history = Arc::new(InMemoryConfigHistory::default());
     let w = ConfigWriter::open(root, history.clone()).unwrap();
     w.fail_at(Some(FailPoint::AfterRename));
-    let err = w
-        .apply(
-            reviewer(),
-            edit(SEAT, vec![set(&["budget", "per_run"], json!(2))]),
-        )
-        .unwrap_err();
+    let err = common::confirmed::apply(
+        &w,
+        reviewer(),
+        edit(SEAT, vec![set(&["budget", "per_run"], json!(2))]),
+    )
+    .unwrap_err();
     assert!(matches!(err, WriteError::Interrupted(_)), "{err:?}");
     let written = read(root, SEAT);
     assert!(history.entries(None).unwrap().is_empty());
@@ -597,10 +605,16 @@ fn writer_runs_one_edit_at_a_time() {
     let handles: Vec<_> = (0..8)
         .map(|i| {
             let w = w.clone();
+            // A change that widens nothing (story 4.17, review round 1): a
+            // consent holds the amounts it was shown, so racing raises of
+            // one cap would each be refused as a change since their list.
             std::thread::spawn(move || {
                 w.apply(
                     reviewer(),
-                    edit(SEAT, vec![set(&["budget", "per_week"], json!(20 + i))]),
+                    edit(
+                        SEAT,
+                        vec![set(&["description"], json!(format!("Gathers {i}.")))],
+                    ),
                 )
                 .unwrap()
             })
@@ -726,7 +740,8 @@ fn writer_never_follows_a_link_at_the_temp_path() {
 
     // A link that appears later is not followed either.
     symlink(&target, &tmp).unwrap();
-    w.apply(
+    common::confirmed::apply(
+        &w,
         reviewer(),
         edit(SEAT, vec![set(&["budget", "per_run"], json!(2))]),
     )
@@ -756,15 +771,15 @@ fn writer_refuses_a_name_that_is_not_the_exact_name_on_disk() {
     let root = dir.path();
     let before = read(root, SEAT);
     let (w, history) = writer(root);
-    let err = w
-        .apply(
-            reviewer(),
-            edit(
-                "seats/ALPHA.md",
-                vec![set(&["team"], json!("no-such-team"))],
-            ),
-        )
-        .unwrap_err();
+    let err = common::confirmed::apply(
+        &w,
+        reviewer(),
+        edit(
+            "seats/ALPHA.md",
+            vec![set(&["team"], json!("no-such-team"))],
+        ),
+    )
+    .unwrap_err();
     assert!(matches!(err, WriteError::BadPath { .. }), "{err:?}");
     assert_eq!(read(root, SEAT), before, "nothing written");
     assert!(history.entries(None).unwrap().is_empty());
@@ -797,7 +812,8 @@ fn writer_keeps_the_text_of_untouched_number_written_values() {
     assert_eq!(canonical_bytes(skill, &once).unwrap(), once);
 
     let (w, _h) = writer(root);
-    w.apply(
+    common::confirmed::apply(
+        &w,
         reviewer(),
         edit(skill, vec![set(&["description"], json!("Writes a brief."))]),
     )
@@ -807,7 +823,8 @@ fn writer_keeps_the_text_of_untouched_number_written_values() {
     assert!(text.contains("  version: 1.10\n"), "{text}");
     assert_eq!(snapshot(root).skills()["brief"].metadata, original);
 
-    w.apply(
+    common::confirmed::apply(
+        &w,
         reviewer(),
         edit(skill, vec![set(&["metadata", "version"], json!(2.50))]),
     )
@@ -837,15 +854,15 @@ fn writer_refuses_while_the_file_holds_a_secret_looking_value() {
         common::edit(root, SEAT, from, &to);
         let before = read(root, SEAT);
         let (w, history) = writer(root);
-        let err = w
-            .apply(
-                reviewer(),
-                edit(
-                    SEAT,
-                    vec![set(&["description"], json!("Gathers the new items."))],
-                ),
-            )
-            .unwrap_err();
+        let err = common::confirmed::apply(
+            &w,
+            reviewer(),
+            edit(
+                SEAT,
+                vec![set(&["description"], json!("Gathers the new items."))],
+            ),
+        )
+        .unwrap_err();
         let words = err.to_string();
         assert!(words.contains("secret-looking"), "{words}");
         assert!(words.contains("by hand"), "{words}");
@@ -867,10 +884,10 @@ fn writer_settles_a_pending_intent_of_the_file_before_the_next_write() {
 
     // Renamed, History not committed: completed before the next write.
     w.fail_at(Some(FailPoint::AfterRename));
-    w.apply(reviewer(), per_run(2)).unwrap_err();
+    common::confirmed::apply(&w, reviewer(), per_run(2)).unwrap_err();
     let renamed = read(root, SEAT);
     w.fail_at(None);
-    let e2 = w.apply(reviewer(), per_run(3)).unwrap();
+    let e2 = common::confirmed::apply(&w, reviewer(), per_run(3)).unwrap();
     assert!(history.pending_intents().unwrap().is_empty());
     let entries = history.entries(None).unwrap();
     assert_eq!(entries.len(), 2, "{entries:#?}");
@@ -881,9 +898,9 @@ fn writer_settles_a_pending_intent_of_the_file_before_the_next_write() {
 
     // Not renamed: dropped before the next write.
     w.fail_at(Some(FailPoint::BeforeRename));
-    w.apply(reviewer(), per_run(4)).unwrap_err();
+    common::confirmed::apply(&w, reviewer(), per_run(4)).unwrap_err();
     w.fail_at(None);
-    w.apply(reviewer(), per_run(5)).unwrap();
+    common::confirmed::apply(&w, reviewer(), per_run(5)).unwrap();
     assert!(history.pending_intents().unwrap().is_empty());
     assert_eq!(history.entries(None).unwrap().len(), 3);
 
@@ -981,12 +998,12 @@ fn writer_edit_refuses_a_file_saved_outside_while_it_runs_and_keeps_the_save() {
     let outside = format!("{}\n", String::from_utf8(read(root, SEAT)).unwrap());
     let (w, history) = saving_writer(root, outside.as_bytes());
     history.arm();
-    let err = w
-        .apply(
-            reviewer(),
-            edit(SEAT, vec![set(&["budget", "per_run"], json!(2))]),
-        )
-        .unwrap_err();
+    let err = common::confirmed::apply(
+        &w,
+        reviewer(),
+        edit(SEAT, vec![set(&["budget", "per_run"], json!(2))]),
+    )
+    .unwrap_err();
     assert!(
         matches!(&err, WriteError::ChangedOnDisk { files } if files == &vec![SEAT.to_string()]),
         "{err:?}"
@@ -1008,12 +1025,12 @@ fn writer_undo_refuses_a_file_saved_outside_while_it_runs_and_keeps_the_save() {
     let dir = copy_of("valid");
     let root = dir.path();
     let (w, history) = saving_writer(root, b"");
-    let e1 = w
-        .apply(
-            reviewer(),
-            edit(SEAT, vec![set(&["budget", "per_run"], json!(2))]),
-        )
-        .unwrap();
+    let e1 = common::confirmed::apply(
+        &w,
+        reviewer(),
+        edit(SEAT, vec![set(&["budget", "per_run"], json!(2))]),
+    )
+    .unwrap();
     let outside = format!("{}\n", String::from_utf8(read(root, SEAT)).unwrap());
     let history = {
         // Re-open with the save armed for the Undo.
@@ -1026,7 +1043,7 @@ fn writer_undo_refuses_a_file_saved_outside_while_it_runs_and_keeps_the_save() {
         });
         let w2 = ConfigWriter::open(root, h.clone()).unwrap();
         drop(w);
-        let err = w2.undo(reviewer(), &e1.id).unwrap_err();
+        let err = common::confirmed::undo(&w2, reviewer(), &e1.id).unwrap_err();
         assert!(matches!(err, WriteError::ChangedOnDisk { .. }), "{err:?}");
         h
     };
@@ -1046,13 +1063,14 @@ fn writer_restore_refuses_a_file_saved_outside_while_it_runs_and_keeps_the_save(
     let dir = copy_of("valid");
     let root = dir.path();
     let (w, history) = saving_writer(root, b"");
-    let e1 = w
-        .apply(
-            reviewer(),
-            edit(SEAT, vec![set(&["budget", "per_run"], json!(2))]),
-        )
-        .unwrap();
-    w.apply(
+    let e1 = common::confirmed::apply(
+        &w,
+        reviewer(),
+        edit(SEAT, vec![set(&["budget", "per_run"], json!(2))]),
+    )
+    .unwrap();
+    common::confirmed::apply(
+        &w,
         reviewer(),
         edit(SEAT, vec![set(&["budget", "per_run"], json!(3))]),
     )
@@ -1067,7 +1085,7 @@ fn writer_restore_refuses_a_file_saved_outside_while_it_runs_and_keeps_the_save(
         armed: std::sync::atomic::AtomicBool::new(true),
     });
     let w2 = ConfigWriter::open(root, h.clone()).unwrap();
-    let err = w2.restore(reviewer(), &e1.id).unwrap_err();
+    let err = common::confirmed::restore(&w2, reviewer(), &e1.id).unwrap_err();
     assert!(matches!(err, WriteError::ChangedOnDisk { .. }), "{err:?}");
     assert_eq!(
         read(root, SEAT),
@@ -1106,16 +1124,16 @@ fn an_undo_or_restore_that_adds_or_removes_a_secret_ref_is_refused() {
         let history = Arc::new(InMemoryConfigHistory::default());
         let w = ConfigWriter::for_user_accounts(dir.path(), history.clone()).unwrap();
         let path = dir.path().join(FILE);
-        let created = w
-            .create(
-                reviewer(),
-                am_config::ConfigCreate {
-                    file: FILE.into(),
-                    bytes: created_as.as_bytes().to_vec(),
-                    audit: Vec::new(),
-                },
-            )
-            .unwrap();
+        let created = common::confirmed::create(
+            &w,
+            reviewer(),
+            am_config::ConfigCreate {
+                file: FILE.into(),
+                bytes: created_as.as_bytes().to_vec(),
+                audit: Vec::new(),
+            },
+        )
+        .unwrap();
         // An app write that flips the key state (no confirmation): the
         // line removed from the keyed Account, added to the keyless one.
         let secret_ref = vec!["accounts".to_string(), "0".into(), "secret_ref".into()];
@@ -1127,7 +1145,7 @@ fn an_undo_or_restore_that_adds_or_removes_a_secret_ref_is_refused() {
                 value: json!(id),
             }
         };
-        let flipped = w.apply(reviewer(), edit(FILE, vec![flip])).unwrap();
+        let flipped = common::confirmed::apply(&w, reviewer(), edit(FILE, vec![flip])).unwrap();
         assert_eq!(
             std::fs::read_to_string(&path)
                 .unwrap()
@@ -1142,11 +1160,11 @@ fn an_undo_or_restore_that_adds_or_removes_a_secret_ref_is_refused() {
         let acts: [(&str, Act<'_>); 2] = [
             (
                 "an Undo of the flip",
-                Box::new(|| w.undo(reviewer(), &flipped.id)),
+                Box::new(|| common::confirmed::undo(&w, reviewer(), &flipped.id)),
             ),
             (
                 "a Restore of the create",
-                Box::new(|| w.restore(reviewer(), &created.id)),
+                Box::new(|| common::confirmed::restore(&w, reviewer(), &created.id)),
             ),
         ];
         for (what, act) in acts {
@@ -1174,19 +1192,19 @@ fn an_undo_or_restore_that_adds_or_removes_a_secret_ref_is_refused() {
         }
 
         // A name edit: its Undo, then a Restore of it, apply.
-        let named = w
-            .apply(
-                reviewer(),
-                edit(
-                    FILE,
-                    vec![set(&["accounts", "0", "name"], json!("Renamed"))],
-                ),
-            )
-            .unwrap();
-        let undone = w.undo(reviewer(), &named.id).unwrap();
+        let named = common::confirmed::apply(
+            &w,
+            reviewer(),
+            edit(
+                FILE,
+                vec![set(&["accounts", "0", "name"], json!("Renamed"))],
+            ),
+        )
+        .unwrap();
+        let undone = common::confirmed::undo(&w, reviewer(), &named.id).unwrap();
         assert_eq!(undone.kind, HistoryKind::Undo, "{id}");
         assert_eq!(std::fs::read(&path).unwrap(), bytes, "{id}");
-        let restored = w.restore(reviewer(), &named.id).unwrap();
+        let restored = common::confirmed::restore(&w, reviewer(), &named.id).unwrap();
         assert_eq!(restored.kind, HistoryKind::Restore, "{id}");
     }
 }
@@ -1212,13 +1230,15 @@ fn the_writer_refuses_bytes_holding_a_registered_secret() {
     let dir = copy_of("valid");
     let root = dir.path();
     let (w, history) = writer(root);
-    w.apply(
+    common::confirmed::apply(
+        &w,
         reviewer(),
         edit(SEAT, vec![set(&["description"], json!(LATER))]),
     )
     .expect("an unregistered value with no known shape is written");
     am_domain::redaction::register(SHORT);
-    w.apply(
+    common::confirmed::apply(
+        &w,
         reviewer(),
         edit(SEAT, vec![set(&["description"], json!(SHORT))]),
     )
@@ -1227,15 +1247,15 @@ fn the_writer_refuses_bytes_holding_a_registered_secret() {
     am_domain::redaction::register(KEY_C);
     let before = read(root, SEAT);
     let entries = history.entries(None).unwrap().len();
-    let err = w
-        .apply(
-            reviewer(),
-            edit(
-                SEAT,
-                vec![set(&["description"], json!(format!("Uses {KEY_C} here.")))],
-            ),
-        )
-        .unwrap_err();
+    let err = common::confirmed::apply(
+        &w,
+        reviewer(),
+        edit(
+            SEAT,
+            vec![set(&["description"], json!(format!("Uses {KEY_C} here.")))],
+        ),
+    )
+    .unwrap_err();
     let words = err.to_string();
     assert!(words.contains("secret-looking"), "{words}");
     assert!(!words.contains(KEY_C), "{words}");
@@ -1248,8 +1268,7 @@ fn the_writer_refuses_bytes_holding_a_registered_secret() {
     let history = Arc::new(InMemoryConfigHistory::default());
     let w = ConfigWriter::for_user_accounts(app_data.path(), history.clone()).unwrap();
     let file = am_config::USER_ACCOUNTS_FILE;
-    let err = w
-        .create(
+    let err = common::confirmed::create(&w,
             reviewer(),
             am_config::ConfigCreate {
                 file: file.into(),
@@ -1286,7 +1305,8 @@ fn a_short_registered_value_is_not_refused_by_the_secret_check() {
     let dir = copy_of("valid");
     let root = dir.path();
     let (w, _history) = writer(root);
-    w.apply(
+    common::confirmed::apply(
+        &w,
         reviewer(),
         edit(
             SEAT,
@@ -1300,15 +1320,15 @@ fn a_short_registered_value_is_not_refused_by_the_secret_check() {
     let text = String::from_utf8(read(root, SEAT)).unwrap();
     assert!(text.contains("Runs on the lm-studio server."), "{text}");
 
-    let err = w
-        .apply(
-            reviewer(),
-            edit(
-                SEAT,
-                vec![set(&["description"], json!(format!("Uses {SIXTEEN}.")))],
-            ),
-        )
-        .unwrap_err();
+    let err = common::confirmed::apply(
+        &w,
+        reviewer(),
+        edit(
+            SEAT,
+            vec![set(&["description"], json!(format!("Uses {SIXTEEN}.")))],
+        ),
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("secret-looking"), "{err}");
 }
 
@@ -1361,7 +1381,8 @@ fn the_config_check_flags_a_whole_registered_value_never_a_piece() {
     }
 
     let (w, _history) = writer(root);
-    w.apply(
+    common::confirmed::apply(
+        &w,
         reviewer(),
         edit(
             SEAT,
@@ -1372,15 +1393,15 @@ fn the_config_check_flags_a_whole_registered_value_never_a_piece() {
         ),
     )
     .expect("a piece of a registered value is written");
-    let err = w
-        .apply(
-            reviewer(),
-            edit(
-                SEAT,
-                vec![set(&["description"], json!(format!("Uses {KEY} here.")))],
-            ),
-        )
-        .unwrap_err();
+    let err = common::confirmed::apply(
+        &w,
+        reviewer(),
+        edit(
+            SEAT,
+            vec![set(&["description"], json!(format!("Uses {KEY} here.")))],
+        ),
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("secret-looking"), "{err}");
     assert!(!err.to_string().contains(KEY), "{err}");
 }

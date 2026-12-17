@@ -1,4 +1,4 @@
-# The ref gate (DR-376, owner-approved 2026-12-16). git's reference-transaction
+# The ref gate (DR-383, owner-approved 2026-12-16). git's reference-transaction
 # hook (.githooks/reference-transaction) runs this, as committed on local main,
 # for every ref update that is not plainly a tag, remote-tracking ref, stash or
 # git's own; in the "prepared" state a non-zero exit aborts the update.
@@ -65,7 +65,7 @@ HELP = ("A branch moves only to a commit the gate passed (plain `git commit` wit
         "_bmad-output/), or a commit already on origin or let onto a branch by this hook. For a merge use "
         "`git merge --no-commit <x>` then `git commit`; redo a cherry-pick or revert with `--no-commit` then "
         "`git commit`, and a rebase as a merge. Local main moves only to origin/main, keeping its ref gate "
-        "(`git pull --ff-only`). (DR-376)")
+        "(`git pull --ff-only`). (DR-383)")
 
 
 def clean_env(extra=None):
@@ -618,5 +618,5 @@ if __name__ == "__main__":
     except SystemExit:
         raise
     except BaseException as e:
-        sys.stderr.write("ref gate: %s: %s; refused (fail closed, DR-376).\n" % (type(e).__name__, e))
+        sys.stderr.write("ref gate: %s: %s; refused (fail closed, DR-383).\n" % (type(e).__name__, e))
         sys.exit(1)

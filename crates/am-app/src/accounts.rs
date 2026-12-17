@@ -96,6 +96,7 @@ use std::time::Duration;
 
 use am_config::{ConfigCreate, KeyState, USER_ACCOUNTS_FILE};
 use am_domain::net::{LOCAL_LMSTUDIO, LOCAL_OLLAMA, reserved_local_account};
+use am_domain::widening::WideningConsent;
 use am_domain::{
     AuditEvent, AuditNote, AuditSink, AuthRef, AuthScheme, ChatOutcome, ChatRequest, ConfigHistory,
     EgressClient, EgressDirectory, EgressError, Endpoint, EventSink, Instruction, LlmProvider,
@@ -1135,8 +1136,11 @@ fn add(
         ]),
     };
     let writer = &locked.writer;
+    // Story 4.17 (AD-15 *Record*): the typed id is the confirmation of
+    // this Account's widening, and of nothing else.
+    let typed = WideningConsent::typed_account_ids([id.to_string()]);
     let written = match (&now.file.sha256, now.file.exists) {
-        (Some(built_on), true) => writer.apply_with_audit(
+        (Some(built_on), true) => writer.apply_with_audit_confirmed(
             owner(),
             am_config::add_account_edit(
                 &now.file,
@@ -1148,16 +1152,18 @@ fn add(
             ),
             built_on,
             vec![note],
+            &typed,
         ),
         _ => am_config::new_accounts_file(id, provider, name, endpoint.written(), key_state)
             .and_then(|bytes| {
-                writer.create(
+                writer.create_confirmed(
                     owner(),
                     ConfigCreate {
                         file: USER_ACCOUNTS_FILE.into(),
                         bytes,
                         audit: vec![note],
                     },
+                    &typed,
                 )
             }),
     };

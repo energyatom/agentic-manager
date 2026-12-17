@@ -40,7 +40,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use am_app::cli::{GateContext, RunContext, gate, run, status};
+#[path = "support/first_load.rs"]
+mod first_load;
+use am_app::cli::{GateContext, RunContext, gate, status};
 use am_app::runtime::Places;
 use am_config::ModelRef;
 use am_domain::{Actor, Decision, InboxKind, LlmProvider, RuntimeLayout};
@@ -48,6 +50,7 @@ use am_engine::limits::ExecLimits;
 use am_store::{InboxItemRow, OverdueReview, Reader, RunRow, StepRow, VerdictRow};
 use am_testkit::crash::CrashChild;
 use am_testkit::{FakeLlm, FakeProjectIdentity, FakeTerminal, ScriptedTurn};
+use first_load::run;
 
 const CLOCK: &str = "2026-12-02T09:00:00Z";
 /// A clock far behind any real now: a person review item due ten minutes

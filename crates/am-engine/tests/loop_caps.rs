@@ -377,6 +377,9 @@ struct Spy {
 }
 
 impl LlmProvider for Spy {
+    fn reports_off_this_mac(&self, model: &str) -> bool {
+        self.llm.reports_off_this_mac(model)
+    }
     fn account_id(&self) -> String {
         "spy".into()
     }
@@ -704,6 +707,9 @@ struct BackdatesNext {
 }
 
 impl LlmProvider for BackdatesNext {
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn account_id(&self) -> String {
         "backdates-next".into()
     }
@@ -1435,6 +1441,9 @@ struct Deaf {
 }
 
 impl LlmProvider for Deaf {
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn account_id(&self) -> String {
         "deaf".into()
     }
@@ -1604,6 +1613,9 @@ struct DeafAfterFirst {
 }
 
 impl LlmProvider for DeafAfterFirst {
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn account_id(&self) -> String {
         "deaf-after-first".into()
     }

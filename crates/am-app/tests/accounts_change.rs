@@ -41,6 +41,10 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
+#[path = "support/widening.rs"]
+mod widening_confirm;
+use widening_confirm::ConfirmAll as _;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -404,7 +408,7 @@ fn listed_unconfirmed(env: &Env, id: &str) {
     let now = am_config::accounts_file(env.places.user.dir());
     match now.sha256.as_deref() {
         Some(built_on) => writer
-            .apply_with_audit(
+            .apply_with_audit_any(
                 owner(),
                 am_config::add_account_edit(
                     &now,
@@ -419,7 +423,7 @@ fn listed_unconfirmed(env: &Env, id: &str) {
             )
             .unwrap(),
         None => writer
-            .create(
+            .create_any(
                 owner(),
                 am_config::ConfigCreate {
                     file: USER_FILE.into(),
@@ -1139,7 +1143,7 @@ async fn an_account_whose_record_a_remove_ended_is_confirmed_by_change() {
         let writer = env.user_writer();
         let now = am_config::accounts_file(env.places.user.dir());
         writer
-            .apply_with_audit(
+            .apply_with_audit_any(
                 owner(),
                 am_config::add_account_edit(
                     &now,
@@ -1414,19 +1418,19 @@ async fn undo_of_a_provider_change_is_refused_and_of_a_name_edit_applies() {
     let change = env.history().pop().unwrap();
     let text = env.user_text();
 
-    let err = env.user_writer().undo(owner(), &change.id).unwrap_err();
+    let err = env.user_writer().undo_any(owner(), &change.id).unwrap_err();
     assert!(err.to_string().contains("accounts change"), "{err}");
     assert_eq!(env.user_text(), text, "nothing written");
     let err = env
         .user_writer()
-        .restore(owner(), &env.history()[0].id)
+        .restore_any(owner(), &env.history()[0].id)
         .unwrap_err();
     assert!(err.to_string().contains("accounts change"), "{err}");
     assert_eq!(env.user_text(), text);
 
     let named = env
         .user_writer()
-        .apply(
+        .apply_any(
             owner(),
             am_config::ConfigEdit {
                 file: USER_FILE.into(),
@@ -1438,7 +1442,7 @@ async fn undo_of_a_provider_change_is_refused_and_of_a_name_edit_applies() {
             },
         )
         .unwrap();
-    let undone = env.user_writer().undo(owner(), &named.id).unwrap();
+    let undone = env.user_writer().undo_any(owner(), &named.id).unwrap();
     assert_eq!(undone.kind, HistoryKind::Undo);
     assert_eq!(env.user_text(), text);
 }
@@ -1459,7 +1463,7 @@ async fn a_file_changed_while_the_prompt_waits_refuses_the_change() {
         let writer =
             am_config::ConfigWriter::for_user_accounts(places.user.dir(), Arc::new(guard)).unwrap();
         writer
-            .apply(
+            .apply_any(
                 owner(),
                 am_config::ConfigEdit {
                     file: USER_FILE.into(),

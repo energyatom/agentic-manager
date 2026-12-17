@@ -1,0 +1,1111 @@
+//! Story 4.11 part a (AD-16, AD-38, AD-15, AD-10): a department leaves a
+//! project as its definition files ([`export`]) and an outside department
+//! or template is shown as a diff before anything is written
+//! ([`plan_import`]). Both only read: nothing here writes a file.
+//!
+//! [`export`] secret-scans every tracked file of the project first (the
+//! writer's own scan), then takes one team's files byte for byte, with a
+//! generated `department.yaml` (company.yaml's shape, that one team) and,
+//! only when a seat names an MCP tool, a generated `tools.yaml`.
+//!
+//! [`plan_import`] lays the import's files over the project's tracked files
+//! in memory (teams and MCP servers merged by id through the writer's
+//! canonical emit), loads that overlay, classifies it with
+//! [`crate::is_widening`] against the project's own snapshot, and lists by
+//! name what it adds. Every instruction text it brings (seat bodies, goals
+//! and backstories, SKILL.md and reference files, step instructions) is
+//! listed in full: it was written outside this project, and the reader
+//! shows it as untrusted text, never as an instruction.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::Path;
+
+use am_domain::widening::Widening;
+
+use crate::canon::{self, Doc, FileKind};
+use crate::entities::Trigger;
+use crate::node::{Key, Kind, Node};
+use crate::snapshot::ConfigSnapshot;
+use crate::writer::{added_errors, classify_project, secret_lines, sha256_hex};
+use crate::{Finding, LoadOptions, Severity, linediff, load_exact, load_exact_parts, session};
+
+/// The generated file an export holds its team in (company.yaml's shape).
+pub const DEPARTMENT_FILE: &str = "department.yaml";
+const COMPANY_FILE: &str = "company.yaml";
+const TOOLS_FILE: &str = "tools.yaml";
+
+// ------------------------------------------------------------------ export
+
+/// One team's definition files, ready to be written out, and what the
+/// export leaves behind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportedDepartment {
+    pub team: String,
+    /// Project-relative path to bytes, exactly as on disk (the generated
+    /// `department.yaml` and `tools.yaml` aside).
+    pub files: BTreeMap<String, Vec<u8>>,
+    /// (seat, file) of every Knowledge reference file a seat names: they
+    /// live in this Mac's runtime folder and are not included.
+    pub reference_files: Vec<(String, String)>,
+    /// The Account ids the exported seats and Sources name.
+    pub accounts: Vec<String>,
+    /// (seat, host pattern) of every exported seat's `allowed_hosts`.
+    pub hosts: Vec<(String, String)>,
+}
+
+/// Why a team cannot be exported, in words.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ExportRefusal {
+    #[error("there is no project folder at {0}; nothing was exported")]
+    NotFound(String),
+    #[error(
+        "{file} holds a secret-looking value on line {lines}, so nothing was exported: keys live in the Keychain, never in a project file. Remove it (reference an Account instead) and export again"
+    )]
+    Secret { file: String, lines: String },
+    #[error(
+        "the project has errors, so nothing was exported: run `agentic validate {root}` to see each error with its fix"
+    )]
+    Invalid { root: String },
+    #[error(
+        "there is no team '{team}' in this project; its teams are: {teams}. Nothing was exported"
+    )]
+    NoTeam { team: String, teams: String },
+    #[error("{0}; nothing was exported")]
+    Unreadable(String),
+}
+
+/// The definition files of `team` in the project at `root` (see the
+/// module docs). Refused when any tracked file holds a secret-looking
+/// value (naming the first file and its lines, never the value), when the
+/// project has an error, or when there is no such team.
+pub fn export(root: &Path, team: &str) -> Result<ExportedDepartment, ExportRefusal> {
+    if !root.is_dir() {
+        return Err(ExportRefusal::NotFound(root.display().to_string()));
+    }
+    let files = session::scan(root);
+    for (file, bytes) in &files {
+        let lines = secret_lines(file, bytes);
+        if !lines.is_empty() {
+            let lines: Vec<String> = lines.iter().map(u32::to_string).collect();
+            return Err(ExportRefusal::Secret {
+                file: file.clone(),
+                lines: lines.join(", "),
+            });
+        }
+    }
+    let invalid = || ExportRefusal::Invalid {
+        root: root.display().to_string(),
+    };
+    let snap = load_exact(root, files.clone(), LoadOptions::default())
+        .map_err(|_| ExportRefusal::NotFound(root.display().to_string()))?
+        .snapshot
+        .ok_or_else(invalid)?;
+    if !snap.company.teams.iter().any(|t| t.id == team) {
+        let teams: Vec<&str> = snap.company.teams.iter().map(|t| t.id.as_str()).collect();
+        return Err(ExportRefusal::NoTeam {
+            team: team.to_string(),
+            teams: teams.join(", "),
+        });
+    }
+    let seats: BTreeSet<&String> = snap
+        .seats
+        .iter()
+        .filter(|(_, s)| s.team == team)
+        .map(|(id, _)| id)
+        .collect();
+    let mut wanted: BTreeSet<String> = BTreeSet::new();
+    let mut skills: BTreeSet<&String> = BTreeSet::new();
+    let mut servers: BTreeSet<String> = BTreeSet::new();
+    let mut reference_files = Vec::new();
+    let mut accounts: BTreeSet<String> = BTreeSet::new();
+    let mut hosts = Vec::new();
+    for id in &seats {
+        let s = &snap.seats[*id];
+        wanted.insert(format!("seats/{id}.md"));
+        skills.extend(s.skills.iter());
+        for tool in &s.tools {
+            if let Some((server, _)) = tool.split_once('/') {
+                servers.insert(server.to_string());
+            }
+        }
+        for k in &s.knowledge {
+            reference_files.push(((*id).clone(), k.file.clone()));
+        }
+        for m in s.model.iter().chain(s.fallback.iter()) {
+            accounts.insert(m.account.clone());
+        }
+        for c in s.capabilities.values() {
+            if c.provider != am_domain::capability::BUILTIN_PROVIDER {
+                accounts.insert(c.provider.clone());
+            }
+        }
+        for h in &s.allowed_hosts {
+            hosts.push(((*id).clone(), h.to_string()));
+        }
+    }
+    for skill in &skills {
+        let prefix = format!("skills/{skill}/");
+        wanted.extend(files.keys().filter(|f| f.starts_with(&prefix)).cloned());
+    }
+    for (id, w) in &snap.workflows {
+        if w.team == team {
+            wanted.insert(format!("workflows/{id}.yaml"));
+            for step in &w.steps {
+                if let Some(schema) = &step.output_schema {
+                    wanted.insert(format!("schemas/{schema}.json"));
+                }
+            }
+        }
+    }
+    for (id, t) in &snap.tables {
+        if t.team == team {
+            wanted.insert(format!("tables/{id}.yaml"));
+        }
+    }
+    for (id, d) in &snap.dashboards {
+        if d.team.as_deref() == Some(team) {
+            wanted.insert(format!("dashboards/{id}.yaml"));
+        }
+    }
+    for (id, s) in &snap.sources {
+        if seats.contains(&s.owner_seat) {
+            wanted.insert(format!("sources/{id}.yaml"));
+            if let Some(a) = &s.account {
+                accounts.insert(a.clone());
+            }
+        }
+    }
+    let mut out: BTreeMap<String, Vec<u8>> = wanted
+        .into_iter()
+        .filter_map(|f| files.get(&f).map(|b| (f, b.clone())))
+        .collect();
+    let company = files.get(COMPANY_FILE).ok_or_else(invalid)?;
+    out.insert(
+        DEPARTMENT_FILE.to_string(),
+        picked(FileKind::Company, COMPANY_FILE, company, "teams", |id| {
+            id == team
+        })?,
+    );
+    if !servers.is_empty() {
+        let tools = files.get(TOOLS_FILE).ok_or_else(invalid)?;
+        out.insert(
+            TOOLS_FILE.to_string(),
+            picked(FileKind::Tools, TOOLS_FILE, tools, "mcp_servers", |id| {
+                servers.contains(id)
+            })?,
+        );
+    }
+    Ok(ExportedDepartment {
+        team: team.to_string(),
+        files: out,
+        reference_files,
+        accounts: accounts.into_iter().collect(),
+        hosts,
+    })
+}
+
+/// A new file of `kind` holding `schema_version` and only the items of the
+/// list `key` of `bytes` whose `id` `keep` takes, emitted canonically.
+fn picked(
+    kind: FileKind,
+    file: &str,
+    bytes: &[u8],
+    key: &str,
+    keep: impl Fn(&str) -> bool,
+) -> Result<Vec<u8>, ExportRefusal> {
+    let unreadable = |why: String| ExportRefusal::Unreadable(format!("{file}: {why}"));
+    let text = std::str::from_utf8(bytes).map_err(|_| unreadable("not UTF-8 text".into()))?;
+    let doc = canon::parse(kind, text).map_err(unreadable)?;
+    let items: Vec<Node> = list(&doc.tree, key)
+        .iter()
+        .filter(|n| id_of(n).is_some_and(&keep))
+        .cloned()
+        .collect();
+    let out = Doc {
+        kind,
+        tree: map(vec![
+            ("schema_version", int(crate::checks::SCHEMA_VERSION)),
+            (key, seq(items)),
+        ]),
+        body: None,
+    };
+    canon::emit(&out)
+        .map(String::into_bytes)
+        .map_err(unreadable)
+}
+
+// ------------------------------------------------------------------ import
+
+/// How an imported file compares with the project's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileChange {
+    New,
+    Changed,
+    Unchanged,
+}
+
+/// One file the import lays over the project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportFile {
+    pub path: String,
+    pub change: FileChange,
+    /// Lowercase hex sha256 of the bytes the import would write.
+    pub sha256: String,
+    /// A changed file's unified line diff.
+    pub diff: Option<String>,
+}
+
+/// One instruction text the import adds or changes, in full.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstructionText {
+    pub file: String,
+    /// What it is, in words (`the seat's instructions`, `step x`).
+    pub what: String,
+    pub text: String,
+}
+
+/// A `runtime-seed/knowledge/<dir>/<name>` file of a template: listed,
+/// never laid over the project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeedFile {
+    pub path: String,
+    pub sha256: String,
+}
+
+/// What an import would change, read from the overlay; nothing written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportPlan {
+    pub files: Vec<ImportFile>,
+    pub instructions: Vec<InstructionText>,
+    pub runtime_seed: Vec<SeedFile>,
+    /// (path, or `company.yaml: <key>`, and why it is not imported).
+    pub not_imported: Vec<(String, String)>,
+    pub widenings: Vec<Widening>,
+    /// The overlay's errors the project does not have.
+    pub errors: Vec<Finding>,
+    pub teams: Vec<String>,
+    pub tools: Vec<String>,
+    pub mcp_servers: Vec<String>,
+    pub schedules: Vec<String>,
+    pub hosts: Vec<String>,
+    pub capabilities: Vec<String>,
+    pub accounts: Vec<String>,
+    pub accepts: Vec<String>,
+    pub hand_offs: Vec<String>,
+    pub event_triggers: Vec<String>,
+    pub grants: Vec<String>,
+    pub review_gates: Vec<String>,
+}
+
+impl ImportPlan {
+    /// True when the import adds or changes any instruction text.
+    pub fn outside_instructions(&self) -> bool {
+        !self.instructions.is_empty()
+    }
+
+    /// True when the import widens what the project may do, or brings
+    /// instructions written outside it (AD-38).
+    pub fn privilege_widening(&self) -> bool {
+        !self.widenings.is_empty() || self.outside_instructions()
+    }
+
+    /// True when the overlay has no error the project does not have.
+    pub fn can_apply(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
+
+/// Why an import cannot be planned at all, in words.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ImportRefusal {
+    #[error("there is no project folder at {0}")]
+    NotFound(String),
+    #[error(
+        "the project has errors, so an import cannot be compared with it: run `agentic validate {root}` to see each error with its fix"
+    )]
+    Invalid { root: String },
+    #[error(
+        "the import holds both department.yaml and company.yaml; an import brings its teams from one of them"
+    )]
+    BothCompanyFiles,
+    /// The name, with every hidden or control character escaped.
+    #[error(
+        "the import holds {0}, a name with a control or hidden character that could change what the terminal shows; nothing was planned. Rename it with plain characters"
+    )]
+    UnsafeName(String),
+    /// Two names (escaped) that one macOS folder holds as the same file.
+    #[error(
+        "the import's {first} and {second} are the same name once case and accents are folded, so on this Mac one would replace the other; nothing was planned. Give each a distinct name"
+    )]
+    NameCollision { first: String, second: String },
+    /// The name, escaped. No fold table can be shown to match the Mac's,
+    /// so an import path must be ASCII (review round 2).
+    #[error(
+        "the import holds {0}, a name with characters outside ASCII; a Mac folder can hold two such names as one file, so nothing was planned. Rename it with ASCII letters, digits, dots, hyphens and underscores"
+    )]
+    NotAscii(String),
+    #[error(
+        "the import's {first} is this project's {second} under another spelling (case or accents), so on this Mac it would replace that file; nothing was planned. Spell it as the project does"
+    )]
+    ProjectCollision { first: String, second: String },
+    #[error(
+        "the import's {file} gives the id {id} more than once, so which one is meant is unclear; nothing was planned. Keep one entry per id"
+    )]
+    DuplicateId { file: String, id: String },
+}
+
+/// `name` as the terminal may show it: every hidden or control character,
+/// newline and tab included, written as `\u{XXXX}`.
+fn shown(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c == '\n' || c == '\t' || am_domain::text::is_hidden(c) {
+                format!("\\u{{{:04X}}}", u32::from(c))
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// Refuses an import path holding a hidden or control character, one
+/// that is not ASCII, two import paths with one [`am_glob::name_key`], and
+/// an import path whose key is a project file's under another spelling
+/// (the project's names may be any Unicode, so the key still matters).
+fn check_names(
+    files: &BTreeMap<String, Vec<u8>>,
+    project: &BTreeMap<String, Vec<u8>>,
+) -> Result<(), ImportRefusal> {
+    if let Some(bad) = files.keys().find(|p| {
+        p.chars()
+            .any(|c| c.is_control() || am_domain::text::is_hidden(c))
+    }) {
+        return Err(ImportRefusal::UnsafeName(shown(bad)));
+    }
+    if let Some(wide) = files.keys().find(|p| !p.is_ascii()) {
+        return Err(ImportRefusal::NotAscii(shown(wide)));
+    }
+    let mut seen: BTreeMap<String, &String> = BTreeMap::new();
+    for path in files.keys() {
+        if let Some(first) = seen.insert(am_glob::name_key(path), path) {
+            return Err(ImportRefusal::NameCollision {
+                first: shown(first),
+                second: shown(path),
+            });
+        }
+    }
+    let on_disk: BTreeMap<String, &String> =
+        project.keys().map(|p| (am_glob::name_key(p), p)).collect();
+    for path in files.keys() {
+        if let Some(existing) = on_disk.get(&am_glob::name_key(path))
+            && *existing != path
+        {
+            return Err(ImportRefusal::ProjectCollision {
+                first: shown(path),
+                second: shown(existing),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// What `plan_import` does with one imported path.
+enum Take {
+    /// Laid over the project as it is.
+    File,
+    /// Its `teams` merged into `company.yaml`.
+    Company,
+    /// Its `mcp_servers` merged into `tools.yaml`.
+    Tools,
+    Seed,
+    Not(&'static str),
+}
+
+fn take(path: &str) -> Take {
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts
+        .iter()
+        .any(|p| p.starts_with('.') || p.is_empty() || p.contains(['\\', '\0']))
+    {
+        return Take::Not("a hidden file or a path that is not plain is not imported");
+    }
+    match parts.as_slice() {
+        [DEPARTMENT_FILE] | [COMPANY_FILE] => return Take::Company,
+        [TOOLS_FILE] => return Take::Tools,
+        ["models", ..] => {
+            return Take::Not(
+                "model prices and capabilities stay this project's own: a price or cap never arrives by import",
+            );
+        }
+        ["files", ..] => {
+            return Take::Not(
+                "files of a folder are not imported: link a folder to a seat in the app instead",
+            );
+        }
+        ["runtime-seed", "knowledge", _, _] => return Take::Seed,
+        ["runtime-seed", ..] => {
+            return Take::Not(
+                "only runtime-seed/knowledge/<folder>/<file> is read from a template",
+            );
+        }
+        _ => {}
+    }
+    let file = matches!(
+        canon::kind_of(path),
+        Some(
+            FileKind::Seat
+                | FileKind::Skill
+                | FileKind::Workflow
+                | FileKind::Table
+                | FileKind::Dashboard
+                | FileKind::Source
+                | FileKind::Schema
+        )
+    );
+    let reference =
+        matches!(parts.as_slice(), ["skills", _, "references", _]) && crate::tracked(path);
+    if file || reference {
+        Take::File
+    } else {
+        Take::Not("not a definition file an import takes")
+    }
+}
+
+/// The diff of laying the import `files` (project-relative path to bytes)
+/// over the project at `root` (see the module docs). Nothing is written.
+/// Refused when the project has an error, or when the import holds both
+/// `department.yaml` and `company.yaml`.
+pub fn plan_import(
+    root: &Path,
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Result<ImportPlan, ImportRefusal> {
+    if !root.is_dir() {
+        return Err(ImportRefusal::NotFound(root.display().to_string()));
+    }
+    let invalid = || ImportRefusal::Invalid {
+        root: root.display().to_string(),
+    };
+    if files.contains_key(DEPARTMENT_FILE) && files.contains_key(COMPANY_FILE) {
+        return Err(ImportRefusal::BothCompanyFiles);
+    }
+    let base = session::scan(root);
+    check_names(files, &base)?;
+    let loaded = load_exact(root, base.clone(), LoadOptions::default())
+        .map_err(|_| ImportRefusal::NotFound(root.display().to_string()))?;
+    let before = loaded.snapshot.clone().ok_or_else(invalid)?;
+
+    let mut overlay = base.clone();
+    let mut taken: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut runtime_seed = Vec::new();
+    let mut not_imported = Vec::new();
+    let mut read_errors = Vec::new();
+    let mut merged: Vec<String> = Vec::new();
+    for (path, bytes) in files {
+        match take(path) {
+            Take::File => {
+                taken.insert(path.clone(), bytes.clone());
+            }
+            Take::Seed => runtime_seed.push(SeedFile {
+                path: path.clone(),
+                sha256: sha256_hex(bytes),
+            }),
+            Take::Not(why) => not_imported.push((path.clone(), why.to_string())),
+            Take::Company => {
+                let into = MergeInto {
+                    kind: FileKind::Company,
+                    target: COMPANY_FILE,
+                    key: "teams",
+                    why: "a company setting stays this project's own: an import brings only its teams",
+                };
+                into.merge(
+                    path,
+                    bytes,
+                    &mut overlay,
+                    &mut not_imported,
+                    &mut read_errors,
+                )?;
+                merged.push(COMPANY_FILE.to_string());
+            }
+            Take::Tools => {
+                let into = MergeInto {
+                    kind: FileKind::Tools,
+                    target: TOOLS_FILE,
+                    key: "mcp_servers",
+                    why: "a tools setting stays this project's own: an import brings only its MCP servers",
+                };
+                if into.merge(
+                    path,
+                    bytes,
+                    &mut overlay,
+                    &mut not_imported,
+                    &mut read_errors,
+                )? {
+                    merged.push(TOOLS_FILE.to_string());
+                }
+            }
+        }
+    }
+    for (path, bytes) in &taken {
+        overlay.insert(path.clone(), bytes.clone());
+    }
+
+    // Files: the imported ones, and the merged company.yaml / tools.yaml.
+    let mut listed: Vec<ImportFile> = Vec::new();
+    for path in taken.keys().chain(merged.iter()) {
+        let Some(after) = overlay.get(path) else {
+            continue;
+        };
+        let (change, diff) = match base.get(path) {
+            None => (FileChange::New, None),
+            Some(b) if b == after => (FileChange::Unchanged, None),
+            Some(b) => {
+                let lines = secret_lines(path, after);
+                let diff = if lines.is_empty() {
+                    linediff::unified(path, b, after)
+                } else {
+                    secret_note(&lines)
+                };
+                (FileChange::Changed, Some(diff))
+            }
+        };
+        listed.push(ImportFile {
+            path: path.clone(),
+            change,
+            sha256: sha256_hex(after),
+            diff,
+        });
+    }
+    listed.sort_by(|a, b| a.path.cmp(&b.path));
+    listed.dedup_by(|a, b| a.path == b.path);
+
+    let (after_findings, parts) =
+        load_exact_parts(root, overlay.clone(), LoadOptions::default())
+            .map_err(|_| ImportRefusal::NotFound(root.display().to_string()))?;
+    let mut errors: Vec<Finding> = added_errors(loaded.findings.clone(), after_findings)
+        .into_iter()
+        .filter(|f| f.severity == Severity::Error)
+        .collect();
+    errors.extend(read_errors);
+    let widenings = classify_project(
+        root,
+        "the import",
+        base.clone(),
+        overlay.clone(),
+        &crate::widening::Patch::plain(),
+    )
+    .map_err(|_| ImportRefusal::NotFound(root.display().to_string()))?;
+
+    let empty = before.empty_grants();
+    let after = parts.as_ref().unwrap_or(&empty);
+    let was = Lists::of(&before);
+    let now = Lists::of(after);
+    let instructions = instructions(&before, after, &taken, &base);
+    Ok(ImportPlan {
+        files: listed,
+        instructions,
+        runtime_seed,
+        not_imported,
+        widenings,
+        errors,
+        teams: replaced(
+            before.company.teams.iter().map(|t| (&t.id, (&t.name, t))),
+            after.company.teams.iter().map(|t| (&t.id, (&t.name, t))),
+            "team",
+        ),
+        tools: new_lines(&was.tools, &now.tools),
+        mcp_servers: replaced(
+            before
+                .tools
+                .mcp_servers
+                .iter()
+                .map(|s| (&s.id, (&s.transport, s))),
+            after
+                .tools
+                .mcp_servers
+                .iter()
+                .map(|s| (&s.id, (&s.transport, s))),
+            "MCP server",
+        ),
+        schedules: new_lines(&was.schedules, &now.schedules),
+        hosts: new_lines(&was.hosts, &now.hosts),
+        capabilities: new_lines(&was.capabilities, &now.capabilities),
+        accounts: new_lines(&was.accounts, &now.accounts),
+        accepts: new_lines(&was.accepts, &now.accepts),
+        hand_offs: new_lines(&was.hand_offs, &now.hand_offs),
+        event_triggers: new_lines(&was.event_triggers, &now.event_triggers),
+        grants: new_lines(&was.grants, &now.grants),
+        review_gates: new_lines(&was.review_gates, &now.review_gates),
+    })
+}
+
+/// The note that stands for a diff or a text holding a secret-looking
+/// value (the value is never shown).
+fn secret_note(lines: &[u32]) -> String {
+    let at: Vec<String> = lines.iter().map(|l| format!("line {l}")).collect();
+    format!(
+        "not shown: it holds a secret-looking value ({}); keys live in the Keychain, never in a project file",
+        at.join(", ")
+    )
+}
+
+/// Where an imported `company.yaml`/`department.yaml` or `tools.yaml` is
+/// merged, and what of it is taken.
+struct MergeInto {
+    kind: FileKind,
+    target: &'static str,
+    key: &'static str,
+    why: &'static str,
+}
+
+impl MergeInto {
+    /// Merges the items of `key` from the imported `path` into the
+    /// overlay's `target` by id (replaced or appended; nothing removed);
+    /// every other key is listed as not imported. False when the import
+    /// brings no item (the target is left as it is). Refused when one id
+    /// is given twice (case and accents folded).
+    fn merge(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        overlay: &mut BTreeMap<String, Vec<u8>>,
+        not_imported: &mut Vec<(String, String)>,
+        errors: &mut Vec<Finding>,
+    ) -> Result<bool, ImportRefusal> {
+        let mut error = |message: String| {
+            errors.push(Finding {
+                file: path.to_string(),
+                line: 1,
+                severity: Severity::Error,
+                message: format!("the import's {path} cannot be read: {message}"),
+                fix: "fix the file in the import and import it again".into(),
+            });
+        };
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            error("it is not UTF-8 text".into());
+            return Ok(false);
+        };
+        let doc = match canon::parse(self.kind, text) {
+            Ok(doc) => doc,
+            Err(why) => {
+                error(why);
+                return Ok(false);
+            }
+        };
+        for (k, _) in doc.tree.as_map().unwrap_or(&[]) {
+            if k.name != "schema_version" && k.name != self.key {
+                not_imported.push((format!("{path}: {}", k.name), self.why.to_string()));
+            }
+        }
+        let items = list(&doc.tree, self.key);
+        if items.is_empty() {
+            return Ok(false);
+        }
+        let mut ids = BTreeSet::new();
+        for id in items.iter().filter_map(id_of) {
+            if !ids.insert(am_glob::name_key(id)) {
+                return Err(ImportRefusal::DuplicateId {
+                    file: shown(path),
+                    id: shown(id),
+                });
+            }
+        }
+        let current = overlay.get(self.target).cloned();
+        let mut target = match current
+            .as_deref()
+            .map(|b| canon::parse(self.kind, &String::from_utf8_lossy(b)))
+        {
+            Some(Ok(doc)) => doc,
+            Some(Err(why)) => {
+                error(format!(
+                    "this project's {} cannot be read: {why}",
+                    self.target
+                ));
+                return Ok(false);
+            }
+            None => Doc {
+                kind: self.kind,
+                tree: map(vec![("schema_version", int(crate::checks::SCHEMA_VERSION))]),
+                body: None,
+            },
+        };
+        let original = canon::emit(&target).ok();
+        let mut merged = list(&target.tree, self.key).to_vec();
+        for item in items {
+            let id = id_of(item);
+            match merged.iter_mut().find(|n| id.is_some() && id_of(n) == id) {
+                Some(existing) => *existing = item.clone(),
+                None => merged.push(item.clone()),
+            }
+        }
+        set_list(&mut target.tree, self.key, merged);
+        match canon::emit(&target) {
+            // The same canonical text keeps the project's own bytes.
+            Ok(text) if Some(&text) == original.as_ref() => {}
+            Ok(text) => {
+                overlay.insert(self.target.to_string(), text.into_bytes());
+            }
+            Err(why) => {
+                error(why);
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+// ------------------------------------------------------------------ trees
+
+fn node(kind: Kind) -> Node {
+    Node {
+        line: 0,
+        kind,
+        raw: None,
+    }
+}
+
+fn int(i: i64) -> Node {
+    node(Kind::Int(i))
+}
+
+fn seq(items: Vec<Node>) -> Node {
+    node(Kind::Seq(items))
+}
+
+fn map(entries: Vec<(&str, Node)>) -> Node {
+    node(Kind::Map(
+        entries
+            .into_iter()
+            .map(|(name, n)| {
+                (
+                    Key {
+                        name: name.to_string(),
+                        line: 0,
+                    },
+                    n,
+                )
+            })
+            .collect(),
+    ))
+}
+
+/// The items of the list at the top-level `key` of `tree` (none when it is
+/// absent or not a list).
+fn list<'t>(tree: &'t Node, key: &str) -> &'t [Node] {
+    let found = tree
+        .as_map()
+        .and_then(|m| m.iter().find(|(k, _)| k.name == key));
+    match found.map(|(_, v)| &v.kind) {
+        Some(Kind::Seq(items)) => items,
+        _ => &[],
+    }
+}
+
+/// Sets the top-level `key` of `tree` (key: value pairs) to the list
+/// `items`, added when it is absent.
+fn set_list(tree: &mut Node, key: &str, items: Vec<Node>) {
+    if let Kind::Map(entries) = &mut tree.kind {
+        match entries.iter_mut().find(|(k, _)| k.name == key) {
+            Some((_, v)) => *v = seq(items),
+            None => entries.push((
+                Key {
+                    name: key.to_string(),
+                    line: 0,
+                },
+                seq(items),
+            )),
+        }
+    }
+}
+
+/// An item's `id`, when it has a text one.
+fn id_of(item: &Node) -> Option<&str> {
+    item.as_map()?
+        .iter()
+        .find(|(k, _)| k.name == "id")
+        .and_then(|(_, v)| match &v.kind {
+            Kind::Str(s) => Some(s.as_str()),
+            _ => None,
+        })
+}
+
+// ------------------------------------------------------------------ lists
+
+/// Every named thing of a snapshot, one display line each: what is new or
+/// different is the after lines the before does not have.
+#[derive(Default)]
+struct Lists {
+    tools: BTreeSet<String>,
+    schedules: BTreeSet<String>,
+    hosts: BTreeSet<String>,
+    capabilities: BTreeSet<String>,
+    accounts: BTreeSet<String>,
+    accepts: BTreeSet<String>,
+    hand_offs: BTreeSet<String>,
+    event_triggers: BTreeSet<String>,
+    grants: BTreeSet<String>,
+    review_gates: BTreeSet<String>,
+}
+
+/// How a review gate's reviewer is worded.
+fn reviewer(snap: &ConfigSnapshot, seat: &str) -> &'static str {
+    if crate::widening::has_model(snap, seat) {
+        "an AI seat"
+    } else {
+        "a person"
+    }
+}
+
+impl Lists {
+    fn of(snap: &ConfigSnapshot) -> Lists {
+        let mut l = Lists::default();
+        for t in &snap.company.teams {
+            for entry in &t.accepts {
+                l.accepts
+                    .insert(format!("team {} accepts hand-offs from {entry}", t.id));
+            }
+        }
+        for (id, s) in &snap.seats {
+            for tool in s.tools.iter().chain(s.grants.iter()) {
+                l.tools.insert(format!("seat {id}: {tool}"));
+            }
+            for h in &s.allowed_hosts {
+                l.hosts.insert(format!("seat {id}: {h}"));
+            }
+            for (cap, setting) in &s.capabilities {
+                if setting.on {
+                    l.capabilities.insert(format!(
+                        "seat {id}: {} on, provider {}",
+                        cap.id(),
+                        setting.provider
+                    ));
+                    if setting.provider != am_domain::capability::BUILTIN_PROVIDER {
+                        l.accounts.insert(format!(
+                            "{} (seat {id}, the provider of {})",
+                            setting.provider,
+                            cap.id()
+                        ));
+                    }
+                }
+            }
+            if let Some(m) = &s.model {
+                l.accounts
+                    .insert(format!("{} (seat {id}, its model {})", m.account, m.model));
+            }
+            for m in &s.fallback {
+                l.accounts.insert(format!(
+                    "{} (seat {id}, a fallback model {})",
+                    m.account, m.model
+                ));
+            }
+        }
+        for (id, w) in &snap.workflows {
+            for t in &w.triggers {
+                match t {
+                    Trigger::Schedule {
+                        cron,
+                        timezone,
+                        catch_up,
+                    } => {
+                        l.schedules.insert(format!(
+                            "workflow {id}: `{cron}` ({}, catch-up {catch_up}); schedules arrive paused",
+                            timezone.as_deref().unwrap_or("the company's time zone")
+                        ));
+                    }
+                    Trigger::Event { on, only_if } => {
+                        l.event_triggers
+                            .insert(format!("workflow {id} starts when `{on}` ({only_if})"));
+                    }
+                }
+            }
+            for st in &w.steps {
+                if st.gate.is_some()
+                    && let Some(seat) = &st.seat
+                {
+                    l.review_gates.insert(format!(
+                        "{id}/{}: a review gate decided by seat {seat}, {}",
+                        st.id,
+                        reviewer(snap, seat)
+                    ));
+                }
+                if let Some(h) = &st.handoff {
+                    let to_step = h
+                        .to_step
+                        .as_deref()
+                        .map(|s| format!("/{s}"))
+                        .unwrap_or_default();
+                    l.hand_offs.insert(format!(
+                        "{id}/{} hands off to {}/{}{to_step}",
+                        st.id, h.to_team, h.to_workflow
+                    ));
+                    if let Some(r) = &h.review {
+                        l.review_gates.insert(format!(
+                            "{id}/{}: its hand-off reviewed by seat {}, {}",
+                            st.id,
+                            r.seat,
+                            reviewer(snap, &r.seat)
+                        ));
+                    }
+                }
+            }
+        }
+        for (id, s) in &snap.sources {
+            match &s.trigger {
+                Some(Trigger::Schedule {
+                    cron,
+                    timezone,
+                    catch_up,
+                }) => {
+                    l.schedules.insert(format!(
+                        "Source {id}: `{cron}` ({}, catch-up {catch_up}); schedules arrive paused",
+                        timezone.as_deref().unwrap_or("the company's time zone")
+                    ));
+                }
+                Some(Trigger::Event { on, only_if }) => {
+                    l.event_triggers
+                        .insert(format!("Source {id} loads when `{on}` ({only_if})"));
+                }
+                None => {}
+            }
+            for h in &s.scope.allowed_hosts {
+                l.hosts.insert(format!("Source {id}: {h}"));
+            }
+            if let Some(a) = &s.account {
+                l.accounts.insert(format!("{a} (Source {id})"));
+            }
+        }
+        for (id, t) in &snap.tables {
+            for g in &t.grants {
+                l.grants.insert(format!("table {id}: {g}"));
+            }
+        }
+        l
+    }
+}
+
+/// The lines of `now` that `was` does not have, in order.
+fn new_lines(was: &BTreeSet<String>, now: &BTreeSet<String>) -> Vec<String> {
+    now.difference(was).cloned().collect()
+}
+
+/// Items by id with a word to show: new ones, and ones that differ from
+/// the project's entry of the same id.
+fn replaced<'a, T: PartialEq + 'a>(
+    before: impl Iterator<Item = (&'a String, (&'a String, &'a T))>,
+    after: impl Iterator<Item = (&'a String, (&'a String, &'a T))>,
+    what: &str,
+) -> Vec<String> {
+    let before: BTreeMap<&String, &T> = before.map(|(id, (_, t))| (id, t)).collect();
+    after
+        .filter_map(|(id, (word, t))| match before.get(id) {
+            None => Some(format!("{what} {id} ({word}): new")),
+            Some(b) if *b != t => Some(format!(
+                "{what} {id} ({word}): replaces this project's {what} {id}"
+            )),
+            Some(_) => None,
+        })
+        .collect()
+}
+
+// ------------------------------------------------------------ instructions
+
+/// Every instruction text the import adds or changes, in full (AD-38):
+/// seat bodies, goals and backstories, SKILL.md and skill reference files,
+/// step instructions. A text holding a secret-looking value is not shown.
+fn instructions(
+    before: &ConfigSnapshot,
+    after: &ConfigSnapshot,
+    taken: &BTreeMap<String, Vec<u8>>,
+    base: &BTreeMap<String, Vec<u8>>,
+) -> Vec<InstructionText> {
+    let mut out = Vec::new();
+    let changed = |path: &str| taken.get(path).is_some_and(|b| base.get(path) != Some(b));
+    let mut push = |file: &str, what: String, text: &str| {
+        if text.trim().is_empty() {
+            return;
+        }
+        let lines = secret_lines(file, text.as_bytes());
+        let text = if lines.is_empty() {
+            text.to_string()
+        } else {
+            secret_note(&lines)
+        };
+        out.push(InstructionText {
+            file: file.to_string(),
+            what,
+            text,
+        });
+    };
+    for path in taken.keys().filter(|p| changed(p)) {
+        let parts: Vec<&str> = path.split('/').collect();
+        match parts.as_slice() {
+            ["seats", name] => {
+                let id = name.trim_end_matches(".md");
+                match after.seats.get(id) {
+                    Some(s) => {
+                        let b = before.seats.get(id);
+                        if b.map(|b| &b.instructions) != Some(&s.instructions) {
+                            push(path, "the seat's instructions".into(), &s.instructions);
+                        }
+                        if let Some(goal) = &s.goal
+                            && b.and_then(|b| b.goal.as_ref()) != Some(goal)
+                        {
+                            push(path, "the seat's goal".into(), goal);
+                        }
+                        if let Some(story) = &s.backstory
+                            && b.and_then(|b| b.backstory.as_ref()) != Some(story)
+                        {
+                            push(path, "the seat's backstory".into(), story);
+                        }
+                    }
+                    None => push(
+                        path,
+                        "the seat file (it does not load as it is)".into(),
+                        &String::from_utf8_lossy(&taken[path]),
+                    ),
+                }
+            }
+            ["skills", _, "SKILL.md"] => push(
+                path,
+                "a skill's instructions (SKILL.md)".into(),
+                &String::from_utf8_lossy(&taken[path]),
+            ),
+            ["skills", _, "references", _] => push(
+                path,
+                "a skill's reference file".into(),
+                &String::from_utf8_lossy(&taken[path]),
+            ),
+            ["workflows", name] => {
+                let id = name.trim_end_matches(".yaml");
+                let Some(w) = after.workflows.get(id) else {
+                    continue;
+                };
+                let old = before.workflows.get(id);
+                for st in &w.steps {
+                    let was = old
+                        .and_then(|o| o.steps.iter().find(|x| x.id == st.id))
+                        .map(|x| &x.instruction);
+                    if was != Some(&st.instruction) {
+                        push(
+                            path,
+                            format!("step {}'s instruction", st.id),
+                            &st.instruction,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+impl fmt::Display for FileChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            FileChange::New => "new",
+            FileChange::Changed => "changed",
+            FileChange::Unchanged => "unchanged",
+        })
+    }
+}

@@ -374,6 +374,9 @@ impl Timed {
 }
 
 impl LlmProvider for Timed {
+    fn reports_off_this_mac(&self, model: &str) -> bool {
+        self.llm.reports_off_this_mac(model)
+    }
     fn account_id(&self) -> String {
         self.account.clone()
     }
@@ -426,6 +429,9 @@ pub struct OwnAccount {
 }
 
 impl LlmProvider for OwnAccount {
+    fn reports_off_this_mac(&self, model: &str) -> bool {
+        self.inner.reports_off_this_mac(model)
+    }
     fn account_id(&self) -> String {
         self.account.clone()
     }

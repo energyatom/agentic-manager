@@ -37,7 +37,7 @@ async fn canaries_in_reference_files_skill_references_and_links_reach_no_request
 {
     let cli = cli();
     let root = cli.copy_of("prompt-parts");
-    cli.open_once(&root);
+    cli.open_confirmed(&root);
     cli.seed_knowledge(&root, "alpha");
 
     // The canaries are really where the app reads: the loader holds the

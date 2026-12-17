@@ -47,6 +47,10 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
+#[path = "support/widening.rs"]
+mod widening_confirm;
+use widening_confirm::ConfirmAll as _;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -347,6 +351,7 @@ impl Env {
                 after: after.clone(),
                 diff: format!("step {i}\n"),
                 audit: notes,
+                tracked_before_sha256: None,
             };
             let id = history.begin_intent(owner(), intent).unwrap();
             history.commit_entry(owner(), id).unwrap();
@@ -1673,7 +1678,7 @@ async fn rollback_is_refused_when_it_cannot_restore_safely() {
                     .to_string();
                 let writer = env.user_writer();
                 writer
-                    .apply(
+                    .apply_any(
                         owner(),
                         am_config::ConfigEdit {
                             file: USER_FILE.into(),
@@ -1965,7 +1970,7 @@ async fn a_change_on_the_user_list_since_the_sentence_refuses() {
             None,
             am_config::KeyState::Stored,
         );
-        writer.apply(owner(), edit).unwrap();
+        writer.apply_any(owner(), edit).unwrap();
     });
     kit.term.line("spare");
 
@@ -2146,6 +2151,7 @@ fn seed_steps(env: &Env, root: &Path, steps: Vec<(HistoryKind, Vec<u8>, Vec<Audi
             after: after.clone(),
             diff: format!("step {i}\n"),
             audit: notes,
+            tracked_before_sha256: None,
         };
         let id = history.begin_intent(owner(), intent).unwrap();
         history.commit_entry(owner(), id).unwrap();
@@ -2173,6 +2179,7 @@ fn seed_file(env: &Env, root: &Path, rel: &str) {
                 after: now,
                 diff: format!("+{rel}\n"),
                 audit: Vec::new(),
+                tracked_before_sha256: None,
             },
         )
         .unwrap();

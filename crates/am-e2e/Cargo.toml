@@ -975,6 +975,28 @@ name = "widening_proposal_confirm_token"
 path = "tests/trust/widening_proposal_confirm_token.rs"
 
 [[test]]
+name = "widening_proposal_classified"
+path = "tests/trust/widening_proposal_classified.rs"
+
+[[test]]
+name = "widening_paths"
+path = "tests/trust/widening_paths.rs"
+
+[[test]]
+name = "widening_prices_added"
+path = "tests/trust/widening_prices_added.rs"
+
+[[test]]
+name = "connectors_ollama_remote"
+path = "tests/trust/connectors_ollama_remote.rs"
+
+# Story 4.17b, PR 211 review round 1 (DR-359 (4)): the wired chain end to
+# end, a reported-remote model and a reported-remote fallback refused.
+[[test]]
+name = "connectors_ollama_wired"
+path = "tests/trust/connectors_ollama_wired.rs"
+
+[[test]]
 name = "proposal_apply_owner_child"
 path = "tests/trust/proposal_apply_owner_child.rs"
 
@@ -1005,6 +1027,45 @@ path = "tests/trust/connectors_watch.rs"
 [[test]]
 name = "connectors_retry_held"
 path = "tests/trust/connectors_retry_held.rs"
+
+# Story 4.18a (R18; AD-15, AD-16): the approved grant set, the hold on every
+# start path, the Reload's two-step confirmation and the first-load hold.
+[[test]]
+name = "widening_reload_hold"
+path = "tests/trust/widening_reload_hold.rs"
+
+[[test]]
+name = "widening_reload_first_load"
+path = "tests/trust/widening_reload_first_load.rs"
+
+[[test]]
+name = "widening_reload_gate"
+path = "tests/trust/widening_reload_gate.rs"
+
+[[test]]
+name = "widening_reload_mcp_cwd"
+path = "tests/trust/widening_reload_mcp_cwd.rs"
+
+[[test]]
+name = "widening_first_open_id_less"
+path = "tests/trust/widening_first_open_id_less.rs"
+
+# Story 4.18a, review round 1 of PR 213 (findings 1, 5, 7).
+[[test]]
+name = "widening_follow_masked"
+path = "tests/trust/widening_follow_masked.rs"
+
+[[test]]
+name = "widening_hold_config_error"
+path = "tests/trust/widening_hold_config_error.rs"
+
+[[test]]
+name = "widening_hold_waiting"
+path = "tests/trust/widening_hold_waiting.rs"
+
+[[test]]
+name = "widening_hold_start_paths"
+path = "tests/trust/widening_hold_start_paths.rs"
 
 # Story 4.6: the extract child binary (src/bin/extract_child.rs).
 [dependencies]

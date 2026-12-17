@@ -400,6 +400,11 @@ impl LlmProvider for AnthropicProvider {
         self.account_id.clone()
     }
 
+    /// Always a cloud endpoint (PR 211 review round 1).
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        true
+    }
+
     fn capabilities(&self, model: &str) -> ModelCapabilities {
         self.file_inputs_of(model).reads
     }

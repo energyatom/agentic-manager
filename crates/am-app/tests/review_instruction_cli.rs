@@ -21,12 +21,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use am_app::cli::{RunContext, run};
+#[path = "support/first_load.rs"]
+mod first_load;
+use am_app::cli::RunContext;
 use am_app::runtime::Places;
 use am_config::ModelRef;
 use am_domain::{ChatRequest, LlmProvider, Message, Part};
 use am_engine::limits::ExecLimits;
 use am_testkit::{FakeLlm, FakeProjectIdentity, FakeTerminal, ScriptedTurn};
+use first_load::run;
 
 const CLOCK: &str = "2026-12-04T09:00:00Z";
 const FIXTURE: &str = "review-gates";

@@ -11,7 +11,9 @@
 //! fallbacks dropped; the workflow's reviewer seats may get another, below),
 //! then drives the existing `run` and `gate` entry
 //! points in this process. It adds no provider path, host or egress route,
-//! never opens the key store and never runs in CI.
+//! never opens the key store and never runs in CI. Story 4.18a: the
+//! template must lie under the repository's `templates/` or `fixtures/`
+//! (real paths), since the scratch copy is approved as made.
 //!
 //! Its variables are read here and nowhere else: [`MODEL_VAR`] names the
 //! model (default [`DEFAULT_MODEL`]), [`ACCOUNT_VAR`] the reserved local
@@ -161,6 +163,18 @@ pub async fn golden_local(
         .unwrap_or_else(|| DEFAULT_MODEL.to_string());
     let reviewer_model = var(REVIEWER_VAR).filter(|m| !m.is_empty());
     let template = Path::new(template);
+    // Story 4.18a, review round 1 of PR 213 (AD-15, AD-16): the scratch
+    // copy's files become version 1 of its approved grant set with no
+    // confirmation, so only a template the repository ships may be used.
+    // Review round 2 (L3): every later step reads the path it resolved.
+    let template = match shipped_template(template) {
+        Ok(real) => real,
+        Err(words) => {
+            let _ = writeln!(err, "agentic golden-local: {words}");
+            return EXIT_ERRORS;
+        }
+    };
+    let template = template.as_path();
     let reviewing = match check_template(template, workflow) {
         Ok(reviewing) => reviewing,
         Err(words) => {
@@ -236,6 +250,15 @@ pub async fn golden_local(
                 return EXIT_ERRORS;
             }
         }
+    }
+    // Story 4.18a (owner question 2): the scratch copy is the app's own
+    // create from the template the owner named here, so its files as made
+    // are version 1 of its approved grant set (reason `create`).
+    if let Err(words) =
+        crate::grant_hold::baseline_created(&places, identity.as_ref(), &root, "scratch project")
+    {
+        let _ = writeln!(err, "agentic golden-local: {words}");
+        return EXIT_ERRORS;
     }
     let layout = places.base.project(&id);
     let raw = (var(RAW_OPTION).as_deref() == Some("1"))
@@ -353,6 +376,30 @@ fn reviewer_line(reviewing: &[Reviewing], reviewer_model: &str, model: &str) -> 
         "agentic golden-local: reviewer model {reviewer_model} on seat {}; every other model seat runs {model}",
         seats.join(", ")
     )
+}
+
+/// Story 4.18a, review round 1 of PR 213 (AD-15, AD-16; owner question 2):
+/// the template's real path (links and `..` resolved) lies under the
+/// `templates/` or `fixtures/` folder of the repository this binary was
+/// built from (also resolved), or golden-local refuses before anything is
+/// made, approved, run or sent: its scratch copy is approved as made, so
+/// it may come only from a template the repository ships. Returns that
+/// resolved path, the one every later step reads (review round 2, L3: never
+/// the name given, whose links could point elsewhere by then).
+fn shipped_template(template: &Path) -> Result<PathBuf, String> {
+    let refused = || {
+        format!(
+            "golden-local runs only a template the repository ships, a folder under its templates/ or fixtures/ (links and `..` resolved), because the scratch copy it makes is approved as made; {} is not one. Nothing was made or sent.",
+            template.display()
+        )
+    };
+    let real = template.canonicalize().map_err(|_| refused())?;
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let shipped = ["templates", "fixtures"]
+        .iter()
+        .filter_map(|dir| repo.join(dir).canonicalize().ok())
+        .any(|dir| real != dir && real.starts_with(&dir));
+    if shipped { Ok(real) } else { Err(refused()) }
 }
 
 /// The template folder loads as a template and holds `workflow`; returns the

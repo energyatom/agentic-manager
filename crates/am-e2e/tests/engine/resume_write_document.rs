@@ -62,6 +62,9 @@ impl Saver {
 }
 
 impl LlmProvider for Saver {
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn account_id(&self) -> String {
         "saver".into()
     }

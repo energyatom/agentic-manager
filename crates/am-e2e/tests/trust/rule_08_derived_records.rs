@@ -182,7 +182,7 @@ fn record_labels(request: &am_domain::ChatRequest) -> Vec<String> {
 /// output: the second does not start and nothing is sent to it.
 #[tokio::test]
 async fn a_later_cloud_step_never_gets_what_a_record_step_made() {
-    let env = Env::new();
+    let env = Env::confirmed();
     dropped(&env).await;
     let read = texts(&[&format!("a summary that quotes {TAG}")]);
     let pass = texts(&["must not be called"]);
@@ -200,7 +200,7 @@ async fn a_later_cloud_step_never_gets_what_a_record_step_made() {
 /// A step on this Mac with a cloud fallback is refused too.
 #[tokio::test]
 async fn a_later_step_with_a_cloud_fallback_is_refused_too() {
-    let env = Env::new();
+    let env = Env::confirmed();
     dropped(&env).await;
     let read = texts(&["a summary"]);
     let own = texts(&["must not be called"]);
@@ -227,7 +227,7 @@ async fn a_later_step_with_a_cloud_fallback_is_refused_too() {
 /// The control: on this Mac the later step runs and reads the output.
 #[tokio::test]
 async fn on_this_mac_the_later_step_runs() {
-    let env = Env::new();
+    let env = Env::confirmed();
     dropped(&env).await;
     let read = texts(&["a summary"]);
     let pass = texts(&["passed on"]);
@@ -245,7 +245,7 @@ async fn on_this_mac_the_later_step_runs() {
 #[tokio::test]
 async fn a_cloud_reviewer_never_sees_a_record_steps_hand_off() {
     use review::{GATE, PRODUCER, ai_review, with_review};
-    let env = Env::new();
+    let env = Env::confirmed();
     dropped(&env).await;
     let read = texts(&["a draft made from the drop"]);
     let checker = texts(&[&review::approve()]);
@@ -272,7 +272,7 @@ async fn a_cloud_reviewer_never_sees_a_record_steps_hand_off() {
 #[tokio::test]
 async fn a_reviewer_on_a_local_servers_cloud_model_never_sees_a_record_steps_hand_off() {
     use review::{GATE, PRODUCER, ai_review, with_review};
-    let env = Env::new();
+    let env = Env::confirmed();
     dropped(&env).await;
     let read = texts(&["a draft made from the drop"]);
     let checker = texts(&[&review::approve()]);
@@ -302,7 +302,7 @@ async fn a_reviewer_on_a_local_servers_cloud_model_never_sees_a_record_steps_han
 #[tokio::test]
 async fn a_cloud_receiver_in_another_run_never_gets_it() {
     use handoff::{SENDER, TAKER};
-    let env = Env::new();
+    let env = Env::confirmed();
     dropped(&env).await;
     let send = texts(&["a finding made from the drop"]);
     let sending = handoff::sending_to_workflow(
@@ -332,7 +332,7 @@ async fn a_cloud_receiver_in_another_run_never_gets_it() {
 /// later step does not start.
 #[tokio::test]
 async fn rows_a_record_step_wrote_never_reach_a_cloud_step() {
-    let env = Env::new();
+    let env = Env::confirmed();
     dropped(&env).await;
     let read = Arc::new(FakeLlm::new(vec![
         ScriptedTurn::text("recording").tool_call(
@@ -362,7 +362,7 @@ const DONE: &str = r#"{"reasons":[]}"#;
 /// first attempt read (its cursor moved at the first attempt's commit).
 #[tokio::test]
 async fn a_loop_back_re_runs_the_step_with_the_records_it_read() {
-    let env = Env::new();
+    let env = Env::confirmed();
     dropped(&env).await;
     let read = texts(&["first reading", "second reading"]);
     let check = texts(&[AGAIN, DONE]);
@@ -398,7 +398,7 @@ async fn a_loop_back_re_runs_the_step_with_the_records_it_read() {
 /// first attempt read: a record loaded meanwhile is not among them.
 #[tokio::test]
 async fn a_return_re_runs_the_step_with_its_records_and_no_newer_one() {
-    let env = Env::new();
+    let env = Env::confirmed();
     dropped(&env).await;
     let read = texts(&["first reading", "second reading"]);
     let p = plan(vec![
@@ -444,7 +444,7 @@ async fn a_return_re_runs_the_step_with_its_records_and_no_newer_one() {
 /// call to it is refused in words naming story 4.9; the tool never runs.
 #[tokio::test]
 async fn an_attempt_that_holds_or_derives_from_a_record_gets_no_off_mac_tool() {
-    let env = Env::new();
+    let env = Env::confirmed();
     dropped(&env).await;
     let grant: std::collections::BTreeSet<String> =
         [FixtureTool::NAME.to_string()].into_iter().collect();
@@ -491,7 +491,7 @@ async fn an_attempt_that_holds_or_derives_from_a_record_gets_no_off_mac_tool() {
 /// step with one as a fallback, are refused like a cloud Account's model.
 #[tokio::test]
 async fn a_local_servers_cloud_model_gets_no_record_and_nothing_made_from_one() {
-    let env = Env::new();
+    let env = Env::confirmed();
     dropped(&env).await;
     let forwarded = texts(&["must not be called"]);
     let p = plan(vec![StepPlan {
@@ -503,7 +503,7 @@ async fn a_local_servers_cloud_model_gets_no_record_and_nothing_made_from_one() 
     assert_eq!(forwarded.calls(), 0, "zero bytes to the forwarding model");
     refused_in_words(&failure_words(&env));
 
-    let env = Env::new();
+    let env = Env::confirmed();
     dropped(&env).await;
     let read = texts(&["a summary"]);
     let own = texts(&["must not be called"]);

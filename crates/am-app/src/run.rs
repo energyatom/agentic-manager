@@ -204,6 +204,15 @@ impl LlmProvider for Deferred {
     fn check_file_parts(&self, request: &ChatRequest) -> Result<(), ProviderError> {
         self.get()?.check_file_parts(request)
     }
+    /// The tests' fake's own report once it was asked for; a fallback not
+    /// yet tried is not asked early (the tests' factory only; a wired run
+    /// builds its adapters directly).
+    fn reports_off_this_mac(&self, model: &str) -> bool {
+        match self.got.get() {
+            Some(Ok(p)) => p.reports_off_this_mac(model),
+            Some(Err(_)) | None => false,
+        }
+    }
     fn stream(
         &self,
         request: ChatRequest,
@@ -217,6 +226,48 @@ impl LlmProvider for Deferred {
     }
 }
 
+/// PR 211 review round 1, item 2 (owner question 12): a provider on one of
+/// this Mac's listed Accounts (a keyless `openai-compatible` server at
+/// `http://127.0.0.1:<port>`) reports every model off this Mac, since the
+/// app cannot tell what such a server forwards to and no owner confirmation
+/// of it exists; drop-folder records, and anything made from them, never
+/// reach it. Every other call passes through unchanged.
+struct Unchecked {
+    inner: Arc<dyn LlmProvider>,
+}
+
+impl LlmProvider for Unchecked {
+    fn account_id(&self) -> String {
+        self.inner.account_id()
+    }
+    fn capabilities(&self, model: &str) -> ModelCapabilities {
+        self.inner.capabilities(model)
+    }
+    fn check_file_parts(&self, request: &ChatRequest) -> Result<(), ProviderError> {
+        self.inner.check_file_parts(request)
+    }
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        true
+    }
+    fn stream(
+        &self,
+        request: ChatRequest,
+        cancel: Arc<dyn CancelSignal>,
+        sink: Arc<dyn EventSink>,
+    ) -> BoxFuture<Result<ChatOutcome, ProviderError>> {
+        self.inner.stream(request, cancel, sink)
+    }
+}
+
+/// `provider` as a run plans it at `place`: a listed Account's provider is
+/// wrapped in [`Unchecked`]; the reserved local Accounts keep their own.
+fn at_place(place: &crate::prices::Place, provider: Arc<dyn LlmProvider>) -> Arc<dyn LlmProvider> {
+    match place {
+        crate::prices::Place::Reserved => provider,
+        crate::prices::Place::Listed { .. } => Arc::new(Unchecked { inner: provider }),
+    }
+}
+
 /// A gate step's provider (story 3.3): a gate makes no model call, so the
 /// engine never calls it; were it called, it refuses in words and sends
 /// nothing.
@@ -225,6 +276,10 @@ struct NoModelAtGate;
 impl LlmProvider for NoModelAtGate {
     fn account_id(&self) -> String {
         "none".into()
+    }
+    /// A gate makes no model call.
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
     }
     fn capabilities(&self, _model: &str) -> ModelCapabilities {
         ModelCapabilities::default()
@@ -936,6 +991,7 @@ pub(crate) async fn plan_of(
                     provider
                 }
             };
+            let provider = at_place(&place, provider);
             // Story 3.8 (owner Q4): the seat's fallbacks, each through the seat
             // model's plan-time checks. One that fails a check is left out with
             // a note giving its reason (review R8: the 4.18 words only for a
@@ -1451,7 +1507,7 @@ async fn fallback_link(
             provider
         }
     };
-    Ok((provider, price))
+    Ok((at_place(&place, provider), price))
 }
 
 /// The table `step` declares (story 3.6, AD-21): its id, its owning team and
@@ -1538,6 +1594,35 @@ pub(crate) fn snapshot_of(
             ))
         }
     }
+}
+
+/// Checks 5 and the grant hold (story 4.18a, AD-15, AD-16): the project's
+/// snapshot, refused while it widens anything beyond what a person approved
+/// on this Mac (the hold's words come first, as they name each widening),
+/// then while an outside change waits for Reload. When the snapshot does
+/// not build, an outside change's words come before the config's errors,
+/// as before.
+pub(crate) fn held_snapshot_of(
+    places: &Places,
+    root: &Path,
+    project: &Path,
+    store: &am_store::Store,
+    not_done: &str,
+) -> Result<ConfigSnapshot, String> {
+    let outside = no_outside_change(root, store, not_done);
+    let snapshot = match snapshot_of(places, root, project, not_done) {
+        Ok(snapshot) => snapshot,
+        Err(words) => return Err(outside.err().unwrap_or(words)),
+    };
+    if let Err(held) = crate::grant_hold::check(store, root, &snapshot, not_done) {
+        // Both apply: the hold's words, then the outside change's.
+        return Err(match outside {
+            Err(changed) => format!("{held}\n{changed}"),
+            Ok(()) => held,
+        });
+    }
+    outside?;
+    Ok(snapshot)
 }
 
 /// Why `run` stopped short of an outcome.
@@ -1746,8 +1831,7 @@ pub(crate) async fn planned_on(
     workflow: &str,
     not_done: &str,
 ) -> Result<Planned, String> {
-    no_outside_change(root, store, not_done)?;
-    let snapshot = snapshot_of(places, root, project, not_done)?;
+    let snapshot = held_snapshot_of(places, root, project, store, not_done)?;
     no_pinned_owner_child(&snapshot)?;
     let accounts = PinnedAccounts::read(places);
     let wiring = RunWiring {
@@ -1898,8 +1982,7 @@ async fn start(
     let root = project
         .canonicalize()
         .unwrap_or_else(|_| project.to_path_buf());
-    no_outside_change(&root, &opened.store, NOT_STARTED)?;
-    let snapshot = snapshot_of(&ctx.places, &root, project, NOT_STARTED)?;
+    let snapshot = held_snapshot_of(&ctx.places, &root, project, &opened.store, NOT_STARTED)?;
     // The owner's files may have changed since check 3 (the open can wait
     // on a migration): what the pinned snapshot holds decides.
     no_pinned_owner_child(&snapshot)?;

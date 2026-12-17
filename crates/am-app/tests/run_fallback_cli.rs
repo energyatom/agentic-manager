@@ -30,7 +30,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use am_app::cli::{RunContext, fixed, run, status};
+#[path = "support/first_load.rs"]
+mod first_load;
+use am_app::cli::{RunContext, fixed, status};
 use am_app::runtime::Places;
 use am_config::ModelRef;
 use am_domain::{InboxKind, LlmProvider, RuntimeLayout};
@@ -38,6 +40,7 @@ use am_engine::limits::ExecLimits;
 use am_store::{CallRow, InboxItemRow, LedgerRow, Reader, RunRow};
 use am_testkit::{FakeProjectIdentity, FakeTerminal};
 use chain::{Act, Ceiling, Scripted, Zero, http, http_body, limits_with, ok};
+use first_load::run;
 use tokio::time::Instant;
 
 const CLOCK: &str = "2026-12-01T09:00:00Z";

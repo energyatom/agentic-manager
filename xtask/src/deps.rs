@@ -198,7 +198,37 @@ const UNTRUSTED_NAMES: [&str; 6] = [
 
 /// The types no file in `crates/` may rename (review R3): an alias would
 /// carry them past the site rule above.
-const ALIASED_TYPES: [&str; 3] = ["UntrustedData", "UntrustedContent", "TrustedInput"];
+const ALIASED_TYPES: [&str; 4] = [
+    "UntrustedData",
+    "UntrustedContent",
+    "TrustedInput",
+    // Story 4.17: renamed, it would hide a constructor call below.
+    "WideningConsent",
+];
+
+/// Story 4.17 (AD-15, DR-375): the person's confirmation of a widening
+/// write, and where shipped code may build one: `listed` only in its own
+/// module and the API's Proposal routes (after the confirm token bound to
+/// the list is taken); `typed_account_ids` only there and in the CLI
+/// Account commands (after the typed id).
+const CONSENT_TYPE: &str = "WideningConsent";
+const CONSENT_SITES: [(&str, &[&str]); 2] = [
+    (
+        "listed",
+        &[
+            "crates/am-domain/src/widening.rs",
+            "crates/am-server/src/proposal.rs",
+        ],
+    ),
+    (
+        "typed_account_ids",
+        &[
+            "crates/am-domain/src/widening.rs",
+            "crates/am-app/src/accounts.rs",
+            "crates/am-app/src/accounts/",
+        ],
+    ),
+];
 
 /// Story 4.33a (AD-10): the typed-patch accessor of a Proposal's untrusted
 /// patches, and where shipped code may name it: am-store, and the applier
@@ -903,6 +933,7 @@ fn call_site_findings(root: &Path) -> Vec<String> {
         findings.extend(structured_findings(&source.name, &code, &tests));
         findings.extend(edit_ops_findings(&source.name, &code, &tests));
         findings.extend(apply_binding_findings(&source.name, &code, &tests));
+        findings.extend(consent_findings(&source.name, &code));
     }
     findings
 }
@@ -926,6 +957,42 @@ fn edit_ops_findings(name: &str, code: &str, tests: &[(usize, usize)]) -> Vec<St
         .map(|line| {
             format!(
                 "{name}:{line}: names {EDIT_OPS}, a Proposal's typed patches; they are model text, so shipped code names them only in am-store and in am-app's proposal_apply module, and every other reader shows them as untrusted text (AD-10)"
+            )
+        })
+        .collect()
+}
+
+/// Story 4.17 (AD-15, DR-375): a [`CONSENT_TYPE`] constructor named in
+/// shipped code outside its [`CONSENT_SITES`] (whitespace allowed around
+/// the `::`). Each finding names the constructor's line.
+fn consent_findings(name: &str, code: &str) -> Vec<String> {
+    let mut found: BTreeSet<(usize, &str)> = BTreeSet::new();
+    for at in token_offsets(code, CONSENT_TYPE) {
+        let rest = &code[at + CONSENT_TYPE.len()..];
+        let trimmed = rest.trim_start();
+        // A qualified path, `<WideningConsent>::listed` (review round 1).
+        let trimmed = trimmed.strip_prefix('>').map_or(trimmed, str::trim_start);
+        let Some(after) = trimmed.strip_prefix("::") else {
+            continue;
+        };
+        let method = after.trim_start();
+        let offset = code.len() - method.len();
+        for (ctor, sites) in CONSENT_SITES {
+            let named = method.starts_with(ctor)
+                && !method[ctor.len()..].chars().next().is_some_and(is_word);
+            let allowed = sites
+                .iter()
+                .any(|site| name == *site || (site.ends_with('/') && name.starts_with(site)));
+            if named && !allowed {
+                found.insert((line_at(code, offset), ctor));
+            }
+        }
+    }
+    found
+        .into_iter()
+        .map(|(line, ctor)| {
+            format!(
+                "{name}:{line}: builds a WideningConsent with {ctor}; the person's confirmation of a widening write is made only where it is taken: `listed` by the API's Proposal routes after the confirm token bound to that list is taken, `typed_account_ids` by the CLI Account commands after the typed id (AD-15, DR-375)"
             )
         })
         .collect()

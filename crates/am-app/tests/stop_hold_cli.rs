@@ -36,6 +36,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[path = "support/first_load.rs"]
+mod first_load;
 use am_app::cli::{ReleaseContext, RunContext, StopContext};
 use am_app::runtime::{OpenRequest, Places, Prompt, open_project};
 use am_config::ModelRef;
@@ -158,7 +160,7 @@ impl Env {
         let mut argv = vec![workflow.to_string()];
         argv.extend(project_args(root));
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = am_app::cli::run(&argv, self.run_ctx(llm), &mut out, &mut err).await;
+        let code = first_load::run(&argv, self.run_ctx(llm), &mut out, &mut err).await;
         ran_of(code, out, err)
     }
 
