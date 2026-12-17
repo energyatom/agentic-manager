@@ -149,6 +149,14 @@ async fn the_apply_pauses_the_outside_workflows_that_reach_the_import_and_names_
     for wf in ACTIVE {
         assert!(!preview.words.contains(wf), "{}", preview.words);
     }
+    // Verify-only check of PR 220 (2): the answer's list holds every
+    // paused trigger of these workflows, and the words say some may have
+    // been paused before.
+    assert!(
+        preview.words.contains("including any paused before"),
+        "{}",
+        preview.words
+    );
     for (wf, (a, b)) in &rows {
         assert_eq!(
             trigger_state(&p.store, a),

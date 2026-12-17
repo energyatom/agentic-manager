@@ -18,7 +18,7 @@ context:
   - '{project-root}/_bmad-output/initiative-agentic-manager/tickets/epic-triggers-budgets-safety-floor/tickets/story-department-export-and-import-as-a-diff-part-b-plan.md'
 warnings: []
 deferred: []
-source_seal: a2f0b77e3c07a5cabe47960ed9054ac6de8518045d90931e7f5ab8463e1a4ae1
+source_seal: 2dd8f5d92a588d717ce30da68326b766b591de8c636258354e74035faa3da1b4
 ---
 
 # Plan: story 4.38, the outside workflows an import also pauses (entry 38)
@@ -152,6 +152,19 @@ L3's test before the fix, `cargo nextest run --no-fail-fast -p am-e2e --test wid
 
 L1 has no test that can fail first: the window is between two calls of one function, and there is no hook to add a file or a trigger inside it.
 
+### Red run (PR 220 verify-only check)
+
+`cargo nextest run --no-fail-fast -p am-app --lib pause_tests` and `-p am-e2e --test widening_import_outside`, before the fixes:
+
+```text
+error[E0432]: unresolved import `super::pause_listed`
+error: could not compile `am-app` (lib test) due to 1 previous error
+        FAIL [   0.577s] (1/3) am-e2e::widening_import_outside the_apply_pauses_the_outside_workflows_that_reach_the_import_and_names_them_first
+    thread 'the_apply_pauses_the_outside_workflows_that_reach_the_import_and_names_them_first' panicked at crates/am-e2e/tests/trust/widening_import_outside.rs:155:5:
+    Applying this import writes 2 file(s) into the project exactly as imported and copies 0 seed file(s) into this Mac's runtime folder; it removes nothing. Every active schedule and event trigger of a workflow it brings is paused until you resume it, before anything is written: if the apply is then refused, they stay paused. The same goes for every active schedule and event trigger of 5 workflow(s) outside the import that run what it brings: fanned, passer, reviewed, soloist, starter; the diff says why for each.
+     Summary [   0.777s] 3 tests run: 2 passed, 1 failed, 0 skipped
+```
+
 ### What was built
 
 - am-config `department.rs`: `OutsidePause`, `SeatUse`, `WorkflowUses::of`, `outside_reach` (a fixpoint over hand-off edges from the outside workflows); `ImportPlan.outside_paused`, computed in `plan_import` from the project's workflows as they are, with imported = every workflow and seat file the plan lists; the fingerprint adds one `o` line per entry (none when empty).
@@ -178,9 +191,15 @@ PR 220 round 2 (read-only review): no medium or higher; lows, fixed in one commi
 - **L3, listed triggers.** `pause` now returns every trigger of the listed workflows that is `paused:owner` once it ran, so an apply after a refused one lists the triggers the refused attempt paused. Trust test `an_apply_after_a_refused_one_lists_the_triggers_the_refused_one_paused` (red run above).
 - **L2, other files not traced (owner question, not built).** Replaced table, schema, Source and dashboard files, and teams merged into `company.yaml`, are not traced to outside seats or workflows that read them. Recommendation: trace them in a follow-up story, and until then say in the confirm words that these are not traced.
 
+PR 220 verify-only check of 5239eff: no medium or higher; two lows, fixed in one commit:
+
+- **A trigger that leaves `active` before its pause.** The write's own config sync can pause a trigger between the read and `pause_trigger`, which then refuses it as not active, and the apply was refused after the files were written. `pause_listed` (the pause, as a free function over the rows read) now reads the row again on that refusal: `paused:owner` counts as paused and is listed; any other state still refuses. Unit tests `pause_tests`.
+- **What `pausedSchedules` holds.** The smaller change was taken: the field's doc (am-api) and the confirm words now say the list holds every paused schedule and event trigger of the named workflows, including any paused before this apply (by an earlier attempt, by the owner, or new and not resumed yet). Tying each entry to an audit entry of this import would need the import id in the pause's audit note, a store change. Tested in the trust test's words.
+
 4. **Follow-up: `ask_seat`.** When `ask_seat` gets its runtime, a step that asks an imported (or reached) seat must be added to `WorkflowUses` as a seat it runs. Recorded on `outside_reach`'s doc and in the PR body; not built here.
 
 ## Finishes
 - finished 2026-12-17T17:42:47Z, source 5aecb9b13fd4
 - finished 2026-12-17T18:34:35Z, source 857ad35a4805
 - finished 2026-12-17T19:14:52Z, source a2f0b77e3c07
+- finished 2026-12-17T19:57:00Z, source 2dd8f5d92a58

@@ -209,24 +209,12 @@ impl Applier {
         let reader = self.store.reader().map_err(|e| e.to_string())?;
         let schedules = reader.schedules().map_err(|e| e.to_string())?;
         let events = reader.event_triggers().map_err(|e| e.to_string())?;
-        let mut paused = Vec::new();
-        for (id, workflow, state) in schedules
+        let rows: Vec<(String, String, String)> = schedules
             .into_iter()
             .map(|r| (r.id, r.workflow, r.state))
             .chain(events.into_iter().map(|r| (r.id, r.workflow, r.state)))
-        {
-            if !workflows.contains(&workflow.as_str()) {
-                continue;
-            }
-            if state == am_store::ACTIVE {
-                am_engine::scheduler::pause_trigger(&self.store, by.clone(), &id)
-                    .map_err(|e| e.to_string())?;
-                paused.push(id);
-            } else if state == am_store::PAUSED_OWNER {
-                paused.push(id);
-            }
-        }
-        Ok(paused)
+            .collect();
+        pause_listed(&self.store, by, rows, &workflows)
     }
 
     /// `folder` is a plain folder: no link, nothing else.
@@ -337,6 +325,42 @@ fn grown(
         .collect()
 }
 
+/// Pauses, as `by`, every row of `rows` (id, workflow, state as read) of
+/// one of `workflows` that was `active`, and returns every such row that
+/// is `paused:owner` afterwards. Verify-only check of PR 220 (1): a row
+/// read as `active` that left that state before its pause (the write's own
+/// config sync can pause it) is read again; it is listed when it is
+/// `paused:owner` by then, and any other state still refuses.
+fn pause_listed(
+    store: &Store,
+    by: &Actor,
+    rows: Vec<(String, String, String)>,
+    workflows: &[&str],
+) -> Result<Vec<String>, String> {
+    let mut paused = Vec::new();
+    for (id, workflow, state) in rows {
+        if !workflows.contains(&workflow.as_str()) {
+            continue;
+        }
+        if state == am_store::ACTIVE {
+            if let Err(e) = am_engine::scheduler::pause_trigger(store, by.clone(), &id) {
+                let now = store
+                    .reader()
+                    .and_then(|r| r.trigger(&id))
+                    .map_err(|e| e.to_string())?
+                    .map(|r| r.state);
+                if now.as_deref() != Some(am_store::PAUSED_OWNER) {
+                    return Err(e.to_string());
+                }
+            }
+            paused.push(id);
+        } else if state == am_store::PAUSED_OWNER {
+            paused.push(id);
+        }
+    }
+    Ok(paused)
+}
+
 /// Adds the ids of `more` not in `into` yet, in order.
 fn merge(into: &mut Vec<String>, more: Vec<String>) {
     for id in more {
@@ -366,6 +390,10 @@ fn words(plan: &ImportPlan) -> String {
     }
     w.push_str(
         " Every active schedule and event trigger of a workflow it brings is paused until you resume it, before anything is written: if the apply is then refused, they stay paused.",
+    );
+    // Verify-only check of PR 220 (2): the answer's list.
+    w.push_str(
+        " The answer lists every paused schedule and event trigger of the workflows named here, including any paused before this apply.",
     );
     // Story 4.38: the outside workflows, by their ids in this project (the
     // diff, marked untrusted, says why for each).
@@ -616,6 +644,87 @@ mod tests {
             refused.contains("not the file the import created"),
             "{refused}"
         );
+    }
+}
+
+#[cfg(test)]
+mod pause_tests {
+    //! Verify-only check of PR 220 (1): a trigger read as `active` that
+    //! leaves that state before the pause reaches it (the write's own
+    //! config sync can pause it) is listed when it is `paused:owner` by
+    //! then; any other state still refuses.
+    use super::pause_listed;
+    use am_domain::Actor;
+    use am_store::{Store, WriteCommand};
+
+    fn owner() -> Actor {
+        Actor::Human {
+            person: "owner".into(),
+            hat: "Owner".into(),
+        }
+    }
+
+    fn system() -> Actor {
+        Actor::System {
+            component: "scheduler".into(),
+        }
+    }
+
+    /// A store with one active schedule of workflow `w`: (store, its id).
+    fn active(dir: &tempfile::TempDir) -> (Store, String) {
+        let store = Store::open(&dir.path().join("state.db")).unwrap();
+        let id = am_store::new_id();
+        let w = store.writer();
+        w.exec(
+            system(),
+            WriteCommand::SyncTrigger {
+                trigger_id: id.clone(),
+                workflow: "w".into(),
+                index: 0,
+                cron: "0 9 * * 1".into(),
+                tz: "UTC".into(),
+                catch_up: "once".into(),
+                next_fire: Some("2030-01-07T09:00:00.000Z".into()),
+            },
+        )
+        .unwrap();
+        w.exec(
+            owner(),
+            WriteCommand::ResumeTrigger {
+                trigger_id: id.clone(),
+                next_fire: "2030-01-07T09:00:00.000Z".into(),
+            },
+        )
+        .unwrap();
+        (store, id)
+    }
+
+    #[test]
+    fn a_trigger_paused_by_the_owner_since_it_was_read_is_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, id) = active(&dir);
+        let read = vec![(id.clone(), "w".to_string(), am_store::ACTIVE.to_string())];
+        am_engine::scheduler::pause_trigger(&store, owner(), &id).unwrap();
+        let listed = pause_listed(&store, &owner(), read, &["w"]).unwrap();
+        assert_eq!(listed, vec![id]);
+    }
+
+    #[test]
+    fn a_trigger_moved_to_another_state_since_it_was_read_still_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, id) = active(&dir);
+        let read = vec![(id.clone(), "w".to_string(), am_store::ACTIVE.to_string())];
+        store
+            .writer()
+            .exec(
+                system(),
+                WriteCommand::PauseTrigger {
+                    trigger_id: id.clone(),
+                    reason: "invalid-config".into(),
+                },
+            )
+            .unwrap();
+        assert!(pause_listed(&store, &owner(), read, &["w"]).is_err());
     }
 }
 
