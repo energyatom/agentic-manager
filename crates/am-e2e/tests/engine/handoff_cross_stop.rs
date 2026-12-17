@@ -237,6 +237,9 @@ struct Held {
 }
 
 impl LlmProvider for Held {
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn account_id(&self) -> String {
         "held".into()
     }

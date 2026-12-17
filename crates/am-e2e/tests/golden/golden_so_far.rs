@@ -741,6 +741,9 @@ struct HangAt {
 }
 
 impl LlmProvider for HangAt {
+    fn reports_off_this_mac(&self, model: &str) -> bool {
+        self.inner.reports_off_this_mac(model)
+    }
     fn account_id(&self) -> String {
         self.inner.account_id()
     }

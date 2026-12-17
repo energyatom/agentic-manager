@@ -114,6 +114,9 @@ fn held_now(db: &Path) -> Held {
 }
 
 impl LlmProvider for Probe {
+    fn reports_off_this_mac(&self, model: &str) -> bool {
+        self.llm.reports_off_this_mac(model)
+    }
     fn account_id(&self) -> String {
         "probe".into()
     }

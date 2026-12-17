@@ -521,6 +521,9 @@ impl Spy {
 }
 
 impl LlmProvider for Spy {
+    fn reports_off_this_mac(&self, model: &str) -> bool {
+        self.llm.reports_off_this_mac(model)
+    }
     fn account_id(&self) -> String {
         "spy".into()
     }
@@ -979,6 +982,9 @@ impl Live {
 }
 
 impl LlmProvider for Live {
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn account_id(&self) -> String {
         "live".into()
     }

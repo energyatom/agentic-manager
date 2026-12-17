@@ -2218,6 +2218,9 @@ struct CtrlCWhenCalled {
 }
 
 impl LlmProvider for CtrlCWhenCalled {
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn account_id(&self) -> String {
         "ctrl-c-when-called".into()
     }

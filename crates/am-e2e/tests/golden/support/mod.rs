@@ -481,6 +481,9 @@ fn refuse(words: String) -> BoxFuture<Result<ChatOutcome, ProviderError>> {
 }
 
 impl LlmProvider for Router {
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn account_id(&self) -> String {
         "golden-router".into()
     }

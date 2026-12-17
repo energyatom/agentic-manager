@@ -99,6 +99,9 @@ struct TaintsTheJournal {
 }
 
 impl LlmProvider for TaintsTheJournal {
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        false
+    }
     fn account_id(&self) -> String {
         "taints-the-journal".into()
     }
@@ -417,6 +420,9 @@ struct TaintsItsFirstCall {
 }
 
 impl LlmProvider for TaintsItsFirstCall {
+    fn reports_off_this_mac(&self, model: &str) -> bool {
+        self.llm.reports_off_this_mac(model)
+    }
     fn account_id(&self) -> String {
         "taints-its-first-call".into()
     }

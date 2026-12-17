@@ -839,6 +839,57 @@ async fn ollama_show(ask: &Ask, id: &str) -> Option<Value> {
     serde_json::from_slice(&body).ok()
 }
 
+/// Where Ollama itself reports a `local-ollama` model runs (DR-359 (4)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OllamaPlace {
+    /// [`OLLAMA_SHOW`] names a `remote_host` or `remote_model`: the model
+    /// runs elsewhere, whatever its name.
+    Remote,
+    /// [`OLLAMA_SHOW`] answered with neither.
+    OnThisMac,
+    /// [`OLLAMA_SHOW`] could not be read (no answer, an error status, an
+    /// answer that is not JSON): counted as off this Mac (fail closed).
+    NotRead,
+}
+
+/// Where `model` on the reserved `local-ollama` Account runs, as Ollama's
+/// [`OLLAMA_SHOW`] reports it: one POST of `{"model": <id>}` on the reserved
+/// endpoint, as that Account, with no credential (DR-359 (4)).
+pub async fn ollama_place(
+    egress: Arc<dyn EgressClient>,
+    model: &str,
+    limits: Limits,
+) -> OllamaPlace {
+    let account = am_domain::net::LOCAL_OLLAMA;
+    let Some(endpoint) = reserved_local_account(account) else {
+        return OllamaPlace::NotRead;
+    };
+    let ask = Ask {
+        egress,
+        account: account.to_string(),
+        endpoint,
+        limits,
+    };
+    let Some(value) = ollama_show(&ask, model).await else {
+        return OllamaPlace::NotRead;
+    };
+    if !value.is_object() {
+        return OllamaPlace::NotRead;
+    }
+    // A value other than an empty string or null counts as a report of
+    // elsewhere (fail closed on an odd answer).
+    let names = |key: &str| match value.get(key) {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(_) => true,
+    };
+    if names("remote_host") || names("remote_model") {
+        OllamaPlace::Remote
+    } else {
+        OllamaPlace::OnThisMac
+    }
+}
+
 /// The `num_ctx` an Ollama model's parameters set, in range.
 fn num_ctx_of(value: &Value) -> Option<u32> {
     value
