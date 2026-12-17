@@ -66,7 +66,7 @@ struct Served {
 async fn served() -> Served {
     let cli = cli();
     let root = cli.copy_of("scheduled");
-    cli.open_once(&root);
+    cli.open_confirmed(&root);
     let db = cli.db(&root);
     let store = Arc::new(Store::open(&db).unwrap());
     let active = am_store::new_id();
@@ -284,7 +284,7 @@ async fn a_run_start_needs_a_workflow_and_an_idempotency_key() {
 async fn agentic_run_records_origin_manual_and_queues_behind_the_active_run() {
     let cli = cli();
     let root = cli.copy_of("scheduled");
-    cli.open_once(&root);
+    cli.open_confirmed(&root);
     let db = cli.db(&root);
     let active = am_store::new_id();
     {
@@ -335,7 +335,7 @@ fn bare_driver(
     Arc<am_testkit::FakeLlm>,
 ) {
     let root = cli.copy_of("scheduled");
-    cli.open_once(&root);
+    cli.open_confirmed(&root);
     let db = cli.db(&root);
     let store = Arc::new(Store::open(&db).unwrap());
     let llm = hanging();

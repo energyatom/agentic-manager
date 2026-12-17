@@ -124,6 +124,10 @@ fn expected() -> Vec<RouteSpec> {
             RouteClass::UiClass,
             true,
         ),
+        // Story 4.18a (AD-15, AD-16): a person's Reload is UI-class and
+        // changes state; the hold is read by the CLI too.
+        spec("POST", "/api/v1/config/reload", RouteClass::UiClass, true),
+        spec("GET", "/api/v1/config/hold", RouteClass::CliClass, false),
     ]
 }
 

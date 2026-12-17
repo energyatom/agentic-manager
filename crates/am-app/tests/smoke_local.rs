@@ -44,8 +44,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+#[path = "support/first_load.rs"]
+mod first_load;
 use am_app::cli::{
-    AccountsContext, GateContext, RunContext, accounts, fixed, gate, run, wired_providers,
+    AccountsContext, GateContext, RunContext, accounts, fixed, gate, wired_providers,
 };
 use am_app::runtime::Places;
 use am_app::smoke::{SMOKE_PROJECT_ID, SmokeContext, smoke_local};
@@ -59,6 +61,7 @@ use am_store::Reader;
 use am_testkit::{
     FakeEgress, FakeLlm, FakeProjectIdentity, FakeSecretStore, FakeTerminal, ScriptedTurn,
 };
+use first_load::run;
 
 const CLOCK: &str = "2026-12-01T09:00:00Z";
 /// Story 4.20 (AD-31): `local-ollama` calls go to Ollama's native chat API;

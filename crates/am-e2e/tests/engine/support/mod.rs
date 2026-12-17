@@ -626,8 +626,15 @@ impl Cli {
     }
 
     /// `agentic run <workflow> --project <root>` on an interactive terminal
-    /// with `providers`.
+    /// with `providers`. Story 4.18a: a copy never opened on this Mac whose
+    /// config loads is opened and confirmed first ([`Cli::open_confirmed`]),
+    /// as the owner of the earlier tests; one opened before (by
+    /// [`Cli::open_once`]) is left as it is, held until a person confirms.
     pub async fn run(&self, root: &Path, workflow: &str, providers: Providers) -> Ran {
+        if self.layout(root).is_none() && am_config::load(root).is_ok_and(|l| l.snapshot.is_some())
+        {
+            self.open_confirmed(root);
+        }
         let argv = vec![
             workflow.to_string(),
             "--project".to_string(),
@@ -721,6 +728,33 @@ impl Cli {
             )
             .unwrap(),
         );
+    }
+
+    /// Story 4.18a (AD-15, AD-16): [`Cli::open_once`], then the project's
+    /// files confirmed by the owner as its first load (the earlier tests'
+    /// person), through the store's one typed command, when no approved set
+    /// exists yet. A first load is held until a person confirms it.
+    pub fn open_confirmed(&self, root: &Path) {
+        self.open_once(root);
+        let store = am_store::Store::open(&self.db(root)).unwrap();
+        let none = store
+            .reader()
+            .and_then(|r| r.approved_grant_set())
+            .is_ok_and(|s| s.is_none());
+        if none {
+            store
+                .writer()
+                .approve_grant_set(
+                    am_domain::HumanActor::new("owner", "Owner").into(),
+                    am_store::GrantApproval {
+                        reason: am_store::GrantReason::FirstLoad,
+                        files: am_config::grant_files(root),
+                        outside_edits: Vec::new(),
+                        widened: Vec::new(),
+                    },
+                )
+                .expect("the owner confirms the fixture copy's first load");
+        }
     }
 
     /// Copies the project's `runtime-seed/knowledge/<seat>/` files into the

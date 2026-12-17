@@ -457,6 +457,53 @@ impl std::fmt::Debug for UndoApplyBody {
     }
 }
 
+/// Story 4.18a (AD-15, AD-16): `POST /api/v1/config/reload`'s body: `{}`
+/// on the first call, the confirm token on the second (only when the
+/// change widens). `Debug` never shows the token.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReloadBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_token: Option<String>,
+}
+
+impl std::fmt::Debug for ReloadBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReloadBody")
+            .field(
+                "confirm_token",
+                &self.confirm_token.as_ref().map(|_| "<token>"),
+            )
+            .finish()
+    }
+}
+
+/// Story 4.18a: a Reload taken in: the approved grant set's new version,
+/// why it was written (`reload`, or `first_load` when none existed) and the
+/// `outside_edit` History entries it recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigReloadedDto {
+    pub version: u32,
+    pub reason: String,
+    pub history_ids: Vec<String>,
+}
+
+/// Story 4.18a: `GET /api/v1/config/hold`: whether the project is held
+/// (something on disk grants more than a person approved on this Mac),
+/// whether it is a first load (no approved set yet), each widening's
+/// sentence (untrusted: config text may carry model text), the files that
+/// differ from the approved set, and the words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigHoldDto {
+    pub held: bool,
+    pub first_load: bool,
+    pub widenings: Vec<UntrustedTextDto>,
+    pub changed_files: Vec<String>,
+    pub words: String,
+}
+
 /// Story 4.33a: `POST /api/v1/inbox/{id}/repropose`'s answer: the new
 /// Proposal and its Inbox item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

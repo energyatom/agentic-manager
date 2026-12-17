@@ -88,6 +88,7 @@ use crate::{
     load_with,
 };
 pub(crate) use guard::classify_project;
+pub(crate) use guard::note as widened_note;
 
 /// One change to a file's tree. A path names mapping keys, and list items by
 /// their number from 0 (`["teams", "1", "name"]`).
@@ -377,7 +378,13 @@ pub struct ConfigWriter {
     own: Mutex<VecDeque<(String, String)>>,
     #[cfg(feature = "test-support")]
     fail: Mutex<Option<FailPoint>>,
+    #[cfg(feature = "test-support")]
+    after_classify: Mutex<Option<ClassifyHook>>,
 }
+
+/// The test-only hook run right after the guard classified a write.
+#[cfg(feature = "test-support")]
+type ClassifyHook = Arc<dyn Fn() + Send + Sync>;
 
 impl ConfigWriter {
     /// A writer for the project at `root`; removes temp files a crashed
@@ -411,6 +418,8 @@ impl ConfigWriter {
             own: Mutex::new(VecDeque::new()),
             #[cfg(feature = "test-support")]
             fail: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            after_classify: Mutex::new(None),
         })
     }
 
@@ -444,6 +453,8 @@ impl ConfigWriter {
             own: Mutex::new(VecDeque::new()),
             #[cfg(feature = "test-support")]
             fail: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            after_classify: Mutex::new(None),
         })
     }
 
@@ -472,6 +483,27 @@ impl ConfigWriter {
     pub fn fail_at(&self, point: Option<FailPoint>) {
         if let Ok(mut f) = self.fail.lock() {
             *f = point;
+        }
+    }
+
+    /// Runs `hook` right after the guard classified each next write, before
+    /// its intent is built (tests only; story 4.18a, review round 2, L1).
+    #[cfg(feature = "test-support")]
+    pub fn after_classify(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut h) = self.after_classify.lock() {
+            *h = hook;
+        }
+    }
+
+    /// The point right after the guard classified a write: runs the
+    /// test-only hook, when one is set.
+    fn classified(&self) {
+        #[cfg(feature = "test-support")]
+        {
+            let hook = self.after_classify.lock().ok().and_then(|h| h.clone());
+            if let Some(hook) = hook {
+                hook();
+            }
         }
     }
 
@@ -611,7 +643,7 @@ impl ConfigWriter {
             return Err(WriteError::Secret { file, lines });
         }
         self.step_checks(&file, &before, &after)?;
-        let audit = self.guard(&file, &after, Some(consent), &Patch::plain())?;
+        let (audit, tracked) = self.guard(&file, &after, Some(consent), &Patch::plain())?;
         self.write_step_bound(
             actor,
             &file,
@@ -622,6 +654,7 @@ impl ConfigWriter {
                 after,
                 audit,
             },
+            tracked,
             Some((by, proposal_id)),
         )
     }
@@ -778,7 +811,9 @@ impl ConfigWriter {
                 findings: new_errors,
             });
         }
+        let tracked = self.tracked_hash_of(&now);
         let found = self.classify_files(&file, now, with, patch)?;
+        self.classified();
         let mut audit = create.audit;
         audit.extend(self.consented(found, consent)?);
         let after_sha256 = sha256_hex(&after);
@@ -792,6 +827,7 @@ impl ConfigWriter {
             before: Vec::new(),
             after: after.clone(),
             audit,
+            tracked_before_sha256: tracked,
         };
         let id = self.history.begin_intent(actor.clone(), intent)?;
         // Remembered before the file is placed, so the watcher never sees
@@ -868,6 +904,7 @@ impl ConfigWriter {
                 after: after.into_bytes(),
                 audit: Vec::new(),
             },
+            self.tracked_hash(),
         )
     }
 
@@ -1269,6 +1306,7 @@ impl ConfigWriter {
                     after: offer.after.clone(),
                     audit: Vec::new(),
                 },
+                self.tracked_hash(),
             ) {
                 Ok(entry) => entries.push(entry),
                 Err(e) => {
@@ -1464,11 +1502,17 @@ impl ConfigWriter {
                 cause: Box::new(cause),
             }
         };
+        // Story 4.18a, review round 2 (L1): each step's intent carries the
+        // hash of the tracked files the migration classified, with the
+        // steps before it applied, never of a later scan.
+        let mut state = disk;
         for r in planned {
             if let Err(e) = self.unchanged(&r.file, &r.before) {
                 return Err(stop(&r.file, e, false, entries));
             }
             let after_sha256 = sha256_hex(&r.after);
+            let tracked = self.tracked_hash_of(&state);
+            state.insert(r.file.clone(), r.after.clone());
             match self.write_step(
                 actor.clone(),
                 &r.file,
@@ -1479,6 +1523,7 @@ impl ConfigWriter {
                     after: r.after,
                     audit: Vec::new(),
                 },
+                tracked,
             ) {
                 Ok(entry) => entries.push(entry),
                 Err(e) => {
@@ -1489,7 +1534,8 @@ impl ConfigWriter {
             }
         }
         if let Some((file, before)) = removal {
-            match self.remove_step(actor, &file, before) {
+            let tracked = self.tracked_hash_of(&state);
+            match self.remove_step(actor, &file, before, tracked) {
                 Ok(entry) => entries.push(entry),
                 Err(e) => {
                     let written = !self.root.join(&file).exists();
@@ -1509,6 +1555,7 @@ impl ConfigWriter {
         actor: Actor,
         file: &str,
         before: Vec<u8>,
+        tracked: Option<String>,
     ) -> Result<HistoryEntry, WriteError> {
         let empty = sha256_hex(b"");
         let intent = NewIntent {
@@ -1521,6 +1568,7 @@ impl ConfigWriter {
             before: before.clone(),
             after: Vec::new(),
             audit: Vec::new(),
+            tracked_before_sha256: tracked,
         };
         for p in self.history.pending_intents()? {
             if p.intent.file == file {
@@ -1632,6 +1680,7 @@ impl ConfigWriter {
             before: Vec::new(),
             after: bytes.clone(),
             audit: Vec::new(),
+            tracked_before_sha256: self.tracked_hash(),
         };
         let id = self.history.begin_intent(actor.clone(), intent)?;
         self.remember(&file, &after_sha256);
@@ -1910,9 +1959,9 @@ impl ConfigWriter {
     ) -> Result<HistoryEntry, WriteError> {
         Self::refuse_agent(&actor)?;
         self.step_checks(file, &change.before, &change.after)?;
-        let notes = self.guard(file, &change.after, consent, &Patch::plain())?;
+        let (notes, tracked) = self.guard(file, &change.after, consent, &Patch::plain())?;
         change.audit.extend(notes);
-        self.write_step(actor, file, change)
+        self.write_step(actor, file, change, tracked)
     }
 
     /// [`ConfigWriter::step`]'s checks of a change from `before` to `after`.
@@ -1946,14 +1995,17 @@ impl ConfigWriter {
     /// The intent, write and commit sequence of a change already checked
     /// (the secret check of the current bytes runs again). Refused with
     /// `ChangedOnDisk`, writing nothing, when the file no longer holds
-    /// `before` once the intent is recorded.
+    /// `before` once the intent is recorded. `tracked` is the approved grant
+    /// set's hash of the tracked files the change was classified on (story
+    /// 4.18a, review round 2, L1), carried in the intent as it is.
     fn write_step(
         &self,
         actor: Actor,
         file: &str,
         change: Change,
+        tracked: Option<String>,
     ) -> Result<HistoryEntry, WriteError> {
-        self.write_step_bound(actor, file, change, None)
+        self.write_step_bound(actor, file, change, tracked, None)
     }
 
     /// [`ConfigWriter::write_step`], its intent bound to a person's apply
@@ -1963,6 +2015,7 @@ impl ConfigWriter {
         actor: Actor,
         file: &str,
         change: Change,
+        tracked: Option<String>,
         bound: Option<(Actor, &str)>,
     ) -> Result<HistoryEntry, WriteError> {
         Self::refuse_agent(&actor)?;
@@ -1991,6 +2044,7 @@ impl ConfigWriter {
             before,
             after,
             audit,
+            tracked_before_sha256: tracked,
         };
         let bytes = intent.after.clone();
         // An intent of this file left pending while the writer ran is settled
@@ -2083,6 +2137,19 @@ impl ConfigWriter {
                 .unwrap_or_default();
         }
         crate::session::scan(&self.root)
+    }
+
+    /// Story 4.18a, review round 1 (AD-15, AD-16): the approved grant
+    /// set's hash of the project's tracked files as read now, carried in
+    /// the next intent (`tracked_before_sha256`); none in user mode (this
+    /// Mac's Accounts file has no approved set).
+    fn tracked_hash(&self) -> Option<String> {
+        self.tracked_hash_of(&self.scan())
+    }
+
+    /// [`ConfigWriter::tracked_hash`] of files already read.
+    fn tracked_hash_of(&self, files: &BTreeMap<String, Vec<u8>>) -> Option<String> {
+        (!self.user).then(|| crate::hash_grant_files(files))
     }
 
     /// The options of a new temp file: owner-only (0600) in user mode.
@@ -2326,10 +2393,24 @@ pub fn seed_project_id(root: &Path, id: &str) -> Result<(), String> {
 /// a temporary sibling of `dest` and renamed into place, so `dest` either
 /// holds the whole project or does not exist; a failure removes the
 /// temporary folder. `dest` must not exist. Nothing is written into the
-/// template.
+/// template. Story 4.18a, review round 2 (L3, L6): a template holding a
+/// symbolic link anywhere in its tree (a linked file or folder) is refused,
+/// naming the link, before anything is made: the copy is exactly the
+/// template's own files.
 pub fn create_project_from_template(template: &Path, dest: &Path, id: &str) -> Result<(), String> {
     if dest.exists() {
         return Err(format!("{} already exists", dest.display()));
+    }
+    match first_link(template, Path::new("")) {
+        Ok(None) => {}
+        Ok(Some(link)) => {
+            return Err(format!(
+                "the template {} holds a symbolic link at {}; a project is made only from a template with no link in it, and nothing was made",
+                template.display(),
+                link.display()
+            ));
+        }
+        Err(e) => return Err(format!("{}: {e}", template.display())),
     }
     let parent = dest
         .parent()
@@ -2525,14 +2606,45 @@ fn with_seat_model(text: &str, account: &str, model: &str) -> Result<Option<Stri
     Ok(Some(out))
 }
 
+/// Story 4.18a, review round 2 (L3, L6): the path, relative to `root`, of
+/// the first symbolic link (a linked file or folder) in the tree under
+/// `root`, never following one; `None` when it holds no link. Sorted, so the
+/// same tree names the same link.
+fn first_link(root: &Path, rel: &Path) -> std::io::Result<Option<PathBuf>> {
+    let mut entries = std::fs::read_dir(root.join(rel))?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let here = rel.join(entry.file_name());
+        // `file_type` does not follow a link.
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            return Ok(Some(here));
+        }
+        if kind.is_dir()
+            && let Some(link) = first_link(root, &here)?
+        {
+            return Ok(Some(link));
+        }
+    }
+    Ok(None)
+}
+
 /// Copies a folder tree by streams (never `fs::copy`: clonefile fails under
-/// cloud folders).
+/// cloud folders). A symbolic link is never followed: it is refused (story
+/// 4.18a, review round 2, L3).
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
         let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            return Err(std::io::Error::other(format!(
+                "{} is a symbolic link; a template is copied only with no link in it",
+                entry.path().display()
+            )));
+        }
+        if kind.is_dir() {
             copy_tree(&entry.path(), &target)?;
         } else {
             std::fs::write(&target, std::fs::read(entry.path())?)?;

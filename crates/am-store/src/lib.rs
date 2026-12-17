@@ -113,6 +113,7 @@ mod config_history;
 mod documents;
 mod fanout;
 mod fsx;
+mod grant_set;
 mod handoff;
 mod ledger;
 pub mod legacy;
@@ -150,6 +151,7 @@ pub use documents::{
 };
 pub use fanout::{BranchCancel, JoinEnd, NewBranch, OnBranchFailure};
 pub use fsx::stream_copy;
+pub use grant_set::{ApprovedGrantSet, GrantApproval, GrantReason, hash_files};
 pub use handoff::{DeliveredRow, DeliveryRow, HandOffPayload, NewHandOff, RunOrigin};
 pub use lineage::{
     LineageCall, LineageDelivery, LineageInput, LineageStep, LineageTarget, LineageVersion,
@@ -1822,6 +1824,9 @@ pub(crate) enum Command {
     /// A person's config intent bound to a Proposal, which only
     /// [`Writer::begin_proposal_intent`] sends (story 4.33b).
     ProposalIntent(config_history::ProposalIntent),
+    /// A person's approval of the project's grants, which only
+    /// [`Writer::approve_grant_set`] sends (story 4.18a).
+    ApproveGrantSet(grant_set::Approve),
 }
 
 /// A person's decision on an Inbox item, as [`Writer::resolve_inbox_item`]
@@ -2201,6 +2206,35 @@ impl Writer {
         )
     }
 
+    /// Story 4.18a (AD-15, AD-16; DR-037, DR-038, DR-133): a person
+    /// approves what the project's config files grant on this Mac, the one
+    /// way the approved grant set gets a version a person decided (a first
+    /// load, a Reload, or the app's own create of a project). In one
+    /// transaction: each Reload `outside_edit` History entry (intent and
+    /// commit, refused for any other kind), one `config.widened` note per
+    /// confirmed widening, the next version of the set (its files, reason,
+    /// the person, the hash) and `config.grants_approved` (version, reason,
+    /// hash, file count; never content), all as the person. Returns the
+    /// new version. Refused, with nothing written, for any actor but a
+    /// person (checked again in the transaction), an `apply` reason, a
+    /// path that is not project-relative, a History intent that does not
+    /// check, or a note that is not `config.widened`. It takes an `Actor`,
+    /// as [`Writer::begin_proposal_intent`] does (AD-15 keeps `HumanActor`
+    /// to its two command handlers), and the command refuses any actor
+    /// but `Actor::Human` before it writes anything.
+    pub fn approve_grant_set(&self, by: Actor, approval: GrantApproval) -> Result<u32, StoreError> {
+        let (tx, rx) = mpsc::channel();
+        self.send(
+            by,
+            Command::ApproveGrantSet(grant_set::Approve {
+                approval,
+                version: tx,
+            }),
+        )?;
+        rx.recv()
+            .map_err(|_| StoreError::Invalid("the approved version was not reported".into()))
+    }
+
     pub fn apply_row_write(&self, actor: Actor, write: RowWrite) -> Result<(), StoreError> {
         self.send(actor, Command::Row(write))
     }
@@ -2324,6 +2358,9 @@ impl Store {
                         Command::Repropose(r) => proposal::apply_repropose(&mut conn, &actor, r),
                         Command::ProposalIntent(p) => {
                             config_history::apply_proposal_intent(&mut conn, &actor, p)
+                        }
+                        Command::ApproveGrantSet(a) => {
+                            grant_set::apply_approve(&mut conn, &actor, a)
                         }
                     };
                     let _ = reply.send(r);

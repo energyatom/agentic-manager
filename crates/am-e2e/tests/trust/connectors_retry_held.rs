@@ -120,7 +120,7 @@ fn audited(env: &Env, action: &str) -> Vec<serde_json::Value> {
 
 #[tokio::test]
 async fn retry_held_is_refused_unless_on_an_interactive_terminal() {
-    let env = Env::new();
+    let env = Env::confirmed();
     let count = env.dir.path().join("starts");
     held(&env, &count).await;
     let ran = load(
@@ -170,7 +170,7 @@ async fn retry_held_is_never_accepted_over_the_api() {
 
 #[tokio::test]
 async fn a_released_file_gets_three_more_starts_and_the_count_is_kept() {
-    let env = Env::new();
+    let env = Env::confirmed();
     let count = env.dir.path().join("starts");
     held(&env, &count).await;
 
@@ -209,7 +209,7 @@ async fn a_released_file_gets_three_more_starts_and_the_count_is_kept() {
 /// still loads).
 #[tokio::test]
 async fn retry_held_with_nothing_held_says_so() {
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put(SOURCE, "fine.txt", b"fine\n");
     let ran = load(
         &env,

@@ -99,7 +99,7 @@ async fn the_tracer_pauses_a_new_schedule_fires_it_once_after_the_resume_and_ski
     let logs = capture();
     let cli = cli();
     let root = cli.copy_of("scheduled");
-    cli.open_once(&root);
+    cli.open_confirmed(&root);
     let db = cli.db(&root);
     let store = Arc::new(Store::open(&db).unwrap());
     let clock = FakeClock::at(MONDAY);
@@ -336,7 +336,7 @@ async fn a_fire_while_the_scheduled_run_is_active_is_skipped_audited_and_logged(
 async fn the_serve_driver_records_a_missed_fire_as_a_catch_up_run() {
     let cli = cli();
     let root = cli.copy_of("scheduled");
-    cli.open_once(&root);
+    cli.open_confirmed(&root);
     let db = cli.db(&root);
     let store = Arc::new(Store::open(&db).unwrap());
     let clock = FakeClock::at(MONDAY);

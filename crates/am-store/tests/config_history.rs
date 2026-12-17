@@ -45,6 +45,7 @@ fn intent(file: &str, kind: HistoryKind, ref_entry: Option<String>, n: u32) -> N
         before,
         after,
         audit: Vec::new(),
+        tracked_before_sha256: None,
     }
 }
 
@@ -328,6 +329,7 @@ fn outside(file: &str, before: &[u8], after: &[u8]) -> NewIntent {
         after: after.to_vec(),
         diff: format!("--- a/{file}\n+++ b/{file}\n@@ -1 +1 @@\n{CANARY}\n"),
         audit: Vec::new(),
+        tracked_before_sha256: None,
     }
 }
 
@@ -521,6 +523,7 @@ fn created(file: &str, after: &[u8], audit: Vec<AuditNote>) -> NewIntent {
         after: after.to_vec(),
         diff: format!("--- /dev/null\n+++ b/{file}\n@@ -0,0 +1 @@\n{CANARY}\n"),
         audit,
+        tracked_before_sha256: None,
     }
 }
 

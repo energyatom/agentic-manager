@@ -34,7 +34,7 @@ fn env_under_the_helper() -> Env {
     }
     let home = helper_dir.join("home");
     let helper = helper.canonicalize().unwrap();
-    Env::with_home(dir, home, helper)
+    Env::confirmed_with_home(dir, home, helper)
 }
 
 #[tokio::test]
@@ -63,7 +63,7 @@ async fn a_drop_folder_under_the_helpers_folder_is_refused_with_the_doctor_sente
 
 #[tokio::test]
 async fn a_failed_self_test_leaves_each_file_to_parse_with_the_doctor_sentence() {
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put("drops", "notes.txt", b"must not be parsed\n");
     let ran = env
         .load_with(
@@ -87,7 +87,7 @@ async fn a_failed_self_test_leaves_each_file_to_parse_with_the_doctor_sentence()
 
 #[tokio::test]
 async fn a_drop_folder_outside_the_helpers_folder_is_parsed() {
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put("drops", "notes.txt", b"parsed in the child\n");
     let ran = env.load("drops").await;
     assert_eq!(ran.code, 0, "{}", ran.all());
@@ -112,7 +112,7 @@ fn shell_child(env: &Env, script: &str) -> am_app::extract::IsolatedCommand {
 /// content is not parsed again as it is.
 #[tokio::test]
 async fn a_parser_killed_before_it_began_is_retried_and_one_killed_after_is_not() {
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put("drops", "early.txt", b"killed before the parser began\n");
     let ran = env
         .load_with(
@@ -154,7 +154,7 @@ async fn a_parser_killed_before_it_began_is_retried_and_one_killed_after_is_not(
 /// it: "parser failed to start 3 times".
 #[tokio::test]
 async fn a_parser_that_fails_to_start_three_times_is_not_retried_again() {
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put("drops", "stubborn.txt", b"the parser never starts on me\n");
     for n in 1..=3 {
         let ran = env
@@ -240,7 +240,7 @@ fn starts(count: &std::path::Path) -> usize {
 /// and raise nothing.
 #[tokio::test]
 async fn two_files_with_the_same_bytes_are_each_held_after_three_tries() {
-    let env = Env::new();
+    let env = Env::confirmed();
     let count = env.dir.path().join("starts");
     env.put("drops", "a.txt", b"one content in two files\n");
     env.put("drops", "b.txt", b"one content in two files\n");
@@ -267,7 +267,7 @@ async fn two_files_with_the_same_bytes_are_each_held_after_three_tries() {
 /// hold and its own notice.
 #[tokio::test]
 async fn a_moved_back_file_stays_held_and_a_copy_gets_its_own_tries() {
-    let env = Env::new();
+    let env = Env::confirmed();
     let count = env.dir.path().join("starts");
     let path = env.put("drops", "held.txt", b"held, then moved and copied\n");
     for _ in 0..3 {
@@ -316,7 +316,7 @@ async fn a_moved_back_file_stays_held_and_a_copy_gets_its_own_tries() {
 /// later loads skip it without a refused claim.
 #[tokio::test]
 async fn a_file_with_an_mtime_past_the_store_range_is_held_and_skipped_cleanly() {
-    let env = Env::new();
+    let env = Env::confirmed();
     let count = env.dir.path().join("starts");
     let path = env.put("drops", "future.txt", b"from the far future\n");
     let far = std::time::UNIX_EPOCH - std::time::Duration::from_secs(400 * 365 * 24 * 3600);
@@ -347,7 +347,7 @@ async fn a_file_with_an_mtime_past_the_store_range_is_held_and_skipped_cleanly()
 /// after the per-file count; a `launched: false` failure adds no count).
 #[tokio::test]
 async fn a_parser_that_cannot_be_spawned_is_never_counted() {
-    let env = Env::new();
+    let env = Env::confirmed();
     env.put(
         "drops",
         "waiting.txt",

@@ -26,6 +26,7 @@
 //! widening for its template capabilities and their tools ([`Patch`]).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use am_domain::HostPattern;
 use am_domain::tool_manifest::ActionClass;
@@ -143,6 +144,35 @@ pub fn is_widening(
     cx.cloud_moves();
     cx.gate_seats();
     cx.done()
+}
+
+/// What [`held_widenings`] names as the change it checks.
+const APPROVED_LABEL: &str = "the approved config files";
+
+/// Story 4.18a (AD-15, AD-16): what the project `current` (the snapshot a
+/// start is about to use) grants beyond what a person approved on this
+/// Mac, by the one classifier. `approved`: the approved grant set's files,
+/// loaded exactly (default options) as the before side; `None` (no
+/// approved set: a first load here) compares against the empty grant set,
+/// so everything the project grants is new. An approved set that does not
+/// load is one `unclassified` widening (fail closed).
+pub fn held_widenings(
+    root: &Path,
+    approved: Option<&BTreeMap<String, Vec<u8>>>,
+    current: &ConfigSnapshot,
+) -> Vec<Widening> {
+    let before = match approved {
+        None => Some(current.empty_grants()),
+        Some(files) => crate::snapshot_of_files(root, files.clone())
+            .ok()
+            .and_then(|loaded| loaded.snapshot),
+    };
+    is_widening(
+        before.as_ref(),
+        Some(current),
+        APPROVED_LABEL,
+        &Patch::plain(),
+    )
 }
 
 /// The widenings of a change of this Mac's Accounts from `before` to

@@ -75,6 +75,7 @@ async fn parent() {
         path: resolve_path(&item.id),
         body: APPROVE.to_string(),
         result: rig.dir.path().join("child-report.json"),
+        edit: None,
     };
     let report = tokio::task::spawn_blocking({
         let plan = plan.clone();

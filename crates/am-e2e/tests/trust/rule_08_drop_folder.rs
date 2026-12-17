@@ -153,7 +153,7 @@ fn holds(request: &am_domain::ChatRequest, needle: &[u8]) -> bool {
 
 #[tokio::test]
 async fn files_the_model_reads_go_as_file_parts_and_the_rest_are_refused_with_zero_bytes() {
-    let env = Env::new();
+    let env = Env::confirmed();
     let files = loaded(&env).await;
     let llm = reader_of_pdf_and_images(&["read them"]);
     let outcome = run(&env, plan(vec![consuming(&env, step("read", llm.clone()))])).await;
@@ -241,7 +241,7 @@ async fn files_the_model_reads_go_as_file_parts_and_the_rest_are_refused_with_ze
 /// fence (`about:<label>`), beside the file part.
 #[tokio::test]
 async fn an_incomplete_pdf_carries_its_notice_in_the_fence() {
-    let env = Env::new();
+    let env = Env::confirmed();
     let map = [("0001", "0041"), ("0002", "0042"), ("0003", "0043")];
     let pdf = type0_pdf(&map, "0001000200030005");
     env.put(SOURCE, "partial.pdf", &pdf);
@@ -289,7 +289,7 @@ fn cloud() -> CallPrice {
 /// model is never called, the step does not start, and its cursor stays.
 #[tokio::test]
 async fn on_a_cloud_model_every_record_is_refused_and_zero_bytes_are_sent() {
-    let env = Env::new();
+    let env = Env::confirmed();
     let files = loaded(&env).await;
     let llm = reader_of_pdf_and_images(&["must not be called"]);
     let cloudy = StepPlan {
@@ -325,7 +325,7 @@ async fn on_a_cloud_model_every_record_is_refused_and_zero_bytes_are_sent() {
 /// leave the Mac on the fallback.
 #[tokio::test]
 async fn a_cloud_fallback_refuses_the_records_too() {
-    let env = Env::new();
+    let env = Env::confirmed();
     loaded(&env).await;
     let own = reader_of_pdf_and_images(&["must not be called"]);
     let fallback = reader_of_pdf_and_images(&["must not be called either"]);

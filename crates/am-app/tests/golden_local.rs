@@ -53,8 +53,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[path = "support/first_load.rs"]
+mod first_load;
 use am_app::cli::{
-    GoldenContext, RunContext, fixed, fixed_with_discovery, golden_local, run, seed_test_rows,
+    GoldenContext, RunContext, fixed, fixed_with_discovery, golden_local, seed_test_rows,
     wired_providers,
 };
 use am_app::runtime::Places;
@@ -67,6 +69,7 @@ use am_domain::{
 };
 use am_store::Reader;
 use am_testkit::{FakeEgress, FakeLlm, FakeProjectIdentity, FakeTerminal, ScriptedTurn};
+use first_load::run;
 use sha2::{Digest, Sha256};
 
 const CLOCK: &str = "2026-12-04T09:00:00Z";
@@ -2221,29 +2224,12 @@ async fn agentic_run_never_seeds() {
 #[tokio::test]
 async fn golden_locals_own_gate_goes_on_on_the_pinned_accounts_file() {
     let env = env();
-    let template = env._dir.path().join("template");
-    for (rel, text) in [
-        (
-            "company.yaml",
-            "schema_version: 2\nname: Gated\ntimezone: UTC\ncurrency: EUR\nteams:\n  - id: core\n    name: Core team\n",
-        ),
-        (
-            "seats/alpha.md",
-            "---\nschema_version: 2\nname: Alpha\nrole: Writer\nteam: core\nmodel:\n  account: local-ollama\n  model: qwen3.5:4b\n---\nAnswer briefly.\n",
-        ),
-        (
-            "seats/owner.md",
-            "---\nschema_version: 2\nname: Owner\nrole: Human seat\nteam: core\ndescription: The person who approves the work.\n---\nA person fills this seat.\n",
-        ),
-        (
-            "workflows/gated.yaml",
-            "schema_version: 2\nname: Gated\nteam: core\nsteps:\n  - id: draft\n    seat: alpha\n    instruction: Write the first version.\n  - id: approve\n    seat: owner\n    instruction: Approve or return the version.\n    gate: review\n  - id: publish\n    seat: alpha\n    instruction: Prepare the approved version.\n",
-        ),
-    ] {
-        let path = template.join(rel);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-    }
+    // Story 4.18a, review round 1 of PR 213 (finding 3): golden-local takes
+    // only a template the repository ships, so this test uses the shipped
+    // `fixtures/projects/hand-offs`, whose `gated` workflow is the same
+    // draft, person's review gate and publish this test wrote by hand
+    // before (every model seat is set to the local model by golden-local).
+    let template = am_testkit::fixture("projects/hand-offs");
     let calls = FakeEgress::new();
     calls.replay_as_native(OLLAMA_CHAT, CLEAN);
     let egress = am_testkit::Discovering::loaded(calls);

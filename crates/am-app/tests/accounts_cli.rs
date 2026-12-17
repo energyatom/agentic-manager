@@ -3781,6 +3781,7 @@ async fn a_note_by_a_system_actor_or_with_another_files_entry_does_not_confirm()
         after: after.to_vec(),
         diff: String::new(),
         audit,
+        tracked_before_sha256: None,
     };
     for (case, confirms) in [
         ("the owner, on the Accounts file's intent", true),

@@ -112,6 +112,13 @@ pub struct NewIntent {
     /// Audit entries written with the commit (or reconcile) of this intent,
     /// and only then; empty for an ordinary write.
     pub audit: Vec<AuditNote>,
+    /// Story 4.18a (AD-15, AD-16): the hash of every tracked file of the
+    /// project as the config writer read them just before this write
+    /// (`am_config::hash_grant_files` over `am_config::grant_files`, the
+    /// approved grant set's formula); `None` when the writer did not read
+    /// them (an outside edit, this Mac's Accounts file). The approved set
+    /// follows an app write only when this is the set's own hash.
+    pub tracked_before_sha256: Option<String>,
 }
 
 /// An intent committed but not yet completed or dropped.

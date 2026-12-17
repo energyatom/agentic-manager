@@ -178,13 +178,24 @@ pub async fn smoke_local(ctx: SmokeContext, out: &mut dyn Write, err: &mut dyn W
         let _ = writeln!(err, "agentic smoke-local: {words}");
         return EXIT_ERRORS;
     }
-    let root = match prepare_project(&places) {
-        Ok(root) => root,
+    let (root, made) = match prepare_project(&places) {
+        Ok(prepared) => prepared,
         Err(words) => {
             let _ = writeln!(err, "agentic smoke-local: {words}");
             return EXIT_ERRORS;
         }
     };
+    // Story 4.18a (owner question 2): a project this command just made is
+    // the app's own create from its fixture, run by the owner here, so its
+    // files as made are version 1 of its approved grant set (reason
+    // `create`). A project reused from an earlier run keeps its own set.
+    if made
+        && let Err(words) =
+            crate::grant_hold::baseline_created(&places, identity.as_ref(), &root, "smoke project")
+    {
+        let _ = writeln!(err, "agentic smoke-local: {words}");
+        return EXIT_ERRORS;
+    }
     let layout = places.base.project(&smoke_id());
     let raw = (var(RAW_OPTION).as_deref() == Some("1"))
         .then(|| Arc::new(FileRawStream::new(layout.clone())));
@@ -317,8 +328,8 @@ pub(crate) async fn preflight(
 /// The smoke project's folder: made from the fixture on the first run
 /// (built beside it and renamed into place by am-config) and reused after,
 /// never overwritten and never deleted. A folder that does not carry the
-/// fixed id is refused.
-fn prepare_project(places: &Places) -> Result<PathBuf, String> {
+/// fixed id is refused. `true` when this call made it.
+fn prepare_project(places: &Places) -> Result<(PathBuf, bool), String> {
     let smoke = places
         .base
         .dir()
@@ -332,7 +343,7 @@ fn prepare_project(places: &Places) -> Result<PathBuf, String> {
             .and_then(|head| head.project_id)
             .is_some_and(|id| id.to_string() == SMOKE_PROJECT_ID);
         if carries {
-            return Ok(root);
+            return Ok((root, false));
         }
         return Err(format!(
             "the smoke project at {} does not carry the id {SMOKE_PROJECT_ID} in its company.yaml, so it is not one this command made; delete the folder {} yourself, then run the command again to make a new one",
@@ -342,7 +353,7 @@ fn prepare_project(places: &Places) -> Result<PathBuf, String> {
     }
     am_config::create_project_from_template(Path::new(FIXTURE), &root, SMOKE_PROJECT_ID)
         .map_err(|e| format!("cannot make the smoke project: {e}"))?;
-    Ok(root)
+    Ok((root, true))
 }
 
 /// What the owner checks, and the Keychain entry that may exist.

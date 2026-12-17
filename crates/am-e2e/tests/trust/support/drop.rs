@@ -105,6 +105,49 @@ impl Env {
         }
     }
 
+    /// Story 4.18a (AD-15, AD-16): [`Env::new`] with the fixture copy's
+    /// first load confirmed by the owner, as the earlier tests' person, through
+    /// the store's one typed command (a first load is held until then).
+    pub fn confirmed() -> Env {
+        Env::new().confirm_first_load()
+    }
+
+    /// [`Env::with_home`], with the first load confirmed as in
+    /// [`Env::confirmed`].
+    pub fn confirmed_with_home(dir: tempfile::TempDir, home: PathBuf, helper: PathBuf) -> Env {
+        Env::with_home(dir, home, helper).confirm_first_load()
+    }
+
+    fn confirm_first_load(self) -> Env {
+        self.owner_approves(am_store::GrantReason::FirstLoad);
+        self
+    }
+
+    /// Story 4.18a: the owner confirms the project's files as they are now,
+    /// standing for the owner's Reload of a test's own hand edit (a hand
+    /// edit that widens is held until a person confirms it).
+    pub fn owner_confirms_files(&self) {
+        self.owner_approves(am_store::GrantReason::Reload);
+    }
+
+    fn owner_approves(&self, reason: am_store::GrantReason) {
+        let opened = self.open();
+        opened
+            .store
+            .writer()
+            .approve_grant_set(
+                am_domain::HumanActor::new("owner", "Owner").into(),
+                am_store::GrantApproval {
+                    reason,
+                    files: am_config::grant_files(&self.root),
+                    outside_edits: Vec::new(),
+                    widened: Vec::new(),
+                },
+            )
+            .expect("the owner confirms the project's files");
+        drop(opened);
+    }
+
     pub fn open(&self) -> Opened {
         open(&self.places, &self.root)
     }

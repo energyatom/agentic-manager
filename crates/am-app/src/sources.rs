@@ -100,8 +100,8 @@ pub(crate) async fn load(
     let root = project
         .canonicalize()
         .unwrap_or_else(|_| project.to_path_buf());
-    crate::run::no_outside_change(&root, &opened.store, NOT_LOADED)?;
-    let snapshot = crate::run::snapshot_of(&ctx.places, &root, project, NOT_LOADED)?;
+    let snapshot =
+        crate::run::held_snapshot_of(&ctx.places, &root, project, &opened.store, NOT_LOADED)?;
     let source = snapshot.sources().get(id).ok_or_else(|| {
         format!("the project has no Source `{id}` (no sources/{id}.yaml). {NOT_LOADED}")
     })?;

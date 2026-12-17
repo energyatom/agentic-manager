@@ -351,6 +351,7 @@ impl Env {
                 after: after.clone(),
                 diff: format!("step {i}\n"),
                 audit: notes,
+                tracked_before_sha256: None,
             };
             let id = history.begin_intent(owner(), intent).unwrap();
             history.commit_entry(owner(), id).unwrap();
@@ -2150,6 +2151,7 @@ fn seed_steps(env: &Env, root: &Path, steps: Vec<(HistoryKind, Vec<u8>, Vec<Audi
             after: after.clone(),
             diff: format!("step {i}\n"),
             audit: notes,
+            tracked_before_sha256: None,
         };
         let id = history.begin_intent(owner(), intent).unwrap();
         history.commit_entry(owner(), id).unwrap();
@@ -2177,6 +2179,7 @@ fn seed_file(env: &Env, root: &Path, rel: &str) {
                 after: now,
                 diff: format!("+{rel}\n"),
                 audit: Vec::new(),
+                tracked_before_sha256: None,
             },
         )
         .unwrap();
