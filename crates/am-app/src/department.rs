@@ -12,8 +12,14 @@
 //! child. It then prints `am_config::department::plan_import`'s diff. Every
 //! piece of imported text is printed behind `  | ` with hidden characters
 //! escaped, as `agentic gate` shows model text: it is untrusted data, never
-//! an instruction. This version writes nothing to the project, its runtime
-//! folder or its store.
+//! an instruction. It writes nothing to the project or its runtime folder.
+//!
+//! Story 4.11b (AD-15, AD-16, AD-38): an import that can be applied, into
+//! a project opened on this Mac before, is recorded in the project's store
+//! as one import Proposal holding the exact bytes of every file the plan
+//! reads, and its id is printed. It is applied only in the app, through
+//! the UI-class route and its confirm token; there is no terminal
+//! confirmation (owner, 2026-12-17).
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -33,8 +39,9 @@ pub const EXPORT_USAGE: &str =
 /// The usage of `agentic import`.
 pub const IMPORT_USAGE: &str = "usage: agentic import <folder | file.zip> [--project <folder>]";
 
-/// The last line of every `agentic import` (part a writes nothing).
-pub const NOTHING_WRITTEN: &str = "Nothing was written: this version shows the import's diff only.";
+/// The last line of every `agentic import` (it writes nothing to the
+/// project; story 4.11b).
+pub const NOTHING_WRITTEN: &str = "Nothing was written to the project: an import is applied only in the app, which asks you to confirm.";
 
 /// The heading of the instruction texts an import brings (AD-38).
 pub const OUTSIDE_HEADING: &str =
@@ -46,6 +53,9 @@ pub const OUTSIDE_HEADING: &str =
 /// pass am-testkit's fakes, the tests' extract child and lowered caps.
 pub struct DepartmentContext {
     pub places: Places,
+    /// Story 4.11b: opens the project (never minting an id or a runtime
+    /// folder) to record the import Proposal.
+    pub identity: std::sync::Arc<dyn am_domain::ProjectIdentity>,
     /// Import runs only when it is an interactive terminal.
     pub terminal: Box<dyn Terminal>,
     /// The zip's reader; its error is the refusal's words.
@@ -417,7 +427,7 @@ fn section(out: &mut dyn Write, heading: &str, lines: &[String]) {
 }
 
 /// The diff of an import, in words.
-fn print_plan(out: &mut dyn Write, plan: &ImportPlan) {
+pub(crate) fn print_plan(out: &mut dyn Write, plan: &ImportPlan) {
     let _ = writeln!(out, "Files:");
     for f in &plan.files {
         let _ = write!(out, "{}", untrusted(&format!("{} ({})", f.path, f.change)));
@@ -497,6 +507,33 @@ fn print_plan(out: &mut dyn Write, plan: &ImportPlan) {
     } else {
         let _ = writeln!(out, "This import can be applied as it is.");
     }
+}
+
+/// Story 4.11b: records the import as one import Proposal in the store of
+/// the project at `project`, opened read-only (no id minted, no runtime
+/// folder made; refused while `agentic serve` holds it), as the owner.
+/// Only the files the plan reads are recorded. Returns its id.
+fn record(
+    source: &Path,
+    project: &Path,
+    files: &BTreeMap<String, Vec<u8>>,
+    ctx: &DepartmentContext,
+) -> Result<String, String> {
+    let opened =
+        crate::runtime::open_project_unchanged(&ctx.places, ctx.identity.as_ref(), project)
+            .map_err(|r| r.to_string())?;
+    let new = am_store::NewImportProposal {
+        source: source
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| source.display().to_string()),
+        files: am_config::department::taken_files(files),
+    };
+    opened
+        .store
+        .writer()
+        .propose_import(crate::runtime::owner(), new)
+        .map_err(|e| format!("the import could not be recorded: {e}"))
 }
 
 /// `agentic import`'s checks before anything is read, in order.
@@ -601,7 +638,19 @@ async fn import_checked(
     );
     print_plan(out, &plan);
     if plan.can_apply() {
-        EXIT_OK
+        match record(source, project, &files, ctx) {
+            Ok(id) => {
+                let _ = writeln!(
+                    out,
+                    "Recorded as import Proposal {id}: apply it in the app, which shows this diff again and asks you to confirm."
+                );
+                EXIT_OK
+            }
+            Err(words) => {
+                let _ = writeln!(out, "Not recorded: {}", crate::gate::neutralised(&words));
+                EXIT_ERRORS
+            }
+        }
     } else {
         let _ = writeln!(
             err,

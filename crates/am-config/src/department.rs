@@ -73,6 +73,28 @@ pub enum ExportRefusal {
     NoTeam { team: String, teams: String },
     #[error("{0}; nothing was exported")]
     Unreadable(String),
+    /// Story 4.11b: a name an import would refuse, in words naming it.
+    #[error(
+        "{0}; nothing was exported. Rename it with plain ASCII letters, digits, dots, hyphens and underscores, distinct once case is folded"
+    )]
+    Name(String),
+}
+
+/// The export's words for a name its import would refuse.
+fn export_name(refusal: ImportRefusal) -> ExportRefusal {
+    ExportRefusal::Name(match refusal {
+        ImportRefusal::UnsafeName(n) => {
+            format!("the department holds {n}, a name with a control or hidden character")
+        }
+        ImportRefusal::NotAscii(n) => format!(
+            "the department holds {n}, a name with characters outside ASCII, which an import refuses"
+        ),
+        ImportRefusal::NameCollision { first, second }
+        | ImportRefusal::ProjectCollision { first, second } => format!(
+            "the department holds {first} and {second}, the same name once case and accents are folded, which an import refuses"
+        ),
+        other => other.to_string(),
+    })
 }
 
 /// The definition files of `team` in the project at `root` (see the
@@ -196,6 +218,8 @@ pub fn export(root: &Path, team: &str) -> Result<ExportedDepartment, ExportRefus
             })?,
         );
     }
+    // Story 4.11b: export refuses the names its import would refuse.
+    check_names(&out, &BTreeMap::new(), |_| true).map_err(export_name)?;
     Ok(ExportedDepartment {
         team: team.to_string(),
         files: out,
@@ -273,10 +297,33 @@ pub struct SeedFile {
     pub sha256: String,
 }
 
+/// Story 4.11b (AD-38): one file the apply writes, with the project's
+/// bytes it was planned on (none: a new file) and the bytes it writes,
+/// exactly. `Debug` names the path and the hashes, never the bytes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ImportWrite {
+    pub path: String,
+    pub before: Option<Vec<u8>>,
+    pub after: Vec<u8>,
+}
+
+impl fmt::Debug for ImportWrite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImportWrite")
+            .field("path", &self.path)
+            .field("before", &self.before.as_deref().map(sha256_hex))
+            .field("after", &sha256_hex(&self.after))
+            .finish()
+    }
+}
+
 /// What an import would change, read from the overlay; nothing written.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportPlan {
     pub files: Vec<ImportFile>,
+    /// Story 4.11b: the new and changed files, in path order, as the apply
+    /// writes them.
+    pub writes: Vec<ImportWrite>,
     pub instructions: Vec<InstructionText>,
     pub runtime_seed: Vec<SeedFile>,
     /// (path, or `company.yaml: <key>`, and why it is not imported).
@@ -314,6 +361,41 @@ impl ImportPlan {
     pub fn can_apply(&self) -> bool {
         self.errors.is_empty()
     }
+
+    /// Story 4.11b: what a person confirms, as 64 hex characters: the
+    /// sha256 over every write (path, the before and after hashes), every
+    /// seed file (path, hash) and the widening fingerprint. A token is
+    /// bound to it, so any change to the project, the stored bytes or what
+    /// the import widens makes another plan.
+    pub fn fingerprint(&self) -> String {
+        let mut text = String::new();
+        for w in &self.writes {
+            let before = w.before.as_deref().map_or_else(|| "-".into(), sha256_hex);
+            text.push_str(&format!(
+                "w\0{}\0{before}\0{}\n",
+                w.path,
+                sha256_hex(&w.after)
+            ));
+        }
+        for s in &self.runtime_seed {
+            text.push_str(&format!("s\0{}\0{}\n", s.path, s.sha256));
+        }
+        text.push_str(&format!(
+            "x\0{}\n",
+            am_domain::widening::fingerprint(&self.widenings)
+        ));
+        sha256_hex(text.as_bytes())
+    }
+}
+
+/// Story 4.11b: the files of `files` an import plan reads (every path it
+/// does not list as not imported): what an import Proposal records.
+pub fn taken_files(files: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
+    files
+        .iter()
+        .filter(|(p, _)| !matches!(take(p), Take::Not(_)))
+        .map(|(p, b)| (p.clone(), b.clone()))
+        .collect()
 }
 
 /// Why an import cannot be planned at all, in words.
@@ -353,6 +435,15 @@ pub enum ImportRefusal {
         "the import's {file} gives the id {id} more than once, so which one is meant is unclear; nothing was planned. Keep one entry per id"
     )]
     DuplicateId { file: String, id: String },
+    /// Story 4.11b: an id that is the project's under another spelling.
+    #[error(
+        "the import's {file} gives the id {id}, which is this project's {existing} under another spelling (case or accents), so it would be added beside it; nothing was planned. Spell it as the project does"
+    )]
+    IdCollision {
+        file: String,
+        id: String,
+        existing: String,
+    },
 }
 
 /// `name` as the terminal may show it: every hidden or control character,
@@ -369,13 +460,17 @@ fn shown(name: &str) -> String {
         .collect()
 }
 
-/// Refuses an import path holding a hidden or control character, one
-/// that is not ASCII, two import paths with one [`am_glob::name_key`], and
-/// an import path whose key is a project file's under another spelling
-/// (the project's names may be any Unicode, so the key still matters).
+/// Refuses a path holding a hidden or control character (any path: it is
+/// shown in the terminal), and, among the paths `taken` takes (an import's
+/// files it reads; every exported file), one that is not ASCII, two with
+/// one [`am_glob::name_key`], and one whose key is a project file's under
+/// another spelling (the project's names may be any Unicode, so the key
+/// still matters). A path only listed as not imported is never written,
+/// so its spelling refuses nothing (story 4.11b, PR 212's low).
 fn check_names(
     files: &BTreeMap<String, Vec<u8>>,
     project: &BTreeMap<String, Vec<u8>>,
+    taken: impl Fn(&str) -> bool,
 ) -> Result<(), ImportRefusal> {
     if let Some(bad) = files.keys().find(|p| {
         p.chars()
@@ -383,11 +478,12 @@ fn check_names(
     }) {
         return Err(ImportRefusal::UnsafeName(shown(bad)));
     }
-    if let Some(wide) = files.keys().find(|p| !p.is_ascii()) {
+    let taken: Vec<&String> = files.keys().filter(|p| taken(p)).collect();
+    if let Some(wide) = taken.iter().find(|p| !p.is_ascii()) {
         return Err(ImportRefusal::NotAscii(shown(wide)));
     }
     let mut seen: BTreeMap<String, &String> = BTreeMap::new();
-    for path in files.keys() {
+    for path in taken.iter().copied() {
         if let Some(first) = seen.insert(am_glob::name_key(path), path) {
             return Err(ImportRefusal::NameCollision {
                 first: shown(first),
@@ -397,7 +493,7 @@ fn check_names(
     }
     let on_disk: BTreeMap<String, &String> =
         project.keys().map(|p| (am_glob::name_key(p), p)).collect();
-    for path in files.keys() {
+    for path in taken {
         if let Some(existing) = on_disk.get(&am_glob::name_key(path))
             && *existing != path
         {
@@ -490,7 +586,7 @@ pub fn plan_import(
         return Err(ImportRefusal::BothCompanyFiles);
     }
     let base = session::scan(root);
-    check_names(files, &base)?;
+    check_names(files, &base, |p| !matches!(take(p), Take::Not(_)))?;
     let loaded = load_exact(root, base.clone(), LoadOptions::default())
         .map_err(|_| ImportRefusal::NotFound(root.display().to_string()))?;
     let before = loaded.snapshot.clone().ok_or_else(invalid)?;
@@ -578,6 +674,37 @@ pub fn plan_import(
     }
     listed.sort_by(|a, b| a.path.cmp(&b.path));
     listed.dedup_by(|a, b| a.path == b.path);
+    // Story 4.11b: the exact bytes of each file the apply writes.
+    let writes: Vec<ImportWrite> = listed
+        .iter()
+        .filter(|f| f.change != FileChange::Unchanged)
+        .filter_map(|f| {
+            overlay.get(&f.path).map(|after| ImportWrite {
+                path: f.path.clone(),
+                before: base.get(&f.path).cloned(),
+                after: after.clone(),
+            })
+        })
+        .collect();
+    // No key may reach the project, an import record or History: a file the
+    // import writes or seeds holding a secret-looking value is an error.
+    for (path, bytes) in writes
+        .iter()
+        .map(|w| (&w.path, &w.after))
+        .chain(files.iter().filter(|(p, _)| matches!(take(p), Take::Seed)))
+    {
+        let lines = secret_lines(path, bytes);
+        if !lines.is_empty() {
+            read_errors.push(Finding {
+                file: path.clone(),
+                line: lines[0],
+                severity: Severity::Error,
+                message: format!("the import's {path} {}", secret_note(&lines)),
+                fix: "remove the value from the import (reference an Account instead) and import again"
+                    .into(),
+            });
+        }
+    }
 
     let (after_findings, parts) =
         load_exact_parts(root, overlay.clone(), LoadOptions::default())
@@ -603,6 +730,7 @@ pub fn plan_import(
     let instructions = instructions(&before, after, &taken, &base);
     Ok(ImportPlan {
         files: listed,
+        writes,
         instructions,
         runtime_seed,
         not_imported,
@@ -735,7 +863,25 @@ impl MergeInto {
             let id = id_of(item);
             match merged.iter_mut().find(|n| id.is_some() && id_of(n) == id) {
                 Some(existing) => *existing = item.clone(),
-                None => merged.push(item.clone()),
+                None => {
+                    // Story 4.11b: a folded spelling of a project id is
+                    // refused, never appended beside it.
+                    if let Some(id) = id {
+                        let key = am_glob::name_key(id);
+                        if let Some(existing) = merged
+                            .iter()
+                            .filter_map(id_of)
+                            .find(|e| am_glob::name_key(e) == key)
+                        {
+                            return Err(ImportRefusal::IdCollision {
+                                file: shown(path),
+                                id: shown(id),
+                                existing: shown(existing),
+                            });
+                        }
+                    }
+                    merged.push(item.clone());
+                }
             }
         }
         set_list(&mut target.tree, self.key, merged);

@@ -576,7 +576,9 @@ async fn sources(args: &[String]) -> i32 {
 /// reads a zip, under the default caps.
 async fn department(args: &[String], import: bool) -> i32 {
     let am_app::cli::OwnerSide {
-        places, terminal, ..
+        places,
+        identity,
+        terminal,
     } = match owner_side() {
         Ok(owner) => owner,
         Err(code) => return code,
@@ -595,6 +597,7 @@ async fn department(args: &[String], import: bool) -> i32 {
     };
     let ctx = am_app::cli::DepartmentContext {
         places,
+        identity,
         terminal,
         extract,
         caps: am_extract::ExtractCaps::default(),
@@ -844,6 +847,13 @@ async fn serve(args: &Args) -> i32 {
                 &places,
                 &PathBuf::from(p),
                 &o.store,
+            ))
+            // Story 4.11b (AD-15, AD-16, AD-38): a person's apply of an
+            // import Proposal, through the UI-class route only.
+            .import_applier(am_app::import_apply::applier(
+                &PathBuf::from(p),
+                &o.store,
+                o.layout.knowledge_dir(),
             ))
             // Story 4.2 (AD-9): the caps the budgets route shows, from the
             // project's current config.

@@ -478,6 +478,51 @@ impl std::fmt::Debug for ReloadBody {
     }
 }
 
+/// Story 4.11b: `POST /api/v1/imports/{id}/apply`'s body: `{}` on the
+/// first call, the confirm token on the second. `Debug` never shows it.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImportApplyBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_token: Option<String>,
+}
+
+impl std::fmt::Debug for ImportApplyBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportApplyBody")
+            .field(
+                "confirm_token",
+                &self.confirm_token.as_ref().map(|_| "<token>"),
+            )
+            .finish()
+    }
+}
+
+/// Story 4.11b: one import Proposal as `GET /api/v1/imports` lists it: its
+/// id, when it was recorded, where its files came from (a name from
+/// outside the app: untrusted), the files it holds and whether it was
+/// applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportProposalDto {
+    pub id: String,
+    pub created_at: String,
+    pub source: UntrustedTextDto,
+    pub files: Vec<String>,
+    pub applied: bool,
+}
+
+/// Story 4.11b: an import applied: its History entries, the seed files
+/// copied into the runtime folder and the schedules paused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportAppliedDto {
+    pub id: String,
+    pub history_ids: Vec<String>,
+    pub seed_files: Vec<String>,
+    pub paused_schedules: Vec<String>,
+}
+
 /// Story 4.18a: a Reload taken in: the approved grant set's new version,
 /// why it was written (`reload`, or `first_load` when none existed) and the
 /// `outside_edit` History entries it recorded.

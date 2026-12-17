@@ -128,6 +128,15 @@ fn expected() -> Vec<RouteSpec> {
         // changes state; the hold is read by the CLI too.
         spec("POST", "/api/v1/config/reload", RouteClass::UiClass, true),
         spec("GET", "/api/v1/config/hold", RouteClass::CliClass, false),
+        // Story 4.11b (AD-15, AD-16, AD-38): import Proposals are read by
+        // the CLI too; applying one is UI-class and changes state.
+        spec("GET", "/api/v1/imports", RouteClass::CliClass, false),
+        spec(
+            "POST",
+            "/api/v1/imports/{id}/apply",
+            RouteClass::UiClass,
+            true,
+        ),
     ]
 }
 

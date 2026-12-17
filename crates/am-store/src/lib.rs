@@ -115,6 +115,7 @@ mod fanout;
 mod fsx;
 mod grant_set;
 mod handoff;
+mod import;
 mod ledger;
 pub mod legacy;
 mod lineage;
@@ -153,6 +154,7 @@ pub use fanout::{BranchCancel, JoinEnd, NewBranch, OnBranchFailure};
 pub use fsx::stream_copy;
 pub use grant_set::{ApprovedGrantSet, GrantApproval, GrantReason, hash_files};
 pub use handoff::{DeliveredRow, DeliveryRow, HandOffPayload, NewHandOff, RunOrigin};
+pub use import::{ImportApplication, ImportProposal, NewImportProposal};
 pub use lineage::{
     LineageCall, LineageDelivery, LineageInput, LineageStep, LineageTarget, LineageVersion,
 };
@@ -1827,6 +1829,10 @@ pub(crate) enum Command {
     /// A person's approval of the project's grants, which only
     /// [`Writer::approve_grant_set`] sends (story 4.18a).
     ApproveGrantSet(grant_set::Approve),
+    /// A person's import Proposal or its application, which only
+    /// [`Writer::propose_import`] and [`Writer::record_import_applied`]
+    /// send (story 4.11b).
+    Import(import::ImportCommand),
 }
 
 /// A person's decision on an Inbox item, as [`Writer::resolve_inbox_item`]
@@ -2235,6 +2241,42 @@ impl Writer {
             .map_err(|_| StoreError::Invalid("the approved version was not reported".into()))
     }
 
+    /// Story 4.11b (AD-15, AD-38): records a person's import Proposal (the
+    /// exact bytes of every file the import plan reads, each with its
+    /// sha256, and the set hash) and `import.proposed`; returns its id.
+    /// Any actor but `Actor::Human` is refused in the transaction, nothing
+    /// written.
+    pub fn propose_import(&self, by: Actor, new: NewImportProposal) -> Result<String, StoreError> {
+        let (tx, rx) = mpsc::channel();
+        self.send(
+            by,
+            Command::Import(import::ImportCommand::Propose { new, id: tx }),
+        )?;
+        rx.recv()
+            .map_err(|_| StoreError::Invalid("the import Proposal's id was not reported".into()))
+    }
+
+    /// Story 4.11b: records a person's application of import Proposal `id`
+    /// (its History entries and the seed files copied) and
+    /// `import.applied`, once. Refused for any actor but `Actor::Human`, an
+    /// unknown id and one applied already; nothing written.
+    pub fn record_import_applied(
+        &self,
+        by: Actor,
+        id: &str,
+        history_ids: Vec<String>,
+        seed_files: Vec<String>,
+    ) -> Result<(), StoreError> {
+        self.send(
+            by,
+            Command::Import(import::ImportCommand::Applied {
+                id: id.to_string(),
+                history_ids,
+                seed_files,
+            }),
+        )
+    }
+
     pub fn apply_row_write(&self, actor: Actor, write: RowWrite) -> Result<(), StoreError> {
         self.send(actor, Command::Row(write))
     }
@@ -2362,6 +2404,7 @@ impl Store {
                         Command::ApproveGrantSet(a) => {
                             grant_set::apply_approve(&mut conn, &actor, a)
                         }
+                        Command::Import(i) => import::apply(&mut conn, &actor, i),
                     };
                     let _ = reply.send(r);
                 }

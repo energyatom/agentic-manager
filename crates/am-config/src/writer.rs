@@ -80,6 +80,7 @@ use crate::widening::Patch;
 
 mod guard;
 use crate::canon::{self, FileKind};
+use crate::department::ImportWrite;
 use crate::finding::Report;
 use crate::migrate::{self, MigrationOffer};
 use crate::user_accounts::{LEGACY_ACCOUNTS_FILE, USER_ACCOUNTS_FILE};
@@ -222,6 +223,18 @@ pub enum WriteError {
         Widened(.widenings)
     )]
     Widening { widenings: Vec<Widening> },
+    /// Story 4.11b: an import's apply stopped part-way (a file changed, an
+    /// I/O or History error) after every check passed: `written` were
+    /// written, each with its History entry; the rest were not.
+    #[error(
+        "the import stopped at {file}: {cause}; already written, each with its History entry: {}. Apply the import again: it writes only what is still missing",
+        .written.join(", ")
+    )]
+    ImportStopped {
+        file: String,
+        written: Vec<String>,
+        cause: Box<WriteError>,
+    },
     #[error("refused: there is no History entry {0}")]
     UnknownEntry(String),
     #[error("the write stopped: {0}")]
@@ -816,14 +829,28 @@ impl ConfigWriter {
         self.classified();
         let mut audit = create.audit;
         audit.extend(self.consented(found, consent)?);
+        self.place_step(actor, &file, after, audit, tracked)
+    }
+
+    /// A create's intent, placement and commit, its checks done: the
+    /// intent first, then the hard link (never replacing a file), then
+    /// History.
+    fn place_step(
+        &self,
+        actor: Actor,
+        file: &str,
+        after: Vec<u8>,
+        audit: Vec<AuditNote>,
+        tracked: Option<String>,
+    ) -> Result<HistoryEntry, WriteError> {
         let after_sha256 = sha256_hex(&after);
         let intent = NewIntent {
-            file: file.clone(),
+            file: file.to_string(),
             kind: HistoryKind::Create,
             ref_entry: None,
             before_sha256: sha256_hex(b""),
             after_sha256: after_sha256.clone(),
-            diff: linediff::unified(&file, b"", &after),
+            diff: linediff::unified(file, b"", &after),
             before: Vec::new(),
             after: after.clone(),
             audit,
@@ -832,19 +859,199 @@ impl ConfigWriter {
         let id = self.history.begin_intent(actor.clone(), intent)?;
         // Remembered before the file is placed, so the watcher never sees
         // it as an outside change.
-        self.remember(&file, &after_sha256);
-        match self.place(&file, &after) {
+        self.remember(file, &after_sha256);
+        match self.place(file, &after) {
             Ok(()) => {}
             Err(Written::No(e)) => {
                 // Nothing of ours stands at the name: the intent goes (best
                 // effort; a left intent is dropped by the next reconcile).
                 let _ = self.history.drop_intent(actor, id);
-                self.forget_own_writes(&file);
+                self.forget_own_writes(file);
                 return Err(e);
             }
             Err(Written::Maybe(e)) => return Err(e),
         }
         Ok(self.history.commit_entry(actor, id)?)
+    }
+
+    /// Story 4.11b (AD-15, AD-16, AD-38): writes an import plan's `writes`,
+    /// a person's confirmed apply, as one checked batch. Every check runs
+    /// before any file is written: the actor (a person only), each path (a
+    /// file an import writes: plain, ASCII, no hidden part, exact name, no
+    /// link), each file's bytes now against the write's `before` (absent
+    /// for a new file), a secret-looking value before or after, an error
+    /// the batch adds, and what it widens against `consent`. Bytes are
+    /// written exactly as imported (never re-emitted): a new file by hard
+    /// link, a changed one by temp file and rename, each with its History
+    /// entry; the first entry carries one `config.widened` note per
+    /// widening. A failure after the first write is `ImportStopped`.
+    pub fn apply_import(
+        &self,
+        by: Actor,
+        writes: &[ImportWrite],
+        consent: &WideningConsent,
+    ) -> Result<Vec<HistoryEntry>, WriteError> {
+        if !matches!(by, Actor::Human { .. }) {
+            return Err(WriteError::AgentWrite {
+                actor: by.describe(),
+            });
+        }
+        if self.user {
+            return Err(WriteError::BadEdit(
+                "the writer of this Mac's Accounts file applies no import; nothing was written"
+                    .into(),
+            ));
+        }
+        if writes.is_empty() {
+            return Err(WriteError::NoChange(
+                "the import writes no file; nothing was written".into(),
+            ));
+        }
+        let _one = self.serial()?;
+        let mut seen = std::collections::BTreeSet::new();
+        for w in writes {
+            let kind = self.import_path(&w.path)?;
+            if !seen.insert(w.path.clone()) {
+                return Err(WriteError::BadEdit(format!(
+                    "{} is written twice in one import; nothing was written",
+                    w.path
+                )));
+            }
+            for p in self.history.pending_intents()? {
+                if p.intent.file == w.path {
+                    self.settle(p)?;
+                }
+            }
+            match &w.before {
+                Some(before) => {
+                    self.resolve_exact(&w.path)?;
+                    if &self.read(&w.path)? != before {
+                        return Err(WriteError::ChangedOnDisk {
+                            files: vec![w.path.clone()],
+                        });
+                    }
+                    let lines = secret_lines_of(kind, &w.path, before);
+                    if !lines.is_empty() {
+                        return Err(WriteError::Secret {
+                            file: w.path.clone(),
+                            lines,
+                        });
+                    }
+                }
+                None => self.resolve_absent(&w.path)?,
+            }
+            let lines = secret_lines_of(kind, &w.path, &w.after);
+            if !lines.is_empty() {
+                return Err(WriteError::Secret {
+                    file: w.path.clone(),
+                    lines,
+                });
+            }
+            if w.before.as_ref() == Some(&w.after) || w.after.is_empty() {
+                return Err(WriteError::NoChange(format!(
+                    "the import's {} changes nothing; nothing was written",
+                    w.path
+                )));
+            }
+        }
+        let now = self.scan();
+        let mut then = now.clone();
+        for w in writes {
+            then.insert(w.path.clone(), w.after.clone());
+        }
+        let new_errors = added_errors(
+            self.errors_exact(now.clone())?,
+            self.errors_exact(then.clone())?,
+        );
+        if let Some(first) = new_errors.first() {
+            return Err(WriteError::Invalid {
+                file: first.file.clone(),
+                findings: new_errors,
+            });
+        }
+        let found = self.classify_files("the import", now.clone(), then, &Patch::plain())?;
+        self.classified();
+        let mut notes = self.consented(found, Some(consent))?;
+        let mut entries: Vec<HistoryEntry> = Vec::with_capacity(writes.len());
+        let mut state = now;
+        for w in writes {
+            let tracked = self.tracked_hash_of(&state);
+            state.insert(w.path.clone(), w.after.clone());
+            let audit = std::mem::take(&mut notes);
+            let done = match &w.before {
+                None => self.place_step(by.clone(), &w.path, w.after.clone(), audit, tracked),
+                Some(before) => self.write_step(
+                    by.clone(),
+                    &w.path,
+                    Change {
+                        kind: HistoryKind::Edit,
+                        ref_entry: None,
+                        before: before.clone(),
+                        after: w.after.clone(),
+                        audit,
+                    },
+                    tracked,
+                ),
+            };
+            match done {
+                Ok(entry) => entries.push(entry),
+                Err(e) if entries.is_empty() => return Err(e),
+                Err(e) => {
+                    return Err(WriteError::ImportStopped {
+                        file: w.path.clone(),
+                        written: entries.into_iter().map(|e| e.file).collect(),
+                        cause: Box::new(e),
+                    });
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    /// The kind of a file an import writes (none: a skill's reference
+    /// file), or a refusal: a plain, ASCII path with no hidden part, of a
+    /// definition file, `company.yaml` or `tools.yaml`, or a skill's
+    /// tracked reference file.
+    fn import_path(&self, file: &str) -> Result<Option<FileKind>, WriteError> {
+        let refuse = |reason: &str| WriteError::BadPath {
+            file: file.to_string(),
+            reason: format!("{reason}; nothing was written"),
+        };
+        if file.is_empty() || file.starts_with('/') || Path::new(file).is_absolute() {
+            return Err(refuse("not a path inside the project"));
+        }
+        if !file.is_ascii() {
+            return Err(refuse("an import path must be ASCII"));
+        }
+        let parts: Vec<&str> = file.split('/').collect();
+        if parts
+            .iter()
+            .any(|p| p.is_empty() || p.starts_with('.') || p.contains(['\\', '\0']))
+        {
+            return Err(refuse("a hidden part, `..` or a path that is not plain"));
+        }
+        let kind = canon::kind_of(file);
+        let taken = matches!(
+            kind,
+            Some(
+                FileKind::Seat
+                    | FileKind::Skill
+                    | FileKind::Workflow
+                    | FileKind::Table
+                    | FileKind::Dashboard
+                    | FileKind::Source
+                    | FileKind::Schema
+                    | FileKind::Company
+                    | FileKind::Tools
+            )
+        );
+        let reference =
+            matches!(parts.as_slice(), ["skills", _, "references", _]) && crate::tracked(file);
+        if taken || (kind.is_none() && reference) {
+            Ok(kind)
+        } else {
+            Err(refuse("not a file an import writes"))
+        }
     }
 
     /// Inserts `project_id: <id>` directly after `company.yaml`'s
@@ -1903,6 +2110,17 @@ impl ConfigWriter {
         let kind = self
             .kind_of(file)
             .ok_or_else(|| refuse(self.not_written()))?;
+        self.resolve_exact(file)?;
+        Ok(kind)
+    }
+
+    /// Checks that `file` (a plain relative path) names an existing file by
+    /// the exact name of each component, none of them a link.
+    fn resolve_exact(&self, file: &str) -> Result<(), WriteError> {
+        let refuse = |reason: &str| WriteError::BadPath {
+            file: file.to_string(),
+            reason: reason.to_string(),
+        };
         // Each component must be the exact name listed in its folder (a
         // case-insensitive volume would open `ALPHA.md` as `alpha.md`), and
         // none may be a link: the write stays inside the project.
@@ -1934,7 +2152,7 @@ impl ConfigWriter {
         if !path.is_file() {
             return Err(refuse("not a file"));
         }
-        Ok(kind)
+        Ok(())
     }
 
     fn read(&self, file: &str) -> Result<Vec<u8>, WriteError> {
