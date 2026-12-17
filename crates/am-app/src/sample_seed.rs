@@ -88,6 +88,34 @@ fn entries(dir: &Path) -> Result<Vec<(String, PathBuf, std::fs::Metadata)>, Stri
     Ok(out)
 }
 
+/// Two names that are one name once ASCII case is ignored (as on a
+/// case-insensitive volume): the first pair found.
+fn case_collision(names: &[String]) -> Option<(String, String)> {
+    let mut seen: Vec<(String, &String)> = Vec::new();
+    for name in names {
+        let lower = name.to_ascii_lowercase();
+        if let Some((_, first)) = seen.iter().find(|(l, _)| *l == lower) {
+            return Some(((*first).clone(), name.clone()));
+        }
+        seen.push((lower, name));
+    }
+    None
+}
+
+fn no_case_collision(
+    entries: &[(String, PathBuf, std::fs::Metadata)],
+    folder: &Path,
+) -> Result<(), String> {
+    let names: Vec<String> = entries.iter().map(|e| e.0.clone()).collect();
+    match case_collision(&names) {
+        None => Ok(()),
+        Some((a, b)) => Err(format!(
+            "{} holds {a} and {b}, which differ only in letter case, so on some volumes they are one file; nothing was written",
+            folder.display()
+        )),
+    }
+}
+
 /// `path`'s bytes, read through one opened handle that is checked to be
 /// the plain file the walk saw (`seen`), never past [`FILE_MAX`].
 #[cfg(unix)]
@@ -127,6 +155,37 @@ fn read_plain(_path: &Path, _seen: &std::fs::Metadata) -> Result<Vec<u8>, String
     Err("copying seed files is not supported on this platform yet".into())
 }
 
+/// An existing target's bytes: opened, checked to be the plain file the
+/// lstat saw (type on the handle, device and inode), and read through
+/// `take(FILE_MAX + 1)`; what is longer than the cap cannot be a seed file,
+/// so it reads as other bytes.
+#[cfg(unix)]
+fn read_existing(path: &Path, seen: &std::fs::Metadata) -> Result<Vec<u8>, String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut f =
+        std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let opened = f
+        .metadata()
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if !opened.is_file() || opened.dev() != seen.dev() || opened.ino() != seen.ino() {
+        return Err(format!(
+            "{} is not the plain file that was listed; nothing was written",
+            path.display()
+        ));
+    }
+    let mut bytes = Vec::new();
+    (&mut f)
+        .take(FILE_MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    Ok(bytes)
+}
+
+#[cfg(not(unix))]
+fn read_existing(_path: &Path, _seen: &std::fs::Metadata) -> Result<Vec<u8>, String> {
+    Err("copying seed files is not supported on this platform yet".into())
+}
+
 /// Every seed file of `template`, checked.
 fn read_seeds(template: &Path) -> Result<Vec<Seed>, String> {
     let mut folder = template.to_path_buf();
@@ -151,7 +210,9 @@ fn read_seeds(template: &Path) -> Result<Vec<Seed>, String> {
         }
     }
     let mut seeds = Vec::new();
-    for (source, dir, meta) in entries(&folder)? {
+    let sources = entries(&folder)?;
+    no_case_collision(&sources, &folder)?;
+    for (source, dir, meta) in sources {
         if meta.file_type().is_symlink() {
             return Err(format!(
                 "{} is a link; a template's seed files are read only from plain folders; nothing was written",
@@ -171,6 +232,7 @@ fn read_seeds(template: &Path) -> Result<Vec<Seed>, String> {
             ));
         }
         let files = entries(&dir)?;
+        no_case_collision(&files, &dir)?;
         if files.len() > FILES_MAX {
             return Err(format!(
                 "runtime-seed/drop/{source}/ holds {} files, more than the {FILES_MAX} a Source's seed may; nothing was written",
@@ -208,6 +270,41 @@ pub fn seed_drop_files(
     layout: &RuntimeLayout,
     by: &Actor,
 ) -> Result<DropSeedReport, String> {
+    seed(template, layout, by, &|| {})
+}
+
+/// [`seed_drop_files`] with `after_check` run once, after every check and
+/// before the first copy (tests only: a swap the copy must catch).
+#[cfg(feature = "test-support")]
+pub fn seed_drop_files_with(
+    template: &Path,
+    layout: &RuntimeLayout,
+    by: &Actor,
+    after_check: &dyn Fn(),
+) -> Result<DropSeedReport, String> {
+    seed(template, layout, by, after_check)
+}
+
+/// The runtime folder's (device, inode): the folder the checks saw.
+#[cfg(unix)]
+fn identity(folder: &Path) -> Result<(u64, u64), String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(folder)
+        .map_err(|e| format!("cannot read {}: {e}", folder.display()))?;
+    Ok((m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn identity(_folder: &Path) -> Result<(u64, u64), String> {
+    Err("copying seed files is not supported on this platform yet".into())
+}
+
+fn seed(
+    template: &Path,
+    layout: &RuntimeLayout,
+    by: &Actor,
+    after_check: &dyn Fn(),
+) -> Result<DropSeedReport, String> {
     if !matches!(by, Actor::Human { .. }) {
         return Err(
             "Only a person applies a sample's seed files. Nothing was written.".to_string(),
@@ -224,6 +321,7 @@ pub fn seed_drop_files(
             layout.dir().display()
         ));
     }
+    let runtime = identity(layout.dir())?;
     plain_folder(&layout.drops())?;
     let mut todo = Vec::new();
     for seed in &seeds {
@@ -233,8 +331,7 @@ pub fn seed_drop_files(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => todo.push((seed, target)),
             Err(e) => return Err(format!("cannot read {}: {e}", target.display())),
             Ok(m) if m.is_file() && !m.file_type().is_symlink() => {
-                let now = std::fs::read(&target)
-                    .map_err(|e| format!("cannot read {}: {e}", target.display()))?;
+                let now = read_existing(&target, &m)?;
                 if now != seed.bytes {
                     return Err(format!(
                         "{} already holds other bytes, and applying a sample never replaces a file in a drop folder; nothing was written. Move that file away first",
@@ -251,8 +348,27 @@ pub fn seed_drop_files(
             }
         }
     }
+    after_check();
+    let same_runtime = || {
+        if plain_folder(layout.dir())? && identity(layout.dir())? == runtime {
+            Ok(())
+        } else {
+            Err(format!(
+                "the runtime folder {} changed since it was checked; no more was written",
+                layout.dir().display()
+            ))
+        }
+    };
     for (seed, target) in todo {
-        copy_new(&layout.drops(), &target, &seed.bytes, 0o600, 0o700).map_err(|e| {
+        copy_new(
+            &layout.drops(),
+            &target,
+            &seed.bytes,
+            0o600,
+            0o700,
+            &same_runtime,
+        )
+        .map_err(|e| {
             format!(
                 "{}: {e}; the files copied before it stay, and applying again copies what is missing",
                 seed.shown()
@@ -263,4 +379,25 @@ pub fn seed_drop_files(
     report.copied.sort();
     report.unchanged.sort();
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::case_collision;
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn names_differing_only_in_ascii_case_collide() {
+        let found = case_collision(&names(&["a.csv", "B.csv", "b.CSV"])).unwrap();
+        assert_eq!(found, ("B.csv".to_string(), "b.CSV".to_string()));
+    }
+
+    #[test]
+    fn distinct_names_do_not_collide() {
+        assert!(case_collision(&names(&["a.csv", "b.csv", "a-b.csv"])).is_none());
+        assert!(case_collision(&[]).is_none());
+    }
 }

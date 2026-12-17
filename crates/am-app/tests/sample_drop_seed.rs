@@ -360,3 +360,104 @@ fn a_template_with_no_drop_seed_applies_as_nothing() {
     assert!(report.copied.is_empty() && report.unchanged.is_empty());
     assert!(!rig.layout.drops().exists());
 }
+
+/// The first seed file and its Source of a rig's template.
+fn first_seed(rig: &Rig) -> (String, String, PathBuf) {
+    let want = shipped(&rig.template);
+    let (first, _) = want.iter().next().unwrap();
+    let (source, name) = first.split_once('/').unwrap();
+    let path = rig
+        .template
+        .join("runtime-seed/drop")
+        .join(source)
+        .join(name);
+    (source.to_string(), name.to_string(), path)
+}
+
+#[test]
+fn a_seed_file_with_a_second_name_is_refused() {
+    let rig = rig();
+    let (_, _, path) = first_seed(&rig);
+    std::fs::hard_link(&path, rig._dir.path().join("second-name")).unwrap();
+    let refused = seed_drop_files(&rig.template, &rig.layout, &owner()).unwrap_err();
+    assert!(refused.contains("one name"), "{refused}");
+    assert!(!rig.layout.drops().exists());
+}
+
+#[test]
+fn more_than_thirty_two_files_for_one_source_are_refused() {
+    let rig = rig();
+    let (source, _, path) = first_seed(&rig);
+    let folder = path.parent().unwrap().to_path_buf();
+    for n in 0..33 {
+        std::fs::write(folder.join(format!("extra-{n}.csv")), b"x\n").unwrap();
+    }
+    let refused = seed_drop_files(&rig.template, &rig.layout, &owner()).unwrap_err();
+    assert!(
+        refused.contains(&source) && refused.contains("32"),
+        "{refused}"
+    );
+    assert!(!rig.layout.drops().exists());
+}
+
+/// True when `folder` keeps `a` and `b` apart (not a case-insensitive
+/// volume): then the collision is real, and the template is refused.
+fn keeps_apart(folder: &Path, a: &str, b: &str) -> bool {
+    std::fs::write(folder.join(a), b"x\n").unwrap();
+    std::fs::write(folder.join(b), b"y\n").unwrap();
+    names(folder)
+        .iter()
+        .filter(|n| n.as_str() == a || n.as_str() == b)
+        .count()
+        == 2
+}
+
+#[test]
+fn two_file_names_that_differ_only_in_case_are_refused() {
+    let rig = rig();
+    let (_, _, path) = first_seed(&rig);
+    let folder = path.parent().unwrap().to_path_buf();
+    if !keeps_apart(&folder, "dup.csv", "DUP.csv") {
+        return; // this volume cannot hold both names, so no template does
+    }
+    let refused = seed_drop_files(&rig.template, &rig.layout, &owner()).unwrap_err();
+    assert!(refused.to_lowercase().contains("dup.csv"), "{refused}");
+    assert!(refused.contains("case"), "{refused}");
+    assert!(!rig.layout.drops().exists());
+}
+
+#[test]
+fn two_source_folders_that_differ_only_in_case_are_refused() {
+    let rig = rig();
+    let (source, _, _) = first_seed(&rig);
+    let upper = source.to_uppercase();
+    if upper == source {
+        return;
+    }
+    let seed = rig.template.join("runtime-seed/drop");
+    if !keeps_apart(rig._dir.path(), "probe-a", "PROBE-A") {
+        return;
+    }
+    std::fs::create_dir(seed.join(&upper)).unwrap();
+    std::fs::write(seed.join(&upper).join("a.csv"), b"x\n").unwrap();
+    let yaml = std::fs::read(rig.template.join("sources").join(format!("{source}.yaml"))).unwrap();
+    std::fs::write(
+        rig.template.join("sources").join(format!("{upper}.yaml")),
+        yaml,
+    )
+    .unwrap();
+    let refused = seed_drop_files(&rig.template, &rig.layout, &owner()).unwrap_err();
+    assert!(refused.contains("case"), "{refused}");
+    assert!(!rig.layout.drops().exists());
+}
+
+#[test]
+fn a_target_with_other_bytes_over_the_cap_is_refused_without_reading_it_all() {
+    let rig = rig();
+    let (source, name, _) = first_seed(&rig);
+    let folder = rig.layout.drop(&source);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join(&name), vec![b'a'; 1024 * 1024 + 10]).unwrap();
+    let refused = seed_drop_files(&rig.template, &rig.layout, &owner()).unwrap_err();
+    assert!(refused.contains("other bytes"), "{refused}");
+}

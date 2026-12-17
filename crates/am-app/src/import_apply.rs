@@ -222,7 +222,14 @@ impl Applier {
     /// checked to be the one the path names before any byte is written,
     /// and the bytes are read back through the same handle.
     fn copy(&self, seed: &Seed) -> Result<(), String> {
-        copy_new(&self.knowledge, &seed.target, &seed.bytes, 0o666, 0o777)
+        copy_new(
+            &self.knowledge,
+            &seed.target,
+            &seed.bytes,
+            0o666,
+            0o777,
+            &|| Ok(()),
+        )
     }
 }
 
@@ -239,6 +246,7 @@ pub(crate) fn copy_new(
     bytes: &[u8],
     file_mode: u32,
     dir_mode: u32,
+    guard: &dyn Fn() -> Result<(), String>,
 ) -> Result<(), String> {
     use std::io::{Read, Seek};
     let dir = target.parent().unwrap_or(top).to_path_buf();
@@ -269,6 +277,7 @@ pub(crate) fn copy_new(
         .open(target)
         .map_err(|e| format!("cannot create {}: {e}", target.display()))?;
     still_here(top, &f, &dir, target)?;
+    guard()?;
     f.write_all(bytes)
         .and_then(|()| f.sync_all())
         .map_err(|e| format!("cannot write {}: {e}", target.display()))?;
@@ -284,7 +293,8 @@ pub(crate) fn copy_new(
             if emptied { ", so it was emptied" } else { "" }
         ));
     }
-    still_here(top, &f, &dir, target)
+    still_here(top, &f, &dir, target)?;
+    guard()
 }
 
 /// `folder` is a plain folder: no link, nothing else. `Ok(false)` when it

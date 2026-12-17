@@ -17,7 +17,7 @@ context:
   - '{project-root}/AGENTS.md'
 warnings: []
 deferred: []
-source_seal: 4b7ea1fd5a239d5f666368685fdc53a12c85a167bcdfc826af98e594bcf6caec
+source_seal: 7227aea1124cb25027252ccd34ca62d89fc0acc231bc9214eab865c2b8dc4310
 ---
 
 # Plan: story 4.19, the sample's synthetic drop files
@@ -81,6 +81,25 @@ error: command `cargo test --no-run --message-format=json-render-diagnostics --p
 - Green: the 14 new tests, am-app `department_cli` and `golden_local`, am-e2e `widening_import_*`, all 573 am-config tests, `xtask` denylist, runtime-paths, check-forbid, check-deps, register, fixed-hosts, seam-guard, clippy `-D warnings` on am-app.
 - Not run here: `agentic validate --template` (the hook refused running the built binary by path; the commit's gate runs `just validate`).
 
+### Review round 1 (read-only, head 419e370: nothing medium or above; lows)
+
+Fixes: (1) the runtime folder's (dev, ino) is recorded at the first check and compared again after each create (`copy_new` takes a guard closure called beside `still_here`; 4.11b passes a no-op); (2) an existing target is opened, its inode compared with the lstat result, its type checked on the handle, and read through `take(FILE_MAX + 1)`; (3) two names that differ only in ASCII case (files, and Source folders) refuse the template before any copy; (4) tests: second name (hard link), the 32-file cap, case collisions, the runtime folder swapped between check and copy, a target over the cap.
+
+Known limits, not fixed (coordinator, 2026-12-18): a drop folder that already exists with looser modes keeps its modes (only folders this apply creates are 0700); the template's seed file is opened by `File::open` before its inode is compared, so a FIFO swapped in for it after the walk could block that open (the template is the app's own shipped sample).
+
+The case-collision tests run to their assertions only on a case-sensitive volume (Linux CI); on APFS they return early, so a unit test in `sample_seed.rs` covers the pure name check on every volume.
+
+### Red run (round 1)
+
+Before any round 1 source change, `CARGO_TARGET_DIR=~/cargo-target/s419 cargo nextest run -p am-app --test sample_drop_swap --no-fail-fast` (the 19 tests of `sample_drop_seed` already pass on this case-insensitive volume, as noted):
+
+```text
+error[E0432]: unresolved import `am_app::sample_seed::seed_drop_files_with`
+error: could not compile `am-app` (test "sample_drop_swap") due to 1 previous error
+error: command `cargo test --no-run --message-format=json-render-diagnostics --package=am-app --test=sample_drop_swap` exited with code 101
+```
+
 ## Finishes
 
 - finished 2026-12-17T19:42:15Z, source 4b7ea1fd5a23
+- finished 2026-12-17T20:10:09Z, source 7227aea1124c
