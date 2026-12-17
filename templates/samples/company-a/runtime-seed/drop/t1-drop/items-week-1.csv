@@ -1,0 +1,6 @@
+item_id,received,text,status
+I-1001,2026-01-05T09:10:00Z,Synthetic item one: a sample request about a delayed delivery,new
+I-1002,2026-01-05T09:42:00Z,Synthetic item two: a sample question about a billing line,new
+I-1003,2026-01-05T11:15:00Z,Synthetic item three: a sample note asking for a status update,new
+I-1004,2026-01-06T08:30:00Z,Synthetic item four: a sample complaint about a missing page,new
+I-1005,2026-01-06T14:05:00Z,Synthetic item five: a sample request to change a contact detail,new
