@@ -25,6 +25,7 @@ pub use crate::gate::{GateContext, gate};
 pub use crate::run::{
     NoKeyInRuns, Providers, ProvidersFactory, RunContext, RunEgress, RunProviders, RunWiring,
     StopContext, fixed, fixed_with_discovery, run, status, stop, system_clock, wired_providers,
+    wired_providers_with_keys,
 };
 
 /// `agentic stop --release` (epic 4 story 4); see [`crate::stop_hold`].

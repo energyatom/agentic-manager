@@ -9,11 +9,18 @@
 //!   step's provider is the existing OpenAI-compatible adapter on that
 //!   client, built once at plan time on the endpoint the step was priced on
 //!   (DR-185), its requests naming the seat (AD-12).
-//! - Only a reserved local Account (`local-lmstudio`, `local-ollama`) or a
-//!   keyless `openai-compatible` Account at `http://127.0.0.1:<port>` is
-//!   called. Every other Account, a keyed loopback one included, is refused
-//!   in words naming 4.18 before any run row, provider, Keychain read or
-//!   request ([`cloud_refusal`]).
+//! - Story 4.18b (AD-15, AD-16, AD-17; DR-093, DR-100): a reserved local
+//!   Account (`local-lmstudio`, `local-ollama`), a keyless
+//!   `openai-compatible` Account at `http://127.0.0.1:<port>`, or a listed
+//!   Account whose destination (provider, scheme, host, port) the project's
+//!   approved grant set records as it is now is called ([`callable`]).
+//!   Every other Account is refused in words naming its destination and
+//!   Reload before any run row, provider, Keychain read or request
+//!   ([`not_callable_words`]). [`wired_providers_with_keys`] (the binary's
+//!   factory since 4.18b) hands the run's egress client a store that reads
+//!   the Keychain only for the keyed Accounts the record lets the run call
+//!   ([`ApprovedKeys`]); [`wired_providers`] keeps [`NoKeyInRuns`] (tests
+//!   and the smoke discovery).
 //! - A keyless Account passes AD-15's Key-use check at plan time, against
 //!   the Accounts file bytes the run pinned.
 //! - Since story 3.8 a run calls the seat's own model (or the company
@@ -29,7 +36,7 @@
 //!   it (fake calls, a fake egress for the window read). [`fixed`] checks
 //!   no window.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,7 +49,7 @@ use am_domain::{
     SecretError, SecretStore, SecretString,
 };
 use am_providers::{AnthropicProvider, OllamaNativeProvider, OpenAiCompatProvider};
-use am_store::RunDestination;
+use am_store::{ApprovedDestination, RunDestination};
 
 use crate::egress::{ProjectDirectory, StoreAuditSink};
 use crate::prices::Place;
@@ -79,6 +86,10 @@ pub struct RunWiring {
     /// Story 4.25 (AD-19): the local Accounts' call limits from the
     /// Accounts file the run pinned, for the egress client's idle limit.
     pub(crate) call_limits: BTreeMap<String, Duration>,
+    /// Story 4.18b: the keyed Accounts whose destination the project's
+    /// approved grant set records as the Accounts file the run pinned gives
+    /// it; the only keys [`wired_providers_with_keys`]'s store reads.
+    pub(crate) keyed: BTreeSet<String>,
 }
 
 /// One run's providers.
@@ -221,6 +232,70 @@ pub fn wired_providers(egress: RunEgress) -> ProvidersFactory {
     })
 }
 
+/// Story 4.18b (AD-15 *Key use*, AD-17; DR-205): the binary's factory. As
+/// [`wired_providers`], but the run's egress client holds [`ApprovedKeys`]
+/// over `keychain`: it reads the key of an Account only when the project's
+/// approved grant set records that Account's destination as it is now.
+pub fn wired_providers_with_keys(
+    egress: RunEgress,
+    keychain: Arc<dyn SecretStore>,
+) -> ProvidersFactory {
+    Arc::new(move |wiring: &RunWiring| {
+        let directory = ProjectDirectory::open(&wiring.root, &wiring.places)?
+            .with_call_limits(wiring.call_limits.clone());
+        let client = egress(
+            Arc::new(directory),
+            Arc::new(ApprovedKeys {
+                inner: keychain.clone(),
+                allowed: wiring.keyed.clone(),
+            }),
+            Arc::new(StoreAuditSink::new(wiring.writer.clone())),
+        );
+        Ok(RunProviders::Wired(client, wiring.raw_stream.clone()))
+    })
+}
+
+/// Story 4.18b: the `SecretStore` a run's egress client holds in the
+/// binary: a read of an Account in `allowed` goes to the Keychain; any
+/// other read, and every write or delete, is refused with nothing read.
+pub struct ApprovedKeys {
+    inner: Arc<dyn SecretStore>,
+    allowed: BTreeSet<String>,
+}
+
+impl ApprovedKeys {
+    fn refused(account: &str) -> SecretError {
+        SecretError::Store(format!(
+            "the Account `{account}` is not one this run may call (no person approved where it sends its calls for this project), so its key was not read"
+        ))
+    }
+}
+
+impl SecretStore for ApprovedKeys {
+    fn exists(&self, account: &str) -> Result<bool, SecretError> {
+        if !self.allowed.contains(account) {
+            return Err(Self::refused(account));
+        }
+        self.inner.exists(account)
+    }
+    fn get(&self, account: &str) -> Result<Option<SecretString>, SecretError> {
+        if !self.allowed.contains(account) {
+            return Err(Self::refused(account));
+        }
+        self.inner.get(account)
+    }
+    fn set(&self, _account: &str, _secret: SecretString) -> Result<(), SecretError> {
+        Err(SecretError::Store(
+            "a run never stores a key; nothing was written".into(),
+        ))
+    }
+    fn delete(&self, _account: &str) -> Result<(), SecretError> {
+        Err(SecretError::Store(
+            "a run never deletes a key; nothing was deleted".into(),
+        ))
+    }
+}
+
 /// The `SecretStore` a run's egress client holds (owner Q2(a)): every call
 /// refuses, so no run path can reach the Keychain before epic 4 story 18,
 /// which replaces it with the Keychain when it lifts the cloud refusal.
@@ -247,18 +322,69 @@ impl SecretStore for NoKeyInRuns {
     }
 }
 
-/// Owner Q2 (2026-11-30: the words name epic 4 story 18): a step on any
-/// Account but a reserved local one or a keyless loopback one.
-pub(crate) fn cloud_refusal(step: &str, model: &ModelRef, not_done: &str) -> String {
-    format!(
-        "step `{step}` runs on the cloud Account `{}` (model {}): `agentic run` does not call cloud Accounts until epic 4 story 18 (\"Outside edits and startup that widen wait for the two-step confirmation\") ships, so no key was read and nothing was sent. Choose a local model for the seat (local-lmstudio, local-ollama or a keyless Account on this Mac) to run it now. {not_done}",
-        model.account, model.model
-    )
+/// Story 4.18b: the destinations the project's approved grant set
+/// records, by Account id, or why that record cannot be trusted.
+pub(crate) type Approved = Result<BTreeMap<String, ApprovedDestination>, String>;
+
+/// The destination of a listed Account at `place` (provider, scheme, host,
+/// port, from `endpoint_of`); none for a reserved one.
+pub(crate) fn destination_of(place: &Place) -> Option<ApprovedDestination> {
+    match place {
+        Place::Reserved => None,
+        Place::Listed { account, endpoint } => Some(ApprovedDestination {
+            account_id: account.id.clone(),
+            provider: account.provider.clone(),
+            scheme: endpoint.scheme.to_string(),
+            host: endpoint.host.clone(),
+            port: endpoint.port,
+        }),
+    }
 }
 
-/// Whether a run may call `place` before 4.18: a reserved local Account, or
-/// a keyless `openai-compatible` Account at `http://127.0.0.1:<port>`.
-pub(crate) fn callable_before_4_18(place: &Place) -> bool {
+/// A destination as words: `<provider> at <scheme>://<host>:<port>`.
+pub(crate) fn shown_destination(d: &ApprovedDestination) -> String {
+    format!("{} at {}://{}:{}", d.provider, d.scheme, d.host, d.port)
+}
+
+/// Why a run may not call an Account (story 4.18b).
+pub(crate) enum NotCallable {
+    /// No person approved where it sends calls for this project.
+    Unrecorded(Box<ApprovedDestination>),
+    /// A person approved another destination than the one it has now.
+    Moved {
+        was: Box<ApprovedDestination>,
+        now: Box<ApprovedDestination>,
+    },
+    /// The record cannot be trusted.
+    Untrusted(String),
+}
+
+/// Story 4.18b (replaces `callable_before_4_18`): whether a run may call
+/// `place`: a reserved local Account; a keyless `openai-compatible` Account
+/// at `http://127.0.0.1:<port>` (as before, recorded or not unless its
+/// record says another place); or a listed Account whose recorded
+/// destination is its destination now.
+pub(crate) fn callable(place: &Place, approved: &Approved) -> Result<(), NotCallable> {
+    let Some(now) = destination_of(place) else {
+        return Ok(());
+    };
+    let recorded = match approved {
+        Ok(map) => map.get(&now.account_id),
+        Err(e) => return Err(NotCallable::Untrusted(e.clone())),
+    };
+    match recorded {
+        Some(was) if *was == now => Ok(()),
+        Some(was) => Err(NotCallable::Moved {
+            was: Box::new(was.clone()),
+            now: Box::new(now),
+        }),
+        None if keyless_loopback(place) => Ok(()),
+        None => Err(NotCallable::Unrecorded(Box::new(now))),
+    }
+}
+
+/// A keyless `openai-compatible` Account at `http://127.0.0.1:<port>`.
+fn keyless_loopback(place: &Place) -> bool {
     match place {
         Place::Reserved => true,
         Place::Listed { account, endpoint } => {
@@ -266,6 +392,39 @@ pub(crate) fn callable_before_4_18(place: &Place) -> bool {
                 && endpoint.loopback
                 && am_config::key_state(account) == KeyState::None
         }
+    }
+}
+
+/// The words of a refused Account (`what`: the step or link that runs on
+/// it), ending with `not_done` when given.
+pub(crate) fn not_callable_words(
+    what: &str,
+    model: &ModelRef,
+    why: &NotCallable,
+    not_done: &str,
+) -> String {
+    let account = &model.account;
+    let body = match why {
+        NotCallable::Unrecorded(now) => format!(
+            "{what} runs on the Account `{account}` (model {}), whose calls go to {}; a person has not approved that destination for this project, so no key was read and nothing was sent. Review it in the app (Reload), which records where this project's Accounts send their calls",
+            model.model,
+            shown_destination(now)
+        ),
+        NotCallable::Moved { was, now } => format!(
+            "{what} runs on the Account `{account}` (model {}), whose calls now go to {}, not to {} where a person approved them for this project, so no key was read and nothing was sent. Review it in the app (Reload) before anything runs",
+            model.model,
+            shown_destination(now),
+            shown_destination(was)
+        ),
+        NotCallable::Untrusted(e) => format!(
+            "{what} runs on the Account `{account}` (model {}), and the record of where this project's Accounts send their calls cannot be trusted ({e}), so no key was read and nothing was sent. Review it in the app (Reload) before anything runs",
+            model.model
+        ),
+    };
+    if not_done.is_empty() {
+        body
+    } else {
+        format!("{body}. {not_done}")
     }
 }
 
@@ -458,26 +617,53 @@ pub(crate) async fn wired_step(
                     "this Mac's Accounts file changed while the run was planned; run it again. {not_done}"
                 ));
             }
+            // Story 4.18b: the adapter by provider, as `agentic accounts
+            // test` builds it; a keyed Account's requests name its Keychain
+            // entry (read by am-net through the run's store, which gives
+            // only the keys the approved record allows).
+            let state = am_config::key_state(account);
+            let keyed = state != KeyState::None;
+            let files = file_inputs_policy(&account.provider, project_caps);
+            let adapter: Arc<dyn LlmProvider> =
+                if account.provider == crate::accounts::ANTHROPIC_PROVIDER {
+                    Arc::new(files.apply_anthropic(
+                        AnthropicProvider::new(client.clone(), id).with_seat(seat),
+                    ))
+                } else {
+                    let compat =
+                        OpenAiCompatProvider::new(client.clone(), id, endpoint.call_base())
+                            .with_seat(seat);
+                    let compat = if keyed {
+                        compat.with_auth(am_domain::AuthRef {
+                            scheme: am_domain::AuthScheme::Bearer,
+                            account_id: id.to_string(),
+                        })
+                    } else {
+                        compat
+                    };
+                    Arc::new(
+                        output_limit_policy(&account.provider, project_caps)
+                            .apply(files.apply_compat(compat)),
+                    )
+                };
             (
-                Arc::new(
-                    output_limit_policy(&account.provider, project_caps).apply(
-                        file_inputs_policy(&account.provider, project_caps).apply_compat(
-                            OpenAiCompatProvider::new(client.clone(), id, endpoint.call_base())
-                                .with_seat(seat),
-                        ),
-                    ),
-                ) as Arc<dyn LlmProvider>,
+                adapter,
                 RunDestination {
                     account_id: id.to_string(),
                     provider: account.provider.clone(),
                     scheme: endpoint.scheme.to_string(),
                     host: endpoint.host.clone(),
                     port: endpoint.port,
-                    key_state: KeyState::None.recorded().to_string(),
+                    key_state: state.recorded().to_string(),
                 },
             )
         }
     };
+    // A network failure is a local server that is not answering only on
+    // this Mac; a cloud Account's errors keep their own words.
+    if !place.local() {
+        return Ok((provider, destination));
+    }
     let words = LocalWords {
         inner: provider,
         account: id.to_string(),
@@ -485,6 +671,67 @@ pub(crate) async fn wired_step(
         port: destination.port,
     };
     Ok((Arc::new(words), destination))
+}
+
+/// Story 4.18b (DR-288; until epic 12's folder two-step): `inner`, a listed
+/// Account's provider whose calls leave this Mac, refusing every request
+/// that carries a file part before anything is sent, in words naming the
+/// file. It reports its calls off this Mac.
+pub fn off_this_mac(inner: Arc<dyn LlmProvider>) -> Arc<dyn LlmProvider> {
+    Arc::new(OffThisMac { inner })
+}
+
+struct OffThisMac {
+    inner: Arc<dyn LlmProvider>,
+}
+
+impl OffThisMac {
+    fn refuse_files(request: &ChatRequest) -> Result<(), ProviderError> {
+        let parts = request.file_parts();
+        let Some((_, media_type)) = parts.first() else {
+            return Ok(());
+        };
+        let named: Vec<String> = parts
+            .iter()
+            .map(|(name, _)| crate::user::shown(name))
+            .collect();
+        Err(ProviderError::Unsupported {
+            media_type: media_type.clone(),
+            model: request.model.clone(),
+            message: format!(
+                "{} is not sent to the model {} off this Mac: a file goes to a cloud model only after the two-step folder-link confirmation, which arrives with epic 12; nothing was sent",
+                named.join(", "),
+                request.model
+            ),
+        })
+    }
+}
+
+impl LlmProvider for OffThisMac {
+    fn account_id(&self) -> String {
+        self.inner.account_id()
+    }
+    fn capabilities(&self, model: &str) -> ModelCapabilities {
+        self.inner.capabilities(model)
+    }
+    fn check_file_parts(&self, request: &ChatRequest) -> Result<(), ProviderError> {
+        Self::refuse_files(request)?;
+        self.inner.check_file_parts(request)
+    }
+    fn reports_off_this_mac(&self, _model: &str) -> bool {
+        true
+    }
+    fn stream(
+        &self,
+        request: ChatRequest,
+        cancel: Arc<dyn CancelSignal>,
+        sink: Arc<dyn EventSink>,
+    ) -> BoxFuture<Result<ChatOutcome, ProviderError>> {
+        if let Err(e) = Self::refuse_files(&request) {
+            return Box::pin(async move { Err(e) });
+        }
+        self.inner.stream(request, cancel, sink)
+    }
 }
 
 /// A local Account's provider whose network failures are named as a local

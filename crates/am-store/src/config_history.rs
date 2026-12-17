@@ -2,11 +2,11 @@
 //! apply order, its readers and [`StoreConfigHistory`], the adapter behind
 //! `am_domain::ConfigHistory`.
 //!
-//! - `BeginConfigIntent` inserts the intent row (file, kind, the entry it acts
+//! - `ConfigIntent::Begin` inserts the intent row (file, kind, the entry it acts
 //!   on, both sha256 values, both byte strings and the diff), audited
 //!   `config.intent_opened`. The hashes must be the bytes' sha256, so `args`
 //!   can only ever hold hashes.
-//! - `CommitConfigEntry` deletes the intent and inserts the History entry in
+//! - `ConfigIntent::Commit` deletes the intent and inserts the History entry in
 //!   one transaction, audited `config.edited`, `config.undone`,
 //!   `config.restored`, `config.outside_edit` (story 1.9),
 //!   `config.migrated` (story 1.10; also a `removal`, story 2.13) or
@@ -605,11 +605,11 @@ impl ConfigHistory for StoreConfigHistory {
     fn begin_intent(&self, actor: Actor, intent: NewIntent) -> Result<String, HistoryError> {
         let id = new_id();
         self.writer
-            .exec(
+            .config_intent(
                 actor,
-                WriteCommand::BeginConfigIntent {
+                crate::ConfigIntent::Begin {
                     id: id.clone(),
-                    intent,
+                    intent: Box::new(intent),
                 },
             )
             .map_err(history_error)?;
@@ -618,9 +618,9 @@ impl ConfigHistory for StoreConfigHistory {
 
     fn commit_entry(&self, actor: Actor, intent_id: String) -> Result<HistoryEntry, HistoryError> {
         self.writer
-            .exec(
+            .config_intent(
                 actor,
-                WriteCommand::CommitConfigEntry {
+                crate::ConfigIntent::Commit {
                     intent_id: intent_id.clone(),
                 },
             )

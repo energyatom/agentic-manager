@@ -55,7 +55,9 @@ pub(crate) fn current_snapshot(
         Ok(snapshot) => snapshot,
         Err(words) => return Err(outside.err().unwrap_or(words)),
     };
-    if let Err(held) = crate::grant_hold::check_reader(grants, root, &snapshot, not_done) {
+    let held = crate::grant_hold::check_reader(grants, root, &snapshot, not_done)
+        .and_then(|()| crate::grant_hold::check_destinations(grants, places, &snapshot, not_done));
+    if let Err(held) = held {
         return Err(match outside {
             Err(changed) => format!("{held}\n{changed}"),
             Ok(()) => held,

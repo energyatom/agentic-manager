@@ -364,7 +364,8 @@ async fn look(
     // too, against the snapshot it watches with: nothing is started while
     // that config widens beyond what a person approved on this Mac (the
     // serve startup line and `GET /api/v1/config/hold` say why).
-    if crate::grant_hold::check(&parts.store, &parts.root, snapshot, "").is_err() {
+    if crate::grant_hold::check_all(&parts.store, &parts.places, &parts.root, snapshot, "").is_err()
+    {
         return settling;
     }
     // A load not started (no helper, the daily limit) is tried again

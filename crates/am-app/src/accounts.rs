@@ -133,6 +133,8 @@ const OPENAI: &str = "openai";
 const OPENAI_COMPATIBLE: &str = "openai-compatible";
 /// The `openai-compatible` provider, as `agentic run` names it (story 2.6).
 pub(crate) const OPENAI_COMPATIBLE_PROVIDER: &str = OPENAI_COMPATIBLE;
+/// The Anthropic provider's name (story 4.18b: a run picks its adapter).
+pub(crate) const ANTHROPIC_PROVIDER: &str = ANTHROPIC;
 
 /// The three providers as a refusal or a hint names them.
 const PROVIDERS: &str =

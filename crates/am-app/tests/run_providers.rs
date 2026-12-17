@@ -79,12 +79,10 @@ const NOT_STARTED: &str = "No run was started";
 /// The words of the store a run is handed (Q2(a)).
 const NO_KEY_IN_RUNS: &str = "a run reads no key before epic 4 story 18";
 
-/// Row 19's words (Q2), exactly, before `. No run was started`; they name
-/// epic 4 story 18 (owner, 2026-11-30).
+/// Row 19's words (Q2), as story 4.18b words them: how they begin (the
+/// destination follows) before "a person has not approved".
 fn cloud_refusal(step: &str, account: &str, model: &str) -> String {
-    format!(
-        "step `{step}` runs on the cloud Account `{account}` (model {model}): `agentic run` does not call cloud Accounts until epic 4 story 18 (\"Outside edits and startup that widen wait for the two-step confirmation\") ships, so no key was read and nothing was sent. Choose a local model for the seat (local-lmstudio, local-ollama or a keyless Account on this Mac) to run it now"
-    )
+    format!("step `{step}` runs on the Account `{account}` (model {model}), whose calls go to ")
 }
 
 /// Story 3.8: a registry whose backoffs take no time (the waits are
@@ -734,7 +732,13 @@ async fn a_cloud_account_is_refused_before_any_keychain_read() {
             "{account}: row 19's words:\n{words}\n---\n{}",
             ran.all()
         );
-        assert!(ran.err.contains("epic 4 story 18"), "{}", ran.all());
+        assert!(
+            ran.err
+                .contains("a person has not approved that destination for this project, so no key was read and nothing was sent"),
+            "{}",
+            ran.all()
+        );
+        assert!(ran.err.contains("Reload"), "{}", ran.all());
         assert!(ran.err.contains(NOT_STARTED), "{account}: {}", ran.all());
         ran.no_run_line();
         assert!(env.runs(&root).is_empty(), "{account}: no run row");
@@ -985,7 +989,8 @@ async fn runs_leave_a_cloud_fallback_out_until_4_18() {
         .lines()
         .find(|l| l.starts_with(note))
         .unwrap_or_else(|| panic!("the 4.18 note on stdout:\n{note}\n---\n{}", ran.all()));
-    assert!(line.contains("epic 4 story 18"), "{line}");
+    // Story 4.18b (DR-236): the seat's own model is on this Mac.
+    assert!(line.contains("never falls back to one off it"), "{line}");
     assert!(
         !line.contains("LM Studio"),
         "the local fallback is used: {line}"

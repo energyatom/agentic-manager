@@ -50,12 +50,33 @@ pub struct Patch {
     /// role template shipped in the binary: its capabilities and their
     /// tools are the template's own, so not widening (AD-15).
     pub(crate) shipped_seat: Option<String>,
+    /// Story 4.18b (PR 211 question 3): each document id no step of the
+    /// before side declares, with the team that last declared it in an
+    /// approved version and how many versions it holds. A declaration from
+    /// another team takes those versions over.
+    pub(crate) last_owners: BTreeMap<String, LastOwner>,
+}
+
+/// The team that last declared a document id in an approved version of
+/// the project's config, and how many versions of it the store holds
+/// (story 4.18b).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastOwner {
+    pub team: String,
+    pub versions: u32,
 }
 
 impl Patch {
     /// A plain write.
     pub fn plain() -> Patch {
         Patch::default()
+    }
+
+    /// This patch, judging a declaration of an id of `owners` (no step of
+    /// the before side declares it) against its last owner (story 4.18b).
+    pub fn with_last_owners(mut self, owners: BTreeMap<String, LastOwner>) -> Patch {
+        self.last_owners = owners;
+        self
     }
 }
 
@@ -161,18 +182,24 @@ pub fn held_widenings(
     approved: Option<&BTreeMap<String, Vec<u8>>>,
     current: &ConfigSnapshot,
 ) -> Vec<Widening> {
+    held_widenings_with(root, approved, current, &Patch::plain())
+}
+
+/// [`held_widenings`] with `patch` (story 4.18b: the hold passes the last
+/// owners of the document ids the approved files no longer declare).
+pub fn held_widenings_with(
+    root: &Path,
+    approved: Option<&BTreeMap<String, Vec<u8>>>,
+    current: &ConfigSnapshot,
+    patch: &Patch,
+) -> Vec<Widening> {
     let before = match approved {
         None => Some(current.empty_grants()),
         Some(files) => crate::snapshot_of_files(root, files.clone())
             .ok()
             .and_then(|loaded| loaded.snapshot),
     };
-    is_widening(
-        before.as_ref(),
-        Some(current),
-        APPROVED_LABEL,
-        &Patch::plain(),
-    )
+    is_widening(before.as_ref(), Some(current), APPROVED_LABEL, patch)
 }
 
 /// The widenings of a change of this Mac's Accounts from `before` to
@@ -1923,6 +1950,29 @@ impl Cx<'_> {
                         "Moves the document {doc} from team {old} to team {team}, which takes over its versions."
                     ),
                 );
+            } else if !before.contains_key(doc)
+                && let Some(last) = self.patch.last_owners.get(doc)
+                && last.versions > 0
+                && &last.team != team
+            {
+                // Story 4.18b (PR 211 question 3): no step declared it
+                // before, but its versions are kept; another team's
+                // declaration takes them over.
+                let file = files.get(doc).cloned().unwrap_or_default();
+                let n = last.versions;
+                let s = if n == 1 { "" } else { "s" };
+                // An empty team: no approved version named its owner.
+                let sentence = if last.team.is_empty() {
+                    format!(
+                        "Declares the document {doc} from team {team}; no step declared it, and no approved version of the config named its owner, so team {team} takes over its {n} version{s}."
+                    )
+                } else {
+                    format!(
+                        "Declares the document {doc} again from team {team}; no step declared it, and its last owner was team {}, so team {team} takes over its {n} version{s}.",
+                        last.team
+                    )
+                };
+                self.push(WideningKind::OwningTeam, &file, doc, team, sentence);
             }
         }
     }
@@ -2170,7 +2220,7 @@ fn off_mac(snap: &ConfigSnapshot, seat: &Seat) -> bool {
 }
 
 /// Each declared document id → the team of its declaring step's seat.
-fn document_owners(snap: &ConfigSnapshot) -> BTreeMap<String, String> {
+pub fn document_owners(snap: &ConfigSnapshot) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for wf in snap.workflows.values() {
         for st in &wf.steps {

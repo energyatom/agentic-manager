@@ -71,6 +71,10 @@
 //! `golden_local.rs` and `smoke.rs` (L2); the History port's intent steps
 //! `begin_intent`, `begin_proposal_intent` and `commit_entry` only in
 //! am-config, am-store, am-testkit and the port (L4).
+//!
+//! Story 4.18b: `approve_grant_set_with_destinations` is named only in
+//! am-store and `crates/am-app/src/grant_hold.rs`; the user Accounts
+//! file's `take_in_outside_edit` only in am-config and the grant hold.
 
 use std::path::Path;
 
@@ -117,7 +121,7 @@ const INTENT_HOMES: &[&str] = &[
 ];
 const INTENT_WHY: &str = "names a History intent step (begin_intent, begin_proposal_intent or commit_entry) outside the config writer (am-config), the store (am-store), the test fake (am-testkit) and the port (crates/am-domain/src/config_history.rs); each intent carries the tracked_before_sha256 the approved grant set follows, so only the writer records one (story 4.18a, review round 2 of PR 213; AD-15, AD-16)";
 
-const SEAMS: [Seam; 25] = [
+const SEAMS: [Seam; 27] = [
     Seam {
         name: "Extractor",
         homes: &["crates/am-extract/src/", "crates/am-app/src/extract.rs"],
@@ -201,6 +205,20 @@ const SEAMS: [Seam; 25] = [
         definition: None,
         also: &[],
         why: "names the store's approve_grant_set outside am-store and crates/am-app/src/grant_hold.rs; the approved grant set is written only by a person's Reload confirmation and the app's own create baselines, both in the grant hold (story 4.18a, review round 1 of PR 213; AD-15, AD-16)",
+    },
+    Seam {
+        name: "approve_grant_set_with_destinations",
+        homes: &["crates/am-store/src/", "crates/am-app/src/grant_hold.rs"],
+        definition: None,
+        also: &[],
+        why: "names the store's approve_grant_set_with_destinations outside am-store and crates/am-app/src/grant_hold.rs; where a project's Accounts send their calls is recorded only by a person's Reload confirmation in the grant hold (story 4.18b; AD-15, AD-16, AD-17)",
+    },
+    Seam {
+        name: "take_in_outside_edit",
+        homes: &["crates/am-config/src/", "crates/am-app/src/grant_hold.rs"],
+        definition: None,
+        also: &[],
+        why: "names the config writer's take_in_outside_edit outside am-config and crates/am-app/src/grant_hold.rs; this Mac's Accounts file's outside change is taken in only by a person's Reload confirmation (story 4.18b; AD-16, AD-17)",
     },
     Seam {
         name: "baseline_created",
