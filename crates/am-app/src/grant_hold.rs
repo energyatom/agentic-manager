@@ -829,20 +829,34 @@ impl ConfigReloader for Reloader {
 /// `by`; held (or the hold cannot be read): the notice is raised or
 /// refreshed with the hold's words. A failure to write it is not the
 /// Reload's: the next start raises it again.
-fn settle_hold_notice(reloader: &dyn ConfigReloader, store: &Store, by: Actor) {
-    let words = match reloader.hold() {
-        Ok(hold) if !hold.held => {
-            let _ = store
-                .writer()
-                .exec(by, am_store::WriteCommand::CloseHeldNotice);
-            return;
-        }
-        Ok(hold) => hold.words,
-        Err(e) => format!(
+///
+/// Verify of 27de355 (LOW 1): the store cannot see the files on disk, so
+/// after the close the hold is read again; an outside edit that landed
+/// between the first read and the close holds then, and its notice is
+/// raised.
+pub fn settle_hold_notice(reloader: &dyn ConfigReloader, store: &Store, by: Actor) {
+    if let Some(words) = held_words(reloader) {
+        let _ = notice_hold(store, &words);
+        return;
+    }
+    let _ = store
+        .writer()
+        .exec(by, am_store::WriteCommand::CloseHeldNotice);
+    if let Some(words) = held_words(reloader) {
+        let _ = notice_hold(store, &words);
+    }
+}
+
+/// The hold's words while the project is held (or the hold cannot be
+/// read); `None` when it is not held.
+fn held_words(reloader: &dyn ConfigReloader) -> Option<String> {
+    match reloader.hold() {
+        Ok(hold) if !hold.held => None,
+        Ok(hold) => Some(hold.words),
+        Err(e) => Some(format!(
             "The approved grant set could not be read ({e}), so nothing runs until it can. {HOLD_FIX}."
-        ),
-    };
-    let _ = notice_hold(store, &words);
+        )),
+    }
 }
 
 impl Reloader {

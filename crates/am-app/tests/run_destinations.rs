@@ -1043,6 +1043,77 @@ async fn a_run_journals_the_path_of_its_accounts_destination() {
     assert_eq!(tenant.host, "models.example.test");
 }
 
+/// A reloader whose hold says not held on its first read and held after:
+/// an outside edit lands between the fresh hold and the close.
+struct EditedMidSettle {
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl am_server::ConfigReloader for EditedMidSettle {
+    fn check(&self) -> Result<am_server::ReloadPreview, am_server::ReloadRefusal> {
+        unreachable!("settling never checks")
+    }
+    fn reload(
+        &self,
+        _by: am_domain::Actor,
+        _files_hash: &str,
+        _shown: &[am_domain::widening::Widening],
+        _typed_source_ids: &[String],
+    ) -> Result<am_api::ConfigReloadedDto, am_server::ReloadRefusal> {
+        unreachable!("settling never reloads")
+    }
+    fn hold(&self) -> Result<am_api::ConfigHoldDto, String> {
+        let n = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(am_api::ConfigHoldDto {
+            held: n > 0,
+            first_load: false,
+            widenings: Vec::new(),
+            changed_files: Vec::new(),
+            words: if n > 0 {
+                "held: an edit landed after the check".into()
+            } else {
+                "Nothing is held".into()
+            },
+        })
+    }
+}
+
+/// Verify of 27de355 (LOW 1): an outside edit landing between the fresh
+/// hold that says not held and the close leaves a hold notice open (the
+/// close is checked again after it is written, and the hold raised).
+#[test]
+fn an_edit_between_the_check_and_the_close_leaves_the_notice_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = am_store::Store::open(&dir.path().join("state.db")).unwrap();
+    am_app::grant_hold::notice_hold(&store, "held: before the Reload").unwrap();
+    let reloader = EditedMidSettle {
+        reads: std::sync::atomic::AtomicUsize::new(0),
+    };
+    am_app::grant_hold::settle_hold_notice(
+        &reloader,
+        &store,
+        am_domain::HumanActor::new("owner", "Owner").into(),
+    );
+    let open: Vec<_> = store
+        .reader()
+        .unwrap()
+        .open_notices()
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.kind == am_store::NOTICE_CONFIG_HELD)
+        .collect();
+    assert_eq!(
+        open.len(),
+        1,
+        "the hold that stands keeps a notice: {open:?}"
+    );
+    assert!(
+        matches!(open[0].detail.content(), am_domain::UntrustedContent::Text(t) if t.contains("an edit landed")),
+        "{:?}",
+        open[0].detail
+    );
+}
+
 /// Story 4.18c (ticket 18: "the Inbox ... say[s] why"): the app raises one
 /// `config_held` notice for a hold, its words stored as untrusted detail;
 /// while it is open, another hold adds none; once a person dismissed it, the

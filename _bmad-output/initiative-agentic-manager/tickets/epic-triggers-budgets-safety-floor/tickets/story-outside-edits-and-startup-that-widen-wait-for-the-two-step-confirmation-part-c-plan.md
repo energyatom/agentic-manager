@@ -15,7 +15,7 @@ review_loop_iteration: 0
 context:
   - '{project-root}/AGENTS.md'
   - '{project-root}/_bmad-output/initiative-agentic-manager/tickets/epic-triggers-budgets-safety-floor/tickets/story-outside-edits-and-startup-that-widen-wait-for-the-two-step-confirmation-part-b-plan.md'
-source_seal: f6f0f1a9caa5d05526f0fd442e80851fa8ed25426dff88afe87484eff77a1815
+source_seal: d6f7a8e5248b5b665025dc16f8ce7c0f12a91f936bafa6424c834dff65379cec
 ---
 
 # Plan: story 4.18c
@@ -175,6 +175,26 @@ Way (b) fails first (an approval of the files as looked, edited since, closed th
 - MEDIUM: `grant_set::apply_approve` no longer closes the hold notice. The new `WriteCommand::CloseHeldNotice` (a person only; audited `notice.dismissed` per notice) closes the open `config_held` notices. am-app's `Reloader::reload`, once the approval is written, finishes the take-in (`take_in_after_approval`), then `settle_hold_notice` reads a fresh `hold()`: not held closes the notice as dismissed by the confirming person; held (or unreadable) raises or refreshes it through `RaiseNotice`'s one transaction, so a different hold after a close is raised in the same session. A write failure there is not the Reload's (the next start raises it). The trait's `hold` body moved, unchanged, to `Reloader::hold_now`.
 - NIT: the Verification run's line about the serve startup's notice call is gone.
 
+### Red run (verify of 27de355)
+
+Run on 2026-12-18 in the worktree (`CARGO_TARGET_DIR=~/cargo-target/s418c`) on the unchanged source of 27de355; only tests and this plan were edited.
+
+```text
+=== store
+        PASS [   0.324s] (3/4) am-store::run_path_hold_notice an_approval_leaves_the_held_notice_and_only_a_person_closes_it
+     Summary [   0.329s] 4 tests run: 4 passed, 0 skipped
+=== app
+error[E0603]: function `settle_hold_notice` is private
+error: could not compile `am-app` (test "run_destinations") due to 1 previous error
+```
+
+LOW 2 (every non-Human actor refused `CloseHeldNotice`) passes before: the store's check already refuses each; the loop guards it. LOW 1's test drives the settle step with a reloader whose hold says not held, then held (an edit landing between the check and the close); it needs the step public, and fails to compile first.
+
+### Verify of 27de355 (build notes)
+
+- LOW 1: the store cannot see the files on disk, so the close cannot carry a files hash it could check. Instead, `settle_hold_notice` (now public) reads the hold again after `CloseHeldNotice` is written, and if the project is held then it raises the hold notice with the hold's words. An edit landing between the first check and the close is caught by that second read; an edit after the second read is a hold beginning while the server runs (owner question 4).
+- LOW 2: `run_path_hold_notice` loops the refusal over every non-Human actor, as rule_11's `others()`.
+
 ### Verification run
 
 - `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`: clean.
@@ -182,6 +202,7 @@ Way (b) fails first (an approval of the files as looked, edited since, closed th
 - `cargo nextest run -p xtask -p am-engine`: 572 passed. `cargo xtask check-deps check-forbid denylist runtime-paths fixed-hosts seam-guard`: each passes.
 - Review round 1 of PR 219: fmt and clippy `-D warnings` clean; `cargo nextest run -p am-store -p am-domain -p am-api -p am-server -p am-config -p am-app -p am-e2e -p xtask`: 3,879 passed; the six xtask guards pass. The serve startup call is now driven by a test, through `announce_hold`.
 - Verify of ee9f411: fmt and clippy `-D warnings` clean; `cargo nextest run -p am-store -p am-domain -p am-api -p am-server -p am-config -p am-app -p am-e2e -p xtask`: 3,884 run, 3,883 passed; the one failure was `rule_11_no_engine_raise_or_resume::every_writer_command_is_classified` (the new command unclassified), classified, then 4 of 4 passed; the six xtask guards pass.
+- Verify of 27de355: fmt clean; clippy `-D warnings` on am-app and am-store clean; `run_destinations` and `run_path_hold_notice` 18 of 18, `widening_reload_cleanup_delete`, `widening_reload_destinations` and `rule_11_no_engine_raise_or_resume` 17 of 17; the commit gate runs the rest.
 - Not run: `am-app` with `test-support`, golden-local on a real model, the am-desktop build, a UI check (no UI in this story).
 
 ## Plan Change Log
@@ -205,3 +226,4 @@ Way (b) fails first (an approval of the files as looked, edited since, closed th
 - finished 2026-12-17T12:53:44Z, source 961522afa0dd
 - finished 2026-12-17T18:16:50Z, source cc3ce7046dd0
 - finished 2026-12-17T19:00:12Z, source f6f0f1a9caa5
+- finished 2026-12-17T20:26:51Z, source d6f7a8e5248b

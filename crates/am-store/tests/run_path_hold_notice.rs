@@ -133,6 +133,29 @@ fn a_copy_of_the_step_that_loses_a_notice_fails_and_rolls_back() {
     assert_eq!(notices(&path), before);
 }
 
+/// Every non-Human actor the app has (as rule_11's `others()`).
+fn others() -> Vec<Actor> {
+    vec![
+        Actor::System {
+            component: "scheduler".into(),
+        },
+        Actor::System {
+            component: "engine".into(),
+        },
+        Actor::System {
+            component: "server".into(),
+        },
+        Actor::Seat {
+            seat: "seat-a".into(),
+            run: uuid::Uuid::now_v7(),
+            step: "work".into(),
+        },
+        Actor::Assistant {
+            proposal: uuid::Uuid::now_v7(),
+        },
+    ]
+}
+
 fn held_notice(id: &str) -> NewNotice {
     NewNotice {
         id: id.into(),
@@ -196,7 +219,7 @@ fn an_approval_leaves_the_held_notice_and_only_a_person_closes_it() {
     store
         .writer()
         .exec(
-            app.clone(),
+            app,
             WriteCommand::RaiseNotice {
                 notice: held_notice(&id),
             },
@@ -219,12 +242,19 @@ fn an_approval_leaves_the_held_notice_and_only_a_person_closes_it() {
     let n = store.reader().unwrap().notice(&id).unwrap().unwrap();
     assert_eq!(n.status, "open", "the approval leaves it: {n:?}");
 
-    let refused = store.writer().exec(app, WriteCommand::CloseHeldNotice);
-    assert!(refused.is_err(), "only a person's confirmation closes it");
-    assert_eq!(
-        store.reader().unwrap().notice(&id).unwrap().unwrap().status,
-        "open"
-    );
+    // Verify of 27de355 (LOW 2): every non-Human actor the app has (as
+    // rule_11's `others()`) is refused, the notice left open.
+    for other in others() {
+        let refused = store
+            .writer()
+            .exec(other.clone(), WriteCommand::CloseHeldNotice);
+        assert!(refused.is_err(), "{other:?} does not close it");
+        assert_eq!(
+            store.reader().unwrap().notice(&id).unwrap().unwrap().status,
+            "open",
+            "{other:?}"
+        );
+    }
     store
         .writer()
         .exec(person, WriteCommand::CloseHeldNotice)
