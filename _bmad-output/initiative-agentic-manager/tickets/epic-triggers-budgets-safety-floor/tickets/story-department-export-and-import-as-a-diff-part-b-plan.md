@@ -18,7 +18,7 @@ context:
   - '{project-root}/_bmad-output/initiative-agentic-manager/tickets/epic-triggers-budgets-safety-floor/tickets/story-department-export-and-import-as-a-diff-plan.md'
 warnings: [owner-gates-open]
 deferred: []
-source_seal: 6299a3ebf407bd6b78cb87b0dc109a074e9567ced1921228d224c2a3061607cf
+source_seal: 85cf8d3c52e3229d46dc5d4b5ca5929c014c8c70aba65e348e82bb6af8039e8b
 ---
 
 # Plan: story 4.11b, the rest of ticket 11 (entry 36)
@@ -169,6 +169,16 @@ error: could not compile `am-e2e` (test "widening_import_recomputed") due to 2 p
 
 (The sample's ids in the output are replaced with placeholders here.) The seed-conflict, symlinked-folder and short-consent tests pass before the change: they pin behaviour that already held. The schedules-shown-paused check in the Blank test passes too, because a schedule row the scheduler creates starts `paused:owner`. A partial failure that leaves the project with errors cannot be re-applied (the plan refuses a project with errors), so the stop's words now say that, and a second test pins it.
 
+### Red run (round 2 fixes)
+
+Before the round 2 source change, `CARGO_TARGET_DIR=~/cargo-target/s411b cargo nextest run -p am-app --lib import_apply`, with three unit tests in `import_apply.rs`'s new `tests` module that call a free `still_here` function:
+
+```text
+error[E0432]: unresolved import `super::still_here`
+error: could not compile `am-app` (lib test) due to 1 previous error
+error: command `.../cargo '--color=auto' test --no-run '--message-format=json-render-diagnostics' '--package=am-app' --lib` exited with code 101
+```
+
 ### What was built
 
 - am-store: migration 0050 (`import_proposals`, `import_proposal_files`, `import_applications`, append-only triggers); `import.rs` with `Writer::propose_import`, `Writer::record_import_applied` (Human only, in the transaction; once), `Reader::import_proposal(s)` (each file's sha256 and the set hash checked); audit `import.proposed` / `import.applied` without content. Schema version pins in 17 store tests moved 49 to 50.
@@ -200,6 +210,14 @@ Round 1 (security review of d08643a; no critical or high). Fixed in a second com
 - Minor: `GET /api/v1/imports` lists the good records and names a broken one by id (`unreadable`) instead of failing as a whole.
 - Tests added: stored bytes win over the source folder; the Company A into Blank apply's schedules show paused after the scheduler syncs them; a seed conflict refuses; a partial failure (`ImportStopped`) keeps the record unapplied and the same record applies after; a consent that does not cover the plan's widenings is refused by the applier.
 
+Round 2 (review of db13d6f; four lows). Fixed in a third commit:
+
+- L-a: a seed file that reads back wrong is emptied and kept, and a re-apply then refuses it, because the import never replaces a seed file. The words now say the emptied file must be moved away before applying again. Residual: in the race `still_here` detects (a same-user swap between the create and the check), the created file stays on disk where it landed, empty; nothing is written to it, and the app does not remove it, since removing by path could follow the swap.
+- L-b: `still_here` is now a free function with three unit tests: plain folders pass; a folder swapped for a link after the create is refused; another file at the path after the create is refused. The swap is injected between the create and the check, with no timing. Gap: the read-back mismatch through the handle has no test. Making the bytes differ would need an injected I/O fault, and there is no seam for one without a new port.
+- L-c (owner question 11, not built): only triggers of imported workflows are paused. A workflow outside the import whose active schedule or trigger hands off or fans out to an imported workflow, or uses an imported seat, runs the imported content unattended. Recommendation: in a follow-up, pause the active triggers of workflows whose hand-offs or fan-outs target an imported workflow, or that use an imported seat.
+- L-d: the pause-failure words say "schedule or event trigger".
+
 ## Finishes
 - finished 2026-12-17T08:53:45Z, source f2330355fba2
 - finished 2026-12-17T09:19:42Z, source 6299a3ebf407
+- finished 2026-12-17T09:33:02Z, source 85cf8d3c52e3

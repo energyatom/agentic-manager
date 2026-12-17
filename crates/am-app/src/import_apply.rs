@@ -230,40 +230,6 @@ impl Applier {
         }
     }
 
-    /// Round 1 (L1): the opened `file` is the plain file `target` names,
-    /// under `knowledge` and `dir`, both still plain folders. am-app uses
-    /// no `libc` item (as `logging.rs` notes), so there is no `openat`: a
-    /// same-user swap of a folder for a link between the checks and the
-    /// open is refused here, before any byte is written, not prevented.
-    fn still_here(&self, file: &std::fs::File, dir: &Path, target: &Path) -> Result<(), String> {
-        for folder in [self.knowledge.as_path(), dir] {
-            if !Self::plain_folder(folder)? {
-                return Err(format!("{} is gone", folder.display()));
-            }
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let opened = file
-                .metadata()
-                .map_err(|e| format!("cannot read {}: {e}", target.display()))?;
-            let at = std::fs::symlink_metadata(target)
-                .map_err(|e| format!("cannot read {}: {e}", target.display()))?;
-            if !at.file_type().is_file() || at.dev() != opened.dev() || at.ino() != opened.ino() {
-                return Err(format!(
-                    "{} is not the file the import created (a folder above it changed); nothing was written to it",
-                    target.display()
-                ));
-            }
-            Ok(())
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (file, target);
-            Err("copying seed files is not supported on this platform yet".into())
-        }
-    }
-
     /// Copies `seed` (its target checked absent): the folders are plain
     /// folders before and after the file is created, the opened file is
     /// checked to be the one the path names before any byte is written,
@@ -287,7 +253,7 @@ impl Applier {
             .create_new(true)
             .open(&seed.target)
             .map_err(|e| format!("cannot create {}: {e}", seed.target.display()))?;
-        self.still_here(&f, &dir, &seed.target)?;
+        still_here(&self.knowledge, &f, &dir, &seed.target)?;
         f.write_all(&seed.bytes)
             .and_then(|()| f.sync_all())
             .map_err(|e| format!("cannot write {}: {e}", seed.target.display()))?;
@@ -298,12 +264,52 @@ impl Applier {
         if sha(&back) != sha(&seed.bytes) {
             let emptied = f.set_len(0).is_ok();
             return Err(format!(
-                "{} did not read back as written{}",
+                "{} did not read back as written{}; it is kept, and an import never replaces a seed file, so move it away before applying again",
                 seed.target.display(),
                 if emptied { ", so it was emptied" } else { "" }
             ));
         }
-        self.still_here(&f, &dir, &seed.target)
+        still_here(&self.knowledge, &f, &dir, &seed.target)
+    }
+}
+
+/// Round 1 (L1): the opened `file` is the plain file `target` names,
+/// under `knowledge` and `dir`, both still plain folders. am-app uses no
+/// `libc` item (as `logging.rs` notes), so there is no `openat`: a
+/// same-user swap of a folder for a link between the checks and the open
+/// is refused here, before any byte is written, not prevented; the file
+/// created where the swap led stays there, empty (round 2, L-a).
+fn still_here(
+    knowledge: &Path,
+    file: &std::fs::File,
+    dir: &Path,
+    target: &Path,
+) -> Result<(), String> {
+    for folder in [knowledge, dir] {
+        if !Applier::plain_folder(folder)? {
+            return Err(format!("{} is gone", folder.display()));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let opened = file
+            .metadata()
+            .map_err(|e| format!("cannot read {}: {e}", target.display()))?;
+        let at = std::fs::symlink_metadata(target)
+            .map_err(|e| format!("cannot read {}: {e}", target.display()))?;
+        if !at.file_type().is_file() || at.dev() != opened.dev() || at.ino() != opened.ino() {
+            return Err(format!(
+                "{} is not the file the import created (a folder above it changed); nothing was written to it",
+                target.display()
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, target);
+        Err("copying seed files is not supported on this platform yet".into())
     }
 }
 
@@ -413,7 +419,7 @@ impl ImportApplier for Applier {
         let paused = self.pause(&by, &plan).map_err(|e| {
             refuse(
                 ImportRefusalKind::Failed,
-                format!("A schedule could not be paused ({e}), so no file was written; schedules paused before it stay paused."),
+                format!("A schedule or event trigger could not be paused ({e}), so no file was written; the schedules and event triggers paused before it stay paused."),
             )
         })?;
         let entries = if plan.writes.is_empty() {
@@ -436,7 +442,7 @@ impl ImportApplier for Applier {
                 refuse(
                     ImportRefusalKind::Failed,
                     format!(
-                        "The project's files were written, but the seed file {} was not copied ({e}); the import is not marked applied, so applying it again copies what is missing.",
+                        "The project's files were written, but the seed file {} was not copied ({e}); the import is not marked applied, so applying it again copies what is missing, once any seed file left in the runtime folder by this attempt has been moved away (an import never replaces a seed file).",
                         seed.path
                     ),
                 )
@@ -461,5 +467,63 @@ impl ImportApplier for Applier {
             seed_files: plan.runtime_seed.iter().map(|s| s.path.clone()).collect(),
             paused_schedules: paused,
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    //! Round 2 (L-b): the check between creating a seed file and writing
+    //! to it, with the swap injected between the two (no timing).
+    use super::still_here;
+
+    fn created(knowledge: &std::path::Path) -> (std::path::PathBuf, std::fs::File) {
+        let dir = knowledge.join("folder");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(dir.join("seed.md"))
+            .unwrap();
+        (dir, file)
+    }
+
+    #[test]
+    fn the_file_just_created_under_plain_folders_passes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let knowledge = tmp.path().join("knowledge");
+        let (dir, file) = created(&knowledge);
+        still_here(&knowledge, &file, &dir, &dir.join("seed.md")).unwrap();
+    }
+
+    #[test]
+    fn a_folder_swapped_for_a_link_after_the_create_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let knowledge = tmp.path().join("knowledge");
+        let (dir, file) = created(&knowledge);
+        // The swap: the folder moved away, a link to another folder holding
+        // a file of the same name put in its place.
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("seed.md"), b"").unwrap();
+        std::fs::rename(&dir, tmp.path().join("moved")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
+        let refused = still_here(&knowledge, &file, &dir, &dir.join("seed.md")).unwrap_err();
+        assert!(refused.contains("not a plain folder"), "{refused}");
+    }
+
+    #[test]
+    fn another_file_at_the_path_after_the_create_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let knowledge = tmp.path().join("knowledge");
+        let (dir, file) = created(&knowledge);
+        let target = dir.join("seed.md");
+        std::fs::rename(&target, dir.join("moved.md")).unwrap();
+        std::fs::write(&target, b"").unwrap();
+        let refused = still_here(&knowledge, &file, &dir, &target).unwrap_err();
+        assert!(
+            refused.contains("not the file the import created"),
+            "{refused}"
+        );
     }
 }
