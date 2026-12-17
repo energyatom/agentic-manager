@@ -70,7 +70,8 @@
 //! `created_baseline` are named only in `crates/am-app/src/grant_hold.rs`,
 //! `golden_local.rs` and `smoke.rs` (L2); the History port's intent steps
 //! `begin_intent`, `begin_proposal_intent` and `commit_entry` only in
-//! am-config, am-store, am-testkit and the port (L4).
+//! am-config, am-store, am-testkit and the port (L4); review round 1 of
+//! PR 217 adds `reconcile_intent` to them.
 //!
 //! Story 4.18b: `approve_grant_set_with_destinations` is named only in
 //! am-store and `crates/am-app/src/grant_hold.rs`; the user Accounts
@@ -119,9 +120,9 @@ const INTENT_HOMES: &[&str] = &[
     "crates/am-testkit/src/",
     "crates/am-domain/src/config_history.rs",
 ];
-const INTENT_WHY: &str = "names a History intent step (begin_intent, begin_proposal_intent or commit_entry) outside the config writer (am-config), the store (am-store), the test fake (am-testkit) and the port (crates/am-domain/src/config_history.rs); each intent carries the tracked_before_sha256 the approved grant set follows, so only the writer records one (story 4.18a, review round 2 of PR 213; AD-15, AD-16)";
+const INTENT_WHY: &str = "names a History intent step (begin_intent, begin_proposal_intent, commit_entry or reconcile_intent) outside the config writer (am-config), the store (am-store), the test fake (am-testkit) and the port (crates/am-domain/src/config_history.rs); each intent carries the tracked_before_sha256 the approved grant set follows, so only the writer records one (story 4.18a, review round 2 of PR 213; AD-15, AD-16)";
 
-const SEAMS: [Seam; 27] = [
+const SEAMS: [Seam; 28] = [
     Seam {
         name: "Extractor",
         homes: &["crates/am-extract/src/", "crates/am-app/src/extract.rs"],
@@ -250,6 +251,13 @@ const SEAMS: [Seam; 27] = [
     },
     Seam {
         name: "commit_entry",
+        homes: INTENT_HOMES,
+        definition: None,
+        also: &[],
+        why: INTENT_WHY,
+    },
+    Seam {
+        name: "reconcile_intent",
         homes: INTENT_HOMES,
         definition: None,
         also: &[],

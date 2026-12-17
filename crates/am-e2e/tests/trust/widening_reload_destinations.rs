@@ -95,6 +95,7 @@ fn llama(port: u16) -> ApprovedDestination {
         scheme: "http".into(),
         host: "127.0.0.1".into(),
         port,
+        path: "/v1".into(),
     }
 }
 
@@ -207,7 +208,7 @@ async fn a_destination_record_changed_outside_the_app_holds_every_start() {
         .unwrap();
     let c = rusqlite::Connection::open(&db).unwrap();
     c.execute(
-        "INSERT INTO approved_destinations (version, account_id, provider, scheme, host, port) VALUES (1, 'extra', 'openai-compatible', 'https', 'api.example.net', 443)",
+        "INSERT INTO approved_destinations (version, account_id, provider, scheme, host, port, path) VALUES (1, 'extra', 'openai-compatible', 'https', 'api.example.net', 443, '')",
         [],
     )
     .unwrap();
@@ -217,4 +218,39 @@ async fn a_destination_record_changed_outside_the_app_holds_every_start() {
     let r = s.start_manual("tampered-1").await;
     assert!(r.status >= 400, "{}", r.text());
     assert_eq!(runs(&s.db), 0);
+}
+
+/// Review round 1 of PR 217 (item 7): when this Mac's Accounts records
+/// cannot be read (here the app data folder is open to other users, which
+/// the user store refuses), Reload is refused in words and nothing is
+/// written; it never reads the failure as "no change to the user file".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_is_refused_while_this_macs_accounts_records_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let cli = support::cli();
+    add_keyless(&cli.places).await;
+    let root = cli.copy_of("scheduled");
+    hand_edit(&root, SEAT, "account: local-lmstudio", "account: llama");
+    cli.open_once(&root);
+    let db = cli.db(&root);
+    approve(&Store::open(&db).unwrap(), &root, GrantReason::FirstLoad);
+    let before = approved(&db).expect("version 1").version;
+    let places = cli.places.clone();
+    let s = served_on(cli, root.clone()).await;
+    let session = s.rig.sign_in().await;
+
+    let dir = places.user.dir().to_path_buf();
+    let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let r = s.reload(&session, "{}").await;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+
+    assert!(r.status >= 400, "refused: {} {}", r.status, r.text());
+    let body = r.text();
+    assert!(
+        body.contains("this Mac's Accounts records cannot be read"),
+        "{body}"
+    );
+    assert!(body.contains("Nothing was written"), "{body}");
+    assert_eq!(approved(&db).expect("still there").version, before);
 }

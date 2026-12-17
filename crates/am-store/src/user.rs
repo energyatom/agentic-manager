@@ -605,9 +605,9 @@ impl ConfigHistory for UserStore {
         actor: Actor,
         intent_id: String,
     ) -> Result<HistoryEntry, HistoryError> {
-        self.write(
+        self.write_intent(
             &actor,
-            &WriteCommand::ReconcileConfigIntent {
+            &crate::ConfigIntent::Reconcile {
                 intent_id: intent_id.clone(),
             },
         )

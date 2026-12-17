@@ -327,7 +327,7 @@ impl SecretStore for NoKeyInRuns {
 pub(crate) type Approved = Result<BTreeMap<String, ApprovedDestination>, String>;
 
 /// The destination of a listed Account at `place` (provider, scheme, host,
-/// port, from `endpoint_of`); none for a reserved one.
+/// port and base path, from `endpoint_of`); none for a reserved one.
 pub(crate) fn destination_of(place: &Place) -> Option<ApprovedDestination> {
     match place {
         Place::Reserved => None,
@@ -337,13 +337,17 @@ pub(crate) fn destination_of(place: &Place) -> Option<ApprovedDestination> {
             scheme: endpoint.scheme.to_string(),
             host: endpoint.host.clone(),
             port: endpoint.port,
+            path: endpoint.path(),
         }),
     }
 }
 
-/// A destination as words: `<provider> at <scheme>://<host>:<port>`.
+/// A destination as words: `<provider> at <scheme>://<host>:<port><path>`.
 pub(crate) fn shown_destination(d: &ApprovedDestination) -> String {
-    format!("{} at {}://{}:{}", d.provider, d.scheme, d.host, d.port)
+    format!(
+        "{} at {}://{}:{}{}",
+        d.provider, d.scheme, d.host, d.port, d.path
+    )
 }
 
 /// Why a run may not call an Account (story 4.18b).
@@ -384,7 +388,7 @@ pub(crate) fn callable(place: &Place, approved: &Approved) -> Result<(), NotCall
 }
 
 /// A keyless `openai-compatible` Account at `http://127.0.0.1:<port>`.
-fn keyless_loopback(place: &Place) -> bool {
+pub(crate) fn keyless_loopback(place: &Place) -> bool {
     match place {
         Place::Reserved => true,
         Place::Listed { account, endpoint } => {
@@ -671,6 +675,53 @@ pub(crate) async fn wired_step(
         port: destination.port,
     };
     Ok((Arc::new(words), destination))
+}
+
+/// Review round 1 of PR 217: the untrusted inputs the test-support seam
+/// hands `step` (none in the binary).
+pub(crate) fn extra_inputs(step: &str) -> Vec<am_domain::UntrustedData> {
+    #[cfg(feature = "test-support")]
+    {
+        testing::inputs_for(step)
+    }
+    #[cfg(not(feature = "test-support"))]
+    {
+        let _ = step;
+        Vec::new()
+    }
+}
+
+/// Review round 1 of PR 217 (DR-288; test-support only, never in the
+/// binary): a seam that hands a step untrusted inputs (a file part, say)
+/// for the run inside one future. It only adds untrusted input.
+#[cfg(feature = "test-support")]
+pub mod testing {
+    use am_domain::UntrustedData;
+
+    tokio::task_local! {
+        static INPUTS: Vec<(String, UntrustedData)>;
+    }
+
+    /// Runs `fut` with `inputs` (a step key and the data it is handed)
+    /// added to the plans `agentic run` builds inside it.
+    pub async fn with_inputs<F: std::future::Future>(
+        inputs: Vec<(String, UntrustedData)>,
+        fut: F,
+    ) -> F::Output {
+        INPUTS.scope(inputs, fut).await
+    }
+
+    pub(crate) fn inputs_for(step: &str) -> Vec<UntrustedData> {
+        INPUTS
+            .try_with(|inputs| {
+                inputs
+                    .iter()
+                    .filter(|(key, _)| key == step)
+                    .map(|(_, data)| data.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }
 
 /// Story 4.18b (DR-288; until epic 12's folder two-step): `inner`, a listed

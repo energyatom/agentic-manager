@@ -79,10 +79,14 @@ const NOT_STARTED: &str = "No run was started";
 /// The words of the store a run is handed (Q2(a)).
 const NO_KEY_IN_RUNS: &str = "a run reads no key before epic 4 story 18";
 
-/// Row 19's words (Q2), as story 4.18b words them: how they begin (the
-/// destination follows) before "a person has not approved".
-fn cloud_refusal(step: &str, account: &str, model: &str) -> String {
-    format!("step `{step}` runs on the Account `{account}` (model {model}), whose calls go to ")
+/// Row 19's words (Q2), exactly, as story 4.18b words them, before `. No
+/// run was started`: the step, the Account, the model and the destination
+/// (provider, scheme, host, port and the base URL's path; review round 1 of
+/// PR 217).
+fn cloud_refusal(step: &str, account: &str, model: &str, destination: &str) -> String {
+    format!(
+        "step `{step}` runs on the Account `{account}` (model {model}), whose calls go to {destination}; a person has not approved that destination for this project, so no key was read and nothing was sent. Review it in the app (Reload), which records where this project's Accounts send their calls"
+    )
 }
 
 /// Story 3.8: a registry whose backoffs take no time (the waits are
@@ -710,11 +714,27 @@ async fn a_cloud_account_is_refused_before_any_keychain_read() {
     )
     .await;
 
-    for (account, model) in [
-        ("anthropic", "claude-haiku-5-5"),
-        ("openai", "gpt-5-mini"),
-        ("router", "example-remote"),
-        ("lab", "example-local"),
+    for (account, model, destination) in [
+        (
+            "anthropic",
+            "claude-haiku-5-5",
+            "anthropic at https://api.anthropic.com:443",
+        ),
+        (
+            "openai",
+            "gpt-5-mini",
+            "openai at https://api.openai.com:443/v1",
+        ),
+        (
+            "router",
+            "example-remote",
+            "openai-compatible at https://models.example:443/v1",
+        ),
+        (
+            "lab",
+            "example-local",
+            "openai-compatible at http://127.0.0.1:9090/v1",
+        ),
     ] {
         let root = env.project(&format!("cloud-{account}"));
         if account != "anthropic" {
@@ -726,20 +746,15 @@ async fn a_cloud_account_is_refused_before_any_keychain_read() {
         let ran = env.run(&root, "cloud", maker(fake.clone(), &handed)).await;
 
         assert_eq!(ran.code, 1, "{account}: {}", ran.all());
-        let words = cloud_refusal("only", account, model);
+        let words = format!(
+            "{}. {NOT_STARTED}",
+            cloud_refusal("only", account, model, destination)
+        );
         assert!(
             ran.err.contains(&words),
             "{account}: row 19's words:\n{words}\n---\n{}",
             ran.all()
         );
-        assert!(
-            ran.err
-                .contains("a person has not approved that destination for this project, so no key was read and nothing was sent"),
-            "{}",
-            ran.all()
-        );
-        assert!(ran.err.contains("Reload"), "{}", ran.all());
-        assert!(ran.err.contains(NOT_STARTED), "{account}: {}", ran.all());
         ran.no_run_line();
         assert!(env.runs(&root).is_empty(), "{account}: no run row");
         assert!(fake.requests().is_empty(), "{account}: zero requests");

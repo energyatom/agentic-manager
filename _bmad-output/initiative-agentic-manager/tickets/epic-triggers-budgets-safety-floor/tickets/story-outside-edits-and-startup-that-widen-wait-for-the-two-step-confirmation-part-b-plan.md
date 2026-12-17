@@ -15,7 +15,7 @@ review_loop_iteration: 0
 context:
   - '{project-root}/AGENTS.md'
   - '{project-root}/_bmad-output/initiative-agentic-manager/tickets/epic-triggers-budgets-safety-floor/tickets/story-outside-edits-and-startup-that-widen-wait-for-the-two-step-confirmation-plan.md'
-source_seal: b8ba66f4faf992dfecf00f6ed8fe83c3e5306c03f372b46901beddea534be803
+source_seal: a2ad3f1adef7b93865f5aff93aa374e8566c5e8c156e259603f427a19a070284
 ---
 
 # Plan: story 4.18b
@@ -34,7 +34,7 @@ Part b of ticket 18 (owner, 2026-12-17: the split of PR 213, question 1; the res
 
 **Always:**
 - Record: `approved_grant_sets.destinations_sha256` (NULL for a version from before 0050 and no rows) and `approved_destinations(version, account_id, provider, scheme, host, port)`, append-only; hash = sha256 over the rows sorted by id, each `id NUL provider NUL scheme NUL host NUL port\n`. The reader refuses a version whose rows do not match (held). `Writer::approve_grant_set` carries the latest version's destinations forward; `Writer::approve_grant_set_with_destinations(by, approval, destinations)` (only `Actor::Human`, same transaction) replaces them; `follow` (an app write) carries them forward; the `create` baseline has none.
-- Destinations the project uses: every Account id the project's files name (`am_config::accounts_used`: seats' models and fallbacks, the company default, capability providers, Sources), listed in this Mac's Accounts file (not reserved), with `accounts::endpoint_of`. An id whose recorded destination differs from now: held (words name the Account, the recorded and the new destination, and `HOLD_FIX`). An id with no record is not a hold; it is a Reload item.
+- Destinations the project uses: the Account of each seat's model and fallbacks and of the company default (`grant_hold::used_now`), listed in this Mac's Accounts file (not reserved), with `accounts::endpoint_of`; capability providers and Sources are not in the record yet (owner question 1, 4.18c). A destination is provider, scheme, host, port and the base URL's path (review round 1 of PR 217). An id whose recorded destination differs from now: held (words name the Account, the recorded and the new destination, and `HOLD_FIX`). An id with no record is not a hold; it is a Reload item.
 - Callable (replaces `callable_before_4_18`): a reserved Account; a keyless `openai-compatible` loopback Account (unchanged); a listed Account whose record holds exactly its current destination. Anything else is refused before any price, provider, Keychain read or request, in words naming the destination and Reload.
 - Keys: the binary's factory hands each run's egress client a store that reads the Keychain only for the Accounts the run may call through the record; every other read is refused, nothing read.
 - Off this Mac: a request carrying a file part to a listed Account that is not on this Mac is refused before anything is sent (DR-288: until 12.22's folder two-step); a local primary never falls back to a model off this Mac (DR-236, left out with a note); drop-folder records keep 4.32/4.17b's refusal to any listed Account (`Unchecked`), unchanged.
@@ -147,12 +147,61 @@ error: could not compile `am-app` (test "run_destinations") due to 4 previous er
 
 `the_migration_hold_says_which_file_waits_and_its_versions` passes before the change: it pins words PR 213's round 2 added without a test (owner, 2026-12-17), so it guards them rather than failing first.
 
+### Red run (review round 1 of PR 217)
+
+Run on 2026-12-17 in the worktree (`CARGO_TARGET_DIR=~/cargo-target/s418b`) on the unchanged source of b09a1dc. Only tests and this plan were edited. One unit-test edit to `crates/am-app/src/run.rs` was refused by the plan hook before anything was written ("story 4.18 has no open plan ..."); those tests went to `crates/am-app/tests/run_destinations.rs` instead. The tests that compile alone were then run alone, so that their runtime failures show.
+
+Compile failures:
+
+```text
+am-store (test "grant_destinations"):
+error[E0560]: struct `ApprovedDestination` has no field named `path`
+error[E0609]: no field `path` on type `ApprovedDestination`
+error[E0599]: no method named `approved_destination_record` found for struct `Reader` in the current scope
+error: could not compile `am-store` (test "grant_destinations") due to 6 previous errors
+am-app (test "run_destinations"):
+error[E0425]: cannot find function `with_inputs` in module `am_app::run::testing`
+error[E0560]: struct `ApprovedDestination` has no field named `path`
+error: could not compile `am-app` (test "run_destinations") due to 5 previous errors
+am-e2e (test "widening_reload_destinations"):
+error[E0560]: struct `ApprovedDestination` has no field named `path`
+error: could not compile `am-e2e` (test "widening_reload_destinations") due to 1 previous error
+```
+
+Runtime failures:
+
+```text
+FAIL xtask::seam_guard_config_history shipped_code_naming_the_reconcile_step_outside_its_homes_fails
+    panicked at xtask/tests/seam_guard_config_history.rs:153:9  (the grant hold: must fail)
+FAIL am-store::config_intent_private the_intent_steps_are_not_public_write_commands
+    ReconcileConfigIntent is still a public WriteCommand
+FAIL am-app::run_providers a_cloud_account_is_refused_before_any_keychain_read
+    panicked at crates/am-app/tests/run_providers.rs:749:9: openai: row 19's words:
+    (the exact sentence with `openai at https://api.openai.com:443/v1`; the anthropic case, with no path, passes)
+FAIL am-e2e::rule_11_no_engine_raise_or_resume every_writer_command_is_classified
+    unclassified commands ["ReconcileConfigIntent"]; expected but missing []
+```
+
 ### Build notes
 
 - Store: migration 0050; `ApprovedDestination`, `hash_destinations`, `Writer::approve_grant_set_with_destinations`, `Reader::{approved_destinations, approved_grant_set_at}`; `approve_grant_set` and `follow` carry the latest destinations forward (only when their rows match the hash); `config.grants_approved` gains a `destinations` count. `BeginConfigIntent`/`CommitConfigEntry` moved to the crate-private `ConfigIntent` (`Command::ConfigIntent`, `execute_config_intent`), sent only by `StoreConfigHistory` and `UserStore`.
 - am-config: `LastOwner`, `Patch::with_last_owners`, `held_widenings_with`, `document_owners` made public; the `owning_team` widening for an undeclared id declared from another team than its last owner (or with no approved owner); the accept-offers hash from one scan; `copy_tree`'s root and per-file inode checks; `create_project_from_template_with` (test-support); `ConfigWriter::take_in_outside_edit` (user mode, a person only).
 - am-app: `grant_hold::{check_destinations, check_all, destinations_now}` and the last owners in `check`; the reloader lists destination items and the user file's widenings and records both; `hold()` fails closed on a migration listing error; `providers::{callable, not_callable_words, wired_providers_with_keys, ApprovedKeys, off_this_mac}`; the adapter by provider for a listed Account (Anthropic, or OpenAI-compatible with Bearer when keyed); `LocalWords` only on this Mac; `PinnedAccounts.approved`, `RunWiring.keyed`; DR-236 in `fallback_link`; `main.rs` uses the keyed factory for run, resume, gate and serve (smoke-local and golden-local keep `NoKeyInRuns`).
 - xtask: two seam entries (`approve_grant_set_with_destinations`, `take_in_outside_edit`).
+
+### Review round 1 of PR 217 (build notes)
+
+- Item 1: `ApprovedDestination.path` (the base URL's path after scheme, host and port, no trailing `/`, empty for none; `AccountEndpoint::path`), in migration 0050's `approved_destinations.path` (0050 is not merged, so it was edited), in the hash (`… NUL port NUL path\n`) and in every sentence (`<provider> at <scheme>://<host>:<port><path>`). An approval refuses a path that is not empty or `/…`, or ends in `/`.
+- Item 2: the test-support seam `am_app::providers::testing::with_inputs` hands a step untrusted inputs; `run_destinations` drives `agentic run` on a recorded cloud seat with a PDF part and asserts the step failed with nothing sent. The red run named the seam `am_app::run::testing::with_inputs`; check-deps' AD-10 rule refuses `UntrustedData` in `run.rs` (it calls `Instruction::authored`), so the seam lives in `providers.rs` and `run.rs` calls `providers::extra_inputs`. The test's first wording also asked for the file's name in the output; the engine's step error does not name it ("cannot read a file part of the request ...; nothing was sent"), so it asserts those words. Mutation check: with the `off_this_mac` wrap in `run.rs` `at_place` removed by hand, the run succeeded and the test failed (`assertion left != right failed ... run ... succeeded`); the wrap was put back.
+- Item 3: `run_destinations` reads the store a run's client is handed: a keyed cloud Account recorded as it is now gives its key; after `agentic accounts change` moves it by path alone, the next run's store refuses it.
+- Item 4, traced, no code change; both fail closed:
+  - a hand edit of `accounts.yaml` mid-run changes its bytes, so `key_use::check` refuses (`crates/am-app/src/key_use.rs:559`, the file's sha256 against the latest History entry's after-hash); `ProjectDirectory::answer` (`crates/am-app/src/egress.rs:138-149`) then gives no endpoint, and am-net refuses the Account before any key read (`crates/am-net/src/lib.rs:426-431`);
+  - a confirmed `agentic accounts change` mid-run to another host, port or scheme: the step's adapter was built at plan time on the planned endpoint (`crates/am-app/src/providers.rs:638`, `endpoint.call_base()`; the Anthropic adapter's URL is fixed), so its URL keeps the approved host; am-net compares that URL with the Account's endpoint now and refuses a mismatch (`crates/am-net/src/lib.rs:471-473`), and the key is read only when the stamp's endpoint equals the URL's (`crates/am-net/src/lib.rs:898-911`). A change of path alone keeps host and port, and the request still goes to the planned (approved) path. So `ApprovedKeys` stays keyed by id.
+- Item 5: `ReconcileConfigIntent` is `ConfigIntent::Reconcile` (crate-private); `reconcile_intent` has a seam-guard entry with the intent steps' homes (28 entries).
+- Item 6: the Reload writes the project's approval first, then takes the user file in; a failed take-in says the approval was recorded and the file was not. `take_in_outside_edit` still records no `account_*` notes, by design: Key use (`key_use.rs`, step 4) refuses an Account with no owner's `account_added`/`account_changed` record naming its endpoint, so a hand-added keyed Account stays refused after a Reload until `agentic accounts add`/`change` confirms it at the terminal (AD-15's terminal rule). Not a gap that sends a key; owner question 11.
+- Item 7: `user_change` refuses the Reload on any `Standing::read` error; no user store yet reads as no History entry (`UserReader::open` gives an empty reader), so it is not an error.
+- Item 9: a latest version with no destination record (NULL hash) reads as none (`Reader::approved_destination_record`), is carried forward as none by a plain approval and by an app write, and holds every start (and the hold line) while the project uses an Account a run calls only through the record; keyless loopback and reserved Accounts do not hold. The alternative (owner question 12) is round 1's per-step refusal.
+- Item 10: `run_providers` pins row 19's exact sentence per Account, with its destination.
 
 ## Plan Change Log
 
@@ -167,6 +216,7 @@ error: could not compile `am-app` (test "run_destinations") due to 4 previous er
 - `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`: clean.
 - `cargo nextest run --workspace`: 4,380 tests, 4,375 passed and the 5 older word pins above failed; after updating them, `cargo nextest run -p am-store -p am-app -p am-e2e -p xtask`: 3,127 passed. am-config with `test-support`: 560 passed.
 - `cargo xtask check-deps check-forbid denylist runtime-paths fixed-hosts seam-guard`: each passes.
+- Review round 1 of PR 217: `cargo nextest run --workspace --features am-app/test-support --no-fail-fast`: 4,388 run, 4,371 passed, 17 failed, all in xtask's check-deps and seam-guard tests, on one finding (the AD-10 rule: `UntrustedData` named in `run.rs`, from the first place of the inputs seam). After moving the seam to `providers.rs`: `cargo nextest run -p xtask -p am-app --features am-app/test-support`: 1,084 passed; fmt and `clippy --workspace --all-targets -D warnings` clean; the six xtask guards pass. Golden-local on a real model and the am-desktop build were not run; smoke-local and golden-local start from the `create` baseline, which records an empty list (not "no record"), so item 9's hold does not reach them.
 
 ## Review Triage Log
 
@@ -182,7 +232,11 @@ error: could not compile `am-app` (test "run_destinations") due to 4 previous er
 8. `NoKeyInRuns` and its words are kept for `wired_providers` (tests, smoke-local, golden-local). Recommend: keep.
 9. The user Accounts file's Reload is folded into the project's Reload (one confirmation lists both). Recommend: keep.
 10. Residual: a process running as the owner can still write the store's tables (the hash catches a changed row, not a re-hashed one). Recommend: accept for v1, as 4.18a did.
+11. A keyed Account added or moved by hand in `accounts.yaml` and taken in by a Reload records the project's destination but no `account_*` confirmation, so Key use keeps refusing its key until `agentic accounts add`/`change` confirms it at the terminal. Recommend: keep (AD-15's terminal rule); a Reload never confirms an Account.
+12. A project whose latest approved version predates the destination record is held at every start while it uses a cloud (or keyed) Account, until a Reload records the destinations; the alternative is a per-step refusal with no hold. Recommend: keep the hold.
+13. The run journal (`run_accounts`) still records provider, scheme, host and port without the path. Recommend: add the path in 4.18c (a migration of its own).
 
 ## Finishes
 
 - finished 2026-12-17T07:00:54Z, source b8ba66f4faf9
+- finished 2026-12-17T07:47:51Z, source a2ad3f1adef7

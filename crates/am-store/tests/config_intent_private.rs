@@ -30,7 +30,13 @@ fn public_commands() -> Vec<String> {
 fn the_intent_steps_are_not_public_write_commands() {
     let got = public_commands();
     assert!(got.len() > 10, "the enum was read: {got:?}");
-    for private in ["BeginConfigIntent", "CommitConfigEntry"] {
+    // Review round 1 of PR 217 (item 5): the startup reconcile completes an
+    // intent as a commit does, so it is crate-private too.
+    for private in [
+        "BeginConfigIntent",
+        "CommitConfigEntry",
+        "ReconcileConfigIntent",
+    ] {
         assert!(
             !got.iter().any(|c| c == private),
             "{private} is still a public WriteCommand"

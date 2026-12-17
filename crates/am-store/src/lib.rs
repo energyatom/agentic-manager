@@ -1418,11 +1418,6 @@ pub enum WriteCommand {
     DropConfigIntent {
         intent_id: String,
     },
-    /// At startup: completes an intent whose file holds its new bytes, as
-    /// `ConfigIntent::Commit` but audited `config.reconciled`.
-    ReconcileConfigIntent {
-        intent_id: String,
-    },
 }
 
 impl WriteCommand {
@@ -1672,7 +1667,7 @@ impl WriteCommand {
                     Some(args),
                 )
             }
-            WriteCommand::DropConfigIntent { .. } | WriteCommand::ReconcileConfigIntent { .. } => {
+            WriteCommand::DropConfigIntent { .. } => {
                 return None;
             }
             WriteCommand::Audit {
@@ -1837,6 +1832,10 @@ pub(crate) enum ConfigIntent {
     /// `config.outside_edit`, `config.migrated` or `config.created`, then
     /// one entry per audit note the intent carried (story 2.1).
     Commit { intent_id: String },
+    /// At startup: completes an intent whose file holds its new bytes, as
+    /// `Commit` but audited `config.reconciled` (review round 1 of PR 217:
+    /// crate-private too).
+    Reconcile { intent_id: String },
 }
 
 /// [`ConfigIntent`]'s executor, in the caller's transaction, as
@@ -1853,6 +1852,9 @@ pub(crate) fn execute_config_intent(
             Vec::new(),
         ),
         ConfigIntent::Commit { intent_id } => config_history::complete(tx, intent_id, false, &now)?,
+        ConfigIntent::Reconcile { intent_id } => {
+            config_history::complete(tx, intent_id, true, &now)?
+        }
     };
     let mut entries = vec![entry];
     let fired = chains::on_commit(tx, &entries, &now)?;
@@ -2741,10 +2743,6 @@ pub(crate) fn execute(
     let mut built: Option<Vec<Entry>> = None;
     // Set by a command that was a safe repeat and changed no row (3.18).
     let mut no_change = false;
-    // The audit notes a committed or reconciled config intent carried
-    // (story 2.1): written right after its own entry, in this transaction,
-    // each with the intent's own Actor.
-    let mut config_notes = Vec::new();
     match cmd {
         WriteCommand::CreateRun {
             run_id,
@@ -3980,11 +3978,6 @@ pub(crate) fn execute(
             }
         }
         WriteCommand::Audit { .. } => {}
-        WriteCommand::ReconcileConfigIntent { intent_id } => {
-            let (entry, notes) = config_history::complete(tx, intent_id, true, &now)?;
-            config_entry = Some(entry);
-            config_notes = notes;
-        }
         WriteCommand::DropConfigIntent { intent_id } => {
             config_entry = Some(config_history::drop_intent(tx, intent_id)?);
         }
@@ -4029,9 +4022,6 @@ pub(crate) fn execute(
     };
     for (action, target, args) in &entries {
         audit::append(tx, actor, action, target, &outcome, args.as_ref(), &now)?;
-    }
-    for (asked, (action, target, args)) in &config_notes {
-        audit::append(tx, asked, action, target, "ok", args.as_ref(), &now)?;
     }
     Ok(())
 }

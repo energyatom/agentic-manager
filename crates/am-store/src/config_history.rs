@@ -11,8 +11,8 @@
 //!   `config.restored`, `config.outside_edit` (story 1.9),
 //!   `config.migrated` (story 1.10; also a `removal`, story 2.13) or
 //!   `config.created` (story 2.1) by its kind;
-//!   `ReconcileConfigIntent` does the same at
-//!   startup, audited `config.reconciled`; `DropConfigIntent` deletes an
+//!   `ConfigIntent::Reconcile` (crate-private, review round 1 of PR 217)
+//!   does the same at startup, audited `config.reconciled`; `DropConfigIntent` deletes an
 //!   intent whose file was never written, audited `config.intent_dropped`.
 //! - A History entry keeps the Actor of the intent (who asked for the change);
 //!   the audit entry names the Actor of the command (the system, for a
@@ -640,9 +640,9 @@ impl ConfigHistory for StoreConfigHistory {
         intent_id: String,
     ) -> Result<HistoryEntry, HistoryError> {
         self.writer
-            .exec(
+            .config_intent(
                 actor,
-                WriteCommand::ReconcileConfigIntent {
+                crate::ConfigIntent::Reconcile {
                     intent_id: intent_id.clone(),
                 },
             )

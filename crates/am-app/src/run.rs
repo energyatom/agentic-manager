@@ -1062,7 +1062,10 @@ pub(crate) async fn plan_of(
                 seat: seat_id.to_string(),
                 system,
                 instruction: Instruction::authored(step.instruction.clone()),
-                inputs: Vec::new(),
+                // Review round 1 of PR 217: none in the binary (a
+                // test-support seam in `providers`, which may name untrusted
+                // content; this file may not, AD-10).
+                inputs: crate::providers::extra_inputs(&step.id),
                 hand_off,
                 limits,
                 model: model.model.clone(),

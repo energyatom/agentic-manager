@@ -110,6 +110,7 @@ fn anthropic_at_443() -> ApprovedDestination {
         scheme: "https".into(),
         host: "api.anthropic.com".into(),
         port: 443,
+        path: String::new(),
     }
 }
 
@@ -418,6 +419,7 @@ async fn a_moved_recorded_destination_holds_the_run() {
             scheme: "http".into(),
             host: "127.0.0.1".into(),
             port: 8080,
+            path: "/v1".into(),
         }],
     );
     let ran = env
@@ -571,4 +573,296 @@ async fn a_file_part_never_reaches_an_account_off_this_mac() {
         .check_file_parts(&plain)
         .expect("no file part passes");
     assert!(guarded.reports_off_this_mac("claude-haiku-5-5"));
+}
+
+const TENANT_CANARY: &str = "sk-run-destinations-tenant-canary-c03e";
+const TENANT_A: &str = "https://models.example.test/tenantA/v1";
+const TENANT_B: &str = "https://models.example.test/tenantB/v1";
+
+impl Env {
+    /// The project's store, as the run opens it.
+    fn db(&self, root: &Path) -> PathBuf {
+        let id = am_config::read_company(root)
+            .unwrap()
+            .project_id
+            .expect("the project was opened once");
+        self.places.base.project(&id).state_db()
+    }
+
+    /// Seat `beta` (workflow `cloud`) on `account` › `model`.
+    fn seat_beta_on(&self, root: &Path, account: &str, model: &str) {
+        let seat = root.join("seats/beta.md");
+        let text = std::fs::read_to_string(&seat).unwrap();
+        let moved = text.replace(
+            "account: anthropic\n  model: claude-haiku-5-5",
+            &format!("account: {account}\n  model: {model}"),
+        );
+        assert_ne!(moved, text, "setup: the seat names its model");
+        std::fs::write(&seat, moved).unwrap();
+    }
+}
+
+/// Review round 1 of PR 217 (item 1; DR-100): a keyed https Account moved
+/// by its base URL's path only (`/tenantA/v1` to `/tenantB/v1`, the same
+/// host and port) holds the run, naming both paths and Reload; no key is
+/// read and nothing is sent.
+#[tokio::test]
+async fn a_keyed_account_moved_by_its_path_only_holds_the_run() {
+    let env = env();
+    let ran = env
+        .accounts(
+            &[
+                "add",
+                "tenant",
+                "--provider",
+                "openai-compatible",
+                "--base-url",
+                TENANT_A,
+            ],
+            &["tenant", TENANT_CANARY],
+        )
+        .await;
+    assert_eq!(ran.code, 0, "setup: {}", ran.all());
+    let root = env.project("path-moved");
+    env.seat_beta_on(&root, "tenant", "m1");
+    env.approve(
+        &root,
+        vec![ApprovedDestination {
+            account_id: "tenant".into(),
+            provider: "openai-compatible".into(),
+            scheme: "https".into(),
+            host: "models.example.test".into(),
+            port: 443,
+            path: "/tenantA/v1".into(),
+        }],
+    );
+    let ran = env
+        .accounts(
+            &["change", "tenant", "--base-url", TENANT_B],
+            &["tenant", "yes"],
+        )
+        .await;
+    assert_eq!(ran.code, 0, "setup: {}", ran.all());
+    let fake = FakeEgress::new();
+    let handed = Arc::new(Handed::default());
+    let keychain = Arc::new(Counting {
+        inner: env.keychain.clone(),
+        reads: Mutex::new(Vec::new()),
+    });
+
+    let ran = env
+        .run_with(
+            &root,
+            "cloud",
+            maker(fake.clone(), &handed),
+            keychain.clone(),
+        )
+        .await;
+
+    assert_ne!(ran.code, 0, "{}", ran.all());
+    let all = ran.all();
+    for word in [
+        "tenant",
+        "models.example.test:443/tenantA/v1",
+        "models.example.test:443/tenantB/v1",
+        "Reload",
+    ] {
+        assert!(all.contains(word), "{word}: {all}");
+    }
+    assert!(fake.requests().is_empty(), "nothing sent");
+    assert!(
+        keychain.reads.lock().unwrap().is_empty(),
+        "no Keychain read"
+    );
+}
+
+/// Review round 1 of PR 217 (item 9): on a project whose latest approved
+/// version comes from before the destination record (its
+/// `destinations_sha256` NULL), a start that would use a cloud Account is
+/// held, in words naming the Account, its destination, the missing record
+/// and Reload; no key is read and nothing is sent.
+#[tokio::test]
+async fn a_version_with_no_destination_record_holds_a_start_on_a_cloud_account() {
+    let env = env();
+    env.add_anthropic().await;
+    let root = env.project("no-record");
+    env.approve(&root, Vec::new());
+    // The latest version as an older app wrote it: no destination hash.
+    let c = rusqlite::Connection::open(env.db(&root)).unwrap();
+    c.execute(
+        "INSERT INTO approved_grant_sets (version, approved_at, actor, reason, hash, destinations_sha256) SELECT 2, approved_at, actor, reason, hash, NULL FROM approved_grant_sets WHERE version = 1",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO approved_grant_files (version, path, bytes) SELECT 2, path, bytes FROM approved_grant_files WHERE version = 1",
+        [],
+    )
+    .unwrap();
+    drop(c);
+    let fake = FakeEgress::new();
+    let handed = Arc::new(Handed::default());
+    let keychain = Arc::new(Counting {
+        inner: env.keychain.clone(),
+        reads: Mutex::new(Vec::new()),
+    });
+
+    let ran = env
+        .run_with(
+            &root,
+            "cloud",
+            maker(fake.clone(), &handed),
+            keychain.clone(),
+        )
+        .await;
+
+    assert_ne!(ran.code, 0, "{}", ran.all());
+    let all = ran.all();
+    for word in [
+        "before the app recorded where its Accounts send their calls",
+        "the Account anthropic",
+        "anthropic at https://api.anthropic.com:443",
+        "Reload",
+    ] {
+        assert!(all.contains(word), "{word}: {all}");
+    }
+    assert!(
+        !all.contains("has not approved that destination"),
+        "held at the start, not refused per step: {all}"
+    );
+    assert!(fake.requests().is_empty(), "nothing sent");
+    assert!(
+        keychain.reads.lock().unwrap().is_empty(),
+        "no Keychain read"
+    );
+}
+
+/// Review round 1 of PR 217 (item 2; DR-288): a planned run on a recorded
+/// cloud Account, its step handed a file part (the test-support seam
+/// `am_app::providers::testing::with_inputs`), never sends it: the step's
+/// provider, as `plan_of` wraps it, refuses before any request.
+#[tokio::test]
+async fn a_planned_run_on_a_recorded_cloud_account_never_sends_a_file_part() {
+    let env = env();
+    env.add_anthropic().await;
+    let root = env.project("file-part");
+    env.approve(&root, vec![anthropic_at_443()]);
+    let fake = FakeEgress::new();
+    fake.replay(ANTHROPIC_MESSAGES, "anthropic/c4_notes_txt.sse");
+    let handed = Arc::new(Handed::default());
+    let file = UntrustedData::file(
+        "report.pdf",
+        FilePart {
+            name: "report.pdf".into(),
+            media_type: "application/pdf".into(),
+            bytes: b"%PDF-1.4 canary".to_vec(),
+        },
+    );
+
+    let ran = am_app::providers::testing::with_inputs(
+        vec![("only".to_string(), file)],
+        env.run(&root, "cloud", maker(fake.clone(), &handed)),
+    )
+    .await;
+
+    let all = ran.all();
+    assert_ne!(ran.status().as_deref(), Some("succeeded"), "{all}");
+    assert!(
+        all.contains("cannot read a file part") && all.contains("nothing was sent"),
+        "the step's refusal: {all}"
+    );
+    assert!(
+        fake.requests().is_empty(),
+        "nothing was sent: {:?}",
+        fake.requests()
+            .into_iter()
+            .map(|r| r.url)
+            .collect::<Vec<_>>()
+    );
+}
+
+/// Review round 1 of PR 217 (items 1 and 3): a keyed cloud Account the
+/// record holds is in the run's allowed keys; once `agentic accounts
+/// change` moves it (by its base URL's path alone), the next run's store
+/// refuses its key, while the recorded Account the run calls keeps its
+/// own.
+#[tokio::test]
+async fn a_keyed_account_whose_recorded_destination_moved_loses_its_key() {
+    let env = env();
+    env.add_anthropic().await;
+    let ran = env
+        .accounts(
+            &[
+                "add",
+                "tenant",
+                "--provider",
+                "openai-compatible",
+                "--base-url",
+                TENANT_A,
+            ],
+            &["tenant", TENANT_CANARY],
+        )
+        .await;
+    assert_eq!(ran.code, 0, "setup: {}", ran.all());
+    let root = env.project("keys");
+    env.approve(
+        &root,
+        vec![
+            anthropic_at_443(),
+            ApprovedDestination {
+                account_id: "tenant".into(),
+                provider: "openai-compatible".into(),
+                scheme: "https".into(),
+                host: "models.example.test".into(),
+                port: 443,
+                path: "/tenantA/v1".into(),
+            },
+        ],
+    );
+    let keys_of_a_run = |handed: &Arc<Handed>| {
+        let stores = handed.stores.lock().unwrap();
+        assert!(!stores.is_empty(), "the run built its client");
+        stores
+            .iter()
+            .map(|s| {
+                let read = |id: &str| match s.get(id) {
+                    Ok(Some(key)) => Some(key.expose_secret().to_string()),
+                    Ok(None) => panic!("{id}: the key is stored"),
+                    Err(_) => None,
+                };
+                (read("anthropic"), read("tenant"))
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let fake = FakeEgress::new();
+    fake.replay(ANTHROPIC_MESSAGES, "anthropic/c4_notes_txt.sse");
+    let handed = Arc::new(Handed::default());
+    let ran = env.run(&root, "cloud", maker(fake.clone(), &handed)).await;
+    assert_eq!(ran.status().as_deref(), Some("succeeded"), "{}", ran.all());
+    for (anthropic, tenant) in keys_of_a_run(&handed) {
+        assert_eq!(anthropic.as_deref(), Some(ANTHROPIC_CANARY));
+        assert_eq!(
+            tenant.as_deref(),
+            Some(TENANT_CANARY),
+            "recorded as it is now: its key may be read"
+        );
+    }
+
+    let ran = env
+        .accounts(
+            &["change", "tenant", "--base-url", TENANT_B],
+            &["tenant", "yes"],
+        )
+        .await;
+    assert_eq!(ran.code, 0, "setup: {}", ran.all());
+    let fake = FakeEgress::new();
+    fake.replay(ANTHROPIC_MESSAGES, "anthropic/c4_notes_txt.sse");
+    let handed = Arc::new(Handed::default());
+    let ran = env.run(&root, "cloud", maker(fake.clone(), &handed)).await;
+    assert_eq!(ran.status().as_deref(), Some("succeeded"), "{}", ran.all());
+    for (anthropic, tenant) in keys_of_a_run(&handed) {
+        assert_eq!(anthropic.as_deref(), Some(ANTHROPIC_CANARY));
+        assert_eq!(tenant, None, "moved by its path: its key is never read");
+    }
 }

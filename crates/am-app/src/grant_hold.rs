@@ -23,7 +23,10 @@
 //!   uses send their calls; [`check_destinations`] holds every start while
 //!   a recorded destination differs from this Mac's Accounts file now (an
 //!   unrecorded one is not a hold: a run refuses to call it, and Reload
-//!   lists it), or while that record cannot be trusted;
+//!   lists it), while that record cannot be trusted, or (review round 1 of
+//!   PR 217) while the latest version has no record at all (from before
+//!   migration 0050) and the project uses an Account called only through
+//!   one; the destination includes the base URL's path;
 //! - [`check`] judges a declaration of a document id no approved step
 //!   declares against its last owner in the approved set's history;
 //! - Reload lists unrecorded and moved destinations and the user Accounts
@@ -188,10 +191,12 @@ fn last_owners(
 /// with the destination each has in this Mac's Accounts file now. One the
 /// file does not hold, or cannot place, is left out (a run refuses it in
 /// its own words).
-pub(crate) fn destinations_now(
+/// Each comes with whether a run may call it only through the record
+/// (every listed Account but a keyless loopback one).
+fn used_now(
     places: &Places,
     snapshot: &ConfigSnapshot,
-) -> BTreeMap<String, ApprovedDestination> {
+) -> BTreeMap<String, (ApprovedDestination, bool)> {
     let (loaded, _) = crate::prices::this_macs_accounts(places);
     let mut refs: Vec<&am_config::ModelRef> = Vec::new();
     refs.extend(snapshot.company().default_model.iter());
@@ -204,18 +209,75 @@ pub(crate) fn destinations_now(
         if let Ok(place) = crate::prices::locality(&loaded, "", m, "")
             && let Some(d) = crate::providers::destination_of(&place)
         {
-            out.insert(d.account_id.clone(), d);
+            let needs_record = !crate::providers::keyless_loopback(&place);
+            out.insert(d.account_id.clone(), (d, needs_record));
         }
     }
     out
 }
 
-/// The approved destinations by Account id, or why they cannot be trusted.
-fn recorded_of(reader: &am_store::Reader) -> Result<BTreeMap<String, ApprovedDestination>, String> {
+/// The used Accounts a run may call only through the record.
+fn needing_record(
+    used: &BTreeMap<String, (ApprovedDestination, bool)>,
+) -> Vec<ApprovedDestination> {
+    used.values()
+        .filter(|(_, needs)| *needs)
+        .map(|(d, _)| d.clone())
+        .collect()
+}
+
+/// The approved destinations by Account id (none: the latest version has
+/// no record, from before migration 0050), or why they cannot be trusted.
+type Recorded = Result<Option<BTreeMap<String, ApprovedDestination>>, String>;
+
+fn recorded_of(reader: &am_store::Reader) -> Recorded {
     reader
-        .approved_destinations()
-        .map(|l| l.into_iter().map(|d| (d.account_id.clone(), d)).collect())
+        .approved_destination_record()
+        .map(|l| l.map(|l| l.into_iter().map(|d| (d.account_id.clone(), d)).collect()))
         .map_err(|e| e.to_string())
+}
+
+/// Story 4.18b and review round 1 of PR 217 (item 9): the words of the
+/// destination hold, ending with [`HOLD_FIX`], or none: a record that
+/// cannot be trusted; a latest version with no record while the project
+/// uses an Account a run may call only through one; a used Account whose
+/// recorded destination is not the one it has now.
+fn destination_hold(
+    recorded: &Recorded,
+    now: &BTreeMap<String, ApprovedDestination>,
+    needing: &[ApprovedDestination],
+) -> Option<String> {
+    match recorded {
+        Err(e) => Some(format!(
+            "the record of where this project's Accounts send their calls cannot be trusted ({e}), so nothing it approves is used. {HOLD_FIX}"
+        )),
+        Ok(None) if needing.is_empty() => None,
+        Ok(None) => {
+            let list: Vec<String> = needing
+                .iter()
+                .map(|d| {
+                    format!(
+                        "- the Account {} sends this project's calls to {}",
+                        d.account_id,
+                        crate::providers::shown_destination(d)
+                    )
+                })
+                .collect();
+            Some(format!(
+                "this project's approved record was made before the app recorded where its Accounts send their calls, and its config uses Accounts that are called only where a person approved:\n{}\n{HOLD_FIX}",
+                list.join("\n")
+            ))
+        }
+        Ok(Some(map)) => {
+            let moved = moved_words(map, now);
+            (!moved.is_empty()).then(|| {
+                format!(
+                    "this Mac's Accounts changed where this project's calls go:\n{}\n{HOLD_FIX}",
+                    moved.join("\n")
+                )
+            })
+        }
+    }
 }
 
 /// Each used Account whose recorded destination is not the one it has now,
@@ -247,19 +309,15 @@ pub(crate) fn check_destinations(
     snapshot: &ConfigSnapshot,
     not_done: &str,
 ) -> Result<(), String> {
-    let recorded = recorded_of(reader).map_err(|e| {
-        format!(
-            "the record of where this project's Accounts send their calls cannot be trusted ({e}), so nothing it approves is used. {HOLD_FIX}. {not_done}"
-        )
-    })?;
-    let moved = moved_words(&recorded, &destinations_now(places, snapshot));
-    if moved.is_empty() {
+    let recorded = recorded_of(reader);
+    let used = used_now(places, snapshot);
+    let now = used
+        .iter()
+        .map(|(id, (d, _))| (id.clone(), d.clone()))
+        .collect();
+    let Some(mut words) = destination_hold(&recorded, &now, &needing_record(&used)) else {
         return Ok(());
-    }
-    let mut words = format!(
-        "this Mac's Accounts changed where this project's calls go:\n{}\n{HOLD_FIX}",
-        moved.join("\n")
-    );
+    };
     if !not_done.is_empty() {
         words.push_str(&format!(". {not_done}"));
     }
@@ -335,10 +393,12 @@ struct Looked {
     snapshot: Result<ConfigSnapshot, String>,
     /// Story 4.18b: the recorded Account destinations, or why they cannot
     /// be trusted.
-    recorded: Result<BTreeMap<String, ApprovedDestination>, String>,
+    recorded: Recorded,
     /// The used listed Accounts' destinations now (none when the project
     /// does not load).
     now: BTreeMap<String, ApprovedDestination>,
+    /// Those a run may call only through the record.
+    needing: Vec<ApprovedDestination>,
     /// This Mac's Accounts file, when it changed outside the app since the
     /// app last wrote it: its bytes' hash and the change's widenings.
     user: Option<UserChange>,
@@ -386,10 +446,12 @@ impl Reloader {
         };
         let reader = self.store.reader().map_err(failed)?;
         let recorded = recorded_of(&reader);
-        let now = match &snapshot {
-            Ok(snap) => destinations_now(&self.places, snap),
+        let used = match &snapshot {
+            Ok(snap) => used_now(&self.places, snap),
             Err(_) => BTreeMap::new(),
         };
+        let needing = needing_record(&used);
+        let now = used.into_iter().map(|(id, (d, _))| (id, d)).collect();
         let user = self.user_change()?;
         Ok(Looked {
             files,
@@ -398,6 +460,7 @@ impl Reloader {
             snapshot,
             recorded,
             now,
+            needing,
             user,
         })
     }
@@ -406,11 +469,15 @@ impl Reloader {
     /// what it widens (`accounts_widening`, the one classifier of that
     /// file); a change that widens nothing is still one to take in.
     fn user_change(&self) -> Result<Option<UserChange>, ReloadRefusal> {
-        let standing = match crate::user::Standing::read(&self.places) {
-            Ok(s) => s,
-            // No user store yet: nothing the app wrote to compare with.
-            Err(_) => return Ok(None),
-        };
+        // Review round 1 of PR 217 (item 7): no user store yet reads as
+        // no History entry (`UserReader::open`), so `outside_change` is
+        // false; any error is a store that cannot be read, never "no
+        // change", and the Reload is refused.
+        let standing = crate::user::Standing::read(&self.places).map_err(|e| {
+            failed(format!(
+                "this Mac's Accounts records cannot be read ({e}), so whether its Accounts file changed outside the app cannot be told"
+            ))
+        })?;
         if !standing.outside_change() {
             return Ok(None);
         }
@@ -465,7 +532,7 @@ impl Reloader {
     /// Story 4.18b: each used listed Account whose destination the record
     /// does not hold as it is now, as a widening a person confirms.
     fn destination_items(looked: &Looked) -> Vec<Widening> {
-        let recorded = looked.recorded.as_ref().ok();
+        let recorded = looked.recorded.as_ref().ok().and_then(Option::as_ref);
         looked
             .now
             .iter()
@@ -653,28 +720,20 @@ impl ConfigReloader for Reloader {
             _ => GrantReason::Reload,
         };
         let changed: Vec<String> = outside_edits.iter().map(|i| i.file.clone()).collect();
-        // Story 4.18b: this Mac's Accounts file's outside change is taken in
-        // first, through its own writer under `user.lock`, only while the
-        // file still holds the bytes shown.
-        if let Some(user) = &looked.user {
-            let locked = crate::user::Locked::take(&self.places).map_err(failed)?;
-            locked
-                .writer
-                .take_in_outside_edit(by.clone(), &user.sha256)
-                .map_err(|e| match e {
-                    am_config::WriteError::ChangedOnDisk { .. } => refuse(
-                        ReloadRefusalKind::Changed,
-                        "This Mac's Accounts file changed while the Reload was being written, so nothing was taken in. Nothing was written.",
-                    ),
-                    other => failed(other),
-                })?;
-        }
+        // Review round 1 of PR 217 (item 6): the project's approval is
+        // written first, then this Mac's Accounts file's outside change is
+        // taken in (its own writer under `user.lock`, only while the file
+        // still holds the bytes shown). The two stores share no
+        // transaction; in this order a failed approval leaves the user
+        // file not taken in for every project, and a failed take-in leaves
+        // only this project's record written: Key use keeps refusing a key
+        // while the file is not taken in, and the next Reload takes it in.
         let destinations: Vec<ApprovedDestination> = looked.now.values().cloned().collect();
         let version = self
             .store
             .writer()
             .approve_grant_set_with_destinations(
-                by,
+                by.clone(),
                 GrantApproval {
                     reason,
                     files: looked.files.clone(),
@@ -688,6 +747,29 @@ impl ConfigReloader for Reloader {
                 destinations,
             )
             .map_err(failed)?;
+        if let Some(user) = &looked.user {
+            let not_taken = "This project's approval was recorded, but this Mac's Accounts file was not taken in, so its keys stay unread until a Reload takes it in";
+            let not_done = |what: String| {
+                refuse(
+                    ReloadRefusalKind::Failed,
+                    format!("The Reload could not be finished: {what}. {not_taken}."),
+                )
+            };
+            let locked =
+                crate::user::Locked::take(&self.places).map_err(|e| not_done(e.to_string()))?;
+            locked
+                .writer
+                .take_in_outside_edit(by, &user.sha256)
+                .map_err(|e| match e {
+                    am_config::WriteError::ChangedOnDisk { .. } => refuse(
+                        ReloadRefusalKind::Changed,
+                        format!(
+                            "This Mac's Accounts file changed while the Reload was being written. {not_taken}."
+                        ),
+                    ),
+                    other => not_done(other.to_string()),
+                })?;
+        }
         let reader = self.store.reader().map_err(failed)?;
         let mut history_ids = Vec::new();
         for file in changed {
@@ -742,6 +824,7 @@ impl ConfigReloader for Reloader {
                 looked.outside.join(", ")
             )
         });
+        let destination = destination_hold(&looked.recorded, &looked.now, &looked.needing);
         let (held, widenings, words) = match (&looked.approved, &looked.snapshot) {
             (Err(e), _) => (
                 true,
@@ -767,36 +850,15 @@ impl ConfigReloader for Reloader {
                     "The project's config has errors, so nothing runs until they are fixed:\n{errors}"
                 ),
             ),
-            // Story 4.18b: a destination record that cannot be trusted, or
-            // a used Account that moved, holds every start.
-            (Ok(_), Ok(_)) if looked.recorded.is_err() => (
+            // Story 4.18b: a destination record that cannot be trusted, a
+            // used Account that moved, or (review round 1 of PR 217) a
+            // version with no record while the project uses an Account
+            // called only through one, holds every start.
+            (Ok(_), Ok(_)) if destination.is_some() => (
                 true,
                 Vec::new(),
-                format!(
-                    "the record of where this project's Accounts send their calls cannot be trusted ({}), so nothing it approves is used. {HOLD_FIX}.",
-                    looked.recorded.as_ref().err().cloned().unwrap_or_default()
-                ),
+                format!("{}.", destination.clone().unwrap_or_default()),
             ),
-            (Ok(_), Ok(_))
-                if !moved_words(
-                    looked.recorded.as_ref().unwrap_or(&BTreeMap::new()),
-                    &looked.now,
-                )
-                .is_empty() =>
-            {
-                let moved = moved_words(
-                    looked.recorded.as_ref().unwrap_or(&BTreeMap::new()),
-                    &looked.now,
-                );
-                (
-                    true,
-                    Vec::new(),
-                    format!(
-                        "this Mac's Accounts changed where this project's calls go:\n{}\n{HOLD_FIX}.",
-                        moved.join("\n")
-                    ),
-                )
-            }
             (Ok(_), Ok(_)) => {
                 let reader = self.store.reader().map_err(|e| e.to_string())?;
                 let found = self.widenings_of(&looked, &reader);

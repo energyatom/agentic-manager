@@ -507,6 +507,21 @@ impl AccountEndpoint {
         self.base_url.trim_end_matches('/')
     }
 
+    /// Review round 1 of PR 217 (DR-100): the path of [`Self::call_base`]
+    /// after the scheme, host and port, as written (`/tenantA/v1`; empty for
+    /// none): part of where a project's calls go.
+    pub(crate) fn path(&self) -> String {
+        let base = self.call_base();
+        let rest = base
+            .strip_prefix("https://")
+            .or_else(|| base.strip_prefix("http://"))
+            .unwrap_or(base);
+        match rest.find('/') {
+            Some(at) => rest[at..].trim_end_matches('/').to_string(),
+            None => String::new(),
+        }
+    }
+
     /// The endpoint the egress client pins this Account to (AD-12, AD-48):
     /// its scheme, host and port, compared exactly at every call.
     pub(crate) fn to_domain(&self) -> am_domain::Endpoint {
