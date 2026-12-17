@@ -1038,6 +1038,24 @@ path = "tests/trust/widening_reload_hold.rs"
 name = "widening_reload_first_load"
 path = "tests/trust/widening_reload_first_load.rs"
 
+# Story 4.11b: the import Proposal applies only from the UI class with the
+# confirm token, recomputed from its stored bytes.
+[[test]]
+name = "widening_import_apply"
+path = "tests/trust/widening_import_apply.rs"
+
+[[test]]
+name = "widening_import_recomputed"
+path = "tests/trust/widening_import_recomputed.rs"
+
+[[test]]
+name = "widening_import_ui_only"
+path = "tests/trust/widening_import_ui_only.rs"
+
+[[test]]
+name = "widening_import_event_trigger"
+path = "tests/trust/widening_import_event_trigger.rs"
+
 [[test]]
 name = "widening_reload_gate"
 path = "tests/trust/widening_reload_gate.rs"

@@ -291,6 +291,17 @@ hitl = false
 risk = "high"
 
 [[entry]]
+id = 36
+type = "story"
+title = "Department export and import as a diff (part b: the import Proposal record and its apply)"
+description = "(4.11 part b, '4.11b'; entry 36 split from story 11 on 2026-12-17, tooling: the ticket tool joins one plan to one entry, so part b has its own entry and plan beside 11's part a, PR 212; no change of scope.) Story 11's part b as its restated description says: the import Proposal record, the API routes, the multi-file apply (UI class, confirm token), the runtime-seed copy, paused schedules and validate-after-apply, under the part b conditions, as in `story-department-export-and-import-as-a-diff-part-b-plan.md`."
+verify = "As story 11's verify, for the part b items its plan lists; built under that plan."
+covers = ["R12"]
+after = [11]
+hitl = false
+risk = "high"
+
+[[entry]]
 id = 19
 type = "story"
 title = "The Company A sample ships synthetic drop files for Table T1"

@@ -702,3 +702,124 @@ fn a_non_ascii_import_path_is_refused() {
     let words = refused(&blank, &files);
     assert!(words.contains("ASCII"), "{words}");
 }
+
+// ------------------------------------------- story 4.11b (part b, entry 36)
+//
+// Pinned here (part b plan's Code Map):
+//
+// ```text
+// ImportPlan.writes: Vec<am_config::department::ImportWrite { path, before: Option<Vec<u8>>, after: Vec<u8> }>
+// ImportPlan::fingerprint(&self) -> String       // 64 hex; changes with any before, after, seed or widening
+// ImportRefusal::IdCollision { file, id, existing }
+// ```
+
+/// PR 212 low: a non-ASCII name the import would only list as not
+/// imported does not refuse the whole import.
+#[test]
+fn a_non_ascii_name_listed_as_not_imported_does_not_refuse_the_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let blank = copy(&dir, &blank_template(), "blank");
+    let team = blank_team(&blank);
+    let wide = "files/caf\u{E9}.txt".to_string();
+    let files = BTreeMap::from([
+        (wide.clone(), b"a folder file\n".to_vec()),
+        ("seats/plain.md".to_string(), seat_file(&team, "Plain")),
+    ]);
+    let plan = plan(&blank, &files);
+    assert!(
+        plan.not_imported.iter().any(|(p, _)| p == &wide),
+        "{:#?}",
+        plan.not_imported
+    );
+    assert!(plan.files.iter().any(|f| f.path == "seats/plain.md"));
+}
+
+/// PR 212 low: the ASCII case of one name (`A.md` beside `a.md`) is
+/// refused within one import, naming both.
+#[test]
+fn ascii_names_equal_after_case_folding_are_refused_within_an_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = copy(&dir, &sample(), "sample");
+    let snap = snapshot(&root);
+    let skill = snap.skills().keys().next().expect("a skill").clone();
+    let upper = format!("skills/{skill}/references/A.md");
+    let lower = format!("skills/{skill}/references/a.md");
+    let files = BTreeMap::from([
+        (upper.clone(), b"one\n".to_vec()),
+        (lower.clone(), b"two\n".to_vec()),
+    ]);
+    let words = refused(&root, &files);
+    assert!(words.contains(&upper), "{words}");
+    assert!(words.contains(&lower), "{words}");
+}
+
+/// Part b condition: a team id that is the project's under another
+/// spelling (case folded) is refused, not appended as a second team.
+#[test]
+fn a_team_id_equal_to_a_project_team_after_case_folding_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let blank = copy(&dir, &blank_template(), "blank");
+    let team = blank_team(&blank);
+    let shouted = team.to_uppercase();
+    assert_ne!(shouted, team);
+    let files = BTreeMap::from([(
+        "department.yaml".to_string(),
+        format!("schema_version: 2\nteams:\n  - id: {shouted}\n    name: Shouted\n").into_bytes(),
+    )]);
+    let words = refused(&blank, &files);
+    assert!(words.contains(&shouted), "{words}");
+    assert!(words.contains(&team), "{words}");
+}
+
+/// Part b: the plan carries the exact bytes of each file it would write
+/// (new and changed ones; never an unchanged one or a seed file), and a
+/// fingerprint that is stable and changes when the project changes.
+#[test]
+fn the_plan_holds_its_writes_and_a_fingerprint_that_follows_the_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let blank = copy(&dir, &blank_template(), "blank");
+    let files = files_of(&sample());
+    let first = plan(&blank, &files);
+    let wanted: Vec<&String> = first
+        .files
+        .iter()
+        .filter(|f| f.change != FileChange::Unchanged)
+        .map(|f| &f.path)
+        .collect();
+    let written: Vec<&String> = first.writes.iter().map(|w| &w.path).collect();
+    assert_eq!(written, wanted);
+    for w in &first.writes {
+        let f = first.files.iter().find(|f| f.path == w.path).unwrap();
+        assert_eq!(sha(&w.after), f.sha256, "{}", w.path);
+        match f.change {
+            FileChange::New => assert!(w.before.is_none(), "{}", w.path),
+            _ => assert_eq!(
+                w.before.as_deref(),
+                Some(std::fs::read(blank.join(&w.path)).unwrap().as_slice()),
+                "{}",
+                w.path
+            ),
+        }
+        // company.yaml and tools.yaml are merged by id; every other file is
+        // written as imported.
+        if w.path != "company.yaml"
+            && w.path != "tools.yaml"
+            && let Some(imported) = files.get(&w.path)
+        {
+            assert_eq!(&w.after, imported, "{} is written as imported", w.path);
+        }
+    }
+    assert!(first.writes.iter().any(|w| w.path == "company.yaml"));
+    let print = first.fingerprint();
+    assert_eq!(print.len(), 64);
+    assert_eq!(plan(&blank, &files).fingerprint(), print, "stable");
+
+    let company = blank.join("company.yaml");
+    let text = std::fs::read_to_string(&company).unwrap();
+    std::fs::write(&company, text.replacen("New company", "Renamed company", 1)).unwrap();
+    assert_ne!(
+        plan(&blank, &files).fingerprint(),
+        print,
+        "follows the project"
+    );
+}

@@ -336,3 +336,48 @@ fn an_unknown_team_or_a_project_with_an_error_is_refused_in_words() {
     assert!(words.contains("agentic validate"), "{words}");
     assert_eq!(tree(&p.root), before);
 }
+
+// ------------------------------------------- story 4.11b (part b, entry 36)
+
+/// Part b condition: export refuses a name import refuses (not ASCII),
+/// naming it; nothing is written.
+#[test]
+fn an_export_holding_a_non_ascii_name_is_refused_naming_it() {
+    let p = prepared();
+    let rel = format!("skills/{}/references/caf\u{E9}.md", p.skill);
+    std::fs::write(p.root.join(&rel), "Notes.\n").unwrap();
+    let before = tree(&p.root);
+    let words = export(&p.root, &p.team).expect_err("refused").to_string();
+    assert!(words.contains("ASCII"), "{words}");
+    assert!(
+        words.contains(&format!("skills/{}/references/caf", p.skill)),
+        "{words}"
+    );
+    assert_eq!(tree(&p.root), before);
+}
+
+/// Part b condition: export refuses two names one Mac folder holds as one
+/// file (`A.md` beside `a.md`), naming both. Only a case-sensitive volume
+/// can hold both; on a case-insensitive one the second write replaces the
+/// first, and the test says so and checks the one name exports.
+#[test]
+fn an_export_holding_ascii_names_equal_after_case_folding_is_refused() {
+    let p = prepared();
+    let dir = p.root.join(format!("skills/{}/references", p.skill));
+    std::fs::write(dir.join("A.md"), "One.\n").unwrap();
+    std::fs::write(dir.join("a.md"), "Two.\n").unwrap();
+    let names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.eq_ignore_ascii_case("a.md"))
+        .collect();
+    let result = export(&p.root, &p.team);
+    if names.len() < 2 {
+        eprintln!("this volume is case-insensitive: one of A.md and a.md stands");
+        result.unwrap_or_else(|e| panic!("{e}"));
+        return;
+    }
+    let words = result.expect_err("refused").to_string();
+    assert!(words.contains("A.md"), "{words}");
+    assert!(words.contains("a.md"), "{words}");
+}

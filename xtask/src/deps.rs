@@ -218,6 +218,8 @@ const CONSENT_SITES: [(&str, &[&str]); 2] = [
         &[
             "crates/am-domain/src/widening.rs",
             "crates/am-server/src/proposal.rs",
+            // Story 4.11b: the import apply route, after its confirm token.
+            "crates/am-server/src/import.rs",
         ],
     ),
     (

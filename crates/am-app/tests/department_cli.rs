@@ -35,14 +35,15 @@ use am_app::extract::IsolatedCommand;
 use am_app::runtime::Places;
 use am_config::ConfigSnapshot;
 use am_extract::ExtractCaps;
-use am_testkit::FakeTerminal;
+use am_testkit::{FakeProjectIdentity, FakeTerminal};
 use sha2::{Digest, Sha256};
 
 /// A canary key: key-shaped, so the secret scan finds it (never a real key).
 const KEY: &str = "sk-ant-canary0canary0canary";
 const HOST: &str = "example.org";
 const REFERENCE: &str = "guide.md";
-const LAST: &str = "Nothing was written: this version shows the import's diff only.";
+/// Story 4.11b: the last line of every import that printed its diff.
+const LAST: &str = "Nothing was written to the project: an import is applied only in the app, which asks you to confirm.";
 const OUTSIDE: &str = "Instructions written outside this project: read them before applying";
 const STDIO_TOOLS: &str = "schema_version: 2\nmcp_servers:\n  - id: notes\n    transport: stdio\n    command: example-notes-server\n    version: 1.0.0\n    network: none\n    tools:\n      - name: list_notes\n        class: read\n";
 
@@ -190,6 +191,7 @@ impl Env {
     fn ctx(&self, term: &FakeTerminal, caps: ExtractCaps) -> DepartmentContext {
         DepartmentContext {
             places: self.places.clone(),
+            identity: std::sync::Arc::new(FakeProjectIdentity::new("Test Mac")),
             terminal: Box::new(term.clone()),
             extract: isolated(),
             caps,
@@ -407,10 +409,12 @@ async fn importing_a_department_prints_its_diff_and_cannot_be_applied() {
 
 /// Matrix row "Import a template": the sample company's folder into a
 /// Blank copy: its runtime-seed files with their sha256, what is not
-/// imported, exit 0 and the last line; the project and the app's folders
-/// unchanged.
+/// imported and the last line; the project and the app's folders
+/// unchanged. Story 4.11b: the copy was never opened on this Mac, so the
+/// import is not recorded (exit 1), and the words say to open it with
+/// `agentic serve` first.
 #[tokio::test]
-async fn importing_the_sample_template_lists_its_seed_files_and_exits_0() {
+async fn importing_the_sample_template_lists_its_seed_files_and_is_not_recorded_unopened() {
     let env = env();
     let blank = env.blank();
     let before = tree(&blank);
@@ -419,7 +423,9 @@ async fn importing_the_sample_template_lists_its_seed_files_and_exits_0() {
 
     let ran = env.import(&source, &blank).await;
 
-    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    assert!(ran.out.contains("Not recorded"), "{}", ran.all());
+    assert!(ran.out.contains("agentic serve"), "{}", ran.all());
     assert_eq!(ran.last_line(), LAST, "{}", ran.all());
     let seeds: Vec<(String, Vec<u8>)> = files_of(&source)
         .into_iter()

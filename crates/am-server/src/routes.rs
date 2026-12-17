@@ -183,6 +183,9 @@ fn shipped() -> Vec<Route> {
         // the hold, a read.
         Route::change("/api/v1/config/reload", UiClass, crate::reload::reload),
         Route::read("/api/v1/config/hold", CliClass, crate::reload::hold),
+        // Story 4.11b: import Proposals, applied from the UI class only.
+        Route::read("/api/v1/imports", CliClass, crate::import::list),
+        Route::change("/api/v1/imports/{id}/apply", UiClass, crate::import::apply),
     ]
 }
 

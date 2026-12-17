@@ -37,6 +37,7 @@ mod envelope;
 mod events;
 mod fixture;
 mod guard;
+mod import;
 mod inbox;
 mod lineage;
 mod pairing;
@@ -58,6 +59,7 @@ use tokio::net::TcpListener;
 
 pub use events::{EventLog, watch_runs};
 pub use fixture::*;
+pub use import::{ImportApplier, ImportApplyRefusal, ImportPreview, ImportRefusalKind};
 pub use inbox::PinCheck;
 pub use pairing::{PairingCode, PairingLocked, pairing_terminal, print_pairing_code};
 pub use proposal::{ApplyPreview, ApplyRefusal, ApplyRefusalKind, ProposalApplier};
