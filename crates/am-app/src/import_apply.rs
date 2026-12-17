@@ -11,7 +11,8 @@
 //! 1. each seed file's target in the runtime folder's `knowledge/` is
 //!    checked (absent, or holding the same bytes); another file there
 //!    refuses the whole apply before anything is written;
-//! 2. every `active` schedule of a workflow the import brings is paused
+//! 2. every `active` schedule and event trigger of a workflow the import
+//!    brings is paused
 //!    (`paused:owner`, as the person), so an imported schedule never fires
 //!    before a person resumes it;
 //! 3. the config writer writes every file as one checked batch, as the
@@ -181,7 +182,10 @@ impl Applier {
         Ok(out)
     }
 
-    /// Pauses every `active` schedule of a workflow the import brings.
+    /// Pauses every `active` trigger of a workflow the import brings, as
+    /// the person (`paused:owner`, resumed only by a person): its
+    /// schedules and (round 1, M1) its event triggers, which a changed
+    /// workflow body would otherwise run on the next matching event.
     fn pause(&self, by: &Actor, plan: &ImportPlan) -> Result<Vec<String>, String> {
         let workflows: Vec<&str> = plan
             .files
@@ -192,52 +196,114 @@ impl Applier {
                     .and_then(|w| w.strip_suffix(".yaml"))
             })
             .collect();
-        let rows = self
-            .store
-            .reader()
-            .and_then(|r| r.schedules())
-            .map_err(|e| e.to_string())?;
+        let reader = self.store.reader().map_err(|e| e.to_string())?;
+        let schedules = reader.schedules().map_err(|e| e.to_string())?;
+        let events = reader.event_triggers().map_err(|e| e.to_string())?;
+        let active: Vec<String> = schedules
+            .into_iter()
+            .map(|r| (r.id, r.workflow, r.state))
+            .chain(events.into_iter().map(|r| (r.id, r.workflow, r.state)))
+            .filter(|(_, workflow, state)| {
+                state == am_store::ACTIVE && workflows.contains(&workflow.as_str())
+            })
+            .map(|(id, _, _)| id)
+            .collect();
         let mut paused = Vec::new();
-        for row in rows
-            .iter()
-            .filter(|r| r.state == am_store::ACTIVE && workflows.contains(&r.workflow.as_str()))
-        {
-            am_engine::scheduler::pause_trigger(&self.store, by.clone(), &row.id)
+        for id in active {
+            am_engine::scheduler::pause_trigger(&self.store, by.clone(), &id)
                 .map_err(|e| e.to_string())?;
-            paused.push(row.id.clone());
+            paused.push(id);
         }
         Ok(paused)
     }
 
-    /// Copies `seed` (its target checked absent) and reads it back.
-    fn copy(&self, seed: &Seed) -> Result<(), String> {
-        let dir = seed.target.parent().unwrap_or(&self.knowledge);
+    /// `folder` is a plain folder: no link, nothing else.
+    fn plain_folder(folder: &Path) -> Result<bool, String> {
+        match std::fs::symlink_metadata(folder) {
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => Ok(true),
+            Ok(_) => Err(format!(
+                "{} is not a plain folder (a link or something else), so no seed file is copied through it",
+                folder.display()
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!("cannot read {}: {e}", folder.display())),
+        }
+    }
+
+    /// Round 1 (L1): the opened `file` is the plain file `target` names,
+    /// under `knowledge` and `dir`, both still plain folders. am-app uses
+    /// no `libc` item (as `logging.rs` notes), so there is no `openat`: a
+    /// same-user swap of a folder for a link between the checks and the
+    /// open is refused here, before any byte is written, not prevented.
+    fn still_here(&self, file: &std::fs::File, dir: &Path, target: &Path) -> Result<(), String> {
         for folder in [self.knowledge.as_path(), dir] {
-            match std::fs::symlink_metadata(folder) {
-                Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
-                Ok(_) => return Err(format!("{} is not a plain folder", folder.display())),
-                Err(_) => std::fs::create_dir(folder)
-                    .map_err(|e| format!("cannot create {}: {e}", folder.display()))?,
+            if !Self::plain_folder(folder)? {
+                return Err(format!("{} is gone", folder.display()));
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let opened = file
+                .metadata()
+                .map_err(|e| format!("cannot read {}: {e}", target.display()))?;
+            let at = std::fs::symlink_metadata(target)
+                .map_err(|e| format!("cannot read {}: {e}", target.display()))?;
+            if !at.file_type().is_file() || at.dev() != opened.dev() || at.ino() != opened.ino() {
+                return Err(format!(
+                    "{} is not the file the import created (a folder above it changed); nothing was written to it",
+                    target.display()
+                ));
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (file, target);
+            Err("copying seed files is not supported on this platform yet".into())
+        }
+    }
+
+    /// Copies `seed` (its target checked absent): the folders are plain
+    /// folders before and after the file is created, the opened file is
+    /// checked to be the one the path names before any byte is written,
+    /// and the bytes are read back through the same handle.
+    fn copy(&self, seed: &Seed) -> Result<(), String> {
+        use std::io::{Read, Seek};
+        let dir = seed
+            .target
+            .parent()
+            .unwrap_or(&self.knowledge)
+            .to_path_buf();
+        for folder in [self.knowledge.as_path(), dir.as_path()] {
+            if !Self::plain_folder(folder)? {
+                std::fs::create_dir(folder)
+                    .map_err(|e| format!("cannot create {}: {e}", folder.display()))?;
             }
         }
         let mut f = std::fs::OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
             .open(&seed.target)
             .map_err(|e| format!("cannot create {}: {e}", seed.target.display()))?;
+        self.still_here(&f, &dir, &seed.target)?;
         f.write_all(&seed.bytes)
             .and_then(|()| f.sync_all())
             .map_err(|e| format!("cannot write {}: {e}", seed.target.display()))?;
-        let back = std::fs::read(&seed.target)
+        let mut back = Vec::new();
+        f.rewind()
+            .and_then(|()| f.read_to_end(&mut back).map(|_| ()))
             .map_err(|e| format!("cannot read {} back: {e}", seed.target.display()))?;
         if sha(&back) != sha(&seed.bytes) {
-            let _ = std::fs::remove_file(&seed.target);
+            let emptied = f.set_len(0).is_ok();
             return Err(format!(
-                "{} did not read back as written, so it was removed",
-                seed.target.display()
+                "{} did not read back as written{}",
+                seed.target.display(),
+                if emptied { ", so it was emptied" } else { "" }
             ));
         }
-        Ok(())
+        self.still_here(&f, &dir, &seed.target)
     }
 }
 
@@ -259,7 +325,9 @@ fn words(plan: &ImportPlan) -> String {
             " It brings instructions written outside this project: read them before applying.",
         );
     }
-    w.push_str(" Every active schedule of a workflow it brings is paused until you resume it.");
+    w.push_str(
+        " Every active schedule and event trigger of a workflow it brings is paused until you resume it, before anything is written: if the apply is then refused, they stay paused.",
+    );
     w
 }
 
@@ -268,20 +336,36 @@ impl ImportApplier for Applier {
         let all = self
             .store
             .reader()
-            .and_then(|r| r.import_proposals())
+            .and_then(|r| r.import_proposals_each())
             .map_err(|e| e.to_string())?;
         Ok(all
             .into_iter()
-            .map(|p| ImportProposalDto {
-                source: UntrustedTextDto {
-                    text: p.source,
-                    label: format!("import:{}:source", p.id),
-                    untrusted: true,
+            .map(|(id, created_at, read)| match read {
+                Ok(p) => ImportProposalDto {
+                    source: UntrustedTextDto {
+                        text: p.source,
+                        label: format!("import:{}:source", p.id),
+                        untrusted: true,
+                    },
+                    files: p.files.keys().cloned().collect(),
+                    applied: p.applied.is_some(),
+                    created_at: p.created_at,
+                    id: p.id,
+                    unreadable: None,
                 },
-                files: p.files.keys().cloned().collect(),
-                applied: p.applied.is_some(),
-                created_at: p.created_at,
-                id: p.id,
+                // Round 1: named by its id; nothing of it is listed.
+                Err(e) => ImportProposalDto {
+                    source: UntrustedTextDto {
+                        text: String::new(),
+                        label: format!("import:{id}:source"),
+                        untrusted: true,
+                    },
+                    files: Vec::new(),
+                    applied: false,
+                    unreadable: Some(e.to_string()),
+                    created_at,
+                    id,
+                },
             })
             .collect())
     }

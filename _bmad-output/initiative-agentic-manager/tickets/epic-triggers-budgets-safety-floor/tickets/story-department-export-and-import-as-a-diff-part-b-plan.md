@@ -18,7 +18,7 @@ context:
   - '{project-root}/_bmad-output/initiative-agentic-manager/tickets/epic-triggers-budgets-safety-floor/tickets/story-department-export-and-import-as-a-diff-plan.md'
 warnings: [owner-gates-open]
 deferred: []
-source_seal: f2330355fba2121b0f39434990b74a277238e66b0f75997aa7c8c47c94678d50
+source_seal: 6299a3ebf407bd6b78cb87b0dc109a074e9567ced1921228d224c2a3061607cf
 ---
 
 # Plan: story 4.11b, the rest of ticket 11 (entry 36)
@@ -146,6 +146,29 @@ error: could not compile `am-e2e` (test "widening_import_recomputed") due to 6 p
 error: could not compile `am-e2e` (test "widening_import_ui_only") due to 6 previous errors
 ```
 
+### Red run (round 1 fixes)
+
+Before any round 1 source change, `CARGO_TARGET_DIR=~/cargo-target/s411b cargo nextest run --no-fail-fast -p am-e2e` of `widening_import_recomputed` (alone it does not compile), then of `widening_import_apply` and the new `widening_import_event_trigger`. Excerpt:
+
+```text
+error[E0609]: no field `unreadable` on type `&ImportProposalDto`
+error: could not compile `am-e2e` (test "widening_import_recomputed") due to 2 previous errors
+        FAIL [   1.001s] (4/7) am-e2e::widening_import_apply an_apply_stopped_part_way_leaves_the_record_unapplied_and_it_applies_again
+        FAIL [   1.007s] (5/7) am-e2e::widening_import_event_trigger an_active_event_trigger_of_a_replaced_workflow_is_paused_and_a_matching_event_starts_no_run
+        FAIL [   1.153s] (6/7) am-e2e::widening_import_apply after_a_stop_that_leaves_errors_applying_again_is_refused_naming_validate
+        PASS [   0.608s] (1/7) am-e2e::widening_import_apply a_symlinked_seed_folder_refuses_the_apply_and_nothing_lands_outside
+        PASS [   0.620s] (2/7) am-e2e::widening_import_apply a_seed_target_holding_other_bytes_refuses_the_apply
+        PASS [   0.629s] (3/7) am-e2e::widening_import_apply a_consent_short_of_the_plans_widenings_is_refused_by_the_applier
+        PASS [   1.278s] (7/7) am-e2e::widening_import_apply the_sample_template_into_a_blank_project_applies_only_with_the_token
+    assertion `left == right` failed: <workflow>'s event trigger
+      left: "active"
+     right: "paused:owner"
+    {"code":"import-failed","message":"the import stopped at workflows/<workflow>.yaml: cannot create .../workflows/.<workflow>.yaml.am-tmp: Permission denied (os error 13); already written, each with its History entry: seats/<seat>.md. Apply the import again: it writes only what is still missing", ...}
+     Summary [   1.279s] 7 tests run: 4 passed, 3 failed, 0 skipped
+```
+
+(The sample's ids in the output are replaced with placeholders here.) The seed-conflict, symlinked-folder and short-consent tests pass before the change: they pin behaviour that already held. The schedules-shown-paused check in the Blank test passes too, because a schedule row the scheduler creates starts `paused:owner`. A partial failure that leaves the project with errors cannot be re-applied (the plan refuses a project with errors), so the stop's words now say that, and a second test pins it.
+
 ### What was built
 
 - am-store: migration 0050 (`import_proposals`, `import_proposal_files`, `import_applications`, append-only triggers); `import.rs` with `Writer::propose_import`, `Writer::record_import_applied` (Human only, in the transaction; once), `Reader::import_proposal(s)` (each file's sha256 and the set hash checked); audit `import.proposed` / `import.applied` without content. Schema version pins in 17 store tests moved 49 to 50.
@@ -154,6 +177,12 @@ error: could not compile `am-e2e` (test "widening_import_ui_only") due to 6 prev
 - am-api: `ImportApplyBody`, `ImportProposalDto`, `ImportAppliedDto`.
 - am-app: `agentic import` records the Proposal (only the files the plan reads) through `open_project_unchanged`, prints its id, and its last line changed; `import_apply.rs` applier; serve wiring.
 - xtask: `crates/am-server/src/import.rs` added to the `WideningConsent::listed` sites.
+- Round 1:
+  - `import_apply.rs`: `pause` covers `Reader::event_triggers()`; the seed copy is hardened (`plain_folder`, `still_here`, reads back through the handle); `list` reads each record on its own.
+  - am-store: `Reader::import_proposals_each` and `ImportRead`.
+  - am-api: `ImportProposalDto.unreadable`.
+  - am-config: the `ImportStopped` words.
+  - Tests: trust `widening_import_event_trigger.rs` (new, registered), and additions to `widening_import_apply.rs`, `widening_import_recomputed.rs` and the rig.
 
 ## Plan Change Log
 
@@ -162,5 +191,15 @@ error: could not compile `am-e2e` (test "widening_import_ui_only") due to 6 prev
 
 ## Review Triage Log
 
+Round 1 (security review of d08643a; no critical or high). Fixed in a second commit, tests first:
+
+- M1: the apply paused only schedules (`Reader::schedules()` keeps `event_on IS NULL`), so an active event trigger of an imported workflow kept firing. Now every active trigger of an imported workflow, schedule or event, is paused as the person (`paused:owner`, resumed only by a person's command). Test `widening_import_event_trigger.rs`.
+- M2: migration number. PR #217 (4.18b) also adds a `0050_*.sql`. Not renumbered now: whichever of the two merges second renames its file to 0051, appends its include after the other's, and moves every schema pin to 51.
+- L1: the seed copy now refuses a symlink or non-folder at `knowledge/` and `knowledge/<dir>` both before and after creating, opens the file create-new, and writes no byte until the opened file is checked to be the file the path names (same device and inode) under folders that are still real folders. Without `libc` (am-app uses none, as `logging.rs` notes) there is no `openat`; a same-user swap is refused, not prevented. Test: a symlinked `knowledge/<dir>` refuses the apply and nothing lands outside.
+- L2: the partial-failure words. Re-applying the same record works (a new plan and a new token); the PR body and this plan now say so. Schedules are paused before the writer's checks, so a writer refusal leaves them paused even though nothing was written (PR question 9).
+- Minor: `GET /api/v1/imports` lists the good records and names a broken one by id (`unreadable`) instead of failing as a whole.
+- Tests added: stored bytes win over the source folder; the Company A into Blank apply's schedules show paused after the scheduler syncs them; a seed conflict refuses; a partial failure (`ImportStopped`) keeps the record unapplied and the same record applies after; a consent that does not cover the plan's widenings is refused by the applier.
+
 ## Finishes
 - finished 2026-12-17T08:53:45Z, source f2330355fba2
+- finished 2026-12-17T09:19:42Z, source 6299a3ebf407

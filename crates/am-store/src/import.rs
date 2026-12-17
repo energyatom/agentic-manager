@@ -189,6 +189,10 @@ pub(crate) fn apply(
 
 type Head = (String, String, String, String, String);
 
+/// One import Proposal read on its own: its id, when it was recorded, and
+/// the record or the refusal naming why it cannot be read.
+pub type ImportRead = (String, String, Result<ImportProposal, StoreError>);
+
 impl Reader {
     /// The import Proposal `id`, or none; refused when a file's bytes or
     /// the set do not match their recorded hashes.
@@ -216,6 +220,27 @@ impl Reader {
             })?
             .collect::<Result<_, _>>()?;
         heads.into_iter().map(|h| self.import_of(h)).collect()
+    }
+
+    /// Every import Proposal, oldest first, each read on its own (round
+    /// 1): a record that fails its checks is the refusal naming its id,
+    /// in its place, and the others are still read.
+    pub fn import_proposals_each(&self) -> Result<Vec<ImportRead>, StoreError> {
+        let mut st = self.conn.prepare(
+            "SELECT id, created_at, actor, source, files_hash FROM import_proposals ORDER BY created_at, id",
+        )?;
+        let heads: Vec<Head> = st
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(heads
+            .into_iter()
+            .map(|h| {
+                let (id, created_at) = (h.0.clone(), h.1.clone());
+                (id, created_at, self.import_of(h))
+            })
+            .collect())
     }
 
     fn import_of(

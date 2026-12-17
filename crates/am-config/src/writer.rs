@@ -227,7 +227,7 @@ pub enum WriteError {
     /// I/O or History error) after every check passed: `written` were
     /// written, each with its History entry; the rest were not.
     #[error(
-        "the import stopped at {file}: {cause}; already written, each with its History entry: {}. Apply the import again: it writes only what is still missing",
+        "the import stopped at {file}: {cause}; already written, each with its History entry: {}. Apply the same import again (it asks you to confirm again): it writes only what is still missing. If the files written leave the project with errors, that apply is refused until they are fixed: run `agentic validate` to see each one; an edited file can be undone from its History entry, and a created file removed by hand",
         .written.join(", ")
     )]
     ImportStopped {

@@ -16,7 +16,8 @@
 //! am_server::AppStateBuilder::import_applier(self, Arc<dyn am_server::ImportApplier>) -> Self
 //!
 //! GET  /api/v1/imports              (CLI class, read) -> 200 Vec<am_api::ImportProposalDto>
-//!      ImportProposalDto { id, createdAt, source: UntrustedTextDto, files: Vec<String>, applied: bool }
+//!      ImportProposalDto { id, createdAt, source: UntrustedTextDto, files: Vec<String>, applied: bool,
+//!                        unreadable: Option<String> /* round 1: a record failing its checks, by id */ }
 //! POST /api/v1/imports/{id}/apply   (UI class: session cookie, X-AM-CSRF, served Origin)
 //!   body am_api::ImportApplyBody { confirm_token: Option<String> }     // {} or {"confirmToken": T}
 //!   call 1           -> 202 ConfirmIssuedDto { preview: Some(ApplyPreviewDto { diff, words, widenings }) },
@@ -187,6 +188,50 @@ pub async fn opened_with(cli: &Cli, project: &Path, source: &Path) -> (PathBuf, 
     let id = recorded(cli, &root).id;
     assert!(ran.out.contains(&id), "the id is printed: {}", ran.all());
     (root, id)
+}
+
+/// The sample's first team exported from a copy of the sample into a
+/// folder, with one seat's and one workflow's description edited so that
+/// the import replaces both: (folder, seat path, workflow id).
+pub fn edited_department(cli: &Cli, template: &Path, team: &str) -> (PathBuf, String, String) {
+    let source_root = cli.dir.path().join("source");
+    crate::support::copy_files(template, &source_root);
+    let exported = am_config::department::export(&source_root, team)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .files;
+    let out = cli.dir.path().join("department");
+    for (path, bytes) in &exported {
+        let at = out.join(path);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(&at, bytes).unwrap();
+    }
+    let edit = |rel: &str| {
+        let text = std::fs::read_to_string(out.join(rel)).unwrap();
+        let edited = text.replacen("description: ", "description: Imported. ", 1);
+        assert_ne!(edited, text, "{rel} has a description");
+        std::fs::write(out.join(rel), edited).unwrap();
+    };
+    let seat = exported
+        .keys()
+        .find(|k| k.starts_with("seats/"))
+        .expect("a seat")
+        .clone();
+    edit(&seat);
+    let workflow = exported
+        .keys()
+        .find_map(|k| {
+            k.strip_prefix("workflows/")
+                .and_then(|w| w.strip_suffix(".yaml"))
+        })
+        .expect("the department has a workflow")
+        .to_string();
+    edit(&format!("workflows/{workflow}.yaml"));
+    (out, seat, workflow)
+}
+
+/// A trigger's state.
+pub fn trigger_state(store: &Store, id: &str) -> String {
+    store.reader().unwrap().trigger(id).unwrap().unwrap().state
 }
 
 /// A served project holding am-app's import applier.

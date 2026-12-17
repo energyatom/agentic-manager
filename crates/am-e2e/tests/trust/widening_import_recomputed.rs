@@ -81,6 +81,87 @@ async fn stored_bytes_changed_in_the_database_refuse_the_apply() {
     assert_eq!(project_tree(&root), before);
 }
 
+/// Round 1: the source folder changed after `agentic import` changes
+/// nothing: the apply writes the stored bytes.
+#[tokio::test]
+async fn the_stored_bytes_win_over_the_source_folder_changed_after_the_import() {
+    let cli = support::cli();
+    let (template, _) = sample();
+    let copy = cli.dir.path().join("src").join("sample");
+    support::copy_files(&template, &copy);
+    let (root, id) = opened_with(&cli, &blank_template(), &copy).await;
+    let seat = files_of(&copy)
+        .into_keys()
+        .find(|k| k.starts_with("seats/"))
+        .expect("a seat");
+    let original = std::fs::read(copy.join(&seat)).unwrap();
+    let mut changed = original.clone();
+    changed.extend_from_slice(b"\nChanged in the source after the import.\n");
+    std::fs::write(copy.join(&seat), &changed).unwrap();
+
+    let p = served(&cli, &root).await;
+    let s = p.rig.sign_in().await;
+    let mut ws = p.rig.events_with_session(&s, None).await;
+    let (_, token) = p.call_one(&s, &mut ws, &id).await;
+    let r = p.apply(&s, &id, &with_token(&token)).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(
+        std::fs::read(root.join(&seat)).unwrap(),
+        original,
+        "{seat}: the recorded bytes, not the source's change"
+    );
+}
+
+/// Round 1: the list names a record that fails its hash check by id and
+/// still lists the good ones.
+#[tokio::test]
+async fn the_list_names_a_broken_record_and_lists_the_good_ones() {
+    let cli = support::cli();
+    let (template, _) = sample();
+    let (root, good) = opened_with(&cli, &blank_template(), &template).await;
+    let ran = import_cli(&cli, &template, &root).await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let all = am_store::Reader::open(&cli.db(&root))
+        .unwrap()
+        .import_proposals()
+        .unwrap();
+    let broken = all
+        .iter()
+        .find(|r| r.id != good)
+        .expect("a second record")
+        .id
+        .clone();
+    {
+        let c = rusqlite::Connection::open(cli.db(&root)).unwrap();
+        c.execute_batch("DROP TRIGGER import_proposal_files_no_update;")
+            .unwrap();
+        c.execute(
+            "UPDATE import_proposal_files SET bytes = CAST('changed' AS BLOB) WHERE proposal_id = ?1 AND path = 'company.yaml'",
+            rusqlite::params![broken],
+        )
+        .unwrap();
+    }
+    let p = served(&cli, &root).await;
+    let r = p
+        .rig
+        .get(IMPORTS, &[(server::TOKEN_HEADER, p.rig.token())])
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let listed: Vec<am_api::ImportProposalDto> = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(listed.len(), 2, "{}", r.body);
+    let ok = listed.iter().find(|d| d.id == good).expect("the good one");
+    assert!(ok.unreadable.is_none(), "{ok:?}");
+    assert!(!ok.files.is_empty());
+    let bad = listed
+        .iter()
+        .find(|d| d.id == broken)
+        .expect("the broken one");
+    let words = bad.unreadable.as_deref().expect("named as unreadable");
+    assert!(words.contains(&broken), "{words}");
+    assert!(words.contains("does not match"), "{words}");
+    assert!(bad.files.is_empty(), "no unverified content is listed");
+}
+
 #[tokio::test]
 async fn an_active_schedule_of_an_imported_workflow_is_paused_by_the_apply() {
     let cli = support::cli();

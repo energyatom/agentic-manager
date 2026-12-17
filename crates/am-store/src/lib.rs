@@ -154,7 +154,7 @@ pub use fanout::{BranchCancel, JoinEnd, NewBranch, OnBranchFailure};
 pub use fsx::stream_copy;
 pub use grant_set::{ApprovedGrantSet, GrantApproval, GrantReason, hash_files};
 pub use handoff::{DeliveredRow, DeliveryRow, HandOffPayload, NewHandOff, RunOrigin};
-pub use import::{ImportApplication, ImportProposal, NewImportProposal};
+pub use import::{ImportApplication, ImportProposal, ImportRead, NewImportProposal};
 pub use lineage::{
     LineageCall, LineageDelivery, LineageInput, LineageStep, LineageTarget, LineageVersion,
 };

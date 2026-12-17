@@ -510,6 +510,10 @@ pub struct ImportProposalDto {
     pub source: UntrustedTextDto,
     pub files: Vec<String>,
     pub applied: bool,
+    /// Round 1: set (the words, naming the id) when the record fails its
+    /// checks; its source and files are then not listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreadable: Option<String>,
 }
 
 /// Story 4.11b: an import applied: its History entries, the seed files
