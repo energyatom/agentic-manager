@@ -166,10 +166,15 @@ pub async fn golden_local(
     // Story 4.18a, review round 1 of PR 213 (AD-15, AD-16): the scratch
     // copy's files become version 1 of its approved grant set with no
     // confirmation, so only a template the repository ships may be used.
-    if let Err(words) = shipped_template(template) {
-        let _ = writeln!(err, "agentic golden-local: {words}");
-        return EXIT_ERRORS;
-    }
+    // Review round 2 (L3): every later step reads the path it resolved.
+    let template = match shipped_template(template) {
+        Ok(real) => real,
+        Err(words) => {
+            let _ = writeln!(err, "agentic golden-local: {words}");
+            return EXIT_ERRORS;
+        }
+    };
+    let template = template.as_path();
     let reviewing = match check_template(template, workflow) {
         Ok(reviewing) => reviewing,
         Err(words) => {
@@ -378,8 +383,10 @@ fn reviewer_line(reviewing: &[Reviewing], reviewer_model: &str, model: &str) -> 
 /// `templates/` or `fixtures/` folder of the repository this binary was
 /// built from (also resolved), or golden-local refuses before anything is
 /// made, approved, run or sent: its scratch copy is approved as made, so
-/// it may come only from a template the repository ships.
-fn shipped_template(template: &Path) -> Result<(), String> {
+/// it may come only from a template the repository ships. Returns that
+/// resolved path, the one every later step reads (review round 2, L3: never
+/// the name given, whose links could point elsewhere by then).
+fn shipped_template(template: &Path) -> Result<PathBuf, String> {
     let refused = || {
         format!(
             "golden-local runs only a template the repository ships, a folder under its templates/ or fixtures/ (links and `..` resolved), because the scratch copy it makes is approved as made; {} is not one. Nothing was made or sent.",
@@ -392,7 +399,7 @@ fn shipped_template(template: &Path) -> Result<(), String> {
         .iter()
         .filter_map(|dir| repo.join(dir).canonicalize().ok())
         .any(|dir| real != dir && real.starts_with(&dir));
-    if shipped { Ok(()) } else { Err(refused()) }
+    if shipped { Ok(real) } else { Err(refused()) }
 }
 
 /// The template folder loads as a template and holds `workflow`; returns the

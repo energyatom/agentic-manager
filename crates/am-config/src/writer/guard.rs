@@ -101,16 +101,24 @@ impl ConfigWriter {
     /// Refuses a write that widens without a consent covering exactly what
     /// it widens; otherwise the audit notes its commit records: one
     /// `config.widened` per widening (a project write; this Mac's Accounts
-    /// writes are recorded by the CLI's own notes).
+    /// writes are recorded by the CLI's own notes), and the approved grant
+    /// set's hash of the very tracked files it classified (story 4.18a,
+    /// review round 2, L1: the write's intent carries it, never a later
+    /// scan's).
     pub(super) fn guard(
         &self,
         file: &str,
         after: &[u8],
         consent: Option<&WideningConsent>,
         patch: &Patch,
-    ) -> Result<Vec<AuditNote>, WriteError> {
-        let found = self.classify_change(file, after, patch)?;
-        self.consented(found, consent)
+    ) -> Result<(Vec<AuditNote>, Option<String>), WriteError> {
+        let now = self.scan();
+        let tracked = self.tracked_hash_of(&now);
+        let mut then = now.clone();
+        then.insert(file.to_string(), after.to_vec());
+        let found = self.classify_files(file, now, then, patch)?;
+        self.classified();
+        Ok((self.consented(found, consent)?, tracked))
     }
 
     /// [`ConfigWriter::guard`] over widenings already found.

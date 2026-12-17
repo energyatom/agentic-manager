@@ -1060,6 +1060,10 @@ name = "widening_hold_config_error"
 path = "tests/trust/widening_hold_config_error.rs"
 
 [[test]]
+name = "widening_hold_waiting"
+path = "tests/trust/widening_hold_waiting.rs"
+
+[[test]]
 name = "widening_hold_start_paths"
 path = "tests/trust/widening_hold_start_paths.rs"
 

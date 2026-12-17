@@ -387,12 +387,34 @@ impl ConfigReloader for Reloader {
             .into_iter()
             .map(|c| c.file)
             .collect();
+        // Review round 2 of PR 213 (L5): a waiting migration, and an outside
+        // change waiting for Reload, refuse every start, so the hold says
+        // held for them too.
+        let migrations: Vec<String> = am_config::migration_offers(&self.root)
+            .unwrap_or_default()
+            .iter()
+            .map(|o| format!("{} from schema_version {} to {}", o.file, o.from, o.to))
+            .collect();
+        let outside_words = (!looked.outside.is_empty()).then(|| {
+            format!(
+                "{} changed on disk outside the app since the app last wrote it, and nothing runs on that change until a person takes it in with Reload.",
+                looked.outside.join(", ")
+            )
+        });
         let (held, widenings, words) = match (&looked.approved, &looked.snapshot) {
             (Err(e), _) => (
                 true,
                 Vec::new(),
                 format!(
                     "the record of what a person approved for this project cannot be trusted ({e}), so nothing it approves is used. {HOLD_FIX}."
+                ),
+            ),
+            _ if !migrations.is_empty() => (
+                true,
+                Vec::new(),
+                format!(
+                    "The project waits for a config migration ({}), and nothing runs on config a person has not accepted. `agentic validate` names each file and its fix.",
+                    migrations.join(", ")
                 ),
             ),
             // Review round 1 of PR 213: nothing starts on a config with
@@ -406,15 +428,21 @@ impl ConfigReloader for Reloader {
             ),
             (Ok(_), Ok(_)) => {
                 let found = self.widenings_of(&looked);
-                if found.is_empty() {
-                    (
+                match (found.is_empty(), outside_words) {
+                    (true, None) => (
                         false,
                         Vec::new(),
                         "Nothing is held: the config on disk grants nothing beyond what a person approved on this Mac.".to_string(),
-                    )
-                } else {
-                    let words = hold_words(first_load, &found, "");
-                    (true, found, words)
+                    ),
+                    (true, Some(outside)) => (true, Vec::new(), outside),
+                    (false, outside) => {
+                        let mut words = hold_words(first_load, &found, "");
+                        if let Some(outside) = outside {
+                            words.push('\n');
+                            words.push_str(&outside);
+                        }
+                        (true, found, words)
+                    }
                 }
             }
         };

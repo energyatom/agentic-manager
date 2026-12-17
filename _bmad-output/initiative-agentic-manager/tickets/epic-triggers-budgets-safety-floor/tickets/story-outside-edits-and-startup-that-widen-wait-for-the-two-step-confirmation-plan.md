@@ -18,7 +18,7 @@ context:
   - '{project-root}/_bmad-output/initiative-agentic-manager/tickets/epic-triggers-budgets-safety-floor/tickets/story-one-privilege-widening-classifier-part-b-plan.md'
 warnings: [oversized, owner-gates-open, split-proposed]
 deferred: []
-source_seal: a669c62c7c2943f51a82654979438db8e9335fc32157f57472ecf05d7fd86ab1
+source_seal: 2df116eba9987e0d59d20396df52706f1af84755b96ffbca7f15524afa20c34b
 ---
 
 # Plan: story 4.18a, the approved grant set and the hold
@@ -300,6 +300,71 @@ Built 2026-12-17 (coder), in the worktree, `CARGO_TARGET_DIR=~/cargo-target/s418
 
 **Verification:** `cargo fmt --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo nextest run --workspace` (xtask included): 4303 run, 4303 passed, 8 skipped (the seven red-run files all pass); `cargo xtask check-deps`, `seam-guard`, `denylist`, `check-forbid`, `runtime-paths`, `fixed-hosts` pass. A first full run had 3 failures (the two gate_cli setups above), fixed as described and rerun green.
 
+### Red run (PR 213 review round 2)
+
+Written 2026-12-17 (tester), in the worktree on head 63975ac, `CARGO_TARGET_DIR=~/cargo-target/s418`. No `src/` file changed. Six lows:
+
+- **L1** `crates/am-config/tests/writer_tracked_hash.rs`: pins a test-only hook `ConfigWriter::after_classify(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>)` (beside `fail_at`), run once right after the guard classified a write, before its intent is built. The hook saves `seats/beta.md` outside; the intent's `tracked_before_sha256` (recorded by a wrapping fake `ConfigHistory`) must equal `hash_grant_files` of the files as the guard classified them. Red: does not compile (the hook does not exist).
+- **L2** `xtask/tests/seam_guard_baseline.rs`: `SEAMS` entries `baseline_created` and `created_baseline`, homes `crates/am-app/src/grant_hold.rs`, `golden_local.rs`, `smoke.rs`; tests allowed; the real tree passes (passes now).
+- **L3/L6** `crates/am-config/tests/create_from_template_links.rs`: `am_config::create_project_from_template` (the one copy both golden-local and smoke-local use) refuses a template holding a symbolic link (a linked file inside or outside the template, a linked top-level file, a linked folder) with words naming the link's path and "link"; nothing made, no temp folder left; a template with no link still copies (passes now). Tested at the am-config level in temp folders because a linked template under the repository's `templates/` or `fixtures/` cannot be made without writing into the repository. L6: `smoke.rs`'s `read_fixture` reads `fixtures/projects/smoke-local` from disk at `CARGO_MANIFEST_DIR/../../` (a path compiled in, the files read at run time, not compiled in), and copies it through the same `create_project_from_template`, so this test covers it.
+- **L4** `xtask/tests/seam_guard_config_history.rs`: `SEAMS` entries `begin_intent`, `begin_proposal_intent`, `commit_entry`, homes `crates/am-config/src/`, `crates/am-store/src/`, `crates/am-testkit/src/`, `crates/am-domain/src/config_history.rs` (the port); tests allowed. Current src callers outside am-config, am-store, am-testkit: only the port's declaration in `crates/am-domain/src/config_history.rs`; am-app src names none, so nothing needs rerouting. The real tree passes (passes now).
+- **L5** `crates/am-e2e/tests/trust/widening_hold_waiting.rs` (registered in `crates/am-e2e/Cargo.toml`): the reloader's `hold()` and `GET /api/v1/config/hold`. (a) A waiting migration (`workflows/hello.yaml` stepped back to `schema_version: 1`) already says held: an older file is a load error ("the file waits for its migration"), so review round 1's config-error hold covers it; the test passes now and stays as a regression test. (b) A non-widening outside change of an app-written file (`seats/alpha.md`'s description, written by the app, then changed by hand) must say held, words naming the file and Reload: red.
+
+Commands (each with `export CARGO_TARGET_DIR=/Users/hiteshmamgain/cargo-target/s418`):
+
+```
+$ cargo nextest run -p am-config --test create_from_template_links --test writer_tracked_hash --no-fail-fast
+error[E0599]: no method named `after_classify` found for struct `ConfigWriter` in the current scope
+  --> crates/am-config/tests/writer_tracked_hash.rs:94:7
+   |
+94 |     w.after_classify(Some(Arc::new(move || {
+   |       ^^^^^^^^^^^^^^ method not found in `ConfigWriter`
+error: could not compile `am-config` (test "writer_tracked_hash") due to 1 previous error
+
+$ cargo nextest run -p am-config --test create_from_template_links --no-fail-fast
+        FAIL am-config::create_from_template_links a_template_holding_a_linked_folder_is_refused_and_nothing_is_made
+    panicked at crates/am-config/tests/create_from_template_links.rs:98:5:
+    names skills: /var/folders/lg/918txq0s3vx0bvss7zd33lph0000gn/T/.tmpDxJnEZ: Is a directory (os error 21)
+        PASS am-config::create_from_template_links a_template_with_no_link_still_copies
+        FAIL am-config::create_from_template_links a_template_holding_a_linked_file_is_refused_and_nothing_is_made
+    panicked at crates/am-config/tests/create_from_template_links.rs:77:23:
+    a seat linked inside the template: a template holding a link is copied
+     Summary 3 tests run: 1 passed, 2 failed, 0 skipped
+
+$ cargo nextest run -p xtask --test seam_guard_baseline --test seam_guard_config_history --no-fail-fast
+        PASS xtask::seam_guard_baseline the_hold_golden_local_smoke_and_tests_may_name_the_create_baselines
+        FAIL xtask::seam_guard_baseline shipped_code_naming_a_create_baseline_outside_its_homes_fails
+    panicked at xtask/tests/seam_guard_baseline.rs:75:13:
+    baseline_created, the run path: must fail:
+        FAIL xtask::seam_guard_config_history shipped_code_naming_an_intent_step_outside_its_homes_fails
+    panicked at xtask/tests/seam_guard_config_history.rs:97:13:
+    begin_intent, the grant hold: must fail:
+        PASS xtask::seam_guard_config_history the_writer_the_store_the_fake_the_port_and_tests_may_name_the_intent_steps
+        PASS xtask::seam_guard_baseline the_repository_names_the_create_baselines_only_in_their_homes
+        PASS xtask::seam_guard_config_history the_repository_names_the_intent_steps_only_in_their_homes
+     Summary 6 tests run: 4 passed, 2 failed, 0 skipped
+
+$ cargo nextest run -p am-e2e --test widening_hold_waiting --no-fail-fast
+        FAIL am-e2e::widening_hold_waiting a_non_widening_outside_change_waiting_for_reload_is_held
+    panicked at crates/am-e2e/tests/trust/widening_hold_waiting.rs:99:5:
+    the startup line says held while an outside change waits for Reload: ConfigHoldDto { held: false, first_load: false, widenings: [], changed_files: ["seats/alpha.md"], words: "Nothing is held: the config on disk grants nothing beyond what a person approved on this Mac." }
+        PASS am-e2e::widening_hold_waiting a_waiting_migration_is_held_at_the_hold_route_and_the_startup_line
+     Summary 2 tests run: 1 passed, 1 failed, 0 skipped
+```
+
+### Build (PR 213 review round 2)
+
+Built 2026-12-17 (coder), in the worktree, `CARGO_TARGET_DIR=~/cargo-target/s418`.
+
+- **L1** am-config `src/writer/guard.rs`: `guard` scans once, classifies that map, runs the test hook, and returns its notes with `tracked_hash_of` that same map. `src/writer.rs`: `write_step` and `write_step_bound` take `tracked: Option<String>` and put it in the intent as given (no rescan); `step_with` and `apply_proposal` pass the guard's hash; `create_with` already hashed its classified `now` and now runs the hook after classifying; `apply_migration` hashes the classified `disk` map with each earlier step applied (each rename step, then the removal, through `remove_step`'s new `tracked` argument); `assign_identity` (never classified) and `accept_offers` steps pass a scan taken right before the step, as before; `restore_legacy_accounts` (never classified) is unchanged. New test-only `ConfigWriter::after_classify(&self, Option<Arc<dyn Fn() + Send + Sync>>)` under `#[cfg(feature = "test-support")]`, beside `fail_at`.
+- **L2, L4** xtask `src/seam_guard.rs`: five `SEAMS` entries (`baseline_created`, `created_baseline` homed in am-app's `grant_hold.rs`, `golden_local.rs`, `smoke.rs`; `begin_intent`, `begin_proposal_intent`, `commit_entry` homed in `crates/am-config/src/`, `crates/am-store/src/`, `crates/am-testkit/src/`, `crates/am-domain/src/config_history.rs`), module doc extended. No shipped caller needed rerouting.
+- **L3/L6** am-config `src/writer.rs`: `create_project_from_template` first walks the template without following links (`first_link`, sorted) and refuses any symbolic link, file or folder, naming its relative path, before making anything; `copy_tree` also refuses a link it meets. am-app `src/golden_local.rs`: `shipped_template` returns the canonical path it checked, and `check_template`, `make_scratch` and `seed_test_rows` use that path.
+- **L5** am-app `src/grant_hold.rs` `hold()`: a waiting migration (`am_config::migration_offers`, after the untrusted-record case) says held, naming each file and its versions; a non-widening outside change waiting for Reload says held, naming the files and Reload; with widenings too, the outside sentence follows the hold's words.
+
+**How files were changed:** Edit tool only; no sed, python, cp or rm; `cargo fmt --check` clean without reformatting. No hook refused a command.
+
+**Verification:** the five red-run targets: 12 run, 12 passed; `cargo fmt --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo nextest run --workspace`: 4315 run, 4315 passed, 8 skipped; `cargo xtask check-deps`, `seam-guard`, `denylist`, `check-forbid`, `runtime-paths`, `fixed-hosts` pass.
+
 ## Plan Change Log
 
 - 2026-12-17 (build, manager's decision 1): the store command's signature changed from `Writer::approve_grant_set(by: HumanActor, ..)` to `Writer::approve_grant_set(by: Actor, ..)`, following `Writer::begin_proposal_intent`'s precedent, because AD-15's two-site rule (only `inbox.rs` and `gate.rs` name `HumanActor`, enforced by `cargo xtask check-deps` and trust test H11) forbids the Reload route, the reloader and the create baselines from naming it. The store refuses any actor but `Actor::Human`, writing nothing. Also built: smoke-local's `create` baseline (decision 2).
@@ -319,3 +384,4 @@ Built 2026-12-17 (coder), in the worktree, `CARGO_TARGET_DIR=~/cargo-target/s418
 
 - finished 2026-12-17T00:17:00Z, source 86c1a5e49961
 - finished 2026-12-17T01:04:00Z, source a669c62c7c29
+- finished 2026-12-17T01:31:15Z, source 2df116eba998
