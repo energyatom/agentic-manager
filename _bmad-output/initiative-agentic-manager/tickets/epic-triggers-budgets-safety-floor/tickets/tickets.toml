@@ -269,6 +269,17 @@ hitl = false
 risk = "high"
 
 [[entry]]
+id = "17b"
+type = "story"
+title = "One privilege-widening classifier for every config path (part b: added prices and rates, Ollama remote models, part a residuals)"
+description = "(4.17b; 2026-12-17, tooling: the ticket tool joins one plan to one entry, so part b, built and merged as PR 211, has its own entry and plan beside 17's part a, PR 209; no change of scope.) Story 17's remaining scope after part a: added prices and rates are widening, Ollama remote models, and part a's residuals, as in `story-one-privilege-widening-classifier-part-b-plan.md`."
+verify = "As story 17's verify, for the part b items its plan lists; built under that plan."
+covers = ["R17"]
+after = [17]
+hitl = false
+risk = "high"
+
+[[entry]]
 id = 11
 type = "story"
 title = "Department export and import as a diff"

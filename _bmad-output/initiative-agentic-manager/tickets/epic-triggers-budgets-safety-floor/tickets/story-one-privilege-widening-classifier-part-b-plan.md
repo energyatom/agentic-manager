@@ -1,7 +1,7 @@
 ---
 title: 'One privilege-widening classifier for every config path (part b: added prices and rates, Ollama remote models, part a residuals)'
 type: feature
-ticket: '17'
+ticket: '17b'
 created: '2026-12-17'
 status: built
 baseline_revision: '4010ff6ef5d59984aeac0cffcdee6fc5bc7c716c'
