@@ -779,6 +779,7 @@ impl ConfigWriter {
                 findings: new_errors,
             });
         }
+        let tracked = self.tracked_hash_of(&now);
         let found = self.classify_files(&file, now, with, patch)?;
         let mut audit = create.audit;
         audit.extend(self.consented(found, consent)?);
@@ -793,6 +794,7 @@ impl ConfigWriter {
             before: Vec::new(),
             after: after.clone(),
             audit,
+            tracked_before_sha256: tracked,
         };
         let id = self.history.begin_intent(actor.clone(), intent)?;
         // Remembered before the file is placed, so the watcher never sees
@@ -1522,6 +1524,7 @@ impl ConfigWriter {
             before: before.clone(),
             after: Vec::new(),
             audit: Vec::new(),
+            tracked_before_sha256: self.tracked_hash(),
         };
         for p in self.history.pending_intents()? {
             if p.intent.file == file {
@@ -1633,6 +1636,7 @@ impl ConfigWriter {
             before: Vec::new(),
             after: bytes.clone(),
             audit: Vec::new(),
+            tracked_before_sha256: self.tracked_hash(),
         };
         let id = self.history.begin_intent(actor.clone(), intent)?;
         self.remember(&file, &after_sha256);
@@ -1992,6 +1996,7 @@ impl ConfigWriter {
             before,
             after,
             audit,
+            tracked_before_sha256: self.tracked_hash(),
         };
         let bytes = intent.after.clone();
         // An intent of this file left pending while the writer ran is settled
@@ -2084,6 +2089,19 @@ impl ConfigWriter {
                 .unwrap_or_default();
         }
         crate::session::scan(&self.root)
+    }
+
+    /// Story 4.18a, review round 1 (AD-15, AD-16): the approved grant
+    /// set's hash of the project's tracked files as read now, carried in
+    /// the next intent (`tracked_before_sha256`); none in user mode (this
+    /// Mac's Accounts file has no approved set).
+    fn tracked_hash(&self) -> Option<String> {
+        self.tracked_hash_of(&self.scan())
+    }
+
+    /// [`ConfigWriter::tracked_hash`] of files already read.
+    fn tracked_hash_of(&self, files: &BTreeMap<String, Vec<u8>>) -> Option<String> {
+        (!self.user).then(|| crate::hash_grant_files(files))
     }
 
     /// The options of a new temp file: owner-only (0600) in user mode.

@@ -43,3 +43,10 @@ BEGIN SELECT RAISE(ABORT, 'approved_grant_files is append-only'); END;
 
 CREATE TRIGGER approved_grant_files_no_delete BEFORE DELETE ON approved_grant_files
 BEGIN SELECT RAISE(ABORT, 'approved_grant_files is append-only'); END;
+
+-- The hash (the formula above) of every tracked file as the config writer
+-- read them just before an intent's write; NULL when it did not read them.
+-- An app write moves the approved set only when this is the set's hash
+-- (review round 1 of PR 213).
+ALTER TABLE config_intents ADD COLUMN tracked_before_sha256 TEXT
+    CHECK (tracked_before_sha256 IS NULL OR length(tracked_before_sha256) = 64);

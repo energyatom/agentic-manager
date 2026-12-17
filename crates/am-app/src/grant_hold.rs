@@ -71,7 +71,28 @@ pub fn check(
     snapshot: &ConfigSnapshot,
     not_done: &str,
 ) -> Result<(), String> {
-    let approved = approved_of(store).map_err(|e| {
+    check_approved(approved_of(store), root, snapshot, not_done)
+}
+
+/// [`check`] reading the approved set through `reader` (a read connection
+/// of the project's store, as the server's pin check keeps one).
+pub(crate) fn check_reader(
+    reader: &am_store::Reader,
+    root: &Path,
+    snapshot: &ConfigSnapshot,
+    not_done: &str,
+) -> Result<(), String> {
+    let approved = reader.approved_grant_set().map_err(|e| e.to_string());
+    check_approved(approved, root, snapshot, not_done)
+}
+
+fn check_approved(
+    approved: Result<Option<ApprovedGrantSet>, String>,
+    root: &Path,
+    snapshot: &ConfigSnapshot,
+    not_done: &str,
+) -> Result<(), String> {
+    let approved = approved.map_err(|e| {
         format!(
             "the record of what a person approved for this project cannot be trusted ({e}), so nothing it approves is used. {HOLD_FIX}. {not_done}"
         )
@@ -289,6 +310,8 @@ impl Reloader {
                 after,
                 diff,
                 audit: Vec::new(),
+                // An outside edit: the approval itself writes the new set.
+                tracked_before_sha256: None,
             });
         }
         Ok(out)
@@ -372,8 +395,10 @@ impl ConfigReloader for Reloader {
                     "the record of what a person approved for this project cannot be trusted ({e}), so nothing it approves is used. {HOLD_FIX}."
                 ),
             ),
+            // Review round 1 of PR 213: nothing starts on a config with
+            // errors, so the hold says held, naming them.
             (_, Err(errors)) => (
-                false,
+                true,
                 Vec::new(),
                 format!(
                     "The project's config has errors, so nothing runs until they are fixed:\n{errors}"

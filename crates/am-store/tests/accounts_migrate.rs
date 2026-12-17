@@ -205,6 +205,7 @@ fn removal(before: &[u8], after: &[u8], ref_entry: Option<String>) -> NewIntent 
             .map(|l| format!("-{l}\n"))
             .collect(),
         audit: Vec::new(),
+        tracked_before_sha256: None,
     }
 }
 
@@ -276,6 +277,7 @@ fn a_removal_that_is_not_one_is_refused() {
                     after: LEGACY_BYTES.as_bytes().to_vec(),
                     diff: "+cloud\n".into(),
                     audit: Vec::new(),
+                    tracked_before_sha256: None,
                 },
             )
             .unwrap();

@@ -176,7 +176,17 @@ fn intent(kind: HistoryKind, file: &str, before: &[u8], after: &[u8]) -> NewInte
         after: after.to_vec(),
         diff: format!("--- a/{file}\n+++ b/{file}\n@@ -1 +1 @@\n{CANARY}\n"),
         audit: Vec::new(),
+        tracked_before_sha256: None,
     }
+}
+
+/// `i` as the config writer makes it when every tracked file it read was
+/// the latest approved set (review round 1 of PR 213: the follow-on needs
+/// `tracked_before_sha256` to be the set's hash; see
+/// `grant_set_follow_tracked.rs`).
+fn over_set(store: &Store, mut i: NewIntent) -> NewIntent {
+    i.tracked_before_sha256 = latest(store).map(|s| s.hash);
+    i
 }
 
 fn widened(subject: &str, kind: &str, value: &str) -> AuditNote {
@@ -495,7 +505,7 @@ fn an_app_write_over_the_approved_bytes_follows_into_a_new_version() {
     commit(
         &history,
         reviewer(),
-        intent(HistoryKind::Edit, "seats/a.md", &a1, &a2),
+        over_set(&store, intent(HistoryKind::Edit, "seats/a.md", &a1, &a2)),
     );
     let set = latest(&store).unwrap();
     assert_eq!(set.version, 2);
@@ -511,7 +521,7 @@ fn an_app_write_over_the_approved_bytes_follows_into_a_new_version() {
     commit(
         &history,
         reviewer(),
-        intent(HistoryKind::Create, "seats/b.md", b"", &b),
+        over_set(&store, intent(HistoryKind::Create, "seats/b.md", b"", &b)),
     );
     let set = latest(&store).unwrap();
     assert_eq!(set.version, 3);
@@ -520,7 +530,7 @@ fn an_app_write_over_the_approved_bytes_follows_into_a_new_version() {
     commit(
         &history,
         reviewer(),
-        intent(HistoryKind::Removal, "seats/b.md", &b, b""),
+        over_set(&store, intent(HistoryKind::Removal, "seats/b.md", &b, b"")),
     );
     let set = latest(&store).unwrap();
     assert_eq!(set.version, 4);
@@ -534,7 +544,7 @@ fn an_app_write_over_the_approved_bytes_follows_into_a_new_version() {
     let left = history
         .begin_intent(
             reviewer(),
-            intent(HistoryKind::Edit, "seats/a.md", &a2, &a3),
+            over_set(&store, intent(HistoryKind::Edit, "seats/a.md", &a2, &a3)),
         )
         .unwrap();
     history.reconcile_intent(sys(), left).unwrap();
@@ -564,7 +574,10 @@ fn an_app_write_over_an_unapproved_edit_and_an_outside_edit_leave_the_set() {
     commit(
         &history,
         reviewer(),
-        intent(HistoryKind::Edit, "seats/a.md", &hand, &after),
+        over_set(
+            &store,
+            intent(HistoryKind::Edit, "seats/a.md", &hand, &after),
+        ),
     );
     commit(
         &history,
@@ -574,7 +587,10 @@ fn an_app_write_over_an_unapproved_edit_and_an_outside_edit_leave_the_set() {
     commit(
         &history,
         reviewer(),
-        intent(HistoryKind::Create, "seats/c.md", b"", &seat(8)),
+        over_set(
+            &store,
+            intent(HistoryKind::Create, "seats/c.md", b"", &seat(8)),
+        ),
     );
     let set = latest(&store).unwrap();
     // Only the create of a file the set lacks followed (version 2).
@@ -627,7 +643,7 @@ fn with_no_set_only_a_create_of_company_yaml_writes_the_first_version() {
     commit(
         &history2,
         reviewer(),
-        intent(HistoryKind::Create, "seats/a.md", b"", &s),
+        over_set(&store2, intent(HistoryKind::Create, "seats/a.md", b"", &s)),
     );
     let set = latest(&store2).unwrap();
     assert_eq!((set.version, set.reason), (2, GrantReason::Apply));

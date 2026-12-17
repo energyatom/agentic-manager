@@ -462,6 +462,24 @@ pub fn grant_files(root: &Path) -> BTreeMap<String, Vec<u8>> {
     session::scan(root)
 }
 
+/// Story 4.18a, review round 1 (AD-15, AD-16): the approved grant set's
+/// hash of `files` (lowercase hex), the formula `am_store::hash_files`
+/// uses (am-config does not depend on am-store): sha256 over the files in
+/// path order, each as path, NUL, its length as 8 bytes big-endian, then
+/// its bytes. The config writer records it over [`grant_files`] in each
+/// intent (`NewIntent::tracked_before_sha256`).
+pub fn hash_grant_files(files: &BTreeMap<String, Vec<u8>>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for (path, bytes) in files {
+        h.update(path.as_bytes());
+        h.update([0u8]);
+        h.update((bytes.len() as u64).to_be_bytes());
+        h.update(bytes);
+    }
+    hex::encode(h.finalize())
+}
+
 /// Story 4.18a (AD-15): the `config.widened` audit note of a confirmed
 /// widening, as the config writer records it.
 pub fn widened_note(w: &am_domain::widening::Widening) -> am_domain::AuditNote {

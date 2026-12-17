@@ -18,7 +18,7 @@ context:
   - '{project-root}/_bmad-output/initiative-agentic-manager/tickets/epic-triggers-budgets-safety-floor/tickets/story-one-privilege-widening-classifier-part-b-plan.md'
 warnings: [oversized, owner-gates-open, split-proposed]
 deferred: []
-source_seal: 86c1a5e499615eacb795348f348f5fcd48ff1f62f84502c4105021ba7de60aa3
+source_seal: a669c62c7c2943f51a82654979438db8e9335fc32157f57472ecf05d7fd86ab1
 ---
 
 # Plan: story 4.18a, the approved grant set and the hold
@@ -99,6 +99,10 @@ Stacked on PR 211 (story 4.17b, head 2b0743e), which holds the classifier. Story
 ## Design Notes
 
 Whole files, not a field digest: `is_widening` needs both snapshots, so the record keeps the approved bytes (config files hold no secrets, AD-35, and History keeps the same bytes); the hash makes it a versioned, checkable record. The follow-on keeps the set in step with every confirmed app write without a second classifier; the `before_sha256` match stops an app write from laundering an outside edit of the same file into it.
+
+Review round 1 of PR 213: the follow-on also needs the intent's `tracked_before_sha256` (the set's hash formula over every tracked file as the writer read them before the write) to be the set's own hash, because the writer's guard judges a write against the files on disk, which equal the approved set only then; an outside edit of another file (a narrowing one included) otherwise lets an app write launder a widening into the set.
+
+**Residual (review round 1, finding 6):** the record is a plain sha256, not a keyed hash. Any process running as the owner that can write `state.db` (or the project's runtime folder) can append a version whose hash matches its files, and the hold then trusts it. This is AD-13's same-user threat model: a process with the owner's file access is not defended against at this layer (it could equally edit the store's other records); the append-only triggers and the hash check stop accidental damage and an edit of an existing version, not a deliberate same-user writer.
 
 ## Verification
 
@@ -208,6 +212,94 @@ Built 2026-12-17 (coder), in two passes: the first left four open items; the man
 
 Two hook refusals during the first pass (recorded, not worked around by another command of the same kind): running a scratch Python script that edited test imports, and an `xargs sh` count; the edits were then made with the Edit tool and `sed -i`.
 
+### Red run (PR 213 review round 1)
+
+Run 2026-12-17 (tester) before any source change, `export CARGO_TARGET_DIR=~/cargo-target/s418`, in the worktree. New test files only (Write/Edit tools, then `rustfmt --edition 2024` on four of them); `crates/am-e2e/Cargo.toml` gains three `[[test]]` entries. No `src/` file touched. `cargo clippy -D warnings` on the new targets that compile is clean.
+
+- Finding 1: `crates/am-store/tests/grant_set_follow_tracked.rs` (pins `am_domain::NewIntent.tracked_before_sha256: Option<String>` = `am_store::hash_files` over every tracked file as the writer read them before the write; with a set the follow-on runs only when it is `Some(<set hash>)`; `None` never follows; the create baseline is unchanged) and `crates/am-e2e/tests/trust/widening_follow_masked.rs` (review-gates plus a person's seat `signer` gating `signoff`; approve v1; `signoff.yaml` removed by hand; the config writer gives `signer` a model; `signoff.yaml` put back; expected held naming "Gives seat signer, a person's seat at signoff/sign's human gate, a model").
+- Finding 2: `crates/am-app/tests/grant_hold_pinned.rs` (hand-offs, seat `second` widened and confirmed, `gated` waits; the owner narrows and confirms v2; the widening put back, so the files equal the run's pin): `agentic resume` with a recorded approve, `agentic gate` approve, and `serving::pin_check(..).current_snapshot()` must each refuse in the hold's words.
+- Finding 3: `crates/am-app/tests/golden_local_template_origin.rs` (a sample copy outside the repo; a `templates` symlink in another folder pointing outside; a path spelled from the repo's `templates/` that climbs out with `..`): refused, words naming `templates/`, no approved set, no run, no model call. smoke-local needs none: its fixture is the compiled-in `fixtures/projects/smoke-local`.
+- Finding 4: `xtask/tests/seam_guard_grant_set.rs` (a `SEAMS` entry for `approve_grant_set`, homes `crates/am-store/src/` and `crates/am-app/src/grant_hold.rs`).
+- Finding 5: `crates/am-e2e/tests/trust/widening_hold_config_error.rs` (pins `held: true` and words naming the error, both from `ConfigReloader::hold()`, which serve's startup line reads, and `GET /api/v1/config/hold`).
+- Finding 7: `crates/am-e2e/tests/trust/widening_hold_start_paths.rs` (coverage; all pass already).
+
+```text
+$ cargo nextest run -p am-store --test grant_set_follow_tracked --no-fail-fast
+error[E0560]: struct `NewIntent` has no field named `tracked_before_sha256`
+   --> crates/am-store/tests/grant_set_follow_tracked.rs:111:9
+error: could not compile `am-store` (test "grant_set_follow_tracked") due to 1 previous error
+
+$ cargo nextest run -p xtask --test seam_guard_grant_set --no-fail-fast
+        FAIL (1/1) xtask::seam_guard_grant_set shipped_code_naming_approve_grant_set_outside_the_store_and_the_hold_fails
+    panicked at xtask/tests/seam_guard_grant_set.rs:59:9:
+    the run path: must fail:
+     Summary 1 test run: 0 passed, 1 failed, 0 skipped
+
+$ cargo nextest run -p am-app --test grant_hold_pinned --test golden_local_template_origin --no-fail-fast
+        FAIL am-app::grant_hold_pinned the_servers_pin_check_is_held
+    panicked at crates/am-app/tests/grant_hold_pinned.rs:352:25:
+    the pin check passes a held project: "9c3f36db0daa1c6fa7cc4a7d4d93d289cf30f3631530eab4c462eb259c686b60"
+        FAIL am-app::grant_hold_pinned agentic_gate_approve_is_held_and_writes_nothing
+    panicked at crates/am-app/tests/grant_hold_pinned.rs:271:5:
+    assertion `left != right` failed: ... run 01a28173-2a0f-7259-be87-c3618aac2d8d succeeded
+        FAIL am-app::grant_hold_pinned agentic_resume_is_held_by_a_widening_the_latest_approval_took_away
+    panicked at crates/am-app/tests/grant_hold_pinned.rs:271:5:
+    assertion `left != right` failed: ... Resumed after restart · nothing lost
+    run 01a28173-2a0b-70dc-bf6f-b58690835387 succeeded
+        FAIL am-app::golden_local_template_origin a_template_outside_the_repository_is_refused
+    panicked at crates/am-app/tests/golden_local_template_origin.rs:150:13:
+    a template outside the repository's templates/ and fixtures/ was approved as made: agentic golden-local: scratch project: ...
+        FAIL am-app::golden_local_template_origin a_linked_templates_folder_outside_the_repository_is_refused
+    (the same panic)
+        FAIL am-app::golden_local_template_origin a_path_climbing_out_of_the_repositorys_templates_is_refused
+    (the same panic)
+     Summary 6 tests run: 0 passed, 6 failed, 0 skipped
+(line numbers before rustfmt; the files were formatted afterwards)
+
+$ cargo nextest run -p am-e2e --test widening_follow_masked --test widening_hold_config_error --test widening_hold_start_paths --no-fail-fast
+        FAIL am-e2e::widening_hold_config_error a_config_with_errors_is_held_at_the_hold_route_and_the_startup_line
+    panicked at crates/am-e2e/tests/trust/widening_hold_config_error.rs:62:5:
+    the startup line says held while the config has errors: ConfigHoldDto { held: false, first_load: false, widenings: [], changed_files: ["workflows/hello.yaml"], words: "The project's config has errors, so nothing runs until they are fixed:\nworkflows/hello.yaml:11: unknown seat 'nobody'..." }
+        PASS am-e2e::widening_hold_start_paths a_catch_up_start_is_held
+        PASS am-e2e::widening_hold_start_paths a_persons_queued_run_is_held
+        PASS am-e2e::widening_hold_start_paths an_event_triggered_queued_run_is_held
+        PASS am-e2e::widening_hold_start_paths a_sources_load_is_held
+        FAIL am-e2e::widening_follow_masked a_narrowing_hand_edit_never_lets_an_app_write_launder_a_gate_widening
+    panicked at crates/am-e2e/tests/trust/widening_follow_masked.rs:109:10:
+    a model at a person's gate that no person approved must hold the start (approved set version 2, reason Apply): ()
+        PASS am-e2e::widening_hold_start_paths agentic_resume_starts_no_queued_run_while_held
+     Summary 7 tests run: 5 passed, 2 failed, 0 skipped
+```
+
+Already passing (finding 7, coverage): catch-up, a person's queued run, an event-triggered queued run, `agentic resume`'s queued start, `agentic sources load`. A hand-off's queued run has no test of its own: the store refuses a `handoff` row without its sending run and delivery, and it starts through the same `ServeDriver::start_queued` as the two above. For the fix of finding 1, the existing `NewIntent` literals (am-store, am-app, am-e2e tests and the four src sites) gain the field; `am-store/tests/grant_set.rs`'s follow tests then need `tracked_before_sha256: Some(<set hash>)` where they expect a follow.
+
+### Build (PR 213 review round 1)
+
+Built 2026-12-17 (coder), in the worktree, `CARGO_TARGET_DIR=~/cargo-target/s418`.
+
+**Files, per crate:**
+- am-domain: `src/config_history.rs`: `NewIntent.tracked_before_sha256: Option<String>` (finding 1).
+- am-config: `src/lib.rs`: `hash_grant_files` (the set's formula, written out here because am-config does not depend on am-store; `cargo xtask check-deps` passes); `src/writer.rs`: `tracked_hash`/`tracked_hash_of`, every intent the project writer makes carries the hash of `scan()` (a create: the very `now` map its guard judged; an edit, Undo, Restore, migration step or removal: a scan right before the intent is built; user mode: `None`); `src/session.rs`: the outside-edit intent carries `None`.
+- am-store: `migrations/0049_approved_grant_sets.sql`: `ALTER TABLE config_intents ADD COLUMN tracked_before_sha256 TEXT` (NULL or 64 chars; project store only, 0049 is this story's own unmerged migration, schema stays 49); `src/config_history.rs`: `begin` checks the field is sha256 hex and stores it where the column exists (as 4.33b's `proposal_id`), `summary` and `Reader::config_intents` read it; `complete` passes it to `follow`; `src/grant_set.rs`: `follow(.., tracked_before, ..)` writes a version only when it equals the set's hash (None or another: the set is unchanged); the create baseline is unchanged.
+- am-app: `src/serving.rs`: `current_snapshot` takes the store's `Reader` and runs the hold after the snapshot (hold's words first, then an outside change's, as `run::held_snapshot_of`); `ProjectPin` keeps a `Mutex<Reader>` (fails closed when it cannot open); `src/gate.rs`: Retry and `pinned_plan` pass a reader (finding 2); `src/grant_hold.rs`: `check_reader`/`check_approved` beside `check`; `hold()` says `held: true` for a config with errors (finding 5); outside-edit intent `None`; `src/golden_local.rs`: `shipped_template` (the template's canonical path strictly under the canonical `templates/` or `fixtures/` of the repository at `CARGO_MANIFEST_DIR/../..`), checked before anything is checked, made, approved, run or sent (finding 3); `src/main.rs`: the startup hold line no longer says "until a person confirms the project's config" (it now also says a config error): "agentic: held: nothing starts on its own or by hand: <words>".
+- xtask: `src/seam_guard.rs`: `SEAMS` entry `approve_grant_set`, homes `crates/am-store/src/`, `crates/am-app/src/grant_hold.rs` (finding 4). No shipped call outside them existed (golden_local.rs and smoke.rs already went through `grant_hold::baseline_created`), so nothing was rerouted.
+- Plan: Design Notes record the follow-on's tracked-files condition and the residual (finding 6).
+- Tests: `am-store/tests/grant_set.rs` (helper `intent` gains `tracked_before_sha256: None`; new helper `over_set` sets it to the latest set's hash; used at every commit that expects a follow, and at the before-mismatch commit so it still checks the before-bytes rule alone); `tracked_before_sha256: None` added to the `NewIntent` literals of am-store `config_history.rs` (3), `user_store.rs` (2), `accounts_migrate.rs` (2), `proposal_apply_binding.rs`, am-app `accounts_cli.rs`, `serve_project.rs`, `accounts_migrate.rs` (3), am-e2e `trust/rule_09_key_use_off_worker.rs`; new `am-app/tests/grant_hash_formula.rs` (`am_config::hash_grant_files` equals `am_store::hash_files`).
+- Older tests adapted in setup only (expected outcomes unchanged): `am-app/tests/golden_local.rs` `golden_locals_own_gate_goes_on_on_the_pinned_accounts_file` wrote its template into a temp folder, which finding 3 now refuses; it uses the shipped `fixtures/projects/hand-offs` instead, whose `gated` workflow is the same draft, person's review gate, publish (golden-local sets every model seat to the local model); `am-app/tests/gate_cli.rs` `tainted_waiting` and `the_servers_pin_check_is_agentic_gates_check_5` confirm the copy's first load (`first_load::confirm_first_load`) before opening it, since `agentic gate`'s check 5 and the pin check are now held (finding 2), as `agentic run`'s wrapper does elsewhere. No red-run test file was changed.
+
+**How files were changed:** Edit tool for every existing file; Write tool for `crates/am-app/tests/grant_hash_formula.rs`; `cargo fmt` (it reformatted `crates/am-app/src/gate.rs` and `crates/am-app/tests/gate_cli.rs`). No sed, python, cp or rm. No hook refused a command.
+
+**Decisions:**
+- The tracked hash of an edit is a scan taken right before the intent, not the guard's own scan: a same-user process that changes another file in the instant between the two could make them differ; this sits inside the residual below.
+- `restore_legacy_accounts` (no project check by design) carries the scan hash like any write, so it follows exactly as before when the files are the approved set.
+- golden-local's origin check compares strictly below `templates/` or `fixtures/` (the folders themselves are refused) and needs the build's repository to exist on disk; a binary run away from its checkout refuses every template (golden-local is a developer command).
+
+**Lines** (code = `crates/*/src`, `xtask/src`, migrations; tests = tests folders):
+- This round (vs 493cfef, plus new files): code +239 / -23; tests, this build +80 / -30 (tracked +50 / -30, `grant_hash_formula.rs` 30); tests, the round's red run +1322 (seven new files) and `crates/am-e2e/Cargo.toml` +13.
+- Whole story (vs 2b0743edfe06c8026140d981c3ea95cdfeb6c719, plus untracked): code +1742 / -31; tests +4151 / -159 (tracked +2799 / -159, untracked new files 1352); other: `crates/am-e2e/Cargo.toml` +35, this plan.
+
+**Verification:** `cargo fmt --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo nextest run --workspace` (xtask included): 4303 run, 4303 passed, 8 skipped (the seven red-run files all pass); `cargo xtask check-deps`, `seam-guard`, `denylist`, `check-forbid`, `runtime-paths`, `fixed-hosts` pass. A first full run had 3 failures (the two gate_cli setups above), fixed as described and rerun green.
+
 ## Plan Change Log
 
 - 2026-12-17 (build, manager's decision 1): the store command's signature changed from `Writer::approve_grant_set(by: HumanActor, ..)` to `Writer::approve_grant_set(by: Actor, ..)`, following `Writer::begin_proposal_intent`'s precedent, because AD-15's two-site rule (only `inbox.rs` and `gate.rs` name `HumanActor`, enforced by `cargo xtask check-deps` and trust test H11) forbids the Reload route, the reloader and the create baselines from naming it. The store refuses any actor but `Actor::Human`, writing nothing. Also built: smoke-local's `create` baseline (decision 2).
@@ -226,3 +318,4 @@ Two hook refusals during the first pass (recorded, not worked around by another 
 ## Finishes
 
 - finished 2026-12-17T00:17:00Z, source 86c1a5e49961
+- finished 2026-12-17T01:04:00Z, source a669c62c7c29

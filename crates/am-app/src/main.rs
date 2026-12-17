@@ -818,7 +818,7 @@ async fn serve(args: &Args) -> i32 {
         );
         match reloader.hold() {
             Ok(hold) if hold.held => say(&format!(
-                "agentic: held: nothing starts on its own or by hand until a person confirms the project's config: {}",
+                "agentic: held: nothing starts on its own or by hand: {}",
                 hold.words
             )),
             Ok(_) => {}

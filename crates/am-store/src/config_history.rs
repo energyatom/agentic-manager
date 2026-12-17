@@ -151,6 +151,13 @@ pub(crate) fn begin(
             return Err(invalid("an audit note needs an action and a target"));
         }
     }
+    if let Some(h) = &i.tracked_before_sha256
+        && !is_sha256_hex(h)
+    {
+        return Err(invalid(
+            "`tracked_before_sha256` must be 64 lowercase hex characters (sha256)",
+        ));
+    }
     let notes = serde_json::to_string(&i.audit).map_err(|e| StoreError::Invalid(e.to_string()))?;
     match (i.kind, &i.ref_entry) {
         (
@@ -220,6 +227,16 @@ pub(crate) fn begin(
             params![id, proposal],
         )?;
     }
+    // Story 4.18a, review round 1: only the project store keeps what the
+    // writer read before the write (the user store has no approved set).
+    if let Some(tracked) = &i.tracked_before_sha256
+        && keeps_tracked(tx)?
+    {
+        tx.execute(
+            "UPDATE config_intents SET tracked_before_sha256 = ?2 WHERE id = ?1",
+            params![id, tracked],
+        )?;
+    }
     Ok((
         "config.intent_opened".into(),
         id.to_string(),
@@ -247,6 +264,19 @@ struct Summary {
     actor: String,
     /// Story 4.33b: the Proposal the intent applies, if any.
     proposal: Option<String>,
+    /// Story 4.18a: the hash of the tracked files the writer read before
+    /// the write, if it said.
+    tracked: Option<String>,
+}
+
+/// Story 4.18a, review round 1: whether this store's intents keep the
+/// tracked files' hash (the project store's do; the user store's do not).
+fn keeps_tracked(conn: &rusqlite::Connection) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('config_intents') WHERE name = 'tracked_before_sha256')",
+        [],
+        |r| r.get(0),
+    )?)
 }
 
 /// Story 4.33b: whether this store's intents can name a Proposal (the
@@ -265,9 +295,14 @@ fn summary(tx: &Transaction, id: &str) -> Result<Summary, StoreError> {
     } else {
         "NULL"
     };
+    let tracked = if keeps_tracked(tx)? {
+        "tracked_before_sha256"
+    } else {
+        "NULL"
+    };
     tx.query_row(
         &format!(
-            "SELECT file, kind, ref_entry, before_sha256, after_sha256, audit_notes, actor, {proposal} FROM config_intents WHERE id = ?1"
+            "SELECT file, kind, ref_entry, before_sha256, after_sha256, audit_notes, actor, {proposal}, {tracked} FROM config_intents WHERE id = ?1"
         ),
         params![id],
         |r| {
@@ -280,6 +315,7 @@ fn summary(tx: &Transaction, id: &str) -> Result<Summary, StoreError> {
                 notes: r.get(5)?,
                 actor: r.get(6)?,
                 proposal: r.get(7)?,
+                tracked: r.get(8)?,
             })
         },
     )
@@ -331,10 +367,11 @@ pub(crate) fn complete(
     }
     // Story 4.18a (AD-15, AD-16): the approved grant set follows an app
     // write over the bytes a person approved (or the app's create of
-    // `company.yaml`), in this same transaction, as the intent's actor.
+    // `company.yaml`), in this same transaction, as the intent's actor;
+    // only when every tracked file the writer read was the approved set.
     let asked: Actor = serde_json::from_str(&s.actor)
         .map_err(|e| invalid(format!("the intent's actor cannot be read: {e}")))?;
-    if let Some(entry) = crate::grant_set::follow(tx, &asked, id, now)? {
+    if let Some(entry) = crate::grant_set::follow(tx, &asked, id, s.tracked.as_deref(), now)? {
         notes.push((asked, entry));
     }
     let action = if reconciled {
@@ -454,10 +491,15 @@ fn entry_of(r: &Row) -> rusqlite::Result<HistoryEntry> {
 impl Reader {
     /// Intents committed but neither completed nor dropped, oldest first.
     pub fn config_intents(&self) -> Result<Vec<PendingIntent>, StoreError> {
-        let mut st = self.conn.prepare(
-            "SELECT id, opened_at, actor, file, kind, ref_entry, before_sha256, after_sha256, before_bytes, after_bytes, diff, audit_notes
-             FROM config_intents ORDER BY opened_at, rowid",
-        )?;
+        let tracked = if keeps_tracked(&self.conn)? {
+            "tracked_before_sha256"
+        } else {
+            "NULL"
+        };
+        let mut st = self.conn.prepare(&format!(
+            "SELECT id, opened_at, actor, file, kind, ref_entry, before_sha256, after_sha256, before_bytes, after_bytes, diff, audit_notes, {tracked}
+             FROM config_intents ORDER BY opened_at, rowid"
+        ))?;
         let rows = st.query_map([], |r| {
             Ok(PendingIntent {
                 id: r.get(0)?,
@@ -479,6 +521,7 @@ impl Reader {
                             Box::new(e),
                         )
                     })?,
+                    tracked_before_sha256: r.get(12)?,
                 },
             })
         })?;

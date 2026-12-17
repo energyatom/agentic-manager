@@ -61,6 +61,10 @@
 //! test-only runner for approved external-effect calls, is named only at its
 //! definition (and `ToolRunner` may stand in its signature); `approve_once`
 //! only in am-store and the server's Inbox route.
+//!
+//! Story 4.18a (review round 1 of PR 213; AD-15, AD-16): the store's
+//! `approve_grant_set`, which writes the approved grant set, is named only
+//! in am-store and `crates/am-app/src/grant_hold.rs`.
 
 use std::path::Path;
 
@@ -88,7 +92,7 @@ struct Seam {
     why: &'static str,
 }
 
-const SEAMS: [Seam; 19] = [
+const SEAMS: [Seam; 20] = [
     Seam {
         name: "Extractor",
         homes: &["crates/am-extract/src/", "crates/am-app/src/extract.rs"],
@@ -165,6 +169,13 @@ const SEAMS: [Seam; 19] = [
         definition: None,
         also: &[],
         why: "names the store's Approve once outside am-store and the server's Inbox route (crates/am-server/src/inbox.rs); an external-effect call is approved only by a person in the app, after the WebSocket-bound confirmation (story 4.8, AD-15, AD-28; RULE-10)",
+    },
+    Seam {
+        name: "approve_grant_set",
+        homes: &["crates/am-store/src/", "crates/am-app/src/grant_hold.rs"],
+        definition: None,
+        also: &[],
+        why: "names the store's approve_grant_set outside am-store and crates/am-app/src/grant_hold.rs; the approved grant set is written only by a person's Reload confirmation and the app's own create baselines, both in the grant hold (story 4.18a, review round 1 of PR 213; AD-15, AD-16)",
     },
     Seam {
         name: "resume_run",

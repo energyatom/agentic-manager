@@ -2224,29 +2224,12 @@ async fn agentic_run_never_seeds() {
 #[tokio::test]
 async fn golden_locals_own_gate_goes_on_on_the_pinned_accounts_file() {
     let env = env();
-    let template = env._dir.path().join("template");
-    for (rel, text) in [
-        (
-            "company.yaml",
-            "schema_version: 2\nname: Gated\ntimezone: UTC\ncurrency: EUR\nteams:\n  - id: core\n    name: Core team\n",
-        ),
-        (
-            "seats/alpha.md",
-            "---\nschema_version: 2\nname: Alpha\nrole: Writer\nteam: core\nmodel:\n  account: local-ollama\n  model: qwen3.5:4b\n---\nAnswer briefly.\n",
-        ),
-        (
-            "seats/owner.md",
-            "---\nschema_version: 2\nname: Owner\nrole: Human seat\nteam: core\ndescription: The person who approves the work.\n---\nA person fills this seat.\n",
-        ),
-        (
-            "workflows/gated.yaml",
-            "schema_version: 2\nname: Gated\nteam: core\nsteps:\n  - id: draft\n    seat: alpha\n    instruction: Write the first version.\n  - id: approve\n    seat: owner\n    instruction: Approve or return the version.\n    gate: review\n  - id: publish\n    seat: alpha\n    instruction: Prepare the approved version.\n",
-        ),
-    ] {
-        let path = template.join(rel);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-    }
+    // Story 4.18a, review round 1 of PR 213 (finding 3): golden-local takes
+    // only a template the repository ships, so this test uses the shipped
+    // `fixtures/projects/hand-offs`, whose `gated` workflow is the same
+    // draft, person's review gate and publish this test wrote by hand
+    // before (every model seat is set to the local model by golden-local).
+    let template = am_testkit::fixture("projects/hand-offs");
     let calls = FakeEgress::new();
     calls.replay_as_native(OLLAMA_CHAT, CLEAN);
     let egress = am_testkit::Discovering::loaded(calls);

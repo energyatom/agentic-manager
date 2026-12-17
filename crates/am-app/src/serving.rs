@@ -36,17 +36,33 @@ use crate::runtime::{Places, Refusal, ensure_private_dir, replace_file};
 /// Story 3.4 (AD-16, Question 2; review R1): the config snapshot a run
 /// would go on on, as `agentic gate`'s check 5 and the server's pin check
 /// both read it: no file the app wrote changed outside it (Reload, AD-16),
-/// no config migration waits, no config error. `project` names the folder
-/// in the words; `not_done` ends a refusal.
+/// no config migration waits, no config error, and (story 4.18a, review
+/// round 1 of PR 213; AD-15, AD-16) nothing widens beyond the approved
+/// grant set `grants` reads (the grant hold; a set that cannot be read
+/// holds it too). `project` names the folder in the words; `not_done` ends
+/// a refusal. As at a start, the hold's words come before an outside
+/// change's, and an outside change's before the config's errors.
 pub(crate) fn current_snapshot(
     places: &Places,
     root: &Path,
     project: &Path,
     history: &dyn am_domain::ConfigHistory,
+    grants: &am_store::Reader,
     not_done: &str,
 ) -> Result<am_config::ConfigSnapshot, String> {
-    crate::run::no_outside_change_in(root, history, not_done)?;
-    crate::run::snapshot_of(places, root, project, not_done)
+    let outside = crate::run::no_outside_change_in(root, history, not_done);
+    let snapshot = match crate::run::snapshot_of(places, root, project, not_done) {
+        Ok(snapshot) => snapshot,
+        Err(words) => return Err(outside.err().unwrap_or(words)),
+    };
+    if let Err(held) = crate::grant_hold::check_reader(grants, root, &snapshot, not_done) {
+        return Err(match outside {
+            Err(changed) => format!("{held}\n{changed}"),
+            Ok(()) => held,
+        });
+    }
+    outside?;
+    Ok(snapshot)
 }
 
 /// What `agentic serve` hands the server (story 3.4, review R1): the
@@ -63,6 +79,10 @@ pub fn pin_check(
         places: places.clone(),
         root,
         history: am_store::StoreConfigHistory::new(store).map_err(|e| e.to_string()),
+        grants: store
+            .reader()
+            .map(std::sync::Mutex::new)
+            .map_err(|e| e.to_string()),
     })
 }
 
@@ -71,6 +91,9 @@ struct ProjectPin {
     places: Places,
     root: PathBuf,
     history: Result<am_store::StoreConfigHistory, String>,
+    /// Story 4.18a: a read connection of the project's store, for the
+    /// approved grant set (fails closed when it cannot be opened).
+    grants: Result<std::sync::Mutex<am_store::Reader>, String>,
 }
 
 impl am_server::PinCheck for ProjectPin {
@@ -80,7 +103,17 @@ impl am_server::PinCheck for ProjectPin {
             .history
             .as_ref()
             .map_err(|e| format!("the project's History cannot be read: {e}. {KEPT}"))?;
-        current_snapshot(&self.places, &self.root, &self.root, history, KEPT)
+        let grants = self
+            .grants
+            .as_ref()
+            .map_err(|e| {
+                format!(
+                    "the record of what a person approved for this project cannot be read: {e}. {KEPT}"
+                )
+            })?
+            .lock()
+            .map_err(|_| format!("the project's store reader is unusable. {KEPT}"))?;
+        current_snapshot(&self.places, &self.root, &self.root, history, &grants, KEPT)
             .map(|snapshot| snapshot.hash().to_string())
     }
 

@@ -499,6 +499,7 @@ fn a_history_entry_committed_after_the_read_is_a_write_in_flight() {
                     after: after.clone(),
                     diff: String::new(),
                     audit: Vec::new(),
+                    tracked_before_sha256: None,
                 },
             )
             .unwrap();

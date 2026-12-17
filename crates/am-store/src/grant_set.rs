@@ -12,9 +12,11 @@
 //!   `config.grants_approved` (version, reason, hash, file count; never
 //!   content). Any actor but a person is refused here again.
 //! - [`follow`], called from the config History commit (and reconcile) of
-//!   the project store: with a set, an entry that is not an `outside_edit`
-//!   and whose `before_sha256` is the set's bytes of that file (absent and
-//!   empty are equal) makes the next version with that file replaced
+//!   the project store: with a set, an entry that is not an `outside_edit`,
+//!   whose `before_sha256` is the set's bytes of that file (absent and
+//!   empty are equal) and whose intent's `tracked_before_sha256` (every
+//!   tracked file as the writer read them before the write) is the set's
+//!   hash (review round 1 of PR 213) makes the next version with that file replaced
 //!   (empty `after`: removed), reason `apply`, the intent's actor; with no
 //!   set, only a `create` of `company.yaml` makes version 1 (reason
 //!   `create`, that file alone). Nothing else writes it: an app write over
@@ -282,6 +284,7 @@ pub(crate) fn follow(
     tx: &Transaction,
     asked: &Actor,
     entry_id: &str,
+    tracked_before: Option<&str>,
     now: &str,
 ) -> Result<Option<AuditTriple>, StoreError> {
     if !kept_here(tx)? {
@@ -308,6 +311,12 @@ pub(crate) fn follow(
         Some((version, hash, mut files)) => {
             // A set whose hash does not match is never built on.
             if hash_files(&files) != hash {
+                return Ok(None);
+            }
+            // The writer's guard judged this write against the tracked
+            // files it read; it is a judgement against the approved set
+            // only when those were exactly the set (none said: never).
+            if tracked_before != Some(hash.as_str()) {
                 return Ok(None);
             }
             let approved = files.get(file).map(Vec::as_slice).unwrap_or(&[]);

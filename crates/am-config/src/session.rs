@@ -495,6 +495,8 @@ impl ConfigSession {
                 after,
                 diff: p.diff.clone(),
                 audit: Vec::new(),
+                // An outside edit never moves the approved grant set.
+                tracked_before_sha256: None,
             };
             match inner.history.begin_intent(actor.clone(), intent) {
                 Ok(id) => ids.push(id),
