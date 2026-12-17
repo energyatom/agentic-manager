@@ -157,10 +157,11 @@ const KNOWN: &[&str] = &[
     "RecordProbe",
     "RecordRefusal",
     "Audit",
-    "BeginConfigIntent",
-    "CommitConfigEntry",
+    // Story 4.18b: BeginConfigIntent and CommitConfigEntry are crate-private
+    // (the store's own `Command`), reached only through `StoreConfigHistory`
+    // and `UserStore`'s ConfigHistory; review round 1 of PR 217 made
+    // ReconcileConfigIntent crate-private too.
     "DropConfigIntent",
-    "ReconcileConfigIntent",
     // Story 4.4: Stop everything, set and released by a person only; the
     // release resumes no schedule (rule_11_stop_flag).
     "SetGlobalStop",

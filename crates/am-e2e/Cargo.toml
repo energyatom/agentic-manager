@@ -1085,6 +1085,19 @@ path = "tests/trust/widening_hold_waiting.rs"
 name = "widening_hold_start_paths"
 path = "tests/trust/widening_hold_start_paths.rs"
 
+# Story 4.18b: Account destinations, the hold line, the last owner.
+[[test]]
+name = "widening_reload_destinations"
+path = "tests/trust/widening_reload_destinations.rs"
+
+[[test]]
+name = "widening_hold_line"
+path = "tests/trust/widening_hold_line.rs"
+
+[[test]]
+name = "widening_reload_last_owner"
+path = "tests/trust/widening_reload_last_owner.rs"
+
 # Story 4.6: the extract child binary (src/bin/extract_child.rs).
 [dependencies]
 am-extract.workspace = true

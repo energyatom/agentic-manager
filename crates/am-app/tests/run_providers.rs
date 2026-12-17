@@ -79,11 +79,13 @@ const NOT_STARTED: &str = "No run was started";
 /// The words of the store a run is handed (Q2(a)).
 const NO_KEY_IN_RUNS: &str = "a run reads no key before epic 4 story 18";
 
-/// Row 19's words (Q2), exactly, before `. No run was started`; they name
-/// epic 4 story 18 (owner, 2026-11-30).
-fn cloud_refusal(step: &str, account: &str, model: &str) -> String {
+/// Row 19's words (Q2), exactly, as story 4.18b words them, before `. No
+/// run was started`: the step, the Account, the model and the destination
+/// (provider, scheme, host, port and the base URL's path; review round 1 of
+/// PR 217).
+fn cloud_refusal(step: &str, account: &str, model: &str, destination: &str) -> String {
     format!(
-        "step `{step}` runs on the cloud Account `{account}` (model {model}): `agentic run` does not call cloud Accounts until epic 4 story 18 (\"Outside edits and startup that widen wait for the two-step confirmation\") ships, so no key was read and nothing was sent. Choose a local model for the seat (local-lmstudio, local-ollama or a keyless Account on this Mac) to run it now"
+        "step `{step}` runs on the Account `{account}` (model {model}), whose calls go to {destination}; a person has not approved that destination for this project, so no key was read and nothing was sent. Review it in the app (Reload), which records where this project's Accounts send their calls"
     )
 }
 
@@ -712,11 +714,27 @@ async fn a_cloud_account_is_refused_before_any_keychain_read() {
     )
     .await;
 
-    for (account, model) in [
-        ("anthropic", "claude-haiku-5-5"),
-        ("openai", "gpt-5-mini"),
-        ("router", "example-remote"),
-        ("lab", "example-local"),
+    for (account, model, destination) in [
+        (
+            "anthropic",
+            "claude-haiku-5-5",
+            "anthropic at https://api.anthropic.com:443",
+        ),
+        (
+            "openai",
+            "gpt-5-mini",
+            "openai at https://api.openai.com:443/v1",
+        ),
+        (
+            "router",
+            "example-remote",
+            "openai-compatible at https://models.example:443/v1",
+        ),
+        (
+            "lab",
+            "example-local",
+            "openai-compatible at http://127.0.0.1:9090/v1",
+        ),
     ] {
         let root = env.project(&format!("cloud-{account}"));
         if account != "anthropic" {
@@ -728,14 +746,15 @@ async fn a_cloud_account_is_refused_before_any_keychain_read() {
         let ran = env.run(&root, "cloud", maker(fake.clone(), &handed)).await;
 
         assert_eq!(ran.code, 1, "{account}: {}", ran.all());
-        let words = cloud_refusal("only", account, model);
+        let words = format!(
+            "{}. {NOT_STARTED}",
+            cloud_refusal("only", account, model, destination)
+        );
         assert!(
             ran.err.contains(&words),
             "{account}: row 19's words:\n{words}\n---\n{}",
             ran.all()
         );
-        assert!(ran.err.contains("epic 4 story 18"), "{}", ran.all());
-        assert!(ran.err.contains(NOT_STARTED), "{account}: {}", ran.all());
         ran.no_run_line();
         assert!(env.runs(&root).is_empty(), "{account}: no run row");
         assert!(fake.requests().is_empty(), "{account}: zero requests");
@@ -985,7 +1004,8 @@ async fn runs_leave_a_cloud_fallback_out_until_4_18() {
         .lines()
         .find(|l| l.starts_with(note))
         .unwrap_or_else(|| panic!("the 4.18 note on stdout:\n{note}\n---\n{}", ran.all()));
-    assert!(line.contains("epic 4 story 18"), "{line}");
+    // Story 4.18b (DR-236): the seat's own model is on this Mac.
+    assert!(line.contains("never falls back to one off it"), "{line}");
     assert!(
         !line.contains("LM Studio"),
         "the local fallback is used: {line}"

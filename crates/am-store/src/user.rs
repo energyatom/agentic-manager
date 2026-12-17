@@ -307,6 +307,18 @@ impl UserStore {
         })
     }
 
+    /// A config intent or its commit (story 4.18b: crate-private), as
+    /// [`UserStore::write`] runs the other commands.
+    fn write_intent(&self, actor: &Actor, cmd: &crate::ConfigIntent) -> Result<(), StoreError> {
+        self.with(|db| {
+            let tx = Transaction::new_unchecked(&db.conn, TransactionBehavior::Immediate)?;
+            check(&self.path, &tx)?;
+            crate::execute_config_intent(&tx, actor, cmd)?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     /// Appends one entry to the user store's audit chain, in its own
     /// transaction. No `config.*` entry is written here: those come only
     /// with a config intent.
@@ -561,11 +573,11 @@ impl UserStore {
 impl ConfigHistory for UserStore {
     fn begin_intent(&self, actor: Actor, intent: NewIntent) -> Result<String, HistoryError> {
         let id = new_id();
-        self.write(
+        self.write_intent(
             &actor,
-            &WriteCommand::BeginConfigIntent {
+            &crate::ConfigIntent::Begin {
                 id: id.clone(),
-                intent,
+                intent: Box::new(intent),
             },
         )
         .map_err(history_error)?;
@@ -573,9 +585,9 @@ impl ConfigHistory for UserStore {
     }
 
     fn commit_entry(&self, actor: Actor, intent_id: String) -> Result<HistoryEntry, HistoryError> {
-        self.write(
+        self.write_intent(
             &actor,
-            &WriteCommand::CommitConfigEntry {
+            &crate::ConfigIntent::Commit {
                 intent_id: intent_id.clone(),
             },
         )
@@ -593,9 +605,9 @@ impl ConfigHistory for UserStore {
         actor: Actor,
         intent_id: String,
     ) -> Result<HistoryEntry, HistoryError> {
-        self.write(
+        self.write_intent(
             &actor,
-            &WriteCommand::ReconcileConfigIntent {
+            &crate::ConfigIntent::Reconcile {
                 intent_id: intent_id.clone(),
             },
         )

@@ -133,6 +133,8 @@ const OPENAI: &str = "openai";
 const OPENAI_COMPATIBLE: &str = "openai-compatible";
 /// The `openai-compatible` provider, as `agentic run` names it (story 2.6).
 pub(crate) const OPENAI_COMPATIBLE_PROVIDER: &str = OPENAI_COMPATIBLE;
+/// The Anthropic provider's name (story 4.18b: a run picks its adapter).
+pub(crate) const ANTHROPIC_PROVIDER: &str = ANTHROPIC;
 
 /// The three providers as a refusal or a hint names them.
 const PROVIDERS: &str =
@@ -505,6 +507,21 @@ impl AccountEndpoint {
         self.base_url.trim_end_matches('/')
     }
 
+    /// Review round 1 of PR 217 (DR-100): the path of [`Self::call_base`]
+    /// after the scheme, host and port, as written (`/tenantA/v1`; empty for
+    /// none): part of where a project's calls go.
+    pub(crate) fn path(&self) -> String {
+        let base = self.call_base();
+        let rest = base
+            .strip_prefix("https://")
+            .or_else(|| base.strip_prefix("http://"))
+            .unwrap_or(base);
+        match rest.find('/') {
+            Some(at) => rest[at..].trim_end_matches('/').to_string(),
+            None => String::new(),
+        }
+    }
+
     /// The endpoint the egress client pins this Account to (AD-12, AD-48):
     /// its scheme, host and port, compared exactly at every call.
     pub(crate) fn to_domain(&self) -> am_domain::Endpoint {
@@ -552,9 +569,12 @@ pub(crate) fn endpoint_of(
             // plain text with no user name, password or query in it: a key
             // someone put in a URL is never printed, and neither is a
             // control character from a hand-written file.
+            // Review round 2 of PR 217 (L1): nor one whose path could hold
+            // a token.
             let plain = typed
                 .chars()
-                .all(|c| c.is_ascii_graphic() && !['@', '?', '#', '\\', '`'].contains(&c));
+                .all(|c| c.is_ascii_graphic() && !['@', '?', '#', '\\', '`'].contains(&c))
+                && am_config::base_url_path_is_plain(typed);
             let said = if plain {
                 format!("`{flag} {typed}`")
             } else {

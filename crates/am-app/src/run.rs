@@ -141,7 +141,7 @@ const NOT_STARTED: &str = "No run was started";
 
 pub use crate::providers::{
     NoKeyInRuns, Providers, ProvidersFactory, RunEgress, RunProviders, RunWiring, fixed,
-    fixed_with_discovery, wired_providers,
+    fixed_with_discovery, wired_providers, wired_providers_with_keys,
 };
 
 /// What `agentic run` runs with. `main` builds it with the owner's real
@@ -264,6 +264,13 @@ impl LlmProvider for Unchecked {
 fn at_place(place: &crate::prices::Place, provider: Arc<dyn LlmProvider>) -> Arc<dyn LlmProvider> {
     match place {
         crate::prices::Place::Reserved => provider,
+        // Story 4.18b (DR-288): an Account off this Mac is never sent a
+        // file part until epic 12's folder two-step.
+        crate::prices::Place::Listed { endpoint, .. } if !endpoint.loopback => {
+            Arc::new(Unchecked {
+                inner: crate::providers::off_this_mac(provider),
+            })
+        }
         crate::prices::Place::Listed { .. } => Arc::new(Unchecked { inner: provider }),
     }
 }
@@ -949,12 +956,18 @@ pub(crate) async fn plan_of(
             }
             // Rows 20 and 23 first: this Mac's Accounts and `endpoint_of`.
             let place = crate::prices::locality(&accounts.loaded, seat_id, &model, not_done)?;
-            // Q2: no cloud Account before 4.18, before any price, provider,
+            // Story 4.18b: an Account the project's approved record does
+            // not let it call is refused before any price, provider,
             // Keychain read or request.
             if matches!(providers, RunProviders::Wired(..))
-                && !crate::providers::callable_before_4_18(&place)
+                && let Err(why) = crate::providers::callable(&place, &accounts.approved)
             {
-                return Err(crate::providers::cloud_refusal(&step.id, &model, not_done));
+                return Err(crate::providers::not_callable_words(
+                    &format!("step `{}`", step.id),
+                    &model,
+                    &why,
+                    not_done,
+                ));
             }
             let price = crate::prices::price_at(snapshot, &place, seat_id, &model, not_done)?;
             if !price.local && cloud_seat.is_none() {
@@ -1011,6 +1024,7 @@ pub(crate) async fn plan_of(
                     &link,
                     providers,
                     &mut destinations,
+                    place.local(),
                 )
                 .await;
                 match planned {
@@ -1048,7 +1062,10 @@ pub(crate) async fn plan_of(
                 seat: seat_id.to_string(),
                 system,
                 instruction: Instruction::authored(step.instruction.clone()),
-                inputs: Vec::new(),
+                // Review round 1 of PR 217: none in the binary (a
+                // test-support seam in `providers`, which may name untrusted
+                // content; this file may not, AD-10).
+                inputs: crate::providers::extra_inputs(&step.id),
                 hand_off,
                 limits,
                 model: model.model.clone(),
@@ -1441,13 +1458,52 @@ fn join_plan(
 pub(crate) struct PinnedAccounts {
     pub(crate) loaded: am_config::user_accounts::LoadedAccounts,
     pub(crate) sha256: Option<String>,
+    /// Story 4.18b: where the project's approved grant set records that
+    /// each Account sends its calls, or why that record cannot be trusted.
+    pub(crate) approved: crate::providers::Approved,
 }
 
 impl PinnedAccounts {
-    /// Reads this Mac's Accounts file once.
-    pub(crate) fn read(places: &Places) -> PinnedAccounts {
+    /// Reads this Mac's Accounts file once, and the project's approved
+    /// Account destinations from `store`.
+    pub(crate) fn read(places: &Places, store: &am_store::Store) -> PinnedAccounts {
         let (loaded, sha256) = crate::prices::this_macs_accounts(places);
-        PinnedAccounts { loaded, sha256 }
+        let approved = store
+            .reader()
+            .and_then(|r| r.approved_destinations())
+            .map(|list| {
+                list.into_iter()
+                    .map(|d| (d.account_id.clone(), d))
+                    .collect()
+            })
+            .map_err(|e| e.to_string());
+        PinnedAccounts {
+            loaded,
+            sha256,
+            approved,
+        }
+    }
+
+    /// Story 4.18b: the keyed Accounts of the pinned file a run may call
+    /// (their recorded destination is theirs now): the only keys the
+    /// binary's store reads.
+    pub(crate) fn keyed(&self) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        for account in self.loaded.accounts.accounts() {
+            if am_config::key_state(account) == am_config::KeyState::None {
+                continue;
+            }
+            let model = ModelRef {
+                account: account.id.clone(),
+                model: String::new(),
+            };
+            if let Ok(place) = crate::prices::locality(&self.loaded, "", &model, "")
+                && crate::providers::callable(&place, &self.approved).is_ok()
+            {
+                out.insert(account.id.clone());
+            }
+        }
+        out
     }
 }
 
@@ -1471,14 +1527,23 @@ async fn fallback_link(
     link: &ModelRef,
     providers: &RunProviders,
     destinations: &mut std::collections::BTreeMap<String, am_store::RunDestination>,
+    primary_local: bool,
 ) -> Result<(Arc<dyn LlmProvider>, am_domain::money::CallPrice), String> {
     // The checks' own words, without a run's "not done" tail.
     let words = |why: String| why.trim_end_matches([' ', '.']).to_string();
     let place = crate::prices::locality(&accounts.loaded, seat_id, link, "").map_err(words)?;
-    if !crate::providers::callable_before_4_18(&place) {
+    // Story 4.18b (DR-236): a seat whose own model runs on this Mac never
+    // falls back to a model off it.
+    if primary_local && !place.local() {
         return Err(
-            "`agentic run` calls no cloud Account until epic 4 story 18 (\"Outside edits and startup that widen wait for the two-step confirmation\") ships, so it is never called and no key is read; the seat's other models are used".into(),
+            "it runs off this Mac, and a seat whose own model runs on this Mac never falls back to one off it, so it is never called and no key is read; the seat's other models are used".into(),
         );
+    }
+    if let Err(why) = crate::providers::callable(&place, &accounts.approved) {
+        return Err(format!(
+            "{}; the seat's other models are used",
+            crate::providers::not_callable_words("it", link, &why, "")
+        ));
     }
     let price = crate::prices::price_at(snapshot, &place, seat_id, link, "").map_err(words)?;
     let provider: Arc<dyn LlmProvider> = match providers {
@@ -1614,7 +1679,7 @@ pub(crate) fn held_snapshot_of(
         Ok(snapshot) => snapshot,
         Err(words) => return Err(outside.err().unwrap_or(words)),
     };
-    if let Err(held) = crate::grant_hold::check(store, root, &snapshot, not_done) {
+    if let Err(held) = crate::grant_hold::check_all(store, places, root, &snapshot, not_done) {
         // Both apply: the hold's words, then the outside change's.
         return Err(match outside {
             Err(changed) => format!("{held}\n{changed}"),
@@ -1833,8 +1898,9 @@ pub(crate) async fn planned_on(
 ) -> Result<Planned, String> {
     let snapshot = held_snapshot_of(places, root, project, store, not_done)?;
     no_pinned_owner_child(&snapshot)?;
-    let accounts = PinnedAccounts::read(places);
+    let accounts = PinnedAccounts::read(places, store);
     let wiring = RunWiring {
+        keyed: accounts.keyed(),
         call_limits: accounts.loaded.accounts.call_limits(),
         places: places.clone(),
         root: root.to_path_buf(),
@@ -1986,11 +2052,12 @@ async fn start(
     // The owner's files may have changed since check 3 (the open can wait
     // on a migration): what the pinned snapshot holds decides.
     no_pinned_owner_child(&snapshot)?;
-    let accounts = PinnedAccounts::read(&ctx.places);
+    let accounts = PinnedAccounts::read(&ctx.places, &opened.store);
     // Story 3.26: only the smoke project may save a raw stream.
     let raw_stream =
         crate::providers::raw_stream_for(&ctx.raw_stream, &opened.project_id, &opened.layout);
     let wiring = RunWiring {
+        keyed: accounts.keyed(),
         call_limits: accounts.loaded.accounts.call_limits(),
         places: ctx.places.clone(),
         root: root.clone(),
@@ -3664,6 +3731,7 @@ mod tests {
         let accounts = PinnedAccounts {
             loaded: am_config::user_accounts::LoadedAccounts::default(),
             sha256: None,
+            approved: Ok(Default::default()),
         };
         let home = Path::new("/nonexistent-home");
         let places = Places::under(&home.join("Library/Application Support"), home);

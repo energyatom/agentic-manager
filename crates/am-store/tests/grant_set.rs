@@ -311,7 +311,8 @@ fn a_persons_approval_is_version_one_with_its_hash_and_one_audit_entry() {
     let keys: Vec<&String> = e["args"].as_object().unwrap().keys().collect();
     for k in &keys {
         assert!(
-            ["version", "reason", "hash", "files"].contains(&k.as_str()),
+            // Story 4.18b: and the count of Account destinations.
+            ["version", "reason", "hash", "files", "destinations"].contains(&k.as_str()),
             "unexpected args key {k} in {e}"
         );
     }

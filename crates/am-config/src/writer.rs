@@ -1484,6 +1484,11 @@ impl ConfigWriter {
             });
         }
         let mut entries: Vec<HistoryEntry> = Vec::with_capacity(offers.len());
+        // Story 4.18b (PR 213's round-2 low L1): the tracked files are read
+        // once, here, and the map is advanced by each step written, as
+        // `apply_migration` does; a file saved outside between two steps is
+        // never carried in an intent's hash unjudged.
+        let mut state = self.scan();
         for (offer, before) in offers.into_iter().zip(befores) {
             let stop = |cause: WriteError, written: bool, entries: Vec<HistoryEntry>| {
                 // Nothing reached any file: the refusal stands as it is.
@@ -1513,9 +1518,12 @@ impl ConfigWriter {
                     after: offer.after.clone(),
                     audit: Vec::new(),
                 },
-                self.tracked_hash(),
+                self.tracked_hash_of(&state),
             ) {
-                Ok(entry) => entries.push(entry),
+                Ok(entry) => {
+                    state.insert(offer.file.clone(), offer.after.clone());
+                    entries.push(entry);
+                }
                 Err(e) => {
                     // A save during the write is a change since the offer.
                     let e = match e {
@@ -2210,6 +2218,76 @@ impl ConfigWriter {
         Ok(())
     }
 
+    /// Story 4.18b (AD-16, AD-17): user mode only. Records the user
+    /// Accounts file's change made outside the app as one `outside_edit`
+    /// History entry (nothing is written to the file), for a person's
+    /// Reload that was shown the file with the hash `expected_sha256`.
+    /// `Ok(None)` when the file holds what the app last wrote. Refused, with
+    /// nothing recorded, for any actor but a person, in a project's writer,
+    /// when the file no longer holds `expected_sha256` or holds a
+    /// secret-looking value.
+    pub fn take_in_outside_edit(
+        &self,
+        actor: Actor,
+        expected_sha256: &str,
+    ) -> Result<Option<HistoryEntry>, WriteError> {
+        if !matches!(actor, Actor::Human { .. }) {
+            return Err(WriteError::NotOwner {
+                actor: actor.describe(),
+            });
+        }
+        if !self.user {
+            return Err(WriteError::BadEdit(
+                "only this Mac's Accounts file takes in an outside edit here; a project's take a Reload of the approved grant set".into(),
+            ));
+        }
+        let _one = self.serial()?;
+        let file = USER_ACCOUNTS_FILE;
+        let after = std::fs::read(self.root.join(file)).unwrap_or_default();
+        if sha256_hex(&after) != expected_sha256 {
+            return Err(WriteError::ChangedOnDisk {
+                files: vec![file.to_string()],
+            });
+        }
+        let before = self
+            .history
+            .entries(Some(file.to_string()))?
+            .pop()
+            .map(|e| e.after)
+            .unwrap_or_default();
+        if before == after {
+            return Ok(None);
+        }
+        let lines = secret_lines_of(self.kind_of(file), file, &after);
+        if !lines.is_empty() {
+            return Err(WriteError::Secret {
+                file: file.to_string(),
+                lines,
+            });
+        }
+        let intent = NewIntent {
+            file: file.to_string(),
+            kind: HistoryKind::OutsideEdit,
+            ref_entry: None,
+            before_sha256: sha256_hex(&before),
+            after_sha256: sha256_hex(&after),
+            diff: linediff::unified(file, &before, &after),
+            before,
+            after: after.clone(),
+            audit: Vec::new(),
+            tracked_before_sha256: None,
+        };
+        let id = self.history.begin_intent(actor.clone(), intent)?;
+        if std::fs::read(self.root.join(file)).unwrap_or_default() != after {
+            let _ = self.history.drop_intent(actor, id);
+            return Err(WriteError::ChangedOnDisk {
+                files: vec![file.to_string()],
+            });
+        }
+        self.remember(file, &sha256_hex(&after));
+        Ok(Some(self.history.commit_entry(actor, id)?))
+    }
+
     /// The intent, write and commit sequence of a change already checked
     /// (the secret check of the current bytes runs again). Refused with
     /// `ChangedOnDisk`, writing nothing, when the file no longer holds
@@ -2616,8 +2694,48 @@ pub fn seed_project_id(root: &Path, id: &str) -> Result<(), String> {
 /// naming the link, before anything is made: the copy is exactly the
 /// template's own files.
 pub fn create_project_from_template(template: &Path, dest: &Path, id: &str) -> Result<(), String> {
+    create_from_template(template, dest, id, &|| {})
+}
+
+/// [`create_project_from_template`] with `after_check` run once after the
+/// link check and before the copy (tests only: a swap the copy must catch).
+#[cfg(feature = "test-support")]
+pub fn create_project_from_template_with(
+    template: &Path,
+    dest: &Path,
+    id: &str,
+    after_check: &dyn Fn(),
+) -> Result<(), String> {
+    create_from_template(template, dest, id, after_check)
+}
+
+/// Story 4.18b (PR 213's round-2 low L3): the template folder itself must
+/// not be a link (its own entry, not followed), and each file is opened
+/// and checked to be the file the walk saw ([`copy_tree`]).
+fn create_from_template(
+    template: &Path,
+    dest: &Path,
+    id: &str,
+    after_check: &dyn Fn(),
+) -> Result<(), String> {
     if dest.exists() {
         return Err(format!("{} already exists", dest.display()));
+    }
+    match std::fs::symlink_metadata(template) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(format!(
+                "the template {} is a symbolic link; a project is made only from a template folder that is not a link, and nothing was made",
+                template.display()
+            ));
+        }
+        Ok(m) if !m.is_dir() => {
+            return Err(format!(
+                "the template {} is not a folder, and nothing was made",
+                template.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) => return Err(format!("{}: {e}", template.display())),
     }
     match first_link(template, Path::new("")) {
         Ok(None) => {}
@@ -2630,6 +2748,7 @@ pub fn create_project_from_template(template: &Path, dest: &Path, id: &str) -> R
         }
         Err(e) => return Err(format!("{}: {e}", template.display())),
     }
+    after_check();
     let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -2849,26 +2968,58 @@ fn first_link(root: &Path, rel: &Path) -> std::io::Result<Option<PathBuf>> {
 
 /// Copies a folder tree by streams (never `fs::copy`: clonefile fails under
 /// cloud folders). A symbolic link is never followed: it is refused (story
-/// 4.18a, review round 2, L3).
+/// 4.18a, review round 2, L3). Story 4.18b (PR 213's round-2 low L3): the
+/// root is checked not to be a link, a folder is checked again (not
+/// followed) right before it is walked, and each file is opened and checked
+/// to be the very file the walk saw (device and inode), so a link swapped
+/// in after the check is refused, not read through.
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    let linked = |path: &Path| {
+        std::io::Error::other(format!(
+            "{} is a symbolic link; a template is copied only with no link in it",
+            path.display()
+        ))
+    };
+    if std::fs::symlink_metadata(from)?.file_type().is_symlink() {
+        return Err(linked(from));
+    }
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
         let target = to.join(entry.file_name());
-        let kind = entry.file_type()?;
-        if kind.is_symlink() {
-            return Err(std::io::Error::other(format!(
-                "{} is a symbolic link; a template is copied only with no link in it",
-                entry.path().display()
-            )));
+        let path = entry.path();
+        // Not followed: the entry itself.
+        let seen = std::fs::symlink_metadata(&path)?;
+        if seen.file_type().is_symlink() {
+            return Err(linked(&path));
         }
-        if kind.is_dir() {
-            copy_tree(&entry.path(), &target)?;
-        } else {
-            std::fs::write(&target, std::fs::read(entry.path())?)?;
+        if seen.is_dir() {
+            copy_tree(&path, &target)?;
+            continue;
         }
+        let mut file = std::fs::File::open(&path)?;
+        let opened = file.metadata()?;
+        if !same_file(&seen, &opened) {
+            return Err(linked(&path));
+        }
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes)?;
+        std::fs::write(&target, bytes)?;
     }
     Ok(())
+}
+
+/// Whether two metadata name the same file (device and inode).
+#[cfg(unix)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino() && b.is_file()
+}
+
+/// Off Unix, the file kind alone (v1 builds macOS only, AD-47).
+#[cfg(not(unix))]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    a.is_file() && b.is_file() && a.len() == b.len()
 }
 
 /// `text` with `line` inserted after its first top-level `schema_version:`

@@ -85,6 +85,39 @@ pub struct GrantApproval {
     pub widened: Vec<AuditNote>,
 }
 
+/// Where one listed Account the project uses sends its calls, as a person
+/// approved it (story 4.18b; AD-17; DR-093, DR-100): provider, scheme,
+/// host, port and the base URL's path (review round 1 of PR 217: no
+/// trailing `/`, empty for none). Never a key or a query.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ApprovedDestination {
+    pub account_id: String,
+    pub provider: String,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+}
+
+/// The destinations' hash (lowercase hex): sha256 over the rows sorted by
+/// Account id, each as id, NUL, provider, NUL, scheme, NUL, host, NUL, port
+/// in decimal, NUL, path, newline.
+pub fn hash_destinations(destinations: &[ApprovedDestination]) -> String {
+    let mut sorted: Vec<&ApprovedDestination> = destinations.iter().collect();
+    sorted.sort();
+    let mut h = Sha256::new();
+    for d in sorted {
+        h.update(
+            format!(
+                "{}\0{}\0{}\0{}\0{}\0{}\n",
+                d.account_id, d.provider, d.scheme, d.host, d.port, d.path
+            )
+            .as_bytes(),
+        );
+    }
+    hex::encode(h.finalize())
+}
+
 /// One version of the approved grant set, its hash checked.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApprovedGrantSet {
@@ -120,6 +153,9 @@ fn invalid(msg: impl Into<String>) -> StoreError {
 /// carries the new version back.
 pub(crate) struct Approve {
     pub(crate) approval: GrantApproval,
+    /// Story 4.18b: the destinations this approval records; none carries
+    /// the latest version's forward (its record, or its lack of one).
+    pub(crate) destinations: Option<Vec<ApprovedDestination>>,
     pub(crate) version: std::sync::mpsc::Sender<u32>,
 }
 
@@ -163,26 +199,36 @@ fn files_of(
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Inserts `files` as `version`; returns its `config.grants_approved` entry.
+/// Inserts `files` as `version` with `destinations` (none: no record, its
+/// hash NULL, as a version from before migration 0050); returns its
+/// `config.grants_approved` entry.
 fn insert(
     tx: &Transaction,
     version: u32,
     actor: &Actor,
     reason: GrantReason,
     files: &BTreeMap<String, Vec<u8>>,
+    destinations: Option<&[ApprovedDestination]>,
     now: &str,
 ) -> Result<AuditTriple, StoreError> {
     let hash = hash_files(files);
+    let destinations_hash = destinations.map(hash_destinations);
     let actor_json =
         serde_json::to_string(actor).map_err(|e| StoreError::Invalid(e.to_string()))?;
     tx.execute(
-        "INSERT INTO approved_grant_sets (version, approved_at, actor, reason, hash) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![version, now, actor_json, reason.as_str(), hash],
+        "INSERT INTO approved_grant_sets (version, approved_at, actor, reason, hash, destinations_sha256) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![version, now, actor_json, reason.as_str(), hash, destinations_hash],
     )?;
     for (path, bytes) in files {
         tx.execute(
             "INSERT INTO approved_grant_files (version, path, bytes) VALUES (?1, ?2, ?3)",
             params![version, path, bytes],
+        )?;
+    }
+    for d in destinations.unwrap_or(&[]) {
+        tx.execute(
+            "INSERT INTO approved_destinations (version, account_id, provider, scheme, host, port, path) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![version, d.account_id, d.provider, d.scheme, d.host, d.port, d.path],
         )?;
     }
     Ok((
@@ -193,6 +239,7 @@ fn insert(
             "reason": reason.as_str(),
             "hash": hash,
             "files": files.len().to_string(),
+            "destinations": destinations.map_or_else(|| "none recorded".to_string(), |d| d.len().to_string()),
         })),
     ))
 }
@@ -234,6 +281,36 @@ pub(crate) fn apply_approve(
             return Err(invalid(format!("'{path}' is not a project-relative path")));
         }
     }
+    if let Some(list) = &cmd.destinations {
+        let mut ids = std::collections::BTreeSet::new();
+        for d in list {
+            if d.account_id.trim().is_empty()
+                || d.host.trim().is_empty()
+                || d.port == 0
+                || !matches!(d.scheme.as_str(), "http" | "https")
+            {
+                return Err(invalid(format!(
+                    "the destination of the Account '{}' is not a scheme, host and port",
+                    d.account_id
+                )));
+            }
+            if !(d.path.is_empty() || d.path.starts_with('/'))
+                || d.path.ends_with('/')
+                || d.path.chars().any(|c| c.is_control())
+            {
+                return Err(invalid(format!(
+                    "the destination of the Account '{}' has a path that is not empty or `/…` with no trailing `/`",
+                    d.account_id
+                )));
+            }
+            if !ids.insert(d.account_id.as_str()) {
+                return Err(invalid(format!(
+                    "the Account '{}' has two destinations",
+                    d.account_id
+                )));
+            }
+        }
+    }
     for i in &a.outside_edits {
         if i.kind != HistoryKind::OutsideEdit {
             return Err(invalid(format!(
@@ -267,7 +344,24 @@ pub(crate) fn apply_approve(
         Some((v, _, _)) => v + 1,
         None => 1,
     };
-    entries.push(insert(&tx, version, actor, a.reason, &a.files, &now)?);
+    let destinations = match &cmd.destinations {
+        Some(list) => Some(list.clone()),
+        // Carried forward only when the latest version's rows match its
+        // hash; a record changed outside the app is never built on. A
+        // version with no record (from before migration 0050) carries no
+        // record forward, never an empty one.
+        None if version > 1 => destinations_checked(&tx, version - 1)?,
+        None => Some(Vec::new()),
+    };
+    entries.push(insert(
+        &tx,
+        version,
+        actor,
+        a.reason,
+        &a.files,
+        destinations.as_deref(),
+        &now,
+    )?);
     for (action, target, args) in &entries {
         crate::audit::append(&tx, actor, action, target, "ok", args.as_ref(), &now)?;
     }
@@ -306,7 +400,7 @@ pub(crate) fn follow(
                 return Ok(None);
             }
             let files = BTreeMap::from([(file.to_string(), after)]);
-            insert(tx, 1, asked, GrantReason::Create, &files, now).map(Some)
+            insert(tx, 1, asked, GrantReason::Create, &files, Some(&[]), now).map(Some)
         }
         Some((version, hash, mut files)) => {
             // A set whose hash does not match is never built on.
@@ -323,28 +417,133 @@ pub(crate) fn follow(
             if hex::encode(Sha256::digest(approved)) != before_sha256 {
                 return Ok(None);
             }
+            // Destinations whose rows do not match their hash are never
+            // carried forward: the app write does not follow.
+            let Ok(destinations) = destinations_checked(tx, version) else {
+                return Ok(None);
+            };
             if after.is_empty() {
                 files.remove(file);
             } else {
                 files.insert(file.to_string(), after);
             }
-            insert(tx, version + 1, asked, GrantReason::Apply, &files, now).map(Some)
+            insert(
+                tx,
+                version + 1,
+                asked,
+                GrantReason::Apply,
+                &files,
+                destinations.as_deref(),
+                now,
+            )
+            .map(Some)
         }
     }
 }
 
+/// `version`'s destinations, sorted by Account id, refused when they do
+/// not match the version's `destinations_sha256`; none for a version with
+/// no record (NULL, from before migration 0050, and no rows).
+fn destinations_checked(
+    conn: &rusqlite::Connection,
+    version: u32,
+) -> Result<Option<Vec<ApprovedDestination>>, StoreError> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT destinations_sha256 FROM approved_grant_sets WHERE version = ?1",
+            params![version],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let mut st = conn.prepare(
+        "SELECT account_id, provider, scheme, host, port, path FROM approved_destinations WHERE version = ?1 ORDER BY account_id",
+    )?;
+    let rows = st.query_map(params![version], |r| {
+        Ok(ApprovedDestination {
+            account_id: r.get(0)?,
+            provider: r.get(1)?,
+            scheme: r.get(2)?,
+            host: r.get(3)?,
+            port: r.get(4)?,
+            path: r.get(5)?,
+        })
+    })?;
+    let list: Vec<ApprovedDestination> = rows.collect::<Result<_, _>>()?;
+    let ok = match &stored {
+        Some(h) => hash_destinations(&list) == *h,
+        None => list.is_empty(),
+    };
+    if !ok {
+        return Err(StoreError::Invalid(format!(
+            "the approved grant set's version {version} holds Account destinations that do not match its hash: the record was changed outside the app, so no Account it approves is trusted"
+        )));
+    }
+    Ok(stored.map(|_| list))
+}
+
 impl Reader {
+    /// Story 4.18b: the latest version's Account destinations, sorted by
+    /// Account id (none with no set, or with no record); refused when they
+    /// do not match the version's hash.
+    pub fn approved_destinations(&self) -> Result<Vec<ApprovedDestination>, StoreError> {
+        Ok(self.approved_destination_record()?.unwrap_or_default())
+    }
+
+    /// Review round 1 of PR 217: [`Reader::approved_destinations`], with
+    /// none for a latest version that has no record (written before
+    /// migration 0050); an empty list with no set.
+    pub fn approved_destination_record(
+        &self,
+    ) -> Result<Option<Vec<ApprovedDestination>>, StoreError> {
+        let latest: Option<u32> = self
+            .conn
+            .query_row(
+                "SELECT version FROM approved_grant_sets ORDER BY version DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match latest {
+            Some(v) => destinations_checked(&self.conn, v),
+            None => Ok(Some(Vec::new())),
+        }
+    }
+
     /// The latest version of the approved grant set, or none; refused when
     /// its stored hash does not match its files (the hold fails closed).
     pub fn approved_grant_set(&self) -> Result<Option<ApprovedGrantSet>, StoreError> {
-        let head: Option<(u32, String, String, String, String)> = self
-            .conn
-            .query_row(
-                "SELECT version, approved_at, actor, reason, hash FROM approved_grant_sets ORDER BY version DESC LIMIT 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
-            .optional()?;
+        self.grant_set_where(None)
+    }
+
+    /// Story 4.18b: version `version` of the approved grant set, or none,
+    /// checked as [`Reader::approved_grant_set`] checks the latest.
+    pub fn approved_grant_set_at(
+        &self,
+        version: u32,
+    ) -> Result<Option<ApprovedGrantSet>, StoreError> {
+        self.grant_set_where(Some(version))
+    }
+
+    fn grant_set_where(&self, at: Option<u32>) -> Result<Option<ApprovedGrantSet>, StoreError> {
+        let head: Option<(u32, String, String, String, String)> = match at {
+            None => self
+                .conn
+                .query_row(
+                    "SELECT version, approved_at, actor, reason, hash FROM approved_grant_sets ORDER BY version DESC LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?,
+            Some(v) => self
+                .conn
+                .query_row(
+                    "SELECT version, approved_at, actor, reason, hash FROM approved_grant_sets WHERE version = ?1",
+                    params![v],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?,
+        };
         let Some((version, approved_at, actor, reason, hash)) = head else {
             return Ok(None);
         };

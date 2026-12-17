@@ -95,7 +95,9 @@ pub use account_migration::{
     ConfigMigration, LegacyAccounts, LegacyEntry, MigrationStep, RenamedFile, account_renames,
     legacy_accounts,
 };
-pub use base_url::{COMPATIBLE_BASE_URL_FORMS, CompatibleBaseUrl, compatible_base_url};
+pub use base_url::{
+    COMPATIBLE_BASE_URL_FORMS, CompatibleBaseUrl, base_url_path_is_plain, compatible_base_url,
+};
 pub use entities::*;
 pub use finding::{Finding, Severity};
 pub use migrate::{MigrationOffer, accept_migrations, migration_offers};
@@ -107,9 +109,14 @@ pub use user_accounts::{
     KeyState, LEGACY_ACCOUNTS_FILE, LOCAL_CALL_LIMIT, USER_ACCOUNTS_FILE, UserAccounts, key_ref,
     key_state,
 };
-pub use widening::{Patch, accounts_widening, held_widenings, is_widening};
+pub use widening::{
+    LastOwner, Patch, accounts_widening, document_owners, held_widenings, held_widenings_with,
+    is_widening,
+};
 #[cfg(feature = "test-support")]
 pub use writer::FailPoint;
+#[cfg(feature = "test-support")]
+pub use writer::create_project_from_template_with;
 pub use writer::{
     ConfigCreate, ConfigEdit, ConfigIdentityAssign, ConfigWriter, EditOp, ReconcileReport,
     WriteError, canonical_bytes, config_files, create_project_from_template, seed_project_id,

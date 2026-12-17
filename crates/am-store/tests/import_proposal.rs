@@ -16,7 +16,7 @@
 //!     seed_files: Vec<String>) -> Result<(), StoreError>
 //! Reader::import_proposal(id) -> Result<Option<ImportProposal>, StoreError>
 //! Reader::import_proposals() -> Result<Vec<ImportProposal>, StoreError>
-//! migrations/0050_import_proposals.sql: import_proposals, import_proposal_files,
+//! migrations/0051_import_proposals.sql: import_proposals, import_proposal_files,
 //!     import_applications; UPDATE and DELETE refused by triggers
 //! audit `import.proposed` (files, hash; never content), `import.applied`
 //! ```

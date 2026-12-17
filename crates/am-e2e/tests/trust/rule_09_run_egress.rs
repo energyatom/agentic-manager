@@ -496,7 +496,9 @@ async fn a_run_never_calls_the_keychain() {
         }
         if workflow == "cloud" {
             assert!(
-                ran.err.contains("epic 4 story 18"),
+                // Story 4.18b: no person approved its destination.
+                ran.err
+                    .contains("a person has not approved that destination"),
                 "{workflow}: {}",
                 ran.all()
             );

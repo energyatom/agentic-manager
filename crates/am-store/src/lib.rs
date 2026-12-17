@@ -152,7 +152,10 @@ pub use documents::{
 };
 pub use fanout::{BranchCancel, JoinEnd, NewBranch, OnBranchFailure};
 pub use fsx::stream_copy;
-pub use grant_set::{ApprovedGrantSet, GrantApproval, GrantReason, hash_files};
+pub use grant_set::{
+    ApprovedDestination, ApprovedGrantSet, GrantApproval, GrantReason, hash_destinations,
+    hash_files,
+};
 pub use handoff::{DeliveredRow, DeliveryRow, HandOffPayload, NewHandOff, RunOrigin};
 pub use import::{ImportApplication, ImportProposal, ImportRead, NewImportProposal};
 pub use lineage::{
@@ -1410,27 +1413,11 @@ pub enum WriteCommand {
         path: String,
         code: String,
     },
-    /// Config History (AD-16, story 1.8, see [`StoreConfigHistory`]): the
-    /// intent row, committed before the file is written. `id` becomes the
-    /// History entry's id. Audited `config.intent_opened`.
-    BeginConfigIntent {
-        id: String,
-        intent: NewIntent,
-    },
-    /// Deletes the intent and inserts its History entry in one transaction,
-    /// audited `config.edited`, `config.undone`, `config.restored`,
-    /// `config.outside_edit`, `config.migrated` or `config.created`, then
-    /// one entry per audit note the intent carried (story 2.1).
-    CommitConfigEntry {
-        intent_id: String,
-    },
+    // Story 4.18b (owner, 2026-12-17): the intent row and its commit are
+    // crate-private ([`ConfigIntent`]), sent only by the two ConfigHistory
+    // implementations (`StoreConfigHistory`, `UserStore`).
     /// Deletes an intent whose file was never written (`config.intent_dropped`).
     DropConfigIntent {
-        intent_id: String,
-    },
-    /// At startup: completes an intent whose file holds its new bytes, as
-    /// [`WriteCommand::CommitConfigEntry`] but audited `config.reconciled`.
-    ReconcileConfigIntent {
         intent_id: String,
     },
 }
@@ -1682,10 +1669,9 @@ impl WriteCommand {
                     Some(args),
                 )
             }
-            WriteCommand::BeginConfigIntent { .. }
-            | WriteCommand::CommitConfigEntry { .. }
-            | WriteCommand::DropConfigIntent { .. }
-            | WriteCommand::ReconcileConfigIntent { .. } => return None,
+            WriteCommand::DropConfigIntent { .. } => {
+                return None;
+            }
             WriteCommand::Audit {
                 action,
                 target,
@@ -1833,6 +1819,59 @@ pub(crate) enum Command {
     /// [`Writer::propose_import`] and [`Writer::record_import_applied`]
     /// send (story 4.11b).
     Import(import::ImportCommand),
+    /// A config intent or its commit, which only the ConfigHistory
+    /// implementations send (story 4.18b).
+    ConfigIntent(ConfigIntent),
+}
+
+/// Config History (AD-16, story 1.8, see [`StoreConfigHistory`]); story
+/// 4.18b made these crate-private (owner, 2026-12-17): only
+/// `StoreConfigHistory` and `UserStore`'s ConfigHistory send them, so no
+/// caller outside the store opens or commits an intent but through the
+/// config writer's seam.
+pub(crate) enum ConfigIntent {
+    /// The intent row, committed before the file is written. `id` becomes
+    /// the History entry's id. Audited `config.intent_opened`.
+    Begin { id: String, intent: Box<NewIntent> },
+    /// Deletes the intent and inserts its History entry in one transaction,
+    /// audited `config.edited`, `config.undone`, `config.restored`,
+    /// `config.outside_edit`, `config.migrated` or `config.created`, then
+    /// one entry per audit note the intent carried (story 2.1).
+    Commit { intent_id: String },
+    /// At startup: completes an intent whose file holds its new bytes, as
+    /// `Commit` but audited `config.reconciled` (review round 1 of PR 217:
+    /// crate-private too).
+    Reconcile { intent_id: String },
+}
+
+/// [`ConfigIntent`]'s executor, in the caller's transaction, as
+/// [`execute`] runs the other config History commands.
+pub(crate) fn execute_config_intent(
+    tx: &rusqlite::Transaction,
+    actor: &Actor,
+    cmd: &ConfigIntent,
+) -> Result<(), StoreError> {
+    let now = now_ts();
+    let (entry, notes) = match cmd {
+        ConfigIntent::Begin { id, intent } => (
+            config_history::begin(tx, actor, id, intent, None, &now)?,
+            Vec::new(),
+        ),
+        ConfigIntent::Commit { intent_id } => config_history::complete(tx, intent_id, false, &now)?,
+        ConfigIntent::Reconcile { intent_id } => {
+            config_history::complete(tx, intent_id, true, &now)?
+        }
+    };
+    let mut entries = vec![entry];
+    let fired = chains::on_commit(tx, &entries, &now)?;
+    entries.extend(fired);
+    for (action, target, args) in &entries {
+        audit::append(tx, actor, action, target, "ok", args.as_ref(), &now)?;
+    }
+    for (asked, (action, target, args)) in &notes {
+        audit::append(tx, asked, action, target, "ok", args.as_ref(), &now)?;
+    }
+    Ok(())
 }
 
 /// A person's decision on an Inbox item, as [`Writer::resolve_inbox_item`]
@@ -2185,7 +2224,7 @@ impl Writer {
 
     /// Story 4.33b (AD-15, AD-16, AD-28; owner, 2026-12-15): opens config
     /// intent `id` (an `edit` of one file) bound to Proposal
-    /// `proposal_id`, as `BeginConfigIntent` does, after checking it: the
+    /// `proposal_id`, as `ConfigIntent::Begin` does, after checking it: the
     /// Proposal is `ordinary`, its item open and not closed, its run there
     /// and not cancelled, it names exactly this one file, and no intent or
     /// application of it exists. The commit of this intent records the
@@ -2229,11 +2268,36 @@ impl Writer {
     /// to its two command handlers), and the command refuses any actor
     /// but `Actor::Human` before it writes anything.
     pub fn approve_grant_set(&self, by: Actor, approval: GrantApproval) -> Result<u32, StoreError> {
+        self.approve_grants(by, approval, None)
+    }
+
+    /// Story 4.18b (AD-15, AD-16, AD-17; DR-093, DR-100): as
+    /// [`Writer::approve_grant_set`], recording `destinations` (where each
+    /// listed Account the project uses sends its calls) in place of the
+    /// latest version's. Refused, with nothing written, for any actor but a
+    /// person, a destination that is not an `http`/`https` scheme, a host
+    /// and a port, or an Account listed twice.
+    pub fn approve_grant_set_with_destinations(
+        &self,
+        by: Actor,
+        approval: GrantApproval,
+        destinations: Vec<ApprovedDestination>,
+    ) -> Result<u32, StoreError> {
+        self.approve_grants(by, approval, Some(destinations))
+    }
+
+    fn approve_grants(
+        &self,
+        by: Actor,
+        approval: GrantApproval,
+        destinations: Option<Vec<ApprovedDestination>>,
+    ) -> Result<u32, StoreError> {
         let (tx, rx) = mpsc::channel();
         self.send(
             by,
             Command::ApproveGrantSet(grant_set::Approve {
                 approval,
+                destinations,
                 version: tx,
             }),
         )?;
@@ -2314,6 +2378,11 @@ impl Writer {
 
     /// Sends one job to the writer thread; returns after it committed (or
     /// was refused).
+    /// A config intent or its commit (story 4.18b: crate-private).
+    pub(crate) fn config_intent(&self, actor: Actor, cmd: ConfigIntent) -> Result<(), StoreError> {
+        self.send(actor, Command::ConfigIntent(cmd))
+    }
+
     fn send(&self, actor: Actor, cmd: Command) -> Result<(), StoreError> {
         let (rtx, rrx) = mpsc::channel();
         self.inner
@@ -2405,6 +2474,14 @@ impl Store {
                             grant_set::apply_approve(&mut conn, &actor, a)
                         }
                         Command::Import(i) => import::apply(&mut conn, &actor, i),
+                        Command::ConfigIntent(c) => (|| {
+                            let tx = conn.transaction_with_behavior(
+                                rusqlite::TransactionBehavior::Immediate,
+                            )?;
+                            execute_config_intent(&tx, &actor, c)?;
+                            tx.commit()?;
+                            Ok(())
+                        })(),
                     };
                     let _ = reply.send(r);
                 }
@@ -2709,10 +2786,6 @@ pub(crate) fn execute(
     let mut built: Option<Vec<Entry>> = None;
     // Set by a command that was a safe repeat and changed no row (3.18).
     let mut no_change = false;
-    // The audit notes a committed or reconciled config intent carried
-    // (story 2.1): written right after its own entry, in this transaction,
-    // each with the intent's own Actor.
-    let mut config_notes = Vec::new();
     match cmd {
         WriteCommand::CreateRun {
             run_id,
@@ -3948,19 +4021,6 @@ pub(crate) fn execute(
             }
         }
         WriteCommand::Audit { .. } => {}
-        WriteCommand::BeginConfigIntent { id, intent } => {
-            config_entry = Some(config_history::begin(tx, actor, id, intent, None, &now)?);
-        }
-        WriteCommand::CommitConfigEntry { intent_id } => {
-            let (entry, notes) = config_history::complete(tx, intent_id, false, &now)?;
-            config_entry = Some(entry);
-            config_notes = notes;
-        }
-        WriteCommand::ReconcileConfigIntent { intent_id } => {
-            let (entry, notes) = config_history::complete(tx, intent_id, true, &now)?;
-            config_entry = Some(entry);
-            config_notes = notes;
-        }
         WriteCommand::DropConfigIntent { intent_id } => {
             config_entry = Some(config_history::drop_intent(tx, intent_id)?);
         }
@@ -4005,9 +4065,6 @@ pub(crate) fn execute(
     };
     for (action, target, args) in &entries {
         audit::append(tx, actor, action, target, &outcome, args.as_ref(), &now)?;
-    }
-    for (asked, (action, target, args)) in &config_notes {
-        audit::append(tx, asked, action, target, "ok", args.as_ref(), &now)?;
     }
     Ok(())
 }
