@@ -66,15 +66,11 @@ fn approved_of(store: &Store) -> Result<Option<ApprovedGrantSet>, String> {
 }
 
 /// Story 4.18c (ticket 18: the Inbox says why; AD-16, AD-28): raises one
-/// `config_held` notice for a hold, its `words` stored as untrusted detail,
-/// unless one is open already (a person dismissed the last one, or there
-/// was none). Ok(true) when it raised one.
-pub fn notice_hold(store: &Store, words: &str) -> Result<bool, String> {
-    let reader = store.reader().map_err(|e| e.to_string())?;
-    let open = reader.open_notices().map_err(|e| e.to_string())?;
-    if open.iter().any(|n| n.kind == am_store::NOTICE_CONFIG_HELD) {
-        return Ok(false);
-    }
+/// `config_held` notice for a hold, its `words` stored as untrusted detail.
+/// The store checks and writes in one transaction: while one is open, its
+/// detail is refreshed instead (review round 1 of PR 219); a person's
+/// approval that lifts the hold closes it.
+pub fn notice_hold(store: &Store, words: &str) -> Result<(), String> {
     let id = am_store::new_id();
     let notice = am_store::NewNotice {
         id: id.clone(),
@@ -91,8 +87,30 @@ pub fn notice_hold(store: &Store, words: &str) -> Result<bool, String> {
             },
             am_store::WriteCommand::RaiseNotice { notice },
         )
-        .map_err(|e| e.to_string())?;
-    Ok(true)
+        .map_err(|e| e.to_string())
+}
+
+/// `agentic serve`'s startup (story 4.18a's line, 4.18c's notice): says
+/// whether the project is held, through `say`, and while it is, puts the
+/// hold in the Inbox.
+pub fn announce_hold(reloader: &dyn ConfigReloader, store: &Store, say: &mut dyn FnMut(&str)) {
+    match reloader.hold() {
+        Ok(hold) if hold.held => {
+            say(&format!(
+                "agentic: held: nothing starts on its own or by hand: {}",
+                hold.words
+            ));
+            if let Err(e) = notice_hold(store, &hold.words) {
+                say(&format!(
+                    "agentic: the hold's Inbox notice could not be written ({e})"
+                ));
+            }
+        }
+        Ok(_) => {}
+        Err(e) => say(&format!(
+            "agentic: held: the approved grant set could not be read ({e}); nothing starts until it can"
+        )),
+    }
 }
 
 /// The words of a hold: why, each widening's sentence, the fix and
@@ -736,6 +754,7 @@ impl ConfigReloader for Reloader {
         by: Actor,
         files_hash: &str,
         shown: &[Widening],
+        typed_source_ids: &[String],
     ) -> Result<ConfigReloadedDto, ReloadRefusal> {
         let looked = self.look()?;
         let preview = self.preview(&looked)?;
@@ -744,6 +763,16 @@ impl ConfigReloader for Reloader {
             return Err(refuse(
                 ReloadRefusalKind::Changed,
                 "The config files changed while the Reload was being written, so nothing was taken in. Nothing was written.",
+            ));
+        }
+        // Story 4.18c (review round 1 of PR 219): `cleanup: delete` is
+        // taken in only with each such Source id typed, whatever route
+        // calls this.
+        let missing = am_server::untyped_sources(&preview.widenings, typed_source_ids);
+        if !missing.is_empty() {
+            return Err(refuse(
+                ReloadRefusalKind::UntypedSource,
+                am_server::untyped_words(&missing),
             ));
         }
         let history = self.history()?;

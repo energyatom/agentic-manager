@@ -274,6 +274,29 @@ pub(crate) fn raise(
     let UntrustedContent::Text(detail) = notice.detail.content() else {
         return Err(refused("a notice's detail is words, not a file".into()));
     };
+    // Story 4.18c (review round 1 of PR 219): one open hold notice, checked
+    // and written in this transaction; another hold while it is open
+    // refreshes its detail.
+    if notice.kind == NOTICE_CONFIG_HELD {
+        let open: Option<String> = tx
+            .query_row(
+                "SELECT id FROM notices WHERE kind = ?1 AND status = 'open' ORDER BY created_at LIMIT 1",
+                params![NOTICE_CONFIG_HELD],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = open {
+            tx.execute(
+                "UPDATE notices SET title = ?2, body = ?3, detail = ?4 WHERE id = ?1",
+                params![id, notice.title, notice.body, detail],
+            )?;
+            return Ok((
+                "notice.refreshed".into(),
+                id,
+                Some(json!({"kind": notice.kind})),
+            ));
+        }
+    }
     tx.execute(
         "INSERT INTO notices (id, kind, title, body, detail, detail_untrusted, created_at, status) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, 'open')",
         params![
@@ -290,6 +313,36 @@ pub(crate) fn raise(
         notice.id.clone(),
         Some(json!({"kind": notice.kind})),
     ))
+}
+
+/// Story 4.18c (review round 1 of PR 219): a person's approval of the
+/// project's grant set lifts the hold, so it closes the open hold notice,
+/// as dismissed by that person, in the approval's transaction.
+pub(crate) fn close_held(
+    tx: &Transaction,
+    actor: &Actor,
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
+    let ids: Vec<String> = {
+        let mut st =
+            tx.prepare("SELECT id FROM notices WHERE kind = ?1 AND status = 'open' ORDER BY id")?;
+        let rows = st.query_map(params![NOTICE_CONFIG_HELD], |r| r.get(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let by = serde_json::to_string(actor)
+        .map_err(|e| StoreError::Invalid(format!("the actor cannot be recorded: {e}")))?;
+    let mut out = Vec::new();
+    for id in ids {
+        tx.execute(
+            "UPDATE notices SET status = 'dismissed', dismissed_by = ?2, dismissed_at = ?3 WHERE id = ?1 AND status = 'open'",
+            params![id, by, now],
+        )?;
+        out.push(("notice.dismissed".into(), id, None));
+    }
+    Ok(out)
 }
 
 /// [`crate::WriteCommand::DismissNotice`]: a person dismisses an open

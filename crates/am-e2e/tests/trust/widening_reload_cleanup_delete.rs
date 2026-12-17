@@ -80,6 +80,142 @@ async fn cleanup_delete_is_confirmed_only_with_the_source_id_typed() {
     assert!(!s.hold().await.held);
 }
 
+/// The copy, approved, then hand-edited to `cleanup: delete`, and served.
+async fn deleting() -> Served {
+    let cli = support::cli();
+    let root = cli.copy_of("drop-folder");
+    cli.open_once(&root);
+    let db = cli.db(&root);
+    approve(&Store::open(&db).unwrap(), &root, GrantReason::FirstLoad);
+    hand_edit(
+        root.as_path(),
+        "sources/drops.yaml",
+        "output:",
+        "cleanup: delete\noutput:",
+    );
+    served_on(cli, root).await
+}
+
+fn project_id(root: &std::path::Path) -> String {
+    am_config::read_company(root)
+        .unwrap()
+        .project_id
+        .expect("an id")
+        .to_string()
+}
+
+fn held_notices(s: &Served) -> Vec<am_store::NoticeRow> {
+    s.store
+        .reader()
+        .unwrap()
+        .open_notices()
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.kind == am_store::NOTICE_CONFIG_HELD)
+        .collect()
+}
+
+/// Review round 1 of PR 219 (item 1): a token that is not valid (stale,
+/// another session's, made up) is a 403 that repeats nothing, even when the
+/// Source id is not typed; the typed-id check runs only after the token is
+/// taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_that_is_not_valid_is_a_403_before_the_typed_id_check() {
+    let s = deleting().await;
+    let session = s.rig.sign_in().await;
+    let mut ws = s.rig.events_with_session(&session, None).await;
+    let (_, _token) = s.call_one(&session, &mut ws).await;
+    let r = s.reload(&session, &with_token("not-a-token")).await;
+    assert_eq!(r.status, 403, "{}", r.text());
+    assert!(!r.body.contains("drops"), "{}", r.body);
+    assert_eq!(s.approved().unwrap().version, 1, "nothing written");
+}
+
+/// Review round 1 of PR 219 (item 3): the reloader itself refuses a
+/// Reload that sets `cleanup: delete` without that Source id typed, with
+/// nothing written, whatever route calls it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_reloader_itself_refuses_an_untyped_source_id() {
+    let s = deleting().await;
+    let reloader = am_app::grant_hold::reloader(
+        &s.cli.places,
+        &s.root,
+        s.store.clone(),
+        &project_id(&s.root),
+    );
+    let preview = reloader.check().unwrap_or_else(|r| panic!("{}", r.words));
+    let refused = reloader.reload(
+        grant::person(),
+        &preview.files_hash,
+        &preview.widenings,
+        &["other".to_string()],
+    );
+    let Err(refusal) = refused else {
+        panic!("taken in without the typed id");
+    };
+    assert_eq!(refusal.kind, am_server::ReloadRefusalKind::UntypedSource);
+    assert!(refusal.words.contains("drops"), "{}", refusal.words);
+    assert_eq!(s.approved().unwrap().version, 1, "nothing written");
+    reloader
+        .reload(
+            grant::person(),
+            &preview.files_hash,
+            &preview.widenings,
+            &["drops".to_string()],
+        )
+        .unwrap_or_else(|r| panic!("{}", r.words));
+    assert_eq!(s.approved().unwrap().version, 2);
+}
+
+/// Review round 1 of PR 219 (item 2 and the serve seam): serve's startup
+/// says the hold and puts one `config_held` notice in the Inbox; saying it
+/// again keeps one; the person's confirmed Reload lifts the hold and closes
+/// it in the approval's transaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_startup_raises_one_notice_and_the_confirmed_reload_closes_it() {
+    let s = deleting().await;
+    let reloader = am_app::grant_hold::reloader(
+        &s.cli.places,
+        &s.root,
+        s.store.clone(),
+        &project_id(&s.root),
+    );
+    let mut said: Vec<String> = Vec::new();
+    am_app::grant_hold::announce_hold(reloader.as_ref(), &s.store, &mut |l: &str| {
+        said.push(l.to_string())
+    });
+    am_app::grant_hold::announce_hold(reloader.as_ref(), &s.store, &mut |l: &str| {
+        said.push(l.to_string())
+    });
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].starts_with("agentic: held:"), "{said:?}");
+    let open = held_notices(&s);
+    assert_eq!(open.len(), 1, "{open:?}");
+
+    let session = s.rig.sign_in().await;
+    let mut ws = s.rig.events_with_session(&session, None).await;
+    let (_, token) = s.call_one(&session, &mut ws).await;
+    let r = s.reload(&session, &typed(&token, &["drops"])).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(held_notices(&s).is_empty(), "the hold's notice is closed");
+    let closed = s
+        .store
+        .reader()
+        .unwrap()
+        .notice(&open[0].id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(closed.status, "dismissed");
+    assert!(
+        closed
+            .dismissed_by
+            .as_deref()
+            .unwrap_or("")
+            .contains("owner"),
+        "{closed:?}"
+    );
+}
+
 /// The body stays strict: a misspelt field is refused before anything is
 /// looked at.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

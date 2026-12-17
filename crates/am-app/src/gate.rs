@@ -2083,6 +2083,28 @@ pub(crate) fn moved_destination(
 mod tests {
     use super::*;
 
+    /// Story 4.18c, review round 1 of PR 219: a run journaled before
+    /// migration 0052 has no path; resumed on an Account whose base URL has
+    /// one, its destination reads as moved, so the continuation is refused
+    /// (fail closed). The same path journaled is not moved.
+    #[test]
+    fn a_run_from_before_the_path_is_refused_as_moved_on_an_account_with_a_path() {
+        let row = |path: &str| am_store::RunDestination {
+            account_id: "gateway".into(),
+            provider: "openai-compatible".into(),
+            scheme: "https".into(),
+            host: "models.example.test".into(),
+            port: 443,
+            path: path.into(),
+            key_state: "stored".into(),
+        };
+        assert_eq!(
+            moved_destination(&[row("")], &[row("/v1")]).as_deref(),
+            Some("gateway")
+        );
+        assert_eq!(moved_destination(&[row("/v1")], &[row("/v1")]), None);
+    }
+
     #[test]
     fn model_text_never_drives_the_terminal() {
         let shown = neutralised("a\u{1b}[31mb\u{7}c\rd\u{9b}e\u{7f}f\n\tg\u{202E}");

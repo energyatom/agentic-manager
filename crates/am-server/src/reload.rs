@@ -81,6 +81,9 @@ pub enum ReloadRefusalKind {
     Changed,
     /// Anything else, after which nothing is known to be written.
     Failed,
+    /// Story 4.18c: the change sets a Source to `cleanup: delete` and its
+    /// id was not typed.
+    UntypedSource,
 }
 
 /// A refusal of am-app's reloader: its kind and its words.
@@ -98,12 +101,15 @@ pub trait ConfigReloader: Send + Sync {
     fn check(&self) -> Result<ReloadPreview, ReloadRefusal>;
     /// The Reload by `by`, after the checks again: refused unless the files
     /// still hash to `files_hash` and widen exactly `shown` (what the
-    /// person was shown and confirmed).
+    /// person was shown and confirmed), and (story 4.18c) unless
+    /// `typed_source_ids` holds each Source the change sets to
+    /// `cleanup: delete`.
     fn reload(
         &self,
         by: Actor,
         files_hash: &str,
         shown: &[Widening],
+        typed_source_ids: &[String],
     ) -> Result<ConfigReloadedDto, ReloadRefusal>;
     /// Whether the project is held now, and why. Writes nothing.
     fn hold(&self) -> Result<ConfigHoldDto, String>;
@@ -141,6 +147,12 @@ fn refusal_response(r: ReloadRefusal) -> Response {
             "config-changed",
             &words,
             Some("Reload again to see the files as they are now."),
+        ),
+        ReloadRefusalKind::UntypedSource => envelope::error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "typed-source-id-required",
+            &words,
+            Some("Choose Reload again and type each Source id it names."),
         ),
         ReloadRefusalKind::Failed => envelope::error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -200,15 +212,30 @@ fn bound(p: &ReloadPreview) -> String {
 /// Story 4.18c (owner, 2026-12-17): the Sources the change sets to
 /// `cleanup: delete`, each confirmed only by typing its id.
 fn deleting_sources(p: &ReloadPreview) -> Vec<String> {
-    let mut ids: Vec<String> = p
-        .widenings
+    untyped_sources(&p.widenings, &[])
+}
+
+/// Story 4.18c: each Source that `widenings` set to `cleanup: delete` and
+/// whose id `typed` does not hold, sorted; the route and the reloader both
+/// refuse a Reload while any is left.
+pub fn untyped_sources(widenings: &[Widening], typed: &[String]) -> Vec<String> {
+    let mut ids: Vec<String> = widenings
         .iter()
         .filter(|w| w.kind == am_domain::widening::WideningKind::CleanupDelete)
         .map(|w| w.subject.clone())
+        .filter(|id| !typed.contains(id))
         .collect();
     ids.sort();
     ids.dedup();
     ids
+}
+
+/// The words of a Reload refused for an untyped Source id.
+pub fn untyped_words(missing: &[String]) -> String {
+    format!(
+        "This Reload sets the Source {} to delete each dropped file permanently after its load, and is confirmed only with that Source id typed. The confirmation is used up. Nothing was written.",
+        missing.join(", ")
+    )
 }
 
 /// What call 1 adds when the change sets `cleanup: delete`.
@@ -223,18 +250,19 @@ fn untyped_source(missing: &[String]) -> Response {
     envelope::error(
         StatusCode::UNPROCESSABLE_ENTITY,
         "typed-source-id-required",
-        &redacted::text(&format!(
-            "This Reload sets the Source {} to delete each dropped file permanently after its load, and is confirmed only with that Source id typed. The confirmation is used up. Nothing was written.",
-            missing.join(", ")
-        )),
+        &redacted::text(&untyped_words(missing)),
         Some("Choose Reload again and type each Source id it names."),
     )
 }
 
 /// The reloader's write off the async runtime.
-async fn write(reloader: std::sync::Arc<dyn ConfigReloader>, preview: ReloadPreview) -> Response {
+async fn write(
+    reloader: std::sync::Arc<dyn ConfigReloader>,
+    preview: ReloadPreview,
+    typed: Vec<String>,
+) -> Response {
     let done = tokio::task::spawn_blocking(move || {
-        reloader.reload(owner(), &preview.files_hash, &preview.widenings)
+        reloader.reload(owner(), &preview.files_hash, &preview.widenings, &typed)
     })
     .await;
     match done {
@@ -309,7 +337,7 @@ pub(crate) async fn reload(
     };
     match &token {
         // Nothing widens: one call takes it in.
-        None if preview.widenings.is_empty() => write(reloader, preview).await,
+        None if preview.widenings.is_empty() => write(reloader, preview, typed).await,
         None => {
             let issued = state.confirm().issue(&req, state.now());
             match issued {
@@ -326,18 +354,16 @@ pub(crate) async fn reload(
             }
         }
         Some(t) => {
-            let missing: Vec<String> = deleting_sources(&preview)
-                .into_iter()
-                .filter(|id| !typed.contains(id))
-                .collect();
-            if !missing.is_empty() {
-                state.confirm().burn(t);
-                return untyped_source(&missing);
-            }
             if !state.confirm().take(t, &req, state.now()) {
                 return token_invalid();
             }
-            write(reloader, preview).await
+            // Review round 1 of PR 219: only a valid token reaches the
+            // typed-id check (taken, so used up either way).
+            let missing = untyped_sources(&preview.widenings, &typed);
+            if !missing.is_empty() {
+                return untyped_source(&missing);
+            }
+            write(reloader, preview, typed).await
         }
     }
 }

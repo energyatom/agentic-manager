@@ -15,7 +15,7 @@ review_loop_iteration: 0
 context:
   - '{project-root}/AGENTS.md'
   - '{project-root}/_bmad-output/initiative-agentic-manager/tickets/epic-triggers-budgets-safety-floor/tickets/story-outside-edits-and-startup-that-widen-wait-for-the-two-step-confirmation-part-b-plan.md'
-source_seal: 961522afa0ddc521ead97adc51afd62600fd0189367e8b857d9e0c868bc4feee
+source_seal: cc3ce7046dd03bce9840f994e2f9ba8f2688f075eb6dd0c56570cd705c2df2dd
 ---
 
 # Plan: story 4.18c
@@ -113,6 +113,26 @@ error: could not compile `am-app` (test "run_destinations") due to 5 previous er
 
 The Reload test fails at call 1 with 422 because the loader still refuses `cleanup: delete` (the file does not load). `an_unknown_body_field_is_still_refused` passes before the change: it guards the body's strict shape rather than failing first.
 
+### Red run (review round 1 of PR 219)
+
+Run on 2026-12-17 in the worktree (`CARGO_TARGET_DIR=~/cargo-target/s418c`) on the unchanged source of 20bed58; only tests, a unit test in `crates/am-app/src/gate.rs`'s test module and this plan were edited.
+
+```text
+=== config
+        PASS [   0.080s] (1/2) am-config::cleanup_delete_writes a_proposal_that_sets_cleanup_delete_is_refused
+        PASS [   0.112s] (2/2) am-config::cleanup_delete_writes an_import_that_sets_cleanup_delete_is_refused
+=== app
+error[E0308]: mismatched types
+error: could not compile `am-app` (test "run_destinations") due to 4 previous errors
+=== e2e
+error[E0425]: cannot find function `announce_hold` in module `am_app::grant_hold`
+error[E0061]: this method takes 3 arguments but 4 arguments were supplied
+error[E0599]: no variant, associated function, or constant named `UntypedSource` found for enum `ReloadRefusalKind` in the current scope
+error: could not compile `am-e2e` (test "widening_reload_cleanup_delete") due to 5 previous errors
+```
+
+The two am-config tests (the review's Proposal and import gaps) pass before any change: 4.18c's `covers` already refuses both, so they guard it. So does the gate unit test (`a_run_from_before_the_path_is_refused_as_moved_on_an_account_with_a_path`): the fail-closed resume was built in 4.18c and is pinned now. am-app's `mismatched types` are `notice_hold`'s new `Result<(), String>`.
+
 ### Build notes
 
 - Store: migration 0052 (`run_accounts.path`, `notices` rebuilt with `config_held`); `RunDestination.path` written by `CreateRun` and `StartQueuedRun` and read by `run_destinations`; `NOTICE_CONFIG_HELD`, accepted by `notice::raise`. 27 schema-version pins in 20 am-store test files moved from 51 to 52 (Edit, one per file).
@@ -121,11 +141,20 @@ The Reload test fails at call 1 with 422 because the loader still refuses `clean
 - Domain: `WideningConsent::covers` is false for any write that holds a `cleanup_delete` widening.
 - API and server: `ReloadBody.typed_source_ids` (`typedSourceIds`, optional, the body stays `deny_unknown_fields`); call 1's words ask for each id; call 2 without every id is a 422 `typed-source-id-required`, the token burned, nothing written.
 
+### Review round 1 of PR 219 (build notes)
+
+- Item 1: the Reload route takes the token first (403 for one that is not valid, repeating nothing); only then are the typed ids checked (422, the token used up).
+- Item 2: `notice::raise` checks for an open `config_held` notice and inserts or refreshes it (title, body, detail) in its one transaction (`notice.refreshed` audit); `grant_set::apply_approve` closes every open `config_held` notice, dismissed by the approving person, in the approval's transaction (a confirmed Reload or first load lifts the hold). `grant_hold::notice_hold` returns `Result<(), String>`.
+- Item 3: `ConfigReloader::reload` takes `typed_source_ids`; am-app's reloader refuses with the new `ReloadRefusalKind::UntypedSource` (422 `typed-source-id-required`); `am_server::{untyped_sources, untyped_words}` are shared by the route and the reloader.
+- Item 4 (ids repeated in words): unchanged, owner question 2.
+- Gaps: `am-config/tests/cleanup_delete_writes.rs` (a Proposal's edit and an import's batch, both refused under an exactly listed consent; they guard 4.18c's `covers`); gate's unit test for a pre-0052 run resumed on an Account with a path; the serve seam is `grant_hold::announce_hold(reloader, store, say)`, which `main.rs` now calls, driven by the e2e test.
+
 ### Verification run
 
 - `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`: clean.
 - `cargo nextest run -p am-store -p am-domain -p am-api -p am-server -p am-config -p am-app -p am-e2e --no-fail-fast`: 3,613 run, 3,611 passed; the 2 failures were this story's own migration test (below), then passed (3 of 3).
 - `cargo nextest run -p xtask -p am-engine`: 572 passed. `cargo xtask check-deps check-forbid denylist runtime-paths fixed-hosts seam-guard`: each passes.
+- Review round 1 of PR 219: fmt and clippy `-D warnings` clean; `cargo nextest run -p am-store -p am-domain -p am-api -p am-server -p am-config -p am-app -p am-e2e -p xtask`: 3,879 passed; the six xtask guards pass. The serve startup call is now driven by a test, through `announce_hold`.
 - Not run: `am-app` with `test-support`, golden-local on a real model, the am-desktop build, a UI check (no UI in this story); the serve startup's notice call is not driven by a test (its function is).
 
 ## Plan Change Log
@@ -145,3 +174,4 @@ The Reload test fails at call 1 with 422 because the loader still refuses `clean
 ## Finishes
 
 - finished 2026-12-17T12:53:44Z, source 961522afa0dd
+- finished 2026-12-17T18:16:50Z, source cc3ce7046dd0

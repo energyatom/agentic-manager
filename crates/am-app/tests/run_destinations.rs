@@ -1053,8 +1053,8 @@ fn the_hold_is_one_open_notice_in_the_inbox() {
     let store = am_store::Store::open(&dir.path().join("state.db")).unwrap();
     let words = "the project's config on disk grants more than a person approved on this Mac:\n- Lets beta search the web.\nReview it in the app (Reload) before anything runs";
 
-    assert_eq!(am_app::grant_hold::notice_hold(&store, words), Ok(true));
-    assert_eq!(am_app::grant_hold::notice_hold(&store, words), Ok(false));
+    assert_eq!(am_app::grant_hold::notice_hold(&store, words), Ok(()));
+    assert_eq!(am_app::grant_hold::notice_hold(&store, words), Ok(()));
     let open = store.reader().unwrap().open_notices().unwrap();
     assert_eq!(open.len(), 1, "{open:?}");
     let n = &open[0];
@@ -1066,6 +1066,17 @@ fn the_hold_is_one_open_notice_in_the_inbox() {
         matches!(n.detail.content(), am_domain::UntrustedContent::Text(t) if t.contains("Lets beta search the web"))
     );
 
+    // Review round 1 of PR 219 (item 2): another hold while it is open
+    // refreshes that notice's detail; still one notice, the same id.
+    let other = "the project's config on disk grants more than a person approved on this Mac:\n- Lets beta fetch pages.\nReview it in the app (Reload) before anything runs";
+    assert_eq!(am_app::grant_hold::notice_hold(&store, other), Ok(()));
+    let open = store.reader().unwrap().open_notices().unwrap();
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].id, n.id);
+    assert!(
+        matches!(open[0].detail.content(), am_domain::UntrustedContent::Text(t) if t.contains("Lets beta fetch pages"))
+    );
+
     store
         .writer()
         .exec(
@@ -1075,6 +1086,8 @@ fn the_hold_is_one_open_notice_in_the_inbox() {
             },
         )
         .unwrap();
-    assert_eq!(am_app::grant_hold::notice_hold(&store, words), Ok(true));
-    assert_eq!(store.reader().unwrap().open_notices().unwrap().len(), 1);
+    assert_eq!(am_app::grant_hold::notice_hold(&store, words), Ok(()));
+    let open = store.reader().unwrap().open_notices().unwrap();
+    assert_eq!(open.len(), 1);
+    assert_ne!(open[0].id, n.id, "a new notice after the dismissal");
 }
