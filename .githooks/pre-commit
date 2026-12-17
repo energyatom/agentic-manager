@@ -20,6 +20,9 @@
 # a fixed list of install locations, never looked up; either missing refuses.
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
+# /usr/bin/python3 and /usr/bin/git are xcode-select shims on macOS, which
+# follow these (review of 2834cc9).
+unset DEVELOPER_DIR SDKROOT TOOLCHAINS
 py=/usr/bin/python3
 just_bin=""
 for j in /opt/homebrew/bin/just /usr/local/bin/just /usr/bin/just; do
@@ -47,14 +50,17 @@ unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE GIT_PREFIX GIT_COMMON_DIR \
 # justfile or working dir), RUSTC*/RUSTFLAGS/RUSTDOCFLAGS/CARGO_ENCODED_*
 # (a wrapper such as /usr/bin/true, --cap-lints), CARGO_* (build wrappers,
 # test runners, aliases, offline config) except CARGO_TARGET_DIR (the build
-# dir, handled below) and CARGO_HOME (where a person's toolchain lives),
-# NEXTEST_* (profiles, filters) and CLIPPY_* (another clippy.toml).
-for v in $(env | sed -n -E 's/^((JUST|RUSTC|CARGO|NEXTEST|CLIPPY)_[A-Za-z0-9_]*)=.*/\1/p;s/^(RUSTC|RUSTFLAGS|RUSTDOCFLAGS)=.*/\1/p'); do
+# dir, handled below), NEXTEST_* (profiles, filters) and CLIPPY_* (another
+# clippy.toml). Review of 2834cc9 (owner answer to DR-384 (11)): RUSTUP_*
+# (another toolchain) too, and CARGO_HOME is ~/.cargo, never inherited.
+for v in $(env | sed -n -E 's/^((JUST|RUSTC|CARGO|NEXTEST|CLIPPY|RUSTUP)_[A-Za-z0-9_]*)=.*/\1/p;s/^(RUSTC|RUSTFLAGS|RUSTDOCFLAGS)=.*/\1/p'); do
     case "$v" in
-        CARGO_TARGET_DIR | CARGO_HOME) ;;
+        CARGO_TARGET_DIR) ;;
         *) unset "$v" 2>/dev/null || true ;;
     esac
 done
+CARGO_HOME="${HOME:-}/.cargo"
+export CARGO_HOME
 gd=$(cd "$(git rev-parse --git-dir 2>/dev/null)" 2>/dev/null && pwd -P)
 cd_=$(cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P)
 linked=""
@@ -74,7 +80,7 @@ if [ -z "$just_bin" ]; then
 fi
 # cargo and its tools (rustup's proxies), after the system dirs, so nothing
 # there is found before /usr/bin's git, sh or python3.
-PATH="$PATH:${CARGO_HOME:-${HOME:-}/.cargo}/bin"
+PATH="$PATH:$CARGO_HOME/bin"
 export PATH
 # Shared build cache (owner rule 2026-11-23, structural 2026-12-01): a linked
 # worktree never runs the gate against the shared CARGO_TARGET_DIR; since the
@@ -223,7 +229,11 @@ export CARGO_TARGET_DIR
 [ -x "$py" ] || stop "$py is not available, so the target dir cannot be locked"
 [ -f "$helper" ] || stop "cannot lock the target dir: $helper is missing"
 rc=0
-"$py" -I "$helper" "$lock_dir" "$just_bin" check || rc=$?
+# `just` runs with only these variables (review of 2834cc9), so an exported
+# shell function (BASH_FUNC_*), BASH_ENV or anything else this hook did not
+# name never reaches a recipe.
+"$py" -I "$helper" "$lock_dir" /usr/bin/env -i HOME="${HOME:-}" PATH="$PATH" CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+    CARGO_HOME="$CARGO_HOME" TERM="${TERM:-dumb}" LANG="${LANG:-C}" "$just_bin" check || rc=$?
 # 73, 74 and 75: no room or no lock, nothing ran; the helper has said why.
 if [ "$rc" -ge 73 ] && [ "$rc" -le 75 ]; then
     echo "pre-commit: commit refused." >&2

@@ -145,13 +145,67 @@ hook-tests:
 # tip and `git commit` process if it is unchanged, so that commit may put it
 # on the branch (single use, 10 minutes). Outside a plain git commit's own
 # pre-commit (CI, a run by hand) both write nothing. Both run main's
-# committed gate (the worktree's copy only while main has none), with
-# /usr/bin/python3 and the system dirs as PATH (owner decision 2, 2026-12-17).
+# committed gate, with /usr/bin/python3 and the system dirs as PATH (owner
+# decision 2, 2026-12-17). Review of 2834cc9: the gate is the pinned main's
+# (.git/am-ref-gate/main, as the hook loads it); with no pin (or a pin without
+# the gate) local main's while local main is on origin/main, refused while it
+# is off it, else origin/main's, else (no local main or no gate anywhere yet,
+# as in CI) the worktree's. DEVELOPER_DIR, SDKROOT and TOOLCHAINS, which steer
+# the xcode-select shims, are dropped. The two recipes are the same but for
+# their last word.
 gate-start:
-    PATH=/usr/bin:/bin:/usr/sbin:/sbin /usr/bin/python3 -I -c "$(/usr/bin/git cat-file blob refs/heads/main:.claude/hooks/ref_gate.py 2>/dev/null || /bin/cat .claude/hooks/ref_gate.py)" start
+    #!/bin/sh
+    set -eu
+    PATH=/usr/bin:/bin:/usr/sbin:/sbin
+    export PATH
+    unset DEVELOPER_DIR SDKROOT TOOLCHAINS
+    rel=.claude/hooks/ref_gate.py
+    has() { /usr/bin/git cat-file -e "$1:$rel" 2>/dev/null; }
+    common=$(/usr/bin/git rev-parse --path-format=absolute --git-common-dir)
+    pin=$(/bin/cat "$common/am-ref-gate/main" 2>/dev/null || true)
+    if [ -n "$pin" ] && has "$pin"; then
+        base=$pin
+    elif /usr/bin/git rev-parse -q --verify "refs/heads/main^{commit}" >/dev/null; then
+        if /usr/bin/git rev-parse -q --verify "refs/remotes/origin/main^{commit}" >/dev/null &&
+            ! /usr/bin/git merge-base --is-ancestor refs/heads/main refs/remotes/origin/main; then
+            echo "gate-start: local main is off origin/main and there is no pin (am-ref-gate/main), so the gate's step is refused (DR-383)" >&2
+            exit 1
+        fi
+        if has refs/heads/main; then base=refs/heads/main; elif has refs/remotes/origin/main; then base=refs/remotes/origin/main; else base=""; fi
+    elif has refs/remotes/origin/main; then
+        base=refs/remotes/origin/main
+    else
+        base=""
+    fi
+    if [ -n "$base" ]; then code=$(/usr/bin/git cat-file blob "$base:$rel"); else code=$(/bin/cat "$rel"); fi
+    exec /usr/bin/python3 -I -c "$code" start
 
 gate-stamp:
-    PATH=/usr/bin:/bin:/usr/sbin:/sbin /usr/bin/python3 -I -c "$(/usr/bin/git cat-file blob refs/heads/main:.claude/hooks/ref_gate.py 2>/dev/null || /bin/cat .claude/hooks/ref_gate.py)" stamp
+    #!/bin/sh
+    set -eu
+    PATH=/usr/bin:/bin:/usr/sbin:/sbin
+    export PATH
+    unset DEVELOPER_DIR SDKROOT TOOLCHAINS
+    rel=.claude/hooks/ref_gate.py
+    has() { /usr/bin/git cat-file -e "$1:$rel" 2>/dev/null; }
+    common=$(/usr/bin/git rev-parse --path-format=absolute --git-common-dir)
+    pin=$(/bin/cat "$common/am-ref-gate/main" 2>/dev/null || true)
+    if [ -n "$pin" ] && has "$pin"; then
+        base=$pin
+    elif /usr/bin/git rev-parse -q --verify "refs/heads/main^{commit}" >/dev/null; then
+        if /usr/bin/git rev-parse -q --verify "refs/remotes/origin/main^{commit}" >/dev/null &&
+            ! /usr/bin/git merge-base --is-ancestor refs/heads/main refs/remotes/origin/main; then
+            echo "gate-stamp: local main is off origin/main and there is no pin (am-ref-gate/main), so the gate's step is refused (DR-383)" >&2
+            exit 1
+        fi
+        if has refs/heads/main; then base=refs/heads/main; elif has refs/remotes/origin/main; then base=refs/remotes/origin/main; else base=""; fi
+    elif has refs/remotes/origin/main; then
+        base=refs/remotes/origin/main
+    else
+        base=""
+    fi
+    if [ -n "$base" ]; then code=$(/usr/bin/git cat-file blob "$base:$rel"); else code=$(/bin/cat "$rel"); fi
+    exec /usr/bin/python3 -I -c "$code" stamp
 
 # Sign the built extract helper into the App Sandbox (macOS, ad hoc).
 sign-helpers:

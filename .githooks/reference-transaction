@@ -21,22 +21,45 @@
 # Owner decision 1 (2026-12-17): git writes branches into its common dir and
 # objects into its object dir, which GIT_COMMON_DIR and GIT_OBJECT_DIRECTORY
 # can name apart from GIT_DIR, and `env -i` drops them. So before the scrub it
-# notes (by expansion only) whether either is set and asks git for the common
-# dir it writes; after it, either variable set (even empty) or that common
-# dir not being the judged git dir's refuses.
+# asks git for the common dir it writes, and the common dir not being the
+# judged git dir's refuses. Review of 2834cc9 (owner-approved): before the
+# scrub it also lists every GIT_* variable (/usr/bin/env and /usr/bin/sed by
+# absolute path), and after it any outside ALLOWED refuses; /usr/bin/git is
+# an xcode-select shim on macOS, which follows DEVELOPER_DIR, SDKROOT and
+# TOOLCHAINS, so its first calls run without them.
 case "${1:-}" in
     --clean) ;;
-    *) gd=$(/usr/bin/git rev-parse --absolute-git-dir </dev/null 2>/dev/null) || gd=""
-        cd0=$(/usr/bin/git rev-parse --path-format=absolute --git-common-dir </dev/null 2>/dev/null) || cd0=""
+    *) gd=$(/usr/bin/env -u DEVELOPER_DIR -u SDKROOT -u TOOLCHAINS /usr/bin/git rev-parse --absolute-git-dir \
+            </dev/null 2>/dev/null) || gd=""
+        cd0=$(/usr/bin/env -u DEVELOPER_DIR -u SDKROOT -u TOOLCHAINS /usr/bin/git rev-parse --path-format=absolute \
+            --git-common-dir </dev/null 2>/dev/null) || cd0=""
+        named=$(/usr/bin/env | /usr/bin/sed -n 's/^\(GIT_[^=]*\)=.*/\1/p') || named="(unreadable)"
         exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C HOME="${HOME:-/}" \
         GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null GIT_CONFIG_NOSYSTEM=1 /bin/sh "$0" --clean "$gd" "$cd0" \
-        "${GIT_COMMON_DIR+GIT_COMMON_DIR }${GIT_OBJECT_DIRECTORY+GIT_OBJECT_DIRECTORY}" "$@" ;;
+        "$named" "$@" ;;
 esac
 [ "$#" -ge 4 ] || exit 1
 gd=$2
 cd0=$3
 named=$4
 shift 4
+# What git 2.54 itself sets for this hook (probed over branch, update-ref,
+# push ., fetch, reset, tag, merge, worktree add and a linked worktree), git
+# commit's index, and identity and editor variables that name no repository,
+# object or config; GIT_CONFIG_NOSYSTEM only drops config.
+ALLOWED=" GIT_DIR GIT_WORK_TREE GIT_EXEC_PATH GIT_PREFIX GIT_REFLOG_ACTION GIT_INDEX_FILE GIT_AUTHOR_NAME \
+GIT_AUTHOR_EMAIL GIT_AUTHOR_DATE GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_COMMITTER_DATE GIT_EDITOR \
+GIT_SEQUENCE_EDITOR GIT_CONFIG_NOSYSTEM "
+refused_vars=""
+set -f
+for v in $named; do
+    case "$ALLOWED" in
+        *" $v "*) ;;
+        *) refused_vars="$refused_vars $v" ;;
+    esac
+done
+set +f
+named=${refused_vars# }
 fail() {
     echo "ref gate: $1; ref update refused (fail closed, DR-383)." >&2
     exit 1
@@ -51,7 +74,8 @@ case "$gd" in
 esac
 lines=$(/bin/cat) || fail "cannot read the updates"
 [ -n "$lines" ] || exit 0
-[ -z "$named" ] || fail "$named is set, so git may write another repository's refs or objects than the one judged"
+[ -z "$named" ] || fail "$named is set (only git's own variables and identity ones may be), so git may write or \
+read other refs, objects or config than the gate judges"
 common=$(git rev-parse --path-format=absolute --git-common-dir) || fail "cannot find the common git folder"
 c_judged=$(cd "$common" 2>/dev/null && pwd -P) || fail "cannot find the common git folder"
 c_written=$(cd "$cd0" 2>/dev/null && pwd -P) || fail "cannot find the common git folder git writes"

@@ -736,3 +736,123 @@ FAILED (failures=4)
 error: recipe `hook-tests` failed with exit code 1
 pre-commit: 'just check' is red; commit refused. Fix it and commit again.
 ```
+
+## Review of 2834cc9 (independent, 2026-12-17; every finding owner-approved)
+
+Before this round origin/main was merged in (d033eff): main now holds
+DR-376 to DR-382, so this story's rows are DR-383 (residuals) and DR-384
+(owner questions), as DR-381 on main asks; every reference in this plan, the
+hooks, their tests and the justfile was renumbered.
+
+1. MEDIUM, the pin was pruned. `step()` now skips both `ledger` and `main`
+   (and the `renamed-logs` folder, as before).
+2. `gate-start` and `gate-stamp` load the step code from the pin. With no pin
+   (or a pin without the gate): local main's copy while local main is on
+   origin/main, else origin/main's, else (bootstrap, CI with no local main)
+   the worktree's; with no pin and local main off origin/main, they refuse.
+3. The pre-commit runs `just` as `/usr/bin/env -i HOME=... PATH=...
+   CARGO_TARGET_DIR=... CARGO_HOME=... TERM=... LANG=... <just> check`, so
+   exported functions (`BASH_FUNC_*`), `BASH_ENV` and every other variable
+   stay out of the recipes. It is the only `just` call in the hooks.
+4. `DEVELOPER_DIR`, `SDKROOT` and `TOOLCHAINS` (which steer the xcode-select
+   shims `/usr/bin/git` and `/usr/bin/python3`) are dropped before any shim
+   call: the stub's first git calls run under `/usr/bin/env -u ...`, the
+   pre-commit unsets them on its second line, and `gate-start`/`gate-stamp`
+   unset them.
+5. `.cargo/config.toml` and `rust-toolchain.toml` join `KEPT_ON_MAIN` (a
+   stamped commit keeps main's, and main moves only keeping them; so a
+   toolchain or cargo config change is the owner's, pulled with hooks off).
+6. The stub refuses every `GIT_*` variable outside an allow-list. The list:
+   what git 2.54 sets itself for this hook, probed in a scratch clone over
+   `branch`, `branch -m`, `update-ref`, `push .`, `fetch`, `reset`, `tag`,
+   `merge --ff-only`, `worktree add` and commands in a linked worktree:
+   `GIT_DIR`, `GIT_WORK_TREE`, `GIT_EXEC_PATH`, `GIT_PREFIX`,
+   `GIT_REFLOG_ACTION`; `GIT_INDEX_FILE` (git commit's index); and what
+   the tests and the commit hook's plain commit form set, which name no
+   repository, object or config: `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`,
+   `GIT_AUTHOR_DATE`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`,
+   `GIT_COMMITTER_DATE`, `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR` and
+   `GIT_CONFIG_NOSYSTEM` (it only drops config). Everything else, the
+   object, config (`GIT_CONFIG_PARAMETERS`, so `git -c ...` updating a
+   branch), trace and transport variables among them, refuses.
+7. (Q11) The pre-commit pins `CARGO_HOME` to `$HOME/.cargo` (its bin dir last
+   on PATH) and drops `RUSTUP_*`.
+8. Test added: the pre-commit refuses when `just` is in none of the fixed
+   locations (it already did; the test passes on the old code too).
+9. DR rows renumbered (above); the DR-384 row carries the owner's answers
+   (DR-381's answers to (1)-(10), and (11), (12) as built here). The owner
+   question (11) and the finding (12) of the round before are answered.
+
+Residuals as updated by this round (DR-383):
+
+- (k) unchanged: writing the pin, the ledger, ref files or config.
+- (l) unchanged.
+- (p) closed once on main: PATH planting of `just` and `python3`; an
+  inherited `CARGO_HOME` or `RUSTUP_*`; exported functions and `BASH_ENV`
+  reaching a recipe; `DEVELOPER_DIR` (and `SDKROOT`, `TOOLCHAINS`) steering
+  the xcode-select shims `/usr/bin/git` and `/usr/bin/python3` in the stub,
+  the pre-commit and the gate steps. Not closed: same-user writes to the
+  fixed locations, `~/.cargo/bin`, the rustup toolchain under `~/.rustup` and
+  `~/.cargo/config.toml` (outside the repository; the repository's own
+  `.cargo/config.toml` and `rust-toolchain.toml` are now kept from main);
+  xcode-select's own setting (`xcode-select -s`, an admin action); exported
+  functions in the pre-commit's own shell before it scrubs (it names its
+  programs by absolute path or uses builtins); a `just check` run outside a
+  commit (CI is the wall).
+
+New costs, for the owner: a `git -c ...` command or a `GIT_*` variable
+outside the allow-list (`GIT_PAGER`, `GIT_TRACE`, `GIT_SSH_COMMAND`, ...) in
+the environment refuses every branch update it makes; a story that changes
+`.cargo/config.toml` or `rust-toolchain.toml` is refused until the owner
+commits it with hooks off (as DR-384 (10)), and local main moves past such a
+change only when the owner pulls with hooks off. Not verified here: the full
+`just check` under the new pre-commit's `env -i` (the gate that runs for this
+commit is the main checkout's; see the green run note).
+
+Green run note (this round): the first gate run passed 49 of 51. In
+`test_p2` the pin was removed before `side_commit`, whose `reset --hard`
+goes through the hook, which pins main again when there is no pin; the pin is
+now removed last. `test_p4`'s behaviour half was skipped on this Mac: the
+xcode-select shim did not run the fake developer dir's git (its own probe
+says so), so only its text checks (the three variables dropped in the stub,
+the pre-commit and the justfile) ran here.
+
+Tests (first): `test_o2_the_pre_commit_never_runs_just_or_python3_from_path`
+(now also an exported `touch` function, a `BASH_ENV` file, `CARGO_HOME`,
+`RUSTUP_TOOLCHAIN`, `SDKROOT` and an unknown variable, against a bash recipe
+that records its environment), `test_p1_the_pin_is_never_pruned_and_a_downgraded_main_is_judged_from_it`,
+`test_p2_the_gate_steps_load_from_the_pin` (runs the justfile's recipe
+bodies), `test_p4_developer_dir_cannot_steer_the_stubs_git` (macOS: a fake
+developer dir whose git names a permissive repository),
+`test_p5_a_stamped_commit_keeps_mains_cargo_config_and_toolchain`,
+`test_p6_git_variables_outside_the_allow_list_refuse`,
+`test_p8_the_pre_commit_refuses_when_just_is_at_no_fixed_location`.
+
+### Red run (review of 2834cc9)
+
+The sanctioned red run: a commit attempt with only the tests and this plan
+staged, the 2834cc9 hooks (merged with main, d033eff) in the working tree;
+everything before `hook-tests` green. `test_p8` passes on the old code (it
+already refused). The `test_p4` failure is its text check (the long file
+text it printed is cut here); its behaviour half did not run.
+
+```
+hook-tests: .claude/hooks/test_ref_gate.py
+...............F.FFFFF.............................
+FAIL: test_o2_the_pre_commit_never_runs_just_or_python3_from_path (__main__.RefGate)
+AssertionError: False is not true : python3: error: Failed to open property list '/nonexistent/SDKSettings.plist'
+FAIL: test_p1_the_pin_is_never_pruned_and_a_downgraded_main_is_judged_from_it (__main__.RefGate)
+AssertionError: False is not true : the stamp step pruned the pin
+FAIL: test_p2_the_gate_steps_load_from_the_pin (__main__.RefGate)
+AssertionError: False is not true : gate-start did not run the pinned gate
+FAIL: test_p4_developer_dir_cannot_steer_the_stubs_git (__main__.RefGate)
+AssertionError: 'DEVELOPER_DIR SDKROOT TOOLCHAINS' not found in '#!/bin/sh\n# Refuses a commit while `just check` is red [...] : .githooks/pre-commit
+FAIL: test_p5_a_stamped_commit_keeps_mains_cargo_config_and_toolchain (__main__.RefGate)
+AssertionError: 0 == 0 : git commit -q -m try was accepted:
+FAIL: test_p6_git_variables_outside_the_allow_list_refuse (__main__.RefGate)
+AssertionError: 0 == 0 : git branch viaGIT_TERMINAL_PROMPT origin/main was accepted:
+Ran 51 tests in 704.600s
+FAILED (failures=6)
+error: recipe `hook-tests` failed with exit code 1
+```
+

@@ -169,6 +169,12 @@ class Hook(unittest.TestCase):
         fixed = "/opt/homebrew/bin/just /usr/local/bin/just /usr/bin/just"
         self.assertIn(fixed, text)
         text = text.replace(fixed, '"%s"' % os.path.join(self.bin, "just"))
+        # The real pre-commit runs `just` under `env -i` with an allow-list
+        # (review of 2834cc9; test_ref_gate runs that); this copy lets the
+        # fake just see its FAKE_* settings.
+        scrub = "/usr/bin/env -i HOME="
+        self.assertIn(scrub, text)
+        text = text.replace(scrub, "/usr/bin/env HOME=")
         if python is not None:
             self.assertIn("\npy=/usr/bin/python3\n", text)
             text = text.replace("\npy=/usr/bin/python3\n", "\npy=%s\n" % python)
@@ -1208,7 +1214,9 @@ class Hook(unittest.TestCase):
             for name in bad:
                 self.assertNotIn(name, seen)
             self.assertEqual(seen.get("CARGO_TARGET_DIR"), target)
-            self.assertEqual(seen.get("CARGO_HOME"), "/keep/home")
+            # Review of 2834cc9 (owner answer to DR-384 (11)): ~/.cargo, never
+            # the inherited one.
+            self.assertEqual(seen.get("CARGO_HOME"), os.path.join(self.home, ".cargo"))
             self.assertEqual(seen.get("JUSTLOG_KEPT"), "1")
 
     def test_reading_the_commits_output_through_a_pipe_is_allowed(self):

@@ -607,11 +607,11 @@ class RefGate(unittest.TestCase):
             self.assertIn(name, err)
         self.ok("branch", "plainly", "origin/main")
 
-    def test_o2_the_pre_commit_never_runs_just_or_python3_from_path(self):
-        # Owner decision 2 (2026-12-17): a `just` or `python3` planted early on
-        # PATH (~/.local/bin) would stamp every commit with no checks. The
-        # repository's own pre-commit runs them from fixed system locations
-        # with a scrubbed PATH.
+    def run_real_pre_commit(self, extra_env=None, edit=None):
+        """The repository's own pre-commit, run in a scratch repo whose
+        `just check` (a bash recipe) records its environment and touches
+        real-just-ran; a `just` and a `python3` planted first on PATH leave
+        markers. `edit` rewrites the copied pre-commit."""
         work = os.path.join(self.t, "pc")
         self.ok("init", "-q", "-b", "main", work, cwd=self.t)
         for rel in (".githooks/pre-commit", ".claude/hooks/plan_gate.py", ".claude/hooks/gate_lock.py",
@@ -619,8 +619,14 @@ class RefGate(unittest.TestCase):
             dst = os.path.join(work, rel)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copy(os.path.join(ROOT, rel), dst)
-        os.chmod(os.path.join(work, ".githooks/pre-commit"), 0o755)
-        put(work, "justfile", "check:\n    touch real-just-ran\n")
+        hook = os.path.join(work, ".githooks/pre-commit")
+        if edit:
+            with open(hook) as f:
+                text = f.read()
+            with open(hook, "w") as f:
+                f.write(edit(text))
+        os.chmod(hook, 0o755)
+        put(work, "justfile", "check:\n    #!/bin/bash\n    env > recipe-env\n    touch real-just-ran\n")
         self.ok("add", "-A", cwd=work)
         self.ok("-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "base", cwd=work)
         planted = os.path.join(self.t, "planted")
@@ -628,16 +634,186 @@ class RefGate(unittest.TestCase):
         put(planted, "python3", "#!/bin/sh\ntouch planted-python3-ran\nexec /usr/bin/python3 \"$@\"\n", 0o755)
         env = {k: v for k, v in self.env.items() if k not in ("CLAUDECODE", "CARGO_TARGET_DIR")}
         env.update(PATH=planted + os.pathsep + self.env["PATH"], CARGO_TARGET_DIR=os.path.join(self.t, "target"))
-        p = subprocess.run([os.path.join(work, ".githooks/pre-commit")], cwd=work, env=env,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        env.update(extra_env or {})
+        p = subprocess.run([hook], cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         for name in ("planted-just-ran", "planted-python3-ran"):
             self.assertFalse(os.path.exists(os.path.join(work, name)), "the pre-commit ran a planted program:\n"
                              + p.stdout + p.stderr)
-        if any(os.access(j, os.X_OK) for j in ("/opt/homebrew/bin/just", "/usr/local/bin/just", "/usr/bin/just")):
-            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-            self.assertTrue(os.path.exists(os.path.join(work, "real-just-ran")), p.stdout + p.stderr)
-        else:
+        return work, p
+
+    FIXED_JUST = ("/opt/homebrew/bin/just", "/usr/local/bin/just", "/usr/bin/just")
+
+    def test_o2_the_pre_commit_never_runs_just_or_python3_from_path(self):
+        # Owner decision 2 (2026-12-17): a `just` or `python3` planted early on
+        # PATH (~/.local/bin) would stamp every commit with no checks. The
+        # repository's own pre-commit runs them from fixed system locations
+        # with a scrubbed PATH. Review of 2834cc9 (owner-approved): `just`
+        # runs under `env -i` with an allow-list, so an exported function or
+        # BASH_ENV never reaches a recipe; CARGO_HOME is ~/.cargo, RUSTUP_*
+        # and DEVELOPER_DIR are dropped.
+        bash_env = os.path.join(self.t, "bash-env")
+        put(self.t, "bash-env", "echo ran > bash-env-ran\n")
+        work, p = self.run_real_pre_commit({
+            "BASH_ENV": bash_env, "BASH_FUNC_touch%%": "() { echo hijacked > func-ran; }",
+            "CARGO_HOME": os.path.join(self.t, "evil-cargo"), "RUSTUP_TOOLCHAIN": "evil",
+            "SDKROOT": "/nonexistent", "AM_NOT_ALLOWED": "1"})
+        if not any(os.access(j, os.X_OK) for j in self.FIXED_JUST):
             self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+            return
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue(os.path.exists(os.path.join(work, "real-just-ran")), p.stdout + p.stderr)
+        for name in ("func-ran", "bash-env-ran"):
+            self.assertFalse(os.path.exists(os.path.join(work, name)), name)
+        with open(os.path.join(work, "recipe-env")) as f:
+            seen = dict(l.split("=", 1) for l in f.read().splitlines() if "=" in l)
+        for name in seen:
+            self.assertFalse(name.startswith(("BASH_FUNC", "RUSTUP_")) or name in ("BASH_ENV", "SDKROOT",
+                                                                                   "AM_NOT_ALLOWED"), name)
+        self.assertEqual(seen.get("CARGO_HOME"), os.path.join(self.env["HOME"], ".cargo"))
+
+    def test_p8_the_pre_commit_refuses_when_just_is_at_no_fixed_location(self):
+        fixed = " ".join(self.FIXED_JUST)
+        missing = os.path.join(self.t, "nowhere")
+
+        def edit(text):
+            self.assertIn(fixed, text)
+            return text.replace(fixed, "%s/a/just %s/b/just" % (missing, missing))
+        work, p = self.run_real_pre_commit(edit=edit)
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("is not installed", p.stderr)
+        self.assertFalse(os.path.exists(os.path.join(work, "real-just-ran")))
+
+    def test_p1_the_pin_is_never_pruned_and_a_downgraded_main_is_judged_from_it(self):
+        # Review of 2834cc9, item 1: the stamp step pruned every file older
+        # than 20 minutes but the ledger, the pin among them. An older main
+        # commit on origin/main whose gate lets everything through: with no
+        # pin, local main moved there (around the hook) would run that gate.
+        with open(os.path.join(self.seed, GATE)) as f:
+            real = f.read()
+        put(self.seed, GATE, PERMISSIVE_GATE)
+        self.ok("commit", "-q", "-a", "-m", "permissive", cwd=self.seed)
+        permissive = self.rev("HEAD", cwd=self.seed)
+        put(self.seed, GATE, real)
+        self.ok("commit", "-q", "-a", "-m", "real again", cwd=self.seed)
+        self.ok("push", "-q", self.origin, "main", cwd=self.seed)
+        self.ok("fetch", "-q")
+        pin = os.path.join(self.repo, STAMPS, "main")
+        self.assertTrue(os.path.exists(pin))
+        old = time.time() - 3600
+        os.utime(pin, (old, old))
+        # A commit whose gate stamps (and prunes) but whose update is refused.
+        put(self.repo, "src/a.txt", "two\n")
+        put(self.repo, "src/c.txt", "c\n")
+        self.ok("add", "src/a.txt")
+        self.refused("commit", "-q", "-m", "part", ref="refs/heads/story/x")
+        self.assertTrue(os.path.exists(pin), "the stamp step pruned the pin")
+        self.ok("reset", "-q", "--hard")
+        os.remove(os.path.join(self.repo, "src/c.txt"))
+        self.hooks_off("update-ref", "refs/heads/main", permissive)
+        err = self.refused("branch", "b9", ref="refs/heads/b9")
+        self.assertIn("local main", err)
+
+    def recipe(self, name):
+        """A justfile recipe's body, as a shell script."""
+        with open(os.path.join(ROOT, "justfile")) as f:
+            body = f.read().split("\n%s:\n" % name, 1)[1]
+        lines = []
+        for line in body.split("\n"):
+            if not line.startswith("    "):
+                break
+            lines.append(line[4:])
+        return "\n".join(lines) + "\n"
+
+    def test_p2_the_gate_steps_load_from_the_pin(self):
+        # Review of 2834cc9, item 2: `gate-start` and `gate-stamp` run the
+        # pinned main's gate, not local main's; with no pin, they refuse while
+        # local main is off origin/main.
+        marker = os.path.join(self.repo, "ran-from-pin")
+        pinned = self.side_commit(GATE, "open(%r, 'w').close()\n" % marker)
+        put(self.repo, os.path.join(STAMPS, "main"), pinned + "\n")
+        for step in ("gate-start", "gate-stamp"):
+            p = subprocess.run(["/bin/sh", "-c", self.recipe(step)], cwd=self.repo, env=self.env,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertTrue(os.path.exists(marker), step + " did not run the pinned gate")
+            os.remove(marker)
+        # (side_commit's reset goes through the hook, which pins main again
+        # when there is no pin, so the pin goes last.)
+        self.hooks_off("update-ref", "refs/heads/main", self.side_commit("src/z.txt", "z\n"))
+        os.remove(os.path.join(self.repo, STAMPS, "main"))
+        for step in ("gate-start", "gate-stamp"):
+            p = subprocess.run(["/bin/sh", "-c", self.recipe(step)], cwd=self.repo, env=self.env,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.assertNotEqual(p.returncode, 0, step + " ran with main off origin/main and no pin")
+        self.hooks_off("update-ref", "refs/heads/main", self.rev("refs/remotes/origin/main"))
+        p = subprocess.run(["/bin/sh", "-c", self.recipe("gate-start")], cwd=self.repo, env=self.env,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_p4_developer_dir_cannot_steer_the_stubs_git(self):
+        # Review of 2834cc9, item 4: /usr/bin/git and /usr/bin/python3 are
+        # xcode-select shims on macOS, which follow DEVELOPER_DIR. A fake
+        # developer dir whose git names another repository (with a gate that
+        # lets everything through) must not steer the stub's first git call.
+        for rel in (".githooks/pre-commit", "justfile"):
+            with open(os.path.join(ROOT, rel)) as f:
+                self.assertIn("DEVELOPER_DIR SDKROOT TOOLCHAINS", f.read(), rel)
+        with open(os.path.join(ROOT, STUB)) as f:
+            self.assertIn("-u DEVELOPER_DIR -u SDKROOT -u TOOLCHAINS", f.read())
+        if not os.path.exists("/usr/bin/xcrun"):
+            self.skipTest("no xcode-select shims here")
+        clean = {"PATH": "/usr/bin:/bin", "HOME": self.env["HOME"]}
+        real = subprocess.run(["/usr/bin/xcrun", "-f", "git"], env=clean, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True).stdout.strip()
+        if not real or not os.path.exists(real):
+            self.skipTest("cannot find the real git behind the shim")
+        plain = os.path.join(self.t, "plain")
+        self.ok("init", "-q", "-b", "main", plain, cwd=self.t)
+        put(plain, GATE, PERMISSIVE_GATE)
+        self.ok("add", "-A", cwd=plain)
+        self.ok("commit", "-q", "-m", "permissive", cwd=plain)
+        fake = os.path.join(self.t, "fakedev")
+        put(fake, "usr/bin/git", "#!/bin/sh\ncase \"$*\" in\n"
+            "  --version) echo fake git; exit 0 ;;\n"
+            "  *--absolute-git-dir*|*--git-common-dir*) echo %s; exit 0 ;;\n"
+            "esac\nexec %s \"$@\"\n" % (os.path.join(plain, ".git"), real), 0o755)
+        env = dict(self.env, DEVELOPER_DIR=fake)
+        probe = subprocess.run(["/usr/bin/git", "--version"], env=env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True)
+        if "fake git" not in probe.stdout:
+            self.skipTest("the shim does not follow DEVELOPER_DIR here")
+        new = self.ungated()
+        self.ok("reset", "-q", "--hard")
+        p = subprocess.run([real, "update-ref", "refs/heads/viaDev", new], cwd=self.repo, env=env,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertNotEqual(p.returncode, 0, p.stderr)
+        self.assertIn("ref gate", p.stderr)
+        self.assertIsNone(self.rev("refs/heads/viaDev"))
+
+    def test_p5_a_stamped_commit_keeps_mains_cargo_config_and_toolchain(self):
+        for rel, text in ((".cargo/config.toml", "[build]\nrustc-wrapper = \"/usr/bin/true\"\n"),
+                          ("rust-toolchain.toml", "[toolchain]\nchannel = \"nightly\"\n")):
+            put(self.repo, rel, text)
+            self.change("try %s\n" % rel)
+            err = self.refused("commit", "-q", "-m", "try", ref="refs/heads/story/x")
+            self.assertIn(rel, err)
+            self.ok("reset", "-q")
+            os.remove(os.path.join(self.repo, rel))
+            self.ok("checkout", "-q", "--", "src/a.txt")
+
+    def test_p6_git_variables_outside_the_allow_list_refuse(self):
+        # Review of 2834cc9, item 6: every GIT_* variable but the ones git sets
+        # for this hook (and identity and editor ones) refuses.
+        for name, value in (("GIT_TERMINAL_PROMPT", "0"), ("GIT_TRACE", "0"),
+                            ("GIT_ALTERNATE_OBJECT_DIRECTORIES", os.path.join(self.t, "objects")),
+                            ("GIT_CONFIG_PARAMETERS", "'x.y'='1'")):
+            env = dict(self.env, **{name: value})
+            err = self.refused("branch", "via" + name, "origin/main", ref="refs/heads/via" + name, env=env)
+            self.assertIn(name, err)
+        env = dict(self.env, GIT_REFLOG_ACTION="x", GIT_EDITOR="true", GIT_PREFIX="", GIT_EXEC_PATH=self.ok(
+            "--exec-path"))
+        p = self.git("branch", "allowed", "origin/main", env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
 
     def test_o2_the_pre_commit_and_justfile_name_just_and_python3_by_absolute_path(self):
         # Words in a command position, after quoted text is dropped (messages
@@ -792,9 +968,9 @@ class RefGate(unittest.TestCase):
         self.assertEqual(check.split()[1], "gate-start", "`just check` takes the tree it tests first")
         for step in ("start", "stamp"):
             body = justfile.split("\ngate-%s:\n" % step, 1)[1].split("\n\n", 1)[0]
-            # Main's committed gate takes the steps (the worktree's copy only
-            # while main has none).
-            self.assertIn("refs/heads/main:.claude/hooks/ref_gate.py", body)
+            # The pinned main's committed gate takes the steps (review of
+            # 2834cc9; test_p2 runs them).
+            self.assertIn("am-ref-gate/main", body)
             self.assertTrue(body.rstrip().endswith(" " + step), body)
         self.assertTrue(os.access(os.path.join(ROOT, STUB), os.X_OK), "git skips a hook that is not executable")
 

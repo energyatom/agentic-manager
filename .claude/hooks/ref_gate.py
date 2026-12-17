@@ -50,9 +50,11 @@ ORIGIN_MAIN = "refs/remotes/origin/main"
 GATE = ".claude/hooks/ref_gate.py"
 STUB = ".githooks/reference-transaction"
 PRE_COMMIT = ".githooks/pre-commit"
-# The gate and every file git's pre-commit runs or reads on the way to it.
+# The gate and every file git's pre-commit runs or reads on the way to it;
+# since the review of 2834cc9 also cargo's config and the toolchain pin, which
+# choose what `just check` builds and runs with.
 KEPT_ON_MAIN = (GATE, STUB, PRE_COMMIT, ".claude/hooks/gate_lock.py", ".claude/hooks/plan_gate.py",
-                ".claude/worktree-target-dir")
+                ".claude/worktree-target-dir", ".cargo/config.toml", "rust-toolchain.toml")
 GITDIR = None  # the repository whose hook fired (txn); None: found from the working folder
 BASE = None  # the main commit whose gate runs (txn)
 DOCS = ("docs/", "_bmad-output/")
@@ -586,7 +588,8 @@ def step(mode):
         raise RuntimeError("the working tree changed while the gate ran, so the tree it tested is not stamped")
     for name in os.listdir(d):
         try:
-            if name != "ledger" and time.time() - os.path.getmtime(os.path.join(d, name)) > 2 * TTL:
+            # The ledger and the pin are never pruned (review of 2834cc9).
+            if name not in ("ledger", "main") and time.time() - os.path.getmtime(os.path.join(d, name)) > 2 * TTL:
                 os.unlink(os.path.join(d, name))
         except OSError:
             pass
