@@ -1,0 +1,12 @@
+schema_version: 2
+name: Loner
+team: core
+description: Reaches nothing the import brings.
+triggers:
+  - schedule:
+      cron: "0 9 * * 6"
+      catch_up: once
+steps:
+  - id: work
+    seat: worker
+    instruction: Do the work.

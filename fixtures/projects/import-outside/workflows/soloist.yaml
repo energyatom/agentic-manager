@@ -1,0 +1,12 @@
+schema_version: 2
+name: Soloist
+team: core
+description: One step on the seat the import replaces.
+triggers:
+  - schedule:
+      cron: "0 9 * * 4"
+      catch_up: once
+steps:
+  - id: work
+    seat: brought
+    instruction: Do the work.

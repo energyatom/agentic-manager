@@ -302,6 +302,17 @@ hitl = false
 risk = "high"
 
 [[entry]]
+id = 38
+type = "story"
+title = "An import also pauses the triggers of outside workflows that run what it brings"
+description = "(Owner, 2026-12-17, PR 218 question 11, accepted as recommended: \"a small story that also pauses active triggers of workflows whose hand-offs or fan-outs target an imported workflow, or that use an imported seat; must close before v0.1\"; scheduled after 4.18c; arch AD-15, AD-16, AD-41, AD-44.) Story 4.11b pauses, at import apply, every active schedule and event trigger of each imported workflow. A workflow outside the import whose active schedule or event trigger starts it still runs the imported content unattended when it hands off to an imported workflow, directly or through a chain of hand-offs, or when one of its steps runs an imported seat (a step's `seat:`, a fan-out step's `seats:`, or a hand-off's `review:` seat). At apply, every active schedule and event trigger of each such workflow is also paused as the person (`paused:owner`, resumed only by a person's command). The plan names each such workflow and why, in the diff and in the words the person reads before confirming, and the plan's fingerprint covers that list, so the confirm token is bound to it. Nothing else is paused. No migration, no UI change."
+verify = "Written first, failing, with the red run logged: an import that replaces one workflow and one seat of a project lists, in its plan, diff and confirmation words, the outside workflows that hand off to the imported workflow (directly, and A to B to the imported one), that fan out to the imported seat, and that run it in a single step; after the apply with the confirm token, each of their active schedules and event triggers is `paused:owner` and listed among the paused ids, while an outside workflow that only starts when the imported workflow completes, and one that touches nothing imported, stay active; the reach over a hand-off graph with a cycle ends and finds the same workflows; the fingerprint changes when the list changes and is unchanged for an import with no outside workflow to pause."
+covers = ["R12"]
+after = [36]
+hitl = false
+risk = "high"
+
+[[entry]]
 id = 19
 type = "story"
 title = "The Company A sample ships synthetic drop files for Table T1"

@@ -24,7 +24,7 @@ use std::path::Path;
 use am_domain::widening::Widening;
 
 use crate::canon::{self, Doc, FileKind};
-use crate::entities::Trigger;
+use crate::entities::{Trigger, Workflow};
 use crate::node::{Key, Kind, Node};
 use crate::snapshot::ConfigSnapshot;
 use crate::writer::{added_errors, classify_project, secret_lines, sha256_hex};
@@ -343,6 +343,124 @@ pub struct ImportPlan {
     pub event_triggers: Vec<String>,
     pub grants: Vec<String>,
     pub review_gates: Vec<String>,
+    /// Story 4.38 (owner, PR 218 Q11): the workflows outside the import
+    /// that run what it brings, sorted by workflow; the apply pauses their
+    /// active schedules and event triggers too, and the fingerprint covers
+    /// them.
+    pub outside_paused: Vec<OutsidePause>,
+}
+
+/// Story 4.38: a workflow outside the import that runs what the import
+/// brings (it hands off to an imported workflow, directly or through other
+/// outside workflows, or one of its steps runs an imported seat), and why,
+/// in words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutsidePause {
+    pub workflow: String,
+    pub why: String,
+}
+
+/// Story 4.38: how a workflow's step runs a seat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeatUse {
+    /// The step's `seat:`.
+    Step,
+    /// One of a fan-out step's `seats:` (a branch).
+    Branch,
+    /// The `review:` seat of the step's hand-off.
+    Review,
+}
+
+/// Story 4.38: what one workflow reaches: (step, workflow it hands off to)
+/// and (step, seat, how the step runs it).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkflowUses {
+    pub hand_offs: Vec<(String, String)>,
+    pub seats: Vec<(String, String, SeatUse)>,
+}
+
+impl WorkflowUses {
+    /// What `w`'s steps hand off to and which seats they run.
+    pub fn of(w: &Workflow) -> WorkflowUses {
+        let mut u = WorkflowUses::default();
+        for st in &w.steps {
+            if let Some(seat) = &st.seat {
+                u.seats.push((st.id.clone(), seat.clone(), SeatUse::Step));
+            }
+            for seat in &st.seats {
+                u.seats.push((st.id.clone(), seat.clone(), SeatUse::Branch));
+            }
+            if let Some(h) = &st.handoff {
+                u.hand_offs.push((st.id.clone(), h.to_workflow.clone()));
+                if let Some(r) = &h.review {
+                    u.seats
+                        .push((st.id.clone(), r.seat.clone(), SeatUse::Review));
+                }
+            }
+        }
+        u
+    }
+}
+
+/// Story 4.38: every workflow of `uses` outside `imported_workflows` that
+/// runs what the import brings, sorted by workflow: one with a step that
+/// runs a seat of `imported_seats`, or that hands off to an imported
+/// workflow or to a workflow already found. A fixpoint over the hand-off
+/// edges: each round adds at least one workflow or stops, so a cycle ends.
+pub fn outside_reach(
+    uses: &BTreeMap<String, WorkflowUses>,
+    imported_workflows: &BTreeSet<String>,
+    imported_seats: &BTreeSet<String>,
+) -> Vec<OutsidePause> {
+    let outside = || {
+        uses.iter()
+            .filter(|(id, _)| !imported_workflows.contains(*id))
+    };
+    let mut why: BTreeMap<String, String> = BTreeMap::new();
+    for (id, u) in outside() {
+        let by_seat = u.seats.iter().find_map(|(step, seat, how)| {
+            imported_seats.contains(seat).then(|| match how {
+                SeatUse::Step => format!("its step {step} runs the imported seat {seat}"),
+                SeatUse::Branch => {
+                    format!("its fan-out step {step} runs the imported seat {seat} in a branch")
+                }
+                SeatUse::Review => format!(
+                    "the hand-off of its step {step} is reviewed by the imported seat {seat}"
+                ),
+            })
+        });
+        let by_hand_off = || {
+            u.hand_offs.iter().find_map(|(step, to)| {
+                (to != id && imported_workflows.contains(to))
+                    .then(|| format!("its step {step} hands off to the imported workflow {to}"))
+            })
+        };
+        if let Some(w) = by_seat.or_else(by_hand_off) {
+            why.insert(id.clone(), w);
+        }
+    }
+    loop {
+        let mut added = Vec::new();
+        for (id, u) in outside().filter(|(id, _)| !why.contains_key(*id)) {
+            if let Some((step, to)) = u
+                .hand_offs
+                .iter()
+                .find(|(_, to)| to != id && why.contains_key(to))
+            {
+                added.push((
+                    id.clone(),
+                    format!("its step {step} hands off to {to}, which runs what the import brings"),
+                ));
+            }
+        }
+        if added.is_empty() {
+            break;
+        }
+        why.extend(added);
+    }
+    why.into_iter()
+        .map(|(workflow, why)| OutsidePause { workflow, why })
+        .collect()
 }
 
 impl ImportPlan {
@@ -384,6 +502,11 @@ impl ImportPlan {
             "x\0{}\n",
             am_domain::widening::fingerprint(&self.widenings)
         ));
+        // Story 4.38: the outside workflows the apply also pauses (no line
+        // when there is none, so such a plan keeps 4.11b's fingerprint).
+        for o in &self.outside_paused {
+            text.push_str(&format!("o\0{}\0{}\n", o.workflow, o.why));
+        }
         sha256_hex(text.as_bytes())
     }
 }
@@ -728,7 +851,30 @@ pub fn plan_import(
     let was = Lists::of(&before);
     let now = Lists::of(after);
     let instructions = instructions(&before, after, &taken, &base);
+    // Story 4.38: imported is every workflow and seat file the plan lists,
+    // changed or not (as 4.11b's pause); the outside workflows are read
+    // from the project as it is (the import does not write them).
+    let stems = |folder: &str, ext: &str| -> BTreeSet<String> {
+        listed
+            .iter()
+            .filter_map(|f| {
+                f.path
+                    .strip_prefix(folder)
+                    .and_then(|r| r.strip_suffix(ext))
+                    .map(str::to_string)
+            })
+            .collect()
+    };
+    let imported_workflows = stems("workflows/", ".yaml");
+    let imported_seats = stems("seats/", ".md");
+    let uses: BTreeMap<String, WorkflowUses> = before
+        .workflows
+        .iter()
+        .map(|(id, w)| (id.clone(), WorkflowUses::of(w)))
+        .collect();
+    let outside_paused = outside_reach(&uses, &imported_workflows, &imported_seats);
     Ok(ImportPlan {
+        outside_paused,
         files: listed,
         writes,
         instructions,

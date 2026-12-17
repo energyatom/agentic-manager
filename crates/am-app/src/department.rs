@@ -468,6 +468,17 @@ pub(crate) fn print_plan(out: &mut dyn Write, plan: &ImportPlan) {
     section(out, "Event triggers", &plan.event_triggers);
     section(out, "Table grants", &plan.grants);
     section(out, "Review gates", &plan.review_gates);
+    // Story 4.38: what the apply also pauses outside the import.
+    let outside: Vec<String> = plan
+        .outside_paused
+        .iter()
+        .map(|o| format!("{}: {}", o.workflow, o.why))
+        .collect();
+    section(
+        out,
+        "Workflows outside the import that run what it brings (their active schedules and event triggers are paused too, until you resume them)",
+        &outside,
+    );
     let verdict = if !plan.privilege_widening() {
         "no"
     } else if !plan.errors.is_empty() {

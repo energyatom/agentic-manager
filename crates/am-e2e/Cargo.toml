@@ -1056,6 +1056,11 @@ path = "tests/trust/widening_import_ui_only.rs"
 name = "widening_import_event_trigger"
 path = "tests/trust/widening_import_event_trigger.rs"
 
+# Story 4.38: the apply also pauses the outside workflows that reach the import.
+[[test]]
+name = "widening_import_outside"
+path = "tests/trust/widening_import_outside.rs"
+
 [[test]]
 name = "widening_reload_gate"
 path = "tests/trust/widening_reload_gate.rs"

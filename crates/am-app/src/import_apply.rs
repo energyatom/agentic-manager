@@ -14,7 +14,9 @@
 //! 2. every `active` schedule and event trigger of a workflow the import
 //!    brings is paused
 //!    (`paused:owner`, as the person), so an imported schedule never fires
-//!    before a person resumes it;
+//!    before a person resumes it; and (story 4.38) so is every active one
+//!    of a workflow outside the import that runs what it brings (the
+//!    plan's `outside_paused`, named in the words and the diff);
 //! 3. the config writer writes every file as one checked batch, as the
 //!    person, with the consent the route minted;
 //! 4. each seed file is copied into `knowledge/<folder>/<file>` (never the
@@ -186,6 +188,9 @@ impl Applier {
     /// the person (`paused:owner`, resumed only by a person): its
     /// schedules and (round 1, M1) its event triggers, which a changed
     /// workflow body would otherwise run on the next matching event.
+    /// Story 4.38: also every active trigger of a workflow outside the
+    /// import that runs what it brings (`plan.outside_paused`), listed to
+    /// the person before the confirm.
     fn pause(&self, by: &Actor, plan: &ImportPlan) -> Result<Vec<String>, String> {
         let workflows: Vec<&str> = plan
             .files
@@ -195,6 +200,7 @@ impl Applier {
                     .strip_prefix("workflows/")
                     .and_then(|w| w.strip_suffix(".yaml"))
             })
+            .chain(plan.outside_paused.iter().map(|o| o.workflow.as_str()))
             .collect();
         let reader = self.store.reader().map_err(|e| e.to_string())?;
         let schedules = reader.schedules().map_err(|e| e.to_string())?;
@@ -334,6 +340,20 @@ fn words(plan: &ImportPlan) -> String {
     w.push_str(
         " Every active schedule and event trigger of a workflow it brings is paused until you resume it, before anything is written: if the apply is then refused, they stay paused.",
     );
+    // Story 4.38: the outside workflows, by their ids in this project (the
+    // diff, marked untrusted, says why for each).
+    if !plan.outside_paused.is_empty() {
+        let ids: Vec<&str> = plan
+            .outside_paused
+            .iter()
+            .map(|o| o.workflow.as_str())
+            .collect();
+        w.push_str(&format!(
+            " The same goes for every active schedule and event trigger of {} workflow(s) outside the import that run what it brings: {}; the diff says why for each.",
+            ids.len(),
+            ids.join(", ")
+        ));
+    }
     w
 }
 

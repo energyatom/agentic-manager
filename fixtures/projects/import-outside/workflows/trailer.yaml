@@ -1,0 +1,11 @@
+schema_version: 2
+name: Trailer
+team: core
+description: Starts when the landing workflow completes and reaches nothing the import brings.
+triggers:
+  - event:
+      on: workflow_completed:landing
+steps:
+  - id: work
+    seat: worker
+    instruction: Do the work.

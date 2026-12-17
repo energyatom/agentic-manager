@@ -1,0 +1,8 @@
+schema_version: 2
+name: Landing
+team: core
+description: The workflow the import replaces.
+steps:
+  - id: work
+    seat: holder
+    instruction: Do the work.
