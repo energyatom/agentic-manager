@@ -383,7 +383,14 @@ impl StreamRedactor {
             if !is_pem_body_line(line) {
                 let held = std::mem::take(block);
                 self.block = None;
-                self.tail = Some((0, BLOCK_BOUND));
+                // Story 4.27, review round 2: a PGP key's early-ended block
+                // (a body behind a prefix) keeps the long tail.
+                let bound = if is_pgp_block(&held) {
+                    OVERFLOW_TAIL_BOUND
+                } else {
+                    BLOCK_BOUND
+                };
+                self.tail = Some((0, bound));
                 out.push_str(&redact(held.trim_end_matches('\n')));
                 out.push('\n');
                 return used;

@@ -4,15 +4,22 @@ What this checks on your Mac (the ticket is `hitl`): the new trust tests
 pass on your machine (PGP private-key blocks; a registered value's case
 variants, percent-encoded and double-escaped JSON forms; TLS and DNS
 failure words that do not name the host); and, on a real `agentic serve`,
-a burst of requests refused on their Host header writes at most 10 log
-lines a minute, while every request is still refused. Then you answer the
-two open questions in the PR (DR-212, DR-076).
+a burst of 50 requests refused on their Host header writes exactly 10 log
+lines in that minute, while every request is still refused. Then you answer
+the eight questions in the PR.
 
 Each step is one command (or one action). Run them in order in Terminal.
 Paste what each one prints into the PR as your record. Nothing here
 installs, registers or loads anything, touches your keychain, or reaches
-the network; every request goes to 127.0.0.1. "Undo everything" at the end
-puts your checkout back on `main`.
+the network; every request goes to 127.0.0.1. The check builds in its own
+detached worktree, `~/Developer/owner-4-27`; your main checkout stays on
+`main`, and "Undo everything" at the end removes that worktree and its
+build folder.
+
+Not verified by the builder: whether the repository's reference-transaction
+hook (PR 207) lets `git worktree add --detach` run in your main checkout.
+If step 0's worktree command is refused, stop there and paste what it
+printed into the PR.
 
 You need: about 15 minutes, and a project folder that has been opened once
 with `agentic serve` (the same one as the 4.14 check is fine).
@@ -55,7 +62,7 @@ Expected: `Finished release profile`.
 cargo nextest run -p am-e2e --test rule_12_redaction_forms --test rule_09_failure_words --test rule_15_refusal_log
 ```
 
-Expected: `10 tests run: 10 passed`.
+Expected: `11 tests run: 11 passed`.
 
 ## 2. The rule_12 suite stays green
 
@@ -157,10 +164,10 @@ Expected: the server stops and the prompt comes back.
 
 ## 8. Answer the questions in the PR
 
-DR-212 (the stream redactor's 16 KiB bounds, including a PEM block over
-16 KiB), DR-076 (the fixed-hosts scan's sentence rule and `Agentic.app`)
-and the others listed there. Each has a recommendation in the PR body;
-reply "accept" or your choice.
+Eight questions: DR-212 (the stream redactor's 16 KiB tail), DR-076 (the
+fixed-hosts scan), the refusal-log bound, DR-212's PEM size case, and the
+known limits L7, L4, L6 and L9. Each has a recommendation in the PR body;
+reply "accept" or your choice for each.
 
 ## Undo everything
 
@@ -186,6 +193,9 @@ test -d ~/cargo-target/owner-4-27 && rm -rf ~/cargo-target/owner-4-27; ls ~/carg
 ```
 
 Expected: `removed`.
+
+Run this in tab 2, then the same line in tab 1 (tab 1 still holds
+`CARGO_TARGET_DIR` and `AM_PROJECT`); closing both tabs does the same:
 
 ```bash
 unset CARGO_TARGET_DIR AM_PROJECT AM_PORT AM_ID AM_LOG AM_BEFORE

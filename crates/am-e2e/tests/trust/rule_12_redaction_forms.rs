@@ -156,6 +156,28 @@ fn a_pgp_block_with_a_long_line_pushed_in_pieces_leaks_nothing() {
     assert!(out.ends_with("after\n"), "the text after the block stays");
 }
 
+/// Review round 2 (M): a PGP block over 16 KiB streamed behind a
+/// per-line prefix (`cat -n`), which ends the held block at its first
+/// prefixed body line, leaks no body line up to its end line.
+#[test]
+fn a_prefixed_pgp_block_over_16_kib_streamed_leaks_nothing() {
+    let (block, last) = big_pgp_block(40);
+    let mut text = String::from("before\n");
+    for (n, line) in block.lines().enumerate() {
+        text.push_str(&format!("{:>6}\t{line}\n", n + 1));
+    }
+    text.push_str("after\n");
+    let mut stream = StreamRedactor::new();
+    let mut out = String::new();
+    for line in text.split_inclusive('\n') {
+        out.push_str(&stream.push(line));
+    }
+    out.push_str(&stream.finish());
+    assert!(!out.contains(&last), "the last body line came out");
+    no_body_piece(&out, &block);
+    assert!(out.ends_with("after\n"), "the text after the block stays");
+}
+
 /// DR-211: a registered value in another case (all upper, all lower, and
 /// mixed) is redacted, whole and as a 16-character piece.
 #[test]
