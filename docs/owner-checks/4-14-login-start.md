@@ -93,11 +93,12 @@ the plist path, the log path, and "open the app with `agentic open`".
 Keep the label for the next steps:
 
 ```bash
-export AM_LABEL="$(basename "$(ls ~/Library/LaunchAgents/app.agentic-manager.serve.*.plist)" .plist)" && echo "$AM_LABEL"
+export AM_LABEL="app.agentic-manager.serve.$(awk '/^project_id:/ {print $2}' "$AM_PROJECT/company.yaml" | tr -d "'\"")" && echo "$AM_LABEL" && ls ~/Library/LaunchAgents/"$AM_LABEL".plist
 ```
 
-Expected: `app.agentic-manager.serve.<project id>` (one line; if you have
-several projects installed, set `AM_LABEL` by hand to this project's).
+Expected: `app.agentic-manager.serve.<project id>`, then that plist's path
+(it is read from this project's `company.yaml`, so other installed
+projects do not matter). If `ls` says "No such file", stop and record it.
 
 ## 5. The plist is valid, 0644, and holds no secret
 
@@ -126,10 +127,12 @@ end in `/logs/service.log`. No token, key or `EnvironmentVariables`.
 ## 6. launchd has it loaded and running
 
 ```bash
-launchctl print gui/$(id -u)/"$AM_LABEL" | grep -E 'state|pid|last exit|materialize'
+: "${AM_LABEL:?set AM_LABEL first (step 4)}" && launchctl print gui/$(id -u)/"$AM_LABEL" | grep -E 'state|pid|last exit|materialize'
 ```
 
-Expected: `state = running` and a `pid = <n>` line.
+Expected: `state = running` and a `pid = <n>` line. (Every `launchctl`
+line on this page starts with `: "${AM_LABEL:?...}"`, which stops with an
+error instead of running when `AM_LABEL` is empty.)
 
 ```bash
 agentic service status --project "$AM_PROJECT"
@@ -151,9 +154,16 @@ SVC_LOG="$(plutil -extract StandardErrorPath raw ~/Library/LaunchAgents/"$AM_LAB
 ```
 
 Expected: `600`, then the server's start lines (`serving on
-http://127.0.0.1:<port>`, the CLI token's place, the pairing code). If the
-mode is not `600`, record it: the next start will refuse (fail closed),
-which is a finding for the PR.
+http://127.0.0.1:<port>`, the CLI token's place, and "no pairing code is
+written to a file; sign in with `agentic open`"). If the mode is not
+`600`, record it: the next start will refuse (fail closed), which is a
+finding for the PR.
+
+```bash
+grep -c 'pairing code ' "$SVC_LOG"
+```
+
+Expected: `0` (no pairing code is ever written to the log).
 
 ## 8. `agentic open` lands signed in
 
@@ -180,6 +190,23 @@ UI action: Apple menu > Log Out, then log back in. Do not start anything.
 
 ## 11. After login, the server is running
 
+Open a new Terminal window. The names set before the log-out are gone, so
+set all four again (change the project path to yours, as in step 0):
+
+```bash
+export PATH="$HOME/bin:$PATH" AM_PROJECT="$HOME/Documents/agentic-projects/my-project"
+```
+
+```bash
+export AM_LABEL="app.agentic-manager.serve.$(awk '/^project_id:/ {print $2}' "$AM_PROJECT/company.yaml" | tr -d "'\"")" && echo "$AM_LABEL"
+```
+
+```bash
+export SVC_LOG="$(plutil -extract StandardErrorPath raw ~/Library/LaunchAgents/"$AM_LABEL".plist)" && echo "$SVC_LOG"
+```
+
+Expected: the label, then a path ending in `/logs/service.log`.
+
 ```bash
 agentic service status --project "$AM_PROJECT"
 ```
@@ -192,6 +219,20 @@ agentic open; echo "exit $?"
 
 Expected: the browser opens signed in, `exit 0`.
 
+## 11b. A held project at a login start (AD-16)
+
+```bash
+grep -i 'held' "$SVC_LOG" | tail -3
+```
+
+Expected: nothing, if this project's config was confirmed on this Mac.
+If the line says `held: nothing starts on its own or by hand: this project
+has not been confirmed on this Mac yet` (or names a widening config change
+waiting for its two-step confirmation), the service is running but starts
+no run and fires no schedule until you confirm it in the app (the Reload
+in the Inbox). Record which line you saw: a login start must hold like
+this, never confirm anything by itself.
+
 ## 12. Stop everything still holds under the service
 
 ```bash
@@ -202,21 +243,21 @@ Expected: "Stopped ... nothing starts on its own until `agentic stop
 --release`".
 
 ```bash
-launchctl kickstart -k gui/$(id -u)/"$AM_LABEL" && sleep 3 && tail -20 "$SVC_LOG" | grep -i 'everything is stopped'
+: "${AM_LABEL:?set AM_LABEL first (step 11)}" && launchctl kickstart -k gui/$(id -u)/"$AM_LABEL" && sleep 3 && tail -20 "$SVC_LOG" | grep -i 'everything is stopped'
 ```
 
 Expected: the restarted service's log says everything is stopped and it
 starts nothing on its own.
 
 ```bash
-launchctl bootout gui/$(id -u)/"$AM_LABEL" && agentic stop --release --project "$AM_PROJECT"
+: "${AM_LABEL:?set AM_LABEL first (step 11)}" && launchctl bootout gui/$(id -u)/"$AM_LABEL" && agentic stop --release --project "$AM_PROJECT"
 ```
 
 Expected: you are asked to type `release`; type it. Then load the service
 again:
 
 ```bash
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/"$AM_LABEL".plist && agentic service status --project "$AM_PROJECT"
+: "${AM_LABEL:?set AM_LABEL first (step 11)}" && launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/"$AM_LABEL".plist && agentic service status --project "$AM_PROJECT"
 ```
 
 Expected: running.
@@ -224,7 +265,7 @@ Expected: running.
 ## 13. A loose app data folder: the service exits with the reason in its log
 
 ```bash
-chmod 755 "$HOME/Library/Application Support/agentic-manager" && launchctl kickstart -k gui/$(id -u)/"$AM_LABEL" && sleep 3 && tail -3 "$SVC_LOG"
+: "${AM_LABEL:?set AM_LABEL first (step 11)}" && chmod 755 "$HOME/Library/Application Support/agentic-manager" && launchctl kickstart -k gui/$(id -u)/"$AM_LABEL" && sleep 3 && tail -3 "$SVC_LOG"
 ```
 
 Expected: `agentic serve did not start: ... can be read or entered by other
@@ -238,7 +279,7 @@ Expected: loaded but not running, last exit code 1 (launchd does not
 restart it: only a crash restarts it).
 
 ```bash
-chmod 700 "$HOME/Library/Application Support/agentic-manager" && launchctl kickstart gui/$(id -u)/"$AM_LABEL" && sleep 3 && agentic service status --project "$AM_PROJECT"
+: "${AM_LABEL:?set AM_LABEL first (step 11)}" && chmod 700 "$HOME/Library/Application Support/agentic-manager" && launchctl kickstart gui/$(id -u)/"$AM_LABEL" && sleep 3 && agentic service status --project "$AM_PROJECT"
 ```
 
 Expected: running again.
@@ -255,9 +296,9 @@ ls -lO "<path to that file>"
 
 Expected: the flags column shows `dataless`.
 
-UI action: run a workflow step that reads that file (from the app, or
-`agentic run <workflow> --project "$AM_PROJECT"` with the service stopped by
-step 15's first command, then reloaded).
+UI action: run a workflow step that reads that file from the app (opened
+with `agentic open`), so the service's own process reads it. (A terminal
+`agentic run` would test your Terminal's process, not the service's.)
 
 ```bash
 ls -lO "<path to that file>"
@@ -278,16 +319,32 @@ Expected: it says the service was unloaded and its plist removed.
 If that command fails, do the same by hand:
 
 ```bash
-launchctl bootout gui/$(id -u)/"$AM_LABEL"; rm -f ~/Library/LaunchAgents/"$AM_LABEL".plist
+: "${AM_LABEL:?set AM_LABEL first (step 11)}" && { launchctl bootout gui/$(id -u)/"$AM_LABEL"; rm -f ~/Library/LaunchAgents/"$AM_LABEL".plist; }
 ```
 
 Check nothing is left:
 
 ```bash
-ls ~/Library/LaunchAgents | grep agentic-manager || echo "none"; launchctl print gui/$(id -u)/"$AM_LABEL" 2>&1 | head -1
+: "${AM_LABEL:?set AM_LABEL first (step 11)}" && { ls ~/Library/LaunchAgents | grep agentic-manager || echo "none"; launchctl print gui/$(id -u)/"$AM_LABEL" 2>&1 | head -1; }
 ```
 
 Expected: `none`, then `Could not find service ...`.
+
+Make sure the app data folder is owner-only again (step 13 loosened it):
+
+```bash
+chmod 700 "$HOME/Library/Application Support/agentic-manager" && stat -f '%Lp' "$HOME/Library/Application Support/agentic-manager"
+```
+
+Expected: `700`.
+
+Put the repository back on main:
+
+```bash
+cd ~/Developer/agentic-manager && git switch main
+```
+
+Expected: `Switched to branch 'main'`.
 
 Remove the copied binaries and the build folder if you no longer want them:
 

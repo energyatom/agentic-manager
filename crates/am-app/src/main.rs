@@ -975,17 +975,27 @@ async fn serve(args: &Args) -> i32 {
             }
         });
     }
-    // The pairing code, on this terminal only.
-    let _ = am_server::print_pairing_code(
-        &state,
-        &mut am_app::logging::Redacting::new(std::io::stdout()),
-    );
+    // The pairing code, on this terminal only. Story 4.14, review round 1
+    // (M1): never into a file (the LaunchAgent's service.log): a code is
+    // never logged; that start says how to sign in instead.
+    if am_app::serving::stdout_is_a_file() {
+        say(
+            "agentic: no pairing code is written to a file; sign in with `agentic open`, or run `agentic serve` on a terminal for a pairing code",
+        );
+    } else {
+        let _ = am_server::print_pairing_code(
+            &state,
+            &mut am_app::logging::Redacting::new(std::io::stdout()),
+        );
+    }
     // Enter prints a new one, read only when stdin is a terminal (review
     // P9): with stdin redirected (a service, `< /dev/null`, a test) nothing
     // reads it. The Enter key works with serve in the foreground. Off macOS
     // the foreground check is not supported yet (AD-47): no Enter reader
     // and no Enter line there (story 3.19, review P2).
-    let enter_for_codes = cfg!(target_os = "macos") && am_app::serving::stdin_reads_the_owner();
+    let enter_for_codes = cfg!(target_os = "macos")
+        && am_app::serving::stdin_reads_the_owner()
+        && !am_app::serving::stdout_is_a_file();
     if enter_for_codes {
         say(
             "agentic: press Enter here for a new pairing code (with agentic serve in the foreground)",

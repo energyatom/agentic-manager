@@ -18,7 +18,7 @@ context:
 warnings:
   - 'hitl = true: the owner runs docs/owner-checks/4-14-login-start.md on their Mac; this build installs nothing on any Mac (no launchctl call, no plist outside test temp folders).'
 deferred: []
-source_seal: 91e2803f6ca48bb299124178d5ba2a3358ad61b27c336fe670f86b63196ad7c8
+source_seal: 5e14bdf4f756d2fb659266e8d6a2d29577cf019ec9ceda60c9bba2cff11c96f0
 ---
 
 # Story 4.14: Server starts at login and opens signed in
@@ -165,6 +165,64 @@ error[E0433]: cannot find `service` in `am_app`
 error: could not compile `am-app` (test "service_cli") due to 2 previous errors
 ```
 
+What each first-run group would have failed on had its API existed
+(review round 1, L6; the first run stopped at compile):
+
+- rule_15_open, route and code tests: no `POST /api/v1/open` in the route
+  table (404 `not-found` for every open), so each status assertion fails.
+- rule_15_open, `agentic open` command test: no `open_cli::open`.
+- service_cli, plist and plutil tests: no plist to read.
+- service_cli, install/uninstall/status: no plist written, no load call.
+- service_cli, binary tests: `agentic service` and `agentic open` fell to
+  the usage line, exit 2, not the asserted exit 1 and words.
+
+## Round 1 fixes (PR #224 review, head af5e94e)
+
+- M1: `serve` writes no pairing code when stdout is a regular file (the
+  LaunchAgent's `service.log`, or `> file`): it says to sign in with
+  `agentic open` instead. Not the reviewer's `stdin_reads_the_owner()`
+  predicate: story 3.2's and 3.19's tests pin a start code with stdin not a
+  terminal on a pipe (`serve_project.rs` P2 (a), (b), P3;
+  `serve_job_control.rs`'s pipe test and row 6, `< /dev/null &`), so the
+  narrower rule keeps them and still keeps the code out of every log file.
+- M2, L3, L8: the owner check re-exports its names after the log-out,
+  guards every `launchctl` line, undoes the branch and the chmod, and adds
+  the held-project start (AD-16) as a step.
+- L4: `gui_domain`: the uid is the process's (`/usr/bin/id -u`) and must
+  own HOME, else refused.
+- L5: the CLI token file must hold only hex digits; the answer is read
+  only with a Content-Length its body matches (no chunked).
+
+## Red run, round 1
+
+2026-12-19, at af5e94e with only the new tests added
+(`cargo nextest run -p am-app --test service_cli -E
+'test(serve_writes_no_pairing_code_into_a_log_file)'`, `-p am-e2e --test
+rule_15_open -E 'test(a_token_file_with_control_characters_is_refused)'`,
+`-p am-app --test service_round1`):
+
+```text
+        FAIL [   1.922s] (1/1) am-app::service_cli serve_writes_no_pairing_code_into_a_log_file
+    thread 'serve_writes_no_pairing_code_into_a_log_file' (1693198) panicked at crates/am-app/tests/service_cli.rs:553:5:
+    a pairing code was written into the log:
+
+        FAIL [   0.298s] (1/1) am-e2e::rule_15_open a_token_file_with_control_characters_is_refused
+    thread 'a_token_file_with_control_characters_is_refused' (1693662) panicked at crates/am-e2e/tests/trust/rule_15_open.rs:359:5:
+    assertion `left == right` failed:
+      left: 0
+     right: 1
+
+error[E0432]: unresolved import `am_app::service::gui_domain`
+  --> crates/am-app/tests/service_round1.rs:14:9
+error[E0432]: unresolved import `am_app::open_cli::parse_answer`
+  --> crates/am-app/tests/service_round1.rs:26:9
+```
+
+The token test's `left: 0` is the finding itself: a token file holding a
+line break and a second header was sent as is, and the server opened.
+The L4/L5 functions did not exist, so their file (`service_round1.rs`,
+kept apart so the other two could compile) stops at compile.
+
 ## Green run
 
 `cargo nextest run -p am-server -p am-app -p xtask`: 1151 passed, 3
@@ -177,6 +235,12 @@ host, so the plist has no DOCTYPE (`plutil -lint` accepts it); the two
 CLI modules write to the writers `agentic` hands them through the
 redaction layer, as `Redacting` is named only at its listed sites.
 
+Round 1 green: `-p am-app -p am-server` 894 run, all passed once the M1
+test's check was narrowed to the code line itself (`agentic: pairing
+code `; the new "no pairing code is written to a file" line matched the
+first, looser words); `serve_project` and `serve_job_control` (story 3.2,
+3.19) pass unchanged; `-p am-e2e` `rule_15*` 121 passed.
+
 ## Verification
 
 `just check` in the commit gate; the owner's hands-on check in
@@ -185,3 +249,4 @@ redaction layer, as `Redacting` is named only at its listed sites.
 ## Finishes
 
 - finished 2026-12-18T20:45:15Z, source 91e2803f6ca4
+- finished 2026-12-18T21:32:48Z, source 5e14bdf4f756

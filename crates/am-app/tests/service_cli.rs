@@ -502,6 +502,61 @@ fn open_with_no_server_says_how_to_start_one() {
     assert!(said.contains("agentic service install"), "{said}");
 }
 
+/// Round 1, M1: with stdout a regular file (the LaunchAgent's
+/// `service.log`, or `> file`), `agentic serve` writes no pairing code
+/// there, and says how to sign in instead.
+#[cfg(unix)]
+#[test]
+fn serve_writes_no_pairing_code_into_a_log_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let root = dir.path().join("projects").join("p");
+    am_testkit::copy_tree(&am_testkit::fixture("projects/valid"), &root);
+    let root = root.canonicalize().unwrap();
+    let log_path = dir.path().join("service.log");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let mut child = Command::new(agentic_bin())
+        .args(["serve", "--no-browser", "--port", "0", "--project"])
+        .arg(&root)
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", dir.path().join("xdg"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone().unwrap()))
+        .stderr(Stdio::from(log))
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let text = loop {
+        let text = std::fs::read_to_string(&log_path).unwrap_or_default();
+        // The line after the token file's: a pairing code, or (now) the
+        // words saying how to sign in instead.
+        if text.contains("CLI token for this launch")
+            && (text.contains("agentic: pairing code ") || text.contains("agentic open"))
+        {
+            break text;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("serve ended ({status}): {text}");
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "serve never said how to sign in: {text}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let _ = Command::new("/bin/kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status();
+    let _ = child.wait();
+    let text = format!("{text}{}", std::fs::read_to_string(&log_path).unwrap());
+    assert!(
+        !text.contains("agentic: pairing code "),
+        "a pairing code was written into the log:\n{text}"
+    );
+    assert!(text.contains("agentic open"), "how to sign in: {text}");
+}
+
 /// `agentic open --item` with a malformed id is a usage error.
 #[test]
 fn open_with_a_malformed_item_is_a_usage_error() {

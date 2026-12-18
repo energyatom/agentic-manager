@@ -104,8 +104,20 @@ pub fn open(args: &[String], ctx: OpenContext, out: &mut dyn Write, err: &mut dy
         }
     };
     let token_file = ctx.places.user.cli_token(pid);
+    // Only hex digits (the token's shape) reach the header: a file holding
+    // a line break or another character is refused, nothing sent.
     let token = match std::fs::read_to_string(&token_file) {
-        Ok(t) if !t.trim().is_empty() => t.trim().to_string(),
+        Ok(t) if !t.trim().is_empty() && t.trim().bytes().all(|b| b.is_ascii_hexdigit()) => {
+            t.trim().to_string()
+        }
+        Ok(t) if !t.trim().is_empty() => {
+            let _ = writeln!(
+                err,
+                "agentic: the server's CLI token file {} holds something other than a token; restart the server, then run `agentic open` again; nothing was sent",
+                token_file.display()
+            );
+            return EXIT_REFUSED;
+        }
         _ => {
             let _ = writeln!(
                 err,
@@ -193,16 +205,40 @@ fn post(port: u16, token: &str, body: &str) -> Result<(u16, String), String> {
     s.take(MAX_ANSWER)
         .read_to_end(&mut raw)
         .map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&raw);
-    let (head, rest) = text
-        .split_once("\r\n\r\n")
+    parse_answer(&raw)
+}
+
+/// An HTTP/1.1 answer's status and body, read only by its Content-Length
+/// (one, matching the body); a chunked or length-less answer is refused.
+pub fn parse_answer(raw: &[u8]) -> Result<(u16, String), String> {
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| "the answer was not HTTP".to_string())?;
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let body = &raw[split + 4..];
     let status = head
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or_else(|| "the answer had no status".to_string())?;
-    Ok((status, rest.to_string()))
+    let mut lengths = head.lines().skip(1).filter_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim()
+            .eq_ignore_ascii_case("content-length")
+            .then(|| v.trim().parse::<usize>().ok())
+    });
+    let length = match (lengths.next(), lengths.next()) {
+        (Some(Some(n)), None) => n,
+        _ => return Err("the answer had no single Content-Length".to_string()),
+    };
+    if body.len() != length {
+        return Err(format!(
+            "the answer's body is {} bytes, not the {length} it declared",
+            body.len()
+        ));
+    }
+    Ok((status, String::from_utf8_lossy(body).into_owned()))
 }
 
 #[cfg(test)]

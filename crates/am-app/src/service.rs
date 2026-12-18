@@ -158,6 +158,19 @@ pub fn parse_print(text: &str) -> Loaded {
     loaded
 }
 
+/// The launchd GUI domain `gui/<uid>` of this process: its own uid, which
+/// must also own HOME (where `Library/LaunchAgents` is), or refused.
+pub fn gui_domain(process_uid: Option<u32>, home_owner: Option<u32>) -> Result<String, String> {
+    let uid = process_uid.ok_or("cannot read this process's user id (`/usr/bin/id -u`)")?;
+    let owner = home_owner.ok_or("cannot read the owner of the home folder")?;
+    if uid != owner {
+        return Err(format!(
+            "user {uid} does not own the home folder (its owner is user {owner}); run agentic service as the user whose login it is for"
+        ));
+    }
+    Ok(format!("gui/{uid}"))
+}
+
 /// This platform's service manager: launchd on macOS; elsewhere one that
 /// answers "not supported on this platform yet".
 pub fn system_manager(home: &Path) -> Arc<dyn ServiceManager> {
@@ -203,13 +216,25 @@ mod macos {
     }
 
     impl Launchctl {
-        /// The uid is the home folder's owner (the user this runs as).
+        /// The uid is this process's (`/usr/bin/id -u`), and it must own
+        /// the home folder ([`super::gui_domain`]).
         pub(super) fn new(home: &Path) -> Launchctl {
             use std::os::unix::fs::MetadataExt;
-            let domain = std::fs::metadata(home)
-                .map(|m| format!("gui/{}", m.uid()))
-                .map_err(|e| format!("cannot read {}: {e}", home.display()));
-            Launchctl { domain }
+            let process = Command::new("/usr/bin/id")
+                .arg("-u")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .trim()
+                        .parse::<u32>()
+                        .ok()
+                });
+            let owner = std::fs::metadata(home).ok().map(|m| m.uid());
+            Launchctl {
+                domain: super::gui_domain(process, owner),
+            }
         }
 
         fn run(&self, args: &[&str]) -> Result<std::process::Output, String> {

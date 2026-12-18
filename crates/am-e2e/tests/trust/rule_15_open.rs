@@ -331,6 +331,37 @@ async fn the_open_command_prints_words_and_never_a_code() {
     assert!(browser.urls()[1].ends_with(&format!("&item={}", planted.item)));
 }
 
+/// Round 1, L5: a CLI token file holding anything but the token's
+/// characters (a line break, a header) is refused; no request is sent.
+#[tokio::test]
+async fn a_token_file_with_control_characters_is_refused() {
+    let (rig, browser) = rig(true).await;
+    let places = am_app::runtime::Places::under(
+        &rig.dir.path().join("support"),
+        &rig.dir.path().join("home"),
+    );
+    am_app::runtime::record_serving(&places.app_data, rig.port).unwrap();
+    am_app::serving::write_cli_token(&places, std::process::id(), &rig.state.cli_token()).unwrap();
+    let file = places.user.cli_token(std::process::id());
+    std::fs::write(&file, format!("{}\r\nX-Other: 1\n", rig.token())).unwrap();
+    let (code, err) = tokio::task::spawn_blocking(move || {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = am_app::open_cli::open(
+            &[],
+            am_app::open_cli::OpenContext { places },
+            &mut out,
+            &mut err,
+        );
+        (code, String::from_utf8(err).unwrap())
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("CLI token file"), "{err}");
+    assert!(browser.urls().is_empty(), "no request reached the server");
+    assert!(opens(&rig).is_empty(), "nothing audited: nothing was asked");
+}
+
 /// A launcher failure is said in words, and its code is taken back.
 #[tokio::test]
 async fn a_failed_launch_takes_the_code_back() {
