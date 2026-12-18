@@ -137,6 +137,8 @@ fn expected() -> Vec<RouteSpec> {
             RouteClass::UiClass,
             true,
         ),
+        // Story 4.14: `agentic open`, the CLI token only.
+        spec("POST", "/api/v1/open", RouteClass::CliClass, true),
     ]
 }
 

@@ -1,0 +1,300 @@
+# Owner check, story 4.14: the server starts at login and opens signed in
+
+What this checks on your Mac (the ticket's owner step): `agentic service
+install` registers `agentic serve --project <folder> --no-browser` as a
+LaunchAgent; after you log out and back in the server is running; `agentic
+open` opens your default browser signed in; a second `agentic open` within
+10 s is refused; the service log names why when it cannot start; and the
+plist turns on dataless-file materialisation, so a cloud-only file in a
+linked folder downloads when it is read.
+
+Each step is one command (or one action). Run them in order in Terminal.
+Paste what each one prints into the PR as your record. Every step that
+writes something has an undo at the end of this page ("Undo everything").
+
+You need: the branch built, a project folder that has been opened once with
+`agentic serve`, and about 15 minutes, including one log-out.
+
+## 0. Set two names for this session
+
+Build the binary from the PR branch:
+
+```bash
+cd ~/Developer/agentic-manager && git fetch origin && git switch story/4-14 && git pull --ff-only
+```
+
+```bash
+export CARGO_TARGET_DIR=~/cargo-target/owner-4-14 && cargo build --release -p am-app --bin agentic --bin agentic-extract
+```
+
+Expected: `Finished release profile`.
+
+Copy the binary to a fixed place, so the LaunchAgent does not point into a
+build folder:
+
+```bash
+mkdir -p ~/bin && cp ~/cargo-target/owner-4-14/release/agentic ~/cargo-target/owner-4-14/release/agentic-extract ~/bin/
+```
+
+Set the project folder you want served (change the path to yours):
+
+```bash
+export AM_PROJECT="$HOME/Documents/agentic-projects/my-project"
+```
+
+```bash
+export PATH="$HOME/bin:$PATH" && which agentic
+```
+
+Expected: `/Users/<you>/bin/agentic`.
+
+## 1. Open the project once (so it has a runtime folder)
+
+```bash
+agentic serve --project "$AM_PROJECT" --no-browser < /dev/null
+```
+
+Expected: `agentic: serving on http://127.0.0.1:<port>`. Press Ctrl-C to
+stop it. (Skip this step if you have opened this project with `agentic
+serve` before.)
+
+## 2. Status before install
+
+```bash
+agentic service status --project "$AM_PROJECT"
+```
+
+Expected: one line saying the service is not installed for the project.
+
+## 3. Piped input is refused
+
+```bash
+echo | agentic service install --project "$AM_PROJECT"; echo "exit $?"
+```
+
+Expected: a line saying it runs only on an interactive terminal, nothing
+installed, then `exit 1`.
+
+```bash
+ls ~/Library/LaunchAgents | grep agentic-manager || echo "none"
+```
+
+Expected: `none`.
+
+## 4. Install
+
+```bash
+agentic service install --project "$AM_PROJECT"
+```
+
+Expected: lines naming the label `app.agentic-manager.serve.<project id>`,
+the plist path, the log path, and "open the app with `agentic open`".
+
+Keep the label for the next steps:
+
+```bash
+export AM_LABEL="$(basename "$(ls ~/Library/LaunchAgents/app.agentic-manager.serve.*.plist)" .plist)" && echo "$AM_LABEL"
+```
+
+Expected: `app.agentic-manager.serve.<project id>` (one line; if you have
+several projects installed, set `AM_LABEL` by hand to this project's).
+
+## 5. The plist is valid, 0644, and holds no secret
+
+```bash
+plutil -lint ~/Library/LaunchAgents/"$AM_LABEL".plist
+```
+
+Expected: `.../app.agentic-manager.serve.<id>.plist: OK`.
+
+```bash
+stat -f '%Lp %Su' ~/Library/LaunchAgents/"$AM_LABEL".plist
+```
+
+Expected: `644 <your user name>`.
+
+```bash
+plutil -p ~/Library/LaunchAgents/"$AM_LABEL".plist
+```
+
+Expected: `ProgramArguments` is `<path to agentic>`, `serve`, `--project`,
+your project folder, `--no-browser`; `RunAtLoad => true`; `KeepAlive =>
+{ "Crashed" => true }`; `MaterializeDatalessFiles => true`; `Umask => 63`;
+`StandardInPath => "/dev/null"`; `StandardOutPath` and `StandardErrorPath`
+end in `/logs/service.log`. No token, key or `EnvironmentVariables`.
+
+## 6. launchd has it loaded and running
+
+```bash
+launchctl print gui/$(id -u)/"$AM_LABEL" | grep -E 'state|pid|last exit|materialize'
+```
+
+Expected: `state = running` and a `pid = <n>` line.
+
+```bash
+agentic service status --project "$AM_PROJECT"
+```
+
+Expected: installed and running, with the same pid.
+
+## 7. The run file and the log are owner-only
+
+```bash
+ls -l "$HOME/Library/Application Support/agentic-manager/serving/"
+```
+
+Expected: a file named by the server's pid (its port) and `<pid>.token`,
+both `-rw-------`.
+
+```bash
+SVC_LOG="$(plutil -extract StandardErrorPath raw ~/Library/LaunchAgents/"$AM_LABEL".plist)" && stat -f '%Lp' "$SVC_LOG" && tail -5 "$SVC_LOG"
+```
+
+Expected: `600`, then the server's start lines (`serving on
+http://127.0.0.1:<port>`, the CLI token's place, the pairing code). If the
+mode is not `600`, record it: the next start will refuse (fail closed),
+which is a finding for the PR.
+
+## 8. `agentic open` lands signed in
+
+```bash
+agentic open; echo "exit $?"
+```
+
+Expected: your default browser opens `http://127.0.0.1:<port>/` and the
+page says "Connected to the local server."; the terminal prints one line
+saying the browser was asked to open, with no code in it, then `exit 0`.
+
+## 9. A second open within 10 s is refused
+
+```bash
+agentic open; echo "exit $?"
+```
+
+Run it within 10 s of step 8. Expected: a line saying it was opened less
+than 10 s ago and to wait, then `exit 1`; no new browser tab.
+
+## 10. Log out and back in
+
+UI action: Apple menu > Log Out, then log back in. Do not start anything.
+
+## 11. After login, the server is running
+
+```bash
+agentic service status --project "$AM_PROJECT"
+```
+
+Expected: installed and running, with a new pid.
+
+```bash
+agentic open; echo "exit $?"
+```
+
+Expected: the browser opens signed in, `exit 0`.
+
+## 12. Stop everything still holds under the service
+
+```bash
+agentic stop --project "$AM_PROJECT"
+```
+
+Expected: "Stopped ... nothing starts on its own until `agentic stop
+--release`".
+
+```bash
+launchctl kickstart -k gui/$(id -u)/"$AM_LABEL" && sleep 3 && tail -20 "$SVC_LOG" | grep -i 'everything is stopped'
+```
+
+Expected: the restarted service's log says everything is stopped and it
+starts nothing on its own.
+
+```bash
+launchctl bootout gui/$(id -u)/"$AM_LABEL" && agentic stop --release --project "$AM_PROJECT"
+```
+
+Expected: you are asked to type `release`; type it. Then load the service
+again:
+
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/"$AM_LABEL".plist && agentic service status --project "$AM_PROJECT"
+```
+
+Expected: running.
+
+## 13. A loose app data folder: the service exits with the reason in its log
+
+```bash
+chmod 755 "$HOME/Library/Application Support/agentic-manager" && launchctl kickstart -k gui/$(id -u)/"$AM_LABEL" && sleep 3 && tail -3 "$SVC_LOG"
+```
+
+Expected: `agentic serve did not start: ... can be read or entered by other
+users (mode 755); run chmod 700 ...`.
+
+```bash
+agentic service status --project "$AM_PROJECT"
+```
+
+Expected: loaded but not running, last exit code 1 (launchd does not
+restart it: only a crash restarts it).
+
+```bash
+chmod 700 "$HOME/Library/Application Support/agentic-manager" && launchctl kickstart gui/$(id -u)/"$AM_LABEL" && sleep 3 && agentic service status --project "$AM_PROJECT"
+```
+
+Expected: running again.
+
+## 14. A cloud-only file downloads when the service reads it (optional, needs a File Provider folder)
+
+UI action: in Finder, pick a small file in iCloud Drive or OneDrive inside a
+folder linked to a seat of this project; right-click > Remove Download, so
+it shows the cloud icon.
+
+```bash
+ls -lO "<path to that file>"
+```
+
+Expected: the flags column shows `dataless`.
+
+UI action: run a workflow step that reads that file (from the app, or
+`agentic run <workflow> --project "$AM_PROJECT"` with the service stopped by
+step 15's first command, then reloaded).
+
+```bash
+ls -lO "<path to that file>"
+```
+
+Expected: `dataless` is gone (the file downloaded), and the step's output
+used the file. If it refused with "is in <provider> and not on this Mac",
+record that: the plist key did not take effect.
+
+## 15. Undo everything
+
+```bash
+agentic service uninstall --project "$AM_PROJECT"
+```
+
+Expected: it says the service was unloaded and its plist removed.
+
+If that command fails, do the same by hand:
+
+```bash
+launchctl bootout gui/$(id -u)/"$AM_LABEL"; rm -f ~/Library/LaunchAgents/"$AM_LABEL".plist
+```
+
+Check nothing is left:
+
+```bash
+ls ~/Library/LaunchAgents | grep agentic-manager || echo "none"; launchctl print gui/$(id -u)/"$AM_LABEL" 2>&1 | head -1
+```
+
+Expected: `none`, then `Could not find service ...`.
+
+Remove the copied binaries and the build folder if you no longer want them:
+
+```bash
+rm -f ~/bin/agentic ~/bin/agentic-extract && rm -rf ~/cargo-target/owner-4-14
+```
+
+The service log stays in the project's runtime folder
+(`<runtime folder>/logs/service.log`) with the other logs; delete it with
+`rm "$SVC_LOG"` if you want it gone.
