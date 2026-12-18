@@ -20,8 +20,10 @@
 //!
 //! [`redact`] replaces every key-shaped token whole, and every run of 16 or
 //! more bytes that is a piece of a registered value, of its JSON-escaped
-//! forms (with and without `\/`) or of its `{:?}` form (between the
-//! quotes), by [`MARKER`];
+//! forms (with and without `\/`), of its `{:?}` form (between the
+//! quotes), or (story 4.27, DR-211) of its percent-encoded and
+//! twice-JSON-escaped forms, in any ASCII case, by [`MARKER`]; a PGP
+//! armored private key is a key shape like a PEM block (DR-208);
 //! overlapping matches become one marker, so a registered `Bearer <key>`
 //! goes whole and no character of overlapping copies is left. Every sink
 //! calls it before text leaves the process or is stored: the log sink and
@@ -101,7 +103,11 @@ pub fn register(value: &str) {
         return;
     }
     reg.values.push(value.to_string());
+    // Story 4.27 (DR-211): forms are kept ASCII-lowercased and texts are
+    // compared lowercased, so any case variant matches (the byte length is
+    // the same, so a span in the folded text is the span in the text).
     for form in forms_of(value) {
+        let form = form.to_ascii_lowercase();
         if reg.forms.contains(&form) {
             continue;
         }
@@ -138,8 +144,10 @@ pub fn holds_secret_whole(text: &str) -> bool {
         return true;
     }
     let reg = REGISTRY.read().unwrap_or_else(|e| e.into_inner());
+    let folded = text.to_ascii_lowercase();
     reg.forms.iter().any(|form| {
-        text.as_bytes()
+        folded
+            .as_bytes()
             .windows(form.len())
             .any(|w| w == form.as_slice())
     })
@@ -461,7 +469,7 @@ impl<'a> HeaderFinder<'a> {
                 from = begin + PEM_BEGIN.len();
                 continue;
             };
-            let body = header + PEM_PRIVATE.len();
+            let body = label_end(self.text, header);
             if self.last_end.is_none_or(|e| e < body) {
                 return Some(begin);
             }
@@ -470,7 +478,7 @@ impl<'a> HeaderFinder<'a> {
             while let Some(at) = self.ends.at_or_after(search) {
                 let line = self.lines.at_or_after(at).unwrap_or(self.text.len());
                 if let Some(tail) = self.privates.at_or_after(at).filter(|p| *p < line) {
-                    end = Some(tail + PEM_PRIVATE.len());
+                    end = Some(label_end(self.text, tail));
                     break;
                 }
                 search = at + PEM_END.len();
@@ -555,16 +563,47 @@ fn is_pem_body_line(line: &str) -> bool {
 /// A value's forms: raw, JSON-escaped as serde_json writes it, the same
 /// with `/` escaped, and as `{:?}` prints it between its quotes (the quotes
 /// are left, so a redacted JSON or Debug string stays one).
+///
+/// Story 4.27 (DR-211): also percent-encoded (every byte outside RFC
+/// 3986's unreserved set as `%XX`; hex in either case matches, as every
+/// form is compared case-folded), the same with a space as `+`, and
+/// JSON-escaped twice (a JSON string inside a JSON string), with and
+/// without `\/` at either level.
 fn forms_of(value: &str) -> Vec<Vec<u8>> {
     let json = json_escaped(value);
+    let json_slash = json.replace('/', "\\/");
     let debug = format!("{value:?}");
     let debug = debug[1..debug.len() - 1].to_string();
+    let percent = percent_encoded(value);
+    let twice = json_escaped(&json);
     vec![
         value.as_bytes().to_vec(),
         json.as_bytes().to_vec(),
-        json.replace('/', "\\/").into_bytes(),
+        json_slash.as_bytes().to_vec(),
         debug.into_bytes(),
+        percent.replace("%20", "+").into_bytes(),
+        percent.into_bytes(),
+        twice.replace('/', "\\/").into_bytes(),
+        twice.into_bytes(),
+        json_escaped(&json_slash).into_bytes(),
     ]
+}
+
+/// `text` with every byte outside RFC 3986's unreserved set (letters,
+/// digits, `-`, `.`, `_`, `~`) as `%XX`, upper-case hex.
+fn percent_encoded(text: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(text.len() * 3);
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 15)]));
+        }
+    }
+    out
 }
 
 fn json_escaped(text: &str) -> String {
@@ -595,10 +634,12 @@ fn pair_of(a: u8, b: u8) -> usize {
 /// for most positions.
 fn registered_spans(text: &str) -> Vec<Range<usize>> {
     let reg = REGISTRY.read().unwrap_or_else(|e| e.into_inner());
-    let bytes = text.as_bytes();
-    if reg.forms.is_empty() || bytes.len() < PIECE {
+    if reg.forms.is_empty() || text.len() < PIECE {
         return Vec::new();
     }
+    // Story 4.27 (DR-211): matched case-folded (the forms are stored so).
+    let folded = text.to_ascii_lowercase();
+    let bytes = folded.as_bytes();
     let mut spans: Vec<Range<usize>> = Vec::new();
     for i in 0..=bytes.len() - PIECE {
         let pair = pair_of(bytes[i], bytes[i + 1]);
@@ -648,7 +689,25 @@ fn registered_spans(text: &str) -> Vec<Range<usize>> {
 
 const PEM_BEGIN: &str = "-----BEGIN";
 const PEM_END: &str = "-----END";
-const PEM_PRIVATE: &str = "PRIVATE KEY-----";
+/// The label of a private-key header or end line: a PEM block's
+/// `PRIVATE KEY-----`, or a PGP armored key's `PRIVATE KEY BLOCK-----`
+/// (story 4.27, DR-208). Matched without the closing dashes, which
+/// [`label_end`] takes in: a line that lacks them still starts a block
+/// (fails closed).
+const PEM_PRIVATE: &str = "PRIVATE KEY";
+
+/// Where a private-key label found at `at` ends: past an optional ` BLOCK`
+/// (PGP) and the closing `-----`, when they follow.
+fn label_end(text: &str, at: usize) -> usize {
+    let mut end = at + PEM_PRIVATE.len();
+    if text[end..].starts_with(" BLOCK") {
+        end += " BLOCK".len();
+    }
+    if text[end..].starts_with("-----") {
+        end += "-----".len();
+    }
+    end
+}
 
 /// The next match of a pattern at or after a position, for positions that
 /// never go back: each search starts where the last one ended, so all the
@@ -697,13 +756,13 @@ fn pem_blocks(text: &str) -> Vec<(Range<usize>, bool)> {
             from = begin + PEM_BEGIN.len();
             continue;
         };
-        let body = header + PEM_PRIVATE.len();
+        let body = label_end(text, header);
         let mut end = None;
         let mut search = body;
         while let Some(at) = ends.at_or_after(search) {
             let line = lines.at_or_after(at).unwrap_or(text.len());
             if let Some(tail) = privates.at_or_after(at).filter(|p| *p < line) {
-                end = Some(tail + PEM_PRIVATE.len());
+                end = Some(label_end(text, tail));
                 break;
             }
             search = at + PEM_END.len();
