@@ -166,6 +166,40 @@ async fn declaring_it_again_from_its_last_owner_lists_no_takeover() {
     );
 }
 
+/// Review round 1 (low 4): when the files as they are do not load (here
+/// company.yaml deleted by hand, and the checkers' step edited by hand to
+/// declare `note-a`), every id the write's result declares counts as new:
+/// the create that puts company.yaml back names the takeover.
+#[tokio::test]
+async fn a_write_over_files_that_do_not_load_still_names_the_takeover() {
+    let (p, _dir, root) = undeclared_with_one_version().await;
+    let w = writer(&p.store, &root);
+    let company = std::fs::read(root.join("company.yaml")).unwrap();
+    std::fs::remove_file(root.join("company.yaml")).unwrap();
+    edit(
+        &root,
+        RECEIVED,
+        "  - id: ",
+        "  - document: note-a\n    id: ",
+    );
+
+    let refused = w.create(
+        owner(),
+        am_config::ConfigCreate {
+            file: "company.yaml".into(),
+            bytes: company,
+            audit: Vec::new(),
+        },
+    );
+    let words = refused
+        .expect_err("the takeover is not consented")
+        .to_string();
+    for word in ["takes over", "note-a", "makers", "1 version"] {
+        assert!(words.contains(word), "{word}: {words}");
+    }
+    assert!(!root.join("company.yaml").exists(), "nothing written");
+}
+
 /// A History that cannot answer (the trait's defaults): the write that
 /// declares a new id is refused, nothing written; one that declares none
 /// is not asked.

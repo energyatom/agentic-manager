@@ -217,59 +217,97 @@ impl Applier {
         pause_listed(&self.store, by, rows, &workflows)
     }
 
-    /// `folder` is a plain folder: no link, nothing else.
-    fn plain_folder(folder: &Path) -> Result<bool, String> {
-        match std::fs::symlink_metadata(folder) {
-            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => Ok(true),
-            Ok(_) => Err(format!(
-                "{} is not a plain folder (a link or something else), so no seed file is copied through it",
-                folder.display()
-            )),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(format!("cannot read {}: {e}", folder.display())),
-        }
-    }
-
     /// Copies `seed` (its target checked absent): the folders are plain
     /// folders before and after the file is created, the opened file is
     /// checked to be the one the path names before any byte is written,
     /// and the bytes are read back through the same handle.
     fn copy(&self, seed: &Seed) -> Result<(), String> {
-        use std::io::{Read, Seek};
-        let dir = seed
-            .target
-            .parent()
-            .unwrap_or(&self.knowledge)
-            .to_path_buf();
-        for folder in [self.knowledge.as_path(), dir.as_path()] {
-            if !Self::plain_folder(folder)? {
-                std::fs::create_dir(folder)
-                    .map_err(|e| format!("cannot create {}: {e}", folder.display()))?;
+        copy_new(
+            &self.knowledge,
+            &seed.target,
+            &seed.bytes,
+            0o666,
+            0o777,
+            &|| Ok(()),
+        )
+    }
+}
+
+/// Copies `bytes` to `target`, which lies in a folder directly under `top`
+/// (the two are made plain when absent, with `dir_mode`; a file is created
+/// with `file_mode`, never over another file): the folders are plain
+/// folders before and after the file is created, the opened file is
+/// checked to be the one the path names before any byte is written, and
+/// the bytes are read back through the same handle. Story 4.19 shares it
+/// for a sample's drop files, with owner-only modes.
+pub(crate) fn copy_new(
+    top: &Path,
+    target: &Path,
+    bytes: &[u8],
+    file_mode: u32,
+    dir_mode: u32,
+    guard: &dyn Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    use std::io::{Read, Seek};
+    let dir = target.parent().unwrap_or(top).to_path_buf();
+    for folder in [top, dir.as_path()] {
+        if !plain_folder(folder)? {
+            let mut made = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                made.mode(dir_mode);
             }
+            #[cfg(not(unix))]
+            let _ = dir_mode;
+            made.create(folder)
+                .map_err(|e| format!("cannot create {}: {e}", folder.display()))?;
         }
-        let mut f = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&seed.target)
-            .map_err(|e| format!("cannot create {}: {e}", seed.target.display()))?;
-        still_here(&self.knowledge, &f, &dir, &seed.target)?;
-        f.write_all(&seed.bytes)
-            .and_then(|()| f.sync_all())
-            .map_err(|e| format!("cannot write {}: {e}", seed.target.display()))?;
-        let mut back = Vec::new();
-        f.rewind()
-            .and_then(|()| f.read_to_end(&mut back).map(|_| ()))
-            .map_err(|e| format!("cannot read {} back: {e}", seed.target.display()))?;
-        if sha(&back) != sha(&seed.bytes) {
-            let emptied = f.set_len(0).is_ok();
-            return Err(format!(
-                "{} did not read back as written{}; it is kept, and an import never replaces a seed file, so move it away before applying again",
-                seed.target.display(),
-                if emptied { ", so it was emptied" } else { "" }
-            ));
-        }
-        still_here(&self.knowledge, &f, &dir, &seed.target)
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(file_mode);
+    }
+    #[cfg(not(unix))]
+    let _ = file_mode;
+    let mut f = opts
+        .open(target)
+        .map_err(|e| format!("cannot create {}: {e}", target.display()))?;
+    still_here(top, &f, &dir, target)?;
+    guard()?;
+    f.write_all(bytes)
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("cannot write {}: {e}", target.display()))?;
+    let mut back = Vec::new();
+    f.rewind()
+        .and_then(|()| f.read_to_end(&mut back).map(|_| ()))
+        .map_err(|e| format!("cannot read {} back: {e}", target.display()))?;
+    if sha(&back) != sha(bytes) {
+        let emptied = f.set_len(0).is_ok();
+        return Err(format!(
+            "{} did not read back as written{}; it is kept, and an import never replaces a seed file, so move it away before applying again",
+            target.display(),
+            if emptied { ", so it was emptied" } else { "" }
+        ));
+    }
+    still_here(top, &f, &dir, target)?;
+    guard()
+}
+
+/// `folder` is a plain folder: no link, nothing else. `Ok(false)` when it
+/// is absent. Shared with story 4.19's drop-file copy (`sample_seed`).
+pub(crate) fn plain_folder(folder: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(folder) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => Ok(true),
+        Ok(_) => Err(format!(
+            "{} is not a plain folder (a link or something else), so no seed file is copied through it",
+            folder.display()
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("cannot read {}: {e}", folder.display())),
     }
 }
 
@@ -279,14 +317,14 @@ impl Applier {
 /// same-user swap of a folder for a link between the checks and the open
 /// is refused here, before any byte is written, not prevented; the file
 /// created where the swap led stays there, empty (round 2, L-a).
-fn still_here(
+pub(crate) fn still_here(
     knowledge: &Path,
     file: &std::fs::File,
     dir: &Path,
     target: &Path,
 ) -> Result<(), String> {
     for folder in [knowledge, dir] {
-        if !Applier::plain_folder(folder)? {
+        if !plain_folder(folder)? {
             return Err(format!("{} is gone", folder.display()));
         }
     }

@@ -160,6 +160,53 @@ fn a_probe_call_settles_once_from_usage() {
     assert!(settled.iter().any(|e| e.to_string().contains("cloud")));
 }
 
+/// Review round 1 (low 2): a reply's usage that costs more than the
+/// reservation settles at the reservation; the excess is in the audit.
+#[test]
+fn a_probe_settles_at_most_at_its_reservation_and_audits_the_excess() {
+    let r = rig();
+    let a = reserve_probe(&r, R, WEEK, None).unwrap();
+    settle_probe(&r, &a, Some(2 * u64::from(R))).unwrap();
+    let lines = r
+        .reader()
+        .budget_lines(
+            &am_store::Budgets {
+                company_week: Some(10 * RI),
+                ..Default::default()
+            },
+            CURRENCY,
+            WEEK,
+            MONTH,
+        )
+        .unwrap();
+    let week = lines
+        .iter()
+        .find(|l| l.scope == CapScope::CompanyWeek)
+        .expect("the company week line");
+    assert_eq!(week.settled_micro, RI, "clamped to the reservation");
+    let settled = r.actions("probe_call.settled");
+    assert_eq!(settled.len(), 1);
+    let entry = settled[0].to_string();
+    assert!(entry.contains("excess_micro_usd"), "{entry}");
+    assert!(entry.contains(&RI.to_string()), "{entry}");
+}
+
+/// Review round 1 (low 3): while Stop everything holds, a probe's call is
+/// not reserved (so not sent), with nothing written.
+#[test]
+fn a_probe_is_not_reserved_while_stop_everything_holds() {
+    let r = rig();
+    r.store
+        .writer()
+        .exec(person(), WriteCommand::SetGlobalStop { nonce: None })
+        .unwrap();
+    let res = reserve_probe(&r, R, WEEK, None);
+    let words = res.expect_err("refused while stopped").to_string();
+    assert!(words.contains("Stop everything"), "{words}");
+    assert!(words.contains("nothing was written"), "{words}");
+    assert_eq!(r.count("probe_spend"), 0);
+}
+
 /// Only a person reserves or settles a probe's call; every other actor is
 /// refused with nothing written.
 #[test]

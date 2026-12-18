@@ -185,6 +185,7 @@ pub(super) async fn probe(
         blocks.clone(),
         crate::egress::StoreAuditSink::new(opened.store.writer()),
     ));
+    let mut probe_ledger: Option<Arc<ProbeLedger>> = None;
     let (provider, windows, destination): (
         Box<dyn LlmProvider>,
         Option<crate::providers::LocalWindows>,
@@ -215,7 +216,15 @@ pub(super) async fn probe(
             }
         }
         (None, Some(confirmed)) if cloud => {
-            let ledger = cloud_ledger(ctx, &opened.store, &root, &snapshot, &confirmed, model)?;
+            let ledger = Arc::new(cloud_ledger(
+                ctx,
+                &opened.store,
+                &root,
+                &snapshot,
+                &confirmed,
+                model,
+            )?);
+            probe_ledger = Some(ledger.clone());
             let directory = crate::egress::ProjectDirectory::for_accounts(places);
             let egress = (ctx.egress)(Arc::new(directory), sink);
             let account = &confirmed.account;
@@ -334,6 +343,17 @@ pub(super) async fn probe(
     for warning in warnings {
         let _ = writeln!(out, "agentic: {}", one_line(warning));
     }
+    for e in probe_ledger
+        .as_ref()
+        .map(|l| l.settle_errors())
+        .unwrap_or_default()
+    {
+        let _ = writeln!(
+            out,
+            "agentic: a probe call was not settled ({}); it counts at its full reservation toward the company week.",
+            one_line(&e)
+        );
+    }
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(e) => return refuse(not_judged(id, model, &reserved, &e.error, &blocks)),
@@ -446,14 +466,24 @@ struct ProbeLedger {
     timezone: jiff::tz::TimeZone,
     week_start: jiff::civil::Weekday,
     company_week: Option<i64>,
+    /// Review round 1 (low 1): each settle the store refused, said after
+    /// the probe without dropping the call's outcome.
+    settle_errors: std::sync::Mutex<Vec<String>>,
 }
 
 impl ProbeLedger {
-    fn over(self, inner: Arc<dyn LlmProvider>) -> Ledgered {
+    fn over(self: &Arc<Self>, inner: Arc<dyn LlmProvider>) -> Ledgered {
         Ledgered {
             inner,
-            ledger: Arc::new(self),
+            ledger: self.clone(),
         }
+    }
+
+    fn settle_errors(&self) -> Vec<String> {
+        self.settle_errors
+            .lock()
+            .map(|e| e.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -476,6 +506,18 @@ fn cloud_ledger(
     let id = confirmed.account.id.as_str();
     let not_done = "No key was read, nothing was sent and nothing was stored";
     let stop = |words: String| Stop(crate::cli::EXIT_ERRORS, words);
+    // Review round 1 (low 3; AD-20): no paid probe while Stop everything
+    // holds (the writer refuses its reservation too).
+    let stopped = store.reader().and_then(|r| r.global_stop()).map_err(|e| {
+        stop(format!(
+            "the Stop everything flag cannot be read ({e}). {not_done}"
+        ))
+    })?;
+    if stopped.is_some() {
+        return Err(stop(format!(
+            "the Account '{id}' is not probed: Stop everything holds; release it with `agentic stop --release`. {not_done}"
+        )));
+    }
     crate::grant_hold::check_all(store, places, root, snapshot, not_done)
         .map_err(|held| stop(format!("the Account '{id}' is not probed: {held}")))?;
     let pinned = crate::run::PinnedAccounts::read(places, store);
@@ -491,6 +533,19 @@ fn cloud_ledger(
             &why,
             not_done,
         )));
+    }
+    // Review round 1 (low 5): the adapter is built on `confirmed`'s
+    // endpoint, read apart from the record check's; it must be the one the
+    // check passed.
+    match &place {
+        crate::prices::Place::Listed { endpoint, .. } => {
+            same_destination(id, endpoint, &confirmed.endpoint).map_err(stop)?;
+        }
+        crate::prices::Place::Reserved => {
+            return Err(stop(format!(
+                "the Account '{id}' cannot be probed as a cloud one. {not_done}"
+            )));
+        }
     }
     let provider = confirmed.account.provider.as_str();
     let price = snapshot
@@ -541,7 +596,25 @@ fn cloud_ledger(
         timezone: money.timezone,
         week_start: money.week_start,
         company_week: money.budgets.company_week,
+        settle_errors: std::sync::Mutex::new(Vec::new()),
     })
+}
+
+/// Review round 1 (low 5): `adapter` (where the probe's calls would go) is
+/// `checked` (the endpoint the record check passed), or the probe is
+/// refused with nothing sent.
+fn same_destination(
+    id: &str,
+    checked: &crate::accounts::AccountEndpoint,
+    adapter: &crate::accounts::AccountEndpoint,
+) -> Result<(), String> {
+    if checked == adapter {
+        return Ok(());
+    }
+    Err(format!(
+        "the Account '{id}' is not probed: this Mac's Accounts file changed while the probe started (checked {}, now {}); run the probe again. No key was read, nothing was sent and nothing was stored",
+        checked.base_url, adapter.base_url
+    ))
 }
 
 /// Story 4.18d: a cloud probe's provider. Each call is reserved in
@@ -604,15 +677,16 @@ impl LlmProvider for Ledgered {
                 })?;
             let outcome = inner.stream(request, cancel, sink).await;
             let usage = outcome.as_ref().ok().and_then(|o| o.usage);
-            ledger
-                .writer
-                .exec(
-                    owner(),
-                    am_store::WriteCommand::SettleProbeCall { call_id, usage },
-                )
-                .map_err(|e| {
-                    ProviderError::Egress(format!("the probe's call could not be settled: {e}"))
-                })?;
+            // Review round 1 (low 1): a settle the store refuses leaves the
+            // reservation counted in full; it is said, and the call's
+            // outcome is kept.
+            if let Err(e) = ledger.writer.exec(
+                owner(),
+                am_store::WriteCommand::SettleProbeCall { call_id, usage },
+            ) && let Ok(mut errors) = ledger.settle_errors.lock()
+            {
+                errors.push(e.to_string());
+            }
             outcome
         })
     }
@@ -832,4 +906,49 @@ fn local_date(at: &str, zone: &jiff::tz::TimeZone) -> String {
     at.parse::<jiff::Timestamp>()
         .map(|t| t.to_zoned_datetime(zone.clone()).date().to_string())
         .unwrap_or_else(|_| at.chars().take(10).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accounts::AccountEndpoint;
+
+    fn at(host: &str, base_url: &str) -> AccountEndpoint {
+        AccountEndpoint {
+            scheme: "https",
+            host: host.to_string(),
+            port: 443,
+            base_url: base_url.to_string(),
+            loopback: false,
+            own: true,
+        }
+    }
+
+    /// Review round 1 (low 5): the adapter is built only on the endpoint
+    /// the record check passed; another one is refused, naming both.
+    #[test]
+    fn an_adapter_endpoint_other_than_the_checked_one_is_refused() {
+        let checked = at("api.example.com", "https://api.example.com/v1");
+        assert!(same_destination("cloud", &checked, &checked.clone()).is_ok());
+        let words = same_destination(
+            "cloud",
+            &checked,
+            &at("other.example.com", "https://other.example.com/v1"),
+        )
+        .expect_err("another endpoint");
+        for word in [
+            "cloud",
+            "api.example.com",
+            "other.example.com",
+            "nothing was sent",
+        ] {
+            assert!(words.contains(word), "{word}: {words}");
+        }
+        let path = same_destination(
+            "cloud",
+            &checked,
+            &at("api.example.com", "https://api.example.com/v2"),
+        );
+        assert!(path.is_err(), "another path");
+    }
 }

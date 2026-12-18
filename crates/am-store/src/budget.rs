@@ -1577,6 +1577,13 @@ pub(crate) fn reserve_probe(
             actor.describe()
         )));
     }
+    // Review round 1 (low 3; AD-20): no probe call is reserved, so none is
+    // sent, while Stop everything holds.
+    if crate::stop_flag::holds(tx)? {
+        return Err(refused(
+            "Stop everything holds, so the probe's call is not reserved and is not sent; release it with `agentic stop --release`".into(),
+        ));
+    }
     let currency = &rate.currency;
     if currency.len() != 3 || !currency.chars().all(|c| c.is_ascii_uppercase()) {
         return Err(refused(format!(
@@ -1745,6 +1752,10 @@ pub(crate) fn settle_probe(
         }
         None => (r_usd, r_company),
     };
+    // Review round 1 (low 2): a probe settles at most at its reservation,
+    // which the cap check passed; any excess is said in the audit.
+    let (excess_usd, excess_company) = ((usd - r_usd).max(0), (company - r_company).max(0));
+    let (usd, company) = (usd.min(r_usd), company.min(r_company));
     let tokens = |n: u64| {
         i64::try_from(n).map_err(|_| {
             refused(format!(
@@ -1778,6 +1789,8 @@ pub(crate) fn settle_probe(
             "account": account,
             "at_reservation": usage.is_none(),
             "currency": currency,
+            "excess_micro_company": excess_company,
+            "excess_micro_usd": excess_usd,
             "model": model,
             "settled_micro_company": company,
             "settled_micro_usd": usd,

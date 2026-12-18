@@ -89,11 +89,55 @@ fn llama(port: u16) -> ApprovedDestination {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sources_account_that_moved_holds_the_project() {
+    moved_holds(|root| {
+        std::fs::create_dir_all(root.join("sources")).unwrap();
+        std::fs::write(root.join("sources/feed.yaml"), SOURCE).unwrap();
+    })
+    .await;
+}
+
+/// Review round 1 (low 6): a seat capability's Account provider is in the
+/// record too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_capability_providers_account_that_moved_holds_the_project() {
+    moved_holds(|root| {
+        let seat = root.join("seats/alpha.md");
+        let text = std::fs::read_to_string(&seat).unwrap();
+        assert!(text.contains("team: core\n"), "setup: the seat's team line");
+        std::fs::write(
+            &seat,
+            text.replacen(
+                "team: core\n",
+                "team: core\ncapabilities:\n  web_search:\n    on: true\n    provider: llama\n",
+                1,
+            ),
+        )
+        .unwrap();
+    })
+    .await;
+}
+
+/// Review round 1 (low 6): `tools.yaml`'s search provider is in the record
+/// too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_search_providers_account_that_moved_holds_the_project() {
+    moved_holds(|root| {
+        std::fs::write(
+            root.join("tools.yaml"),
+            "schema_version: 2\nsearch:\n  provider: llama\n",
+        )
+        .unwrap();
+    })
+    .await;
+}
+
+/// The `scheduled` copy, changed by `setup` to name `llama`, approved with
+/// `llama` recorded at 8080; then `llama` moves to 8081: held.
+async fn moved_holds(setup: impl FnOnce(&std::path::Path)) {
     let cli = support::cli();
     add_keyless(&cli.places).await;
     let root = cli.copy_of("scheduled");
-    std::fs::create_dir_all(root.join("sources")).unwrap();
-    std::fs::write(root.join("sources/feed.yaml"), SOURCE).unwrap();
+    setup(&root);
     let loaded = am_config::load(&root).unwrap();
     assert!(
         loaded.snapshot.is_some(),

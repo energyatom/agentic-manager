@@ -381,6 +381,87 @@ async fn an_unpriced_cloud_model_is_not_probed() {
     assert!(ran.all().contains("models/prices.yaml"), "{}", ran.all());
 }
 
+/// Review round 1 (low 3): while Stop everything holds, a person's probe of
+/// a cloud Account is refused before any Keychain read, with nothing sent
+/// or stored.
+#[tokio::test]
+async fn a_cloud_probe_is_refused_while_stop_everything_holds() {
+    let env = env();
+    env.add_anthropic().await;
+    let root = env.project("stopped", true, "");
+    env.approve(&root, vec![anthropic_at_443()]);
+    let db = env.db(&root).expect("approved");
+    am_store::Store::open(&db)
+        .unwrap()
+        .writer()
+        .exec(
+            am_domain::HumanActor::new("owner", "Owner").into(),
+            am_store::WriteCommand::SetGlobalStop { nonce: None },
+        )
+        .unwrap();
+    let fake = replaying();
+
+    let (ran, keys) = env.probe(&root, &fake).await;
+
+    refused_with_nothing(&env, &root, &ran, &fake, &keys);
+    assert!(ran.all().contains("Stop everything"), "{}", ran.all());
+}
+
+/// Review round 1 (low 6): a call the provider refuses has no usage, so it
+/// settles at its full reservation (it counts in full).
+#[tokio::test]
+async fn a_failed_cloud_call_settles_at_its_full_reservation() {
+    let env = env();
+    env.add_anthropic().await;
+    let root = env.project("failing", true, "");
+    env.approve(&root, vec![anthropic_at_443()]);
+    let fake = FakeEgress::new();
+    fake.respond(
+        ANTHROPIC_MESSAGES,
+        am_testkit::FakeResponse::json(400, "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"no\"}}"),
+    );
+
+    let (ran, _keys) = env.probe(&root, &fake).await;
+
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    assert!(
+        !fake.requests().is_empty(),
+        "the call was sent: {}",
+        ran.all()
+    );
+    let spend = env.spend(&root);
+    assert!(!spend.is_empty(), "{}", ran.all());
+    let db = env.db(&root).unwrap();
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let unequal: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM probe_spend WHERE state <> 'settled' OR settled_micro_usd IS NOT reserved_micro_usd OR input_tokens IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        unequal, 0,
+        "every call settled at its reservation: {spend:?}"
+    );
+    assert!(!ran.all().contains(ANTHROPIC_CANARY));
+}
+
+/// Review round 1 (low 6): the usage words no longer say a cloud Account
+/// waits for epic 4 story 18.
+#[tokio::test]
+async fn the_usage_no_longer_says_a_cloud_account_waits() {
+    let env = env();
+    let ran = env
+        .accounts_with(&[], &[], FakeEgress::new(), env.keychain.clone())
+        .await;
+    let all = ran.all();
+    assert!(all.contains("agentic accounts probe"), "{all}");
+    assert!(!all.contains("epic 4 story 18"), "{all}");
+}
+
 /// A company week cap the first call's reservation would pass refuses it
 /// before anything is sent; nothing is stored.
 #[tokio::test]

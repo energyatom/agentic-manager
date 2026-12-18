@@ -15,7 +15,7 @@ review_loop_iteration: 0
 context:
   - '{project-root}/AGENTS.md'
   - '{project-root}/_bmad-output/initiative-agentic-manager/tickets/epic-triggers-budgets-safety-floor/tickets/story-outside-edits-and-startup-that-widen-wait-for-the-two-step-confirmation-part-c-plan.md'
-source_seal: 5c609c8ce8c588593248844c179562dab7cbf768528d1fa7ebc3808f5bf5b9d0
+source_seal: 32d713e7d8f77b1723fe1f286f87bdeca6ff0e86f32266bbe5e6fc76c6155c15
 ---
 
 # Plan: story 4.18d
@@ -143,16 +143,50 @@ The refused-probe tests fail on the old words ("epic 4 story 18") and the test's
 
 ## Review Triage Log
 
+Round 1 (Opus, read-only, head 5401804): no medium or higher; six lows, all fixed in one commit (plan reopened `in-review`; `origin/main` 22d257e merged first, no migration collision):
+
+1. A crash between reserve and settle, or a settle write error after the call returned, leaves the row `reserved`. No restart sweep: an open reservation already counts in full toward the company week (fail safe, an over-count), and a sweep at open could settle a live probe's row from another process. A settle error no longer drops the call's outcome: the probe prints the settle error (the call counts at its full reservation) and keeps the result. Owner question 8.
+2. `settle_probe` clamps the settled amount to the reservation and audits `excess_micro_usd` / `excess_micro_company`.
+3. While Stop everything holds, `ReserveProbeCall` is refused by the writer (so no call is sent), and the probe refuses before any Keychain read. Added to question 3.
+4. `with_last_owners`: when the files as they are do not load, every id the result declares counts as new.
+5. The adapter is built only when its endpoint equals the one the record check passed (`same_destination`); otherwise refused.
+6. The accounts USAGE line no longer says a cloud Account waits for epic 4 story 18; tests for capability providers and `tools.search_provider` in the destination record, and for a failed cloud call settling at its full reservation.
+
+### Red run (round 1)
+
+`cargo nextest run -p am-e2e --test rule_11_budget_probe --test widening_writer_last_owner -p am-app --test probe_cloud --no-fail-fast` (merged with origin/main, before the src change):
+
+```
+        FAIL [   0.015s] ( 1/19) am-app::probe_cloud the_usage_no_longer_says_a_cloud_account_waits
+        FAIL [   0.747s] ( 3/19) am-e2e::rule_11_budget_probe a_probe_settles_at_most_at_its_reservation_and_audits_the_excess
+    assertion `left == right` failed: clamped to the reservation
+      left: 200000
+        FAIL [   0.766s] ( 5/19) am-e2e::rule_11_budget_probe a_probe_is_not_reserved_while_stop_everything_holds
+    refused while stopped: "01a28af5-fb08-75e0-9f89-68653dca39da"
+        FAIL [   0.959s] (15/19) am-app::probe_cloud a_cloud_probe_is_refused_while_stop_everything_holds
+    nothing sent: Tool call failed: the model answered in prose.
+        FAIL [   0.463s] (17/19) am-e2e::widening_writer_last_owner a_write_over_files_that_do_not_load_still_names_the_takeover
+    takes over: refused: this change widens what the project may do, and needs your confirmation of exactly that; nothing was written:
+    - Lets team checkers accept hand-offs from makers/note.
+     Summary [   1.241s] 19 tests run: 14 passed, 5 failed, 0 skipped
+```
+
+After the fixes: the 47 tests of those files plus `accounts_probe`, `widening_reload_source_accounts` and `rule_11_no_engine_raise_or_resume` pass, as does the unit test; `cargo nextest run -p am-store -p am-domain -p am-config -p am-testkit -p am-app -p am-e2e -p am-server`: 3705 passed; clippy `-D warnings` clean; the seven xtask guards ok; `cargo fmt --all` run.
+
+`a_failed_cloud_call_settles_at_its_full_reservation` passes before the change (it guards the existing settle at reservation). The unit test `accounts::probe::tests::an_adapter_endpoint_other_than_the_checked_one_is_refused` does not compile before the change (`same_destination` does not exist yet).
+
 ## Owner questions
 
 1. (b) not built: AD-30 says a dropped file reaches a cloud model "only after the same two-step confirmation as a linked folder", which is epic 12's folder two-step (DR-288); a per-Source record and confirmation of this story's own would be a second path the AD does not have. Drop-folder records stay refused to every model off this Mac. Recommend: move (b) to the epic 12 story that builds the folder two-step.
 2. The probe reserves against the company week only: a probe has no seat, workflow or run, and the config has no per-probe cap; each call's reservation is its counted prompt tokens plus its reply budget (2,048 tokens, as a local probe), and a call that fails settles at the full reservation. Recommend: keep.
-3. Only a person reserves or settles a probe's spend (the probe is the owner's terminal command); the 80% alert it may raise is written as the app's notice. Recommend: keep.
+3. Only a person reserves or settles a probe's spend (the probe is the owner's terminal command); the 80% alert it may raise is written as the app's notice. While Stop everything holds, a probe of a cloud Account is refused (the writer refuses its reservation), although a person's manual run may still start then. Recommend: keep.
 4. A cloud probe sends no file fixture, so a cloud model's file chips stay known, never tested, until the folder two-step. Recommend: keep (the fixtures are the app's own, but DR-288's guard is per Account, not per file).
 5. A cloud probe on a project never opened on this Mac is refused before anything is opened (no record can exist yet). Recommend: keep.
 6. (d) records only Accounts this Mac's Accounts file can place (model providers); a search or crawl Account (`brave`, `firecrawl`, …) named by a Source, a capability or `search_provider` has no destination `endpoint_of` gives, so it stays out of the record until the story that first calls it. Recommend: keep.
 7. On the writer path, a History that cannot say a newly declared id's version count or last owner refuses the write (fail closed); the store's History always answers. Recommend: keep.
+8. A probe interrupted between its reservation and its settlement (a crash, or a settle that fails) leaves the row `reserved`; it counts in full toward the company week for good (an over-count, never an under-count), and no sweep settles it, because a sweep at open could settle a live probe's row. Recommend: keep; a later story may settle open probe rows older than a probe can run.
 
 ## Finishes
 
 - finished 2026-12-18T20:11:26Z, source 5c609c8ce8c5
+- finished 2026-12-18T21:11:33Z, source 32d713e7d8f7

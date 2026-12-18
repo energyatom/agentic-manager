@@ -105,10 +105,14 @@ impl ConfigWriter {
                 .and_then(|l| l.snapshot)
                 .map(|s| crate::widening::document_owners(&s))
         };
-        let (Some(before), Some(after)) = (owners_of(now), owners_of(then)) else {
-            // A side that does not load is classified as unclassified.
+        let Some(after) = owners_of(then) else {
+            // A result that does not load is classified as unclassified.
             return Ok(patch.clone());
         };
+        // Review round 1 (low 4): when the files as they are do not load,
+        // no id is known to be declared now, so every id the result
+        // declares is judged as new.
+        let before = owners_of(now).unwrap_or_default();
         let new: Vec<&String> = after.keys().filter(|d| !before.contains_key(*d)).collect();
         if new.is_empty() {
             return Ok(patch.clone());
