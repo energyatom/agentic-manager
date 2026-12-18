@@ -163,8 +163,8 @@ pub use lineage::{
 };
 pub use migrations::{AppliedMigration, OpenReport, PRE_MIGRATION_KEPT, SCHEMA_VERSION};
 pub use notice::{
-    MissedFires, NOTICE_BUDGET_ALERT, NOTICE_CONFIG_INVALID, NOTICE_FIRE_SKIPPED,
-    NOTICE_SCHEDULE_INVALID, NewNotice, NoticeRow,
+    MissedFires, NOTICE_BUDGET_ALERT, NOTICE_CONFIG_HELD, NOTICE_CONFIG_INVALID,
+    NOTICE_FIRE_SKIPPED, NOTICE_SCHEDULE_INVALID, NewNotice, NoticeRow,
 };
 pub use overflow::{CallWindow, NewOverflow, OverflowRow};
 pub use probes::{FileProbe, FileProbeRow, ProbeRow};
@@ -1373,6 +1373,12 @@ pub enum WriteCommand {
     DismissNotice {
         notice_id: String,
     },
+    /// Story 4.18c (verify of PR 219's round-1 commit): after a person's
+    /// confirmed Reload, once a fresh hold says not held, the open
+    /// `config_held` notices close, dismissed by that person. Refused, with
+    /// nothing written, for anyone but a person. Audited `notice.dismissed`
+    /// per notice; none open writes nothing.
+    CloseHeldNotice,
     /// Story 2.7 (AD-31, AD-35): one capability probe of an Account and
     /// model, at the writer's time, with `passed` set when both parts
     /// passed. `destination` is the Account's `<provider> <base_url>` then;
@@ -1515,6 +1521,7 @@ impl WriteCommand {
             | WriteCommand::RaiseNotice { .. }
             | WriteCommand::PauseWithNotice { .. }
             | WriteCommand::DismissNotice { .. }
+            | WriteCommand::CloseHeldNotice
             | WriteCommand::Load(_) => return None,
             WriteCommand::RecordOfferedTools { step_run_id, tools } => {
                 let mut names = tools.clone();
@@ -2814,8 +2821,8 @@ pub(crate) fn execute(
             )?;
             for d in destinations {
                 tx.execute(
-                    "INSERT INTO run_accounts (run_id, account_id, provider, scheme, host, port, key_state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![run_id, d.account_id, d.provider, d.scheme, d.host, i64::from(d.port), d.key_state],
+                    "INSERT INTO run_accounts (run_id, account_id, provider, scheme, host, port, key_state, path) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![run_id, d.account_id, d.provider, d.scheme, d.host, i64::from(d.port), d.key_state, d.path],
                 )?;
             }
             fanout::insert_steps(tx, run_id, steps, branches, &now)?;
@@ -3996,6 +4003,9 @@ pub(crate) fn execute(
         }
         WriteCommand::DismissNotice { notice_id } => {
             built = Some(vec![notice::dismiss(tx, actor, notice_id, &now)?]);
+        }
+        WriteCommand::CloseHeldNotice => {
+            built = Some(notice::close_held(tx, actor, &now)?);
         }
         WriteCommand::RecordProbe {
             account_id,
@@ -6157,6 +6167,10 @@ pub struct RunDestination {
     pub scheme: String,
     pub host: String,
     pub port: u16,
+    /// The base URL's path, as the approval record writes it (no trailing
+    /// `/`; empty for none, for a reserved local Account and for a row
+    /// from before migration 0052; story 4.18c, PR 217 Q13).
+    pub path: String,
     /// `none` (keyless or a reserved local Account) or `stored`.
     pub key_state: String,
 }
@@ -6789,7 +6803,7 @@ impl Reader {
     /// unknown run.
     pub fn run_destinations(&self, run_id: &str) -> Result<Vec<RunDestination>, StoreError> {
         let mut st = self.conn.prepare(
-            "SELECT account_id, provider, scheme, host, port, key_state FROM run_accounts WHERE run_id = ?1 ORDER BY account_id",
+            "SELECT account_id, provider, scheme, host, port, key_state, path FROM run_accounts WHERE run_id = ?1 ORDER BY account_id",
         )?;
         let rows = st.query_map(params![run_id], |r| {
             let port: i64 = r.get(4)?;
@@ -6799,6 +6813,7 @@ impl Reader {
                 scheme: r.get(2)?,
                 host: r.get(3)?,
                 port: u16::try_from(port).unwrap_or_default(),
+                path: r.get(6)?,
                 key_state: r.get(5)?,
             })
         })?;

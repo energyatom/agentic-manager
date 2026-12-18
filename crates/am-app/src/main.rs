@@ -819,16 +819,8 @@ async fn serve(args: &Args) -> i32 {
             Arc::new(o.store.handle()),
             &o.project_id,
         );
-        match reloader.hold() {
-            Ok(hold) if hold.held => say(&format!(
-                "agentic: held: nothing starts on its own or by hand: {}",
-                hold.words
-            )),
-            Ok(_) => {}
-            Err(e) => say(&format!(
-                "agentic: held: the approved grant set could not be read ({e}); nothing starts until it can"
-            )),
-        }
+        // Story 4.18c: the Inbox says why too (one open notice).
+        am_app::grant_hold::announce_hold(reloader.as_ref(), &o.store, &mut say);
         builder = builder.config_reloader(reloader);
         // Story 3.4: the Inbox's resolve records a person's decision and
         // applies it through the project's one writer, and runs `agentic

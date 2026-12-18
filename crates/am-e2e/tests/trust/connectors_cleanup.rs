@@ -190,10 +190,11 @@ async fn delete_set_through_the_engine_removes_the_files_after_commit() {
     }
 }
 
-/// `agentic validate` refuses `cleanup: delete`, naming story 4.17, until
-/// that story's typed confirmation ships; `archive` and `keep` pass.
+/// Story 4.18c (owner, 2026-12-17: PR 211 Q1, PR 217 Q1): `agentic
+/// validate` accepts `cleanup: delete`; a person's Reload confirms it only
+/// with the Source id typed (`widening_reload_cleanup_delete.rs`).
 #[test]
-fn validate_refuses_cleanup_delete_until_story_4_17() {
+fn validate_accepts_cleanup_delete() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("p");
     am_testkit::copy_tree(&am_testkit::fixture("projects/drop-folder"), &root);
@@ -219,9 +220,8 @@ fn validate_refuses_cleanup_delete_until_story_4_17() {
     let text = std::fs::read_to_string(&source).unwrap();
     std::fs::write(&source, text.replace("output:", "cleanup: delete\noutput:")).unwrap();
     let (code, words) = validate(&root);
-    assert_eq!(code, 1, "{words}");
-    assert!(words.contains("cleanup: delete"), "{words}");
-    assert!(words.contains("4.17"), "{words}");
+    assert_eq!(code, 0, "{words}");
+    assert!(!words.contains("not accepted yet"), "{words}");
 }
 
 /// A writer failure injected before commit leaves the file in place, with

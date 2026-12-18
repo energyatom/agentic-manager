@@ -324,6 +324,17 @@ hitl = false
 risk = "high"
 
 [[entry]]
+id = 37
+type = "story"
+title = "Outside edits and startup that widen wait for the two-step confirmation (part c: 4.18c)"
+description = "(4.18 part c, '4.18c'; entry 37 split from story 18 on 2026-12-17, tooling: the plan gate joins a branch to one entry, and story 18's parts a and b are finished, so part c has its own entry and plan; no change of scope.) Story 18's part c as the owner accepted it on PR 217 (questions 1, 4, 7 and 13): what part b left, as in `story-outside-edits-and-startup-that-widen-wait-for-the-two-step-confirmation-part-c-plan.md`."
+verify = "As story 18's verify, for the part c items its plan lists; built under that plan."
+covers = ["R18"]
+after = [18]
+hitl = false
+risk = "high"
+
+[[entry]]
 id = 14
 type = "story"
 title = "Server starts at login and opens signed in"

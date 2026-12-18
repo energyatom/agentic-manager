@@ -264,8 +264,13 @@ impl WideningConsent {
 
     /// Whether this consent covers a write that widens exactly `found`: a
     /// listed consent when the lists hold the same widenings; a typed-id
-    /// consent when each is an Account widening of a typed id.
+    /// consent when each is an Account widening of a typed id. Story 4.18c
+    /// (owner, 2026-12-17): never a write that sets `cleanup: delete`,
+    /// which only a Reload confirmed with the Source id typed takes in.
     pub fn covers(&self, found: &[Widening]) -> bool {
+        if found.iter().any(|w| w.kind == WideningKind::CleanupDelete) {
+            return false;
+        }
         match &self.scope {
             Scope::Listed(list) => {
                 let mut a: Vec<_> = list.clone();

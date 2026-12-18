@@ -63,7 +63,9 @@ pub use import::{ImportApplier, ImportApplyRefusal, ImportPreview, ImportRefusal
 pub use inbox::PinCheck;
 pub use pairing::{PairingCode, PairingLocked, pairing_terminal, print_pairing_code};
 pub use proposal::{ApplyPreview, ApplyRefusal, ApplyRefusalKind, ProposalApplier};
-pub use reload::{ConfigReloader, ReloadPreview, ReloadRefusal, ReloadRefusalKind};
+pub use reload::{
+    ConfigReloader, ReloadPreview, ReloadRefusal, ReloadRefusalKind, untyped_sources, untyped_words,
+};
 pub use routes::{RouteClass, RouteSpec, route_table, router};
 pub use secret::CliToken;
 pub use state::{AppState, AppStateBuilder, BudgetSource, SourceStatus};

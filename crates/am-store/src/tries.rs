@@ -270,8 +270,8 @@ pub(crate) fn start_queued(
     )?;
     for d in destinations {
         tx.execute(
-            "INSERT INTO run_accounts (run_id, account_id, provider, scheme, host, port, key_state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![run_id, d.account_id, d.provider, d.scheme, d.host, i64::from(d.port), d.key_state],
+            "INSERT INTO run_accounts (run_id, account_id, provider, scheme, host, port, key_state, path) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![run_id, d.account_id, d.provider, d.scheme, d.host, i64::from(d.port), d.key_state, d.path],
         )?;
     }
     crate::fanout::insert_steps(tx, run_id, steps, branches, now)?;

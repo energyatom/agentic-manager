@@ -33,6 +33,9 @@
 //!   file's outside change, and on confirmation records both;
 //! - the hold line says held, naming the error, when the migration listing
 //!   fails.
+//!
+//! Story 4.18c: [`notice_hold`] puts the hold in the Inbox (one open
+//! `config_held` notice), raised when `agentic serve` starts held.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -60,6 +63,54 @@ fn approved_of(store: &Store) -> Result<Option<ApprovedGrantSet>, String> {
         .reader()
         .and_then(|r| r.approved_grant_set())
         .map_err(|e| e.to_string())
+}
+
+/// Story 4.18c (ticket 18: the Inbox says why; AD-16, AD-28): raises one
+/// `config_held` notice for a hold, its `words` stored as untrusted detail.
+/// The store checks and writes in one transaction: while one is open, its
+/// detail is refreshed instead (review round 1 of PR 219); a person's
+/// confirmed Reload closes it only when a fresh hold then says not held.
+pub fn notice_hold(store: &Store, words: &str) -> Result<(), String> {
+    let id = am_store::new_id();
+    let notice = am_store::NewNotice {
+        id: id.clone(),
+        kind: am_store::NOTICE_CONFIG_HELD.into(),
+        title: "A file changed outside the app and gives more access".into(),
+        body: format!("Nothing runs on its own or by hand until a person confirms it. {HOLD_FIX}."),
+        detail: am_domain::UntrustedData::text(format!("notice:{id}"), words),
+    };
+    store
+        .writer()
+        .exec(
+            Actor::System {
+                component: "server".into(),
+            },
+            am_store::WriteCommand::RaiseNotice { notice },
+        )
+        .map_err(|e| e.to_string())
+}
+
+/// `agentic serve`'s startup (story 4.18a's line, 4.18c's notice): says
+/// whether the project is held, through `say`, and while it is, puts the
+/// hold in the Inbox.
+pub fn announce_hold(reloader: &dyn ConfigReloader, store: &Store, say: &mut dyn FnMut(&str)) {
+    match reloader.hold() {
+        Ok(hold) if hold.held => {
+            say(&format!(
+                "agentic: held: nothing starts on its own or by hand: {}",
+                hold.words
+            ));
+            if let Err(e) = notice_hold(store, &hold.words) {
+                say(&format!(
+                    "agentic: the hold's Inbox notice could not be written ({e})"
+                ));
+            }
+        }
+        Ok(_) => {}
+        Err(e) => say(&format!(
+            "agentic: held: the approved grant set could not be read ({e}); nothing starts until it can"
+        )),
+    }
 }
 
 /// The words of a hold: why, each widening's sentence, the fix and
@@ -703,6 +754,7 @@ impl ConfigReloader for Reloader {
         by: Actor,
         files_hash: &str,
         shown: &[Widening],
+        typed_source_ids: &[String],
     ) -> Result<ConfigReloadedDto, ReloadRefusal> {
         let looked = self.look()?;
         let preview = self.preview(&looked)?;
@@ -711,6 +763,16 @@ impl ConfigReloader for Reloader {
             return Err(refuse(
                 ReloadRefusalKind::Changed,
                 "The config files changed while the Reload was being written, so nothing was taken in. Nothing was written.",
+            ));
+        }
+        // Story 4.18c (review round 1 of PR 219): `cleanup: delete` is
+        // taken in only with each such Source id typed, whatever route
+        // calls this.
+        let missing = am_server::untyped_sources(&preview.widenings, typed_source_ids);
+        if !missing.is_empty() {
+            return Err(refuse(
+                ReloadRefusalKind::UntypedSource,
+                am_server::untyped_words(&missing),
             ));
         }
         let history = self.history()?;
@@ -747,6 +809,67 @@ impl ConfigReloader for Reloader {
                 destinations,
             )
             .map_err(failed)?;
+        // Verify of PR 219's round-1 commit (MEDIUM): the approval never
+        // closes the hold notice itself; once the Reload is over (taken in
+        // or not), a fresh hold decides: not held closes it as dismissed
+        // by this person, held refreshes it with the hold's words.
+        let finished = self.take_in_after_approval(by.clone(), &looked, changed, reason, version);
+        settle_hold_notice(self, &self.store, by);
+        finished
+    }
+
+    fn hold(&self) -> Result<ConfigHoldDto, String> {
+        self.hold_now()
+    }
+}
+
+/// After a person's confirmed Reload (story 4.18c, verify of PR 219's
+/// round-1 commit): a fresh [`ConfigReloader::hold`] decides the hold
+/// notice. Not held: the open `config_held` notices close, dismissed by
+/// `by`; held (or the hold cannot be read): the notice is raised or
+/// refreshed with the hold's words. A failure to write it is not the
+/// Reload's: the next start raises it again.
+///
+/// Verify of 27de355 (LOW 1): the store cannot see the files on disk, so
+/// after the close the hold is read again; an outside edit that landed
+/// between the first read and the close holds then, and its notice is
+/// raised.
+pub fn settle_hold_notice(reloader: &dyn ConfigReloader, store: &Store, by: Actor) {
+    if let Some(words) = held_words(reloader) {
+        let _ = notice_hold(store, &words);
+        return;
+    }
+    let _ = store
+        .writer()
+        .exec(by, am_store::WriteCommand::CloseHeldNotice);
+    if let Some(words) = held_words(reloader) {
+        let _ = notice_hold(store, &words);
+    }
+}
+
+/// The hold's words while the project is held (or the hold cannot be
+/// read); `None` when it is not held.
+fn held_words(reloader: &dyn ConfigReloader) -> Option<String> {
+    match reloader.hold() {
+        Ok(hold) if !hold.held => None,
+        Ok(hold) => Some(hold.words),
+        Err(e) => Some(format!(
+            "The approved grant set could not be read ({e}), so nothing runs until it can. {HOLD_FIX}."
+        )),
+    }
+}
+
+impl Reloader {
+    /// The rest of a confirmed Reload once the project's approval is
+    /// written: this Mac's Accounts file's take-in and the History ids.
+    fn take_in_after_approval(
+        &self,
+        by: Actor,
+        looked: &Looked,
+        changed: Vec<String>,
+        reason: GrantReason,
+        version: u32,
+    ) -> Result<ConfigReloadedDto, ReloadRefusal> {
         if let Some(user) = &looked.user {
             let not_taken = "This project's approval was recorded, but this Mac's Accounts file was not taken in, so its keys stay unread until a Reload takes it in";
             let not_done = |what: String| {
@@ -786,7 +909,8 @@ impl ConfigReloader for Reloader {
         })
     }
 
-    fn hold(&self) -> Result<ConfigHoldDto, String> {
+    /// [`ConfigReloader::hold`]'s body.
+    fn hold_now(&self) -> Result<ConfigHoldDto, String> {
         // Owner, 2026-12-17: a migration listing that fails holds (fail
         // closed), naming the error; it is never read as "none waits".
         let migrations = match am_config::migration_offers(&self.root) {
