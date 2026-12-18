@@ -14,7 +14,9 @@
 //! 2. every `active` schedule and event trigger of a workflow the import
 //!    brings is paused
 //!    (`paused:owner`, as the person), so an imported schedule never fires
-//!    before a person resumes it;
+//!    before a person resumes it; and (story 4.38) so is every active one
+//!    of a workflow outside the import that runs what it brings (the
+//!    plan's `outside_paused`, named in the words and the diff);
 //! 3. the config writer writes every file as one checked batch, as the
 //!    person, with the consent the route minted;
 //! 4. each seed file is copied into `knowledge/<folder>/<file>` (never the
@@ -186,6 +188,13 @@ impl Applier {
     /// the person (`paused:owner`, resumed only by a person): its
     /// schedules and (round 1, M1) its event triggers, which a changed
     /// workflow body would otherwise run on the next matching event.
+    /// Story 4.38: also every active trigger of a workflow outside the
+    /// import that runs what it brings (`plan.outside_paused`), listed to
+    /// the person before the confirm.
+    ///
+    /// Returns every trigger of those workflows that is `paused:owner`
+    /// once it ran: those it paused and (round 2 of PR 220, L3) those
+    /// already paused, such as by an earlier attempt that was refused.
     fn pause(&self, by: &Actor, plan: &ImportPlan) -> Result<Vec<String>, String> {
         let workflows: Vec<&str> = plan
             .files
@@ -195,26 +204,17 @@ impl Applier {
                     .strip_prefix("workflows/")
                     .and_then(|w| w.strip_suffix(".yaml"))
             })
+            .chain(plan.outside_paused.iter().map(|o| o.workflow.as_str()))
             .collect();
         let reader = self.store.reader().map_err(|e| e.to_string())?;
         let schedules = reader.schedules().map_err(|e| e.to_string())?;
         let events = reader.event_triggers().map_err(|e| e.to_string())?;
-        let active: Vec<String> = schedules
+        let rows: Vec<(String, String, String)> = schedules
             .into_iter()
             .map(|r| (r.id, r.workflow, r.state))
             .chain(events.into_iter().map(|r| (r.id, r.workflow, r.state)))
-            .filter(|(_, workflow, state)| {
-                state == am_store::ACTIVE && workflows.contains(&workflow.as_str())
-            })
-            .map(|(id, _, _)| id)
             .collect();
-        let mut paused = Vec::new();
-        for id in active {
-            am_engine::scheduler::pause_trigger(&self.store, by.clone(), &id)
-                .map_err(|e| e.to_string())?;
-            paused.push(id);
-        }
-        Ok(paused)
+        pause_listed(&self.store, by, rows, &workflows)
     }
 
     /// `folder` is a plain folder: no link, nothing else.
@@ -313,6 +313,63 @@ fn still_here(
     }
 }
 
+/// Round 1 of PR 220: the workflows of `now` that are not in `shown` (the
+/// list the person confirmed), in `now`'s order.
+fn grown(
+    shown: &[am_config::department::OutsidePause],
+    now: &[am_config::department::OutsidePause],
+) -> Vec<String> {
+    now.iter()
+        .filter(|n| !shown.iter().any(|s| s.workflow == n.workflow))
+        .map(|n| n.workflow.clone())
+        .collect()
+}
+
+/// Pauses, as `by`, every row of `rows` (id, workflow, state as read) of
+/// one of `workflows` that was `active`, and returns every such row that
+/// is `paused:owner` afterwards. Verify-only check of PR 220 (1): a row
+/// read as `active` that left that state before its pause (the write's own
+/// config sync can pause it) is read again; it is listed when it is
+/// `paused:owner` by then, and any other state still refuses.
+fn pause_listed(
+    store: &Store,
+    by: &Actor,
+    rows: Vec<(String, String, String)>,
+    workflows: &[&str],
+) -> Result<Vec<String>, String> {
+    let mut paused = Vec::new();
+    for (id, workflow, state) in rows {
+        if !workflows.contains(&workflow.as_str()) {
+            continue;
+        }
+        if state == am_store::ACTIVE {
+            if let Err(e) = am_engine::scheduler::pause_trigger(store, by.clone(), &id) {
+                let now = store
+                    .reader()
+                    .and_then(|r| r.trigger(&id))
+                    .map_err(|e| e.to_string())?
+                    .map(|r| r.state);
+                if now.as_deref() != Some(am_store::PAUSED_OWNER) {
+                    return Err(e.to_string());
+                }
+            }
+            paused.push(id);
+        } else if state == am_store::PAUSED_OWNER {
+            paused.push(id);
+        }
+    }
+    Ok(paused)
+}
+
+/// Adds the ids of `more` not in `into` yet, in order.
+fn merge(into: &mut Vec<String>, more: Vec<String>) {
+    for id in more {
+        if !into.contains(&id) {
+            into.push(id);
+        }
+    }
+}
+
 /// The words a person reads before confirming.
 fn words(plan: &ImportPlan) -> String {
     let mut w = format!(
@@ -334,6 +391,24 @@ fn words(plan: &ImportPlan) -> String {
     w.push_str(
         " Every active schedule and event trigger of a workflow it brings is paused until you resume it, before anything is written: if the apply is then refused, they stay paused.",
     );
+    // Verify-only check of PR 220 (2): the answer's list.
+    w.push_str(
+        " The answer lists every paused schedule and event trigger of the workflows named here, including any paused before this apply.",
+    );
+    // Story 4.38: the outside workflows, by their ids in this project (the
+    // diff, marked untrusted, says why for each).
+    if !plan.outside_paused.is_empty() {
+        let ids: Vec<&str> = plan
+            .outside_paused
+            .iter()
+            .map(|o| o.workflow.as_str())
+            .collect();
+        w.push_str(&format!(
+            " The same goes for every active schedule and event trigger of {} workflow(s) outside the import that run what it brings: {}; the diff says why for each.",
+            ids.len(),
+            ids.join(", ")
+        ));
+    }
     w
 }
 
@@ -422,6 +497,40 @@ impl ImportApplier for Applier {
                 format!("A schedule or event trigger could not be paused ({e}), so no file was written; the schedules and event triggers paused before it stay paused."),
             )
         })?;
+        // Round 1 of PR 220: the reach again, right after the pause. A
+        // workflow that came to reach the import since the person confirmed
+        // was in no list they read, and its triggers were not paused.
+        let (_, now) = self.planned(id).map_err(|r| ImportApplyRefusal {
+            words: format!(
+                "{} The schedules and event triggers this apply paused stay paused until you resume them.",
+                r.words
+            ),
+            ..r
+        })?;
+        let new = grown(&plan.outside_paused, &now.outside_paused);
+        if !new.is_empty() {
+            return Err(refuse(
+                ImportRefusalKind::Changed,
+                format!(
+                    "While the apply ran, {} came to run what the import brings, and it was not in the list you confirmed. Nothing was written. The schedules and event triggers this apply paused stay paused until you resume them; apply the import again to read the new list.",
+                    new.join(", ")
+                ),
+            ));
+        }
+        // Round 2 of PR 220 (L1): no hook runs a pause inside the writer's
+        // lock, so the window is narrowed instead: a second sweep right
+        // before the write pauses a trigger added to a listed workflow
+        // since the first, and a third right after it (below) pauses any
+        // trigger of a workflow that reaches the import as written. What is
+        // left is recorded in the plan.
+        let mut paused = paused;
+        let again = self.pause(&by, &now).map_err(|e| {
+            refuse(
+                ImportRefusalKind::Failed,
+                format!("A schedule or event trigger could not be paused ({e}), so no file was written; the schedules and event triggers paused before it stay paused."),
+            )
+        })?;
+        merge(&mut paused, again);
         let entries = if plan.writes.is_empty() {
             Vec::new()
         } else {
@@ -436,6 +545,16 @@ impl ImportApplier for Applier {
                     refuse(kind, e.to_string())
                 })?
         };
+        // The third sweep: the reach as written (the re-plan reads the
+        // project now; on its refusal, the list checked before the write).
+        let written = self.planned(id).map(|(_, p)| p).unwrap_or(now);
+        let last = self.pause(&by, &written).map_err(|e| {
+            refuse(
+                ImportRefusalKind::Failed,
+                format!("The project's files were written, but a schedule or event trigger could not be paused after the write ({e}); the import is not marked applied. Check its workflows' schedules and event triggers before resuming any."),
+            )
+        })?;
+        merge(&mut paused, last);
         let mut copied = Vec::new();
         for seed in &seeds {
             self.copy(seed).map_err(|e| {
@@ -525,5 +644,120 @@ mod tests {
             refused.contains("not the file the import created"),
             "{refused}"
         );
+    }
+}
+
+#[cfg(test)]
+mod pause_tests {
+    //! Verify-only check of PR 220 (1): a trigger read as `active` that
+    //! leaves that state before the pause reaches it (the write's own
+    //! config sync can pause it) is listed when it is `paused:owner` by
+    //! then; any other state still refuses.
+    use super::pause_listed;
+    use am_domain::Actor;
+    use am_store::{Store, WriteCommand};
+
+    fn owner() -> Actor {
+        Actor::Human {
+            person: "owner".into(),
+            hat: "Owner".into(),
+        }
+    }
+
+    fn system() -> Actor {
+        Actor::System {
+            component: "scheduler".into(),
+        }
+    }
+
+    /// A store with one active schedule of workflow `w`: (store, its id).
+    fn active(dir: &tempfile::TempDir) -> (Store, String) {
+        let store = Store::open(&dir.path().join("state.db")).unwrap();
+        let id = am_store::new_id();
+        let w = store.writer();
+        w.exec(
+            system(),
+            WriteCommand::SyncTrigger {
+                trigger_id: id.clone(),
+                workflow: "w".into(),
+                index: 0,
+                cron: "0 9 * * 1".into(),
+                tz: "UTC".into(),
+                catch_up: "once".into(),
+                next_fire: Some("2030-01-07T09:00:00.000Z".into()),
+            },
+        )
+        .unwrap();
+        w.exec(
+            owner(),
+            WriteCommand::ResumeTrigger {
+                trigger_id: id.clone(),
+                next_fire: "2030-01-07T09:00:00.000Z".into(),
+            },
+        )
+        .unwrap();
+        (store, id)
+    }
+
+    #[test]
+    fn a_trigger_paused_by_the_owner_since_it_was_read_is_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, id) = active(&dir);
+        let read = vec![(id.clone(), "w".to_string(), am_store::ACTIVE.to_string())];
+        am_engine::scheduler::pause_trigger(&store, owner(), &id).unwrap();
+        let listed = pause_listed(&store, &owner(), read, &["w"]).unwrap();
+        assert_eq!(listed, vec![id]);
+    }
+
+    #[test]
+    fn a_trigger_moved_to_another_state_since_it_was_read_still_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, id) = active(&dir);
+        let read = vec![(id.clone(), "w".to_string(), am_store::ACTIVE.to_string())];
+        store
+            .writer()
+            .exec(
+                system(),
+                WriteCommand::PauseTrigger {
+                    trigger_id: id.clone(),
+                    reason: "invalid-config".into(),
+                },
+            )
+            .unwrap();
+        assert!(pause_listed(&store, &owner(), read, &["w"]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod reach_tests {
+    //! Round 1 of PR 220 (2): the reach is checked again right after the
+    //! pause; a workflow outside the import that reaches it now but was not
+    //! in the list the person confirmed refuses the apply.
+    use super::grown;
+    use am_config::department::OutsidePause;
+
+    fn list(ids: &[&str]) -> Vec<OutsidePause> {
+        ids.iter()
+            .map(|w| OutsidePause {
+                workflow: w.to_string(),
+                why: "a reason".into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_workflow_reaching_the_import_after_the_confirm_is_found() {
+        assert_eq!(
+            grown(&list(&["a", "b"]), &list(&["a", "b", "c"])),
+            vec!["c"]
+        );
+        assert_eq!(grown(&list(&[]), &list(&["z"])), vec!["z"]);
+    }
+
+    #[test]
+    fn the_same_or_a_smaller_reach_is_not_growth() {
+        assert!(grown(&list(&["a", "b"]), &list(&["a", "b"])).is_empty());
+        assert!(grown(&list(&["a", "b"]), &list(&["b"])).is_empty());
+        assert!(grown(&list(&[]), &list(&[])).is_empty());
     }
 }

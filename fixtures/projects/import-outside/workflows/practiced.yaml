@@ -1,0 +1,12 @@
+schema_version: 2
+name: Practiced
+team: core
+description: One step on a seat that attaches the checklist skill.
+triggers:
+  - schedule:
+      cron: "0 10 * * 1"
+      catch_up: once
+steps:
+  - id: work
+    seat: skilled
+    instruction: Do the work.

@@ -1,0 +1,15 @@
+schema_version: 2
+name: Starter
+team: core
+description: Hands its work off to the passer workflow, which hands off to the landing workflow.
+triggers:
+  - schedule:
+      cron: "0 9 * * 2"
+      catch_up: once
+steps:
+  - id: work
+    seat: worker
+    instruction: Do the work.
+    handoff:
+      to: core/passer
+      payload: output

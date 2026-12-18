@@ -1,0 +1,14 @@
+schema_version: 2
+name: Fanned
+team: core
+description: Fans its work out over two seats, one of them the seat the import replaces.
+triggers:
+  - schedule:
+      cron: "0 9 * * 3"
+      catch_up: once
+steps:
+  - id: spread
+    seats:
+      - worker
+      - brought
+    instruction: Do your share of the work.
