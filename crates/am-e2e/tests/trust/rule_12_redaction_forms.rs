@@ -79,6 +79,83 @@ fn a_pgp_private_key_block_is_redacted_whole_when_streamed() {
     assert_free_of("streamed", &out, &PGP_BODY);
 }
 
+/// A PGP block whose body is `kib` KiB of 64-character base64 lines (canary
+/// text, no real key), and one body line to look for.
+fn big_pgp_block(kib: usize) -> (String, String) {
+    let mut body = String::new();
+    let mut n = 0usize;
+    while body.len() < kib * 1024 {
+        body.push_str(&format!("c25bigPgpBody{n:051}\n"));
+        n += 1;
+    }
+    let block = [
+        ["-----BEGIN PGP ", "PRIVATE KEY BLOCK-----\n"].concat(),
+        "\n".to_string(),
+        body,
+        "=c25Y\n".to_string(),
+        ["-----END PGP ", "PRIVATE KEY BLOCK-----\n"].concat(),
+    ]
+    .concat();
+    (block, format!("c25bigPgpBody{:051}", n - 1))
+}
+
+/// Every 16-character base64 run of the block's body lines is absent.
+fn no_body_piece(out: &str, block: &str) {
+    for line in block.lines().filter(|l| l.starts_with("c25bigPgpBody")) {
+        assert!(
+            !out.contains(&line[..16]) && !out.contains(&line[line.len() - 16..]),
+            "a body line of the big block came out"
+        );
+    }
+}
+
+/// Review round 1, M1 (DR-208 with DR-212's bound): an armored PGP key
+/// over 16 KiB (subkeys, a photo ID) streamed line by line leaks no body
+/// line up to its end line, and the text after its end line comes out.
+#[test]
+fn a_pgp_block_over_16_kib_streamed_by_line_leaks_nothing() {
+    let (block, last) = big_pgp_block(40);
+    let text = format!("before\n{block}after\n");
+    let mut stream = StreamRedactor::new();
+    let mut out = String::new();
+    for line in text.split_inclusive('\n') {
+        out.push_str(&stream.push(line));
+    }
+    out.push_str(&stream.finish());
+    assert!(!out.contains(&last), "the last body line came out");
+    no_body_piece(&out, &block);
+    assert!(out.starts_with("before\n"), "{}", &out[..40.min(out.len())]);
+    assert!(out.ends_with("after\n"), "the text after the block stays");
+}
+
+/// M1, the other bound: a body line longer than 16 KiB pushed in 1 KiB
+/// pieces (the held block plus the pending line pass the bound) leaks
+/// nothing of the body after it, up to the end line.
+#[test]
+fn a_pgp_block_with_a_long_line_pushed_in_pieces_leaks_nothing() {
+    let (block, _) = big_pgp_block(24);
+    let long: String = "QUJD".repeat(5 * 1024);
+    let header_end = block.find('\n').unwrap() + 2;
+    let text = format!(
+        "before\n{}{long}\n{}after\n",
+        &block[..header_end],
+        &block[header_end..]
+    );
+    let mut stream = StreamRedactor::new();
+    let mut out = String::new();
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        let to = (at + 1024).min(bytes.len());
+        out.push_str(&stream.push(&text[at..to]));
+        at = to;
+    }
+    out.push_str(&stream.finish());
+    no_body_piece(&out, &block);
+    assert!(!out.contains(&long[..32]), "the long line came out");
+    assert!(out.ends_with("after\n"), "the text after the block stays");
+}
+
 /// DR-211: a registered value in another case (all upper, all lower, and
 /// mixed) is redacted, whole and as a 16-character piece.
 #[test]
@@ -132,10 +209,16 @@ fn a_percent_encoded_registered_value_is_redacted() {
         })
         .collect::<String>();
     let plus = upper.replace("%20", "+");
+    // Review round 1, L5: `/` kept (Python's `quote`), and encoded twice.
+    let slash_kept = upper.replace("%2F", "/");
+    let twice = percent(&upper);
+    assert!(twice.contains("%252F"), "{twice}");
     for (what, form) in [
         ("upper hex", upper),
         ("lower hex", lower),
         ("space as +", plus),
+        ("slash kept", slash_kept),
+        ("encoded twice", twice),
     ] {
         let out = redact(&format!("q={form}&next=1"));
         assert_eq!(out, format!("q={MARKER}&next=1"), "{what}: {out}");

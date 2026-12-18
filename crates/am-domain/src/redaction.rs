@@ -210,6 +210,11 @@ const BLOCK_BOUND: usize = 16 * 1024;
 /// round 3, S3 and S4): enough for any key or end line.
 const TAIL_BOUND: usize = 1024;
 
+/// Story 4.27, review round 1 (M1): after a held block passes its 16 KiB
+/// bound (a large armored PGP key, say), how far its tail goes, until the
+/// block's end line, with every base64 run redacted.
+const OVERFLOW_TAIL_BOUND: usize = 1024 * 1024;
+
 /// Redacts a stream of text written in pieces (a command's stdout, say)
 /// (story 2.5, review round 1, I3). A complete line goes out, redacted, on
 /// [`StreamRedactor::push`]; the rest of a line is held back until its line
@@ -237,7 +242,13 @@ const TAIL_BOUND: usize = 1024;
 ///   words of 16 or more letters come out as `[redacted]` too: it fails
 ///   closed and is bounded, and output that holds no header is never
 ///   changed this way. A new private-key header in that tail is held as a
-///   block of its own (review round 5, U1).
+///   block of its own (review round 5, U1);
+/// - story 4.27, review round 1 (M1): a PGP armored key's block that
+///   passes its 16 KiB bound (held lines, or a held line still being
+///   written) goes out as `[redacted]` and its tail, until its end line or
+///   1 MiB, goes out with every base64 run redacted, so a large armored key
+///   (subkeys, a photo ID) leaks no body line. A PEM block past the bound
+///   streams on as before (DR-212, an owner question).
 #[derive(Default)]
 pub struct StreamRedactor {
     /// The current line, not ended yet.
@@ -247,8 +258,9 @@ pub struct StreamRedactor {
     /// After a held block ended early (a line that cannot be PEM body): how
     /// much of its tail has gone by. Until its end line or 16 KiB, each line
     /// goes out at once with every run of 16 or more base64 characters
-    /// redacted (review round 4, T1).
-    tail: Option<usize>,
+    /// redacted (review round 4, T1). With the tail's own bound: 16 KiB, or
+    /// 1 MiB after a block passed its bound (story 4.27, M1).
+    tail: Option<(usize, usize)>,
 }
 
 impl StreamRedactor {
@@ -333,7 +345,7 @@ impl StreamRedactor {
     fn tail_lines(&mut self, text: &str, out: &mut String) -> usize {
         let mut used = 0;
         for line in text.split_inclusive('\n') {
-            let Some(seen) = self.tail.as_mut() else {
+            let Some((seen, bound)) = self.tail.as_mut() else {
                 break;
             };
             // A new private-key header ends the tail, unused, so the stream
@@ -345,7 +357,7 @@ impl StreamRedactor {
             out.push_str(&redact_base64_runs(&redact(line)));
             used += line.len();
             *seen += line.len();
-            if is_pem_end_line(line) || *seen > BLOCK_BOUND {
+            if is_pem_end_line(line) || *seen > *bound {
                 self.tail = None;
             }
         }
@@ -371,7 +383,7 @@ impl StreamRedactor {
             if !is_pem_body_line(line) {
                 let held = std::mem::take(block);
                 self.block = None;
-                self.tail = Some(0);
+                self.tail = Some((0, BLOCK_BOUND));
                 out.push_str(&redact(held.trim_end_matches('\n')));
                 out.push('\n');
                 return used;
@@ -379,6 +391,7 @@ impl StreamRedactor {
             block.push_str(line);
             used += line.len();
             if block.len() > BLOCK_BOUND {
+                self.tail = is_pgp_block(block).then_some((0, OVERFLOW_TAIL_BOUND));
                 self.block = None;
                 out.push_str(MARKER);
                 out.push('\n');
@@ -392,7 +405,11 @@ impl StreamRedactor {
     /// current line's last 1 KiB is kept, so an end line split across the
     /// clear is still seen as a line.
     fn clear(&mut self) -> String {
-        self.block = None;
+        self.tail = self
+            .block
+            .take()
+            .filter(|b| is_pgp_block(b))
+            .map(|_| (0, OVERFLOW_TAIL_BOUND));
         let keep = floor_boundary(&self.pending, self.pending.len().saturating_sub(TAIL_BOUND));
         self.pending.drain(..keep);
         format!("{MARKER}\n")
@@ -416,7 +433,15 @@ impl StreamRedactor {
                 cut = span.end;
             }
         }
-        let out = redact(&text[..cut]);
+        let mut out = redact(&text[..cut]);
+        // Story 4.27 (M1): in a large PGP block's tail, a line over the cap
+        // is body.
+        if self
+            .tail
+            .is_some_and(|(_, bound)| bound == OVERFLOW_TAIL_BOUND)
+        {
+            out = redact_base64_runs(&out);
+        }
         self.pending.drain(..cut);
         out
     }
@@ -534,6 +559,15 @@ fn is_pem_header_line(line: &str) -> bool {
         .is_some_and(|at| line[at..].contains(PEM_PRIVATE))
 }
 
+/// Story 4.27 (M1): a held block whose header is a PGP armored key's
+/// (`PRIVATE KEY BLOCK`), as its first line says.
+fn is_pgp_block(block: &str) -> bool {
+    block
+        .split('\n')
+        .next()
+        .is_some_and(|header| header.contains("PRIVATE KEY BLOCK"))
+}
+
 /// A PEM private-key end line: `-----END`, then `PRIVATE KEY-----`.
 fn is_pem_end_line(line: &str) -> bool {
     line.find(PEM_END)
@@ -566,7 +600,8 @@ fn is_pem_body_line(line: &str) -> bool {
 ///
 /// Story 4.27 (DR-211): also percent-encoded (every byte outside RFC
 /// 3986's unreserved set as `%XX`; hex in either case matches, as every
-/// form is compared case-folded), the same with a space as `+`, and
+/// form is compared case-folded), the same with a space as `+`, with `/`
+/// kept, and percent-encoded twice (`%252F`), and
 /// JSON-escaped twice (a JSON string inside a JSON string), with and
 /// without `\/` at either level.
 fn forms_of(value: &str) -> Vec<Vec<u8>> {
@@ -582,6 +617,9 @@ fn forms_of(value: &str) -> Vec<Vec<u8>> {
         json_slash.as_bytes().to_vec(),
         debug.into_bytes(),
         percent.replace("%20", "+").into_bytes(),
+        // Review round 1, L5: `/` kept (Python's `quote`), and encoded twice.
+        percent.replace("%2F", "/").into_bytes(),
+        percent_encoded(&percent).into_bytes(),
         percent.into_bytes(),
         twice.replace('/', "\\/").into_bytes(),
         twice.into_bytes(),

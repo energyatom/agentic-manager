@@ -12,7 +12,7 @@ review: quick
 context: []
 warnings:
   - DR-212 and DR-076 are owner decisions not answered yet; this build keeps both as they are (the conservative choice) and asks them in the PR. No test about either changes.
-source_seal: d45c9d3e0cd6a719ae065d4983ce55d13fb1721ff87311959f10e8b61e95a2cd
+source_seal: 268d91b6cc47e7f1d78a9707d699e92c7ec67fafe6c3f8dc395eadd759686acb
 ---
 
 <intent-contract>
@@ -76,10 +76,27 @@ Out of scope: any other refusal's audit; the blocked-address refusal's words ("<
      Summary [   0.033s] 8 tests run: 0 passed, 8 failed, 0 skipped
 ```
 
+### Red run, review round 1 fixes (M1, L5, L8)
+
+2026-12-19, tests first, before the src fix: `cargo nextest run -p am-e2e --test rule_12_redaction_forms --test rule_15_refusal_log --no-fail-fast`. The three new or widened redaction tests fail on their own assertions; the tightened refusal-log bound (L8, `== 10` in each minute) passes already (the built behaviour was exact; the old assertion was loose):
+
+```
+        FAIL [   0.011s] (5/8) am-e2e::rule_12_redaction_forms a_pgp_block_with_a_long_line_pushed_in_pieces_leaks_nothing
+    a body line of the big block came out
+        FAIL [   0.011s] (6/8) am-e2e::rule_12_redaction_forms a_percent_encoded_registered_value_is_redacted
+    assertion `left == right` failed: slash kept: q=c25/[redacted]/e%20f&next=1
+        FAIL [   0.013s] (7/8) am-e2e::rule_12_redaction_forms a_pgp_block_over_16_kib_streamed_by_line_leaks_nothing
+    the last body line came out
+        PASS [   0.042s] (8/8) am-e2e::rule_15_refusal_log many_refused_requests_write_a_bounded_number_of_log_lines
+     Summary [   0.042s] 8 tests run: 5 passed, 3 failed, 0 skipped
+```
+
 ## Plan Change Log
 
 - 2026-12-19: the DR-311 tests went to `crates/am-e2e/tests/trust/rule_09_failure_words.rs` through am-net's seams (the edit hook refuses a src change before the red run, so no unit test in am-net's own module); the host is taken out at the egress client (resolver and transport errors), and in `SystemResolver` and the reqwest body-stream error path too. An address literal (`127.0.0.1`) is left, so loopback words are as before.
 - 2026-12-19: the first commit's gate failed `xtask::seam_guard the_repository_builds_gates_only_in_the_engines_driver` ("crates/am-server/src/guard.rs: admit": `.admit(` is reserved for ToolGate); the budget's method is renamed `take_line`.
+
+- 2026-12-19, review round 1 (Opus, PR 225 head 5c9f713), one fix commit: M1 a PGP block past the 16 KiB bound (held lines, or a held line still being written) now enters a base64-redacting tail until its end line or 1 MiB (also a line over the 64 KiB cap in that tail); a PEM block past the bound is unchanged because `rule_12_stream::a_pem_block_past_the_16_kib_bound_ends` (story 2.5, S3) pins it and DR-212 is the owner's question. M2 and L3 owner check: own detached worktree, `git worktree remove` in undo, exact count of 10 by difference. L5 percent forms with `/` kept and encoded twice. L8 exact bounds in the refusal-log test. L7 (no shutdown flush: the router does not hand the state back after serving, not a small change), L4, L6, L9 go to the PR as known limits and questions.
 
 ## Review Triage Log
 
@@ -98,7 +115,12 @@ Out of scope: any other refusal's audit; the blocked-address refusal's words ("<
 
 1. DR-212: keep the `StreamRedactor`'s fail-closed 16 KiB tail after a lone private-key header as it is? Recommendation: yes, accept the risk (bounded, fails closed, output with no header unchanged).
 2. DR-076: keep the fixed-hosts scan's sentence rule (a host inside a sentence is no destination) and leave `Agentic.app` counted as a host? Recommendation: yes to both (the miss is by design and tested; the false positive only fails closed).
-3. The refusal log's bound: 10 lines a minute plus one summary line. Recommendation: accept.
+3. The refusal log's bound: 10 lines a minute, the summary line included. Recommendation: accept.
+4. L7: refusals not logged in the last minute before a shutdown are never counted (the summary comes only with a later refusal). Recommendation: accept as a known limit.
+5. L4: `holds_secret` fires on any text with `-----BEGIN` and `PRIVATE KEY` anywhere (a certificate plus a comment), so such a config write is refused. Recommendation: keep (fails closed).
+6. L6: case folding is ASCII only (a non-ASCII value's other-case form is not matched). Recommendation: accept; keys are ASCII.
+7. L9: `without_host` matches the host as written; an IDN (punycode vs Unicode) or trailing-dot form in a cause's words is not verified. Recommendation: accept as a known limit.
+8. DR-212 with the PEM size case: a PEM block over 16 KiB still streams its rest out unredacted past the bound (a PGP block no longer does). Recommendation: give PEM the same overflow tail as PGP in a follow-up, after this answer.
 
 </intent-contract>
 
@@ -106,3 +128,4 @@ Out of scope: any other refusal's audit; the blocked-address refusal's words ("<
 
 - finished 2026-12-18T22:00:10Z, source e65d1a8873e2
 - finished 2026-12-18T22:06:31Z, source d45c9d3e0cd6
+- finished 2026-12-18T22:29:13Z, source 268d91b6cc47

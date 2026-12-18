@@ -19,19 +19,25 @@ with `agentic serve` (the same one as the 4.14 check is fine).
 
 ## 0. Get the branch and build
 
-```bash
-cd ~/Developer/agentic-manager && git status --short | head -5
-```
-
-Expected: nothing printed (a clean checkout). If files are listed, stop and
-commit or stash them first.
+The branch is checked out in the builder's worktree, so `git switch` would
+fail; the check uses its own detached worktree beside your checkout, and
+your main checkout stays on `main` throughout.
 
 ```bash
-git fetch origin && git switch story/4-27 && git pull --ff-only
+cd ~/Developer/agentic-manager && git fetch origin
 ```
 
-Expected: `Switched to branch 'story/4-27'` (or `Already on`), then
-`Already up to date.` or a fast-forward.
+```bash
+test -e ~/Developer/owner-4-27 && echo "exists: remove it first (Undo)" || git worktree add --detach ~/Developer/owner-4-27 origin/story/4-27
+```
+
+Expected: `Preparing worktree (detached HEAD …)` and `HEAD is now at …`.
+
+```bash
+cd ~/Developer/owner-4-27 && git log --oneline -1
+```
+
+Expected: the PR's head commit (`Story 4.27: …`).
 
 ```bash
 export CARGO_TARGET_DIR=~/cargo-target/owner-4-27
@@ -49,7 +55,7 @@ Expected: `Finished release profile`.
 cargo nextest run -p am-e2e --test rule_12_redaction_forms --test rule_09_failure_words --test rule_15_refusal_log
 ```
 
-Expected: `8 tests run: 8 passed`.
+Expected: `10 tests run: 10 passed`.
 
 ## 2. The rule_12 suite stays green
 
@@ -86,6 +92,27 @@ export AM_PROJECT="$HOME/Documents/agentic-projects/my-project"
 export AM_PORT=<the port from step 3>
 ```
 
+Find the project's runtime log and count its refusal lines before the
+burst:
+
+```bash
+export AM_ID="$(grep -m1 '^project_id:' "$AM_PROJECT/company.yaml" | awk '{print $2}' | tr -d "\"'")" && echo "$AM_ID"
+```
+
+Expected: one id (a UUID).
+
+```bash
+export AM_LOG="$HOME/Library/Application Support/agentic-manager-projects/$AM_ID/logs/agentic.log" && test -f "$AM_LOG" && echo "log found"
+```
+
+Expected: `log found`.
+
+```bash
+export AM_BEFORE="$(grep -c 'refused before authentication' "$AM_LOG")"; echo "$AM_BEFORE"
+```
+
+Expected: a number (0 if no request was refused before).
+
 Each request below names `evil.example` as its Host, so the guard refuses
 it before anything else (403 `host-not-allowed`); the route is never
 reached and nothing is stopped or changed:
@@ -98,20 +125,12 @@ Expected: exactly one line, `  50 403`.
 
 ## 5. Count the log lines
 
-Find the project's runtime folder:
-
 ```bash
-export AM_ID="$(grep -m1 '^project_id:' "$AM_PROJECT/company.yaml" | awk '{print $2}' | tr -d "\"'")" && echo "$AM_ID"
+echo $(( $(grep -c 'refused before authentication' "$AM_LOG") - AM_BEFORE ))
 ```
 
-Expected: one id (a UUID).
-
-```bash
-grep -c 'refused before authentication' "$HOME/Library/Application Support/agentic-manager-projects/$AM_ID/logs/agentic.log"
-```
-
-Expected: `10` or fewer for this burst (add any lines from earlier runs:
-run step 5 before step 4 next time if you want a clean count).
+Expected: exactly `10` (the burst's first 10 refusals; the other 40 are
+not logged), on a server started fresh in step 3. Run it before step 6.
 
 ## 6. After a minute, the summary line
 
@@ -124,7 +143,7 @@ sleep 61 && curl -s -o /dev/null -w '%{http_code}\n' -X POST -H "Host: evil.exam
 Expected: `403`.
 
 ```bash
-grep 'not logged' "$HOME/Library/Application Support/agentic-manager-projects/$AM_ID/logs/agentic.log" | tail -1
+grep 'not logged' "$AM_LOG" | tail -1
 ```
 
 Expected: one JSON line whose message reads `40 more requests were refused
@@ -136,23 +155,31 @@ In tab 1, press Ctrl-C.
 
 Expected: the server stops and the prompt comes back.
 
-## 8. Answer the two questions in the PR
+## 8. Answer the questions in the PR
 
-DR-212 (the stream redactor's 16 KiB fail-closed tail after a lone
-private-key header) and DR-076 (the fixed-hosts scan's sentence rule and
-`Agentic.app`). Each has a recommendation in the PR body; reply "accept"
-or your choice.
+DR-212 (the stream redactor's 16 KiB bounds, including a PEM block over
+16 KiB), DR-076 (the fixed-hosts scan's sentence rule and `Agentic.app`)
+and the others listed there. Each has a recommendation in the PR body;
+reply "accept" or your choice.
 
 ## Undo everything
 
 Nothing was installed. The log lines stay in your project's log (rotated
-as usual). To put the checkout back and remove the build folder:
+as usual). Your main checkout never left `main`. To remove the check's
+worktree and its build folder:
 
 ```bash
-cd ~/Developer/agentic-manager && git switch main && git pull --ff-only
+cd ~/Developer/agentic-manager && git worktree remove ~/Developer/owner-4-27 && git worktree prune
 ```
 
-Expected: `Switched to branch 'main'`.
+Expected: no output. (If it says the worktree has changes, run `git -C
+~/Developer/owner-4-27 status` first: the check writes nothing there.)
+
+```bash
+git -C ~/Developer/agentic-manager branch --show-current
+```
+
+Expected: `main`.
 
 ```bash
 test -d ~/cargo-target/owner-4-27 && rm -rf ~/cargo-target/owner-4-27; ls ~/cargo-target | grep owner-4-27 || echo "removed"
@@ -161,5 +188,5 @@ test -d ~/cargo-target/owner-4-27 && rm -rf ~/cargo-target/owner-4-27; ls ~/carg
 Expected: `removed`.
 
 ```bash
-unset CARGO_TARGET_DIR AM_PROJECT AM_PORT AM_ID
+unset CARGO_TARGET_DIR AM_PROJECT AM_PORT AM_ID AM_LOG AM_BEFORE
 ```

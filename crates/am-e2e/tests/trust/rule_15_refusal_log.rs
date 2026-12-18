@@ -111,11 +111,10 @@ async fn many_refused_requests_write_a_bounded_number_of_log_lines() {
     }
     assert_eq!(rig.fixture.count(), 0, "every request was refused");
     let first = lines.refusals();
-    assert!(!first.is_empty(), "a refusal is still logged");
-    assert!(
-        first.len() <= PER_MINUTE,
-        "at most {PER_MINUTE} lines a minute, got {}",
-        first.len()
+    assert_eq!(
+        first.len(),
+        PER_MINUTE,
+        "exactly {PER_MINUTE} lines in the first minute"
     );
 
     rig.clock.advance(secs(61));
@@ -149,10 +148,10 @@ async fn many_refused_requests_write_a_bounded_number_of_log_lines() {
         );
     }
     let total = lines.refusals().len();
-    assert!(
-        total - first.len() <= PER_MINUTE + 1,
-        "the second minute is bounded too: {} lines",
-        total - first.len()
+    assert_eq!(
+        total - first.len(),
+        PER_MINUTE,
+        "the second minute holds exactly {PER_MINUTE} lines, the summary included"
     );
     assert_eq!(rig.fixture.count(), 0, "still nothing changed");
 }
