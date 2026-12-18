@@ -1062,6 +1062,10 @@ name = "widening_import_outside"
 path = "tests/trust/widening_import_outside.rs"
 
 [[test]]
+name = "widening_import_traced"
+path = "tests/trust/widening_import_traced.rs"
+
+[[test]]
 name = "widening_reload_cleanup_delete"
 path = "tests/trust/widening_reload_cleanup_delete.rs"
 

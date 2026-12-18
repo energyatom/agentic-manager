@@ -447,6 +447,19 @@ fn words(plan: &ImportPlan) -> String {
             ids.join(", ")
         ));
     }
+    // Story 4.40: the dashboards, by their ids in this project.
+    if !plan.dashboards_shown.is_empty() {
+        let ids: Vec<&str> = plan
+            .dashboards_shown
+            .iter()
+            .map(|d| d.dashboard.as_str())
+            .collect();
+        w.push_str(&format!(
+            " A dashboard has no schedule or trigger, so nothing is paused for the {} dashboard(s) it brings or that show a table it brings: {}; the diff says why for each.",
+            ids.len(),
+            ids.join(", ")
+        ));
+    }
     w
 }
 

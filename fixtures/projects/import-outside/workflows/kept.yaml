@@ -1,0 +1,13 @@
+schema_version: 2
+name: Kept
+team: keep
+description: One step that writes the tally table.
+triggers:
+  - schedule:
+      cron: "0 10 * * 1"
+      catch_up: once
+steps:
+  - id: record
+    seat: keeper
+    instruction: Record each entry you are given with table_write.
+    table: tally
