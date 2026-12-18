@@ -248,6 +248,27 @@ pub fn stdin_reads_the_owner() -> bool {
     std::io::stdin().is_terminal()
 }
 
+/// Story 4.14, review round 1 (M1): whether `agentic serve`'s stdout is a
+/// regular file (the LaunchAgent's `service.log`, or `> file`), where a
+/// pairing code would be logged; such a start prints none. A terminal or a
+/// pipe is not a file; anything that cannot be checked counts as a file.
+#[cfg(unix)]
+pub fn stdout_is_a_file() -> bool {
+    use std::os::fd::AsFd as _;
+    std::io::stdout()
+        .as_fd()
+        .try_clone_to_owned()
+        .map(std::fs::File::from)
+        .and_then(|f| f.metadata())
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(true)
+}
+
+#[cfg(not(unix))]
+pub fn stdout_is_a_file() -> bool {
+    true
+}
+
 /// How long [`serve_is_foreground`] waits for `ps` before it counts the
 /// check as failed (not the foreground).
 #[cfg(target_os = "macos")]
