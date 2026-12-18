@@ -12,7 +12,7 @@ use super::{ConfigCreate, ConfigEdit, ConfigWriter, WriteError};
 use crate::canon::{self, FileKind};
 use crate::snapshot::ConfigSnapshot;
 use crate::user_accounts::USER_ACCOUNTS_FILE;
-use crate::widening::{Patch, accounts_widening, is_widening};
+use crate::widening::{LastOwner, Patch, accounts_widening, is_widening};
 use crate::{LoadError, LoadOptions, load_exact};
 
 /// The audit action of a widening write (AD-15 *Record*).
@@ -82,7 +82,73 @@ impl ConfigWriter {
             };
             return Ok(accounts_widening(&accounts(&now), &accounts(&then), label));
         }
-        classify_project(&self.root, label, now, then, patch).map_err(gone)
+        let patch = self.with_last_owners(&now, &then, patch)?;
+        classify_project(&self.root, label, now, then, &patch).map_err(gone)
+    }
+
+    /// Story 4.18d (PR 217 question 7; AD-15): `patch`, judging each
+    /// document id the write newly declares (no step of `now` declares it)
+    /// against its last owner, as the hold path does (4.18b): the versions
+    /// the store holds of it, and the team that declared it in the latest
+    /// approved version that did (empty when none did). The History is
+    /// asked only when the write declares a new id; when it cannot answer,
+    /// the write is refused with nothing written.
+    fn with_last_owners(
+        &self,
+        now: &BTreeMap<String, Vec<u8>>,
+        then: &BTreeMap<String, Vec<u8>>,
+        patch: &Patch,
+    ) -> Result<Patch, WriteError> {
+        let owners_of = |files: &BTreeMap<String, Vec<u8>>| {
+            load_exact(&self.root, files.clone(), LoadOptions::default())
+                .ok()
+                .and_then(|l| l.snapshot)
+                .map(|s| crate::widening::document_owners(&s))
+        };
+        let (Some(before), Some(after)) = (owners_of(now), owners_of(then)) else {
+            // A side that does not load is classified as unclassified.
+            return Ok(patch.clone());
+        };
+        let new: Vec<&String> = after.keys().filter(|d| !before.contains_key(*d)).collect();
+        if new.is_empty() {
+            return Ok(patch.clone());
+        }
+        let refused = |doc: &str, e: am_domain::HistoryError| {
+            WriteError::BadEdit(format!(
+                "the change declares the document {doc}, and whether another team's kept versions of it would be taken over cannot be checked ({e}); nothing was written"
+            ))
+        };
+        let mut sets: Option<Vec<BTreeMap<String, String>>> = None;
+        let mut owners = patch.last_owners.clone();
+        for doc in new {
+            let versions = self
+                .history
+                .document_version_count(doc.clone())
+                .map_err(|e| refused(doc, e))?;
+            if versions == 0 {
+                continue;
+            }
+            if sets.is_none() {
+                let files = self
+                    .history
+                    .approved_file_sets()
+                    .map_err(|e| refused(doc, e))?;
+                // An approved version that does not load names no owner.
+                sets = Some(
+                    files
+                        .iter()
+                        .map(|f| owners_of(f).unwrap_or_default())
+                        .collect(),
+                );
+            }
+            let team = sets
+                .iter()
+                .flatten()
+                .find_map(|o| o.get(doc).cloned())
+                .unwrap_or_default();
+            owners.insert(doc.clone(), LastOwner { team, versions });
+        }
+        Ok(patch.clone().with_last_owners(owners))
     }
 
     /// The widenings of writing `after` into `file`.

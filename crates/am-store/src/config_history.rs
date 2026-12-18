@@ -674,4 +674,31 @@ impl ConfigHistory for StoreConfigHistory {
             .map_err(history_error)?;
         Ok(id)
     }
+
+    /// Story 4.18d: the versions the store holds of `doc`.
+    fn document_version_count(&self, doc: String) -> Result<u32, HistoryError> {
+        let n = self.read(|r| r.document_versions(&doc))?.len();
+        Ok(u32::try_from(n).unwrap_or(u32::MAX))
+    }
+
+    /// Story 4.18d: every approved grant set version's files, latest first;
+    /// a version whose hash does not match is refused (as the hold refuses
+    /// it).
+    fn approved_file_sets(
+        &self,
+    ) -> Result<Vec<std::collections::BTreeMap<String, Vec<u8>>>, HistoryError> {
+        self.read(|r| {
+            let Some(latest) = r.approved_grant_set()? else {
+                return Ok(Vec::new());
+            };
+            let mut out = Vec::new();
+            for v in (1..latest.version).rev() {
+                if let Some(set) = r.approved_grant_set_at(v)? {
+                    out.push(set.files);
+                }
+            }
+            out.insert(0, latest.files);
+            Ok(out)
+        })
+    }
 }

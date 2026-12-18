@@ -1,0 +1,401 @@
+//! Story 4.18d (PR 219 question 1 (a); PR 217 question 4; DR-276, DR-285;
+//! AD-9, AD-15 *Key use*, AD-17, AD-31; DR-288): `agentic accounts probe`
+//! on a cloud Account with a key. The probe calls it only when the
+//! project is not held, the project's record (written only by a person's
+//! approval) holds the Account's destination as it is now, the model is
+//! priced and the company currency has a rate; each call is reserved in
+//! `probe_spend` before it is sent and settled after; no file fixture is
+//! sent to a model off this Mac. Every refusal reads no key, sends nothing
+//! and stores nothing.
+//!
+//! On stream copies of `fixtures/projects/thinking-local` (seat `beta` on
+//! `anthropic › claude-haiku-5-5`), the company currency set to USD and the
+//! model priced in the copy. The Accounts command's egress factory hands a
+//! `FakeEgress` replaying a recorded Anthropic stream (input 310, output 7
+//! tokens). Canary keys only; no network, no real model. Written before
+//! the change.
+#![forbid(unsafe_code)]
+#![cfg(unix)]
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use am_app::cli::{AccountsContext, accounts};
+use am_app::runtime::{OpenRequest, Places, Prompt, open_project};
+use am_domain::net::EgressDirectory;
+use am_domain::{AuditSink, EgressClient, SecretError, SecretStore, SecretString};
+use am_store::{ApprovedDestination, GrantApproval, GrantReason};
+use am_testkit::{FakeEgress, FakeProjectIdentity, FakeSecretStore, FakeTerminal};
+
+const ANTHROPIC_MESSAGES: &str = "https://api.anthropic.com/v1/messages";
+const ANTHROPIC_CANARY: &str = "sk-ant-probe-cloud-canary-3c7e";
+const MODEL: &str = "claude-haiku-5-5";
+const PRICES: &str = "schema_version: 2\nupdated: 2026-11-25\nmodels:\n  - provider: anthropic\n    model: claude-haiku-5-5\n    input_usd_per_mtok: 0.1\n    output_usd_per_mtok: 0.5\n";
+
+/// `(state, settled_micro_usd, input_tokens, output_tokens)`.
+type SpendRow = (String, Option<i64>, Option<i64>, Option<i64>);
+
+struct Env {
+    dir: tempfile::TempDir,
+    places: Places,
+    keychain: Arc<FakeSecretStore>,
+}
+
+#[derive(Debug)]
+struct Ran {
+    code: i32,
+    out: String,
+    err: String,
+}
+
+impl Ran {
+    fn all(&self) -> String {
+        format!("{}\n{}", self.out, self.err)
+    }
+}
+
+struct No;
+
+impl Prompt for No {
+    fn interactive(&self) -> bool {
+        false
+    }
+    fn ask(&mut self, _q: &str) -> bool {
+        false
+    }
+}
+
+/// A keychain that records each read and answers from `inner`.
+struct Counting {
+    inner: Arc<FakeSecretStore>,
+    reads: Mutex<Vec<String>>,
+}
+
+impl SecretStore for Counting {
+    fn exists(&self, account: &str) -> Result<bool, SecretError> {
+        self.reads.lock().unwrap().push(format!("exists:{account}"));
+        self.inner.exists(account)
+    }
+    fn get(&self, account: &str) -> Result<Option<SecretString>, SecretError> {
+        self.reads.lock().unwrap().push(format!("get:{account}"));
+        self.inner.get(account)
+    }
+    fn set(&self, account: &str, secret: SecretString) -> Result<(), SecretError> {
+        self.inner.set(account, secret)
+    }
+    fn delete(&self, account: &str) -> Result<(), SecretError> {
+        self.inner.delete(account)
+    }
+}
+
+fn env() -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let places = Places::under(&home.join("Library/Application Support"), &home);
+    Env {
+        dir,
+        places,
+        keychain: FakeSecretStore::new(),
+    }
+}
+
+fn anthropic_at_443() -> ApprovedDestination {
+    ApprovedDestination {
+        account_id: "anthropic".into(),
+        provider: "anthropic".into(),
+        scheme: "https".into(),
+        host: "api.anthropic.com".into(),
+        port: 443,
+        path: String::new(),
+    }
+}
+
+impl Env {
+    async fn accounts_with(
+        &self,
+        args: &[&str],
+        typed: &[&str],
+        egress: Arc<FakeEgress>,
+        secrets: Arc<dyn SecretStore>,
+    ) -> Ran {
+        let term = FakeTerminal::new();
+        for line in typed {
+            term.line(line);
+        }
+        let factory: am_app::accounts::EgressFactory = Arc::new(
+            move |_directory: Arc<dyn EgressDirectory>, _audit: Arc<dyn AuditSink>| {
+                egress.clone() as Arc<dyn EgressClient>
+            },
+        );
+        let ctx = AccountsContext {
+            places: self.places.clone(),
+            identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+            terminal: Box::new(term.clone()),
+            secrets,
+            egress: factory,
+        };
+        let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = accounts(&argv, ctx, &mut out, &mut err).await;
+        Ran {
+            code,
+            out: String::from_utf8(out).unwrap(),
+            err: format!("{}{}", String::from_utf8(err).unwrap(), term.shown()),
+        }
+    }
+
+    async fn add_anthropic(&self) {
+        let ran = self
+            .accounts_with(
+                &["add", "anthropic", "--provider", "anthropic"],
+                &["anthropic", ANTHROPIC_CANARY],
+                FakeEgress::new(),
+                self.keychain.clone(),
+            )
+            .await;
+        assert_eq!(ran.code, 0, "setup: {}", ran.all());
+    }
+
+    /// A stream copy of thinking-local, its currency USD and the cloud
+    /// model priced (unless `priced` is false); `company_tail` is added to
+    /// company.yaml.
+    fn project(&self, name: &str, priced: bool, company_tail: &str) -> PathBuf {
+        let root = self.dir.path().join("projects").join(name);
+        am_testkit::copy_tree(&am_testkit::fixture("projects/thinking-local"), &root);
+        let company = root.join("company.yaml");
+        let text = std::fs::read_to_string(&company).unwrap();
+        std::fs::write(
+            &company,
+            format!(
+                "{}{company_tail}",
+                text.replace("currency: EUR", "currency: USD")
+            ),
+        )
+        .unwrap();
+        if priced {
+            std::fs::create_dir_all(root.join("models")).unwrap();
+            std::fs::write(root.join("models/prices.yaml"), PRICES).unwrap();
+        }
+        root.canonicalize().unwrap()
+    }
+
+    /// Opens the copy once and approves its files as the owner, recording
+    /// `destinations`.
+    fn approve(&self, root: &Path, destinations: Vec<ApprovedDestination>) {
+        let req = OpenRequest {
+            root: root.to_path_buf(),
+            confirm_move: false,
+            take_over: false,
+        };
+        let opened = open_project(
+            &self.places,
+            &FakeProjectIdentity::new("Test Mac"),
+            &req,
+            &mut No,
+        )
+        .expect("the copy opens");
+        opened
+            .store
+            .writer()
+            .approve_grant_set_with_destinations(
+                am_domain::HumanActor::new("owner", "Owner").into(),
+                GrantApproval {
+                    reason: GrantReason::FirstLoad,
+                    files: am_config::grant_files(root),
+                    outside_edits: Vec::new(),
+                    widened: Vec::new(),
+                },
+                destinations,
+            )
+            .expect("the owner approves");
+    }
+
+    async fn probe(&self, root: &Path, fake: &Arc<FakeEgress>) -> (Ran, Arc<Counting>) {
+        let keychain = Arc::new(Counting {
+            inner: self.keychain.clone(),
+            reads: Mutex::new(Vec::new()),
+        });
+        let p = root.to_string_lossy().into_owned();
+        let ran = self
+            .accounts_with(
+                &["probe", "anthropic", MODEL, "--project", &p],
+                &[],
+                fake.clone(),
+                keychain.clone(),
+            )
+            .await;
+        (ran, keychain)
+    }
+
+    fn db(&self, root: &Path) -> Option<PathBuf> {
+        let id = am_config::read_company(root).unwrap().project_id?;
+        let db = self.places.base.project(&id).state_db();
+        db.exists().then_some(db)
+    }
+
+    /// `(state, settled_micro_usd, input_tokens, output_tokens)` of each
+    /// `probe_spend` row, in insert order.
+    fn spend(&self, root: &Path) -> Vec<SpendRow> {
+        let Some(db) = self.db(root) else {
+            return Vec::new();
+        };
+        let conn =
+            rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT state, settled_micro_usd, input_tokens, output_tokens FROM probe_spend ORDER BY created_at, rowid",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    fn probes(&self, root: &Path) -> Vec<am_store::ProbeRow> {
+        let Some(db) = self.db(root) else {
+            return Vec::new();
+        };
+        am_store::Reader::open(&db)
+            .unwrap()
+            .latest_probes()
+            .unwrap()
+    }
+}
+
+fn replaying() -> Arc<FakeEgress> {
+    let fake = FakeEgress::new();
+    fake.replay(ANTHROPIC_MESSAGES, "anthropic/c4_notes_txt.sse");
+    fake
+}
+
+/// The refusal every test below shares: exit 1, no Keychain read, nothing
+/// sent, no probe stored and no spend reserved.
+fn refused_with_nothing(env: &Env, root: &Path, ran: &Ran, fake: &FakeEgress, keys: &Counting) {
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    assert!(fake.requests().is_empty(), "nothing sent: {}", ran.all());
+    assert!(
+        keys.reads.lock().unwrap().is_empty(),
+        "no Keychain read: {}",
+        ran.all()
+    );
+    assert!(env.probes(root).is_empty(), "nothing stored");
+    assert!(env.spend(root).is_empty(), "nothing reserved");
+    assert!(!ran.all().contains("epic 4 story 18"), "{}", ran.all());
+    assert!(!ran.all().contains(ANTHROPIC_CANARY));
+}
+
+/// A recorded, priced cloud Account is probed: two calls, each reserved
+/// before it was sent and settled from the reply's usage; the probe is
+/// stored; the claimed file chips are said as not probed, and no file
+/// fixture is sent off this Mac.
+#[tokio::test]
+async fn a_recorded_priced_cloud_account_is_probed_through_the_ledger() {
+    let env = env();
+    env.add_anthropic().await;
+    let root = env.project("recorded", true, "");
+    env.approve(&root, vec![anthropic_at_443()]);
+    let fake = replaying();
+
+    let (ran, _keys) = env.probe(&root, &fake).await;
+
+    // The recorded reply is prose, so the tool call part fails: a judged
+    // probe, stored as failed (exit 1), as for any Account.
+    let urls: Vec<String> = fake.requests().into_iter().map(|r| r.url).collect();
+    assert_eq!(
+        urls,
+        vec![ANTHROPIC_MESSAGES.to_string(); 2],
+        "{}",
+        ran.all()
+    );
+    for r in fake.requests() {
+        let body = String::from_utf8_lossy(&r.body).to_string();
+        assert!(
+            !body.contains("\"document\"") && !body.contains("\"image\""),
+            "no file fixture off this Mac: {body}"
+        );
+    }
+    let rows = env.probes(&root);
+    assert_eq!(rows.len(), 1, "{}", ran.all());
+    assert_eq!(rows[0].account_id, "anthropic");
+    let spend = env.spend(&root);
+    assert_eq!(spend.len(), 2, "one reservation per call: {spend:?}");
+    for (state, usd, input, output) in &spend {
+        assert_eq!(state, "settled");
+        assert_eq!(*input, Some(310), "{spend:?}");
+        assert!(output.is_some_and(|o| o > 0), "{spend:?}");
+        assert!(usd.is_some_and(|u| u > 0), "{spend:?}");
+    }
+    let all = ran.all();
+    assert!(all.contains("not probed"), "{all}");
+    assert!(all.contains("off this Mac"), "{all}");
+    assert!(!all.contains(ANTHROPIC_CANARY));
+}
+
+/// With no recorded destination, the probe is refused in the run's words
+/// (the destination and Reload), with nothing read, sent or stored.
+#[tokio::test]
+async fn an_unrecorded_cloud_account_is_not_probed() {
+    let env = env();
+    env.add_anthropic().await;
+    let root = env.project("unrecorded", true, "");
+    env.approve(&root, Vec::new());
+    let fake = replaying();
+
+    let (ran, keys) = env.probe(&root, &fake).await;
+
+    refused_with_nothing(&env, &root, &ran, &fake, &keys);
+    for word in ["api.anthropic.com:443", "has not approved", "Reload"] {
+        assert!(ran.all().contains(word), "{word}: {}", ran.all());
+    }
+}
+
+/// A project with no approved grant set is held: no probe on a cloud
+/// Account.
+#[tokio::test]
+async fn a_held_project_is_not_probed_on_a_cloud_account() {
+    let env = env();
+    env.add_anthropic().await;
+    let root = env.project("held", true, "");
+    let fake = replaying();
+
+    let (ran, keys) = env.probe(&root, &fake).await;
+
+    refused_with_nothing(&env, &root, &ran, &fake, &keys);
+}
+
+/// A model `models/prices.yaml` does not price cannot be reserved: refused.
+#[tokio::test]
+async fn an_unpriced_cloud_model_is_not_probed() {
+    let env = env();
+    env.add_anthropic().await;
+    let root = env.project("unpriced", false, "");
+    env.approve(&root, vec![anthropic_at_443()]);
+    let fake = replaying();
+
+    let (ran, keys) = env.probe(&root, &fake).await;
+
+    refused_with_nothing(&env, &root, &ran, &fake, &keys);
+    assert!(ran.all().contains("models/prices.yaml"), "{}", ran.all());
+}
+
+/// A company week cap the first call's reservation would pass refuses it
+/// before anything is sent; nothing is stored.
+#[tokio::test]
+async fn a_probe_over_the_company_week_sends_nothing() {
+    let env = env();
+    env.add_anthropic().await;
+    let root = env.project("capped", true, "budget:\n  per_week: 0\n");
+    env.approve(&root, vec![anthropic_at_443()]);
+    let fake = replaying();
+
+    let (ran, _keys) = env.probe(&root, &fake).await;
+
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    assert!(fake.requests().is_empty(), "nothing sent: {}", ran.all());
+    assert!(env.probes(&root).is_empty(), "nothing stored");
+    assert!(env.spend(&root).is_empty(), "nothing reserved");
+    assert!(ran.all().contains("company week"), "{}", ran.all());
+}

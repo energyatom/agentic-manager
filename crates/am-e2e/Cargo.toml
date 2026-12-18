@@ -773,6 +773,10 @@ name = "rule_11_budget_assistant"
 path = "tests/trust/rule_11_budget_assistant.rs"
 
 [[test]]
+name = "rule_11_budget_probe"
+path = "tests/trust/rule_11_budget_probe.rs"
+
+[[test]]
 name = "rule_11_budget_branches"
 path = "tests/trust/rule_11_budget_branches.rs"
 
@@ -1106,6 +1110,14 @@ path = "tests/trust/widening_hold_line.rs"
 [[test]]
 name = "widening_reload_last_owner"
 path = "tests/trust/widening_reload_last_owner.rs"
+
+[[test]]
+name = "widening_writer_last_owner"
+path = "tests/trust/widening_writer_last_owner.rs"
+
+[[test]]
+name = "widening_reload_source_accounts"
+path = "tests/trust/widening_reload_source_accounts.rs"
 
 # Story 4.6: the extract child binary (src/bin/extract_child.rs).
 [dependencies]

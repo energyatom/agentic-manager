@@ -601,30 +601,36 @@ fn sums(conn: &Connection, filter: &Filter, currency: &str) -> Result<Sums, Stor
         })
     })?;
     if let Filter::CompanyWeek(week) = filter {
-        let a: Sums = conn.query_row(
-            "SELECT
-                COALESCE(SUM(CASE WHEN currency = ?1 AND state = 'settled' THEN settled_micro_company ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN currency = ?1 AND state <> 'settled' THEN reserved_micro_company ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN currency IS NOT ?1 THEN 1 ELSE 0 END), 0)
-             FROM assistant_spend WHERE week = ?2",
-            params![currency, week],
-            |r| {
-                Ok(Sums {
-                    settled: r.get(0)?,
-                    reserved: r.get(1)?,
-                    unchecked: r.get(2)?,
-                })
-            },
-        )?;
-        let add = |x: i64, y: i64| {
-            x.checked_add(y)
-                .ok_or_else(|| StoreError::Invalid("a scope's spend does not fit".into()))
-        };
-        out = Sums {
-            settled: add(out.settled, a.settled)?,
-            reserved: add(out.reserved, a.reserved)?,
-            unchecked: add(out.unchecked, a.unchecked)?,
-        };
+        // The Assistant's spend (story 4.2) and a probe's (story 4.18d)
+        // have no run, and count toward the company week.
+        for table in ["assistant_spend", "probe_spend"] {
+            let a: Sums = conn.query_row(
+                &format!(
+                    "SELECT
+                    COALESCE(SUM(CASE WHEN currency = ?1 AND state = 'settled' THEN settled_micro_company ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN currency = ?1 AND state <> 'settled' THEN reserved_micro_company ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN currency IS NOT ?1 THEN 1 ELSE 0 END), 0)
+                 FROM {table} WHERE week = ?2"
+                ),
+                params![currency, week],
+                |r| {
+                    Ok(Sums {
+                        settled: r.get(0)?,
+                        reserved: r.get(1)?,
+                        unchecked: r.get(2)?,
+                    })
+                },
+            )?;
+            let add = |x: i64, y: i64| {
+                x.checked_add(y)
+                    .ok_or_else(|| StoreError::Invalid("a scope's spend does not fit".into()))
+            };
+            out = Sums {
+                settled: add(out.settled, a.settled)?,
+                reserved: add(out.reserved, a.reserved)?,
+                unchecked: add(out.unchecked, a.unchecked)?,
+            };
+        }
     }
     Ok(out)
 }
@@ -1543,6 +1549,236 @@ pub(crate) fn settle_assistant(
         Some(json!({
             "at_reservation": usage.is_none(),
             "currency": currency,
+            "settled_micro_company": company,
+            "settled_micro_usd": usd,
+        })),
+    ))
+}
+
+/// Story 4.18d (AD-9; DR-276, DR-285): a capability probe's call on an
+/// Account off this Mac, reserved in `probe_spend` after the company week
+/// is checked. Only a person reserves it: the probe is the owner's
+/// command.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reserve_probe(
+    tx: &Transaction,
+    actor: &Actor,
+    (call_id, account_id, model): (&str, &str, &str),
+    price: &am_domain::money::CallPrice,
+    rate: &Rate,
+    (counted_input_tokens, max_output_tokens): (u64, u32),
+    (week, month): (&str, &str),
+    company_week: Option<i64>,
+    now: &str,
+) -> Result<Vec<Entry>, StoreError> {
+    if !matches!(actor, Actor::Human { .. }) {
+        return Err(refused(format!(
+            "only a person's probe reserves its spend; {} cannot",
+            actor.describe()
+        )));
+    }
+    let currency = &rate.currency;
+    if currency.len() != 3 || !currency.chars().all(|c| c.is_ascii_uppercase()) {
+        return Err(refused(format!(
+            "the currency `{currency}` is not a three-letter ISO 4217 code in capitals"
+        )));
+    }
+    if week
+        .parse::<jiff::civil::Date>()
+        .map_or(true, |d| d.to_string() != week)
+    {
+        return Err(refused(format!("the budget week `{week}` is not a date")));
+    }
+    month_span(month)?;
+    let money: Money = am_domain::money::cost(
+        price,
+        rate,
+        counted_input_tokens,
+        u64::from(max_output_tokens),
+    )
+    .map_err(|e| refused(format!("the probe's call cannot be reserved: {e}")))?;
+    let mut scopes = Vec::new();
+    if let Some(cap) = company_week {
+        scopes.push(Scope {
+            scope: CapScope::CompanyWeek,
+            key: String::new(),
+            period: week.to_string(),
+            cap,
+            filter: Some(Filter::CompanyWeek(week)),
+        });
+    }
+    let passed = check_scopes(tx, &scopes, currency, money.company_micro, |_| Vec::new())?;
+    let counted = i64::try_from(counted_input_tokens)
+        .map_err(|_| refused("the counted prompt tokens do not fit".into()))?;
+    tx.execute(
+        "INSERT INTO probe_spend (id, account_id, model, state, currency, reserved_micro_usd, reserved_micro_company,
+             rate_snapshot, input_micro_usd_per_mtok, output_micro_usd_per_mtok, company_micro_per_usd, prices_updated,
+             counted_input_tokens, max_output_tokens, local, week, month, created_at)
+         VALUES (?1, ?2, ?3, 'reserved', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+        params![
+            call_id,
+            account_id,
+            model,
+            currency,
+            money.usd_micro,
+            money.company_micro,
+            rate.snapshot,
+            price.input_micro_usd_per_mtok,
+            price.output_micro_usd_per_mtok,
+            rate.company_micro_per_usd,
+            rate.prices_updated,
+            counted,
+            i64::from(max_output_tokens),
+            i64::from(price.local),
+            week,
+            month,
+            now
+        ],
+    )?;
+    let mut entries = vec![(
+        "probe_call.reserved".into(),
+        call_id.to_string(),
+        Some(json!({
+            "account": account_id,
+            "currency": currency,
+            "counted_input_tokens": counted,
+            "max_output_tokens": max_output_tokens,
+            "model": model,
+            "month": month,
+            "rate_snapshot": rate.snapshot,
+            "reserved_micro_company": money.company_micro,
+            "reserved_micro_usd": money.usd_micro,
+            "week": week,
+        })),
+    )];
+    // The 80% alert is the app's notice (AD-28), raised by the ledger, not
+    // by the person whose probe passed the cap check.
+    let app = Actor::System {
+        component: "ledger".into(),
+    };
+    entries.extend(record_alerts(tx, &app, &passed, currency, None, now)?);
+    Ok(entries)
+}
+
+/// Story 4.18d: a probe's settlement, priced at its reservation's terms,
+/// or at the reservation when there is no usage; once; by a person.
+pub(crate) fn settle_probe(
+    tx: &Transaction,
+    actor: &Actor,
+    call_id: &str,
+    usage: Option<am_domain::Usage>,
+    now: &str,
+) -> Result<Entry, StoreError> {
+    if !matches!(actor, Actor::Human { .. }) {
+        return Err(refused(format!(
+            "only a person's probe settles its spend; {} cannot",
+            actor.describe()
+        )));
+    }
+    type Row = (
+        String,
+        i64,
+        i64,
+        i64,
+        i64,
+        Option<i64>,
+        i64,
+        String,
+        String,
+        String,
+    );
+    let row: Option<Row> = tx
+        .query_row(
+            "SELECT currency, reserved_micro_usd, reserved_micro_company, input_micro_usd_per_mtok,
+                    output_micro_usd_per_mtok, company_micro_per_usd, local, rate_snapshot, account_id, model
+             FROM probe_spend WHERE id = ?1 AND state = 'reserved'",
+            params![call_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        currency,
+        r_usd,
+        r_company,
+        input_price,
+        output_price,
+        per_usd,
+        local,
+        snapshot,
+        account,
+        model,
+    )) = row
+    else {
+        return Err(refused(format!(
+            "the probe's call {call_id} is not an open reservation"
+        )));
+    };
+    let (usd, company) = match usage {
+        Some(u) => {
+            let price = am_domain::money::CallPrice {
+                input_micro_usd_per_mtok: input_price,
+                output_micro_usd_per_mtok: output_price,
+                local: local == 1,
+            };
+            let rate = Rate {
+                currency: currency.clone(),
+                company_micro_per_usd: per_usd,
+                snapshot,
+                prices_updated: None,
+            };
+            let m = am_domain::money::cost(&price, &rate, u.input_tokens, u.output_tokens)
+                .map_err(|e| refused(format!("the probe's call cannot be settled: {e}")))?;
+            (m.usd_micro, m.company_micro)
+        }
+        None => (r_usd, r_company),
+    };
+    let tokens = |n: u64| {
+        i64::try_from(n).map_err(|_| {
+            refused(format!(
+                "the probe's call {call_id} reports a token count that does not fit"
+            ))
+        })
+    };
+    let (input_tokens, output_tokens) = match usage {
+        Some(u) => (
+            Some(tokens(u.input_tokens)?),
+            Some(tokens(u.output_tokens)?),
+        ),
+        None => (None, None),
+    };
+    tx.execute(
+        "UPDATE probe_spend SET state = 'settled', settled_micro_usd = ?2, settled_micro_company = ?3,
+             input_tokens = ?4, output_tokens = ?5, settled_at = ?6 WHERE id = ?1 AND state = 'reserved'",
+        params![
+            call_id,
+            usd,
+            company,
+            input_tokens,
+            output_tokens,
+            now
+        ],
+    )?;
+    Ok((
+        "probe_call.settled".into(),
+        call_id.to_string(),
+        Some(json!({
+            "account": account,
+            "at_reservation": usage.is_none(),
+            "currency": currency,
+            "model": model,
             "settled_micro_company": company,
             "settled_micro_usd": usd,
         })),
