@@ -17,14 +17,19 @@ You need: the branch built, a project folder that has been opened once with
 
 ## 0. Set two names for this session
 
-Build the binary from the PR branch:
+Check out the PR branch in a separate folder, so your main checkout (and
+any worktree already on this branch) is left as it is:
 
 ```bash
-cd ~/Developer/agentic-manager && git fetch origin && git switch story/4-14 && git pull --ff-only
+cd ~/Developer/agentic-manager && git fetch origin && git worktree add --detach ~/am-4-14 origin/story/4-14
 ```
 
+Expected: `HEAD is now at <sha> ...`.
+
+Build the binary from it:
+
 ```bash
-export CARGO_TARGET_DIR=~/cargo-target/owner-4-14 && cargo build --release -p am-app --bin agentic --bin agentic-extract
+cd ~/am-4-14 && export CARGO_TARGET_DIR=~/cargo-target/owner-4-14 && cargo build --release -p am-app --bin agentic --bin agentic-extract
 ```
 
 Expected: `Finished release profile`.
@@ -160,10 +165,11 @@ written to a file; sign in with `agentic open`"). If the mode is not
 finding for the PR.
 
 ```bash
-grep -c 'pairing code ' "$SVC_LOG"
+grep -c 'agentic: pairing code ' "$SVC_LOG"
 ```
 
-Expected: `0` (no pairing code is ever written to the log).
+Expected: `0` (a code line starts `agentic: pairing code `; the log's
+"no pairing code is written to a file" line does not match).
 
 ## 8. `agentic open` lands signed in
 
@@ -338,13 +344,23 @@ chmod 700 "$HOME/Library/Application Support/agentic-manager" && stat -f '%Lp' "
 
 Expected: `700`.
 
-Put the repository back on main:
+If you stopped partway through step 12 (after `agentic stop`, before the
+release), the project is still stopped. Release it:
 
 ```bash
-cd ~/Developer/agentic-manager && git switch main
+agentic stop --release --project "$AM_PROJECT"
 ```
 
-Expected: `Switched to branch 'main'`.
+Expected: you are asked to type `release`; type it. (Skip this if step 12
+finished.)
+
+Remove the check-out folder from step 0 (your main checkout is untouched):
+
+```bash
+cd ~/Developer/agentic-manager && git worktree remove ~/am-4-14
+```
+
+Expected: no output; `git worktree list` no longer shows `~/am-4-14`.
 
 Remove the copied binaries and the build folder if you no longer want them:
 
