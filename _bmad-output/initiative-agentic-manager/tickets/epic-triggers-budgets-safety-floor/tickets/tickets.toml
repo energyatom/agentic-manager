@@ -324,6 +324,17 @@ hitl = false
 risk = "high"
 
 [[entry]]
+id = 41
+type = "story"
+title = "A PEM private-key block over 16 KiB keeps a base64-redacting tail in the stream redactor"
+description = "(Owner, 2026-12-19, PR 225 answers: \"DR-212 becomes must-close before v0.1; build the PEM tail fix as a small story next\"; register DR-212; arch AD-17, RULE-12.) The `StreamRedactor` (am-domain `redaction.rs`) holds a PEM private-key block line by line up to 16 KiB; past that bound the rest of a large block streams out as written (story 2.5's S3), and a block ended early by a non-body line (a lone header, or a body behind a `cat -n`, `grep` file-name, diff `-` or `> ` prefix) gets a base64-redacting tail of only 16 KiB. After this story a PEM block that passes its 16 KiB bound, or is ended early, gets a tail until its end line or 1 MiB in which each line goes out with every run of 16 or more base64 characters as `[redacted]` (the same tail story 4.27 gives a PGP armored key); a line over the 64 KiB cap inside that tail goes out with its base64 runs redacted too; a new private-key header in the tail is still held as its own block; past 1 MiB the stream goes on as written (bounded). Story 2.5's test that pinned \"the stream resumes after the bound\" is changed to the owner's decision. No migration, no config field, no new crate, no API change."
+verify = "Written first, failing on their own assertions, with the red run logged, canary values only: a 20, 40 and 200 KiB PEM block pushed whole and in 7-byte pieces leaks no body line and no run of 16 or more base64 characters, and the log lines around it come out as written; the same for a 40 KiB block behind a `cat -n`, `grep` file-name, diff `-` and `> ` prefix; two blocks over 16 KiB back to back leak nothing; a PEM block over 16 KiB beside a PGP armored key, either order, leaks no PEM body; the end line ends the tail and the lines after it come out as written; a block with no end line leaks nothing within 16 KiB plus 1 MiB and the stream goes on as written past it; story 2.5's past-the-bound test now expects the redacted tail; the rule_12 suite stays green."
+covers = ["R12"]
+after = [27]
+hitl = false
+risk = "high"
+
+[[entry]]
 id = 19
 type = "story"
 title = "The Company A sample ships synthetic drop files for Table T1"

@@ -202,6 +202,11 @@ const BLOCK_BOUND: usize = 16 * 1024;
 /// round 3, S3 and S4): enough for any key or end line.
 const TAIL_BOUND: usize = 1024;
 
+/// Story 4.41 (DR-212; owner, 2026-12-19): after a held block passes its
+/// 16 KiB bound or ends early, how far its tail goes, until the block's
+/// end line, with every base64 run redacted.
+const OVERFLOW_TAIL_BOUND: usize = 1024 * 1024;
+
 /// Redacts a stream of text written in pieces (a command's stdout, say)
 /// (story 2.5, review round 1, I3). A complete line goes out, redacted, on
 /// [`StreamRedactor::push`]; the rest of a line is held back until its line
@@ -229,17 +234,27 @@ const TAIL_BOUND: usize = 1024;
 ///   words of 16 or more letters come out as `[redacted]` too: it fails
 ///   closed and is bounded, and output that holds no header is never
 ///   changed this way. A new private-key header in that tail is held as a
-///   block of its own (review round 5, U1).
+///   block of its own (review round 5, U1);
+/// - story 4.41 (DR-212; owner, 2026-12-19, must close before v0.1): the
+///   tail runs until the block's end line or 1 MiB, not 16 KiB, both when
+///   a line ends the block early and when the block passes its 16 KiB
+///   bound (held lines, or a held line still being written; the held part
+///   goes out as `[redacted]`), and a line over the 64 KiB cap in the tail
+///   has its base64 runs redacted too. So a PEM body over 16 KiB, plain or
+///   behind a prefix, never comes out, and a lone header over-redacts
+///   base64 runs of 16 or more characters for 1 MiB: it fails closed and
+///   is bounded. Past 1 MiB the stream goes on as written.
 #[derive(Default)]
 pub struct StreamRedactor {
     /// The current line, not ended yet.
     pending: String,
     /// The held PEM block's complete lines, from its `-----BEGIN` on.
     block: Option<String>,
-    /// After a held block ended early (a line that cannot be PEM body): how
-    /// much of its tail has gone by. Until its end line or 16 KiB, each line
-    /// goes out at once with every run of 16 or more base64 characters
-    /// redacted (review round 4, T1).
+    /// After a held block ended (early, on a line that cannot be PEM body,
+    /// or past its 16 KiB bound): how much of its tail has gone by. Until
+    /// its end line or 1 MiB, each line goes out at once with every run of
+    /// 16 or more base64 characters redacted (review round 4, T1; story
+    /// 4.41).
     tail: Option<usize>,
 }
 
@@ -320,7 +335,7 @@ impl StreamRedactor {
     }
 
     /// Lines of a block's tail, each out at once with its base64 runs
-    /// redacted, until the block's end line or 16 KiB; returns how much was
+    /// redacted, until the block's end line or 1 MiB; returns how much was
     /// used.
     fn tail_lines(&mut self, text: &str, out: &mut String) -> usize {
         let mut used = 0;
@@ -337,7 +352,7 @@ impl StreamRedactor {
             out.push_str(&redact_base64_runs(&redact(line)));
             used += line.len();
             *seen += line.len();
-            if is_pem_end_line(line) || *seen > BLOCK_BOUND {
+            if is_pem_end_line(line) || *seen > OVERFLOW_TAIL_BOUND {
                 self.tail = None;
             }
         }
@@ -372,6 +387,7 @@ impl StreamRedactor {
             used += line.len();
             if block.len() > BLOCK_BOUND {
                 self.block = None;
+                self.tail = Some(0);
                 out.push_str(MARKER);
                 out.push('\n');
                 return used;
@@ -380,11 +396,12 @@ impl StreamRedactor {
         used
     }
 
-    /// Past 16 KiB of a held block: it goes out as `[redacted]`, and the
-    /// current line's last 1 KiB is kept, so an end line split across the
-    /// clear is still seen as a line.
+    /// Past 16 KiB of a held block: it goes out as `[redacted]`, the tail
+    /// starts (story 4.41), and the current line's last 1 KiB is kept, so
+    /// an end line split across the clear is still seen as a line.
     fn clear(&mut self) -> String {
         self.block = None;
+        self.tail = Some(0);
         let keep = floor_boundary(&self.pending, self.pending.len().saturating_sub(TAIL_BOUND));
         self.pending.drain(..keep);
         format!("{MARKER}\n")
@@ -408,7 +425,11 @@ impl StreamRedactor {
                 cut = span.end;
             }
         }
-        let out = redact(&text[..cut]);
+        let mut out = redact(&text[..cut]);
+        // Story 4.41: in a block's tail, a line over the cap is body.
+        if self.tail.is_some() {
+            out = redact_base64_runs(&out);
+        }
         self.pending.drain(..cut);
         out
     }
