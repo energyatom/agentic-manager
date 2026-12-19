@@ -493,6 +493,23 @@ path = "tests/trust/rule_12_leak_scan.rs"
 name = "rule_12_stream"
 path = "tests/trust/rule_12_stream.rs"
 
+# Story 4.27 (DR-208, DR-211): PGP private-key blocks, and a registered
+# value's case variants, percent-encoded and double-escaped JSON forms.
+[[test]]
+name = "rule_12_redaction_forms"
+path = "tests/trust/rule_12_redaction_forms.rs"
+
+# Story 4.27 (DR-329): the Host or Origin refusal's log line is
+# rate-limited (a process-wide subscriber; one test in its own binary).
+[[test]]
+name = "rule_15_refusal_log"
+path = "tests/trust/rule_15_refusal_log.rs"
+
+# Story 4.27 (DR-311): a TLS or DNS failure's words do not name the host.
+[[test]]
+name = "rule_09_failure_words"
+path = "tests/trust/rule_09_failure_words.rs"
+
 # Story 3.26: the weekly local smoke test's repo scans and fixture
 # (tests/trust/rule_smoke_local.rs).
 [[test]]

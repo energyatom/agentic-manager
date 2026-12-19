@@ -20,8 +20,10 @@
 //!
 //! [`redact`] replaces every key-shaped token whole, and every run of 16 or
 //! more bytes that is a piece of a registered value, of its JSON-escaped
-//! forms (with and without `\/`) or of its `{:?}` form (between the
-//! quotes), by [`MARKER`];
+//! forms (with and without `\/`), of its `{:?}` form (between the
+//! quotes), or (story 4.27, DR-211) of its percent-encoded and
+//! twice-JSON-escaped forms, in any ASCII case, by [`MARKER`]; a PGP
+//! armored private key is a key shape like a PEM block (DR-208);
 //! overlapping matches become one marker, so a registered `Bearer <key>`
 //! goes whole and no character of overlapping copies is left. Every sink
 //! calls it before text leaves the process or is stored: the log sink and
@@ -101,7 +103,11 @@ pub fn register(value: &str) {
         return;
     }
     reg.values.push(value.to_string());
+    // Story 4.27 (DR-211): forms are kept ASCII-lowercased and texts are
+    // compared lowercased, so any case variant matches (the byte length is
+    // the same, so a span in the folded text is the span in the text).
     for form in forms_of(value) {
+        let form = form.to_ascii_lowercase();
         if reg.forms.contains(&form) {
             continue;
         }
@@ -138,8 +144,10 @@ pub fn holds_secret_whole(text: &str) -> bool {
         return true;
     }
     let reg = REGISTRY.read().unwrap_or_else(|e| e.into_inner());
+    let folded = text.to_ascii_lowercase();
     reg.forms.iter().any(|form| {
-        text.as_bytes()
+        folded
+            .as_bytes()
             .windows(form.len())
             .any(|w| w == form.as_slice())
     })
@@ -202,6 +210,11 @@ const BLOCK_BOUND: usize = 16 * 1024;
 /// round 3, S3 and S4): enough for any key or end line.
 const TAIL_BOUND: usize = 1024;
 
+/// Story 4.27, review round 1 (M1): after a held block passes its 16 KiB
+/// bound (a large armored PGP key, say), how far its tail goes, until the
+/// block's end line, with every base64 run redacted.
+const OVERFLOW_TAIL_BOUND: usize = 1024 * 1024;
+
 /// Redacts a stream of text written in pieces (a command's stdout, say)
 /// (story 2.5, review round 1, I3). A complete line goes out, redacted, on
 /// [`StreamRedactor::push`]; the rest of a line is held back until its line
@@ -229,18 +242,31 @@ const TAIL_BOUND: usize = 1024;
 ///   words of 16 or more letters come out as `[redacted]` too: it fails
 ///   closed and is bounded, and output that holds no header is never
 ///   changed this way. A new private-key header in that tail is held as a
-///   block of its own (review round 5, U1).
+///   block of its own (review round 5, U1);
+/// - story 4.27, review rounds 1 and 2: for a PGP armored key's block the
+///   tail runs until its end line or 1 MiB, not 16 KiB, both when the block
+///   passes its 16 KiB bound (held lines, or a held line still being
+///   written; the held part goes out as `[redacted]`) and when a line ends
+///   it early (a lone PGP header, or a body behind a prefix), so a large
+///   armored key (subkeys, a photo ID) leaks no body line. So a lone PGP
+///   header (`grep` printing only the header, say) over-redacts base64 runs
+///   of 16 or more characters for 1 MiB: it fails closed. A PEM block keeps
+///   the 16 KiB tail, and past its bound streams on as before (DR-212,
+///   must-close before v0.1 in its own story).
 #[derive(Default)]
 pub struct StreamRedactor {
     /// The current line, not ended yet.
     pending: String,
     /// The held PEM block's complete lines, from its `-----BEGIN` on.
     block: Option<String>,
-    /// After a held block ended early (a line that cannot be PEM body): how
-    /// much of its tail has gone by. Until its end line or 16 KiB, each line
+    /// After a held block ended (early, on a line that cannot be PEM body,
+    /// or a PGP block past its bound): how much of its tail has gone by, and
+    /// the tail's own bound. Until its end line or that bound, each line
     /// goes out at once with every run of 16 or more base64 characters
-    /// redacted (review round 4, T1).
-    tail: Option<usize>,
+    /// redacted (review round 4, T1). The bound is 16 KiB for a PEM block
+    /// ended early, and 1 MiB for a PGP block, ended early or past its bound
+    /// (story 4.27, review rounds 1 and 2).
+    tail: Option<(usize, usize)>,
 }
 
 impl StreamRedactor {
@@ -320,12 +346,12 @@ impl StreamRedactor {
     }
 
     /// Lines of a block's tail, each out at once with its base64 runs
-    /// redacted, until the block's end line or 16 KiB; returns how much was
-    /// used.
+    /// redacted, until the block's end line or the tail's bound (16 KiB for
+    /// a PEM block, 1 MiB for a PGP block); returns how much was used.
     fn tail_lines(&mut self, text: &str, out: &mut String) -> usize {
         let mut used = 0;
         for line in text.split_inclusive('\n') {
-            let Some(seen) = self.tail.as_mut() else {
+            let Some((seen, bound)) = self.tail.as_mut() else {
                 break;
             };
             // A new private-key header ends the tail, unused, so the stream
@@ -337,7 +363,7 @@ impl StreamRedactor {
             out.push_str(&redact_base64_runs(&redact(line)));
             used += line.len();
             *seen += line.len();
-            if is_pem_end_line(line) || *seen > BLOCK_BOUND {
+            if is_pem_end_line(line) || *seen > *bound {
                 self.tail = None;
             }
         }
@@ -363,7 +389,14 @@ impl StreamRedactor {
             if !is_pem_body_line(line) {
                 let held = std::mem::take(block);
                 self.block = None;
-                self.tail = Some(0);
+                // Story 4.27, review round 2: a PGP key's early-ended block
+                // (a body behind a prefix) keeps the long tail.
+                let bound = if is_pgp_block(&held) {
+                    OVERFLOW_TAIL_BOUND
+                } else {
+                    BLOCK_BOUND
+                };
+                self.tail = Some((0, bound));
                 out.push_str(&redact(held.trim_end_matches('\n')));
                 out.push('\n');
                 return used;
@@ -371,6 +404,7 @@ impl StreamRedactor {
             block.push_str(line);
             used += line.len();
             if block.len() > BLOCK_BOUND {
+                self.tail = is_pgp_block(block).then_some((0, OVERFLOW_TAIL_BOUND));
                 self.block = None;
                 out.push_str(MARKER);
                 out.push('\n');
@@ -384,7 +418,11 @@ impl StreamRedactor {
     /// current line's last 1 KiB is kept, so an end line split across the
     /// clear is still seen as a line.
     fn clear(&mut self) -> String {
-        self.block = None;
+        self.tail = self
+            .block
+            .take()
+            .filter(|b| is_pgp_block(b))
+            .map(|_| (0, OVERFLOW_TAIL_BOUND));
         let keep = floor_boundary(&self.pending, self.pending.len().saturating_sub(TAIL_BOUND));
         self.pending.drain(..keep);
         format!("{MARKER}\n")
@@ -408,7 +446,15 @@ impl StreamRedactor {
                 cut = span.end;
             }
         }
-        let out = redact(&text[..cut]);
+        let mut out = redact(&text[..cut]);
+        // Story 4.27 (M1): in a large PGP block's tail, a line over the cap
+        // is body.
+        if self
+            .tail
+            .is_some_and(|(_, bound)| bound == OVERFLOW_TAIL_BOUND)
+        {
+            out = redact_base64_runs(&out);
+        }
         self.pending.drain(..cut);
         out
     }
@@ -461,7 +507,7 @@ impl<'a> HeaderFinder<'a> {
                 from = begin + PEM_BEGIN.len();
                 continue;
             };
-            let body = header + PEM_PRIVATE.len();
+            let body = label_end(self.text, header);
             if self.last_end.is_none_or(|e| e < body) {
                 return Some(begin);
             }
@@ -470,7 +516,7 @@ impl<'a> HeaderFinder<'a> {
             while let Some(at) = self.ends.at_or_after(search) {
                 let line = self.lines.at_or_after(at).unwrap_or(self.text.len());
                 if let Some(tail) = self.privates.at_or_after(at).filter(|p| *p < line) {
-                    end = Some(tail + PEM_PRIVATE.len());
+                    end = Some(label_end(self.text, tail));
                     break;
                 }
                 search = at + PEM_END.len();
@@ -526,6 +572,15 @@ fn is_pem_header_line(line: &str) -> bool {
         .is_some_and(|at| line[at..].contains(PEM_PRIVATE))
 }
 
+/// Story 4.27 (M1): a held block whose header is a PGP armored key's
+/// (`PRIVATE KEY BLOCK`), as its first line says.
+fn is_pgp_block(block: &str) -> bool {
+    block
+        .split('\n')
+        .next()
+        .is_some_and(|header| header.contains("PRIVATE KEY BLOCK"))
+}
+
 /// A PEM private-key end line: `-----END`, then `PRIVATE KEY-----`.
 fn is_pem_end_line(line: &str) -> bool {
     line.find(PEM_END)
@@ -555,16 +610,51 @@ fn is_pem_body_line(line: &str) -> bool {
 /// A value's forms: raw, JSON-escaped as serde_json writes it, the same
 /// with `/` escaped, and as `{:?}` prints it between its quotes (the quotes
 /// are left, so a redacted JSON or Debug string stays one).
+///
+/// Story 4.27 (DR-211): also percent-encoded (every byte outside RFC
+/// 3986's unreserved set as `%XX`; hex in either case matches, as every
+/// form is compared case-folded), the same with a space as `+`, with `/`
+/// kept, and percent-encoded twice (`%252F`), and
+/// JSON-escaped twice (a JSON string inside a JSON string), with and
+/// without `\/` at either level.
 fn forms_of(value: &str) -> Vec<Vec<u8>> {
     let json = json_escaped(value);
+    let json_slash = json.replace('/', "\\/");
     let debug = format!("{value:?}");
     let debug = debug[1..debug.len() - 1].to_string();
+    let percent = percent_encoded(value);
+    let twice = json_escaped(&json);
     vec![
         value.as_bytes().to_vec(),
         json.as_bytes().to_vec(),
-        json.replace('/', "\\/").into_bytes(),
+        json_slash.as_bytes().to_vec(),
         debug.into_bytes(),
+        percent.replace("%20", "+").into_bytes(),
+        // Review round 1, L5: `/` kept (Python's `quote`), and encoded twice.
+        percent.replace("%2F", "/").into_bytes(),
+        percent_encoded(&percent).into_bytes(),
+        percent.into_bytes(),
+        twice.replace('/', "\\/").into_bytes(),
+        twice.into_bytes(),
+        json_escaped(&json_slash).into_bytes(),
     ]
+}
+
+/// `text` with every byte outside RFC 3986's unreserved set (letters,
+/// digits, `-`, `.`, `_`, `~`) as `%XX`, upper-case hex.
+fn percent_encoded(text: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(text.len() * 3);
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 15)]));
+        }
+    }
+    out
 }
 
 fn json_escaped(text: &str) -> String {
@@ -595,10 +685,12 @@ fn pair_of(a: u8, b: u8) -> usize {
 /// for most positions.
 fn registered_spans(text: &str) -> Vec<Range<usize>> {
     let reg = REGISTRY.read().unwrap_or_else(|e| e.into_inner());
-    let bytes = text.as_bytes();
-    if reg.forms.is_empty() || bytes.len() < PIECE {
+    if reg.forms.is_empty() || text.len() < PIECE {
         return Vec::new();
     }
+    // Story 4.27 (DR-211): matched case-folded (the forms are stored so).
+    let folded = text.to_ascii_lowercase();
+    let bytes = folded.as_bytes();
     let mut spans: Vec<Range<usize>> = Vec::new();
     for i in 0..=bytes.len() - PIECE {
         let pair = pair_of(bytes[i], bytes[i + 1]);
@@ -648,7 +740,25 @@ fn registered_spans(text: &str) -> Vec<Range<usize>> {
 
 const PEM_BEGIN: &str = "-----BEGIN";
 const PEM_END: &str = "-----END";
-const PEM_PRIVATE: &str = "PRIVATE KEY-----";
+/// The label of a private-key header or end line: a PEM block's
+/// `PRIVATE KEY-----`, or a PGP armored key's `PRIVATE KEY BLOCK-----`
+/// (story 4.27, DR-208). Matched without the closing dashes, which
+/// [`label_end`] takes in: a line that lacks them still starts a block
+/// (fails closed).
+const PEM_PRIVATE: &str = "PRIVATE KEY";
+
+/// Where a private-key label found at `at` ends: past an optional ` BLOCK`
+/// (PGP) and the closing `-----`, when they follow.
+fn label_end(text: &str, at: usize) -> usize {
+    let mut end = at + PEM_PRIVATE.len();
+    if text[end..].starts_with(" BLOCK") {
+        end += " BLOCK".len();
+    }
+    if text[end..].starts_with("-----") {
+        end += "-----".len();
+    }
+    end
+}
 
 /// The next match of a pattern at or after a position, for positions that
 /// never go back: each search starts where the last one ended, so all the
@@ -697,13 +807,13 @@ fn pem_blocks(text: &str) -> Vec<(Range<usize>, bool)> {
             from = begin + PEM_BEGIN.len();
             continue;
         };
-        let body = header + PEM_PRIVATE.len();
+        let body = label_end(text, header);
         let mut end = None;
         let mut search = body;
         while let Some(at) = ends.at_or_after(search) {
             let line = lines.at_or_after(at).unwrap_or(text.len());
             if let Some(tail) = privates.at_or_after(at).filter(|p| *p < line) {
-                end = Some(tail + PEM_PRIVATE.len());
+                end = Some(label_end(text, tail));
                 break;
             }
             search = at + PEM_END.len();
