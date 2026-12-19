@@ -193,6 +193,12 @@ const KNOWN: &[&str] = &[
     // Reload closes the hold notice once a fresh hold says not held; Human
     // only, it resumes no schedule and raises no cap (run_path_hold_notice).
     "CloseHeldNotice",
+    // Story 4.18d: a capability probe's call on a paid key, reserved and
+    // settled in `probe_spend`; Human only (the probe is the owner's
+    // command), it resumes no schedule and raises no cap
+    // (rule_11_budget_probe).
+    "ReserveProbeCall",
+    "SettleProbeCall",
 ];
 
 /// A new writer command fails here until it is classified (does it resume

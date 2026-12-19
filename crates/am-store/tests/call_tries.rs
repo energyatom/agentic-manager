@@ -465,7 +465,7 @@ UPDATE inbox_items SET status = 'resolved', decision = 'answer', note = 'use the
 /// by SQL aborts.
 #[test]
 fn migration_0030_marks_every_old_word_untrusted_and_changes_no_value() {
-    assert_eq!(SCHEMA_VERSION, 52);
+    assert_eq!(SCHEMA_VERSION, 53);
     let dir = tempfile::tempdir().unwrap();
     let path = database_at_29(dir.path());
 
