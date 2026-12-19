@@ -18,7 +18,7 @@ context:
   - '{project-root}/_bmad-output/initiative-agentic-manager/tickets/epic-accounts-model-routing/tickets/story-keys-never-leave-the-keychain-plan.md'
 warnings: []
 deferred: []
-source_seal: c683556cf03982c7c6da3744b3ef5bdcfd5807f7c4a3cefaf77d1973598d9d7b
+source_seal: 6062e35a0a6008da39e6405137aeb1d258eed0916a146396b7608134750ec650
 ---
 
 # Plan: story 4.41, the PEM stream tail past 16 KiB (DR-212, entry 41)
@@ -104,6 +104,24 @@ FAIL am-e2e::rule_12_stream a_one_line_escaped_key_over_the_64_kib_cap_never_com
 Summary [0.882s] 22 tests run: 21 passed, 1 failed, 0 skipped
 ```
 
+## Owner answers on PR 229 (2026-12-19)
+
+1. Fix the `+`/`/`/`=` cut: while the tail is on, `cap()`'s kept-back trailing run also takes `+`, `/` and `=`, so the cut never falls just after one of them with a short piece of a body line before it sent out in the clear. Test first.
+2. The over-redaction when an END line falls inside a cap: accepted, no change.
+3. Question 3 (past 16 KiB + 1 MiB the stream goes on as written): accepted as built.
+- Merged origin/main (bd23b4b, PR 228) with `git merge --no-commit` first. The DR-212 register row conflicted. It was resolved by hand with Edit: PR 228's note is kept, with "built as story 4.41", Target 4.41 and Must close yes.
+
+### Red run of the owner's answer 1
+
+2026-12-19, after the merge, before any source change: `cargo nextest run -p am-e2e --test rule_12_stream --no-fail-fast`.
+
+```
+FAIL am-e2e::rule_12_stream a_one_line_key_cut_after_a_plus_or_slash_at_the_cap_never_comes_out
+  panicked at crates/am-e2e/tests/trust/rule_12_stream.rs:994:9:
+  c25pem+/: a piece of the key came out
+Summary [0.889s] 23 tests run: 22 passed, 1 failed, 0 skipped
+```
+
 ## Verification
 
 - `cargo nextest run -p am-e2e --test rule_12_stream` green; the other rule_12 tests and am-domain, am-app (its logging sink uses the stream) green.
@@ -121,8 +139,10 @@ Summary [0.882s] 22 tests run: 21 passed, 1 failed, 0 skipped
 - Green: `cargo nextest run -p am-domain -p am-app -p am-e2e -E 'package(am-domain) | package(am-app) | binary(/^rule_12/)'`: 1034 passed, 1 skipped.
 - Not run here: the full workspace `just check` runs in git's pre-commit; CI runs both jobs on the PR.
 - Review round 1 fixes (L1, L2 in `cap()`; doc comment on `StreamRedactor`): green on the same filter, 1045 passed, 1 skipped; fmt and clippy `-D warnings` clean on am-domain and am-e2e.
+- Owner answer 1 (`cap()` keeps `+`, `/`, `=` in the trailing run while the tail is on): green on the same filter, 1046 passed, 1 skipped; fmt and clippy clean.
 
 ## Finishes
 
 - finished 2026-12-19T04:39:23Z, source 9ab6fdb795e2
 - finished 2026-12-19T04:59:43Z, source c683556cf039
+- finished 2026-12-19T05:27:14Z, source 6062e35a0a60

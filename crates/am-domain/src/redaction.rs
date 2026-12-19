@@ -415,10 +415,14 @@ impl StreamRedactor {
     fn cap(&mut self) -> String {
         let text = &self.pending;
         let floor = floor_boundary(text, text.len().saturating_sub(TAIL_BOUND));
+        // Story 4.41 (owner, 2026-12-19): in a block's tail the kept-back
+        // run also takes `+`, `/` and `=`, so the cut never falls inside a
+        // base64 run with a short piece of it before the cut in the clear.
+        let in_tail = self.tail.is_some();
         let run = text
             .char_indices()
             .rev()
-            .find(|(_, c)| !token_char(*c))
+            .find(|(_, c)| !(token_char(*c) || in_tail && matches!(c, '+' | '/' | '=')))
             .map_or(0, |(at, c)| at + c.len_utf8());
         let begin = text[floor..].rfind(PEM_BEGIN).map(|n| floor + n);
         let mut cut = run.max(floor).min(begin.unwrap_or(text.len()));

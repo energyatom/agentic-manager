@@ -956,3 +956,45 @@ fn a_one_line_escaped_key_over_the_64_kib_cap_never_comes_out() {
     );
     assert!(out.ends_with("log: after the key\n"));
 }
+
+/// 4.41 (owner, 2026-12-19, PR 229): in a one-line key's tail, the 64 KiB
+/// cap never cuts right after a `+`, `/` or `=` of a body line, so the
+/// short piece of the line before it (here `nc25pem` and its `+`, `/`,
+/// `=`) is never sent out in the clear: the kept-back run takes `+`, `/`
+/// and `=` while the tail is on, and joins the rest of the line.
+#[test]
+fn a_one_line_key_cut_after_a_plus_or_slash_at_the_cap_never_comes_out() {
+    for ending in ["c25pem+/", "c25pem/+", "c25pem+/="] {
+        let mut r = StreamRedactor::new();
+        let mut out = r.push(&format!("{{\"private_key\":\"{}\\n", begin()));
+        // Past the cap once, so the header goes out and the tail is on.
+        let mut first = String::new();
+        let mut n = 0;
+        while first.len() < 70 * 1024 {
+            first.push_str(&tagged_body_line("ONE", n));
+            first.push_str("\\n");
+            n += 1;
+        }
+        out.push_str(&r.push(&first));
+        // Past the cap again, the push ending inside a body line, just
+        // after its `+`, `/` or `=`.
+        let mut second = String::new();
+        while second.len() <= 66 * 1024 {
+            second.push_str(&tagged_body_line("TWO", n));
+            second.push_str("\\n");
+            n += 1;
+        }
+        second.push_str(ending);
+        out.push_str(&r.push(&second));
+        out.push_str(&r.push(&format!(
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo\\n{}\\n\"}}\nlog: after the key\n",
+            end()
+        )));
+        out.push_str(&r.finish());
+        assert!(
+            !out.contains("c25pem"),
+            "{ending}: a piece of the key came out"
+        );
+        assert!(out.ends_with("log: after the key\n"), "{ending}");
+    }
+}
