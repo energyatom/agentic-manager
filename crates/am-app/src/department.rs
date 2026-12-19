@@ -479,6 +479,17 @@ pub(crate) fn print_plan(out: &mut dyn Write, plan: &ImportPlan) {
         "Workflows outside the import that run what it brings (their active schedules and event triggers are paused too, until you resume them)",
         &outside,
     );
+    // Story 4.40: the dashboards listed; nothing is paused for them.
+    let dashboards: Vec<String> = plan
+        .dashboards_shown
+        .iter()
+        .map(|d| format!("{}: {}", d.dashboard, d.why))
+        .collect();
+    section(
+        out,
+        "Dashboards the import brings or that show a table it brings (a dashboard has no schedule or trigger, so nothing is paused for it)",
+        &dashboards,
+    );
     let verdict = if !plan.privilege_widening() {
         "no"
     } else if !plan.errors.is_empty() {

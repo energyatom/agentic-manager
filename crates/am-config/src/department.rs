@@ -348,6 +348,179 @@ pub struct ImportPlan {
     /// active schedules and event triggers too, and the fingerprint covers
     /// them.
     pub outside_paused: Vec<OutsidePause>,
+    /// Story 4.40 (owner, PR 220 Q4): the dashboards the import brings and
+    /// the outside dashboards that show a table it brings, sorted by
+    /// dashboard. A dashboard has no schedule or trigger, so nothing is
+    /// paused for one; they are listed, and the fingerprint covers them.
+    pub dashboards_shown: Vec<ShownDashboard>,
+}
+
+/// Story 4.40: a dashboard the import brings, or an outside one whose card
+/// shows a table the import brings, and why, in words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShownDashboard {
+    pub dashboard: String,
+    pub why: String,
+}
+
+/// Story 4.40: the table, schema, Source and dashboard ids the plan lists
+/// (every such file, changed or not, as story 4.38).
+#[derive(Debug, Clone, Default)]
+struct Brought {
+    tables: BTreeSet<String>,
+    schemas: BTreeSet<String>,
+    sources: BTreeSet<String>,
+    dashboards: BTreeSet<String>,
+}
+
+/// Story 4.40: what the import reaches beyond story 4.38's seats and
+/// hand-offs: seats (id to what it is, in words), workflows reached by
+/// their own steps or team (id to why) and the dashboards listed.
+#[derive(Debug, Clone, Default)]
+struct Traced {
+    seats: BTreeMap<String, String>,
+    workflows: BTreeMap<String, String>,
+    dashboards: Vec<ShownDashboard>,
+}
+
+/// Whether the card query `query` names the view of `table` (`v_<id>`,
+/// a hyphen read as an underscore too), as a whole word, any case.
+fn shows(query: &str, table: &str) -> bool {
+    let q = query.to_ascii_lowercase();
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    [
+        format!("v_{table}"),
+        format!("v_{}", table.replace('-', "_")),
+    ]
+    .iter()
+    .any(|view| {
+        let view = view.to_ascii_lowercase();
+        q.match_indices(&view).any(|(at, _)| {
+            let before = q[..at].chars().next_back().is_none_or(|c| !word(c));
+            let after = q[at + view.len()..].chars().next().is_none_or(|c| !word(c));
+            before && after
+        })
+    })
+}
+
+/// Story 4.40 (owner, PR 220 Q4): the trace from the project as it is
+/// (`before`) and the overlay (`after`): every outside seat whose team owns
+/// or is granted an imported table in either version, or is a team the
+/// import merges with other settings; every workflow whose step writes an
+/// imported table, checks its output against an imported schema or reads
+/// an imported Source, or whose own team is merged; and the dashboards the
+/// import brings or that show a table it brings. Refused when the overlay
+/// cannot be read as a whole: then the trace cannot be computed.
+fn traced(
+    before: &ConfigSnapshot,
+    after: Option<&ConfigSnapshot>,
+    brought: &Brought,
+) -> Result<Traced, String> {
+    let after = after.ok_or_else(|| {
+        "the project with the import laid over it cannot be read as a whole, so the workflows outside the import that read the tables, schemas, Sources and teams it brings cannot be traced".to_string()
+    })?;
+    // Team to the first imported table it owns or is granted.
+    let mut readers: BTreeMap<&str, &str> = BTreeMap::new();
+    for snap in [before, after] {
+        for (id, t) in snap
+            .tables
+            .iter()
+            .filter(|(id, _)| brought.tables.contains(*id))
+        {
+            for team in std::iter::once(&t.team).chain(&t.grants) {
+                readers.entry(team.as_str()).or_insert(id.as_str());
+            }
+        }
+    }
+    let merged: BTreeSet<&str> = after
+        .company
+        .teams
+        .iter()
+        .filter(|t| before.company.teams.iter().any(|b| b.id == t.id && b != *t))
+        .map(|t| t.id.as_str())
+        .collect();
+    let mut out = Traced::default();
+    for (id, seat) in &before.seats {
+        let team = seat.team.as_str();
+        let what = if merged.contains(team) {
+            format!("seat {id}, of the team {team} the import merges with other settings")
+        } else if let Some(table) = readers.get(team) {
+            format!("seat {id}, whose team {team} owns or is granted the imported table {table}")
+        } else {
+            continue;
+        };
+        out.seats.insert(id.clone(), what);
+    }
+    for (id, w) in &before.workflows {
+        let by_step = w.steps.iter().find_map(|st| {
+            let s = &st.id;
+            if let Some(t) = st.table.as_ref().filter(|t| brought.tables.contains(*t)) {
+                return Some(format!("its step {s} writes the imported table {t}"));
+            }
+            if let Some(h) = &st.handoff
+                && let crate::entities::PayloadDecl::Rows(t) = &h.payload
+                && brought.tables.contains(t)
+            {
+                return Some(format!(
+                    "the hand-off of its step {s} carries rows of the imported table {t}"
+                ));
+            }
+            if let Some(x) = st
+                .output_schema
+                .as_ref()
+                .filter(|x| brought.schemas.contains(*x))
+            {
+                return Some(format!(
+                    "its step {s} checks its output against the imported schema {x}"
+                ));
+            }
+            st.sources
+                .iter()
+                .map(|x| x.strip_prefix("source:").unwrap_or(x))
+                .find(|x| brought.sources.contains(*x))
+                .map(|x| format!("its step {s} reads the imported Source {x}"))
+        });
+        let by_team = || {
+            merged.contains(w.team.as_str()).then(|| {
+                format!(
+                    "it is a workflow of the team {} the import merges with other settings",
+                    w.team
+                )
+            })
+        };
+        if let Some(why) = by_step.or_else(by_team) {
+            out.workflows.insert(id.clone(), why);
+        }
+    }
+    let mut shown: BTreeMap<String, String> = BTreeMap::new();
+    for id in after
+        .dashboards
+        .keys()
+        .filter(|d| brought.dashboards.contains(*d))
+    {
+        shown.insert(id.clone(), "the import brings it".into());
+    }
+    for (id, d) in before
+        .dashboards
+        .iter()
+        .filter(|(d, _)| !brought.dashboards.contains(*d))
+    {
+        let found = d.cards.iter().find_map(|c| {
+            brought
+                .tables
+                .iter()
+                .find(|t| shows(&c.query, t))
+                .map(|t| format!("its card {} shows the imported table {t}", c.id))
+        });
+        if let Some(why) = found {
+            shown.insert(id.clone(), why);
+        }
+    }
+    out.dashboards = shown
+        .into_iter()
+        .map(|(dashboard, why)| ShownDashboard { dashboard, why })
+        .collect();
+    Ok(out)
 }
 
 /// Story 4.38: a workflow outside the import that runs what the import
@@ -477,6 +650,18 @@ pub fn outside_reach(
     imported_workflows: &BTreeSet<String>,
     reached_seats: &BTreeMap<String, String>,
 ) -> Vec<OutsidePause> {
+    outside_reach_from(uses, imported_workflows, reached_seats, &BTreeMap::new())
+}
+
+/// [`outside_reach`], with story 4.40's `direct` workflows (id to why:
+/// reached by their own steps or team) as starting points of the fixpoint
+/// too, after a seat or a hand-off reason.
+fn outside_reach_from(
+    uses: &BTreeMap<String, WorkflowUses>,
+    imported_workflows: &BTreeSet<String>,
+    reached_seats: &BTreeMap<String, String>,
+    direct: &BTreeMap<String, String>,
+) -> Vec<OutsidePause> {
     let outside = || {
         uses.iter()
             .filter(|(id, _)| !imported_workflows.contains(*id))
@@ -500,7 +685,10 @@ pub fn outside_reach(
                     .then(|| format!("its step {step} hands off to the imported workflow {to}"))
             })
         };
-        if let Some(w) = by_seat.or_else(by_hand_off) {
+        if let Some(w) = by_seat
+            .or_else(by_hand_off)
+            .or_else(|| direct.get(id).cloned())
+        {
             why.insert(id.clone(), w);
         }
     }
@@ -571,6 +759,10 @@ impl ImportPlan {
         // when there is none, so such a plan keeps 4.11b's fingerprint).
         for o in &self.outside_paused {
             text.push_str(&format!("o\0{}\0{}\n", o.workflow, o.why));
+        }
+        // Story 4.40: the dashboards listed (none: 4.38's fingerprint).
+        for d in &self.dashboards_shown {
+            text.push_str(&format!("d\0{}\0{}\n", d.dashboard, d.why));
         }
         sha256_hex(text.as_bytes())
     }
@@ -936,10 +1128,31 @@ pub fn plan_import(
         .iter()
         .map(|(id, w)| (id.clone(), WorkflowUses::of(w)))
         .collect();
-    let reached = reached_seats(&before, after, &listed, &stems("seats/", ".md"));
-    let outside_paused = outside_reach(&uses, &imported_workflows, &reached);
+    let mut reached = reached_seats(&before, after, &listed, &stems("seats/", ".md"));
+    // Story 4.40: tables, schemas, Sources, dashboards and merged teams.
+    let brought = Brought {
+        tables: stems("tables/", ".yaml"),
+        schemas: stems("schemas/", ".json"),
+        sources: stems("sources/", ".yaml"),
+        dashboards: stems("dashboards/", ".yaml"),
+    };
+    let trace = traced(&before, parts.as_ref(), &brought).unwrap_or_else(|why| {
+        errors.push(Finding {
+            file: COMPANY_FILE.to_string(),
+            line: 1,
+            severity: Severity::Error,
+            message: why,
+            fix: "fix the errors the import brings and import it again".into(),
+        });
+        Traced::default()
+    });
+    for (seat, what) in trace.seats {
+        reached.entry(seat).or_insert(what);
+    }
+    let outside_paused = outside_reach_from(&uses, &imported_workflows, &reached, &trace.workflows);
     Ok(ImportPlan {
         outside_paused,
+        dashboards_shown: trace.dashboards,
         files: listed,
         writes,
         instructions,
@@ -1464,5 +1677,44 @@ impl fmt::Display for FileChange {
             FileChange::Changed => "changed",
             FileChange::Unchanged => "unchanged",
         })
+    }
+}
+
+#[cfg(test)]
+mod trace_tests {
+    //! Story 4.40: a trace that cannot be computed is refused (the plan
+    //! then holds an error, so the apply refuses); a card names a table's
+    //! view only as a whole word.
+    use super::{Brought, shows, traced};
+
+    #[test]
+    fn a_trace_without_the_overlay_is_refused() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/projects/import-outside");
+        let before = crate::load(&root)
+            .unwrap()
+            .snapshot
+            .expect("the fixture loads");
+        let brought = Brought {
+            tables: ["tally".to_string()].into(),
+            ..Brought::default()
+        };
+        let refused = traced(&before, None, &brought).unwrap_err();
+        assert!(refused.contains("cannot be traced"), "{refused}");
+        let found = traced(&before, Some(&before), &brought).unwrap();
+        assert!(
+            found.workflows.contains_key("kept"),
+            "{:?}",
+            found.workflows
+        );
+    }
+
+    #[test]
+    fn a_card_names_a_view_only_as_a_whole_word() {
+        assert!(shows("SELECT count(*) FROM v_tally", "tally"));
+        assert!(shows("select * from V_TALLY where x = 1", "tally"));
+        assert!(shows("SELECT * FROM v_open_items", "open-items"));
+        assert!(!shows("SELECT * FROM v_tally_old", "tally"));
+        assert!(!shows("SELECT * FROM xv_tally", "tally"));
     }
 }

@@ -313,6 +313,17 @@ hitl = false
 risk = "high"
 
 [[entry]]
+id = 40
+type = "story"
+title = "An import also pauses the outside workflows that read the tables, schemas and Sources it replaces or run seats of the teams it merges"
+description = "(Owner, 2026-12-18, PR 220 question 4, accepted as recommended: \"Q4 is a follow-up story, not must-close\"; follows entry 38; arch AD-15, AD-16, AD-21, AD-34, AD-39, AD-41.) Entry 38 pauses, at import apply, the active schedules and event triggers of outside workflows that hand off to an imported workflow or run an imported seat, skill or replaced MCP server. Replaced table, schema, Source and dashboard files, and teams merged into `company.yaml`, are not traced. After this story the trace also reaches, from the project's loaded config as it is before the apply and the overlay after it (no new storage): an outside workflow with a step that writes an imported table (`table:`, a rows hand-off), validates against an imported schema (`output_schema:`), or reads an imported Source (`inputs: source:`); an outside seat whose team owns or is granted an imported table (before or after the import), and an outside seat of a team the import merges with other settings, so every outside workflow that runs it, or whose own team is that team; and, by the existing fixpoint, every outside workflow that hands off to one of those. Each is paused as the person (`paused:owner`), named in the diff with why and in the confirmation words, and covered by the fingerprint. A dashboard has no schedule or trigger: the dashboards the import brings, and outside dashboards whose cards query a view of an imported table, are listed with why in the diff and the words and covered by the fingerprint, and nothing is paused for them. When the trace cannot be computed (the overlay's config cannot be read as a whole) the plan holds an error, so the apply refuses on its existing path. Nothing else is paused, no outside workflow is edited, nothing is resumed. No migration, no UI change, no API shape change."
+verify = "Written first, failing, with the red run logged: on the import-outside fixture, an import that replaces the table `tally` names the workflow whose step writes it and the workflow whose seat's team is granted it; one that replaces the schema names the workflow whose step validates against it; one that replaces the Source names the workflow whose step reads it; one whose `company.yaml` changes a team names the workflows that run that team's seats; one that replaces the dashboard names no workflow and lists the dashboard; an import of the table also lists the dashboard that shows it; the fingerprint changes with each list; the trust test applies an import of the table, the schema and the Source through the UI-class route, and the four outside workflows' active schedules and event triggers are `paused:owner` and listed while an untouched workflow stays active; a trace that cannot be computed is an error in the plan."
+covers = ["R12"]
+after = [38]
+hitl = false
+risk = "high"
+
+[[entry]]
 id = 19
 type = "story"
 title = "The Company A sample ships synthetic drop files for Table T1"
