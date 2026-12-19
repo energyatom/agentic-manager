@@ -1,0 +1,12 @@
+schema_version: 2
+name: Sided
+team: side
+description: One step on the side team's seat.
+triggers:
+  - schedule:
+      cron: "0 10 * * 2"
+      catch_up: once
+steps:
+  - id: work
+    seat: sider
+    instruction: Do the side work.

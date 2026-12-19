@@ -12,7 +12,7 @@ review: quick
 context: []
 warnings:
   - DR-212 and DR-076 are owner decisions not answered yet; this build keeps both as they are (the conservative choice) and asks them in the PR. No test about either changes.
-source_seal: 15e4fd4de0cfd3bcd94e264e5bdce4cfdae63a39f8432d1b04d4f5edb5a75161
+source_seal: 2495689c112eb67a35a1c893942108f2699f54cec07f4245f074e2b64e8db8d3
 ---
 
 <intent-contract>
@@ -126,7 +126,9 @@ Out of scope: any other refusal's audit; the blocked-address refusal's words ("<
 
 ## Owner questions (in the PR)
 
-1. DR-212: keep the `StreamRedactor`'s fail-closed 16 KiB tail after a lone private-key header as it is? Recommendation: yes, accept the risk (bounded, fails closed, output with no header unchanged).
+1. DR-212: keep the `StreamRedactor`'s fail-closed 16 KiB tail after a lone private-key header as it is? Recommendation: yes, accept the risk (bounded, fails closed, output with no header unchanged). Since rounds 1 and 2, a lone PGP header line (`grep` printing only the header, say) over-redacts base64 runs of 16 or more characters for 1 MiB, not 16 KiB; it fails closed.
+
+Owner answers (2026-12-19, via the coordinator): DR-212 becomes must-close before v0.1; the PEM tail fix is a separate small story, not this PR. DR-076: keep. The 10-a-minute refusal log: keep. The two wording lows fixed in a docs/comment-only commit.
 2. DR-076: keep the fixed-hosts scan's sentence rule (a host inside a sentence is no destination) and leave `Agentic.app` counted as a host? Recommendation: yes to both (the miss is by design and tested; the false positive only fails closed).
 3. The refusal log's bound: 10 lines a minute, the summary line included. Recommendation: accept.
 4. DR-212 with the PEM size case: a PEM block over 16 KiB still streams its rest out unredacted past the bound, also when a prefix ends it early (a PGP block no longer does, rounds 1 and 2). Recommendation: give PEM the same overflow tail as PGP in a follow-up, after this answer.
@@ -145,3 +147,4 @@ Not verified: whether the reference-transaction hook (PR 207) lets the owner run
 - finished 2026-12-18T22:06:31Z, source d45c9d3e0cd6
 - finished 2026-12-18T22:29:13Z, source 268d91b6cc47
 - finished 2026-12-18T23:12:05Z, source 15e4fd4de0cf
+- finished 2026-12-19T04:10:23Z, source 2495689c112e

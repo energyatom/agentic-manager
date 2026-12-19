@@ -243,23 +243,29 @@ const OVERFLOW_TAIL_BOUND: usize = 1024 * 1024;
 ///   closed and is bounded, and output that holds no header is never
 ///   changed this way. A new private-key header in that tail is held as a
 ///   block of its own (review round 5, U1);
-/// - story 4.27, review round 1 (M1): a PGP armored key's block that
+/// - story 4.27, review rounds 1 and 2: for a PGP armored key's block the
+///   tail runs until its end line or 1 MiB, not 16 KiB, both when the block
 ///   passes its 16 KiB bound (held lines, or a held line still being
-///   written) goes out as `[redacted]` and its tail, until its end line or
-///   1 MiB, goes out with every base64 run redacted, so a large armored key
-///   (subkeys, a photo ID) leaks no body line. A PEM block past the bound
-///   streams on as before (DR-212, an owner question).
+///   written; the held part goes out as `[redacted]`) and when a line ends
+///   it early (a lone PGP header, or a body behind a prefix), so a large
+///   armored key (subkeys, a photo ID) leaks no body line. So a lone PGP
+///   header (`grep` printing only the header, say) over-redacts base64 runs
+///   of 16 or more characters for 1 MiB: it fails closed. A PEM block keeps
+///   the 16 KiB tail, and past its bound streams on as before (DR-212,
+///   must-close before v0.1 in its own story).
 #[derive(Default)]
 pub struct StreamRedactor {
     /// The current line, not ended yet.
     pending: String,
     /// The held PEM block's complete lines, from its `-----BEGIN` on.
     block: Option<String>,
-    /// After a held block ended early (a line that cannot be PEM body): how
-    /// much of its tail has gone by. Until its end line or 16 KiB, each line
+    /// After a held block ended (early, on a line that cannot be PEM body,
+    /// or a PGP block past its bound): how much of its tail has gone by, and
+    /// the tail's own bound. Until its end line or that bound, each line
     /// goes out at once with every run of 16 or more base64 characters
-    /// redacted (review round 4, T1). With the tail's own bound: 16 KiB, or
-    /// 1 MiB after a block passed its bound (story 4.27, M1).
+    /// redacted (review round 4, T1). The bound is 16 KiB for a PEM block
+    /// ended early, and 1 MiB for a PGP block, ended early or past its bound
+    /// (story 4.27, review rounds 1 and 2).
     tail: Option<(usize, usize)>,
 }
 
@@ -340,8 +346,8 @@ impl StreamRedactor {
     }
 
     /// Lines of a block's tail, each out at once with its base64 runs
-    /// redacted, until the block's end line or 16 KiB; returns how much was
-    /// used.
+    /// redacted, until the block's end line or the tail's bound (16 KiB for
+    /// a PEM block, 1 MiB for a PGP block); returns how much was used.
     fn tail_lines(&mut self, text: &str, out: &mut String) -> usize {
         let mut used = 0;
         for line in text.split_inclusive('\n') {
