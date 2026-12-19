@@ -334,6 +334,73 @@ async fn a_recorded_priced_cloud_account_is_probed_through_the_ledger() {
     assert!(!all.contains(ANTHROPIC_CANARY));
 }
 
+/// Verify-only review (test gap 2): a keyed `openai-compatible` Account
+/// with a typed `base_url` is probed when the record holds that base URL:
+/// the adapter's endpoint is the one the record check passed.
+#[tokio::test]
+async fn a_recorded_compatible_account_with_a_base_url_is_probed() {
+    const COMPAT_URL: &str = "https://router.example/v1/chat/completions";
+    let env = env();
+    let added = env
+        .accounts_with(
+            &[
+                "add",
+                "router",
+                "--provider",
+                "openai-compatible",
+                "--base-url",
+                "https://router.example/v1",
+            ],
+            &["router", "sk-router-probe-canary-7d1a"],
+            FakeEgress::new(),
+            env.keychain.clone(),
+        )
+        .await;
+    assert_eq!(added.code, 0, "setup: {}", added.all());
+    let root = env.project("compat", false, "");
+    std::fs::create_dir_all(root.join("models")).unwrap();
+    std::fs::write(
+        root.join("models/prices.yaml"),
+        "schema_version: 2\nupdated: 2026-11-25\nmodels:\n  - provider: openai-compatible\n    model: router-model\n    input_usd_per_mtok: 0.1\n    output_usd_per_mtok: 0.5\n",
+    )
+    .unwrap();
+    env.approve(
+        &root,
+        vec![ApprovedDestination {
+            account_id: "router".into(),
+            provider: "openai-compatible".into(),
+            scheme: "https".into(),
+            host: "router.example".into(),
+            port: 443,
+            path: "/v1".into(),
+        }],
+    );
+    let fake = FakeEgress::new();
+    fake.replay(COMPAT_URL, "openai_compat/c4_notes_txt.sse");
+    let p = root.to_string_lossy().into_owned();
+
+    let ran = env
+        .accounts_with(
+            &["probe", "router", "router-model", "--project", &p],
+            &[],
+            fake.clone(),
+            env.keychain.clone(),
+        )
+        .await;
+
+    let urls: Vec<String> = fake.requests().into_iter().map(|r| r.url).collect();
+    assert_eq!(urls, vec![COMPAT_URL.to_string(); 2], "{}", ran.all());
+    assert_eq!(env.probes(&root).len(), 1, "{}", ran.all());
+    let spend = env.spend(&root);
+    assert_eq!(spend.len(), 2, "{spend:?}");
+    for (state, _, input, _) in &spend {
+        assert_eq!(state, "settled");
+        assert_eq!(*input, Some(140), "{spend:?}");
+    }
+    assert!(!ran.all().contains("changed while the probe started"));
+    assert!(!ran.all().contains("sk-router-probe-canary-7d1a"));
+}
+
 /// With no recorded destination, the probe is refused in the run's words
 /// (the destination and Reload), with nothing read, sent or stored.
 #[tokio::test]

@@ -186,9 +186,14 @@ fn a_probe_settles_at_most_at_its_reservation_and_audits_the_excess() {
     assert_eq!(week.settled_micro, RI, "clamped to the reservation");
     let settled = r.actions("probe_call.settled");
     assert_eq!(settled.len(), 1);
-    let entry = settled[0].to_string();
-    assert!(entry.contains("excess_micro_usd"), "{entry}");
-    assert!(entry.contains(&RI.to_string()), "{entry}");
+    let entry = &settled[0];
+    let details = &entry["args"];
+    assert_eq!(
+        details["excess_micro_usd"].as_i64(),
+        Some(RI),
+        "2R tokens settled against an R reservation: {entry}"
+    );
+    assert_eq!(details["settled_micro_usd"].as_i64(), Some(RI), "{entry}");
 }
 
 /// Review round 1 (low 3): while Stop everything holds, a probe's call is

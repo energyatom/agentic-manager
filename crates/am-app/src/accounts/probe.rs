@@ -950,5 +950,19 @@ mod tests {
             &at("api.example.com", "https://api.example.com/v2"),
         );
         assert!(path.is_err(), "another path");
+        // Verify-only review (test gap 3): a trailing slash or another
+        // letter case is another endpoint, refused, never normalised here.
+        let slash = same_destination(
+            "cloud",
+            &checked,
+            &at("api.example.com", "https://api.example.com/v1/"),
+        );
+        assert!(slash.is_err(), "a trailing slash");
+        let case = same_destination(
+            "cloud",
+            &checked,
+            &at("API.example.com", "https://API.example.com/v1"),
+        );
+        assert!(case.is_err(), "another letter case");
     }
 }

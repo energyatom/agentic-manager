@@ -15,7 +15,7 @@ review_loop_iteration: 0
 context:
   - '{project-root}/AGENTS.md'
   - '{project-root}/_bmad-output/initiative-agentic-manager/tickets/epic-triggers-budgets-safety-floor/tickets/story-outside-edits-and-startup-that-widen-wait-for-the-two-step-confirmation-part-c-plan.md'
-source_seal: 32d713e7d8f77b1723fe1f286f87bdeca6ff0e86f32266bbe5e6fc76c6155c15
+source_seal: 280013717e6a637665eb13fb25dea89c05885c117e094ba1dfb6a832e4d1318a
 ---
 
 # Plan: story 4.18d
@@ -175,6 +175,8 @@ After the fixes: the 47 tests of those files plus `accounts_probe`, `widening_re
 
 `a_failed_cloud_call_settles_at_its_full_reservation` passes before the change (it guards the existing settle at reservation). The unit test `accounts::probe::tests::an_adapter_endpoint_other_than_the_checked_one_is_refused` does not compile before the change (`same_destination` does not exist yet).
 
+Verify-only check: three test gaps, closed in one test-only commit (owner accepted questions 1-8, 2026-12-19; origin/main 3132560 merged first, docs only): the settle audit's parsed `args.excess_micro_usd` equals the excess; a keyed `openai-compatible` Account with a typed `base_url` is probed through the ledger (`same_destination` passes); a trailing slash and another letter case are refused by `same_destination`. Each passes against the round-1 code, so there is no red run; no src code changed (only the `same_destination` unit test).
+
 ## Owner questions
 
 1. (b) not built: AD-30 says a dropped file reaches a cloud model "only after the same two-step confirmation as a linked folder", which is epic 12's folder two-step (DR-288); a per-Source record and confirmation of this story's own would be a second path the AD does not have. Drop-folder records stay refused to every model off this Mac. Recommend: move (b) to the epic 12 story that builds the folder two-step.
@@ -190,3 +192,4 @@ After the fixes: the 47 tests of those files plus `accounts_probe`, `widening_re
 
 - finished 2026-12-18T20:11:26Z, source 5c609c8ce8c5
 - finished 2026-12-18T21:11:33Z, source 32d713e7d8f7
+- finished 2026-12-19T03:56:06Z, source 280013717e6a
