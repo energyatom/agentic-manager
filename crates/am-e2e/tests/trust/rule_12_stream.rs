@@ -200,9 +200,10 @@ fn forty_thousand_small_pushes_finish_within_a_bound_and_hold_at_most_64_kib() {
 /// redacted (fail closed): what goes out holds `[redacted]`, never the
 /// header, and never the block's first 16 KiB of body lines. The line
 /// before it went out as it was. (Review round 3, S3, tester 2026-11-26:
-/// superseded in part. A block now ends at a 16 KiB bound and the stream
-/// resumes, so body lines pushed after the bound may come out; the test
-/// gives each line its own text and pins only the first 16 KiB.)
+/// superseded in part. A block now ends at a 16 KiB bound; since story
+/// 4.41 the lines after the bound go out with their base64 runs redacted
+/// until the end line or 1 MiB, so this test, which gives each line its
+/// own text, pins only the first 16 KiB.)
 #[test]
 fn a_held_unfinished_pem_block_past_the_cap_goes_out_redacted() {
     let header = ["-----BEGIN RSA ", "PRIVATE KEY-----\n"].concat();
@@ -343,9 +344,15 @@ fn a_real_pem_body_stays_redacted_and_the_stream_resumes_after_it() {
 }
 
 /// S3: a block whose body goes on past the 16 KiB bound with no end line is
-/// ended at the bound: its first 16 KiB never comes out, and what is
-/// pushed after the bound (here more base64-looking lines, which do not
-/// end a block by themselves) streams out again.
+/// ended at the bound: its first 16 KiB never comes out.
+///
+/// Story 4.41 (DR-212; owner, 2026-12-19: must close before v0.1, "a PEM
+/// block over 16 KiB gets the same base64-redacting tail as PGP"): what is
+/// pushed after the bound no longer streams out as written. Until the
+/// block's end line or 1 MiB, each line goes out with every run of 16 or
+/// more base64 characters `[redacted]`; a line with no such run (the log
+/// line here) still comes out as written. This replaces S3's "the stream
+/// resumes after the bound" by the owner's decision.
 #[test]
 fn a_pem_block_past_the_16_kib_bound_ends() {
     let mut r = StreamRedactor::new();
@@ -358,15 +365,20 @@ fn a_pem_block_past_the_16_kib_bound_ends() {
         out.push_str(&r.push(&line));
         n += 1;
     }
+    let before = out.len();
     for _ in 0..200 {
         out.push_str(&r.push("QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\n"));
     }
     out.push_str(&r.push("a log line after the bound\n"));
     assert!(
-        out.contains("QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\n"),
-        "the stream resumes after the bound"
+        !out.contains("QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo="),
+        "past the bound, base64 runs stay redacted (story 4.41)"
     );
-    assert!(out.contains("a log line after the bound\n"));
+    assert_eq!(
+        out[before..],
+        format!("{MARKER}\n").repeat(200) + "a log line after the bound\n",
+        "each of the 200 lines as `[redacted]`, the log line as written"
+    );
     assert!(
         !out.contains(&body_line(0)),
         "the block's start never comes out"
@@ -666,5 +678,323 @@ fn a_real_key_after_a_lone_header_and_log_lines_never_comes_out() {
         );
         assert!(out.contains("next line\n"), "{kib} KiB");
         assert!(out.ends_with("after the key\n"), "{kib} KiB");
+    }
+}
+
+// ------------------------------------------------- story 4.41, DR-212 (PEM tail)
+//
+// Owner, 2026-12-19: DR-212 must close before v0.1; "a PEM block over
+// 16 KiB gets the same base64-redacting tail as PGP". After a PEM block
+// passes its 16 KiB bound, or a line ends it early (a body behind a
+// `cat -n`, `grep` file name, diff `-` or `> ` prefix), each line goes out
+// with every run of 16 or more base64 characters `[redacted]` until the
+// block's end line or 1 MiB; past 1 MiB the stream goes on as written
+// (bounded). Written first (story 4.41).
+
+/// Body line `n` of a test key tagged `tag`: 64 characters of the base64
+/// alphabet, each line different (test-only).
+fn tagged_body_line(tag: &str, n: usize) -> String {
+    let mut line = format!("{tag}{n:06}c25pem{tag}");
+    while line.len() < 64 {
+        line.push_str("QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo");
+    }
+    line.truncate(64);
+    line
+}
+
+/// A PEM private-key block (header, body lines, end line) of at least
+/// `kib` KiB, each line given by `style` (its number in the block and its
+/// text).
+fn big_block(tag: &str, kib: usize, first: usize, style: Prefix) -> String {
+    let mut lines = vec![begin()];
+    let mut size = 0;
+    let mut n = 0;
+    while size < kib * 1024 {
+        let line = tagged_body_line(tag, n);
+        size += line.len() + 1;
+        lines.push(line);
+        n += 1;
+    }
+    lines.push(end());
+    lines
+        .iter()
+        .enumerate()
+        .map(|(n, l)| style(first + n, l))
+        .collect()
+}
+
+/// `text` through one stream in pieces of `piece` bytes.
+fn through(text: &str, piece: usize) -> String {
+    let mut r = StreamRedactor::new();
+    let mut out = String::new();
+    for chunk in text.as_bytes().chunks(piece) {
+        out.push_str(&r.push(std::str::from_utf8(chunk).unwrap()));
+    }
+    out.push_str(&r.finish());
+    out
+}
+
+const PLAIN: Prefix = |_, l| format!("{l}\n");
+const CAT_N: Prefix = |n, l| format!("{:>6}\t{l}\n", n + 1);
+
+/// 4.41: a PEM block of 20, 40 or 200 KiB, between two log lines, pushed
+/// whole and in 7-byte pieces: no body line comes out, no run of 16 or
+/// more base64 characters, and the log lines come out as written.
+#[test]
+fn a_pem_body_over_16_kib_never_comes_out() {
+    for kib in [20usize, 40, 200] {
+        let text = format!(
+            "log: before the block\n{}log: after the block\n",
+            big_block("BODY", kib, 0, PLAIN)
+        );
+        for piece in [text.len(), 7] {
+            let out = through(&text, piece);
+            let what = format!("{kib} KiB in pieces of {piece}");
+            assert!(
+                !out.contains("c25pem"),
+                "{what}: a piece of the body came out"
+            );
+            assert!(
+                longest_base64_run(&out) < 16,
+                "{what}: a run of {} base64 characters came out",
+                longest_base64_run(&out)
+            );
+            assert!(out.starts_with("log: before the block\n"), "{what}");
+            assert!(out.ends_with("log: after the block\n"), "{what}");
+        }
+    }
+}
+
+/// 4.41: a 40 KiB PEM block whose every line carries a prefix (`cat -n`, a
+/// `grep` file name, a diff's `-`, a `> ` quote), so its first body line
+/// ends it early, pushed in 7-byte pieces: no body line comes out.
+#[test]
+fn a_prefixed_pem_body_over_16_kib_never_comes_out() {
+    let styles: [(&str, Prefix); 4] = [
+        ("cat -n", CAT_N),
+        ("grep with file names", |_, l| format!("notes.txt:{l}\n")),
+        ("a diff's removed lines", |_, l| format!("-{l}\n")),
+        ("a `> ` quote", |_, l| format!("> {l}\n")),
+    ];
+    for (what, style) in styles {
+        let text = format!(
+            "log: before the block\n{}log: after the block\n",
+            big_block("BODY", 40, 0, style)
+        );
+        let out = through(&text, 7);
+        assert!(
+            !out.contains("c25pem"),
+            "{what}: a piece of the body came out"
+        );
+        assert!(
+            longest_base64_run(&out) < 16,
+            "{what}: a run of {} base64 characters came out",
+            longest_base64_run(&out)
+        );
+        assert!(out.starts_with("log: before the block\n"), "{what}");
+        assert!(
+            out.ends_with("log: after the block\n"),
+            "{what}: {}",
+            &out[out.len().saturating_sub(200)..]
+        );
+    }
+}
+
+/// 4.41: two 24 KiB PEM blocks back to back (plain, and with `cat -n`
+/// numbering across both), pushed whole and in 7-byte pieces: neither
+/// body comes out, and the line after them does.
+#[test]
+fn two_pem_blocks_over_16_kib_back_to_back_never_come_out() {
+    for (what, style) in [("plain", PLAIN), ("cat -n", CAT_N)] {
+        let first = big_block("ONE", 24, 0, style);
+        let second = big_block("TWO", 24, first.lines().count(), style);
+        let text = format!("log: before\n{first}{second}log: after both\n");
+        for piece in [text.len(), 7] {
+            let out = through(&text, piece);
+            assert!(
+                !out.contains("c25pem"),
+                "{what}, pieces of {piece}: a body came out"
+            );
+            assert!(longest_base64_run(&out) < 16, "{what}, pieces of {piece}");
+            assert!(
+                out.ends_with("log: after both\n"),
+                "{what}, pieces of {piece}"
+            );
+        }
+    }
+}
+
+/// 4.41: a 24 KiB PEM block next to a PGP armored private key, either
+/// order, in 7-byte pieces: the PEM body never comes out, and the log line
+/// after both does. (The PGP block itself is DR-208's, story 4.27; this
+/// test pins only that a PGP block beside it does not let the PEM body
+/// out.)
+#[test]
+fn a_pem_block_over_16_kib_next_to_a_pgp_block_never_comes_out() {
+    let mut pgp = ["-----BEGIN PGP ", "PRIVATE KEY BLOCK-----\n\n"].concat();
+    for n in 0..20 {
+        pgp.push_str(&format!("c25pgp{n:04}{}\n", "QUJD".repeat(13)));
+    }
+    pgp.push_str("=c25p\n");
+    pgp.push_str(&["-----END PGP ", "PRIVATE KEY BLOCK-----\n"].concat());
+    let pem = big_block("BODY", 24, 0, PLAIN);
+    for (what, text) in [
+        (
+            "PEM then PGP",
+            format!("log: before\n{pem}{pgp}log: after both\n"),
+        ),
+        (
+            "PGP then PEM",
+            format!("log: before\n{pgp}{pem}log: after both\n"),
+        ),
+    ] {
+        let out = through(&text, 7);
+        assert!(
+            !out.contains("c25pem"),
+            "{what}: a piece of the PEM body came out"
+        );
+        assert!(out.ends_with("log: after both\n"), "{what}");
+    }
+}
+
+/// 4.41: the end line ends the tail. A 24 KiB PEM block (plain, and with
+/// `cat -n`), then 50 base64-looking lines and a log line, in 7-byte
+/// pieces: the body never comes out, and every line after the end line
+/// comes out as written.
+#[test]
+fn the_end_line_inside_the_tail_ends_it() {
+    const AFTER: &str = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\n";
+    for (what, style) in [("plain", PLAIN), ("cat -n", CAT_N)] {
+        let text = format!(
+            "{}{}log: after the block\n",
+            big_block("BODY", 24, 0, style),
+            AFTER.repeat(50)
+        );
+        let out = through(&text, 7);
+        assert!(
+            !out.contains("c25pem"),
+            "{what}: a piece of the body came out"
+        );
+        assert_eq!(
+            out.matches(AFTER).count(),
+            50,
+            "{what}: every line after the end line comes out as written"
+        );
+        assert!(out.ends_with("log: after the block\n"), "{what}");
+    }
+}
+
+/// 4.41: a PEM block with no end line within 1 MiB. Pushed line by line, no
+/// body line within its first 16 KiB and the 1 MiB after it comes out; the
+/// tail is bounded, so lines pushed more than 4 KiB past that come out as
+/// written.
+#[test]
+fn a_pem_block_with_no_end_within_1_mib_is_bounded() {
+    let covered = 16 * 1024 + 1024 * 1024;
+    let mut r = StreamRedactor::new();
+    let header = format!("{}\n", begin());
+    let mut out = r.push(&header);
+    let mut pushed = header.len();
+    let mut n = 0;
+    loop {
+        let line = format!("{}\n", tagged_body_line("IN", n));
+        if pushed + line.len() > covered {
+            break;
+        }
+        out.push_str(&r.push(&line));
+        pushed += line.len();
+        n += 1;
+    }
+    while pushed < covered + 4 * 1024 {
+        let line = format!("{}\n", tagged_body_line("MID", n));
+        out.push_str(&r.push(&line));
+        pushed += line.len();
+        n += 1;
+    }
+    let past: Vec<String> = (0..100)
+        .map(|k| format!("{}\n", tagged_body_line("PAST", k)))
+        .collect();
+    for line in &past {
+        out.push_str(&r.push(line));
+    }
+    out.push_str(&r.push("log: after the cap\n"));
+    out.push_str(&r.finish());
+    assert!(
+        !out.contains("c25pemIN"),
+        "a body line within 16 KiB + 1 MiB came out"
+    );
+    for line in &past {
+        assert!(
+            out.contains(line.as_str()),
+            "past 1 MiB the stream goes on as written"
+        );
+    }
+    assert!(out.ends_with("log: after the cap\n"));
+}
+
+/// 4.41, review round 1 (L1): a private key on one line (a JSON value whose
+/// line ends are written `\n`) longer than the 64 KiB cap, pushed in 1 KiB
+/// pieces: the cap sends the header's part out redacted, and the rest of
+/// the key, past the cap, never comes out either.
+#[test]
+fn a_one_line_escaped_key_over_the_64_kib_cap_never_comes_out() {
+    let mut key = format!("{}\\n", begin());
+    let mut n = 0;
+    while key.len() < 80 * 1024 {
+        key.push_str(&tagged_body_line("BODY", n));
+        key.push_str("\\n");
+        n += 1;
+    }
+    key.push_str(&format!("{}\\n", end()));
+    let text = format!("{{\"private_key\":\"{key}\"}}\nlog: after the key\n");
+    let out = through(&text, 1024);
+    assert!(!out.contains("c25pem"), "a piece of the key came out");
+    assert!(
+        longest_base64_run(&out) < 16,
+        "a run of {} base64 characters came out",
+        longest_base64_run(&out)
+    );
+    assert!(out.ends_with("log: after the key\n"));
+}
+
+/// 4.41 (owner, 2026-12-19, PR 229): in a one-line key's tail, the 64 KiB
+/// cap never cuts right after a `+`, `/` or `=` of a body line, so the
+/// short piece of the line before it (here `nc25pem` and its `+`, `/`,
+/// `=`) is never sent out in the clear: the kept-back run takes `+`, `/`
+/// and `=` while the tail is on, and joins the rest of the line.
+#[test]
+fn a_one_line_key_cut_after_a_plus_or_slash_at_the_cap_never_comes_out() {
+    for ending in ["c25pem+/", "c25pem/+", "c25pem+/="] {
+        let mut r = StreamRedactor::new();
+        let mut out = r.push(&format!("{{\"private_key\":\"{}\\n", begin()));
+        // Past the cap once, so the header goes out and the tail is on.
+        let mut first = String::new();
+        let mut n = 0;
+        while first.len() < 70 * 1024 {
+            first.push_str(&tagged_body_line("ONE", n));
+            first.push_str("\\n");
+            n += 1;
+        }
+        out.push_str(&r.push(&first));
+        // Past the cap again, the push ending inside a body line, just
+        // after its `+`, `/` or `=`.
+        let mut second = String::new();
+        while second.len() <= 66 * 1024 {
+            second.push_str(&tagged_body_line("TWO", n));
+            second.push_str("\\n");
+            n += 1;
+        }
+        second.push_str(ending);
+        out.push_str(&r.push(&second));
+        out.push_str(&r.push(&format!(
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo\\n{}\\n\"}}\nlog: after the key\n",
+            end()
+        )));
+        out.push_str(&r.finish());
+        assert!(
+            !out.contains("c25pem"),
+            "{ending}: a piece of the key came out"
+        );
+        assert!(out.ends_with("log: after the key\n"), "{ending}");
     }
 }
