@@ -18,7 +18,7 @@ context:
   - '{project-root}/_bmad-output/initiative-agentic-manager/tickets/epic-accounts-model-routing/tickets/story-keys-never-leave-the-keychain-plan.md'
 warnings: []
 deferred: []
-source_seal: 9ab6fdb795e27c36a783d12e5e5978a1335c71a052048547414f2c0da666ed09
+source_seal: c683556cf03982c7c6da3744b3ef5bdcfd5807f7c4a3cefaf77d1973598d9d7b
 ---
 
 # Plan: story 4.41, the PEM stream tail past 16 KiB (DR-212, entry 41)
@@ -82,6 +82,28 @@ FAIL am-e2e::rule_12_stream a_pem_block_with_no_end_within_1_mib_is_bounded
 Summary [0.828s] 21 tests run: 14 passed, 7 failed, 0 skipped
 ```
 
+The line numbers above are from the red run; `cargo fmt` reflow and later edits moved the assertions in the committed file (review round 1, L4).
+
+## Review round 1 (Opus, read-only, head 04fbaeb): lows only
+
+- L1 (also on main): `cap()` sends out a one-line key (escaped JSON) longer than 64 KiB redacted only up to the cut and never sets the tail, so the rest leaks. Fix: when what the cap sends out holds a private-key header with no end line, start the tail. Test first.
+- L2: tail text sent out through `cap()` did not count towards `seen`, so one very long line kept the tail past 1 MiB (fails closed). Fix: add `cut` to `seen` and end the tail past 1 MiB.
+- L3: stale comment in `a_held_unfinished_pem_block_past_the_cap_goes_out_redacted`, reworded to the 1 MiB tail.
+- L4: the red-run line numbers above moved (note added).
+- L5: PR 228 still open, so the DR-212 row is unchanged beyond its Target.
+- Merged origin/main (e1744cd, #223) with `git merge --no-commit` first: no conflicts; tickets.toml took entry 39 beside 41; no migration on this branch.
+
+### Red run of review round 1
+
+2026-12-19, after the merge of origin/main, before any source change: `cargo nextest run -p am-e2e --test rule_12_stream --no-fail-fast`.
+
+```
+FAIL am-e2e::rule_12_stream a_one_line_escaped_key_over_the_64_kib_cap_never_comes_out
+  panicked at crates/am-e2e/tests/trust/rule_12_stream.rs:951:5:
+  a piece of the key came out
+Summary [0.882s] 22 tests run: 21 passed, 1 failed, 0 skipped
+```
+
 ## Verification
 
 - `cargo nextest run -p am-e2e --test rule_12_stream` green; the other rule_12 tests and am-domain, am-app (its logging sink uses the stream) green.
@@ -98,7 +120,9 @@ Summary [0.828s] 21 tests run: 14 passed, 7 failed, 0 skipped
 - Test fix after the red run: the changed 2.5 test first counted 201 markers in the whole output; the body lines pushed after the 16 KiB bound are tail lines too (217 in all). It now checks the text after the 200 lines were pushed: exactly 200 `[redacted]` lines, then the log line as written. Same intent, exact.
 - Green: `cargo nextest run -p am-domain -p am-app -p am-e2e -E 'package(am-domain) | package(am-app) | binary(/^rule_12/)'`: 1034 passed, 1 skipped.
 - Not run here: the full workspace `just check` runs in git's pre-commit; CI runs both jobs on the PR.
+- Review round 1 fixes (L1, L2 in `cap()`; doc comment on `StreamRedactor`): green on the same filter, 1045 passed, 1 skipped; fmt and clippy `-D warnings` clean on am-domain and am-e2e.
 
 ## Finishes
 
 - finished 2026-12-19T04:39:23Z, source 9ab6fdb795e2
+- finished 2026-12-19T04:59:43Z, source c683556cf039

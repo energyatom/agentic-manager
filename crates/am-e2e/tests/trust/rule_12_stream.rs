@@ -200,9 +200,10 @@ fn forty_thousand_small_pushes_finish_within_a_bound_and_hold_at_most_64_kib() {
 /// redacted (fail closed): what goes out holds `[redacted]`, never the
 /// header, and never the block's first 16 KiB of body lines. The line
 /// before it went out as it was. (Review round 3, S3, tester 2026-11-26:
-/// superseded in part. A block now ends at a 16 KiB bound and the stream
-/// resumes, so body lines pushed after the bound may come out; the test
-/// gives each line its own text and pins only the first 16 KiB.)
+/// superseded in part. A block now ends at a 16 KiB bound; since story
+/// 4.41 the lines after the bound go out with their base64 runs redacted
+/// until the end line or 1 MiB, so this test, which gives each line its
+/// own text, pins only the first 16 KiB.)
 #[test]
 fn a_held_unfinished_pem_block_past_the_cap_goes_out_redacted() {
     let header = ["-----BEGIN RSA ", "PRIVATE KEY-----\n"].concat();
@@ -929,4 +930,29 @@ fn a_pem_block_with_no_end_within_1_mib_is_bounded() {
         );
     }
     assert!(out.ends_with("log: after the cap\n"));
+}
+
+/// 4.41, review round 1 (L1): a private key on one line (a JSON value whose
+/// line ends are written `\n`) longer than the 64 KiB cap, pushed in 1 KiB
+/// pieces: the cap sends the header's part out redacted, and the rest of
+/// the key, past the cap, never comes out either.
+#[test]
+fn a_one_line_escaped_key_over_the_64_kib_cap_never_comes_out() {
+    let mut key = format!("{}\\n", begin());
+    let mut n = 0;
+    while key.len() < 80 * 1024 {
+        key.push_str(&tagged_body_line("BODY", n));
+        key.push_str("\\n");
+        n += 1;
+    }
+    key.push_str(&format!("{}\\n", end()));
+    let text = format!("{{\"private_key\":\"{key}\"}}\nlog: after the key\n");
+    let out = through(&text, 1024);
+    assert!(!out.contains("c25pem"), "a piece of the key came out");
+    assert!(
+        longest_base64_run(&out) < 16,
+        "a run of {} base64 characters came out",
+        longest_base64_run(&out)
+    );
+    assert!(out.ends_with("log: after the key\n"));
 }

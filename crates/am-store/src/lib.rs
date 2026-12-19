@@ -589,6 +589,30 @@ pub enum WriteCommand {
         call_id: String,
         usage: Option<Usage>,
     },
+    /// Story 4.18d (AD-9; DR-276, DR-285): a capability probe's call on an
+    /// Account off this Mac (no seat, no run), reserved in `probe_spend`
+    /// after the company week is checked; a breach is
+    /// [`StoreError::OverCap`], nothing written and no Inbox item. Only an
+    /// `Actor::Human` sends it: the probe is the owner's command.
+    ReserveProbeCall {
+        call_id: String,
+        account_id: String,
+        model: String,
+        price: CallPrice,
+        rate: Rate,
+        counted_input_tokens: u64,
+        max_output_tokens: u32,
+        week: String,
+        month: String,
+        company_week: Option<i64>,
+    },
+    /// Story 4.18d: a probe's call settled once, from usage at its
+    /// reservation's terms (missing usage: at the reservation). Only an
+    /// `Actor::Human` sends it.
+    SettleProbeCall {
+        call_id: String,
+        usage: Option<Usage>,
+    },
     /// Settle from provider usage at the terms the reservation journaled,
     /// in both currencies; missing usage settles at the reservation. Stamps
     /// the call's `settled_at` (story 3.7). A call that is not open is
@@ -1572,6 +1596,8 @@ impl WriteCommand {
             | WriteCommand::StopAtBudgetAgain { .. }
             | WriteCommand::ReserveAssistantCall { .. }
             | WriteCommand::SettleAssistantCall { .. }
+            | WriteCommand::ReserveProbeCall { .. }
+            | WriteCommand::SettleProbeCall { .. }
             | WriteCommand::SettleCall { .. }
             | WriteCommand::MarkLost { .. }
             | WriteCommand::SettleAndFinishStep { .. } => return None,
@@ -3052,6 +3078,35 @@ pub(crate) fn execute(
         }
         WriteCommand::SettleAssistantCall { call_id, usage } => {
             built = Some(vec![budget::settle_assistant(
+                tx, actor, call_id, *usage, &now,
+            )?]);
+        }
+        WriteCommand::ReserveProbeCall {
+            call_id,
+            account_id,
+            model,
+            price,
+            rate,
+            counted_input_tokens,
+            max_output_tokens,
+            week,
+            month,
+            company_week,
+        } => {
+            built = Some(budget::reserve_probe(
+                tx,
+                actor,
+                (call_id, account_id, model),
+                price,
+                rate,
+                (*counted_input_tokens, *max_output_tokens),
+                (week, month),
+                *company_week,
+                &now,
+            )?);
+        }
+        WriteCommand::SettleProbeCall { call_id, usage } => {
+            built = Some(vec![budget::settle_probe(
                 tx, actor, call_id, *usage, &now,
             )?]);
         }

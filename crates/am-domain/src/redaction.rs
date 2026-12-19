@@ -240,7 +240,9 @@ const OVERFLOW_TAIL_BOUND: usize = 1024 * 1024;
 ///   a line ends the block early and when the block passes its 16 KiB
 ///   bound (held lines, or a held line still being written; the held part
 ///   goes out as `[redacted]`), and a line over the 64 KiB cap in the tail
-///   has its base64 runs redacted too. So a PEM body over 16 KiB, plain or
+///   has its base64 runs redacted too and counts towards the 1 MiB; a
+///   header with no end line in what the cap sends out (a key on one line)
+///   starts the tail as well. So a PEM body over 16 KiB, plain or
 ///   behind a prefix, never comes out, and a lone header over-redacts
 ///   base64 runs of 16 or more characters for 1 MiB: it fails closed and
 ///   is bounded. Past 1 MiB the stream goes on as written.
@@ -426,9 +428,20 @@ impl StreamRedactor {
             }
         }
         let mut out = redact(&text[..cut]);
-        // Story 4.41: in a block's tail, a line over the cap is body.
-        if self.tail.is_some() {
+        // Story 4.41: in a block's tail, a line over the cap is body, and
+        // counts towards the tail's 1 MiB (review round 1, L2).
+        if let Some(seen) = self.tail.as_mut() {
             out = redact_base64_runs(&out);
+            *seen += cut;
+            if *seen > OVERFLOW_TAIL_BOUND {
+                self.tail = None;
+            }
+        }
+        // Review round 1, L1: a private-key header with no end line in what
+        // goes out (a key on one line, past the cap) starts the tail, so the
+        // rest of the key is redacted too.
+        if pem_blocks(&text[..cut]).iter().any(|(_, ended)| !ended) {
+            self.tail = Some(0);
         }
         self.pending.drain(..cut);
         out

@@ -1020,8 +1020,11 @@ async fn an_unconfirmed_keyless_account_is_refused_by_key_use() {
 // ---------------------------------------------------------------- probe, refused
 
 /// Row "Cloud Account" (acceptance 4): a keyed Anthropic Account and a
-/// keyed remote compatible Account are refused in words naming epic 4
-/// story 18, with no Keychain call, no request and no row.
+/// keyed remote compatible Account are refused, with no Keychain call, no
+/// request and no row. Story 4.18d: no longer for good, but because no
+/// person approved where they send this project's calls (the project has
+/// never been opened on this Mac); `probe_cloud.rs` pins the probe that
+/// goes through.
 #[tokio::test]
 async fn a_cloud_account_is_refused_before_any_keychain_read() {
     let home = home();
@@ -1041,7 +1044,7 @@ async fn a_cloud_account_is_refused_before_any_keychain_read() {
     for (account, model) in [("cloud", "claude-haiku-5-5"), ("router", "some-model")] {
         let w = probe(&home, &keychain, &LocalWire::new(), &root, account, model).await;
         assert_eq!(w.code, 1, "{account}: {}", w.all());
-        assert!(w.err.contains("epic 4 story 18"), "{account}: {}", w.all());
+        assert!(w.err.contains("has not approved"), "{account}: {}", w.all());
         assert!(
             w.calls.is_empty(),
             "{account}: no Keychain call: {:?}",
@@ -1083,7 +1086,7 @@ async fn refusals_leave_no_runtime_folder() {
     let before = home.tree();
 
     for (account, model, words) in [
-        ("cloud", "claude-haiku-5-5", "epic 4 story 18"),
+        ("cloud", "claude-haiku-5-5", "has not approved"),
         ("nosuch", "m", "nosuch"),
         (
             "local-lmstudio",

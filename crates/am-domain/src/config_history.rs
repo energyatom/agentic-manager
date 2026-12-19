@@ -210,4 +210,22 @@ pub trait ConfigHistory: Send + Sync {
             "this History cannot bind a write to a Proposal, so nothing was written".into(),
         ))
     }
+    /// Story 4.18d (PR 217 question 7; AD-15): how many versions the store
+    /// holds of the document `doc`. The writer asks it for each id a write
+    /// newly declares, to name a takeover of kept versions. A History that
+    /// cannot answer refuses (the default), so the write is refused.
+    fn document_version_count(&self, doc: String) -> Result<u32, HistoryError> {
+        let _ = doc;
+        Err(HistoryError::Store(
+            "this History cannot say how many versions a document holds".into(),
+        ))
+    }
+    /// Story 4.18d: the files of every version of the approved grant set,
+    /// latest first (the writer finds a document id's last owner in them).
+    /// A History that cannot answer refuses (the default).
+    fn approved_file_sets(&self) -> Result<Vec<BTreeMap<String, Vec<u8>>>, HistoryError> {
+        Err(HistoryError::Store(
+            "this History cannot read what a person approved for this project".into(),
+        ))
+    }
 }
