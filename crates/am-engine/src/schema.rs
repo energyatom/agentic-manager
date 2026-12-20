@@ -34,6 +34,8 @@ use jsonschema::PatternOptions;
 use jsonschema::error::ValidationErrorKind;
 use serde_json::Value;
 
+use crate::prompt::one_line;
+
 /// How many findings [`words`] shows.
 const SHOWN: usize = 5;
 /// The longest a finding's text may be, in characters.
@@ -278,13 +280,6 @@ fn place_of(evaluation_path: &str) -> String {
     } else {
         place.join(", in ")
     }
-}
-
-/// `text` on one line, hidden characters written as `\u{XXXX}`.
-fn one_line(text: &str) -> String {
-    am_domain::text::escape_hidden(text)
-        .0
-        .replace(['\n', '\t'], " ")
 }
 
 /// At most [`FINDING_CHARS`] characters, cut on a character boundary and
