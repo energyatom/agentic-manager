@@ -53,6 +53,8 @@ const URL: &str = "http://127.0.0.1:8080/v1";
 const REMOTE: &str = "https://llm.example.net/v1";
 const OTHER_PATH: &str = "http://127.0.0.1:8080/v2";
 const CANARY: &str = "sk-move-hold-canary-5e1c";
+/// Review round 1 of PR 238: the sentence says each named project is held.
+const HELD_WORDS: &str = "Each is held until a person confirms the new destination there (Reload).";
 
 struct Ran {
     code: i32,
@@ -235,6 +237,7 @@ async fn accounts_change_moves_a_named_account_to_a_remote_host_and_the_project_
     );
     assert!(ran.shown.contains("new endpoint"), "{}", ran.shown);
     assert!(!ran.shown.contains("same endpoint"), "{}", ran.shown);
+    assert!(ran.shown.contains(HELD_WORDS), "{}", ran.shown);
     last_entry_moves_llama(&places);
 
     held_with_no_runs(&s, &["127.0.0.1:8080", "llm.example.net"], "moved-remote").await;
@@ -264,6 +267,7 @@ async fn a_path_only_move_is_a_new_endpoint_and_the_project_holds() {
         ran.shown
     );
     assert!(ran.shown.contains("new endpoint"), "{}", ran.shown);
+    assert!(ran.shown.contains(HELD_WORDS), "{}", ran.shown);
     last_entry_moves_llama(&places);
 
     held_with_no_runs(

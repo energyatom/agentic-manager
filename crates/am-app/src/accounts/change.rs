@@ -309,13 +309,18 @@ pub(super) fn change(
     no_owner_child(&scan, "change", NOT_CHANGED)?;
 
     // The sentence. A key-state repair keeps its endpoint and says so; a
-    // change of the base URL's path is a new endpoint (DR-312; the file's
+    // change of the base URL's path is a new endpoint (DR-312), compared
+    // as a project records a destination (review round 1 of PR 238: the
+    // path with a trailing `/` trimmed; the host lowercased). The file's
     // `base_url` is what the app last wrote, as an outside change is
-    // refused above).
+    // refused above.
+    let old_path = endpoint_of(&current.provider, current.base_url.as_deref(), "base_url")
+        .ok()
+        .map(|e| e.path());
     let same_endpoint = old.scheme == endpoint.scheme
         && old.host == endpoint.host
         && old.port == endpoint.port.to_string()
-        && current.base_url.as_deref() == endpoint.written();
+        && old_path == Some(endpoint.path());
     let target = if same_endpoint { "same" } else { "new" };
     let how = if address && old.key == KeyState::None {
         format!(
@@ -361,7 +366,10 @@ pub(super) fn change(
     let named = if scan.uses.is_empty() {
         "Nothing in the projects this Mac knows names it.".to_string()
     } else {
-        format!("Named by, and moved by this change: {}.", scan.uses_words())
+        format!(
+            "Named by, and moved by this change: {}. Each is held until a person confirms the new destination there (Reload).",
+            scan.uses_words()
+        )
     };
     let sentence = format!(
         "Changing the Account '{id_shown}' on this Mac, for every project.\n  from: {} ({from})\n  to:   {}\n{how} {named}{}\nTo confirm, type the Account's id ({id_shown}) within 2 minutes: ",

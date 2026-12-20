@@ -1322,6 +1322,49 @@ async fn another_host_or_another_path_goes_through_naming_the_project() {
     );
 }
 
+/// Review round 1 of PR 238 (DR-312): "same endpoint" follows the
+/// destination a project records (lowercased host, default port, trailing
+/// `/` trimmed): a trailing-slash or host-case change reads "same
+/// endpoint"; a change of the path reads "new endpoint".
+#[tokio::test]
+async fn a_slash_or_case_only_change_is_the_same_endpoint_but_a_path_change_is_not() {
+    let env = env();
+    let keychain = FakeSecretStore::new();
+    router(&env, &keychain).await;
+
+    let kit = Kit::typing(&keychain, &["router", YES]);
+    let ran = kit
+        .run(
+            &env,
+            &[
+                "change",
+                "router",
+                "--base-url",
+                "https://OpenRouter.example/api/v1/",
+            ],
+        )
+        .await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert!(ran.shown.contains("same endpoint"), "{}", ran.shown);
+    assert!(!ran.shown.contains("new endpoint"), "{}", ran.shown);
+
+    let kit = Kit::typing(&keychain, &["router", YES]);
+    let ran = kit
+        .run(
+            &env,
+            &[
+                "change",
+                "router",
+                "--base-url",
+                "https://openrouter.example/api/v2",
+            ],
+        )
+        .await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert!(ran.shown.contains("new endpoint"), "{}", ran.shown);
+    assert!(!ran.shown.contains("same endpoint"), "{}", ran.shown);
+}
+
 /// Unreachable only: the only other project in the root index cannot be
 /// reached; it is listed as not checked and the change proceeds (no
 /// `--force` exists).

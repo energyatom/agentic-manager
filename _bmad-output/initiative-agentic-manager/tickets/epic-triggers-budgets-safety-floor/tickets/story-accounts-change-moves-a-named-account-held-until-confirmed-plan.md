@@ -19,7 +19,7 @@ context:
   - '{project-root}/_bmad-output/initiative-agentic-manager/tickets/epic-triggers-budgets-safety-floor/tickets/story-outside-edits-and-startup-that-widen-wait-for-the-two-step-confirmation-part-b-plan.md'
 warnings: []
 deferred: []
-source_seal: 59bd5a5810b545c477cc847257d458449559890ccc836ea057c7d3ae84bb5f77
+source_seal: 4daa0417a15bff66cf6b299cc95efb944cc185bf406fa0fd62f6692a8c968f85
 ---
 
 # Plan: story 4.45, the DR-396 lift behind 4.18b's hold (entry 45)
@@ -98,3 +98,30 @@ Green run after the lift (2026-12-21): `cargo nextest run -p am-e2e -p am-app -E
 
 Finished with `python3 -I .claude/hooks/plan_gate.py finish <plan>` once green.
 - finished 2026-12-20T19:59:07Z, source 59bd5a5810b5
+- reopened 2026-12-21 (status in-review) for review round 1 of PR 238 (three lows), below.
+
+## Review round 1 (PR 238, 2026-12-21; three lows)
+
+1. The sentence names the projects the move reaches but not that each is held: it now adds "Each is held until a person confirms the new destination there (Reload)." when a project names the Account. Pinned in `widening_accounts_change_move` (both `change` tests).
+2. `same_endpoint` compared raw `base_url` strings, so a trailing `/` or a host-case change read "new endpoint" while the destination (and so the hold) was equal. It now compares the new endpoint's `path()` with the path of the file's endpoint (`endpoint_of`, the same normalisation `providers::destination_of` uses: lowercased host, default port, trailing `/` trimmed). Test `accounts_change::a_slash_or_case_only_change_is_the_same_endpoint_but_a_path_change_is_not`.
+3. "No Keychain `get` after the move and during the refused starts" cannot be asserted with the fake as it is: `FakeSecretStore` records no calls, and the served rig's run driver uses `am_app::cli::fixed(answering())` providers, which never read a keychain, so the assertion would pass whatever the code did. The start refusal (zero runs) is what this test pins; that a run reads no key for a moved Account is pinned by am-app's `run_destinations` (4.18b), and that `change`'s address path makes no Keychain call by `accounts_change` (`kit.calls()` is empty).
+
+### Red run (round 1)
+
+```
+$ CARGO_TARGET_DIR=~/cargo-target/s445 cargo nextest run --no-fail-fast -p am-e2e -p am-app -E 'test(/slash_or_case_only|accounts_change_moves_a_named|path_only_move/)'
+        FAIL [   0.163s] (1/3) am-app::accounts_change a_slash_or_case_only_change_is_the_same_endpoint_but_a_path_change_is_not
+    thread 'a_slash_or_case_only_change_is_the_same_endpoint_but_a_path_change_is_not' (4943302) panicked at crates/am-app/tests/accounts_change.rs:1348:5:
+    The provider stays openai-compatible: the key stored under 'router' in this Mac's Keychain will now be sent to the new endpoint, https://OpenRouter.example/api/v1/. ...
+        FAIL [   0.519s] (2/3) am-e2e::widening_accounts_change_move accounts_change_moves_a_named_account_to_a_remote_host_and_the_project_holds
+    thread '...' panicked at crates/am-e2e/tests/trust/widening_accounts_change_move.rs:241:5:
+    ... Named by, and moved by this change: seats/alpha.md (a seat's model) in /private/var/folders/.../projects/scheduled.
+        FAIL [   0.521s] (3/3) am-e2e::widening_accounts_change_move a_path_only_move_is_a_new_endpoint_and_the_project_holds
+    thread '...' panicked at crates/am-e2e/tests/trust/widening_accounts_change_move.rs:271:5:
+    ... Named by, and moved by this change: seats/alpha.md (a seat's model) in /private/var/folders/.../projects/scheduled.
+     Summary [   0.522s] 3 tests run: 0 passed, 3 failed, 2324 skipped
+error: test run failed
+```
+
+Green after the fixes (2026-12-21): the binaries above plus `accounts_local` and `accounts_tty`: 184 tests run, 184 passed.
+- finished 2026-12-20T20:16:34Z, source 4daa0417a15b
