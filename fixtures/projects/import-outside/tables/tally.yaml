@@ -1,0 +1,13 @@
+schema_version: 2
+name: Tally
+team: keep
+description: The keep team's table, granted to the side team.
+key: ref
+columns:
+  - id: ref
+    type: text
+    required: true
+  - id: title
+    type: text
+grants:
+  - side

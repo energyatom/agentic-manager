@@ -1,0 +1,13 @@
+schema_version: 2
+name: Board
+team: keep
+description: Shows the tally table.
+cards:
+  - id: count
+    title: Rows
+    query: SELECT count(*) AS rows FROM v_tally
+    layout:
+      x: 0
+      y: 0
+      w: 4
+      h: 2

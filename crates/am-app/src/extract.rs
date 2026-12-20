@@ -6,8 +6,7 @@
 //! and `agentic` itself no longer has an `__extract` mode. The `Extractor`
 //! adds the empty environment, the fresh working folder and the caps.
 //! The checks below run when the command is built; story 4.7 builds it
-//! for each Extractor (or re-checks before each start), so a child
-//! replaced later is checked again.
+//! for each Extractor, so a child replaced later is checked again.
 //!
 //! Story 4.16 (AD-13, AD-47): on macOS `agentic-extract` runs in the App
 //! Sandbox (`xtask sign-helpers` signs it with the app-sandbox entitlement

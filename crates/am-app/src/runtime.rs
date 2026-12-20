@@ -293,6 +293,30 @@ pub fn serving_ports(app_data: &Path) -> Vec<u16> {
     ports
 }
 
+/// Story 4.14: the running `agentic serve` processes as their run files
+/// record them, `(pid, port)`, by pid; a record whose process is not
+/// running, or that holds no port, is left out (and nothing is removed).
+pub fn running_servers(app_data: &Path) -> Vec<(u32, u16)> {
+    let Ok(entries) = std::fs::read_dir(AppDataLayout::new(app_data.to_path_buf()).serving_dir())
+    else {
+        return Vec::new();
+    };
+    let mut servers: Vec<(u32, u16)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+            let port = std::fs::read_to_string(entry.path())
+                .ok()?
+                .trim()
+                .parse::<u16>()
+                .ok()?;
+            pid_alive(pid).then_some((pid, port))
+        })
+        .collect();
+    servers.sort_unstable();
+    servers
+}
+
 // ---------------------------------------------------------------- mac id
 
 /// This Mac's id from `<app data>/mac-id`: `None` when it was never minted.

@@ -1625,6 +1625,18 @@ impl am_domain::ConfigHistory for InMemoryConfigHistory {
     ) -> Result<Option<am_domain::HistoryEntry>, am_domain::HistoryError> {
         Ok(self.state()?.entries.iter().find(|e| e.id == id).cloned())
     }
+
+    /// Story 4.18d: this History keeps no documents, so none has versions.
+    fn document_version_count(&self, _doc: String) -> Result<u32, am_domain::HistoryError> {
+        Ok(0)
+    }
+
+    /// Story 4.18d: this History keeps no approved grant set.
+    fn approved_file_sets(
+        &self,
+    ) -> Result<Vec<std::collections::BTreeMap<String, Vec<u8>>>, am_domain::HistoryError> {
+        Ok(Vec::new())
+    }
 }
 
 // ---------------------------------------------------------------- files

@@ -1,0 +1,13 @@
+schema_version: 2
+name: Shaped
+team: core
+description: One step whose output must match the shape schema.
+triggers:
+  - schedule:
+      cron: "0 10 * * 3"
+      catch_up: once
+steps:
+  - id: work
+    seat: worker
+    instruction: Write the summary as JSON.
+    output_schema: shape

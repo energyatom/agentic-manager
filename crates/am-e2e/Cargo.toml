@@ -132,6 +132,12 @@ path = "tests/trust/rule_15_pairing.rs"
 name = "rule_15_cli_token"
 path = "tests/trust/rule_15_cli_token.rs"
 
+# Story 4.14 (AD-13): `agentic open`'s route; the server launches the
+# browser itself, the code never returned, one per 10 s, audited.
+[[test]]
+name = "rule_15_open"
+path = "tests/trust/rule_15_open.rs"
+
 [[test]]
 name = "rule_15_events"
 path = "tests/trust/rule_15_events.rs"
@@ -493,6 +499,23 @@ path = "tests/trust/rule_12_leak_scan.rs"
 name = "rule_12_stream"
 path = "tests/trust/rule_12_stream.rs"
 
+# Story 4.27 (DR-208, DR-211): PGP private-key blocks, and a registered
+# value's case variants, percent-encoded and double-escaped JSON forms.
+[[test]]
+name = "rule_12_redaction_forms"
+path = "tests/trust/rule_12_redaction_forms.rs"
+
+# Story 4.27 (DR-329): the Host or Origin refusal's log line is
+# rate-limited (a process-wide subscriber; one test in its own binary).
+[[test]]
+name = "rule_15_refusal_log"
+path = "tests/trust/rule_15_refusal_log.rs"
+
+# Story 4.27 (DR-311): a TLS or DNS failure's words do not name the host.
+[[test]]
+name = "rule_09_failure_words"
+path = "tests/trust/rule_09_failure_words.rs"
+
 # Story 3.26: the weekly local smoke test's repo scans and fixture
 # (tests/trust/rule_smoke_local.rs).
 [[test]]
@@ -771,6 +794,10 @@ path = "tests/trust/rule_11_budget_raise_retyped.rs"
 [[test]]
 name = "rule_11_budget_assistant"
 path = "tests/trust/rule_11_budget_assistant.rs"
+
+[[test]]
+name = "rule_11_budget_probe"
+path = "tests/trust/rule_11_budget_probe.rs"
 
 [[test]]
 name = "rule_11_budget_branches"
@@ -1062,6 +1089,10 @@ name = "widening_import_outside"
 path = "tests/trust/widening_import_outside.rs"
 
 [[test]]
+name = "widening_import_traced"
+path = "tests/trust/widening_import_traced.rs"
+
+[[test]]
 name = "widening_reload_cleanup_delete"
 path = "tests/trust/widening_reload_cleanup_delete.rs"
 
@@ -1106,6 +1137,14 @@ path = "tests/trust/widening_hold_line.rs"
 [[test]]
 name = "widening_reload_last_owner"
 path = "tests/trust/widening_reload_last_owner.rs"
+
+[[test]]
+name = "widening_writer_last_owner"
+path = "tests/trust/widening_writer_last_owner.rs"
+
+[[test]]
+name = "widening_reload_source_accounts"
+path = "tests/trust/widening_reload_source_accounts.rs"
 
 # Story 4.6: the extract child binary (src/bin/extract_child.rs).
 [dependencies]

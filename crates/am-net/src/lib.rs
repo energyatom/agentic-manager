@@ -774,7 +774,11 @@ impl Inner {
             Reach::Loopback(addr) => Ok(Ok(addr)),
             Reach::Resolve { host, port } => {
                 // One lookup per hop; the hop goes to the checked address.
-                let answers = self.resolver.lookup(&host, port).await?;
+                let answers = self
+                    .resolver
+                    .lookup(&host, port)
+                    .await
+                    .map_err(|e| without_host(e, &host))?;
                 Ok(
                     check_address(&host, port, &answers).map_err(|reason| Refused {
                         target: Some(target.clone()),
@@ -949,7 +953,7 @@ impl Inner {
                 Some(limit) => tokio::time::timeout(limit, sent).await.map_err(|_| limit),
             };
             let resp = match head {
-                Ok(sent) => sent?,
+                Ok(sent) => sent.map_err(|e| without_host(e, &current.host))?,
                 Err(head_timeout) => {
                     let reason = format!(
                         "no response head arrived within {} s: timed out",
@@ -1170,7 +1174,12 @@ impl Resolver for SystemResolver {
         Box::pin(async move {
             let addrs = tokio::net::lookup_host((host.as_str(), port))
                 .await
-                .map_err(|e| EgressError::Network(format!("could not resolve {host}: {e}")))?;
+                .map_err(|e| {
+                    without_host(
+                        EgressError::Network(format!("could not resolve the host: {e}")),
+                        &host,
+                    )
+                })?;
             Ok(addrs.map(|a| a.ip()).collect())
         })
     }
@@ -1233,6 +1242,7 @@ impl Transport for ReqwestTransport {
                 })
                 .collect();
             let (tx, rx) = mpsc::channel(32);
+            let words_host = host.clone();
             tokio::spawn(async move {
                 loop {
                     // Race the next chunk against the reader going away, so an
@@ -1250,7 +1260,8 @@ impl Transport for ReqwestTransport {
                         }
                         Ok(None) => return,
                         Err(e) => {
-                            let _ = tx.send(Err(EgressError::Network(network_words(e)))).await;
+                            let words = EgressError::Network(network_words(e));
+                            let _ = tx.send(Err(without_host(words, &words_host))).await;
                             return;
                         }
                     }
@@ -1293,6 +1304,38 @@ pub async fn read_all(body: &dyn BodyChunks) -> Result<Vec<u8>, EgressError> {
         out.extend_from_slice(&chunk?);
     }
     Ok(out)
+}
+
+/// Story 4.27 (DR-311): a network failure's words with the host they were
+/// for taken out, in any ASCII case, as "the host": a DNS or TLS failure
+/// (rustls's "certificate not valid for name …", a resolver's own words)
+/// names the failure, never the owner's configured host. Only
+/// `EgressError::Network` is changed; a refusal's words are the client's
+/// own and say what was refused. An address literal (a loopback server's
+/// `127.0.0.1`) is no host name and is left.
+fn without_host(e: EgressError, host: &str) -> EgressError {
+    let name = !host.is_empty() && host.trim_matches(['[', ']']).parse::<IpAddr>().is_err();
+    match e {
+        EgressError::Network(words) if name => {
+            EgressError::Network(replace_ignoring_case(&words, host, "the host"))
+        }
+        other => other,
+    }
+}
+
+/// `text` with every ASCII-case-insensitive match of `needle` replaced.
+fn replace_ignoring_case(text: &str, needle: &str, with: &str) -> String {
+    let folded = text.to_ascii_lowercase();
+    let needle = needle.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    while let Some(at) = folded[from..].find(&needle).map(|n| from + n) {
+        out.push_str(&text[from..at]);
+        out.push_str(with);
+        from = at + needle.len();
+    }
+    out.push_str(&text[from..]);
+    out
 }
 
 /// A transport failure's words: reqwest's own and then each cause in its
