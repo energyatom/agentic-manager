@@ -312,6 +312,48 @@ async fn test_of_an_ollama_account_sends_nothing_without_a_window() {
     assert!(ran.err.contains("context window"), "{}", ran.err);
 }
 
+/// Review round 1 (L2): an Ollama Account with a hand-written `secret_ref`
+/// is not called: `test` is refused in words before any Keychain read or
+/// request.
+#[tokio::test]
+async fn test_of_an_ollama_account_with_a_key_is_refused_before_any_read() {
+    let home = home();
+    let keychain = FakeSecretStore::with("olla", LEFTOVER);
+    let (code, all) = add_ollama(&home, &keychain, BASE).await;
+    assert_eq!(code, 0, "setup: {all}");
+    let path = home.places.user.dir().join(am_config::USER_ACCOUNTS_FILE);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let keyed = text.replace(
+        &format!("base_url: {BASE}\n"),
+        &format!("base_url: {BASE}\n    secret_ref: olla\n"),
+    );
+    assert_ne!(keyed, text, "the entry gains a secret_ref: {text}");
+    std::fs::write(&path, keyed).unwrap();
+
+    let wire = ollama_on_11500();
+    let ran = on_wire(
+        &home,
+        &keychain,
+        &wire,
+        &["test", "olla", "--model", "qwen3.5:4b"],
+    )
+    .await;
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    // The hand edit is caught first by AD-15's confirmation check; the
+    // Ollama-specific refusal ("sends no credential") stands behind it for
+    // a keyed entry that is somehow confirmed. Either way: refused, nothing
+    // read, nothing sent.
+    assert!(
+        ran.err.contains("not confirmed") || ran.err.contains("sends no credential"),
+        "{}",
+        ran.all()
+    );
+    assert!(ran.err.contains("No key was read"), "{}", ran.all());
+    assert!(ran.hops.is_empty(), "nothing sent: {:?}", ran.urls());
+    assert!(ran.calls.is_empty(), "no Keychain call: {:?}", ran.calls);
+    assert!(!ran.all().contains(LEFTOVER), "{}", ran.all());
+}
+
 /// `change` into or out of `ollama` is refused in words, and nothing is
 /// written.
 #[tokio::test]

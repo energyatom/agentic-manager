@@ -695,9 +695,11 @@ pub(crate) async fn wired_step(
                     // Story 4.43 (DR-274; AD-31, AD-48): Ollama's native chat
                     // API at the Account's own endpoint, sending the window
                     // am-engine checked as `num_ctx` (read by
-                    // [`LocalWindows`] there). No place is read: the run
-                    // wraps a listed Account so that it reports every model
-                    // off this Mac.
+                    // [`LocalWindows`] there). No place (`/api/show`) is
+                    // read and none is set on the adapter: run.rs's
+                    // `Unchecked` wrapper, put on every listed Account,
+                    // reports every model off this Mac, so a cloud model
+                    // behind the server is never taken for a local one.
                     Arc::new(
                         files.apply_ollama(
                             OllamaNativeProvider::listed(client.clone(), id, endpoint.call_base())

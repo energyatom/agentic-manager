@@ -276,6 +276,52 @@ async fn a_recorded_ollama_account_is_called_natively_at_its_own_endpoint_with_n
     );
 }
 
+/// Review round 1 (L2): an Ollama Account whose entry gained a
+/// hand-written `secret_ref` is not called in a run: refused in words
+/// before any Keychain read or request, even with its destination recorded.
+#[tokio::test]
+async fn a_keyed_ollama_account_is_refused_in_a_run_before_any_read() {
+    let env = env();
+    env.add_olla().await;
+    let path = env.places.user.dir().join(am_config::USER_ACCOUNTS_FILE);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let keyed = text.replace(
+        &format!("base_url: {BASE}\n"),
+        &format!("base_url: {BASE}\n    secret_ref: olla\n"),
+    );
+    assert_ne!(keyed, text, "the entry gains a secret_ref: {text}");
+    std::fs::write(&path, keyed).unwrap();
+    let root = env.project("keyed");
+    env.approve(&root, vec![olla_at_11500()]);
+    let fake = FakeEgress::new();
+    fake.replay("http://127.0.0.1:11500/api/tags", "ollama/tags.json");
+    fake.replay("http://127.0.0.1:11500/api/ps", "ollama/ps_loaded.json");
+    fake.replay(CHAT, "ollama/chat_native_plain.ndjson");
+    let keychain = Arc::new(Counting {
+        inner: env.keychain.clone(),
+        reads: Mutex::new(Vec::new()),
+    });
+
+    let ran = env.run(&root, maker(fake.clone()), keychain.clone()).await;
+
+    assert_ne!(ran.code, 0, "{}", ran.all());
+    // AD-15's confirmation check catches the hand edit first; the
+    // Ollama-specific refusal stands behind it (see the plan's review
+    // round 1 notes).
+    let all = ran.all();
+    assert!(
+        all.contains("cannot be called") || all.contains("sends no credential"),
+        "{all}"
+    );
+    assert!(all.contains("olla"), "{all}");
+    assert!(fake.requests().is_empty(), "nothing sent");
+    assert!(
+        keychain.reads.lock().unwrap().is_empty(),
+        "no Keychain read: {:?}",
+        keychain.reads.lock().unwrap()
+    );
+}
+
 /// With no destination recorded, the step is refused before any request,
 /// naming the Account's destination and Reload.
 #[tokio::test]

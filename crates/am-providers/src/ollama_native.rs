@@ -86,7 +86,10 @@ impl OllamaNativeProvider {
     /// Story 4.43 (DR-274; AD-48): the listed Ollama Account `account_id`,
     /// at its own base URL (`http://127.0.0.1:<port>`, as `agentic accounts
     /// add` accepted it). Its requests go as that Account, so am-net pins
-    /// them to its endpoint; they carry no credential.
+    /// them to its endpoint; they carry no credential. No place is set, so
+    /// this adapter itself reports no model off this Mac: the off-this-Mac
+    /// report for a listed Account comes from the run's wrapper (am-app's
+    /// `Unchecked`), which reports every model off this Mac.
     pub fn listed(egress: Arc<dyn EgressClient>, account_id: &str, base_url: &str) -> Self {
         OllamaNativeProvider {
             account_id: account_id.to_string(),
@@ -486,7 +489,9 @@ fn finish(mut st: StreamState, sink: &Arc<dyn EventSink>, cancelled: bool) -> Ch
 
 impl LlmProvider for OllamaNativeProvider {
     /// `Remote` and `NotRead` are off this Mac (fail closed), and so is any
-    /// model but the one checked once a place is set; with none, nothing.
+    /// model but the one checked once a place is set; with none, nothing
+    /// (a listed Account's adapter sets none; its run wrapper reports every
+    /// model off this Mac).
     fn reports_off_this_mac(&self, model: &str) -> bool {
         match &self.place {
             None => false,

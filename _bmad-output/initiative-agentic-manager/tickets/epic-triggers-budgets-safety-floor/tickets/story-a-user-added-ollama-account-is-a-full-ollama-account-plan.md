@@ -19,7 +19,7 @@ context:
   - '{project-root}/_bmad-output/initiative-agentic-manager/tickets/epic-triggers-budgets-safety-floor/tickets/story-ollama-calls-send-num-ctx-through-its-native-api-plan.md'
 warnings: []
 deferred: []
-source_seal: 07b5cdd6387b89a838fe78918a6b681e61d71eabf197adc491bb7332d82b0901
+source_seal: 4651b0d86635a3d3f27e9ed128d393b65a240a5d5821d861ce3726a5b648c67a
 ---
 
 # Plan: story 4.43, a user-added Ollama Account (DR-274, entry 43)
@@ -97,7 +97,45 @@ Green run (2026-12-20, `CARGO_TARGET_DIR=~/cargo-target/s443`):
 
 Build notes: `ollama` joined am-domain's provider table as a Model kind that needs a `base_url` (the Accounts file reader refused it as "not a valid provider" otherwise), and am-config's Accounts reader applies the compatible `base_url` rule to it.
 
+## Review round 1 (2026-12-21)
+
+Reopened 2026-12-21 (status in-review) for the coordinator's read-only review of PR 236 at bfcf11e: no medium or higher findings, four lows. All four are fixed in one more gate commit.
+
+- L1: the Accounts file loader checked an `ollama` `base_url` with the full compatible rule, so it accepted `https://<host>` and its fix text offered that form. `kinds.rs` now has `ollama_url`: only `http://127.0.0.1:<port>` passes, with no path and not 11434 or 1234. The error and the missing-`base_url` fix give that one form (`OLLAMA_FIX`) and never the https form. New test: `am-config/tests/user_accounts.rs::an_ollama_base_url_takes_only_a_port_on_this_mac_with_no_path`.
+- L2: two new tests for a keyed Ollama Account (a hand-added `secret_ref`): `accounts_ollama::test_of_an_ollama_account_with_a_key_is_refused_before_any_read` and `run_ollama_account::a_keyed_ollama_account_is_refused_in_a_run_before_any_read`. Both check the outcome: refused, no Keychain read, nothing sent. The refusal comes first from AD-15's hand-edit confirmation check ("not confirmed" / "cannot be called"). The Ollama-specific "sends no credential" refusal in `accounts.rs` and `providers.rs` stands behind that check. No CLI path confirms a keyed Ollama Account (`add` is always keyless and `change` refuses `ollama`), so no end-to-end test reaches that refusal and its own mutation cannot bite here. It stays as defence in depth.
+- L3: comments reworded in `providers.rs` and `ollama_native.rs`: the off-this-Mac report for a listed Account comes from run.rs's `Unchecked` wrapper, not the adapter. The `/api/show` (`ollama_place`) check is not wired for a listed Ollama Account. `Unchecked` already reports every model off this Mac, so the check would add a request and change nothing. It is question 8 in the PR.
+- L4: Q5 in the PR body now says that declared `ollama` model windows are shared across every listed Ollama Account.
+
+Red run (the three new tests, before the L1 code change):
+
+```
+FAIL am-config::user_accounts an_ollama_base_url_takes_only_a_port_on_this_mac_with_no_path
+  no finding accounts.yaml:9: base_url ... (https://ollama.example accepted; the LAN entry's fix was
+  "set `base_url:` to https://<host>[/path] (a DNS name, port 443), or http://127.0.0.1:<port>[/path] ...")
+FAIL am-app::accounts_ollama test_of_an_ollama_account_with_a_key_is_refused_before_any_read
+  (asserted the "sends no credential" words; AD-15 refused first: "the Account 'olla' is not called: it was
+  not confirmed by `agentic accounts add` on this Mac, or accounts.yaml changed since ... No key was read or sent.")
+FAIL am-app::run_ollama_account a_keyed_ollama_account_is_refused_in_a_run_before_any_read
+  (same: "the seat `alpha` runs on the Account `olla`, which cannot be called: it is not confirmed on this Mac")
+Summary 3 tests run: 0 passed, 3 failed
+```
+
+The two L2 tests were then changed to assert the refusal either way (words, no read, nothing sent), as described above.
+
+Mutation checks (each fix broken on purpose with Edit, the tests run, then the fix restored with Edit; afterwards no mutation is left in `crates/`):
+
+- num_ctx in `test`: sending the request without the checked window fails `test_of_..._calls_its_own_native_api_with_the_checked_window` ("... is not checked here, so nothing was sent", code 1).
+- num_ctx in runs: turning off the listed branch of `LocalWindows::window` fails `a_recorded_ollama_account_is_called_natively_..._with_num_ctx` (the stream reported an error; the run failed).
+- change out of `ollama`: turning off the refusal fails `change_into_or_out_of_ollama_is_refused` (the change went through).
+- change into `ollama` (a separate round): turning off the refusal fails the same test at the no-prompt assertion.
+- probe: turning off the refusal fails `probe_of_a_listed_ollama_account_is_refused`.
+- window-less `test` (a separate round): going on with an unchecked request fails `test_of_an_ollama_account_sends_nothing_without_a_window` at the "was not sent" assertion. The adapter's own num_ctx guard still sent nothing, so that guard is a second layer.
+- loader (L1): turning off `ollama_url` fails `an_ollama_base_url_takes_only_a_port_on_this_mac_with_no_path`.
+
+Green run after the restores: `cargo nextest run -p am-config -p am-app -p am-providers`: 1669 run, 1669 passed. Workspace clippy with `-D warnings` and `cargo fmt --check` are both clean. `cargo fmt --all` reformatted the new code once.
+
 ## Finishes
 
 Finished with `python3 -I .claude/hooks/plan_gate.py finish <plan>` once green.
 - finished 2026-12-20T17:34:19Z, source 07b5cdd6387b
+- finished 2026-12-20T18:35:19Z, source 4651b0d86635

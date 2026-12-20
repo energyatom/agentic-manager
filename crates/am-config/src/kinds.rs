@@ -362,9 +362,54 @@ fn mcp_url(rep: &mut Report, t: &Text) -> bool {
 
 /// The provider whose Account names its own endpoint.
 const OPENAI_COMPATIBLE: &str = "openai-compatible";
-/// Story 4.43: a user-added Ollama server, whose `base_url` follows the
-/// compatible rule.
+/// Story 4.43: a user-added Ollama server, whose `base_url` is the one form
+/// `agentic accounts add` accepts for it ([`ollama_url`]).
 const OLLAMA: &str = "ollama";
+
+/// The one form of an `ollama` `base_url`, as a fix gives it.
+const OLLAMA_FIX: &str = "http://127.0.0.1:<port> (an Ollama server on this Mac: an explicit port, no path, and not 11434 or 1234, the ports of the reserved local Accounts local-ollama and local-lmstudio)";
+
+/// Story 4.43, review round 1 (L1): an `ollama` Account's `base_url`, read
+/// as `agentic accounts add` reads it: the compatible rule's
+/// `http://127.0.0.1:<port>` form only, with no path and neither reserved
+/// local port. The error does not repeat the URL.
+fn ollama_url(rep: &mut Report, t: &Text) -> bool {
+    let why = match crate::compatible_base_url(&t.value) {
+        Err(why) => Some(why),
+        Ok(u) if !u.loopback => {
+            Some("an ollama account is only for an Ollama server on this Mac".to_string())
+        }
+        Ok(u)
+            if am_domain::net::RESERVED_LOCAL_ACCOUNTS
+                .iter()
+                .filter_map(|id| am_domain::net::reserved_local_account(id))
+                .any(|e| e.port == u.port) =>
+        {
+            Some(format!(
+                "port {} belongs to a reserved local Account",
+                u.port
+            ))
+        }
+        Ok(_) => {
+            // After `http://127.0.0.1:<port>`, at most one `/`.
+            let rest = t.value.trim_start_matches("http://127.0.0.1:");
+            let path = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+            (!path.is_empty() && path != "/")
+                .then(|| "it has a path; Ollama's API is at the server's root".to_string())
+        }
+    };
+    match why {
+        None => true,
+        Some(why) => {
+            rep.error(
+                t.line,
+                format!("'base_url' of an ollama account is not accepted: {why}"),
+                format!("set `base_url:` to {OLLAMA_FIX}"),
+            );
+            false
+        }
+    }
+}
 
 /// The two forms of a compatible `base_url`, as a fix gives them.
 const COMPATIBLE_FIX: &str = "https://<host>[/path] (a DNS name, port 443), or http://127.0.0.1:<port>[/path] for a server on this Mac";
@@ -742,8 +787,11 @@ pub(crate) fn accounts(rep: &mut Report, root: &Node) -> Vec<Account> {
         let compatible = provider
             .as_ref()
             .is_some_and(|p| p.value == OPENAI_COMPATIBLE || p.value == OLLAMA);
+        let ollama = provider.as_ref().is_some_and(|p| p.value == OLLAMA);
         let base_url = a.text(rep, "base_url").filter(|t| {
-            if compatible {
+            if ollama {
+                ollama_url(rep, t)
+            } else if compatible {
                 compatible_url(
                     rep,
                     t,
@@ -768,7 +816,9 @@ pub(crate) fn accounts(rep: &mut Report, root: &Node) -> Vec<Account> {
             rep.error(
                 a.line,
                 format!("{article} {} account needs 'base_url'", p.value),
-                if compatible {
+                if ollama {
+                    format!("add `base_url:` with {OLLAMA_FIX}")
+                } else if compatible {
                     format!("add `base_url:` with {COMPATIBLE_FIX}")
                 } else {
                     "add `base_url: https://…` (or http://127.0.0.1:<port> or http://localhost:<port> for a server on this Mac)".to_string()

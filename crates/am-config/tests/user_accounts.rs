@@ -393,6 +393,59 @@ fn a_compatible_base_url_path_that_could_hold_a_token_is_refused_unrepeated() {
     assert!(!format!("{f:?}").contains(CANARY), "{f:?}");
 }
 
+/// Story 4.43, review round 1 (L1): an `ollama` Account's `base_url` takes
+/// only the form `agentic accounts add` accepts for it,
+/// `http://127.0.0.1:<port>` with no path and neither reserved port; a
+/// hand-written https, LAN, `localhost`, path or reserved-port entry is an
+/// error whose fix gives that one form and never the https form.
+#[test]
+fn an_ollama_base_url_takes_only_a_port_on_this_mac_with_no_path() {
+    let refused = [
+        "https://ollama.example",
+        "https://ollama.example/api",
+        "http://192.168.1.20:11434",
+        "http://localhost:11500",
+        "http://127.0.0.1:11500/v1",
+        "http://127.0.0.1:11434",
+        "http://127.0.0.1:1234",
+        "http://127.0.0.1",
+    ];
+    let accepted = ["http://127.0.0.1:11500", "http://127.0.0.1:11501/"];
+    let mut text = VALID.to_string();
+    let first = text.lines().count() as u32 + 3;
+    for (n, url) in refused.iter().chain(&accepted).enumerate() {
+        text.push_str(&format!(
+            "  - id: olla{n}\n    provider: ollama\n    base_url: {url}\n"
+        ));
+    }
+    let found = user_findings(&text);
+    for (n, url) in refused.iter().enumerate() {
+        let f = at_line(&found, USER_ACCOUNTS_FILE, first + 3 * n as u32, "base_url");
+        assert_eq!(f.severity, Severity::Error, "{url}: {f:?}");
+        assert!(f.message.contains("ollama"), "{url}: {f:?}");
+        assert!(
+            f.fix.contains("http://127.0.0.1:<port>") && f.fix.contains("no path"),
+            "{url}: the fix gives the one form: {f:?}"
+        );
+        assert!(
+            !f.fix.contains("https://"),
+            "{url}: never the https form: {f:?}"
+        );
+    }
+    assert_eq!(
+        user_errors(&found).len(),
+        refused.len(),
+        "the accepted form is no error: {found:#?}"
+    );
+
+    // With none, the fix gives the same one form.
+    let line = VALID.lines().count() as u32 + 1;
+    let found = user_findings(&format!("{VALID}  - id: olla\n    provider: ollama\n"));
+    let f = at_line(&found, USER_ACCOUNTS_FILE, line, "needs 'base_url'");
+    assert!(f.fix.contains("http://127.0.0.1:<port>"), "{f:?}");
+    assert!(!f.fix.contains("https://"), "{f:?}");
+}
+
 /// Moved from `validate.rs`: a compatible Account with no `base_url` is
 /// told the two forms.
 #[test]
