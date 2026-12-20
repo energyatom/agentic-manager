@@ -962,7 +962,7 @@ async fn serve(args: &Args) -> i32 {
     ));
     // Story 4.16 (AD-13): the sandbox self-test at start, beside serving;
     // when the parser cannot be isolated, the Doctor lines on stderr.
-    // Nothing here extracts yet (story 4.7 builds each Extractor through
+    // Nothing here extracts (story 4.7 builds each Extractor through
     // `am_app::extract::isolated_command`, which runs it again).
     {
         let app_data = places.app_data.clone();

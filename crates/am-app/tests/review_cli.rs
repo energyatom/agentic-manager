@@ -291,8 +291,6 @@ fn add_team(root: &Path, team: &str) {
 /// The 1-based lines of the `review:` key and of its `seat:` key.
 #[derive(Debug, Clone, Copy)]
 struct ReviewLines {
-    #[allow(dead_code)]
-    review: usize,
     seat: usize,
 }
 
@@ -317,7 +315,6 @@ fn review_outbound(root: &Path, ids: &Ids, seat: &str, extra: &[&str]) -> Review
     }
     std::fs::write(&path, lines.join("\n") + "\n").unwrap();
     ReviewLines {
-        review: payload_at + 2,
         seat: payload_at + 3,
     }
 }
