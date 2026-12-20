@@ -335,6 +335,17 @@ hitl = false
 risk = "high"
 
 [[entry]]
+id = 42
+type = "story"
+title = "A key tail never lets the head of a short base64 run out at the stream cap"
+description = "(Owner, 2026-12-20: the low found in the verify-only review of PR 229, `redaction.rs:443`; \"send text[run..cut] as [redacted] when run < floor\"; register DR-212; arch AD-17, RULE-12.) In `StreamRedactor::cap` (am-domain `redaction.rs`), while a PEM or PGP key tail is on, a line over the 64 KiB cap that ends in a base64 run starting 1 to 15 bytes before the 1 KiB floor is cut at the floor, so the run's 1 to 15 character head goes out in the clear: it is shorter than the 16-character minimum, and the rest of the run, kept back, is redacted later without it. After this story, in a tail, when the kept-back run starts before the floor, the part of it before the cut (`text[run..cut]`) goes out as `[redacted]`, never as its characters. Everything else in the cap is unchanged (kept-back run, `-----BEGIN` search, cuts never inside a match, char boundaries, the tail's bound); outside a tail nothing changes; cost stays linear. No migration, no config field, no new crate, no API change."
+verify = "Written first, failing on its own assertion, with the red run logged, canary values only: in a PEM key tail, a line over the 64 KiB cap whose trailing base64 run starts 1 to 15 bytes before the floor comes out with `[redacted]` right after the text before the run and no character of the run's head; a line of the same shape with no tail on comes out exactly as written; the rule_12 suite stays green."
+covers = ["R12"]
+after = [41]
+hitl = false
+risk = "medium"
+
+[[entry]]
 id = 19
 type = "story"
 title = "The Company A sample ships synthetic drop files for Table T1"
