@@ -112,9 +112,9 @@ fn schema_is_version_25() {
     // Story 4.28 adds 0030 (untrusted words); story 4.1 adds 0031 (schedules).
     // Story 4.18b adds 0050 (approved destinations); story 4.11b adds 0051
     // (import Proposals).
-    assert_eq!(SCHEMA_VERSION, 52);
+    assert_eq!(SCHEMA_VERSION, 53);
     let r = rig();
-    assert_eq!(r.reader().schema_version().unwrap(), 52);
+    assert_eq!(r.reader().schema_version().unwrap(), 53);
 }
 
 /// An attempt's offered tools read back in name order, whatever order they

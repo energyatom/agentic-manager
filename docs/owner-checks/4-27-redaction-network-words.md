@@ -16,9 +16,9 @@ detached worktree, `~/Developer/owner-4-27`; your main checkout stays on
 `main`, and "Undo everything" at the end removes that worktree and its
 build folder.
 
-Not verified by the builder: whether the repository's reference-transaction
-hook (PR 207) lets `git worktree add --detach` run in your main checkout.
-If step 0's worktree command is refused, stop there and paste what it
+The reference-transaction hook (PR 207) lets `git worktree add --detach`
+run in your main checkout: the owner's check of 2026-12-20 confirmed it.
+If step 0's worktree command is ever refused, stop there and paste what it
 printed into the PR.
 
 You need: about 15 minutes, and a project folder that has been opened once
@@ -51,10 +51,10 @@ export CARGO_TARGET_DIR=~/cargo-target/owner-4-27
 ```
 
 ```bash
-cargo build --release -p am-app --bin agentic
+cargo build --release -p am-app --bin agentic --bin agentic-extract
 ```
 
-Expected: `Finished release profile`.
+Expected: `Finished release profile`. This builds both binaries, as the 4.14 check does: with `agentic` alone, `agentic serve` in step 3 says `agentic-extract` is missing (harmless for this check, but noise).
 
 ## 1. The new trust tests
 
