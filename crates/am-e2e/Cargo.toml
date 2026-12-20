@@ -132,6 +132,12 @@ path = "tests/trust/rule_15_pairing.rs"
 name = "rule_15_cli_token"
 path = "tests/trust/rule_15_cli_token.rs"
 
+# Story 4.14 (AD-13): `agentic open`'s route; the server launches the
+# browser itself, the code never returned, one per 10 s, audited.
+[[test]]
+name = "rule_15_open"
+path = "tests/trust/rule_15_open.rs"
+
 [[test]]
 name = "rule_15_events"
 path = "tests/trust/rule_15_events.rs"

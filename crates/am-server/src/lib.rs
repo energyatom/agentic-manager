@@ -26,6 +26,10 @@
 //!   only the item's id and status.
 //! - story 3.17: `GET /api/v1/lineage/{kind}/{id}` (CLI class), the lineage of
 //!   an output computed from the journal on read ([`am_engine::lineage`]).
+//! - story 4.14: `POST /api/v1/open` (the CLI token only), which `agentic
+//!   open` calls: the server opens the browser itself through its
+//!   [`BrowserLauncher`] with a fresh launch code, never returned to the
+//!   caller; one per 10 s, each audited.
 //!
 //! Session ids, CSRF values, launch and pairing codes and the CLI token are
 //! held in memory only, compared in constant time, and never logged.
@@ -40,6 +44,7 @@ mod guard;
 mod import;
 mod inbox;
 mod lineage;
+mod open;
 mod pairing;
 mod proposal;
 mod redacted;
@@ -61,6 +66,7 @@ pub use events::{EventLog, watch_runs};
 pub use fixture::*;
 pub use import::{ImportApplier, ImportApplyRefusal, ImportPreview, ImportRefusalKind};
 pub use inbox::PinCheck;
+pub use open::{BrowserLauncher, OPEN_INTERVAL};
 pub use pairing::{PairingCode, PairingLocked, pairing_terminal, print_pairing_code};
 pub use proposal::{ApplyPreview, ApplyRefusal, ApplyRefusalKind, ProposalApplier};
 pub use reload::{

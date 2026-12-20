@@ -12,7 +12,7 @@ review: quick
 context: []
 warnings:
   - DR-212 and DR-076 are owner decisions not answered yet; this build keeps both as they are (the conservative choice) and asks them in the PR. No test about either changes.
-source_seal: 2495689c112eb67a35a1c893942108f2699f54cec07f4245f074e2b64e8db8d3
+source_seal: 6a396552f52fe0792d8aa2cb112633cb80c06ce5b01e7ad8e48ff1b6487fc7ed
 ---
 
 <intent-contract>
@@ -111,6 +111,8 @@ Out of scope: any other refusal's audit; the blocked-address refusal's words ("<
 
 - 2026-12-19, review round 2 (Opus, head 911d365), one fix commit: M the early-ended block path (a body behind a per-line prefix) now gives a PGP block the 1 MiB tail too (PEM unchanged, DR-212); test with a `cat -n` prefix. Lows: question numbering matches the PR, the owner check says exactly 10, names the detached worktree and the eight questions, unsets in both tabs, and notes the unverified worktree command.
 
+- 2026-12-20: merge of origin/main a09b44e (story 4.14, #224). This commit is a conflict resolution with no behaviour change: `crates/am-server/src/state.rs` keeps both sides (this story's `refusal_log` field and init, and 4.14's `browser_launcher` and `last_open`). The red run is unchanged.
+
 ## Review Triage Log
 
 - Builder self-review (unattended run): no finding above low. Low, kept: `PRIVATE KEY` without its closing dashes now also starts a block (fails closed); the head-timeout words still name `host:port` (a timeout, not a TLS or DNS failure; out of the ticket's scope). The manager's review rounds are owed before merge.
@@ -148,3 +150,4 @@ Not verified: whether the reference-transaction hook (PR 207) lets the owner run
 - finished 2026-12-18T22:29:13Z, source 268d91b6cc47
 - finished 2026-12-18T23:12:05Z, source 15e4fd4de0cf
 - finished 2026-12-19T04:10:23Z, source 2495689c112e
+- finished 2026-12-20T12:42:04Z, source 6a396552f52f

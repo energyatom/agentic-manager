@@ -77,6 +77,10 @@ struct Shared {
     approvals_running: Mutex<Vec<Arc<crate::approval::Running>>>,
     /// Story 4.27 (DR-329): the Host or Origin refusal's log-line budget.
     refusal_log: Mutex<crate::guard::RefusalLog>,
+    /// Story 4.14: what opens the default browser for `agentic open`
+    /// (am-app's adapter), and when the last accepted open was.
+    browser_launcher: Option<Arc<dyn crate::open::BrowserLauncher>>,
+    last_open: Mutex<Option<Timestamp>>,
 }
 
 /// The server's state; clones share it (the allowed origins excepted,
@@ -106,6 +110,7 @@ pub struct AppStateBuilder {
     source_status: Option<Arc<dyn SourceStatus>>,
     approval_tools: am_engine::approval::ApprovalTools,
     extra_origins: Vec<String>,
+    browser_launcher: Option<Arc<dyn crate::open::BrowserLauncher>>,
 }
 
 /// Story 4.2 (AD-4, AD-9): the project's caps as its current config
@@ -219,6 +224,13 @@ impl AppStateBuilder {
         self
     }
 
+    /// Story 4.14: what opens the default browser for `POST /api/v1/open`
+    /// (without one, the route refuses in words).
+    pub fn browser_launcher(mut self, launcher: Arc<dyn crate::open::BrowserLauncher>) -> Self {
+        self.browser_launcher = Some(launcher);
+        self
+    }
+
     pub fn build(self) -> AppState {
         AppState {
             port: self.port,
@@ -241,6 +253,8 @@ impl AppStateBuilder {
                 approval_tools: self.approval_tools,
                 approvals_running: Mutex::new(Vec::new()),
                 refusal_log: Mutex::new(crate::guard::RefusalLog::default()),
+                browser_launcher: self.browser_launcher,
+                last_open: Mutex::new(None),
             }),
         }
     }
@@ -268,6 +282,7 @@ impl AppState {
             source_status: None,
             approval_tools: am_engine::approval::ApprovalTools::shipped(),
             extra_origins: Vec::new(),
+            browser_launcher: None,
         }
     }
 
@@ -344,6 +359,19 @@ impl AppState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Story 4.14: the browser launcher, if the server was given one.
+    pub(crate) fn browser_launcher(&self) -> Option<Arc<dyn crate::open::BrowserLauncher>> {
+        self.shared.browser_launcher.clone()
+    }
+
+    /// Story 4.14: when the last accepted `agentic open` was.
+    pub(crate) fn last_open(&self) -> MutexGuard<'_, Option<Timestamp>> {
+        self.shared
+            .last_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(crate) fn budget_source(&self) -> Option<Arc<dyn BudgetSource>> {
