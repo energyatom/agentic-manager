@@ -1003,3 +1003,79 @@ fn a_one_line_key_cut_after_a_plus_or_slash_at_the_cap_never_comes_out() {
         assert!(out.ends_with("log: after the key\n"), "{ending}");
     }
 }
+
+// ------------------------------------------------------------- story 4.42
+//
+// Owner, 2026-12-20 (the low at `redaction.rs:443` from the verify-only
+// review of PR 229): in a key's tail, when the 64 KiB cap's kept-back run
+// starts before the 1 KiB floor, the part of the run before the cut goes out
+// as `[redacted]`, never as its characters. Written first (story 4.42).
+
+/// One line of `head_len` base64 characters (the head of a run) and 1 KiB
+/// more of the run, after a filler that ends in `ENDOFLOG `, sized so the
+/// line is over the 64 KiB cap and the run starts `head_len` bytes before
+/// the floor (the line's length less 1 KiB), with no line end.
+fn line_with_a_run_across_the_floor(head_len: usize) -> (String, String) {
+    let head: String = "c25pemHEADQRSTUVWXYZ".chars().take(head_len).collect();
+    let rest = "QUJD".repeat(256);
+    let mut filler = String::new();
+    while filler.len() < 66 * 1024 {
+        filler.push_str("log line words ");
+    }
+    filler.push_str("ENDOFLOG ");
+    // The run is `head` + `rest`; the floor sits 1 KiB before the end, so a
+    // `rest` of exactly 1 KiB puts the floor right after `head`.
+    assert_eq!(rest.len(), 1024);
+    (format!("{filler}{head}{rest}"), head)
+}
+
+/// 4.42: a PEM block over 16 KiB, so its tail is on, then one line over the
+/// cap whose trailing base64 run starts 1 to 15 bytes before the floor: the
+/// text before the run is followed by `[redacted]`, and no character of the
+/// run's head comes out.
+#[test]
+fn a_short_run_head_before_the_cap_floor_in_a_key_tail_never_comes_out() {
+    let mut block = format!("{}\n", begin());
+    let mut n = 0;
+    while block.len() < 20 * 1024 {
+        block.push_str(&format!("{}\n", tagged_body_line("BODY", n)));
+        n += 1;
+    }
+    for head_len in 1..=15 {
+        let (line, head) = line_with_a_run_across_the_floor(head_len);
+        let mut r = StreamRedactor::new();
+        let mut out = r.push(&block);
+        out.push_str(&r.push(&line));
+        out.push_str(&r.push(&format!("\n{}\nlog: after the key\n", end())));
+        out.push_str(&r.finish());
+        let at = out
+            .find("ENDOFLOG ")
+            .expect("the text before the run is out")
+            + 9;
+        assert!(
+            out[at..].starts_with(MARKER),
+            "head of {head_len}: `{head}` came out as `{}`",
+            &out[at..(at + 40).min(out.len())]
+        );
+        assert!(
+            !out.contains("c25pem"),
+            "head of {head_len}: a piece of the key came out"
+        );
+        assert!(out.ends_with("log: after the key\n"), "head of {head_len}");
+    }
+}
+
+/// 4.42: the same line with no key tail on comes out exactly as written.
+#[test]
+fn a_line_over_the_cap_with_no_key_tail_comes_out_as_written() {
+    for head_len in [1usize, 8, 15] {
+        let (line, _) = line_with_a_run_across_the_floor(head_len);
+        let text = format!("log: before\n{line}\nlog: after\n");
+        let mut r = StreamRedactor::new();
+        let mut out = r.push("log: before\n");
+        out.push_str(&r.push(&line));
+        out.push_str(&r.push("\nlog: after\n"));
+        out.push_str(&r.finish());
+        assert!(out == text, "head of {head_len}: the line was changed");
+    }
+}

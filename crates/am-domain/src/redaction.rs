@@ -441,17 +441,36 @@ impl StreamRedactor {
             .map_or(0, |(at, c)| at + c.len_utf8());
         let begin = text[floor..].rfind(PEM_BEGIN).map(|n| floor + n);
         let mut cut = run.max(floor).min(begin.unwrap_or(text.len()));
-        for span in secret_spans(text) {
+        let spans = secret_spans(text);
+        for span in &spans {
             if span.start < cut && cut < span.end {
                 cut = span.end;
             }
         }
-        let mut out = redact(&text[..cut]);
+        // Story 4.42 (owner, 2026-12-20): in a block's tail, a kept-back run
+        // that starts before the floor has its head, before the cut, sent
+        // out as `[redacted]`: a head under 16 characters is no base64 run
+        // to `redact_base64_runs`, so it would go out in the clear. The head
+        // starts no later than any match it would split.
+        let mut head = if in_tail && run < floor && run < cut {
+            run
+        } else {
+            cut
+        };
+        for span in &spans {
+            if span.start < head && head < span.end {
+                head = span.start;
+            }
+        }
+        let mut out = redact(&text[..head]);
         // Stories 4.27 (M1) and 4.41: in a block's tail, a line over the cap
         // is body, and counts towards the tail's bound (4.41 review round 1,
         // L2).
         if let Some((seen, bound)) = self.tail.as_mut() {
             out = redact_base64_runs(&out);
+            if head < cut {
+                out.push_str(MARKER);
+            }
             *seen += cut;
             if *seen > *bound {
                 self.tail = None;
