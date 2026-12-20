@@ -1130,6 +1130,12 @@ path = "tests/trust/widening_hold_start_paths.rs"
 name = "widening_reload_destinations"
 path = "tests/trust/widening_reload_destinations.rs"
 
+# Story 4.45 (DR-396, DR-312): `accounts change` moves a named Account
+# behind 4.18b's hold.
+[[test]]
+name = "widening_accounts_change_move"
+path = "tests/trust/widening_accounts_change_move.rs"
+
 [[test]]
 name = "widening_hold_line"
 path = "tests/trust/widening_hold_line.rs"

@@ -9,9 +9,11 @@
 //! it; the id (not reserved, in the file, its entry without error, its key
 //! under its own id); the new endpoint (2.3's rules, never the app's own
 //! port); the scan (no reachable project enables a child that runs as the
-//! owner, loopback-HTTP MCP servers included); and, before epic 4 story 18,
-//! no move from a loopback to a remote endpoint or to another host while a
-//! reachable project names the Account.
+//! owner, loopback-HTTP MCP servers included). Story 4.45 (DR-396): a move
+//! to a remote endpoint or another host while a project names the Account
+//! is no longer refused here; the sentence names every project it reaches,
+//! and story 4.18b's hold keeps each one from running until a person
+//! confirms the new destination there (Reload).
 //!
 //! The path follows from the Account's live confirmation record (its latest
 //! `account_added` or `account_changed`, with no `account_removed` or
@@ -68,7 +70,7 @@ use super::{
 use crate::cli::EXIT_ERRORS;
 use crate::key_use::{self, Destination};
 use crate::runtime::owner;
-use crate::user::{Scan, shown};
+use crate::user::shown;
 
 /// What a refused `change` did not do, while no key has been read yet.
 const NOT_CHANGED: &str = "The Account was not changed and no key was read or stored";
@@ -101,10 +103,6 @@ impl Old {
             "provider {} at {}://{}:{}",
             self.provider, self.scheme, self.host, self.port
         )
-    }
-
-    fn loopback(&self) -> bool {
-        self.scheme == "http"
     }
 }
 
@@ -309,12 +307,15 @@ pub(super) fn change(
     }
     let scan = crate::user::scan(&places, id);
     no_owner_child(&scan, "change", NOT_CHANGED)?;
-    before_story_18(&scan, id, &old, &new_provider, &endpoint, NOT_CHANGED)?;
 
-    // The sentence. A key-state repair keeps its endpoint and says so.
+    // The sentence. A key-state repair keeps its endpoint and says so; a
+    // change of the base URL's path is a new endpoint (DR-312; the file's
+    // `base_url` is what the app last wrote, as an outside change is
+    // refused above).
     let same_endpoint = old.scheme == endpoint.scheme
         && old.host == endpoint.host
-        && old.port == endpoint.port.to_string();
+        && old.port == endpoint.port.to_string()
+        && current.base_url.as_deref() == endpoint.written();
     let target = if same_endpoint { "same" } else { "new" };
     let how = if address && old.key == KeyState::None {
         format!(
@@ -739,32 +740,4 @@ fn read_answer(ctx: &mut AccountsContext, what: &str) -> Result<String, Stop> {
         }
         Err(e) => refuse(format!("{what} was not typed ({e}). {NOT_CHANGED}")),
     }
-}
-
-/// Before epic 4 story 18 (AD-15 *Change*): while a reachable project names
-/// the Account, no change moves it from a loopback to a remote endpoint or
-/// to another host (the same host with another port, path or scheme is
-/// allowed). An unreachable project is only listed.
-fn before_story_18(
-    scan: &Scan,
-    id: &str,
-    old: &Old,
-    provider: &str,
-    endpoint: &AccountEndpoint,
-    did_not: &str,
-) -> Result<(), Stop> {
-    if scan.uses.is_empty() {
-        return Ok(());
-    }
-    let to_remote = old.loopback() && !endpoint.loopback;
-    if !to_remote && old.host == endpoint.host {
-        return Ok(());
-    }
-    refuse(format!(
-        "the Account '{}' is named by {}, so it cannot move from {} to {} yet: a move from this Mac to a remote endpoint, or to another host, waits for the record of each project's Account destinations that a later version adds. {did_not}; point those projects at another Account first, or keep the host",
-        shown(id),
-        scan.uses_words(),
-        old.words(),
-        new_words(provider, endpoint)
-    ))
 }

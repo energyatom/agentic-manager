@@ -1229,12 +1229,13 @@ async fn ctrl_c_at_the_key_prompt_restores_echo_and_writes_nothing() {
     assert_eq!(env.state(), before);
 }
 
-/// Loopback to remote while named: a loopback Account named by a reachable
-/// project; every kind of change to a remote endpoint (an address change,
-/// a provider change) is refused before epic 4 story 18, naming the
-/// project; nothing written, no Keychain call.
+/// Loopback to remote while named (story 4.45, DR-396: the interim refusal
+/// is lifted behind 4.18b's hold, which `widening_accounts_change_move`
+/// proves): a loopback Account named by a reachable project; an address
+/// change and then a provider change to a remote endpoint each go through
+/// after the typed id and `yes`, the sentence naming the project.
 #[tokio::test]
-async fn loopback_to_remote_is_refused_while_a_reachable_project_names_it() {
+async fn loopback_to_remote_goes_through_naming_the_reachable_project() {
     let env = env();
     let keychain = FakeSecretStore::new();
     let here = env.naming("here", "llama");
@@ -1247,7 +1248,6 @@ async fn loopback_to_remote_is_refused_while_a_reachable_project_names_it() {
         ROUTER_CANARY,
     )
     .await;
-    let before = env.state();
 
     for args in [
         vec!["change", "llama", "--base-url", "https://remote.example/v1"],
@@ -1255,39 +1255,40 @@ async fn loopback_to_remote_is_refused_while_a_reachable_project_names_it() {
     ] {
         let kit = Kit::typing(&keychain, &["llama", YES, NEW_CANARY]);
         let ran = kit.run(&env, &args).await;
-        assert_eq!(ran.code, 1, "{args:?}: {}", ran.all());
+        assert_eq!(ran.code, 0, "{args:?}: {}", ran.all());
         assert!(
-            ran.err.contains(&here.display().to_string()),
-            "{args:?}: names the project: {}",
+            ran.shown.contains(&here.display().to_string()),
+            "{args:?}: the sentence names the project: {}",
             ran.all()
         );
-        assert!(kit.calls().is_empty(), "{args:?}: {:?}", kit.calls());
-        assert_eq!(env.state(), before, "{args:?}: nothing written");
     }
+    assert_eq!(
+        records_of(&env.audit(), "account_changed", "llama").len(),
+        1
+    );
 }
 
-/// Other host while named: a remote Account named by a reachable project;
-/// a change to another host is refused naming the project; the same host
-/// with another path is allowed.
+/// Other host while named (story 4.45, DR-396): a remote Account named by
+/// a reachable project; a change to another host goes through naming the
+/// project, and so does the same host with another path.
 #[tokio::test]
-async fn another_host_is_refused_while_named_but_another_path_is_not() {
+async fn another_host_or_another_path_goes_through_naming_the_project() {
     let env = env();
     let keychain = FakeSecretStore::new();
     let here = env.naming("here", "router");
     router(&env, &keychain).await;
-    let before = env.state();
 
     let kit = Kit::typing(&keychain, &["router", YES]);
     let ran = kit
         .run(&env, &["change", "router", "--base-url", NEW_REMOTE_URL])
         .await;
-    assert_eq!(ran.code, 1, "{}", ran.all());
+    assert_eq!(ran.code, 0, "{}", ran.all());
     assert!(
-        ran.err.contains(&here.display().to_string()),
+        ran.shown.contains(&here.display().to_string()),
         "names the project: {}",
         ran.all()
     );
-    assert_eq!(env.state(), before);
+    assert!(kit.calls().is_empty(), "{:?}", kit.calls());
 
     let kit = Kit::typing(&keychain, &["router", YES]);
     let ran = kit
@@ -1301,11 +1302,11 @@ async fn another_host_is_refused_while_named_but_another_path_is_not() {
             ],
         )
         .await;
-    assert_eq!(ran.code, 0, "the same host: {}", ran.all());
+    assert_eq!(ran.code, 0, "back, with another path: {}", ran.all());
     assert!(kit.calls().is_empty());
     assert_eq!(
         records_of(&env.audit(), "account_changed", "router").len(),
-        1
+        2
     );
     assert!(
         env.user_text()
