@@ -853,6 +853,11 @@ fn a_pem_block_over_16_kib_next_to_a_pgp_block_never_comes_out() {
             !out.contains("c25pem"),
             "{what}: a piece of the PEM body came out"
         );
+        // PGP bodies are a key shape since story 4.27 (DR-208, PR 225).
+        assert!(
+            !out.contains("c25pgp"),
+            "{what}: a piece of the PGP body came out"
+        );
         assert!(out.ends_with("log: after both\n"), "{what}");
     }
 }

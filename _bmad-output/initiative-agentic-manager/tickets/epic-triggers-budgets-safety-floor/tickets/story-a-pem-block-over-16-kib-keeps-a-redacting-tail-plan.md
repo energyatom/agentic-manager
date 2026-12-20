@@ -18,7 +18,7 @@ context:
   - '{project-root}/_bmad-output/initiative-agentic-manager/tickets/epic-accounts-model-routing/tickets/story-keys-never-leave-the-keychain-plan.md'
 warnings: []
 deferred: []
-source_seal: 6062e35a0a6008da39e6405137aeb1d258eed0916a146396b7608134750ec650
+source_seal: e39256ee07943d18d029dd5ef0f81730f358425ad1fdc820d63c65e014d04aea
 ---
 
 # Plan: story 4.41, the PEM stream tail past 16 KiB (DR-212, entry 41)
@@ -140,9 +140,11 @@ Summary [0.889s] 23 tests run: 22 passed, 1 failed, 0 skipped
 - Not run here: the full workspace `just check` runs in git's pre-commit; CI runs both jobs on the PR.
 - Review round 1 fixes (L1, L2 in `cap()`; doc comment on `StreamRedactor`): green on the same filter, 1045 passed, 1 skipped; fmt and clippy `-D warnings` clean on am-domain and am-e2e.
 - Owner answer 1 (`cap()` keeps `+`, `/`, `=` in the trailing run while the tail is on): green on the same filter, 1046 passed, 1 skipped; fmt and clippy clean.
+- 2026-12-20, merge with PR 225 (story 4.27, main ba34eab), as planned under "Merge order and overlaps". This commit is that merge (`git merge --no-commit origin/main`), with conflicts in `redaction.rs` and the DR-212 register row resolved by hand with Edit. It keeps PR 225's `(seen, bound)` tail, and every tail (PEM or PGP, early end or past the bound) gets `OVERFLOW_TAIL_BOUND`. `is_pgp_block` had no caller left and was removed. PR 225's `cap()` check `bound == OVERFLOW_TAIL_BOUND` was always true, so it became `tail.is_some()`. PR 225's struct and field docs now describe the one 1 MiB tail. This story's L1, L2 and `+`/`/`/`=` changes to `cap()` were re-applied on top. The PEM-beside-PGP test now also checks the PGP body (a key shape on main since PR 225). The red run is unchanged: no new test beyond that added check.
 
 ## Finishes
 
 - finished 2026-12-19T04:39:23Z, source 9ab6fdb795e2
 - finished 2026-12-19T04:59:43Z, source c683556cf039
 - finished 2026-12-19T05:27:14Z, source 6062e35a0a60
+- finished 2026-12-20T13:37:41Z, source e39256ee0794

@@ -122,7 +122,17 @@ async fn record_refusal(app: &AppState, method: String, route: String, code: Str
     // Review: a Host or Origin refusal comes before any authentication and
     // any web page can repeat it, so it is logged, never written.
     if matches!(code.as_str(), "host-not-allowed" | "origin-not-allowed") {
-        tracing::info!(%method, %route, %code, "a request was refused before authentication");
+        // Story 4.27 (DR-329): rate-limited, so a page cannot flood the log.
+        let (log, missed) = app.refusal_log().take_line(app.now());
+        if let Some(count) = missed {
+            tracing::info!(
+                count,
+                "{count} more requests were refused before authentication and not logged"
+            );
+        }
+        if log {
+            tracing::info!(%method, %route, %code, "a request was refused before authentication");
+        }
         return;
     }
     let Some(writer) = app.project_writer() else {
@@ -143,6 +153,51 @@ async fn record_refusal(app: &AppState, method: String, route: String, code: Str
     .await;
     if !matches!(done, Ok(Ok(()))) {
         tracing::warn!("a refused request could not be audited");
+    }
+}
+
+/// Story 4.27 (DR-329): the most log lines a minute for requests refused
+/// on their Host or Origin (the summary line included).
+pub(crate) const REFUSAL_LINES_PER_MINUTE: usize = 10;
+
+/// Story 4.27 (DR-329): the log-line budget of Host and Origin refusals,
+/// per minute on the server's clock. The refusal itself never depends on
+/// it; only whether a line is written.
+#[derive(Default)]
+pub(crate) struct RefusalLog {
+    /// When the current minute began (none before the first refusal).
+    window: Option<jiff::Timestamp>,
+    /// Lines written in the current minute.
+    lines: usize,
+    /// Refusals not logged since the last summary.
+    missed: u64,
+}
+
+impl RefusalLog {
+    /// For one refusal at `now`: whether to log it, and the count of
+    /// refusals not logged to report first (once, at the start of a new
+    /// minute). A clock that stepped back starts a new minute.
+    pub(crate) fn take_line(&mut self, now: jiff::Timestamp) -> (bool, Option<u64>) {
+        let minute = jiff::SignedDuration::from_secs(60);
+        let fresh = self
+            .window
+            .is_none_or(|w| now < w || now.duration_since(w) >= minute);
+        let mut summary = None;
+        if fresh {
+            self.window = Some(now);
+            self.lines = 0;
+            if self.missed > 0 {
+                summary = Some(std::mem::take(&mut self.missed));
+                self.lines += 1;
+            }
+        }
+        if self.lines < REFUSAL_LINES_PER_MINUTE {
+            self.lines += 1;
+            (true, summary)
+        } else {
+            self.missed += 1;
+            (false, summary)
+        }
     }
 }
 
