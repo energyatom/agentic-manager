@@ -46,12 +46,25 @@ const MESSAGE_OVERHEAD_TOKENS: u64 = 8;
 /// since a tokenizer may read dense text at up to one token a byte. The
 /// reservation keeps [`prompt_tokens`]; only the window check uses this.
 pub fn window_tokens(request: &ChatRequest) -> u64 {
+    // Story 4.44, review round 1 (DR-408): a file part renders its marked
+    // file label as a part of its own before its content (and a text file a
+    // marked fence around it too): about 300 bytes with both marked tags
+    // pairs and the label's fields, so it counts as three parts.
+    let file_parts = request
+        .messages
+        .iter()
+        .flat_map(|m| m.parts.iter())
+        .filter(
+            |p| matches!(p, Part::Untrusted(d) if matches!(d.content(), UntrustedContent::File(_))),
+        )
+        .count() as u64;
     let parts = request
         .messages
         .iter()
         .map(|m| m.parts.len() as u64)
         .sum::<u64>()
-        + request.system.len() as u64;
+        + request.system.len() as u64
+        + 2 * file_parts;
     let overhead = (parts * PART_OVERHEAD_BYTES).div_ceil(BYTES_PER_TOKEN)
         + (request.messages.len() as u64 + 1) * MESSAGE_OVERHEAD_TOKENS;
     let counted = prompt_tokens(request).saturating_add(overhead);

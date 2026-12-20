@@ -135,7 +135,7 @@ fn escape_openers(text: &str, tag_at: fn(&str) -> Option<usize>) -> String {
     let mut i = 0;
     while i < bytes.len() {
         // The skeleton is ASCII, one byte per kept character.
-        let open = matches!(bytes[i], b'<' | b'\\')
+        let open = matches!(bytes[i], b'<' | b'\\' | b'%' | b'&')
             .then(|| tag_at(&skel[i..]))
             .flatten();
         match open {
@@ -145,6 +145,9 @@ fn escape_openers(text: &str, tag_at: fn(&str) -> Option<usize>) -> String {
                 let end = last_char + text[last_char..].chars().next().map_or(0, char::len_utf8);
                 out.push_str(&text[last..start]);
                 out.push_str("&lt;");
+                // Review round 1: hidden characters and combining marks
+                // inside the opener are kept, after its `&lt;`.
+                out.extend(text[start..end].chars().filter(|c| skipped(*c)));
                 i += len;
                 last = end; // keep the original characters after the opener
             }
@@ -155,8 +158,10 @@ fn escape_openers(text: &str, tag_at: fn(&str) -> Option<usize>) -> String {
     out
 }
 
-/// The opener of a closing fence tag, or its JSON escape.
-const OPENS: [&str; 2] = ["<", "\\u003c"];
+/// The opener of a closing fence tag, or its JSON escape; since review
+/// round 1 of story 4.44, also its URL encoding, hex escape and HTML
+/// character references (as the skeleton reads them, lower case).
+const OPENS: [&str; 6] = ["<", "\\u003c", "%3c", "\\x3c", "&#60;", "&#x3c;"];
 const TAG: &str = "untrusted";
 
 fn spaced(s: &str) -> &str {
@@ -168,7 +173,7 @@ fn spaced(s: &str) -> &str {
 /// forms: the `<`, optional whitespace, the `/`, optional whitespace, then
 /// `untrusted`. `None` when `rest` starts with none.
 fn closing_tag_at(rest: &str) -> Option<usize> {
-    const SLASHES: [&str; 3] = ["/", "\\/", "\\u002f"];
+    const SLASHES: [&str; 7] = ["/", "\\/", "\\u002f", "%2f", "\\x2f", "&#47;", "&#x2f;"];
     OPENS.into_iter().find_map(|open| {
         let after = spaced(rest.strip_prefix(open)?);
         SLASHES
@@ -203,7 +208,7 @@ fn skeleton(text: &str) -> (String, Vec<usize>) {
     for (i, c) in text.char_indices() {
         let read = if c.is_whitespace() {
             Some(' ')
-        } else if am_domain::text::is_hidden(c) || is_combining(c) {
+        } else if skipped(c) {
             None
         } else {
             Some(stand_in(c))
@@ -214,6 +219,12 @@ fn skeleton(text: &str) -> (String, Vec<usize>) {
         }
     }
     (skel, starts)
+}
+
+/// A character the skeleton skips: not whitespace, and hidden (am-domain's
+/// table) or a combining mark.
+fn skipped(c: char) -> bool {
+    !c.is_whitespace() && (am_domain::text::is_hidden(c) || is_combining(c))
 }
 
 /// Combining marks (the Combining Diacritical Marks blocks), which a model
@@ -260,6 +271,51 @@ const LOOK_ALIKES: &[(u32, u32, u8)] = &[
     (0x0162, 0x0167, b't'),
     (0x0168, 0x0173, b'u'),
     (0x017F, 0x017F, b's'), // long s
+    // Latin Extended-B (review round 1): u with caron and diaereses, e, r
+    // and u with double grave or inverted breve, s and t with comma below,
+    // e with cedilla.
+    (0x01D3, 0x01DC, b'u'),
+    (0x0204, 0x0207, b'e'),
+    (0x0210, 0x0213, b'r'),
+    (0x0214, 0x0217, b'u'),
+    (0x0218, 0x0219, b's'),
+    (0x021A, 0x021B, b't'),
+    (0x0228, 0x0229, b'e'),
+    // Latin Extended Additional: the dot-below, line-below and other
+    // families of d e n r s t u.
+    (0x1E0A, 0x1E13, b'd'),
+    (0x1E14, 0x1E1D, b'e'),
+    (0x1E44, 0x1E4B, b'n'),
+    (0x1E58, 0x1E5F, b'r'),
+    (0x1E60, 0x1E69, b's'),
+    (0x1E6A, 0x1E71, b't'),
+    (0x1E72, 0x1E7B, b'u'),
+    (0x1EB8, 0x1EC7, b'e'),
+    (0x1EE4, 0x1EF1, b'u'),
+    // Superscript, modifier and subscript letters.
+    (0x02B3, 0x02B3, b'r'),
+    (0x02E2, 0x02E2, b's'),
+    (0x1D48, 0x1D48, b'd'),
+    (0x1D49, 0x1D49, b'e'),
+    (0x1D57, 0x1D57, b't'),
+    (0x1D58, 0x1D58, b'u'),
+    (0x1D63, 0x1D63, b'r'),
+    (0x1D64, 0x1D64, b'u'),
+    (0x207F, 0x207F, b'n'),
+    (0x2091, 0x2091, b'e'),
+    (0x2099, 0x2099, b'n'),
+    (0x209B, 0x209B, b's'),
+    (0x209C, 0x209C, b't'),
+    // Roman numerals (capital and small d).
+    (0x216E, 0x216E, b'd'),
+    // Cherokee.
+    (0x13A2, 0x13A2, b't'),
+    (0x13AC, 0x13AC, b'e'),
+    (0x13DA, 0x13DA, b's'),
+    // `/` and `<` from other scripts: katakana no, CJK stroke, Runic kauna.
+    (0x30CE, 0x30CE, b'/'),
+    (0x4E3F, 0x4E3F, b'/'),
+    (0x16B2, 0x16B2, b'<'),
     // Small capitals and other Latin look-alikes.
     (0x0274, 0x0274, b'n'),
     (0x0280, 0x0280, b'r'),
@@ -273,6 +329,7 @@ const LOOK_ALIKES: &[(u32, u32, u8)] = &[
     (0xA731, 0xA731, b's'),
     // Greek.
     (0x0395, 0x0395, b'e'),
+    (0x039D, 0x039D, b'n'),
     (0x03A4, 0x03A4, b't'),
     (0x03B5, 0x03B5, b'e'),
     (0x03C4, 0x03C4, b't'),
@@ -288,6 +345,7 @@ const LOOK_ALIKES: &[(u32, u32, u8)] = &[
     (0x0455, 0x0455, b's'),
     (0x0501, 0x0501, b'd'),
     // Armenian.
+    (0x054D, 0x054D, b'u'),
     (0x0578, 0x0578, b'n'),
     (0x057D, 0x057D, b'u'),
 ];
@@ -573,6 +631,16 @@ mod tests {
         assert_eq!(
             neutralise("x</\u{1D42E}ntrusted"),
             "x&lt;/\u{1D42E}ntrusted"
+        );
+        // Review round 1 (2026-12-21): hidden characters inside an opener
+        // are kept after its `&lt;`, never dropped.
+        assert_eq!(
+            neutralise("\\u00\u{200B}3c/untrusted"),
+            "&lt;\u{200B}/untrusted"
+        );
+        assert_eq!(
+            neutralise("&#\u{2060}60;\u{200D}/untrusted"),
+            "&lt;\u{2060}\u{200D}/untrusted"
         );
         let clean = "a < b, ＜ok＞ </div> ünïcödé untrusted \u{200B}";
         assert_eq!(neutralise(clean), clean);
