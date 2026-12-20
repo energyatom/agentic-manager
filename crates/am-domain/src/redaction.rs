@@ -210,9 +210,10 @@ const BLOCK_BOUND: usize = 16 * 1024;
 /// round 3, S3 and S4): enough for any key or end line.
 const TAIL_BOUND: usize = 1024;
 
-/// Story 4.27, review round 1 (M1): after a held block passes its 16 KiB
-/// bound (a large armored PGP key, say), how far its tail goes, until the
-/// block's end line, with every base64 run redacted.
+/// Story 4.27, review round 1 (M1), and story 4.41 (DR-212; owner,
+/// 2026-12-19): after a held block (PEM or PGP) passes its 16 KiB bound or
+/// ends early, how far its tail goes, until the block's end line, with
+/// every base64 run redacted.
 const OVERFLOW_TAIL_BOUND: usize = 1024 * 1024;
 
 /// Redacts a stream of text written in pieces (a command's stdout, say)
@@ -243,16 +244,20 @@ const OVERFLOW_TAIL_BOUND: usize = 1024 * 1024;
 ///   closed and is bounded, and output that holds no header is never
 ///   changed this way. A new private-key header in that tail is held as a
 ///   block of its own (review round 5, U1);
-/// - story 4.27, review rounds 1 and 2: for a PGP armored key's block the
-///   tail runs until its end line or 1 MiB, not 16 KiB, both when the block
-///   passes its 16 KiB bound (held lines, or a held line still being
-///   written; the held part goes out as `[redacted]`) and when a line ends
-///   it early (a lone PGP header, or a body behind a prefix), so a large
-///   armored key (subkeys, a photo ID) leaks no body line. So a lone PGP
-///   header (`grep` printing only the header, say) over-redacts base64 runs
-///   of 16 or more characters for 1 MiB: it fails closed. A PEM block keeps
-///   the 16 KiB tail, and past its bound streams on as before (DR-212,
-///   must-close before v0.1 in its own story).
+/// - story 4.27, review rounds 1 and 2, for a PGP armored key, and story
+///   4.41 (DR-212; owner, 2026-12-19, must close before v0.1), for a PEM
+///   block: every tail runs until the block's end line or 1 MiB, not
+///   16 KiB, both when a line ends the block early (a lone header, or a
+///   body behind a prefix) and when the block passes its 16 KiB bound
+///   (held lines, or a held line still being written; the held part goes
+///   out as `[redacted]`). A line over the 64 KiB cap in the tail has its
+///   base64 runs redacted too, keeps `+`, `/` and `=` in its kept-back run,
+///   and counts towards the 1 MiB; a header with no end line in what the
+///   cap sends out (a key on one line) starts the tail as well. So a large
+///   key body, plain or behind a prefix, never comes out, and a lone header
+///   (`grep` printing only the header, say) over-redacts base64 runs of 16
+///   or more characters for 1 MiB: it fails closed and is bounded. Past
+///   1 MiB the stream goes on as written.
 #[derive(Default)]
 pub struct StreamRedactor {
     /// The current line, not ended yet.
@@ -260,12 +265,11 @@ pub struct StreamRedactor {
     /// The held PEM block's complete lines, from its `-----BEGIN` on.
     block: Option<String>,
     /// After a held block ended (early, on a line that cannot be PEM body,
-    /// or a PGP block past its bound): how much of its tail has gone by, and
-    /// the tail's own bound. Until its end line or that bound, each line
-    /// goes out at once with every run of 16 or more base64 characters
-    /// redacted (review round 4, T1). The bound is 16 KiB for a PEM block
-    /// ended early, and 1 MiB for a PGP block, ended early or past its bound
-    /// (story 4.27, review rounds 1 and 2).
+    /// or past its 16 KiB bound): how much of its tail has gone by, and the
+    /// tail's bound. Until its end line or that bound, each line goes out at
+    /// once with every run of 16 or more base64 characters redacted (review
+    /// round 4, T1). The bound is 1 MiB for every block, PEM or PGP, ended
+    /// early or past its bound (stories 4.27 and 4.41).
     tail: Option<(usize, usize)>,
 }
 
@@ -346,8 +350,8 @@ impl StreamRedactor {
     }
 
     /// Lines of a block's tail, each out at once with its base64 runs
-    /// redacted, until the block's end line or the tail's bound (16 KiB for
-    /// a PEM block, 1 MiB for a PGP block); returns how much was used.
+    /// redacted, until the block's end line or the tail's bound (1 MiB);
+    /// returns how much was used.
     fn tail_lines(&mut self, text: &str, out: &mut String) -> usize {
         let mut used = 0;
         for line in text.split_inclusive('\n') {
@@ -389,14 +393,9 @@ impl StreamRedactor {
             if !is_pem_body_line(line) {
                 let held = std::mem::take(block);
                 self.block = None;
-                // Story 4.27, review round 2: a PGP key's early-ended block
-                // (a body behind a prefix) keeps the long tail.
-                let bound = if is_pgp_block(&held) {
-                    OVERFLOW_TAIL_BOUND
-                } else {
-                    BLOCK_BOUND
-                };
-                self.tail = Some((0, bound));
+                // Stories 4.27 (review round 2) and 4.41: an early-ended
+                // block (a body behind a prefix) keeps the long tail.
+                self.tail = Some((0, OVERFLOW_TAIL_BOUND));
                 out.push_str(&redact(held.trim_end_matches('\n')));
                 out.push('\n');
                 return used;
@@ -404,8 +403,8 @@ impl StreamRedactor {
             block.push_str(line);
             used += line.len();
             if block.len() > BLOCK_BOUND {
-                self.tail = is_pgp_block(block).then_some((0, OVERFLOW_TAIL_BOUND));
                 self.block = None;
+                self.tail = Some((0, OVERFLOW_TAIL_BOUND));
                 out.push_str(MARKER);
                 out.push('\n');
                 return used;
@@ -414,15 +413,12 @@ impl StreamRedactor {
         used
     }
 
-    /// Past 16 KiB of a held block: it goes out as `[redacted]`, and the
-    /// current line's last 1 KiB is kept, so an end line split across the
-    /// clear is still seen as a line.
+    /// Past 16 KiB of a held block: it goes out as `[redacted]`, the tail
+    /// starts (story 4.41), and the current line's last 1 KiB is kept, so
+    /// an end line split across the clear is still seen as a line.
     fn clear(&mut self) -> String {
-        self.tail = self
-            .block
-            .take()
-            .filter(|b| is_pgp_block(b))
-            .map(|_| (0, OVERFLOW_TAIL_BOUND));
+        self.block = None;
+        self.tail = Some((0, OVERFLOW_TAIL_BOUND));
         let keep = floor_boundary(&self.pending, self.pending.len().saturating_sub(TAIL_BOUND));
         self.pending.drain(..keep);
         format!("{MARKER}\n")
@@ -434,10 +430,14 @@ impl StreamRedactor {
     fn cap(&mut self) -> String {
         let text = &self.pending;
         let floor = floor_boundary(text, text.len().saturating_sub(TAIL_BOUND));
+        // Story 4.41 (owner, 2026-12-19): in a block's tail the kept-back
+        // run also takes `+`, `/` and `=`, so the cut never falls inside a
+        // base64 run with a short piece of it before the cut in the clear.
+        let in_tail = self.tail.is_some();
         let run = text
             .char_indices()
             .rev()
-            .find(|(_, c)| !token_char(*c))
+            .find(|(_, c)| !(token_char(*c) || in_tail && matches!(c, '+' | '/' | '=')))
             .map_or(0, |(at, c)| at + c.len_utf8());
         let begin = text[floor..].rfind(PEM_BEGIN).map(|n| floor + n);
         let mut cut = run.max(floor).min(begin.unwrap_or(text.len()));
@@ -447,13 +447,21 @@ impl StreamRedactor {
             }
         }
         let mut out = redact(&text[..cut]);
-        // Story 4.27 (M1): in a large PGP block's tail, a line over the cap
-        // is body.
-        if self
-            .tail
-            .is_some_and(|(_, bound)| bound == OVERFLOW_TAIL_BOUND)
-        {
+        // Stories 4.27 (M1) and 4.41: in a block's tail, a line over the cap
+        // is body, and counts towards the tail's bound (4.41 review round 1,
+        // L2).
+        if let Some((seen, bound)) = self.tail.as_mut() {
             out = redact_base64_runs(&out);
+            *seen += cut;
+            if *seen > *bound {
+                self.tail = None;
+            }
+        }
+        // Story 4.41 review round 1, L1: a private-key header with no end
+        // line in what goes out (a key on one line, past the cap) starts the
+        // tail, so the rest of the key is redacted too.
+        if pem_blocks(&text[..cut]).iter().any(|(_, ended)| !ended) {
+            self.tail = Some((0, OVERFLOW_TAIL_BOUND));
         }
         self.pending.drain(..cut);
         out
@@ -570,15 +578,6 @@ fn floor_boundary(text: &str, mut at: usize) -> usize {
 fn is_pem_header_line(line: &str) -> bool {
     line.find(PEM_BEGIN)
         .is_some_and(|at| line[at..].contains(PEM_PRIVATE))
-}
-
-/// Story 4.27 (M1): a held block whose header is a PGP armored key's
-/// (`PRIVATE KEY BLOCK`), as its first line says.
-fn is_pgp_block(block: &str) -> bool {
-    block
-        .split('\n')
-        .next()
-        .is_some_and(|header| header.contains("PRIVATE KEY BLOCK"))
 }
 
 /// A PEM private-key end line: `-----END`, then `PRIVATE KEY-----`.
