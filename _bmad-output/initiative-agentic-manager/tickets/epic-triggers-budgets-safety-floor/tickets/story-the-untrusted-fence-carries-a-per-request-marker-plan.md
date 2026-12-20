@@ -19,7 +19,7 @@ context:
   - '{project-root}/_bmad-output/initiative-agentic-manager/tickets/epic-triggers-budgets-safety-floor/tickets/story-untrusted-content-taints-the-step-plan.md'
 warnings: []
 deferred: []
-source_seal: d9194036311365321877ac696031f381add737ce13b5b579a08bff46d6d04813
+source_seal: 5288fe3ee1ea4d8dbf47f3b43cb1a4843297e131ba8a14e423592f07d8f95889
 ---
 
 # Plan: story 4.44, a per-request fence marker and near-miss closing tags (DR-128, entry 44)
@@ -102,6 +102,10 @@ The count test, first written as a unit test in `count.rs` (the red run above), 
 
 Green after round 1 (2026-12-21): `cargo nextest run -p am-engine -p am-app -p am-e2e`, 2635 passed (D5 `context_window` untouched and green); `-p am-providers -p am-domain` plus `count::` and the `taint_` binaries, 431 passed; fmt, clippy `-D warnings` and `xtask register` clean. No register row for leftover forms: every form the reviewer named was added. `just check` runs in git's pre-commit.
 
+## Verify-only low (2026-12-21, PR 237 at c85cb00: no medium, one low)
+
+The `clean` assertion in `common.rs`'s unit test `near_misses_are_neutralised_and_clean_text_is_kept` now also pins six benign texts as unchanged: `a%3Cb`, `&#60;div>`, `%3C/div>`, `http://x.test/?q=%3C/p%3E`, a Japanese sentence with ノ and 丿, and a fenced code block holding `</div>`. This is a characterisation test of behaviour c85cb00 already has, so no red run is possible: it passed on its first run. Tests only; no shipped code changed. `&amp;lt;/untrusted-data>` is deliberately not in the list (not benign). Green: `cargo nextest run -p am-providers -E 'test(near_misses_are_neutralised_and_clean_text_is_kept)'`, 1 passed; `cargo fmt --check` clean. `just check` runs in git's pre-commit.
+
 ## Verification
 
 Existing tests updated deliberately, only where they pinned the tag's exact text or `render_untrusted_text`'s old two-argument form (no assertion was loosened beyond reading the marker from the opening tag):
@@ -124,3 +128,5 @@ Finished with `python3 -I .claude/hooks/plan_gate.py finish <plan>` once green.
 - finished 2026-12-20T18:58:18Z, source ede501407f92
 - reopened 2026-12-21 (status: in-review): the pre-commit gate refused the round-1 commit because the new unit test in `count.rs` named `CheckedWindow::no_window_checked` in shipped code (xtask seam guard, story 4.20); the test moves to `crates/am-engine/tests/count.rs`.
 - finished 2026-12-20T19:05:25Z, source d91940363113
+- reopened 2026-12-21 (status: in-review) for the verify-only low on PR 237 (head c85cb00): the `clean` assertion pins benign encoded text as unchanged; see "Verify-only low".
+- finished 2026-12-20T19:37:54Z, source 5288fe3ee1ea

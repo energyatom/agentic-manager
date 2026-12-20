@@ -644,6 +644,19 @@ mod tests {
         );
         let clean = "a < b, ＜ok＞ </div> ünïcödé untrusted \u{200B}";
         assert_eq!(neutralise(clean), clean);
+        // Verify-only low (2026-12-21): benign encoded openers, look-alike
+        // slashes in Japanese text and a fenced code block stay as written
+        // (a characterisation test: it passes on c85cb00, no red run).
+        for benign in [
+            "a%3Cb",
+            "&#60;div>",
+            "%3C/div>",
+            "http://x.test/?q=%3C/p%3E",
+            "カタカナのノと漢字の丿はどちらも文字です。",
+            "```html\n<p>x</p>\n</div>\n```",
+        ] {
+            assert_eq!(neutralise(benign), benign, "{benign:?}");
+        }
         assert_eq!(
             neutralise_markers("\u{FE64} UNTRUSTED-data"),
             "&lt; UNTRUSTED-data"
