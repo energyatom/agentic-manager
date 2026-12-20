@@ -160,11 +160,19 @@ pub struct LocalWindows {
     declared: BTreeMap<(String, String), u32>,
     /// Story 4.20: the Accounts file's `local_windows`, by built-in id.
     local: BTreeMap<String, u32>,
+    /// Story 4.43 (DR-274): each keyless listed Ollama Account on this Mac
+    /// of the Accounts file read, with its endpoint; its window is read
+    /// there, as that Account.
+    listed: BTreeMap<String, am_domain::Endpoint>,
+    /// Story 4.43: the project's declared `ollama` windows, by model, for a
+    /// listed Ollama Account.
+    declared_ollama: BTreeMap<String, u32>,
 }
 
 impl LocalWindows {
     pub fn new(egress: Arc<dyn EgressClient>, capabilities: &Capabilities) -> LocalWindows {
         let mut declared = BTreeMap::new();
+        let mut declared_ollama = BTreeMap::new();
         for (account, provider) in [(LOCAL_LMSTUDIO, "lmstudio"), (LOCAL_OLLAMA, "ollama")] {
             for m in capabilities
                 .models
@@ -173,6 +181,9 @@ impl LocalWindows {
             {
                 if let Some(w) = m.context_window.and_then(|w| u32::try_from(w).ok()) {
                     declared.insert((account.to_string(), m.model.clone()), w);
+                    if provider == "ollama" {
+                        declared_ollama.insert(m.model.clone(), w);
+                    }
                 }
             }
         }
@@ -180,18 +191,44 @@ impl LocalWindows {
             egress,
             declared,
             local: BTreeMap::new(),
+            listed: BTreeMap::new(),
+            declared_ollama,
         }
     }
 
     /// Story 4.20 (AD-31): the window a model that is not loaded is loaded
-    /// at, per built-in local Account, from this Mac's Accounts file.
+    /// at, per built-in local Account, from this Mac's Accounts file. Story
+    /// 4.43: and the keyless listed Ollama Accounts on this Mac of that
+    /// file, whose windows are read at their own endpoints (`local_windows`
+    /// keeps its one `local-ollama` key, so they load at the default).
     pub fn with_local_windows(mut self, accounts: &am_config::UserAccounts) -> LocalWindows {
         // Review round 2 (owner, 2026-12-04): only `local-ollama` has one.
         if let Some(w) = accounts.local_window(LOCAL_OLLAMA) {
             self.local.insert(LOCAL_OLLAMA.to_string(), w);
         }
+        for account in accounts.accounts() {
+            if let Some(endpoint) = listed_ollama(account) {
+                self.listed.insert(account.id.clone(), endpoint.to_domain());
+            }
+        }
         self
     }
+}
+
+/// Story 4.43 (DR-274): the endpoint of a keyless `ollama` Account on this
+/// Mac (`http://127.0.0.1:<port>`, as `endpoint_of` accepts it); none for
+/// any other Account.
+pub(crate) fn listed_ollama(
+    account: &am_config::Account,
+) -> Option<crate::accounts::AccountEndpoint> {
+    if account.provider != crate::accounts::OLLAMA_PROVIDER
+        || am_config::key_state(account) != KeyState::None
+    {
+        return None;
+    }
+    crate::accounts::endpoint_of(&account.provider, account.base_url.as_deref(), "base_url")
+        .ok()
+        .filter(|e| e.loopback)
 }
 
 impl ContextWindows for LocalWindows {
@@ -202,6 +239,22 @@ impl ContextWindows for LocalWindows {
             .get(&(account.clone(), model.clone()))
             .copied();
         let local = self.local.get(&account).copied();
+        // Story 4.43: a listed Ollama Account's window, at its own endpoint.
+        if let Some(endpoint) = self.listed.get(&account).cloned() {
+            let declared = self.declared_ollama.get(&model).copied();
+            return Box::pin(async move {
+                am_providers::local::ollama_window_on(
+                    egress,
+                    &account,
+                    endpoint,
+                    &model,
+                    declared,
+                    None,
+                    am_providers::local::Limits::default(),
+                )
+                .await
+            });
+        }
         Box::pin(async move {
             am_providers::local::context_window_at(
                 egress,
@@ -629,8 +682,29 @@ pub(crate) async fn wired_step(
             let state = am_config::key_state(account);
             let keyed = state != KeyState::None;
             let files = file_inputs_policy(&account.provider, project_caps);
+            // Story 4.43 (DR-274): an Ollama Account sends no credential, so
+            // one with a key is refused before anything is read or sent.
+            if account.provider == crate::accounts::OLLAMA_PROVIDER && keyed {
+                return Err(format!(
+                    "{}. {not_done}",
+                    crate::accounts::ollama_keyed_words(id)
+                ));
+            }
             let adapter: Arc<dyn LlmProvider> =
-                if account.provider == crate::accounts::ANTHROPIC_PROVIDER {
+                if account.provider == crate::accounts::OLLAMA_PROVIDER {
+                    // Story 4.43 (DR-274; AD-31, AD-48): Ollama's native chat
+                    // API at the Account's own endpoint, sending the window
+                    // am-engine checked as `num_ctx` (read by
+                    // [`LocalWindows`] there). No place is read: the run
+                    // wraps a listed Account so that it reports every model
+                    // off this Mac.
+                    Arc::new(
+                        files.apply_ollama(
+                            OllamaNativeProvider::listed(client.clone(), id, endpoint.call_base())
+                                .with_seat(seat),
+                        ),
+                    )
+                } else if account.provider == crate::accounts::ANTHROPIC_PROVIDER {
                     Arc::new(files.apply_anthropic(
                         AnthropicProvider::new(client.clone(), id).with_seat(seat),
                     ))

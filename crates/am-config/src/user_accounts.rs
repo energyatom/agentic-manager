@@ -54,8 +54,11 @@ pub const LOCAL_CALL_LIMIT: Duration = Duration::from_secs(600);
 /// `openai-compatible` endpoint at `http://127.0.0.1:<port>`. One with a key
 /// is not local.
 pub(crate) fn local_entry(provider: &str, base_url: Option<&str>, key: KeyState) -> bool {
+    // Story 4.43 (DR-274): a keyless `ollama` server at
+    // `http://127.0.0.1:<port>` is one too, so its `call_timeouts` line and
+    // the local call limit apply.
     key == KeyState::None
-        && provider == "openai-compatible"
+        && (provider == "openai-compatible" || provider == "ollama")
         && base_url.is_some_and(|u| crate::compatible_base_url(u).is_ok_and(|u| u.loopback))
 }
 

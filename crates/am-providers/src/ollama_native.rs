@@ -83,6 +83,18 @@ impl OllamaNativeProvider {
         }
     }
 
+    /// Story 4.43 (DR-274; AD-48): the listed Ollama Account `account_id`,
+    /// at its own base URL (`http://127.0.0.1:<port>`, as `agentic accounts
+    /// add` accepted it). Its requests go as that Account, so am-net pins
+    /// them to its endpoint; they carry no credential.
+    pub fn listed(egress: Arc<dyn EgressClient>, account_id: &str, base_url: &str) -> Self {
+        OllamaNativeProvider {
+            account_id: account_id.to_string(),
+            base_url: base_url.trim_end_matches('/').to_string(),
+            ..OllamaNativeProvider::local(egress)
+        }
+    }
+
     /// Keep where Ollama reports `model` runs ([`crate::local::ollama_place`],
     /// DR-359 (4)). Once set, every other model is reported off this Mac.
     pub fn with_place(mut self, model: &str, place: OllamaPlace) -> Self {

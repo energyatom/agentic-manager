@@ -135,12 +135,21 @@ const OPENAI_COMPATIBLE: &str = "openai-compatible";
 pub(crate) const OPENAI_COMPATIBLE_PROVIDER: &str = OPENAI_COMPATIBLE;
 /// The Anthropic provider's name (story 4.18b: a run picks its adapter).
 pub(crate) const ANTHROPIC_PROVIDER: &str = ANTHROPIC;
+/// Story 4.43 (DR-274): a user-added Ollama server on this Mac, always
+/// keyless, called through Ollama's native API.
+const OLLAMA: &str = "ollama";
+/// The `ollama` provider, as a run and `probe` name it (story 4.43).
+pub(crate) const OLLAMA_PROVIDER: &str = OLLAMA;
 
-/// The three providers as a refusal or a hint names them.
-const PROVIDERS: &str =
+/// The four providers as a refusal or a hint names them.
+const PROVIDERS: &str = "`--provider anthropic`, `--provider openai`, `--provider openai-compatible` or `--provider ollama`";
+/// The hint of an empty `list` and the providers `change` takes: the three
+/// of before story 4.43 (an Ollama server on this Mac is already the
+/// built-in `local-ollama`, shown above that hint).
+pub(crate) const FIRST_PROVIDERS: &str =
     "`--provider anthropic`, `--provider openai` or `--provider openai-compatible`";
 
-const USAGE: &str = "usage: agentic accounts add <id> --provider anthropic|openai|openai-compatible [--base-url <url>] [--name <text>] [--no-key]\n       agentic accounts change <id> [--provider anthropic|openai|openai-compatible] [--base-url <url>] [--no-key]\n       agentic accounts remove <id> [--force]\n       agentic accounts list\n       agentic accounts test <id> [--model <model>] [--show-thinking]\n       agentic accounts migrate --project <path> [--as <old>=<new>]... [--dry-run | --rollback]\n       agentic accounts probe <account> <model> [--project <folder>]\n       agentic accounts chips [--project <folder>]\n       (Accounts belong to this Mac: no command but migrate, probe and chips take a project;\n        probe tests one model on an Account on this Mac with one tool call and one JSON reply, and stores the result in the project (--project, default the current folder); a cloud Account is probed only where the project's record holds where it sends its calls, with the model priced in models/prices.yaml, each call reserved toward the company week before it is sent, and no file sent off this Mac;\n        chips shows the Tools, Structured output, Context and Cost chips of every model the project names, known from the shipped model list or models/capabilities.yaml, or tested by a passing probe;\n        migrate moves a project's old models/accounts.yaml to this Mac's Accounts, --as names a clashing id anew, --dry-run only shows what it would do, --rollback puts the file back from its backup;\n        --base-url is for openai-compatible only: https://<host>[/path], or http://127.0.0.1:<port>[/path] for a server on this Mac;\n        change confirms an Account again: a new address of the same provider keeps its key, a new provider (or an Account with no confirmation) asks for a new key and deletes the old one;\n        --no-key adds or confirms an openai-compatible Account at http://127.0.0.1:<port> with no key: its calls stay on this Mac and carry no credential;\n        list shows the local Accounts local-lmstudio (LM Studio, 127.0.0.1:1234) and local-ollama (Ollama, 127.0.0.1:11434) first, with their health, models and loaded context windows, asking only those two servers;\n        test calls them too, with no key, and without --model uses the one model the server has loaded;\n        --model is required for an openai or openai-compatible Account;\n        a local Account (local-lmstudio, local-ollama, or a keyless one at http://127.0.0.1:<port>) gets 2048 output tokens, any other 64; a model's thinking is kept apart from its reply, and --show-thinking prints it on stderr;\n        --force removes even while a project this Mac knows cannot be reached, never while a reference names the Account)";
+const USAGE: &str = "usage: agentic accounts add <id> --provider anthropic|openai|openai-compatible|ollama [--base-url <url>] [--name <text>] [--no-key]\n       agentic accounts change <id> [--provider anthropic|openai|openai-compatible] [--base-url <url>] [--no-key]\n       agentic accounts remove <id> [--force]\n       agentic accounts list\n       agentic accounts test <id> [--model <model>] [--show-thinking]\n       agentic accounts migrate --project <path> [--as <old>=<new>]... [--dry-run | --rollback]\n       agentic accounts probe <account> <model> [--project <folder>]\n       agentic accounts chips [--project <folder>]\n       (Accounts belong to this Mac: no command but migrate, probe and chips take a project;\n        probe tests one model on an Account on this Mac with one tool call and one JSON reply, and stores the result in the project (--project, default the current folder); a cloud Account is probed only where the project's record holds where it sends its calls, with the model priced in models/prices.yaml, each call reserved toward the company week before it is sent, and no file sent off this Mac;\n        chips shows the Tools, Structured output, Context and Cost chips of every model the project names, known from the shipped model list or models/capabilities.yaml, or tested by a passing probe;\n        migrate moves a project's old models/accounts.yaml to this Mac's Accounts, --as names a clashing id anew, --dry-run only shows what it would do, --rollback puts the file back from its backup;\n        --base-url is for openai-compatible: https://<host>[/path], or http://127.0.0.1:<port>[/path] for a server on this Mac; and for ollama: http://127.0.0.1:<port> only, an Ollama server on this Mac, always keyless (its calls carry no credential, and change, migrate and probe do not take it yet);\n        change confirms an Account again: a new address of the same provider keeps its key, a new provider (or an Account with no confirmation) asks for a new key and deletes the old one;\n        --no-key adds or confirms an openai-compatible Account at http://127.0.0.1:<port> with no key: its calls stay on this Mac and carry no credential;\n        list shows the local Accounts local-lmstudio (LM Studio, 127.0.0.1:1234) and local-ollama (Ollama, 127.0.0.1:11434) first, with their health, models and loaded context windows, asking only those two servers;\n        test calls them too, with no key, and without --model uses the one model the server has loaded;\n        --model is required for an openai or openai-compatible Account;\n        a local Account (local-lmstudio, local-ollama, or a keyless one at http://127.0.0.1:<port>) gets 2048 output tokens, any other 64; a model's thinking is kept apart from its reply, and --show-thinking prints it on stderr;\n        --force removes even while a project this Mac knows cannot be reached, never while a reference names the Account)";
 
 /// Builds the egress client over a directory, reporting blocks to a sink.
 pub type EgressFactory = Arc<
@@ -284,9 +293,9 @@ fn parse(args: &[String]) -> Result<Command, String> {
     Ok(match verb {
         "add" => {
             let id = one_id("the new Account's id")?;
-            let provider = flags
-                .remove("--provider")
-                .ok_or("accounts add needs --provider (anthropic, openai or openai-compatible)")?;
+            let provider = flags.remove("--provider").ok_or(
+                "accounts add needs --provider (anthropic, openai, openai-compatible or ollama)",
+            )?;
             Command::Add {
                 id,
                 provider,
@@ -440,7 +449,7 @@ async fn run_accounts(
 // --------------------------------------------------------- the endpoint
 
 pub(crate) fn is_model_provider(provider: &str) -> bool {
-    [ANTHROPIC, OPENAI, OPENAI_COMPATIBLE].contains(&provider)
+    [ANTHROPIC, OPENAI, OPENAI_COMPATIBLE, OLLAMA].contains(&provider)
 }
 
 /// Where an Account's calls go (AD-12, AD-48): the one endpoint the egress
@@ -565,43 +574,77 @@ pub(crate) fn endpoint_of(
                     "an {OPENAI_COMPATIBLE} Account needs `{flag}`, the endpoint its calls go to: give {ACCEPTED_FORMS}"
                 ));
             };
-            // What a refusal calls the URL. It is repeated only when it is
-            // plain text with no user name, password or query in it: a key
-            // someone put in a URL is never printed, and neither is a
-            // control character from a hand-written file.
-            // Review round 2 of PR 217 (L1): nor one whose path could hold
-            // a token.
-            let plain = typed
-                .chars()
-                .all(|c| c.is_ascii_graphic() && !['@', '?', '#', '\\', '`'].contains(&c))
-                && am_config::base_url_path_is_plain(typed);
-            let said = if plain {
-                format!("`{flag} {typed}`")
-            } else {
-                format!("the `{flag}` given")
+            checked_compatible(typed, flag, ACCEPTED_FORMS)
+        }
+        // Story 4.43 (DR-274; AD-48): an Ollama Account is on this Mac only,
+        // at `http://127.0.0.1:<port>` with no path (Ollama's native API is
+        // at its root). A remote or LAN Ollama server is not taken in this
+        // version (a question for the owner in the story's PR).
+        OLLAMA => {
+            let Some(typed) = base_url else {
+                return Err(format!(
+                    "an {OLLAMA} Account needs `{flag}`, the endpoint its calls go to: give {OLLAMA_FORM}"
+                ));
             };
-            let endpoint = compatible_endpoint(typed)
-                .map_err(|why| format!("{said} is not accepted: {why}"))?;
-            // The egress client must read the URL of a call as the same
-            // endpoint at call time, or it is not one.
-            let call = format!("{}/chat/completions", endpoint.call_base());
-            match am_net::url_target(&call) {
-                Ok(read)
-                    if read.endpoint() == Some(endpoint.to_domain())
-                        && !read.userinfo
-                        && (read.ip.is_some() == endpoint.loopback) =>
-                {
-                    Ok(endpoint)
-                }
-                Ok(_) => Err(format!(
-                    "{said} is not accepted: the app's network check reads another host or port in it than the one written; give {ACCEPTED_FORMS}"
+            let said = said_url(typed, flag);
+            match checked_compatible(typed, flag, OLLAMA_FORM) {
+                Ok(endpoint) if endpoint.loopback && endpoint.path().is_empty() => Ok(endpoint),
+                Ok(endpoint) if endpoint.loopback => Err(format!(
+                    "{said} is not accepted: an {OLLAMA} Account's base URL has no path (Ollama's API is at the server's root); give {OLLAMA_FORM}"
                 )),
-                Err(e) => Err(format!(
-                    "{said} is not accepted: the app's network check refuses it ({e}); give {ACCEPTED_FORMS}"
+                _ => Err(format!(
+                    "{said} is not accepted: an {OLLAMA} Account is added only for an Ollama server on this Mac, at {OLLAMA_FORM}; a remote or LAN Ollama server is not supported in this version"
                 )),
             }
         }
         other => Err(format!("'{other}' is not a model provider ({PROVIDERS})")),
+    }
+}
+
+/// The one form an Ollama Account's base URL takes (story 4.43).
+const OLLAMA_FORM: &str = "http://127.0.0.1:<port> (an explicit port, no path)";
+
+/// What a refusal calls the URL. It is repeated only when it is plain text
+/// with no user name, password or query in it: a key someone put in a URL
+/// is never printed, and neither is a control character from a
+/// hand-written file. Review round 2 of PR 217 (L1): nor one whose path
+/// could hold a token.
+fn said_url(typed: &str, flag: &str) -> String {
+    let plain = typed
+        .chars()
+        .all(|c| c.is_ascii_graphic() && !['@', '?', '#', '\\', '`'].contains(&c))
+        && am_config::base_url_path_is_plain(typed);
+    if plain {
+        format!("`{flag} {typed}`")
+    } else {
+        format!("the `{flag}` given")
+    }
+}
+
+/// A base URL read by the compatible rule ([`compatible_endpoint`]) and then
+/// by the egress client's own reading, which must find the same endpoint
+/// at call time; `forms` is what a refusal says to give.
+fn checked_compatible(typed: &str, flag: &str, forms: &str) -> Result<AccountEndpoint, String> {
+    let said = said_url(typed, flag);
+    let endpoint =
+        compatible_endpoint(typed).map_err(|why| format!("{said} is not accepted: {why}"))?;
+    // The egress client must read the URL of a call as the same
+    // endpoint at call time, or it is not one.
+    let call = format!("{}/chat/completions", endpoint.call_base());
+    match am_net::url_target(&call) {
+        Ok(read)
+            if read.endpoint() == Some(endpoint.to_domain())
+                && !read.userinfo
+                && (read.ip.is_some() == endpoint.loopback) =>
+        {
+            Ok(endpoint)
+        }
+        Ok(_) => Err(format!(
+            "{said} is not accepted: the app's network check reads another host or port in it than the one written; give {forms}"
+        )),
+        Err(e) => Err(format!(
+            "{said} is not accepted: the app's network check refuses it ({e}); give {forms}"
+        )),
     }
 }
 
@@ -853,6 +896,10 @@ fn add(
     }
     let endpoint = endpoint_of(provider, base_url, "--base-url")
         .map_err(|why| Stop(EXIT_ERRORS, format!("{why}. {NOT_ADDED}")))?;
+    // Story 4.43 (DR-274): an Ollama Account never has a key: it is added
+    // as a `--no-key` add is, with or without the flag (its endpoint is on
+    // this Mac, so the flag is never refused for it).
+    let no_key = no_key || provider == OLLAMA;
     if no_key && let Some(why) = no_key_refusal(provider, &endpoint, NOT_ADDED) {
         return refuse(why);
     }
@@ -1478,7 +1525,7 @@ async fn list(ctx: &AccountsContext, out: &mut dyn Write) -> Result<(), Stop> {
     if file.ids.is_empty() {
         let _ = writeln!(
             out,
-            "agentic: no Accounts on this Mac yet; add one with `agentic accounts add <id>` and {PROVIDERS}"
+            "agentic: no Accounts on this Mac yet; add one with `agentic accounts add <id>` and {FIRST_PROVIDERS}"
         );
         return Ok(());
     }
@@ -1797,6 +1844,11 @@ async fn test(
     }
     // AD-15 Key use: before any Keychain read or request.
     let mut confirmed = checked(places, id)?;
+    // Story 4.43: an Ollama Account sends no credential, so one with a key
+    // (a hand-written `secret_ref`, or a keyed record) is not called.
+    if confirmed.account.provider == OLLAMA && confirmed.key != KeyState::None {
+        return refuse(ollama_keyed_words(id));
+    }
     // The app's own ports (every running `agentic serve`, and the one each
     // runtime folder records): an Account never reaches the app itself.
     let directory = crate::egress::ProjectDirectory::for_accounts(places);
@@ -1874,8 +1926,45 @@ async fn test(
         &account.provider,
         &am_config::Capabilities::default(),
     );
+    // Story 2.6: a keyless Account on this Mac is free.
+    let limit = if !keyed && endpoint.loopback {
+        LOCAL_TEST_TOKENS
+    } else {
+        CLOUD_TEST_TOKENS
+    };
+    let mut request = test_request(&model, limit);
     let provider: Box<dyn LlmProvider> = if account.provider == ANTHROPIC {
         Box::new(files.apply_anthropic(AnthropicProvider::new(egress, id)))
+    } else if account.provider == OLLAMA && !keyed && endpoint.loopback {
+        // Story 4.43 (DR-274; AD-31): as `test local-ollama`: the window
+        // am-engine checks now, read from the Account's own server (no
+        // project, so no declared window), sent as `num_ctx`; with none,
+        // nothing is sent.
+        let (loaded, _) = crate::prices::this_macs_accounts(places);
+        let windows = crate::providers::LocalWindows::new(
+            egress.clone(),
+            &am_config::Capabilities::default(),
+        )
+        .with_local_windows(&loaded.accounts);
+        match am_engine::window::checked_request(&windows, id, request).await {
+            Ok((checked, warning)) => {
+                if let Some(warning) = warning {
+                    let _ = writeln!(out, "agentic: {}", one_line(&warning));
+                }
+                request = checked;
+            }
+            Err(words) => {
+                return refuse(format!(
+                    "the test call of the Account '{id}' (model {model}) was not sent: {}",
+                    one_line(&format!("{words}{}", blocks.words()))
+                ));
+            }
+        }
+        Box::new(files.apply_ollama(OllamaNativeProvider::listed(
+            egress,
+            id,
+            endpoint.call_base(),
+        )))
     } else if keyed {
         Box::new(policy.apply(files.apply_compat(
             OpenAiCompatProvider::new(egress, id, endpoint.call_base()).with_auth(AuthRef {
@@ -1890,14 +1979,8 @@ async fn test(
             endpoint.call_base(),
         ))))
     };
-    // Story 2.6: a keyless Account on this Mac is free.
-    let limit = if !keyed && endpoint.loopback {
-        LOCAL_TEST_TOKENS
-    } else {
-        CLOUD_TEST_TOKENS
-    };
     let show = shown.thinking;
-    match test_call(provider.as_ref(), test_request(&model, limit), shown, out).await {
+    match test_call(provider.as_ref(), request, shown, out).await {
         Ok(reply) => {
             after_reply(&reply, &model, limit, show, out)?;
             let tokens = tokens_words(&reply);
@@ -1934,6 +2017,14 @@ async fn test(
             one_line(&format!("{e}{}", blocks.words()))
         )),
     }
+}
+
+/// Story 4.43: why an Ollama Account with a key is not called (its entry
+/// has a hand-written `secret_ref`); nothing is read or sent.
+pub(crate) fn ollama_keyed_words(id: &str) -> String {
+    format!(
+        "the Account '{id}' is an Ollama Account with a key, and an Ollama Account sends no credential, so it is not called; remove its `secret_ref` line, or remove the Account and add it again. No key was read and nothing was sent"
+    )
 }
 
 /// `test`'s one call: the fixed prompt to `model`, each piece of the reply

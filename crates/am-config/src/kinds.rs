@@ -362,6 +362,9 @@ fn mcp_url(rep: &mut Report, t: &Text) -> bool {
 
 /// The provider whose Account names its own endpoint.
 const OPENAI_COMPATIBLE: &str = "openai-compatible";
+/// Story 4.43: a user-added Ollama server, whose `base_url` follows the
+/// compatible rule.
+const OLLAMA: &str = "ollama";
 
 /// The two forms of a compatible `base_url`, as a fix gives them.
 const COMPATIBLE_FIX: &str = "https://<host>[/path] (a DNS name, port 443), or http://127.0.0.1:<port>[/path] for a server on this Mac";
@@ -369,13 +372,14 @@ const COMPATIBLE_FIX: &str = "https://<host>[/path] (a DNS name, port 443), or h
 /// An openai-compatible Account's `base_url`: one of the two forms
 /// [`crate::compatible_base_url`] accepts. The error does not repeat the
 /// URL (it may hold a password).
-fn compatible_url(rep: &mut Report, t: &Text) -> bool {
+fn compatible_url(rep: &mut Report, t: &Text, provider: &str) -> bool {
     match crate::compatible_base_url(&t.value) {
         Ok(_) => true,
         Err(why) => {
+            let article = if provider.starts_with('o') { "an" } else { "a" };
             rep.error(
                 t.line,
-                format!("'base_url' of an openai-compatible account is not accepted: {why}"),
+                format!("'base_url' of {article} {provider} account is not accepted: {why}"),
                 format!("set `base_url:` to {COMPATIBLE_FIX}"),
             );
             false
@@ -733,12 +737,20 @@ pub(crate) fn accounts(rep: &mut Report, root: &Node) -> Vec<Account> {
         }
         // An openai-compatible Account's endpoint follows its own, stricter
         // rule (story 2.3): the one `agentic accounts add` applies.
+        // Story 4.43 (DR-274): an `ollama` Account's endpoint is read by the
+        // same rule (the app calls it only at http://127.0.0.1:<port>).
         let compatible = provider
             .as_ref()
-            .is_some_and(|p| p.value == OPENAI_COMPATIBLE);
+            .is_some_and(|p| p.value == OPENAI_COMPATIBLE || p.value == OLLAMA);
         let base_url = a.text(rep, "base_url").filter(|t| {
             if compatible {
-                compatible_url(rep, t)
+                compatible_url(
+                    rep,
+                    t,
+                    provider
+                        .as_ref()
+                        .map_or(OPENAI_COMPATIBLE, |p| p.value.as_str()),
+                )
             } else {
                 web_url(rep, t, "base_url")
             }
