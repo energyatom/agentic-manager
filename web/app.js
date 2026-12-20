@@ -7,6 +7,10 @@
   const status = document.getElementById("status");
   const params = new URLSearchParams(location.hash.slice(1));
   const code = params.get("code");
+  // Story 4.14: `agentic open --item <id>` lands on that Inbox item; only a
+  // lowercase canonical UUID is taken.
+  const itemParam = params.get("item");
+  const item = itemParam !== null && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(itemParam) ? itemParam : null;
   history.replaceState(null, "", location.pathname); // strip the fragment
   const exchange = (path, value) => fetch(path, {
     method: "POST",
@@ -33,6 +37,14 @@
   const { csrf } = await r.json(); // held in page memory only
   const h = await fetch("/api/v1/health", { headers: { "x-am-csrf": csrf } });
   status.textContent = h.ok ? "Connected to the local server." : "Not connected.";
+  if (h.ok && item !== null) {
+    const i = await fetch("/api/v1/inbox/" + item, { headers: { "x-am-csrf": csrf } });
+    const body = await i.json().catch(() => ({}));
+    status.textContent = i.ok
+      ? "Connected. Opened for Inbox item " + item + (typeof body.title === "string" ? ": " + body.title : ".")
+      : "Connected. Inbox item " + item + " could not be shown: " + (body.message || i.status);
+    return;
+  }
   const ws = new WebSocket(`ws://${location.host}/api/v1/events`, ["am.csrf." + csrf]);
   ws.onmessage = (e) => { status.textContent = "Connected. Last event: " + JSON.parse(e.data).kind; };
 })();

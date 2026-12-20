@@ -35,6 +35,12 @@
 //! - `agentic doctor --sandbox` (story 4.16, AD-13: the sandbox self-test;
 //!   exit 0 the parser is isolated, 1 it is not or not supported here, 2
 //!   usage)
+//! - `agentic service install|uninstall|status [--project <folder>]` (story
+//!   4.14, AD-32: the login LaunchAgent running `agentic serve --project
+//!   <folder> --no-browser`; macOS only, on a terminal; exit 0, 1 refused,
+//!   2 usage) and `agentic open [--item <id>]` (story 4.14, AD-13: the
+//!   running server opens the browser itself, signed in; exit 0, 1
+//!   refused, 2 usage)
 //! - `agentic spike c3 --db PATH [--cron EXPR] [--tz ZONE]` (sleep/wake demo)
 //! - `agentic spike c7` (Keychain store, read, refused overwrite and delete
 //!   of a fresh canary, inside am-secrets: `am_secrets::self_test`)
@@ -212,6 +218,16 @@ async fn app_main() {
             let code = doctor(&argv[1..]).await;
             std::process::exit(code);
         }
+        Some("service") => {
+            // Story 4.14: the login LaunchAgent (macOS only, AD-47).
+            let code = service(&argv[1..]);
+            std::process::exit(code);
+        }
+        Some("open") => {
+            // Story 4.14: the running server opens the browser itself.
+            let code = open_app(&argv[1..]);
+            std::process::exit(code);
+        }
         Some("export") => {
             // Story 4.11: with any stdin; it opens no store.
             let code = department(&argv[1..], false).await;
@@ -234,7 +250,7 @@ async fn app_main() {
         Some("--version") => say(&format!("agentic {}", env!("CARGO_PKG_VERSION"))),
         _ => {
             warn(
-                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic resume | agentic status | agentic lineage <id> | agentic gate [<item id>] | agentic smoke-local | agentic golden-local <template> <workflow> | agentic stop [--release] | agentic schedules list|pause <id>|resume <id> | agentic sources load <id> | agentic export <team> --out <path> | agentic import <folder|file.zip> | agentic doctor --sandbox | agentic spike c3|c7",
+                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic resume | agentic status | agentic lineage <id> | agentic gate [<item id>] | agentic smoke-local | agentic golden-local <template> <workflow> | agentic stop [--release] | agentic schedules list|pause <id>|resume <id> | agentic sources load <id> | agentic export <team> --out <path> | agentic import <folder|file.zip> | agentic doctor --sandbox | agentic service install|uninstall|status | agentic open [--item <id>] | agentic spike c3|c7",
             );
             std::process::exit(2);
         }
@@ -264,6 +280,60 @@ async fn doctor(args: &[String]) -> i32 {
     } else {
         1
     }
+}
+
+/// `agentic service install|uninstall|status [--project <folder>]` (story
+/// 4.14; AD-32, AD-47): launchd behind its port, the running binary, the
+/// real terminal check.
+fn service(args: &[String]) -> i32 {
+    let places = match am_app::runtime::Places::from_env() {
+        Ok(p) => p,
+        Err(e) => {
+            warn(&format!("agentic: {e}"));
+            return 1;
+        }
+    };
+    // `Places::from_env` has checked HOME is an absolute folder.
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let agentic = match std::env::current_exe().and_then(|p| p.canonicalize()) {
+        Ok(p) => p,
+        Err(e) => {
+            warn(&format!("agentic: cannot find this agentic binary: {e}"));
+            return 1;
+        }
+    };
+    let ctx = am_app::service::ServiceContext {
+        places,
+        launch_agents: home.join("Library").join("LaunchAgents"),
+        agentic,
+        manager: am_app::service::system_manager(&home),
+        interactive: am_app::terminal::interactive(),
+    };
+    am_app::service::service(
+        args,
+        ctx,
+        &mut am_app::logging::Redacting::new(std::io::stdout()),
+        &mut am_app::logging::Redacting::new(std::io::stderr()),
+    )
+}
+
+/// `agentic open [--item <id>]` (story 4.14; AD-13).
+fn open_app(args: &[String]) -> i32 {
+    let places = match am_app::runtime::Places::from_env() {
+        Ok(p) => p,
+        Err(e) => {
+            warn(&format!("agentic: {e}"));
+            return 1;
+        }
+    };
+    am_app::open_cli::open(
+        args,
+        am_app::open_cli::OpenContext { places },
+        &mut am_app::logging::Redacting::new(std::io::stdout()),
+        &mut am_app::logging::Redacting::new(std::io::stderr()),
+    )
 }
 
 /// What the binary gives every CLI-class command (AD-15): this platform's
@@ -738,7 +808,12 @@ async fn serve(args: &Args) -> i32 {
         },
         _ => None,
     };
-    let mut builder = am_server::AppState::builder(port);
+    // Story 4.14 (AD-13, AD-47): `agentic open` asks this server to open
+    // the browser itself, through the OS adapter.
+    let mut builder = am_server::AppState::builder(port)
+        .browser_launcher(
+            Arc::new(am_app::open_cli::SystemBrowser) as Arc<dyn am_server::BrowserLauncher>
+        );
     // Story 4.1 (AD-8, AD-18, AD-19, AD-20): the project's run driver (the
     // run start route and the scheduler loop start runs through it) and its
     // scheduler loop, which takes `agentic stop`'s request for this process.
@@ -900,30 +975,37 @@ async fn serve(args: &Args) -> i32 {
             }
         });
     }
-    // The pairing code, on this terminal only.
-    let _ = am_server::print_pairing_code(
-        &state,
-        &mut am_app::logging::Redacting::new(std::io::stdout()),
-    );
+    // The pairing code, on this terminal only. Story 4.14, review round 1
+    // (M1): never into a file (the LaunchAgent's service.log): a code is
+    // never logged; that start says how to sign in instead.
+    if am_app::serving::stdout_is_a_file() {
+        say(
+            "agentic: no pairing code is written to a file; sign in with `agentic open`, or run `agentic serve` on a terminal for a pairing code",
+        );
+    } else {
+        let _ = am_server::print_pairing_code(
+            &state,
+            &mut am_app::logging::Redacting::new(std::io::stdout()),
+        );
+    }
     // Enter prints a new one, read only when stdin is a terminal (review
     // P9): with stdin redirected (a service, `< /dev/null`, a test) nothing
     // reads it. The Enter key works with serve in the foreground. Off macOS
     // the foreground check is not supported yet (AD-47): no Enter reader
     // and no Enter line there (story 3.19, review P2).
-    let enter_for_codes = cfg!(target_os = "macos") && am_app::serving::stdin_reads_the_owner();
+    let enter_for_codes = cfg!(target_os = "macos")
+        && am_app::serving::stdin_reads_the_owner()
+        && !am_app::serving::stdout_is_a_file();
     if enter_for_codes {
         say(
             "agentic: press Enter here for a new pairing code (with agentic serve in the foreground)",
         );
     }
     if !args.flag("--no-browser") {
-        let url = state.launch_url();
-        #[cfg(target_os = "macos")]
-        let _ = std::process::Command::new("open").arg(&url).status();
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = url;
-            warn("agentic: opening a browser is not supported on this platform yet");
+        // Story 4.14: through the same adapter as `agentic open`.
+        use am_server::BrowserLauncher as _;
+        if let Err(why) = am_app::open_cli::SystemBrowser.launch(&state.launch_url()) {
+            warn(&format!("agentic: {why}"));
         }
     }
     if enter_for_codes {
