@@ -1,8 +1,12 @@
 schema_version: 2
 name: Import outside
-description: A synthetic project whose workflows reach one workflow and one seat an import replaces, by hand-off, by a chain of hand-offs, by a fan-out branch, by a step and by a hand-off review, beside two that reach nothing imported (epic 4 story 38).
+description: A synthetic project whose workflows reach one workflow and one seat an import replaces, by hand-off, by a chain of hand-offs, by a fan-out branch, by a step and by a hand-off review, beside two that reach nothing imported (epic 4 story 38); and workflows that read a table, a schema and a Source an import replaces, or whose seat belongs to a team it merges (epic 4 story 40).
 timezone: UTC
 currency: EUR
 teams:
   - id: core
     name: Core team
+  - id: keep
+    name: Keep team
+  - id: side
+    name: Side team

@@ -255,6 +255,34 @@ fn used_now(
         refs.extend(seat.model.iter());
         refs.extend(seat.fallback.iter());
     }
+    // Story 4.18d (PR 219 question 1 (d)): also the Account a Source
+    // names, each seat capability's Account provider and `tools.yaml`'s
+    // search provider (never the built-in one), where this Mac's Accounts
+    // file places them; one it cannot place is left out, as above.
+    let builtin = am_domain::capability::BUILTIN_PROVIDER;
+    let mut others: Vec<am_config::ModelRef> = Vec::new();
+    let mut other = |account: &str| {
+        if account != builtin {
+            others.push(am_config::ModelRef {
+                account: account.to_string(),
+                model: String::new(),
+            });
+        }
+    };
+    for source in snapshot.sources().values() {
+        if let Some(a) = &source.account {
+            other(a);
+        }
+    }
+    for seat in snapshot.seats().values() {
+        for setting in seat.capabilities.values() {
+            other(&setting.provider);
+        }
+    }
+    if let Some(a) = &snapshot.tools().search_provider {
+        other(a);
+    }
+    refs.extend(others.iter());
     let mut out = BTreeMap::new();
     for m in refs {
         if let Ok(place) = crate::prices::locality(&loaded, "", m, "")

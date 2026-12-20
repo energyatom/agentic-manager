@@ -1,0 +1,14 @@
+schema_version: 2
+name: Fed
+team: core
+description: One step that reads what was dropped in the inbox Source.
+triggers:
+  - schedule:
+      cron: "0 10 * * 4"
+      catch_up: once
+steps:
+  - id: read
+    seat: worker
+    instruction: Summarise in one line what was dropped.
+    inputs:
+      - source:inbox

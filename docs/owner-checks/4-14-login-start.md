@@ -41,10 +41,12 @@ build folder:
 mkdir -p ~/bin && cp ~/cargo-target/owner-4-14/release/agentic ~/cargo-target/owner-4-14/release/agentic-extract ~/bin/
 ```
 
-Set the project folder you want served (change the path to yours):
+Set the project folder you want served (change the path to yours). Keep it
+directly under your home folder: macOS blocks Terminal from `~/Documents`,
+`~/Desktop` and `~/Downloads` unless you have granted it access.
 
 ```bash
-export AM_PROJECT="$HOME/Documents/agentic-projects/my-project"
+export AM_PROJECT="$HOME/am-4-14-project"
 ```
 
 ```bash
@@ -200,7 +202,7 @@ Open a new Terminal window. The names set before the log-out are gone, so
 set all four again (change the project path to yours, as in step 0):
 
 ```bash
-export PATH="$HOME/bin:$PATH" AM_PROJECT="$HOME/Documents/agentic-projects/my-project"
+export PATH="$HOME/bin:$PATH" AM_PROJECT="$HOME/am-4-14-project"
 ```
 
 ```bash
@@ -249,11 +251,13 @@ Expected: "Stopped ... nothing starts on its own until `agentic stop
 --release`".
 
 ```bash
-: "${AM_LABEL:?set AM_LABEL first (step 11)}" && launchctl kickstart -k gui/$(id -u)/"$AM_LABEL" && sleep 3 && tail -20 "$SVC_LOG" | grep -i 'everything is stopped'
+: "${AM_LABEL:?set AM_LABEL first (step 11)}" && launchctl kickstart -k gui/$(id -u)/"$AM_LABEL" && sleep 10 && grep -n -i 'everything is stopped' "$SVC_LOG" | tail -1
 ```
 
-Expected: the restarted service's log says everything is stopped and it
-starts nothing on its own.
+Expected: one line, numbered near the end of the log, in which the
+restarted service says everything is stopped and it starts nothing on its
+own. (The whole log is searched, so a long start does not hide the line;
+if nothing prints, wait a few seconds and run the `grep` part again.)
 
 ```bash
 : "${AM_LABEL:?set AM_LABEL first (step 11)}" && launchctl bootout gui/$(id -u)/"$AM_LABEL" && agentic stop --release --project "$AM_PROJECT"
@@ -334,7 +338,9 @@ Check nothing is left:
 : "${AM_LABEL:?set AM_LABEL first (step 11)}" && { ls ~/Library/LaunchAgents | grep agentic-manager || echo "none"; launchctl print gui/$(id -u)/"$AM_LABEL" 2>&1 | head -1; }
 ```
 
-Expected: `none`, then `Could not find service ...`.
+Expected: `none`, then `Bad request.` (what `launchctl print` says for a
+removed service on current macOS; older versions say `Could not find
+service ...`; either means it is gone).
 
 Make sure the app data folder is owner-only again (step 13 loosened it):
 
