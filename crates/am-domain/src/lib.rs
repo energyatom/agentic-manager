@@ -43,6 +43,7 @@ pub mod config_history;
 pub mod config_names;
 pub mod content;
 pub mod documents;
+pub mod fence;
 pub mod host;
 pub mod inbox;
 pub mod llm;
@@ -93,6 +94,7 @@ pub use content::{
     EngineResult, FileKind, FilePart, Instruction, RowShown, Taint, TrustedInput, UntrustedContent,
     UntrustedData,
 };
+pub use fence::FenceMarker;
 pub use host::{HostPattern, HostPatternError};
 pub use inbox::{Decision, InboxKind, QuestionChoice, StepStatus};
 pub use llm::{

@@ -13,9 +13,9 @@ use std::sync::{Arc, Mutex};
 
 use am_domain::{
     AuthRef, AuthScheme, BoxFuture, Caller, CancelSignal, ChatOutcome, ChatRequest, EgressClient,
-    EventSink, FileInputs, FileKind, HttpRequest, LlmProvider, ModelCapabilities, Part,
-    ProviderError, Role, StopReason, StreamEvent, ToolCall, UntrustedContent, UntrustedData, Usage,
-    check_files,
+    EventSink, FenceMarker, FileInputs, FileKind, HttpRequest, LlmProvider, ModelCapabilities,
+    Part, ProviderError, Role, StopReason, StreamEvent, ToolCall, UntrustedContent, UntrustedData,
+    Usage, check_files,
 };
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -86,6 +86,8 @@ impl AnthropicProvider {
 
     /// The JSON body for a request (public for fixture tests).
     pub fn request_body(&self, req: &ChatRequest) -> Result<Value, ProviderError> {
+        // Story 4.44: one fresh marker for every fence of this request.
+        let marker = FenceMarker::fresh();
         let mut messages = Vec::new();
         for m in &req.messages {
             let mut content = Vec::new();
@@ -98,7 +100,7 @@ impl AnthropicProvider {
                         json!({"type": "text", "text": render_trusted(t)}),
                     ),
                     (Role::User, Part::Untrusted(d)) => {
-                        content.extend(untrusted_blocks(d, &req.model)?)
+                        content.extend(untrusted_blocks(&marker, d, &req.model)?)
                     }
                     (
                         Role::User,
@@ -108,7 +110,7 @@ impl AnthropicProvider {
                         },
                     ) => {
                         let text = match d.content() {
-                            UntrustedContent::Text(t) => render_untrusted_data(d, t),
+                            UntrustedContent::Text(t) => render_untrusted_data(&marker, d, t),
                             UntrustedContent::File(f) => {
                                 return Err(ProviderError::unsupported(
                                     &f.name,
@@ -188,14 +190,18 @@ impl AnthropicProvider {
     }
 }
 
-fn untrusted_blocks(d: &UntrustedData, model: &str) -> Result<Vec<Value>, ProviderError> {
+fn untrusted_blocks(
+    marker: &FenceMarker,
+    d: &UntrustedData,
+    model: &str,
+) -> Result<Vec<Value>, ProviderError> {
     match d.content() {
         UntrustedContent::Text(t) => Ok(vec![
-            json!({"type": "text", "text": render_untrusted_data(d, t)}),
+            json!({"type": "text", "text": render_untrusted_data(marker, d, t)}),
         ]),
         UntrustedContent::File(f) => {
             let b64 = base64::engine::general_purpose::STANDARD.encode(&f.bytes);
-            let label = json!({"type": "text", "text": file_label(d.label(), f)});
+            let label = json!({"type": "text", "text": file_label(marker, d.label(), f)});
             match f.kind() {
                 FileKind::Pdf => Ok(vec![
                     label,
@@ -210,7 +216,7 @@ fn untrusted_blocks(d: &UntrustedData, model: &str) -> Result<Vec<Value>, Provid
                         .map_err(|_| ProviderError::unsupported(&f.name, &f.media_type, model))?;
                     Ok(vec![
                         label,
-                        json!({"type": "text", "text": render_untrusted_data(d, &text)}),
+                        json!({"type": "text", "text": render_untrusted_data(marker, d, &text)}),
                     ])
                 }
                 _ => Err(ProviderError::unsupported(&f.name, &f.media_type, model)),

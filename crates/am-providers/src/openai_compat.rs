@@ -51,9 +51,9 @@ use std::sync::{Arc, Mutex};
 
 use am_domain::{
     AuthRef, BoxFuture, Caller, CancelSignal, ChatOutcome, ChatRequest, EgressClient, EventSink,
-    FileInputs, FileKind, HttpRequest, LlmProvider, ModelCapabilities, OutputLimitField, Part,
-    ProviderError, RawStreamSink, Role, StopReason, StreamEvent, ToolCall, UntrustedContent, Usage,
-    check_files,
+    FenceMarker, FileInputs, FileKind, HttpRequest, LlmProvider, ModelCapabilities,
+    OutputLimitField, Part, ProviderError, RawStreamSink, Role, StopReason, StreamEvent, ToolCall,
+    UntrustedContent, Usage, check_files,
 };
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -221,6 +221,8 @@ impl OpenAiCompatProvider {
         req: &ChatRequest,
         field: OutputLimitField,
     ) -> Result<Value, ProviderError> {
+        // Story 4.44: one fresh marker for every fence of this request.
+        let marker = FenceMarker::fresh();
         let mut messages = Vec::new();
         if !req.system.is_empty() {
             let text = req
@@ -246,11 +248,11 @@ impl OpenAiCompatProvider {
                             }
                             Part::Untrusted(d) => match d.content() {
                                 UntrustedContent::Text(t) => content.push(
-                                    json!({"type": "text", "text": render_untrusted_data(d, t)}),
+                                    json!({"type": "text", "text": render_untrusted_data(&marker, d, t)}),
                                 ),
                                 UntrustedContent::File(f) => {
                                     content.push(
-                                        json!({"type": "text", "text": file_label(d.label(), f)}),
+                                        json!({"type": "text", "text": file_label(&marker, d.label(), f)}),
                                     );
                                     match f.kind() {
                                         FileKind::Image
@@ -271,7 +273,7 @@ impl OpenAiCompatProvider {
                                                     )
                                                 },
                                             )?;
-                                            content.push(json!({"type": "text", "text": render_untrusted_data(d, &text)}));
+                                            content.push(json!({"type": "text", "text": render_untrusted_data(&marker, d, &text)}));
                                         }
                                         _ => {
                                             return Err(ProviderError::unsupported(
@@ -288,7 +290,9 @@ impl OpenAiCompatProvider {
                                 content: d,
                             } => {
                                 let text = match d.content() {
-                                    UntrustedContent::Text(t) => render_untrusted_data(d, t),
+                                    UntrustedContent::Text(t) => {
+                                        render_untrusted_data(&marker, d, t)
+                                    }
                                     UntrustedContent::File(f) => {
                                         return Err(ProviderError::unsupported(
                                             &f.name,

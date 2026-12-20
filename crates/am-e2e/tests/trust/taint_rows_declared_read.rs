@@ -622,16 +622,20 @@ fn strings_of(body: &Value) -> String {
 /// that never closes runs to the end.
 fn split_fences(text: &str) -> (String, String) {
     const OPEN: &str = "<untrusted-data";
-    const CLOSE: &str = "</untrusted-data>";
+    // Story 4.44: the closing tag carries the request's marker, up to `>`.
+    const CLOSE: &str = "</untrusted-data";
     let (mut outside, mut inside) = (String::new(), String::new());
     let mut rest = text;
     while let Some(i) = rest.find(OPEN) {
         outside.push_str(&rest[..i]);
         let after = &rest[i..];
-        match after.find(CLOSE) {
-            Some(j) => {
-                inside.push_str(&after[..j + CLOSE.len()]);
-                rest = &after[j + CLOSE.len()..];
+        let close = after
+            .find(CLOSE)
+            .and_then(|j| after[j..].find('>').map(|k| j + k + 1));
+        match close {
+            Some(end) => {
+                inside.push_str(&after[..end]);
+                rest = &after[end..];
             }
             None => {
                 inside.push_str(after);

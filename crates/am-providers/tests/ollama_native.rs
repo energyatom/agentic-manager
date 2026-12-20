@@ -306,11 +306,12 @@ fn untrusted_data_and_tool_turns_map_to_native_messages() {
     let user = messages[1]["content"].as_str().unwrap();
     assert!(user.starts_with("Add them."), "{user}");
     assert!(
-        user.contains("<untrusted-data source=\"web:page\">"),
+        // Story 4.44: both tags carry the request's marker.
+        user.contains("<untrusted-data source=\"web:page\" marker=\""),
         "{user}"
     );
     assert_eq!(
-        user.matches("</untrusted-data>").count(),
+        user.matches("</untrusted-data").count(),
         1,
         "data cannot close the fence: {user}"
     );
@@ -323,7 +324,7 @@ fn untrusted_data_and_tool_turns_map_to_native_messages() {
     assert_eq!(messages[3]["tool_name"], json!("add"));
     let result = messages[3]["content"].as_str().unwrap();
     assert!(
-        result.contains("<untrusted-data source=\"tool:add\">"),
+        result.contains("<untrusted-data source=\"tool:add\" marker=\""),
         "{result}"
     );
     assert_eq!(
