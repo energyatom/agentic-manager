@@ -904,6 +904,79 @@ class RefGate(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(self.rev("refs/heads/main"), self.rev("HEAD", cwd=self.seed))
 
+    # -- owner order (2026-12-18) -----------------------------------------------
+
+    CANARIES = {"GIT_ASKPASS": "am-canary-askpass", "GIT_SSH_COMMAND": "am-canary-ssh",
+                "GIT_TERMINAL_PROMPT": "am-canary-prompt", "GIT_PAGER": "am-canary-pager"}
+
+    def test_q5_no_git_the_gate_starts_sees_the_transport_and_pager_variables(self):
+        # GIT_ASKPASS, GIT_SSH_COMMAND, GIT_TERMINAL_PROMPT and GIT_PAGER stay
+        # on the stub's allow-list only if no git the gate starts sees them:
+        # the stub's two calls before its scrub drop them, every later call
+        # runs under `env -i` or ref_gate.py's clean_env, and the pre-commit
+        # drops them before its first git call. Every git started here reads
+        # $HOME's config, which makes it trace (trace2.envVars) the values of
+        # those it was given; GIT_NO_REPLACE_OBJECTS, which the scrub sets,
+        # shows the trace is live.
+        target = self.rev("refs/remotes/origin/main")
+        trace = os.path.join(self.t, "trace2.json")
+        put(self.env["HOME"], ".gitconfig", "[trace2]\n\teventTarget = %s\n\tenvVars = %s\n"
+            % (trace, ",".join(list(self.CANARIES) + ["GIT_NO_REPLACE_OBJECTS"])))
+        # The stub, as git runs it for a judged update (a branch made at
+        # origin/main), with the four names set: it passes.
+        env = dict(self.env, GIT_DIR=os.path.join(self.repo, ".git"), **self.CANARIES)
+        p = subprocess.run([os.path.join(self.repo, STUB), "prepared"], cwd=self.repo, env=env,
+                           input="%s %s refs/heads/probe\n" % ("0" * 40, target),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        # The gate's step (outside a commit it stamps nothing, after its git calls).
+        p = subprocess.run(["python3", "-I", GATE, "start"], cwd=self.repo, env=dict(self.env, **self.CANARIES),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        # The repository's own pre-commit (its git calls and the plan gate's).
+        self.run_real_pre_commit(dict(self.CANARIES))
+        with open(trace) as f:
+            lines = [l for l in f.read().splitlines() if l.strip()]
+        events = [json.loads(l) for l in lines]
+        argv = {e["sid"]: " ".join(e.get("argv", [])[1:]) for e in events if e.get("event") == "start"}
+        seen = sorted({"%s (git %s)" % (n, argv.get(e.get("sid"), "?")) for e in events for n, v in
+                       self.CANARIES.items() if v in json.dumps(e)})
+        self.assertEqual(seen, [], "a git the gate started saw these")
+        calls = set(argv.values())
+        self.assertIn("rev-parse --absolute-git-dir", calls, "the stub's first call was not traced")
+        self.assertIn("rev-parse --git-dir", calls, "the pre-commit's first call was not traced")
+        self.assertTrue(any(c.startswith("--git-dir=") for c in calls), "no call after the stub's scrub was traced")
+        self.assertTrue(any("GIT_NO_REPLACE_OBJECTS" in l for l in lines), "trace2.envVars wrote nothing")
+
+    def test_q6_trace2_parent_sid_refuses_a_judged_update(self):
+        # Owner order (2026-12-19): GIT_TRACE2_PARENT_SID stays off the stub's
+        # allow-list, so a judged update with it set refuses naming it; unset,
+        # and with the four transport and pager names set, it passes.
+        target = self.rev("refs/remotes/origin/main")
+        line = "%s %s refs/heads/probe\n" % ("0" * 40, target)
+
+        def stub(extra):
+            env = dict(self.env, GIT_DIR=os.path.join(self.repo, ".git"), **extra)
+            return subprocess.run([os.path.join(self.repo, STUB), "prepared"], cwd=self.repo, env=env, input=line,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p = stub({"GIT_TRACE2_PARENT_SID": "20261219T000000.000000Z-Habcdef01-P00000001"})
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("GIT_TRACE2_PARENT_SID", p.stderr)
+        p = stub(dict(self.CANARIES, GIT_TRACE2_PARENT_SID="x"))
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        p = stub(dict(self.CANARIES))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        p = stub({})
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        # Through real git: a branch update by a git that sets the variable
+        # for its hook refuses; a fetch (not judged) passes with it set.
+        err = self.refused("branch", "viaTrace2", "origin/main", ref="refs/heads/viaTrace2",
+                           env=dict(self.env, GIT_TRACE2_PARENT_SID="x"))
+        self.assertIn("GIT_TRACE2_PARENT_SID", err)
+        self.advance_origin()
+        p = self.git("fetch", "-q", env=dict(self.env, GIT_TRACE2_PARENT_SID="x"))
+        self.assertEqual(p.returncode, 0, p.stderr)
+
     def test_o2_the_pre_commit_and_justfile_name_just_and_python3_by_absolute_path(self):
         # Words in a command position, after quoted text is dropped (messages
         # may name them).

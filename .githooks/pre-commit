@@ -36,6 +36,9 @@ if [ ! -x "$py" ] || [ ! -f "$plan_gate" ]; then
     echo "pre-commit: the plan gate cannot run ($py or $plan_gate is missing); commit refused." >&2
     exit 1
 fi
+# Owner order (2026-12-18): the transport and pager names the ref gate's stub
+# lets through never reach a git this hook (or the plan gate) starts.
+unset GIT_ASKPASS GIT_SSH_COMMAND GIT_TERMINAL_PROMPT GIT_PAGER
 "$py" -I "$plan_gate" check || { echo "pre-commit: commit refused." >&2; exit 1; }
 #
 # git runs hooks with GIT_DIR and GIT_INDEX_FILE set; in a linked worktree

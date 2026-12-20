@@ -26,13 +26,16 @@
 # scrub it also lists every GIT_* variable (/usr/bin/env and /usr/bin/sed by
 # absolute path), and after it any outside ALLOWED refuses; /usr/bin/git is
 # an xcode-select shim on macOS, which follows DEVELOPER_DIR, SDKROOT and
-# TOOLCHAINS, so its first calls run without them.
+# TOOLCHAINS, so its first calls run without them. Owner order (2026-12-18):
+# they also run without the four transport and pager names the allow-list
+# below lets through, so no git this hook starts ever sees them.
 case "${1:-}" in
     --clean) ;;
-    *) gd=$(/usr/bin/env -u DEVELOPER_DIR -u SDKROOT -u TOOLCHAINS /usr/bin/git rev-parse --absolute-git-dir \
-            </dev/null 2>/dev/null) || gd=""
-        cd0=$(/usr/bin/env -u DEVELOPER_DIR -u SDKROOT -u TOOLCHAINS /usr/bin/git rev-parse --path-format=absolute \
-            --git-common-dir </dev/null 2>/dev/null) || cd0=""
+    *) gd=$(/usr/bin/env -u DEVELOPER_DIR -u SDKROOT -u TOOLCHAINS -u GIT_ASKPASS -u GIT_SSH_COMMAND \
+            -u GIT_TERMINAL_PROMPT -u GIT_PAGER /usr/bin/git rev-parse --absolute-git-dir </dev/null 2>/dev/null) || gd=""
+        cd0=$(/usr/bin/env -u DEVELOPER_DIR -u SDKROOT -u TOOLCHAINS -u GIT_ASKPASS -u GIT_SSH_COMMAND \
+            -u GIT_TERMINAL_PROMPT -u GIT_PAGER /usr/bin/git rev-parse --path-format=absolute --git-common-dir \
+            </dev/null 2>/dev/null) || cd0=""
         named=$(/usr/bin/env | /usr/bin/sed -n 's/^\(GIT_[^=]*\)=.*/\1/p') || named="(unreadable)"
         exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C HOME="${HOME:-/}" \
         GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null GIT_CONFIG_NOSYSTEM=1 /bin/sh "$0" --clean "$gd" "$cd0" \
@@ -49,7 +52,11 @@ shift 4
 # object or config; GIT_CONFIG_NOSYSTEM only drops config. Since the owner
 # order after ddd59e6 also the transport and pager ones `git pull --ff-only`
 # may carry into its branch update: they run before this hook or show output,
-# and the gate's own git calls run without them.
+# and no git the gate starts sees them (its first two calls drop them, the
+# rest run under `env -i` or ref_gate.py's clean_env; test_q5). Owner order
+# (2026-12-19): GIT_TRACE2_PARENT_SID, which git hands its children when
+# trace2 is on, stays off the list, so a judged update with it set refuses
+# (fail closed; test_q6).
 ALLOWED=" GIT_DIR GIT_WORK_TREE GIT_EXEC_PATH GIT_PREFIX GIT_REFLOG_ACTION GIT_INDEX_FILE GIT_AUTHOR_NAME \
 GIT_AUTHOR_EMAIL GIT_AUTHOR_DATE GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_COMMITTER_DATE GIT_EDITOR \
 GIT_SEQUENCE_EDITOR GIT_CONFIG_NOSYSTEM GIT_ASKPASS GIT_SSH_COMMAND GIT_TERMINAL_PROMPT GIT_PAGER "
