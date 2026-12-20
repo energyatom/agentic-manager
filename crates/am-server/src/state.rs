@@ -75,6 +75,8 @@ struct Shared {
     /// Stop everything cancels.
     approval_tools: am_engine::approval::ApprovalTools,
     approvals_running: Mutex<Vec<Arc<crate::approval::Running>>>,
+    /// Story 4.27 (DR-329): the Host or Origin refusal's log-line budget.
+    refusal_log: Mutex<crate::guard::RefusalLog>,
     /// Story 4.14: what opens the default browser for `agentic open`
     /// (am-app's adapter), and when the last accepted open was.
     browser_launcher: Option<Arc<dyn crate::open::BrowserLauncher>>,
@@ -250,6 +252,7 @@ impl AppStateBuilder {
                 confirm: Mutex::new(crate::confirm::Registry::default()),
                 approval_tools: self.approval_tools,
                 approvals_running: Mutex::new(Vec::new()),
+                refusal_log: Mutex::new(crate::guard::RefusalLog::default()),
                 browser_launcher: self.browser_launcher,
                 last_open: Mutex::new(None),
             }),
@@ -466,6 +469,14 @@ impl AppState {
     pub(crate) fn approvals_running(&self) -> MutexGuard<'_, Vec<Arc<crate::approval::Running>>> {
         self.shared
             .approvals_running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Story 4.27: the Host or Origin refusal's log-line budget.
+    pub(crate) fn refusal_log(&self) -> MutexGuard<'_, crate::guard::RefusalLog> {
+        self.shared
+            .refusal_log
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
