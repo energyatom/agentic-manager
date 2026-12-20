@@ -489,6 +489,17 @@ hitl = false
 risk = "high"
 
 [[entry]]
+id = 45
+type = "story"
+title = "`accounts change` moves an Account a project names, held until a person confirms it there"
+description = "(Owner, 2026-12-20 overnight order: \"DR-396 lift with the 4.18b-hold test\"; register DR-396 (architect Validate pass V3) and DR-312; arch AD-15 *Change*, AD-16, AD-17.) `agentic accounts change` (am-app `accounts/change.rs`) still refuses, through its interim guard `before_story_18`, to move an Account a reachable project names from this Mac to a remote endpoint or to another host, though story 4.18b built what the guard waited for: each project's record of where its Accounts send their calls, the start hold while a used Account's destination differs from it, the run's refusal to read the key, and Reload's listing and confirmation. After this story, and only because a test proves the hold protects the move, the guard is removed: such a move goes through `change`'s own confirmation (the sentence names every project the move reaches, then the typed id and `yes`), is classified `AccountMoved` by `am_config::accounts_widening`, and every project that names the Account is held, with zero runs, until a person confirms the new destination there through Reload. The sentence's \"same endpoint\" also compares the base URL's path (DR-312): a path-only move reads \"new endpoint\". Nothing else in `change` changes (the keyless-stays-local rule, `--no-key`, the scan's owner-child refusal, the lock's re-checks). No migration, no config field, no API change, no AD change."
+verify = "Written first, failing, with the red run logged: on the `scheduled` fixture with its seat on a keyed loopback Account whose destination the project records, `accounts change --base-url` to a remote host goes through naming the project, its History entry is classified `AccountMoved`, the project is held naming the Account, both destinations and Reload, a manual start and a schedule's fire are refused with zero runs, and Reload lists the moved destination and, confirmed, records it and releases the hold; a path-only move reads \"new endpoint\", never \"same endpoint\", and holds the same way; the same move by a hand edit of this Mac's Accounts file holds the same way; the two am-app tests that pinned the interim refusal now expect the move to go through and name the project."
+covers = ["R18"]
+after = [18, 12]
+hitl = false
+risk = "high"
+
+[[entry]]
 id = 13
 type = "story"
 title = "v0.1 release gate"

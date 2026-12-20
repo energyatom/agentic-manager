@@ -19,7 +19,7 @@ context:
   - '{project-root}/_bmad-output/initiative-agentic-manager/tickets/epic-triggers-budgets-safety-floor/tickets/story-ollama-calls-send-num-ctx-through-its-native-api-plan.md'
 warnings: []
 deferred: []
-source_seal: 9518e90c35a97d620dfbe402d7a467e5d197f4606d3589ed1232c6ee721d62ab
+source_seal: 6113f2a3bebbff08f52618a50477de05f79ce7916db0fd3a499bae199355b19c
 ---
 
 # Plan: story 4.43, a user-added Ollama Account (DR-274, entry 43)
@@ -153,9 +153,20 @@ Summary 2 tests run: 1 passed, 1 failed
 
 Green run: `cargo nextest run -p am-config -p am-app -p am-providers` ran 1670 tests and all passed; clippy with `-D warnings` and fmt are clean. The first green attempt failed because of the new test itself: it wrote its loader-check file inside the home tree, which the test compares before and after. Moving that file to its own tempdir fixed it.
 
+## Merge of origin/main (2026-12-21)
+
+On 2026-12-21 the plan was reopened (status in-review) for one conflict-resolution commit: `git merge --no-commit origin/main` at 423c298, after PR 238 (story 4.45) merged. This commit changes no behaviour except what main brought.
+
+- `tickets.toml`: the only conflict. I resolved it by hand to keep both entries, 43 and then 45, with no renumbering.
+- `crates/am-app/src/accounts/change.rs`: git merged it cleanly. It keeps main's `use crate::user::shown;` (`Scan` is gone), main's removal of `before_story_18`, `Old::loopback` and the new wording. It also keeps this story's `CHANGE_PROVIDERS` and both ollama change refusals, which hold with the guard gone.
+- `docs/deferred-register.md`: git merged it cleanly. DR-274 keeps this story's note; DR-312 and DR-396 stay closed by 4.45.
+
+Checks: `cargo xtask register` passed (402 entries checked against 221 stories). clippy with `-D warnings` and `cargo fmt --check` are clean. `cargo nextest run -p am-app -p am-config` on accounts_ollama, run_ollama_account, user_accounts and every change test ran 134 tests and all passed, including `change_into_or_out_of_ollama_is_refused`.
+
 ## Finishes
 
 Finished with `python3 -I .claude/hooks/plan_gate.py finish <plan>` once green.
 - finished 2026-12-20T17:34:19Z, source 07b5cdd6387b
 - finished 2026-12-20T18:35:19Z, source 4651b0d86635
 - finished 2026-12-20T19:23:12Z, source 9518e90c35a9
+- finished 2026-12-20T21:37:35Z, source 6113f2a3bebb
