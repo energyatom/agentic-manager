@@ -19,7 +19,7 @@ context:
   - '{project-root}/_bmad-output/initiative-agentic-manager/tickets/epic-triggers-budgets-safety-floor/tickets/story-ollama-calls-send-num-ctx-through-its-native-api-plan.md'
 warnings: []
 deferred: []
-source_seal: 4651b0d86635a3d3f27e9ed128d393b65a240a5d5821d861ce3726a5b648c67a
+source_seal: 9518e90c35a97d620dfbe402d7a467e5d197f4606d3589ed1232c6ee721d62ab
 ---
 
 # Plan: story 4.43, a user-added Ollama Account (DR-274, entry 43)
@@ -134,8 +134,28 @@ Mutation checks (each fix broken on purpose with Edit, the tests run, then the f
 
 Green run after the restores: `cargo nextest run -p am-config -p am-app -p am-providers`: 1669 run, 1669 passed. Workspace clippy with `-D warnings` and `cargo fmt --check` are both clean. `cargo fmt --all` reformatted the new code once.
 
+## Verify round (2026-12-21)
+
+Reopened on 2026-12-21 (status in-review) after the coordinator's verify-only check of c4a4f64, which found one low issue. `accounts add ... --base-url http://127.0.0.1:11501//` passed `endpoint_of`, because it trims every trailing `/`, but the loader refused it ("it has a path"). The fix uses one rule on both sides: nothing or a single `/` after the port is accepted, and `//` or `///` is refused. The rule is `am_config::ollama_base_url_is_root`, which `endpoint_of`'s ollama branch and `kinds.rs::ollama_url` both call.
+
+Tests were written first. One new test, `accounts_ollama::add_and_the_loader_agree_on_trailing_slashes`, covers the empty, `/`, `//` and `///` cases on both sides. The loader test also gained the `//` and `///` cases.
+
+Red run (before the code change):
+
+```
+FAIL am-app::accounts_ollama add_and_the_loader_agree_on_trailing_slashes
+  http://127.0.0.1:11500//: no prompt:
+  agentic: the Account 'olla' was not added: refused: the change would leave the project invalid:
+  accounts.yaml:3: 'base_url' of an ollama account is not accepted: it has a path; Ollama's API is at the server's root
+  ... To confirm, type the Account's id (olla) within 2 minutes:
+Summary 2 tests run: 1 passed, 1 failed
+```
+
+Green run: `cargo nextest run -p am-config -p am-app -p am-providers` ran 1670 tests and all passed; clippy with `-D warnings` and fmt are clean. The first green attempt failed because of the new test itself: it wrote its loader-check file inside the home tree, which the test compares before and after. Moving that file to its own tempdir fixed it.
+
 ## Finishes
 
 Finished with `python3 -I .claude/hooks/plan_gate.py finish <plan>` once green.
 - finished 2026-12-20T17:34:19Z, source 07b5cdd6387b
 - finished 2026-12-20T18:35:19Z, source 4651b0d86635
+- finished 2026-12-20T19:23:12Z, source 9518e90c35a9

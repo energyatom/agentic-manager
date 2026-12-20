@@ -409,6 +409,8 @@ fn an_ollama_base_url_takes_only_a_port_on_this_mac_with_no_path() {
         "http://127.0.0.1:11434",
         "http://127.0.0.1:1234",
         "http://127.0.0.1",
+        "http://127.0.0.1:11502//",
+        "http://127.0.0.1:11503///",
     ];
     let accepted = ["http://127.0.0.1:11500", "http://127.0.0.1:11501/"];
     let mut text = VALID.to_string();

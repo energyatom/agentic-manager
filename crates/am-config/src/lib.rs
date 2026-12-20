@@ -97,6 +97,7 @@ pub use account_migration::{
 };
 pub use base_url::{
     COMPATIBLE_BASE_URL_FORMS, CompatibleBaseUrl, base_url_path_is_plain, compatible_base_url,
+    ollama_base_url_is_root,
 };
 pub use entities::*;
 pub use finding::{Finding, Severity};

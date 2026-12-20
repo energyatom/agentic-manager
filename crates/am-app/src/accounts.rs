@@ -588,7 +588,15 @@ pub(crate) fn endpoint_of(
             };
             let said = said_url(typed, flag);
             match checked_compatible(typed, flag, OLLAMA_FORM) {
-                Ok(endpoint) if endpoint.loopback && endpoint.path().is_empty() => Ok(endpoint),
+                // Verify round (2026-12-21): the loader's own rule, so `/`
+                // is accepted by both and `//` or `///` refused by both.
+                Ok(endpoint)
+                    if endpoint.loopback
+                        && endpoint.path().is_empty()
+                        && am_config::ollama_base_url_is_root(typed) =>
+                {
+                    Ok(endpoint)
+                }
                 Ok(endpoint) if endpoint.loopback => Err(format!(
                     "{said} is not accepted: an {OLLAMA} Account's base URL has no path (Ollama's API is at the server's root); give {OLLAMA_FORM}"
                 )),

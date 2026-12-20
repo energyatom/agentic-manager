@@ -203,6 +203,64 @@ async fn an_ollama_account_elsewhere_than_a_port_on_this_mac_is_refused_before_a
     }
 }
 
+/// Verify round (2026-12-21): `add` and the Accounts file loader agree on
+/// trailing slashes. Nothing or one `/` after the port is accepted by both
+/// (and the added Account loads with no error); `//` or `///` is refused by
+/// both, before any prompt, with nothing written.
+#[tokio::test]
+async fn add_and_the_loader_agree_on_trailing_slashes() {
+    for (url, accepted) in [
+        ("http://127.0.0.1:11500", true),
+        ("http://127.0.0.1:11500/", true),
+        ("http://127.0.0.1:11500//", false),
+        ("http://127.0.0.1:11500///", false),
+    ] {
+        let home = home();
+        let keychain = FakeSecretStore::new();
+        let before = home.tree();
+        let (code, all) = add_ollama(&home, &keychain, url).await;
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("loader-check.yaml");
+        std::fs::write(
+            &path,
+            format!(
+                "schema_version: 2\naccounts:\n  - id: olla\n    provider: ollama\n    base_url: {url}\n"
+            ),
+        )
+        .unwrap();
+        let loaded = am_config::user_accounts::load(&path);
+        let loader_errors: Vec<_> = loaded
+            .findings
+            .iter()
+            .filter(|f| f.severity == am_config::Severity::Error)
+            .collect();
+        assert_eq!(
+            loader_errors.is_empty(),
+            accepted,
+            "{url}: {loader_errors:#?}"
+        );
+        if accepted {
+            assert_eq!(code, 0, "{url}: {all}");
+            let written = am_config::user_accounts::load(
+                &home.places.user.dir().join(am_config::USER_ACCOUNTS_FILE),
+            );
+            assert!(
+                written
+                    .findings
+                    .iter()
+                    .all(|f| f.severity != am_config::Severity::Error),
+                "{url}: the added Account loads clean: {:#?}",
+                written.findings
+            );
+        } else {
+            assert_eq!(code, 1, "{url}: {all}");
+            assert!(all.contains("no path"), "{url}: {all}");
+            assert!(!all.contains("To confirm"), "{url}: no prompt: {all}");
+            assert_eq!(home.tree(), before, "{url}: nothing written");
+        }
+    }
+}
+
 /// `--no-key` changes nothing for an Ollama Account, which never has one.
 #[tokio::test]
 async fn no_key_is_accepted_and_changes_nothing_for_an_ollama_account() {

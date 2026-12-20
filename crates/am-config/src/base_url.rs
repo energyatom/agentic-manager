@@ -166,6 +166,19 @@ pub fn compatible_base_url(text: &str) -> Result<CompatibleBaseUrl, String> {
     Ok(accepted)
 }
 
+/// Story 4.43 (verify round, 2026-12-21): true when `text` is
+/// `http://127.0.0.1:<port>` followed by nothing or a single `/`: the one
+/// rule `agentic accounts add` and the loader both apply to an `ollama`
+/// Account's `base_url` (Ollama's API is at the server's root), so `//` and
+/// `///` are refused by both.
+pub fn ollama_base_url_is_root(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("http://127.0.0.1:") else {
+        return false;
+    };
+    let path = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    path.len() < rest.len() && (path.is_empty() || path == "/")
+}
+
 /// Review round 2 of PR 217 (L1): true when `text`'s path (after the
 /// scheme and the host) passes [`path_problem`], so a refusal of `text`
 /// for another reason may repeat it; false for anything else.

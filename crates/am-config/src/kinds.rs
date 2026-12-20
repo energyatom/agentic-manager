@@ -390,13 +390,10 @@ fn ollama_url(rep: &mut Report, t: &Text) -> bool {
                 u.port
             ))
         }
-        Ok(_) => {
-            // After `http://127.0.0.1:<port>`, at most one `/`.
-            let rest = t.value.trim_start_matches("http://127.0.0.1:");
-            let path = rest.trim_start_matches(|c: char| c.is_ascii_digit());
-            (!path.is_empty() && path != "/")
-                .then(|| "it has a path; Ollama's API is at the server's root".to_string())
-        }
+        // After `http://127.0.0.1:<port>`, at most one `/` (the rule
+        // `agentic accounts add` applies too).
+        Ok(_) => (!crate::ollama_base_url_is_root(&t.value))
+            .then(|| "it has a path; Ollama's API is at the server's root".to_string()),
     };
     match why {
         None => true,
