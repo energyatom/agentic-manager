@@ -284,6 +284,36 @@ async fn a_path_only_move_is_a_new_endpoint_and_the_project_holds() {
     .await;
 }
 
+/// Verify-only low on PR 238: a "same endpoint" change (a trailing `/`)
+/// of an Account a project names leaves the recorded destination as it is,
+/// so nothing is held and the sentence does not say it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_same_endpoint_change_naming_the_project_holds_nothing_and_says_so() {
+    let (s, places, keychain) = served_with_llama().await;
+
+    let ran = accounts_cli(
+        &places,
+        &keychain,
+        &["change", ACCOUNT, "--base-url", "http://127.0.0.1:8080/v1/"],
+        &[ACCOUNT, "yes"],
+    )
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.all);
+    assert!(
+        ran.shown.contains(&s.root.display().to_string()),
+        "{}",
+        ran.shown
+    );
+    assert!(ran.shown.contains("same endpoint"), "{}", ran.shown);
+    assert!(
+        !ran.shown.contains(HELD_WORDS),
+        "nothing is held, so the sentence never says so: {}",
+        ran.shown
+    );
+    let hold = s.hold().await;
+    assert!(!hold.held, "{hold:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_same_move_by_hand_holds_the_project_the_same_way() {
     let (s, places, _keychain) = served_with_llama().await;

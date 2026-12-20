@@ -19,7 +19,7 @@ context:
   - '{project-root}/_bmad-output/initiative-agentic-manager/tickets/epic-triggers-budgets-safety-floor/tickets/story-outside-edits-and-startup-that-widen-wait-for-the-two-step-confirmation-part-b-plan.md'
 warnings: []
 deferred: []
-source_seal: 4daa0417a15bff66cf6b299cc95efb944cc185bf406fa0fd62f6692a8c968f85
+source_seal: 8bc80eae0ab7cb598a4a37b54c98048a8063dad247473c43d8d020a010f7a0b2
 ---
 
 # Plan: story 4.45, the DR-396 lift behind 4.18b's hold (entry 45)
@@ -125,3 +125,25 @@ error: test run failed
 
 Green after the fixes (2026-12-21): the binaries above plus `accounts_local` and `accounts_tty`: 184 tests run, 184 passed.
 - finished 2026-12-20T20:16:34Z, source 4daa0417a15b
+- reopened 2026-12-21 (status in-review) for the verify-only low on ab26357, below.
+
+## Verify-only low (PR 238, ab26357, 2026-12-21)
+
+The held clause printed whenever a project names the Account, also on a "same endpoint" address change (trailing slash, host case, key-state repair), where the recorded destination is unchanged and nothing is held. It now prints only when `!same_endpoint || !address` (a moved endpoint, or a provider change or first confirmation, whose destination's provider moves). Test `widening_accounts_change_move::a_same_endpoint_change_naming_the_project_holds_nothing_and_says_so`: a trailing-slash change reads "same endpoint", has no held clause, and the project is not held.
+
+### Red run (verify-only low)
+
+```
+$ CARGO_TARGET_DIR=~/cargo-target/s445 cargo nextest run --no-fail-fast -p am-e2e --test widening_accounts_change_move
+        FAIL [   0.609s] (1/4) am-e2e::widening_accounts_change_move a_same_endpoint_change_naming_the_project_holds_nothing_and_says_so
+    thread 'a_same_endpoint_change_naming_the_project_holds_nothing_and_says_so' (5360162) panicked at crates/am-e2e/tests/trust/widening_accounts_change_move.rs:308:5:
+    nothing is held, so the sentence never says so: Changing the Account 'llama' on this Mac, for every project.
+        PASS [   0.736s] (2/4) am-e2e::widening_accounts_change_move the_same_move_by_hand_holds_the_project_the_same_way
+        PASS [   0.748s] (3/4) am-e2e::widening_accounts_change_move a_path_only_move_is_a_new_endpoint_and_the_project_holds
+        PASS [   0.748s] (4/4) am-e2e::widening_accounts_change_move accounts_change_moves_a_named_account_to_a_remote_host_and_the_project_holds
+     Summary [   0.748s] 4 tests run: 3 passed, 1 failed, 0 skipped
+error: test run failed
+```
+
+Green after the fix (2026-12-21): the same eight binaries as round 1: 185 tests run, 185 passed.
+- finished 2026-12-20T20:42:31Z, source 8bc80eae0ab7

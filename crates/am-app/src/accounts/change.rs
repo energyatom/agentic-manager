@@ -366,8 +366,16 @@ pub(super) fn change(
     let named = if scan.uses.is_empty() {
         "Nothing in the projects this Mac knows names it.".to_string()
     } else {
+        // Verify-only low on PR 238: a project is held only when its
+        // recorded destination moves (a new endpoint, or a provider change
+        // or first confirmation), so only then does the sentence say so.
+        let held = if !same_endpoint || !address {
+            " Each is held until a person confirms the new destination there (Reload)."
+        } else {
+            ""
+        };
         format!(
-            "Named by, and moved by this change: {}. Each is held until a person confirms the new destination there (Reload).",
+            "Named by, and moved by this change: {}.{held}",
             scan.uses_words()
         )
     };
