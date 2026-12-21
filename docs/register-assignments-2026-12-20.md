@@ -135,3 +135,16 @@ Both take the next free entry ids in epic 4 (42 is taken by PR #232), placed bef
 - **Must-close no rows by action:** a 30 · c 10 · e 10 · d 4.
 - **What the v0.1 gate (4.13) would still have to close after approval:** DR-168 and DR-203 (Target 4.13), the two new stories, and the rows already targeting 4.13 outside this table (DR-067 and the other real-key rows). Every other must-close row here would be closed, downgraded, or carried forward to a story after 4.13.
 - **Rows marked owner:** 59. Approve or override each one.
+
+## Approved by the owner 2026-12-21
+
+The owner approved the whole table ("approve all") with three exceptions, and Sofia applied it to `docs/deferred-register.md` in the same PR. Approving a row confirmed its Must close, so the `(assumed)` mark is gone from every row of this table.
+
+1. **DR-300** is not closed. It gets a small test first: story 4.46 (test-only, `am-config`) shows that changing `call_timeouts` is not widening. The row stays open, Target 4.46, and closes when that test merges.
+2. **DR-379** closes with the L7 note: L4 (cloud move) and L5 (Source or workflow id) were built with tests in 4.17b (PR 211); L7 (writes outside the guard) was never built and stays a pre-open, by-design residual.
+3. **DR-052, DR-058 and DR-181** had weak fits and were rechecked against the target stories' tickets:
+   - **DR-052** stays at 5.19, marked for the owner. No epic 5 ticket names a config-migration offer; 5.19 (decisions taken when a project opens) is the nearest home, so its ticket needs a sentence naming it when that story is planned.
+   - **DR-058** stays at 5.19, confirmed: its ProjectOpener port and root index are where projects open through the session.
+   - **DR-181** moves from 5.5 to **5.4, 5.5**: 5.4's model picker shows each model's price with worded warnings, so it warns of an unpriced cloud model; 5.5 shows the price file and rates, so it warns of a missing rate.
+
+Other answers applied: DR-128 closed by 4.44 (PR 237, AD-27 note PR 240) and DR-274 by 4.43 (PR 236); DR-212 also closed by 4.42 (PR 232). DR-396 and DR-312 were already closed by 4.45 (PR 238). DR-395 keeps its stricter rule and DR-400 goes to 5.5 with the comment fix in 5.14. DR-405's AD-33 note is an architect, docs-only change, owned by 5.14 until it lands. DR-381's leftover builder items moved into DR-384 as items (8) to (11). DR-410 (the `serve_job_control` macOS flake) is already registered beside DR-373.

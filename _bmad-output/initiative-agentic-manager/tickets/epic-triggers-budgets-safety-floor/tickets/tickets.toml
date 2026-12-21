@@ -511,6 +511,17 @@ hitl = false
 risk = "high"
 
 [[entry]]
+id = 46
+type = "story"
+title = "Test: changing `call_timeouts` is not widening"
+description = "(Owner, 2026-12-21, approving docs/register-assignments-2026-12-20.md with one exception: \"DR-300 gets a small test (call_timeouts not widening) before it closes\"; register DR-300; arch AD-15, AD-31.) The user Accounts file's `call_timeouts` map is documented as not privilege-widening (it sets how long this Mac waits for its own model server; no host, tool, spend ceiling or file reach changes), and `am_config::is_widening` classifies it so (story 4.17a), but no test pins that. This is a test-only story in `am-config`: it adds the table-driven test that changing a `call_timeouts` entry (adding, raising or lowering one for a reserved local Account or a listed Account) is classified not widening by the exhaustive match, and no non-test source file changes. If the test fails, the story stops and reports it to Sofia (REPLAN) instead of changing the classifier."
+verify = "Written first, with the red run logged (the test must fail on a mutation that makes `call_timeouts` widening, shown once by temporarily flipping its arm, then restored): a patch that adds, raises or lowers a `call_timeouts` entry is classified not widening by `am_config::is_widening`; a patch that also changes the Account's `base_url` or `secret_ref` in the same edit is still widening for those fields; the existing widening suites stay green; the diff holds tests only, no change to the classifier."
+covers = ["R18"]
+after = [17]
+hitl = false
+risk = "low"
+
+[[entry]]
 id = 13
 type = "story"
 title = "v0.1 release gate"
