@@ -1,7 +1,8 @@
 /* Story 5.20: the privilege-widening confirmation dialog, the held-project
    page and its banner (DESIGN.md tokens only). The widening button is
    `button-secondary` (`ink` on `surface`, a `control` hairline), never the
-   red confirm button of DESIGN.md, whose dark pair fails AA (DR-411). */
+   red confirm button of DESIGN.md (the widening is named by its effect; the
+   red button's pair passes since DR-411, but this dialog does not use it). */
 
 .button-secondary {
   height: var(--control-height);

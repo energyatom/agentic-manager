@@ -1,7 +1,19 @@
 // Story 5.1: the shell, end to end on a real `agentic serve`.
 import AxeBuilder from "@axe-core/playwright";
 import type { Page } from "@playwright/test";
+import { readFileSync } from "node:fs";
+import { cssTokens } from "../src/styles/contrast";
 import { expect, test } from "./server";
+
+const TOKENS_CSS = readFileSync(new URL("../src/styles/tokens.css", import.meta.url), "utf8");
+
+/** A colour token of tokens.css for one theme, as the browser reports it: `rgb(r, g, b)`. */
+function tokenRgb(scheme: "light" | "dark", name: string): string {
+  const hex = cssTokens(TOKENS_CSS, scheme)[name];
+  if (!hex || !/^#[0-9a-fA-F]{6}$/.test(hex)) throw new Error(`--${name} is not a #RRGGBB token (${hex})`);
+  const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+  return `rgb(${r}, ${g}, ${b})`;
+}
 
 // What the page did wrong, collected from the first byte: a CSP violation
 // (the event, plus the console line some engines print instead) and any
@@ -124,7 +136,7 @@ for (const scheme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme: scheme });
     await signIn(page, served.origin, served.pairingCode);
     const bg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
-    expect(bg).toBe(scheme === "light" ? "rgb(245, 245, 247)" : "rgb(22, 22, 24)");
+    expect(bg).toBe(tokenRgb(scheme, "bg"));
     // AM_E2E_SHOTS=<folder> keeps a picture of each theme for a design check.
     if (process.env.AM_E2E_SHOTS) await page.screenshot({ path: `${process.env.AM_E2E_SHOTS}/org-${scheme}.png` });
     const results = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"]).analyze();
@@ -164,8 +176,10 @@ test.describe("on a 2x screen (a retina Mac)", () => {
       });
       expect(declared).toBe("var(--line-width) solid var(--control)");
       // DESIGN.md `control` (3:1 non-text against `surface`, the panel and the fill).
-      expect(style.color).toBe(scheme === "light" ? "rgb(142, 142, 147)" : "rgb(106, 106, 114)");
-      expect(style.fill).toBe(scheme === "light" ? "rgb(255, 255, 255)" : "rgb(30, 30, 33)");
+      // The expected colours come from tokens.css (which the vitest contrast
+      // test holds equal to DESIGN.md), so a token change cannot break this.
+      expect(style.color).toBe(tokenRgb(scheme, "control"));
+      expect(style.fill).toBe(tokenRgb(scheme, "surface"));
       if (process.env.AM_E2E_SHOTS) await page.screenshot({ path: `${process.env.AM_E2E_SHOTS}/pairing-${scheme}.png` });
     });
   }

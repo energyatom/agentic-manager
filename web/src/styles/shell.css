@@ -93,8 +93,8 @@ code {
   text-decoration: none;
 }
 
-/* A page that is not built yet: drawn dimmed (ink-2 words, ink-3 icon, 4.2:1
-   on the light sidebar, which is decorative) and saying "not built yet" on
+/* A page that is not built yet: drawn dimmed (ink-2 words, ink-3 icon, 4.8:1
+   light and 5.3:1 dark on the sidebar) and saying "not built yet" on
    screen, not only in a tooltip (owner check 2026-12-21). The words and the
    note stay ink-2: 5.5:1 light, 6.8:1 dark on the sidebar. */
 .nav-item-disabled {
@@ -158,10 +158,11 @@ code {
   background: var(--hairline);
 }
 
-/* ink-3 is 4.2:1 on the light sidebar, under AA: the heading is ink-2. */
+/* The TEAMS caption is ink-3, as the mockups draw it: 4.8:1 light, 5.3:1 dark
+   on the sidebar (DR-411, 5.1-C3). */
 .sidebar-heading {
   padding: var(--space-2) var(--space-2) var(--space-1);
-  color: var(--ink-2);
+  color: var(--ink-3);
   font: var(--weight-medium) var(--caption-size) / var(--caption-line) var(--font-text);
   letter-spacing: var(--caption-tracking);
 }
@@ -318,9 +319,9 @@ code {
 .field {
   height: var(--control-height);
   padding: 0 var(--space-2);
-  /* The control line at the line width, 3:1 on the panel and on its own fill
-     in both themes (owner check 2026-12-21: the half-pixel border was
-     nearly invisible in dark mode). */
+  /* DESIGN.md's `input`: a 1px control line on `surface`, 3.7:1 light and
+     3.9:1 dark on the panel (owner check 2026-12-21: the half-pixel border was
+     nearly invisible in dark mode; DR-411, 5.1-C4). */
   border: var(--line-width) solid var(--control);
   border-radius: var(--radius-sm);
   background: var(--surface);

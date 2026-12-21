@@ -25,13 +25,17 @@ const TOKENS_CSS = readFileSync(join(ROOT, "web/src/styles/tokens.css"), "utf8")
 const THEMES: Theme[] = ["light", "dark"];
 
 // Pairs the shell draws that DESIGN.md does not name as a pair: token on
-// token, both themes. Light `ink-3` on `sidebar` is 4.18:1 and is not used.
+// token, both themes. `ink-3` is checked on every surface it can sit on (DR-411,
+// 5.1-C3: DESIGN.md says it passes AA for small text, so it must on all of them).
 const SHELL_PAIRS: Array<[string, string]> = [
   ["ink", "bg"],
   ["ink-2", "bg"],
   ["ink", "surface"],
   ["ink-2", "surface"],
+  ["ink-3", "bg"],
   ["ink-3", "surface"],
+  ["ink-3", "surface-2"],
+  ["ink-3", "sidebar"],
   ["ink", "sidebar"],
   ["ink-2", "sidebar"],
   ["accent", "accent-soft"],
@@ -41,35 +45,13 @@ const SHELL_PAIRS: Array<[string, string]> = [
   ["err", "err-fill"],
 ];
 
-// Pairs DESIGN.md names that are below AA as written. Each is a finding for
-// the UX owner (reported in the story's PR), recorded here with its floor:
-// the test fails if the ratio falls under the floor, and fails when the
-// waiver is no longer needed, so a waiver cannot outlive the problem.
-const WAIVED: Waiver[] = [
-  {
-    id: "dot:warn-dot on surface (light)",
-    finding: "5.1-C1",
-    register: "DR-411",
-    floor: 2.3,
-    reason:
-      "the amber status dot is a graphic that always sits beside its status word (WCAG 1.4.11 exempts it; EXPERIENCE: colour is never the only signal); DESIGN.md names the colour #E59A00, 2.35:1 on surface",
-  },
-  {
-    id: "button-destructive-confirm.background on foreground (dark)",
-    finding: "5.1-C2",
-    register: "DR-411",
-    floor: 2.3,
-    reason:
-      "DESIGN.md gives the destructive confirm a literal #FFFFFF label on err, whose dark twin #FF7B72 is 2.4:1; story 5.20 draws this button and must not ship it until the pair passes",
-  },
-];
+// No waivers (DR-411 closed): every pair DESIGN.md names passes AA as written.
+// The checker still takes a waiver list so the machinery is tested below, but
+// the list the real pairs run against is empty.
+const WAIVED: Waiver[] = [];
 
-// A finding with no waiver: light `ink-3` on `sidebar` is 4.18:1, while
-// DESIGN.md's Neutrals paragraph says `ink-3` still passes AA for small text
-// and the mockup sets the sidebar's TEAMS caption in it. The shell avoids the
-// pair (the caption is `ink-2`), so nothing is waived; the register row still
-// owns it for Sofia.
-const UNWAIVED_FINDINGS = [{ finding: "5.1-C3", register: "DR-411" }];
+// The four findings DR-411 held; each is covered by a test below.
+const FINDINGS = ["5.1-C1", "5.1-C2", "5.1-C3", "5.1-C4"];
 
 function allPairs(theme: Theme): Pair[] {
   const design = parseDesign(DESIGN_MD);
@@ -121,7 +103,7 @@ describe("DESIGN.md contrast pairs (WCAG 2.2 AA)", () => {
   });
 
   it("fails when a pair is lowered below AA", () => {
-    const lowered = DESIGN_MD.replace("ink-3: '#707075'", "ink-3: '#9A9AA0'");
+    const lowered = DESIGN_MD.replace("ink-3: '#67676C'", "ink-3: '#9A9AA0'");
     expect(lowered).not.toBe(DESIGN_MD);
     const design = parseDesign(lowered);
     const out = evaluate(design, designPairs(design, "light"), WAIVED);
@@ -132,18 +114,71 @@ describe("DESIGN.md contrast pairs (WCAG 2.2 AA)", () => {
     expect(result.failing.map((f) => f.id)).toContain("button-primary.background on foreground (light)");
   });
 
-  it("fails when a waived pair gets worse, and when a waiver is not needed", () => {
+  it("fails when a pair goes back to a pre-DR-411 value, and the waiver machinery still bites", () => {
+    // The old light amber dot, put back: unwaived it fails; waived with a floor
+    // above its ratio it is below the floor; waived with a floor under it, it passes.
+    const old = parseDesign(DESIGN_MD.replace(/warn-dot: '#[0-9A-F]{6}'/, "warn-dot: '#E59A00'"));
+    const pairs = designPairs(old, "light");
+    const id = "dot:warn-dot on surface (light)";
+    expect(evaluate(old, pairs, []).failing.map((f) => f.id)).toContain(id);
+    const waiver = { id, finding: "x", register: "x", floor: 3, reason: "synthetic, to test the floor" };
+    expect(evaluate(old, pairs, [waiver]).belowFloor.map((f) => f.id)).toContain(id);
+    expect(evaluate(old, pairs, [{ ...waiver, floor: 2.3 }]).belowFloor).toEqual([]);
     const design = parseDesign(DESIGN_MD);
-    const pairs = designPairs(design, "light");
-    const dot = WAIVED[0]!;
-    const worse = evaluate(design, pairs, [{ ...dot, floor: 3 }]);
-    expect(worse.belowFloor.map((f) => f.id)).toContain(dot.id);
-    const needless = evaluate(design, pairs, [
-      ...WAIVED,
+    const needless = evaluate(design, designPairs(design, "light"), [
       { id: "table:ink on surface (light)", finding: "x", register: "x", floor: 1, reason: "not needed" },
     ]);
     expect(needless.staleWaivers).toContain("table:ink on surface (light)");
   });
+});
+
+// DR-411, 5.1-C2 (owner, 2026-12-21): `button-destructive-confirm` stays, with
+// a passing pair in both themes: its label is text (4.5:1) and its fill is a
+// graphic (3:1) against every surface the button can sit on.
+describe("button-destructive-confirm passes in both themes (5.1-C2, no waiver)", () => {
+  for (const theme of THEMES) {
+    it(`label 4.5:1 on its fill, fill 3:1 on the surfaces (${theme})`, () => {
+      const design = parseDesign(DESIGN_MD);
+      const spec = design.components["button-destructive-confirm"]!;
+      expect(spec.background).toBe("{colors.err}");
+      expect(spec.foreground, "a themed label token, not a literal colour").toBe("{colors.on-err}");
+      const tokens = design.themeColors(theme);
+      expect(tokens["on-err"], "on-err is a colour token").toBeDefined();
+      const pairs: Pair[] = [
+        { id: `destructive label (${theme})`, fg: "on-err", bg: "err", kind: "text", theme },
+        ...["bg", "surface", "surface-2", "sidebar"].map((bg) => ({
+          id: `destructive fill on ${bg} (${theme})`,
+          fg: "err",
+          bg,
+          kind: "nontext" as const,
+          theme,
+        })),
+      ];
+      expect(evaluate(design, pairs, []).failing, "pairs").toEqual([]);
+      expect(contrastRatio(tokens["on-err"]!, tokens.err!)).toBeGreaterThanOrEqual(4.5);
+      // The component's own pair, as the generic checker reads it.
+      const own = designPairs(design, theme).filter((p) => p.id.startsWith("button-destructive-confirm."));
+      expect(own.length).toBe(1);
+      expect(evaluate(design, own, []).failing).toEqual([]);
+    });
+  }
+});
+
+// DR-411, 5.1-C1 and 5.1-C3: the amber dot is a graphic (3:1) on the surfaces
+// it sits on, and `ink-3`, which DESIGN.md says passes AA for small text, does
+// on every surface (the sidebar's TEAMS caption is `ink-3`).
+describe("warn-dot and ink-3 hold on every surface they sit on (5.1-C1, 5.1-C3)", () => {
+  for (const theme of THEMES) {
+    it(`warn-dot is 3:1 and ink-3 is 4.5:1 (${theme})`, () => {
+      const design = parseDesign(DESIGN_MD);
+      const pairs: Pair[] = [];
+      for (const bg of ["bg", "surface", "surface-2", "sidebar"]) {
+        pairs.push({ id: `warn-dot on ${bg} (${theme})`, fg: "warn-dot", bg, kind: "nontext", theme });
+        pairs.push({ id: `ink-3 on ${bg} (${theme})`, fg: "ink-3", bg, kind: "text", theme });
+      }
+      expect(evaluate(design, pairs, []).failing).toEqual([]);
+    });
+  }
 });
 
 describe("tokens.css follows DESIGN.md", () => {
@@ -195,6 +230,31 @@ describe("the sign-in input is visible in both themes (non-text 3:1, no waiver)"
       expect(contrastRatio(colors[token(border.split("solid")[1]!)]!, colors[token(fill)]!), "border on fill").toBeGreaterThanOrEqual(3);
       // The same pair through the checker, with no waiver.
       const pairs: Pair[] = [{ id: `field:control on surface (${theme})`, fg: "control", bg: "surface", kind: "nontext", theme }];
+      expect(evaluate(design, pairs, []).failing).toEqual([]);
+    });
+  }
+
+  // DR-411, 5.1-C4: the spine now says what the shell draws (an `input` of
+  // `surface` with a 1px `control` border), and `control` is strong enough that
+  // the box is plainly visible, not merely at the 3:1 floor (3.10:1 in dark was
+  // the owner's "I couldn't find it"): at least 3.5:1 on the panel in both
+  // themes, and 3:1 on every other surface a control line is drawn on.
+  for (const theme of THEMES) {
+    it(`DESIGN.md's input is a 1px control border on surface, at least 3.5:1 (${theme})`, () => {
+      const design = parseDesign(DESIGN_MD);
+      const spec = design.components.input;
+      expect(spec, "DESIGN.md has an `input` component").toBeDefined();
+      expect(spec!.border).toBe("1px {colors.control}");
+      expect(spec!.background).toBe("{colors.surface}");
+      const colors = design.themeColors(theme);
+      expect(contrastRatio(colors.control!, colors.surface!)).toBeGreaterThanOrEqual(3.5);
+      const pairs: Pair[] = ["bg", "surface", "surface-2", "sidebar"].map((bg) => ({
+        id: `control on ${bg} (${theme})`,
+        fg: "control",
+        bg,
+        kind: "nontext" as const,
+        theme,
+      }));
       expect(evaluate(design, pairs, []).failing).toEqual([]);
     });
   }
@@ -299,19 +359,13 @@ describe("no literal colours or sizes outside the tokens", () => {
     expect(found).toEqual([]);
   });
 
-  it("names, for each waiver and unwaived finding, its finding id and a register row that holds both", () => {
+  it("has no waiver left, and DR-411 names all four findings and is closed", () => {
+    expect(WAIVED).toEqual([]);
     const register = readFileSync(join(ROOT, "docs/deferred-register.md"), "utf8");
-    const findings = [...WAIVED, ...UNWAIVED_FINDINGS];
-    expect(findings.length).toBeGreaterThanOrEqual(3);
-    for (const w of findings) {
-      expect(w.finding, "finding id").toMatch(/^5\.1-C\d+$/);
-      expect(w.register, "register id").toMatch(/^DR-\d+$/);
-      const row = register.split("\n").find((line) => line.startsWith(`| ${w.register} |`));
-      expect(row, `${w.register} is a row of docs/deferred-register.md`).toBeDefined();
-      expect(row, `${w.register} names ${w.finding}`).toContain(w.finding);
-      expect(row, `${w.register} is open`).toMatch(/\| open \|$/);
-    }
-    for (const w of WAIVED) expect(w.reason.length).toBeGreaterThan(40);
+    const row = register.split("\n").find((line) => line.startsWith("| DR-411 |"));
+    expect(row, "DR-411 is a row of docs/deferred-register.md").toBeDefined();
+    for (const finding of FINDINGS) expect(row, `DR-411 names ${finding}`).toContain(finding);
+    expect(row, "DR-411 is closed").toMatch(/\| closed \|$/);
   });
 
   it("uses the system font only: no remote font, image or script", () => {
