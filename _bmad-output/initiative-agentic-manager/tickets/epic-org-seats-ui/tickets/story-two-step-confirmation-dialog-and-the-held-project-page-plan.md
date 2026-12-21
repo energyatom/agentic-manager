@@ -259,6 +259,14 @@ Owner instruction: find out whether the held page itself crashes Firefox or only
 
 All four engines run them. The evidence is the CI log of that run, not a local run (no Firefox here). If the flow test crashes on Firefox, it is a page bug, and the cause gets fixed. If only an axe test crashes, that one Firefox case gets `test.fixme` for project firefox only, with a register row naming axe-core's and Firefox's versions.
 
+**Result (reopened 2026-12-21, CI run 50808252333 at 1623762; the CI log is the evidence, not a local run):** all 84 tests passed on all four engines. On Firefox:
+- `hold.spec.ts:77` "the hold flow …" ✓ (2.9s);
+- `:171` axe on `main` ✓ (2.3s);
+- `:178` axe on the whole held page ✓ (2.6s);
+- `:185` axe with the dialog open ✓ (2.6s).
+
+So it was not the page: the held page does not crash Firefox, either through the flow or under axe alone. It was axe running inside the flow test's page, with the `watchConfirm` listeners and before any socket frame. That is axe-only in the owner's sense, so it is recorded as DR-412, with axe-core 4.14.1 (`web/package-lock.json`) and Firefox 159.0 / playwright firefox v1572 (the CI install line). No test crashes now, so nothing gets `test.fixme`. The workaround is the split itself, with every assertion kept.
+
 Owner answers to the PR's three questions (2026-12-21):
 1. 0BSD is allowed in the licence list (the manager's separate PR); 5.20 keeps the native dialog.
 2. DR-411: `button-destructive-confirm` stays; Sally gives it a passing dark pair in her contrast docs PR, with the 5.1 pairing-box fix; no token change in 5.20.
@@ -283,3 +291,4 @@ Code about 880 lines added (web 840 incl. 135 of CSS, Rust 18), plus 70 generate
 - finished 2026-12-21T11:32:09Z, source 90e2ee4bd8bb
 - finished 2026-12-21T12:33:28Z, source c2a33ee06ff9
 - finished 2026-12-21T12:59:02Z, source 90e2ee4bd8bb
+- finished 2026-12-21T13:57:34Z, source 90e2ee4bd8bb
