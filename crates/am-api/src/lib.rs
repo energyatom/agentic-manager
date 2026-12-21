@@ -8,7 +8,11 @@
 //! [`InboxUpdatedDto`]). Story 5.1 adds the Org route's [`OrgDto`] and
 //! [`TeamDto`] and starts the ts-rs export: the types marked `#[ts(export)]`
 //! are written to `web/src/api/generated/` by `cargo xtask gen-types`, and
-//! CI fails on drift (AD-14).
+//! CI fails on drift (AD-14). Story 5.1's round 2 exports the hold
+//! ([`ConfigHoldDto`], [`UntrustedTextDto`]); story 5.20 adds the two-call
+//! confirmation ([`ConfirmIssuedDto`], [`ApplyPreviewDto`],
+//! [`ConfigReloadedDto`]) and the private `confirm.token` frame
+//! ([`ConfirmTokenDto`]).
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
@@ -400,8 +404,9 @@ pub struct ProposalCardDto {
 /// Story 4.33b (AD-16, AD-28): what an apply or an Undo of a Proposal would
 /// write, shown before the person confirms: the diff (model text in it, so
 /// untrusted) and the engine's words.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct ApplyPreviewDto {
     pub diff: UntrustedTextDto,
     pub words: String,
@@ -546,8 +551,9 @@ pub struct ImportAppliedDto {
 /// Story 4.18a: a Reload taken in: the approved grant set's new version,
 /// why it was written (`reload`, or `first_load` when none existed) and the
 /// `outside_edit` History entries it recorded.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct ConfigReloadedDto {
     pub version: u32,
     pub reason: String,
@@ -669,8 +675,9 @@ impl std::fmt::Debug for ResolveBody {
 /// confirm token on the asking session's live WebSocket; nothing was
 /// written. The same request with the token, before `expiresAt`, records
 /// the raise.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct ConfirmIssuedDto {
     pub request_id: String,
     pub expires_at: String,
@@ -681,13 +688,19 @@ pub struct ConfirmIssuedDto {
     /// Story 4.33b: an apply's or an Undo's diff, shown before confirming.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<ApplyPreviewDto>,
+    /// Story 5.20 (story 4.18c's contract, as data): the Source ids a
+    /// Reload sets to `cleanup: delete`, each to be typed by the person and
+    /// sent back as `typedSourceIds` on call 2. Omitted when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ids_to_type: Option<Vec<String>>,
 }
 
 /// Story 4.3: the private `confirm.token` frame's data, sent on one
 /// session's own WebSocket only (never in the shared event log). `Debug`
 /// never shows the token.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct ConfirmTokenDto {
     pub request_id: String,
     pub item_id: String,

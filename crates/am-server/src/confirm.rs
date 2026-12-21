@@ -133,6 +133,8 @@ impl Registry {
                 // Filled by the resolve route (owner answer Q3).
                 words: String::new(),
                 preview: None,
+                // Filled by the Reload route when a Source deletes (5.20).
+                source_ids_to_type: None,
             });
         }
     }

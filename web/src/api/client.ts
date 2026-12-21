@@ -1,30 +1,39 @@
 // Story 5.1 (AD-14): the one typed way the UI reads /api/v1. It carries the
 // session's CSRF value (the cookie travels by itself) and turns a refusal
-// into the server's error envelope. The events WebSocket (subprotocol
-// `am.csrf.<csrf>`) joins here in the story that needs events.
+// into the server's error envelope. Story 5.20 adds `post` (a UI-class
+// command; the answer keeps its status, because 200 and 202 mean different
+// things on a two-call route) and the events WebSocket (`events.ts`).
 import type { ApiError } from "./generated/ApiError";
 import type { ConfigHoldDto } from "./generated/ConfigHoldDto";
 import type { OrgDto } from "./generated/OrgDto";
 import { envelopeOf, UNREACHABLE } from "./session";
 
-export type Answer<T> = { ok: true; data: T } | { ok: false; error: ApiError };
+export type Answer<T> = { ok: true; status: number; data: T } | { ok: false; error: ApiError };
 
 export interface Api {
   get<T>(path: string): Promise<Answer<T>>;
+  post<T>(path: string, body: unknown): Promise<Answer<T>>;
 }
 
 export function createApi(doFetch: typeof fetch, csrf: string): Api {
+  const send = async <T>(path: string, init: RequestInit): Promise<Answer<T>> => {
+    let response: Response;
+    try {
+      response = await doFetch(path, init);
+    } catch {
+      return { ok: false, error: UNREACHABLE };
+    }
+    if (!response.ok) return { ok: false, error: await envelopeOf(response) };
+    return { ok: true, status: response.status, data: (await response.json()) as T };
+  };
   return {
-    async get<T>(path: string): Promise<Answer<T>> {
-      let response: Response;
-      try {
-        response = await doFetch(path, { headers: { "x-am-csrf": csrf } });
-      } catch {
-        return { ok: false, error: UNREACHABLE };
-      }
-      if (!response.ok) return { ok: false, error: await envelopeOf(response) };
-      return { ok: true, data: (await response.json()) as T };
-    },
+    get: <T>(path: string) => send<T>(path, { headers: { "x-am-csrf": csrf } }),
+    post: <T>(path: string, body: unknown) =>
+      send<T>(path, {
+        method: "POST",
+        headers: { "x-am-csrf": csrf, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      }),
   };
 }
 

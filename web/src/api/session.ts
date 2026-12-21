@@ -4,6 +4,7 @@
 // exchange invalidates every outstanding launch code, so only a well-formed
 // code is ever sent, once, and the fragment is stripped at once. The CSRF
 // value this returns lives in page memory only.
+import { browserSocket, eventsUrl, type OpenSocket } from "./events";
 import type { ApiError } from "./generated/ApiError";
 import type { PairBody } from "./generated/PairBody";
 import type { SessionBody } from "./generated/SessionBody";
@@ -16,6 +17,12 @@ export interface SignInEnv {
   pathname: string;
   /** Replaces the address with `url` (no new history entry). */
   replaceUrl(url: string): void;
+  /** Story 5.20: moves to `url` inside the page (a new history entry, no load). */
+  pushUrl?(url: string): void;
+  /** Story 5.20: opens the session's events socket; absent, no socket opens. */
+  openSocket?: OpenSocket;
+  /** Story 5.20: the events socket's URL on the page's own origin. */
+  eventsUrl?: string;
 }
 
 export type SignInResult =
@@ -33,6 +40,9 @@ export function browserEnv(): SignInEnv {
     hash: window.location.hash,
     pathname: window.location.pathname,
     replaceUrl: (url) => window.history.replaceState(null, "", url),
+    pushUrl: (url) => window.history.pushState(null, "", url),
+    openSocket: browserSocket,
+    eventsUrl: eventsUrl(window.location),
   };
 }
 
