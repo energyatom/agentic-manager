@@ -87,6 +87,13 @@ pub fn open(args: &[String], ctx: OpenContext, out: &mut dyn Write, err: &mut dy
                 err,
                 "agentic: no agentic server is running on this Mac; start one with `agentic serve --project <folder>`, or install the login service with `agentic service install --project <folder>`"
             );
+            // Round 2 (owner check): where it looked, so a server started
+            // under another HOME is easy to tell from none running.
+            let _ = writeln!(
+                err,
+                "agentic: looked for a running server in {} (a server started under another HOME is not found here)",
+                ctx.places.user.serving_dir().display()
+            );
             return EXIT_REFUSED;
         }
         [one] => *one,
@@ -158,6 +165,59 @@ pub fn open(args: &[String], ctx: OpenContext, out: &mut dyn Write, err: &mut dy
         let _ = writeln!(err, "agentic: {fix}");
     }
     EXIT_REFUSED
+}
+
+/// What `agentic serve` did about the browser at start (story 5.1, round 2,
+/// owner check): it opens the app in the default browser, signed in, unless
+/// `--no-browser`; the owner is told which, and what to do when it did not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServeBrowser {
+    /// The browser was asked to open the app with a one-time launch code.
+    Opened,
+    /// `--no-browser`: nothing was opened and no launch code was issued.
+    Skipped,
+    /// The opener failed (its words); the unused code was taken back.
+    Failed(String),
+}
+
+/// `agentic serve`'s browser step: opens the app through `launcher` unless
+/// `no_browser`. The launch code goes only to the launcher, in the URL's
+/// fragment ([`am_server::AppState::open_in_browser`]); it is never returned
+/// or printed here.
+pub fn open_app_for_serve(
+    launcher: &dyn am_server::BrowserLauncher,
+    state: &am_server::AppState,
+    no_browser: bool,
+) -> ServeBrowser {
+    if no_browser {
+        return ServeBrowser::Skipped;
+    }
+    match state.open_in_browser(launcher) {
+        Ok(()) => ServeBrowser::Opened,
+        Err(why) => ServeBrowser::Failed(why),
+    }
+}
+
+impl ServeBrowser {
+    /// The lines `agentic serve` prints, for the server on `port`.
+    pub fn lines(&self, port: u16) -> Vec<String> {
+        let by_hand = format!(
+            "agentic: to sign in yourself, run `agentic open`, or open http://127.0.0.1:{port}/ and type the pairing code from this terminal"
+        );
+        match self {
+            ServeBrowser::Opened => vec![
+                "agentic: opened the app in your browser, signed in (its one-time code goes to the browser only, never to this terminal)".into(),
+            ],
+            ServeBrowser::Skipped => vec![format!(
+                "agentic: not opening a browser (--no-browser); {}",
+                by_hand.trim_start_matches("agentic: ")
+            )],
+            ServeBrowser::Failed(why) => vec![
+                format!("agentic: could not open your browser: {why}"),
+                by_hand,
+            ],
+        }
+    }
 }
 
 /// The server side's browser launcher (AD-47 adapter): on macOS the OS's

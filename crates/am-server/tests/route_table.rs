@@ -40,7 +40,9 @@ fn spec(method: &str, path: &str, class: RouteClass, changes_state: bool) -> Rou
 fn expected() -> Vec<RouteSpec> {
     vec![
         spec("GET", "/", RouteClass::Page, false),
-        spec("GET", "/app.js", RouteClass::Page, false),
+        // Story 5.1: the built UI's hashed files (the spike's `/app.js`
+        // went with the spike page).
+        spec("GET", "/assets/{file}", RouteClass::Page, false),
         spec("POST", "/api/v1/session", RouteClass::Exchange, true),
         spec("POST", "/api/v1/pair", RouteClass::Exchange, true),
         spec("GET", "/api/v1/health", RouteClass::CliClass, false),
@@ -72,6 +74,8 @@ fn expected() -> Vec<RouteSpec> {
         spec("GET", "/api/v1/notices", RouteClass::CliClass, false),
         // Story 4.2 (AD-9): the caps' meters and 80% alerts, a read.
         spec("GET", "/api/v1/budgets", RouteClass::CliClass, false),
+        // Story 5.1: the company name and teams the Org route lists, a read.
+        spec("GET", "/api/v1/org", RouteClass::CliClass, false),
         // Story 4.32 (AD-39): a Source's drop-folder status, a read; the
         // held-file release, refused to every caller in its handler.
         spec(
@@ -239,6 +243,7 @@ async fn start() -> (u16, Vec<(&'static str, String)>) {
 /// A concrete path for a table path (`{id}` filled).
 fn concrete(path: &str) -> String {
     path.replace("{id}", "0190f5a8-0000-7000-8000-000000000000")
+        .replace("{file}", "index-0000.js")
 }
 
 /// The table holds today's routes exactly, each once; the fixture route
@@ -336,7 +341,13 @@ async fn every_served_route_is_in_the_table() {
                 // HEAD answers where GET is declared on a read.
                 || (m == "HEAD" && declared.iter().any(|s| s.method == "GET" && !s.changes_state));
             let r = send(port, m, &concrete(path), &auth, "{}").await;
-            if is_declared {
+            if is_declared && path.starts_with("/assets/") && r.status == 404 {
+                // Story 5.1: no such built file (the UI is not built here):
+                // the route answered, with the envelope.
+                if m != "HEAD" {
+                    assert_eq!(code_of(&r), "not-found");
+                }
+            } else if is_declared {
                 assert!(
                     r.status != 404 && r.status != 405,
                     "{m} {path} is in the table but answered {}:\n{}",

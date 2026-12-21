@@ -1,0 +1,39 @@
+{
+  "name": "agentic-manager-web",
+  "version": "0.0.1",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "The embedded React + TypeScript UI (AD-14, AD-29). Built by Vite into web/dist, which am-server embeds.",
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build",
+    "test": "vitest run",
+    "e2e": "playwright test",
+    "licences": "node scripts/licences.mjs"
+  },
+  "dependencies": {
+    "@radix-ui/react-portal": "1.2.0",
+    "@radix-ui/react-separator": "1.2.0",
+    "@radix-ui/react-visually-hidden": "1.2.13",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "@playwright/test": "1.65.1",
+    "@testing-library/dom": "10.4.2",
+    "@testing-library/react": "16.3.3",
+    "@types/node": "26.6.12",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "happy-dom": "21.0.4",
+    "playwright-core": "1.65.1",
+    "typescript": "7.0.2",
+    "vite": "8.3.8",
+    "vitest": "5.1.0",
+    "yaml": "2.9.1"
+  }
+}

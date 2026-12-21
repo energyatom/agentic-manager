@@ -1,0 +1,125 @@
+// Story 5.1 (mockups/key-org.html §1): the sidebar and the toolbar around the
+// content. Extension points for later stories are the `data-slot` elements:
+// `hold-banner` (a plain held notice since the round-2 owner check; story
+// 5.20 extends it with the confirmation), `toolbar-actions` (the cost meter,
+// Search, Assistant and Stop everything), `content` and the dialog root.
+import * as Separator from "@radix-ui/react-separator";
+import * as VisuallyHidden from "@radix-ui/react-visually-hidden";
+import type { ReactNode } from "react";
+import type { OrgDto } from "../api/generated/OrgDto";
+import { DialogRoot } from "./DialogRoot";
+import { HoldBanner, type HoldView } from "./HoldBanner";
+import { type AppRoute, NAV } from "./routes";
+import { seatWords } from "./words";
+
+function Sidebar({ org, route }: { org: OrgDto; route: AppRoute }) {
+  return (
+    <aside className="sidebar" data-slot="sidebar">
+      <nav aria-label="Main">
+        <ul className="nav-list">
+          {NAV.map((entry) => (
+            <li key={entry.label}>
+              {entry.path !== undefined ? (
+                <a
+                  className="nav-item"
+                  href={entry.path}
+                  title={entry.label}
+                  aria-current={entry.path === route.path ? "page" : undefined}
+                  onClick={(event) => {
+                    // Already here: a reload would drop the sign-in.
+                    if (entry.path === route.path) event.preventDefault();
+                  }}
+                >
+                  <span className="nav-glyph" aria-hidden="true">
+                    {entry.glyph}
+                  </span>
+                  <span className="nav-label">{entry.label}</span>
+                </a>
+              ) : (
+                // Drawn, dimmed and saying so on screen (not only in a tooltip),
+                // but not a link and not in the tab order.
+                <span
+                  className="nav-item nav-item-disabled"
+                  aria-disabled="true"
+                  title={`${entry.label}: not built yet`}
+                >
+                  <span className="nav-glyph" aria-hidden="true">
+                    {entry.glyph}
+                  </span>
+                  <span className="nav-text">
+                    <span className="nav-label">{entry.label}</span>
+                    <span className="nav-note" data-slot="not-built">
+                      not built yet
+                    </span>
+                  </span>
+                </span>
+              )}
+            </li>
+          ))}
+        </ul>
+      </nav>
+      <Separator.Root className="sidebar-rule" decorative />
+      <nav className="sidebar-teams" aria-label="Teams">
+        <div className="sidebar-heading">Teams</div>
+        <ul className="nav-list">
+          {org.teams.map((team) => (
+            <li key={team.id} className="nav-item">
+              <span className="nav-label">{team.name}</span>
+              <span className="nav-badge" aria-hidden="true">
+                {team.seatCount}
+              </span>
+              <VisuallyHidden.Root>{seatWords(team.seatCount)}</VisuallyHidden.Root>
+            </li>
+          ))}
+        </ul>
+      </nav>
+    </aside>
+  );
+}
+
+function Toolbar({ company, route }: { company: string; route: AppRoute }) {
+  return (
+    <header className="toolbar" data-slot="toolbar">
+      <span className="company-name" data-slot="company-name">
+        {company}
+      </span>
+      <nav aria-label="Breadcrumb">
+        <ol className="breadcrumb">
+          <li aria-current="page">{route.label}</li>
+        </ol>
+      </nav>
+      <div className="toolbar-actions" data-slot="toolbar-actions" />
+    </header>
+  );
+}
+
+export function Shell({
+  org,
+  hold,
+  route,
+  children,
+}: {
+  org: OrgDto;
+  hold: HoldView;
+  route: AppRoute;
+  children: ReactNode;
+}) {
+  return (
+    <div className="app">
+      <a className="skip-link" href="#main">
+        Skip to content
+      </a>
+      <Sidebar org={org} route={route} />
+      <div className="main-column">
+        <Toolbar company={org.company} route={route} />
+        <div className="hold-banner" data-slot="hold-banner">
+          <HoldBanner hold={hold} />
+        </div>
+        <main id="main" className="content" data-slot="content" tabIndex={-1}>
+          {children}
+        </main>
+      </div>
+      <DialogRoot />
+    </div>
+  );
+}

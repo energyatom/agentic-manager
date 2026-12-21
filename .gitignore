@@ -7,6 +7,16 @@ target/
 node_modules/
 .agentic/
 
+# Story 5.1: the UI's build output (embedded by am-server) and Playwright's
+# reports; the folder itself is kept so a Rust build needs no Node.
+web/dist/*
+!web/dist/.gitkeep
+# ts-rs's default output when `cargo test -p am-api` runs without
+# `cargo xtask gen-types` (which sets TS_RS_EXPORT_DIR to a scratch dir).
+crates/am-api/bindings/
+web/test-results/
+web/playwright-report/
+
 # Rendered screenshots and private images (mockups are HTML; renders are local only)
 *.png
 

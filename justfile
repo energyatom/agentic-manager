@@ -19,7 +19,33 @@ export CARGO_TARGET_DIR := env_var_or_default("CARGO_TARGET_DIR", env_var("HOME"
 default: check
 
 # The story gate: format, lints, every offline test and the repo checks.
-check: gate-start fmt-check clippy test doctest check-deps check-forbid denylist runtime-paths fixed-hosts seam-guard register validate sandbox hook-tests gate-stamp
+check: gate-start fmt-check clippy test doctest check-deps check-forbid denylist runtime-paths fixed-hosts seam-guard register validate sandbox hook-tests gen-types-check web-check gate-stamp
+
+# Story 5.1 (AD-14): the generated TypeScript types match am-api (drift fails).
+gen-types-check:
+    cargo xtask gen-types --check
+
+# Story 5.1: install the UI's packages exactly as the lock file says (no
+# install scripts run).
+web-install:
+    PATH="/usr/local/bin:/opt/homebrew/bin:$PATH"; cd web && npm ci --ignore-scripts
+
+# Story 5.1: build the UI into web/dist, which the binary embeds. Run it
+# before building `agentic` for anything but tests.
+web-build: web-install
+    PATH="/usr/local/bin:/opt/homebrew/bin:$PATH"; cd web && npm run build
+
+# Story 5.1: the UI's checks that need no browser: TypeScript, the vitest
+# suites (token contrast included) and the npm licence check. Playwright runs
+# in CI's web job (`just web-e2e` runs it by hand).
+web-check: web-install
+    PATH="/usr/local/bin:/opt/homebrew/bin:$PATH"; cd web && npm run typecheck && npm test && npm run licences
+
+# Story 5.1: Playwright over the built UI and a real `agentic serve`
+# (needs `just web-build`, `cargo build -p am-app --bin agentic` and the
+# browsers installed with `npx playwright install`).
+web-e2e:
+    PATH="/usr/local/bin:/opt/homebrew/bin:$PATH"; cd web && npm run e2e
 
 fmt-check:
     cargo fmt --all -- --check

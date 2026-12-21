@@ -19,6 +19,8 @@ am-store.workspace = true
 # `am_engine::gate::apply_resolution`; it runs no model step.
 am-engine.workspace = true
 axum.workspace = true
+# Story 5.1: the built UI (web/dist) embedded in the binary.
+rust-embed.workspace = true
 tokio.workspace = true
 getrandom.workspace = true
 hex.workspace = true

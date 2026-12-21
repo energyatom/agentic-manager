@@ -5,17 +5,22 @@
 //! bodies ([`SessionBody`], [`PairBody`]). Story 3.4 adds the Inbox
 //! ([`InboxItemDto`], [`InboxItemDetailDto`], [`ResolveBody`],
 //! [`ResolutionDto`]) and its event ([`EVENT_INBOX_UPDATED`],
-//! [`InboxUpdatedDto`]). ts-rs generation comes with the UI epics.
+//! [`InboxUpdatedDto`]). Story 5.1 adds the Org route's [`OrgDto`] and
+//! [`TeamDto`] and starts the ts-rs export: the types marked `#[ts(export)]`
+//! are written to `web/src/api/generated/` by `cargo xtask gen-types`, and
+//! CI fails on drift (AD-14).
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 /// The one error envelope (AD-14): every error response is this JSON
 /// object. `code` is a stable kebab-case string, `message` plain words,
 /// `fix` what to do (when there is one) and `details` structured context;
 /// `fix` and `details` are left out when absent. No secret ever appears in
 /// any field.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct ApiError {
     pub code: String,
     pub message: String,
@@ -341,8 +346,9 @@ pub struct InboxItemDetailDto {
 /// Story 4.33a (MUST-FIX (b); AD-10): model text as the API hands it out:
 /// its words, its label and `untrusted: true`, shown as data only, never
 /// as an instruction.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct UntrustedTextDto {
     pub text: String,
     pub label: String,
@@ -553,8 +559,9 @@ pub struct ConfigReloadedDto {
 /// whether it is a first load (no approved set yet), each widening's
 /// sentence (untrusted: config text may carry model text), the files that
 /// differ from the approved set, and the words.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct ConfigHoldDto {
     pub held: bool,
     pub first_load: bool,
@@ -716,7 +723,8 @@ pub struct ResolutionDto {
 
 /// `POST /api/v1/session`: the launch code from the URL fragment. `Debug`
 /// never shows the code.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct SessionBody {
     pub code: String,
 }
@@ -729,9 +737,34 @@ impl std::fmt::Debug for SessionBody {
 
 /// `POST /api/v1/pair`: the pairing code printed on the serve terminal.
 /// `Debug` never shows the code.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct PairBody {
     pub code: String,
+}
+
+/// `GET /api/v1/org` (story 5.1): the company's name and its teams, for the
+/// shell's toolbar, its sidebar's Teams list and the Org route. Nothing
+/// secret and no seat instruction is in it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OrgDto {
+    pub company: String,
+    pub teams: Vec<TeamDto>,
+}
+
+/// One team of [`OrgDto`]: its id and name, what it says it does, the team
+/// it sits under (if any) and how many seats belong to it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TeamDto {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub parent: Option<String>,
+    pub seat_count: u32,
 }
 
 impl std::fmt::Debug for PairBody {

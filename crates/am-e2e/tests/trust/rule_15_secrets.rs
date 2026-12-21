@@ -153,7 +153,7 @@ async fn secrets_are_in_no_log_url_or_file() {
         rig.get(RUNS, &[(TOKEN_HEADER, token.clone())]).await,
         rig.get(HEALTH, &s1.auth()).await,
         rig.get("/", &[]).await,
-        rig.get("/app.js", &[]).await,
+        rig.get("/assets/index.js", &[]).await,
         rig.get(RUNS, &s1.cookie_only()).await,
         rig.exchange(SESSION, "wrong").await,
         rig.exchange(PAIR, "AAAAAAAA").await,

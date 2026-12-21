@@ -47,6 +47,7 @@ pub mod key_use;
 pub mod lineage;
 pub mod logging;
 pub mod open_cli;
+pub mod org;
 mod prices;
 pub mod proposal_apply;
 pub mod providers;

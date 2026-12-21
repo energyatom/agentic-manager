@@ -1,0 +1,367 @@
+/* The app shell (story 5.1; mockups/key-org.html §1, DESIGN.md Components ›
+   Toolbar). Tokens only: no colour or size is spelled here. */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--ink);
+  font: var(--weight-regular) var(--body-size) / var(--body-line) var(--font-text);
+  -webkit-font-smoothing: antialiased;
+}
+
+code {
+  font: var(--weight-regular) var(--callout-size) / var(--body-line) var(--font-mono);
+}
+
+/* A visible focus ring on every control (EXPERIENCE: Accessibility Floor). */
+:focus-visible {
+  outline: var(--focus-ring-width) solid var(--accent);
+  outline-offset: var(--line-width);
+}
+
+.skip-link {
+  position: absolute;
+  left: var(--space-2);
+  top: var(--space-2);
+  z-index: 10;
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--accent);
+  box-shadow: var(--shadow-floating);
+  transform: translateY(-300%);
+}
+
+.skip-link:focus-visible {
+  transform: none;
+}
+
+/* Window anatomy: sidebar, then a toolbar over the content. The grid's one
+   row takes the free height (the dialog root sits in a second, empty row, so
+   without this the first row stopped short of the window, owner check
+   2026-12-21), and the sidebar is as tall as the window and stays put while
+   a taller page scrolls, so its background and border always run the whole
+   height. */
+.app {
+  display: grid;
+  grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  min-height: 100dvh;
+}
+
+.sidebar {
+  position: sticky;
+  top: 0;
+  align-self: start;
+  height: 100dvh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-3) var(--space-2);
+  background: var(--sidebar);
+  border-right: var(--hairline-width) solid var(--hairline);
+}
+
+.nav-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--control-height);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-sm);
+  color: var(--ink);
+  text-decoration: none;
+}
+
+/* A page that is not built yet: drawn dimmed (ink-2 words, ink-3 icon, 4.2:1
+   on the light sidebar, which is decorative) and saying "not built yet" on
+   screen, not only in a tooltip (owner check 2026-12-21). The words and the
+   note stay ink-2: 5.5:1 light, 6.8:1 dark on the sidebar. */
+.nav-item-disabled {
+  color: var(--ink-2);
+  cursor: not-allowed;
+}
+
+.nav-item-disabled .nav-glyph {
+  color: var(--ink-3);
+}
+
+.nav-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.nav-note {
+  color: var(--ink-2);
+  font-size: var(--caption-size);
+  line-height: var(--caption-line);
+  letter-spacing: var(--caption-tracking);
+}
+
+.nav-item[aria-current="page"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: var(--weight-semibold);
+}
+
+.nav-glyph {
+  width: var(--icon-box);
+  text-align: center;
+  color: var(--ink-2);
+  font-size: var(--callout-size);
+}
+
+.nav-item[aria-current="page"] .nav-glyph {
+  color: var(--accent);
+}
+
+.nav-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nav-badge {
+  color: var(--ink-2);
+  font-size: var(--caption-size);
+  font-weight: var(--weight-semibold);
+  font-variant-numeric: tabular-nums;
+}
+
+.sidebar-rule {
+  height: var(--hairline-width);
+  margin: var(--space-2) 0;
+  background: var(--hairline);
+}
+
+/* ink-3 is 4.2:1 on the light sidebar, under AA: the heading is ink-2. */
+.sidebar-heading {
+  padding: var(--space-2) var(--space-2) var(--space-1);
+  color: var(--ink-2);
+  font: var(--weight-medium) var(--caption-size) / var(--caption-line) var(--font-text);
+  letter-spacing: var(--caption-tracking);
+}
+
+.main-column {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  height: var(--toolbar-height);
+  padding: 0 var(--space-4);
+  background: var(--surface);
+  border-bottom: var(--hairline-width) solid var(--hairline);
+}
+
+.company-name {
+  font: var(--weight-semibold) var(--body-size) / var(--body-line) var(--font-text);
+}
+
+.breadcrumb {
+  display: flex;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: var(--ink-2);
+}
+
+.toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-left: auto;
+}
+
+.hold-banner:empty {
+  display: none;
+}
+
+/* The held notice (story 5.1, owner check 2026-12-21): warn on warn-fill. */
+.hold-box {
+  margin: var(--space-3) var(--space-4) 0;
+  padding: var(--space-2) var(--space-3);
+  border: var(--line-width) solid var(--warn-dot);
+  border-radius: var(--radius-md);
+  background: var(--warn-fill);
+  color: var(--warn);
+}
+
+.hold-text {
+  margin: 0;
+}
+
+.content {
+  flex: 1;
+  padding: var(--space-6);
+}
+
+.content:focus-visible {
+  outline-offset: calc(var(--focus-ring-width) * -1);
+}
+
+.page-title {
+  margin: 0 0 var(--space-4);
+  font: var(--weight-semibold) var(--title-size) / var(--title-line) var(--font-display);
+}
+
+.team-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.team-box {
+  min-width: calc(var(--seat-card-width) + var(--space-8));
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-xl);
+  background: var(--surface);
+  box-shadow: var(--shadow-raised);
+}
+
+.team-name {
+  margin: 0;
+  font: var(--weight-semibold) var(--body-size) / var(--body-line) var(--font-text);
+}
+
+.team-description,
+.team-seats {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: var(--callout-size);
+  line-height: var(--callout-line);
+}
+
+.empty-state {
+  margin: 0;
+  font: var(--weight-semibold) var(--body-size) / var(--body-line) var(--font-text);
+}
+
+.centered {
+  margin: var(--space-10) 0;
+  text-align: center;
+  color: var(--ink-2);
+}
+
+/* The pairing page and the unreadable-config page. */
+.panel-page {
+  display: flex;
+  justify-content: center;
+  padding: var(--space-10) var(--space-4);
+}
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  width: calc(var(--seat-card-width) * 2);
+  padding: var(--space-6);
+  border-radius: var(--radius-xl);
+  background: var(--surface);
+  box-shadow: var(--shadow-raised);
+}
+
+.panel-title {
+  margin: 0;
+  font: var(--weight-semibold) var(--title-size) / var(--title-line) var(--font-display);
+}
+
+.panel-text {
+  margin: 0;
+  color: var(--ink-2);
+}
+
+.refusal {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--err-fill);
+  color: var(--err);
+}
+
+.field-label {
+  font: var(--weight-semibold) var(--body-size) / var(--body-line) var(--font-text);
+}
+
+.field {
+  height: var(--control-height);
+  padding: 0 var(--space-2);
+  /* The control line at the line width, 3:1 on the panel and on its own fill
+     in both themes (owner check 2026-12-21: the half-pixel border was
+     nearly invisible in dark mode). */
+  border: var(--line-width) solid var(--control);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink);
+  font: var(--weight-regular) var(--body-size) / var(--body-line) var(--font-mono);
+}
+
+.button-primary {
+  height: var(--control-height);
+  padding: 0 var(--space-3);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: var(--accent-fill);
+  color: var(--on-accent);
+  font: var(--weight-medium) var(--body-size) / var(--body-line) var(--font-text);
+  cursor: pointer;
+}
+
+/* 1024-1279: the sidebar keeps its icons; labels sit in the tooltips and
+   the team names and counts hide (EXPERIENCE: Responsive & Platform). The
+   under-1024 overlay is a later story. */
+@media (max-width: 1279px) {
+  .app {
+    grid-template-columns: var(--sidebar-width-icons) minmax(0, 1fr);
+  }
+
+  .nav-item {
+    justify-content: center;
+  }
+
+  .nav-label,
+  .nav-note {
+    position: absolute;
+    width: var(--line-width);
+    height: var(--line-width);
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .sidebar-teams,
+  .sidebar-rule {
+    display: none;
+  }
+}

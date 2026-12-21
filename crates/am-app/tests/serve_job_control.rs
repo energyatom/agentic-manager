@@ -421,11 +421,12 @@ fn sweep(s: &Served, session: Option<&Session>) -> Result<Vec<(String, Resp)>, (
 }
 
 /// No answer carries a printed code, and none carries a code-shaped word
-/// except inside a shipped page served byte for byte (`/`, `/app.js`).
+/// except inside the built page served byte for byte (`/`; story 5.1 moved it
+/// to `web/dist/index.html`, absent until `just web-build`, when `/` answers
+/// the not-built envelope, which carries no such word).
 fn assert_no_code_in_answers(answers: &[(String, Resp)], printed: &[String]) {
-    let pages: Vec<String> = ["web/index.html", "web/app.js"]
-        .iter()
-        .map(|p| std::fs::read_to_string(repo_root().join(p)).unwrap())
+    let pages: Vec<String> = std::fs::read_to_string(repo_root().join("web/dist/index.html"))
+        .into_iter()
         .collect();
     assert!(!answers.is_empty());
     for (what, r) in answers {

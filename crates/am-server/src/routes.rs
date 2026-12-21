@@ -13,9 +13,10 @@ use axum::extract::{FromRequestParts, Request, State};
 use axum::handler::Handler;
 use axum::http::{StatusCode, header};
 use axum::middleware;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::routing::{MethodRouter, get, post};
 
+use crate::assets;
 use crate::envelope;
 use crate::events;
 use crate::guard::{self, Authed, Guard};
@@ -27,9 +28,6 @@ use crate::sources;
 use crate::state::AppState;
 use crate::stop;
 use crate::{EVENTS_PATH, WS_PROTOCOL_PREFIX};
-
-const INDEX_HTML: &str = include_str!("../../../web/index.html");
-const APP_JS: &str = include_str!("../../../web/app.js");
 
 /// Who may reach a route (AD-15).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,8 +115,10 @@ impl Route {
 fn shipped() -> Vec<Route> {
     use RouteClass::{CliClass, Exchange, Page, UiClass};
     vec![
-        Route::read("/", Page, index),
-        Route::read("/app.js", Page, app_js),
+        // Story 5.1: the built UI, embedded (assets.rs); a later story's
+        // page is one more line here and one in web/src/app/routes.tsx.
+        Route::read("/", Page, assets::index),
+        Route::read("/assets/{file}", Page, assets::asset),
         Route::change("/api/v1/session", Exchange, session),
         Route::change("/api/v1/pair", Exchange, pair),
         Route::read("/api/v1/health", CliClass, health),
@@ -148,6 +148,8 @@ fn shipped() -> Vec<Route> {
         Route::read("/api/v1/notices", CliClass, runs::notices),
         // Story 4.2 (AD-9): every cap's meter and the 80% alerts, read only.
         Route::read("/api/v1/budgets", CliClass, runs::budgets),
+        // Story 5.1 (AD-14): the company name and teams, read only.
+        Route::read("/api/v1/org", CliClass, crate::org::get),
         // Story 4.32 (AD-39): a Local Repository Source's drop folder.
         Route::read("/api/v1/sources/{id}/status", CliClass, sources::status),
         // Story 4.32 (owner, 2026-12-14): releasing held files is a
@@ -223,22 +225,6 @@ pub(crate) fn build(state: AppState, extra: Vec<Route>) -> Router {
             guard::guard,
         ))
         .with_state(state)
-}
-
-async fn index() -> Response {
-    (
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        INDEX_HTML,
-    )
-        .into_response()
-}
-
-async fn app_js() -> Response {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        APP_JS,
-    )
-        .into_response()
 }
 
 async fn health() -> Response {

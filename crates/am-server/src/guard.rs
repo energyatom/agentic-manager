@@ -300,20 +300,29 @@ fn offered_protocol(headers: &HeaderMap, csrf: &str) -> bool {
         .any(|p| ct_eq(p.trim(), &wanted))
 }
 
-/// Security headers on every response; never a CORS header.
+/// Security headers on every response; never a CORS header. Story 5.1 (R15,
+/// AD-29) tightens the policy for the built UI: nothing is allowed by
+/// default, scripts and styles come only from this origin (no inline, no
+/// `eval`), there is no font, no remote image and no frame, and
+/// `connect-src` is the loopback origin and its event socket only (named,
+/// because WebKit has not always matched `ws:` against `'self'`).
 fn finish(state: &AppState, mut resp: Response) -> Response {
     let h = resp.headers_mut();
     h.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_str(&format!(
-            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self' ws://127.0.0.1:{p} ws://localhost:{p}; frame-ancestors 'none'",
+            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'none'; connect-src 'self' ws://127.0.0.1:{p} ws://localhost:{p}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'",
             p = state.port()
         ))
-        .unwrap_or(HeaderValue::from_static("default-src 'self'")),
+        .unwrap_or(HeaderValue::from_static("default-src 'none'")),
     );
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp

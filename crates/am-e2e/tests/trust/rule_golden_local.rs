@@ -371,10 +371,12 @@ fn ci_fails_the_coverage_job_under_80_percent_lines_on_engine_and_store() {
             "changes".to_string(),
             "macos".to_string(),
             "linux".to_string(),
+            "web".to_string(),
             "coverage".to_string()
         ],
         "the jobs the owner's merge rule and ruleset count (owner, 2026-12-16: \
-         `changes` decides whether macOS is skipped on a docs-only PR)"
+         `changes` decides whether macOS is skipped on a docs-only PR; story 5.1 \
+         adds `web`, a new job the owner may add to the ruleset)"
     );
     let coverage = job(&ci, "coverage");
     assert!(

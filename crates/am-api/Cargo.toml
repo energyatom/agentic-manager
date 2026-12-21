@@ -13,3 +13,6 @@ workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+# Story 5.1 (AD-14): `cargo xtask gen-types` exports these types to
+# web/src/api/generated/.
+ts-rs.workspace = true
