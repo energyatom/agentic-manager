@@ -9,9 +9,11 @@
 //! it; the id (not reserved, in the file, its entry without error, its key
 //! under its own id); the new endpoint (2.3's rules, never the app's own
 //! port); the scan (no reachable project enables a child that runs as the
-//! owner, loopback-HTTP MCP servers included); and, before epic 4 story 18,
-//! no move from a loopback to a remote endpoint or to another host while a
-//! reachable project names the Account.
+//! owner, loopback-HTTP MCP servers included). Story 4.45 (DR-396): a move
+//! to a remote endpoint or another host while a project names the Account
+//! is no longer refused here; the sentence names every project it reaches,
+//! and story 4.18b's hold keeps each one from running until a person
+//! confirms the new destination there (Reload).
 //!
 //! The path follows from the Account's live confirmation record (its latest
 //! `account_added` or `account_changed`, with no `account_removed` or
@@ -61,14 +63,17 @@ use am_domain::widening::WideningConsent;
 use am_domain::{AuditNote, SecretString, TerminalError};
 
 use super::{
-    AccountEndpoint, AccountsContext, CONFIRM_WITHIN, PROVIDERS, Stop, endpoint_of, interrupted,
+    AccountEndpoint, AccountsContext, CONFIRM_WITHIN, Stop, endpoint_of, interrupted,
     is_model_provider, lock, no_key_refusal, no_owner_child, not_a_taken_port, not_checked, refuse,
     reserved, stand, write_words, written_pending,
 };
 use crate::cli::EXIT_ERRORS;
 use crate::key_use::{self, Destination};
 use crate::runtime::owner;
-use crate::user::{Scan, shown};
+use crate::user::shown;
+
+/// The providers `change` takes (story 4.43: not `ollama` yet).
+const CHANGE_PROVIDERS: &str = super::FIRST_PROVIDERS;
 
 /// What a refused `change` did not do, while no key has been read yet.
 const NOT_CHANGED: &str = "The Account was not changed and no key was read or stored";
@@ -101,10 +106,6 @@ impl Old {
             "provider {} at {}://{}:{}",
             self.provider, self.scheme, self.host, self.port
         )
-    }
-
-    fn loopback(&self) -> bool {
-        self.scheme == "http"
     }
 }
 
@@ -176,7 +177,13 @@ pub(super) fn change(
     // A refused provider is not repeated: it is never echoed.
     if provider_flag.is_some_and(|p| !is_model_provider(p)) {
         return refuse(format!(
-            "the `--provider` given is not a model provider; an Account is changed from the command line to {PROVIDERS} only. {NOT_CHANGED}"
+            "the `--provider` given is not a model provider; an Account is changed from the command line to {CHANGE_PROVIDERS} only. {NOT_CHANGED}"
+        ));
+    }
+    // Story 4.43 (DR-274): not into an Ollama Account in this version.
+    if provider_flag == Some(super::OLLAMA_PROVIDER) {
+        return refuse(format!(
+            "an Account is not changed into an ollama Account from the command line in this version; add a new one with `agentic accounts add <id> --provider ollama --base-url http://127.0.0.1:<port>`. {NOT_CHANGED}"
         ));
     }
     let places = ctx.places.clone();
@@ -204,6 +211,13 @@ pub(super) fn change(
         return refuse(format!(
             "the Account '{id_shown}' is a {} Account, not a model Account; only model Accounts are changed from the command line. {NOT_CHANGED}",
             shown(&current.provider)
+        ));
+    }
+    // Story 4.43 (DR-274): an Ollama Account is not changed in this
+    // version; it is removed and added again.
+    if current.provider == super::OLLAMA_PROVIDER {
+        return refuse(format!(
+            "the Account '{id_shown}' is an Ollama Account, which is not changed from the command line in this version; remove it with `agentic accounts remove {id_shown}` and add it again at its new address. {NOT_CHANGED}"
         ));
     }
     if current.secret_ref.as_deref().is_some_and(|e| e != id) {
@@ -309,12 +323,20 @@ pub(super) fn change(
     }
     let scan = crate::user::scan(&places, id);
     no_owner_child(&scan, "change", NOT_CHANGED)?;
-    before_story_18(&scan, id, &old, &new_provider, &endpoint, NOT_CHANGED)?;
 
-    // The sentence. A key-state repair keeps its endpoint and says so.
+    // The sentence. A key-state repair keeps its endpoint and says so; a
+    // change of the base URL's path is a new endpoint (DR-312), compared
+    // as a project records a destination (review round 1 of PR 238: the
+    // path with a trailing `/` trimmed; the host lowercased). The file's
+    // `base_url` is what the app last wrote, as an outside change is
+    // refused above.
+    let old_path = endpoint_of(&current.provider, current.base_url.as_deref(), "base_url")
+        .ok()
+        .map(|e| e.path());
     let same_endpoint = old.scheme == endpoint.scheme
         && old.host == endpoint.host
-        && old.port == endpoint.port.to_string();
+        && old.port == endpoint.port.to_string()
+        && old_path == Some(endpoint.path());
     let target = if same_endpoint { "same" } else { "new" };
     let how = if address && old.key == KeyState::None {
         format!(
@@ -360,7 +382,18 @@ pub(super) fn change(
     let named = if scan.uses.is_empty() {
         "Nothing in the projects this Mac knows names it.".to_string()
     } else {
-        format!("Named by, and moved by this change: {}.", scan.uses_words())
+        // Verify-only low on PR 238: a project is held only when its
+        // recorded destination moves (a new endpoint, or a provider change
+        // or first confirmation), so only then does the sentence say so.
+        let held = if !same_endpoint || !address {
+            " Each is held until a person confirms the new destination there (Reload)."
+        } else {
+            ""
+        };
+        format!(
+            "Named by, and moved by this change: {}.{held}",
+            scan.uses_words()
+        )
     };
     let sentence = format!(
         "Changing the Account '{id_shown}' on this Mac, for every project.\n  from: {} ({from})\n  to:   {}\n{how} {named}{}\nTo confirm, type the Account's id ({id_shown}) within 2 minutes: ",
@@ -739,32 +772,4 @@ fn read_answer(ctx: &mut AccountsContext, what: &str) -> Result<String, Stop> {
         }
         Err(e) => refuse(format!("{what} was not typed ({e}). {NOT_CHANGED}")),
     }
-}
-
-/// Before epic 4 story 18 (AD-15 *Change*): while a reachable project names
-/// the Account, no change moves it from a loopback to a remote endpoint or
-/// to another host (the same host with another port, path or scheme is
-/// allowed). An unreachable project is only listed.
-fn before_story_18(
-    scan: &Scan,
-    id: &str,
-    old: &Old,
-    provider: &str,
-    endpoint: &AccountEndpoint,
-    did_not: &str,
-) -> Result<(), Stop> {
-    if scan.uses.is_empty() {
-        return Ok(());
-    }
-    let to_remote = old.loopback() && !endpoint.loopback;
-    if !to_remote && old.host == endpoint.host {
-        return Ok(());
-    }
-    refuse(format!(
-        "the Account '{}' is named by {}, so it cannot move from {} to {} yet: a move from this Mac to a remote endpoint, or to another host, waits for the record of each project's Account destinations that a later version adds. {did_not}; point those projects at another Account first, or keep the host",
-        shown(id),
-        scan.uses_words(),
-        old.words(),
-        new_words(provider, endpoint)
-    ))
 }

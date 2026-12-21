@@ -489,6 +489,28 @@ hitl = false
 risk = "low"
 
 [[entry]]
+id = 43
+type = "story"
+title = "A user-added Ollama Account is a full Ollama Account"
+description = "(Owner, 2026-12-04, PR 94 plan Q4: \"the register item for user-added Ollama Accounts is must-close before v0.1\"; register DR-274; proposed as 4.43 in docs/register-assignments-2026-12-20.md; arch AD-12, AD-15, AD-16, AD-17, AD-31 as amended 2026-12-04, AD-48; RULE-20.) Today an Account with provider `ollama` cannot be made with `agentic accounts add`, and one written by hand is refused when a run plans it (`endpoint_of` knows no `ollama` provider); only the reserved `local-ollama` goes through Ollama's native API with `num_ctx` and the window check (story 4.20). After this story `agentic accounts add <id> --provider ollama --base-url http://127.0.0.1:<port>` adds a keyless Ollama Account on this Mac (no key prompt, no Keychain call of any kind, no `secret_ref`, its calls carry no credential), through the same typed-id confirmation, `account_added` record and writer consent as every add; its endpoint is pinned (AD-48) and refused before any prompt when it is not `http://127.0.0.1:<port>` with no path, or is a reserved local Account's port or one of the app's own. A run step, a fallback and `agentic accounts test <id> --model <m>` on it go through Ollama's native `/api/chat` at that Account's own endpoint, sending `options.num_ctx` equal to the window am-engine checked, read as `local-ollama`'s is (its `/api/tags`, `/api/ps`, `/api/show` and load, as that Account); with no window nothing is sent. Its endpoint stays under 4.17b's rules (a listed Account reports its models off this Mac) and 4.18b's destination record (a run calls it only while the project's record holds its destination; it is not given the keyless-loopback exemption). Conservative scope: a remote or LAN Ollama endpoint, `accounts change` into or out of `ollama`, `accounts migrate` of an `ollama` entry, `accounts probe` of a listed Ollama Account and a `local_windows` value for it stay refused in words, each a question in the PR. No new config field, no migration, no new crate, no key, and nothing becomes required (RULE-20)."
+verify = "Written first, failing, with the red run logged; no network, no real model, no key: `accounts add <id> --provider ollama --base-url http://127.0.0.1:11500` adds it with only the id typed, no Keychain call, no `secret_ref`, and an `account_added` record with `key: none`; an https or LAN endpoint, a path, port 11434 and a reserved or the app's own port are refused before any prompt with nothing written; `accounts test` on it sends one native `/api/chat` to 127.0.0.1:11500 only, with `num_ctx` equal to the window its `/api/ps` reports and no credential, and sends no `/api/chat` when the window cannot be read; a run on a seat naming it with its destination recorded calls only 127.0.0.1:11500's `/api/chat` with `num_ctx`, and with no record is refused before any request naming Reload; `accounts change` and `probe` of it are refused in words; the rule_09 and widening suites stay green."
+covers = ["R13"]
+after = [20, 39]
+hitl = false
+risk = "high"
+
+[[entry]]
+id = 45
+type = "story"
+title = "`accounts change` moves an Account a project names, held until a person confirms it there"
+description = "(Owner, 2026-12-20 overnight order: \"DR-396 lift with the 4.18b-hold test\"; register DR-396 (architect Validate pass V3) and DR-312; arch AD-15 *Change*, AD-16, AD-17.) `agentic accounts change` (am-app `accounts/change.rs`) still refuses, through its interim guard `before_story_18`, to move an Account a reachable project names from this Mac to a remote endpoint or to another host, though story 4.18b built what the guard waited for: each project's record of where its Accounts send their calls, the start hold while a used Account's destination differs from it, the run's refusal to read the key, and Reload's listing and confirmation. After this story, and only because a test proves the hold protects the move, the guard is removed: such a move goes through `change`'s own confirmation (the sentence names every project the move reaches, then the typed id and `yes`), is classified `AccountMoved` by `am_config::accounts_widening`, and every project that names the Account is held, with zero runs, until a person confirms the new destination there through Reload. The sentence's \"same endpoint\" also compares the base URL's path (DR-312): a path-only move reads \"new endpoint\". Nothing else in `change` changes (the keyless-stays-local rule, `--no-key`, the scan's owner-child refusal, the lock's re-checks). No migration, no config field, no API change, no AD change."
+verify = "Written first, failing, with the red run logged: on the `scheduled` fixture with its seat on a keyed loopback Account whose destination the project records, `accounts change --base-url` to a remote host goes through naming the project, its History entry is classified `AccountMoved`, the project is held naming the Account, both destinations and Reload, a manual start and a schedule's fire are refused with zero runs, and Reload lists the moved destination and, confirmed, records it and releases the hold; a path-only move reads \"new endpoint\", never \"same endpoint\", and holds the same way; the same move by a hand edit of this Mac's Accounts file holds the same way; the two am-app tests that pinned the interim refusal now expect the move to go through and name the project."
+covers = ["R18"]
+after = [18, 12]
+hitl = false
+risk = "high"
+
+[[entry]]
 id = 13
 type = "story"
 title = "v0.1 release gate"
