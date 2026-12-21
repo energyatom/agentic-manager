@@ -1,5 +1,7 @@
 // Story 5.1 (AD-13): the page the owner sees when it was not opened by
 // `agentic serve` with a launch code: the pairing code the terminal printed.
+// Round 2 (owner check): the words say exactly what `agentic serve` does
+// (opens the browser signed in unless `--no-browser`), and what to do by hand.
 import { type FormEvent, useState } from "react";
 
 export interface Refusal {
@@ -18,7 +20,11 @@ export function PairingForm({ refusal, onSubmit }: { refusal: Refusal | null; on
       <form className="panel" onSubmit={submit}>
         <h1 className="panel-title">Agentic Manager</h1>
         <p className="panel-text">
-          Open this page with <code>agentic serve</code>, or enter the pairing code it printed in its terminal.
+          <code>agentic serve</code> opens this page in your browser, signed in, unless it was started with{" "}
+          <code>--no-browser</code>. If you opened this page yourself, or the browser did not open, type the pairing
+          code shown in the terminal where <code>agentic serve</code> is running. A code works once and expires after
+          60 seconds; press Enter in that terminal for a new one. You can also run <code>agentic open</code> in another
+          terminal.
         </p>
         {refusal !== null && (
           <p className="refusal" role="alert">

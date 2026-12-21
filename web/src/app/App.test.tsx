@@ -20,7 +20,22 @@ interface Seen {
   headers: Record<string, string>;
 }
 
-function rig(hash: string, org: () => Response = () => json(200, ORG)) {
+// `GET /api/v1/config/hold` (story 4.18a), as the server answers it.
+const NOT_HELD = { held: false, firstLoad: false, widenings: [], changedFiles: [], words: "Nothing is held." };
+const HELD_FIRST = {
+  held: true,
+  firstLoad: true,
+  widenings: [{ text: "Lets seat one reach example.org.", label: "config", untrusted: true }],
+  changedFiles: ["seats/one.md"],
+  words: "Review it in the app before anything runs",
+};
+const HELD_CHANGED = { ...HELD_FIRST, firstLoad: false };
+
+function rig(
+  hash: string,
+  org: () => Response = () => json(200, ORG),
+  hold: () => Response = () => json(200, NOT_HELD),
+) {
   const seen: Seen[] = [];
   const env: SignInEnv = {
     hash,
@@ -31,6 +46,7 @@ function rig(hash: string, org: () => Response = () => json(200, ORG)) {
       seen.push({ path, headers: Object.fromEntries(new Headers(init?.headers).entries()) });
       if (path === "/api/v1/session" || path === "/api/v1/pair") return json(200, { csrf: "csrf-value" });
       if (path === "/api/v1/org") return org();
+      if (path === "/api/v1/config/hold") return hold();
       return json(404, { code: "not-found", message: "no such route" });
     },
   };
@@ -97,7 +113,89 @@ describe("the app shell", () => {
     fireEvent.change(field, { target: { value: "abcd2345" } });
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
     await waitFor(() => expect(screen.getByText("Example Co")).toBeTruthy());
-    expect(seen.map((s) => s.path)).toEqual(["/api/v1/pair", "/api/v1/org"]);
+    expect(seen.map((s) => s.path).sort()).toEqual(["/api/v1/config/hold", "/api/v1/org", "/api/v1/pair"]);
+  });
+
+  it("tells the owner what to do on the sign-in page: serve opens it, or type the pairing code from the terminal", async () => {
+    const { env } = rig("");
+    render(<App env={env} />);
+    const form = (await screen.findByLabelText("Pairing code")).closest("form")!;
+    const text = form.textContent ?? "";
+    // Round 2 (owner check): it must not say to "open this page with agentic serve".
+    expect(text).not.toMatch(/open this page with/i);
+    expect(text).toContain("agentic serve opens this page in your browser, signed in");
+    expect(text).toContain("--no-browser");
+    expect(text).toMatch(/type the pairing code shown in the terminal/);
+    expect(text).toContain("press Enter in that terminal");
+  });
+
+  it("draws each page that is not built yet as visibly disabled, with its words on screen", async () => {
+    const { env } = rig(`#code=${CODE}`);
+    render(<App env={env} />);
+    await screen.findByText("Example Co", { selector: "[data-slot='company-name']" });
+    const main = screen.getByRole("navigation", { name: "Main" });
+    const notBuilt = ["Inbox", "Runs", "Workflows", "Tables", "Connectors", "Dashboards", "Models & Costs", "Settings"];
+    for (const label of notBuilt) {
+      const item = within(main).getByText(label).closest("[aria-disabled='true']") as HTMLElement;
+      expect(item, label).toBeTruthy();
+      // Visible text (not only a tooltip), in the item itself.
+      expect(item.textContent, label).toContain("not built yet");
+      expect(item.querySelector("[data-slot='not-built']"), label).toBeTruthy();
+      // Not a link, not in the tab order.
+      expect(item.getAttribute("href"), label).toBeNull();
+      expect(item.getAttribute("tabindex"), label).toBeNull();
+      expect(item.className, label).toContain("nav-item-disabled");
+    }
+    const org = within(main).getByText("Org").closest("a")!;
+    expect(org.textContent).not.toContain("not built yet");
+    expect(org.className).not.toContain("nav-item-disabled");
+    expect(within(main).getAllByRole("link")).toHaveLength(1);
+  });
+
+  it("says plainly that the project is held, and why, when it was opened from files for the first time", async () => {
+    const { env, seen } = rig(`#code=${CODE}`, undefined, () => json(200, HELD_FIRST));
+    const { container } = render(<App env={env} />);
+    const banner = await screen.findByRole("region", { name: "Project hold" });
+    expect(container.querySelector("[data-slot='hold-banner']")?.contains(banner)).toBe(true);
+    const text = banner.textContent ?? "";
+    expect(text).toContain("This project is held");
+    expect(text).toContain("for the first time on this Mac");
+    expect(text).toContain("Nothing runs until it is confirmed");
+    // No action here: the confirmation is story 5.20's page. And the
+    // widening sentences are model-influenced text, so they are not shown.
+    expect(within(banner).queryAllByRole("button")).toHaveLength(0);
+    expect(within(banner).queryAllByRole("link")).toHaveLength(0);
+    expect(text).not.toContain("example.org");
+    expect(seen.find((s) => s.path === "/api/v1/config/hold")?.headers["x-am-csrf"]).toBe("csrf-value");
+  });
+
+  it("says plainly that the project is held when its files changed outside the app", async () => {
+    const { env } = rig(`#code=${CODE}`, undefined, () => json(200, HELD_CHANGED));
+    render(<App env={env} />);
+    const banner = await screen.findByRole("region", { name: "Project hold" });
+    expect(banner.textContent).toContain("changed outside the app");
+    expect(banner.textContent).toContain("Nothing runs until it is confirmed");
+    expect(banner.textContent).not.toContain("for the first time");
+  });
+
+  it("shows no banner when the project is not held", async () => {
+    const { env, seen } = rig(`#code=${CODE}`);
+    const { container } = render(<App env={env} />);
+    await screen.findByText("Example Co", { selector: "[data-slot='company-name']" });
+    await waitFor(() => expect(seen.some((s) => s.path === "/api/v1/config/hold")).toBe(true));
+    expect(screen.queryByRole("region", { name: "Project hold" })).toBeNull();
+    expect(container.querySelector("[data-slot='hold-banner']")?.textContent).toBe("");
+  });
+
+  it("says so, in the server's words, when it cannot tell whether the project is held", async () => {
+    const { env } = rig(`#code=${CODE}`, undefined, () =>
+      json(500, { code: "hold-unreadable", message: "The hold cannot be read.", fix: "Run `agentic status`." }),
+    );
+    render(<App env={env} />);
+    const banner = await screen.findByRole("region", { name: "Project hold" });
+    expect(banner.textContent).toContain("Could not tell whether this project is held");
+    expect(banner.textContent).toContain("The hold cannot be read.");
+    expect(banner.textContent).toContain("Run `agentic status`.");
   });
 
   it("keeps the extension points for later stories: hold banner, toolbar actions, content, dialog root", async () => {

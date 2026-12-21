@@ -21,7 +21,7 @@ warnings:
   - 'hitl: the owner confirms the shell opens on the owner''s Mac; the PR is not merged by the builder.'
   - 'Playwright WebKit, Firefox and Edge could not be run on the builder''s Mac (no engine download); they run in CI only.'
 deferred: []
-source_seal: 88519aef35433f3985f2de4cc83f9533e0ecce97e18c02e45c1826e07c478ae0
+source_seal: 0ed1b2e7c08935f7193a843e5b4ac9cb8c66ae467a2a3186f7d5fb1162eb6b55
 ---
 
 # Story 5.1: App shell signed in from agentic serve
@@ -51,7 +51,7 @@ Verify (ticket): `agentic serve` opens the browser signed in and Org lists the t
 ## Extension points (kept clean for story 5.20 and later)
 
 - `web/src/app/routes.tsx`: the route table `{ path, label, render }` (Org is the first) and the sidebar's `NAV` (an entry gets a `path` when its page exists).
-- `web/src/app/Shell.tsx` slots: `data-slot="hold-banner"` (between toolbar and content, hidden while empty), `data-slot="toolbar-actions"`, `data-slot="content"`.
+- `web/src/app/Shell.tsx` slots: `data-slot="hold-banner"` (between toolbar and content, hidden while empty; since review round 2 it holds `HoldBanner`, a plain "This project is held" notice with no action, which story 5.20 extends with the confirmation: `web/src/app/HoldBanner.tsx`, `HoldView`, `holdViewOf`), `data-slot="toolbar-actions"`, `data-slot="content"`.
 - `web/src/app/DialogRoot.tsx`: `<div id="am-dialog-root">` and `<DialogPortal>`, which renders its children into it through `@radix-ui/react-portal`.
 - `web/src/api/client.ts`: the one typed fetch (`api.get`), carrying the CSRF header; the events WebSocket (`am.csrf.<csrf>` subprotocol) joins it in the story that needs events.
 - `crates/am-server/src/routes.rs`: Page routes (`/` and `/assets/{file}` in `assets.rs`); the CSP and the other security headers are set on every response in `guard.rs` `finish`.
@@ -136,7 +136,89 @@ Red run for the one new Rust test (item 6), `cargo nextest run -p am-server --te
 
 Items 2 and 4's licence scan test behaviour that already exists in `session.ts` or add a check, so they could not fail first against the code, and I say so rather than fake a failure. Proof that the two launch-code Playwright tests can fail: with the address-stripping line of `signInFromLocation` commented out (a mutation, since reverted) and the UI and binary rebuilt, both failed: `Expected: "http://127.0.0.1:54149/"  Received: "http://127.0.0.1:54149/#code=abab…"` and `Expected: "http://127.0.0.1:54153/"  Received: "http://127.0.0.1:54153/#code=NOT-A-CODE&item=also-not-an-id"`. With the line restored all 7 Playwright tests pass on installed Chrome. The launch-code tests cannot take a real launch code (it goes only to the browser `agentic serve` opens, AD-13; a seam that gave it out would weaken that rule), so they answer `POST /api/v1/session` themselves with a real pairing-code session from the same server; the page, its assets, the CSP and the Org read are the real server's. The strengthened `org_source` assertions also passed the first time (the error text was already specific); they are a tightening, not a fix.
 
+## Review round 2 (owner check of PR 246 on the owner's Mac, reopened 2026-12-21, status in-review)
+
+The owner signed in with a pairing code and found five things; the builder fixes all five before the verify-only check. Not merged by the builder (hitl).
+
+Decisions
+- **(1) Pairing-code box nearly invisible in dark mode.** The `.field` rule drew a half-pixel (`--hairline-width`) `--control` border on a `--surface` fill, on the panel's `--surface`. DESIGN.md's `control` on `surface` is 3.26:1 light and 3.10:1 dark (both over the 3:1 non-text floor, so **no waiver and no token change**); the thin line was the problem. The shell now draws it at `--line-width` (1px). That differs from DESIGN.md's `input` component (`0.5px control`), which the builder may not edit: reported as finding 5.1-C4 on DR-411 for Sofia and Sally (1px for the input, or a fill that differs from the panel). Tokens and DESIGN.md untouched.
+- **(2) Disabled pages look enabled.** A page that is not built yet is `nav-item-disabled`: words `ink-2` (5.46:1 light, 6.77:1 dark on `sidebar`), icon `ink-3`, cursor `not-allowed`, and a second line "not built yet" in `caption` size `ink-2`, on screen (not only the tooltip). Still a `<span aria-disabled="true">`: no link, no tabindex, not in the tab order. Below 1280 px (icons only) the caption is visually hidden like the label and stays in the accessible name.
+- **(3) Sidebar stops short of the window.** Cause, measured (552.25 of 720 px): `.app` is a grid of two rows, the shell's `#am-dialog-root` sits alone in row 2, and the free height is shared between the rows, so row 1, which holds the sidebar, stopped at three quarters. Now `grid-template-rows: minmax(0, 1fr)` and the sidebar is `position: sticky; top: 0; height: 100dvh; overflow-y: auto`, so it is a full window tall and stays put while a taller page scrolls.
+- **(4) Held banner.** The project may be held (AD-16: not confirmed on this Mac). The shell reads `GET /api/v1/config/hold` with the org (`ConfigHoldDto` and `UntrustedTextDto` now `#[ts(export)]`, `cargo xtask gen-types`, byte-identical to story 5.20's generated files) and fills the existing `data-slot="hold-banner"` with a plain notice: "This project is held. It was opened from its files for the first time on this Mac (or: Its files changed outside the app and give more access than you last approved on this Mac). Nothing runs until it is confirmed. The page to review and confirm it is not built yet." No button and no link: the confirmation (the widening sentences as untrusted data, the two-step confirm) is story 5.20's page. The widening sentences are not shown: they can carry model text, and 5.20 renders them as untrusted data. An unreadable hold shows "Could not tell whether this project is held." with the server's words; not held shows nothing. Story 5.20 extends this slot (it is listed in the PR body). A fixture `fixtures/projects/valid-ui-unheld` (a project that grants nothing, so it opens with no hold) and a `project` option in `web/e2e/server.ts` give Playwright a held project (`valid`, held on a fresh HOME) and an unheld one; both mirror 5.20's own, which are read only here.
+- **(5) Sign-in text against behaviour.** Findings: `agentic serve` already opens the default browser signed in unless `--no-browser` (`SystemBrowser.launch(&state.launch_url())`), and `agentic open` already finds a foreground server (the run file `serving/<pid>` is written before the server listens). A probe of the shipped binary (a scratch HOME, `agentic serve` in the foreground, then `agentic open` in another process) opened the browser on both and `open` answered "Asked your default browser to open the app…". The owner's failure is not reproduced; the likely causes are a different `HOME` or an older `agentic` binary (the old page text). What was wrong either way: serve printed **nothing** when it opened the browser, and only a bare `agentic: <why>` when it could not. Done: (a) `serve` says "opened the app in your browser, signed in (its one-time code goes to the browser only, never to this terminal)", or says why not and to run `agentic open` or open the address and type the pairing code (`--no-browser` says so too); (b) `AppState::open_in_browser` takes back the launch code when the opener fails, since it was never delivered (AD-13); the code travels only in the URL fragment given to the opener and is never printed or logged; (c) `agentic open` with no server names the folder it looked in, so another HOME is visible; (d) the sign-in page now says exactly this: serve opens the page signed in unless `--no-browser`; if you opened it yourself or the browser did not open, type the pairing code shown in the terminal where serve runs; a code works once and expires after 60 seconds, press Enter there for a new one; or run `agentic open`. Chosen from the owner's three options: serve opens the browser (already did, now tested and said), open finds a foreground server (already did), and the text is corrected. No AD-13 rule weakened.
+
+Tests (written first)
+- vitest `src/app/App.test.tsx`: the sign-in text; every not-built page shows its caption, is not a link and has no tabindex; the banner for first load, for changed files, none when not held, the unreadable case; no button or link in the banner; the request paths include the hold read.
+- vitest `src/styles/contrast.test.ts`: the `.field` border is `var(--line-width) solid var(--control)`, and `control` is at least 3:1 on the panel and on its own fill in light and dark, checked with no waiver.
+- Playwright `web/e2e/shell.spec.ts` (Chromium, WebKit, Firefox, Edge in CI): the pairing box's served rule, colours and width on a 2x screen in both themes; the sidebar's bounding box is at y 0 and at least the viewport tall, also after 3000 px of content and a scroll to the bottom, and the point 4 px above the window's foot is inside the sidebar; the disabled captions are visible, the disabled label's colour differs from the enabled one, and Tab never lands on a disabled item; a project that grants nothing has no banner (and `GET /api/v1/config/hold` says `held: false`); the project `valid` shows the banner (the API says held and first load), the banner has no button or link, and the page is axe clean in both themes.
+- Rust `crates/am-app/tests/serve_browser.rs`: with a fake opener, serve opens `http://127.0.0.1:<port>/#code=<64 lowercase hex>` once, no query, the code printed nowhere, the code really signs in once; `--no-browser` opens nothing and says what to do; a failing opener is said in words and its code is void. `crates/am-app/tests/service_cli.rs`: `agentic open` with no server names where it looked.
+
+Red run (all real output of this round; the code was not changed yet)
+
+`cd web && npx vitest run`:
+
+```
+     × has a border of at least 3:1 against the panel and against its own fill (light) 4ms
+     × has a border of at least 3:1 against the panel and against its own fill (dark) 2ms
+     × asks for the pairing code when there is no launch code, then signs in 11ms
+     × tells the owner what to do on the sign-in page: serve opens it, or type the pairing code from the terminal 2ms
+     × draws each page that is not built yet as visibly disabled, with its words on screen 5ms
+     × says plainly that the project is held, and why, when it was opened from files for the first time on this Mac 1004ms
+     × says plainly that the project is held when its files changed outside the app 1004ms
+     × shows no banner when the project is not held 1014ms
+     × says so, in the server's words, when it cannot tell whether the project is held 1006ms
+AssertionError: border: expected 'var(--hairline-width) solid var(--con…' to match /^var\(--line-width\) solid var\(--con…/
+AssertionError: expected 'Agentic ManagerOpen this page with ag…' not to match /open this page with/i
+AssertionError: Inbox: expected '▤Inbox' to contain 'not built yet'
+ Test Files  2 failed | 1 passed (3)
+      Tests  9 failed | 27 passed (36)
+```
+
+Playwright, local Chrome (`AM_E2E_CHANNEL=chrome`), first run, with the new tests and the old UI:
+
+```
+  ✓   7 › on a 2x screen … › the pairing-code box has a visible 1px control border on the panel (light)   [see note]
+  ✘   9 › the sidebar runs the full height of the window, and stays there when the content is taller
+    Expected: >= 720
+    Received:    552.25
+  ✘  10 › pages that are not built yet look disabled, say so on screen and are skipped by the keyboard
+    Error: Inbox … Locator: … .locator('[data-slot=\'not-built\']')  Expected: visible  Error: element(s) not found
+  ✘  12 › a project opened from files for the first time on this Mac › says plainly that it is held …
+    Locator: getByRole('region', { name: 'Project hold' })  Expected: visible  Error: element(s) not found
+  3 failed, 10 passed
+```
+
+Note on the border test: its first form asserted Chrome's computed border width, and it passed against the old CSS too (Chrome reports a half-pixel border as `1px`, at 1x and at 2x). So it was not a failing test. It now also reads the served `.field` rule; with the old rule temporarily restored (a mutation, since reverted, UI and binary rebuilt) both the light and dark test failed: `Expected: "var(--line-width) solid var(--control)"  Received: "var(--hairline-width) solid var(--control)"`. The "no banner when not held" Playwright test also passed before the change, as expected (nothing was drawn); it guards the other direction.
+
+`cargo nextest run -p am-app --test serve_browser`:
+
+```
+error[E0432]: unresolved imports `am_app::open_cli::ServeBrowser`, `am_app::open_cli::open_app_for_serve`
+error: could not compile `am-app` (test "serve_browser") due to 1 previous error
+```
+
+`cargo nextest run -p am-app --test service_cli -E 'test(open_with_no_server)'`:
+
+```
+        FAIL [   1.552s] (1/1) am-app::service_cli open_with_no_server_says_how_to_start_one
+    thread 'open_with_no_server_says_how_to_start_one' panicked at crates/am-app/tests/service_cli.rs:506:5:
+     Summary [   1.553s] 1 test run: 0 passed, 1 failed, 14 skipped
+```
+
+`cargo xtask gen-types --check` after the two `#[ts(export)]` derives, before regenerating:
+
+```
+web/src/api/generated/ConfigHoldDto.ts: missing (the type is exported but not committed); run `cargo xtask gen-types` and commit web/src/api/generated
+web/src/api/generated/UntrustedTextDto.ts: missing (the type is exported but not committed); run `cargo xtask gen-types` and commit web/src/api/generated
+gen-types: FAILED with 2 finding(s)
+```
+
+After the change: vitest 36 passed; Playwright 13 passed on installed Chrome; `cargo nextest run -p am-app` 907 passed (1 skipped), and `-p am-api -p am-server -p xtask -p am-config` 893 passed (2 skipped); `gen-types --check`, `denylist`, `register`, `check-deps`, `check-forbid`, `runtime-paths`, `fixed-hosts`, `seam-guard`, `cargo fmt --check` and `cargo clippy --all-targets -D warnings` clean.
+
+Not run: Playwright WebKit, Firefox and Edge (CI only). The extra fixture `fixtures/projects/valid-ui-unheld` is covered by `just validate`'s `valid*` glob in the commit gate (a manual `agentic validate` of it was refused by the commit hook, see the report).
+
 ## Finishes
 
 - finished 2026-12-21T07:39:37Z, source f15936cdde1b
 - finished 2026-12-21T08:33:45Z, source 88519aef3543
+- finished 2026-12-21T09:51:55Z, source 0ed1b2e7c089

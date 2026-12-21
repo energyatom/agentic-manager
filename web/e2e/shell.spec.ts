@@ -132,6 +132,140 @@ for (const scheme of ["light", "dark"] as const) {
   });
 }
 
+// Round 2 (owner check, 2026-12-21): what the owner saw on their Mac.
+
+// On a 1x screen a half-pixel border is painted as one pixel, so the thin
+// border only shows on a 2x screen (the owner's Mac): the test runs there.
+test.describe("on a 2x screen (a retina Mac)", () => {
+  test.use({ deviceScaleFactor: 2 });
+
+  for (const scheme of ["light", "dark"] as const) {
+    test(`the pairing-code box has a visible 1px control border on the panel (${scheme})`, async ({ page, served }) => {
+      await page.emulateMedia({ colorScheme: scheme });
+      await page.goto(served.origin + "/");
+      const field = page.getByLabel("Pairing code");
+      await expect(field).toBeVisible();
+      const style = await field.evaluate((el) => {
+        const s = getComputedStyle(el);
+        return { width: s.borderTopWidth, style: s.borderTopStyle, color: s.borderTopColor, fill: s.backgroundColor };
+      });
+      expect(style.style).toBe("solid");
+      expect(style.width).toBe("1px");
+      // The served stylesheet draws it at the line width (1px), not the
+      // hairline width (0.5px): Chrome reports a snapped width above, so the
+      // rule itself is read.
+      const declared = await page.evaluate(() => {
+        for (const sheet of Array.from(document.styleSheets)) {
+          for (const rule of Array.from(sheet.cssRules)) {
+            if (rule instanceof CSSStyleRule && rule.selectorText === ".field") return rule.style.getPropertyValue("border");
+          }
+        }
+        return "no .field rule";
+      });
+      expect(declared).toBe("var(--line-width) solid var(--control)");
+      // DESIGN.md `control` (3:1 non-text against `surface`, the panel and the fill).
+      expect(style.color).toBe(scheme === "light" ? "rgb(142, 142, 147)" : "rgb(106, 106, 114)");
+      expect(style.fill).toBe(scheme === "light" ? "rgb(255, 255, 255)" : "rgb(30, 30, 33)");
+      if (process.env.AM_E2E_SHOTS) await page.screenshot({ path: `${process.env.AM_E2E_SHOTS}/pairing-${scheme}.png` });
+    });
+  }
+});
+
+test("the sidebar runs the full height of the window, and stays there when the content is taller", async ({
+  page,
+  served,
+}) => {
+  await signIn(page, served.origin, served.pairingCode);
+  const viewport = page.viewportSize()!;
+  const side = page.locator("[data-slot='sidebar']");
+  let box = (await side.boundingBox())!;
+  expect(box.y).toBe(0);
+  expect(box.height).toBeGreaterThanOrEqual(viewport.height);
+  // Nothing but the sidebar is at the foot of its column (no empty strip).
+  const footIsSidebar = () =>
+    page.evaluate(() => document.elementFromPoint(8, window.innerHeight - 4)?.closest("[data-slot='sidebar']") !== null);
+  expect(await footIsSidebar()).toBe(true);
+
+  await page.evaluate(() => {
+    const filler = document.createElement("div");
+    filler.style.height = "3000px";
+    document.querySelector("[data-slot='content']")!.appendChild(filler);
+    window.scrollTo(0, document.documentElement.scrollHeight);
+  });
+  box = (await side.boundingBox())!;
+  expect(box.y).toBe(0);
+  expect(box.height).toBeGreaterThanOrEqual(viewport.height);
+  expect(await footIsSidebar()).toBe(true);
+});
+
+test("pages that are not built yet look disabled, say so on screen and are skipped by the keyboard", async ({
+  page,
+  served,
+}) => {
+  await signIn(page, served.origin, served.pairingCode);
+  const main = page.getByRole("navigation", { name: "Main" });
+  const org = main.getByRole("link", { name: "Org" });
+  for (const label of ["Inbox", "Runs", "Workflows", "Tables", "Connectors", "Dashboards", "Models & Costs", "Settings"]) {
+    const item = main.locator("[aria-disabled='true']", { hasText: label });
+    await expect(item, label).toBeVisible();
+    await expect(item.locator("[data-slot='not-built']"), label).toBeVisible();
+    await expect(item.locator("[data-slot='not-built']"), label).toHaveText("not built yet");
+  }
+  // Dimmed: the disabled label's colour is not the enabled label's colour.
+  const colour = (selector: string) =>
+    main.locator(selector).first().evaluate((el) => getComputedStyle(el.querySelector(".nav-label")!).color);
+  expect(await colour("[aria-disabled='true']")).not.toBe(await colour("a[href]"));
+  await expect(org).toHaveAttribute("aria-current", "page");
+  // Tab through the page: focus never lands on a disabled item.
+  for (let i = 0; i < 6; i += 1) {
+    await page.keyboard.press("Tab");
+    const onDisabled = await page.evaluate(() => document.activeElement?.closest("[aria-disabled='true']") !== null);
+    expect(onDisabled).toBe(false);
+  }
+});
+
+test("a project that grants nothing shows no hold banner, and the API agrees", async ({ page, request, served }) => {
+  await signIn(page, served.origin, served.pairingCode);
+  await expect(page.getByRole("region", { name: "Project hold" })).toHaveCount(0);
+  await expect(page.locator("[data-slot='hold-banner']")).toBeEmpty();
+  const r = await request.get(`${served.origin}/api/v1/config/hold`, { headers: { "x-am-cli-token": served.cliToken() } });
+  expect(((await r.json()) as { held: boolean }).held).toBe(false);
+});
+
+test.describe("a project opened from files for the first time on this Mac", () => {
+  // `valid` grants tools, hosts and prices, so a fresh HOME holds it.
+  test.use({ project: "valid" });
+
+  test("says plainly that it is held and that nothing runs until it is confirmed, with no action", async ({
+    page,
+    request,
+    served,
+  }) => {
+    await signIn(page, served.origin, served.pairingCode);
+    const banner = page.getByRole("region", { name: "Project hold" });
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText("This project is held");
+    await expect(banner).toContainText("for the first time on this Mac");
+    await expect(banner).toContainText("Nothing runs until it is confirmed");
+    await expect(banner.getByRole("button")).toHaveCount(0);
+    await expect(banner.getByRole("link")).toHaveCount(0);
+    // It sits in the slot story 5.20 extends.
+    await expect(page.locator("[data-slot='hold-banner']").getByRole("region", { name: "Project hold" })).toBeVisible();
+    // The server says the same.
+    const r = await request.get(`${served.origin}/api/v1/config/hold`, { headers: { "x-am-cli-token": served.cliToken() } });
+    const hold = (await r.json()) as { held: boolean; firstLoad: boolean };
+    expect(hold.held).toBe(true);
+    expect(hold.firstLoad).toBe(true);
+    // Readable in both themes.
+    for (const scheme of ["light", "dark"] as const) {
+      await page.emulateMedia({ colorScheme: scheme });
+      const results = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"]).analyze();
+      expect(results.violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target).join(" ")}`), scheme).toEqual([]);
+      if (process.env.AM_E2E_SHOTS) await page.screenshot({ path: `${process.env.AM_E2E_SHOTS}/held-${scheme}.png` });
+    }
+  });
+});
+
 test("the sidebar is reachable by keyboard alone and focus is visible", async ({ page, served }) => {
   await signIn(page, served.origin, served.pairingCode);
   await page.keyboard.press("Tab");

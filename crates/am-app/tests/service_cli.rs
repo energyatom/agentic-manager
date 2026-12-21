@@ -500,6 +500,13 @@ fn open_with_no_server_says_how_to_start_one() {
     assert!(said.contains("no agentic server is running"), "{said}");
     assert!(said.contains("agentic serve --project"), "{said}");
     assert!(said.contains("agentic service install"), "{said}");
+    // Story 5.1, round 2 (owner check): it says where it looked, so a server
+    // started under another HOME or build is easy to tell from "none running".
+    let home = e.home.display().to_string();
+    assert!(
+        said.contains("looked for a running server in") && said.contains(&home),
+        "{said}"
+    );
 }
 
 /// Round 1, M1: with stdout a regular file (the LaunchAgent's

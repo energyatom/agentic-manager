@@ -167,6 +167,45 @@ describe("tokens.css follows DESIGN.md", () => {
   });
 });
 
+// Round 2 (owner check, 2026-12-21): in dark mode the pairing-code box was
+// nearly invisible. DESIGN.md draws an input with a `control` border, which is
+// "3:1 non-text" (its Neutrals paragraph). The shell draws it as a border in
+// `control` around a `surface` fill, on the panel's `surface`, at the line
+// width (not the hairline width, which a 1x screen paints as a faint 1px).
+describe("the sign-in input is visible in both themes (non-text 3:1, no waiver)", () => {
+  const SHELL_CSS = readFileSync(join(ROOT, "web/src/styles/shell.css"), "utf8");
+  const rule = (selector: string): string => {
+    const m = new RegExp(`(^|\\n)${selector.replace(".", "\\.")}\\s*\\{([^}]*)\\}`).exec(SHELL_CSS);
+    expect(m, `${selector} is a rule of shell.css`).not.toBeNull();
+    return m![2]!;
+  };
+  const declared = (block: string, property: string): string =>
+    new RegExp(`(^|[\\s;])${property}\\s*:\\s*([^;]+);`).exec(block)?.[2]?.trim() ?? "";
+
+  for (const theme of THEMES) {
+    it(`has a border of at least 3:1 against the panel and against its own fill (${theme})`, () => {
+      const design = parseDesign(DESIGN_MD);
+      const colors = design.themeColors(theme);
+      const border = declared(rule(".field"), "border");
+      const fill = declared(rule(".field"), "background");
+      const panel = declared(rule(".panel"), "background");
+      const token = (value: string) => /var\(--([a-z0-9-]+)\)/.exec(value)?.[1] ?? "";
+      expect(border, "border").toMatch(/^var\(--line-width\) solid var\(--control\)$/);
+      expect(contrastRatio(colors[token(border.split("solid")[1]!)]!, colors[token(panel)]!), "border on panel").toBeGreaterThanOrEqual(3);
+      expect(contrastRatio(colors[token(border.split("solid")[1]!)]!, colors[token(fill)]!), "border on fill").toBeGreaterThanOrEqual(3);
+      // The same pair through the checker, with no waiver.
+      const pairs: Pair[] = [{ id: `field:control on surface (${theme})`, fg: "control", bg: "surface", kind: "nontext", theme }];
+      expect(evaluate(design, pairs, []).failing).toEqual([]);
+    });
+  }
+
+  it("draws the border at the line width, which is not the hairline width", () => {
+    const css = cssTokens(TOKENS_CSS, "light");
+    expect(css["line-width"]).toBe("1px");
+    expect(css["hairline-width"]).not.toBe(css["line-width"]);
+  });
+});
+
 describe("no literal colours or sizes outside the tokens", () => {
   const SRC = join(ROOT, "web/src");
   const files: string[] = [];

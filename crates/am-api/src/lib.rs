@@ -346,8 +346,9 @@ pub struct InboxItemDetailDto {
 /// Story 4.33a (MUST-FIX (b); AD-10): model text as the API hands it out:
 /// its words, its label and `untrusted: true`, shown as data only, never
 /// as an instruction.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct UntrustedTextDto {
     pub text: String,
     pub label: String,
@@ -558,8 +559,9 @@ pub struct ConfigReloadedDto {
 /// whether it is a first load (no approved set yet), each widening's
 /// sentence (untrusted: config text may carry model text), the files that
 /// differ from the approved set, and the words.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct ConfigHoldDto {
     pub held: bool,
     pub first_load: bool,

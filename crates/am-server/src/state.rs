@@ -328,6 +328,26 @@ impl AppState {
         code
     }
 
+    /// Opens the app in the owner's browser, signed in (story 5.1, round 2):
+    /// a fresh single-use launch code goes to `launcher` in the URL's
+    /// fragment, and nowhere else. When the browser could not be opened the
+    /// code was never delivered, so it is taken back (AD-13) and the opener's
+    /// reason is returned.
+    pub fn open_in_browser(
+        &self,
+        launcher: &dyn crate::open::BrowserLauncher,
+    ) -> Result<(), String> {
+        let code = self.issue_launch_code();
+        let url = format!("http://127.0.0.1:{}/#code={code}", self.port);
+        match launcher.launch(&url) {
+            Ok(()) => Ok(()),
+            Err(why) => {
+                let _ = self.take_launch_code(&code);
+                Err(why)
+            }
+        }
+    }
+
     /// The URL the browser opens: the code travels only in the fragment.
     pub fn launch_url(&self) -> String {
         format!(

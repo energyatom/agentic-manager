@@ -3,6 +3,7 @@
 // into the server's error envelope. The events WebSocket (subprotocol
 // `am.csrf.<csrf>`) joins here in the story that needs events.
 import type { ApiError } from "./generated/ApiError";
+import type { ConfigHoldDto } from "./generated/ConfigHoldDto";
 import type { OrgDto } from "./generated/OrgDto";
 import { envelopeOf, UNREACHABLE } from "./session";
 
@@ -25,6 +26,11 @@ export function createApi(doFetch: typeof fetch, csrf: string): Api {
       return { ok: true, data: (await response.json()) as T };
     },
   };
+}
+
+/** `GET /api/v1/config/hold`: whether the project is held (story 4.18a). */
+export function getHold(api: Api): Promise<Answer<ConfigHoldDto>> {
+  return api.get<ConfigHoldDto>("/api/v1/config/hold");
 }
 
 /** `GET /api/v1/org`: the company name and its teams. */

@@ -1,9 +1,10 @@
 // Story 5.1: sign in, read the org, show the shell. The sign-in runs once per
 // page load (a launch code is single use).
 import { useEffect, useRef, useState } from "react";
-import { createApi, getOrg } from "../api/client";
+import { createApi, getHold, getOrg } from "../api/client";
 import type { OrgDto } from "../api/generated/OrgDto";
 import { pairWithCode, type SignInEnv, type SignInResult, signInFromLocation } from "../api/session";
+import { type HoldView, holdViewOf } from "./HoldBanner";
 import { PairingForm, type Refusal } from "./PairingForm";
 import { routeFor } from "./routes";
 import { Shell } from "./Shell";
@@ -13,7 +14,7 @@ type State =
   | { kind: "needs-pairing"; refusal: Refusal | null }
   | { kind: "loading-org" }
   | { kind: "org-failed"; refusal: Refusal }
-  | { kind: "ready"; org: OrgDto };
+  | { kind: "ready"; org: OrgDto; hold: HoldView };
 
 export function App({ env }: { env: SignInEnv }) {
   const [state, setState] = useState<State>({ kind: "signing-in" });
@@ -29,8 +30,10 @@ export function App({ env }: { env: SignInEnv }) {
       return setState({ kind: "needs-pairing", refusal });
     }
     setState({ kind: "loading-org" });
-    const answer = await getOrg(createApi(env.fetch, result.csrf));
-    if (answer.ok) return setState({ kind: "ready", org: answer.data });
+    const api = createApi(env.fetch, result.csrf);
+    // The hold is read with the org: the shell says so when the project is held.
+    const [answer, hold] = await Promise.all([getOrg(api), getHold(api)]);
+    if (answer.ok) return setState({ kind: "ready", org: answer.data, hold: holdViewOf(hold) });
     const { message, fix } = answer.error;
     setState({ kind: "org-failed", refusal: fix ? { message, fix } : { message } });
   };
@@ -71,7 +74,7 @@ export function App({ env }: { env: SignInEnv }) {
     case "ready": {
       const route = routeFor(env.pathname);
       return (
-        <Shell org={state.org} route={route}>
+        <Shell org={state.org} hold={state.hold} route={route}>
           {route.render({ org: state.org })}
         </Shell>
       );

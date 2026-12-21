@@ -1,13 +1,14 @@
 // Story 5.1 (mockups/key-org.html §1): the sidebar and the toolbar around the
 // content. Extension points for later stories are the `data-slot` elements:
-// `hold-banner` (empty until a hold exists), `toolbar-actions` (the cost
-// meter, Search, Assistant and Stop everything), `content` and the dialog
-// root.
+// `hold-banner` (a plain held notice since the round-2 owner check; story
+// 5.20 extends it with the confirmation), `toolbar-actions` (the cost meter,
+// Search, Assistant and Stop everything), `content` and the dialog root.
 import * as Separator from "@radix-ui/react-separator";
 import * as VisuallyHidden from "@radix-ui/react-visually-hidden";
 import type { ReactNode } from "react";
 import type { OrgDto } from "../api/generated/OrgDto";
 import { DialogRoot } from "./DialogRoot";
+import { HoldBanner, type HoldView } from "./HoldBanner";
 import { type AppRoute, NAV } from "./routes";
 import { seatWords } from "./words";
 
@@ -35,11 +36,22 @@ function Sidebar({ org, route }: { org: OrgDto; route: AppRoute }) {
                   <span className="nav-label">{entry.label}</span>
                 </a>
               ) : (
-                <span className="nav-item" aria-disabled="true" title={`${entry.label}: not built yet`}>
+                // Drawn, dimmed and saying so on screen (not only in a tooltip),
+                // but not a link and not in the tab order.
+                <span
+                  className="nav-item nav-item-disabled"
+                  aria-disabled="true"
+                  title={`${entry.label}: not built yet`}
+                >
                   <span className="nav-glyph" aria-hidden="true">
                     {entry.glyph}
                   </span>
-                  <span className="nav-label">{entry.label}</span>
+                  <span className="nav-text">
+                    <span className="nav-label">{entry.label}</span>
+                    <span className="nav-note" data-slot="not-built">
+                      not built yet
+                    </span>
+                  </span>
                 </span>
               )}
             </li>
@@ -81,7 +93,17 @@ function Toolbar({ company, route }: { company: string; route: AppRoute }) {
   );
 }
 
-export function Shell({ org, route, children }: { org: OrgDto; route: AppRoute; children: ReactNode }) {
+export function Shell({
+  org,
+  hold,
+  route,
+  children,
+}: {
+  org: OrgDto;
+  hold: HoldView;
+  route: AppRoute;
+  children: ReactNode;
+}) {
   return (
     <div className="app">
       <a className="skip-link" href="#main">
@@ -90,7 +112,9 @@ export function Shell({ org, route, children }: { org: OrgDto; route: AppRoute; 
       <Sidebar org={org} route={route} />
       <div className="main-column">
         <Toolbar company={org.company} route={route} />
-        <div className="hold-banner" data-slot="hold-banner" />
+        <div className="hold-banner" data-slot="hold-banner">
+          <HoldBanner hold={hold} />
+        </div>
         <main id="main" className="content" data-slot="content" tabIndex={-1}>
           {children}
         </main>

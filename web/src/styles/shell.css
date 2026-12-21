@@ -46,14 +46,25 @@ code {
   transform: none;
 }
 
-/* Window anatomy: sidebar, then a toolbar over the content. */
+/* Window anatomy: sidebar, then a toolbar over the content. The grid's one
+   row takes the free height (the dialog root sits in a second, empty row, so
+   without this the first row stopped short of the window, owner check
+   2026-12-21), and the sidebar is as tall as the window and stays put while
+   a taller page scrolls, so its background and border always run the whole
+   height. */
 .app {
   display: grid;
   grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   min-height: 100dvh;
 }
 
 .sidebar {
+  position: sticky;
+  top: 0;
+  align-self: start;
+  height: 100dvh;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
@@ -82,8 +93,31 @@ code {
   text-decoration: none;
 }
 
-.nav-item[aria-disabled="true"] {
-  cursor: default;
+/* A page that is not built yet: drawn dimmed (ink-2 words, ink-3 icon, 4.2:1
+   on the light sidebar, which is decorative) and saying "not built yet" on
+   screen, not only in a tooltip (owner check 2026-12-21). The words and the
+   note stay ink-2: 5.5:1 light, 6.8:1 dark on the sidebar. */
+.nav-item-disabled {
+  color: var(--ink-2);
+  cursor: not-allowed;
+}
+
+.nav-item-disabled .nav-glyph {
+  color: var(--ink-3);
+}
+
+.nav-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.nav-note {
+  color: var(--ink-2);
+  font-size: var(--caption-size);
+  line-height: var(--caption-line);
+  letter-spacing: var(--caption-tracking);
 }
 
 .nav-item[aria-current="page"] {
@@ -170,6 +204,20 @@ code {
 
 .hold-banner:empty {
   display: none;
+}
+
+/* The held notice (story 5.1, owner check 2026-12-21): warn on warn-fill. */
+.hold-box {
+  margin: var(--space-3) var(--space-4) 0;
+  padding: var(--space-2) var(--space-3);
+  border: var(--line-width) solid var(--warn-dot);
+  border-radius: var(--radius-md);
+  background: var(--warn-fill);
+  color: var(--warn);
+}
+
+.hold-text {
+  margin: 0;
 }
 
 .content {
@@ -270,7 +318,10 @@ code {
 .field {
   height: var(--control-height);
   padding: 0 var(--space-2);
-  border: var(--hairline-width) solid var(--control);
+  /* The control line at the line width, 3:1 on the panel and on its own fill
+     in both themes (owner check 2026-12-21: the half-pixel border was
+     nearly invisible in dark mode). */
+  border: var(--line-width) solid var(--control);
   border-radius: var(--radius-sm);
   background: var(--surface);
   color: var(--ink);
@@ -300,7 +351,8 @@ code {
     justify-content: center;
   }
 
-  .nav-label {
+  .nav-label,
+  .nav-note {
     position: absolute;
     width: var(--line-width);
     height: var(--line-width);

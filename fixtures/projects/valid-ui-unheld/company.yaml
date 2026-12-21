@@ -1,0 +1,12 @@
+schema_version: 2
+name: Example Project
+description: A synthetic project that grants nothing, so it opens with no hold (stories 5.1 and 5.20).
+timezone: UTC
+currency: EUR
+week_start: monday
+teams:
+  - id: core
+    name: Core team
+  - id: support
+    name: Support team
+    parent: core

@@ -2,9 +2,14 @@
 // copy of a fixture project with its own HOME, so nothing of the owner's is
 // touched. The terminal prints the port and a pairing code (the launch code
 // goes only to the browser the server opens itself, AD-13).
+//
+// Story 5.20: a test names its fixture project (`test.use({ project })`;
+// the default grants nothing, so it opens with no hold), and the helper reads
+// the per-launch CLI token from the scratch HOME's run file, so a test can
+// ask the API as the CLI does (a read, or a refused confirm).
 import { test as base } from "@playwright/test";
 import { type ChildProcess, spawn } from "node:child_process";
-import { cpSync, mkdtempSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -13,6 +18,10 @@ const ROOT = resolve(import.meta.dirname, "../..");
 export interface Served {
   origin: string;
   pairingCode: string;
+  /** The scratch copy of the fixture project the server opened. */
+  project: string;
+  /** This launch's CLI token, read from its run file. */
+  cliToken(): string;
 }
 
 function binary(): string {
@@ -21,17 +30,30 @@ function binary(): string {
   return join(resolve(ROOT, target), "debug", "agentic");
 }
 
-async function start(): Promise<{ served: Served; stop: () => void }> {
+async function start(fixture: string): Promise<{ served: Served; stop: () => void }> {
   const scratch = mkdtempSync(join(tmpdir(), "am-e2e-"));
   const project = join(scratch, "project");
-  cpSync(join(ROOT, "fixtures/projects/valid"), project, { recursive: true });
+  cpSync(join(ROOT, "fixtures/projects", fixture), project, { recursive: true });
   const home = join(scratch, "home");
+  const dataHome = join(home, "data");
   const child: ChildProcess = spawn(binary(), ["serve", "--no-browser", "--port", "0", "--project", project], {
-    env: { ...process.env, HOME: home, XDG_DATA_HOME: join(home, "data"), XDG_CONFIG_HOME: join(home, "config") },
+    env: { ...process.env, HOME: home, XDG_DATA_HOME: dataHome, XDG_CONFIG_HOME: join(home, "config") },
     stdio: ["ignore", "pipe", "pipe"],
   });
+  // The run file's folder (am-app Places: macOS app support, else XDG_DATA_HOME).
+  const serving = [
+    join(home, "Library", "Application Support", "agentic-manager", "serving"),
+    join(dataHome, "agentic-manager", "serving"),
+  ];
+  const cliToken = () => {
+    for (const dir of serving) {
+      const file = join(dir, `${child.pid}.token`);
+      if (existsSync(file)) return readFileSync(file, "utf8").trim();
+    }
+    throw new Error(`no run-file token for agentic serve ${child.pid}`);
+  };
   let seen = "";
-  const served = await new Promise<Served>((done, fail) => {
+  const ready = await new Promise<{ origin: string; pairingCode: string }>((done, fail) => {
     const timer = setTimeout(() => fail(new Error(`agentic serve did not print its port and pairing code:\n${seen}`)), 30_000);
     const look = (chunk: Buffer) => {
       seen += chunk.toString();
@@ -47,7 +69,7 @@ async function start(): Promise<{ served: Served; stop: () => void }> {
     child.on("exit", (status) => fail(new Error(`agentic serve exited (${status}):\n${seen}`)));
   });
   return {
-    served,
+    served: { ...ready, project, cliToken },
     stop: () => {
       child.removeAllListeners("exit");
       child.kill("SIGTERM");
@@ -56,9 +78,10 @@ async function start(): Promise<{ served: Served; stop: () => void }> {
   };
 }
 
-export const test = base.extend<{ served: Served }>({
-  served: async ({}, use) => {
-    const { served, stop } = await start();
+export const test = base.extend<{ project: string; served: Served }>({
+  project: ["valid-ui-unheld", { option: true }],
+  served: async ({ project }, use) => {
+    const { served, stop } = await start(project);
     try {
       await use(served);
     } finally {

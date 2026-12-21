@@ -700,6 +700,7 @@ fn status(args: &[String]) -> i32 {
 /// Story 3.19: the usage says when Enter works and how to run serve in the
 /// background without it ever reading the terminal.
 const SERVE_USAGE: &str = "usage: agentic serve [--project <path> [--confirm-move] [--take-over]] [--port N] [--no-browser]
+  Unless --no-browser, it opens the app in your default browser, already signed in.
   With agentic serve in the foreground of a terminal, press Enter there for a new pairing code.
   To run it in the background, start it as `agentic serve < /dev/null &`: it then never reads the terminal.";
 
@@ -1004,11 +1005,23 @@ async fn serve(args: &Args) -> i32 {
             "agentic: press Enter here for a new pairing code (with agentic serve in the foreground)",
         );
     }
-    if !args.flag("--no-browser") {
-        // Story 4.14: through the same adapter as `agentic open`.
-        use am_server::BrowserLauncher as _;
-        if let Err(why) = am_app::open_cli::SystemBrowser.launch(&state.launch_url()) {
-            warn(&format!("agentic: {why}"));
+    {
+        // Story 4.14: through the same adapter as `agentic open`. Story 5.1,
+        // round 2 (owner check): the owner is told what happened, and what to
+        // do when no browser opened; the launch code never leaves the
+        // adapter's URL fragment.
+        let outcome = am_app::open_cli::open_app_for_serve(
+            &am_app::open_cli::SystemBrowser,
+            &state,
+            args.flag("--no-browser"),
+        );
+        let failed = matches!(outcome, am_app::open_cli::ServeBrowser::Failed(_));
+        for line in outcome.lines(port) {
+            if failed {
+                warn(&line);
+            } else {
+                say(&line);
+            }
         }
     }
     if enter_for_codes {
