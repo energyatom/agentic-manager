@@ -346,6 +346,9 @@ pub(crate) async fn reload(
                     let deleting = deleting_sources(&preview);
                     if !deleting.is_empty() {
                         issued.words.push_str(&type_the_ids(&deleting));
+                        // Story 5.20: the same ids as data, so the UI asks
+                        // for each one typed without reading the words.
+                        issued.source_ids_to_type = Some(deleting);
                     }
                     issued.preview = Some(preview_dto(&preview));
                     redacted::json(StatusCode::ACCEPTED, &issued)

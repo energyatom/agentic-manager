@@ -186,6 +186,9 @@ async fn the_two_step_reload_confirms_the_shown_list_and_starts_run_again() {
     let shown = preview_sentences(&issued);
     assert!(any_holds(&shown, HOST_SENTENCE), "{shown:?}");
     assert!(any_holds(&shown, CAPABILITY_SENTENCE), "{shown:?}");
+    // Story 5.20: nothing deletes here, so no Source id is asked for.
+    let wire = serde_json::to_value(&issued).unwrap();
+    assert!(wire.get("sourceIdsToType").is_none(), "{wire}");
     assert!(
         issued
             .preview

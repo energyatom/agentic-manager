@@ -1,0 +1,8 @@
+schema_version: 2
+name: Held Delete Project
+description: A synthetic project whose Source deletes each dropped file after its load, so its first open is held until that Source id is typed (story 5.20, security review round 1).
+timezone: UTC
+currency: EUR
+teams:
+  - id: core
+    name: Core team

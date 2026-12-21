@@ -20,7 +20,7 @@ context:
 warnings:
   - 'First built stacked on story 5.1 (PR 246); reopened 2026-12-21 and moved onto main (71b3069) after 246 merged, see "Moved onto main".'
 deferred: []
-source_seal: f346fff686b5e01f1dea4a47f0a7dc203b05dc6fc47b139dc6fcea14cbfae4d8
+source_seal: 90e2ee4bd8bb03a106fbcae4822bf96b926ae96640f5e79e6409f4d71049be62
 ---
 
 # Story 5.20: Two-step confirmation dialog and the held-project page
@@ -140,6 +140,95 @@ Reopened 2026-12-21 (`status: in-review`): PR 246 (story 5.1) merged as 71b3069 
 
 Green run on 71b3069: vitest `Test Files  5 passed (5)`, `Tests  56 passed (56)`; Playwright on installed Chrome, all specs `17 passed (18.9s)` (hold 4, shell 13); `cargo xtask denylist` (893 files clean), `register` (408 entries), `gen-types --check`, `cargo fmt --check`, `route_table` (4 passed): clean.
 
+## Security review round 1 (reopened 2026-12-21)
+
+Reopened 2026-12-21 for PR 247's round-1 security review (no high, two medium, three low).
+
+- **M1 (AD-10, DESIGN "Untrusted"):** each effect sentence comes as `UntrustedTextDto {untrusted: true}`, but the page and the dialog kept only `.text` and drew it in the app's own plain well, so text from a seat file could pass for app copy at the moment of consent. Fix: keep the whole DTO through the state; draw every untrusted sentence inside DESIGN.md's `untrusted-well` (`untrusted` background, 3px `untrusted-edge` left edge, faint hatch, the label "⚠ Untrusted · from the project's files" in `warn` caption, content in `mono` `ink-2`), as text only. Any sentence not marked untrusted is drawn apart in a plain list. Contrast test: `ink-2` on `untrusted` and `warn` on `untrusted`, both themes, no waiver. The edge is decorative: the label carries the meaning.
+- **M2 (4.18c):** a Reload that sets a Source to `cleanup: delete` needs `typedSourceIds` on call 2 (else 422 `typed-source-id-required`). The page dropped call 1's `words` and never sent the ids, so such a project stayed held forever. Fix:
+  - am-api's `ConfirmIssuedDto` gains `sourceIdsToType` (optional; omitted when empty), set by the Reload route from the same `deleting_sources` list it already words, so the UI never parses words.
+  - The dialog shows call 1's `words` and "Deleting dropped files cannot be undone." before the buttons, with one empty text field per Source id ("Type <id> to confirm"; no prefill; exact match).
+  - The widening button stays disabled until every id matches; Keep stays the default.
+  - Call 2 sends `typedSourceIds`.
+  - New fixture `valid-ui-held-delete`: a copy of `drop-folder`'s shape with its Source set to `cleanup: delete`, so its first open is held.
+- **L2:** when call 1's list differs in length from the page's, the dialog says "The list changed since this page loaded" and shows the new list.
+- **L3:** the e2e "no token" case is renamed to say what it asserts: the UI's words after a 202 (nothing written), not an API 4xx.
+- **L1:** left as designed.
+
+### Red run (round 1, 2026-12-21, tests written before any source change)
+
+vitest (`npx vitest run`), excerpts:
+
+```
+ FAIL  src/app/App.test.tsx > the app shell > opens the held-project page first while the project is held (story 5.20)
+TestingLibraryElementError: Unable to find an accessible element with the role "group" and name "⚠ Untrusted · from the project's files"
+ FAIL  src/confirm/WideningDialog.test.tsx > the privilege-widening confirmation dialog > draws every untrusted sentence inside the untrusted well, apart from the app's own words
+ FAIL  src/confirm/WideningDialog.test.tsx > the privilege-widening confirmation dialog > shows the warning words and asks for each Source id typed before the widening button works
+ FAIL  src/confirm/WideningDialog.test.tsx > the privilege-widening confirmation dialog > asks for every Source id when more than one deletes
+ FAIL  src/confirm/WideningDialog.test.tsx > the privilege-widening confirmation dialog > says so when the list changed since the page loaded
+ (and the five earlier dialog tests, now given the API's sentence objects)
+Error: Objects are not valid as a React child (found: object with keys {text, label, untrusted}).
+ FAIL  src/confirm/confirm.test.ts > the two calls > call 1 asks with an empty body and lists each effect sentence; keeping sends nothing
+-     {
+-       "label": "config:reload:widening-0",
+-       "text": "Lets seat alpha reach one.example.org.",
+-       "untrusted": true,
++     "Lets seat alpha reach one.example.org.",
+-   "sourceIdsToType": [],
+ FAIL  src/confirm/confirm.test.ts > the two calls > call 1 keeps the Source ids to type and its words; call 2 sends the typed ids with the token
+-   "sourceIdsToType": [
+-     "drops",
+-   ],
+ FAIL  src/styles/contrast.test.ts > ... > draws the untrusted well with DESIGN.md's untrusted tokens (security review round 1, M1)
+AssertionError: .untrusted-well is a rule of confirm.css: expected null not to be null
+ Test Files  4 failed | 1 passed (5)
+      Tests  13 failed | 49 passed (62)
+```
+
+The two new contrast pairs (`ink-2` and `warn` on `untrusted`) passed at once in both themes, as DESIGN.md's table says.
+
+Rust (`cargo nextest run -p am-e2e --test widening_reload_cleanup_delete --test widening_reload_hold -E ...`):
+
+```
+        FAIL [   0.495s] (1/2) am-e2e::widening_reload_cleanup_delete cleanup_delete_is_confirmed_only_with_the_source_id_typed
+    assertion `left == right` failed: {"expiresAt":...,"words":"Taking these changes in widens access in 1 way(s); read each before you confirm. Deleting dropped files cannot be undone: to confirm, type the id of each Source that will delete them (drops) and send it with the token (typedSourceIds)."}
+      left: Null
+     right: Array [String("drops")]
+        PASS [   0.733s] (2/2) am-e2e::widening_reload_hold the_two_step_reload_confirms_the_shown_list_and_starts_run_again
+     Summary [   0.734s] 2 tests run: 1 passed, 1 failed, 13 skipped
+```
+
+The second test passes before and after: it guards that no id is asked for when nothing deletes.
+
+Playwright (`npx playwright test e2e/hold.spec.ts`, installed Chrome):
+
+```
+  ✘  1 ... › a project held for a widening seat file › opens on the held page; Return keeps current access; the named button confirms with the token (7.3s)
+  ✓  2 ... › the API refuses the CLI token and a wrong token; a confirm with no token writes nothing and the page says so (1.1s)
+  ✓  3 ... › the banner shows on the other routes while the hold lasts (1.2s)
+  ✘  4 ... › a project held for a Source that deletes dropped files › the warning shows, the id must be typed, and only then the confirm takes it in (5.9s)
+  ✓  5 ... › a project with no hold opens on Org and shows no banner (908ms)
+    Locator: getByRole('group', { name: '⚠ Untrusted · from the project\'s files' })
+    Error: element(s) not found
+    Locator: getByRole('dialog').getByText('Deleting dropped files cannot be undone.').first()
+    Error: element(s) not found
+  2 failed
+  3 passed (18.2s)
+```
+
+Test 2 is only renamed (L3) and passes as before. Test 4 got past its hold checks, which shows the new fixture opens held with the deleting sentence.
+
+### Build and green run (round 1)
+
+- `crates/am-api`: `ConfirmIssuedDto.source_ids_to_type: Option<Vec<String>>` (omitted when `None`). `crates/am-server/src/confirm.rs` issues it `None`; `reload.rs` sets it to `deleting_sources` beside the words it already appended. `cargo xtask gen-types` rewrote `ConfirmIssuedDto.ts`.
+- `web/src/confirm/SentenceList.tsx` (new): untrusted sentences in the well, labelled group, text only; the rest in a plain list. Used by the page ("What it grants") and the dialog ("Changes").
+- `confirm.ts`: `ReviewStart` keeps the DTOs, `words` and `sourceIdsToType`; `confirmReview(..., typedSourceIds)` adds `typedSourceIds` only when there are ids, so the body is otherwise unchanged; `UNTRUSTED_LABEL`.
+- `WideningDialog.tsx`: the list-changed line, `SentenceList`, call 1's words, the warning, one empty text field per id (autocomplete, autocorrect and spellcheck off). The widening button is disabled until every field equals its id exactly, and `onConfirm` gets what was typed. Return in a field still keeps current access.
+- `HoldPage.tsx`: keeps the review's words and ids, passes `pageCount`, sends the typed ids.
+- `confirm.css`: `untrusted-well` (edge `calc(var(--line-width) * 3)`, hatch by `color-mix` of `untrusted-edge`), label, mono text, the typed-id fields. A comment first said "3px" and the no-literal-size scan flagged it; reworded.
+- Fixture `fixtures/projects/valid-ui-held-delete/` (company, seat `keeper` with folder access off, Source `drops` with `cleanup: delete`).
+- Green: vitest `Test Files  5 passed (5)`, `Tests  62 passed (62)`; Playwright on installed Chrome, all specs `18 passed (20.8s)`; `cargo nextest run -p am-e2e --test widening_reload_cleanup_delete --test widening_reload_hold` 15 passed; `-p am-server` 24 passed; `cargo fmt --check`, clippy `-D warnings` on am-api and am-server, `denylist` (885 files clean), `register` (408), `gen-types --check` (12 current): clean.
+
 ## Size
 
 Code about 880 lines added (web 840 incl. 135 of CSS, Rust 18), plus 70 generated; tests about 630 (Playwright 263 incl. the helper, vitest 367, Rust 3); fixtures 38.
@@ -156,3 +245,4 @@ Code about 880 lines added (web 840 incl. 135 of CSS, Rust 18), plus 70 generate
 - finished 2026-12-21T11:08:44Z, source 162976a5911a
 - reopened 2026-12-21 (self-review): `confirm.css` still held the styles of the dropped "Project held" banner; removed, keeping only the link style used in 5.1's notice.
 - finished 2026-12-21T11:09:33Z, source f346fff686b5
+- finished 2026-12-21T11:32:09Z, source 90e2ee4bd8bb

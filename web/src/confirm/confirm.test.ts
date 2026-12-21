@@ -123,11 +123,13 @@ describe("the two calls", () => {
       },
     ]);
     const started = await startReview(api, waiter, 100);
+    // Security review round 1, M1: each sentence keeps its untrusted flag.
     expect(started).toEqual({
       ok: true,
       requestId: "req-1",
-      sentences: ISSUED.preview.widenings.map((w) => w.text),
+      sentences: ISSUED.preview.widenings,
       words: ISSUED.words,
+      sourceIdsToType: [],
     });
     expect(calls).toEqual([{ path: "/api/v1/config/reload", method: "POST", body: "{}", csrf: "csrf-1" }]);
     keepCurrentAccess(waiter);
@@ -151,6 +153,25 @@ describe("the two calls", () => {
     // No token left: the confirm is not sent at all.
     expect(await confirmReview(api, waiter, "req-1")).toMatchObject({ ok: false });
     expect(calls).toHaveLength(1);
+  });
+
+  // Security review round 1, M2 (story 4.18c): a Reload that sets a Source
+  // to `cleanup: delete` names the ids to type on call 1, and call 2 carries
+  // the ids the person typed.
+  it("call 1 keeps the Source ids to type and its words; call 2 sends the typed ids with the token", async () => {
+    const waiter = new TokenWaiter();
+    const words = "Deleting dropped files cannot be undone: to confirm, type the id of each Source that will delete them (drops).";
+    const { api, calls } = fakeServer([
+      () => {
+        waiter.receive(parseTokenFrame(frame("req-1", TOKEN))!);
+        return json(202, { ...ISSUED, words, sourceIdsToType: ["drops"] });
+      },
+      () => json(200, { version: 2, reason: "reload", historyIds: [] }),
+    ]);
+    const started = await startReview(api, waiter, 100);
+    expect(started).toMatchObject({ ok: true, words, sourceIdsToType: ["drops"] });
+    expect(await confirmReview(api, waiter, "req-1", ["drops"])).toEqual({ ok: true });
+    expect(calls[1]!.body).toBe(JSON.stringify({ confirmToken: TOKEN, typedSourceIds: ["drops"] }));
   });
 
   it("a confirm the server answers with anything but 200 confirmed nothing", async () => {

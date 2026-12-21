@@ -6,6 +6,7 @@ import type { APIRequestContext, Locator, Page } from "@playwright/test";
 import { expect, type Served, test } from "./server";
 
 const TOKEN = /^[0-9a-f]{64}$/;
+const WELL_LABEL = "⚠ Untrusted · from the project's files";
 
 /** Signs in with the pairing code by keyboard. */
 async function signIn(page: Page, served: Served) {
@@ -90,6 +91,15 @@ test.describe("a project held for a widening seat file", () => {
     await expect(page.getByRole("heading", { level: 1, name: "This project is held" })).toBeVisible();
     const listed = page.getByRole("list", { name: "What it grants" }).getByRole("listitem");
     await expect(listed).toHaveText(before.widenings.map((w) => w.text));
+    // Security review round 1, M1: the sentences come from the project's
+    // files (untrusted), so they sit in the untrusted well, apart from the
+    // page's own words.
+    const pageWell = page.getByRole("group", { name: WELL_LABEL });
+    await expect(pageWell).toBeVisible();
+    await expect(pageWell.getByText(WELL_LABEL)).toBeVisible();
+    await expect(pageWell.getByRole("listitem")).toHaveText(before.widenings.map((w) => w.text));
+    await expect(pageWell.getByRole("heading")).toHaveCount(0);
+    await expect(pageWell).not.toContainText("Nothing runs");
     // No banner on the held page itself.
     await expect(page.getByRole("region", { name: "Project hold" })).toHaveCount(0);
     await axeClean(page);
@@ -102,6 +112,10 @@ test.describe("a project held for a widening seat file", () => {
     const dialog = page.getByRole("dialog", { name: "Review 3 changes" });
     await expect(dialog).toBeVisible();
     await expect(dialog.getByRole("listitem")).toHaveText(before.widenings.map((w) => w.text));
+    await expect(dialog.getByRole("group", { name: WELL_LABEL }).getByRole("listitem")).toHaveText(
+      before.widenings.map((w) => w.text),
+    );
+    await expect(dialog.getByText("The list changed since this page loaded")).toHaveCount(0);
     const keep = dialog.getByRole("button", { name: "Keep current access" });
     await expect(keep).toBeFocused();
     await expect(dialog.getByRole("button", { name: "Yes, apply all 3" })).toBeVisible();
@@ -152,7 +166,11 @@ test.describe("a project held for a widening seat file", () => {
     }
   });
 
-  test("a confirm with the CLI token, with no token or with a wrong one is refused by the API", async ({
+  // The CLI token and a wrong token are refused by the API (403). With the
+  // token taken out, the server reads the call as a new call 1 and answers
+  // 202 with nothing written; what this asserts there is the page's own
+  // words for that answer, not an API 4xx (security review round 1, L3).
+  test("the API refuses the CLI token and a wrong token; a confirm with no token writes nothing and the page says so", async ({
     page,
     served,
     request,
@@ -172,7 +190,8 @@ test.describe("a project held for a widening seat file", () => {
     const dialog = page.getByRole("dialog", { name: "Review 3 changes" });
     const yes = dialog.getByRole("button", { name: "Yes, apply all 3" });
 
-    // The page's own confirm, with its token taken out: the API confirms nothing.
+    // The page's own confirm, with its token taken out: the server answers
+    // 202 (a new call 1, nothing written) and the page says it was not confirmed.
     await page.route("**/api/v1/config/reload", async (route) => {
       const body = JSON.parse(route.request().postData() || "{}") as { confirmToken?: string };
       if (body.confirmToken === undefined) return route.continue();
@@ -220,6 +239,87 @@ test.describe("a project held for a widening seat file", () => {
     await page.keyboard.press("Enter");
     await expect(page).toHaveURL(`${served.origin}/hold`);
     await expect(page.getByRole("heading", { level: 1, name: "This project is held" })).toBeVisible();
+  });
+});
+
+// Security review round 1, M2 (story 4.18c): a Source set to `cleanup:
+// delete` is confirmed only with its id typed by the person; the page shows
+// the warning, keeps the widening button off until the id matches, and
+// sends the typed id with the token.
+test.describe("a project held for a Source that deletes dropped files", () => {
+  test.use({ project: "valid-ui-held-delete" });
+
+  test("the warning shows, the id must be typed, and only then the confirm takes it in", async ({
+    page,
+    served,
+    request,
+  }) => {
+    const seen = watchConfirm(page);
+    const before = await hold(request, served);
+    expect(before.held).toBe(true);
+    expect(before.widenings.some((w) => w.text.includes("drops") && w.text.includes("delete"))).toBe(true);
+    const count = before.widenings.length;
+    const reviewName = count === 1 ? "Review 1 change…" : `Review ${count} changes…`;
+    const yesName = count === 1 ? "Yes, allow this access" : `Yes, apply all ${count}`;
+
+    await signIn(page, served);
+    await expect(page).toHaveURL(`${served.origin}/hold`);
+    const review = page.getByRole("button", { name: reviewName });
+    const dialog = page.getByRole("dialog");
+    const yes = dialog.getByRole("button", { name: yesName });
+    const field = dialog.getByLabel("Type drops to confirm");
+
+    await tabTo(page, review);
+    await page.keyboard.press("Enter");
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByText("Deleting dropped files cannot be undone.", { exact: false }).first()).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "Keep current access" })).toBeFocused();
+    await expect(field).toHaveValue("");
+    await expect(yes).toBeDisabled();
+    await axeClean(page, "dialog");
+
+    // Not typed, or typed wrong: the widening button stays off.
+    await tabTo(page, field);
+    await page.keyboard.type("drop");
+    await expect(yes).toBeDisabled();
+    // Return in the field keeps current access (Keep is the default).
+    await page.keyboard.press("Enter");
+    await expect(dialog).toBeHidden();
+    expect((await hold(request, served)).held).toBe(true);
+
+    // Typed, but the id taken out of the confirm: the API refuses it (422)
+    // in its own words, and nothing is written.
+    await page.route("**/api/v1/config/reload", async (route) => {
+      const body = JSON.parse(route.request().postData() || "{}") as { confirmToken?: string };
+      if (body.confirmToken === undefined) return route.continue();
+      await route.continue({ postData: JSON.stringify({ confirmToken: body.confirmToken }) });
+    });
+    await tabTo(page, review);
+    await page.keyboard.press("Enter");
+    await expect(dialog).toBeVisible();
+    await tabTo(page, field);
+    await page.keyboard.type("drops");
+    await expect(yes).toBeEnabled();
+    await tabTo(page, yes);
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("alert")).toContainText("confirmed only with that Source id typed");
+    expect((await hold(request, served)).held).toBe(true);
+    await page.unroute("**/api/v1/config/reload");
+
+    // Typed and sent: taken in, the hold clears.
+    await tabTo(page, review);
+    await page.keyboard.press("Enter");
+    await expect(dialog).toBeVisible();
+    await expect(field).toHaveValue("");
+    await tabTo(page, field);
+    await page.keyboard.type("drops");
+    await tabTo(page, yes);
+    await page.keyboard.press("Enter");
+    await expect(page).toHaveURL(`${served.origin}/`);
+    expect((await hold(request, served)).held).toBe(false);
+    const last = JSON.parse(seen.confirmBodies.at(-1) ?? "{}") as { confirmToken?: string; typedSourceIds?: string[] };
+    expect(last.typedSourceIds).toEqual(["drops"]);
+    expect(last.confirmToken).toMatch(TOKEN);
   });
 });
 

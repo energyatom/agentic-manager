@@ -9,24 +9,50 @@
 // the dialog opens, and is what Return and Escape do. The widening button is
 // the secondary button, named by its effect (DR-411: never the destructive
 // confirm's colours). Each sentence is a text child, never markup.
-import { useCallback, useEffect, useId, useLayoutEffect, useRef } from "react";
+//
+// Security review round 1: each sentence keeps the API's untrusted flag and
+// an untrusted one is drawn in the untrusted well (`SentenceList`, M1); call
+// 1's words are shown before the buttons, and a Reload that sets a Source to
+// `cleanup: delete` asks for each Source id typed by the person, exactly,
+// before the widening button works (story 4.18c, M2); a list that changed
+// since the page loaded is said to have changed (L2).
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import type { UntrustedTextDto } from "../api/generated/UntrustedTextDto";
 import { DialogPortal } from "../app/DialogRoot";
 import { confirmLabel, dialogTitle, type Refusal } from "./confirm";
+import { SentenceList } from "./SentenceList";
 import "./confirm.css";
 
 export interface WideningDialogProps {
   open: boolean;
-  /** Each widening's effect sentence, as the API gave it (plain text). */
-  sentences: string[];
+  /** Each widening's effect sentence, as the API gave it (text and flag). */
+  sentences: UntrustedTextDto[];
+  /** Call 1's own words (the server's, shown as text). */
+  words: string;
+  /** The Source ids to type before confirming (none when nothing deletes). */
+  sourceIdsToType: string[];
+  /** How many changes the page listed when it was opened. */
+  pageCount: number;
   /** A confirm is on its way: the widening button waits. */
   busy: boolean;
   /** Why the last confirm did not go through, in the server's words. */
   refusal: Refusal | null;
   onKeep(): void;
-  onConfirm(): void;
+  /** Confirms, with the Source ids as the person typed them. */
+  onConfirm(typedSourceIds: string[]): void;
 }
 
-export function WideningDialog({ open, sentences, busy, refusal, onKeep, onConfirm }: WideningDialogProps) {
+export function WideningDialog({
+  open,
+  sentences,
+  words,
+  sourceIdsToType,
+  pageCount,
+  busy,
+  refusal,
+  onKeep,
+  onConfirm,
+}: WideningDialogProps) {
   const dialog = useRef<HTMLDialogElement>(null);
   const yes = useRef<HTMLButtonElement>(null);
   const opener = useRef<Element | null>(null);
@@ -35,6 +61,9 @@ export function WideningDialog({ open, sentences, busy, refusal, onKeep, onConfi
   const titleId = `${base}-title`;
   const leadId = `${base}-lead`;
   const count = sentences.length;
+  // What the person typed for each Source id; never filled in for them.
+  const [typed, setTyped] = useState<string[]>(() => sourceIdsToType.map(() => ""));
+  const allTyped = sourceIdsToType.every((id, i) => typed[i] === id);
 
   const wanted = useRef(open);
   wanted.current = open;
@@ -98,13 +127,48 @@ export function WideningDialog({ open, sentences, busy, refusal, onKeep, onConfi
             ? "This widens what the project's seats can touch."
             : "Each one widens what the project's seats can touch. They apply together, or not at all."}
         </p>
-        <ol className="widening-list" aria-label="Changes">
-          {sentences.map((sentence, i) => (
-            <li key={i} className="widening-item">
-              {sentence}
-            </li>
-          ))}
-        </ol>
+        {count !== pageCount && (
+          <p className="widening-changed">
+            The list changed since this page loaded: it now holds {count === 1 ? "1 change" : `${count} changes`}. Read
+            them again before you confirm.
+          </p>
+        )}
+        <SentenceList
+          sentences={sentences}
+          label="Changes"
+          ordered
+          listClass="widening-list"
+          itemClass="widening-item"
+        />
+        {words !== "" && <p className="widening-words">{words}</p>}
+        {sourceIdsToType.length > 0 && (
+          <div className="widening-typed">
+            <p className="widening-warning">
+              Deleting dropped files cannot be undone. Type the id of each Source that will delete them to confirm.
+            </p>
+            {sourceIdsToType.map((id, i) => (
+              <div key={id} className="widening-type">
+                <label htmlFor={`${base}-type-${i}`}>
+                  Type <code>{id}</code> to confirm
+                </label>
+                <input
+                  id={`${base}-type-${i}`}
+                  className="field"
+                  type="text"
+                  value={typed[i] ?? ""}
+                  autoComplete="off"
+                  autoCapitalize="off"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    setTyped((now) => now.map((t, j) => (j === i ? value : t)));
+                  }}
+                />
+              </div>
+            ))}
+          </div>
+        )}
         {refusal !== null && (
           <p className="widening-refusal" role="alert">
             {refusal.fix === undefined ? refusal.message : `${refusal.message} ${refusal.fix}`}
@@ -118,8 +182,10 @@ export function WideningDialog({ open, sentences, busy, refusal, onKeep, onConfi
             ref={yes}
             type="button"
             className="button-secondary widening-confirm"
-            disabled={busy}
-            onClick={onConfirm}
+            disabled={busy || !allTyped}
+            onClick={() => {
+              if (!busy && allTyped) onConfirm([...typed]);
+            }}
           >
             {confirmLabel(count)}
           </button>

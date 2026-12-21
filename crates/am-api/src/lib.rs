@@ -688,6 +688,11 @@ pub struct ConfirmIssuedDto {
     /// Story 4.33b: an apply's or an Undo's diff, shown before confirming.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<ApplyPreviewDto>,
+    /// Story 5.20 (story 4.18c's contract, as data): the Source ids a
+    /// Reload sets to `cleanup: delete`, each to be typed by the person and
+    /// sent back as `typedSourceIds` on call 2. Omitted when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ids_to_type: Option<Vec<String>>,
 }
 
 /// Story 4.3: the private `confirm.token` frame's data, sent on one

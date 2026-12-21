@@ -17,4 +17,10 @@ words: string,
 /**
  * Story 4.33b: an apply's or an Undo's diff, shown before confirming.
  */
-preview?: ApplyPreviewDto | null, };
+preview?: ApplyPreviewDto | null, 
+/**
+ * Story 5.20 (story 4.18c's contract, as data): the Source ids a
+ * Reload sets to `cleanup: delete`, each to be typed by the person and
+ * sent back as `typedSourceIds` on call 2. Omitted when none.
+ */
+sourceIdsToType?: Array<string> | null, };

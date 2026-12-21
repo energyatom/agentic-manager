@@ -220,6 +220,11 @@ const DIALOG_PAIRS: Array<{ id: string; fg: string; bg: string; kind: "text" | "
   { id: "refusal", fg: "err", bg: "err-fill", kind: "text" },
   { id: "banner", fg: "warn", bg: "warn-fill", kind: "text" },
   { id: "list well", fg: "ink", bg: "surface-2", kind: "text" },
+  // Security review round 1, M1: the untrusted well (DESIGN "Untrusted
+  // well"): its sentences in `ink-2`, its label in `warn`. The 3px edge is
+  // decorative; the label says what the well means.
+  { id: "untrusted sentence", fg: "ink-2", bg: "untrusted", kind: "text" },
+  { id: "untrusted label", fg: "warn", bg: "untrusted", kind: "text" },
 ];
 
 describe("the confirmation dialog's colours (story 5.20, DR-411)", () => {
@@ -241,6 +246,22 @@ describe("the confirmation dialog's colours (story 5.20, DR-411)", () => {
     // `err` appears only as the refusal's words (on `err-fill`), never as a fill.
     expect(css).not.toMatch(/background[^;]*var\(--err\)/);
     expect(css).not.toContain("destructive");
+  });
+
+  it("draws the untrusted well with DESIGN.md's untrusted tokens (security review round 1, M1)", () => {
+    const css = readFileSync(join(ROOT, "web/src/confirm/confirm.css"), "utf8");
+    const block = (selector: string) => {
+      const m = new RegExp(`${selector.replace(/\./g, "\\.")}\\s*\\{([^}]*)\\}`).exec(css);
+      expect(m, `${selector} is a rule of confirm.css`).not.toBeNull();
+      return m![1]!;
+    };
+    const well = block(".untrusted-well");
+    expect(well).toMatch(/background[^;]*var\(--untrusted\)/);
+    expect(well).toMatch(/border-left:[^;]*var\(--untrusted-edge\)/);
+    expect(block(".untrusted-label")).toMatch(/color:\s*var\(--warn\)/);
+    const text = block(".untrusted-text");
+    expect(text).toMatch(/color:\s*var\(--ink-2\)/);
+    expect(text).toMatch(/var\(--font-mono\)/);
   });
 });
 

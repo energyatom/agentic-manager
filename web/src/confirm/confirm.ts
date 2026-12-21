@@ -10,6 +10,7 @@
 import type { Api } from "../api/client";
 import type { ConfigReloadedDto } from "../api/generated/ConfigReloadedDto";
 import type { ConfirmIssuedDto } from "../api/generated/ConfirmIssuedDto";
+import type { UntrustedTextDto } from "../api/generated/UntrustedTextDto";
 
 export const RELOAD_PATH = "/api/v1/config/reload";
 export const HOLD_PATH = "/hold";
@@ -120,7 +121,14 @@ export interface Refusal {
   fix?: string;
 }
 
-export type ReviewStart = ({ ok: true; requestId: string; sentences: string[]; words: string }) | ({ ok: false } & Refusal);
+/**
+ * What call 1 gave to review: each sentence as the API sent it (its
+ * `untrusted` flag kept, AD-10), the server's words, and the Source ids the
+ * person must type (story 4.18c), none when nothing deletes.
+ */
+export type ReviewStart =
+  | { ok: true; requestId: string; sentences: UntrustedTextDto[]; words: string; sourceIdsToType: string[] }
+  | ({ ok: false } & Refusal);
 export type ConfirmOutcome = { ok: true } | ({ ok: false } & Refusal);
 
 const refused = (message: string, fix?: string): { ok: false } & Refusal =>
@@ -145,12 +153,25 @@ export async function startReview(api: Api, waiter: TokenWaiter, waitMs = TOKEN_
       "Reload this page, then review the changes again.",
     );
   }
-  const sentences = (issued.preview?.widenings ?? []).map((w) => w.text);
-  return { ok: true, requestId: issued.requestId, sentences, words: issued.words };
+  return {
+    ok: true,
+    requestId: issued.requestId,
+    sentences: issued.preview?.widenings ?? [],
+    words: issued.words,
+    sourceIdsToType: issued.sourceIdsToType ?? [],
+  };
 }
 
-/** Call 2: the named widening's confirm, with `requestId`'s token only. */
-export async function confirmReview(api: Api, waiter: TokenWaiter, requestId: string): Promise<ConfirmOutcome> {
+/**
+ * Call 2: the named widening's confirm, with `requestId`'s token only, and
+ * the Source ids the person typed (sent only when a Source deletes).
+ */
+export async function confirmReview(
+  api: Api,
+  waiter: TokenWaiter,
+  requestId: string,
+  typedSourceIds: string[] = [],
+): Promise<ConfirmOutcome> {
   const token = waiter.take(requestId);
   waiter.clear();
   if (token === null) {
@@ -159,12 +180,16 @@ export async function confirmReview(api: Api, waiter: TokenWaiter, requestId: st
       "Review the changes again.",
     );
   }
-  const answer = await api.post<ConfigReloadedDto>(RELOAD_PATH, { confirmToken: token });
+  const body = typedSourceIds.length > 0 ? { confirmToken: token, typedSourceIds } : { confirmToken: token };
+  const answer = await api.post<ConfigReloadedDto>(RELOAD_PATH, body);
   waiter.clear();
   if (!answer.ok) return refused(answer.error.message, answer.error.fix ?? undefined);
   if (answer.status !== 200) return refused(NOT_CONFIRMED, "Review the changes again.");
   return { ok: true };
 }
+
+/** The words the untrusted well wears (DESIGN "Untrusted well"). */
+export const UNTRUSTED_LABEL = "⚠ Untrusted · from the project's files";
 
 /** Keep current access: forgets the token; nothing is sent. */
 export function keepCurrentAccess(waiter: TokenWaiter): void {

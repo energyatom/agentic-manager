@@ -63,6 +63,75 @@
   white-space: pre-wrap;
 }
 
+/* Security review round 1, M1 (DESIGN "Untrusted well"): text from the
+   project's files, shown as data. `untrusted` background, an
+   `untrusted-edge` three line-widths wide on the left, a faint 135° hatch, the label in `warn`
+   caption, the sentences in `mono` `ink-2`. The edge and hatch are
+   decorative; the label says what the well means. */
+.untrusted-well {
+  padding: var(--space-2) var(--space-3);
+  border-left: calc(var(--line-width) * 3) solid var(--untrusted-edge);
+  border-radius: var(--radius-md);
+  background: var(--untrusted);
+  background-image: repeating-linear-gradient(
+    135deg,
+    transparent 0 var(--space-2),
+    color-mix(in srgb, var(--untrusted-edge) 8%, transparent) var(--space-2) calc(var(--space-2) + var(--line-width))
+  );
+}
+
+.untrusted-label {
+  margin: 0 0 var(--space-1);
+  color: var(--warn);
+  font-size: var(--caption-size);
+  line-height: var(--caption-line);
+  letter-spacing: var(--caption-tracking);
+}
+
+.untrusted-list {
+  margin: 0;
+  padding-left: var(--space-6);
+}
+
+.untrusted-text {
+  color: var(--ink-2);
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.untrusted-text + .untrusted-text {
+  margin-top: var(--space-2);
+}
+
+.widening-changed,
+.widening-words {
+  margin: var(--space-2) 0;
+  color: var(--ink-2);
+}
+
+/* Story 4.18c: the Source ids the person types before a delete is taken in. */
+.widening-typed {
+  margin-top: var(--space-3);
+}
+
+.widening-warning {
+  margin: 0 0 var(--space-2);
+  color: var(--ink);
+  font-weight: var(--weight-semibold);
+}
+
+.widening-type {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin-top: var(--space-2);
+}
+
+.widening-type code {
+  font-family: var(--font-mono);
+}
+
 .widening-refusal {
   margin: var(--space-3) 0 0;
   padding: var(--space-2) var(--space-3);

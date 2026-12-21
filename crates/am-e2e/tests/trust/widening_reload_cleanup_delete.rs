@@ -58,6 +58,10 @@ async fn cleanup_delete_is_confirmed_only_with_the_source_id_typed() {
         "call 1 asks for the Source id typed: {}",
         issued.words
     );
+    // Story 5.20, security review round 1 (M2): call 1 also names the ids
+    // to type as data, so the UI never reads them out of the words.
+    let wire = serde_json::to_value(&issued).unwrap();
+    assert_eq!(wire["sourceIdsToType"], json!(["drops"]), "{wire}");
 
     // The token alone: refused, nothing written, the token used up.
     let r = s.reload(&session, &with_token(&token)).await;

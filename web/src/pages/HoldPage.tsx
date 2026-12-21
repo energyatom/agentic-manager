@@ -1,12 +1,14 @@
 // Story 5.20 (AD-16; EXPERIENCE State Patterns "Changed on disk · widens
 // access"): the held-project page. While `GET /api/v1/config/hold` says the
 // project is held, the shell opens here first. It lists every widening by
-// its sentence (text only), and one "Review N changes…" opens the one
+// its sentence (text only; an untrusted one in the untrusted well, security
+// review round 1), and one "Review N changes…" opens the one
 // confirmation dialog. Confirming is the UI-class Reload with the confirm
 // token; nothing else on this page writes anything.
 import { useRef, useState } from "react";
 import type { Api } from "../api/client";
 import type { ConfigHoldDto } from "../api/generated/ConfigHoldDto";
+import type { UntrustedTextDto } from "../api/generated/UntrustedTextDto";
 import {
   confirmReview,
   keepCurrentAccess,
@@ -16,6 +18,7 @@ import {
   type TokenWaiter,
 } from "../confirm/confirm";
 import "../confirm/confirm.css";
+import { SentenceList } from "../confirm/SentenceList";
 import { WideningDialog } from "../confirm/WideningDialog";
 
 export interface HoldPageProps {
@@ -29,11 +32,19 @@ export interface HoldPageProps {
   navigate(path: string): void;
 }
 
+/** What call 1 gave to review (security review round 1: flags, words, ids kept). */
+interface Review {
+  requestId: string;
+  sentences: UntrustedTextDto[];
+  words: string;
+  sourceIdsToType: string[];
+}
+
 type Phase =
   | { kind: "idle" }
   | { kind: "starting" }
-  | { kind: "open"; requestId: string; sentences: string[] }
-  | { kind: "confirming"; requestId: string; sentences: string[] };
+  | ({ kind: "open" } & Review)
+  | ({ kind: "confirming" } & Review);
 
 const KEPT = "Nothing changed. The project stays held, and nothing runs until you review it.";
 
@@ -63,8 +74,7 @@ export function HoldPage({ hold, api, waiter, onConfirmed, onRefresh, navigate }
     );
   }
 
-  const sentences = hold.widenings.map((w) => w.text);
-  const count = sentences.length;
+  const count = hold.widenings.length;
 
   const review = async () => {
     if (busy.current) return;
@@ -75,7 +85,8 @@ export function HoldPage({ hold, api, waiter, onConfirmed, onRefresh, navigate }
     const started = await startReview(api, waiter);
     busy.current = false;
     if (started.ok) {
-      setPhase({ kind: "open", requestId: started.requestId, sentences: started.sentences });
+      const { requestId, sentences, words, sourceIdsToType } = started;
+      setPhase({ kind: "open", requestId, sentences, words, sourceIdsToType });
     } else {
       setPhase({ kind: "idle" });
       setRefusal(started.fix === undefined ? { message: started.message } : { message: started.message, fix: started.fix });
@@ -90,11 +101,11 @@ export function HoldPage({ hold, api, waiter, onConfirmed, onRefresh, navigate }
     setNote(KEPT);
   };
 
-  const confirm = async () => {
+  const confirm = async (typedSourceIds: string[]) => {
     if (phase.kind !== "open" || busy.current) return;
     busy.current = true;
-    setPhase({ kind: "confirming", requestId: phase.requestId, sentences: phase.sentences });
-    const out = await confirmReview(api, waiter, phase.requestId);
+    setPhase({ ...phase, kind: "confirming" });
+    const out = await confirmReview(api, waiter, phase.requestId, typedSourceIds);
     busy.current = false;
     setPhase({ kind: "idle" });
     if (out.ok) {
@@ -118,13 +129,13 @@ export function HoldPage({ hold, api, waiter, onConfirmed, onRefresh, navigate }
           : "Its config on disk grants more than you approved on this Mac. Nothing runs on its own or by hand until you review it."}
       </p>
       {count > 0 ? (
-        <ul className="hold-list" aria-label="What it grants">
-          {sentences.map((sentence, i) => (
-            <li key={i} className="hold-item">
-              {sentence}
-            </li>
-          ))}
-        </ul>
+        <SentenceList
+          sentences={hold.widenings}
+          label="What it grants"
+          ordered={false}
+          listClass="hold-list"
+          itemClass="hold-item"
+        />
       ) : (
         <p className="hold-item">{hold.words}</p>
       )}
@@ -157,10 +168,13 @@ export function HoldPage({ hold, api, waiter, onConfirmed, onRefresh, navigate }
         <WideningDialog
           open
           sentences={phase.sentences}
+          words={phase.words}
+          sourceIdsToType={phase.sourceIdsToType}
+          pageCount={count}
           busy={phase.kind === "confirming"}
           refusal={null}
           onKeep={keep}
-          onConfirm={() => void confirm()}
+          onConfirm={(typed) => void confirm(typed)}
         />
       )}
     </section>

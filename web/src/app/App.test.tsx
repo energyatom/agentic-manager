@@ -232,8 +232,14 @@ describe("the app shell", () => {
     render(<App env={env} />);
     expect(await screen.findByRole("heading", { level: 1, name: "This project is held" })).toBeTruthy();
     expect(replaced.at(-1)).toBe("/hold");
-    const listed = within(screen.getByRole("list", { name: "What it grants" })).getAllByRole("listitem");
+    const list = screen.getByRole("list", { name: "What it grants" });
+    const listed = within(list).getAllByRole("listitem");
     expect(listed.map((li) => li.textContent)).toEqual(HELD.widenings.map((w) => w.text));
+    // Security review round 1, M1: the sentences are untrusted, so they sit
+    // in the untrusted well, apart from the page's own words.
+    const well = screen.getByRole("group", { name: "⚠ Untrusted · from the project's files" });
+    expect(well.contains(list)).toBe(true);
+    expect(well.contains(screen.getByRole("heading", { level: 1, name: "This project is held" }))).toBe(false);
     expect(screen.getByRole("button", { name: "Review 2 changes…" })).toBeTruthy();
     // No banner on the held page itself.
     expect(screen.queryByRole("region", { name: "Project hold" })).toBeNull();
