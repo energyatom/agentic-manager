@@ -346,6 +346,17 @@ hitl = false
 risk = "medium"
 
 [[entry]]
+id = 44
+type = "story"
+title = "The untrusted fence carries a per-request marker, and near-miss closing tags are neutralised"
+description = "(Owner decision in the register assignment table of 2026-12-20, `docs/register-assignments-2026-12-20.md`, proposal 2; register DR-128, which story 9 did not build; arch AD-10, AD-27.) Every untrusted fence the provider adapters render (am-providers `common.rs`: `<untrusted-data ...>` around fenced text, tool results and text-fallback files, and the `<untrusted-file ...>` label before a native file part) carries one fresh, unpredictable marker per model request, in its opening and its closing tag, drawn from the OS random source through am-domain's pinned `uuid` (no new crate); all fences of one request share it, and no two requests do. The marker is not journaled and is no part of any label, so the journal, drill-down and resume's part-by-part check are unchanged. Inside the data, every closing fence tag a model may read as one is neutralised (its `<` written `&lt;`, the rest kept): the literal and JSON-escaped forms 3.5 and 3.22 handle, and now also near-misses with zero-width or other hidden characters, combining marks, Unicode whitespace, fullwidth, small-form and look-alike `<` and `/`, and look-alike letters (fullwidth, mathematical, circled, Cyrillic, Greek and Armenian forms) in `untrusted`; so a replayed marker from an earlier request is neutralised too. Text with no such form is rendered byte for byte as before. Nothing becomes an `Instruction`, no content type, taint or label changes, the fence line's fixed words are unchanged, and the trusted block and owner-note headings are unchanged. No migration, no config field, no API change."
+verify = "Written first, failing, with the red run logged: in every adapter's request body (Anthropic, OpenAI-compatible, OpenAI Responses, Ollama native), a forged closing tag in a document, a table row, an MCP tool result, a seat reference file read as a text file and a tainted loop-back note, in each near-miss form, comes out with its `<` written `&lt;`, and the fence's only closing tag is its own, at its end, carrying the request's marker; two requests built from the same parts carry different markers, and every fence of one request carries the same one; a previous request's closing tag, marker and all, placed in the data of the next is neutralised; text with no near-miss is rendered as written; the existing fence tests are updated only where they pin the tag's exact text, each listed in the plan."
+covers = ["R10"]
+after = [9]
+hitl = false
+risk = "high"
+
+[[entry]]
 id = 19
 type = "story"
 title = "The Company A sample ships synthetic drop files for Table T1"

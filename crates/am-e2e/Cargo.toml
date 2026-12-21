@@ -230,6 +230,10 @@ name = "taint_prompt_fence"
 path = "tests/trust/taint_prompt_fence.rs"
 
 [[test]]
+name = "taint_fence_marker"
+path = "tests/trust/taint_fence_marker.rs"
+
+[[test]]
 name = "taint_prompt_names_only"
 path = "tests/trust/taint_prompt_names_only.rs"
 

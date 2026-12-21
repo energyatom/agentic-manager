@@ -22,8 +22,9 @@
 use std::sync::{Arc, Mutex};
 
 use am_domain::{
-    CancelSignal, ChatOutcome, ChatRequest, EgressClient, EventSink, FileKind, HttpRequest, Part,
-    ProviderError, Role, StopReason, StreamEvent, ToolCall, UntrustedContent, Usage,
+    CancelSignal, ChatOutcome, ChatRequest, EgressClient, EventSink, FenceMarker, FileKind,
+    HttpRequest, Part, ProviderError, Role, StopReason, StreamEvent, ToolCall, UntrustedContent,
+    Usage,
 };
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -65,6 +66,8 @@ fn wrong_role() -> ProviderError {
 
 /// The Responses request body for `req`.
 pub fn request_body(req: &ChatRequest) -> Result<Value, ProviderError> {
+    // Story 4.44: one fresh marker for every fence of this request.
+    let marker = FenceMarker::fresh();
     let mut input = Vec::new();
     for m in &req.messages {
         match m.role {
@@ -82,14 +85,14 @@ pub fn request_body(req: &ChatRequest) -> Result<Value, ProviderError> {
                         Part::Untrusted(d) => match d.content() {
                             UntrustedContent::Text(t) => content.push(json!({
                                 "type": "input_text",
-                                "text": render_untrusted_data(d, t),
+                                "text": render_untrusted_data(&marker, d, t),
                             })),
                             UntrustedContent::File(f) => {
                                 let refuse = || {
                                     ProviderError::unsupported(&f.name, &f.media_type, &req.model)
                                 };
                                 content.push(
-                                    json!({"type": "input_text", "text": file_label(d.label(), f)}),
+                                    json!({"type": "input_text", "text": file_label(&marker, d.label(), f)}),
                                 );
                                 let data_url =
                                     || format!("data:{};base64,{}", f.media_type, b64(&f.bytes));
@@ -121,7 +124,7 @@ pub fn request_body(req: &ChatRequest) -> Result<Value, ProviderError> {
                                             .map_err(|_| refuse())?;
                                         content.push(json!({
                                             "type": "input_text",
-                                            "text": render_untrusted_data(d, &text),
+                                            "text": render_untrusted_data(&marker, d, &text),
                                         }))
                                     }
                                     FileKind::Image | FileKind::Other => return Err(refuse()),
@@ -133,7 +136,7 @@ pub fn request_body(req: &ChatRequest) -> Result<Value, ProviderError> {
                             content: d,
                         } => {
                             let text = match d.content() {
-                                UntrustedContent::Text(t) => render_untrusted_data(d, t),
+                                UntrustedContent::Text(t) => render_untrusted_data(&marker, d, t),
                                 UntrustedContent::File(f) => {
                                     return Err(ProviderError::unsupported(
                                         &f.name,

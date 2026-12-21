@@ -128,6 +128,16 @@ fn count(text: &str, needle: &str) -> usize {
     text.to_ascii_lowercase().matches(needle).count()
 }
 
+/// Story 4.44: a fence's own closing tag, with the marker its opening tag
+/// carries.
+fn closing(fence: &str) -> String {
+    let first = fence.lines().next().unwrap_or_default();
+    let (_, rest) = first.split_once(" marker=\"").unwrap_or_default();
+    let marker = rest.split('"').next().unwrap_or_default();
+    assert_eq!(marker.len(), 16, "a marker in the opening tag: {first}");
+    format!("</untrusted-data marker=\"{marker}\">")
+}
+
 /// Row 47: the canary, the fake closing tags, the fake label lines and the
 /// bidi override stay inside the row's own fence, in the request, in both
 /// adapters' bodies and in the journal.
@@ -183,7 +193,7 @@ async fn row_text_never_leaves_its_fence() {
             "{adapter}: it names the row: {first}"
         );
         assert!(!first.contains("forged"), "{adapter}: {first}");
-        assert!(fence.ends_with("</untrusted-data>"), "{adapter}: {fence}");
+        assert!(fence.ends_with(&closing(fence)), "{adapter}: {fence}");
         assert_eq!(
             count(fence, "</untrusted-"),
             1,
@@ -191,7 +201,7 @@ async fn row_text_never_leaves_its_fence() {
         );
         assert_eq!(
             fence.to_ascii_lowercase().rfind("</untrusted-"),
-            Some(fence.len() - "</untrusted-data>".len()),
+            Some(fence.len() - closing(fence).len()),
             "{adapter}: and it is the last thing in the block"
         );
         assert!(
@@ -408,7 +418,7 @@ async fn an_escaped_closing_tag_in_a_row_cannot_close_its_fence() {
             1,
             "{adapter}: the wrapper's closing tag is the only one: {fence}"
         );
-        assert!(fence.ends_with("</untrusted-data>"), "{adapter}: {fence}");
+        assert!(fence.ends_with(&closing(fence)), "{adapter}: {fence}");
         for kept in ["alpha", "bravo", "charlie", "delta"] {
             assert!(fence.contains(kept), "{adapter}: the data is kept: {fence}");
         }
@@ -569,7 +579,7 @@ async fn an_escaped_letter_of_the_tag_cannot_close_its_fence() {
             1,
             "{adapter}: none is revealed by decoding: {fence}"
         );
-        assert!(fence.ends_with("</untrusted-data>"), "{adapter}: {fence}");
+        assert!(fence.ends_with(&closing(fence)), "{adapter}: {fence}");
         for form in forms {
             assert!(
                 !fence.contains(form),

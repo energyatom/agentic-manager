@@ -32,9 +32,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use am_domain::{
-    BoxFuture, Caller, CancelSignal, ChatOutcome, ChatRequest, EgressClient, EventSink, FileInputs,
-    FileKind, HttpRequest, HttpResponse, LlmProvider, ModelCapabilities, Part, ProviderError,
-    RawStreamSink, Role, StopReason, StreamEvent, ToolCall, UntrustedContent, Usage, check_files,
+    BoxFuture, Caller, CancelSignal, ChatOutcome, ChatRequest, EgressClient, EventSink,
+    FenceMarker, FileInputs, FileKind, HttpRequest, HttpResponse, LlmProvider, ModelCapabilities,
+    Part, ProviderError, RawStreamSink, Role, StopReason, StreamEvent, ToolCall, UntrustedContent,
+    Usage, check_files,
 };
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -142,6 +143,8 @@ impl OllamaNativeProvider {
     }
 
     pub fn request_body(&self, req: &ChatRequest) -> Result<Value, ProviderError> {
+        // Story 4.44: one fresh marker for every fence of this request.
+        let marker = FenceMarker::fresh();
         let mut messages = Vec::new();
         if !req.system.is_empty() {
             let text = req
@@ -182,10 +185,10 @@ impl OllamaNativeProvider {
                             Part::Trusted(t) => texts.push(render_trusted(t)),
                             Part::Untrusted(d) => match d.content() {
                                 UntrustedContent::Text(t) => {
-                                    texts.push(render_untrusted_data(d, t))
+                                    texts.push(render_untrusted_data(&marker, d, t))
                                 }
                                 UntrustedContent::File(f) => {
-                                    texts.push(file_label(d.label(), f));
+                                    texts.push(file_label(&marker, d.label(), f));
                                     match f.kind() {
                                         FileKind::Image
                                             if self.capabilities(&req.model).reads_images
@@ -206,7 +209,7 @@ impl OllamaNativeProvider {
                                                     )
                                                 },
                                             )?;
-                                            texts.push(render_untrusted_data(d, &text));
+                                            texts.push(render_untrusted_data(&marker, d, &text));
                                         }
                                         _ => {
                                             return Err(ProviderError::unsupported(
@@ -223,7 +226,9 @@ impl OllamaNativeProvider {
                                 content: d,
                             } => {
                                 let text = match d.content() {
-                                    UntrustedContent::Text(t) => render_untrusted_data(d, t),
+                                    UntrustedContent::Text(t) => {
+                                        render_untrusted_data(&marker, d, t)
+                                    }
                                     UntrustedContent::File(f) => {
                                         return Err(ProviderError::unsupported(
                                             &f.name,

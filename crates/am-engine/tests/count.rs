@@ -82,3 +82,41 @@ fn call_ids_count_by_their_bytes() {
         "all three"
     );
 }
+
+/// One user part, with no checked window.
+fn one_part(part: Part) -> ChatRequest {
+    ChatRequest {
+        model: "m".into(),
+        system: vec![],
+        messages: vec![Message {
+            role: Role::User,
+            parts: vec![part],
+        }],
+        tools: vec![],
+        max_output_tokens: 64,
+        context_window: am_domain::CheckedWindow::no_window_checked(),
+    }
+}
+
+/// Story 4.44, review round 1 (DR-408): a file part renders a marked file
+/// label before its content (and, for a text file, a marked fence around
+/// it), so the window check counts at least 200 bytes (66 tokens) more for
+/// it than for the same text as a fenced text part. The reservation's count
+/// is unchanged.
+#[test]
+fn a_file_part_counts_its_label_too() {
+    use am_engine::count::window_tokens;
+    let text = "x".repeat(3000);
+    let as_text = one_part(Part::Untrusted(UntrustedData::text("file:a", text.clone())));
+    let as_file = one_part(Part::Untrusted(UntrustedData::file(
+        "file:a",
+        am_domain::FilePart {
+            name: String::new(),
+            media_type: "text/plain".into(),
+            bytes: text.into_bytes(),
+        },
+    )));
+    assert_eq!(prompt_tokens(&as_text), prompt_tokens(&as_file));
+    let extra = window_tokens(&as_file) - window_tokens(&as_text);
+    assert!(extra >= 200 / 3, "extra {extra}");
+}
