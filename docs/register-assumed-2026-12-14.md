@@ -1,5 +1,18 @@
 # "(assumed)" register rows for approval, 2026-12-14
 
+## Approved by the owner 2026-12-16 (applied 2026-12-21)
+
+The owner approved all 8 batches below on 2026-12-16 ("approve all"), and confirmed it on 2026-12-21. Every recommendation was applied to `docs/deferred-register.md` and every `(assumed)` mark on a register row was removed (79 rows unmarked; the three mentions that remain in that file's own header text describe the mark and are not rows).
+
+- Value changes made in this pass: DR-075 must-close yes to no; DR-083 no to yes; DR-312 no to yes.
+- Value changes already in the register before this pass (the owner-approved register table of 2026-12-21, which also placed the targets): DR-081, DR-091, DR-129, DR-168, DR-039, DR-052, DR-151. Those rows carried no mark any more.
+- DR-395: kept as it stands; the stricter rule stays and story 5.14 fixes its words.
+- DR-400: Target 5.5 (the classifier gets the confirmed destinations) and 5.14 (the comment fix); the row and the register agree.
+- DR-405: the owner decision of 2026-12-21 is to rename the test files, not to add an AD-33 note. The row now says so (story 5.14 renames the files; AD-33 is not changed, so nothing is owed to the architect).
+- Every other row: confirmed as it stood, mark removed, text unchanged.
+
+The batch tables below are kept as they were approved.
+
 102 rows; 10 changes recommended (listed first in each batch). "Current" is the must-close mark and status in `docs/deferred-register.md`.
 
 To approve, say "approve batch 3" (or "approve all"), naming any exceptions: "approve batch 3 except DR-075". Approving applies the recommendation and removes the "(assumed)" mark.
