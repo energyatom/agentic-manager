@@ -87,6 +87,7 @@ export function OrgPage({ org, live, budgets, storage = pageStorage(), onOpen }:
   const [zoom, setZoom] = useState(1);
   const [note, setNote] = useState("");
   const viewport = useRef<HTMLDivElement>(null);
+  const pageRef = useRef<HTMLElement>(null);
   const plane = useRef<HTMLDivElement>(null);
   const scrollTo = useRef<string | null>(null);
 
@@ -176,6 +177,16 @@ export function OrgPage({ org, live, budgets, storage = pageStorage(), onOpen }:
   useEffect(() => {
     const onKey = (event: globalThis.KeyboardEvent) => {
       if (!(event.metaKey || event.ctrlKey)) return;
+      // Only from the chart (or with nothing focused): never from a field, dialog or other
+      // widget outside it, where ⌘0 and ⌘+ belong to the browser and ⇧⌘E to that widget.
+      const target = event.target;
+      const outside =
+        target instanceof Node &&
+        target !== document &&
+        target !== document.body &&
+        target !== document.documentElement &&
+        !(pageRef.current?.contains(target) ?? false);
+      if (outside) return;
       const key = event.key;
       if (event.shiftKey && (key === "e" || key === "E")) {
         event.preventDefault();
@@ -389,7 +400,7 @@ export function OrgPage({ org, live, budgets, storage = pageStorage(), onOpen }:
   const origin: Box = { x: 0, y: 0, width: 0, height: 0 };
 
   return (
-    <section className="page org-page">
+    <section className="page org-page" ref={pageRef}>
       <div className="org-bar">
         <h1 className="page-title">Org</h1>
         <div className="org-controls">

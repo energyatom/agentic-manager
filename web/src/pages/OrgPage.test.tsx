@@ -4,7 +4,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BudgetsDto } from "../api/generated/BudgetsDto";
-import { applyEvent, EMPTY_LIVE, type LiveState } from "../org/live";
+import { applyEvent, EMPTY_LIVE, type LiveState, weekStart } from "../org/live";
 import { sampleOrg } from "../org/testOrg";
 import { OrgPage } from "./OrgPage";
 
@@ -32,7 +32,7 @@ class MemoryStorage implements Storage {
 
 const BUDGETS: BudgetsDto = {
   caps: [
-    { scope: "seat_week", key: "m1", period: "2026-W52", currency: "INR", settledMicro: 66_000_000, reservedMicro: 0, capMicro: 600_000_000, unchecked: 0 },
+    { scope: "seat_week", key: "m1", period: weekStart(new Date()), currency: "INR", settledMicro: 66_000_000, reservedMicro: 0, capMicro: 600_000_000, unchecked: 0 },
   ],
   alerts: [],
 };
@@ -231,6 +231,47 @@ describe("Fit and zoom", () => {
     fireEvent.click(screen.getByRole("button", { name: "Zoom in" }));
     fireEvent.click(screen.getByRole("button", { name: "Zoom out" }));
     expect(screen.getByRole("button", { name: "Fit" })).toBeDefined();
+  });
+
+  describe("the shortcuts only act from the chart", () => {
+    const scale = () => Number(screen.getByTestId("chart-scale").getAttribute("data-zoom"));
+
+    function elsewhere(tag: "input" | "textarea" | "dialog" | "select" | "outside") {
+      const host = document.createElement(tag === "outside" ? "div" : tag);
+      if (tag === "outside") host.tabIndex = 0;
+      if (tag === "dialog") host.setAttribute("role", "dialog");
+      document.body.append(host);
+      host.focus();
+      return host;
+    }
+
+    it.each(["input", "textarea", "select", "dialog", "outside"] as const)(
+      "Cmd+plus, Cmd+0 and Shift+Cmd+E do nothing from a %s outside the chart, and the browser keeps them",
+      (tag) => {
+        render(page());
+        const before = scale();
+        const host = elsewhere(tag);
+        const plus = new KeyboardEvent("keydown", { key: "+", metaKey: true, cancelable: true, bubbles: true });
+        host.dispatchEvent(plus);
+        key(host, { key: "0", metaKey: true });
+        key(host, { key: "E", metaKey: true, shiftKey: true });
+        expect(scale()).toBe(before);
+        expect(plus.defaultPrevented).toBe(false);
+        expect(item(/^Core team/).getAttribute("aria-expanded")).toBe("false");
+        host.remove();
+      },
+    );
+
+    it("still work from a seat or team in the tree and from the page's own buttons", () => {
+      render(page());
+      key(item(/^Core team/), { key: "E", metaKey: true, shiftKey: true });
+      expect(item(/^Core team/).getAttribute("aria-expanded")).toBe("true");
+      const before = scale();
+      key(screen.getByRole("button", { name: "Zoom in" }), { key: "+", metaKey: true });
+      expect(scale()).toBeGreaterThan(before);
+      key(item(/^Core team/), { key: "0", metaKey: true });
+      expect(scale()).toBeLessThanOrEqual(1);
+    });
   });
 
   it("keeps the browser's own zoom from also firing on Cmd+plus", () => {

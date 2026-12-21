@@ -10,7 +10,7 @@ export const WS_PROTOCOL_PREFIX = "am.csrf.";
 
 /** What the page needs of a WebSocket. */
 export interface EventSocket {
-  addEventListener(type: "message", listener: (event: { data: unknown }) => void): void;
+  addEventListener(type: "message" | "open" | "close", listener: (event: { data: unknown }) => void): void;
   close(): void;
 }
 
@@ -42,9 +42,30 @@ export class EventBus {
   publish(raw: unknown): void {
     for (const listener of [...this.listeners]) listener(raw);
   }
+
+  private reconnectListeners = new Set<() => void>();
+
+  /** Called when the socket is open again after a drop: events in between were missed. */
+  subscribeReconnect(listener: () => void): () => void {
+    this.reconnectListeners.add(listener);
+    return () => this.reconnectListeners.delete(listener);
+  }
+
+  reconnected(): void {
+    for (const listener of [...this.reconnectListeners]) listener();
+  }
 }
 
-/** Opens the session's socket; a confirm token goes to `waiter`, every other frame to `bus`. */
+const RETRY_FIRST_MS = 1_000;
+const RETRY_MAX_MS = 10_000;
+
+/**
+ * Opens the session's socket; a confirm token goes to `waiter`, every other
+ * frame to `bus`. When the socket drops it is opened again (1 s, then twice as
+ * long each time while the server stays down, to 10 s) until the page closes
+ * it, and the bus is told once it is open again, so a listener can read what
+ * it missed. The token handling is the same on every socket.
+ */
 export function connectEvents(
   open: OpenSocket,
   url: string,
@@ -52,11 +73,43 @@ export function connectEvents(
   waiter: TokenWaiter,
   bus?: EventBus,
 ): EventSocket {
-  const socket = open(url, `${WS_PROTOCOL_PREFIX}${csrf}`);
-  socket.addEventListener("message", (event) => {
-    const frame = parseTokenFrame(event.data);
-    if (frame !== null) waiter.receive(frame);
-    else bus?.publish(event.data);
-  });
-  return socket;
+  let current: EventSocket;
+  let stopped = false;
+  let everOpened = false;
+  let delay = RETRY_FIRST_MS;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const attach = () => {
+    const socket = open(url, `${WS_PROTOCOL_PREFIX}${csrf}`);
+    current = socket;
+    socket.addEventListener("message", (event) => {
+      const frame = parseTokenFrame(event.data);
+      if (frame !== null) waiter.receive(frame);
+      else bus?.publish(event.data);
+    });
+    socket.addEventListener("open", () => {
+      delay = RETRY_FIRST_MS;
+      if (everOpened) bus?.reconnected();
+      everOpened = true;
+    });
+    socket.addEventListener("close", () => {
+      if (stopped || socket !== current || timer !== null) return;
+      timer = setTimeout(() => {
+        timer = null;
+        if (!stopped) attach();
+      }, delay);
+      delay = Math.min(delay * 2, RETRY_MAX_MS);
+    });
+  };
+  attach();
+
+  return {
+    addEventListener: (type, listener) => current.addEventListener(type, listener),
+    close: () => {
+      stopped = true;
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+      current.close();
+    },
+  };
 }

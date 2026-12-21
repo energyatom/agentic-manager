@@ -229,10 +229,18 @@ test.describe("thirty seats", () => {
     const report = [fitWords, words("plain", plain), ...(traced === null ? [] : [words("traced", traced)])].join("\n");
     writeFileSync(join(info.outputDir, "org-30-seats-fps.txt"), `${report}\n`);
     info.annotations.push({ type: "fps", description: report.replace("\n", "; ") });
-    // 60 fps is a frame every 16.7 ms. One missed frame in three seconds is 57 fps, so the line is
-    // 55 fps with the 95th-percentile frame inside 20 ms; the numbers themselves are in the report.
-    expect(plain.fps, report).toBeGreaterThanOrEqual(55);
-    expect(plain.p95, report).toBeLessThanOrEqual(20);
-    if (traced !== null) expect(traced.fps, report).toBeGreaterThanOrEqual(55);
+    console.log(`[${browserName}] ${report}`);
+    // 60 fps is a frame every 16.7 ms. One missed frame in three seconds is 57 fps, so on Chromium
+    // (the "chromium" project; the ticket's 60 fps trace is a Chromium trace, and a local run on the
+    // installed Chrome counts too) the hard line is 55 fps with the 95th-percentile frame inside 20 ms.
+    // WebKit, Firefox and Edge on shared CI runners pace requestAnimationFrame by their own rules, so
+    // there the test still runs and logs its numbers, and holds a floor of 30 fps.
+    if (info.project.name === "chromium" || info.project.name.startsWith("local-")) {
+      expect(plain.fps, report).toBeGreaterThanOrEqual(55);
+      expect(plain.p95, report).toBeLessThanOrEqual(20);
+      if (traced !== null) expect(traced.fps, report).toBeGreaterThanOrEqual(55);
+    } else {
+      expect(plain.fps, report).toBeGreaterThanOrEqual(30);
+    }
   });
 });

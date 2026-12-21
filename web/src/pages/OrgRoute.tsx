@@ -8,7 +8,7 @@ import type { Api } from "../api/client";
 import type { EventBus } from "../api/events";
 import type { BudgetsDto } from "../api/generated/BudgetsDto";
 import type { OrgDto } from "../api/generated/OrgDto";
-import { applyEvent, applyStep, EMPTY_LIVE, type LiveState } from "../org/live";
+import { applyEvent, applyRead, EMPTY_LIVE, endRunningBefore, type LiveState } from "../org/live";
 import { OrgPage, type OpenTarget } from "./OrgPage";
 
 /** How long after an event the budgets are read again (events come in bursts). */
@@ -19,12 +19,19 @@ function isMovement(raw: unknown): boolean {
   return raw.includes('"step.updated"') || raw.includes('"run.updated"');
 }
 
-async function runningSteps(api: Api): Promise<unknown[]> {
+/** The steps of the runs that are running now; null when the read failed (then nothing is concluded from it). */
+async function runningSteps(api: Api): Promise<unknown[] | null> {
   const runs = await api.get<Array<{ id?: unknown; status?: unknown }>>("/api/v1/runs");
-  if (!runs.ok || !Array.isArray(runs.data)) return [];
+  if (!runs.ok || !Array.isArray(runs.data)) return null;
   const ids = runs.data.filter((r) => r.status === "running" && typeof r.id === "string").map((r) => r.id as string);
   const details = await Promise.all(ids.map((id) => api.get<{ steps?: unknown }>(`/api/v1/runs/${encodeURIComponent(id)}`)));
+  if (details.some((d) => !d.ok)) return null;
   return details.flatMap((d) => (d.ok && Array.isArray(d.data.steps) ? (d.data.steps as unknown[]) : []));
+}
+
+function stepId(step: unknown): string | null {
+  const id = typeof step === "object" && step !== null ? (step as { id?: unknown }).id : undefined;
+  return typeof id === "string" ? id : null;
 }
 
 export function OrgRoute({ org, api, bus, onOpen }: { org: OrgDto; api: Api; bus: EventBus; onOpen(target: OpenTarget): void }) {
@@ -39,12 +46,30 @@ export function OrgRoute({ org, api, bus, onOpen }: { org: OrgDto; api: Api; bus
         if (open && answer.ok) setBudgets(answer.data);
       });
     };
+    // `latest` is the state the page shows. A read that starts now stands at its `seq`,
+    // so an event that arrives while the read is out (a larger `seq`) is kept over it.
+    let latest = EMPTY_LIVE;
+    const show = (next: LiveState) => {
+      latest = next;
+      setLive(next);
+    };
+    const readRunning = () => {
+      const floor = latest.seq;
+      void runningSteps(api).then((steps) => {
+        if (!open || steps === null) return;
+        const ids = steps.map(stepId).filter((id): id is string => id !== null);
+        show(endRunningBefore(applyRead(latest, steps, floor), ids, floor));
+      });
+    };
     readBudgets();
-    void runningSteps(api).then((steps) => {
-      if (open) setLive((state) => steps.reduce<LiveState>(applyStep, state));
+    readRunning();
+    // The socket was down for a while: events in between were missed, so read again.
+    const offReconnect = bus.subscribeReconnect(() => {
+      readRunning();
+      readBudgets();
     });
     const off = bus.subscribe((raw) => {
-      setLive((state) => applyEvent(state, raw));
+      show(applyEvent(latest, raw));
       if (isMovement(raw) && timer.current === null) {
         timer.current = setTimeout(() => {
           timer.current = null;
@@ -55,6 +80,7 @@ export function OrgRoute({ org, api, bus, onOpen }: { org: OrgDto; api: Api; bus
     return () => {
       open = false;
       off();
+      offReconnect();
       if (timer.current !== null) clearTimeout(timer.current);
       timer.current = null;
     };

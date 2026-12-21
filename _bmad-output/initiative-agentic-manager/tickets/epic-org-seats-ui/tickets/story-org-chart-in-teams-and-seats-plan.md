@@ -21,7 +21,7 @@ warnings:
   - 'The ticket is not hitl, but it changes what the owner sees: the PR stays unmerged with an owner-check note.'
   - 'Playwright WebKit, Firefox and Edge are not run on the builder''s Mac (no engine download); they run in CI only.'
 deferred: []
-source_seal: df6858e8b70b6a578d5b443e65a73f2c0a288ad0835969a721fa501a10b0c182
+source_seal: c430b60cb12d063e7379f97c86d419f8cf3ebe3d03a9eb3c238d6d7ecb9c49e8
 ---
 
 # Story 5.2: Org chart in teams and seats
@@ -114,7 +114,37 @@ Decision (renderer): our own tidy tree (DOM cards plus one SVG for the lines) is
 - Files were changed only with the Edit and Write tools, plus these commands: `npm ci` (existing lockfile), `cargo xtask gen-types` (regenerates `web/src/api/generated/`), `npm run build` (`web/dist`, git-ignored), `cargo fmt --all`.
 - Hook refusal met once: "Blocked: story 5.2 has no open plan in tickets/epic-org-seats-ui/tickets; write and approve the plan, then log the red run, before any src/ edit." (the first write of `web/src/org/testOrg.ts`); cleared by writing this plan, not worked around.
 
+## Review round 1 (2026-12-22): reopened, three mediums and the lows
+
+Findings (independent review of PR #250, head f1d3eb0): M1 the fps gate is flaky on CI engines; M2 the pulse verify clause says a FakeLlm run; M3 live status ignores `seq` and never re-reads on reconnect. Lows: seatSpend does not name the current period; the ⌘/Ctrl shortcuts fire from anywhere; three new tokens.
+
+Red run (written first, observed 2026-12-22; `npx vitest run`, before any change to `live.ts`, `events.ts`, `OrgRoute.tsx` or `OrgPage.tsx`):
+
+```
+ FAIL  src/api/events.test.ts > connectEvents > frames from the new socket reach the bus too, and backs off while the server stays down
+ FAIL  src/api/events.test.ts > connectEvents > opens a new socket after a drop and says so once it is open again, not before
+ FAIL  src/org/live.test.ts > seat status from step events > a read taken from the server (a reconnect) does not overwrite an event that arrived after the read began
+ FAIL  src/org/live.test.ts > seat status from step events > after a reconnect, a step held as running that the fresh read no longer lists is not shown as running
+ FAIL  src/org/live.test.ts > seat status from step events > an older event never overwrites a newer one (frames can arrive out of order)
+ FAIL  src/org/live.test.ts > spend from the budgets read > names this week by its Monday and uses only the seat_week line of this week, never an older one
+ FAIL  src/pages/OrgPage.test.tsx [ src/pages/OrgPage.test.tsx ]
+ FAIL  src/pages/OrgRoute.test.tsx > OrgRoute > an older event after a newer one leaves the seat as the newer one said
+ FAIL  src/pages/OrgRoute.test.tsx > OrgRoute > re-reads the running steps when the socket reconnects ...
+ Test Files  4 failed | 9 passed (13)
+      Tests  8 failed | 106 passed (114)
+TypeError: applyRead is not a function / weekStart is not a function (OrgPage.test.tsx import)
+TypeError: bus.subscribeReconnect is not a function / bus.reconnected is not a function
+AssertionError: expected 'running' to be 'idle'   (an older event overwrote a newer one)
+```
+
+Changes: `applyStep` keeps `seq` per step and drops an older standing; `applyRead` and `endRunningBefore` take the reads; `connectEvents` reopens a dropped socket (1 s, doubling to 10 s) and `EventBus.reconnected()` tells the Org route, which re-reads the running steps and budgets; `seatSpend` uses the `seat_week` line of the current week by its Monday (a day's slack either side); the ⌘/Ctrl shortcuts act only from the chart or with nothing focused. The fps assertion is hard on the `chromium` project (and a local installed Chrome) and a 30 fps floor with the numbers logged on the other engines.
+
+M2 (a FakeLlm run pulses the dot) is not met and is not claimed: FakeLlm runs exist only in Rust tests that call the engine in process, `agentic serve` has no fake model, so a browser test needs new infrastructure; the pulse test keeps its mocked socket and the PR body asks the owner.
+
+Tokens: `--team-container` and `--radius-container` are in DESIGN.md (`team-container-expanded`: the fill and 14px); `--grid-gap` and `--grid-dot` (the 16px dot grid behind the chart) are not named there, DESIGN.md is untouched and the PR asks Sally.
+
 ## Finishes
 
 - finished 2026-12-21T17:58:08Z, source 5f455055acbe
 - finished 2026-12-21T18:12:10Z, source df6858e8b70b
+- finished 2026-12-21T18:31:48Z, source c430b60cb12d
