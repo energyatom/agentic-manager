@@ -58,10 +58,11 @@ test("the shell opens signed in and the Org route lists the teams", async ({ pag
 
   await expect(page.locator("[data-slot='company-name']")).toHaveText("Example Project");
   await expect(page.getByRole("navigation", { name: "Breadcrumb" })).toContainText("Org");
-  const teams = page.getByRole("list", { name: "Teams" });
-  await expect(teams.getByRole("listitem")).toHaveCount(2);
-  await expect(teams).toContainText("Core team");
-  await expect(teams).toContainText("Support team");
+  // Story 5.2: the Org route is the org chart, a tree of team boxes.
+  const teams = page.getByRole("tree", { name: "Org chart" });
+  await expect(teams.getByRole("treeitem")).toHaveCount(2);
+  await expect(teams.getByRole("treeitem", { name: /^Core team/ })).toBeVisible();
+  await expect(teams.getByRole("treeitem", { name: /^Support team/ })).toBeVisible();
   await expect(page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Org" })).toHaveAttribute(
     "aria-current",
     "page",
@@ -98,7 +99,7 @@ test("a launch code in the address signs in once and is stripped from the addres
   await page.goto(`${served.origin}/#code=${LAUNCH_CODE}`);
 
   await expect(page.locator("[data-slot='company-name']")).toHaveText("Example Project");
-  await expect(page.getByRole("list", { name: "Teams" }).getByRole("listitem")).toHaveCount(2);
+  await expect(page.getByRole("tree", { name: "Org chart" }).getByRole("treeitem")).toHaveCount(2);
   // The fragment (and with it the code) is gone from the address bar and from history.
   expect(page.url()).toBe(`${served.origin}/`);
   expect(await page.evaluate(() => window.location.hash)).toBe("");

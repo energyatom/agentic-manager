@@ -26,12 +26,37 @@ export function eventsUrl(location: { protocol: string; host: string }): string 
   return `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}${EVENTS_PATH}`;
 }
 
-/** Opens the session's socket and hands each confirm token to `waiter`. */
-export function connectEvents(open: OpenSocket, url: string, csrf: string, waiter: TokenWaiter): EventSocket {
+/**
+ * Story 5.2: the page's other frames (`step.updated`, `run.updated`, …),
+ * handed raw to whoever listens (the org chart). A listener validates what
+ * it reads; the bus keeps nothing.
+ */
+export class EventBus {
+  private listeners = new Set<(raw: unknown) => void>();
+
+  subscribe(listener: (raw: unknown) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  publish(raw: unknown): void {
+    for (const listener of [...this.listeners]) listener(raw);
+  }
+}
+
+/** Opens the session's socket; a confirm token goes to `waiter`, every other frame to `bus`. */
+export function connectEvents(
+  open: OpenSocket,
+  url: string,
+  csrf: string,
+  waiter: TokenWaiter,
+  bus?: EventBus,
+): EventSocket {
   const socket = open(url, `${WS_PROTOCOL_PREFIX}${csrf}`);
   socket.addEventListener("message", (event) => {
     const frame = parseTokenFrame(event.data);
     if (frame !== null) waiter.receive(frame);
+    else bus?.publish(event.data);
   });
   return socket;
 }

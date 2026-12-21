@@ -9,7 +9,7 @@
 // ask the API as the CLI does (a read, or a refused confirm).
 import { test as base } from "@playwright/test";
 import { type ChildProcess, spawn } from "node:child_process";
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -30,10 +30,63 @@ function binary(): string {
   return join(resolve(ROOT, target), "debug", "agentic");
 }
 
+/** `thirty-seats` (story 5.2): the project with nothing granted, plus a human seat over three teams of ten AI seats. */
+const THIRTY = "thirty-seats";
+
+function seedThirtySeats(project: string): void {
+  const teams = ["top", "t1", "t2", "t3"];
+  writeFileSync(
+    join(project, "company.yaml"),
+    [
+      "schema_version: 2",
+      "name: Thirty Co",
+      "description: A synthetic project with thirty AI seats for the org chart's frame-rate measure.",
+      "timezone: UTC",
+      "currency: EUR",
+      "week_start: monday",
+      "teams:",
+      ...teams.flatMap((id) => [`  - id: ${id}`, `    name: Team ${id}`]),
+      "",
+    ].join("\n"),
+  );
+  mkdirSync(join(project, "seats"), { recursive: true });
+  mkdirSync(join(project, "workflows"), { recursive: true });
+  writeFileSync(
+    join(project, "seats", "boss.md"),
+    "---\nschema_version: 2\nname: Boss\nrole: Human seat\nteam: top\n---\nA person fills this seat.\n",
+  );
+  const steps: string[] = [];
+  for (const team of teams.slice(1)) {
+    writeFileSync(
+      join(project, "seats", `${team}-head.md`),
+      `---\nschema_version: 2\nname: ${team}-Head\nrole: Head\nteam: ${team}\nreports_to: boss\n---\nLead the team.\n`,
+    );
+    steps.push(`  - id: ${team}-head-step`, `    seat: ${team}-head`, "    instruction: Lead the team.");
+    for (let i = 1; i <= 9; i += 1) {
+      writeFileSync(
+        join(project, "seats", `${team}-e${i}.md`),
+        `---\nschema_version: 2\nname: ${team}-E${i}\nrole: Analyst\nteam: ${team}\n---\nDo the work.\n`,
+      );
+      steps.push(`  - id: ${team}-e${i}-step`, `    seat: ${team}-e${i}`, "    instruction: Do the work.");
+    }
+  }
+  writeFileSync(
+    join(project, "workflows", "all.yaml"),
+    ["schema_version: 2", "name: Everyone", "team: t1", "steps:", ...steps, ""].join("\n"),
+  );
+}
+
+/** A folder name under `fixtures/projects/`, a path from the repo root (`templates/samples/company-a`), or `thirty-seats`. */
+function projectSource(fixture: string): string {
+  if (fixture === THIRTY) return join(ROOT, "fixtures/projects/valid-ui-unheld");
+  return fixture.includes("/") ? join(ROOT, fixture) : join(ROOT, "fixtures/projects", fixture);
+}
+
 async function start(fixture: string): Promise<{ served: Served; stop: () => void }> {
   const scratch = mkdtempSync(join(tmpdir(), "am-e2e-"));
   const project = join(scratch, "project");
-  cpSync(join(ROOT, "fixtures/projects", fixture), project, { recursive: true });
+  cpSync(projectSource(fixture), project, { recursive: true });
+  if (fixture === THIRTY) seedThirtySeats(project);
   const home = join(scratch, "home");
   const dataHome = join(home, "data");
   const child: ChildProcess = spawn(binary(), ["serve", "--no-browser", "--port", "0", "--project", project], {

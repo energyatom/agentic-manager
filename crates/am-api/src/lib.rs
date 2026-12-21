@@ -151,8 +151,9 @@ pub struct NoticeDto {
 /// Story 4.2 (AD-9, AD-14): `GET /api/v1/budgets`: every configured cap's
 /// meter and every 80% alert, in the company currency, from the same sums
 /// the writer checks reservations with.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct BudgetsDto {
     pub caps: Vec<BudgetLineDto>,
     pub alerts: Vec<BudgetAlertDto>,
@@ -193,31 +194,41 @@ pub struct LastLoadDto {
 /// One cap's meter: `scope` is the scope's id (`run`, `seat_week`, …),
 /// `key` the seat, workflow or run it applies to (empty for the company),
 /// `period` its week, month or run; amounts in company micro-units.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct BudgetLineDto {
     pub scope: String,
     pub key: String,
     pub period: String,
     pub currency: String,
+    // Story 5.2: the UI reads these as JSON numbers (micro-units of a
+    // company currency stay far below 2^53), so ts-rs says `number`.
+    #[ts(type = "number")]
     pub settled_micro: i64,
+    #[ts(type = "number")]
     pub reserved_micro: i64,
+    #[ts(type = "number")]
     pub cap_micro: i64,
     /// Ledger rows in the scope that cannot be checked against the cap
     /// (another currency, or no company amount); non-zero means every
     /// reservation there is refused.
+    #[ts(type = "number")]
     pub unchecked: i64,
 }
 
 /// One 80% alert, recorded once per scope, key and period.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct BudgetAlertDto {
     pub scope: String,
     pub key: String,
     pub period: String,
     pub currency: String,
+    #[ts(type = "number")]
     pub spend_micro: i64,
+    #[ts(type = "number")]
     pub cap_micro: i64,
     pub created_at: String,
 }
@@ -765,6 +776,30 @@ pub struct PairBody {
 pub struct OrgDto {
     pub company: String,
     pub teams: Vec<TeamDto>,
+    /// Story 5.2: the seats the org chart draws.
+    pub seats: Vec<SeatDto>,
+}
+
+/// One seat of [`OrgDto`] (story 5.2), as its file declares it: who it is,
+/// its team and the seat it reports to, whether a person fills it, the
+/// model it runs on (never a key; the Account is named by its id), its
+/// avatar tint (one of DESIGN.md's) and the ids of the workflow steps whose
+/// `seat` is this seat, which is how a `step.updated` event (it carries a
+/// step key) finds its seat. No instruction text, path or secret.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SeatDto {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub team: String,
+    pub reports_to: Option<String>,
+    pub human: bool,
+    pub account: Option<String>,
+    pub model: Option<String>,
+    pub tint: Option<String>,
+    pub step_keys: Vec<String>,
 }
 
 /// One team of [`OrgDto`]: its id and name, what it says it does, the team

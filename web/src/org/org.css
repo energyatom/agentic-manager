@@ -1,0 +1,410 @@
+/* Story 5.2: the org chart (mockups/key-org.html §1-2). Tokens only: no
+   literal colour or size (a test fails on one). The geometry (box sizes and
+   positions) is inline, from org/geometry.ts; this file only paints. */
+.org-page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  /* The page's own chrome: the content padding, the title row and the hint. */
+  --org-chrome: calc(var(--space-6) * 2 + var(--space-10) + var(--space-10) + var(--space-3) * 2);
+}
+
+.org-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  min-height: var(--control-height);
+}
+
+.org-bar .page-title {
+  margin: 0;
+}
+
+.org-controls {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.segmented,
+.zoom-controls {
+  display: inline-flex;
+  gap: var(--space-1);
+  padding: calc(var(--space-1) / 2);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  box-shadow: inset 0 0 0 var(--hairline-width) var(--hairline);
+}
+
+.segment,
+.tool {
+  min-width: var(--hit-target-min);
+  height: var(--hit-target-min);
+  padding: 0 var(--space-3);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-2);
+  font: var(--weight-regular) var(--callout-size) / var(--callout-line) var(--font-text);
+  cursor: pointer;
+}
+
+.segment[aria-pressed="true"] {
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: var(--weight-semibold);
+  box-shadow: var(--shadow-raised);
+}
+
+.tool:disabled {
+  cursor: not-allowed;
+  color: var(--ink-3);
+}
+
+.chart-viewport {
+  height: calc(100dvh - var(--toolbar-height) - var(--org-chrome));
+  min-height: calc(var(--seat-card-width) * 2);
+  box-sizing: border-box;
+  /* Room for the selected ring on the first row. */
+  padding: var(--space-4);
+  overflow: auto;
+  border-radius: var(--radius-lg);
+  background-color: var(--bg);
+  background-image: radial-gradient(var(--hairline) var(--grid-dot), transparent var(--grid-dot));
+  background-size: var(--grid-gap) var(--grid-gap);
+  box-shadow: inset 0 0 0 var(--hairline-width) var(--hairline);
+}
+
+/* The box that takes the zoomed size, so the viewport scrolls the scaled chart. */
+.chart-scale {
+  margin: 0 auto;
+}
+
+.chart-plane {
+  position: relative;
+  transform-origin: 0 0;
+}
+
+.chart-lines {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.reporting-line {
+  fill: none;
+  stroke: var(--control);
+  stroke-width: var(--line-width);
+}
+
+.chart-tree,
+.tree-group {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* The cards are a layer under the tree. The tree fills the plane so it has a
+   box (a zero-size list reads as hidden); its items sit on the cards, have no
+   text of their own and take the clicks and the focus ring. */
+.chart-cards {
+  position: absolute;
+  inset: 0;
+}
+
+.card-slot {
+  position: absolute;
+}
+
+.chart-tree {
+  position: absolute;
+  inset: 0;
+}
+
+.tree-node {
+  position: absolute;
+  cursor: pointer;
+}
+
+.tree-node-seat {
+  border-radius: var(--radius-lg);
+}
+
+.tree-node-team {
+  border-radius: var(--radius-xl);
+}
+
+.tree-node.is-container {
+  border-radius: var(--radius-container);
+}
+
+.tree-node:focus {
+  outline: none;
+}
+
+.node-card {
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  overflow: hidden;
+  background: var(--surface);
+  color: var(--ink);
+  font: var(--weight-regular) var(--callout-size) / var(--callout-line) var(--font-text);
+  cursor: pointer;
+}
+
+/* Selection and keyboard focus both draw DESIGN.md's selected ring. */
+.tree-node[aria-selected="true"],
+.tree-node:focus-visible {
+  box-shadow: 0 0 0 var(--focus-ring-width) var(--accent);
+}
+
+.seat-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-raised);
+}
+
+.seat-card-human {
+  background: var(--surface-2);
+  box-shadow: inset 0 0 0 var(--hairline-width) var(--control);
+}
+
+.seat-top {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.seat-id {
+  min-width: 0;
+}
+
+.seat-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: var(--weight-semibold);
+  font-size: var(--body-size);
+  line-height: var(--callout-line);
+}
+
+.seat-role {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-2);
+  font-size: var(--caption-size);
+  line-height: var(--caption-line);
+}
+
+.seat-occupant {
+  display: flex;
+  align-items: center;
+  min-height: var(--callout-line);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-2);
+}
+
+.seat-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.seat-status-words {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.figure {
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.you-badge {
+  display: inline-flex;
+  align-items: center;
+  height: var(--icon-box);
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-full);
+  background: var(--ink);
+  color: var(--surface);
+  font-size: var(--caption-size);
+  font-weight: var(--weight-semibold);
+}
+
+.avatar {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: calc(var(--control-height));
+  height: calc(var(--control-height));
+  border-radius: var(--radius-full);
+  background: var(--avatar-slate);
+  color: var(--on-accent);
+  font-size: var(--callout-size);
+  font-weight: var(--weight-semibold);
+}
+
+.avatar-small {
+  width: calc(var(--space-5));
+  height: calc(var(--space-5));
+  font-size: var(--caption-size);
+}
+
+.avatar-human {
+  background: var(--ink);
+  color: var(--surface);
+  box-shadow: 0 0 0 var(--focus-ring-width) var(--surface), 0 0 0 calc(var(--focus-ring-width) + var(--line-width)) var(--ink);
+}
+
+.team-box {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-raised);
+}
+
+.team-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.team-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: var(--weight-semibold);
+  font-size: var(--body-size);
+}
+
+.team-status {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--ink-2);
+}
+
+.team-strip {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin-top: var(--space-2);
+}
+
+.team-count {
+  margin-left: var(--space-2);
+  color: var(--ink-2);
+}
+
+/* The open/close glyph, drawn as generated content so the tree item keeps no text. */
+.team-toggle {
+  position: absolute;
+  top: var(--space-3);
+  left: var(--space-3);
+  width: var(--icon-box);
+  height: var(--icon-box);
+  color: var(--ink-2);
+  font-size: var(--callout-size);
+  line-height: var(--icon-box);
+  text-align: center;
+}
+
+.tree-node.is-container > .team-toggle {
+  top: var(--space-2);
+}
+
+.tree-node[aria-expanded="false"] > .team-toggle::before {
+  content: "▸";
+}
+
+.tree-node[aria-expanded="true"] > .team-toggle::before {
+  content: "▾";
+}
+
+.team-head.has-toggle {
+  padding-inline-start: var(--space-5);
+}
+
+.team-head .team-name {
+  flex: 1;
+}
+
+.team-container {
+  border-radius: var(--radius-container);
+  background: var(--team-container);
+  box-shadow: inset 0 0 0 var(--hairline-width) var(--hairline);
+  color: var(--ink-2);
+  font-weight: var(--weight-semibold);
+}
+
+.team-label {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0 var(--space-4);
+}
+
+.team-label.has-toggle {
+  padding-inline-start: calc(var(--space-4) + var(--space-5));
+}
+
+.status-dot {
+  display: inline-block;
+  flex: none;
+  width: var(--dot-size);
+  height: var(--dot-size);
+  border-radius: var(--radius-full);
+  background: var(--control);
+}
+
+.status-running {
+  background: var(--accent);
+  box-shadow: 0 0 0 var(--space-1) var(--accent-soft);
+}
+
+.status-failed {
+  background: var(--err);
+}
+
+/* The running dot pulses at 1 Hz (DESIGN.md `motion.pulse`); under reduced
+   motion it is declared nowhere, so it is plain. */
+@media (prefers-reduced-motion: no-preference) {
+  .status-running {
+    animation: status-pulse 1000ms ease-in-out infinite;
+  }
+}
+
+@keyframes status-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.org-hint {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: var(--caption-size);
+  line-height: var(--caption-line);
+}
