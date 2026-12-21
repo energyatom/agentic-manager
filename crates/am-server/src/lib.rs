@@ -36,6 +36,7 @@
 #![forbid(unsafe_code)]
 
 mod approval;
+mod assets;
 mod confirm;
 mod envelope;
 mod events;
@@ -45,6 +46,7 @@ mod import;
 mod inbox;
 mod lineage;
 mod open;
+mod org;
 mod pairing;
 mod proposal;
 mod redacted;
@@ -74,7 +76,7 @@ pub use reload::{
 };
 pub use routes::{RouteClass, RouteSpec, route_table, router};
 pub use secret::CliToken;
-pub use state::{AppState, AppStateBuilder, BudgetSource, SourceStatus};
+pub use state::{AppState, AppStateBuilder, BudgetSource, OrgSource, SourceStatus};
 
 pub const LAUNCH_CODE_TTL: Duration = Duration::from_secs(60);
 pub const PAIRING_CODE_TTL: Duration = Duration::from_secs(60);

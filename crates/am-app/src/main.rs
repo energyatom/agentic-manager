@@ -928,6 +928,9 @@ async fn serve(args: &Args) -> i32 {
                 PathBuf::from(p),
                 am_app::cli::system_clock(),
             )))
+            // Story 5.1 (AD-14): the company name and teams the app shell's
+            // Org route lists, from the project's current config.
+            .org_source(Arc::new(am_app::org::ProjectOrg::new(PathBuf::from(p))))
             // Story 4.32 (AD-39): each Local Repository Source's drop folder.
             .source_status(Arc::new(am_app::sources::ProjectSourceStatus::new(
                 places.clone(),

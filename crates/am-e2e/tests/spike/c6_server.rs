@@ -86,7 +86,9 @@ async fn host_origin_csrf_and_websocket_checks() {
     assert_eq!(r.status, 403);
     // The page itself loads for the right Host.
     let r = raw(port, req("GET", "/", &[("Host", host.clone())], "")).await;
-    assert_eq!(r.status, 200);
+    // Story 5.1: the page is the embedded UI build; a checkout that has not
+    // built it answers 503 `ui-not-built`. Either way the Host was accepted.
+    assert!(r.status == 200 || r.status == 503, "{}", r.head);
     assert!(r.head.contains("content-security-policy"));
 
     // Cross-origin fetch of the session exchange: refused, no CORS headers,

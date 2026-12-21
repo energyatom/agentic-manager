@@ -13,7 +13,9 @@
 //! is for the release gate stories 4.13 and 11.8.
 //! Story 4.16 adds `sign-helpers` (AD-13: the extract helper signed into
 //! the App Sandbox, macOS only).
-//! Later stories add `gen-types` and `bundle-services`. Every check is
+//! Story 5.1 adds `gen-types` (AD-14: the UI's types from am-api through
+//! ts-rs, with `--check` for CI's drift check).
+//! Later stories add `bundle-services`. Every check is
 //! offline; `just check` runs them.
 #![forbid(unsafe_code)]
 
@@ -21,6 +23,7 @@ mod denylist;
 mod deps;
 mod fixed_hosts;
 mod forbid;
+mod gen_types;
 mod register;
 mod runtime_paths;
 mod seam_guard;
@@ -41,6 +44,8 @@ const USAGE: &str = "usage: cargo xtask <task> [options]
   fixed-hosts  [--root <dir>]                       AD-12 fixed hosts only from the named list
   seam-guard   [--root <dir>]                       test-only seams (NetEgress::with_seams, router_with_fixture) only in tests
   sign-helpers [--release] [--identity <name>]     macOS: sign agentic-extract into the App Sandbox (AD-13; ad hoc by default)
+  gen-types    [--check] [--root <dir>] [--exported <dir>] [--generated <dir>]
+                                                    ts-rs types of am-api into web/src/api/generated (AD-14); --check: fail on drift
   register     [--root <dir>] [--register <file>] [--tickets <dir>] [--release --gate <epic>.<id>]
                                                     deferred register checked against the ticket tree; --release: the gate's refusals";
 
@@ -84,6 +89,12 @@ fn main() -> ExitCode {
             let target = sign::target_dir(&root, &cwd, std::env::var_os("CARGO_TARGET_DIR"));
             sign::run(&root, &target, opts.release, opts.identity.as_deref())
         }
+        "gen-types" => gen_types::run(&gen_types::Inputs {
+            root: opts.root.clone().unwrap_or_else(repo_root),
+            exported: opts.exported.clone(),
+            generated: opts.generated.clone(),
+            check: opts.check,
+        }),
         "register" => {
             let root = opts.root.clone().unwrap_or_else(repo_root);
             let release = match register::gate(opts.release, opts.gate.as_deref()) {
@@ -138,6 +149,7 @@ fn flags(task: &str) -> Option<&'static [&'static str]> {
         "check-forbid" | "runtime-paths" | "fixed-hosts" | "seam-guard" => &["--root"],
         "register" => &["--root", "--register", "--tickets", "--release", "--gate"],
         "sign-helpers" => &["--release", "--identity"],
+        "gen-types" => &["--check", "--root", "--exported", "--generated"],
         _ => return None,
     })
 }
@@ -158,6 +170,9 @@ struct Options {
     release: bool,
     gate: Option<String>,
     identity: Option<String>,
+    check: bool,
+    exported: Option<PathBuf>,
+    generated: Option<PathBuf>,
 }
 
 impl Options {
@@ -189,6 +204,9 @@ impl Options {
                 "--gate" => o.gate = Some(value()?),
                 "--identity" => o.identity = Some(value()?),
                 "--release" => o.release = true,
+                "--check" => o.check = true,
+                "--exported" => o.exported = Some(value()?.into()),
+                "--generated" => o.generated = Some(value()?.into()),
                 other => return Err(format!("unknown option `{other}`")),
             }
         }

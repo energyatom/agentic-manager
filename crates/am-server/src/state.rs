@@ -65,6 +65,7 @@ struct Shared {
     run_driver: Mutex<Option<Arc<dyn am_domain::RunDriver>>>,
     budget_source: Option<Arc<dyn BudgetSource>>,
     source_status: Option<Arc<dyn SourceStatus>>,
+    org_source: Option<Arc<dyn OrgSource>>,
     events: EventLog,
     cli_token: CliToken,
     auth: Mutex<Auth>,
@@ -108,6 +109,7 @@ pub struct AppStateBuilder {
     run_driver: Option<Arc<dyn am_domain::RunDriver>>,
     budget_source: Option<Arc<dyn BudgetSource>>,
     source_status: Option<Arc<dyn SourceStatus>>,
+    org_source: Option<Arc<dyn OrgSource>>,
     approval_tools: am_engine::approval::ApprovalTools,
     extra_origins: Vec<String>,
     browser_launcher: Option<Arc<dyn crate::open::BrowserLauncher>>,
@@ -129,7 +131,21 @@ pub trait SourceStatus: Send + Sync {
     fn status(&self, source: &str) -> Result<Option<am_api::SourceStatusDto>, String>;
 }
 
+/// Story 5.1 (AD-4, AD-14): the open project's company name and teams as
+/// its current config declares them, for `GET /api/v1/org`. am-app
+/// implements it; without one, the route refuses in words.
+pub trait OrgSource: Send + Sync {
+    /// The org, or why the config cannot be read.
+    fn org(&self) -> Result<am_api::OrgDto, String>;
+}
+
 impl AppStateBuilder {
+    /// Story 5.1: the source of the Org route's company and teams.
+    pub fn org_source(mut self, source: Arc<dyn OrgSource>) -> Self {
+        self.org_source = Some(source);
+        self
+    }
+
     /// Story 4.8 (AD-11): the tools an approved external-effect call runs
     /// with. `agentic serve` gives the binary's (`ApprovalTools::shipped`,
     /// none); only tests give a runner (`am_engine::run::approval_tools_with`).
@@ -246,6 +262,7 @@ impl AppStateBuilder {
                 run_driver: Mutex::new(self.run_driver),
                 budget_source: self.budget_source,
                 source_status: self.source_status,
+                org_source: self.org_source,
                 events: EventLog::new(self.event_window),
                 cli_token: CliToken::generate(),
                 auth: Mutex::new(Auth::default()),
@@ -280,6 +297,7 @@ impl AppState {
             run_driver: None,
             budget_source: None,
             source_status: None,
+            org_source: None,
             approval_tools: am_engine::approval::ApprovalTools::shipped(),
             extra_origins: Vec::new(),
             browser_launcher: None,
@@ -380,6 +398,10 @@ impl AppState {
 
     pub(crate) fn source_status(&self) -> Option<Arc<dyn SourceStatus>> {
         self.shared.source_status.clone()
+    }
+
+    pub(crate) fn org_source(&self) -> Option<Arc<dyn OrgSource>> {
+        self.shared.org_source.clone()
     }
 
     pub(crate) fn pin_check(&self) -> Option<Arc<dyn PinCheck>> {
