@@ -45,8 +45,19 @@ fn the_source_reads_the_project_each_time() {
 
 #[test]
 fn a_project_that_does_not_load_is_an_error_in_words() {
-    let why = project_org(&repo_root().join("fixtures/projects/broken")).unwrap_err();
-    assert!(!why.is_empty());
+    // Review round 1: assert which error, not just that there is one. The
+    // detail stays in this error (the route keeps it out of the response).
     let why = project_org(&repo_root().join("fixtures/projects/no-such-project")).unwrap_err();
-    assert!(!why.is_empty());
+    assert!(why.starts_with("no project folder at "), "{why}");
+    assert!(why.contains("no-such-project"), "{why}");
+    let why = project_org(&repo_root().join("fixtures/projects/broken")).unwrap_err();
+    assert!(!why.starts_with("no project folder"), "{why}");
+    assert!(
+        !why.contains("it does not load"),
+        "names its findings: {why}"
+    );
+    assert!(
+        why.contains(".yaml: "),
+        "names the file and its problem: {why}"
+    );
 }

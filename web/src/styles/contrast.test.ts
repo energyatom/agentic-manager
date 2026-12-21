@@ -48,17 +48,28 @@ const SHELL_PAIRS: Array<[string, string]> = [
 const WAIVED: Waiver[] = [
   {
     id: "dot:warn-dot on surface (light)",
+    finding: "5.1-C1",
+    register: "DR-411",
     floor: 2.3,
     reason:
       "the amber status dot is a graphic that always sits beside its status word (WCAG 1.4.11 exempts it; EXPERIENCE: colour is never the only signal); DESIGN.md names the colour #E59A00, 2.35:1 on surface",
   },
   {
     id: "button-destructive-confirm.background on foreground (dark)",
+    finding: "5.1-C2",
+    register: "DR-411",
     floor: 2.3,
     reason:
-      "DESIGN.md gives the destructive confirm a literal #FFFFFF label on err, whose dark twin #FF7B72 is 2.4:1",
+      "DESIGN.md gives the destructive confirm a literal #FFFFFF label on err, whose dark twin #FF7B72 is 2.4:1; story 5.20 draws this button and must not ship it until the pair passes",
   },
 ];
+
+// A finding with no waiver: light `ink-3` on `sidebar` is 4.18:1, while
+// DESIGN.md's Neutrals paragraph says `ink-3` still passes AA for small text
+// and the mockup sets the sidebar's TEAMS caption in it. The shell avoids the
+// pair (the caption is `ink-2`), so nothing is waived; the register row still
+// owns it for Sofia.
+const UNWAIVED_FINDINGS = [{ finding: "5.1-C3", register: "DR-411" }];
 
 function allPairs(theme: Theme): Pair[] {
   const design = parseDesign(DESIGN_MD);
@@ -129,7 +140,7 @@ describe("DESIGN.md contrast pairs (WCAG 2.2 AA)", () => {
     expect(worse.belowFloor.map((f) => f.id)).toContain(dot.id);
     const needless = evaluate(design, pairs, [
       ...WAIVED,
-      { id: "table:ink on surface (light)", floor: 1, reason: "not needed" },
+      { id: "table:ink on surface (light)", finding: "x", register: "x", floor: 1, reason: "not needed" },
     ]);
     expect(needless.staleWaivers).toContain("table:ink on surface (light)");
   });
@@ -188,6 +199,21 @@ describe("no literal colours or sizes outside the tokens", () => {
         });
     }
     expect(found).toEqual([]);
+  });
+
+  it("names, for each waiver and unwaived finding, its finding id and a register row that holds both", () => {
+    const register = readFileSync(join(ROOT, "docs/deferred-register.md"), "utf8");
+    const findings = [...WAIVED, ...UNWAIVED_FINDINGS];
+    expect(findings.length).toBeGreaterThanOrEqual(3);
+    for (const w of findings) {
+      expect(w.finding, "finding id").toMatch(/^5\.1-C\d+$/);
+      expect(w.register, "register id").toMatch(/^DR-\d+$/);
+      const row = register.split("\n").find((line) => line.startsWith(`| ${w.register} |`));
+      expect(row, `${w.register} is a row of docs/deferred-register.md`).toBeDefined();
+      expect(row, `${w.register} names ${w.finding}`).toContain(w.finding);
+      expect(row, `${w.register} is open`).toMatch(/\| open \|$/);
+    }
+    for (const w of WAIVED) expect(w.reason.length).toBeGreaterThan(40);
   });
 
   it("uses the system font only: no remote font, image or script", () => {

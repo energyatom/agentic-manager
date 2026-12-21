@@ -85,12 +85,29 @@ jobs:
           cache-on-failure: true
       - name: Fetch crates (retried)
         run: bash .github/retry.sh cargo fetch --locked
+      # Story 5.1: `just check` runs the UI's checks and the job builds the UI
+      # for the binary it uploads; both need Node (the same pin as the web job).
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
       - name: just check
         run: just check
       - name: just supply-chain (retried; it downloads the advisory database)
         run: bash .github/retry.sh just supply-chain
+      # Story 5.1, review round 1: the binary uploaded below embeds web/dist.
+      # Without the UI built first it would answer `/` with the 503
+      # `ui-not-built` envelope, and every Rust gate would still pass.
+      - name: Build the UI (web/dist, embedded in the binary)
+        run: just web-build
       - name: Build the agentic binary and its extract child
         run: cargo build -p am-app --bin agentic --bin agentic-extract
+      - name: The binary embeds the built UI (not the ui-not-built answer)
+        run: |
+          grep -q '<div id="root">' web/dist/index.html
+          ls web/dist/assets/*.js >/dev/null
+          grep -aq 'id="root"' target/debug/agentic
       # Story 4.16 (AD-13): the helper ad hoc signed into the App Sandbox.
       - name: Sign the extract child into the App Sandbox (ad hoc)
         run: cargo xtask sign-helpers

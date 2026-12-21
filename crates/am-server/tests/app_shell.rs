@@ -228,18 +228,23 @@ async fn the_org_route_answers_in_camel_case() {
 
 #[tokio::test]
 async fn an_unreadable_config_is_a_conflict_in_words() {
-    let source: Arc<dyn OrgSource> = Arc::new(Fixed(Err("company.yaml: not valid".to_string())));
+    // The loader's text can carry an absolute path (review round 1, D6: no
+    // path in the response): the answer is generic and keeps the detail out.
+    let detail = "/Users/someone/Projects/acme/company.yaml: not valid";
+    let source: Arc<dyn OrgSource> = Arc::new(Fixed(Err(detail.to_string())));
     let (port, auth) = start(Some(source)).await;
     let r = get(port, "/api/v1/org", &auth).await;
     assert_eq!(r.status, 409, "{}", r.head);
     let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
     assert_eq!(v["code"], "config-unreadable");
-    assert!(
-        v["message"]
-            .as_str()
-            .unwrap()
-            .contains("company.yaml: not valid"),
-        "{v}"
-    );
-    assert!(v["fix"].as_str().is_some());
+    let message = v["message"].as_str().unwrap();
+    assert!(message.contains("config"), "{v}");
+    assert!(v["fix"].as_str().unwrap().contains("agentic validate"));
+    for leaked in ["/Users", "Projects", "acme", "company.yaml", "not valid"] {
+        assert!(
+            !r.body.contains(leaked),
+            "the body leaks {leaked}: {}",
+            r.body
+        );
+    }
 }

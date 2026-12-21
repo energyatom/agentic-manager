@@ -17,6 +17,10 @@ export interface Pair {
 /** A pair DESIGN.md names that is below AA as written, with the lowest ratio the test accepts. */
 export interface Waiver {
   id: string;
+  /** The finding's id (`5.1-C<n>`), as the register row names it. */
+  finding: string;
+  /** The deferred-register row that owns the finding (`DR-<n>`). */
+  register: string;
   floor: number;
   reason: string;
 }

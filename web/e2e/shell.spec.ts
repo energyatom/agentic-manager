@@ -59,6 +59,58 @@ test("the shell opens signed in and the Org route lists the teams", async ({ pag
   expect(seen.offOrigin).toEqual([]);
 });
 
+// The launch code goes only to the browser `agentic serve` opens itself
+// (AD-13), so no test can read a real one from a `--no-browser` server, and a
+// seam that handed it out would weaken the rule. These two tests drive the
+// page's real fragment path in a real browser against the real server's page
+// and assets and its real Org read. Only `POST /api/v1/session` is answered by
+// the test: it asks the real server for a session with the pairing code
+// (`/api/v1/pair`, through the browser context, so the cookie is the server's)
+// and hands the page that session's answer. What the server does with a real
+// launch code is covered by am-server's session tests.
+const LAUNCH_CODE = "ab".repeat(32);
+
+test("a launch code in the address signs in once and is stripped from the address", async ({ page, served }) => {
+  const sent: string[] = [];
+  await page.route("**/api/v1/session", async (route) => {
+    sent.push(route.request().postData() ?? "");
+    // The page's own request carries its Origin; the server refuses one without.
+    const paired = await page.request.post(`${served.origin}/api/v1/pair`, {
+      data: { code: served.pairingCode },
+      headers: { Origin: served.origin },
+    });
+    await route.fulfill({ status: paired.status(), contentType: "application/json", body: await paired.text() });
+  });
+  const seen = await watch(page, served.origin);
+
+  await page.goto(`${served.origin}/#code=${LAUNCH_CODE}`);
+
+  await expect(page.locator("[data-slot='company-name']")).toHaveText("Example Project");
+  await expect(page.getByRole("list", { name: "Teams" }).getByRole("listitem")).toHaveCount(2);
+  // The fragment (and with it the code) is gone from the address bar and from history.
+  expect(page.url()).toBe(`${served.origin}/`);
+  expect(await page.evaluate(() => window.location.hash)).toBe("");
+  // One exchange, carrying exactly the code from the fragment.
+  expect(sent.map((body) => JSON.parse(body))).toEqual([{ code: LAUNCH_CODE }]);
+  expect(seen.violations).toEqual([]);
+  expect(seen.offOrigin).toEqual([]);
+});
+
+test("a malformed launch code is never sent, and the address is still stripped", async ({ page, served }) => {
+  const sent: string[] = [];
+  await page.route("**/api/v1/session", async (route) => {
+    sent.push(route.request().postData() ?? "");
+    await route.abort();
+  });
+
+  // Not 64 lowercase hex: a failed exchange would invalidate every code (AD-13).
+  await page.goto(`${served.origin}/#code=NOT-A-CODE&item=also-not-an-id`);
+
+  await expect(page.getByLabel("Pairing code")).toBeVisible();
+  expect(page.url()).toBe(`${served.origin}/`);
+  expect(sent).toEqual([]);
+});
+
 test("a wrong pairing code is refused in words and the page stays usable", async ({ page, served }) => {
   await page.goto(served.origin + "/");
   await page.getByLabel("Pairing code").fill("AAAAAAAA");

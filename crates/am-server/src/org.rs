@@ -26,11 +26,13 @@ pub(crate) async fn get(State(state): State<AppState>) -> Response {
     };
     match loaded {
         Ok(org) => redacted::json(StatusCode::OK, &org),
-        Err(why) => envelope::error(
+        // The loader's text can name an absolute path; it stays out of the
+        // response (review round 1, D6). `agentic validate` shows the detail.
+        Err(_) => envelope::error(
             StatusCode::CONFLICT,
             "config-unreadable",
-            &format!("the teams cannot be shown: the project's config cannot be read: {why}"),
-            Some("fix the project's config (`agentic validate`), then ask again"),
+            "the teams cannot be shown: the project's config cannot be read",
+            Some("run `agentic validate` on the project, fix what it names, then ask again"),
         ),
     }
 }

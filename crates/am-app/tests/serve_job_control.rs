@@ -46,6 +46,12 @@ const WAIT: Duration = Duration::from_secs(60);
 /// The bound on a new code after Enter: the reader may wait about a second
 /// between foreground checks before it reads.
 const ENTER_WAIT: Duration = Duration::from_secs(15);
+/// The bound on one request's connection and answer (DR-410). A test checks
+/// that serve answers and is not stopped, not how fast: on a loaded macOS
+/// runner an answer came later than the 3 s this used to be while serve was
+/// running and not stopped. A serve that is stopped or hung still fails,
+/// with the shell's job report, after this bound.
+const ANSWER_WAIT: Duration = Duration::from_secs(30);
 /// How long a test leaves serve to react (wrongly) to a key or a signal.
 const SETTLE: Duration = Duration::from_millis(1500);
 /// How long a background serve must keep answering (the ticket: at least
@@ -293,7 +299,8 @@ impl Resp {
 }
 
 /// A raw HTTP/1.1 request to 127.0.0.1:`port` (Host added, the connection
-/// closed after the answer); an error when there is no answer within 3 s.
+/// closed after the answer); an error when there is no answer within
+/// [`ANSWER_WAIT`].
 fn http(
     port: u16,
     method: &str,
@@ -301,7 +308,7 @@ fn http(
     headers: &[(&str, String)],
     body: &str,
 ) -> Result<Resp, String> {
-    let limit = Duration::from_secs(3);
+    let limit = ANSWER_WAIT;
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut s = TcpStream::connect_timeout(&addr, limit)
         .map_err(|e| format!("{method} {path}: no connection ({e})"))?;
@@ -324,7 +331,7 @@ fn http(
         .map_err(|e| format!("{method} {path}: not sent ({e})"))?;
     let mut buf = Vec::new();
     s.read_to_end(&mut buf)
-        .map_err(|e| format!("{method} {path}: no answer within 3 s ({e})"))?;
+        .map_err(|e| format!("{method} {path}: no answer within {limit:?} ({e})"))?;
     if buf.is_empty() {
         return Err(format!("{method} {path}: closed without an answer"));
     }

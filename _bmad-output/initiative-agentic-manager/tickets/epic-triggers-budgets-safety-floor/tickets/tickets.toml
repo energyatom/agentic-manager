@@ -522,6 +522,17 @@ hitl = false
 risk = "low"
 
 [[entry]]
+id = 47
+type = "story"
+title = "Test: the serve job-control tests wait on observable state (DR-410)"
+description = "(Owner, 2026-12-21: \"a test checks behaviour, not speed\"; register DR-410, DR-373.) Two `serve_job_control` tests (`after_ctrl_z_and_bg_serve_keeps_answering_and_issues_no_code_until_fg`, `in_the_background_no_route_signal_typed_line_or_file_issues_a_pairing_code`) fail on nearly every macOS CI run and pass on a rerun: the test's own raw HTTP client gives each request 3 s to answer (`no answer within 3 s ... os error 35`) while serve is running and not stopped, so a request answered late on a loaded runner reads as \"serve did not answer\". This is a test-only story in `crates/am-app/tests/serve_job_control.rs`: the answer is waited for on a generous deadline (a stopped serve still fails, with the shell's job report), nothing the tests assert is weakened, no retry hides a failure, and no product file changes. If the cause proves to be a real stall in serve, the story stops and reports it instead."
+verify = "Written first, with the failing CI output logged in the plan: the two tests pass 20 repeated runs with `--retries 0` while 16 or more CPU-bound processes run, and the whole `serve_job_control` file passes; the diff holds the one test file only (plus the register row and this entry)."
+covers = ["R18"]
+after = [46]
+hitl = false
+risk = "low"
+
+[[entry]]
 id = 13
 type = "story"
 title = "v0.1 release gate"
