@@ -132,9 +132,7 @@ export function HoldPage({ hold, api, waiter, onConfirmed, onRefresh, navigate }
         <SentenceList
           sentences={hold.widenings}
           label="What it grants"
-          // Numbered, as in the dialog: the same markup on both (a bulleted
-          // list of pre-wrapped text crashed Firefox's page under axe in CI).
-          ordered
+          ordered={false}
           listClass="hold-list"
           itemClass="hold-item"
         />

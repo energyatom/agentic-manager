@@ -74,7 +74,7 @@ function watchConfirm(page: Page) {
 test.describe("a project held for a widening seat file", () => {
   test.use({ project: "valid-ui-held-three" });
 
-  test("opens on the held page; Return keeps current access; the named button confirms with the token", async ({
+  test("the hold flow: opens on the held page; Return keeps current access; the named button confirms with the token", async ({
     page,
     served,
     request,
@@ -102,10 +102,8 @@ test.describe("a project held for a widening seat file", () => {
     await expect(pageWell).not.toContainText("Nothing runs");
     // No banner on the held page itself.
     await expect(page.getByRole("region", { name: "Project hold" })).toHaveCount(0);
-    // The page's own content first, then the whole page (a failure in the
-    // first names the page's content as its cause).
-    await axeClean(page, "main");
-    await axeClean(page);
+    // (Its axe checks are the three tests below: the flow carries no axe
+    // call, so a crash here would be the page's own, owner 2026-12-21.)
 
     // One button for the batch; Return on it opens one dialog listing each.
     const review = page.getByRole("button", { name: "Review 3 changes…" });
@@ -122,7 +120,6 @@ test.describe("a project held for a widening seat file", () => {
     const keep = dialog.getByRole("button", { name: "Keep current access" });
     await expect(keep).toBeFocused();
     await expect(dialog.getByRole("button", { name: "Yes, apply all 3" })).toBeVisible();
-    await axeClean(page, "dialog");
     await expect.poll(() => seen.tokens.length).toBe(1);
 
     // Return keeps current access: nothing sent, still held, zero runs.
@@ -167,6 +164,34 @@ test.describe("a project held for a widening seat file", () => {
       expect(page.url()).not.toContain(token);
       expect(seen.consoleLines.join("\n")).not.toContain(token);
     }
+  });
+
+  // The held page's and the dialog's axe checks, split from the flow above
+  // (owner, 2026-12-21: find whether the page or axe crashed Firefox).
+  test("axe: the held page's own content (main) is clean in light and dark", async ({ page, served }) => {
+    await signIn(page, served);
+    await expect(page).toHaveURL(`${served.origin}/hold`);
+    await expect(page.getByRole("group", { name: WELL_LABEL })).toBeVisible();
+    await axeClean(page, "main");
+  });
+
+  test("axe: the whole held page is clean in light and dark", async ({ page, served }) => {
+    await signIn(page, served);
+    await expect(page).toHaveURL(`${served.origin}/hold`);
+    await expect(page.getByRole("group", { name: WELL_LABEL })).toBeVisible();
+    await axeClean(page);
+  });
+
+  test("axe: the confirmation dialog, open, is clean in light and dark", async ({ page, served }) => {
+    await signIn(page, served);
+    await expect(page).toHaveURL(`${served.origin}/hold`);
+    const review = page.getByRole("button", { name: "Review 3 changes…" });
+    await tabTo(page, review);
+    await page.keyboard.press("Enter");
+    const dialog = page.getByRole("dialog", { name: "Review 3 changes" });
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "Keep current access" })).toBeFocused();
+    await axeClean(page, "dialog");
   });
 
   // The CLI token and a wrong token are refused by the API (403). With the

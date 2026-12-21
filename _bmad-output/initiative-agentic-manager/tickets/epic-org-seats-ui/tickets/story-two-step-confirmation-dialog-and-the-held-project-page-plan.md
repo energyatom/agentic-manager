@@ -20,7 +20,7 @@ context:
 warnings:
   - 'First built stacked on story 5.1 (PR 246); reopened 2026-12-21 and moved onto main (71b3069) after 246 merged, see "Moved onto main".'
 deferred: []
-source_seal: c2a33ee06ff93255ecca0d5d9d6734b83b97137c48d5062a81f19b1bd2e10160
+source_seal: 90e2ee4bd8bb03a106fbcae4822bf96b926ae96640f5e79e6409f4d71049be62
 ---
 
 # Story 5.20: Two-step confirmation dialog and the held-project page
@@ -249,6 +249,21 @@ Fix (best cause from the evidence, not reproduced):
 - The test keeps every assertion and its full-page `axeClean(page)`. It adds a `main`-scoped `axeClean` just before it, so a repeat crash on CI shows whether the page's own content is the trigger.
 - If Firefox still crashes with the same error, the remaining suspects are `aria-haspopup="dialog"` and the empty live region. The builder stops and reports.
 
+## Page or axe? (reopened 2026-12-21, owner instruction)
+
+Reopened 2026-12-21. The numbered-list change (37d7fd9) did not cure it: CI run 50803984263 still shows `[firefox] hold.spec.ts:77 … frame.evaluate: Page crashed` (1.8 s). It is reverted: the page lists its sentences as a bulleted list again, as before that commit.
+
+Owner instruction: find out whether the held page itself crashes Firefox or only axe does. `hold.spec.ts`'s first test is split, with no assertion dropped and none skipped:
+- the hold flow alone, with no axe call (opens on the held page, Return and Escape keep current access, the named button confirms with the token, the hold clears, the token is never stored);
+- three axe tests: `main` alone on the held page, the full held page, and the dialog open.
+
+All four engines run them. The evidence is the CI log of that run, not a local run (no Firefox here). If the flow test crashes on Firefox, it is a page bug, and the cause gets fixed. If only an axe test crashes, that one Firefox case gets `test.fixme` for project firefox only, with a register row naming axe-core's and Firefox's versions.
+
+Owner answers to the PR's three questions (2026-12-21):
+1. 0BSD is allowed in the licence list (the manager's separate PR); 5.20 keeps the native dialog.
+2. DR-411: `button-destructive-confirm` stays; Sally gives it a passing dark pair in her contrast docs PR, with the 5.1 pairing-box fix; no token change in 5.20.
+3. A no-widening hold's outside edit goes to 5.3's Reload banner.
+
 ## Size
 
 Code about 880 lines added (web 840 incl. 135 of CSS, Rust 18), plus 70 generated; tests about 630 (Playwright 263 incl. the helper, vitest 367, Rust 3); fixtures 38.
@@ -267,3 +282,4 @@ Code about 880 lines added (web 840 incl. 135 of CSS, Rust 18), plus 70 generate
 - finished 2026-12-21T11:09:33Z, source f346fff686b5
 - finished 2026-12-21T11:32:09Z, source 90e2ee4bd8bb
 - finished 2026-12-21T12:33:28Z, source c2a33ee06ff9
+- finished 2026-12-21T12:59:02Z, source 90e2ee4bd8bb
