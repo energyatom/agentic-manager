@@ -139,6 +139,8 @@ const PROVIDERS: &[(&str, AccountKind)] = &[
     ("anthropic", AccountKind::Model),
     ("openai", AccountKind::Model),
     ("openai-compatible", AccountKind::Model),
+    // Story 4.43 (DR-274): a user-added Ollama server on this Mac.
+    ("ollama", AccountKind::Model),
     ("brave", AccountKind::Search),
     ("tavily", AccountKind::Search),
     ("exa", AccountKind::Search),
@@ -148,7 +150,7 @@ const PROVIDERS: &[(&str, AccountKind)] = &[
 ];
 
 /// Providers whose Account must give a `base_url`.
-const NEEDS_BASE_URL: &[&str] = &["openai-compatible", "searxng-remote", "firecrawl"];
+const NEEDS_BASE_URL: &[&str] = &["openai-compatible", "ollama", "searxng-remote", "firecrawl"];
 
 fn row(c: Capability) -> &'static Row {
     TABLE

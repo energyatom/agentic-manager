@@ -478,6 +478,17 @@ hitl = false
 risk = "low"
 
 [[entry]]
+id = 43
+type = "story"
+title = "A user-added Ollama Account is a full Ollama Account"
+description = "(Owner, 2026-12-04, PR 94 plan Q4: \"the register item for user-added Ollama Accounts is must-close before v0.1\"; register DR-274; proposed as 4.43 in docs/register-assignments-2026-12-20.md; arch AD-12, AD-15, AD-16, AD-17, AD-31 as amended 2026-12-04, AD-48; RULE-20.) Today an Account with provider `ollama` cannot be made with `agentic accounts add`, and one written by hand is refused when a run plans it (`endpoint_of` knows no `ollama` provider); only the reserved `local-ollama` goes through Ollama's native API with `num_ctx` and the window check (story 4.20). After this story `agentic accounts add <id> --provider ollama --base-url http://127.0.0.1:<port>` adds a keyless Ollama Account on this Mac (no key prompt, no Keychain call of any kind, no `secret_ref`, its calls carry no credential), through the same typed-id confirmation, `account_added` record and writer consent as every add; its endpoint is pinned (AD-48) and refused before any prompt when it is not `http://127.0.0.1:<port>` with no path, or is a reserved local Account's port or one of the app's own. A run step, a fallback and `agentic accounts test <id> --model <m>` on it go through Ollama's native `/api/chat` at that Account's own endpoint, sending `options.num_ctx` equal to the window am-engine checked, read as `local-ollama`'s is (its `/api/tags`, `/api/ps`, `/api/show` and load, as that Account); with no window nothing is sent. Its endpoint stays under 4.17b's rules (a listed Account reports its models off this Mac) and 4.18b's destination record (a run calls it only while the project's record holds its destination; it is not given the keyless-loopback exemption). Conservative scope: a remote or LAN Ollama endpoint, `accounts change` into or out of `ollama`, `accounts migrate` of an `ollama` entry, `accounts probe` of a listed Ollama Account and a `local_windows` value for it stay refused in words, each a question in the PR. No new config field, no migration, no new crate, no key, and nothing becomes required (RULE-20)."
+verify = "Written first, failing, with the red run logged; no network, no real model, no key: `accounts add <id> --provider ollama --base-url http://127.0.0.1:11500` adds it with only the id typed, no Keychain call, no `secret_ref`, and an `account_added` record with `key: none`; an https or LAN endpoint, a path, port 11434 and a reserved or the app's own port are refused before any prompt with nothing written; `accounts test` on it sends one native `/api/chat` to 127.0.0.1:11500 only, with `num_ctx` equal to the window its `/api/ps` reports and no credential, and sends no `/api/chat` when the window cannot be read; a run on a seat naming it with its destination recorded calls only 127.0.0.1:11500's `/api/chat` with `num_ctx`, and with no record is refused before any request naming Reload; `accounts change` and `probe` of it are refused in words; the rule_09 and widening suites stay green."
+covers = ["R13"]
+after = [20, 39]
+hitl = false
+risk = "high"
+
+[[entry]]
 id = 45
 type = "story"
 title = "`accounts change` moves an Account a project names, held until a person confirms it there"

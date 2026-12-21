@@ -121,16 +121,29 @@ pub async fn discover(egress: Arc<dyn EgressClient>, account: &str, limits: Limi
             why: "not a reserved local Account, so nothing was asked".into(),
         };
     };
+    discover_at(egress, account, endpoint, Server::of(account), limits).await
+}
+
+/// [`discover`] of the `server` at `endpoint`, asked as the Account
+/// `account` (story 4.43: a listed Ollama Account at its own endpoint;
+/// am-net pins every request to that Account's endpoint).
+async fn discover_at(
+    egress: Arc<dyn EgressClient>,
+    account: &str,
+    endpoint: Endpoint,
+    server: Server,
+    limits: Limits,
+) -> LocalHealth {
     let ask = Ask {
         egress,
         account: account.to_string(),
         endpoint,
+        server,
         limits,
     };
-    let found = if account == LOCAL_LMSTUDIO {
-        lm_studio(&ask).await
-    } else {
-        ollama(&ask).await
+    let found = match server {
+        Server::LmStudio => lm_studio(&ask).await,
+        Server::Ollama => ollama(&ask).await,
     };
     match found {
         Ok(found) => LocalHealth::Healthy {
@@ -142,12 +155,32 @@ pub async fn discover(egress: Arc<dyn EgressClient>, account: &str, limits: Limi
     }
 }
 
-/// One discovery: the client, the reserved Account, its endpoint and the
-/// bounds.
+/// Which local server an Account's endpoint serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Server {
+    LmStudio,
+    Ollama,
+}
+
+impl Server {
+    /// A reserved Account's server: LM Studio for `local-lmstudio`, Ollama
+    /// otherwise.
+    fn of(account: &str) -> Server {
+        if account == LOCAL_LMSTUDIO {
+            Server::LmStudio
+        } else {
+            Server::Ollama
+        }
+    }
+}
+
+/// One discovery: the client, the Account, its endpoint, its server and
+/// the bounds.
 struct Ask {
     egress: Arc<dyn EgressClient>,
     account: String,
     endpoint: Endpoint,
+    server: Server,
     limits: Limits,
 }
 
@@ -544,19 +577,70 @@ pub async fn context_window_at(
     let Some(endpoint) = reserved_local_account(account) else {
         return WindowRead::NotChecked;
     };
+    window_at(
+        egress,
+        account,
+        endpoint,
+        Server::of(account),
+        model,
+        declared,
+        local_window,
+        limits,
+    )
+    .await
+}
+
+/// Story 4.43 (DR-274; AD-31, AD-48): [`context_window_at`] of an Ollama
+/// server at `endpoint`, the endpoint of the listed Account `account`,
+/// asked as that Account (am-net pins every request to its endpoint): the
+/// same reads, load and rules as `local-ollama`'s.
+pub async fn ollama_window_on(
+    egress: Arc<dyn EgressClient>,
+    account: &str,
+    endpoint: Endpoint,
+    model: &str,
+    declared: Option<u32>,
+    local_window: Option<u32>,
+    limits: Limits,
+) -> WindowRead {
+    window_at(
+        egress,
+        account,
+        endpoint,
+        Server::Ollama,
+        model,
+        declared,
+        local_window,
+        limits,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn window_at(
+    egress: Arc<dyn EgressClient>,
+    account: &str,
+    endpoint: Endpoint,
+    server: Server,
+    model: &str,
+    declared: Option<u32>,
+    local_window: Option<u32>,
+    limits: Limits,
+) -> WindowRead {
     let declared = declared.filter(|n| (1..=MAX_CONTEXT).contains(n));
     let local_window = local_window
         .filter(|n| (1..=MAX_CONTEXT).contains(n))
         .unwrap_or(DEFAULT_LOCAL_WINDOW);
-    let ollama = account != LOCAL_LMSTUDIO;
+    let ollama = server == Server::Ollama;
     let ask = Ask {
         egress: egress.clone(),
         account: account.to_string(),
-        endpoint,
+        endpoint: endpoint.clone(),
+        server,
         limits,
     };
     let say = Say { account, model };
-    let models = match discover(egress.clone(), account, limits).await {
+    let models = match discover_at(egress.clone(), account, endpoint, server, limits).await {
         LocalHealth::Healthy { models, .. } => models,
         LocalHealth::Unhealthy { why } => {
             // Story 4.20, review round 2: a server that answered is not
@@ -613,7 +697,7 @@ pub async fn context_window_at(
             };
             match load(&ask, &m.id, size).await {
                 Err(why) => why,
-                Ok(()) => match after_load(egress.clone(), account, model, limits).await {
+                Ok(()) => match after_load(&ask, model).await {
                     Some(tokens) if ollama && ollama_maximum_read == Some(None) => {
                         return unknown_maximum_loaded(&say, tokens, show_answered);
                     }
@@ -759,7 +843,7 @@ fn capped_declared(say: &Say, declared: u32, why: &str) -> WindowRead {
 /// model loaded, else why not in the engine's words (never a body). Story
 /// 4.20: Ollama's load asks for `num_ctx` (`size`), its only option.
 async fn load(ask: &Ask, id: &str, size: Option<u32>) -> Result<(), String> {
-    let lm_studio = ask.account == LOCAL_LMSTUDIO;
+    let lm_studio = ask.server == Server::LmStudio;
     let path = if lm_studio {
         LM_STUDIO_LOAD
     } else {
@@ -786,13 +870,16 @@ async fn load(ask: &Ask, id: &str, size: Option<u32>) -> Result<(), String> {
 }
 
 /// The listing again, after a load: the model's loaded window in range.
-async fn after_load(
-    egress: Arc<dyn EgressClient>,
-    account: &str,
-    model: &str,
-    limits: Limits,
-) -> Option<u32> {
-    let LocalHealth::Healthy { models, .. } = discover(egress, account, limits).await else {
+async fn after_load(ask: &Ask, model: &str) -> Option<u32> {
+    let LocalHealth::Healthy { models, .. } = discover_at(
+        ask.egress.clone(),
+        &ask.account,
+        ask.endpoint.clone(),
+        ask.server,
+        ask.limits,
+    )
+    .await
+    else {
         return None;
     };
     models
@@ -868,6 +955,7 @@ pub async fn ollama_place(
         egress,
         account: account.to_string(),
         endpoint,
+        server: Server::Ollama,
         limits,
     };
     let Some(value) = ollama_show(&ask, model).await else {

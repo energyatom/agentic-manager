@@ -105,6 +105,19 @@ pub(super) async fn probe(
             .get(id)
             .is_some_and(|account| !crate::routing::keyless_loopback(account));
     let not_done = "Nothing was sent and nothing was stored";
+    // Story 4.43 (DR-274): a listed Ollama Account is not probed in this
+    // version (its window and native API are wired for `test` and runs
+    // only); refused before the project is opened or anything is sent.
+    if reserved.is_none()
+        && loaded
+            .accounts
+            .get(id)
+            .is_some_and(|a| a.provider == crate::accounts::OLLAMA_PROVIDER)
+    {
+        return refuse(format!(
+            "the Account '{id}' is an Ollama Account added on this Mac, and such an Account is not probed in this version; `agentic accounts test {id} --model {model}` calls it once. {not_done}"
+        ));
+    }
     // AD-15 Key use for a listed Account (the app's own ports are refused
     // below, for every Account).
     let confirmed = match &reserved {

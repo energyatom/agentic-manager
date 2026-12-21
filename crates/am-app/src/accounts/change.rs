@@ -63,7 +63,7 @@ use am_domain::widening::WideningConsent;
 use am_domain::{AuditNote, SecretString, TerminalError};
 
 use super::{
-    AccountEndpoint, AccountsContext, CONFIRM_WITHIN, PROVIDERS, Stop, endpoint_of, interrupted,
+    AccountEndpoint, AccountsContext, CONFIRM_WITHIN, Stop, endpoint_of, interrupted,
     is_model_provider, lock, no_key_refusal, no_owner_child, not_a_taken_port, not_checked, refuse,
     reserved, stand, write_words, written_pending,
 };
@@ -71,6 +71,9 @@ use crate::cli::EXIT_ERRORS;
 use crate::key_use::{self, Destination};
 use crate::runtime::owner;
 use crate::user::shown;
+
+/// The providers `change` takes (story 4.43: not `ollama` yet).
+const CHANGE_PROVIDERS: &str = super::FIRST_PROVIDERS;
 
 /// What a refused `change` did not do, while no key has been read yet.
 const NOT_CHANGED: &str = "The Account was not changed and no key was read or stored";
@@ -174,7 +177,13 @@ pub(super) fn change(
     // A refused provider is not repeated: it is never echoed.
     if provider_flag.is_some_and(|p| !is_model_provider(p)) {
         return refuse(format!(
-            "the `--provider` given is not a model provider; an Account is changed from the command line to {PROVIDERS} only. {NOT_CHANGED}"
+            "the `--provider` given is not a model provider; an Account is changed from the command line to {CHANGE_PROVIDERS} only. {NOT_CHANGED}"
+        ));
+    }
+    // Story 4.43 (DR-274): not into an Ollama Account in this version.
+    if provider_flag == Some(super::OLLAMA_PROVIDER) {
+        return refuse(format!(
+            "an Account is not changed into an ollama Account from the command line in this version; add a new one with `agentic accounts add <id> --provider ollama --base-url http://127.0.0.1:<port>`. {NOT_CHANGED}"
         ));
     }
     let places = ctx.places.clone();
@@ -202,6 +211,13 @@ pub(super) fn change(
         return refuse(format!(
             "the Account '{id_shown}' is a {} Account, not a model Account; only model Accounts are changed from the command line. {NOT_CHANGED}",
             shown(&current.provider)
+        ));
+    }
+    // Story 4.43 (DR-274): an Ollama Account is not changed in this
+    // version; it is removed and added again.
+    if current.provider == super::OLLAMA_PROVIDER {
+        return refuse(format!(
+            "the Account '{id_shown}' is an Ollama Account, which is not changed from the command line in this version; remove it with `agentic accounts remove {id_shown}` and add it again at its new address. {NOT_CHANGED}"
         ));
     }
     if current.secret_ref.as_deref().is_some_and(|e| e != id) {
