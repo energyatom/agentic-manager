@@ -82,11 +82,12 @@ fn cc0_crate_other_than_notify_fails_the_licence_policy() {
     );
 }
 
-/// The allow-list is exactly AD-3's nine licences (MIT-0 added by the
-/// architect REPLAN, 2026-11-20), and the one exception is CC0-1.0 for
-/// `notify@8.2.2` only (AD-3, Sofia REPLAN 2026-11-21; story 1.9).
+/// The allow-list is exactly AD-3's ten licences (MIT-0 added by the
+/// architect REPLAN, 2026-11-20; 0BSD by the owner, 2026-12-21), and the one
+/// exception is CC0-1.0 for `notify@8.2.2` only (AD-3, Sofia REPLAN
+/// 2026-11-21; story 1.9).
 #[test]
-fn deny_toml_allows_the_nine_licences_and_only_the_notify_cc0_exception() {
+fn deny_toml_allows_the_ten_licences_and_only_the_notify_cc0_exception() {
     let text = std::fs::read_to_string(repo_root().join("deny.toml")).expect("deny.toml exists");
     let start = text.find("allow = [").expect("[licenses] allow list");
     let end = start + text[start..].find(']').expect("closed list");
@@ -106,6 +107,7 @@ fn deny_toml_allows_the_nine_licences_and_only_the_notify_cc0_exception() {
         "Zlib",
         "Unicode-3.0",
         "MPL-2.0",
+        "0BSD",
     ];
     expected.sort();
     assert_eq!(allowed, expected, "CC0-1.0 is never on the allow-list");
