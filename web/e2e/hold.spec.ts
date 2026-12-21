@@ -102,6 +102,9 @@ test.describe("a project held for a widening seat file", () => {
     await expect(pageWell).not.toContainText("Nothing runs");
     // No banner on the held page itself.
     await expect(page.getByRole("region", { name: "Project hold" })).toHaveCount(0);
+    // The page's own content first, then the whole page (a failure in the
+    // first names the page's content as its cause).
+    await axeClean(page, "main");
     await axeClean(page);
 
     // One button for the batch; Return on it opens one dialog listing each.

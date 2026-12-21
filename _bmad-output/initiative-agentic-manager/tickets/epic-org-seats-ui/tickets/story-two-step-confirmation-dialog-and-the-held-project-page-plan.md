@@ -20,7 +20,7 @@ context:
 warnings:
   - 'First built stacked on story 5.1 (PR 246); reopened 2026-12-21 and moved onto main (71b3069) after 246 merged, see "Moved onto main".'
 deferred: []
-source_seal: 90e2ee4bd8bb03a106fbcae4822bf96b926ae96640f5e79e6409f4d71049be62
+source_seal: c2a33ee06ff93255ecca0d5d9d6734b83b97137c48d5062a81f19b1bd2e10160
 ---
 
 # Story 5.20: Two-step confirmation dialog and the held-project page
@@ -229,6 +229,26 @@ Test 2 is only renamed (L3) and passes as before. Test 4 got past its hold check
 - Fixture `fixtures/projects/valid-ui-held-delete/` (company, seat `keeper` with folder access off, Source `drops` with `cleanup: delete`).
 - Green: vitest `Test Files  5 passed (5)`, `Tests  62 passed (62)`; Playwright on installed Chrome, all specs `18 passed (20.8s)`; `cargo nextest run -p am-e2e --test widening_reload_cleanup_delete --test widening_reload_hold` 15 passed; `-p am-server` 24 passed; `cargo fmt --check`, clippy `-D warnings` on am-api and am-server, `denylist` (885 files clean), `register` (408), `gen-types --check` (12 current): clean.
 
+## Firefox page crash in CI (reopened 2026-12-21)
+
+Reopened 2026-12-21. PR 247's `web` job fails on [firefox] only, deterministically, in `hold.spec.ts` test 1 ("opens on the held page; …"): `Error: frame.evaluate: Page crashed` inside `AxeBuilder.analyze` → `runPartialRecursive` (`frame.evaluate(axeRunPartial, …)`, `@axe-core/playwright` 4.14.1, Firefox 159.0 / playwright firefox v1572), at the test's first `axeClean(page)` on the held page. It failed the same way at 972a974 (run 50789661802, `hold.spec.ts:95`) and at e7973d3 (run 50793467149, attempts 1 and 2, `hold.spec.ts:105`). Every other test passes on all four browsers.
+
+**The red run for this is the CI log, not a local run**: no Firefox is installed on the builder's Mac and none is downloaded (owner rule), so this was not run locally, and the fix below is checked only by CI.
+
+What the log and the code show:
+- axe's script injection and its frame-context step succeed; the page dies in axe's own rule run. So the trigger is something axe walks, not the app's sockets or token handling. The page is idle at that point: no dialog is open and no call is in flight.
+- On Firefox, a full-page axe passes on Org (with and without the held notice). A dialog-scoped axe also passes on the held page with the dialog open (test 4, round 1), and that dialog draws the same sentences, wells, buttons and pre-wrap text.
+- What only the held page's own content has, in both failing heads:
+  - the sentences as `<ul>` (disc markers) of `<li>` with `white-space: pre-wrap; overflow-wrap: anywhere` (the dialog uses `<ol>`);
+  - the Review button's `aria-haspopup="dialog"`;
+  - an empty `role="status"` paragraph.
+- Of these, only the first is layout work of the kind a content process can crash in (axe measures every text node's line boxes for colour contrast). The ARIA attribute and the empty paragraph are not laid out differently.
+
+Fix (best cause from the evidence, not reproduced):
+- The page draws its sentences exactly as the dialog does, as a numbered `<ol>`, the markup Firefox already passes axe on. The well, its label and the text-only rendering are unchanged.
+- The test keeps every assertion and its full-page `axeClean(page)`. It adds a `main`-scoped `axeClean` just before it, so a repeat crash on CI shows whether the page's own content is the trigger.
+- If Firefox still crashes with the same error, the remaining suspects are `aria-haspopup="dialog"` and the empty live region. The builder stops and reports.
+
 ## Size
 
 Code about 880 lines added (web 840 incl. 135 of CSS, Rust 18), plus 70 generated; tests about 630 (Playwright 263 incl. the helper, vitest 367, Rust 3); fixtures 38.
@@ -246,3 +266,4 @@ Code about 880 lines added (web 840 incl. 135 of CSS, Rust 18), plus 70 generate
 - reopened 2026-12-21 (self-review): `confirm.css` still held the styles of the dropped "Project held" banner; removed, keeping only the link style used in 5.1's notice.
 - finished 2026-12-21T11:09:33Z, source f346fff686b5
 - finished 2026-12-21T11:32:09Z, source 90e2ee4bd8bb
+- finished 2026-12-21T12:33:28Z, source c2a33ee06ff9
