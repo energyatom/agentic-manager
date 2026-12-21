@@ -2,11 +2,23 @@
 // its page here (one `ROUTES` entry, its `NAV` entry gets a `path`) and one
 // Page route in crates/am-server/src/routes.rs.
 import type { ReactNode } from "react";
+import type { Api } from "../api/client";
+import type { ConfigHoldDto } from "../api/generated/ConfigHoldDto";
 import type { OrgDto } from "../api/generated/OrgDto";
+import type { TokenWaiter } from "../confirm/confirm";
+import { HoldPage } from "../pages/HoldPage";
 import { OrgPage } from "../pages/OrgPage";
 
 export interface RouteContext {
   org: OrgDto;
+  /** Story 5.20: the hold as last read (null when it could not be read). */
+  hold: ConfigHoldDto | null;
+  api: Api;
+  /** Story 5.20: the confirm tokens this page holds, in memory only. */
+  waiter: TokenWaiter;
+  navigate(path: string): void;
+  /** Story 5.20: reads the hold again; `then` is where to go after. */
+  refreshHold(then?: string): void;
 }
 
 export interface AppRoute {
@@ -16,7 +28,27 @@ export interface AppRoute {
   render(context: RouteContext): ReactNode;
 }
 
-export const ROUTES: AppRoute[] = [{ path: "/", label: "Org", render: ({ org }) => <OrgPage org={org} /> }];
+/** What the held page shows when the hold is clear (or was not read as held). */
+const NOT_HELD: ConfigHoldDto = { held: false, firstLoad: false, widenings: [], changedFiles: [], words: "" };
+
+export const ROUTES: AppRoute[] = [
+  { path: "/", label: "Org", render: ({ org }) => <OrgPage org={org} /> },
+  // Story 5.20: the held-project page; reached from the hold, not the sidebar.
+  {
+    path: "/hold",
+    label: "Held project",
+    render: ({ hold, api, waiter, navigate, refreshHold }) => (
+        <HoldPage
+          hold={hold ?? NOT_HELD}
+          api={api}
+          waiter={waiter}
+          navigate={navigate}
+          onConfirmed={() => refreshHold("/")}
+          onRefresh={() => refreshHold()}
+        />
+      ),
+  },
+];
 
 /** The route for an address; Org (home) for any other. */
 export function routeFor(pathname: string): AppRoute {

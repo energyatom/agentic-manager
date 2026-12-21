@@ -236,19 +236,26 @@ test.describe("a project opened from files for the first time on this Mac", () =
   // `valid` grants tools, hosts and prices, so a fresh HOME holds it.
   test.use({ project: "valid" });
 
-  test("says plainly that it is held and that nothing runs until it is confirmed, with no action", async ({
+  test("says plainly that it is held and that nothing runs until it is confirmed, with no action but the link to review it", async ({
     page,
     request,
     served,
   }) => {
     await signIn(page, served.origin, served.pairingCode);
+    // Story 5.20: a held project opens on the held-project page; the banner
+    // shows on the other routes.
+    await expect(page).toHaveURL(`${served.origin}/hold`);
+    await page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Org" }).click();
+    await expect(page).toHaveURL(`${served.origin}/`);
     const banner = page.getByRole("region", { name: "Project hold" });
     await expect(banner).toBeVisible();
     await expect(banner).toContainText("This project is held");
     await expect(banner).toContainText("for the first time on this Mac");
     await expect(banner).toContainText("Nothing runs until it is confirmed");
+    await expect(banner).not.toContainText("not built yet");
     await expect(banner.getByRole("button")).toHaveCount(0);
-    await expect(banner.getByRole("link")).toHaveCount(0);
+    await expect(banner.getByRole("link")).toHaveCount(1);
+    await expect(banner.getByRole("link")).toHaveAttribute("href", "/hold");
     // It sits in the slot story 5.20 extends.
     await expect(page.locator("[data-slot='hold-banner']").getByRole("region", { name: "Project hold" })).toBeVisible();
     // The server says the same.

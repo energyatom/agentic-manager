@@ -206,6 +206,44 @@ describe("the sign-in input is visible in both themes (non-text 3:1, no waiver)"
   });
 });
 
+// Story 5.20 (DR-411, decision (b)): the confirmation dialog draws Keep
+// current access as `button-primary` and the widening button as
+// `button-secondary` (the mockup's secondary button), never DESIGN.md's
+// `button-destructive-confirm`, whose dark pair is 5.1-C2. Each pair it
+// draws must pass AA in both themes with no waiver.
+const DIALOG_PAIRS: Array<{ id: string; fg: string; bg: string; kind: "text" | "nontext" }> = [
+  { id: "keep (button-primary)", fg: "on-accent", bg: "accent-fill", kind: "text" },
+  { id: "widening (button-secondary)", fg: "ink", bg: "surface", kind: "text" },
+  { id: "widening border (button-secondary)", fg: "control", bg: "surface", kind: "nontext" },
+  { id: "title and sentences", fg: "ink", bg: "surface", kind: "text" },
+  { id: "Return line and lead", fg: "ink-2", bg: "surface", kind: "text" },
+  { id: "refusal", fg: "err", bg: "err-fill", kind: "text" },
+  { id: "banner", fg: "warn", bg: "warn-fill", kind: "text" },
+  { id: "list well", fg: "ink", bg: "surface-2", kind: "text" },
+];
+
+describe("the confirmation dialog's colours (story 5.20, DR-411)", () => {
+  for (const theme of THEMES) {
+    it(`passes AA in ${theme} with no waiver`, () => {
+      const design = parseDesign(DESIGN_MD);
+      const pairs: Pair[] = DIALOG_PAIRS.map((p) => ({ ...p, id: `dialog:${p.id} (${theme})`, theme }));
+      const out = evaluate(design, pairs, []);
+      expect(out.failing, JSON.stringify(out.failing, null, 1)).toEqual([]);
+      // Every pair resolved to two colours (a typo would be skipped silently).
+      const tokens = design.themeColors(theme);
+      for (const p of DIALOG_PAIRS) expect([tokens[p.fg], tokens[p.bg]].every(Boolean), p.id).toBe(true);
+    });
+  }
+
+  it("never paints with the destructive confirm's red", () => {
+    const css = readFileSync(join(ROOT, "web/src/confirm/confirm.css"), "utf8");
+    expect(css).toContain(".widening-dialog");
+    // `err` appears only as the refusal's words (on `err-fill`), never as a fill.
+    expect(css).not.toMatch(/background[^;]*var\(--err\)/);
+    expect(css).not.toContain("destructive");
+  });
+});
+
 describe("no literal colours or sizes outside the tokens", () => {
   const SRC = join(ROOT, "web/src");
   const files: string[] = [];

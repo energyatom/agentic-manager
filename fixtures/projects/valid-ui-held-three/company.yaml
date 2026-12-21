@@ -1,0 +1,8 @@
+schema_version: 2
+name: Held Project
+description: A synthetic project whose one seat file grants three hosts, so its first open on a Mac is held (story 5.20).
+timezone: UTC
+currency: EUR
+teams:
+  - id: core
+    name: Core team

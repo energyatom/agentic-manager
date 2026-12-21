@@ -119,6 +119,8 @@ fn shipped() -> Vec<Route> {
         // page is one more line here and one in web/src/app/routes.tsx.
         Route::read("/", Page, assets::index),
         Route::read("/assets/{file}", Page, assets::asset),
+        // Story 5.20: the held-project page (web/src/pages/HoldPage.tsx).
+        Route::read("/hold", Page, assets::index),
         Route::change("/api/v1/session", Exchange, session),
         Route::change("/api/v1/pair", Exchange, pair),
         Route::read("/api/v1/health", CliClass, health),

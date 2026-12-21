@@ -30,6 +30,16 @@ const HELD_FIRST = {
   words: "Review it in the app before anything runs",
 };
 const HELD_CHANGED = { ...HELD_FIRST, firstLoad: false };
+const HELD = {
+  held: true,
+  firstLoad: true,
+  widenings: [
+    { text: "Lets seat alpha reach one.example.org.", label: "config:hold:widening-0", untrusted: true },
+    { text: "Lets seat alpha reach two.example.org.", label: "config:hold:widening-1", untrusted: true },
+  ],
+  changedFiles: ["seats/alpha.md"],
+  words: "this project has not been confirmed on this Mac yet",
+};
 
 function rig(
   hash: string,
@@ -37,10 +47,11 @@ function rig(
   hold: () => Response = () => json(200, NOT_HELD),
 ) {
   const seen: Seen[] = [];
+  const replaced: string[] = [];
   const env: SignInEnv = {
     hash,
     pathname: "/",
-    replaceUrl: () => {},
+    replaceUrl: (url) => replaced.push(url),
     fetch: async (input, init) => {
       const path = String(input);
       seen.push({ path, headers: Object.fromEntries(new Headers(init?.headers).entries()) });
@@ -50,10 +61,18 @@ function rig(
       return json(404, { code: "not-found", message: "no such route" });
     },
   };
-  return { env, seen };
+  return { env, seen, replaced };
 }
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
+
+/** A held project opens on the held page (story 5.20); the banner shows on the other routes. */
+async function bannerOnOrg(): Promise<HTMLElement> {
+  await screen.findByRole("heading", { level: 1, name: "This project is held" });
+  fireEvent.click(within(screen.getByRole("navigation", { name: "Main" })).getByText("Org"));
+  await screen.findByRole("heading", { level: 1, name: "Org" });
+  return screen.getByRole("region", { name: "Project hold" });
+}
 
 afterEach(cleanup);
 
@@ -155,24 +174,32 @@ describe("the app shell", () => {
   it("says plainly that the project is held, and why, when it was opened from files for the first time", async () => {
     const { env, seen } = rig(`#code=${CODE}`, undefined, () => json(200, HELD_FIRST));
     const { container } = render(<App env={env} />);
-    const banner = await screen.findByRole("region", { name: "Project hold" });
+    const banner = await bannerOnOrg();
     expect(container.querySelector("[data-slot='hold-banner']")?.contains(banner)).toBe(true);
     const text = banner.textContent ?? "";
     expect(text).toContain("This project is held");
     expect(text).toContain("for the first time on this Mac");
     expect(text).toContain("Nothing runs until it is confirmed");
-    // No action here: the confirmation is story 5.20's page. And the
-    // widening sentences are model-influenced text, so they are not shown.
+    // Story 5.20: the page is built, so the banner no longer says it is not.
+    expect(text).not.toContain("not built yet");
+    // Its one action is the link to the held-project page; it confirms
+    // nothing. The widening sentences are model-influenced text, so the
+    // banner shows only their count; the page shows them as text.
     expect(within(banner).queryAllByRole("button")).toHaveLength(0);
-    expect(within(banner).queryAllByRole("link")).toHaveLength(0);
+    const links = within(banner).getAllByRole("link");
+    expect(links.map((a) => [a.textContent, a.getAttribute("href")])).toEqual([["Review 1 change…", "/hold"]]);
     expect(text).not.toContain("example.org");
     expect(seen.find((s) => s.path === "/api/v1/config/hold")?.headers["x-am-csrf"]).toBe("csrf-value");
+    // The link goes back to the held-project page, inside the page.
+    fireEvent.click(links[0]!);
+    expect(await screen.findByRole("heading", { level: 1, name: "This project is held" })).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Project hold" })).toBeNull();
   });
 
   it("says plainly that the project is held when its files changed outside the app", async () => {
     const { env } = rig(`#code=${CODE}`, undefined, () => json(200, HELD_CHANGED));
     render(<App env={env} />);
-    const banner = await screen.findByRole("region", { name: "Project hold" });
+    const banner = await bannerOnOrg();
     expect(banner.textContent).toContain("changed outside the app");
     expect(banner.textContent).toContain("Nothing runs until it is confirmed");
     expect(banner.textContent).not.toContain("for the first time");
@@ -196,6 +223,20 @@ describe("the app shell", () => {
     expect(banner.textContent).toContain("Could not tell whether this project is held");
     expect(banner.textContent).toContain("The hold cannot be read.");
     expect(banner.textContent).toContain("Run `agentic status`.");
+    // Not known to be held, so the shell stays on the route it was opened at.
+    expect(screen.getByRole("heading", { level: 1, name: "Org" })).toBeTruthy();
+  });
+
+  it("opens the held-project page first while the project is held (story 5.20)", async () => {
+    const { env, replaced } = rig(`#code=${CODE}`, () => json(200, ORG), () => json(200, HELD));
+    render(<App env={env} />);
+    expect(await screen.findByRole("heading", { level: 1, name: "This project is held" })).toBeTruthy();
+    expect(replaced.at(-1)).toBe("/hold");
+    const listed = within(screen.getByRole("list", { name: "What it grants" })).getAllByRole("listitem");
+    expect(listed.map((li) => li.textContent)).toEqual(HELD.widenings.map((w) => w.text));
+    expect(screen.getByRole("button", { name: "Review 2 changes…" })).toBeTruthy();
+    // No banner on the held page itself.
+    expect(screen.queryByRole("region", { name: "Project hold" })).toBeNull();
   });
 
   it("keeps the extension points for later stories: hold banner, toolbar actions, content, dialog root", async () => {

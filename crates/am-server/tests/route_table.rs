@@ -43,6 +43,9 @@ fn expected() -> Vec<RouteSpec> {
         // Story 5.1: the built UI's hashed files (the spike's `/app.js`
         // went with the spike page).
         spec("GET", "/assets/{file}", RouteClass::Page, false),
+        // Story 5.20: the held-project page, the same built page (the UI
+        // routes to it; a reload there keeps the address).
+        spec("GET", "/hold", RouteClass::Page, false),
         spec("POST", "/api/v1/session", RouteClass::Exchange, true),
         spec("POST", "/api/v1/pair", RouteClass::Exchange, true),
         spec("GET", "/api/v1/health", RouteClass::CliClass, false),

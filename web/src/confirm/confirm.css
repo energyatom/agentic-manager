@@ -1,0 +1,121 @@
+/* Story 5.20: the privilege-widening confirmation dialog, the held-project
+   page and its banner (DESIGN.md tokens only). The widening button is
+   `button-secondary` (`ink` on `surface`, a `control` hairline), never the
+   red confirm button of DESIGN.md, whose dark pair fails AA (DR-411). */
+
+.button-secondary {
+  height: var(--control-height);
+  padding: 0 var(--space-3);
+  border: var(--hairline-width) solid var(--control);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink);
+  font: var(--weight-regular) var(--body-size) / var(--body-line) var(--font-text);
+  cursor: pointer;
+}
+
+.button-secondary:disabled {
+  cursor: progress;
+}
+
+.widening-dialog {
+  width: calc(var(--seat-card-width) * 2.4);
+  max-width: calc(100vw - var(--space-8));
+  padding: var(--space-5);
+  border: 0;
+  border-radius: var(--radius-xl);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-floating);
+}
+
+.widening-dialog::backdrop {
+  background: var(--scrim);
+}
+
+.widening-title {
+  margin: 0;
+  font: var(--weight-semibold) var(--title-size) / var(--title-line) var(--font-display);
+}
+
+.widening-lead {
+  margin: var(--space-2) 0;
+  color: var(--ink-2);
+}
+
+.widening-list,
+.hold-list {
+  margin: 0;
+  padding: var(--space-3) var(--space-3) var(--space-3) var(--space-8);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+.widening-item + .widening-item,
+.hold-item + .hold-item {
+  margin-top: var(--space-2);
+}
+
+.widening-item,
+.hold-item {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.widening-refusal {
+  margin: var(--space-3) 0 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--err-fill);
+  color: var(--err);
+}
+
+.widening-actions,
+.hold-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-4);
+}
+
+.widening-foot {
+  margin: var(--space-2) 0 0;
+  color: var(--ink-2);
+  font-size: var(--callout-size);
+  line-height: var(--callout-line);
+}
+
+/* The held-project page. */
+.hold-page {
+  max-width: calc(var(--seat-card-width) * 3.5);
+}
+
+.hold-lead {
+  margin: 0 0 var(--space-3);
+  color: var(--ink-2);
+}
+
+.hold-files {
+  margin: var(--space-3) 0 0;
+  color: var(--ink-2);
+  font-size: var(--callout-size);
+  line-height: var(--callout-line);
+}
+
+.hold-actions {
+  justify-content: flex-start;
+}
+
+.hold-note {
+  margin: var(--space-3) 0 0;
+  color: var(--ink-2);
+}
+
+/* The link in 5.1's held notice (shell.css `.hold-box`, warn on warn-fill)
+   to the held-project page, in the notice's own colour. */
+.hold-banner-link {
+  color: var(--warn);
+  font-weight: var(--weight-semibold);
+}
