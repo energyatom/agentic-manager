@@ -2,7 +2,7 @@
 name: Agentic Manager
 description: Calm, native-feeling desktop and browser UI for running an AI company from an org chart. One accent, the system font, an 8px grid, and cost and safety always in view.
 status: final
-updated: 2026-11-18
+updated: 2026-12-21
 sources:
   - ../reference-company-spec-2026-11-18.md
   - ../prd-agentic-manager/prd-agentic-manager.md
@@ -17,18 +17,19 @@ colors:
   sidebar: '#ECECEF'
   ink: '#1D1D1F'
   ink-2: '#5E5E64'
-  ink-3: '#707075'
+  ink-3: '#67676C'
   hairline: '#E2E2E7'
-  control: '#8E8E93'
+  control: '#85858B'
   accent: '#0A63E0'
   accent-fill: '#0A63E0'
   on-accent: '#FFFFFF'
   accent-soft: '#E8F0FD'
   ok: '#1A7F45'
   warn: '#8A5200'
-  warn-dot: '#E59A00'
+  warn-dot: '#B86E00'
   warn-fill: '#FFF3DC'
   err: '#B3261E'
+  on-err: '#FFFFFF'
   err-fill: '#FDECEC'
   untrusted: '#FFF8E6'
   untrusted-edge: '#D9B44A'
@@ -40,9 +41,9 @@ colors:
   sidebar-dark: '#1A1A1C'
   ink-dark: '#F2F2F5'
   ink-2-dark: '#A1A1A8'
-  ink-3-dark: '#8A8A91'
+  ink-3-dark: '#8E8E95'
   hairline-dark: '#2E2E33'
-  control-dark: '#6A6A72'
+  control-dark: '#7A7A83'
   accent-dark: '#4C94FF'
   accent-fill-dark: '#2468D6'
   on-accent-dark: '#FFFFFF'
@@ -52,6 +53,7 @@ colors:
   warn-dot-dark: '#F0B44C'
   warn-fill-dark: '#3A2C12'
   err-dark: '#FF7B72'
+  on-err-dark: '#161618'
   err-fill-dark: '#3A1D1D'
   untrusted-dark: '#2B2616'
   untrusted-edge-dark: '#8C7330'
@@ -153,9 +155,17 @@ components:
     border: '0.5px {colors.control}'
     radius: '{rounded.sm}'
   button-destructive-confirm:
+    # Label `on-err` (white on the light red, near-black on the light dark-mode red): 6.5:1 light, 7.2:1 dark; the fill is 3:1+ on every surface in both themes (DR-411).
     background: '{colors.err}'
-    foreground: '#FFFFFF'
+    foreground: '{colors.on-err}'
     radius: '{rounded.sm}'
+  input:
+    # Text fields (the sign-in pairing code, forms): a 1px `control` line on `surface`, 3.7:1 light and 3.9:1 dark on the panel (DR-411, 5.1-C4). Not 0.5px: a half-pixel line drops to a faint 1px on a 1x screen.
+    background: '{colors.surface}'
+    foreground: '{colors.ink}'
+    border: '1px {colors.control}'
+    radius: '{rounded.sm}'
+    height: '{spacing.control-height}'
   cost-meter:
     background: '{colors.surface-2}'
     foreground: '{colors.ink-2}'
@@ -410,8 +420,8 @@ This is an org chart, not a node graph. The CrewAI canvas the owner used before 
 One accent and a set of neutrals carry the whole UI. Status colours appear only as small dots and pills.
 
 - **Accent (`#0A63E0` light / `#4C94FF` dark text, `#2468D6` dark fill)** marks what is selected, current or actionable: the primary button, the selected seat ring, the active sidebar item, the running step, grant lines, citations and the On this Mac badge. It is never decoration. [ASSUMPTION] The hue is a native-feeling blue; the owner asked for one accent but did not name it (open question).
-- **Neutrals.** `bg` is the window, `surface` holds cards and sheets, `surface-2` holds wells, human seats and table headers, and `sidebar` sits slightly darker. `ink`, `ink-2` and `ink-3` are the three text levels; `ink-3` is the lowest level that still passes AA for small text. `hairline` draws dividers; `control` draws input borders and reporting lines (3:1 non-text).
-- **Status.** `ok` (done), `warn-dot` (waiting on you, 80% budget), `err` (failed, stopped). These appear as 8px dots, pill text and pill fills (`warn-fill`, `err-fill`), never as large surfaces. Running uses the accent, so the eye goes to live work.
+- **Neutrals.** `bg` is the window, `surface` holds cards and sheets, `surface-2` holds wells, human seats and table headers, and `sidebar` sits slightly darker. `ink`, `ink-2` and `ink-3` are the three text levels; `ink-3` is the lowest level that still passes AA for small text, on every surface it sits on (`bg`, `surface`, `surface-2` and `sidebar`, at least 4.5:1 in both themes). `hairline` draws dividers; `control` draws input borders and reporting lines (at least 3:1 non-text on every surface, and 3.5:1 on `surface`, where the input sits). An input is drawn with a 1px `control` border, not a hairline.
+- **Status.** `ok` (done), `warn-dot` (waiting on you, 80% budget), `err` (failed, stopped). These appear as 8px dots, pill text and pill fills (`warn-fill`, `err-fill`), never as large surfaces. Each dot colour is a graphic and holds 3:1 on `surface` in both themes (`warn-dot` is `#B86E00` in light, a deep amber, 4.0:1). The destructive confirm's label is `on-err`, which is white on the light red and near-black on the dark-mode red, so it passes as text in both themes. Running uses the accent, so the eye goes to live work.
 - **Untrusted (`untrusted`, `untrusted-edge`).** A pale ochre well with a left edge and a faint hatch. It means only one thing: this text came from outside (a web page, a file, an MCP server, or free text in a table row) and is shown as data.
 - **Money is never coloured to persuade.** The meter stays neutral until 80% of budget is spent, then turns amber; at 100% it shows the stopped red.
 
@@ -421,13 +431,19 @@ One accent and a set of neutrals carry the whole UI. Status colours appear only 
 |---|---|---|
 | `ink` on `surface` | 16.8 | 14.9 |
 | `ink-2` on `surface` | 6.4 | 6.5 |
-| `ink-3` on `surface` | 4.9 | 4.9 |
+| `ink-3` on `surface` | 5.6 | 5.1 |
+| `ink-3` on `sidebar` | 4.8 | 5.3 |
+| `ink-3` on `surface-2` | 5.4 | 4.7 |
 | `accent` text on `surface` | 5.4 | 5.5 |
 | `on-accent` on `accent-fill` | 5.4 | 5.2 |
 | `warn` on `warn-fill` | 5.8 | 7.3 |
 | `err` on `err-fill` | 5.7 | 6.1 |
 | `ink-2` on `untrusted` | 6.1 | 5.9 |
-| `control` border on `surface` (non-text) | 3.3 | — |
+| `on-err` on `err` | 6.5 | 7.2 |
+| `err` on `surface` (non-text) | 6.5 | 6.6 |
+| `warn-dot` on `surface` (non-text) | 4.0 | 9.0 |
+| `control` border on `surface` (non-text) | 3.7 | 3.9 |
+| `control` border on `sidebar` (non-text) | 3.1 | 4.1 |
 | white initials on each `avatar-tints` tint (lowest: slate) | 6.1 | 6.1 |
 
 Avoid: a second brand colour, gradients on surfaces, coloured section backgrounds, red for anything but failure and budget stops, and green for money.
