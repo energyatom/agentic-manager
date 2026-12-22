@@ -68,6 +68,17 @@ hitl = false
 risk = "high"
 
 [[entry]]
+id = 21
+type = "story"
+title = "Replace an Account's key from its card"
+description = "(Owner, 2026-12-22: \"Add a matching UI action in a later story\"; register DR-422; arch AD-13, AD-15, AD-17.) Every keyed cloud Account's card in Models & Costs › Accounts gets 'Replace key…', the action behind story 5's revoked-key link too. It does what story 4.48's `agentic accounts change <id> --new-key` does, through the same command: it names the Account, its provider, its host and the seats using it, asks for the id typed and the UI class's confirm token, takes the new key in a password field, and sends it over the authenticated loopback API straight to the Keychain. The key shape check and its warning are story 4.48's, and a 401 shows story 4.49's sentence. The key is never returned, logged or kept in the browser, the field is emptied on send and on close, and the card then shows the new last four characters and says to revoke the old key at the provider. Keyless and local Accounts have no such action. Until this story ships, the CLI's `change --new-key` stays, whatever else story 5 retires, so there is always a way to replace a key. Matches key-models-doctor-history.html §1 (Accounts) and EXPERIENCE.md State Patterns (Account key revoked)."
+verify = "Written first, failing: Playwright on FakeSecretStore with an old and a new canary key replaces the key from the card and from the revoked state; the store holds only the new key, the next test call sends it, and the leak scan finds neither canary in a response body, log, journal, History, audit or browser storage; without the confirm token, or with a wrong id, nothing is written and no Keychain call is made; the CLI token cannot do it over the API; a value with spaces or quotes is refused in words that do not repeat it; a keyless Account and a local server's card show no such action; the path works by keyboard alone and axe is clean in light and dark."
+covers = ["R6"]
+after = [5, "4.48", "4.49"]
+hitl = false
+risk = "high"
+
+[[entry]]
 id = 4
 type = "story"
 title = "Account › Model picker and Test this model"
@@ -217,7 +228,7 @@ title = "Refactor sweep"
 description = "Cleanup only, scoped at its start from the plans and review findings this epic deferred: no new behaviour; scope pushed out of another story becomes a new story. End-of-epic consistency check (owner, 2026-11-24, quality plan part 4, verbatim in epic 3's Notes): before this epic closes, the architect (Winston, `bmad-architecture`) runs his read-only Validate pass, comparing the architecture spine with the built code; each drift goes into `docs/deferred-register.md`, and anything that would change an AD goes to the owner."
 verify = "`just check`, the web lint and unit tests and Playwright on main are green, and every deferred finding from this epic is closed or named in a new story; the architect's read-only Validate pass of the spine against the built code is recorded in this story's plan, each drift it found is an entry in `docs/deferred-register.md`, and each finding that would change an AD is named to the owner."
 covers = []
-after = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19]
+after = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 21]
 hitl = false
 risk = "low"
 
