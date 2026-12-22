@@ -93,11 +93,18 @@ test.describe("Company A", () => {
     const cut = await occupant.evaluate((el) => {
       const model = el.querySelector<HTMLElement>(".occ-model")!;
       const account = el.querySelector<HTMLElement>(".occ-account")!;
+      // The width the account's text needs, against the width its box has (a fraction of a pixel
+      // either way is rounding: scrollWidth and clientWidth round differently in WebKit).
+      const textWidth = (node: HTMLElement) => {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        return range.getBoundingClientRect().width;
+      };
       return {
         modelCut: model.scrollWidth > model.clientWidth,
         modelEllipsis: getComputedStyle(model).textOverflow,
-        accountCut: account.scrollWidth > account.clientWidth,
-        total: el.scrollWidth <= el.clientWidth,
+        accountCut: textWidth(account) > account.getBoundingClientRect().width + 0.5,
+        total: el.scrollWidth <= Math.ceil(el.getBoundingClientRect().width),
       };
     });
     expect(cut).toEqual({ modelCut: true, modelEllipsis: "ellipsis", accountCut: false, total: true });

@@ -21,7 +21,7 @@ warnings:
   - 'The ticket is not hitl, but it changes what the owner sees: the PR stays unmerged with an owner-check note.'
   - 'Playwright WebKit, Firefox and Edge are not run on the builder''s Mac (no engine download); they run in CI only.'
 deferred: []
-source_seal: 4e121dc73a22956742162876ec7c96568a7c8dac1a4afeca1169f8de67c32084
+source_seal: bbe7fec5954c87c241893e6925d1c63ee8246dbb907f97724e228591bd892552
 ---
 
 # Story 5.2: Org chart in teams and seats
@@ -173,6 +173,14 @@ What changed: the budgets DTO carries `week` (the budget week's first day in the
 
 Register (docs/deferred-register.md): DR-413 to DR-418 added from the owner's answers; DR-197 closed (closed-by: owner statement).
 
+## WebKit: the account was cut too (2026-12-22)
+
+Red (observed in CI, run 50957381117 on 7cb9a13, web job): on WebKit only, `e2e/org.spec.ts:58` "the team toggle is a target of at least 24x24, the model gives way to an ellipsis before the account..." failed at `expect(cut).toEqual({ modelCut: true, modelEllipsis: "ellipsis", accountCut: false, total: true })` with `accountCut: true`, on both attempts; macOS, Linux, vitest 139, Chromium and Firefox passed. No WebKit runs on the builder's Mac (only Chromium is installed; nothing may be downloaded), so the cause is from the CSS.
+
+Cause: the model was `flex: 0 100 auto` and the account `flex: 0 1 auto`. A flex item loses width by shrink factor times its size, so the account still lost its share (about 1 part in 100) of the overflow: with WebKit's wider system text the overflow is bigger and that share was a visible cut. Chromium's smaller overflow left the share under half a pixel.
+
+Fix: the model is the only shrinking item (`flex: 0 1 auto; min-width: 0`, down to nothing); the account is `flex: none; max-width: 100%`, so it keeps its whole text unless it alone is wider than the card, when it ends in its own ellipsis. The test stays strict and its measure is exact: the account's text width (a Range over its contents) against its box width with half a pixel for rounding, and the row's scroll width against the ceiling of its box width (scrollWidth and clientWidth round differently in WebKit).
+
 ## Finishes
 
 - finished 2026-12-21T17:58:08Z, source 5f455055acbe
@@ -180,3 +188,4 @@ Register (docs/deferred-register.md): DR-413 to DR-418 added from the owner's an
 - finished 2026-12-21T18:31:48Z, source c430b60cb12d
 - finished 2026-12-21T19:06:02Z, source c430b60cb12d
 - finished 2026-12-22T02:36:12Z, source 4e121dc73a22
+- finished 2026-12-22T03:29:31Z, source bbe7fec5954c
