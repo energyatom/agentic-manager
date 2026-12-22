@@ -62,7 +62,7 @@ fn parse(args: &[String]) -> Result<Option<String>, String> {
                 }
                 None => return Err("--item needs an Inbox item id".into()),
             },
-            other => return Err(format!("unknown argument `{other}`")),
+            other => return Err(crate::run::unknown_option(other, &["--item"])),
         }
     }
     Ok(item)

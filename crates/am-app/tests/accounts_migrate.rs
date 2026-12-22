@@ -1438,11 +1438,18 @@ async fn as_is_refused_outside_its_rule() {
     let state = State::of(&s.env, &s.root);
     for (pair, words) in [
         ("spare=spare-two", "spare"),
-        ("nosuch=fresh-id", "nosuch"),
+        ("nosuch=fresh-id", "is not an entry of this project's"),
         ("clash=local-ollama", "reserved"),
         ("clash=Clash_Old", "kebab"),
-        ("clash=spare", "spare"),
+        ("clash=spare", "is already named in this project"),
         ("clash=elsewhere", "elsewhere"),
+        // Story 4.49, review round 1: a key in the place of either id.
+        (
+            "q7zplain-canary=fresh-id",
+            "is not an entry of this project's",
+        ),
+        ("spare=q7zplain-canary", "spare"),
+        ("clash=Q7zplain_Canary", "kebab"),
     ] {
         let (ran, kit) = migrate(
             &s.env,
@@ -1454,8 +1461,28 @@ async fn as_is_refused_outside_its_rule() {
         .await;
         assert_ne!(ran.code, 0, "{pair}: {}", ran.all());
         assert!(ran.all().contains(words), "{pair}: {words}: {}", ran.all());
+        assert!(
+            !ran.all().to_lowercase().contains("canary"),
+            "{pair}: {}",
+            ran.all()
+        );
         assert_eq!(kit.term.reads(), 0, "{pair}");
         assert_eq!(State::of(&s.env, &s.root), state, "{pair}");
+    }
+    // Given twice, on either side.
+    for pairs in [
+        ["--as", "q7zplain-canary=a1", "--as", "q7zplain-canary=a2"],
+        [
+            "--as",
+            "clash=q7zplain-canary",
+            "--as",
+            "spare=q7zplain-canary",
+        ],
+    ] {
+        let (ran, _) = migrate(&s.env, &s.keychain, &s.root, &[], &pairs).await;
+        assert_ne!(ran.code, 0, "{}", ran.all());
+        assert!(!ran.all().contains("canary"), "{}", ran.all());
+        assert_eq!(State::of(&s.env, &s.root), state);
     }
 }
 

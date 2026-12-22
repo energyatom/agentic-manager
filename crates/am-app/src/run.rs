@@ -308,6 +308,26 @@ impl LlmProvider for NoModelAtGate {
     }
 }
 
+/// What a refusal says instead of the word it refuses (story 4.48, review
+/// round 1; every command since story 4.49).
+pub(crate) const NOT_REPEATED: &str = "What was given is not repeated here, as it may be a key. A key is never given on the command line: it is typed at the hidden key prompt. If it was one, it is now in your shell's history, so revoke it at the provider";
+
+/// Why `word`, an option the command does not know, is refused (story 4.49;
+/// owner, 2026-12-22): a mistyped option may carry a key, so no part of it
+/// is repeated. Only one of the command's own options, `valued` (those that
+/// take a value), written `--option=<value>`, is named.
+pub(crate) fn unknown_option(word: &str, valued: &[&str]) -> String {
+    let named = word
+        .split_once('=')
+        .and_then(|(name, _)| valued.iter().find(|v| **v == name));
+    match named {
+        Some(option) => {
+            format!("{option} takes its value as the next word, not after a `=`. {NOT_REPEATED}")
+        }
+        None => format!("an option given is unknown. {NOT_REPEATED}"),
+    }
+}
+
 /// The words after the command: the positional ones and `--project`.
 pub(crate) fn parse(args: &[String]) -> Result<(Vec<String>, PathBuf), String> {
     let mut positional = Vec::new();
@@ -323,7 +343,7 @@ pub(crate) fn parse(args: &[String]) -> Result<(Vec<String>, PathBuf), String> {
                 }
                 _ => return Err("--project needs the project folder".into()),
             },
-            w if w.starts_with('-') => return Err(format!("unknown option `{w}`")),
+            w if w.starts_with('-') => return Err(unknown_option(w, &["--project"])),
             _ => positional.push(word.clone()),
         }
     }

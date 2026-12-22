@@ -471,7 +471,8 @@ fn expose_findings(name: &str, code: &str) -> Vec<String> {
 /// stay inside am-domain. `settled` and `secret_spans` would tell how much
 /// of a registered value a text matches (a prefix oracle); `key_spans`
 /// matches key shapes only (manager decision, 2026-11-26: it stays public
-/// for am-testkit's leak scanner, and nowhere else).
+/// for am-testkit's leak scanner, and nowhere else), and `masked_spans`
+/// (story 4.49) only the values its caller gives it, under the same rule.
 const REDACTION_HOME: &str = "crates/am-domain/src/";
 
 /// `settled` (a common word) is the helper only as the redaction module's
@@ -481,8 +482,8 @@ fn redaction_findings(name: &str, code: &str) -> Vec<String> {
         return Vec::new();
     }
     let mut found: Vec<(usize, &str)> = Vec::new();
-    for helper in ["secret_spans", "key_spans"] {
-        if helper == "key_spans" && name.starts_with(EXPOSE_TOOLING) {
+    for helper in ["secret_spans", "key_spans", "masked_spans"] {
+        if helper != "secret_spans" && name.starts_with(EXPOSE_TOOLING) {
             continue;
         }
         found.extend(
@@ -509,7 +510,7 @@ fn redaction_findings(name: &str, code: &str) -> Vec<String> {
         .into_iter()
         .map(|(at, helper)| {
             format!(
-                "{name}:{}: names {helper}, the redaction layer's own helper; it stays inside am-domain (key_spans also in am-testkit's leak scanner), and other crates use redact, holds_secret and StreamRedactor (story 2.5, review round 1, I3; AD-17)",
+                "{name}:{}: names {helper}, the redaction layer's own helper; it stays inside am-domain (key_spans and masked_spans also in am-testkit's leak scanner), and other crates use redact, holds_secret and StreamRedactor (story 2.5, review round 1, I3; AD-17)",
                 line_at(code, at)
             )
         })
@@ -521,7 +522,11 @@ fn redaction_findings(name: &str, code: &str) -> Vec<String> {
 /// like `expose_secret`, they are named only where a sink or a check calls
 /// them today (the tester's grep of 2026-11-26, recorded in the plan), and
 /// in their definitions. A site is allowed by its file.
-pub const REDACTION_CHECK_SITES: [&str; 20] = [
+pub const REDACTION_CHECK_SITES: [&str; 22] = [
+    // Story 4.49 (DR-421): the older executor stores a failed call's error;
+    // an error body's message is redacted again once its JSON is read.
+    "crates/am-engine/src/journal.rs",
+    "crates/am-providers/src/error_words.rs",
     "crates/am-domain/src/redaction.rs",
     "crates/am-config/src/lib.rs",
     "crates/am-config/src/checks.rs",

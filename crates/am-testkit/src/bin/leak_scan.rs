@@ -37,11 +37,14 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let needle_stdin = args.iter().any(|a| a == "--needle-stdin");
     let patterns_only = args.iter().any(|a| a == "--patterns-only");
-    if let Some(unknown) = args
+    // Story 4.49: what was typed is not repeated (`--needle=<key>`).
+    if args
         .iter()
-        .find(|a| a.starts_with("--") && *a != "--needle-stdin" && *a != "--patterns-only")
+        .any(|a| a.starts_with('-') && *a != "--needle-stdin" && *a != "--patterns-only")
     {
-        return usage(&format!("unknown option {unknown}"));
+        return usage(
+            "an option is unknown; it is not repeated here, as it may hold a key. The value to look for is given only on stdin",
+        );
     }
     if needle_stdin == patterns_only {
         return usage("give exactly one of --needle-stdin and --patterns-only");
@@ -54,11 +57,15 @@ fn main() -> ExitCode {
     if folders.is_empty() {
         return usage("give one or more folders to scan");
     }
-    if let Some(missing) = folders
+    // Story 4.49, review round 1: nor is a folder that is not there, which
+    // may be a key pasted in its place.
+    if folders
         .iter()
-        .find(|f| std::fs::symlink_metadata(f).is_err())
+        .any(|f| std::fs::symlink_metadata(f).is_err())
     {
-        return usage(&format!("{} does not exist", shown(missing, None)));
+        return usage(
+            "a folder given does not exist; it is not repeated here, as it may be a key pasted in its place",
+        );
     }
     let scanner = if needle_stdin {
         let mut bytes = Vec::new();
@@ -96,25 +103,22 @@ fn main() -> ExitCode {
             1 => "1 file".to_string(),
             n => format!("{n} files"),
         };
-        println!("root: {}: {holds}", shown(root, Some(&scanner)));
+        println!("root: {}: {holds}", shown(root, &scanner));
         if *count == 0 {
-            empty.push(shown(root, Some(&scanner)));
+            empty.push(shown(root, &scanner));
         }
     }
     for f in &report.findings {
         println!(
             "finding: {}, offset {}, {}",
-            shown(&f.path, Some(&scanner)),
+            shown(&f.path, &scanner),
             f.offset,
             f.form
         );
     }
-    let shapes = report
-        .findings
-        .iter()
-        .filter(|f| f.form == Form::KeyShape)
-        .count();
-    let needle = report.findings.len() - shapes;
+    let of = |form: Form| report.findings.iter().filter(|f| f.form == form).count();
+    let (shapes, masked) = (of(Form::KeyShape), of(Form::Masked));
+    let needle = report.findings.len() - shapes - masked;
     let what = if needle_stdin {
         format!("needle (from stdin): {}; ", findings(needle))
     } else {
@@ -125,9 +129,10 @@ fn main() -> ExitCode {
         n => format!("{n} files"),
     };
     println!(
-        "{files}, {:.1} MB read; {what}key shapes: {}",
+        "{files}, {:.1} MB read; {what}key shapes: {}; masked fragments: {}",
         report.bytes as f64 / 1_000_000.0,
-        findings(shapes)
+        findings(shapes),
+        findings(masked)
     );
     if !empty.is_empty() {
         eprintln!(
@@ -154,10 +159,11 @@ fn findings(n: usize) -> String {
 }
 
 /// `path` relative to `~` when it is under HOME; a path that itself holds
-/// a piece of the needle or a key shape is never printed.
-fn shown(path: &Path, scanner: Option<&Scanner>) -> String {
+/// a piece of the needle, a key shape or a masked fragment is never
+/// printed.
+fn shown(path: &Path, scanner: &Scanner) -> String {
     let text = home_relative(path);
-    if scanner.is_some_and(|s| !s.scan_bytes(text.as_bytes()).is_empty()) {
+    if !scanner.scan_bytes(text.as_bytes()).is_empty() {
         return "(a path that itself holds a finding; not shown)".to_string();
     }
     text

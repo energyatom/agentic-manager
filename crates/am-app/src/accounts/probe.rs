@@ -367,6 +367,11 @@ pub(super) async fn probe(
             one_line(&e)
         );
     }
+    // Story 4.49: a wrong key, no such model or no credit says nothing about
+    // the model's chips, so nothing is stored.
+    if let Some(words) = probe_ledger.as_ref().and_then(|l| l.refused.get()) {
+        return refuse(format!("{words}; nothing was stored"));
+    }
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(e) => return refuse(not_judged(id, model, &reserved, &e.error, &blocks)),
@@ -482,6 +487,10 @@ struct ProbeLedger {
     /// Review round 1 (low 1): each settle the store refused, said after
     /// the probe without dropping the call's outcome.
     settle_errors: std::sync::Mutex<Vec<String>>,
+    provider: String,
+    /// Story 4.49: the plain sentence of a call the provider refused for
+    /// the key, the model or the credit.
+    refused: std::sync::OnceLock<String>,
 }
 
 impl ProbeLedger {
@@ -610,6 +619,8 @@ fn cloud_ledger(
         week_start: money.week_start,
         company_week: money.budgets.company_week,
         settle_errors: std::sync::Mutex::new(Vec::new()),
+        provider: provider.to_string(),
+        refused: std::sync::OnceLock::new(),
     })
 }
 
@@ -689,6 +700,17 @@ impl LlmProvider for Ledgered {
                     ))
                 })?;
             let outcome = inner.stream(request, cancel, sink).await;
+            if let Err(e) = &outcome
+                && let Some(words) = super::error_words::known_words(
+                    &ledger.provider,
+                    &ledger.account,
+                    &ledger.model,
+                    e,
+                )
+            {
+                // The first is kept; a later call says the same.
+                let _ = ledger.refused.set(words);
+            }
             let usage = outcome.as_ref().ok().and_then(|o| o.usage);
             // Review round 1 (low 1): a settle the store refuses leaves the
             // reservation counted in full; it is said, and the call's
@@ -758,7 +780,7 @@ fn not_judged(
         "the probe of the Account '{id}' (model {}) got no answer to judge{}: {}; nothing was stored{}",
         one_line(model),
         memory.unwrap_or_default(),
-        one_line(&e.to_string()),
+        one_line(&super::error_words::readable(e)),
         block_words(blocks)
     )
 }

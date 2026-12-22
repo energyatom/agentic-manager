@@ -516,6 +516,82 @@ async fn a_failed_cloud_call_settles_at_its_full_reservation() {
     assert!(!ran.all().contains(ANTHROPIC_CANARY));
 }
 
+/// Story 4.49 (DR-421, DR-424): a probe the provider refuses for the key,
+/// the model or the credit says so in `accounts test`'s sentence and stores
+/// nothing, as nothing was learnt about the model; the call is still
+/// settled. Any other error is its status and message. No part of a masked
+/// key, and no raw JSON, is in the output or the project's store.
+#[tokio::test]
+async fn a_refused_cloud_probe_says_why_in_one_sentence_and_stores_nothing() {
+    let env = env();
+    env.add_anthropic().await;
+    for (n, (status, kind, message, words)) in [
+        (
+            401,
+            "authentication_error",
+            "invalid x-api-key sk-ant-Q7z...w9Kx",
+            "Anthropic refused the key of the Account 'anthropic' (HTTP 401): it is wrong, revoked or expired. Replace it with `agentic accounts change anthropic --new-key`; nothing was stored",
+        ),
+        (
+            404,
+            "not_found_error",
+            "model: claude-haiku-5-5",
+            "Anthropic has no model 'claude-haiku-5-5' for the Account 'anthropic' (HTTP 404): it does not exist any more, or this Account has no access to it. Name another model; nothing was stored",
+        ),
+        (
+            402,
+            "billing_error",
+            "Pay sk-ant-Q7z****w9Kx",
+            "the Account 'anthropic' has no credit at Anthropic, or its billing needs attention (HTTP 402). Check the billing page at Anthropic, then run this again; nothing was stored",
+        ),
+        (
+            500,
+            "api_error",
+            "Broken for sk-ant-Q7z****w9Kx",
+            "HTTP 500: Broken for [redacted]; nothing was stored",
+        ),
+        (
+            429,
+            "rate_limit_error",
+            "Slow down",
+            "HTTP 429: Slow down; nothing was stored",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let root = env.project(&format!("refused-{n}"), true, "");
+        env.approve(&root, vec![anthropic_at_443()]);
+        let fake = FakeEgress::new();
+        fake.respond(
+            ANTHROPIC_MESSAGES,
+            am_testkit::FakeResponse::json(
+                status,
+                &format!(
+                    r#"{{"type":"error","error":{{"type":"{kind}","message":"{message}"}}}}"#
+                ),
+            ),
+        );
+
+        let (ran, _keys) = env.probe(&root, &fake).await;
+
+        assert_eq!(ran.code, 1, "{status}: {}", ran.all());
+        assert!(ran.all().contains(words), "{status}: {}", ran.all());
+        assert!(!ran.all().contains(['{', '}']), "{status}: {}", ran.all());
+        assert!(env.probes(&root).is_empty(), "{status}: nothing stored");
+        let spend = env.spend(&root);
+        assert!(
+            !spend.is_empty() && spend.iter().all(|s| s.0 == "settled"),
+            "{status}: {spend:?}"
+        );
+        let store = std::fs::read(env.db(&root).unwrap()).unwrap();
+        for piece in ["Q7z", "w9Kx"] {
+            assert!(!ran.all().contains(piece), "{status}: {}", ran.all());
+            assert!(!String::from_utf8_lossy(&store).contains(piece));
+        }
+    }
+}
+
 /// Review round 1 (low 6): the usage words no longer say a cloud Account
 /// waits for epic 4 story 18.
 #[tokio::test]

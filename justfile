@@ -299,7 +299,8 @@ coverage:
 # run by `check`. The value comes only through stdin, for example
 # `security find-generic-password -s agentic-manager -a anthropic -w | just
 # leak-scan --needle-stdin <folders...>`, or `just leak-scan --patterns-only
-# <folders...>` for key shapes alone. It only reads, and prints paths
+# <folders...>` for key shapes alone. Both also find masked key fragments
+# (`sk-ab****yz`; story 4.49), counted apart. It only reads, and prints paths
 # (relative to ~), offsets and forms, never a value. Exit 0 clean, 1 on a
 # finding, 2 on bad usage.
 [positional-arguments]

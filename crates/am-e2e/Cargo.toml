@@ -509,6 +509,12 @@ path = "tests/trust/rule_12_stream.rs"
 name = "rule_12_redaction_forms"
 path = "tests/trust/rule_12_redaction_forms.rs"
 
+# Story 4.49 (AD-17; DR-421): a masked key fragment a provider echoes is
+# redacted, and is nowhere after a flow.
+[[test]]
+name = "rule_12_masked_fragments"
+path = "tests/trust/rule_12_masked_fragments.rs"
+
 # Story 4.27 (DR-329): the Host or Origin refusal's log line is
 # rate-limited (a process-wide subscriber; one test in its own binary).
 [[test]]

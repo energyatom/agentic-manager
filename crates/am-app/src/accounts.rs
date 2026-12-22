@@ -115,12 +115,14 @@ use am_providers::{AnthropicProvider, OllamaNativeProvider, OpenAiCompatProvider
 use tokio_util::sync::CancellationToken;
 
 mod change;
+mod error_words;
 mod migrate;
 mod probe;
 mod probe_files;
 
 use crate::cli::{EXIT_ERRORS, EXIT_OK, EXIT_USAGE};
 use crate::key_use::{self, Refused};
+use crate::run::NOT_REPEATED;
 use crate::runtime::{Places, owner};
 use crate::user::{Locked, Scan, Standing};
 
@@ -220,10 +222,6 @@ enum Command {
     },
 }
 
-/// What a refusal beside `--new-key` says instead of the word it refuses
-/// (story 4.48, review round 1).
-const NOT_REPEATED: &str = "What was given is not repeated here, as it may be a key. A key is never given on the command line: it is typed at the hidden key prompt. If it was one, it is now in your shell's history, so revoke it at the provider";
-
 fn parse(args: &[String]) -> Result<Command, String> {
     let Some(verb) = args.first().map(String::as_str) else {
         return Err(
@@ -244,7 +242,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
         return migrate::parse(&args[1..]).map(Command::Migrate);
     }
     if !["add", "change", "remove", "list", "test", "probe", "chips"].contains(&verb) {
-        return Err(format!("unknown accounts command `{verb}`"));
+        return Err(format!("the accounts command is unknown. {NOT_REPEATED}"));
     }
     let mut positional: Vec<String> = Vec::new();
     let mut flags: BTreeMap<&str, String> = BTreeMap::new();
@@ -304,7 +302,14 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 ));
             }
             (w, _) if w.starts_with('-') => {
-                return Err(format!("unknown option `{w}` for `accounts {verb}`"));
+                let valued: &[&str] = match verb {
+                    "add" => &["--provider", "--name", "--base-url"],
+                    "change" => &["--provider", "--base-url"],
+                    "test" => &["--model"],
+                    "probe" | "chips" => &["--project"],
+                    _ => &[],
+                };
+                return Err(crate::run::unknown_option(w, valued));
             }
             _ => {
                 positional.push(word.clone());
@@ -402,6 +407,27 @@ fn refuse<T>(words: impl Into<String>) -> Result<T, Stop> {
     Err(Stop(EXIT_ERRORS, words.into()))
 }
 
+/// Why an id this Mac's list lacks is refused. Story 4.49, review round 1:
+/// it may be a key typed in the id's place, so it is not repeated; an id is
+/// repeated only when it is an existing Account's.
+fn no_such_account(did_not: &str) -> String {
+    format!(
+        "there is no Account with the id given (`agentic accounts list` shows the Accounts on this Mac; `agentic accounts add` adds one). {NOT_REPEATED}. {did_not}"
+    )
+}
+
+impl Stop {
+    /// Story 4.49: `model` as typed is not repeated in a refusal, the
+    /// provider's own words included, when it is shaped as a key. Any other
+    /// is shown (owner, 2026-12-22): a model's name is no secret.
+    fn without_key_as_model(self, model: Option<&str>) -> Stop {
+        match model.filter(|m| am_domain::redaction::key_shaped_name(m)) {
+            Some(model) => Stop(self.0, self.1.replace(model, "<model>")),
+            None => self,
+        }
+    }
+}
+
 /// `agentic accounts …`: `args` are the words after `accounts`. Returns the
 /// exit code: 0 done, 2 bad usage (with `usage: agentic accounts` on
 /// `err`), 130 after Ctrl-C at a prompt, 1 for every other refusal or
@@ -478,11 +504,16 @@ async fn run_accounts(
                 thinking: show_thinking,
                 err: &mut *err,
             };
-            test(&ctx, &id, model, shown, out).await
+            let typed = model.clone();
+            test(&ctx, &id, model, shown, out)
+                .await
+                .map_err(|stop| stop.without_key_as_model(typed.as_deref()))
         }
         Command::Migrate(m) => migrate::run(ctx, m, out),
         Command::Probe { id, model, project } => {
-            probe::probe(&ctx, &id, &model, std::path::Path::new(&project), out).await
+            probe::probe(&ctx, &id, &model, std::path::Path::new(&project), out)
+                .await
+                .map_err(|stop| stop.without_key_as_model(Some(&model)))
         }
         Command::Chips { project } => probe::chips(&ctx, std::path::Path::new(&project), out),
     };
@@ -665,11 +696,13 @@ const OLLAMA_FORM: &str = "http://127.0.0.1:<port> (an explicit port, no path)";
 /// with no user name, password or query in it: a key someone put in a URL
 /// is never printed, and neither is a control character from a
 /// hand-written file. Review round 2 of PR 217 (L1): nor one whose path
-/// could hold a token.
+/// could hold a token; story 4.49: nor a word that is no URL, which may be
+/// a key.
 fn said_url(typed: &str, flag: &str) -> String {
-    let plain = typed
-        .chars()
-        .all(|c| c.is_ascii_graphic() && !['@', '?', '#', '\\', '`'].contains(&c))
+    let plain = typed.contains("://")
+        && typed
+            .chars()
+            .all(|c| c.is_ascii_graphic() && !['@', '?', '#', '\\', '`'].contains(&c))
         && am_config::base_url_path_is_plain(typed);
     if plain {
         format!("`{flag} {typed}`")
@@ -948,7 +981,7 @@ fn add(
     require_terminal(&ctx, "add", NOT_ADDED)?;
     if !is_model_provider(provider) {
         return refuse(format!(
-            "an Account can be added from the command line for a model provider only ({PROVIDERS}), not '{provider}'. {NOT_ADDED}"
+            "an Account can be added from the command line for a model provider only ({PROVIDERS}), and the `--provider` given is none of them. {NOT_ADDED}"
         ));
     }
     let endpoint = endpoint_of(provider, base_url, "--base-url")
@@ -975,7 +1008,7 @@ fn add(
     }
     if !am_config::is_config_id(id) {
         return refuse(format!(
-            "'{id}' is not an Account id: use lowercase letters, digits and single hyphens (kebab-case), for example `cloud-main`. {NOT_ADDED}"
+            "what was given is not an Account id: use lowercase letters, digits and single hyphens (kebab-case), for example `cloud-main`. {NOT_REPEATED}. {NOT_ADDED}"
         ));
     }
     let scan = crate::user::scan(&places, id);
@@ -1079,7 +1112,7 @@ fn add(
     };
     if typed.trim() != id {
         return refuse(format!(
-            "what was typed is not the Account's id '{id}'. {NOT_ADDED}"
+            "what was typed is not the Account's id. {NOT_ADDED}"
         ));
     }
     // The key: an entry the Keychain already holds is reused and never
@@ -1347,9 +1380,7 @@ fn remove(
         ));
     }
     if !standing.file.has(id) {
-        return refuse(format!(
-            "there is no Account '{id}' on this Mac (`agentic accounts list` shows the Accounts). {NOT_REMOVED}"
-        ));
+        return refuse(no_such_account(NOT_REMOVED));
     }
     let scan = crate::user::scan(&places, id);
     no_owner_child(&scan, "remove", NOT_REMOVED)?;
@@ -1815,9 +1846,7 @@ fn refused_words(
 ) -> String {
     match refused {
         Refused::Store(why) => format!("{why}; no key was read and nothing was sent"),
-        Refused::NoAccount => format!(
-            "there is no Account '{id}' on this Mac (`agentic accounts list` shows the Accounts; add it with `agentic accounts add {id}`); nothing was sent"
-        ),
+        Refused::NoAccount => no_such_account("Nothing was sent"),
         Refused::Entry(errors) => format!(
             "the Account '{id}' is not called: its entry in {USER_ACCOUNTS_FILE} has an error ({}); `agentic validate` names the line and the fix. No key was read and nothing was sent",
             errors.join("; ")
@@ -2064,10 +2093,16 @@ async fn test(
         Err(ProviderError::Egress(e)) if e.starts_with(am_domain::net::KEYCHAIN_REFUSED) => {
             refuse(one_line(&format!("{e}{}", blocks.words())))
         }
-        Err(e) => refuse(format!(
-            "the test call of the Account '{id}' (model {model}) failed: {}",
-            one_line(&format!("{e}{}", blocks.words()))
-        )),
+        // Story 4.49: a wrong key, no such model or no credit in one plain
+        // sentence; any other error by its status and message.
+        Err(e) => refuse(
+            error_words::known_words(&account.provider, id, &model, &e).unwrap_or_else(|| {
+                format!(
+                    "the test call of the Account '{id}' (model {model}) failed: {}",
+                    one_line(&format!("{}{}", error_words::readable(&e), blocks.words()))
+                )
+            }),
+        ),
     }
 }
 
@@ -2499,7 +2534,7 @@ async fn test_local(
             refuse(format!(
                 "the test call of the Account '{id}' (model {model}) failed{}: {}",
                 memory.unwrap_or_default(),
-                one_line(&format!("{e}{}", blocks.words()))
+                one_line(&format!("{}{}", error_words::readable(&e), blocks.words()))
             ))
         }
     }

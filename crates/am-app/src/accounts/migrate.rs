@@ -60,6 +60,7 @@ use super::{
     is_model_provider, not_checked, refuse, require_terminal, reserved, stand, write_words,
 };
 use crate::cli::EXIT_ERRORS;
+use crate::run::NOT_REPEATED;
 use crate::runtime::{Places, owner};
 use crate::user::{Scan, Standing, shown};
 
@@ -131,11 +132,12 @@ pub(super) fn parse(words: &[String]) -> Result<Migrate, String> {
                 rollback = true;
             }
             w if w.starts_with('-') => {
-                return Err(format!("unknown option `{w}` for `accounts migrate`"));
+                return Err(crate::run::unknown_option(w, &["--project", "--as"]));
             }
-            w => {
+            _ => {
                 return Err(format!(
-                    "`accounts migrate` takes no word `{w}`; name the project with --project <path>"
+                    "`accounts migrate` takes no word of its own; name the project with --project <path>. {}",
+                    NOT_REPEATED
                 ));
             }
         }
@@ -502,25 +504,29 @@ fn check_renames(
     let mut olds: Vec<&str> = Vec::new();
     let mut news: Vec<&str> = Vec::new();
     for (old, new) in renames {
-        let pair = format!("--as {old}={new}");
+        // Story 4.49, review round 1: either id may be a key typed in its
+        // place, so each is named only once it is known to be an id that
+        // the project's file or this Mac's list holds.
         if olds.contains(&old.as_str()) {
-            return refuse(format!("'{old}' is given to --as twice. {NOT_MOVED}"));
+            return refuse(format!(
+                "the same entry is given to --as twice. {NOT_REPEATED}. {NOT_MOVED}"
+            ));
         }
         if news.contains(&new.as_str()) {
             return refuse(format!(
-                "'{new}' is the new id of two --as renames. {NOT_MOVED}"
+                "two --as renames give the same new id. {NOT_REPEATED}. {NOT_MOVED}"
             ));
         }
         olds.push(old);
         news.push(new);
         let Some(entry) = base.iter().find(|e| e.id == *old) else {
             return refuse(format!(
-                "`{pair}` is refused: '{old}' is not an entry of this project's {LEGACY_ACCOUNTS_FILE}; --as renames only an entry that clashes with this Mac's Accounts. {NOT_MOVED}"
+                "an --as is refused: its first id is not an entry of this project's {LEGACY_ACCOUNTS_FILE}; --as renames only an entry that clashes with this Mac's Accounts. {NOT_REPEATED}. {NOT_MOVED}"
             ));
         };
         if !matches!(entry.outcome, Outcome::Clash { .. }) {
             return refuse(format!(
-                "`{pair}` is refused: '{old}' does not clash with this Mac's Accounts (it is {}), and --as is only for an id this Mac holds at another destination. {NOT_MOVED}",
+                "the --as of '{old}' is refused: '{old}' does not clash with this Mac's Accounts (it is {}), and --as is only for an id this Mac holds at another destination. {NOT_MOVED}",
                 outcome_word(&entry.outcome)
             ));
         }
@@ -537,12 +543,12 @@ fn check_renames(
         }
         if !am_config::is_config_id(new) {
             return refuse(format!(
-                "`{pair}` is refused: '{new}' is not an Account id; use lowercase letters, digits and single hyphens (kebab-case), for example `{old}-old`. {NOT_MOVED}"
+                "the --as of '{old}' is refused: its new id is not an Account id; use lowercase letters, digits and single hyphens (kebab-case), for example `{old}-old`. {NOT_REPEATED}. {NOT_MOVED}"
             ));
         }
         if reserved(new) {
             return refuse(format!(
-                "`{pair}` is refused: '{new}' is a reserved local Account id. {NOT_MOVED}"
+                "the --as of '{old}' is refused: '{new}' is a reserved local Account id. {NOT_MOVED}"
             ));
         }
         let uses = am_config::account_uses(root, new);
@@ -561,13 +567,13 @@ fn check_renames(
                     .join(", ")
             };
             return refuse(format!(
-                "`{pair}` is refused: '{new}' is already named in this project ({}); choose an id named nowhere in it. {NOT_MOVED}",
+                "the --as of '{old}' is refused: its new id is already named in this project ({}); choose an id named nowhere in it. {NOT_MOVED}",
                 shown(&where_)
             ));
         }
         if user.has(new) {
             return refuse(format!(
-                "`{pair}` is refused: this Mac's Accounts already hold '{new}' (and no earlier run of this migrate added it there); choose an id this Mac does not have. {NOT_MOVED}"
+                "the --as of '{old}' is refused: this Mac's Accounts already hold '{new}' (and no earlier run of this migrate added it there); choose an id this Mac does not have. {NOT_MOVED}"
             ));
         }
     }

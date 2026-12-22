@@ -387,6 +387,184 @@ fn a_symlinked_root_is_scanned_and_an_empty_root_is_refused() {
     }
 }
 
+/// Story 4.49 (AD-17; DR-421): a masked key (its start and end with `*`,
+/// `.` or `…` between), as a provider echoes it, is a finding of its own,
+/// counted apart: by its shape with no needle, and by the needle's own
+/// start and end when it has no known shape. The report prints no part of
+/// it, a file name that holds one included. A clean file passes, and so
+/// does one with ordinary asterisks and dots.
+#[test]
+fn a_masked_key_fragment_is_found_and_never_printed() {
+    let home = Temp::new("masked");
+    home.plant(
+        "shaped/logs/agentic.log",
+        "bad key sk-proj-Q7z********w9Kx\nbad key sk-ant-Q7z...w9Kx\nbad key hf_Q7z…w9Kx\n"
+            .as_bytes(),
+    );
+    home.plant("plain/log.txt", b"bad key c25p****d6e7, or c25plai...d6e7");
+    home.plant("named/sk-Q7z...w9Kx.txt", b"sk-Q7z...w9Kx");
+    home.plant(
+        "clean/notes.txt",
+        "*** a rule ***\nwait...what… sk-... 1..........2 ****abcd\n".as_bytes(),
+    );
+    let at = |name: &str| home.path().join(name).to_str().unwrap().to_string();
+    let needle = format!("{KEY_C}\n");
+    for (folder, flag, code, summary) in [
+        (
+            "shaped",
+            "--patterns-only",
+            1,
+            "key shapes: 0 findings; masked fragments: 3 findings",
+        ),
+        (
+            "shaped",
+            "--needle-stdin",
+            1,
+            "needle (from stdin): 0 findings; key shapes: 0 findings; masked fragments: 3 findings",
+        ),
+        (
+            "plain",
+            "--needle-stdin",
+            1,
+            "needle (from stdin): 0 findings; key shapes: 0 findings; masked fragments: 2 findings",
+        ),
+        ("named", "--patterns-only", 1, "masked fragments: 1 finding"),
+        (
+            "clean",
+            "--needle-stdin",
+            0,
+            "needle (from stdin): 0 findings; key shapes: 0 findings; masked fragments: 0 findings",
+        ),
+    ] {
+        let out = leak_scan(home.path(), &[flag, &at(folder)], needle.as_bytes());
+        let printed = text(&out);
+        assert_eq!(out.status.code(), Some(code), "{folder} {flag}: {printed}");
+        assert!(printed.contains(summary), "{folder} {flag}: {printed}");
+        for piece in ["Q7z", "w9Kx", "c25p", "d6e7", "****"] {
+            assert!(!printed.contains(piece), "{folder} {flag}: {printed}");
+        }
+        if folder == "shaped" {
+            for offset in [8, 40, 66] {
+                assert!(
+                    printed.contains(&format!("offset {offset}, masked fragment")),
+                    "{printed}"
+                );
+            }
+        }
+    }
+}
+
+/// Story 4.49: a file is read 8 MiB at a time; a masked fragment that lies
+/// across the end of one chunk is found once, at its place.
+#[test]
+fn a_masked_fragment_across_a_chunk_boundary_is_found_once() {
+    use am_testkit::leak_scan::{Needle, Scanner};
+    const CHUNK: usize = 8 * 1024 * 1024;
+    let home = Temp::new("masked-chunk");
+    for (n, at) in [CHUNK - 12, CHUNK - 64 * 1024 - 12].into_iter().enumerate() {
+        for (m, fragment) in ["sk-proj-Q7z****w9Kx", "c25plai......d6e7"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut bytes = vec![b' '; at];
+            bytes.extend_from_slice(fragment.as_bytes());
+            bytes.extend_from_slice(&vec![b'\n'; 1024 * 1024]);
+            let file = home.plant(&format!("{n}-{m}/state.db"), &bytes);
+            let report = Scanner::new(vec![Needle::new(KEY_C)])
+                .scan_paths(&[file])
+                .unwrap();
+            let found: Vec<(u64, &str)> = report
+                .findings
+                .iter()
+                .map(|f| (f.offset, f.form.name()))
+                .collect();
+            assert_eq!(found, vec![(at as u64, "masked fragment")]);
+        }
+    }
+}
+
+/// Story 4.49, review round 1 (medium 1, low 3): a fragment masked with a
+/// run of one `x`, `X`, `-` or `_`, and one straight after an escape, are
+/// found; ordinary runs of those are not.
+#[test]
+fn a_fragment_masked_with_a_key_character_or_after_an_escape_is_found() {
+    let home = Temp::new("token-masked");
+    home.plant(
+        "shaped/log.txt",
+        b"sk-Q7zxxxxxxxxw9Kx\nsk-Q7z--------w9Kx\nsk-Q7z____w9Kx\n\\u003csk-Q7z***w9Kx\n%3Dsk-Q7z***w9Kx\n",
+    );
+    home.plant(
+        "plain/log.txt",
+        b"c25pxxxxxxxxd6e7, c25pXXXd6e7, %3Dc25p---d6e7",
+    );
+    home.plant(
+        "clean/notes.md",
+        b"---\nname: x\n---\n| --- | --- |\n____ xxxxxxxx a---b sk-xxxxxxxx\n",
+    );
+    let at = |name: &str| home.path().join(name).to_str().unwrap().to_string();
+    let needle = format!("{KEY_C}\n");
+    for (folder, flag, code, summary) in [
+        (
+            "shaped",
+            "--patterns-only",
+            1,
+            "masked fragments: 5 findings",
+        ),
+        (
+            "shaped",
+            "--needle-stdin",
+            1,
+            "masked fragments: 5 findings",
+        ),
+        ("plain", "--needle-stdin", 1, "masked fragments: 3 findings"),
+        ("clean", "--needle-stdin", 0, "masked fragments: 0 findings"),
+    ] {
+        let out = leak_scan(home.path(), &[flag, &at(folder)], needle.as_bytes());
+        let printed = text(&out);
+        assert_eq!(out.status.code(), Some(code), "{folder} {flag}: {printed}");
+        assert!(printed.contains(summary), "{folder} {flag}: {printed}");
+        for piece in ["Q7z", "w9Kx", "c25p", "d6e7"] {
+            assert!(!printed.contains(piece), "{folder} {flag}: {printed}");
+        }
+    }
+}
+
+/// Story 4.49, review round 1 (medium 2): a key pasted where a folder
+/// belongs is not repeated, whichever folder it is and whatever the mode.
+/// It has no known shape, so nothing would hide it.
+#[test]
+fn a_folder_that_does_not_exist_is_never_repeated() {
+    const PASTED: &str = "q7zplain-canary-w9kx";
+    let home = Temp::new("missing");
+    home.plant("clean/notes.txt", b"nothing secret here\n");
+    let clean = home.path().join("clean").to_str().unwrap().to_string();
+    for args in [
+        vec!["--patterns-only", PASTED],
+        vec!["--needle-stdin", PASTED],
+        vec!["--patterns-only", &clean, PASTED],
+        vec![PASTED, "--needle-stdin", &clean],
+    ] {
+        let out = leak_scan(home.path(), &args, b"some-needle-value\n");
+        let printed = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{printed}");
+        assert!(!printed.contains(PASTED), "{printed}");
+        assert!(printed.contains("does not exist"), "{printed}");
+    }
+}
+
+/// Story 4.49: `--needle=<key>` typed by mistake is not repeated.
+#[test]
+fn an_unknown_option_is_never_repeated() {
+    let home = Temp::new("usage");
+    for typed in [format!("--needle={KEY_C}"), format!("--{KEY_C}")] {
+        let out = leak_scan(home.path(), &[&typed, "x"], b"");
+        let printed = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{printed}");
+        assert_never_printed(&printed, KEY_C);
+        assert!(!printed.contains("--needle="), "{printed}");
+    }
+}
+
 /// Story 2.5, review round 2, R4 (manager's triage, 2026-11-26): a scan
 /// that has a finding exits 1 even when another root holds no file (a
 /// finding is never reported as bad usage); the empty root is still named

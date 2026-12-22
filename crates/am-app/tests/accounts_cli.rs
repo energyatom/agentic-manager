@@ -834,7 +834,8 @@ async fn add_refuses_a_provider_that_is_not_a_model_provider() {
                 ran.all()
             );
         }
-        assert!(ran.all().contains(provider), "{provider}: {}", ran.all());
+        // Story 4.49 (owner, 2026-12-22): an unknown value may be a key.
+        assert!(!named.contains(&provider), "{provider}: {}", ran.all());
         assert_eq!(kit.term.reads(), 0, "{provider}: nothing is read");
         assert!(ran.shown.is_empty(), "{provider}: no prompt: {}", ran.shown);
         assert_eq!(kit.key("cloud2"), None);
@@ -1169,7 +1170,13 @@ async fn test_without_a_key_or_of_an_unknown_id_sends_nothing() {
 
     let ran = kit.run(&env, &root, &["test", "nope"]).await;
     assert_ne!(ran.code, 0, "{}", ran.all());
-    assert!(ran.all().contains("nope"), "{}", ran.all());
+    // Story 4.49: an id that is no Account's may be a key; not repeated.
+    assert!(
+        ran.all().contains("no Account with the id given"),
+        "{}",
+        ran.all()
+    );
+    assert!(!ran.all().contains("nope"), "{}", ran.all());
     assert!(kit.egress.requests().is_empty(), "nothing sent");
 }
 
@@ -1269,10 +1276,14 @@ async fn remove_refuses_a_referenced_reserved_or_unknown_id() {
         ran.all()
     );
 
-    for id in ["local-ollama", "local-lmstudio", "nope"] {
+    for (id, words) in [
+        ("local-ollama", "'local-ollama' is a reserved"),
+        ("local-lmstudio", "'local-lmstudio' is a reserved"),
+        ("nope", "no Account with the id given"),
+    ] {
         let ran = kit.run(&env, &root, &["remove", id]).await;
         assert_ne!(ran.code, 0, "{id}: {}", ran.all());
-        assert!(ran.all().contains(id), "{id}: {}", ran.all());
+        assert!(ran.all().contains(words), "{id}: {}", ran.all());
     }
     assert_eq!(env.user_text(), before);
     assert!(env.history().is_empty());
@@ -3205,7 +3216,11 @@ async fn test_refuses_an_account_that_was_never_added() {
     );
     for id in ["cloud", "oa", "router", "llama"] {
         let ran = refused_test(&legacy, &folder, id).await;
-        assert!(ran.all().contains(id), "{id}: {}", ran.all());
+        assert!(
+            ran.all().contains("no Account with the id given"),
+            "{id}: {}",
+            ran.all()
+        );
     }
     assert!(!legacy.accounts_path().exists(), "no user file is made");
 

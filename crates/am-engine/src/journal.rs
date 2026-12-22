@@ -291,6 +291,9 @@ pub async fn drive_run(
                 }
             }
             Err(e) => {
+                // Story 4.49 (AD-17; DR-421): the adapters redact their
+                // errors; here as well, whichever provider made it.
+                let words = am_domain::redaction::redact(&e.to_string());
                 writer.exec(
                     system("engine"),
                     WriteCommand::SettleAndFinishStep {
@@ -298,7 +301,7 @@ pub async fn drive_run(
                         usage: None,
                         step_run_id: step.id.clone(),
                         status: "failed".into(),
-                        output: Some(e.to_string()),
+                        output: Some(words.clone()),
                     },
                 )?;
                 writer.exec(
@@ -308,7 +311,7 @@ pub async fn drive_run(
                         status: "failed".into(),
                     },
                 )?;
-                return Err(RunError::Provider(e.to_string()));
+                return Err(RunError::Provider(words));
             }
         }
     }
