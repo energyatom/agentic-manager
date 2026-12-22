@@ -17,7 +17,7 @@ context:
   - '{project-root}/AGENTS.md'
 warnings: ['oversized']
 deferred: []
-source_seal: aaef4358865d807eeb793e7d065d1d05dbd71033ea028b508a7657905d9c6142
+source_seal: c54fc141b81df819d9540c6a02b15839860fa9a2bf8152ffab782e7db5f177aa
 ---
 
 # Plan: story 4.48, replace an Account's key
@@ -130,11 +130,39 @@ $ CARGO_TARGET_DIR=~/cargo-target/s448 cargo nextest run --no-fail-fast -p am-ap
 
 Passed before the source changed, so coverage and not a red test: the two `..._replaces_a_key_by_delete_then_set` contract tests (the port already behaves so) and `new_key_takes_no_other_flag` (an unknown flag is refused with the same exit code).
 
+### Red run, review round 1
+
+2026-12-22, on 734f41d plus the new tests only, before any further source change.
+
+```
+$ CARGO_TARGET_DIR=~/cargo-target/s448 cargo nextest run --no-fail-fast -p am-app --test accounts_change
+        FAIL [   0.162s] ( 1/51) am-app::accounts_change a_key_typed_on_the_command_line_beside_new_key_is_never_repeated
+        FAIL [   0.358s] (13/51) am-app::accounts_change a_pasted_command_line_is_refused_at_every_key_prompt
+        FAIL [   0.317s] (29/51) am-app::accounts_change an_invisible_character_is_refused_at_every_key_prompt
+        FAIL [   0.566s] (34/51) am-app::accounts_change an_unknown_prefix_is_stored_only_after_yes
+     Summary [   3.650s] 51 tests run: 47 passed, 4 failed, 0 skipped
+
+    thread 'a_key_typed_on_the_command_line_beside_new_key_is_never_repeated' (15006241) panicked at crates/am-app/tests/accounts_change.rs:2868:13:
+    ["change", "--new-key", "c4p8zz-typed-by-mistake-w7q1xx"]: agentic: there is no Account 'c4p8zz-typed-by-mistake-w7q1xx' on this Mac (`agentic accounts list` shows the Accounts; add one with `agentic accounts add`). The Account was not changed and no key was read or stored
+    thread 'a_pasted_command_line_is_refused_at_every_key_prompt' (15006277) panicked at crates/am-app/tests/accounts_change.rs:2882:5:
+    redaction would hide an echo of "sk-ant-c4p8zz run \"w7q1xx\" now", so this test could not see one
+    thread 'an_invisible_character_is_refused_at_every_key_prompt' (15006341) panicked at crates/am-app/tests/accounts_change.rs:3051:17:
+    assertion `left == right` failed: ["add", "fresh", "--provider", "anthropic"] U+200B: refused
+      left: 0
+     right: 1
+    thread 'an_unknown_prefix_is_stored_only_after_yes' (15006346) panicked at crates/am-app/tests/accounts_change.rs:2882:5:
+    redaction would hide an echo of "c4p8zz-canary-no-prefix-w7q1xx", so this test could not see one
+```
+
 ## Plan Change Log
+
+- 2026-12-22, reopened for review round 1 (three lows): (1) beside `--new-key`, no message repeats a word of the command line except an existing Account's id; (2) the shape check also refuses invisible characters, by `am_domain::text::is_hidden`, whose set holds all of `user::shown`'s and more (the soft hyphen, the variation selectors, the tag block); (3) rows 9 and 10 type values that redaction would not hide, and prove it, so an echo fails them.
 
 - 2026-12-22, reopened: the first commit's gate was red (4 `xtask` `check_deps` tests). The shared prompt sat in a new file, `accounts/key_prompt.rs`, and AD-17's guard lets shipped code open a `SecretString` only in listed files. The prompt moved into `accounts/change.rs`, which is on the list; the list is unchanged and the new file is gone.
 
 ## Review Triage Log
+
+- Round 1 (coordinator, 2026-12-22, on 734f41d): no high or medium; three lows, all fixed as logged above. Tests: `a_key_typed_on_the_command_line_beside_new_key_is_never_repeated`, `an_invisible_character_is_refused_at_every_key_prompt`, and the guard `assert_redaction_hides_nothing_of` in rows 9 and 10.
 
 ## Design Notes
 
@@ -154,3 +182,4 @@ Passed before the source changed, so coverage and not a red test: the two `..._r
 
 - finished 2026-12-22T06:35:58Z, source 6fe2b9d72f86
 - finished 2026-12-22T06:44:30Z, source aaef4358865d
+- finished 2026-12-22T07:06:24Z, source c54fc141b81d

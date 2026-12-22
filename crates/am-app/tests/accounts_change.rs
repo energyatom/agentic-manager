@@ -2832,6 +2832,59 @@ async fn new_key_takes_no_other_flag() {
     }
 }
 
+/// Review round 1, low 1: a key typed on the command line by mistake beside
+/// `--new-key` (in place of the id, as an unknown option, before the flag,
+/// in place of the verb) is never repeated. Redaction would not hide it: an
+/// `openai-compatible` key has no known shape.
+#[tokio::test]
+async fn a_key_typed_on_the_command_line_beside_new_key_is_never_repeated() {
+    let env = env();
+    let keychain = FakeSecretStore::new();
+    cloud(&env, &keychain).await;
+    let before = env.state();
+    let key = "c4p8zz-typed-by-mistake-w7q1xx";
+    let dashed = "-c4p8zz-typed-by-mistake-w7q1xx";
+    let long = "--c4p8zz-typed-by-mistake-w7q1xx";
+    let joined = "--new-key-c4p8zz-w7q1xx";
+    for (args, code) in [
+        (vec!["change", "--new-key", key], 1),
+        (vec!["change", key, "--new-key"], 1),
+        (vec!["change", "cloud", "--new-key", key], 2),
+        (vec!["change", "cloud", "--new-key", dashed], 2),
+        (vec!["change", "cloud", dashed, "--new-key"], 2),
+        (vec!["change", "cloud", "--new-key", long], 2),
+        (vec!["change", "cloud", joined], 2),
+        (vec![key, "--new-key"], 2),
+        (vec!["remove", "cloud", "--new-key", dashed], 2),
+        (vec!["migrate", "--new-key", dashed], 2),
+    ] {
+        for word in &args {
+            assert_redaction_hides_nothing_of(word);
+        }
+        let kit = Kit::typing(&keychain, &["cloud", YES, ROTATED]);
+        let ran = kit.run(&env, &args).await;
+        assert_eq!(ran.code, code, "{args:?}: {}", ran.all());
+        for part in ["c4p8zz", "mistake", "w7q1xx"] {
+            assert!(!ran.all().contains(part), "{args:?}: {}", ran.err);
+        }
+        assert!(ran.err.contains("not repeated"), "{args:?}: {}", ran.err);
+        assert_eq!((kit.term.reads(), kit.calls().len()), (0, 0), "{args:?}");
+        assert_eq!(env.state(), before, "{args:?}");
+    }
+}
+
+/// The output a test reads has passed the redaction layer, which hides a
+/// key shape and every `SecretString` value of 16 characters or more. True
+/// for `value` once it was typed: none of it would be hidden, so an echo of
+/// it shows (review round 1, low 3).
+fn assert_redaction_hides_nothing_of(value: &str) {
+    let line = format!("before {value} after");
+    assert!(
+        am_domain::redaction::redact(&line) == line,
+        "redaction would hide an echo of {value:?}, so this test could not see one"
+    );
+}
+
 /// Row 13: the Account's address changes while the id prompt waits.
 #[tokio::test]
 async fn a_move_while_new_key_waits_refuses_it() {
@@ -2930,15 +2983,16 @@ async fn a_pasted_command_line_is_refused_at_every_key_prompt() {
     for (args, typed, id) in key_prompts() {
         let held = keychain.get(id).unwrap().is_some();
         for pasted in [
-            "sk-ant-c4p8zz run \"w7q1xx\" now",
-            "sk-ant-c4p8zz w7q1xx",
-            "sk-ant-c4p8zz\"w7q1xx",
-            "sk-ant-c4p8zz'w7q1xx",
-            "sk-ant-c4p8zz`w7q1xx",
-            "sk-ant-c4p8zz\u{201c}w7q1xx",
-            "sk-ant-c4p8zz\tw7q1xx",
-            "sk-ant-c4p8zz\u{1b}[200~w7q1xx",
-            "sk-ant-c4p8zz\u{a0}w7q1xx",
+            // Under 16 characters and no key shape: redaction hides none.
+            "c4p8 r \"w7q1\" n",
+            "c4p8 w7q1",
+            "c4p8\"w7q1",
+            "c4p8'w7q1",
+            "c4p8`w7q1",
+            "c4p8\u{201c}w7q1",
+            "c4p8\tw7q1",
+            "c4p8\u{1b}[200~w7q1",
+            "c4p8\u{a0}w7q1",
         ] {
             let kit = Kit::typing(&keychain, &typed);
             kit.term.line(pasted);
@@ -2953,10 +3007,58 @@ async fn a_pasted_command_line_is_refused_at_every_key_prompt() {
             );
             assert_eq!(env.state(), before, "{args:?}: nothing written");
             assert_eq!(keychain.get(id).unwrap().is_some(), held);
-            for part in ["c4p8zz", "w7q1xx", "200~"] {
+            assert_redaction_hides_nothing_of(pasted);
+            for part in ["c4p8", "w7q1", "200~"] {
                 assert!(!ran.all().contains(part), "{args:?}: {part} is printed");
             }
             assert!(ran.err.contains("not a key"), "{args:?}: {}", ran.err);
+        }
+    }
+}
+
+/// Review round 1, low 2: a character nobody can see (zero-width, bidi,
+/// format, a byte-order mark) is refused the same way, inside or at an end
+/// of the value: stored, the key would fail with nothing to show why, after
+/// the old one was deleted.
+#[tokio::test]
+async fn an_invisible_character_is_refused_at_every_key_prompt() {
+    let (env, keychain) = three_accounts().await;
+    let before = env.state();
+    for (args, typed, _) in key_prompts() {
+        for hidden in [
+            '\u{200B}',
+            '\u{200D}',
+            '\u{200E}',
+            '\u{202E}',
+            '\u{2060}',
+            '\u{2066}',
+            '\u{FEFF}',
+            '\u{AD}',
+            '\u{61C}',
+            '\u{FE0F}',
+            '\u{2800}',
+            '\u{E0041}',
+        ] {
+            for value in [
+                format!("c4p8{hidden}w7q1"),
+                format!("sk-ant-c4p8{hidden}"),
+                format!("{hidden}c4p8w7q1"),
+            ] {
+                let at = format!("{args:?} U+{:04X}", u32::from(hidden));
+                let kit = Kit::typing(&keychain, &typed);
+                kit.term.line(&value);
+                kit.term.line(YES);
+                let ran = kit.run(&env, &args).await;
+                assert_eq!(ran.code, 1, "{at}: refused");
+                assert_eq!(kit.term.reads(), typed.len() + 1, "{at}: no more asked");
+                assert!(kit.calls().iter().all(|c| c.starts_with("exists:")), "{at}");
+                assert_eq!(env.state(), before, "{at}: nothing written");
+                assert_redaction_hides_nothing_of(&value);
+                for part in ["c4p8", "w7q1"] {
+                    assert!(!ran.all().contains(part), "{at}: {part} is printed");
+                }
+                assert!(ran.err.contains("invisible"), "{at}: {}", ran.err);
+            }
         }
     }
 }
@@ -2965,7 +3067,8 @@ async fn a_pasted_command_line_is_refused_at_every_key_prompt() {
 /// only after a typed `yes`, and the warning never repeats them.
 #[tokio::test]
 async fn an_unknown_prefix_is_stored_only_after_yes() {
-    let plain = "c4p8zz-canary-no-prefix-w7q1xx";
+    // Under 16 characters and no key shape: redaction hides none.
+    let plain = "c4p8-plain-w7q1";
     let cases: [(Vec<&str>, Vec<&str>, &str, &str); 5] = [
         (
             vec!["add", "fresh", "--provider", "anthropic"],
@@ -2986,7 +3089,7 @@ async fn an_unknown_prefix_is_stored_only_after_yes() {
             vec!["add", "other", "--provider", "openai"],
             vec!["other"],
             "other",
-            "sk-ant-c4p8zz-canary-w7q1xx",
+            "sk-ant-c4p8",
         ),
     ];
     for (args, typed, id, key) in cases {
@@ -3000,7 +3103,7 @@ async fn an_unknown_prefix_is_stored_only_after_yes() {
             assert_eq!(ran.code, 1, "{args:?} {answer:?}: {}", ran.err);
             assert!(kit.calls().iter().all(|c| c.starts_with("exists:")));
             assert_eq!(env.state(), before, "{args:?} {answer:?}");
-            assert!(!ran.all().contains("c4p8zz") && !ran.all().contains("w7q1xx"));
+            assert!(!ran.all().contains("c4p8") && !ran.all().contains("w7q1"));
         }
         // A `yes` typed ahead (the rest of a paste) is no answer.
         let kit = Kit::typing(&keychain, &typed);
@@ -3022,8 +3125,9 @@ async fn an_unknown_prefix_is_stored_only_after_yes() {
         let ran = kit.run(&env, &args).await;
         assert_eq!(ran.code, 0, "{args:?}: {}", ran.err);
         assert!(ran.shown.contains("Warning"), "{args:?}: {}", ran.shown);
-        assert!(!ran.all().contains("c4p8zz") && !ran.all().contains("w7q1xx"));
+        assert!(!ran.all().contains("c4p8") && !ran.all().contains("w7q1"));
         assert!(kit.key(id).as_deref() == Some(key), "{args:?}: stored");
+        assert_redaction_hides_nothing_of(key);
     }
 }
 

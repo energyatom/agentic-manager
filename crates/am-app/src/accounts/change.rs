@@ -269,6 +269,14 @@ pub(super) fn change(
         ));
     }
     if !standing.file.has(id) {
+        // Story 4.48 (review round 1): it may be a key typed in the id's
+        // place. From here on the id is an existing Account's.
+        if replace_key {
+            return refuse(format!(
+                "there is no Account with the id given (`agentic accounts list` shows the Accounts on this Mac). {}. {NOT_CHANGED}",
+                super::NOT_REPEATED
+            ));
+        }
         return refuse(format!(
             "there is no Account '{id_shown}' on this Mac (`agentic accounts list` shows the Accounts; add one with `agentic accounts add`). {NOT_CHANGED}"
         ));
@@ -900,8 +908,8 @@ pub(super) fn change(
 /// `add`'s stored-key check takes no new key and does not come here.
 ///
 /// The whitespace around it is trimmed. What is left is refused when it
-/// holds whitespace, a control character or a quote (a pasted command line,
-/// say). Without the known prefix of its provider it gets a warning and is
+/// holds whitespace, a control or invisible character or a quote (a pasted
+/// command line, say). Without the known prefix of its provider it gets a warning and is
 /// accepted only after a typed `yes`. No message repeats the value, a part
 /// of it or its length. `did_not` is what a refusal says was not done.
 pub(super) fn read_new_key(
@@ -923,7 +931,7 @@ pub(super) fn read_new_key(
     }
     if !has_key_characters(key.expose_secret()) {
         return refuse(format!(
-            "what was typed is not a key: it holds a space, a control character or a quote, which no key does (a command or other text may have been pasted). It is not shown here. {did_not}; copy the key again, then run the command again"
+            "what was typed is not a key: it holds a space, a quote, or a control or invisible character, which no key does (a command or other text may have been pasted). It is not shown here. {did_not}; copy the key again, then run the command again"
         ));
     }
     if let Some(starts) = missing_prefix(provider, key.expose_secret()) {
@@ -943,14 +951,16 @@ pub(super) fn read_new_key(
     Ok(key)
 }
 
-/// False when `key` holds whitespace, a control character or a quote
-/// (straight, a backtick, or typographic).
+/// False when `key` holds whitespace, a control character, a character
+/// nobody can see (zero-width, bidi, format; `am_domain::text::is_hidden`,
+/// review round 1) or a quote (straight, a backtick, or typographic).
 fn has_key_characters(key: &str) -> bool {
     const QUOTES: [char; 9] = [
         '"', '\'', '`', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}', '\u{ab}', '\u{bb}',
     ];
-    !key.chars()
-        .any(|c| c.is_whitespace() || c.is_control() || QUOTES.contains(&c))
+    !key.chars().any(|c| {
+        c.is_whitespace() || c.is_control() || am_domain::text::is_hidden(c) || QUOTES.contains(&c)
+    })
 }
 
 /// How a key of `provider` starts, when `key` does not start so; `None`

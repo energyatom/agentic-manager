@@ -220,6 +220,10 @@ enum Command {
     },
 }
 
+/// What a refusal beside `--new-key` says instead of the word it refuses
+/// (story 4.48, review round 1).
+const NOT_REPEATED: &str = "What was given is not repeated here, as it may be a key. A key is never given on the command line: it is typed at the hidden key prompt. If it was one, it is now in your shell's history, so revoke it at the provider";
+
 fn parse(args: &[String]) -> Result<Command, String> {
     let Some(verb) = args.first().map(String::as_str) else {
         return Err(
@@ -227,6 +231,15 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 .into(),
         );
     };
+    // Story 4.48 (review round 1): beside `--new-key` a word may be a key
+    // typed there by mistake, and redaction does not know every key's
+    // shape, so none is repeated.
+    let new_key_given = args.iter().any(|w| w.starts_with("--new-key"));
+    if new_key_given && verb != "change" {
+        return Err(format!(
+            "--new-key belongs to `agentic accounts change <id> --new-key` only. {NOT_REPEATED}"
+        ));
+    }
     if verb == "migrate" {
         return migrate::parse(&args[1..]).map(Command::Migrate);
     }
@@ -270,12 +283,8 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 replace_key = true;
                 continue;
             }
-            // Never repeated: what follows the `=` may be a key.
             (w, _) if w.starts_with("--new-key=") => {
-                return Err(
-                    "--new-key takes no value: a key is never given on the command line, it is typed at the hidden key prompt"
-                        .into(),
-                );
+                return Err(format!("--new-key takes no value. {NOT_REPEATED}"));
             }
             ("--provider", "add") => "--provider",
             ("--name", "add") => "--name",
@@ -287,6 +296,11 @@ fn parse(args: &[String]) -> Result<Command, String> {
             ("--project", _) => {
                 return Err(format!(
                     "`accounts {verb}` takes no --project: Accounts belong to this Mac, not to a project"
+                ));
+            }
+            (w, _) if w.starts_with('-') && new_key_given => {
+                return Err(format!(
+                    "an option given beside --new-key is unknown. {NOT_REPEATED}"
                 ));
             }
             (w, _) if w.starts_with('-') => {
@@ -309,6 +323,9 @@ fn parse(args: &[String]) -> Result<Command, String> {
     let one_id = |what: &str| match positional.as_slice() {
         [id] => Ok(id.clone()),
         [] => Err(format!("accounts {verb} needs {what}")),
+        _ if new_key_given => Err(format!(
+            "accounts change takes one Account id beside --new-key, and nothing more. {NOT_REPEATED}"
+        )),
         _ => Err(format!("accounts {verb} takes one Account id")),
     };
     Ok(match verb {
