@@ -440,6 +440,28 @@ mod pty {
         assert_nothing_stored(&e, &id, &on);
     }
 
+    /// Story 4.48 (AD-15 *Key shape*): a control character inside what is
+    /// typed at the hidden prompt (a tab, an escape sequence) reaches the
+    /// shape check, which refuses it; it is never dropped and the rest
+    /// stored as a key.
+    #[test]
+    fn a_control_character_at_the_key_prompt_is_refused_and_stores_nothing() {
+        for inside in ["\t", "\u{1b}[200~", "\u{1b}[A", "\u{1}"] {
+            let e = env();
+            temp_keychain(&e);
+            let id = unique_id();
+            let mut on = start(&e, &id);
+            to_the_key_prompt(&mut on, &id);
+            on.master
+                .write_all(format!("{CANARY}{inside}rest\n").as_bytes())
+                .unwrap();
+            let code = on.exit_code();
+            assert_eq!(code, Some(1), "{inside:?}: terminal: {}", on.seen());
+            assert!(on.echo(), "ECHO is set again; terminal: {}", on.seen());
+            assert_nothing_stored(&e, &id, &on);
+        }
+    }
+
     /// Story 2.14, Echo: `change` of an Account with no confirmation record
     /// takes the new-key path; `^C` typed at its hidden key prompt (after
     /// the id and `yes`) ends the command non-zero with the terminal's

@@ -420,7 +420,9 @@ async fn add_keyless(env: &Env, keychain: &Arc<FakeSecretStore>, id: &str, url: 
     ran
 }
 
-/// A keyed `agentic accounts add` (typed id, then the key).
+/// A keyed `agentic accounts add` (typed id, then the key; then `yes`,
+/// read only at the warning about a key without its provider's prefix:
+/// these canaries have no key shape, so no redaction hides a leak).
 async fn add_keyed(
     env: &Env,
     keychain: &Arc<FakeSecretStore>,
@@ -433,7 +435,7 @@ async fn add_keyed(
     if let Some(url) = base_url {
         args.extend(["--base-url", url]);
     }
-    let kit = Kit::typing(keychain, &[id, key]);
+    let kit = Kit::typing(keychain, &[id, key, YES]);
     let ran = kit.run(env, &args).await;
     assert_eq!(ran.code, 0, "setup: keyed add of {id}: {}", ran.all());
 }
@@ -2029,7 +2031,7 @@ async fn a_keyed_first_confirmation_writes_the_secret_ref_the_file_lacked() {
     assert_eq!(env.entry("spare").secret_ref, None);
     let history = env.history().len();
 
-    let kit = Kit::typing(&keychain, &["spare", YES, NEW_CANARY]);
+    let kit = Kit::typing(&keychain, &["spare", YES, NEW_CANARY, YES]);
     let ran = kit.run(&env, &["change", "spare"]).await;
 
     assert_eq!(ran.code, 0, "{}", ran.all());
@@ -2112,7 +2114,7 @@ async fn undo_or_restore_that_flips_a_key_state_is_refused() {
     // Keyless to keyed: `plain` listed without it, confirmed with a key.
     listed_anthropic(&env, "plain", KeyState::None);
     let listed_bare = env.history().pop().unwrap();
-    let kit = Kit::typing(&keychain, &["plain", YES, NEW_CANARY]);
+    let kit = Kit::typing(&keychain, &["plain", YES, NEW_CANARY, YES]);
     let ran = kit.run(&env, &["change", "plain"]).await;
     assert_eq!(ran.code, 0, "{}", ran.all());
     let to_keyed = env.history().pop().unwrap();

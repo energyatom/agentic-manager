@@ -163,6 +163,39 @@ fn the_keychain_store_keeps_the_port_contract() {
     contract(&store, &ids);
 }
 
+/// Story 4.48: a key replacement on `store`, as `accounts change` makes it:
+/// one delete, then one set, with nothing read in between; the entry then
+/// holds the new value only, and a second replacement works the same.
+fn replaced(store: &dyn SecretStore, id: &str) {
+    store.set(id, secret(VALUE)).expect("the old key");
+    for new in [OTHER_VALUE, UNICODE_VALUE] {
+        store.delete(id).expect("delete the old key");
+        store.set(id, secret(new)).expect("set the new key");
+        assert!(read(store, id).as_deref() == Some(new), "the new key only");
+    }
+    store.delete(id).expect("delete the entry");
+    assert_eq!(store.exists(id), Ok(false));
+}
+
+#[test]
+fn the_fake_store_replaces_a_key_by_delete_then_set() {
+    replaced(FakeSecretStore::new().as_ref(), "contract-replaced");
+}
+
+/// The same on the real Keychain, on a test entry of the service
+/// `agentic-manager-test`.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_keychain_store_replaces_a_key_by_delete_then_set() {
+    let store = am_secrets::KeychainStore::with_service("agentic-manager-test");
+    let id = unique("replaced");
+    let _cleanup = Cleanup {
+        store: &store,
+        ids: vec![id.clone()],
+    };
+    replaced(&store, &id);
+}
+
 /// Row 24, off macOS: every call of the Keychain store, `exists`
 /// included, answers "not supported on this platform yet".
 #[cfg(not(target_os = "macos"))]

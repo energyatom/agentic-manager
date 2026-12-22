@@ -123,7 +123,8 @@ async fn this_mac(dir: &Path) -> (Places, Arc<FakeSecretStore>) {
     ok(
         &places,
         &keychain,
-        &["cloud", CLOUD_CANARY],
+        // `yes` at the warning: the canary has no key's prefix.
+        &["cloud", CLOUD_CANARY, "yes"],
         &["add", "cloud", "--provider", "anthropic"],
     )
     .await;

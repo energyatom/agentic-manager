@@ -266,7 +266,9 @@ mod unix {
                         while key.pop().is_some_and(|b| b & 0xc0 == 0x80) {}
                     }
                     Ok(CTRL_U) => wipe(&mut key),
-                    Ok(b) if b < 0x20 => {}
+                    // Story 4.48: any other control character is kept, so
+                    // the key's shape check refuses it; dropped, the rest
+                    // of a mangled paste would pass for a key.
                     Ok(b) => key.push(b),
                     Err(TerminalError::Closed) if !key.is_empty() => return Ok(key),
                     Err(e) => {
