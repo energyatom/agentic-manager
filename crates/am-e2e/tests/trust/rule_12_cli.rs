@@ -389,9 +389,11 @@ async fn cli_text_never_echoes_a_pasted_key() {
         .run(&env, &wire, &["add", KEY_A, "--provider", "anthropic"])
         .await;
     assert_ne!(ran.code, 0, "{}", ran.all());
+    // Story 4.49, review round 1: it is not repeated at all, so there is
+    // nothing for the redaction layer to replace.
     assert!(
-        ran.err.contains(REDACTED),
-        "the refusal names it redacted: {}",
+        ran.err.contains("What was given is not repeated here") && !ran.err.contains(REDACTED),
+        "refused without it: {}",
         ran.err
     );
     assert_free_of("add <key-shaped id>", &ran.all(), &[KEY_A]);

@@ -483,6 +483,75 @@ fn a_masked_fragment_across_a_chunk_boundary_is_found_once() {
     }
 }
 
+/// Story 4.49, review round 1 (medium 1, low 3): a fragment masked with a
+/// run of one `x`, `X`, `-` or `_`, and one straight after an escape, are
+/// found; ordinary runs of those are not.
+#[test]
+fn a_fragment_masked_with_a_key_character_or_after_an_escape_is_found() {
+    let home = Temp::new("token-masked");
+    home.plant(
+        "shaped/log.txt",
+        b"sk-Q7zxxxxxxxxw9Kx\nsk-Q7z--------w9Kx\nsk-Q7z____w9Kx\n\\u003csk-Q7z***w9Kx\n%3Dsk-Q7z***w9Kx\n",
+    );
+    home.plant(
+        "plain/log.txt",
+        b"c25pxxxxxxxxd6e7, c25pXXXd6e7, %3Dc25p---d6e7",
+    );
+    home.plant(
+        "clean/notes.md",
+        b"---\nname: x\n---\n| --- | --- |\n____ xxxxxxxx a---b sk-xxxxxxxx\n",
+    );
+    let at = |name: &str| home.path().join(name).to_str().unwrap().to_string();
+    let needle = format!("{KEY_C}\n");
+    for (folder, flag, code, summary) in [
+        (
+            "shaped",
+            "--patterns-only",
+            1,
+            "masked fragments: 5 findings",
+        ),
+        (
+            "shaped",
+            "--needle-stdin",
+            1,
+            "masked fragments: 5 findings",
+        ),
+        ("plain", "--needle-stdin", 1, "masked fragments: 3 findings"),
+        ("clean", "--needle-stdin", 0, "masked fragments: 0 findings"),
+    ] {
+        let out = leak_scan(home.path(), &[flag, &at(folder)], needle.as_bytes());
+        let printed = text(&out);
+        assert_eq!(out.status.code(), Some(code), "{folder} {flag}: {printed}");
+        assert!(printed.contains(summary), "{folder} {flag}: {printed}");
+        for piece in ["Q7z", "w9Kx", "c25p", "d6e7"] {
+            assert!(!printed.contains(piece), "{folder} {flag}: {printed}");
+        }
+    }
+}
+
+/// Story 4.49, review round 1 (medium 2): a key pasted where a folder
+/// belongs is not repeated, whichever folder it is and whatever the mode.
+/// It has no known shape, so nothing would hide it.
+#[test]
+fn a_folder_that_does_not_exist_is_never_repeated() {
+    const PASTED: &str = "q7zplain-canary-w9kx";
+    let home = Temp::new("missing");
+    home.plant("clean/notes.txt", b"nothing secret here\n");
+    let clean = home.path().join("clean").to_str().unwrap().to_string();
+    for args in [
+        vec!["--patterns-only", PASTED],
+        vec!["--needle-stdin", PASTED],
+        vec!["--patterns-only", &clean, PASTED],
+        vec![PASTED, "--needle-stdin", &clean],
+    ] {
+        let out = leak_scan(home.path(), &args, b"some-needle-value\n");
+        let printed = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{printed}");
+        assert!(!printed.contains(PASTED), "{printed}");
+        assert!(printed.contains("does not exist"), "{printed}");
+    }
+}
+
 /// Story 4.49: `--needle=<key>` typed by mistake is not repeated.
 #[test]
 fn an_unknown_option_is_never_repeated() {

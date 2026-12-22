@@ -16,14 +16,25 @@ use am_providers::{AnthropicProvider, OllamaNativeProvider, OpenAiCompatProvider
 use am_testkit::{CollectEvents, FakeEgress, FakeResponse};
 
 /// Each adapter, the start of a key its provider gives, and its address.
-const PROVIDERS: [(&str, &str, &str); 4] = [
+/// The last is a compatible server's key with no known shape, registered.
+const PROVIDERS: [(&str, &str, &str); 5] = [
     ("anthropic", "sk-ant-Q7z", "/v1/messages"),
     ("openai", "sk-proj-Q7z", "/chat/completions"),
     ("openai-compatible", "sk-Q7z", "/chat/completions"),
     ("ollama", "sk-Q7z", "/api/chat"),
+    ("openai-compatible", "m49p", "/chat/completions"),
 ];
+const PLAIN_KEY: &str = "m49plain-7f3a9e1b2c4d5e6f7081-w9Kx";
 const END: &str = "w9Kx";
-const MASKS: [&str; 3] = ["*****************", "...", "…"];
+const MASKS: [&str; 7] = [
+    "*****************",
+    "...",
+    "…",
+    "xxxxxxxx",
+    "XXXXXXXX",
+    "--------",
+    "________",
+];
 
 struct NeverCancel;
 
@@ -38,6 +49,7 @@ impl CancelSignal for NeverCancel {
 
 /// The error `which`'s adapter returns when the server answers `answer`.
 async fn refused(which: &str, url: &str, answer: FakeResponse) -> ProviderError {
+    am_domain::redaction::register(PLAIN_KEY);
     let fake = FakeEgress::new();
     fake.respond(url, answer);
     let egress = fake as Arc<dyn EgressClient>;

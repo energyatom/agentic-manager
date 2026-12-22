@@ -536,7 +536,7 @@ async fn a_refused_cloud_probe_says_why_in_one_sentence_and_stores_nothing() {
             404,
             "not_found_error",
             "model: claude-haiku-5-5",
-            "Anthropic has no model 'claude-haiku-5-5' for the Account 'anthropic' (HTTP 404): it does not exist any more, or this Account has no access to it. Name another model; nothing was stored",
+            "Anthropic has no model '<model>' for the Account 'anthropic' (HTTP 404): it does not exist any more, or this Account has no access to it. Name another model; nothing was stored",
         ),
         (
             402,
@@ -578,6 +578,7 @@ async fn a_refused_cloud_probe_says_why_in_one_sentence_and_stores_nothing() {
         assert_eq!(ran.code, 1, "{status}: {}", ran.all());
         assert!(ran.all().contains(words), "{status}: {}", ran.all());
         assert!(!ran.all().contains(['{', '}']), "{status}: {}", ran.all());
+        assert!(!ran.err.contains(MODEL), "{status}: {}", ran.err);
         assert!(env.probes(&root).is_empty(), "{status}: nothing stored");
         let spend = env.spend(&root);
         assert!(

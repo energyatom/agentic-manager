@@ -55,7 +55,8 @@
 //! ```
 //!
 //! Story 4.49 (DR-421): a masked key fragment, its start and end with `*`,
-//! `.`, `…` or the like between, is replaced whole too ([`masked_spans`]):
+//! `.`, `…` or a run of one `x`, `X`, `-` or `_` between, is replaced whole
+//! too ([`masked_spans`]):
 //! by its known prefix, or by a registered value's first and last
 //! characters, of which at most four each are compared. [`masked_spans`]
 //! holds no registered value and is guarded as `key_spans` is.
@@ -922,7 +923,10 @@ fn shape_spans(text: &str, skip: &[Range<usize>]) -> Vec<Range<usize>> {
             i = chars.partition_point(|(b, _)| *b < block.end);
             continue;
         }
-        let len = shape_at(&chars, &runs, &upper, i, &starts);
+        let len = match masked::starts_token(text.as_bytes(), at) {
+            true => shape_at(&chars, &runs, &upper, i, &starts),
+            false => None,
+        };
         if let Some(len) = len {
             let end = chars.get(i + len).map_or(text.len(), |(b, _)| *b);
             spans.push(at..end);
@@ -935,8 +939,9 @@ fn shape_spans(text: &str, skip: &[Range<usize>]) -> Vec<Range<usize>> {
 }
 
 /// The length, in characters, of the key-shaped token starting at
-/// `chars[i]`, if one does: at a token boundary, a known prefix and enough
-/// key characters after it. Constant time per position.
+/// `chars[i]` (a token boundary, `masked::starts_token`), if one does: a
+/// known prefix and enough key characters after it. Constant time per
+/// position.
 fn shape_at(
     chars: &[(usize, char)],
     runs: &[usize],
@@ -946,9 +951,6 @@ fn shape_at(
 ) -> Option<usize> {
     if !matches!(chars[i].1, 's' | 'g' | 'h' | 'x' | 'A') {
         return None; // no known prefix starts here
-    }
-    if i > 0 && chars[i - 1].1.is_ascii_alphanumeric() {
-        return None; // not at a token boundary
     }
     for (prefix, min) in OPEN_PREFIXES {
         let after = i + prefix.chars().count();

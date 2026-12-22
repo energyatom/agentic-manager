@@ -279,7 +279,7 @@ Key and cost: same as B1.
    cd /Users/hiteshmamgain/Developer/agentic-manager && security find-generic-password -s agentic-manager -a anthropic -w | just leak-scan --needle-stdin "$HOME/Library/Application Support/agentic-manager" "$HOME/Library/Application Support/agentic-manager-projects" "$HOME/<your project folder>"
    ```
 
-   Expected: a summary like `N files, X MB read; needle (from stdin): 0 findings; key shapes: 0 findings; masked fragments: 0 findings`, exit 0. (The last count is new since story 4.49: scans run before it did not look for masked key fragments, so run those again. Exit 1 = a finding, 2 = bad usage.)
+   Expected: a summary like `N files, X MB read; needle (from stdin): 0 findings; key shapes: 0 findings; masked fragments: 0 findings`, exit 0. (The last count is new since story 4.49: scans run before it did not look for masked key fragments, so run those again. It finds a key's start and end with a mask of three or more `*`, `.`, `#`, `•`, `·` or `●`, one `…`, or three or more of the same `x`, `X`, `-` or `_` between. It does not find a mask of two characters, one with spaces or brackets in it such as `sk-ab * * * yz` or `sk-ab[...]yz`, a start or an end alone, or a fragment straight after an escape other than `\n`, `\r`, `\t`, `\uXXXX`, `\xXX` and `%XX`; so 0 findings does not rule those out. Exit 1 = a finding, 2 = bad usage.)
 3. Fallback with no Keychain dialog (key shapes only):
 
    ```bash

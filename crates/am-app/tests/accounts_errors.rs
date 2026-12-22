@@ -158,7 +158,7 @@ async fn a_wrong_key_has_one_plain_sentence() {
 async fn a_model_that_does_not_exist_has_one_plain_sentence() {
     let sentence = |provider: &str, id: &str| {
         format!(
-            "{provider} has no model '{MODEL}' for the Account '{id}' (HTTP 404): it does not exist any more, or this Account has no access to it. Name another model"
+            "{provider} has no model '<model>' for the Account '{id}' (HTTP 404): it does not exist any more, or this Account has no access to it. Name another model"
         )
     };
     let line = said(
@@ -331,7 +331,118 @@ async fn any_other_error_is_its_status_and_a_readable_message() {
         let line = said(provider, answer).await;
         plain(&line);
         assert!(line.ends_with(words), "{provider}: {line}");
-        assert!(line.contains(MODEL), "{provider}: {line}");
+        assert!(line.contains("(model <model>) failed"), "{line}");
+        assert!(!line.contains(MODEL), "{provider}: {line}");
+    }
+}
+
+/// Review round 1 (owner question 1): a key pasted where an Account's id,
+/// `--model` or `--base-url` belongs has no known shape and is registered
+/// nowhere, so nothing would hide it: no refusal repeats it. An id is
+/// repeated only when it is an existing Account's.
+#[tokio::test]
+async fn a_key_in_the_place_of_an_id_a_model_or_a_url_is_never_repeated() {
+    const KEBAB: &str = "q7zplain-canary-w9kx";
+    const MIXED: &str = "Q7zplain_Canary_w9Kx";
+    let env = env();
+    let add = ["add", "co", "--provider"];
+    let term = FakeTerminal::new();
+    term.line("co");
+    term.line(KEY_OA);
+    let url = ["openai-compatible", "--base-url", "https://models.example"];
+    let args = [&add[..], &url[..]].concat();
+    let (code, text) = run(&env, term, FakeSecretStore::new(), FakeEgress::new(), &args).await;
+    assert_eq!(code, 0, "{text}");
+    let folder = env.places.base.dir().to_string_lossy().into_owned();
+    for (args, says) in [
+        (
+            vec!["add", MIXED, "--provider", "openai"],
+            "is not an Account id",
+        ),
+        // The id typed at the prompt is another.
+        (vec!["add", KEBAB, "--provider", "openai"], "what was typed"),
+        (
+            vec![
+                "add",
+                "c2",
+                "--provider",
+                "openai-compatible",
+                "--base-url",
+                KEBAB,
+            ],
+            "the `--base-url` given is not accepted",
+        ),
+        (
+            vec!["add", "c2", "--provider", "ollama", "--base-url", KEBAB],
+            "the `--base-url` given is not accepted",
+        ),
+        (
+            vec!["change", "co", "--base-url", KEBAB],
+            "the `--base-url` given is not accepted",
+        ),
+        (
+            vec!["change", KEBAB],
+            "there is no Account with the id given",
+        ),
+        (
+            vec!["change", MIXED, "--provider", "openai"],
+            "there is no Account with the id given",
+        ),
+        (
+            vec!["remove", KEBAB],
+            "there is no Account with the id given",
+        ),
+        (
+            vec!["remove", MIXED, "--force"],
+            "there is no Account with the id given",
+        ),
+        (vec!["test", KEBAB], "there is no Account with the id given"),
+        (
+            vec!["test", MIXED, "--model", "m"],
+            "there is no Account with the id given",
+        ),
+        (
+            vec!["probe", KEBAB, "m", "--project", &folder],
+            "there is no Account with the id given",
+        ),
+        (
+            vec!["probe", "co", KEBAB, "--project", &folder],
+            "the Account 'co' is not probed",
+        ),
+    ] {
+        let term = FakeTerminal::new();
+        term.line("another-id");
+        let (code, text) = run(&env, term, FakeSecretStore::new(), FakeEgress::new(), &args).await;
+        assert_eq!(code, 1, "{args:?}: {text}");
+        assert!(text.contains(says), "{args:?}: {text}");
+        for piece in ["q7z", "canary", "w9kx"] {
+            assert!(!text.to_lowercase().contains(piece), "{args:?}: {text}");
+        }
+    }
+    // A model the server refuses, naming it.
+    for (status, body) in [
+        (
+            404,
+            format!(r#"{{"error":{{"message":"model '{MIXED}' not found"}}}}"#),
+        ),
+        (500, "It broke".to_string()),
+    ] {
+        let egress = FakeEgress::new();
+        egress.respond("https://", FakeResponse::json(status, &body));
+        let (code, text) = run(
+            &env,
+            FakeTerminal::piped(),
+            FakeSecretStore::with("co", KEY_OA),
+            egress,
+            &["test", "co", "--model", MIXED],
+        )
+        .await;
+        assert_eq!(code, 1, "{text}");
+        assert!(
+            text.contains("the Account 'co' (model <model>) failed"),
+            "{text}"
+        );
+        assert!(!text.contains(MIXED), "{text}");
     }
 }
 

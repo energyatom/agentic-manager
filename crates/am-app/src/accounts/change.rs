@@ -269,17 +269,9 @@ pub(super) fn change(
         ));
     }
     if !standing.file.has(id) {
-        // Story 4.48 (review round 1): it may be a key typed in the id's
-        // place. From here on the id is an existing Account's.
-        if replace_key {
-            return refuse(format!(
-                "there is no Account with the id given (`agentic accounts list` shows the Accounts on this Mac). {}. {NOT_CHANGED}",
-                super::NOT_REPEATED
-            ));
-        }
-        return refuse(format!(
-            "there is no Account '{id_shown}' on this Mac (`agentic accounts list` shows the Accounts; add one with `agentic accounts add`). {NOT_CHANGED}"
-        ));
+        // Stories 4.48 and 4.49: it may be a key typed in the id's place.
+        // From here on the id is an existing Account's.
+        return refuse(super::no_such_account(NOT_CHANGED));
     }
     let errors = standing.file.entry_errors(id);
     let current = standing.file.accounts.iter().find(|a| a.id == id).cloned();

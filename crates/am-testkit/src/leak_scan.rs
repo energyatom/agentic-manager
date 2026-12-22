@@ -64,8 +64,9 @@ pub enum Form {
     Fragment,
     /// A key-shaped value or a PEM private-key block (no needle needed).
     KeyShape,
-    /// A masked key fragment (story 4.49): a start and an end with `*`, `.`
-    /// or `…` between, of a known key shape or of a needle.
+    /// A masked key fragment (story 4.49): a start and an end with `*`,
+    /// `.`, `…` or a run of one `x`, `X`, `-` or `_` between, of a known key
+    /// shape or of a needle.
     Masked,
 }
 

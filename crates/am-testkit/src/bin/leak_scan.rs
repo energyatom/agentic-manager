@@ -57,11 +57,15 @@ fn main() -> ExitCode {
     if folders.is_empty() {
         return usage("give one or more folders to scan");
     }
-    if let Some(missing) = folders
+    // Story 4.49, review round 1: nor is a folder that is not there, which
+    // may be a key pasted in its place.
+    if folders
         .iter()
-        .find(|f| std::fs::symlink_metadata(f).is_err())
+        .any(|f| std::fs::symlink_metadata(f).is_err())
     {
-        return usage(&format!("{} does not exist", shown(missing, None)));
+        return usage(
+            "a folder given does not exist; it is not repeated here, as it may be a key pasted in its place",
+        );
     }
     let scanner = if needle_stdin {
         let mut bytes = Vec::new();
@@ -99,15 +103,15 @@ fn main() -> ExitCode {
             1 => "1 file".to_string(),
             n => format!("{n} files"),
         };
-        println!("root: {}: {holds}", shown(root, Some(&scanner)));
+        println!("root: {}: {holds}", shown(root, &scanner));
         if *count == 0 {
-            empty.push(shown(root, Some(&scanner)));
+            empty.push(shown(root, &scanner));
         }
     }
     for f in &report.findings {
         println!(
             "finding: {}, offset {}, {}",
-            shown(&f.path, Some(&scanner)),
+            shown(&f.path, &scanner),
             f.offset,
             f.form
         );
@@ -157,9 +161,9 @@ fn findings(n: usize) -> String {
 /// `path` relative to `~` when it is under HOME; a path that itself holds
 /// a piece of the needle, a key shape or a masked fragment is never
 /// printed.
-fn shown(path: &Path, scanner: Option<&Scanner>) -> String {
+fn shown(path: &Path, scanner: &Scanner) -> String {
     let text = home_relative(path);
-    if scanner.is_some_and(|s| !s.scan_bytes(text.as_bytes()).is_empty()) {
+    if !scanner.scan_bytes(text.as_bytes()).is_empty() {
         return "(a path that itself holds a finding; not shown)".to_string();
     }
     text

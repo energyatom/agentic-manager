@@ -1068,7 +1068,13 @@ async fn an_unknown_account_is_refused() {
     let w = probe(&home, &keychain, &LocalWire::new(), &root, "nosuch", "m").await;
 
     assert_eq!(w.code, 1, "{}", w.all());
-    assert!(w.err.contains("nosuch"), "{}", w.all());
+    // Story 4.49: the id may be a key, so it is not repeated.
+    assert!(
+        w.err.contains("no Account with the id given"),
+        "{}",
+        w.all()
+    );
+    assert!(!w.all().contains("nosuch"), "{}", w.all());
     assert!(w.hops.is_empty() && w.calls.is_empty());
     assert!(probes(&home, &root).is_empty());
 }
@@ -1087,7 +1093,7 @@ async fn refusals_leave_no_runtime_folder() {
 
     for (account, model, words) in [
         ("cloud", "claude-haiku-5-5", "has not approved"),
-        ("nosuch", "m", "nosuch"),
+        ("nosuch", "m", "no Account with the id given"),
         (
             "local-lmstudio",
             "gpt-oss-20b",

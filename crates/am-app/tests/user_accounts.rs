@@ -712,7 +712,11 @@ async fn a_removed_account_is_recorded_and_then_refused() {
 
     let (ran, gets, sent, _) = test_counting(&env, "openai", OA_CANARY, &["--model", "m"]).await;
     assert_ne!(ran.code, 0, "{}", ran.all());
-    assert!(ran.all().contains("openai"), "{}", ran.all());
+    assert!(
+        ran.all().contains("no Account with the id given"),
+        "{}",
+        ran.all()
+    );
     assert_eq!((gets, sent), (0, 0));
 }
 

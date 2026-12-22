@@ -19,8 +19,12 @@ const MASK_CHARS: [(char, usize); 7] = [
     ('…', MASK_WEIGHT),
 ];
 
+/// Characters a key may hold itself that providers mask with too: only a
+/// run of one of them is a mask (`sk-ab-cd` holds none).
+const KEY_MASKS: &[u8] = b"xX-_";
+
 /// The least a run of mask characters weighs to be a mask, so that
-/// `**bold**`, `..` and a file's extension are none.
+/// `**bold**`, `..`, `--flag` and a file's extension are none.
 const MASK_WEIGHT: usize = 3;
 
 /// How many characters of a value's start and of its end are compared, at
@@ -60,7 +64,7 @@ pub fn masked_spans(text: &str, values: &[String]) -> Vec<Range<usize>> {
             0 => 0,
             _ => masks[n - 1].end,
         };
-        let shape = shape_start(text, from, masks[n].start)
+        let shape = shape_start(text, from, &masks[n])
             .and_then(|start| Some(start..shape_end(text, &masks[n..])?));
         let value = values
             .iter()
@@ -75,9 +79,11 @@ pub fn masked_spans(text: &str, values: &[String]) -> Vec<Range<usize>> {
     spans
 }
 
-/// The masks of `text`: its maximal runs of mask characters that weigh
+/// The masks of `text`, in order and disjoint: its maximal runs of mask
+/// characters, and of one repeated [`KEY_MASKS`] character, that weigh
 /// enough.
 fn masks(text: &str) -> Vec<Range<usize>> {
+    let bytes = text.as_bytes();
     let mut found = Vec::new();
     let (mut at, mut start, mut weight) = (0, 0, 0);
     while at < text.len() {
@@ -93,6 +99,14 @@ fn masks(text: &str) -> Vec<Range<usize>> {
             found.push(start..at);
         }
         weight = 0;
+        if KEY_MASKS.contains(&bytes[at]) {
+            let run = bytes[at..].iter().take_while(|b| **b == bytes[at]).count();
+            if run >= MASK_WEIGHT {
+                found.push(at..at + run);
+            }
+            at += run;
+            continue;
+        }
         at += text[at..].chars().next().map_or(1, char::len_utf8);
     }
     if weight >= MASK_WEIGHT {
@@ -120,12 +134,25 @@ fn mask_unit(text: &str) -> Option<(usize, usize)> {
         .map(|(_, w)| (slashes + 5, *w))
 }
 
-/// Where a key-shaped start that runs up to `to` begins, at or after
+/// How many characters at either end of `mask` may be the key's own: all but
+/// the least a mask takes, when a key may hold the mask's character
+/// (`sk-` then `-----`).
+fn spare(text: &str, mask: &Range<usize>) -> usize {
+    if KEY_MASKS.contains(&text.as_bytes()[mask.start]) {
+        mask.len() - MASK_WEIGHT
+    } else {
+        0
+    }
+}
+
+/// Where a key-shaped start that runs up to `mask` begins, at or after
 /// `from`: a known prefix at a token boundary, then key characters only.
-fn shape_start(text: &str, from: usize, to: usize) -> Option<usize> {
+fn shape_start(text: &str, from: usize, mask: &Range<usize>) -> Option<usize> {
+    let to = mask.start;
     let run = text[from..to].trim_end_matches(token_char).len() + from;
+    let shown = to + spare(text, mask);
     // Key characters are ASCII, so every position is a character's.
-    (run..to).find(|p| starts_token(text.as_bytes(), *p) && has_prefix(&text[*p..to]))
+    (run..to).find(|p| starts_token(text.as_bytes(), *p) && has_prefix(&text[*p..shown]))
 }
 
 fn has_prefix(start: &str) -> bool {
@@ -138,20 +165,24 @@ fn has_prefix(start: &str) -> bool {
 }
 
 /// Where the fragment that begins before `masks[0]` ends: the key
-/// characters after the mask, and after each mask that follows them at
-/// once. `None` when none follow.
+/// characters after the mask, and after each mask that follows them (or
+/// that mask) at once. `None` when none follow.
 fn shape_end(text: &str, masks: &[Range<usize>]) -> Option<usize> {
     let mut end = None;
-    for (n, mask) in masks.iter().enumerate() {
-        if n > 0 && end != Some(mask.start) {
+    let mut at = masks[0].start;
+    for mask in masks {
+        if mask.start > at {
             break;
+        }
+        if mask.end <= at {
+            continue; // a run of a key character, among those after a mask
         }
         let rest = &text[mask.end..];
         let run = rest.len() - rest.trim_start_matches(token_char).len();
-        if run == 0 {
-            break;
+        at = mask.end + run;
+        if run > 0 {
+            end = Some(at);
         }
-        end = Some(mask.end + run);
     }
     end
 }
@@ -175,12 +206,17 @@ fn value_span(
         .rev()
         .take_while(|p| !bytes[*p].is_ascii_whitespace())
         .last()?;
-    let start = (near..to.saturating_sub(SHOWN_MIN - 1)).find(|p| {
+    // What is shown ends at the mask; when a key may hold the mask's
+    // character, the last of it may lie in the run.
+    let starts = |p: usize, k: usize| shows(&bytes[p..p + k], &value[..k]);
+    let start = (near..to).find(|p| {
         let k = SHOWN.min(to - p);
         text.is_char_boundary(*p)
             && starts_token(bytes, *p)
-            && shows(&bytes[*p..p + k], &value[..k])
+            && (k >= SHOWN_MIN && starts(*p, k)
+                || k < SHOWN && p + SHOWN <= to + spare(text, &masks[0]) && starts(*p, SHOWN))
     })?;
+    let ends = |e: usize, k: usize| shows(&bytes[e - k..e], &value[value.len() - k..]);
     let mut end = None;
     for (n, mask) in masks.iter().enumerate().take(MASKS) {
         let next = masks.get(n + 1).map_or(text.len(), |m| m.start);
@@ -188,11 +224,12 @@ fn value_span(
             .take_while(|p| !bytes[*p].is_ascii_whitespace())
             .last()
             .map_or(mask.end, |p| p + 1);
-        let found = (mask.end + SHOWN_MIN..=far).rev().find(|e| {
+        let found = (mask.end + 1..=far).rev().find(|e| {
             let k = SHOWN.min(e - mask.end);
             text.is_char_boundary(*e)
                 && !bytes.get(*e).is_some_and(u8::is_ascii_alphanumeric)
-                && shows(&bytes[e - k..*e], &value[value.len() - k..])
+                && (k >= SHOWN_MIN && ends(*e, k)
+                    || k < SHOWN && e + spare(text, mask) >= mask.end + SHOWN && ends(*e, SHOWN))
         });
         end = found.or(end);
         if far != next {
@@ -203,11 +240,13 @@ fn value_span(
 }
 
 /// True when a token can begin at `at`: after no letter or digit, or after
-/// an escaped newline, tab or return (`\n` in a JSON string).
-fn starts_token(bytes: &[u8], at: usize) -> bool {
-    match bytes[..at] {
-        [.., b'\\', b'n' | b'r' | b't'] => true,
+/// an escape that ends in one: `\n`, `\r`, `\t`, `\u003c`, `\x3c`, `%3D`.
+pub(super) fn starts_token(bytes: &[u8], at: usize) -> bool {
+    let hex = |digits: &[u8]| digits.iter().all(u8::is_ascii_hexdigit);
+    match &bytes[..at] {
+        [] | [.., b'\\', b'n' | b'r' | b't'] => true,
+        [.., b'\\', b'u', a, b, c, d] if hex(&[*a, *b, *c, *d]) => true,
+        [.., b'\\', b'x', a, b] | [.., b'%', a, b] if hex(&[*a, *b]) => true,
         [.., last] => !last.is_ascii_alphanumeric(),
-        [] => true,
     }
 }

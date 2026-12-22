@@ -407,6 +407,27 @@ fn refuse<T>(words: impl Into<String>) -> Result<T, Stop> {
     Err(Stop(EXIT_ERRORS, words.into()))
 }
 
+/// Why an id this Mac's list lacks is refused. Story 4.49, review round 1:
+/// it may be a key typed in the id's place, so it is not repeated; an id is
+/// repeated only when it is an existing Account's.
+fn no_such_account(did_not: &str) -> String {
+    format!(
+        "there is no Account with the id given (`agentic accounts list` shows the Accounts on this Mac; `agentic accounts add` adds one). {NOT_REPEATED}. {did_not}"
+    )
+}
+
+impl Stop {
+    /// Story 4.49, review round 1: `model` as typed, which may be a key, is
+    /// not repeated in a refusal, the provider's own words included. One too
+    /// short to be a key stays: it could be part of any word.
+    fn without_model(self, model: Option<&str>) -> Stop {
+        match model.filter(|m| m.len() >= 8) {
+            Some(model) => Stop(self.0, self.1.replace(model, "<model>")),
+            None => self,
+        }
+    }
+}
+
 /// `agentic accounts …`: `args` are the words after `accounts`. Returns the
 /// exit code: 0 done, 2 bad usage (with `usage: agentic accounts` on
 /// `err`), 130 after Ctrl-C at a prompt, 1 for every other refusal or
@@ -483,11 +504,16 @@ async fn run_accounts(
                 thinking: show_thinking,
                 err: &mut *err,
             };
-            test(&ctx, &id, model, shown, out).await
+            let typed = model.clone();
+            test(&ctx, &id, model, shown, out)
+                .await
+                .map_err(|stop| stop.without_model(typed.as_deref()))
         }
         Command::Migrate(m) => migrate::run(ctx, m, out),
         Command::Probe { id, model, project } => {
-            probe::probe(&ctx, &id, &model, std::path::Path::new(&project), out).await
+            probe::probe(&ctx, &id, &model, std::path::Path::new(&project), out)
+                .await
+                .map_err(|stop| stop.without_model(Some(&model)))
         }
         Command::Chips { project } => probe::chips(&ctx, std::path::Path::new(&project), out),
     };
@@ -670,11 +696,13 @@ const OLLAMA_FORM: &str = "http://127.0.0.1:<port> (an explicit port, no path)";
 /// with no user name, password or query in it: a key someone put in a URL
 /// is never printed, and neither is a control character from a
 /// hand-written file. Review round 2 of PR 217 (L1): nor one whose path
-/// could hold a token.
+/// could hold a token; story 4.49: nor a word that is no URL, which may be
+/// a key.
 fn said_url(typed: &str, flag: &str) -> String {
-    let plain = typed
-        .chars()
-        .all(|c| c.is_ascii_graphic() && !['@', '?', '#', '\\', '`'].contains(&c))
+    let plain = typed.contains("://")
+        && typed
+            .chars()
+            .all(|c| c.is_ascii_graphic() && !['@', '?', '#', '\\', '`'].contains(&c))
         && am_config::base_url_path_is_plain(typed);
     if plain {
         format!("`{flag} {typed}`")
@@ -980,7 +1008,7 @@ fn add(
     }
     if !am_config::is_config_id(id) {
         return refuse(format!(
-            "'{id}' is not an Account id: use lowercase letters, digits and single hyphens (kebab-case), for example `cloud-main`. {NOT_ADDED}"
+            "what was given is not an Account id: use lowercase letters, digits and single hyphens (kebab-case), for example `cloud-main`. {NOT_REPEATED}. {NOT_ADDED}"
         ));
     }
     let scan = crate::user::scan(&places, id);
@@ -1084,7 +1112,7 @@ fn add(
     };
     if typed.trim() != id {
         return refuse(format!(
-            "what was typed is not the Account's id '{id}'. {NOT_ADDED}"
+            "what was typed is not the Account's id. {NOT_ADDED}"
         ));
     }
     // The key: an entry the Keychain already holds is reused and never
@@ -1352,9 +1380,7 @@ fn remove(
         ));
     }
     if !standing.file.has(id) {
-        return refuse(format!(
-            "there is no Account '{id}' on this Mac (`agentic accounts list` shows the Accounts). {NOT_REMOVED}"
-        ));
+        return refuse(no_such_account(NOT_REMOVED));
     }
     let scan = crate::user::scan(&places, id);
     no_owner_child(&scan, "remove", NOT_REMOVED)?;
@@ -1820,9 +1846,7 @@ fn refused_words(
 ) -> String {
     match refused {
         Refused::Store(why) => format!("{why}; no key was read and nothing was sent"),
-        Refused::NoAccount => format!(
-            "there is no Account '{id}' on this Mac (`agentic accounts list` shows the Accounts; add it with `agentic accounts add {id}`); nothing was sent"
-        ),
+        Refused::NoAccount => no_such_account("Nothing was sent"),
         Refused::Entry(errors) => format!(
             "the Account '{id}' is not called: its entry in {USER_ACCOUNTS_FILE} has an error ({}); `agentic validate` names the line and the fix. No key was read and nothing was sent",
             errors.join("; ")

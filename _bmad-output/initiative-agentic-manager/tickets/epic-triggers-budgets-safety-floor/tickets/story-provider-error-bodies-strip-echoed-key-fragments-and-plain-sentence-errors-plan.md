@@ -17,7 +17,7 @@ context:
   - '{project-root}/AGENTS.md'
 warnings: ['multiple-goals', 'oversized']
 deferred: []
-source_seal: 2a06e757106e012dbdb007676edb15d3043b546a2fb9b050bcd8e8b5af73f722
+source_seal: 62e6994e784d67c91215e662af6834632628a5153d83796ff5b31a48b2ecab3c
 ---
 
 # Plan: story 4.49, provider error bodies
@@ -131,9 +131,61 @@ Not seen red: the Ollama arm of `masked_key_errors`. Each of its tests stopped a
 
 The full suite, `cargo nextest run --workspace --exclude am-desktop`, ran once: 4675 of 4679 passed. The four that failed were tests and are corrected: the three of `masked_key_errors` (above), and `rule_12_cli a_forced_error_from_accounts_test_shows_no_key`, which expected `[redacted]` in a 401's words; a 401 is now a sentence with nothing of the body, so it asserts that, and the `[redacted]` markers on a 400. `accounts_cli add_refuses_a_provider_that_is_not_a_model_provider` changed in the red run: the value given is no longer repeated.
 
+### Red run, review round 1
+
+2026-12-22, on 10b42ab plus the round's new and changed tests, before any source change.
+
+```
+$ CARGO_TARGET_DIR=~/cargo-target/s449 cargo nextest run --no-fail-fast -p am-e2e -p am-providers -p am-app -p am-testkit -E '<the new and changed tests>'
+     Summary [   4.466s] 30 tests run: 15 passed, 15 failed, 52 skipped
+        FAIL [   0.016s] ( 1/30) am-e2e::rule_12_masked_fragments a_key_after_an_escape_that_ends_in_a_letter_is_found
+        FAIL [   0.015s] ( 2/30) am-e2e::rule_12_masked_fragments a_masked_fragment_is_redacted_when_streamed
+        FAIL [   0.015s] ( 3/30) am-e2e::rule_12_masked_fragments a_fragment_masked_with_a_key_character_becomes_one_marker
+        FAIL [   0.011s] ( 5/30) am-e2e::rule_12_masked_fragments a_registered_key_masked_with_a_key_character_becomes_one_marker
+        FAIL [   0.011s] ( 7/30) am-e2e::rule_12_masked_fragments longer_guesses_learn_nothing_about_a_registered_key
+        FAIL [   0.012s] (10/30) am-providers::masked_key_errors a_401_echoing_a_masked_key_holds_neither_its_start_nor_its_end
+        FAIL [   0.012s] (11/30) am-providers::masked_key_errors a_stream_error_echoing_a_masked_key_holds_neither
+        FAIL [   0.012s] (12/30) am-providers::masked_key_errors a_400_or_a_5xx_echoing_a_masked_key_holds_neither
+        FAIL [   0.190s] (13/30) am-app::accounts_errors a_key_in_the_place_of_an_id_a_model_or_a_url_is_never_repeated
+        FAIL [   0.240s] (14/30) am-app::accounts_errors any_other_error_is_its_status_and_a_readable_message
+        FAIL [   0.240s] (15/30) am-app::accounts_errors a_model_that_does_not_exist_has_one_plain_sentence
+        FAIL [   0.376s] (17/30) am-testkit::leak_scan a_folder_that_does_not_exist_is_never_repeated
+        FAIL [   0.376s] (19/30) am-testkit::leak_scan a_fragment_masked_with_a_key_character_or_after_an_escape_is_found
+        FAIL [   1.879s] (27/30) am-app::accounts_migrate as_is_refused_outside_its_rule
+        FAIL [   1.922s] (28/30) am-app::probe_cloud a_refused_cloud_probe_says_why_in_one_sentence_and_stores_nothing
+
+    thread 'a_registered_key_masked_with_a_key_character_becomes_one_marker' (15917012) panicked at crates/am-e2e/tests/trust/rule_12_masked_fragments.rs:157:13:
+    assertion `left == right` failed: key=c25pxxxxxxxxd6e7 refused
+      left: "key=c25pxxxxxxxxd6e7 refused"
+     right: "key=[redacted] refused"
+    thread 'a_401_echoing_a_masked_key_holds_neither_its_start_nor_its_end' (15917022) panicked at crates/am-providers/tests/masked_key_errors.rs:94:9:
+    openai-compatible 401 xxxxxxxx: the start: the provider answered HTTP 401: {"error":{"message":"Incorrect API key provided: sk-Q7zxxxxxxxxw9Kx.","type":"invalid_request_error","param":null,"code":"invalid_api_key"}}
+    thread 'a_key_in_the_place_of_an_id_a_model_or_a_url_is_never_repeated' (15916994) panicked at crates/am-app/tests/accounts_errors.rs:419:13:
+    ["add", "Q7zplain_Canary_w9Kx", "--provider", "openai"]: agentic: 'Q7zplain_Canary_w9Kx' is not an Account id: use lowercase letters, digits and single hyphens (kebab-case), for example `cloud-main`. No Account was added and no key was read or stored
+    thread 'as_is_refused_outside_its_rule' (15916995) panicked at crates/am-app/tests/accounts_migrate.rs:1464:9:
+    agentic: `--as q7zplain-canary=fresh-id` is refused: 'q7zplain-canary' is not an entry of this project's models/accounts.yaml; --as renames only an entry that clashes with this Mac's Accounts. No Account was moved and nothing was written
+```
+
+Each test stops at its first failing row, so later rows (for example the no-shape compatible key in `masked_key_errors`) were not seen red one by one. One planted line of the new leak-scan test (`hf_Q7z____w9Kx`) was already long enough to be a key shape; it became `sk-Q7z____w9Kx` before the source changed.
+
+### After the change, review round 1
+
+The full suite ran once: 4676 of 4685 passed. The nine that failed asserted the words this round removes (an unknown id or a typed model repeated; `[redacted]` in `add`'s refusal of a pasted key): three in `accounts_cli`, two each in `accounts_local` and `accounts_probe`, one each in `user_accounts` and `rule_12_cli`. They now assert the new words, and the affected suites pass (1154 tests).
+
 ## Plan Change Log
 
+- 2026-12-22: reopened for review round 1 of PR 255: masks of a repeated `x`, `X`, `-` or `_`; a key after an escape; leak-scan's missing folder; ids, `--as`, `--model` and `--base-url` in `accounts`.
+
 ## Review Triage Log
+
+Round 1 (coordinator, Opus, on 10b42ab): no high, 2 medium, 5 low.
+
+- medium 1, masks of repeated `x`/`X`/`-`/`_` missed: fixed in `masked.rs`.
+- medium 2, `leak-scan` repeats a folder that does not exist: fixed, a fixed sentence.
+- low 3, a fragment glued to an escape: fixed for `\n`, `\r`, `\t`, `\uXXXX`, `\xXX` and `%XX`, for whole key shapes too.
+- low 4, 5, 6: notes in the PR body.
+- owner question 1 (the coordinator's answer; the owner may overrule): `accounts` repeats an id only when it is an existing Account's; `--model` and `--as` are not repeated.
+- owner question 2: `****abcd` stays (AD-17).
 
 ## Design Notes
 
@@ -142,12 +194,13 @@ The full suite, `cargo nextest run --workspace --exclude am-desktop`, ran once: 
 - **A probe answered 401, 404 or no credit stores nothing.** Before, a 401 was stored as the model failing its chips, though it says nothing about the model.
 - **A message is redacted a second time** once its JSON is read: `\u002a` for `*` would hide a fragment from the first pass.
 - **`agentic serve`** ignores an unknown option and prints nothing of it; unchanged.
-- **Left as they are:** refusals that name a positional id, workflow or path, and the pair given to `--as`. They are not options; an owner question in the PR.
-- **Last four characters alone** (`****abcd`) are not a fragment by the ticket's rule, and AD-17 allows showing them.
+- **Positionals in `accounts`** (review round 1): an id is repeated only when it is an existing Account's (or a reserved one, or an entry of the project's file). A typed model of 8 characters or more is `<model>` in every refusal of `test` and `probe`, the provider's own words included; a success still names it. A `--base-url` that is no URL is not repeated. `add` still shows a well-formed new id in the sentence the person confirms by typing it (AD-15). A workflow or path elsewhere is still named.
+- **What "masked fragments: 0 findings" does not cover.** The rule needs a start, a mask and an end. Not found, and not redacted: the last four characters alone (`****abcd`, which AD-17 allows showing), a mask of two characters, a mask with spaces or brackets in it, and a fragment glued to an escape other than `\n`, `\r`, `\t`, `\uXXXX`, `\xXX` and `%XX`. The owner packet says so.
+- **A run of three or more of one `x`, `X`, `-` or `_`** is a mask only between a known prefix, or a registered value's first characters, and an end. A placeholder such as `sk-xxxx-xxxx` is therefore redacted, and refused by the config check, as `sk-***REDACTED***` is.
 
 ## Auto Run Result
 
-Built as planned; no review was run here (the coordinator runs the rounds). Residual risk: the three sentences rest on the providers' published pages, not on a live refusal; the owner's real-key checks after the merge cover that.
+Built as planned; review round 1 (run by the coordinator) is fixed. Residual risk: the three sentences rest on the providers' published pages, not on a live refusal; the owner's real-key checks after the merge cover that.
 
 ## Verification
 
@@ -157,3 +210,4 @@ Built as planned; no review was run here (the coordinator runs the rounds). Resi
 ## Finishes
 
 - finished 2026-12-22T09:25:53Z, source 2a06e757106e
+- finished 2026-12-22T09:59:01Z, source 62e6994e784d

@@ -111,6 +111,92 @@ fn a_masked_fragment_of_a_registered_key_becomes_one_marker() {
     }
 }
 
+/// Masks written with a character a key may hold itself: a run of one.
+const TOKEN_MASKS: [&str; 7] = [
+    "xxxxxxxx", "xxx", "XXXXXXXX", "--------", "---", "________", "___",
+];
+
+/// Review round 1, medium 1: a run of one repeated `x`, `X`, `-` or `_`
+/// after a known prefix is a mask too, also when the prefix ends in it.
+#[test]
+fn a_fragment_masked_with_a_key_character_becomes_one_marker() {
+    for start in STARTS {
+        for mask in TOKEN_MASKS {
+            let text = format!("Incorrect API key provided: {start}{mask}w9Kx. You can");
+            assert!(holds_secret(&text), "{text}");
+            assert!(holds_secret_whole(&text), "{text}");
+            assert_eq!(
+                redact(&text),
+                format!("Incorrect API key provided: {MARKER}. You can"),
+                "{text}"
+            );
+        }
+    }
+    for text in ["sk-Q7z-****w9Kx", "sk-Q7z---****w9Kx", "sk-Q7zxxx...w9Kx"] {
+        assert_eq!(redact(text), MARKER, "two masks side by side: {text}");
+    }
+}
+
+/// The same of a registered key with no known shape, also when the key's
+/// own start or end holds the mask's character.
+#[test]
+fn a_registered_key_masked_with_a_key_character_becomes_one_marker() {
+    const KEY_X: &str = "q4xxplain-7f3a9e1b2c4d5e6f-xxK9";
+    register(KEY_C);
+    register(KEY_X);
+    for (start, end) in [
+        ("c25p", "d6e7"),
+        ("c25", "6e7"),
+        ("C25P", "D6E7"),
+        ("c25plainC-7f", "b4c5d6e7"),
+        ("q4xx", "xxK9"),
+        ("Q4XX", "XXK9"),
+    ] {
+        for mask in TOKEN_MASKS {
+            let text = format!("key={start}{mask}{end} refused");
+            assert_eq!(redact(&text), format!("key={MARKER} refused"), "{text}");
+            assert!(holds_secret(&text), "{text}");
+            assert!(!holds_secret_whole(&text), "shape only: {text}");
+        }
+    }
+    for other in [
+        "c25pxxxxzzzz",
+        "zzzz----d6e7",
+        "c25p--d6e7",
+        "ac25p____d6e7",
+    ] {
+        assert_eq!(redact(other), other, "not this key's start and end");
+    }
+}
+
+/// Review round 1, low 3: a fragment, or a whole key, straight after an
+/// escape that ends in a letter or digit begins there.
+#[test]
+fn a_key_after_an_escape_that_ends_in_a_letter_is_found() {
+    register(KEY_C);
+    for escape in [
+        "\\u003c",
+        "\\u003C",
+        "\\\\u0022",
+        "%3D",
+        "%3d",
+        "\\x3c",
+        "\\n",
+    ] {
+        for key in ["sk-Q7z***w9Kx", "sk-Q7zxxxxw9Kx", "c25p...d6e7", KEY_A] {
+            let text = format!("key{escape}{key}\" end");
+            assert_eq!(redact(&text), format!("key{escape}{MARKER}\" end"));
+        }
+    }
+    for text in [
+        "a003csk-Q7z***w9Kx",
+        "3Dsk-Q7z***w9Kx",
+        "u003csk-Q7z***w9Kx",
+    ] {
+        assert_eq!(redact(text), text, "no escape");
+    }
+}
+
 /// Once the first and last four characters match, more of them give the
 /// same answer whether they are right or wrong, so the layer is no oracle
 /// for the rest of a key.
@@ -120,6 +206,7 @@ fn longer_guesses_learn_nothing_about_a_registered_key() {
     assert_eq!(redact("c25plai****d6e7"), MARKER, "right");
     assert_eq!(redact("c25pZZZ****d6e7"), MARKER, "wrong after four");
     assert_eq!(redact("c25p****ZZZd6e7"), MARKER, "wrong before four");
+    assert_eq!(redact("c25pZZZxxxxZZZd6e7"), MARKER, "whatever the mask");
 }
 
 /// Row 3: ordinary text with asterisks, dots or a bare prefix stays.
@@ -135,6 +222,11 @@ fn ordinary_text_with_a_run_of_asterisks_or_dots_stays() {
         "task-...list and disk-***x and risk-…y",
         "1.2.3 and ../../sk- and v1...v2",
         "****abcd",
+        "---\ntitle: x\n---\n| --- | --- |\n-----BEGIN NOTE-----",
+        "sign here: ________ or xxxxxxxx, XXXX",
+        "a---b, snake___case and disk-xxxxy",
+        "sk-xxxxxxxx, sk-____ and no end",
+        "sk-toggleable__content sk-top--container",
     ] {
         assert_eq!(redact(text), text);
         assert!(!holds_secret(text), "{text}");
@@ -145,16 +237,18 @@ fn ordinary_text_with_a_run_of_asterisks_or_dots_stays() {
 /// also when the 64 KiB cap falls inside it.
 #[test]
 fn a_masked_fragment_is_redacted_when_streamed() {
-    let text = "error: sk-proj-Q7z****…w9Kx refused\nnext\n";
-    for size in 1..12 {
-        let mut stream = StreamRedactor::new();
-        let mut out = String::new();
-        let chars: Vec<char> = text.chars().collect();
-        for piece in chars.chunks(size) {
-            out.push_str(&stream.push(&piece.iter().collect::<String>()));
+    for mask in ["****…", "xxxxxxxx"] {
+        let text = format!("error: sk-Q7z{mask}w9Kx refused\nnext\n");
+        for size in 1..12 {
+            let mut stream = StreamRedactor::new();
+            let mut out = String::new();
+            let chars: Vec<char> = text.chars().collect();
+            for piece in chars.chunks(size) {
+                out.push_str(&stream.push(&piece.iter().collect::<String>()));
+            }
+            out.push_str(&stream.finish());
+            assert_eq!(out, format!("error: {MARKER} refused\nnext\n"), "{size}");
         }
-        out.push_str(&stream.finish());
-        assert_eq!(out, format!("error: {MARKER} refused\nnext\n"), "{size}");
     }
     let mut stream = StreamRedactor::new();
     let mut out = stream.push(&format!("{} sk-proj-Q7z****", "word ".repeat(13_200)));
