@@ -14,7 +14,7 @@ model:
   model: gpt-oss-20b
 fallback:
   - account: openai
-    model: gpt-5-mini
+    model: gpt-6.1-terra
 capabilities:
   folder_access:
     on: true

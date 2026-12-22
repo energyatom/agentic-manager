@@ -1,5 +1,5 @@
 schema_version: 2
-updated: 2026-11-25
+updated: 2026-12-23
 models:
   - provider: anthropic
     model: claude-sonnet-5-5
@@ -10,9 +10,9 @@ models:
     input_usd_per_mtok: 0.1
     output_usd_per_mtok: 0.5
   - provider: openai
-    model: gpt-5-mini
-    input_usd_per_mtok: 0.25
-    output_usd_per_mtok: 2.0
+    model: gpt-6.1-terra
+    input_usd_per_mtok: 1.0
+    output_usd_per_mtok: 5.0
 rates:
   - currency: INR
     per_usd: 95.0

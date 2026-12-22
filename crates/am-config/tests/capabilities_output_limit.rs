@@ -130,9 +130,10 @@ fn capabilities_canonical_write_keeps_output_limit_field() {
 }
 
 /// `templates/capabilities.yaml`: parses clean, keeps the output-limit
-/// facts of the six OpenAI reasoning models and no other, and marks the
-/// `gpt-5-mini` the prices file names. (Story 2.7 adds the chip facts to
-/// the same file; plan change 3. Story 2.9 adds the file facts.)
+/// facts of the two OpenAI models it lists and no other, and marks the
+/// `gpt-6.1-terra` the prices file names. (Story 2.7 adds the chip facts to
+/// the same file; plan change 3. Story 2.9 adds the file facts. Story 4.50
+/// replaces the models OpenAI shut down.)
 #[test]
 fn capabilities_shipped_file_parses_clean_and_keeps_its_output_limit_facts() {
     let text = std::fs::read_to_string(repo().join("templates/capabilities.yaml"))
@@ -148,10 +149,7 @@ fn capabilities_shipped_file_parses_clean_and_keeps_its_output_limit_facts() {
         .map(|m| m.model.as_str())
         .collect();
     marked.sort_unstable();
-    assert_eq!(
-        marked,
-        vec!["gpt-5", "gpt-5-mini", "gpt-5-nano", "o1", "o3", "o4-mini"]
-    );
+    assert_eq!(marked, vec!["gpt-6-luna", "gpt-6.1-terra"]);
     for m in caps
         .models
         .iter()
@@ -169,13 +167,13 @@ fn capabilities_shipped_file_parses_clean_and_keeps_its_output_limit_facts() {
         // row): these models read PDF.
         assert_eq!(m.reads_pdf, Some(true), "{}", m.model);
     }
-    let mini = caps
+    let priced = caps
         .models
         .iter()
-        .find(|m| m.model == "gpt-5-mini")
-        .expect("gpt-5-mini is marked");
+        .find(|m| m.model == "gpt-6.1-terra")
+        .expect("gpt-6.1-terra is marked");
     assert_eq!(
-        mini.output_limit_field,
+        priced.output_limit_field,
         Some(OutputLimitField::MaxCompletionTokens)
     );
 }

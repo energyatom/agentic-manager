@@ -100,12 +100,8 @@ fn shipped_capabilities_has_the_listed_facts() {
     for (provider, model, window) in [
         ("lmstudio", "gpt-oss-20b", Some(131_072)),
         ("ollama", "qwen2.5:7b-instruct", Some(32_768)),
-        ("openai", "gpt-5", Some(400_000)),
-        ("openai", "gpt-5-mini", Some(400_000)),
-        ("openai", "gpt-5-nano", Some(400_000)),
-        ("openai", "o1", Some(200_000)),
-        ("openai", "o3", Some(200_000)),
-        ("openai", "o4-mini", Some(200_000)),
+        ("openai", "gpt-6.1-terra", Some(1_050_000)),
+        ("openai", "gpt-6-luna", Some(1_050_000)),
         ("anthropic", "claude-opus-5-5", None),
         ("anthropic", "claude-sonnet-5-5", None),
         ("anthropic", "claude-haiku-5-5", None),
@@ -119,7 +115,7 @@ fn shipped_capabilities_has_the_listed_facts() {
         );
         assert_eq!(m.context_window, window, "{provider} {model} context");
     }
-    for model in ["o1", "o3", "o4-mini", "gpt-5", "gpt-5-mini", "gpt-5-nano"] {
+    for model in ["gpt-6.1-terra", "gpt-6-luna"] {
         assert_eq!(
             shipped_entry("openai", model).output_limit_field,
             Some(am_domain::OutputLimitField::MaxCompletionTokens),

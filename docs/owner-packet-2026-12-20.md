@@ -291,9 +291,9 @@ Key and cost: same as B1.
 
 ### B3. DR-233: "2.11, plan Tasks (OpenAI output-limit key)" (deferred, target 4.13, must close: yes, open)
 
-Row text: the owner's real-key check of ticket 11: after story 5's redaction layer and leak scan, run `agentic accounts test` once against a real OpenAI Account with a `max_completion_tokens` model (for example `gpt-5-mini`), run `just leak-scan` over the logs, journal and config, and record the result. Also DR-083 ("2.3, OpenAI plan residuals": nothing ran against a live OpenAI server) points here. No written procedure exists beyond the row: **proposed** steps.
+Row text: the owner's real-key check of ticket 11: after story 5's redaction layer and leak scan, run `agentic accounts test` once against a real OpenAI Account with a `max_completion_tokens` model (for example `gpt-6.1-terra`), run `just leak-scan` over the logs, journal and config, and record the result. Also DR-083 ("2.3, OpenAI plan residuals": nothing ran against a live OpenAI server) points here. No written procedure exists beyond the row: **proposed** steps.
 
-Key: your real OpenAI API key with a little credit. Cost: one `accounts test` of a few tokens on `gpt-5-mini`, well under one US cent. The model name needs your account to have access to it; if `gpt-5-mini` is refused, use another model of yours that takes `max_completion_tokens` and record which.
+Key: your real OpenAI API key with a little credit. Cost: one `accounts test` of a few tokens on `gpt-6.1-terra`, well under one US cent. The model name needs your account to have access to it; if `gpt-6.1-terra` is refused, use another model of yours that takes `max_completion_tokens` and record which.
 
 1. **(Proposed)** Add the Account; you type the key at the hidden prompt:
 
@@ -306,7 +306,7 @@ Key: your real OpenAI API key with a little credit. Cost: one `accounts test` of
 3. **(Proposed)** One real call (`--model` is required for an OpenAI Account):
 
    ```bash
-   "$AGENTIC" accounts test openai --model gpt-5-mini
+   "$AGENTIC" accounts test openai --model gpt-6.1-terra
    ```
 
    Expected: a short reply streams and the endpoint is named; no error about `max_tokens` being unsupported (that is what the story fixed: the adapter sends `max_completion_tokens` for marked models).
