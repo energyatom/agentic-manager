@@ -27,7 +27,7 @@ function fakeApi(running: () => Array<{ id: string; stepKey: string; status: str
         return { ok: true, status: 200, data: (running().length > 0 ? [{ id: "r1", status: "running" }] : []) as T };
       }
       if (path === "/api/v1/runs/r1") return { ok: true, status: 200, data: { steps: running() } as T };
-      if (path === "/api/v1/budgets") return { ok: true, status: 200, data: { caps: [], alerts: [] } as T };
+      if (path === "/api/v1/budgets") return { ok: true, status: 200, data: { caps: [], alerts: [], week: "2026-12-21" } as T };
       return { ok: false, error: { message: "no", fix: null } as never };
     },
     post: async () => ({ ok: false, error: { message: "no", fix: null } as never }),

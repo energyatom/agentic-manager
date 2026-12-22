@@ -21,7 +21,7 @@ warnings:
   - 'The ticket is not hitl, but it changes what the owner sees: the PR stays unmerged with an owner-check note.'
   - 'Playwright WebKit, Firefox and Edge are not run on the builder''s Mac (no engine download); they run in CI only.'
 deferred: []
-source_seal: c430b60cb12d063e7379f97c86d419f8cf3ebe3d03a9eb3c238d6d7ecb9c49e8
+source_seal: 4e121dc73a22956742162876ec7c96568a7c8dac1a4afeca1169f8de67c32084
 ---
 
 # Story 5.2: Org chart in teams and seats
@@ -147,9 +147,36 @@ Tokens: `--team-container` and `--radius-container` are in DESIGN.md (`team-cont
 
 Red (observed in CI, run 50872664445 on 497e0b7, web job): `[webkit] e2e/org.spec.ts:145 thirty seats > Fit shows the whole chart...` failed with "Expected >= 30, Received 5.67" (headless WebKit on the Linux runner paints in software); everything else passed (103 passed incl. Firefox and Chromium, vitest 137). The only change is that assertion: on the engines other than the `chromium` project (and a local installed Chrome) the fps and p95 assertions are dropped and the numbers are recorded as a test annotation and a log line; Fit within 1440x900, the 30 seats rendered, zoom and the pulse still run and are asserted. The 60 fps claim is measured and asserted on Chromium only.
 
+## Owner check fixes (2026-12-22)
+
+Owner check of PR 250 (head 52b2845) found: (1) model/account text clipped with no ellipsis; (2) the team toggle too small to see or hit; (3) the Owner card taller than its content; and answered question 9 (the server sends the current budget period). Fixes and their observed reds (written first, 2026-12-22):
+
+```
+cargo nextest run -p am-e2e -E 'test(the_budgets_route_names_the_current_week_in_company_time)':
+error[E0609]: no field `week` on type `BudgetsDto`
+   --> crates/am-e2e/tests/trust/rule_11_budget_status.rs:380:20
+    = note: available fields are: `caps`, `alerts`
+
+npx vitest run (before the fix): Tests  8 failed | 131 passed (139)
+ FAIL  src/org/geometry.test.ts > geometry > sizes a human seat's card to its content ...   expected 96 to be undefined
+ FAIL  src/org/live.test.ts > spend from the budgets read > picks the seat_week line of the week the server names (here a Wednesday), never another week's line
+       expected { micro: 9000000, currency: 'INR' } to deeply equal { micro: 66000000, currency: 'INR' }
+ FAIL  src/org/live.test.ts > ... a seat's figure is its seat_week line's settled amount ...  /  a team adds the seats it has figures for ...   expected null to deeply equal { micro: 66000000, ... }
+ FAIL  src/pages/OrgPage.test.tsx > a seat card's model and account > draws the model and the account apart ...   expected null to be 'example-local · local-lmstudio'
+ FAIL  src/pages/OrgPage.test.tsx > a seat card's model and account > a seat with no account shows its model alone ...   expected null to be 'example-local'
+
+npx playwright test e2e/org.spec.ts -g "team toggle is a target" (before the fix, installed Chrome):
+  Error: toggle d1 width   Expected: >= 24   Received: 16
+```
+
+What changed: the budgets DTO carries `week` (the budget week's first day in the company's `week_start` and timezone, from the value the server already computes); `seatSpend` picks the `seat_week` line whose period equals it and the Monday/±1-day guess is gone; the model and account are two spans (`.occ-model`, `.occ-account`), the model shrinks a hundred times faster and each ends in an ellipsis, the whole text is the card's `title` and the tree item's name already says both; the team toggle is a 24x24 target with a drawn chevron in `--ink`, hover well in `--accent-soft`; a human seat's card is 72 high (`HUMAN_SEAT_HEIGHT`), an AI seat's 96. mockups/key-org.html draws the Owner card with a "CEO · 4 hats" pill and a goal line (hats and guidance notes are not built), so its extra height there is content this story does not have; the mockup draws no toggle glyph, so the toggle's look is ours (DR-416 and the owner check cover it).
+
+Register (docs/deferred-register.md): DR-413 to DR-418 added from the owner's answers; DR-197 closed (closed-by: owner statement).
+
 ## Finishes
 
 - finished 2026-12-21T17:58:08Z, source 5f455055acbe
 - finished 2026-12-21T18:12:10Z, source df6858e8b70b
 - finished 2026-12-21T18:31:48Z, source c430b60cb12d
 - finished 2026-12-21T19:06:02Z, source c430b60cb12d
+- finished 2026-12-22T02:36:12Z, source 4e121dc73a22

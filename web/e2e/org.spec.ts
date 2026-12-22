@@ -54,6 +54,56 @@ test.describe("Company A", () => {
     await expect(page.getByRole("tree", { name: "Org chart" }).locator("[aria-expanded='true']")).toHaveCount(0);
   });
 
+  // Owner check on PR 250 (2026-12-22): three things to see on the real page.
+  test("the team toggle is a target of at least 24x24, the model gives way to an ellipsis before the account, and the Owner card fits its content", async ({
+    page,
+    served,
+  }) => {
+    await openOrg(page, served.origin, served.pairingCode);
+    await expect(page.getByTestId("chart-scale")).toHaveAttribute("data-zoom", "1");
+
+    // (2) The toggle: a hit target of 24x24 or more, and one that is drawn (a visible glyph).
+    for (const id of ["d1", "d2"]) {
+      const box = await page.getByTestId(`toggle-${id}`).boundingBox();
+      expect(box?.width, `toggle ${id} width`).toBeGreaterThanOrEqual(24);
+      expect(box?.height, `toggle ${id} height`).toBeGreaterThanOrEqual(24);
+    }
+    const glyph = await page.getByTestId("toggle-d1").evaluate((el) => {
+      const style = getComputedStyle(el, "::before");
+      return { width: parseFloat(style.width), border: parseFloat(style.borderBottomWidth), shown: style.borderBottomStyle };
+    });
+    expect(glyph.width, "the chevron is at least 8 wide").toBeGreaterThanOrEqual(8);
+    expect(glyph.border, "and drawn with a visible stroke").toBeGreaterThanOrEqual(2);
+    expect(glyph.shown).toBe("solid");
+
+    // (3) The Owner card: nothing but a little padding below its last row.
+    const owner = page.locator('[data-card-id="seat:owner"] .seat-card');
+    const gap = await owner.evaluate((card) => {
+      const bottom = Math.max(...[...card.children].map((c) => c.getBoundingClientRect().bottom));
+      return card.getBoundingClientRect().bottom - bottom;
+    });
+    expect(gap, "space under the Owner card's last row").toBeLessThanOrEqual(16);
+
+    // (1) Model and account: the long model is cut with an ellipsis, the account stays whole,
+    // the tooltip and the accessible name keep every character.
+    await page.getByRole("button", { name: "Seats" }).click();
+    const occupant = page.locator('[data-card-id="seat:d2-e1"] .seat-occupant');
+    const full = (await occupant.getAttribute("title")) ?? "";
+    expect(full).toMatch(/^qwen2\.5:7b-instruct · \S+$/);
+    const cut = await occupant.evaluate((el) => {
+      const model = el.querySelector<HTMLElement>(".occ-model")!;
+      const account = el.querySelector<HTMLElement>(".occ-account")!;
+      return {
+        modelCut: model.scrollWidth > model.clientWidth,
+        modelEllipsis: getComputedStyle(model).textOverflow,
+        accountCut: account.scrollWidth > account.clientWidth,
+        total: el.scrollWidth <= el.clientWidth,
+      };
+    });
+    expect(cut).toEqual({ modelCut: true, modelEllipsis: "ellipsis", accountCut: false, total: true });
+    await expect(treeItem(page, /^D2-E1,/)).toHaveAccessibleName(/qwen2\.5:7b-instruct on \S+/);
+  });
+
   test("toggles with Space and Shift+Mod+E and is walked with the arrows", async ({ page, served }) => {
     await openOrg(page, served.origin, served.pairingCode);
     await treeItem(page, /^Owner,/).focus();

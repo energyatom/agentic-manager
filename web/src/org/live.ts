@@ -111,37 +111,21 @@ export interface Money {
   currency: string;
 }
 
-const DAY_MS = 86_400_000;
-
-function dateText(ms: number): string {
-  return new Date(ms).toISOString().slice(0, 10);
-}
-
-/** The Monday (UTC) of `now`'s week as `YYYY-MM-DD`: how a budget week is named (`BudgetDto.period`). */
-export function weekStart(now: Date): string {
-  const day = (now.getUTCDay() + 6) % 7; // Monday is 0
-  return dateText(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - day));
-}
-
 /**
- * A seat's settled spend this week: its `seat_week` line for the current
- * week, by the week's Monday; none when it has no weekly cap, and never a
- * line of another week. A day either side is tried (this week first), for a
- * week that starts by another clock than UTC.
+ * A seat's settled spend this week: its `seat_week` line whose `period` is the
+ * week the server named (`budgets.week`, by the company's `week_start` and
+ * timezone); none when it has no weekly cap, and never a line of another
+ * week. The page works out no week itself.
  */
-export function seatSpend(budgets: BudgetsDto | null, seatId: string, now: Date = new Date()): Money | null {
-  const mine = budgets?.caps.filter((c) => c.scope === "seat_week" && c.key === seatId) ?? [];
-  const wanted = [weekStart(new Date(now.getTime() + DAY_MS)), weekStart(now), weekStart(new Date(now.getTime() - DAY_MS))];
-  for (const period of new Set(wanted)) {
-    const line = mine.find((c) => c.period === period);
-    if (line !== undefined) return { micro: line.settledMicro, currency: line.currency };
-  }
-  return null;
+export function seatSpend(budgets: BudgetsDto | null, seatId: string): Money | null {
+  if (budgets === null || budgets.week === "") return null;
+  const line = budgets.caps.find((c) => c.scope === "seat_week" && c.key === seatId && c.period === budgets.week);
+  return line === undefined ? null : { micro: line.settledMicro, currency: line.currency };
 }
 
 /** The sum of the figures the team's seats have; none when no seat has one. */
-export function teamSpend(budgets: BudgetsDto | null, seatIds: string[], now: Date = new Date()): Money | null {
-  const spends = seatIds.map((id) => seatSpend(budgets, id, now)).filter((s): s is Money => s !== null);
+export function teamSpend(budgets: BudgetsDto | null, seatIds: string[]): Money | null {
+  const spends = seatIds.map((id) => seatSpend(budgets, id)).filter((s): s is Money => s !== null);
   const first = spends[0];
   if (first === undefined) return null;
   return { micro: spends.reduce((sum, s) => sum + s.micro, 0), currency: first.currency };

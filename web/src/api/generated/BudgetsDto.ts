@@ -7,4 +7,11 @@ import type { BudgetLineDto } from "./BudgetLineDto";
  * meter and every 80% alert, in the company currency, from the same sums
  * the writer checks reservations with.
  */
-export type BudgetsDto = { caps: Array<BudgetLineDto>, alerts: Array<BudgetAlertDto>, };
+export type BudgetsDto = { caps: Array<BudgetLineDto>, alerts: Array<BudgetAlertDto>, 
+/**
+ * Story 5.2: the budget week the server is in now, named by its first
+ * day (`YYYY-MM-DD`, in the company's timezone and `week_start`): the
+ * `period` of every current `*_week` line. A page picks its weekly
+ * figures by this name and never works out a week itself.
+ */
+week: string, };

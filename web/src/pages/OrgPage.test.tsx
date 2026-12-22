@@ -4,7 +4,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BudgetsDto } from "../api/generated/BudgetsDto";
-import { applyEvent, EMPTY_LIVE, type LiveState, weekStart } from "../org/live";
+import { applyEvent, EMPTY_LIVE, type LiveState } from "../org/live";
 import { sampleOrg } from "../org/testOrg";
 import { OrgPage } from "./OrgPage";
 
@@ -32,9 +32,10 @@ class MemoryStorage implements Storage {
 
 const BUDGETS: BudgetsDto = {
   caps: [
-    { scope: "seat_week", key: "m1", period: weekStart(new Date()), currency: "INR", settledMicro: 66_000_000, reservedMicro: 0, capMicro: 600_000_000, unchecked: 0 },
+    { scope: "seat_week", key: "m1", period: "2026-12-23", currency: "INR", settledMicro: 66_000_000, reservedMicro: 0, capMicro: 600_000_000, unchecked: 0 },
   ],
   alerts: [],
+  week: "2026-12-23",
 };
 
 let storage: MemoryStorage;
@@ -89,7 +90,7 @@ describe("the org chart tree", () => {
   });
 
   it("shows no spend as a dash and a zero spend as a figure", () => {
-    render(page(EMPTY_LIVE, { caps: [{ ...BUDGETS.caps[0]!, settledMicro: 0 }], alerts: [] }));
+    render(page(EMPTY_LIVE, { caps: [{ ...BUDGETS.caps[0]!, settledMicro: 0 }], alerts: [], week: BUDGETS.week }));
     fireEvent.click(screen.getByTestId("toggle-core"));
     expect(item(/^M1,/).getAttribute("aria-label")).toMatch(/, [^—]*0[^—]* this week$/);
     expect(item(/^M3,/).getAttribute("aria-label")).toMatch(/, — this week$/);
@@ -213,6 +214,33 @@ describe("live status", () => {
     expect(item(/^Core team/).getAttribute("aria-label")).toMatch(/, Idle,/);
     act(() => view.rerender(page(running)));
     expect(item(/^Core team/).getAttribute("aria-label")).toMatch(/, 1 working,/);
+  });
+});
+
+describe("a seat card's model and account (owner check on PR 250)", () => {
+  it("draws the model and the account apart, so the model can give way first, and keeps the whole text as the tooltip", () => {
+    render(page());
+    fireEvent.click(screen.getByTestId("toggle-core"));
+    const occupant = card("seat:m1").querySelector<HTMLElement>(".seat-occupant")!;
+    expect(occupant.getAttribute("title")).toBe("example-local · local-lmstudio");
+    expect(occupant.querySelector(".occ-model")!.textContent).toBe("example-local");
+    expect(occupant.querySelector(".occ-account")!.textContent).toBe("local-lmstudio");
+    // The sentence a screen reader hears still names both, whole.
+    expect(item(/^M1,/).getAttribute("aria-label")).toContain("example-local on local-lmstudio");
+  });
+
+  it("a seat with no account shows its model alone, and one with no model says the company default", () => {
+    const org = {
+      ...sampleOrg,
+      seats: sampleOrg.seats.map((s) => (s.id === "m1" ? { ...s, account: null } : s.id === "m2" ? { ...s, model: null, account: null } : s)),
+    };
+    render(<OrgPage org={org} live={EMPTY_LIVE} budgets={null} storage={storage} onOpen={() => undefined} />);
+    fireEvent.click(screen.getByTestId("toggle-core"));
+    const m1 = card("seat:m1").querySelector<HTMLElement>(".seat-occupant")!;
+    expect(m1.getAttribute("title")).toBe("example-local");
+    expect(m1.querySelector(".occ-account")).toBeNull();
+    const m2 = card("seat:m2").querySelector<HTMLElement>(".seat-occupant")!;
+    expect(m2.getAttribute("title")).toBe("Company default model");
   });
 });
 

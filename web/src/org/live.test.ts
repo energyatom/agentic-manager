@@ -12,7 +12,6 @@ import {
   seatStatus,
   teamSpend,
   teamStatus,
-  weekStart,
 } from "./live";
 import { seat } from "./testOrg";
 
@@ -24,8 +23,8 @@ function step(id: string, stepKey: string, status: string, at = 1) {
   return JSON.stringify({ seq: at, kind: "step.updated", data: { id, runId: "r1", stepKey, seq: 1, status } });
 }
 
-const NOW = new Date("2026-12-23T10:00:00Z"); // a Wednesday; its week starts Monday 2026-12-21
-const THIS_WEEK = "2026-12-21";
+// The server names the budget week it is in (`week`): here a company whose weeks start on a Wednesday.
+const THIS_WEEK = "2026-12-23";
 
 function budgets(lines: Array<[string, string, number]>, period = THIS_WEEK): BudgetsDto {
   return {
@@ -40,6 +39,7 @@ function budgets(lines: Array<[string, string, number]>, period = THIS_WEEK): Bu
       unchecked: 0,
     })),
     alerts: [],
+    week: THIS_WEEK,
   };
 }
 
@@ -127,27 +127,21 @@ describe("spend from the budgets read", () => {
       ["seat_week", "b", 0],
       ["run", "a", 5_000_000],
     ]);
-    expect(seatSpend(read, "a", NOW)).toEqual({ micro: 66_000_000, currency: "INR" });
-    expect(seatSpend(read, "b", NOW)).toEqual({ micro: 0, currency: "INR" });
-    expect(seatSpend(read, "c", NOW)).toBeNull();
-    expect(seatSpend(null, "a", NOW)).toBeNull();
+    expect(seatSpend(read, "a")).toEqual({ micro: 66_000_000, currency: "INR" });
+    expect(seatSpend(read, "b")).toEqual({ micro: 0, currency: "INR" });
+    expect(seatSpend(read, "c")).toBeNull();
+    expect(seatSpend(null, "a")).toBeNull();
   });
 
-  it("names this week by its Monday and uses only the seat_week line of this week, never an older one", () => {
-    expect(weekStart(NOW)).toBe(THIS_WEEK);
-    expect(weekStart(new Date("2026-12-21T00:00:00Z"))).toBe(THIS_WEEK);
-    expect(weekStart(new Date("2026-12-27T23:59:00Z"))).toBe(THIS_WEEK);
-    const old = budgets([["seat_week", "a", 5_000_000]], "2026-12-14").caps;
+  it("picks the seat_week line of the week the server names (here a Wednesday), never another week's line", () => {
+    const old = budgets([["seat_week", "a", 5_000_000]], "2026-12-16").caps; // the Wednesday before
+    const monday = budgets([["seat_week", "a", 9_000_000]], "2026-12-21").caps; // what a Monday guess would pick
     const current = budgets([["seat_week", "a", 66_000_000]]).caps;
-    expect(seatSpend({ caps: [...old, ...current], alerts: [] }, "a", NOW)).toEqual({ micro: 66_000_000, currency: "INR" });
-    expect(seatSpend({ caps: [...current, ...old], alerts: [] }, "a", NOW)).toEqual({ micro: 66_000_000, currency: "INR" });
-    expect(seatSpend({ caps: old, alerts: [] }, "a", NOW)).toBeNull();
-    expect(seatSpend(budgets([["seat_week", "a", 1_000_000]], "not a date"), "a", NOW)).toBeNull();
-  });
-
-  it("allows a day either side for a week that starts by another clock than UTC", () => {
-    const sundayNight = new Date("2026-12-20T23:00:00Z"); // Monday already, a few hours east
-    expect(seatSpend(budgets([["seat_week", "a", 1_000_000]]), "a", sundayNight)).toEqual({ micro: 1_000_000, currency: "INR" });
+    const read = (caps: BudgetsDto["caps"]): BudgetsDto => ({ caps, alerts: [], week: THIS_WEEK });
+    expect(seatSpend(read([...old, ...monday, ...current]), "a")).toEqual({ micro: 66_000_000, currency: "INR" });
+    expect(seatSpend(read([...current, ...monday, ...old]), "a")).toEqual({ micro: 66_000_000, currency: "INR" });
+    expect(seatSpend(read([...old, ...monday]), "a")).toBeNull();
+    expect(seatSpend({ ...read(current), week: "" }, "a")).toBeNull();
   });
 
   it("a team adds the seats it has figures for, and has none when no seat does", () => {
@@ -155,8 +149,8 @@ describe("spend from the budgets read", () => {
       ["seat_week", "a", 66_000_000],
       ["seat_week", "b", 4_000_000],
     ]);
-    expect(teamSpend(read, ["a", "b", "c"], NOW)).toEqual({ micro: 70_000_000, currency: "INR" });
-    expect(teamSpend(read, ["c"], NOW)).toBeNull();
+    expect(teamSpend(read, ["a", "b", "c"])).toEqual({ micro: 70_000_000, currency: "INR" });
+    expect(teamSpend(read, ["c"])).toBeNull();
   });
 
   it("says a figure in the company currency, shows zero as a figure, and a dash for none", () => {

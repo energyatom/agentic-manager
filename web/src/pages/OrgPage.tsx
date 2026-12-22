@@ -76,6 +76,12 @@ function Avatar({ seat, small }: { seat: SeatDto; small?: boolean }) {
   );
 }
 
+/** The whole "model · account" text of a seat card: its tooltip, so a cut model loses nothing. */
+function occupantText(seat: SeatDto): string {
+  if (seat.model === null) return "Company default model";
+  return seat.account === null ? seat.model : `${seat.model} · ${seat.account}`;
+}
+
 function modelWords(seat: SeatDto): string {
   if (seat.model === null) return "company default model";
   return seat.account === null ? seat.model : `${seat.model} on ${seat.account}`;
@@ -309,7 +315,21 @@ export function OrgPage({ org, live, budgets, storage = pageStorage(), onOpen }:
             </div>
           ) : (
             <>
-              <div className="seat-occupant">{s.model === null ? "Company default model" : `${s.model}${s.account === null ? "" : ` · ${s.account}`}`}</div>
+              <div className="seat-occupant" title={occupantText(s)}>
+                {s.model === null ? (
+                  "Company default model"
+                ) : (
+                  <>
+                    <span className="occ-model">{s.model}</span>
+                    {s.account !== null && (
+                      <>
+                        <span className="occ-dot"> · </span>
+                        <span className="occ-account">{s.account}</span>
+                      </>
+                    )}
+                  </>
+                )}
+              </div>
               <div className="seat-status">
                 <span className="seat-status-words">
                   {statusDot(status.kind)}

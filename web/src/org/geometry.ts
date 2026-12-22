@@ -5,6 +5,8 @@ import { GAP_X, GAP_Y, layoutForest, type LayoutInput } from "./layout";
 
 export const SEAT_WIDTH = 192;
 export const SEAT_HEIGHT = 96;
+/** A human seat has no model or status row: its card is its avatar row and the You badge (owner check on PR 250). */
+export const HUMAN_SEAT_HEIGHT = 72;
 export const TEAM_WIDTH = 288;
 export const TEAM_HEIGHT = 104;
 /** Room around the seats inside an expanded team, and its label row. */
@@ -31,8 +33,12 @@ export interface ChartGeometry {
   height: number;
 }
 
+function seatHeight(n: ChartNode): number {
+  return n.seat?.human === true ? HUMAN_SEAT_HEIGHT : SEAT_HEIGHT;
+}
+
 function seatInput(n: ChartNode): LayoutInput {
-  return { id: n.id, width: SEAT_WIDTH, height: SEAT_HEIGHT, children: n.children.map(seatInput) };
+  return { id: n.id, width: SEAT_WIDTH, height: seatHeight(n), children: n.children.map(seatInput) };
 }
 
 /** An elbow from a parent's bottom centre to a child's top centre. */
@@ -51,7 +57,7 @@ export function arrange(roots: ChartNode[], rowGap: number): ChartGeometry {
   const inner = new Map<string, ReturnType<typeof layoutForest>>();
   const outerInput = (n: ChartNode): LayoutInput => {
     if (n.kind === "seat") {
-      return { id: n.id, width: SEAT_WIDTH, height: SEAT_HEIGHT, children: n.children.map(outerInput) };
+      return { id: n.id, width: SEAT_WIDTH, height: seatHeight(n), children: n.children.map(outerInput) };
     }
     let width = TEAM_WIDTH;
     let height = TEAM_HEIGHT;

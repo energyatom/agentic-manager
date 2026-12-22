@@ -157,6 +157,11 @@ pub struct NoticeDto {
 pub struct BudgetsDto {
     pub caps: Vec<BudgetLineDto>,
     pub alerts: Vec<BudgetAlertDto>,
+    /// Story 5.2: the budget week the server is in now, named by its first
+    /// day (`YYYY-MM-DD`, in the company's timezone and `week_start`): the
+    /// `period` of every current `*_week` line. A page picks its weekly
+    /// figures by this name and never works out a week itself.
+    pub week: String,
 }
 
 /// Story 4.32 (AD-39): `GET /api/v1/sources/{id}/status`, one Local

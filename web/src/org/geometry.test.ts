@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { buildChart } from "./chart";
-import { arrange, SEAT_WIDTH } from "./geometry";
+import { arrange, HUMAN_SEAT_HEIGHT, SEAT_WIDTH } from "./geometry";
 import { GAP_ROW } from "./layout";
 import { bigOrg, sampleOrg } from "./testOrg";
 
@@ -12,6 +12,16 @@ const TOKENS = readFileSync(new URL("../styles/tokens.css", import.meta.url), "u
 describe("geometry", () => {
   it("draws a seat card as wide as DESIGN.md's seat-card-width token", () => {
     expect(TOKENS).toContain(`--seat-card-width: ${SEAT_WIDTH}px;`);
+  });
+
+  it("sizes a human seat's card to its content: shorter than an AI seat's, which has model and status rows", () => {
+    // Owner check on PR 250: the Owner card was taller than its content in both views.
+    const geometry = arrange(buildChart(sampleOrg, new Set(["core"])), GAP_ROW);
+    const human = geometry.boxes.get("seat:boss")!;
+    const ai = geometry.boxes.get("seat:lead")!;
+    expect(human.height).toBe(HUMAN_SEAT_HEIGHT);
+    expect(human.height).toBeLessThan(ai.height);
+    expect(human.width).toBe(ai.width);
   });
 
   it("puts every node of the chart in a box, and one line to each node that has a parent", () => {

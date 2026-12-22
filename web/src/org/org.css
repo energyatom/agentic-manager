@@ -207,9 +207,31 @@
   align-items: center;
   min-height: var(--callout-line);
   overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--ink-2);
+}
+
+/* The model gives way first: it shrinks a hundred times faster than the account,
+   and each ends in an ellipsis (a flex container cannot ellipsize its own text,
+   so each part does). */
+.occ-model,
+.occ-account {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.occ-model {
+  flex: 0 100 auto;
+}
+
+.occ-account {
+  flex: 0 1 auto;
+}
+
+.occ-dot {
+  flex: none;
+  white-space: pre;
 }
 
 .seat-status {
@@ -315,30 +337,47 @@
 }
 
 /* The open/close glyph, drawn as generated content so the tree item keeps no text. */
+/* A target of 24 by 24 (owner check on PR 250: the 16-pixel glyph was too small to see or hit),
+   a chevron in --ink (well over 3:1 on every card in both themes), and a quiet well on hover. */
 .team-toggle {
   position: absolute;
-  top: var(--space-3);
-  left: var(--space-3);
-  width: var(--icon-box);
-  height: var(--icon-box);
-  color: var(--ink-2);
-  font-size: var(--callout-size);
-  line-height: var(--icon-box);
+  top: var(--space-2);
+  left: var(--space-2);
+  width: var(--space-6);
+  height: var(--space-6);
+  border-radius: var(--radius-sm);
+  color: var(--ink);
+  font-size: var(--title-size);
+  line-height: var(--space-6);
   text-align: center;
 }
 
-.tree-node.is-container > .team-toggle {
-  top: var(--space-2);
+.team-toggle:hover {
+  background: var(--accent-soft);
+}
+
+/* The chevron is drawn, not typed: a text glyph came out five pixels wide. It points
+   right when the team is closed and down when it is open. */
+.team-toggle::before {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: var(--space-2);
+  height: var(--space-2);
+  border-right: var(--focus-ring-width) solid currentColor;
+  border-bottom: var(--focus-ring-width) solid currentColor;
 }
 
 .tree-node[aria-expanded="false"] > .team-toggle::before {
-  content: "▸";
+  transform: translate(-75%, -50%) rotate(-45deg);
 }
 
 .tree-node[aria-expanded="true"] > .team-toggle::before {
-  content: "▾";
+  transform: translate(-50%, -75%) rotate(45deg);
 }
 
+/* The toggle takes the first 32 pixels of the row (8 in, 24 wide); the words start after it. */
 .team-head.has-toggle {
   padding-inline-start: var(--space-5);
 }
