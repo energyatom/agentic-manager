@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use am_api::{OrgDto, TeamDto};
+use am_api::{OrgDto, SeatDto, TeamDto};
 
 /// The org of the project at `root`, or why its config cannot be read.
 pub fn project_org(root: &Path) -> Result<OrgDto, String> {
@@ -42,9 +42,39 @@ pub fn project_org(root: &Path) -> Result<OrgDto, String> {
             .unwrap_or(u32::MAX),
         })
         .collect();
+    // Story 5.2: the seats, each with the keys of the workflow steps it runs
+    // (a `step.updated` event names a step key, not a seat).
+    let seats = snapshot
+        .seats()
+        .values()
+        .map(|seat| {
+            let mut step_keys: Vec<String> = snapshot
+                .workflows()
+                .values()
+                .flat_map(|workflow| workflow.steps.iter())
+                .filter(|step| step.seat.as_deref() == Some(seat.id.as_str()))
+                .map(|step| step.id.clone())
+                .collect();
+            step_keys.sort();
+            step_keys.dedup();
+            SeatDto {
+                id: seat.id.clone(),
+                name: seat.name.clone(),
+                role: seat.role.clone(),
+                team: seat.team.clone(),
+                reports_to: seat.reports_to.clone(),
+                human: seat.role == crate::routing::HUMAN_ROLE,
+                account: seat.model.as_ref().map(|m| m.account.clone()),
+                model: seat.model.as_ref().map(|m| m.model.clone()),
+                tint: seat.avatar.as_ref().map(|a| a.tint.clone()),
+                step_keys,
+            }
+        })
+        .collect();
     Ok(OrgDto {
         company: company.name.clone(),
         teams,
+        seats,
     })
 }
 

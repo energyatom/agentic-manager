@@ -482,6 +482,7 @@ pub(crate) async fn budgets(State(state): State<AppState>) -> Response {
             );
         }
     };
+    let current_week = week.clone();
     let read_out = read(&state, move |r| {
         Ok((
             r.budget_lines(&budgets, &currency, &week, &month)?,
@@ -492,6 +493,7 @@ pub(crate) async fn budgets(State(state): State<AppState>) -> Response {
     match read_out {
         Ok((lines, alerts)) => {
             let dto = BudgetsDto {
+                week: current_week,
                 caps: lines
                     .into_iter()
                     .map(|l| BudgetLineDto {

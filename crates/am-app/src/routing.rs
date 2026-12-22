@@ -20,7 +20,7 @@ use am_domain::routing::{
 };
 
 /// The role of the Human seat template: a person, never a model.
-const HUMAN_ROLE: &str = "Human seat";
+pub(crate) const HUMAN_ROLE: &str = "Human seat";
 
 fn choice(m: &ModelRef) -> ModelChoice {
     ModelChoice::new(&m.account, &m.model)

@@ -347,6 +347,48 @@ async fn the_budgets_route_agrees_with_the_ledger_and_the_status_lines() {
     }
 }
 
+/// The project's own source at a fixed instant, as the app's `ProjectBudgets` builds it.
+struct AtInstant(PathBuf, jiff::Timestamp);
+
+impl BudgetSource for AtInstant {
+    fn budgets(&self) -> Result<(Budgets, String, String, String), String> {
+        am_app::budgets::project_budgets(&self.0, self.1)
+    }
+}
+
+/// Story 5.2 (owner check on PR 250, question 9): the route names the budget
+/// week the server is in, so the page picks its `seat_week` line by that
+/// name and never guesses a Monday. The company's week starts on a Wednesday
+/// and its timezone is ahead of UTC: at 2026-12-22T20:00Z it is already
+/// Wednesday 2026-12-23 01:30 in Kolkata, so the week began 2026-12-23
+/// (UTC's Wednesday-week would say 2026-12-16, a Monday guess 2026-12-21).
+#[tokio::test]
+async fn the_budgets_route_names_the_current_week_in_company_time() {
+    let cli = cli();
+    let (root, db) = capped_project(&cli);
+    replace(
+        &root,
+        "company.yaml",
+        "timezone: UTC\n",
+        "timezone: Asia/Kolkata\nweek_start: wednesday\n",
+    );
+    let at: jiff::Timestamp = "2026-12-22T20:00:00Z".parse().unwrap();
+    let source: Arc<dyn BudgetSource> = Arc::new(AtInstant(root, at));
+    let (state, port) = serve(&db, Some(source)).await;
+    let token = state.cli_token().expose().to_string();
+
+    let r = get(port, &token).await;
+
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(
+        r.body.contains("\"week\":\"2026-12-23\""),
+        "camelCase week: {}",
+        r.body
+    );
+    let got: BudgetsDto = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(got.week, "2026-12-23");
+}
+
 /// Without a budget source the route refuses in words; it only reads.
 #[tokio::test]
 async fn the_budgets_route_refuses_without_a_source_and_only_reads() {

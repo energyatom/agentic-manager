@@ -37,6 +37,55 @@ fn the_valid_project_names_its_company_and_teams() {
     );
 }
 
+// Story 5.2: the org chart draws seats, so the org names each one from the
+// config: its role, team, who it reports to, its model, its avatar tint and
+// the workflow steps it runs (the keys a `step.updated` event carries).
+#[test]
+fn the_org_names_each_seat_with_its_model_and_its_steps() {
+    let org = project_org(&repo_root().join("fixtures/projects/valid")).unwrap();
+    let seats: Vec<String> = org
+        .seats
+        .iter()
+        .map(|s| {
+            format!(
+                "{}|{}|{}|{:?}|{}|{:?}|{:?}",
+                s.id, s.role, s.team, s.reports_to, s.human, s.model, s.step_keys
+            )
+        })
+        .collect();
+    assert_eq!(
+        seats,
+        vec![
+            r#"alpha|Analyst|core|None|false|Some("example-local")|["gather"]"#,
+            r#"beta|Reviewer|support|Some("alpha")|false|Some("example-local")|["summarise"]"#,
+        ]
+    );
+    assert_eq!(org.seats[0].account.as_deref(), Some("local-lmstudio"));
+    assert_eq!(org.seats[0].name, "Alpha");
+}
+
+#[test]
+fn a_human_seat_has_no_model_and_is_marked_human() {
+    let org = project_org(&repo_root().join("fixtures/projects/hand-offs")).unwrap();
+    let owner = org
+        .seats
+        .iter()
+        .find(|s| s.id == "owner")
+        .expect("the owner seat");
+    assert!(owner.human);
+    assert_eq!(owner.role, "Human seat");
+    assert_eq!(
+        (owner.account.as_deref(), owner.model.as_deref()),
+        (None, None)
+    );
+    assert!(
+        org.seats
+            .iter()
+            .filter(|s| s.id != "owner")
+            .all(|s| !s.human)
+    );
+}
+
 #[test]
 fn the_source_reads_the_project_each_time() {
     let source = ProjectOrg::new(repo_root().join("fixtures/projects/valid"));

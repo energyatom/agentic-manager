@@ -1,0 +1,90 @@
+// Story 5.2 (D3, D4): the Org route's data. The page reads the runs that are
+// running when it opens (so a page opened mid-run starts right), follows the
+// events socket for step status, and re-reads the budgets when a step or run
+// moves. A read that fails leaves the chart with what it has: idle seats and
+// dashes, never a made-up figure.
+import { useEffect, useRef, useState } from "react";
+import type { Api } from "../api/client";
+import type { EventBus } from "../api/events";
+import type { BudgetsDto } from "../api/generated/BudgetsDto";
+import type { OrgDto } from "../api/generated/OrgDto";
+import { applyEvent, applyRead, EMPTY_LIVE, endRunningBefore, type LiveState } from "../org/live";
+import { OrgPage, type OpenTarget } from "./OrgPage";
+
+/** How long after an event the budgets are read again (events come in bursts). */
+const REFRESH_AFTER_MS = 500;
+
+function isMovement(raw: unknown): boolean {
+  if (typeof raw !== "string") return false;
+  return raw.includes('"step.updated"') || raw.includes('"run.updated"');
+}
+
+/** The steps of the runs that are running now; null when the read failed (then nothing is concluded from it). */
+async function runningSteps(api: Api): Promise<unknown[] | null> {
+  const runs = await api.get<Array<{ id?: unknown; status?: unknown }>>("/api/v1/runs");
+  if (!runs.ok || !Array.isArray(runs.data)) return null;
+  const ids = runs.data.filter((r) => r.status === "running" && typeof r.id === "string").map((r) => r.id as string);
+  const details = await Promise.all(ids.map((id) => api.get<{ steps?: unknown }>(`/api/v1/runs/${encodeURIComponent(id)}`)));
+  if (details.some((d) => !d.ok)) return null;
+  return details.flatMap((d) => (d.ok && Array.isArray(d.data.steps) ? (d.data.steps as unknown[]) : []));
+}
+
+function stepId(step: unknown): string | null {
+  const id = typeof step === "object" && step !== null ? (step as { id?: unknown }).id : undefined;
+  return typeof id === "string" ? id : null;
+}
+
+export function OrgRoute({ org, api, bus, onOpen }: { org: OrgDto; api: Api; bus: EventBus; onOpen(target: OpenTarget): void }) {
+  const [live, setLive] = useState<LiveState>(EMPTY_LIVE);
+  const [budgets, setBudgets] = useState<BudgetsDto | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    let open = true;
+    const readBudgets = () => {
+      void api.get<BudgetsDto>("/api/v1/budgets").then((answer) => {
+        if (open && answer.ok) setBudgets(answer.data);
+      });
+    };
+    // `latest` is the state the page shows. A read that starts now stands at its `seq`,
+    // so an event that arrives while the read is out (a larger `seq`) is kept over it.
+    let latest = EMPTY_LIVE;
+    const show = (next: LiveState) => {
+      latest = next;
+      setLive(next);
+    };
+    const readRunning = () => {
+      const floor = latest.seq;
+      void runningSteps(api).then((steps) => {
+        if (!open || steps === null) return;
+        const ids = steps.map(stepId).filter((id): id is string => id !== null);
+        show(endRunningBefore(applyRead(latest, steps, floor), ids, floor));
+      });
+    };
+    readBudgets();
+    readRunning();
+    // The socket was down for a while: events in between were missed, so read again.
+    const offReconnect = bus.subscribeReconnect(() => {
+      readRunning();
+      readBudgets();
+    });
+    const off = bus.subscribe((raw) => {
+      show(applyEvent(latest, raw));
+      if (isMovement(raw) && timer.current === null) {
+        timer.current = setTimeout(() => {
+          timer.current = null;
+          readBudgets();
+        }, REFRESH_AFTER_MS);
+      }
+    });
+    return () => {
+      open = false;
+      off();
+      offReconnect();
+      if (timer.current !== null) clearTimeout(timer.current);
+      timer.current = null;
+    };
+  }, [api, bus]);
+
+  return <OrgPage org={org} live={live} budgets={budgets} onOpen={onOpen} />;
+}
