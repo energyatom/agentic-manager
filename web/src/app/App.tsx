@@ -9,7 +9,7 @@
 // (a page load would drop the in-memory sign-in).
 import { useEffect, useRef, useState } from "react";
 import { type Api, createApi, getHold, getOrg } from "../api/client";
-import { connectEvents, type EventSocket } from "../api/events";
+import { connectEvents, EventBus, type EventSocket } from "../api/events";
 import type { OrgDto } from "../api/generated/OrgDto";
 import { pairWithCode, type SignInEnv, type SignInResult, signInFromLocation } from "../api/session";
 import { landingPath, TokenWaiter } from "../confirm/confirm";
@@ -31,6 +31,7 @@ export function App({ env }: { env: SignInEnv }) {
   const [path, setPath] = useState(env.pathname);
   const started = useRef(false);
   const waiter = useRef(new TokenWaiter());
+  const bus = useRef(new EventBus());
   const socket = useRef<EventSocket | null>(null);
   // The Inbox item `agentic open --item` named; the Inbox story shows it.
   const pendingItem = useRef<string | null>(null);
@@ -54,7 +55,7 @@ export function App({ env }: { env: SignInEnv }) {
     setState({ kind: "loading-org" });
     const api = createApi(env.fetch, result.csrf);
     if (env.openSocket !== undefined && env.eventsUrl !== undefined && socket.current === null) {
-      socket.current = connectEvents(env.openSocket, env.eventsUrl, result.csrf, waiter.current);
+      socket.current = connectEvents(env.openSocket, env.eventsUrl, result.csrf, waiter.current, bus.current);
     }
     const [answer, read] = await Promise.all([getOrg(api), getHold(api)]);
     if (!answer.ok) {
@@ -124,7 +125,7 @@ export function App({ env }: { env: SignInEnv }) {
       const current = hold.kind === "held" ? hold.hold : null;
       return (
         <Shell org={state.org} hold={hold} route={route} navigate={navigate}>
-          {route.render({ org: state.org, hold: current, api: state.api, waiter: waiter.current, navigate, refreshHold })}
+          {route.render({ org: state.org, bus: bus.current, hold: current, api: state.api, waiter: waiter.current, navigate, refreshHold })}
         </Shell>
       );
     }

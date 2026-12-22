@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use am_api::{OrgDto, TeamDto};
+use am_api::{OrgDto, SeatDto, TeamDto};
 use am_server::{AppState, OrgSource, bind, router, serve_router};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -76,6 +76,19 @@ fn sample() -> OrgDto {
                 seat_count: 1,
             },
         ],
+        // Story 5.2: the seats the org chart draws.
+        seats: vec![SeatDto {
+            id: "scout".to_string(),
+            name: "Scout".to_string(),
+            role: "Analyst".to_string(),
+            team: "alpha".to_string(),
+            reports_to: None,
+            human: false,
+            account: Some("local-lmstudio".to_string()),
+            model: Some("example-local".to_string()),
+            tint: Some("steel".to_string()),
+            step_keys: vec!["gather".to_string()],
+        }],
     }
 }
 
@@ -221,6 +234,13 @@ async fn the_org_route_answers_in_camel_case() {
             "teams": [
                 { "id": "alpha", "name": "Alpha team", "description": "Does the first thing", "parent": null, "seatCount": 3 },
                 { "id": "beta", "name": "Beta team", "description": null, "parent": "alpha", "seatCount": 1 }
+            ],
+            "seats": [
+                {
+                    "id": "scout", "name": "Scout", "role": "Analyst", "team": "alpha",
+                    "reportsTo": null, "human": false, "account": "local-lmstudio",
+                    "model": "example-local", "tint": "steel", "stepKeys": ["gather"]
+                }
             ]
         })
     );

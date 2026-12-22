@@ -235,36 +235,6 @@ code {
   font: var(--weight-semibold) var(--title-size) / var(--title-line) var(--font-display);
 }
 
-.team-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-4);
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.team-box {
-  min-width: calc(var(--seat-card-width) + var(--space-8));
-  padding: var(--space-3) var(--space-4);
-  border-radius: var(--radius-xl);
-  background: var(--surface);
-  box-shadow: var(--shadow-raised);
-}
-
-.team-name {
-  margin: 0;
-  font: var(--weight-semibold) var(--body-size) / var(--body-line) var(--font-text);
-}
-
-.team-description,
-.team-seats {
-  margin: 0;
-  color: var(--ink-2);
-  font-size: var(--callout-size);
-  line-height: var(--callout-line);
-}
-
 .empty-state {
   margin: 0;
   font: var(--weight-semibold) var(--body-size) / var(--body-line) var(--font-text);

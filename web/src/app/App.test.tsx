@@ -13,6 +13,7 @@ const ORG = {
     { id: "alpha", name: "Alpha team", description: "Does the first thing", parent: null, seatCount: 3 },
     { id: "beta", name: "Beta team", description: null, parent: "alpha", seatCount: 1 },
   ],
+  seats: [],
 };
 
 interface Seen {
@@ -99,18 +100,18 @@ describe("the app shell", () => {
   it("lists the teams on the Org route and in the sidebar", async () => {
     const { env } = rig(`#code=${CODE}`);
     render(<App env={env} />);
-    const list = await screen.findByRole("list", { name: "Teams" });
-    expect(within(list).getAllByRole("listitem")).toHaveLength(2);
-    expect(within(list).getByText("Alpha team")).toBeTruthy();
-    expect(within(list).getByText("3 seats")).toBeTruthy();
-    expect(within(list).getByText("1 seat")).toBeTruthy();
+    // Story 5.2: the Org route is the org chart, a tree of team boxes.
+    const tree = await screen.findByRole("tree", { name: "Org chart" });
+    expect(within(tree).getAllByRole("treeitem")).toHaveLength(2);
+    expect(within(tree).getByRole("treeitem", { name: /^Alpha team/ })).toBeTruthy();
+    expect(within(tree).getByRole("treeitem", { name: /^Beta team/ })).toBeTruthy();
     const side = screen.getByRole("navigation", { name: "Teams" });
     expect(within(side).getByText("Beta team")).toBeTruthy();
     expect(screen.getByRole("heading", { level: 1, name: "Org" })).toBeTruthy();
   });
 
   it("says so when the project has no teams", async () => {
-    const { env } = rig(`#code=${CODE}`, () => json(200, { company: "Example Co", teams: [] }));
+    const { env } = rig(`#code=${CODE}`, () => json(200, { company: "Example Co", teams: [], seats: [] }));
     render(<App env={env} />);
     expect(await screen.findByText("No teams yet")).toBeTruthy();
   });
@@ -132,7 +133,14 @@ describe("the app shell", () => {
     fireEvent.change(field, { target: { value: "abcd2345" } });
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
     await waitFor(() => expect(screen.getByText("Example Co")).toBeTruthy());
-    expect(seen.map((s) => s.path).sort()).toEqual(["/api/v1/config/hold", "/api/v1/org", "/api/v1/pair"]);
+    // Story 5.2: the Org route also reads the budgets and the runs that are running.
+    expect(seen.map((s) => s.path).sort()).toEqual([
+      "/api/v1/budgets",
+      "/api/v1/config/hold",
+      "/api/v1/org",
+      "/api/v1/pair",
+      "/api/v1/runs",
+    ]);
   });
 
   it("tells the owner what to do on the sign-in page: serve opens it, or type the pairing code from the terminal", async () => {

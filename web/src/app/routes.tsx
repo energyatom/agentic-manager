@@ -6,11 +6,24 @@ import type { Api } from "../api/client";
 import type { ConfigHoldDto } from "../api/generated/ConfigHoldDto";
 import type { OrgDto } from "../api/generated/OrgDto";
 import type { TokenWaiter } from "../confirm/confirm";
+import type { EventBus } from "../api/events";
 import { HoldPage } from "../pages/HoldPage";
-import { OrgPage } from "../pages/OrgPage";
+import type { OpenTarget } from "../pages/OrgPage";
+import { OrgRoute } from "../pages/OrgRoute";
+
+/**
+ * Story 5.2 (plan D7): the seat and team sheets are later stories, so Return
+ * on the chart sets the address fragment they will read (`#seat=<id>`,
+ * `#team=<id>`), and Back undoes it. No server route is involved.
+ */
+function openSheet(target: OpenTarget): void {
+  window.history.pushState(null, "", `#${target.kind}=${encodeURIComponent(target.id)}`);
+}
 
 export interface RouteContext {
   org: OrgDto;
+  /** Story 5.2: the events socket's frames other than confirm tokens. */
+  bus: EventBus;
   /** Story 5.20: the hold as last read (null when it could not be read). */
   hold: ConfigHoldDto | null;
   api: Api;
@@ -32,7 +45,11 @@ export interface AppRoute {
 const NOT_HELD: ConfigHoldDto = { held: false, firstLoad: false, widenings: [], changedFiles: [], words: "" };
 
 export const ROUTES: AppRoute[] = [
-  { path: "/", label: "Org", render: ({ org }) => <OrgPage org={org} /> },
+  {
+    path: "/",
+    label: "Org",
+    render: ({ org, api, bus }) => <OrgRoute org={org} api={api} bus={bus} onOpen={openSheet} />,
+  },
   // Story 5.20: the held-project page; reached from the hold, not the sidebar.
   {
     path: "/hold",
