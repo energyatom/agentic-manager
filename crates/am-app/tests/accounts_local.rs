@@ -1749,7 +1749,7 @@ async fn test_cut_while_thinking_says_so() {
     assert_eq!(ran.code, 1, "{}", ran.all());
     assert!(
         ran.err.contains(
-            "the model `<model>` used its whole output limit of 2048 tokens thinking, so no answer arrived"
+            "the model `qwen3.5:4b` used its whole output limit of 2048 tokens thinking, so no answer arrived"
         ),
         "{}",
         ran.err
@@ -1907,7 +1907,7 @@ async fn test_of_a_think_tag_with_nothing_after_it_fails_in_words() {
     assert!(reply_lines(&ran.out).is_empty(), "{}", ran.out);
     assert!(
         ran.all()
-            .contains("the model `<model>` thought (9 characters) and gave no answer"),
+            .contains("the model `qwen3.5:4b` thought (9 characters) and gave no answer"),
         "{}",
         ran.all()
     );

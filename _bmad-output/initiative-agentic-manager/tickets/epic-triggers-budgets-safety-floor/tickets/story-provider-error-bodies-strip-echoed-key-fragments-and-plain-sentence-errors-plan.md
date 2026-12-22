@@ -17,7 +17,7 @@ context:
   - '{project-root}/AGENTS.md'
 warnings: ['multiple-goals', 'oversized']
 deferred: []
-source_seal: 62e6994e784d67c91215e662af6834632628a5153d83796ff5b31a48b2ecab3c
+source_seal: 4d2ec89e4c25d37b040ada044c3cc927f051a1048ca08899a161f46adffac5d4
 ---
 
 # Plan: story 4.49, provider error bodies
@@ -172,7 +172,29 @@ Each test stops at its first failing row, so later rows (for example the no-shap
 
 The full suite ran once: 4676 of 4685 passed. The nine that failed asserted the words this round removes (an unknown id or a typed model repeated; `[redacted]` in `add`'s refusal of a pasted key): three in `accounts_cli`, two each in `accounts_local` and `accounts_probe`, one each in `user_accounts` and `rule_12_cli`. They now assert the new words, and the affected suites pass (1154 tests).
 
+### Red run, the typed model
+
+2026-12-22, on 72262e3 plus the changed tests, before any source change.
+
+```
+$ CARGO_TARGET_DIR=~/cargo-target/s449 cargo nextest run --no-fail-fast -p am-app -E '<the changed tests>'
+        FAIL [   0.022s] ( 1/11) am-app::accounts_local test_cut_while_thinking_says_so
+        FAIL [   0.022s] ( 2/11) am-app::accounts_local test_of_a_think_tag_with_nothing_after_it_fails_in_words
+        FAIL [   0.136s] ( 3/11) am-app::accounts_errors any_other_error_is_its_status_and_a_readable_message
+        FAIL [   0.136s] ( 4/11) am-app::accounts_errors a_typed_model_is_shown_unless_it_is_shaped_as_a_key
+        FAIL [   0.136s] ( 6/11) am-app::accounts_errors a_model_that_does_not_exist_has_one_plain_sentence
+        FAIL [   0.976s] (11/11) am-app::probe_cloud a_refused_cloud_probe_says_why_in_one_sentence_and_stores_nothing
+     Summary [   0.977s] 11 tests run: 5 passed, 6 failed, 39 skipped
+
+    thread 'a_typed_model_is_shown_unless_it_is_shaped_as_a_key' (16346525) panicked at crates/am-app/tests/accounts_errors.rs:481:13:
+    gpt-6-luna: agentic: the test call of the Account 'co' (model <model>) failed: the provider answered HTTP 404: no such model: <model>, sorry
+```
+
+The key-shaped rows of the new test were hidden before this change too (by length), so they are coverage, not seen red.
+
 ## Plan Change Log
+
+- 2026-12-22: reopened for the owner's change before the merge: a typed model is shown in a refusal unless it is shaped as a key.
 
 - 2026-12-22: reopened for review round 1 of PR 255: masks of a repeated `x`, `X`, `-` or `_`; a key after an escape; leak-scan's missing folder; ids, `--as`, `--model` and `--base-url` in `accounts`.
 
@@ -184,7 +206,7 @@ Round 1 (coordinator, Opus, on 10b42ab): no high, 2 medium, 5 low.
 - medium 2, `leak-scan` repeats a folder that does not exist: fixed, a fixed sentence.
 - low 3, a fragment glued to an escape: fixed for `\n`, `\r`, `\t`, `\uXXXX`, `\xXX` and `%XX`, for whole key shapes too.
 - low 4, 5, 6: notes in the PR body.
-- owner question 1 (the coordinator's answer; the owner may overrule): `accounts` repeats an id only when it is an existing Account's; `--model` and `--as` are not repeated.
+- owner question 1 (the coordinator's answer; the owner may overrule): `accounts` repeats an id only when it is an existing Account's; `--as` is not repeated. The owner accepted this on 2026-12-22, with one change: a typed model is shown unless it is shaped as a key.
 - owner question 2: `****abcd` stays (AD-17).
 
 ## Design Notes
@@ -194,7 +216,7 @@ Round 1 (coordinator, Opus, on 10b42ab): no high, 2 medium, 5 low.
 - **A probe answered 401, 404 or no credit stores nothing.** Before, a 401 was stored as the model failing its chips, though it says nothing about the model.
 - **A message is redacted a second time** once its JSON is read: `\u002a` for `*` would hide a fragment from the first pass.
 - **`agentic serve`** ignores an unknown option and prints nothing of it; unchanged.
-- **Positionals in `accounts`** (review round 1): an id is repeated only when it is an existing Account's (or a reserved one, or an entry of the project's file). A typed model of 8 characters or more is `<model>` in every refusal of `test` and `probe`, the provider's own words included; a success still names it. A `--base-url` that is no URL is not repeated. `add` still shows a well-formed new id in the sentence the person confirms by typing it (AD-15). A workflow or path elsewhere is still named.
+- **Positionals in `accounts`** (review round 1): an id is repeated only when it is an existing Account's (or a reserved one, or an entry of the project's file). A typed model is shown in a refusal of `test` and `probe`, the provider's own words included (owner, 2026-12-22), unless `redaction::key_shaped_name` says it is shaped as a key; then it is `<model>`. That is the redaction layer's own rules: a known prefix, a key shape whole or masked, or its run of 16 or more base64 characters, looked at in each part between `/` so that `mistralai/Mistral-7B` is shown. A key with no known prefix that is broken up by `-`, `_` or `.` into shorter runs is shown. A `--base-url` that is no URL is not repeated. `add` still shows a well-formed new id in the sentence the person confirms by typing it (AD-15). A workflow or path elsewhere is still named.
 - **What "masked fragments: 0 findings" does not cover.** The rule needs a start, a mask and an end. Not found, and not redacted: the last four characters alone (`****abcd`, which AD-17 allows showing), a mask of two characters, a mask with spaces or brackets in it, and a fragment glued to an escape other than `\n`, `\r`, `\t`, `\uXXXX`, `\xXX` and `%XX`. The owner packet says so.
 - **A run of three or more of one `x`, `X`, `-` or `_`** is a mask only between a known prefix, or a registered value's first characters, and an end. A placeholder such as `sk-xxxx-xxxx` is therefore redacted, and refused by the config check, as `sk-***REDACTED***` is.
 
@@ -211,3 +233,4 @@ Built as planned; review round 1 (run by the coordinator) is fixed. Residual ris
 
 - finished 2026-12-22T09:25:53Z, source 2a06e757106e
 - finished 2026-12-22T09:59:01Z, source 62e6994e784d
+- finished 2026-12-22T11:20:55Z, source 4d2ec89e4c25

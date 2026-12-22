@@ -155,7 +155,8 @@ fn shape_start(text: &str, from: usize, mask: &Range<usize>) -> Option<usize> {
     (run..to).find(|p| starts_token(text.as_bytes(), *p) && has_prefix(&text[*p..shown]))
 }
 
-fn has_prefix(start: &str) -> bool {
+/// True when `start` begins with a known key prefix.
+pub(super) fn has_prefix(start: &str) -> bool {
     OPEN_PREFIXES.iter().any(|(p, _)| start.starts_with(p))
         || start.starts_with("AKIA")
         || start.starts_with("AIza")

@@ -158,7 +158,7 @@ async fn a_wrong_key_has_one_plain_sentence() {
 async fn a_model_that_does_not_exist_has_one_plain_sentence() {
     let sentence = |provider: &str, id: &str| {
         format!(
-            "{provider} has no model '<model>' for the Account '{id}' (HTTP 404): it does not exist any more, or this Account has no access to it. Name another model"
+            "{provider} has no model '{MODEL}' for the Account '{id}' (HTTP 404): it does not exist any more, or this Account has no access to it. Name another model"
         )
     };
     let line = said(
@@ -331,8 +331,7 @@ async fn any_other_error_is_its_status_and_a_readable_message() {
         let line = said(provider, answer).await;
         plain(&line);
         assert!(line.ends_with(words), "{provider}: {line}");
-        assert!(line.contains("(model <model>) failed"), "{line}");
-        assert!(!line.contains(MODEL), "{provider}: {line}");
+        assert!(line.contains("(model example-model) failed"), "{line}");
     }
 }
 
@@ -406,7 +405,7 @@ async fn a_key_in_the_place_of_an_id_a_model_or_a_url_is_never_repeated() {
             "there is no Account with the id given",
         ),
         (
-            vec!["probe", "co", KEBAB, "--project", &folder],
+            vec!["probe", "co", KEY_RUN, "--project", &folder],
             "the Account 'co' is not probed",
         ),
     ] {
@@ -419,30 +418,76 @@ async fn a_key_in_the_place_of_an_id_a_model_or_a_url_is_never_repeated() {
             assert!(!text.to_lowercase().contains(piece), "{args:?}: {text}");
         }
     }
-    // A model the server refuses, naming it.
-    for (status, body) in [
-        (
-            404,
-            format!(r#"{{"error":{{"message":"model '{MIXED}' not found"}}}}"#),
-        ),
-        (500, "It broke".to_string()),
+}
+
+/// A key with no known prefix: one run of letters and digits.
+const KEY_RUN: &str = "Q7z4plainCanary8Kd02w9Kx";
+
+/// Owner, 2026-12-22: a model's name is no secret and makes a refusal
+/// useful, so the typed one is shown, in the provider's own message too,
+/// however long; one shaped as a key (a known prefix, or a run the
+/// redaction layer takes for one) is `<model>`.
+#[tokio::test]
+async fn a_typed_model_is_shown_unless_it_is_shaped_as_a_key() {
+    let env = env();
+    let term = FakeTerminal::new();
+    term.line("co");
+    term.line(KEY_OA);
+    let args = [
+        "add",
+        "co",
+        "--provider",
+        "openai-compatible",
+        "--base-url",
+        "https://models.example",
+    ];
+    let (code, text) = run(&env, term, FakeSecretStore::new(), FakeEgress::new(), &args).await;
+    assert_eq!(code, 0, "{text}");
+    for (typed, shown) in [
+        ("gpt-6-luna", true),
+        ("claude-haiku-5-5", true),
+        ("qwen2.5:7b-instruct", true),
+        ("mistralai/Mistral-7B-Instruct-v0.3", true),
+        ("sk-Q7zcanary", false),
+        ("sk-proj-Q7zcanary-0123456789abcd-w9Kx", false),
+        ("sk-Q7z****w9Kx", false),
+        (KEY_RUN, false),
+        ("Q7z4plainCanary8Kd02/w9Kx", false),
     ] {
-        let egress = FakeEgress::new();
-        egress.respond("https://", FakeResponse::json(status, &body));
-        let (code, text) = run(
-            &env,
-            FakeTerminal::piped(),
-            FakeSecretStore::with("co", KEY_OA),
-            egress,
-            &["test", "co", "--model", MIXED],
-        )
-        .await;
-        assert_eq!(code, 1, "{text}");
-        assert!(
-            text.contains("the Account 'co' (model <model>) failed"),
-            "{text}"
-        );
-        assert!(!text.contains(MIXED), "{text}");
+        let named = if shown { typed } else { "<model>" };
+        for (status, body, words) in [
+            (
+                404,
+                format!(r#"{{"error":{{"message":"no such model: {typed}, sorry"}}}}"#),
+                format!("HTTP 404: no such model: {named}, sorry"),
+            ),
+            (
+                500,
+                "It broke".to_string(),
+                "HTTP 500: It broke".to_string(),
+            ),
+        ] {
+            let egress = FakeEgress::new();
+            egress.respond("https://", FakeResponse::json(status, &body));
+            let (code, text) = run(
+                &env,
+                FakeTerminal::piped(),
+                FakeSecretStore::with("co", KEY_OA),
+                egress,
+                &["test", "co", "--model", typed],
+            )
+            .await;
+            assert_eq!(code, 1, "{text}");
+            assert!(
+                text.contains(&format!("the Account 'co' (model {named}) failed")),
+                "{typed}: {text}"
+            );
+            if shown || !typed.starts_with("sk-") {
+                assert!(text.contains(&words), "{typed}: {text}");
+            }
+            assert_eq!(text.contains(typed), shown, "{typed}: {text}");
+            assert!(!text.contains("Q7z") && !text.contains("w9Kx"), "{text}");
+        }
     }
 }
 

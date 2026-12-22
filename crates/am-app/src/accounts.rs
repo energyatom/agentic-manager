@@ -417,11 +417,11 @@ fn no_such_account(did_not: &str) -> String {
 }
 
 impl Stop {
-    /// Story 4.49, review round 1: `model` as typed, which may be a key, is
-    /// not repeated in a refusal, the provider's own words included. One too
-    /// short to be a key stays: it could be part of any word.
-    fn without_model(self, model: Option<&str>) -> Stop {
-        match model.filter(|m| m.len() >= 8) {
+    /// Story 4.49: `model` as typed is not repeated in a refusal, the
+    /// provider's own words included, when it is shaped as a key. Any other
+    /// is shown (owner, 2026-12-22): a model's name is no secret.
+    fn without_key_as_model(self, model: Option<&str>) -> Stop {
+        match model.filter(|m| am_domain::redaction::key_shaped_name(m)) {
             Some(model) => Stop(self.0, self.1.replace(model, "<model>")),
             None => self,
         }
@@ -507,13 +507,13 @@ async fn run_accounts(
             let typed = model.clone();
             test(&ctx, &id, model, shown, out)
                 .await
-                .map_err(|stop| stop.without_model(typed.as_deref()))
+                .map_err(|stop| stop.without_key_as_model(typed.as_deref()))
         }
         Command::Migrate(m) => migrate::run(ctx, m, out),
         Command::Probe { id, model, project } => {
             probe::probe(&ctx, &id, &model, std::path::Path::new(&project), out)
                 .await
-                .map_err(|stop| stop.without_model(Some(&model)))
+                .map_err(|stop| stop.without_key_as_model(Some(&model)))
         }
         Command::Chips { project } => probe::chips(&ctx, std::path::Path::new(&project), out),
     };

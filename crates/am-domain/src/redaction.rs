@@ -173,6 +173,19 @@ pub fn holds_secret_whole(text: &str) -> bool {
     })
 }
 
+/// True when `name`, a word typed where a model's name belongs, is shaped
+/// as a key (story 4.49; owner, 2026-12-22): it begins with a known key
+/// prefix, holds a key shape, whole or masked, or holds a run of 16 or more
+/// base64 characters, as a PEM body's tail is redacted by. A `/` parts a
+/// provider's name from a model's, so each part is looked at alone. Shape
+/// only: it holds no registered value.
+pub fn key_shaped_name(name: &str) -> bool {
+    masked::has_prefix(name)
+        || !key_spans(name).is_empty()
+        || !masked_spans(name, &[]).is_empty()
+        || name.split('/').any(|part| redact_base64_runs(part) != part)
+}
+
 /// The byte ranges of the whole key-shaped tokens in `text`, in order: a
 /// token from its prefix to its last key character, and a PEM private-key
 /// block from its `-----BEGIN` line through its `-----END … PRIVATE
