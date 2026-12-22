@@ -3478,6 +3478,14 @@ fn the_redaction_helpers_are_named_only_in_am_domain() {
             "key_spans",
             None,
         ),
+        // Story 4.49: the masked-fragment rule, as `key_spans`.
+        (
+            "masked_spans in the engine",
+            "crates/am-engine/src/run.rs",
+            "pub fn n(t: &str) -> usize {\n    am_domain::redaction::masked_spans(t, &[]).len()\n}\n",
+            "masked_spans",
+            Some(2),
+        ),
     ] {
         let tmp = redaction_tree(&[(file, source)]);
         let out = deps_at(tmp.path());

@@ -131,11 +131,12 @@ pub(super) fn parse(words: &[String]) -> Result<Migrate, String> {
                 rollback = true;
             }
             w if w.starts_with('-') => {
-                return Err(format!("unknown option `{w}` for `accounts migrate`"));
+                return Err(crate::run::unknown_option(w, &["--project", "--as"]));
             }
-            w => {
+            _ => {
                 return Err(format!(
-                    "`accounts migrate` takes no word `{w}`; name the project with --project <path>"
+                    "`accounts migrate` takes no word of its own; name the project with --project <path>. {}",
+                    crate::run::NOT_REPEATED
                 ));
             }
         }

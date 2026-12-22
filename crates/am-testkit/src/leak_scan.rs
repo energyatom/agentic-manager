@@ -7,7 +7,9 @@
 //! alignments; hex in either case; percent-encoded; JSON-escaped; and any
 //! [`FRAGMENT`]-byte piece of it. It also runs the redaction layer's
 //! key-shape pass (`am_domain::redaction::key_spans`), so a key-shaped value
-//! is found with no needle at all ([`Scanner::patterns_only`]). A finding
+//! is found with no needle at all ([`Scanner::patterns_only`]), and its
+//! masked-fragment rule (`masked_spans`, story 4.49): a key's start and end
+//! with a mask between, as a provider echoes it. A finding
 //! names the file, the byte offset and the form, never the value; a needle
 //! has no `Debug` or `Display`.
 //!
@@ -30,6 +32,14 @@ const CHUNK: usize = 8 * 1024 * 1024;
 /// What is read again at the start of the next chunk, so no match (and no
 /// key-shaped token or PEM block of a normal size) is cut by a chunk's end.
 const OVERLAP: usize = 64 * 1024;
+
+/// The mask characters outside ASCII (`…`, `•`, `·`, `●`), as bytes.
+const MASK_BYTES: [&[u8]; 4] = [
+    "…".as_bytes(),
+    "•".as_bytes(),
+    "·".as_bytes(),
+    "●".as_bytes(),
+];
 
 /// A value to look for. Deliberately has no `Debug` or `Display`.
 pub struct Needle(Vec<u8>);
@@ -54,6 +64,9 @@ pub enum Form {
     Fragment,
     /// A key-shaped value or a PEM private-key block (no needle needed).
     KeyShape,
+    /// A masked key fragment (story 4.49): a start and an end with `*`, `.`
+    /// or `…` between, of a known key shape or of a needle.
+    Masked,
 }
 
 impl Form {
@@ -66,6 +79,7 @@ impl Form {
             Form::Json => "json",
             Form::Fragment => "fragment",
             Form::KeyShape => "key-shape",
+            Form::Masked => "masked fragment",
         }
     }
 }
@@ -125,6 +139,8 @@ pub struct Scanner {
     /// Patterns of one byte, checked at every position.
     single: Vec<usize>,
     longest: usize,
+    /// The needles, for their masked fragments (story 4.49).
+    values: Vec<String>,
 }
 
 impl Scanner {
@@ -179,6 +195,10 @@ impl Scanner {
             by_prefix,
             single,
             longest,
+            values: needles
+                .iter()
+                .map(|n| String::from_utf8_lossy(&n.0).into_owned())
+                .collect(),
         }
     }
 
@@ -342,18 +362,39 @@ impl Scanner {
                 .map(|(start, ..)| (*start, Form::Fragment)),
         );
         // Key shapes, on the bytes as text (each byte outside ASCII becomes a
-        // space, so offsets stay byte offsets); a shape inside a whole match
-        // of a needle is already reported.
-        let text: String = buf
-            .iter()
-            .map(|b| if b.is_ascii() { *b as char } else { ' ' })
-            .collect();
-        for span in am_domain::redaction::key_spans(&text) {
+        // space, or a `*` in a mask character such as `…`, so offsets stay
+        // byte offsets); a shape inside a whole match of a needle is already
+        // reported.
+        let mut text = String::with_capacity(buf.len());
+        while let Some(b) = buf.get(text.len()) {
+            let mask = MASK_BYTES
+                .iter()
+                .find(|m| !b.is_ascii() && buf[text.len()..].starts_with(m));
+            match mask {
+                Some(m) => text.extend(m.iter().map(|_| '*')),
+                None if b.is_ascii() => text.push(char::from(*b)),
+                None => text.push(' '),
+            }
+        }
+        let shapes = am_domain::redaction::key_spans(&text);
+        for span in &shapes {
             let known = whole
                 .iter()
                 .any(|(s, e, ..)| *s <= span.start && span.start < *e);
             if span.start >= from && span.start < to && !known {
                 out.push((span.start, Form::KeyShape));
+            }
+        }
+        // Story 4.49: masked fragments, by key shape and by each needle's
+        // start and end; one that takes in a whole key, a piece or a key
+        // shape is already reported as that.
+        for span in am_domain::redaction::masked_spans(&text, &self.values) {
+            let meets = |s: usize, e: usize| s < span.end && span.start < e;
+            let known = whole.iter().any(|(s, e, ..)| meets(*s, *e))
+                || runs.iter().any(|(s, e, _)| meets(*s, *e))
+                || shapes.iter().any(|s| meets(s.start, s.end));
+            if span.start >= from && span.start < to && !known {
+                out.push((span.start, Form::Masked));
             }
         }
         out.sort();

@@ -115,12 +115,14 @@ use am_providers::{AnthropicProvider, OllamaNativeProvider, OpenAiCompatProvider
 use tokio_util::sync::CancellationToken;
 
 mod change;
+mod error_words;
 mod migrate;
 mod probe;
 mod probe_files;
 
 use crate::cli::{EXIT_ERRORS, EXIT_OK, EXIT_USAGE};
 use crate::key_use::{self, Refused};
+use crate::run::NOT_REPEATED;
 use crate::runtime::{Places, owner};
 use crate::user::{Locked, Scan, Standing};
 
@@ -220,10 +222,6 @@ enum Command {
     },
 }
 
-/// What a refusal beside `--new-key` says instead of the word it refuses
-/// (story 4.48, review round 1).
-const NOT_REPEATED: &str = "What was given is not repeated here, as it may be a key. A key is never given on the command line: it is typed at the hidden key prompt. If it was one, it is now in your shell's history, so revoke it at the provider";
-
 fn parse(args: &[String]) -> Result<Command, String> {
     let Some(verb) = args.first().map(String::as_str) else {
         return Err(
@@ -244,7 +242,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
         return migrate::parse(&args[1..]).map(Command::Migrate);
     }
     if !["add", "change", "remove", "list", "test", "probe", "chips"].contains(&verb) {
-        return Err(format!("unknown accounts command `{verb}`"));
+        return Err(format!("the accounts command is unknown. {NOT_REPEATED}"));
     }
     let mut positional: Vec<String> = Vec::new();
     let mut flags: BTreeMap<&str, String> = BTreeMap::new();
@@ -304,7 +302,14 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 ));
             }
             (w, _) if w.starts_with('-') => {
-                return Err(format!("unknown option `{w}` for `accounts {verb}`"));
+                let valued: &[&str] = match verb {
+                    "add" => &["--provider", "--name", "--base-url"],
+                    "change" => &["--provider", "--base-url"],
+                    "test" => &["--model"],
+                    "probe" | "chips" => &["--project"],
+                    _ => &[],
+                };
+                return Err(crate::run::unknown_option(w, valued));
             }
             _ => {
                 positional.push(word.clone());
@@ -948,7 +953,7 @@ fn add(
     require_terminal(&ctx, "add", NOT_ADDED)?;
     if !is_model_provider(provider) {
         return refuse(format!(
-            "an Account can be added from the command line for a model provider only ({PROVIDERS}), not '{provider}'. {NOT_ADDED}"
+            "an Account can be added from the command line for a model provider only ({PROVIDERS}), and the `--provider` given is none of them. {NOT_ADDED}"
         ));
     }
     let endpoint = endpoint_of(provider, base_url, "--base-url")
@@ -2064,10 +2069,16 @@ async fn test(
         Err(ProviderError::Egress(e)) if e.starts_with(am_domain::net::KEYCHAIN_REFUSED) => {
             refuse(one_line(&format!("{e}{}", blocks.words())))
         }
-        Err(e) => refuse(format!(
-            "the test call of the Account '{id}' (model {model}) failed: {}",
-            one_line(&format!("{e}{}", blocks.words()))
-        )),
+        // Story 4.49: a wrong key, no such model or no credit in one plain
+        // sentence; any other error by its status and message.
+        Err(e) => refuse(
+            error_words::known_words(&account.provider, id, &model, &e).unwrap_or_else(|| {
+                format!(
+                    "the test call of the Account '{id}' (model {model}) failed: {}",
+                    one_line(&format!("{}{}", error_words::readable(&e), blocks.words()))
+                )
+            }),
+        ),
     }
 }
 
@@ -2499,7 +2510,7 @@ async fn test_local(
             refuse(format!(
                 "the test call of the Account '{id}' (model {model}) failed{}: {}",
                 memory.unwrap_or_default(),
-                one_line(&format!("{e}{}", blocks.words()))
+                one_line(&format!("{}{}", error_words::readable(&e), blocks.words()))
             ))
         }
     }

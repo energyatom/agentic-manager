@@ -834,7 +834,8 @@ async fn add_refuses_a_provider_that_is_not_a_model_provider() {
                 ran.all()
             );
         }
-        assert!(ran.all().contains(provider), "{provider}: {}", ran.all());
+        // Story 4.49 (owner, 2026-12-22): an unknown value may be a key.
+        assert!(!named.contains(&provider), "{provider}: {}", ran.all());
         assert_eq!(kit.term.reads(), 0, "{provider}: nothing is read");
         assert!(ran.shown.is_empty(), "{provider}: no prompt: {}", ran.shown);
         assert_eq!(kit.key("cloud2"), None);

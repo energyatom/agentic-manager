@@ -320,10 +320,10 @@ async fn an_entry_stored_before_the_add_writes_is_never_overwritten() {
     assert_no_file_holds(env.dir.path(), &[KEY_A, THEIRS]);
 }
 
-/// Row 7: `accounts test` against a server that answers 401 with a body
+/// Row 7: `accounts test` against a server that answers with a body
 /// holding `KEY_A` (its shape) and `KEY_Q` (registered: a `SecretString`
-/// this process made) prints the HTTP status and `[redacted]` for each on
-/// stderr; no 16-character fragment of either key is in any output; exit
+/// this process made) prints the HTTP status on stderr, with `[redacted]`
+/// for each where it shows the message; no 16-character fragment of either key is in any output; exit
 /// 1; nothing is written (the user file and the user store are as they
 /// were).
 #[tokio::test]
@@ -334,32 +334,35 @@ async fn a_forced_error_from_accounts_test_shows_no_key() {
     let (_, added) = add_anthropic(&env, &keychain, &wire).await;
     assert_eq!(added.code, 0, "{}", added.all());
     let _other_key = SecretString::new(KEY_Q.to_string());
-    wire.transport.on(
-        ANTHROPIC_MESSAGES,
-        error(
-            401,
-            &format!("{{\"type\":\"error\",\"error\":{{\"message\":\"invalid x-api-key {KEY_A}\"}}}} seen: {KEY_Q}"),
-        ),
-    );
     let file_before = env.user_text();
     let audit_before = env.user_audit();
 
-    let ran = Kit::piped(&keychain)
-        .run(&env, &wire, &["test", ACCOUNT_A])
-        .await;
+    // Story 4.49 (owner, 2026-12-22): a 401 is one plain sentence, holding
+    // nothing of the body; any other error shows its message, redacted.
+    for (status, markers) in [(401, 0), (400, 2)] {
+        wire.transport.on(
+            ANTHROPIC_MESSAGES,
+            error(status, &format!("invalid x-api-key {KEY_A} seen: {KEY_Q}")),
+        );
 
-    assert_eq!(ran.code, 1, "{}", ran.all());
-    assert!(
-        ran.err.contains("401"),
-        "names the HTTP status: {}",
-        ran.err
-    );
-    assert!(
-        ran.err.matches(REDACTED).count() >= 2,
-        "each key is [redacted]: {}",
-        ran.err
-    );
-    assert_free_of("accounts test", &ran.all(), &[KEY_A, KEY_Q, KEY_C]);
+        let ran = Kit::piped(&keychain)
+            .run(&env, &wire, &["test", ACCOUNT_A])
+            .await;
+
+        assert_eq!(ran.code, 1, "{}", ran.all());
+        assert!(
+            ran.err.contains(&status.to_string()),
+            "names the HTTP status: {}",
+            ran.err
+        );
+        assert_eq!(
+            ran.err.matches(REDACTED).count(),
+            markers,
+            "each key shown is [redacted]: {}",
+            ran.err
+        );
+        assert_free_of("accounts test", &ran.all(), &[KEY_A, KEY_Q, KEY_C]);
+    }
     assert_eq!(env.user_text(), file_before, "the user file is unchanged");
     assert_eq!(env.user_audit(), audit_before, "nothing recorded");
     assert_no_file_holds(env.dir.path(), &[KEY_A, KEY_Q]);

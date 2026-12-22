@@ -53,6 +53,15 @@
 //! ```
 //! let _ = am_domain::redaction::key_spans("ok: c25");
 //! ```
+//!
+//! Story 4.49 (DR-421): a masked key fragment, its start and end with `*`,
+//! `.`, `…` or the like between, is replaced whole too ([`masked_spans`]):
+//! by its known prefix, or by a registered value's first and last
+//! characters, of which at most four each are compared. [`masked_spans`]
+//! holds no registered value and is guarded as `key_spans` is.
+
+mod masked;
+pub use masked::masked_spans;
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -122,25 +131,35 @@ pub fn register(value: &str) {
     }
 }
 
-/// True when `text` holds a known key shape or a registered piece. For key
-/// shapes it matches exactly what am-config's secret check matched before
-/// story 2.5 (DR-012).
+/// True when `text` holds a known key shape, a registered piece or a masked
+/// key fragment (story 4.49). For whole keys it matches exactly the shapes
+/// am-config's secret check matched before story 2.5 (DR-012).
 pub fn holds_secret(text: &str) -> bool {
     if text.contains(PEM_BEGIN) && text.contains(PEM_PRIVATE) {
         return true;
     }
-    !shape_spans(text, &[]).is_empty() || !registered_spans(text).is_empty()
+    !shape_spans(text, &[]).is_empty()
+        || !registered_spans(text).is_empty()
+        || !registered_masked_spans(text).is_empty()
 }
 
-/// True when `text` holds a known key shape, or a registered value whole
-/// (raw or in one of its escaped forms), never only a piece of one: the
-/// config check's matcher (matrix row 18), so loading or writing config is
-/// no piece oracle (story 2.5, review round 3, S1).
+/// The masked key fragments of `text` (story 4.49): of a known key shape,
+/// or of a registered value.
+fn registered_masked_spans(text: &str) -> Vec<Range<usize>> {
+    let reg = REGISTRY.read().unwrap_or_else(|e| e.into_inner());
+    masked_spans(text, &reg.values)
+}
+
+/// True when `text` holds a known key shape, whole or masked (story 4.49),
+/// or a registered value whole (raw or in one of its escaped forms), never
+/// only a piece of one: the config check's matcher (matrix row 18), so
+/// loading or writing config is no piece oracle (story 2.5, review round 3,
+/// S1).
 pub fn holds_secret_whole(text: &str) -> bool {
     if text.contains(PEM_BEGIN) && text.contains(PEM_PRIVATE) {
         return true;
     }
-    if !shape_spans(text, &[]).is_empty() {
+    if !shape_spans(text, &[]).is_empty() || !masked_spans(text, &[]).is_empty() {
         return true;
     }
     let reg = REGISTRY.read().unwrap_or_else(|e| e.into_inner());
@@ -166,8 +185,8 @@ pub fn key_spans(text: &str) -> Vec<Range<usize>> {
     spans
 }
 
-/// `text` with every key-shaped token and every registered piece replaced
-/// by [`MARKER`].
+/// `text` with every key-shaped token, every registered piece and every
+/// masked key fragment replaced by [`MARKER`].
 pub fn redact(text: &str) -> String {
     let spans = secret_spans(text);
     if spans.is_empty() {
@@ -184,11 +203,12 @@ pub fn redact(text: &str) -> String {
     out
 }
 
-/// The byte ranges [`redact`] replaces in `text`: key shapes and registered
-/// pieces, sorted, overlapping ones merged.
+/// The byte ranges [`redact`] replaces in `text`: key shapes, registered
+/// pieces and masked fragments, sorted, overlapping ones merged.
 pub(crate) fn secret_spans(text: &str) -> Vec<Range<usize>> {
     let mut spans = key_spans(text);
     spans.extend(registered_spans(text));
+    spans.extend(registered_masked_spans(text));
     spans.sort_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
     let mut merged: Vec<Range<usize>> = Vec::with_capacity(spans.len());
     for span in spans {
@@ -434,10 +454,15 @@ impl StreamRedactor {
         // run also takes `+`, `/` and `=`, so the cut never falls inside a
         // base64 run with a short piece of it before the cut in the clear.
         let in_tail = self.tail.is_some();
+        // Story 4.49: a mask is kept back with the key's start before it.
         let run = text
             .char_indices()
             .rev()
-            .find(|(_, c)| !(token_char(*c) || in_tail && matches!(c, '+' | '/' | '=')))
+            .find(|(_, c)| {
+                !(token_char(*c)
+                    || masked::mask_char(*c)
+                    || in_tail && matches!(c, '+' | '/' | '='))
+            })
             .map_or(0, |(at, c)| at + c.len_utf8());
         let begin = text[floor..].rfind(PEM_BEGIN).map(|n| floor + n);
         let mut cut = run.max(floor).min(begin.unwrap_or(text.len()));

@@ -97,7 +97,9 @@ fn export_args(args: &[String]) -> Result<(String, PathBuf, PathBuf), String> {
         let slot = match word.as_str() {
             "--out" => &mut out,
             "--project" => &mut project,
-            w if w.starts_with('-') => return Err(format!("unknown option `{w}`")),
+            w if w.starts_with('-') => {
+                return Err(crate::run::unknown_option(w, &["--out", "--project"]));
+            }
             _ => {
                 if team.replace(word.clone()).is_some() {
                     return Err("give exactly one team id".into());

@@ -13,6 +13,7 @@
 
 pub mod anthropic;
 mod common;
+pub mod error_words;
 pub mod local;
 pub mod ollama_native;
 pub mod openai_compat;

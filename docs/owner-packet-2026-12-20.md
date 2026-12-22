@@ -279,7 +279,7 @@ Key and cost: same as B1.
    cd /Users/hiteshmamgain/Developer/agentic-manager && security find-generic-password -s agentic-manager -a anthropic -w | just leak-scan --needle-stdin "$HOME/Library/Application Support/agentic-manager" "$HOME/Library/Application Support/agentic-manager-projects" "$HOME/<your project folder>"
    ```
 
-   Expected: a summary like `N files, X MB read; needle (from stdin): 0 findings; key shapes: 0 findings`, exit 0. (Exit 1 = a finding, 2 = bad usage.)
+   Expected: a summary like `N files, X MB read; needle (from stdin): 0 findings; key shapes: 0 findings; masked fragments: 0 findings`, exit 0. (The last count is new since story 4.49: scans run before it did not look for masked key fragments, so run those again. Exit 1 = a finding, 2 = bad usage.)
 3. Fallback with no Keychain dialog (key shapes only):
 
    ```bash
@@ -316,7 +316,7 @@ Key: your real OpenAI API key with a little credit. Cost: one `accounts test` of
    cd /Users/hiteshmamgain/Developer/agentic-manager && security find-generic-password -s agentic-manager -a openai -w | just leak-scan --needle-stdin "$HOME/Library/Application Support/agentic-manager" "$HOME/Library/Application Support/agentic-manager-projects" "$HOME/<your project folder>"
    ```
 
-   Expected: `needle (from stdin): 0 findings; key shapes: 0 findings`. (If the Keychain account name differs, `security find-generic-password -s agentic-manager` alone, without `-w`, lists the entries' names; never print a value.)
+   Expected: `needle (from stdin): 0 findings; key shapes: 0 findings; masked fragments: 0 findings`. (If the Keychain account name differs, `security find-generic-password -s agentic-manager` alone, without `-w`, lists the entries' names; never print a value.)
 5. **Record:** whether the reply streamed, the model used, whether a limit-parameter error appeared, and the scan's summary lines; into the DR-233 (and DR-083) closing note. Never the key.
 6. **If it fails:** an error naming `max_tokens` or an unsupported parameter is the finding DR-233 exists to catch: record the exact error text (it contains no key) and stop; it goes to Sofia as a bug against 2.11's marked-model list ("the marked-model list is from docs, not a live call"). A scan finding: as B1 step 9. Undo: `"$AGENTIC" accounts remove openai`.
 
@@ -340,6 +340,6 @@ Key: the Anthropic Account from B1 (already in the Keychain; do not add it again
    cd /Users/hiteshmamgain/Developer/agentic-manager && security find-generic-password -s agentic-manager -a anthropic -w | just leak-scan --needle-stdin "$HOME/Library/Application Support/agentic-manager" "$HOME/Library/Application Support/agentic-manager-projects" "$HOME/<your project folder>"
    ```
 
-   Expected: `needle (from stdin): 0 findings; key shapes: 0 findings`, and the file count is now larger than in B2 (it includes the run's journal and log).
+   Expected: `needle (from stdin): 0 findings; key shapes: 0 findings; masked fragments: 0 findings`, and the file count is now larger than in B2 (it includes the run's journal and log).
 4. **Record:** the run's outcome (completed or the held/refused words), the scan's summary line, and that the log and journal existed. Into DR-203's closing note.
 5. **If it fails:** a finding means stop and do not release: record the path and the form it printed (never a value), revoke the key, and report to Sofia as a security bug. A refusal at step 2 (held for confirmation, budget, destination) is not a failure; record the words and, if the run could not be started at all, the row stays open.

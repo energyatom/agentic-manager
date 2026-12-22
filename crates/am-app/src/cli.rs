@@ -300,7 +300,13 @@ fn audit_redacted(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> 
     match args.first().map(String::as_str) {
         Some("export") => audit_export(&args[1..], out, err),
         Some("verify") => audit_verify(&args[1..], out, err),
-        Some(other) => audit_usage(err, &format!("unknown audit command `{other}`")),
+        Some(_) => audit_usage(
+            err,
+            &format!(
+                "audit needs `export` or `verify`. {}",
+                crate::run::NOT_REPEATED
+            ),
+        ),
         None => audit_usage(err, "audit needs `export` or `verify`"),
     }
 }
@@ -326,7 +332,7 @@ fn audit_export(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
                 _ => return audit_usage(err, "--out needs the file to write"),
             },
             w if w.starts_with('-') => {
-                return audit_usage(err, &format!("unknown option `{w}`"));
+                return audit_usage(err, &crate::run::unknown_option(w, &["--out"]));
             }
             w if project.is_none() => project = Some(w),
             _ => return audit_usage(err, "audit export takes one project folder"),

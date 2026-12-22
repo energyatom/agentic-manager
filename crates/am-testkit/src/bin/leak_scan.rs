@@ -37,11 +37,14 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let needle_stdin = args.iter().any(|a| a == "--needle-stdin");
     let patterns_only = args.iter().any(|a| a == "--patterns-only");
-    if let Some(unknown) = args
+    // Story 4.49: what was typed is not repeated (`--needle=<key>`).
+    if args
         .iter()
-        .find(|a| a.starts_with("--") && *a != "--needle-stdin" && *a != "--patterns-only")
+        .any(|a| a.starts_with('-') && *a != "--needle-stdin" && *a != "--patterns-only")
     {
-        return usage(&format!("unknown option {unknown}"));
+        return usage(
+            "an option is unknown; it is not repeated here, as it may hold a key. The value to look for is given only on stdin",
+        );
     }
     if needle_stdin == patterns_only {
         return usage("give exactly one of --needle-stdin and --patterns-only");
@@ -109,12 +112,9 @@ fn main() -> ExitCode {
             f.form
         );
     }
-    let shapes = report
-        .findings
-        .iter()
-        .filter(|f| f.form == Form::KeyShape)
-        .count();
-    let needle = report.findings.len() - shapes;
+    let of = |form: Form| report.findings.iter().filter(|f| f.form == form).count();
+    let (shapes, masked) = (of(Form::KeyShape), of(Form::Masked));
+    let needle = report.findings.len() - shapes - masked;
     let what = if needle_stdin {
         format!("needle (from stdin): {}; ", findings(needle))
     } else {
@@ -125,9 +125,10 @@ fn main() -> ExitCode {
         n => format!("{n} files"),
     };
     println!(
-        "{files}, {:.1} MB read; {what}key shapes: {}",
+        "{files}, {:.1} MB read; {what}key shapes: {}; masked fragments: {}",
         report.bytes as f64 / 1_000_000.0,
-        findings(shapes)
+        findings(shapes),
+        findings(masked)
     );
     if !empty.is_empty() {
         eprintln!(
@@ -154,7 +155,8 @@ fn findings(n: usize) -> String {
 }
 
 /// `path` relative to `~` when it is under HOME; a path that itself holds
-/// a piece of the needle or a key shape is never printed.
+/// a piece of the needle, a key shape or a masked fragment is never
+/// printed.
 fn shown(path: &Path, scanner: Option<&Scanner>) -> String {
     let text = home_relative(path);
     if scanner.is_some_and(|s| !s.scan_bytes(text.as_bytes()).is_empty()) {

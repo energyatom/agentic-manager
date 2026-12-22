@@ -79,6 +79,36 @@ async fn runs_to_success_and_settles_from_usage() {
     assert!(l.iter().all(|e| e.settled_micro_usd == Some(4500)));
 }
 
+/// Story 4.49 (AD-17; DR-421): a provider's error that echoes a masked key
+/// is stored, and returned, redacted, whichever adapter made it.
+#[tokio::test]
+async fn a_provider_error_is_journaled_redacted() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let store = am_store::Store::open(&db).unwrap();
+    let w = store.writer();
+    let llm = Arc::new(FakeLlm::new(vec![ScriptedTurn::fail(
+        am_domain::ProviderError::Http {
+            status: 401,
+            body: "Incorrect API key provided: sk-proj-Q7z****w9Kx".into(),
+            retry_after_ms: None,
+        },
+    )]));
+    let wf = wf();
+    let run = create_run(&w, system("test"), &wf, "manual").unwrap();
+    let failed = drive_run(&db, &w, llm, &wf, &run, CancellationToken::new())
+        .await
+        .expect_err("the call is refused")
+        .to_string();
+    let steps = am_store::Reader::open(&db).unwrap().steps(&run).unwrap();
+    let stored = steps[0].output.clone().expect("the failed step's words");
+    for text in [&failed, &stored] {
+        assert!(text.contains("401"), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
+        assert!(!text.contains("Q7z") && !text.contains("w9Kx"), "{text}");
+    }
+}
+
 #[tokio::test]
 async fn cancel_settles_at_reservation_when_usage_missing() {
     let dir = tempfile::tempdir().unwrap();
