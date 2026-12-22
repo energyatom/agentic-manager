@@ -23,7 +23,9 @@
 //!    none` needs no `secret_ref`, at `http://127.0.0.1:<port>` only; any
 //!    other pairing refuses). An Account whose latest
 //!    record is `account_listed` (story 2.13: listed unconfirmed by
-//!    `accounts migrate`) is refused naming `agentic accounts change <id>`.
+//!    `accounts migrate`) is refused naming `agentic accounts change <id>`,
+//!    and one whose key replacement did not finish (story 4.48) naming
+//!    `agentic accounts change <id> --new-key`.
 //!
 //! A hash that fails while another process holds `user.lock`, or after
 //! which the file or its History moved (a write that finished between the
@@ -70,6 +72,9 @@ pub enum Refused {
     /// `account_listed` record with no confirmation after it): no key is
     /// used until `agentic accounts change <id>` confirms it.
     Unconfirmed,
+    /// Story 4.48: `change <id> --new-key` ended its confirmation and did
+    /// not finish: no key is used until that command runs again.
+    KeyNotReplaced,
     /// Story 2.10: confirmed with a key, but its entry has no `secret_ref`.
     KeyedWithoutLine,
     /// Story 2.10: confirmed with no key, but its entry has a `secret_ref`.
@@ -98,6 +103,7 @@ impl Refused {
             }
             Refused::Interrupted => interrupted_words(),
             Refused::Unconfirmed => unconfirmed_words(id),
+            Refused::KeyNotReplaced => key_not_replaced_words(id),
             Refused::KeyedWithoutLine => keyed_without_line_words(id),
             Refused::KeylessWithLine => keyless_with_line_words(id),
         }
@@ -134,6 +140,15 @@ pub fn interrupted_words() -> String {
 pub fn unconfirmed_words(id: &str) -> String {
     format!(
         "'{id}' was moved to this Mac's Accounts unconfirmed (by `agentic accounts migrate`), so no key is used for it until you confirm it with `agentic accounts change {id}`, which asks for a new key"
+    )
+}
+
+/// The words for an Account whose key replacement did not finish (story
+/// 4.48).
+pub fn key_not_replaced_words(id: &str) -> String {
+    format!(
+        "a replacement of the key of '{id}' did not finish, so no key is used for it until you finish with `{}` in a terminal, typing the new key again",
+        new_key_command(id)
     )
 }
 
@@ -303,6 +318,13 @@ impl Destination {
         if note.args.get("kind").map(String::as_str) != Some("account_key_set") {
             return None;
         }
+        Self::key_for(note)
+    }
+
+    /// The destination in a note's `key_for_…` fields: an
+    /// `account_key_set`'s, or that of the `account_removed` a replacement
+    /// of the key starts with (story 4.48). `None` when it has none.
+    fn key_for(note: &ConfigNote) -> Option<Destination> {
         let get = |key: &str| note.args.get(&format!("key_for_{key}")).cloned();
         Some(Destination {
             provider: get("provider")?,
@@ -456,60 +478,94 @@ pub(crate) fn notes_after(places: &Places, id: &str, seq: i64) -> Result<Vec<Str
         .collect())
 }
 
-/// Where an interrupted provider change of `id` was going (story 2.14,
-/// review fix Adversarial 1): its latest records are a `provider_change`
-/// `account_removed` and then an `account_key_set`, so the Keychain entry
-/// holds a key typed for that destination.
-pub(crate) struct Pending {
+/// The `reason` of the `account_removed` that a provider change or a first
+/// confirmation with a new key (story 2.14) starts with.
+pub(crate) const PROVIDER_CHANGE: &str = "provider_change";
+/// The `reason` of the one that `change <id> --new-key` starts with (story
+/// 4.48).
+pub(crate) const KEY_REPLACED: &str = "key_replaced";
+
+/// A replacement of `id`'s key that did not finish (story 2.14, review fix
+/// Adversarial 1; story 4.48): its latest record is an `account_removed`
+/// with a `reason` above and the `key_for_…` destination of the new key, or
+/// the `account_key_set` after it.
+pub(crate) struct Unfinished {
+    /// Where the new key was to be sent.
     pub dest: Destination,
-    /// The `base_url` typed for it (none for a provider with one endpoint).
+    /// The `base_url` typed for it: known once the key was set, and none
+    /// for a provider with one endpoint.
     pub base_url: Option<String>,
+    /// It was `change <id> --new-key`, not a provider change.
+    pub key_replaced: bool,
+    /// The Keychain entry holds the key typed for `dest`.
+    pub key_set: bool,
 }
 
-impl Pending {
-    /// The flags that finish the change: `--provider P[ --base-url U]`.
-    pub fn flags(&self) -> String {
-        match &self.base_url {
-            Some(url) => format!("--provider {} --base-url {url}", self.dest.provider),
-            None => format!("--provider {}", self.dest.provider),
-        }
-    }
-}
-
-/// The interrupted provider change of `id`, if any (see [`Pending`]).
-pub(crate) fn pending_change(places: &Places, id: &str) -> Result<Option<Pending>, String> {
+/// The replacement of `id`'s key that did not finish, if any (see
+/// [`Unfinished`]).
+pub(crate) fn unfinished(places: &Places, id: &str) -> Result<Option<Unfinished>, String> {
     let reader = crate::user::reader(places)?;
     let all = all_notes(&reader, id)?;
-    let kind = |n: &ConfigNote| n.args.get("kind").cloned().unwrap_or_default();
-    let mut rev = all.iter().rev();
-    let (Some(set), Some(removed)) = (rev.next(), rev.next()) else {
-        return Ok(None);
+    let is = |n: &ConfigNote, kind: &str| n.args.get("kind").is_some_and(|k| k == kind);
+    let (removed, set) = match all.as_slice() {
+        [.., removed, set] if is(set, "account_key_set") => (removed, Some(set)),
+        [.., removed] => (removed, None),
+        [] => return Ok(None),
     };
-    if kind(set) != "account_key_set"
-        || kind(removed) != "account_removed"
-        || removed.args.get("reason").map(String::as_str) != Some("provider_change")
-    {
+    let reason = removed.args.get("reason").map(String::as_str);
+    if !is(removed, "account_removed") || !matches!(reason, Some(PROVIDER_CHANGE | KEY_REPLACED)) {
         return Ok(None);
     }
-    let base_url = set.args.get("key_for_base_url").cloned();
-    // Never a URL the secret check flags (review follow-up): no flags are
-    // offered for it.
-    if base_url
-        .as_deref()
-        .is_some_and(am_config::looks_like_a_secret)
-    {
-        return Ok(None);
-    }
-    Ok(Destination::key_set(set).map(|dest| Pending { dest, base_url }))
+    Ok(
+        Destination::key_for(set.unwrap_or(removed)).map(|dest| Unfinished {
+            dest,
+            base_url: set.and_then(|n| n.args.get("key_for_base_url").cloned()),
+            key_replaced: reason == Some(KEY_REPLACED),
+            key_set: set.is_some(),
+        }),
+    )
 }
 
-/// The command that confirms `id`: `agentic accounts change <id>`, with the
-/// exact flags of an interrupted provider change when there is one.
+/// The unfinished replacement whose new key the Keychain entry already
+/// holds, which `change <id>` with no flags finishes at its destination.
+/// Never one whose URL the secret check flags (review follow-up): it is
+/// neither used nor offered.
+pub(crate) fn pending_change(places: &Places, id: &str) -> Result<Option<Unfinished>, String> {
+    Ok(unfinished(places, id)?.filter(|u| {
+        u.key_set
+            && !u
+                .base_url
+                .as_deref()
+                .is_some_and(am_config::looks_like_a_secret)
+    }))
+}
+
+/// The command that confirms `id`: `agentic accounts change <id>`, with
+/// `--new-key` for an interrupted key replacement (story 4.48) and the
+/// exact flags, `--provider P[ --base-url U]`, of an interrupted provider
+/// change.
 pub(crate) fn change_command(places: &Places, id: &str) -> String {
+    if let Ok(Some(Unfinished {
+        key_replaced: true, ..
+    })) = unfinished(places, id)
+    {
+        return new_key_command(id);
+    }
     match pending_change(places, id) {
-        Ok(Some(p)) => format!("agentic accounts change {id} {}", p.flags()),
+        Ok(Some(Unfinished { dest, base_url, .. })) => {
+            let url = base_url.map_or_else(String::new, |url| format!(" --base-url {url}"));
+            format!(
+                "agentic accounts change {id} --provider {}{url}",
+                dest.provider
+            )
+        }
         _ => format!("agentic accounts change {id}"),
     }
+}
+
+/// `agentic accounts change <id> --new-key` (story 4.48).
+fn new_key_command(id: &str) -> String {
+    format!("agentic accounts change {id} --new-key")
 }
 
 fn done(result: Result<Confirmed, Refused>) -> Once {
@@ -586,7 +642,11 @@ fn once(places: &Places, id: &str) -> Once {
         ))));
     };
     let Some(confirmed) = Destination::of(latest) else {
-        let why = if latest.args.get("reason").map(String::as_str) == Some("provider_change") {
+        let reason = latest.args.get("reason").map(String::as_str);
+        if reason == Some(KEY_REPLACED) {
+            return done(Err(Refused::KeyNotReplaced));
+        }
+        let why = if reason == Some(PROVIDER_CHANGE) {
             format!(
                 "a confirmation of '{id}' with a new key ended its last confirmation and did not finish; finish it with `{}`",
                 change_command(places, id)

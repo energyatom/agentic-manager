@@ -68,6 +68,9 @@ mod net_rig;
 const CANARY: &str = "sk-ant-canary-change-0a1b2c3d4e5f-WXYZ";
 const ROUTER_CANARY: &str = "sk-or-canary-change-1a2b3c4d-RTRT";
 const NEW_CANARY: &str = "sk-new-canary-change-5e5e5e5e-NEWK";
+/// Story 4.48: new keys of an `anthropic` Account, with its prefix.
+const ROTATED: &str = "sk-ant-canary-rotated-7c7c7c7c-ROTA";
+const SECOND_ROTATED: &str = "sk-ant-canary-again-8d8d8d8d-ROTB";
 const USER_FILE: &str = "accounts.yaml";
 const REMOTE_URL: &str = "https://openrouter.example/api/v1";
 const NEW_REMOTE_URL: &str = "https://router2.example/api/v1";
@@ -235,6 +238,9 @@ struct Recording {
     calls: Mutex<Vec<String>>,
     refuse_set: AtomicBool,
     refuse_delete: AtomicBool,
+    /// Story 4.48: the process dies at this step (a panic): `before
+    /// delete`, `after delete` or `after set`.
+    crash_at: Mutex<Option<&'static str>>,
 }
 
 impl Recording {
@@ -244,7 +250,13 @@ impl Recording {
             calls: Mutex::new(Vec::new()),
             refuse_set: AtomicBool::new(false),
             refuse_delete: AtomicBool::new(false),
+            crash_at: Mutex::new(None),
         })
+    }
+
+    fn crash_if(&self, step: &str) {
+        let at = *self.crash_at.lock().unwrap();
+        assert!(at != Some(step), "injected crash {step}");
     }
 
     fn calls(&self) -> Vec<String> {
@@ -274,14 +286,19 @@ impl SecretStore for Recording {
         if self.refuse_set.load(Ordering::SeqCst) {
             return Err(SecretError::Store("the keychain is locked".into()));
         }
-        self.inner.set(account, secret)
+        let done = self.inner.set(account, secret);
+        self.crash_if("after set");
+        done
     }
     fn delete(&self, account: &str) -> Result<(), SecretError> {
         self.calls.lock().unwrap().push(format!("delete:{account}"));
         if self.refuse_delete.load(Ordering::SeqCst) {
             return Err(SecretError::Store("the keychain is locked".into()));
         }
-        self.inner.delete(account)
+        self.crash_if("before delete");
+        let done = self.inner.delete(account);
+        self.crash_if("after delete");
+        done
     }
 }
 
@@ -1077,7 +1094,7 @@ async fn a_first_confirmation_takes_a_new_key() {
     assert!(line.contains("unconfirmed"), "{line}");
     let history = env.history().len();
 
-    let kit = Kit::typing(&keychain, &["spare", YES, NEW_CANARY]);
+    let kit = Kit::typing(&keychain, &["spare", YES, ROTATED]);
     let ran = kit.run(&env, &["change", "spare"]).await;
 
     assert_eq!(ran.code, 0, "{}", ran.all());
@@ -1085,7 +1102,7 @@ async fn a_first_confirmation_takes_a_new_key() {
         kit.calls(),
         vec!["delete:spare".to_string(), "set:spare".to_string()]
     );
-    assert_eq!(kit.key("spare").as_deref(), Some(NEW_CANARY));
+    assert_eq!(kit.key("spare").as_deref(), Some(ROTATED));
     assert!(ran.shown.contains("api.anthropic.com"), "{}", ran.shown);
     let audit = env.audit();
     let removed = records_of(&audit, "account_removed", "spare");
@@ -1122,8 +1139,8 @@ async fn a_first_confirmation_takes_a_new_key() {
     let sent = test_on_wire(&env, &keychain, "spare", &[]).await;
     assert_eq!(sent.code, 0, "{}", sent.all);
     assert!(sent.hops[0].url.starts_with("https://api.anthropic.com/"));
-    assert!(sent.carried(NEW_CANARY) && !sent.carried(CANARY));
-    assert_no_key_leaked(&env, &[&ran], &[CANARY, NEW_CANARY]);
+    assert!(sent.carried(ROTATED) && !sent.carried(CANARY));
+    assert_no_key_leaked(&env, &[&ran], &[CANARY, ROTATED]);
 }
 
 /// A first confirmation also covers an Account whose record a `remove`
@@ -1166,7 +1183,7 @@ async fn an_account_whose_record_a_remove_ended_is_confirmed_by_change() {
         sent.all
     );
 
-    let kit = Kit::typing(&keychain, &["cloud", YES, NEW_CANARY]);
+    let kit = Kit::typing(&keychain, &["cloud", YES, ROTATED]);
     let ran = kit.run(&env, &["change", "cloud"]).await;
     assert_eq!(ran.code, 0, "{}", ran.all());
     assert_eq!(
@@ -1182,7 +1199,7 @@ async fn an_account_whose_record_a_remove_ended_is_confirmed_by_change() {
     );
     let sent = test_on_wire(&env, &keychain, "cloud", &[]).await;
     assert_eq!(sent.code, 0, "{}", sent.all);
-    assert!(sent.carried(NEW_CANARY) && !sent.carried(CANARY));
+    assert!(sent.carried(ROTATED) && !sent.carried(CANARY));
 }
 
 /// Empty key: an empty answer at the key prompt writes nothing and makes no
@@ -1675,7 +1692,7 @@ async fn a_remote_http_mcp_server_refuses_no_account_command() {
         ],
     );
     cloud(&env, &keychain).await;
-    add(&env, &keychain, "cloud2", "anthropic", None, ROUTER_CANARY).await;
+    add(&env, &keychain, "cloud2", "anthropic", None, ROTATED).await;
 
     let kit = Kit::typing(&keychain, &["cloud", YES, NEW_CANARY]);
     let ran = kit
@@ -2215,4 +2232,935 @@ async fn an_address_change_is_refused_when_a_removal_commits_while_it_waits() {
     let sent = test_on_wire(&env, &keychain, "router", &["--model", "m"]).await;
     assert_eq!(sent.code, 1, "{}", sent.all);
     assert_eq!((sent.gets, sent.hops.len()), (0, 0));
+}
+
+// ===================== story 4.48: `change <id> --new-key`, and the key shape
+
+/// `cloud` (anthropic) with its key replaced.
+const NEW_KEY: [&str; 3] = ["change", "cloud", "--new-key"];
+/// What finishes an interrupted replacement of `cloud`'s key.
+const FINISH: &str = "agentic accounts change cloud --new-key";
+
+/// Runs the command on its own thread and tells whether it crashed there
+/// (a panic injected by [`Recording::crash_at`]).
+fn crashes(kit: &Kit, env: &Env, args: &[&str]) -> bool {
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(kit.run(env, args))
+                .code
+        })
+        .join()
+        .is_err()
+    })
+}
+
+/// No key of `id` is used, and every place that says so names
+/// `change <id> --new-key`, never the flags of a provider change and never
+/// a removal.
+async fn refused_naming_new_key(env: &Env, keychain: &Arc<FakeSecretStore>, id: &str, at: &str) {
+    let finish = format!("agentic accounts change {id} --new-key");
+    let sent = test_on_wire(env, keychain, id, &["--model", "m"]).await;
+    assert_eq!(sent.code, 1, "{at}: {}", sent.all);
+    assert_eq!((sent.gets, sent.hops.len()), (0, 0), "{at}: no key used");
+    let line = list_line(env, keychain, id).await;
+    assert!(line.contains("unconfirmed"), "{at}: {line}");
+    let checked = am_app::key_use::check(&env.places, id)
+        .err()
+        .unwrap_or_else(|| panic!("{at}: the key-use check refuses"))
+        .words(id);
+    for words in [&sent.all, &line, &checked] {
+        assert!(words.contains(&finish), "{at}: {words}");
+        assert!(!words.contains("--provider"), "{at}: {words}");
+        assert!(!words.contains("--base-url"), "{at}: {words}");
+        assert!(!words.contains("was removed"), "{at}: {words}");
+    }
+}
+
+/// The app writes `id`'s entry with no confirmation record, as a write
+/// whose record was never committed leaves it.
+fn app_moves(env: &Env, id: &str, provider: &str, url: Option<&str>, key: am_config::KeyState) {
+    let writer = env.user_writer();
+    let now = am_config::accounts_file(env.places.user.dir());
+    writer
+        .apply_with_audit_any(
+            owner(),
+            am_config::change_account_edit(&now, id, provider, url, key).unwrap(),
+            now.sha256.as_deref().unwrap(),
+            Vec::new(),
+        )
+        .unwrap();
+}
+
+/// `change <id> --new-key` is refused before any prompt, with no Keychain
+/// call and nothing written; gives its words.
+async fn refused_before_any_prompt(
+    env: &Env,
+    keychain: &Arc<FakeSecretStore>,
+    id: &str,
+    at: &str,
+) -> String {
+    let before = env.state();
+    let kit = Kit::typing(keychain, &[id, YES, ROTATED]);
+    let ran = kit.run(env, &["change", id, "--new-key"]).await;
+    assert_eq!(ran.code, 1, "{at}: {}", ran.all());
+    assert_eq!(kit.term.reads(), 0, "{at}: no prompt");
+    assert_eq!(ran.shown, "", "{at}: no sentence");
+    assert!(kit.calls().is_empty(), "{at}: {:?}", kit.calls());
+    assert_eq!(env.state(), before, "{at}: nothing written");
+    ran.err
+}
+
+/// Row 1: the id and `yes`, then a new key: one delete, one set, no read of
+/// the old key; the file and every project stay as they were; one History
+/// entry and the records name the replacement; only the new key is sent.
+#[tokio::test]
+async fn a_new_key_replaces_only_the_key() {
+    let env = env();
+    let keychain = FakeSecretStore::new();
+    let here = env.naming("here", "cloud");
+    let gone = env.unreachable("gone", "cloud");
+    cloud(&env, &keychain).await;
+    let file = env.user_text();
+    let project = snapshot(&here);
+    let history = env.history().len();
+
+    let kit = Kit::typing(&keychain, &["cloud", YES, ROTATED]);
+    let ran = kit.run(&env, &NEW_KEY).await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert_eq!(kit.calls(), vec!["delete:cloud", "set:cloud"]);
+    assert_eq!(kit.term.echo_reads(), vec![true, true, false]);
+    assert_eq!(kit.term.timeouts()[0], Some(Duration::from_secs(120)));
+    assert_eq!(kit.key("cloud").as_deref(), Some(ROTATED));
+    for part in [
+        "'cloud'",
+        "anthropic",
+        "api.anthropic.com",
+        "seats/alpha.md",
+        "not checked",
+        "revoke",
+        &here.display().to_string(),
+        &gone,
+    ] {
+        assert!(ran.shown.contains(part), "{part}: {}", ran.shown);
+    }
+    assert!(!ran.shown.contains("held until"), "{}", ran.shown);
+    let last = ran.out.lines().last().unwrap_or_default();
+    assert!(
+        last.contains("old key still works") && last.contains("revoke"),
+        "{}",
+        ran.out
+    );
+
+    assert_eq!(env.user_text(), file, "the Accounts file is byte-identical");
+    assert_eq!(snapshot(&here), project, "the project is byte-identical");
+    let entries = env.history();
+    assert_eq!(entries.len(), history + 1);
+    let entry = entries.last().unwrap();
+    assert_eq!(entry.before, entry.after);
+    assert_eq!(entry.actor, owner());
+
+    let audit = env.audit();
+    let removed = records_of(&audit, "account_removed", "cloud");
+    let set = records_of(&audit, "account_key_set", "cloud");
+    let added = records_of(&audit, "account_added", "cloud");
+    assert_eq!((removed.len(), set.len(), added.len()), (1, 1, 2));
+    assert!(has(&removed[0], "reason", "key_replaced"), "{}", removed[0]);
+    for note in [&removed[0], &set[0]] {
+        for (key, value) in [
+            ("key_for_provider", "anthropic"),
+            ("key_for_scheme", "https"),
+            ("key_for_host", "api.anthropic.com"),
+            ("key_for_port", "443"),
+        ] {
+            assert!(has(note, key, value), "{key}={value}: {note}");
+        }
+    }
+    for (key, value) in [
+        ("provider", "anthropic"),
+        ("scheme", "https"),
+        ("host", "api.anthropic.com"),
+        ("port", "443"),
+        ("key", "stored"),
+        ("replaces", "anthropic https://api.anthropic.com:443"),
+        ("confirmation", "typed_id_yes_new_key"),
+    ] {
+        assert!(has(&added[1], key, value), "{key}={value}: {}", added[1]);
+    }
+    assert!(seq_of(&removed[0]) < seq_of(&set[0]));
+    assert!(seq_of(&set[0]) < seq_of(&added[1]));
+    assert_committed_with(&audit, &added[1], &entry.id);
+
+    let sent = test_on_wire(&env, &keychain, "cloud", &[]).await;
+    assert_eq!(sent.code, 0, "{}", sent.all);
+    assert!(sent.carried(ROTATED) && !sent.carried(CANARY));
+    assert_no_key_leaked(&env, &[&ran], &[CANARY, ROTATED]);
+}
+
+/// Row 1, an `openai-compatible` Account: its address stays.
+#[tokio::test]
+async fn a_new_key_of_a_compatible_account_keeps_its_address() {
+    let env = env();
+    let keychain = FakeSecretStore::new();
+    router(&env, &keychain).await;
+    let file = env.user_text();
+    let kit = Kit::typing(&keychain, &["router", YES, NEW_CANARY]);
+    let ran = kit.run(&env, &["change", "router", "--new-key"]).await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert_eq!(kit.calls(), vec!["delete:router", "set:router"]);
+    assert!(ran.shown.contains(REMOTE_URL), "{}", ran.shown);
+    assert_eq!(env.user_text(), file);
+    let sent = test_on_wire(&env, &keychain, "router", &["--model", "m"]).await;
+    assert!(sent.hops[0].url.starts_with("https://openrouter.example/"));
+    assert!(sent.carried(NEW_CANARY) && !sent.carried(ROUTER_CANARY));
+}
+
+/// Row 2: every way of not confirming, and a stdin that is no terminal.
+#[tokio::test]
+async fn a_refused_new_key_makes_no_keychain_call_and_writes_nothing() {
+    let env = env();
+    let keychain = FakeSecretStore::new();
+    cloud(&env, &keychain).await;
+    let before = env.state();
+    type Script = fn(&FakeTerminal);
+    let ways: [(&str, i32, Script); 9] = [
+        ("a wrong id", 1, |t| {
+            t.line("clod");
+            t.line(YES);
+            t.line(ROTATED);
+        }),
+        ("no", 1, |t| {
+            t.line("cloud");
+            t.line("no");
+            t.line(ROTATED);
+        }),
+        ("y", 1, |t| {
+            t.line("cloud");
+            t.line("y");
+            t.line(ROTATED);
+        }),
+        ("the id times out", 1, |t| t.time_out()),
+        ("Ctrl-C at the id", 130, |t| t.interrupt()),
+        ("Ctrl-C at yes", 130, |t| {
+            t.line("cloud");
+            t.interrupt();
+        }),
+        ("Ctrl-C at the key", 130, |t| {
+            t.line("cloud");
+            t.line(YES);
+            t.interrupt();
+        }),
+        ("Ctrl-C after the key", 130, |t| {
+            t.line("cloud");
+            t.line(YES);
+            t.line(ROTATED);
+            t.interrupt();
+        }),
+        ("an empty key", 1, |t| {
+            t.line("cloud");
+            t.line(YES);
+            t.line("  ");
+        }),
+    ];
+    for (what, code, script) in ways {
+        let kit = Kit::new(FakeTerminal::new(), &keychain);
+        script(&kit.term);
+        let ran = kit.run(&env, &NEW_KEY).await;
+        assert_eq!(ran.code, code, "{what}: {}", ran.all());
+        assert!(kit.calls().is_empty(), "{what}: {:?}", kit.calls());
+        assert_eq!(env.state(), before, "{what}: nothing written");
+        assert!(kit.term.echo(), "{what}: echo is back");
+    }
+    let kit = Kit::new(FakeTerminal::piped(), &keychain);
+    let ran = kit.run(&env, &NEW_KEY).await;
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    assert!(ran.err.contains("interactive terminal"), "{}", ran.err);
+    assert_eq!((kit.term.reads(), kit.calls().len()), (0, 0));
+    assert_eq!(env.state(), before);
+    let sent = test_on_wire(&env, &keychain, "cloud", &[]).await;
+    assert!(sent.code == 0 && sent.carried(CANARY), "{}", sent.all);
+}
+
+/// Row 3: the process dies before the delete, after it, after the set
+/// (before `account_key_set`), and in the last write (after that note).
+#[tokio::test]
+async fn a_crash_at_any_step_is_finished_by_the_same_command() {
+    for at in [
+        "before delete",
+        "after delete",
+        "after set",
+        "before the rename",
+        "after the rename",
+    ] {
+        let env = env();
+        let keychain = FakeSecretStore::new();
+        cloud(&env, &keychain).await;
+        let file = env.user_text();
+        let kit = Kit::typing(&keychain, &["cloud", YES, ROTATED]);
+        let point = match at {
+            "before the rename" => Some(am_config::FailPoint::BeforeRename),
+            "after the rename" => Some(am_config::FailPoint::AfterRename),
+            _ => None,
+        };
+        if point.is_some() {
+            let app_data = env.app_data();
+            am_app::runtime::testing::fail_writer_at(&app_data, point);
+            let ran = kit.run(&env, &NEW_KEY).await;
+            am_app::runtime::testing::fail_writer_at(&app_data, None);
+            assert_eq!(ran.code, 1, "{at}: {}", ran.all());
+            assert!(ran.err.contains(FINISH), "{at}: {}", ran.err);
+            assert!(!ran.err.contains("--provider"), "{at}: {}", ran.err);
+        } else {
+            *kit.store.crash_at.lock().unwrap() = Some(at);
+            assert!(crashes(&kit, &env, &NEW_KEY), "{at}: it crashed");
+        }
+        let audit = env.audit();
+        assert_eq!(records_of(&audit, "account_removed", "cloud").len(), 1);
+        assert_eq!(
+            records_of(&audit, "account_key_set", "cloud").len(),
+            usize::from(point.is_some()),
+            "{at}"
+        );
+        refused_naming_new_key(&env, &keychain, "cloud", at).await;
+        assert_eq!(env.user_text(), file, "{at}");
+
+        let again = Kit::typing(&keychain, &["cloud", YES, SECOND_ROTATED]);
+        let ran = again.run(&env, &NEW_KEY).await;
+        assert_eq!(ran.code, 0, "{at}: {}", ran.all());
+        assert_eq!(again.calls(), vec!["delete:cloud", "set:cloud"], "{at}");
+        assert_eq!(env.user_text(), file, "{at}");
+        let sent = test_on_wire(&env, &keychain, "cloud", &[]).await;
+        assert_eq!(sent.code, 0, "{at}: {}", sent.all);
+        assert!(sent.carried(SECOND_ROTATED), "{at}");
+        assert!(!sent.carried(CANARY) && !sent.carried(ROTATED), "{at}");
+        assert_no_key_leaked(&env, &[&ran], &[CANARY, ROTATED, SECOND_ROTATED]);
+    }
+}
+
+/// Row 4: a Keychain that refuses the delete, or the set.
+#[tokio::test]
+async fn a_keychain_failure_names_new_key_as_the_way_to_finish() {
+    for delete in [true, false] {
+        let env = env();
+        let keychain = FakeSecretStore::new();
+        cloud(&env, &keychain).await;
+        let kit = Kit::typing(&keychain, &["cloud", YES, ROTATED]);
+        kit.store.refuse_delete.store(delete, Ordering::SeqCst);
+        kit.store.refuse_set.store(!delete, Ordering::SeqCst);
+        let ran = kit.run(&env, &NEW_KEY).await;
+        assert_eq!(ran.code, 1, "{}", ran.all());
+        assert!(ran.err.contains("Keychain"), "{}", ran.err);
+        assert!(ran.err.contains(FINISH), "{}", ran.err);
+        assert!(!ran.err.contains("--provider"), "{}", ran.err);
+        refused_naming_new_key(&env, &keychain, "cloud", "a refusing Keychain").await;
+        let again = Kit::typing(&keychain, &["cloud", YES, ROTATED]);
+        let ran = again.run(&env, &NEW_KEY).await;
+        assert_eq!(ran.code, 0, "{}", ran.all());
+        assert_no_key_leaked(&env, &[&ran], &[CANARY, ROTATED]);
+    }
+}
+
+/// Row 5: an Account `migrate` left unconfirmed: the sentence shows where
+/// the file sends its calls before the id is asked; then it is confirmed.
+#[tokio::test]
+async fn new_key_completes_a_first_confirmation() {
+    let env = env();
+    let keychain = FakeSecretStore::with("spare", CANARY);
+    listed_unconfirmed(&env, "spare");
+    let before = env.state();
+    let kit = Kit::typing(&keychain, &["no"]);
+    let ran = kit.run(&env, &["change", "spare", "--new-key"]).await;
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    assert!(
+        ran.shown
+            .contains("provider anthropic at https://api.anthropic.com:443"),
+        "the file's destination, before the id: {}",
+        ran.shown
+    );
+    assert_eq!(env.state(), before);
+
+    let kit = Kit::typing(&keychain, &["spare", YES, ROTATED]);
+    let ran = kit.run(&env, &["change", "spare", "--new-key"]).await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert_eq!(kit.calls(), vec!["delete:spare", "set:spare"]);
+    let audit = env.audit();
+    let removed = records_of(&audit, "account_removed", "spare");
+    assert!(has(&removed[0], "reason", "key_replaced"), "{}", removed[0]);
+    let added = records_of(&audit, "account_added", "spare");
+    assert!(has(&added[0], "replaces", "none"), "{}", added[0]);
+    let sent = test_on_wire(&env, &keychain, "spare", &[]).await;
+    assert!(sent.code == 0 && sent.carried(ROTATED), "{}", sent.all);
+    assert!(!sent.carried(CANARY));
+}
+
+/// Row 5: that finishing run interrupted in turn, before and after
+/// `account_key_set`.
+#[tokio::test]
+async fn an_interrupted_first_confirmation_names_new_key() {
+    for at in ["after delete", "after the note"] {
+        let env = env();
+        let keychain = FakeSecretStore::with("spare", CANARY);
+        listed_unconfirmed(&env, "spare");
+        let args = ["change", "spare", "--new-key"];
+        let kit = Kit::typing(&keychain, &["spare", YES, ROTATED]);
+        if at == "after delete" {
+            *kit.store.crash_at.lock().unwrap() = Some(at);
+            assert!(crashes(&kit, &env, &args), "{at}");
+        } else {
+            let app_data = env.app_data();
+            let point = Some(am_config::FailPoint::BeforeRename);
+            am_app::runtime::testing::fail_writer_at(&app_data, point);
+            let ran = kit.run(&env, &args).await;
+            am_app::runtime::testing::fail_writer_at(&app_data, None);
+            assert_eq!(ran.code, 1, "{}", ran.all());
+        }
+        refused_naming_new_key(&env, &keychain, "spare", at).await;
+        let again = Kit::typing(&keychain, &["spare", YES, ROTATED]);
+        let ran = again.run(&env, &args).await;
+        assert_eq!(ran.code, 0, "{at}: {}", ran.all());
+    }
+}
+
+/// Row 6: the file names another provider, host, port or key state than the
+/// live record.
+#[tokio::test]
+async fn a_moved_destination_is_never_confirmed_by_new_key() {
+    use am_config::KeyState::{None as Keyless, Stored};
+    let moves = [
+        ("another provider", "openai", None, Stored),
+        (
+            "another host",
+            "openai-compatible",
+            Some("https://router2.example/api/v1"),
+            Stored,
+        ),
+        (
+            "another port",
+            "openai-compatible",
+            Some(LOOPBACK_OTHER_PORT),
+            Stored,
+        ),
+        ("no key", "openai-compatible", Some(LOOPBACK_URL), Keyless),
+    ];
+    for (what, provider, url, key) in moves {
+        let env = env();
+        let keychain = FakeSecretStore::new();
+        add(
+            &env,
+            &keychain,
+            "llama",
+            "openai-compatible",
+            Some(LOOPBACK_URL),
+            ROUTER_CANARY,
+        )
+        .await;
+        app_moves(&env, "llama", provider, url, key);
+        let err = refused_before_any_prompt(&env, &keychain, "llama", what).await;
+        assert!(
+            err.contains("provider openai-compatible at http://127.0.0.1:8080"),
+            "{what}: what was confirmed: {err}"
+        );
+        assert!(
+            err.contains("`agentic accounts change llama`"),
+            "{what}: the destination change: {err}"
+        );
+    }
+
+    // The other key state: confirmed with no key, the file with one.
+    let env = env();
+    let keychain = FakeSecretStore::new();
+    let kit = Kit::typing(&keychain, &["llama"]);
+    let ran = kit
+        .run(
+            &env,
+            &[
+                "add",
+                "llama",
+                "--provider",
+                "openai-compatible",
+                "--base-url",
+                LOOPBACK_URL,
+                "--no-key",
+            ],
+        )
+        .await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    app_moves(
+        &env,
+        "llama",
+        "openai-compatible",
+        Some(LOOPBACK_URL),
+        Stored,
+    );
+    let err = refused_before_any_prompt(&env, &keychain, "llama", "a key").await;
+    assert!(err.contains("`agentic accounts change llama`"), "{err}");
+}
+
+/// Row 6, as it really arises: an address change whose file write landed
+/// and whose record did not.
+#[tokio::test]
+async fn an_unsettled_address_change_is_never_confirmed_by_new_key() {
+    let env = env();
+    let keychain = FakeSecretStore::new();
+    router(&env, &keychain).await;
+    let app_data = env.app_data();
+    let point = Some(am_config::FailPoint::AfterRename);
+    am_app::runtime::testing::fail_writer_at(&app_data, point);
+    let kit = Kit::typing(&keychain, &["router", YES]);
+    let ran = kit
+        .run(&env, &["change", "router", "--base-url", NEW_REMOTE_URL])
+        .await;
+    am_app::runtime::testing::fail_writer_at(&app_data, None);
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    assert!(env.user_text().unwrap().contains(NEW_REMOTE_URL));
+    let err = refused_before_any_prompt(&env, &keychain, "router", "unsettled").await;
+    assert!(err.contains("`agentic accounts change router`"), "{err}");
+}
+
+/// Row 7: a provider change interrupted before and after its
+/// `account_key_set` note, the file still at the old destination.
+#[tokio::test]
+async fn new_key_never_finishes_a_provider_change() {
+    for noted in [false, true] {
+        let env = env();
+        let keychain = FakeSecretStore::new();
+        cloud(&env, &keychain).await;
+        let kit = Kit::typing(&keychain, &["cloud", YES, NEW_CANARY]);
+        if noted {
+            let app_data = env.app_data();
+            let point = Some(am_config::FailPoint::BeforeRename);
+            am_app::runtime::testing::fail_writer_at(&app_data, point);
+            let ran = kit.run(&env, &TO_ROUTER).await;
+            am_app::runtime::testing::fail_writer_at(&app_data, None);
+            assert_eq!(ran.code, 1, "{}", ran.all());
+        } else {
+            kit.store.refuse_set.store(true, Ordering::SeqCst);
+            let ran = kit.run(&env, &TO_ROUTER).await;
+            assert_eq!(ran.code, 1, "{}", ran.all());
+        }
+        let at = format!("noted: {noted}");
+        let err = refused_before_any_prompt(&env, &keychain, "cloud", &at).await;
+        assert!(err.contains("router.example"), "{at}: {err}");
+        assert!(err.contains("agentic accounts change cloud"), "{at}: {err}");
+        let line = list_line(&env, &keychain, "cloud").await;
+        assert!(!line.contains("--new-key"), "{at}: {line}");
+        if noted {
+            assert!(err.contains(PROVIDER_FLAGS), "{at}: {err}");
+            assert!(line.contains(PROVIDER_FLAGS), "{at}: {line}");
+        }
+        // Its own flags still finish it.
+        let again = Kit::typing(&keychain, &["cloud", YES, NEW_CANARY]);
+        let ran = again.run(&env, &TO_ROUTER).await;
+        assert_eq!(ran.code, 0, "{at}: {}", ran.all());
+    }
+}
+
+/// Row 8: a reserved, a keyless, an `ollama` and an unknown Account.
+#[tokio::test]
+async fn new_key_is_refused_where_there_is_no_key_to_replace() {
+    let env = env();
+    let keychain = FakeSecretStore::new();
+    cloud(&env, &keychain).await;
+    for (id, args) in [
+        (
+            "bare",
+            vec![
+                "--provider",
+                "openai-compatible",
+                "--base-url",
+                LOOPBACK_URL,
+                "--no-key",
+            ],
+        ),
+        (
+            "olla",
+            vec![
+                "--provider",
+                "ollama",
+                "--base-url",
+                "http://127.0.0.1:11999",
+            ],
+        ),
+    ] {
+        let kit = Kit::typing(&keychain, &[id]);
+        let ran = kit.run(&env, &[vec!["add", id], args].concat()).await;
+        assert_eq!(ran.code, 0, "setup {id}: {}", ran.all());
+    }
+    for (id, says) in [
+        ("local-lmstudio", "reserved"),
+        ("bare", "no key"),
+        ("olla", "no key"),
+        ("nobody", "no Account"),
+    ] {
+        let err = refused_before_any_prompt(&env, &keychain, id, id).await;
+        assert!(err.contains(says), "{id}: {err}");
+    }
+}
+
+/// Row 8: `--new-key` stands alone, and a key given on the command line is
+/// never read or repeated.
+#[tokio::test]
+async fn new_key_takes_no_other_flag() {
+    let env = env();
+    let keychain = FakeSecretStore::new();
+    cloud(&env, &keychain).await;
+    let before = env.state();
+    for more in [
+        vec!["--provider", "openai"],
+        vec!["--base-url", PROVIDER_URL],
+        vec!["--no-key"],
+        vec!["--new-key"],
+        vec!["pasted-value-c4p8zz"],
+        vec!["--new-key=pasted-value-c4p8zz"],
+    ] {
+        let kit = Kit::typing(&keychain, &["cloud", YES, ROTATED]);
+        let args = [NEW_KEY.to_vec(), more.clone()].concat();
+        let ran = kit.run(&env, &args).await;
+        assert_eq!(ran.code, 2, "{more:?}: {}", ran.all());
+        assert_eq!((kit.term.reads(), kit.calls().len()), (0, 0), "{more:?}");
+        assert_eq!(env.state(), before, "{more:?}");
+        assert!(!ran.all().contains("c4p8zz"), "{more:?}: {}", ran.all());
+        let said = ran.err.lines().last().unwrap_or_default();
+        assert!(
+            said.contains("--new-key") || said.contains("one Account id"),
+            "{more:?}: {said}"
+        );
+    }
+}
+
+/// Review round 1, low 1: a key typed on the command line by mistake beside
+/// `--new-key` (in place of the id, as an unknown option, before the flag,
+/// in place of the verb) is never repeated. Redaction would not hide it: an
+/// `openai-compatible` key has no known shape.
+#[tokio::test]
+async fn a_key_typed_on_the_command_line_beside_new_key_is_never_repeated() {
+    let env = env();
+    let keychain = FakeSecretStore::new();
+    cloud(&env, &keychain).await;
+    let before = env.state();
+    let key = "c4p8zz-typed-by-mistake-w7q1xx";
+    let dashed = "-c4p8zz-typed-by-mistake-w7q1xx";
+    let long = "--c4p8zz-typed-by-mistake-w7q1xx";
+    let joined = "--new-key-c4p8zz-w7q1xx";
+    for (args, code) in [
+        (vec!["change", "--new-key", key], 1),
+        (vec!["change", key, "--new-key"], 1),
+        (vec!["change", "cloud", "--new-key", key], 2),
+        (vec!["change", "cloud", "--new-key", dashed], 2),
+        (vec!["change", "cloud", dashed, "--new-key"], 2),
+        (vec!["change", "cloud", "--new-key", long], 2),
+        (vec!["change", "cloud", joined], 2),
+        (vec![key, "--new-key"], 2),
+        (vec!["remove", "cloud", "--new-key", dashed], 2),
+        (vec!["migrate", "--new-key", dashed], 2),
+    ] {
+        for word in &args {
+            assert_redaction_hides_nothing_of(word);
+        }
+        let kit = Kit::typing(&keychain, &["cloud", YES, ROTATED]);
+        let ran = kit.run(&env, &args).await;
+        assert_eq!(ran.code, code, "{args:?}: {}", ran.all());
+        for part in ["c4p8zz", "mistake", "w7q1xx"] {
+            assert!(!ran.all().contains(part), "{args:?}: {}", ran.err);
+        }
+        assert!(ran.err.contains("not repeated"), "{args:?}: {}", ran.err);
+        assert_eq!((kit.term.reads(), kit.calls().len()), (0, 0), "{args:?}");
+        assert_eq!(env.state(), before, "{args:?}");
+    }
+}
+
+/// The output a test reads has passed the redaction layer, which hides a
+/// key shape and every `SecretString` value of 16 characters or more. True
+/// for `value` once it was typed: none of it would be hidden, so an echo of
+/// it shows (review round 1, low 3).
+fn assert_redaction_hides_nothing_of(value: &str) {
+    let line = format!("before {value} after");
+    assert!(
+        am_domain::redaction::redact(&line) == line,
+        "redaction would hide an echo of {value:?}, so this test could not see one"
+    );
+}
+
+/// Row 13: the Account's address changes while the id prompt waits.
+#[tokio::test]
+async fn a_move_while_new_key_waits_refuses_it() {
+    let env = env();
+    let keychain = FakeSecretStore::new();
+    router(&env, &keychain).await;
+    let places = env.places.clone();
+    let kit = Kit::new(FakeTerminal::new(), &keychain);
+    kit.term.line_and("router", move || {
+        let guard = UserStore::locked(&places.user, Duration::from_secs(10)).unwrap();
+        let writer =
+            am_config::ConfigWriter::for_user_accounts(places.user.dir(), Arc::new(guard)).unwrap();
+        let now = am_config::accounts_file(places.user.dir());
+        writer
+            .apply_with_audit_any(
+                owner(),
+                am_config::change_account_edit(
+                    &now,
+                    "router",
+                    "openai-compatible",
+                    Some(NEW_REMOTE_URL),
+                    am_config::KeyState::Stored,
+                )
+                .unwrap(),
+                now.sha256.as_deref().unwrap(),
+                Vec::new(),
+            )
+            .unwrap();
+    });
+    kit.term.line(YES);
+    kit.term.line(NEW_CANARY);
+    let ran = kit.run(&env, &["change", "router", "--new-key"]).await;
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    assert!(ran.err.contains("again"), "{}", ran.err);
+    assert!(kit.calls().is_empty(), "{:?}", kit.calls());
+    assert!(records_of(&env.audit(), "account_removed", "router").is_empty());
+}
+
+/// Row 14: nothing in the file to undo, and the old key is gone.
+#[tokio::test]
+async fn undo_of_a_key_replacement_is_refused() {
+    let env = env();
+    let keychain = FakeSecretStore::new();
+    cloud(&env, &keychain).await;
+    let kit = Kit::typing(&keychain, &["cloud", YES, ROTATED]);
+    let ran = kit.run(&env, &NEW_KEY).await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let entry = env.history().pop().unwrap();
+    let before = env.state();
+    let err = env.user_writer().undo_any(owner(), &entry.id).unwrap_err();
+    assert!(err.to_string().contains("accounts change"), "{err}");
+    assert_eq!(env.state(), before, "nothing written");
+}
+
+/// Every prompt that takes a new key: its command, what is typed before the
+/// key, and the Account.
+fn key_prompts() -> [(Vec<&'static str>, Vec<&'static str>, &'static str); 5] {
+    [
+        (
+            vec!["add", "fresh", "--provider", "anthropic"],
+            vec!["fresh"],
+            "fresh",
+        ),
+        (
+            vec!["change", "cloud", "--provider", "openai"],
+            vec!["cloud", YES],
+            "cloud",
+        ),
+        (vec!["change", "spare"], vec!["spare", YES], "spare"),
+        (NEW_KEY.to_vec(), vec!["cloud", YES], "cloud"),
+        (
+            vec!["change", "router", "--new-key"],
+            vec!["router", YES],
+            "router",
+        ),
+    ]
+}
+
+/// A Mac with `cloud` (anthropic), `router` (compatible) and `spare`
+/// (anthropic, unconfirmed).
+async fn three_accounts() -> (Env, Arc<FakeSecretStore>) {
+    let env = env();
+    let keychain = FakeSecretStore::new();
+    cloud(&env, &keychain).await;
+    router(&env, &keychain).await;
+    listed_unconfirmed(&env, "spare");
+    (env, keychain)
+}
+
+/// Row 9: a value that holds whitespace, a control character or a quote is
+/// no key, whatever the provider; nothing of it is printed.
+#[tokio::test]
+async fn a_pasted_command_line_is_refused_at_every_key_prompt() {
+    let (env, keychain) = three_accounts().await;
+    let before = env.state();
+    for (args, typed, id) in key_prompts() {
+        let held = keychain.get(id).unwrap().is_some();
+        for pasted in [
+            // Under 16 characters and no key shape: redaction hides none.
+            "c4p8 r \"w7q1\" n",
+            "c4p8 w7q1",
+            "c4p8\"w7q1",
+            "c4p8'w7q1",
+            "c4p8`w7q1",
+            "c4p8\u{201c}w7q1",
+            "c4p8\tw7q1",
+            "c4p8\u{1b}[200~w7q1",
+            "c4p8\u{a0}w7q1",
+        ] {
+            let kit = Kit::typing(&keychain, &typed);
+            kit.term.line(pasted);
+            kit.term.line(YES);
+            let ran = kit.run(&env, &args).await;
+            assert_eq!(ran.code, 1, "{args:?}: refused");
+            assert_eq!(kit.term.reads(), typed.len() + 1, "{args:?}: no more asked");
+            assert!(
+                kit.calls().iter().all(|c| c.starts_with("exists:")),
+                "{args:?}: {:?}",
+                kit.calls()
+            );
+            assert_eq!(env.state(), before, "{args:?}: nothing written");
+            assert_eq!(keychain.get(id).unwrap().is_some(), held);
+            assert_redaction_hides_nothing_of(pasted);
+            for part in ["c4p8", "w7q1", "200~"] {
+                assert!(!ran.all().contains(part), "{args:?}: {part} is printed");
+            }
+            assert!(ran.err.contains("not a key"), "{args:?}: {}", ran.err);
+        }
+    }
+}
+
+/// Review round 1, low 2: a character nobody can see (zero-width, bidi,
+/// format, a byte-order mark) is refused the same way, inside or at an end
+/// of the value: stored, the key would fail with nothing to show why, after
+/// the old one was deleted.
+#[tokio::test]
+async fn an_invisible_character_is_refused_at_every_key_prompt() {
+    let (env, keychain) = three_accounts().await;
+    let before = env.state();
+    for (args, typed, _) in key_prompts() {
+        for hidden in [
+            '\u{200B}',
+            '\u{200D}',
+            '\u{200E}',
+            '\u{202E}',
+            '\u{2060}',
+            '\u{2066}',
+            '\u{FEFF}',
+            '\u{AD}',
+            '\u{61C}',
+            '\u{FE0F}',
+            '\u{2800}',
+            '\u{E0041}',
+        ] {
+            for value in [
+                format!("c4p8{hidden}w7q1"),
+                format!("sk-ant-c4p8{hidden}"),
+                format!("{hidden}c4p8w7q1"),
+            ] {
+                let at = format!("{args:?} U+{:04X}", u32::from(hidden));
+                let kit = Kit::typing(&keychain, &typed);
+                kit.term.line(&value);
+                kit.term.line(YES);
+                let ran = kit.run(&env, &args).await;
+                assert_eq!(ran.code, 1, "{at}: refused");
+                assert_eq!(kit.term.reads(), typed.len() + 1, "{at}: no more asked");
+                assert!(kit.calls().iter().all(|c| c.starts_with("exists:")), "{at}");
+                assert_eq!(env.state(), before, "{at}: nothing written");
+                assert_redaction_hides_nothing_of(&value);
+                for part in ["c4p8", "w7q1"] {
+                    assert!(!ran.all().contains(part), "{at}: {part} is printed");
+                }
+                assert!(ran.err.contains("invisible"), "{at}: {}", ran.err);
+            }
+        }
+    }
+}
+
+/// Row 10: `anthropic` and `openai` keys without their prefix are stored
+/// only after a typed `yes`, and the warning never repeats them.
+#[tokio::test]
+async fn an_unknown_prefix_is_stored_only_after_yes() {
+    // Under 16 characters and no key shape: redaction hides none.
+    let plain = "c4p8-plain-w7q1";
+    let cases: [(Vec<&str>, Vec<&str>, &str, &str); 5] = [
+        (
+            vec!["add", "fresh", "--provider", "anthropic"],
+            vec!["fresh"],
+            "fresh",
+            plain,
+        ),
+        (vec!["change", "spare"], vec!["spare", YES], "spare", plain),
+        (NEW_KEY.to_vec(), vec!["cloud", YES], "cloud", plain),
+        (
+            vec!["change", "cloud", "--provider", "openai"],
+            vec!["cloud", YES],
+            "cloud",
+            plain,
+        ),
+        // An Anthropic key is no OpenAI key.
+        (
+            vec!["add", "other", "--provider", "openai"],
+            vec!["other"],
+            "other",
+            "sk-ant-c4p8",
+        ),
+    ];
+    for (args, typed, id, key) in cases {
+        let (env, keychain) = three_accounts().await;
+        let before = env.state();
+        for answer in ["no", "y", ""] {
+            let kit = Kit::typing(&keychain, &typed);
+            kit.term.line(key);
+            kit.term.line(answer);
+            let ran = kit.run(&env, &args).await;
+            assert_eq!(ran.code, 1, "{args:?} {answer:?}: {}", ran.err);
+            assert!(kit.calls().iter().all(|c| c.starts_with("exists:")));
+            assert_eq!(env.state(), before, "{args:?} {answer:?}");
+            assert!(!ran.all().contains("c4p8") && !ran.all().contains("w7q1"));
+        }
+        // A `yes` typed ahead (the rest of a paste) is no answer.
+        let kit = Kit::typing(&keychain, &typed);
+        kit.term.line(key);
+        kit.term.type_ahead(YES);
+        let ran = kit.run(&env, &args).await;
+        assert_eq!(ran.code, 1, "{args:?}: a typed-ahead yes");
+        assert_eq!(env.state(), before);
+        let kit = Kit::typing(&keychain, &typed);
+        kit.term.line(key);
+        kit.term.interrupt();
+        let ran = kit.run(&env, &args).await;
+        assert_eq!(ran.code, 130, "{args:?}: Ctrl-C at the warning");
+        assert_eq!(env.state(), before);
+
+        let kit = Kit::typing(&keychain, &typed);
+        kit.term.line(key);
+        kit.term.line(YES);
+        let ran = kit.run(&env, &args).await;
+        assert_eq!(ran.code, 0, "{args:?}: {}", ran.err);
+        assert!(ran.shown.contains("Warning"), "{args:?}: {}", ran.shown);
+        assert!(!ran.all().contains("c4p8") && !ran.all().contains("w7q1"));
+        assert!(kit.key(id).as_deref() == Some(key), "{args:?}: stored");
+        assert_redaction_hides_nothing_of(key);
+    }
+}
+
+/// Row 11: whitespace around a key is trimmed as before; a key with its
+/// provider's prefix, and any `openai-compatible` key, is not warned about.
+#[tokio::test]
+async fn a_trailing_newline_is_trimmed_and_a_compatible_key_has_no_prefix_check() {
+    let (env, keychain) = three_accounts().await;
+    for (args, id, typed, stored) in [
+        (
+            NEW_KEY.to_vec(),
+            "cloud",
+            format!(" {ROTATED}\r\n"),
+            ROTATED,
+        ),
+        (
+            vec!["change", "router", "--new-key"],
+            "router",
+            "any-canary-for-a-server\n".to_string(),
+            "any-canary-for-a-server",
+        ),
+        (
+            vec!["change", "cloud", "--provider", "openai"],
+            "cloud",
+            format!("{NEW_CANARY}\n"),
+            NEW_CANARY,
+        ),
+    ] {
+        let kit = Kit::typing(&keychain, &[id, YES, &typed]);
+        let ran = kit.run(&env, &args).await;
+        assert_eq!(ran.code, 0, "{args:?}: {}", ran.err);
+        assert_eq!(kit.term.reads(), 3, "{args:?}: no warning");
+        assert!(!ran.shown.contains("Warning"), "{args:?}");
+        assert!(kit.key(id).as_deref() == Some(stored), "{args:?}");
+    }
 }

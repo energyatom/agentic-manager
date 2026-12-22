@@ -568,7 +568,9 @@ pub async fn typed(
 }
 
 /// A keyed Account added through `agentic accounts add` (the id typed,
-/// then the key).
+/// then the key; then `yes`, read only at the warning about a key without
+/// its provider's prefix: these canaries have no key shape, so no redaction
+/// hides a leak).
 pub async fn add_keyed(
     home: &Home,
     keychain: &Arc<FakeSecretStore>,
@@ -581,7 +583,7 @@ pub async fn add_keyed(
     if let Some(url) = base_url {
         args.extend(["--base-url", url]);
     }
-    let (code, words) = typed(home, keychain, &[id, key], &args).await;
+    let (code, words) = typed(home, keychain, &[id, key, "yes"], &args).await;
     assert_eq!(code, 0, "setup: keyed add of {id}: {words}");
 }
 

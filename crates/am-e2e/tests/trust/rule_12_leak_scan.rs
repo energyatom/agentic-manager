@@ -66,11 +66,16 @@ fn canary_scanner() -> Scanner {
 /// An Anthropic adapter for `ACCOUNT_A` on the real egress client, its key
 /// (`KEY_A`) in a fake Keychain, its hops on `wire`'s scripted transport.
 fn anthropic_on(wire: &Wire) -> Arc<dyn LlmProvider> {
+    anthropic_with(wire, KEY_A)
+}
+
+/// [`anthropic_on`] with `key` in the fake Keychain.
+fn anthropic_with(wire: &Wire, key: &str) -> Arc<dyn LlmProvider> {
     let egress = am_net::NetEgress::with_seams(
         Arc::new(
             Directory::empty().account(ACCOUNT_A, endpoint("https", "api.anthropic.com", 443)),
         ),
-        FakeSecretStore::with(ACCOUNT_A, KEY_A),
+        FakeSecretStore::with(ACCOUNT_A, key),
         am_testkit::CollectAudit::new(),
         am_net::Seams {
             resolver: wire.resolver.clone(),
@@ -267,6 +272,91 @@ async fn a_canary_account_leaves_no_key_in_logs_journal_audit_or_config() {
         let found = scanner.scan_bytes(text.as_bytes());
         assert!(found.is_empty(), "a command's output: {found:?}");
     }
+}
+
+/// The key `anthropic-canary` gets when its key is replaced (story 4.48).
+const KEY_ROTATED: &str = "sk-ant-api03-c25canaryR-fedcba9876543210FEDCBA";
+
+/// Story 4.48 (AD-15 *Key replacement*, AD-17, AD-25): `change
+/// anthropic-canary --new-key` after a run on the old key and before one
+/// on the new, each answered once with a refusal that echoes its key; also
+/// a replacement refused for its shape. With the project still open, the
+/// scan with the old and then the new key as needle finds neither in the
+/// logs, the journal, History, the audit log or the config files, and
+/// neither is in the output.
+#[tokio::test]
+async fn a_replaced_key_and_its_replacement_are_nowhere_after_the_rotation() {
+    let env = rule12::env();
+    let keychain = FakeSecretStore::new();
+    let wire = wire().answering();
+    let mut printed = Vec::new();
+    let (_, ran) = add_anthropic(&env, &keychain, &wire).await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    printed.push(ran.all());
+
+    let opened = env.open();
+    let logger = Logger::new(Box::new(Sink));
+    logger.open_file(&opened.layout).unwrap();
+    let run_refused = async |key: &str| {
+        wire.transport.on(
+            ANTHROPIC_MESSAGES,
+            error(401, &format!("invalid x-api-key {key}")),
+        );
+        let reason = run_one(&opened.store, anthropic_with(&wire, key), &logger).await;
+        assert!(reason.contains("401"), "the run is refused: {reason}");
+        reason
+    };
+    printed.push(run_refused(KEY_A).await);
+
+    let args = ["change", ACCOUNT_A, "--new-key"];
+    let pasted = format!("{KEY_ROTATED} \"{KEY_A}\"");
+    let kit = Kit::typing(&keychain, &[ACCOUNT_A, "yes", &pasted]);
+    let ran = kit.run(&env, &wire, &args).await;
+    assert_eq!(ran.code, 1, "refused for its shape");
+    printed.push(ran.all());
+
+    let kit = Kit::typing(&keychain, &[ACCOUNT_A, "yes", KEY_ROTATED]);
+    let ran = kit.run(&env, &wire, &args).await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    printed.push(ran.all());
+    assert_eq!(
+        kit.store.calls(),
+        vec![format!("delete:{ACCOUNT_A}"), format!("set:{ACCOUNT_A}")],
+        "the old key is never read"
+    );
+    assert!(stored(&keychain, ACCOUNT_A).as_deref() == Some(KEY_ROTATED));
+
+    printed.push(run_refused(KEY_ROTATED).await);
+    for args in [vec!["test", ACCOUNT_A], vec!["list"]] {
+        let ran = Kit::piped(&keychain).run(&env, &wire, &args).await;
+        printed.push(ran.all());
+    }
+
+    for (which, key) in [("old", KEY_A), ("new", KEY_ROTATED)] {
+        let scanner = Scanner::new(vec![Needle::new(key)]);
+        let report = scanner
+            .scan_paths(&env.scan_roots())
+            .expect("the scan reads every file");
+        assert!(
+            report.findings.is_empty(),
+            "the {which} key is in a file: {:#?}",
+            report.findings
+        );
+        for name in [LOG_FILE, "state.db", "user.db", "accounts.yaml"] {
+            assert!(read_one(&report, name, None), "the scan read {name}");
+        }
+        for text in &printed {
+            let found = scanner.scan_bytes(text.as_bytes());
+            assert!(found.is_empty(), "the {which} key is printed: {found:?}");
+        }
+        assert_free_of(
+            "the journal",
+            &journal_text(&opened.layout.state_db()),
+            &[key],
+        );
+        assert_free_of("the user audit log", &env.user_audit(), &[key]);
+    }
+    drop(opened);
 }
 
 /// The spike's journaled run executor (`am_engine::journal`, AD-8): one

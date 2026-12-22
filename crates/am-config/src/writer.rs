@@ -1286,6 +1286,15 @@ impl ConfigWriter {
         let entry = self.entry(id)?;
         refuse_removal(&entry, "undo")?;
         refuse_absent(&entry, true)?;
+        // Story 4.48 (AD-15 *Key replacement*): a confirmation that changed
+        // no byte (a replaced key) has nothing in the file to undo, and the
+        // old key is gone; an undo would only pretend to bring it back.
+        if self.user && entry.before == entry.after {
+            return Err(WriteError::BadEdit(format!(
+                "{}: entry {} is a confirmation that changed nothing in the file (a replaced key, or an Account confirmed again), and a replaced key is not kept, so it cannot be undone; use `agentic accounts change <id>` in a terminal (with `--new-key` to type another key)",
+                entry.file, entry.id
+            )));
+        }
         if entry.kind == HistoryKind::Create {
             return Err(WriteError::BadEdit(format!(
                 "{}: entry {} created the file, and to undo it would delete the file; the app never deletes a config file, so delete it by hand (and remove what names it first)",

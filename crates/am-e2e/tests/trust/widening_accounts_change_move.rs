@@ -314,6 +314,39 @@ async fn a_same_endpoint_change_naming_the_project_holds_nothing_and_says_so() {
     assert!(!hold.held, "{hold:?}");
 }
 
+/// Story 4.48 (AD-15 *Key replacement*): replacing the key of an Account a
+/// project names moves nothing, so the project is not held, its files and
+/// recorded destination stay, and the user file's entry widens nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replacing_a_key_holds_no_project() {
+    let (s, places, keychain) = served_with_llama().await;
+    let files = am_config::grant_files(&s.root);
+    let recorded = destinations(&s.db);
+
+    let ran = accounts_cli(
+        &places,
+        &keychain,
+        &["change", ACCOUNT, "--new-key"],
+        &[ACCOUNT, "yes", "sk-move-rotated-canary-9d4b"],
+    )
+    .await;
+    assert_eq!(ran.code, 0, "{}", ran.all);
+    assert!(
+        ran.shown.contains(&s.root.display().to_string()),
+        "the sentence names the project: {}",
+        ran.shown
+    );
+    assert!(!ran.shown.contains(HELD_WORDS), "{}", ran.shown);
+
+    let hold = s.hold().await;
+    assert!(!hold.held, "{hold:?}");
+    assert_eq!(destinations(&s.db), recorded);
+    assert!(am_config::grant_files(&s.root) == files);
+    let user = am_app::user::reader(&places).unwrap();
+    let last = user.latest_config_entry("accounts.yaml").unwrap().unwrap();
+    assert_eq!(last.before, last.after, "the file is unchanged");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_same_move_by_hand_holds_the_project_the_same_way() {
     let (s, places, _keychain) = served_with_llama().await;

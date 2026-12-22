@@ -1,6 +1,7 @@
 //! `agentic accounts change <id> [--provider P] [--base-url U] [--no-key]`
-//! (story 2.14; AD-15 *Change*, *Terminal*, *Open*, *Record*, *Key use*):
-//! the CLI's only way to confirm or re-confirm an Account on this Mac.
+//! (story 2.14; AD-15 *Change*, *Terminal*, *Open*, *Record*, *Key use*)
+//! and `agentic accounts change <id> --new-key` (story 4.48; AD-15 *Key
+//! replacement*): the CLI's only way to confirm or re-confirm an Account on this Mac.
 //!
 //! Before any prompt, holding no lock, in this order (the first that fails
 //! is what the owner reads; nothing is read from the terminal, written or
@@ -47,6 +48,19 @@
 //!   entry lacks it. `--no-key` is refused for a remote endpoint and on a
 //!   keyed Account's address change (a key is dropped only by `remove`,
 //!   then `add --no-key`).
+//!
+//! - **Key replacement** (story 4.48, AD-15 *Key replacement*):
+//!   `change <id> --new-key`, with no other flag, replaces the key of a
+//!   keyed Account and changes nothing else: the same three steps, with
+//!   `reason: key_replaced` and `key_for_…` the unchanged destination, and
+//!   a History entry whose before equals its after. For a keyed Account
+//!   with no live record it is the first confirmation, at the destination
+//!   the file holds. It never confirms a moved destination: when the live
+//!   record, or with none the unfinished one, names another destination
+//!   than the file ([`moved_words`]), it is refused before any prompt, and
+//!   again under the lock.
+//!
+//! Every new key, `add`'s too, is read and checked in [`read_new_key`].
 //!
 //! The sentence shows the old values (the live record's; for a first
 //! confirmation, the file's) beside the new, and every reference found,
@@ -165,12 +179,72 @@ pub(super) fn not_shown_whole(did_not: &str) -> String {
     )
 }
 
+/// Story 4.48 (AD-15 *Key replacement*): why `--new-key` does not go on for
+/// the Account `current`, whose calls go to `endpoint` by the file: its live
+/// record names another destination or key state, or there is none and its
+/// latest record is an unfinished one that names another destination. A key
+/// replacement never confirms a moved destination. `None` when it goes on.
+fn moved_words(
+    places: &crate::runtime::Places,
+    current: &am_config::Account,
+    endpoint: &AccountEndpoint,
+    live: Option<&Destination>,
+) -> Result<Option<String>, String> {
+    let id = &current.id;
+    let key = am_config::key_state(current);
+    let with = |key: KeyState| match key {
+        KeyState::Stored => "with a key",
+        KeyState::None => "with no key",
+    };
+    let mut settle = key_use::change_command(places, id);
+    let recorded = match live {
+        Some(d) if d.names(&current.provider, endpoint) && d.key_state() == key => return Ok(None),
+        Some(d) => format!(
+            "its confirmation on this Mac is for {}, {}",
+            d.words(),
+            with(d.key_state())
+        ),
+        None => {
+            let Some(u) = key_use::unfinished(places, id)? else {
+                return Ok(None);
+            };
+            let same_url = u
+                .base_url
+                .as_deref()
+                .is_none_or(|url| Some(url) == endpoint.written());
+            if u.dest.names(&current.provider, endpoint) && same_url {
+                return Ok(None);
+            }
+            if u.key_replaced {
+                // Never this command, which was just refused.
+                settle = format!("agentic accounts change {id}");
+            }
+            format!(
+                "a change of it to {} did not finish",
+                u.base_url.as_ref().map_or_else(
+                    || u.dest.words(),
+                    |url| format!("{} ({url})", u.dest.words())
+                )
+            )
+        }
+    };
+    Ok(Some(format!(
+        "the key of '{}' is not replaced: {recorded}, and {USER_ACCOUNTS_FILE} holds {}, {}. A new key never confirms another destination; first settle where its calls go with `{settle}`, which shows the old destination and the new",
+        shown(id),
+        new_words(&current.provider, endpoint),
+        with(key),
+    )))
+}
+
+/// `change`. `replace_key` is story 4.48's `--new-key`, which the command
+/// line accepts with no other flag only.
 pub(super) fn change(
     mut ctx: AccountsContext,
     id: &str,
     provider_flag: Option<&str>,
     base_url_flag: Option<&str>,
     no_key: bool,
+    replace_key: bool,
     out: &mut dyn Write,
 ) -> Result<(), Stop> {
     super::require_terminal(&ctx, "change", NOT_CHANGED)?;
@@ -195,6 +269,14 @@ pub(super) fn change(
         ));
     }
     if !standing.file.has(id) {
+        // Story 4.48 (review round 1): it may be a key typed in the id's
+        // place. From here on the id is an existing Account's.
+        if replace_key {
+            return refuse(format!(
+                "there is no Account with the id given (`agentic accounts list` shows the Accounts on this Mac). {}. {NOT_CHANGED}",
+                super::NOT_REPEATED
+            ));
+        }
         return refuse(format!(
             "there is no Account '{id_shown}' on this Mac (`agentic accounts list` shows the Accounts; add one with `agentic accounts add`). {NOT_CHANGED}"
         ));
@@ -216,6 +298,11 @@ pub(super) fn change(
     // Story 4.43 (DR-274): an Ollama Account is not changed in this
     // version; it is removed and added again.
     if current.provider == super::OLLAMA_PROVIDER {
+        if replace_key {
+            return refuse(format!(
+                "the Account '{id_shown}' is an Ollama Account, which has no key to replace: its calls carry no credential. {NOT_CHANGED}"
+            ));
+        }
         return refuse(format!(
             "the Account '{id_shown}' is an Ollama Account, which is not changed from the command line in this version; remove it with `agentic accounts remove {id_shown}` and add it again at its new address. {NOT_CHANGED}"
         ));
@@ -239,8 +326,9 @@ pub(super) fn change(
     }
     // An interrupted provider change (review fix Adversarial 1): with no
     // flags, `change` finishes it at the destination its key was typed for
-    // (never with `--no-key`, which types no key).
-    let pending = if !no_key && provider_flag.is_none() && base_url_flag.is_none() {
+    // (never with `--no-key`, which types no key, nor with `--new-key`,
+    // which stays at the file's destination).
+    let pending = if !no_key && !replace_key && provider_flag.is_none() && base_url_flag.is_none() {
         key_use::pending_change(&places, id).map_err(stop(NOT_CHANGED))?
     } else {
         None
@@ -280,9 +368,23 @@ pub(super) fn change(
             }
         }
     };
-    let address = live
-        .as_ref()
-        .is_some_and(|(d, _)| d.provider == new_provider);
+    let address = !replace_key
+        && live
+            .as_ref()
+            .is_some_and(|(d, _)| d.provider == new_provider);
+    if replace_key {
+        let live = live.as_ref().map(|(d, _)| d);
+        if let Some(why) =
+            moved_words(&places, &current, &endpoint, live).map_err(stop(NOT_CHANGED))?
+        {
+            return refuse(format!("{why}. {NOT_CHANGED}"));
+        }
+        if am_config::key_state(&current) == KeyState::None {
+            return refuse(format!(
+                "the Account '{id_shown}' has no key to replace: its calls stay on this Mac and carry no credential. To give it a key, remove it (`agentic accounts remove {id_shown}`) and add it again without `--no-key`. {NOT_CHANGED}"
+            ));
+        }
+    }
     // A confirmed keyless Account (story 2.10) never becomes remote.
     if live.is_some() && old.key == KeyState::None && !endpoint.loopback {
         return refuse(format!(
@@ -309,7 +411,9 @@ pub(super) fn change(
         (false, true) => KeyState::None,
         (false, false) => KeyState::Stored,
     };
-    let file_holds = holds(&standing.file, id, &new_provider, &endpoint, new_key_state);
+    // A key replacement never edits the file (story 4.48).
+    let file_holds =
+        replace_key || holds(&standing.file, id, &new_provider, &endpoint, new_key_state);
     if address
         && file_holds
         && live
@@ -395,12 +499,33 @@ pub(super) fn change(
             scan.uses_words()
         )
     };
-    let sentence = format!(
-        "Changing the Account '{id_shown}' on this Mac, for every project.\n  from: {} ({from})\n  to:   {}\n{how} {named}{}\nTo confirm, type the Account's id ({id_shown}) within 2 minutes: ",
-        old.words(),
-        new_words(&new_provider, &endpoint),
-        not_checked(&scan)
-    );
+    let sentence = if replace_key {
+        let first = if live.is_some() {
+            ""
+        } else {
+            " It has no confirmation on this Mac (it was never confirmed, was moved here unconfirmed, was removed, or an earlier change did not finish), so this also confirms it for that destination."
+        };
+        let named = if scan.uses.is_empty() {
+            named
+        } else {
+            format!(
+                "Named by, and using the new key from now on: {}.",
+                scan.uses_words()
+            )
+        };
+        format!(
+            "Replacing the key of the Account '{id_shown}' on this Mac, for every project.\n  {} ({from})\nIts provider and its endpoint stay as they are.{first} After you confirm, you type a new key now, and the key stored under '{id_shown}' is deleted from this Mac's Keychain and not kept. The old key still works at the provider until you revoke it there. {named}{}\nTo confirm, type the Account's id ({id_shown}) within 2 minutes: ",
+            new_words(&new_provider, &endpoint),
+            not_checked(&scan)
+        )
+    } else {
+        format!(
+            "Changing the Account '{id_shown}' on this Mac, for every project.\n  from: {} ({from})\n  to:   {}\n{how} {named}{}\nTo confirm, type the Account's id ({id_shown}) within 2 minutes: ",
+            old.words(),
+            new_words(&new_provider, &endpoint),
+            not_checked(&scan)
+        )
+    };
     // Owner answer (a), 2026-11-29 (AD-15): before any read, prompt or
     // Keychain call, a sentence the redaction layer would change is refused
     // in words, never shown masked.
@@ -408,7 +533,7 @@ pub(super) fn change(
         return refuse(not_shown_whole(NOT_CHANGED));
     }
     ctx.terminal.show(&sentence);
-    let typed = read_answer(&mut ctx, "the Account's id")?;
+    let typed = read_answer(&mut ctx, "the Account's id", NOT_CHANGED)?;
     if typed.trim() != id {
         return refuse(format!(
             "what was typed is not the Account's id '{id_shown}'. {NOT_CHANGED}"
@@ -416,7 +541,7 @@ pub(super) fn change(
     }
     ctx.terminal
         .show("Type yes to make this change (any other answer changes nothing): ");
-    let answer = read_answer(&mut ctx, "yes")?;
+    let answer = read_answer(&mut ctx, "yes", NOT_CHANGED)?;
     if answer.trim() != "yes" {
         return refuse(format!(
             "the change was not confirmed (`yes` was not typed). {NOT_CHANGED}"
@@ -425,20 +550,12 @@ pub(super) fn change(
     let new_key = if address || no_key {
         None
     } else {
-        ctx.terminal.show(&format!(
-            "New key for '{id_shown}' (not shown as you type or paste it): "
-        ));
-        let key = match ctx.terminal.read_secret() {
-            Ok(key) => key,
-            Err(TerminalError::Interrupted) => return Err(interrupted(NOT_CHANGED_NOR_STORED)),
-            Err(e) => {
-                return refuse(format!("no key was read ({e}). {NOT_CHANGED_NOR_STORED}"));
-            }
-        };
-        if key.expose_secret().trim().is_empty() {
-            return refuse(format!("no key was typed. {NOT_CHANGED_NOR_STORED}"));
-        }
-        Some(SecretString::new(key.expose_secret().trim().to_string()))
+        Some(read_new_key(
+            &mut ctx,
+            &format!("New key for '{id_shown}' (not shown as you type or paste it): "),
+            &new_provider,
+            NOT_CHANGED_NOR_STORED,
+        )?)
     };
 
     // Under `user.lock`: the file, the Account's records and the scan again.
@@ -482,6 +599,13 @@ pub(super) fn change(
         return refuse(format!(
             "this Mac's confirmation of '{id_shown}' changed while this command waited. {again}"
         ));
+    }
+    // Story 4.48: a write this lock settled may have moved the record.
+    if replace_key {
+        let live = live_now.as_ref().map(|(d, _)| d);
+        if let Some(why) = moved_words(&places, &current, &endpoint, live).map_err(stop(did_not))? {
+            return refuse(format!("{why}. {did_not}"));
+        }
     }
     let scan_now = crate::user::scan(&places, id);
     no_owner_child(&scan_now, "change", did_not)?;
@@ -636,10 +760,12 @@ pub(super) fn change(
         return Ok(());
     };
 
-    // Provider change or first confirmation. `replaces` is the live record
-    // now (a write this lock settled may have committed one).
+    // Provider change, first confirmation or key replacement. `replaces` is
+    // the live record now (a write this lock settled may have committed
+    // one).
     let replaces = live_now.map_or_else(|| "none".to_string(), |(d, _)| d.replaces());
     let finish = match endpoint.written() {
+        _ if replace_key => format!("agentic accounts change {id_shown} --new-key"),
         Some(url) => {
             format!("agentic accounts change {id_shown} --provider {new_provider} --base-url {url}")
         }
@@ -652,9 +778,14 @@ pub(super) fn change(
         ("key_for_port", endpoint.port.to_string()),
     ];
     // (1) The removal on its own.
+    let reason = if replace_key {
+        key_use::KEY_REPLACED
+    } else {
+        key_use::PROVIDER_CHANGE
+    };
     let mut args = vec![
         ("kind", "account_removed".to_string()),
-        ("reason", "provider_change".to_string()),
+        ("reason", reason.to_string()),
     ];
     args.extend(destination.iter().cloned());
     let removed = note("config.narrowed", id, args);
@@ -735,6 +866,12 @@ pub(super) fn change(
     };
     if let Err(e) = written {
         let why = write_words(&e);
+        if replace_key {
+            // The file holds the same bytes either way.
+            return refuse(format!(
+                "the replacement of the key of '{id_shown}' did not finish: {why}. {USER_ACCOUNTS_FILE} is as it was. {replaced}"
+            ));
+        }
         return refuse(match written_pending(&places, locked.history.as_ref()) {
             Some(true) => format!(
                 "the new values of '{id_shown}' were written to {USER_ACCOUNTS_FILE}, but the write did not finish: {why}. Its History entry and confirmation are recorded the next time an Account command takes this Mac's Accounts lock. The Keychain entry for '{id_shown}' was replaced: it holds the new key you typed (the old key was deleted)"
@@ -747,6 +884,14 @@ pub(super) fn change(
             ),
         });
     }
+    if replace_key {
+        let _ = writeln!(
+            out,
+            "agentic: replaced the key of the Account '{id_shown}', {}: the new key is in the Keychain and the old one was deleted from it; nothing else changed\nagentic: the old key still works at the provider until you revoke it there",
+            new_words(&new_provider, &endpoint)
+        );
+        return Ok(());
+    }
     let _ = writeln!(
         out,
         "agentic: confirmed the Account '{id_shown}' for {} with a new key in the Keychain; the old key was deleted ({})",
@@ -756,20 +901,98 @@ pub(super) fn change(
     Ok(())
 }
 
-/// One line typed within 2 minutes: the id or `yes`.
-fn read_answer(ctx: &mut AccountsContext, what: &str) -> Result<String, Stop> {
+/// Story 4.48 (AD-15 *Key shape*, DR-420): the key typed at the hidden
+/// `prompt` for an Account of `provider`. Every prompt that takes a new key
+/// reads it here (`add`, a provider change, a first confirmation,
+/// `--new-key`), before anything is written or the Keychain is touched;
+/// `add`'s stored-key check takes no new key and does not come here.
+///
+/// The whitespace around it is trimmed. What is left is refused when it
+/// holds whitespace, a control or invisible character or a quote (a pasted
+/// command line, say). Without the known prefix of its provider it gets a warning and is
+/// accepted only after a typed `yes`. No message repeats the value, a part
+/// of it or its length. `did_not` is what a refusal says was not done.
+pub(super) fn read_new_key(
+    ctx: &mut AccountsContext,
+    prompt: &str,
+    provider: &str,
+    did_not: &str,
+) -> Result<SecretString, Stop> {
+    ctx.terminal.show(prompt);
+    let typed = match ctx.terminal.read_secret() {
+        Ok(key) => key,
+        Err(TerminalError::Interrupted) => return Err(interrupted(did_not)),
+        Err(e) => return refuse(format!("no key was read ({e}). {did_not}")),
+    };
+    let key = SecretString::new(typed.expose_secret().trim().to_string());
+    drop(typed);
+    if key.expose_secret().is_empty() {
+        return refuse(format!("no key was typed. {did_not}"));
+    }
+    if !has_key_characters(key.expose_secret()) {
+        return refuse(format!(
+            "what was typed is not a key: it holds a space, a quote, or a control or invisible character, which no key does (a command or other text may have been pasted). It is not shown here. {did_not}; copy the key again, then run the command again"
+        ));
+    }
+    if let Some(starts) = missing_prefix(provider, key.expose_secret()) {
+        // Only an answer typed after the warning counts, never the rest of
+        // a paste.
+        ctx.terminal.discard_typed_ahead();
+        ctx.terminal.show(&format!(
+            "Warning: what you typed does not look like an {provider} key, which {starts}. It is not shown here.\nType yes to store it anyway (any other answer stores nothing): "
+        ));
+        let answer = read_answer(ctx, "yes", did_not)?;
+        if answer.trim() != "yes" {
+            return refuse(format!(
+                "the key was not stored, because it does not look like an {provider} key and `yes` was not typed. {did_not}"
+            ));
+        }
+    }
+    Ok(key)
+}
+
+/// False when `key` holds whitespace, a control character, a character
+/// nobody can see (zero-width, bidi, format; `am_domain::text::is_hidden`,
+/// review round 1) or a quote (straight, a backtick, or typographic).
+fn has_key_characters(key: &str) -> bool {
+    const QUOTES: [char; 9] = [
+        '"', '\'', '`', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}', '\u{ab}', '\u{bb}',
+    ];
+    !key.chars().any(|c| {
+        c.is_whitespace() || c.is_control() || am_domain::text::is_hidden(c) || QUOTES.contains(&c)
+    })
+}
+
+/// How a key of `provider` starts, when `key` does not start so; `None`
+/// when it does, or for a provider with no known prefix.
+fn missing_prefix(provider: &str, key: &str) -> Option<&'static str> {
+    let anthropic = key.starts_with("sk-ant-");
+    match provider {
+        super::ANTHROPIC if !anthropic => Some("starts with `sk-ant-`"),
+        super::OPENAI if anthropic || !key.starts_with("sk-") => {
+            Some("starts with `sk-` (and not with `sk-ant-`, an Anthropic key)")
+        }
+        _ => None,
+    }
+}
+
+/// One line typed within 2 minutes: the id or `yes`. `did_not` is what a
+/// refusal says was not done.
+pub(super) fn read_answer(
+    ctx: &mut AccountsContext,
+    what: &str,
+    did_not: &str,
+) -> Result<String, Stop> {
     match ctx.terminal.read_line(Some(CONFIRM_WITHIN)) {
         Ok(line) => Ok(line),
         Err(TerminalError::TimedOut) => {
             ctx.terminal.show("\n");
-            refuse(format!(
-                "{what} was not typed within 2 minutes. {NOT_CHANGED}"
-            ))
+            refuse(format!("{what} was not typed within 2 minutes. {did_not}"))
         }
         Err(TerminalError::Interrupted) => {
             ctx.terminal.show("\n");
-            Err(interrupted(NOT_CHANGED))
+            Err(interrupted(did_not))
         }
-        Err(e) => refuse(format!("{what} was not typed ({e}). {NOT_CHANGED}")),
+        Err(e) => refuse(format!("{what} was not typed ({e}). {did_not}")),
     }
 }
