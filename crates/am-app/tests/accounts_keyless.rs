@@ -1666,30 +1666,32 @@ async fn list_shows_a_keyless_account_as_keyless_and_reads_no_key_for_it() {
     );
 }
 
-/// Row 18 (and 27): `remove llama` of a keyless Account: `account_removed`
-/// and a History entry as today; the words say it had no key and never
-/// send the owner to the Keychain; zero Keychain calls, and the key a
-/// removed Account left under the id is untouched.
+/// Row 18 (and 27), changed on purpose by story 4.52 (owner, 2026-12-23,
+/// PR 256 answer 1): `remove llama` of a keyless Account also deletes the
+/// key an earlier setup of the id left, never reading it: one `exists`, one
+/// `delete`. The words never say the key stays, and never send the owner to
+/// the Keychain.
 #[tokio::test]
-async fn removing_a_keyless_account_makes_no_keychain_call_and_says_so() {
+async fn removing_a_keyless_account_deletes_a_leftover_key_and_says_so() {
     let env = env();
     let keychain = FakeSecretStore::with("llama", LEFTOVER_CANARY);
     router(&env, &keychain).await;
     add_keyless(&env, &keychain, "llama", LOOP).await;
     let history = env.history().len();
 
-    let kit = Kit::new(FakeTerminal::new(), &keychain);
+    let kit = Kit::typing(&keychain, &["llama", YES]);
     let ran = kit.run(&env, &["remove", "llama"]).await;
 
     assert_eq!(ran.code, 0, "{}", ran.all());
-    assert!(kit.calls().is_empty(), "{:?}", kit.calls());
-    assert!(ran.out.to_lowercase().contains("no key"), "{}", ran.all());
+    assert_eq!(kit.calls(), vec!["exists:llama", "delete:llama"]);
+    assert!(ran.shown.contains("It has no key"), "{}", ran.all());
+    assert!(ran.out.contains("an earlier setup"), "{}", ran.all());
     assert!(!ran.out.contains("stays in the Keychain"), "{}", ran.all());
     assert!(!ran.out.contains("Keychain Access"), "{}", ran.all());
-    assert_eq!(kit.key("llama").as_deref(), Some(LEFTOVER_CANARY));
+    assert_eq!(kit.key("llama"), None);
     assert_eq!(
         records_of(&env.audit(), "account_removed", "llama").len(),
-        1
+        2
     );
     assert_eq!(env.history().len(), history + 1);
     assert!(!env.user_text().unwrap().contains("llama"));
@@ -2403,15 +2405,15 @@ async fn add_never_names_a_keyless_record_as_where_a_held_key_was_last_confirmed
         ROUTER_CANARY,
     )
     .await;
-    for step in [&["remove", "llama"][..]] {
-        let ran = Kit::new(FakeTerminal::new(), &keychain)
-            .run(&env, step)
-            .await;
-        assert_eq!(ran.code, 0, "{}", ran.all());
-    }
+    // Story 4.52: only `--keep-key` leaves the key there.
+    let keep = ["remove", "llama", "--keep-key"];
+    let ran = Kit::typing(&keychain, &["llama", YES])
+        .run(&env, &keep)
+        .await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
     add_keyless(&env, &keychain, "llama", LOOP).await;
-    let ran = Kit::new(FakeTerminal::new(), &keychain)
-        .run(&env, &["remove", "llama"])
+    let ran = Kit::typing(&keychain, &["llama", YES])
+        .run(&env, &keep)
         .await;
     assert_eq!(ran.code, 0, "{}", ran.all());
     let kit = Kit::typing(&keychain, &["not-the-id"]);
@@ -2433,8 +2435,8 @@ async fn add_never_names_a_keyless_record_as_where_a_held_key_was_last_confirmed
     let env = self::env();
     let keychain = FakeSecretStore::with("llama", LEFTOVER_CANARY);
     add_keyless(&env, &keychain, "llama", LOOP).await;
-    let ran = Kit::new(FakeTerminal::new(), &keychain)
-        .run(&env, &["remove", "llama"])
+    let ran = Kit::typing(&keychain, &["llama", YES])
+        .run(&env, &keep)
         .await;
     assert_eq!(ran.code, 0, "{}", ran.all());
     let kit = Kit::typing(&keychain, &["not-the-id"]);
@@ -2582,8 +2584,8 @@ async fn an_add_whose_port_the_app_takes_while_it_waits_is_refused_under_the_loc
 /// K5 (C5): `remove`'s words follow the record's key state. A row-16 entry
 /// (a keyless record, an entry an app write gave `secret_ref`) is described
 /// as keyless, and the owner is not sent to the Keychain; a row-14 entry on
-/// this Mac (a keyed record, an entry without the line) keeps the keyed
-/// words. Neither makes a Keychain call.
+/// this Mac (a keyed record, an entry without the line) gets the keyed
+/// words. Story 4.52: each deletes the entry of its own id.
 #[tokio::test]
 async fn remove_describes_an_entry_by_its_records_key_state() {
     let env = env();
@@ -2601,34 +2603,38 @@ async fn remove_describes_an_entry_by_its_records_key_state() {
     env.app_write_secret_ref("llama", true);
     env.app_write_secret_ref("keyed-local", false);
 
-    let kit = Kit::new(FakeTerminal::new(), &keychain);
+    let kit = Kit::typing(&keychain, &["llama", YES]);
     let ran = kit.run(&env, &["remove", "llama"]).await;
     assert_eq!(ran.code, 0, "{}", ran.all());
-    assert!(kit.calls().is_empty(), "{:?}", kit.calls());
+    assert_eq!(kit.calls(), vec!["exists:llama", "delete:llama"]);
     assert!(
-        ran.out.to_lowercase().contains("no key"),
+        ran.shown.contains("It has no key"),
         "keyless: {}",
         ran.all()
     );
     assert!(!ran.out.contains("stays in the Keychain"), "{}", ran.all());
     assert!(!ran.out.contains("Keychain Access"), "{}", ran.all());
-    assert_eq!(kit.key("llama").as_deref(), Some(LEFTOVER_CANARY));
+    assert_eq!(kit.key("llama"), None);
 
-    let kit = Kit::new(FakeTerminal::new(), &keychain);
+    let kit = Kit::typing(&keychain, &["keyed-local", YES]);
     let ran = kit.run(&env, &["remove", "keyed-local"]).await;
     assert_eq!(ran.code, 0, "{}", ran.all());
-    assert!(kit.calls().is_empty(), "{:?}", kit.calls());
+    assert_eq!(
+        kit.calls(),
+        vec!["exists:keyed-local", "delete:keyed-local"]
+    );
     assert!(
-        ran.out.contains("stays in the Keychain"),
+        ran.shown.contains("Its key will be deleted"),
         "keyed: {}",
         ran.all()
     );
-    assert!(!ran.out.contains("It had no key"), "{}", ran.all());
-    assert_eq!(kit.key("keyed-local").as_deref(), Some(LOCAL_CANARY));
+    assert!(!ran.shown.contains("It has no key"), "{}", ran.all());
+    assert_eq!(kit.key("keyed-local"), None);
 }
 
 /// DR-195 (DR-188): a `--no-key` provider change leaves the Account's key
-/// in the Keychain. `remove` afterwards never says it had no key: it says
+/// in the Keychain. `remove --keep-key` (story 4.52; without the flag it is
+/// deleted) afterwards never says it had no key: it says
 /// it has none now, that the key it had before may still be in the
 /// Keychain, and how to delete it. It makes no Keychain call (the last
 /// keyed confirmation is a store read), the key stays, and is never shown.
@@ -2655,8 +2661,8 @@ async fn remove_after_a_keyless_provider_change_says_the_old_key_may_remain() {
     assert_eq!(changed.code, 0, "setup: {}", changed.all());
     assert_eq!(kit.key("cloud").as_deref(), Some(ROUTER_CANARY));
 
-    let kit = Kit::new(FakeTerminal::new(), &keychain);
-    let ran = kit.run(&env, &["remove", "cloud"]).await;
+    let kit = Kit::typing(&keychain, &["cloud", YES]);
+    let ran = kit.run(&env, &["remove", "cloud", "--keep-key"]).await;
 
     assert_eq!(ran.code, 0, "{}", ran.all());
     assert!(kit.calls().is_empty(), "{:?}", kit.calls());

@@ -24,8 +24,9 @@
 //!    other pairing refuses). An Account whose latest
 //!    record is `account_listed` (story 2.13: listed unconfirmed by
 //!    `accounts migrate`) is refused naming `agentic accounts change <id>`,
-//!    and one whose key replacement did not finish (story 4.48) naming
-//!    `agentic accounts change <id> --new-key`.
+//!    one whose key replacement did not finish (story 4.48) naming
+//!    `agentic accounts change <id> --new-key`, and one whose removal did
+//!    not finish (story 4.52) naming `agentic accounts remove <id>`.
 //!
 //! A hash that fails while another process holds `user.lock`, or after
 //! which the file or its History moved (a write that finished between the
@@ -75,6 +76,10 @@ pub enum Refused {
     /// Story 4.48: `change <id> --new-key` ended its confirmation and did
     /// not finish: no key is used until that command runs again.
     KeyNotReplaced,
+    /// Story 4.52: `remove <id>` ended its confirmation and did not finish:
+    /// no key is used until it runs again, or until the command given here,
+    /// when there is one, confirms the Account again instead.
+    RemovalUnfinished(Option<String>),
     /// Story 2.10: confirmed with a key, but its entry has no `secret_ref`.
     KeyedWithoutLine,
     /// Story 2.10: confirmed with no key, but its entry has a `secret_ref`.
@@ -104,6 +109,9 @@ impl Refused {
             Refused::Interrupted => interrupted_words(),
             Refused::Unconfirmed => unconfirmed_words(id),
             Refused::KeyNotReplaced => key_not_replaced_words(id),
+            Refused::RemovalUnfinished(instead) => {
+                removal_unfinished_words(id, instead.as_deref())
+            }
             Refused::KeyedWithoutLine => keyed_without_line_words(id),
             Refused::KeylessWithLine => keyless_with_line_words(id),
         }
@@ -149,6 +157,19 @@ pub fn key_not_replaced_words(id: &str) -> String {
     format!(
         "a replacement of the key of '{id}' did not finish, so no key is used for it until you finish with `{}` in a terminal, typing the new key again",
         new_key_command(id)
+    )
+}
+
+/// The words for an Account whose removal did not finish (story 4.52): it is
+/// still in the file, so never that it was removed. `instead` is the command
+/// that confirms it again ([`confirm_instead`]).
+pub fn removal_unfinished_words(id: &str, instead: Option<&str>) -> String {
+    let instead = instead.map_or_else(String::new, |command| {
+        format!(", or keep the Account and confirm it again with `{command}`")
+    });
+    format!(
+        "the removal of '{id}' did not finish, so no key is used for it; finish it with `{}` in a terminal{instead}",
+        remove_command(id)
     )
 }
 
@@ -417,10 +438,19 @@ fn all_notes(reader: &am_store::user::UserReader, id: &str) -> Result<Vec<Config
 /// 2.14: the entry was replaced for that destination). An
 /// `account_removed`'s `key_for_…` never names it (the Keychain may have
 /// refused the replacement), and neither does a keyless record (story
-/// 2.10, review K3: `key: none` confirmed no key).
+/// 2.10, review K3: `key: none` confirmed no key). Nothing from before a
+/// finished removal that left no entry counts (story 4.52).
 pub(crate) fn last_confirmed(places: &Places, id: &str) -> Result<Option<Destination>, String> {
     let reader = crate::user::reader(places)?;
-    Ok(all_notes(&reader, id)?.iter().rev().find_map(|n| {
+    let all = all_notes(&reader, id)?;
+    let emptied = |n: &ConfigNote| {
+        reason(n) == Some(REMOVED)
+            && matches!(
+                n.args.get(KEYCHAIN_ENTRY).map(String::as_str),
+                Some(DELETED | GONE | ABSENT)
+            )
+    };
+    Ok(all.iter().rev().take_while(|n| !emptied(n)).find_map(|n| {
         match n.args.get("kind").map(String::as_str) {
             Some("account_added" | "account_changed") => {
                 Destination::of(n).filter(|d| d.key_state() == KeyState::Stored)
@@ -484,6 +514,103 @@ pub(crate) const PROVIDER_CHANGE: &str = "provider_change";
 /// The `reason` of the one that `change <id> --new-key` starts with (story
 /// 4.48).
 pub(crate) const KEY_REPLACED: &str = "key_replaced";
+/// The `reason` of the one a removal starts with, written only after the
+/// typed id and `yes` (story 4.52), and of the one it ends with.
+pub(crate) const REMOVE_STARTED: &str = "remove_started";
+pub(crate) const REMOVED: &str = "removed";
+
+/// The field of both that says what is known of the Keychain entry. A start
+/// records what `exists` said ([`PRESENT`] or [`ABSENT`]), or [`KEPT`] for
+/// `--keep-key`, which does not ask.
+pub(crate) const KEYCHAIN_ENTRY: &str = "keychain_entry";
+pub(crate) const PRESENT: &str = "present";
+/// There at no time.
+pub(crate) const ABSENT: &str = "absent";
+/// Left in the Keychain.
+pub(crate) const KEPT: &str = "kept";
+/// Deleted by the run that recorded the end.
+pub(crate) const DELETED: &str = "deleted";
+/// There at the start and not at the end, whoever deleted it.
+pub(crate) const GONE: &str = "gone";
+
+/// The `reason` of an `account_removed` note; `None` for any other.
+fn reason(note: &ConfigNote) -> Option<&str> {
+    let removed = note
+        .args
+        .get("kind")
+        .is_some_and(|k| k == "account_removed");
+    note.args
+        .get("reason")
+        .filter(|_| removed)
+        .map(String::as_str)
+}
+
+/// A removal that did not finish (story 4.52): the latest record of its id
+/// is `remove_started`. More than one start in a row is one removal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct UnfinishedRemoval {
+    /// A start found the Keychain entry.
+    pub found: bool,
+    /// A start found none.
+    pub found_none: bool,
+}
+
+/// The removal of `id` that did not finish, if any.
+pub(crate) fn unfinished_removal(
+    places: &Places,
+    id: &str,
+) -> Result<Option<UnfinishedRemoval>, String> {
+    let reader = crate::user::reader(places)?;
+    let all = all_notes(&reader, id)?;
+    let mut starts = all
+        .iter()
+        .rev()
+        .take_while(|n| reason(n) == Some(REMOVE_STARTED))
+        .map(|n| n.args.get(KEYCHAIN_ENTRY).map(String::as_str))
+        .peekable();
+    if starts.peek().is_none() {
+        return Ok(None);
+    }
+    let mut removal = UnfinishedRemoval::default();
+    for said in starts {
+        removal.found |= said == Some(PRESENT);
+        removal.found_none |= said == Some(ABSENT);
+    }
+    Ok(Some(removal))
+}
+
+/// What the latest finished removal of `id` said in History, when that is
+/// its latest record.
+pub(crate) fn finished_removal(places: &Places, id: &str) -> Result<Option<String>, String> {
+    let reader = crate::user::reader(places)?;
+    Ok(all_notes(&reader, id)?
+        .last()
+        .filter(|n| reason(n) == Some(REMOVED))
+        .map(|n| n.args.get(am_config::SAID).cloned().unwrap_or_default()))
+}
+
+/// The command that confirms `account` again instead of finishing its
+/// removal (story 4.52): with a new key, or with none for a keyless one on
+/// this Mac. `None` when `change` does not take it.
+pub(crate) fn confirm_instead(account: &Account) -> Option<String> {
+    let endpoint =
+        accounts::endpoint_of(&account.provider, account.base_url.as_deref(), "base_url").ok()?;
+    if account.provider == accounts::OLLAMA_PROVIDER {
+        return None;
+    }
+    match am_config::key_state(account) {
+        KeyState::Stored => Some(new_key_command(&account.id)),
+        KeyState::None if endpoint.loopback => {
+            Some(format!("agentic accounts change {} --no-key", account.id))
+        }
+        KeyState::None => None,
+    }
+}
+
+/// `agentic accounts remove <id>`.
+fn remove_command(id: &str) -> String {
+    format!("agentic accounts remove {id}")
+}
 
 /// A replacement of `id`'s key that did not finish (story 2.14, review fix
 /// Adversarial 1; story 4.48): its latest record is an `account_removed`
@@ -543,8 +670,12 @@ pub(crate) fn pending_change(places: &Places, id: &str) -> Result<Option<Unfinis
 /// The command that confirms `id`: `agentic accounts change <id>`, with
 /// `--new-key` for an interrupted key replacement (story 4.48) and the
 /// exact flags, `--provider P[ --base-url U]`, of an interrupted provider
-/// change.
+/// change. For a removal that did not finish (story 4.52) it is the one that
+/// finishes it, `agentic accounts remove <id>`.
 pub(crate) fn change_command(places: &Places, id: &str) -> String {
+    if let Ok(Some(_)) = unfinished_removal(places, id) {
+        return remove_command(id);
+    }
     if let Ok(Some(Unfinished {
         key_replaced: true, ..
     })) = unfinished(places, id)
@@ -642,9 +773,13 @@ fn once(places: &Places, id: &str) -> Once {
         ))));
     };
     let Some(confirmed) = Destination::of(latest) else {
-        let reason = latest.args.get("reason").map(String::as_str);
+        let reason = reason(latest);
         if reason == Some(KEY_REPLACED) {
             return done(Err(Refused::KeyNotReplaced));
+        }
+        if reason == Some(REMOVE_STARTED) {
+            let instead = confirm_instead(&account);
+            return done(Err(Refused::RemovalUnfinished(instead)));
         }
         let why = if reason == Some(PROVIDER_CHANGE) {
             format!(

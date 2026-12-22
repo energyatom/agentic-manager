@@ -679,8 +679,9 @@ async fn a_file_that_disagrees_with_the_confirmation_record_is_refused() {
 // ----------------------------------------------------------------- remove
 
 /// Remove: `remove openai` with no references writes `account_removed` and
-/// its History entry in the user store, leaves the Keychain entry, and a
-/// later `test openai` is refused before any Keychain read.
+/// its History entry in the user store, deletes the Keychain entry (story
+/// 4.52, DR-425), and a later `test openai` is refused before any Keychain
+/// read.
 #[tokio::test]
 async fn a_removed_account_is_recorded_and_then_refused() {
     let env = env();
@@ -690,23 +691,21 @@ async fn a_removed_account_is_recorded_and_then_refused() {
     assert_eq!(ran.code, 0, "{}", ran.all());
 
     let kit = Kit::with_secrets(FakeTerminal::new(), keychain.clone());
+    kit.term.line("openai");
+    kit.term.line("yes");
     let ran = kit.run(&env, &["remove", "openai"]).await;
     assert_eq!(ran.code, 0, "{}", ran.all());
-    assert!(ran.all().contains("Keychain"), "{}", ran.all());
-    assert_eq!(
-        kit.key("openai").as_deref(),
-        Some(OA_CANARY),
-        "left in place"
-    );
+    assert!(ran.out.contains("was deleted"), "{}", ran.all());
+    assert_eq!(kit.key("openai"), None);
     let history = env.history();
     assert_eq!(history.len(), 2);
     assert_eq!(history[1].kind, HistoryKind::Edit);
     let removed = audit_lines(&env.audit(), "account_removed");
-    assert_eq!(removed.len(), 1, "{}", env.audit());
+    assert_eq!(removed.len(), 2, "its start and its end: {}", env.audit());
     assert!(
-        removed[0].contains("\"account\":\"openai\""),
+        removed[1].contains("\"account\":\"openai\""),
         "{}",
-        removed[0]
+        removed[1]
     );
     assert!(!env.audit().contains(OA_CANARY));
 
@@ -750,6 +749,8 @@ async fn an_unreachable_project_is_named_and_only_force_lifts_its_refusal() {
     assert!(ran.all().contains("--force"), "says how: {}", ran.all());
     assert_eq!(env.history().len(), 1, "nothing removed");
 
+    kit.term.line("spare");
+    kit.term.line("yes");
     let ran = kit.run(&env, &["remove", "spare", "--force"]).await;
     assert_eq!(ran.code, 0, "{}", ran.all());
     assert!(
@@ -758,7 +759,7 @@ async fn an_unreachable_project_is_named_and_only_force_lifts_its_refusal() {
         ran.all()
     );
     assert!(!env.user_text().unwrap().contains("spare"));
-    assert_eq!(audit_lines(&env.audit(), "account_removed").len(), 1);
+    assert_eq!(audit_lines(&env.audit(), "account_removed").len(), 2);
 
     // A reference found in a reachable project is never forced.
     let here = env.naming("here", "cloud");
@@ -1560,6 +1561,8 @@ async fn an_account_removed_after_the_client_was_built_is_refused_unsent() {
     assert_eq!(secrets.gets.load(Ordering::SeqCst), 1);
 
     let kit = Kit::with_secrets(FakeTerminal::new(), keychain.clone());
+    kit.term.line("cloud");
+    kit.term.line("yes");
     let ran = kit.run(&env, &["remove", "cloud"]).await;
     assert_eq!(ran.code, 0, "{}", ran.all());
 
@@ -1756,7 +1759,10 @@ async fn add_names_where_a_reused_key_was_last_confirmed_even_after_a_removal() 
     .await;
     assert_eq!(ran.code, 0, "{}", ran.all());
     let kit = Kit::with_secrets(FakeTerminal::new(), keychain.clone());
-    let ran = kit.run(&env, &["remove", "router"]).await;
+    // Story 4.52: only `--keep-key` leaves the key there.
+    kit.term.line("router");
+    kit.term.line("yes");
+    let ran = kit.run(&env, &["remove", "router", "--keep-key"]).await;
     assert_eq!(ran.code, 0, "{}", ran.all());
 
     let kit = Kit::with_secrets(FakeTerminal::new(), keychain.clone());

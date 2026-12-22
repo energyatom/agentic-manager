@@ -371,6 +371,11 @@ fn secret_lines_of(kind: Option<FileKind>, file: &str, bytes: &[u8]) -> Vec<u32>
 const OWN_WRITES: usize = 1024;
 const TMP_SUFFIX: &str = ".am-tmp";
 
+/// The argument of an [`AuditNote`] whose value says in words what the
+/// change did beyond the file (story 4.52: what became of a removed
+/// Account's key). The words also open the text of its History entry's diff.
+pub const SAID: &str = "said";
+
 /// The sha256 of `bytes` as 64 lowercase hex characters: the hash the
 /// writer, History and the `accounts migrate` backup compare.
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -1288,10 +1293,11 @@ impl ConfigWriter {
         refuse_absent(&entry, true)?;
         // Story 4.48 (AD-15 *Key replacement*): a confirmation that changed
         // no byte (a replaced key) has nothing in the file to undo, and the
-        // old key is gone; an undo would only pretend to bring it back.
+        // old key is gone; an undo would only pretend to bring it back. So
+        // has the record of a removal that left the file as it was (4.52).
         if self.user && entry.before == entry.after {
             return Err(WriteError::BadEdit(format!(
-                "{}: entry {} is a confirmation that changed nothing in the file (a replaced key, or an Account confirmed again), and a replaced key is not kept, so it cannot be undone; use `agentic accounts change <id>` in a terminal (with `--new-key` to type another key)",
+                "{}: entry {} is a confirmation that changed nothing in the file (a replaced key, an Account confirmed again, or a step of a removal), and a replaced or deleted key is not kept, so it cannot be undone; use `agentic accounts change <id>` in a terminal (with `--new-key` to type another key), or `agentic accounts add` for an Account that was removed",
                 entry.file, entry.id
             )));
         }
@@ -2339,13 +2345,19 @@ impl ConfigWriter {
             });
         }
         let after_sha256 = sha256_hex(&after);
+        // Story 4.52: what a note says of the change, before the diff.
+        let said: String = audit
+            .iter()
+            .filter_map(|note| note.args.get(SAID))
+            .map(|words| format!("{words}\n"))
+            .collect();
         let intent = NewIntent {
             file: file.to_string(),
             kind,
             ref_entry,
             before_sha256: sha256_hex(&before),
             after_sha256: after_sha256.clone(),
-            diff: linediff::unified(file, &before, &after),
+            diff: said + &linediff::unified(file, &before, &after),
             before,
             after,
             audit,

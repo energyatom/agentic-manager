@@ -1182,10 +1182,11 @@ async fn test_without_a_key_or_of_an_unknown_id_sends_nothing() {
 
 // ---------------------------------------------------------------- remove
 
-/// Remove, unreferenced: a plain edit with History and Undo; the keychain
-/// entry stays and the command says so. Story 2.12: the remove writes
-/// `account_removed` (the id) in the user store with its History entry, and
-/// a later `test` of the id is refused.
+/// Remove, unreferenced: a plain edit with History; the keychain entry is
+/// deleted and the command says so (story 4.52, DR-425; before, it stayed).
+/// Story 2.12: the remove writes `account_removed` (the id) in the user
+/// store with its History entry. The app never wrote this file, so the
+/// start of the removal adopts it with a History entry of its own.
 #[tokio::test]
 async fn remove_of_an_unreferenced_account_has_history_and_undo() {
     let env = env();
@@ -1199,26 +1200,29 @@ async fn remove_of_an_unreferenced_account_has_history_and_undo() {
     );
     env.write_user_file(&accounts_yaml(&["cloud", "spare"]));
     let kit = Kit::new(FakeTerminal::new()).with_key("spare", CANARY);
+    kit.term.line("spare");
+    kit.term.line("yes");
 
     let ran = kit.run(&env, &root, &["remove", "spare"]).await;
 
     assert_eq!(ran.code, 0, "{}", ran.all());
     let ids: Vec<String> = loaded_accounts(&env).into_iter().map(|a| a.0).collect();
     assert_eq!(ids, vec!["cloud".to_string()]);
-    assert_eq!(kit.key("spare").as_deref(), Some(CANARY), "the key stays");
-    assert!(ran.all().contains("Keychain"), "it says so: {}", ran.all());
+    assert_eq!(kit.key("spare"), None, "the key is deleted");
+    assert!(ran.out.contains("was deleted"), "it says so: {}", ran.all());
     // True today: the change is recorded in History; Undo comes with the UI.
     assert!(ran.all().contains("recorded in History"), "{}", ran.all());
     assert!(ran.all().contains("when the UI ships"), "{}", ran.all());
     let history = env.history();
-    assert_eq!(history.len(), 1);
-    assert_eq!(history[0].kind, HistoryKind::Edit);
-    assert_eq!(history[0].file, USER_FILE);
-    assert_eq!(history[0].actor, owner());
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].before, history[0].after, "the adoption");
+    assert_eq!(history[1].kind, HistoryKind::Edit);
+    assert_eq!(history[1].file, USER_FILE);
+    assert_eq!(history[1].actor, owner());
     let audit = env.audit();
     let removed = audit_line_of_kind(&audit, "account_removed");
-    assert_eq!(removed.len(), 1, "{audit}");
-    assert!(has(&removed[0], "account", "spare"), "{}", removed[0]);
+    assert_eq!(removed.len(), 2, "its start and its end: {audit}");
+    assert!(has(&removed[1], "account", "spare"), "{}", removed[1]);
     assert!(
         env.project_history(&root).is_empty(),
         "the project store is not written"
@@ -1230,11 +1234,11 @@ async fn remove_of_an_unreferenced_account_has_history_and_undo() {
     // add`, and writes nothing; the Account is added again only by `add`.
     let text = env.user_text();
     let writer = env.user_writer();
-    let err = writer.undo_any(owner(), &history[0].id).unwrap_err();
+    let err = writer.undo_any(owner(), &history[1].id).unwrap_err();
     drop(writer);
     assert!(err.to_string().contains("agentic accounts add"), "{err}");
     assert_eq!(env.user_text(), text, "nothing written");
-    assert_eq!(env.history().len(), 1);
+    assert_eq!(env.history().len(), 2);
     let ids: Vec<String> = loaded_accounts(&env).into_iter().map(|a| a.0).collect();
     assert_eq!(ids, vec!["cloud".to_string()]);
     assert_no_key_leaked(&env, &root, &ran);
@@ -1319,9 +1323,9 @@ async fn add_and_remove_run_while_a_project_store_is_held() {
         .run(&env, &root, &["add", "spare", "--provider", "anthropic"])
         .await;
     assert_eq!(ran.code, 0, "{}", ran.all());
-    let ran = Kit::new(FakeTerminal::new())
-        .run(&env, &root, &["remove", "spare"])
-        .await;
+    other.term.line("spare");
+    other.term.line("yes");
+    let ran = other.run(&env, &root, &["remove", "spare"]).await;
     assert_eq!(ran.code, 0, "{}", ran.all());
 
     assert!(
@@ -1944,11 +1948,18 @@ async fn ctrl_c_between_the_store_and_the_write_leaves_no_key_and_no_account() {
 async fn a_remove_that_fails_after_the_file_was_written_says_it_was_removed() {
     let env = env();
     let root = env.project("p", &[("company.yaml", COMPANY.to_string())]);
-    env.write_user_file(&accounts_yaml(&["cloud", "spare"]));
+    // Added by the app, so its file has History (story 4.52: a file without
+    // any is adopted before the key is deleted, a write of its own).
+    for id in ["cloud", "spare"] {
+        add_account(&env, &root, id, "anthropic", None, CANARY).await;
+    }
+    let history = env.history().len();
     // Story 2.12: the user file's writer has the app data dir as its root.
     let app_data = env.places.user.dir().to_path_buf();
     am_app::runtime::testing::fail_writer_at(&app_data, Some(am_config::FailPoint::AfterRename));
     let kit = Kit::new(FakeTerminal::new());
+    kit.term.line("spare");
+    kit.term.line("yes");
 
     let ran = kit.run(&env, &root, &["remove", "spare"]).await;
 
@@ -1967,7 +1978,7 @@ async fn a_remove_that_fails_after_the_file_was_written_says_it_was_removed() {
         "says its History entry is recorded later: {}",
         ran.all()
     );
-    assert!(env.history().is_empty(), "the entry is still pending");
+    assert_eq!(env.history().len(), history, "the entry is still pending");
 
     // The next write's lock settles it (an add of another Account).
     let next = Kit::new(FakeTerminal::new());
@@ -1982,7 +1993,7 @@ async fn a_remove_that_fails_after_the_file_was_written_says_it_was_removed() {
         "{}",
         ran.all()
     );
-    assert_eq!(env.history().len(), 2);
+    assert_eq!(env.history().len(), history + 2);
 }
 
 // ------------------------------- OpenAI and compatible Accounts (story 2.3)
@@ -3095,9 +3106,10 @@ fn app_edit_back(env: &Env, id: &str, provider: &str, base_url: Option<&str>) {
 }
 
 async fn remove_account(env: &Env, root: &Path, id: &str) {
-    let ran = Kit::new(FakeTerminal::new())
-        .run(env, root, &["remove", id])
-        .await;
+    let kit = Kit::new(FakeTerminal::new());
+    kit.term.line(id);
+    kit.term.line("yes");
+    let ran = kit.run(env, root, &["remove", id]).await;
     assert_eq!(ran.code, 0, "remove {id}: {}", ran.all());
 }
 

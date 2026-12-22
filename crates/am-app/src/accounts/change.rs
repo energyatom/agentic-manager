@@ -130,11 +130,11 @@ fn new_words(provider: &str, endpoint: &AccountEndpoint) -> String {
     )
 }
 
-fn stop(did_not: &str) -> impl Fn(String) -> Stop + '_ {
+pub(super) fn stop(did_not: &str) -> impl Fn(String) -> Stop + '_ {
     move |why| Stop(EXIT_ERRORS, format!("{why}. {did_not}"))
 }
 
-fn note(action: &str, id: &str, args: Vec<(&str, String)>) -> AuditNote {
+pub(super) fn note(action: &str, id: &str, args: Vec<(&str, String)>) -> AuditNote {
     let mut all = BTreeMap::from([
         ("file".to_string(), USER_ACCOUNTS_FILE.to_string()),
         ("account".to_string(), id.to_string()),
