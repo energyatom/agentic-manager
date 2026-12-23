@@ -368,6 +368,21 @@ describe("a draft kept after Reload says the file differs", () => {
     expect(posts).toHaveLength(1);
   });
 
+  it("moving focus from the field to the button (Tab) does not save the draft first", async () => {
+    const { posts } = await reloaded();
+    await screen.findByText(/The file now says something different/);
+    const field = box("Instructions");
+    field.focus();
+    const button = within(sheetEl()).getByRole("button", { name: "Use the file's text" });
+    button.focus();
+    await act(async () => {});
+    expect(posts).toHaveLength(1);
+    expect(screen.queryByText(/The file now says something different/)).not.toBeNull();
+    fireEvent.click(button);
+    await waitFor(() => expect(box("Instructions").value).toBe("Theirs.\n"));
+    expect(posts).toHaveLength(1);
+  });
+
   it("the notice goes when the field is saved", async () => {
     const { posts } = await reloaded();
     await screen.findByText(/The file now says something different/);
@@ -393,6 +408,51 @@ describe("Discard", () => {
     fireEvent.keyDown(box("Instructions"), { key: "Escape" });
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
     expect(posts).toHaveLength(1);
+  });
+});
+
+describe("Discard by keyboard and with several fields", () => {
+  it("moving focus from a refused field to Discard (Tab) does not send the edit again", async () => {
+    const { posts } = rig({
+      post: () => ({ ok: false, error: { code: "config-invalid", message: "That would leave the file invalid." } as never }),
+    });
+    const field = (await screen.findByRole("textbox", { name: "Instructions" })) as HTMLTextAreaElement;
+    field.focus();
+    fireEvent.change(field, { target: { value: "Refused words." } });
+    fireEvent.blur(field);
+    await within(sheetEl()).findByRole("alert");
+    expect(posts).toHaveLength(1);
+    field.focus();
+    const discard = within(sheetEl()).getByRole("button", { name: "Discard" });
+    discard.focus();
+    await act(async () => {});
+    expect(posts).toHaveLength(1);
+    fireEvent.click(discard);
+    await waitFor(() => expect(box("Instructions").value).toBe("Read the items added since the last run.\n"));
+    expect(posts).toHaveLength(1);
+  });
+
+  it("a later save does not hide an earlier refusal: A refused, B saved, Close stays open with Discard", async () => {
+    const { posts, onClose } = rig({
+      post: (_path, body) =>
+        (body as { field: string }).field === "instructions"
+          ? { ok: false, error: { code: "config-invalid", message: "That would leave the file invalid." } as never }
+          : { ok: true, status: 200, data: { entry: { id: "e2" }, sha256: SHA2, label: "Goal" } },
+    });
+    await screen.findByRole("textbox", { name: "Instructions" });
+    fireEvent.click(within(sheetEl()).getByRole("button", { name: "More" }));
+    fireEvent.change(box("Instructions"), { target: { value: "Refused words." } });
+    fireEvent.blur(box("Instructions"));
+    fireEvent.change(box("Goal"), { target: { value: "New goal." } });
+    fireEvent.blur(box("Goal"));
+    await waitFor(() => expect(posts).toHaveLength(2));
+    await act(async () => {});
+    expect(within(sheetEl()).getByRole("alert").textContent).toContain("That would leave the file invalid.");
+    expect(within(sheetEl()).getByRole("button", { name: "Discard" })).toBeTruthy();
+    fireEvent.click(within(sheetEl()).getByRole("button", { name: "Close" }));
+    await act(async () => {});
+    expect(onClose).not.toHaveBeenCalled();
+    expect(within(sheetEl()).getByRole("alert")).toBeTruthy();
   });
 });
 

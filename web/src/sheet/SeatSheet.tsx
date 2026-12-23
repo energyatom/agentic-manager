@@ -69,7 +69,9 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
   });
   const [waiting, setWaiting] = useState<Record<string, number | null>>({});
   const [more, setMore] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  // The refusal of each field, kept until that field is saved, discarded or
+  // takes the file's text: a later save of another field hides none of them.
+  const [errors, setErrors] = useState<Partial<Record<Field, string>>>({});
   const sha = useRef("");
   const file = useRef("");
   const saved = useRef<Record<Field, string>>({ ...drafts });
@@ -82,8 +84,6 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
   // A field whose kept draft differs from the file's (new) text after a
   // Reload: the notice shows, and leaving the field replaces the file's text.
   const [differs, setDiffers] = useState<Partial<Record<Field, string>>>({});
-  // Fields whose edit was refused and still holds its text: Discard reverts them.
-  const [failed, setFailed] = useState<Field[]>([]);
   // The portal mounts after the first render, so focus is taken when the
   // element appears (a stable callback: it runs once, never on a re-render).
   const attach = useCallback((el: HTMLElement | null) => {
@@ -119,7 +119,7 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
           Record<Field, string>
         >,
       );
-      setError(null);
+      setErrors({});
       setLoad({ kind: "ready", sheet });
       for (const source of sheet.dropSources) {
         void api
@@ -162,8 +162,7 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
     const answer = await api.post<EditedDto>("/api/v1/config/edit", body);
     if (answer.ok) {
       sha.current = answer.data.sha256;
-      setError(null);
-      setFailed((now) => now.filter((f) => f !== field));
+      setErrors(({ [field]: _refused, ...rest }) => rest);
       setDiffers(({ [field]: _gone, ...rest }) => rest);
       // What the seat also receives follows its goal and backstory.
       if (field === "goal" || field === "backstory") {
@@ -185,8 +184,7 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
       edits.keepConflict({ file: file.current, label: fieldLabel(field), value });
     }
     const { message, fix } = answer.error;
-    setError(fix ? `${message} ${fix}` : message);
-    setFailed((now) => (now.includes(field) ? now : [...now, field]));
+    setErrors((now) => ({ ...now, [field]: fix ? `${message} ${fix}` : message }));
     return false;
   };
 
@@ -197,26 +195,39 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
     saved.current[field] = text;
     setDrafts((d) => ({ ...d, [field]: text }));
     setDiffers(({ [field]: _gone, ...rest }) => rest);
-    setFailed((now) => now.filter((f) => f !== field));
+    setErrors(({ [field]: _refused, ...rest }) => rest);
   };
 
   // A refused edit is dropped: each refused field goes back to what is saved.
   const discard = () => {
-    const back = failed;
+    const back = Object.keys(errors) as Field[];
     setDrafts((d) => ({ ...d, ...Object.fromEntries(back.map((f) => [f, saved.current[f]])) }));
-    setFailed([]);
-    setError(null);
+    setDiffers((now) => Object.fromEntries(Object.entries(now).filter(([f]) => !back.includes(f as Field))));
+    setErrors({});
   };
 
   // A button that keeps the field's focus on a press, so pressing it never
-  // counts as leaving the field (which would save the draft first).
+  // counts as leaving the field (which would save the draft first). By
+  // keyboard the same holds: a blur whose focus moves to one of these two
+  // buttons (marked data-keeps-draft) does not save.
   const keepFocus = (event: React.MouseEvent) => event.preventDefault();
+  const leave = (field: Field) => (event: React.FocusEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+    const to = event.relatedTarget as HTMLElement | null;
+    if (to?.hasAttribute("data-keeps-draft")) return;
+    void commit(field, event.target.value);
+  };
 
   const note = (field: Field) =>
     differs[field] === undefined ? null : (
       <p className="sheet-differs">
         <span>The file now says something different; leaving this field replaces it.</span>
-        <button type="button" className="button-secondary" onMouseDown={keepFocus} onClick={() => useFileText(field)}>
+        <button
+          type="button"
+          className="button-secondary"
+          data-keeps-draft=""
+          onMouseDown={keepFocus}
+          onClick={() => useFileText(field)}
+        >
           Use the file's text
         </button>
       </p>
@@ -276,7 +287,7 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
           const value = event.target.value;
           setDrafts((d) => ({ ...d, [field]: value }));
         }}
-        onBlur={(event) => void commit(field, event.target.value)}
+        onBlur={leave(field)}
         onKeyDown={fieldKeys(field, false)}
       />
       {note(field)}
@@ -295,7 +306,7 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
           const value = event.target.value;
           setDrafts((d) => ({ ...d, [field]: value }));
         }}
-        onBlur={(event) => void commit(field, event.target.value)}
+        onBlur={leave(field)}
         onKeyDown={fieldKeys(field, true)}
       />
       {note(field)}
@@ -346,7 +357,7 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
                   const value = event.target.value;
                   setDrafts((d) => ({ ...d, instructions: value }));
                 }}
-                onBlur={(event) => void commit("instructions", event.target.value)}
+                onBlur={leave("instructions")}
                 onKeyDown={fieldKeys("instructions", true)}
               />
               {note("instructions")}
@@ -409,14 +420,18 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
                 </div>
               )}
             </section>
-            {error !== null && (
+            {Object.keys(errors).length > 0 && (
               <div className="sheet-error sheet-error-row" role="alert">
-                <span>{error}</span>
-                {failed.length > 0 && (
-                  <button type="button" className="button-secondary" onMouseDown={keepFocus} onClick={discard}>
-                    Discard
-                  </button>
-                )}
+                <span>{Object.values(errors).join(" ")}</span>
+                <button
+                  type="button"
+                  className="button-secondary"
+                  data-keeps-draft=""
+                  onMouseDown={keepFocus}
+                  onClick={discard}
+                >
+                  Discard
+                </button>
               </div>
             )}
           </div>
