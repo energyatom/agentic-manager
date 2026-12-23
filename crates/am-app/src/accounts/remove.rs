@@ -146,7 +146,9 @@ fn kept_words(id: &str, keyless: bool, seen: bool, keyed_before: &Result<bool, S
     let by_hand = format!(
         "delete the entry '{id}' of service agentic-manager in Keychain Access if nothing needs it."
     );
-    if !keyless || seen {
+    if keyless && seen {
+        format!("A key an earlier setup of '{id}' left stays in the Keychain; {by_hand}")
+    } else if !keyless {
         format!("Its key stays in the Keychain; {by_hand}")
     } else if *keyed_before == Ok(false) {
         "It had no key, so no Keychain entry was read or changed.".to_string()
@@ -309,22 +311,32 @@ pub(super) fn remove(
         Some(true) => (!before.found).then_some(key_use::PRESENT),
         _ => (!before.found && !before.found_none).then_some(key_use::ABSENT),
     };
+    let keyless = known.keyless();
     if let Some(entry) = start {
+        let started = |said: Option<String>| {
+            let state = if keyless {
+                KeyState::None
+            } else {
+                KeyState::Stored
+            };
+            let mut note = removal(id, key_use::REMOVE_STARTED, entry, said);
+            note.args
+                .insert(key_use::KEY.to_string(), state.recorded().to_string());
+            note
+        };
         // A file the app never wrote has no History entry to record beside:
         // it gets one here that changes nothing.
         let recorded = if now.last.is_none() {
             let said = format!("The removal of the Account '{id}' was confirmed and started.");
-            let started = removal(id, key_use::REMOVE_STARTED, entry, Some(said));
             locked
                 .writer
-                .apply_unchanged_with_audit(owner(), &built_on, vec![started])
+                .apply_unchanged_with_audit(owner(), &built_on, vec![started(Some(said))])
                 .map(|_| ())
                 .map_err(|e| write_words(&e))
         } else {
-            let started = removal(id, key_use::REMOVE_STARTED, entry, None);
             locked
                 .history
-                .record_config_notes(&owner(), USER_ACCOUNTS_FILE, &built_on, &[started])
+                .record_config_notes(&owner(), USER_ACCOUNTS_FILE, &built_on, &[started(None)])
                 .map_err(|e| e.to_string())
         };
         if let Err(why) = recorded {
@@ -353,7 +365,6 @@ pub(super) fn remove(
     };
 
     // (4) The file and its records.
-    let keyless = known.keyless();
     let keyed_before = key_use::last_confirmed(&places, id).map(|d| d.is_some());
     let key = key_words(id, outcome, keyless, keep_key);
     let said = format!("Removed the Account '{id}'. {key}");
@@ -470,8 +481,17 @@ fn finish_left(
     } else {
         key_use::KEPT
     };
-    // A start that did not find the key kept it for `--keep-key`.
-    let key = key_words(id, outcome, false, keep_key || !before.found);
+    // A start that found the key meant to delete it, and nothing is deleted
+    // here: unless this run keeps it on purpose, that is said plainly.
+    let not_done = before.found && outcome == key_use::KEPT && !keep_key;
+    let undone = "The deletion you confirmed did not happen: the removal was interrupted before it, and the key is still in this Mac's Keychain.";
+    let keyed_before = key_use::last_confirmed(places, id).map(|d| d.is_some());
+    let key = if not_done {
+        undone.to_string()
+    } else {
+        // A start that did not find the key kept it for `--keep-key`.
+        key_words(id, outcome, before.keyless, true)
+    };
     let said = format!(
         "Finished the removal of the Account '{id}', which was no longer in {USER_ACCOUNTS_FILE}. {key}"
     );
@@ -488,8 +508,12 @@ fn finish_left(
                 ),
             )
         })?;
-    let key = if outcome == key_use::KEPT {
-        kept_words(id, false, before.found, &Ok(true))
+    let key = if not_done {
+        format!(
+            "{undone} To delete it, delete the entry '{id}' of service agentic-manager in Keychain Access."
+        )
+    } else if outcome == key_use::KEPT {
+        kept_words(id, before.keyless, before.found, &keyed_before)
     } else {
         key
     };

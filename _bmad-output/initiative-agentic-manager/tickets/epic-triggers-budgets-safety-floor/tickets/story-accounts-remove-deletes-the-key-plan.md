@@ -17,7 +17,7 @@ context:
   - '{project-root}/AGENTS.md'
 warnings: ['oversized']
 deferred: []
-source_seal: 23b5a13178f7f4d55d6ef99013e7f89535843fdce4ef8daa3cee0e1d121a8063
+source_seal: 4a4379f1eeb001db9ae052374be35fe801567e7861b509bfc7915de7eff9b9ee
 ---
 
 # Plan: story 4.52, accounts remove deletes the key
@@ -131,7 +131,43 @@ Each test stops at its first failure, so its later cases were not seen red one b
 
 Row 7's test failed above for a fault of its own set-up (it left the file readable by others, which every command refuses), found on the first run with the source changed and corrected then. So row 7 was never seen red for its own reason. Neither were the tests written after the source: `a_removed_accounts_key_is_nowhere_after_the_removal` (row 17) and the two unit tests in `accounts/remove.rs`.
 
+#### Review round 1
+
+2026-12-23, the tests of the review's lows 1, 3 and 4 on commit 010c9a1's source:
+
+```
+$ CARGO_TARGET_DIR=~/cargo-target/s452 cargo nextest run --no-fail-fast -p am-app --test accounts_remove
+        FAIL [   0.058s] ( 4/18) am-app::accounts_remove the_usage_lines_are_aligned
+        FAIL [   0.492s] ( 7/18) am-app::accounts_remove an_unfinished_keyless_removal_never_claims_a_key
+        FAIL [   1.165s] (11/18) am-app::accounts_remove an_unfinished_removal_whose_account_left_the_file_is_recorded
+     Summary [   3.035s] 18 tests run: 15 passed, 3 failed, 0 skipped
+    false: Finished the removal of the Account 'cloud', which was no longer in accounts.yaml. Its key was kept in this Mac's Keychain (--keep-key).
+    assertion `left == right` failed: true false true ["remove", "cloud"]: Finished the removal of the Account 'cloud', which was no longer in accounts.yaml. Its key was kept in this Mac's Keychain.
+```
+
+The second case of `an_unfinished_keyless_removal_never_claims_a_key` (a key stored before the Account became keyless) was not seen red: the first case stops the test, and its set-up was corrected after the source changed.
+
+Low 5: with a script of its own per case, `without_the_id_and_yes_nothing_happens` passes on the source as it was, so there was nothing to fix. To see it fail, the check of the typed id and the refusal of an unanswered prompt were switched off for `--keep-key` for one run and put back:
+
+```
+        FAIL [   1.741s] (16/18) am-app::accounts_remove without_the_id_and_yes_nothing_happens
+    not refused: [
+        "a wrong id [\"remove\", \"cloud\", \"--keep-key\"]: exit 0",
+        "end of input at the id [\"remove\", \"cloud\", \"--keep-key\"]: exit 0",
+        "end of input at yes [\"remove\", \"cloud\", \"--keep-key\"]: exit 0",
+        "Ctrl-C at the id [\"remove\", \"cloud\", \"--keep-key\"]: exit 0",
+        "Ctrl-C at yes [\"remove\", \"cloud\", \"--keep-key\"]: exit 0",
+        "time-out at the id [\"remove\", \"cloud\", \"--keep-key\"]: exit 0",
+        "time-out at yes [\"remove\", \"cloud\", \"--keep-key\"]: exit 0",
+    ]
+     Summary [   3.229s] 18 tests run: 17 passed, 1 failed, 0 skipped
+```
+
+Not seen red with `--keep-key`: `y`, `YES`, an empty answer, Ctrl-C after `yes`, and a pipe. The permission check of the session refused the edits that would have switched those three checks off, and they were not made another way.
+
 ## Plan Change Log
+
+- 2026-12-23: reopened for review round 1 (four lows): the recovery's words for a keyless Account and for a deletion that did not happen, a lost space in the usage text, and `--keep-key` tested on a terminal script of its own.
 
 - 2026-12-23: `accounts.rs`'s unit test `removes_words_never_say_no_key_when_the_record_cannot_be_read` went with the function it tested. A record that cannot be read now refuses the removal before any prompt; what is left of the case is `a_kept_key_is_never_told_as_none_when_one_may_remain` in `accounts/remove.rs`.
 - 2026-12-23: the words travel as the note's `said` argument (`am_config::SAID`), so the audit holds them too, and the writer puts them at the head of the diff.
@@ -153,3 +189,4 @@ Row 7's test failed above for a fault of its own set-up (it left the file readab
 ## Finishes
 
 - finished 2026-12-22T20:12:58Z, source 23b5a13178f7
+- finished 2026-12-23T02:11:56Z, source 4a4379f1eeb0

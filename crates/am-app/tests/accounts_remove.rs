@@ -589,63 +589,57 @@ async fn removing_a_keyed_account_deletes_its_key_and_says_so() {
 /// nothing is written.
 #[tokio::test]
 async fn without_the_id_and_yes_nothing_happens() {
-    let env = env();
-    let keychain = FakeSecretStore::new();
-    cloud(&env, &keychain).await;
-    let before = env.state();
-    let typed = |lines: &[&str]| {
-        let term = FakeTerminal::new();
-        for line in lines {
-            term.line(line);
-        }
-        term
-    };
-    let mut cases = vec![
-        ("a wrong id", typed(&["clout", YES]), 1),
-        ("y", typed(&["cloud", "y"]), 1),
-        ("YES", typed(&["cloud", "YES"]), 1),
-        ("an empty answer", typed(&["cloud", ""]), 1),
-        ("end of input at the id", typed(&[]), 1),
-        ("end of input at yes", typed(&["cloud"]), 1),
+    // (what, the lines typed, what the terminal does then, the exit code)
+    let cases: [(&str, &[&str], &str, i32); 12] = [
+        ("a wrong id", &["clout", YES], "", 1),
+        ("y", &["cloud", "y"], "", 1),
+        ("YES", &["cloud", "YES"], "", 1),
+        ("an empty answer", &["cloud", ""], "", 1),
+        ("end of input at the id", &[], "", 1),
+        ("end of input at yes", &["cloud"], "", 1),
+        ("Ctrl-C at the id", &[], "interrupt", 130),
+        ("Ctrl-C at yes", &["cloud"], "interrupt", 130),
+        ("Ctrl-C after yes", &["cloud", YES], "interrupt after", 130),
+        ("time-out at the id", &[], "time out", 1),
+        ("time-out at yes", &["cloud"], "time out", 1),
+        ("a pipe", &["cloud", YES], "pipe", 1),
     ];
-    for (what, id_first, code) in [
-        ("at the id", false, 130),
-        ("at yes", true, 130),
-        ("time-out at the id", false, 1),
-        ("time-out at yes", true, 1),
-    ] {
-        let term = typed(if id_first { &["cloud"] } else { &[] });
-        if code == 130 {
-            term.interrupt();
-        } else {
-            term.time_out();
-        }
-        cases.push((what, term, code));
-    }
-    let after_yes = typed(&["cloud", YES]);
-    after_yes.interrupt_on_check(1);
-    cases.push(("Ctrl-C after yes", after_yes, 130));
-    let piped = FakeTerminal::piped();
-    piped.line("cloud");
-    piped.line(YES);
-    cases.push(("a pipe", piped, 1));
-
-    for (what, term, code) in cases {
+    // Every case is run before any fails the test, each on its own Mac and
+    // with its own typed lines, so one case never hides another.
+    let mut wrong = Vec::new();
+    for (what, lines, then, code) in cases {
         for args in [&REMOVE[..], &KEEP[..]] {
-            // A terminal's script is used up: the second flag runs on what
-            // is left of it, which is no confirmation either.
-            let kit = Kit::new(term.clone(), &keychain);
-            let ran = kit.run(&env, args).await;
-            if args.len() == 2 {
-                assert_eq!(ran.code, code, "{what}: {}", ran.all());
-                assert!(ran.err.contains("No Account was removed"), "{}", ran.err);
+            let env = env();
+            let keychain = FakeSecretStore::new();
+            cloud(&env, &keychain).await;
+            let before = env.state();
+            let term = if then == "pipe" {
+                FakeTerminal::piped()
+            } else {
+                FakeTerminal::new()
+            };
+            for line in lines {
+                term.line(line);
             }
-            assert_ne!(ran.code, 0, "{what} {args:?}: {}", ran.all());
-            assert!(kit.calls().is_empty(), "{what}: {:?}", kit.calls());
-            assert_eq!(env.state(), before, "{what} {args:?}: nothing written");
+            match then {
+                "interrupt" => term.interrupt(),
+                "interrupt after" => term.interrupt_on_check(1),
+                "time out" => term.time_out(),
+                _ => {}
+            }
+            let kit = Kit::new(term, &keychain);
+            let ran = kit.run(&env, args).await;
+            let refused = ran.code == code
+                && ran.err.contains("No Account was removed")
+                && kit.calls().is_empty()
+                && env.state() == before
+                && keychain.exists("cloud") == Ok(true);
+            if !refused {
+                wrong.push(format!("{what} {args:?}: exit {}", ran.code));
+            }
         }
     }
-    assert_eq!(keychain.exists("cloud"), Ok(true));
+    assert!(wrong.is_empty(), "not refused: {wrong:#?}");
 }
 
 /// Row 3: a crash before the file is written leaves the Account in the file
@@ -832,6 +826,12 @@ async fn an_unfinished_removal_whose_account_left_the_file_is_recorded() {
                 "kept" => assert!(ran.out.contains("Keychain Access"), "{at}: {}", ran.out),
                 _ => assert!(ran.out.contains("no key"), "{at}: {}", ran.out),
             }
+            // A deletion the owner confirmed and did not get is said.
+            let not_done = outcome == "kept" && !keep_start && args.len() == 2;
+            for words in [&entry.diff, &ran.out] {
+                let says = words.contains("The deletion you confirmed did not happen");
+                assert_eq!(says, not_done, "{at}: {words}");
+            }
             assert_eq!(keychain.exists("cloud"), Ok(now), "{at}: nothing deleted");
 
             let err = env.writer().undo_any(owner(), &entry.id).unwrap_err();
@@ -840,6 +840,70 @@ async fn an_unfinished_removal_whose_account_left_the_file_is_recorded() {
             assert!(third.err.contains("no Account with the id given"));
         }
     }
+}
+
+/// Row 6, review round 1: the same for a keyless Account whose removal
+/// started with `--keep-key`: no words claim it had a key. When a key of an
+/// earlier setup may be there, they say so.
+#[tokio::test]
+async fn an_unfinished_keyless_removal_never_claims_a_key() {
+    for keyed_before in [false, true] {
+        let env = env();
+        let keychain = FakeSecretStore::new();
+        keyless(&env, &keychain, "llama", "openai-compatible", LOOP).await;
+        let without = env.text();
+        if keyed_before {
+            cloud(&env, &keychain).await;
+            let args = [
+                "change",
+                "cloud",
+                "--provider",
+                "openai-compatible",
+                "--base-url",
+                LOOP,
+                "--no-key",
+            ];
+            let (_, ran) = confirmed(&env, &keychain, &args).await;
+            assert_eq!(ran.code, 0, "{}", ran.all());
+        } else {
+            keyless(&env, &keychain, "cloud", "openai-compatible", LOOP).await;
+        }
+        cut(&env, &keychain, &KEEP, Cut::BeforeFile).await;
+        env.accepted_hand_edit(&without);
+
+        let (kit, ran) = untyped(&env, &keychain, &REMOVE).await;
+        assert_eq!(ran.code, 0, "{}", ran.all());
+        assert!(kit.calls().is_empty(), "{:?}", kit.calls());
+        assert_eq!(env.removed("cloud").last().unwrap(), "kept");
+        let diff = env.history().pop().unwrap().diff;
+        for words in [&diff, &ran.out] {
+            assert!(!words.contains("Its key"), "{keyed_before}: {words}");
+        }
+        assert!(
+            diff.contains("Any key an earlier setup of 'cloud' left was kept"),
+            "{diff}"
+        );
+        let may = ran.out.contains("may still be in the Keychain");
+        assert_eq!(may, keyed_before, "{}", ran.out);
+        assert_eq!(ran.out.contains("It had no key"), !keyed_before);
+        assert_eq!(keychain.exists("cloud"), Ok(keyed_before));
+    }
+}
+
+/// Review round 1: every command of the usage text starts in one column.
+#[tokio::test]
+async fn the_usage_lines_are_aligned() {
+    let env = env();
+    let keychain = FakeSecretStore::new();
+    let (_, ran) = untyped(&env, &keychain, &["remove"]).await;
+    assert_eq!(ran.code, 2);
+    let columns: Vec<usize> = ran
+        .err
+        .lines()
+        .filter(|l| l.starts_with("usage: ") || l.trim_start().starts_with("agentic accounts"))
+        .map(|l| l.find("agentic accounts").unwrap())
+        .collect();
+    assert_eq!(columns, vec![7; 9], "{}", ran.err);
 }
 
 /// Row 7: an accepted hand edit took a confirmed Account out of the file.

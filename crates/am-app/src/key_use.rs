@@ -523,6 +523,9 @@ pub(crate) const REMOVED: &str = "removed";
 /// records what `exists` said ([`PRESENT`] or [`ABSENT`]), or [`KEPT`] for
 /// `--keep-key`, which does not ask.
 pub(crate) const KEYCHAIN_ENTRY: &str = "keychain_entry";
+/// The field of a start that says the Account's key state, as
+/// `account_added` does: the file may no longer hold it at the end.
+pub(crate) const KEY: &str = "key";
 pub(crate) const PRESENT: &str = "present";
 /// There at no time.
 pub(crate) const ABSENT: &str = "absent";
@@ -553,6 +556,8 @@ pub(crate) struct UnfinishedRemoval {
     pub found: bool,
     /// A start found none.
     pub found_none: bool,
+    /// The Account had no key of its own ([`KEY`]).
+    pub keyless: bool,
 }
 
 /// The removal of `id` that did not finish, if any.
@@ -566,13 +571,15 @@ pub(crate) fn unfinished_removal(
         .iter()
         .rev()
         .take_while(|n| reason(n) == Some(REMOVE_STARTED))
-        .map(|n| n.args.get(KEYCHAIN_ENTRY).map(String::as_str))
         .peekable();
     if starts.peek().is_none() {
         return Ok(None);
     }
     let mut removal = UnfinishedRemoval::default();
-    for said in starts {
+    for start in starts {
+        let is = |key: &str, value: &str| start.args.get(key).is_some_and(|v| v == value);
+        let said = start.args.get(KEYCHAIN_ENTRY).map(String::as_str);
+        removal.keyless |= is(KEY, KeyState::None.recorded());
         removal.found |= said == Some(PRESENT);
         removal.found_none |= said == Some(ABSENT);
     }
