@@ -207,10 +207,15 @@ async fn a_canary_account_leaves_no_key_in_logs_journal_audit_or_config() {
         .await;
     assert_eq!(ran.code, 0, "{}", ran.all());
     printed.push(ran.all());
-    let ran = Kit::typing(&keychain, &[])
-        .run(&env, &wire, &["remove", ACCOUNT_C])
-        .await;
+    // Story 4.52: the removal deletes the key and never reads it.
+    let kit = Kit::typing(&keychain, &[ACCOUNT_C, "yes"]);
+    let ran = kit.run(&env, &wire, &["remove", ACCOUNT_C]).await;
     assert_eq!(ran.code, 0, "{}", ran.all());
+    assert_eq!(
+        kit.store.calls(),
+        vec![format!("exists:{ACCOUNT_C}"), format!("delete:{ACCOUNT_C}")]
+    );
+    assert!(stored(&keychain, ACCOUNT_C).is_none(), "the entry is gone");
     printed.push(ran.all());
 
     // An engine run on the real adapter, then a refused one.
@@ -356,6 +361,69 @@ async fn a_replaced_key_and_its_replacement_are_nowhere_after_the_rotation() {
         );
         assert_free_of("the user audit log", &env.user_audit(), &[key]);
     }
+    drop(opened);
+}
+
+/// Story 4.52 (AD-15 *Remove*, AD-17, AD-25): an Account removed after a run
+/// that was refused with its key echoed, and removed again with `--keep-key`
+/// after the key was added once more. With the project still open, the scan
+/// with that key as needle finds it in no log, journal, History, audit or
+/// config file, and it is in no output; the removal never read it.
+#[tokio::test]
+async fn a_removed_accounts_key_is_nowhere_after_the_removal() {
+    let env = rule12::env();
+    let keychain = FakeSecretStore::new();
+    let wire = wire().answering();
+    let mut printed = Vec::new();
+    let opened = env.open();
+    let logger = Logger::new(Box::new(Sink));
+    logger.open_file(&opened.layout).unwrap();
+
+    for keep in [false, true] {
+        let (_, ran) = add_anthropic(&env, &keychain, &wire).await;
+        assert_eq!(ran.code, 0, "{}", ran.all());
+        printed.push(ran.all());
+        wire.transport.on(
+            ANTHROPIC_MESSAGES,
+            error(401, &format!("invalid x-api-key {KEY_A}")),
+        );
+        let reason = run_one(&opened.store, anthropic_on(&wire), &logger).await;
+        assert!(reason.contains("401"), "the run is refused: {reason}");
+        printed.push(reason);
+
+        // The key typed where the id is asked is refused and not repeated.
+        let mut args = vec!["remove", ACCOUNT_A];
+        let mut calls = vec![format!("exists:{ACCOUNT_A}"), format!("delete:{ACCOUNT_A}")];
+        if keep {
+            args.push("--keep-key");
+            calls.clear();
+        }
+        for (typed, code) in [([KEY_A, "yes"], 1), ([ACCOUNT_A, "yes"], 0)] {
+            let kit = Kit::typing(&keychain, &typed);
+            let ran = kit.run(&env, &wire, &args).await;
+            assert_eq!(ran.code, code, "{keep}");
+            printed.push(ran.all());
+            let expected = if code == 0 { calls.clone() } else { Vec::new() };
+            assert_eq!(kit.store.calls(), expected, "{keep}");
+        }
+        assert_eq!(stored(&keychain, ACCOUNT_A).is_some(), keep);
+    }
+
+    let scanner = Scanner::new(vec![Needle::new(KEY_A)]);
+    let report = scanner
+        .scan_paths(&env.scan_roots())
+        .expect("the scan reads every file");
+    assert!(report.findings.is_empty(), "{:#?}", report.findings);
+    for name in [LOG_FILE, "state.db", "user.db", "accounts.yaml"] {
+        assert!(read_one(&report, name, None), "the scan read {name}");
+    }
+    for text in &printed {
+        let found = scanner.scan_bytes(text.as_bytes());
+        assert!(found.is_empty(), "the key is printed: {found:?}");
+    }
+    let journal = journal_text(&opened.layout.state_db());
+    assert_free_of("the journal", &journal, &[KEY_A]);
+    assert_free_of("the user audit log", &env.user_audit(), &[KEY_A]);
     drop(opened);
 }
 

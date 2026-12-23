@@ -1031,6 +1031,8 @@ async fn an_id_the_user_store_already_knows_is_never_carried() {
     let keychain = FakeSecretStore::new();
     add(&env, &keychain, "cloud", "anthropic", None).await;
     let kit = Kit::new(FakeTerminal::new(), &keychain);
+    kit.term.line("cloud");
+    kit.term.line("yes");
     let ran = kit.run(&env, &["remove", "cloud"]).await;
     assert_eq!(ran.code, 0, "setup remove: {}", ran.all());
     add(&env, &keychain, "same", "openai-compatible", Some(SAME_URL)).await;

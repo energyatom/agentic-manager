@@ -196,6 +196,44 @@ fn the_keychain_store_replaces_a_key_by_delete_then_set() {
     replaced(&store, &id);
 }
 
+/// Story 4.52: a removal on `store`, as `accounts remove` makes it: `exists`
+/// then `delete`, the value never read; the same again with the entry
+/// missing. Another entry stays.
+fn removed(store: &dyn SecretStore, id: &str, other: &str) {
+    store.set(id, secret(VALUE)).expect("the key");
+    store.set(other, secret(OTHER_VALUE)).expect("another key");
+    assert_eq!(store.exists(id), Ok(true));
+    store.delete(id).expect("delete the entry");
+    assert_eq!(store.exists(id), Ok(false));
+    store.delete(id).expect("a missing entry is no error");
+    assert_eq!(store.exists(id), Ok(false));
+    assert_eq!(store.exists(other), Ok(true), "another entry stays");
+    store.delete(other).expect("delete the other");
+}
+
+#[test]
+fn the_fake_store_removes_a_key_by_exists_then_delete() {
+    removed(
+        FakeSecretStore::new().as_ref(),
+        "contract-removed",
+        "contract-stays",
+    );
+}
+
+/// The same on the real Keychain, on test entries of the service
+/// `agentic-manager-test`.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_keychain_store_removes_a_key_by_exists_then_delete() {
+    let store = am_secrets::KeychainStore::with_service("agentic-manager-test");
+    let ids = [unique("removed"), unique("stays")];
+    let _cleanup = Cleanup {
+        store: &store,
+        ids: ids.to_vec(),
+    };
+    removed(&store, &ids[0], &ids[1]);
+}
+
 /// Row 24, off macOS: every call of the Keychain store, `exists`
 /// included, answers "not supported on this platform yet".
 #[cfg(not(target_os = "macos"))]

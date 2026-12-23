@@ -1153,7 +1153,7 @@ async fn an_account_whose_record_a_remove_ended_is_confirmed_by_change() {
     let keychain = FakeSecretStore::new();
     let _p = env.naming("p", "local-ollama");
     cloud(&env, &keychain).await;
-    let kit = Kit::new(FakeTerminal::new(), &keychain);
+    let kit = Kit::typing(&keychain, &["cloud", YES]);
     let ran = kit.run(&env, &["remove", "cloud"]).await;
     assert_eq!(ran.code, 0, "{}", ran.all());
     {
@@ -1191,11 +1191,12 @@ async fn an_account_whose_record_a_remove_ended_is_confirmed_by_change() {
         vec!["delete:cloud".to_string(), "set:cloud".to_string()]
     );
     let removed = records_of(&env.audit(), "account_removed", "cloud");
-    assert_eq!(removed.len(), 2);
+    // Story 4.52: a removal records its start and its end.
+    assert_eq!(removed.len(), 3);
     assert!(
-        has(&removed[1], "reason", "provider_change"),
+        has(&removed[2], "reason", "provider_change"),
         "{}",
-        removed[1]
+        removed[2]
     );
     let sent = test_on_wire(&env, &keychain, "cloud", &[]).await;
     assert_eq!(sent.code, 0, "{}", sent.all);
@@ -1710,7 +1711,7 @@ async fn a_remote_http_mcp_server_refuses_no_account_command() {
         .await;
     assert_eq!(ran.code, 0, "{}", ran.all());
 
-    let kit = Kit::new(FakeTerminal::new(), &keychain);
+    let kit = Kit::typing(&keychain, &["cloud2", YES]);
     let ran = kit.run(&env, &["remove", "cloud2"]).await;
     assert_eq!(ran.code, 0, "{}", ran.all());
 }
@@ -2014,8 +2015,9 @@ async fn a_failed_delete_leaves_the_held_key_named_for_its_old_destination() {
         "the old key stays"
     );
 
-    let kit = Kit::new(FakeTerminal::new(), &keychain);
-    let ran = kit.run(&env, &["remove", "cloud"]).await;
+    // Story 4.52: only `--keep-key` leaves the held key there.
+    let kit = Kit::typing(&keychain, &["cloud", YES]);
+    let ran = kit.run(&env, &["remove", "cloud", "--keep-key"]).await;
     assert_eq!(ran.code, 0, "{}", ran.all());
 
     let kit = Kit::typing(&keychain, &["cloud", CANARY]);

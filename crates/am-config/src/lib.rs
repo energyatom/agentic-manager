@@ -119,7 +119,7 @@ pub use writer::FailPoint;
 #[cfg(feature = "test-support")]
 pub use writer::create_project_from_template_with;
 pub use writer::{
-    ConfigCreate, ConfigEdit, ConfigIdentityAssign, ConfigWriter, EditOp, ReconcileReport,
+    ConfigCreate, ConfigEdit, ConfigIdentityAssign, ConfigWriter, EditOp, ReconcileReport, SAID,
     WriteError, canonical_bytes, config_files, create_project_from_template, seed_project_id,
     set_every_seat_model, set_seat_models, sha256_hex,
 };

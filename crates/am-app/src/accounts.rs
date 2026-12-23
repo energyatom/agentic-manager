@@ -52,8 +52,10 @@
 //! (never over an entry that appeared meanwhile), then the file is written
 //! with its History entry and the `account_added` record in one user-store
 //! transaction; if the write fails, the Keychain entry is deleted only when
-//! this command created it. `remove` writes `account_removed` with its
-//! History entry and leaves the Keychain entry in place.
+//! this command created it. `remove` (story 4.52, [`remove`]) asks for the
+//! id and `yes` too, and deletes the Account's Keychain entry, never reading
+//! it, before it takes the Account out of the file; `--keep-key` leaves the
+//! entry in place.
 //!
 //! `list` and `test` make no config edit, take no lock and run with any
 //! stdin. `test` calls only an Account [`crate::key_use`] passes (or a
@@ -67,10 +69,11 @@
 //! `change --no-key` take an `openai-compatible` Account at
 //! `http://127.0.0.1:<port>` only (refused in words before any prompt for
 //! every other endpoint) and write no `secret_ref`; a keyless Account's
-//! add, `test`, `list` line, `remove` and change make no Keychain call of
-//! any kind, and `test` sends no credential. `add` also refuses, before any
-//! prompt, an endpoint on this Mac at a reserved local Account's port or at
-//! one of the app's own ports.
+//! add, `test`, `list` line and change make no Keychain call of any kind,
+//! and `test` sends no credential. Its `remove` makes one `exists` and
+//! deletes the key an earlier setup of the id left (story 4.52). `add` also
+//! refuses, before any prompt, an endpoint on this Mac at a reserved local
+//! Account's port or at one of the app's own ports.
 //!
 //! Story 4.48 (AD-15 *Key replacement*, *Key shape*): `change <id>
 //! --new-key` replaces a stored key ([`change`]), and every new key is read
@@ -119,6 +122,7 @@ mod error_words;
 mod migrate;
 mod probe;
 mod probe_files;
+mod remove;
 
 use crate::cli::{EXIT_ERRORS, EXIT_OK, EXIT_USAGE};
 use crate::key_use::{self, Refused};
@@ -155,7 +159,7 @@ const PROVIDERS: &str = "`--provider anthropic`, `--provider openai`, `--provide
 pub(crate) const FIRST_PROVIDERS: &str =
     "`--provider anthropic`, `--provider openai` or `--provider openai-compatible`";
 
-const USAGE: &str = "usage: agentic accounts add <id> --provider anthropic|openai|openai-compatible|ollama [--base-url <url>] [--name <text>] [--no-key]\n       agentic accounts change <id> [--provider anthropic|openai|openai-compatible] [--base-url <url>] [--no-key]\n       agentic accounts change <id> --new-key\n       agentic accounts remove <id> [--force]\n       agentic accounts list\n       agentic accounts test <id> [--model <model>] [--show-thinking]\n       agentic accounts migrate --project <path> [--as <old>=<new>]... [--dry-run | --rollback]\n       agentic accounts probe <account> <model> [--project <folder>]\n       agentic accounts chips [--project <folder>]\n       (Accounts belong to this Mac: no command but migrate, probe and chips take a project;\n        probe tests one model on an Account on this Mac with one tool call and one JSON reply, and stores the result in the project (--project, default the current folder); a cloud Account is probed only where the project's record holds where it sends its calls, with the model priced in models/prices.yaml, each call reserved toward the company week before it is sent, and no file sent off this Mac;\n        chips shows the Tools, Structured output, Context and Cost chips of every model the project names, known from the shipped model list or models/capabilities.yaml, or tested by a passing probe;\n        migrate moves a project's old models/accounts.yaml to this Mac's Accounts, --as names a clashing id anew, --dry-run only shows what it would do, --rollback puts the file back from its backup;\n        --base-url is for openai-compatible: https://<host>[/path], or http://127.0.0.1:<port>[/path] for a server on this Mac; and for ollama: http://127.0.0.1:<port> only, an Ollama server on this Mac, always keyless (its calls carry no credential, and change, migrate and probe do not take it yet);\n        change confirms an Account again: a new address of the same provider keeps its key, a new provider (or an Account with no confirmation) asks for a new key and deletes the old one;\n        --new-key replaces an Account's key (wrong, expired or leaked) and changes nothing else: the new key is typed at a hidden prompt, and the old one is deleted from this Mac but works at the provider until you revoke it there;\n        --no-key adds or confirms an openai-compatible Account at http://127.0.0.1:<port> with no key: its calls stay on this Mac and carry no credential;\n        list shows the local Accounts local-lmstudio (LM Studio, 127.0.0.1:1234) and local-ollama (Ollama, 127.0.0.1:11434) first, with their health, models and loaded context windows, asking only those two servers;\n        test calls them too, with no key, and without --model uses the one model the server has loaded;\n        --model is required for an openai or openai-compatible Account;\n        a local Account (local-lmstudio, local-ollama, or a keyless one at http://127.0.0.1:<port>) gets 2048 output tokens, any other 64; a model's thinking is kept apart from its reply, and --show-thinking prints it on stderr;\n        --force removes even while a project this Mac knows cannot be reached, never while a reference names the Account)";
+const USAGE: &str = "usage: agentic accounts add <id> --provider anthropic|openai|openai-compatible|ollama [--base-url <url>] [--name <text>] [--no-key]\n       agentic accounts change <id> [--provider anthropic|openai|openai-compatible] [--base-url <url>] [--no-key]\n       agentic accounts change <id> --new-key\n       agentic accounts remove <id> [--force] [--keep-key]\n       agentic accounts list\n       agentic accounts test <id> [--model <model>] [--show-thinking]\n       agentic accounts migrate --project <path> [--as <old>=<new>]... [--dry-run | --rollback]\n       agentic accounts probe <account> <model> [--project <folder>]\n       agentic accounts chips [--project <folder>]\n       (Accounts belong to this Mac: no command but migrate, probe and chips take a project;\n        probe tests one model on an Account on this Mac with one tool call and one JSON reply, and stores the result in the project (--project, default the current folder); a cloud Account is probed only where the project's record holds where it sends its calls, with the model priced in models/prices.yaml, each call reserved toward the company week before it is sent, and no file sent off this Mac;\n        chips shows the Tools, Structured output, Context and Cost chips of every model the project names, known from the shipped model list or models/capabilities.yaml, or tested by a passing probe;\n        migrate moves a project's old models/accounts.yaml to this Mac's Accounts, --as names a clashing id anew, --dry-run only shows what it would do, --rollback puts the file back from its backup;\n        --base-url is for openai-compatible: https://<host>[/path], or http://127.0.0.1:<port>[/path] for a server on this Mac; and for ollama: http://127.0.0.1:<port> only, an Ollama server on this Mac, always keyless (its calls carry no credential, and change, migrate and probe do not take it yet);\n        change confirms an Account again: a new address of the same provider keeps its key, a new provider (or an Account with no confirmation) asks for a new key and deletes the old one;\n        --new-key replaces an Account's key (wrong, expired or leaked) and changes nothing else: the new key is typed at a hidden prompt, and the old one is deleted from this Mac but works at the provider until you revoke it there;\n        --no-key adds or confirms an openai-compatible Account at http://127.0.0.1:<port> with no key: its calls stay on this Mac and carry no credential;\n        list shows the local Accounts local-lmstudio (LM Studio, 127.0.0.1:1234) and local-ollama (Ollama, 127.0.0.1:11434) first, with their health, models and loaded context windows, asking only those two servers;\n        test calls them too, with no key, and without --model uses the one model the server has loaded;\n        --model is required for an openai or openai-compatible Account;\n        a local Account (local-lmstudio, local-ollama, or a keyless one at http://127.0.0.1:<port>) gets 2048 output tokens, any other 64; a model's thinking is kept apart from its reply, and --show-thinking prints it on stderr;\n        remove takes the Account off this Mac and deletes its key from the Keychain, after you type its id and yes (the key works at the provider until you revoke it there); --keep-key leaves the key in the Keychain;\n        --force removes even while a project this Mac knows cannot be reached, never while a reference names the Account)";
 
 /// Builds the egress client over a directory, reporting blocks to a sink.
 pub type EgressFactory = Arc<
@@ -190,6 +194,8 @@ enum Command {
     Remove {
         id: String,
         force: bool,
+        /// Story 4.52: leave its key in the Keychain.
+        keep_key: bool,
     },
     /// Story 2.14: `change <id> [--provider P] [--base-url U]`; story 2.10
     /// adds `--no-key`.
@@ -247,6 +253,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
     let mut positional: Vec<String> = Vec::new();
     let mut flags: BTreeMap<&str, String> = BTreeMap::new();
     let mut force = false;
+    let mut keep_key = false;
     let mut no_key = false;
     let mut replace_key = false;
     let mut show_thinking = false;
@@ -258,6 +265,13 @@ fn parse(args: &[String]) -> Result<Command, String> {
                     return Err("--force is given twice".into());
                 }
                 force = true;
+                continue;
+            }
+            ("--keep-key", "remove") => {
+                if keep_key {
+                    return Err("--keep-key is given twice".into());
+                }
+                keep_key = true;
                 continue;
             }
             ("--show-thinking", "test") => {
@@ -350,6 +364,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
         "remove" => Command::Remove {
             id: one_id("the Account's id")?,
             force,
+            keep_key,
         },
         "change" => {
             if replace_key && (no_key || !flags.is_empty()) {
@@ -478,7 +493,11 @@ async fn run_accounts(
             no_key,
             out,
         ),
-        Command::Remove { id, force } => remove(ctx, &id, force, out),
+        Command::Remove {
+            id,
+            force,
+            keep_key,
+        } => remove::remove(ctx, &id, force, keep_key, out),
         Command::Change {
             id,
             provider,
@@ -1365,132 +1384,6 @@ fn add(
     Ok(())
 }
 
-fn remove(
-    mut ctx: AccountsContext,
-    id: &str,
-    force: bool,
-    out: &mut dyn Write,
-) -> Result<(), Stop> {
-    require_terminal(&ctx, "remove", NOT_REMOVED)?;
-    let places = ctx.places.clone();
-    let standing = stand(&places, NOT_REMOVED)?;
-    if reserved(id) {
-        return refuse(format!(
-            "'{id}' is a reserved local Account: it is always available and cannot be removed. {NOT_REMOVED}"
-        ));
-    }
-    if !standing.file.has(id) {
-        return refuse(no_such_account(NOT_REMOVED));
-    }
-    let scan = crate::user::scan(&places, id);
-    no_owner_child(&scan, "remove", NOT_REMOVED)?;
-    let referenced = |scan: &Scan| -> Result<(), Stop> {
-        if scan.uses.is_empty() {
-            return Ok(());
-        }
-        refuse(format!(
-            "the Account '{id}' is still named by {}. {NOT_REMOVED}; point each at another Account first, then remove it",
-            scan.uses_words()
-        ))
-    };
-    referenced(&scan)?;
-    if !scan.unreachable.is_empty() && !force {
-        return refuse(format!(
-            "these projects this Mac knows could not be reached, and each might name the Account '{id}': {}. {NOT_REMOVED}; make them reachable and run the command again, or run `agentic accounts remove {id} --force` to remove it without checking them",
-            scan.unreachable_words()
-        ));
-    }
-    if ctx.terminal.interrupted() {
-        return Err(interrupted(NOT_REMOVED));
-    }
-    let locked = lock(&places, NOT_REMOVED, out)?;
-    let (now, scan_now) = nothing_changed_since(
-        &places,
-        &locked,
-        id,
-        true,
-        Shown {
-            standing: &standing,
-            scan: &scan,
-        },
-        "remove",
-        NOT_REMOVED,
-    )?;
-    referenced(&scan_now)?;
-    if !scan_now.unreachable.is_empty() && !force {
-        return refuse(format!(
-            "these projects this Mac knows could not be reached: {}. {NOT_REMOVED}; run the command again",
-            scan_now.unreachable_words()
-        ));
-    }
-    let (Some(built_on), Some(edit)) = (
-        now.file.sha256.as_deref(),
-        am_config::remove_account_edit(&now.file, id),
-    ) else {
-        return refuse(format!(
-            "there is no Account '{id}' on this Mac any more. {NOT_REMOVED}"
-        ));
-    };
-    // Story 2.10 (review K5): what the words say of its key follows its
-    // live record's key state (with none, its entry's).
-    let record = key_use::live_record(&places, id).map(|r| r.map(|(d, _)| d.key_state()));
-    // DR-195 (DR-188): a `--no-key` provider change, or one cut short,
-    // leaves the key its last keyed confirmation stored. A store read; no
-    // Keychain call.
-    let keyed_before = key_use::last_confirmed(&places, id).map(|d| d.is_some());
-    let entry_keyless = now
-        .file
-        .accounts
-        .iter()
-        .find(|a| a.id == id)
-        .is_some_and(|a| is_keyless(a, None));
-    let note = AuditNote {
-        action: "config.narrowed".into(),
-        target: id.to_string(),
-        args: BTreeMap::from([
-            ("kind".to_string(), "account_removed".to_string()),
-            ("file".to_string(), USER_ACCOUNTS_FILE.to_string()),
-            ("account".to_string(), id.to_string()),
-        ]),
-    };
-    // Applied only while the file holds the bytes the edit was built on.
-    let entry = locked
-        .writer
-        .apply_with_audit(owner(), edit, built_on, vec![note])
-        .map_err(|e| {
-            let why = write_words(&e);
-            let words = match written_pending(&places, locked.history.as_ref()) {
-                // A failure after the file was replaced: the Account is
-                // gone from the file, its History entry pending.
-                Some(true) => format!(
-                    "the Account '{id}' was removed from {USER_ACCOUNTS_FILE}, but the write did not finish: {why}. Its History entry is recorded the next time an Account command takes this Mac's Accounts lock"
-                ),
-                Some(false) => format!(
-                    "the Account '{id}' was not removed: {why}. This command did not change {USER_ACCOUNTS_FILE}"
-                ),
-                None => format!(
-                    "the removal of the Account '{id}' stopped ({why}), and this Mac's user store could not be read to tell whether {USER_ACCOUNTS_FILE} was written; `agentic accounts list` shows what it holds"
-                ),
-            };
-            Stop(EXIT_ERRORS, words)
-        })?;
-    let skipped = if scan_now.unreachable.is_empty() {
-        String::new()
-    } else {
-        format!(
-            " With --force it did not check these projects, which could not be reached: {}.",
-            scan_now.unreachable_words()
-        )
-    };
-    let key = removed_key_words(id, record, entry_keyless, keyed_before);
-    let _ = writeln!(
-        out,
-        "agentic: removed the Account '{id}' from this Mac's Accounts. The change is recorded in History (entry {}) and can be undone from the app's History when the UI ships. {key}{skipped}",
-        entry.id
-    );
-    Ok(())
-}
-
 // ------------------------------------------------------------ list, test
 
 /// An Account's `secret_ref` when it names another Keychain entry than the
@@ -1513,38 +1406,6 @@ fn is_keyless(account: &am_config::Account, record: Option<KeyState>) -> bool {
         && record != Some(KeyState::Stored)
         && endpoint_of(&account.provider, account.base_url.as_deref(), "base_url")
             .is_ok_and(|e| e.loopback)
-}
-
-/// What `remove` says of the removed Account's key (story 2.10, review K5):
-/// its live record's key state decides (`record`); with no live record, its
-/// entry's (`entry_keyless`, [`is_keyless`]). A record that could not be
-/// read never reads as keyless. DR-195: a keyless Account whose last keyed
-/// confirmation stored a key (`keyed_before`, [`key_use::last_confirmed`];
-/// one that could not be read counts) is told that key may still be in
-/// the Keychain, and how to delete it. The command made no Keychain call
-/// either way.
-fn removed_key_words(
-    id: &str,
-    record: Result<Option<KeyState>, String>,
-    entry_keyless: bool,
-    keyed_before: Result<bool, String>,
-) -> String {
-    let keyless = match record {
-        Ok(Some(state)) => state == KeyState::None,
-        Ok(None) => entry_keyless,
-        Err(_) => false,
-    };
-    if keyless && keyed_before != Ok(false) {
-        format!(
-            "It has no key now, so no Keychain entry was read or changed, but a key from an earlier setup of '{id}' may still be in the Keychain; delete the entry '{id}' of service agentic-manager in Keychain Access if nothing needs it."
-        )
-    } else if keyless {
-        "It had no key, so no Keychain entry was read or changed.".to_string()
-    } else {
-        format!(
-            "Its key stays in the Keychain; delete the entry '{id}' of service agentic-manager in Keychain Access if nothing needs it."
-        )
-    }
 }
 
 /// How `list` shows a keyless Account's key.
@@ -1648,6 +1509,9 @@ async fn list(ctx: &AccountsContext, out: &mut dyn Write) -> Result<(), Stop> {
             .ok()
             .and_then(Option::as_ref)
             .map(|(d, _)| d.key_state());
+        // Story 4.52: a removal that did not finish ended the confirmation,
+        // so its key is not read either.
+        let unfinished = key_use::unfinished_removal(places, &account.id);
         let key = if other_entry(account).is_some() {
             // No key is read for it.
             "secret_ref names another entry; not used".to_string()
@@ -1657,6 +1521,8 @@ async fn list(ctx: &AccountsContext, out: &mut dyn Write) -> Result<(), Stop> {
             "no secret_ref, so no key is read".to_string()
         } else if record == Some(KeyState::None) {
             "no key is read (confirmed with no key)".to_string()
+        } else if unfinished != Ok(None) {
+            "no key is read".to_string()
         } else {
             match ctx.secrets.get(&account.id) {
                 Ok(Some(key)) => masked(key.expose_secret()),
@@ -1671,7 +1537,15 @@ async fn list(ctx: &AccountsContext, out: &mut dyn Write) -> Result<(), Stop> {
         } else {
             "(its entry has an error; `agentic validate` names it)".to_string()
         };
-        let confirmed = if outside {
+        let confirmed = if let Ok(Some(_)) = unfinished {
+            format!(
+                "  unconfirmed: {}",
+                key_use::removal_unfinished_words(
+                    &account.id,
+                    key_use::confirm_instead(account).as_deref()
+                )
+            )
+        } else if outside {
             match key_use::confirmed_destination(places, &account.id) {
                 Ok(Some(d)) if d.key_state() == KeyState::None => {
                     format!("  confirmed: {} with no key", d.words())
@@ -1879,6 +1753,10 @@ fn refused_words(
         Refused::KeyNotReplaced => format!(
             "the Account '{id}' is not called: {}. No key was read and nothing was sent",
             key_use::key_not_replaced_words(id)
+        ),
+        Refused::RemovalUnfinished(instead) => format!(
+            "the Account '{id}' is not called: {}. No key was read and nothing was sent",
+            key_use::removal_unfinished_words(id, instead.as_deref())
         ),
         Refused::NotConfirmed(why) => {
             let base_url = if own { " --base-url <url>" } else { "" };
@@ -2772,57 +2650,6 @@ mod tests {
             let why = compatible(url).unwrap_err();
             assert!(!why.contains("sk-canary-in-a-url"), "{why}");
             assert!(why.contains("--base-url"), "{why}");
-        }
-    }
-
-    /// Story 2.10 (review K5): `remove`'s words follow the live record's key
-    /// state, the entry's only with no record, and a record that could not
-    /// be read never reads as "It had no key", whatever the entry holds.
-    /// DR-195: neither does an Account whose last keyed confirmation may
-    /// have left a key (or whose records could not be read to tell).
-    #[test]
-    fn removes_words_never_say_no_key_when_the_record_cannot_be_read() {
-        let no_key = "It had no key";
-        let may_remain = "may still be in the Keychain";
-        for entry_keyless in [true, false] {
-            for keyed_before in [Ok(false), Ok(true), Err("store busy".to_string())] {
-                let words = removed_key_words(
-                    "llama",
-                    Err("store busy".into()),
-                    entry_keyless,
-                    keyed_before,
-                );
-                assert!(!words.contains(no_key), "{entry_keyless}: {words}");
-                assert!(words.contains("stays in the Keychain"), "{words}");
-            }
-        }
-        for (record, entry_keyless, keyless) in [
-            (Ok(Some(KeyState::None)), false, true),
-            (Ok(Some(KeyState::Stored)), true, false),
-            (Ok(None), true, true),
-            (Ok(None), false, false),
-        ] {
-            let words = removed_key_words("llama", record.clone(), entry_keyless, Ok(false));
-            assert_eq!(
-                words.contains(no_key),
-                keyless,
-                "{record:?} {entry_keyless}: {words}"
-            );
-            assert!(!words.contains(may_remain), "{words}");
-            for keyed_before in [Ok(true), Err("store busy".to_string())] {
-                let words =
-                    removed_key_words("llama", record.clone(), entry_keyless, keyed_before.clone());
-                assert!(
-                    !words.contains(no_key),
-                    "{record:?} {keyed_before:?}: {words}"
-                );
-                assert!(words.contains("Keychain Access"), "{words}");
-                assert_eq!(
-                    words.contains(may_remain),
-                    keyless,
-                    "{record:?} {entry_keyless} {keyed_before:?}: {words}"
-                );
-            }
         }
     }
 
