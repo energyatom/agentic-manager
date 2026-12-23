@@ -231,7 +231,8 @@ export function OrgPage({ org, live, budgets, storage = pageStorage(), onOpen }:
 
   const open = (n: ChartNode) => {
     const target: OpenTarget = n.kind === "seat" ? { kind: "seat", id: n.seat!.id } : { kind: "team", id: n.team!.id };
-    setNote("The sheet for this opens here once it is built.");
+    // Story 5.3 built the seat sheet; a team's sheet is a later story.
+    if (target.kind === "team") setNote("The sheet for this opens here once it is built.");
     onOpen(target);
   };
 

@@ -826,6 +826,166 @@ impl std::fmt::Debug for PairBody {
     }
 }
 
+/// Story 5.3: `GET /api/v1/seats/{id}`, what the seat sheet shows and edits:
+/// the seat as its file declares it (no model or tool detail: those are later
+/// stories), the file's name and the sha256 of its bytes (an edit carries it
+/// back, so a file changed since is refused, never overwritten), what the
+/// seat also receives and the drop-folder Sources it owns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SeatSheetDto {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub team: String,
+    pub team_name: String,
+    pub reports_to: Option<String>,
+    pub description: Option<String>,
+    pub goal: Option<String>,
+    pub backstory: Option<String>,
+    /// The seat file's Markdown body.
+    pub instructions: String,
+    /// The seat file, project-relative (`seats/<id>.md`).
+    pub file: String,
+    pub sha256: String,
+    pub also_receives: Vec<ReceivedDto>,
+    pub drop_sources: Vec<DropSourceDto>,
+}
+
+/// One thing a seat's prompt also carries (`goal`, `backstory`; later
+/// stories add the CEO goal, guidance and memory notes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ReceivedDto {
+    pub kind: String,
+    pub label: String,
+    pub text: String,
+}
+
+/// A Local Repository Source the seat owns: its id, its name and what a
+/// load does with a dropped file afterwards (`archive`, `delete`, `keep`).
+/// The files waiting come from `GET /api/v1/sources/{id}/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DropSourceDto {
+    pub id: String,
+    pub name: String,
+    pub cleanup: String,
+}
+
+/// Story 5.3: `POST /api/v1/config/edit`'s body: one field of one seat, its
+/// new text and the sha256 of the seat file the sheet was read at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct ConfigEditBody {
+    pub seat: String,
+    pub field: String,
+    pub value: String,
+    pub before_sha256: String,
+}
+
+/// Story 5.3: `POST /api/v1/config/undo`'s body: `{}` undoes the last edit
+/// of this run of the app; `{entryId}` undoes that History entry (the
+/// latest of its file).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct UndoBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
+}
+
+/// Story 5.3: `POST /api/v1/config/restore`'s body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct RestoreBody {
+    pub entry_id: String,
+}
+
+/// One History entry as Settings › History shows it. The diff is text from
+/// the project's files, so it is untrusted data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HistoryEntryDto {
+    pub id: String,
+    #[ts(type = "number")]
+    pub seq: i64,
+    pub at: String,
+    /// "You" for the owner's own hat; otherwise the actor's words.
+    pub who: String,
+    pub file: String,
+    /// `edit`, `undo`, `restore`, `outside_edit`, `migration`, `create` or
+    /// `removal`.
+    pub kind: String,
+    pub ref_entry: Option<String>,
+    pub diff: UntrustedTextDto,
+    /// The latest entry of its file, of a kind an Undo can take back.
+    pub can_undo: bool,
+    /// An older entry of its file, of a kind a Restore can write back.
+    pub can_restore: bool,
+}
+
+/// `GET /api/v1/config/history`: every entry, newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HistoryDto {
+    pub entries: Vec<HistoryEntryDto>,
+}
+
+/// `POST /api/v1/config/edit`'s answer: the entry written, the new hash of
+/// the file and the field's name for the toast.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct EditedDto {
+    pub entry: HistoryEntryDto,
+    pub sha256: String,
+    pub label: String,
+}
+
+/// The answer of an undo, a redo or a restore: the new entry and what it
+/// acted on, by the field's name when it was one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct UndoneDto {
+    pub entry: HistoryEntryDto,
+    pub label: String,
+}
+
+/// `GET /api/v1/config/outside`: whether a config file changed outside the
+/// app (`changed`, with each file and a diff since the app's last write), a
+/// file on disk does not load (`invalid`, with each problem), or neither
+/// (`clean`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OutsideDto {
+    pub state: String,
+    pub files: Vec<String>,
+    pub words: String,
+    pub diff: Option<UntrustedTextDto>,
+    pub problems: Vec<ProblemDto>,
+}
+
+/// One error a config file has: `file:line`, what is wrong and the fix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ProblemDto {
+    pub file: String,
+    pub line: u32,
+    pub message: String,
+    pub fix: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

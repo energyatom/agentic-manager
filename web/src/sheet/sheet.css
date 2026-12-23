@@ -1,0 +1,315 @@
+/* Story 5.3: the seat sheet, the Undo toast, the changed-on-disk banner and
+   Settings › History. DESIGN.md tokens only: no literal colours or sizes. */
+
+.seat-sheet {
+  position: fixed;
+  top: var(--toolbar-height);
+  right: 0;
+  bottom: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  width: calc(var(--seat-card-width) * 2.4);
+  max-width: 100vw;
+  overflow-y: auto;
+  border-left: var(--hairline-width) solid var(--hairline);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-floating);
+}
+
+.seat-sheet:focus-visible {
+  outline-offset: calc(var(--focus-ring-width) * -1);
+}
+
+.sheet-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-4) var(--space-5) var(--space-3);
+  border-bottom: var(--hairline-width) solid var(--hairline);
+}
+
+.sheet-title {
+  margin: 0;
+  font: var(--weight-semibold) var(--title-size) / var(--title-line) var(--font-display);
+}
+
+.sheet-meta {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: var(--callout-size);
+  line-height: var(--callout-line);
+}
+
+.sheet-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+  padding: var(--space-4) var(--space-5) var(--space-8);
+}
+
+.sheet-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.sheet-heading {
+  margin: 0;
+  color: var(--ink-2);
+  font: var(--weight-semibold) var(--caption-size) / var(--caption-line) var(--font-text);
+  letter-spacing: var(--caption-tracking);
+  text-transform: uppercase;
+}
+
+.sheet-note,
+.sheet-hint {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: var(--callout-size);
+  line-height: var(--callout-line);
+}
+
+.sheet-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.sheet-field-label {
+  color: var(--ink-2);
+  font-size: var(--callout-size);
+  line-height: var(--callout-line);
+}
+
+.sheet-input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: var(--space-2);
+  border: var(--line-width) solid var(--control);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink);
+  font: var(--weight-regular) var(--body-size) / var(--body-line) var(--font-text);
+}
+
+input.sheet-input {
+  height: var(--control-height);
+  padding-block: 0;
+}
+
+.sheet-instructions {
+  resize: vertical;
+  font-family: var(--font-mono);
+}
+
+.sheet-received,
+.sheet-drops {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sheet-received li,
+.sheet-drops li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  overflow-wrap: anywhere;
+}
+
+.sheet-received-label,
+.sheet-drop-name {
+  font-weight: var(--weight-semibold);
+}
+
+.sheet-received-text,
+.sheet-drop-count,
+.sheet-drop-policy {
+  color: var(--ink-2);
+}
+
+.sheet-more {
+  align-self: flex-start;
+  height: var(--control-height);
+  padding: 0 var(--space-3);
+  border: var(--hairline-width) solid var(--control);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink);
+  font: var(--weight-regular) var(--body-size) / var(--body-line) var(--font-text);
+  cursor: pointer;
+}
+
+.sheet-more-fields {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.sheet-error,
+.undo-toast-refused {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--err-fill);
+  color: var(--err);
+}
+
+/* The Undo toast (EXPERIENCE.md): low, centred, six seconds. */
+.undo-toast {
+  position: fixed;
+  bottom: var(--space-6);
+  left: 50%;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  max-width: calc(100vw - var(--space-8));
+  padding: var(--space-2) var(--space-4);
+  transform: translateX(-50%);
+  border-radius: var(--radius-lg);
+  background: var(--ink);
+  color: var(--surface);
+  box-shadow: var(--shadow-floating);
+}
+
+.undo-toast-refused {
+  background: var(--err-fill);
+  color: var(--err);
+}
+
+.undo-toast-button {
+  height: var(--control-height);
+  padding: 0 var(--space-3);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  font: var(--weight-semibold) var(--body-size) / var(--body-line) var(--font-text);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+/* The changed-on-disk banner (key-states-keyboard.html §1): warn on warn-fill. */
+.config-banner {
+  margin: var(--space-3) var(--space-4) 0;
+  padding: var(--space-2) var(--space-3);
+  border: var(--line-width) solid var(--warn-dot);
+  border-radius: var(--radius-md);
+  background: var(--warn-fill);
+  color: var(--warn);
+}
+
+.config-banner-text,
+.config-banner-conflict {
+  margin: 0;
+}
+
+.config-banner-actions {
+  display: flex;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+.config-problems {
+  margin: var(--space-2) 0 0;
+  padding-left: var(--space-5);
+}
+
+.config-problem-at {
+  font-family: var(--font-mono);
+}
+
+.conflict {
+  margin-top: var(--space-3);
+}
+
+.conflict-title {
+  margin: 0;
+  font-weight: var(--weight-semibold);
+}
+
+.conflict-text {
+  margin: var(--space-1) 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.conflict-note {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: var(--callout-size);
+  line-height: var(--callout-line);
+}
+
+/* Settings › History. */
+.history-page {
+  max-width: calc(var(--seat-card-width) * 4);
+}
+
+.history-heading {
+  margin: 0 0 var(--space-3);
+  font: var(--weight-semibold) var(--body-size) / var(--body-line) var(--font-text);
+}
+
+.history-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.history-item {
+  padding: var(--space-2) var(--space-3);
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.history-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+}
+
+.history-kind {
+  font-weight: var(--weight-semibold);
+}
+
+.history-file {
+  font-family: var(--font-mono);
+}
+
+.history-who,
+.history-when {
+  color: var(--ink-2);
+}
+
+.history-when {
+  margin-right: auto;
+}
+
+.history-diff {
+  margin-top: var(--space-2);
+}
+
+.history-diff summary {
+  cursor: pointer;
+  color: var(--ink-2);
+}

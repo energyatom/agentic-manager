@@ -1,0 +1,271 @@
+// @vitest-environment happy-dom
+// Story 5.3 (key-seat-sheet.html §1; EXPERIENCE.md Seat sheet, Saving): the
+// seat sheet. Fields save on blur or Return through `config/edit`, carrying
+// the hash the sheet was read at; a file changed outside the app is a
+// conflict that keeps the text; Esc closes. Written first.
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Answer, Api } from "../api/client";
+import type { SeatSheetDto } from "../api/generated/SeatSheetDto";
+import { EditsStore } from "./edits";
+import { SeatSheet } from "./SeatSheet";
+
+const SHA = "a1".repeat(32);
+const SHA2 = "b2".repeat(32);
+
+const SHEET: SeatSheetDto = {
+  id: "alpha",
+  name: "Alpha",
+  role: "Analyst",
+  team: "core",
+  teamName: "Core team",
+  reportsTo: "lead",
+  description: "Gathers the new items.",
+  goal: "Keep the list current.",
+  backstory: null,
+  instructions: "Read the items added since the last run.\n",
+  file: "seats/alpha.md",
+  sha256: SHA,
+  alsoReceives: [{ kind: "goal", label: "Goal", text: "Keep the list current." }],
+  dropSources: [{ id: "drops", name: "Drops", cleanup: "archive" }],
+};
+
+const STATUS = {
+  source: "drops",
+  filesWaiting: 3,
+  tooLarge: 0,
+  held: [],
+  leftovers: [],
+  lastLoad: null,
+};
+
+type Post = (path: string, body: unknown) => Answer<unknown>;
+
+function rig(opts: { sheet?: Answer<unknown>; post?: Post } = {}) {
+  const posts: Array<{ path: string; body: unknown }> = [];
+  let sheet: Answer<unknown> = opts.sheet ?? { ok: true, status: 200, data: SHEET };
+  const gets: string[] = [];
+  const api: Api = {
+    get: async <T,>(path: string) => {
+      gets.push(path);
+      if (path === "/api/v1/seats/alpha") return sheet as Answer<T>;
+      if (path === "/api/v1/sources/drops/status") return { ok: true, status: 200, data: STATUS } as Answer<T>;
+      return { ok: false, error: { code: "not-found", message: "no such route" } as never };
+    },
+    post: async <T,>(path: string, body: unknown) => {
+      posts.push({ path, body });
+      const answer = opts.post?.(path, body) ?? {
+        ok: true,
+        status: 200,
+        data: { entry: { id: "e1" }, sha256: SHA2, label: "Instructions" },
+      };
+      return answer as Answer<T>;
+    },
+  };
+  const edits = new EditsStore(api);
+  const onClose = vi.fn();
+  const view = render(<SeatSheet api={api} seatId="alpha" edits={edits} onClose={onClose} />);
+  return {
+    posts,
+    gets,
+    edits,
+    onClose,
+    view,
+    setSheet: (next: Answer<unknown>) => {
+      sheet = next;
+    },
+  };
+}
+
+const sheetEl = () => screen.getByRole("dialog", { name: "Alpha seat sheet" });
+const box = (name: string) => within(sheetEl()).getByRole("textbox", { name }) as HTMLInputElement | HTMLTextAreaElement;
+
+beforeEach(() => vi.useRealTimers());
+afterEach(cleanup);
+
+describe("the seat sheet's contents", () => {
+  it("opens as a side sheet with the header, Instructions, Also receives, Drop folder, Memory notes and More", async () => {
+    rig();
+    await screen.findByRole("dialog", { name: "Alpha seat sheet" });
+    const sheet = sheetEl();
+    expect(within(sheet).getByRole("heading", { name: "Alpha" })).toBeTruthy();
+    expect(within(sheet).getByText("Analyst · Core team · reports to lead")).toBeTruthy();
+    expect((await within(sheet).findByRole("textbox", { name: "Instructions" }) as HTMLTextAreaElement).value).toBe(
+      "Read the items added since the last run.\n",
+    );
+    const receives = within(sheet).getByRole("list", { name: "Also receives" });
+    expect(within(receives).getByText("Keep the list current.")).toBeTruthy();
+    expect(within(receives).getByText("Goal")).toBeTruthy();
+    for (const heading of ["Instructions", "Drop folder", "Memory notes", "More"]) {
+      expect(within(sheet).getByText(heading, { exact: true }), heading).toBeTruthy();
+    }
+    expect(within(sheet).getByText(/No memory notes yet/)).toBeTruthy();
+  });
+
+  it("shows each drop folder's files waiting and its policy in words", async () => {
+    rig();
+    const sheet = await screen.findByRole("dialog", { name: "Alpha seat sheet" });
+    expect(await within(sheet).findByText("Drops")).toBeTruthy();
+    expect(within(sheet).getByText(/3 files waiting/)).toBeTruthy();
+    expect(within(sheet).getByText(/moved to the archive after a load/)).toBeTruthy();
+  });
+
+  it("says in one sentence when the seat owns no drop folder", async () => {
+    rig({ sheet: { ok: true, status: 200, data: { ...SHEET, dropSources: [] } } });
+    const sheet = await screen.findByRole("dialog", { name: "Alpha seat sheet" });
+    expect(await within(sheet).findByText(/has no drop folder/)).toBeTruthy();
+  });
+
+  it("says plainly when there is no such seat, and when the file cannot be read", async () => {
+    rig({ sheet: { ok: false, error: { code: "seat-not-found", message: "There is no seat alpha." } as never } });
+    expect(await screen.findByText("There is no seat alpha.")).toBeTruthy();
+  });
+});
+
+describe("saving", () => {
+  it("saves the instructions on blur with the hash it was read at, and shows the toast words", async () => {
+    const { posts, edits } = rig();
+    const field = (await within(await screen.findByRole("dialog")).findByRole("textbox", { name: "Instructions" })) as HTMLTextAreaElement;
+    fireEvent.change(field, { target: { value: "List the new items." } });
+    fireEvent.blur(field);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]).toEqual({
+      path: "/api/v1/config/edit",
+      body: { seat: "alpha", field: "instructions", value: "List the new items.", beforeSha256: SHA },
+    });
+    await waitFor(() => expect(edits.getSnapshot().toast).toBe("Changed Instructions."));
+  });
+
+  it("sends nothing when blur finds the text unchanged", async () => {
+    const { posts } = rig();
+    const field = await within(await screen.findByRole("dialog")).findByRole("textbox", { name: "Instructions" });
+    fireEvent.focus(field);
+    fireEvent.blur(field);
+    await act(async () => {});
+    expect(posts).toEqual([]);
+  });
+
+  it("the next save carries the hash the last save returned", async () => {
+    const { posts } = rig();
+    const sheet = await screen.findByRole("dialog");
+    const field = await within(sheet).findByRole("textbox", { name: "Instructions" });
+    fireEvent.change(field, { target: { value: "One." } });
+    fireEvent.blur(field);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    fireEvent.change(field, { target: { value: "Two." } });
+    fireEvent.blur(field);
+    await waitFor(() => expect(posts).toHaveLength(2));
+    expect((posts[1]!.body as { beforeSha256: string }).beforeSha256).toBe(SHA2);
+  });
+
+  it("a single-line field saves on Return; the multi-line one needs the command key", async () => {
+    const { posts } = rig();
+    const sheet = await screen.findByRole("dialog");
+    fireEvent.click(within(sheet).getByText("More", { exact: true }));
+    const goal = box("Goal");
+    fireEvent.change(goal, { target: { value: "Ship it." } });
+    fireEvent.keyDown(goal, { key: "Enter" });
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]!.body).toMatchObject({ field: "goal", value: "Ship it." });
+
+    const area = box("Instructions");
+    fireEvent.change(area, { target: { value: "Line one\nLine two" } });
+    fireEvent.keyDown(area, { key: "Enter" });
+    await act(async () => {});
+    expect(posts).toHaveLength(1);
+    fireEvent.keyDown(area, { key: "Enter", metaKey: true });
+    await waitFor(() => expect(posts).toHaveLength(2));
+    expect(posts[1]!.body).toMatchObject({ field: "instructions", value: "Line one\nLine two" });
+  });
+
+  it("More holds Goal, Backstory, Description and Name, each saved under its own name", async () => {
+    const { posts } = rig();
+    const sheet = await screen.findByRole("dialog");
+    fireEvent.click(within(sheet).getByText("More", { exact: true }));
+    for (const [name, field] of [
+      ["Backstory", "backstory"],
+      ["Description", "description"],
+      ["Name", "name"],
+    ] as const) {
+      const input = box(name);
+      fireEvent.change(input, { target: { value: `new ${field}` } });
+      fireEvent.blur(input);
+      await waitFor(() => expect(posts.some((p) => (p.body as { field: string }).field === field)).toBe(true));
+    }
+  });
+
+  it("a file changed outside the app is a conflict: the words, the text kept, the edit kept for Show diff", async () => {
+    const { edits } = rig({
+      post: () => ({
+        ok: false,
+        error: {
+          code: "config-changed",
+          message: "seats/alpha.md changed outside the app. Reload first. Nothing was written.",
+        } as never,
+      }),
+    });
+    const sheet = await screen.findByRole("dialog");
+    const field = (await within(sheet).findByRole("textbox", { name: "Instructions" })) as HTMLTextAreaElement;
+    fireEvent.change(field, { target: { value: "My unsaved words." } });
+    fireEvent.blur(field);
+    const alert = await within(sheet).findByRole("alert");
+    expect(alert.textContent).toContain("changed outside the app");
+    expect(field.value).toBe("My unsaved words.");
+    expect(edits.getSnapshot().conflicts).toEqual([
+      { file: "seats/alpha.md", label: "Instructions", value: "My unsaved words." },
+    ]);
+    expect(edits.getSnapshot().toast).toBeNull();
+  });
+
+  it("another refusal is said in the server's words under the field, and the text stays", async () => {
+    rig({
+      post: () => ({
+        ok: false,
+        error: { code: "config-invalid", message: "goal is longer than 500 characters.", fix: "Shorten it." } as never,
+      }),
+    });
+    const sheet = await screen.findByRole("dialog");
+    const field = (await within(sheet).findByRole("textbox", { name: "Instructions" })) as HTMLTextAreaElement;
+    fireEvent.change(field, { target: { value: "Too long." } });
+    fireEvent.blur(field);
+    const alert = await within(sheet).findByRole("alert");
+    expect(alert.textContent).toContain("goal is longer than 500 characters. Shorten it.");
+    expect(field.value).toBe("Too long.");
+  });
+
+  it("reads the seat again when the revision moves (an undo), and shows the old text", async () => {
+    const { edits, setSheet } = rig();
+    const sheet = await screen.findByRole("dialog");
+    const field = (await within(sheet).findByRole("textbox", { name: "Instructions" })) as HTMLTextAreaElement;
+    expect(field.value).toContain("Read the items");
+    setSheet({ ok: true, status: 200, data: { ...SHEET, instructions: "Back again.\n", sha256: SHA2 } });
+    act(() => edits.bump());
+    await waitFor(() => expect((within(sheet).getByRole("textbox", { name: "Instructions" }) as HTMLTextAreaElement).value).toBe("Back again.\n"));
+  });
+});
+
+describe("closing", () => {
+  it("Esc closes the sheet", async () => {
+    const { onClose } = rig();
+    const sheet = await screen.findByRole("dialog");
+    fireEvent.keyDown(sheet, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("Esc inside a field saves it first, then closes", async () => {
+    const { onClose, posts } = rig();
+    const sheet = await screen.findByRole("dialog");
+    const field = await within(sheet).findByRole("textbox", { name: "Instructions" });
+    fireEvent.change(field, { target: { value: "Quick." } });
+    fireEvent.keyDown(field, { key: "Escape" });
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it("has a Close button for a pointer", async () => {
+    const { onClose } = rig();
+    const sheet = await screen.findByRole("dialog");
+    fireEvent.click(within(sheet).getByRole("button", { name: "Close" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});

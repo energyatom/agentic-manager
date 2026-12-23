@@ -37,6 +37,7 @@
 
 mod approval;
 mod assets;
+mod config_edit;
 mod confirm;
 mod envelope;
 mod events;
@@ -64,6 +65,7 @@ use std::time::Duration;
 use axum::Router;
 use tokio::net::TcpListener;
 
+pub use config_edit::{ConfigEditor, EditRefusal, EditRefusalKind};
 pub use events::{EventLog, watch_runs};
 pub use fixture::*;
 pub use import::{ImportApplier, ImportApplyRefusal, ImportPreview, ImportRefusalKind};

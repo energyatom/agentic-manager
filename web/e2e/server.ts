@@ -76,9 +76,39 @@ function seedThirtySeats(project: string): void {
   );
 }
 
-/** A folder name under `fixtures/projects/`, a path from the repo root (`templates/samples/company-a`), or `thirty-seats`. */
+/** `sheet-seats` (story 5.3): the project with nothing granted, plus one team of two seats whose files the sheet edits. */
+const SHEET = "sheet-seats";
+
+function seedSheetSeats(project: string): void {
+  writeFileSync(
+    join(project, "company.yaml"),
+    [
+      "schema_version: 2",
+      "name: Sheet Co",
+      "description: A synthetic project whose seats the seat sheet edits.",
+      "timezone: UTC",
+      "currency: EUR",
+      "week_start: monday",
+      "teams:",
+      "  - id: desk",
+      "    name: The desk",
+      "",
+    ].join("\n"),
+  );
+  mkdirSync(join(project, "seats"), { recursive: true });
+  writeFileSync(
+    join(project, "seats", "lead.md"),
+    "---\nschema_version: 2\nname: Lead\nrole: Head\nteam: desk\ncapabilities:\n  folder_access:\n    on: false\n---\nLead the desk.\n",
+  );
+  writeFileSync(
+    join(project, "seats", "scout.md"),
+    "---\nschema_version: 2\nname: Scout\nrole: Analyst\nteam: desk\nreports_to: lead\ncapabilities:\n  folder_access:\n    on: false\n---\nRead the new items and list them.\n",
+  );
+}
+
+/** A folder name under `fixtures/projects/`, a path from the repo root (`templates/samples/company-a`), `thirty-seats` or `sheet-seats`. */
 function projectSource(fixture: string): string {
-  if (fixture === THIRTY) return join(ROOT, "fixtures/projects/valid-ui-unheld");
+  if (fixture === THIRTY || fixture === SHEET) return join(ROOT, "fixtures/projects/valid-ui-unheld");
   return fixture.includes("/") ? join(ROOT, fixture) : join(ROOT, "fixtures/projects", fixture);
 }
 
@@ -87,6 +117,7 @@ async function start(fixture: string): Promise<{ served: Served; stop: () => voi
   const project = join(scratch, "project");
   cpSync(projectSource(fixture), project, { recursive: true });
   if (fixture === THIRTY) seedThirtySeats(project);
+  if (fixture === SHEET) seedSheetSeats(project);
   const home = join(scratch, "home");
   const dataHome = join(home, "data");
   const child: ChildProcess = spawn(binary(), ["serve", "--no-browser", "--port", "0", "--project", project], {

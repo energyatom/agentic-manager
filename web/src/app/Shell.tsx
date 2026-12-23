@@ -103,10 +103,12 @@ export interface ShellProps {
   route: AppRoute;
   /** Story 5.20: moves to a route inside the page. */
   navigate(path: string): void;
+  /** Story 5.3: the changed-on-disk banner, under the hold banner. */
+  banner?: ReactNode;
   children: ReactNode;
 }
 
-export function Shell({ org, hold, route, navigate, children }: ShellProps) {
+export function Shell({ org, hold, route, navigate, banner, children }: ShellProps) {
   return (
     <div className="app">
       <a className="skip-link" href="#main">
@@ -118,6 +120,7 @@ export function Shell({ org, hold, route, navigate, children }: ShellProps) {
         <div className="hold-banner" data-slot="hold-banner">
           {showBanner(hold.kind !== "clear", route.path) && <HoldBanner hold={hold} navigate={navigate} />}
         </div>
+        {banner}
         <main id="main" className="content" data-slot="content" tabIndex={-1}>
           {children}
         </main>

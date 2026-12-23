@@ -62,6 +62,8 @@ struct Shared {
     config_reloader: Mutex<Option<Arc<dyn crate::reload::ConfigReloader>>>,
     /// Story 4.11b: am-app's import applier, released with the writer.
     import_applier: Mutex<Option<Arc<dyn crate::import::ImportApplier>>>,
+    /// Story 5.3: am-app's seat sheet editor, released with the writer.
+    config_editor: Mutex<Option<Arc<dyn crate::config_edit::ConfigEditor>>>,
     run_driver: Mutex<Option<Arc<dyn am_domain::RunDriver>>>,
     budget_source: Option<Arc<dyn BudgetSource>>,
     source_status: Option<Arc<dyn SourceStatus>>,
@@ -106,6 +108,7 @@ pub struct AppStateBuilder {
     proposal_applier: Option<Arc<dyn crate::proposal::ProposalApplier>>,
     config_reloader: Option<Arc<dyn crate::reload::ConfigReloader>>,
     import_applier: Option<Arc<dyn crate::import::ImportApplier>>,
+    config_editor: Option<Arc<dyn crate::config_edit::ConfigEditor>>,
     run_driver: Option<Arc<dyn am_domain::RunDriver>>,
     budget_source: Option<Arc<dyn BudgetSource>>,
     source_status: Option<Arc<dyn SourceStatus>>,
@@ -234,6 +237,15 @@ impl AppStateBuilder {
         self
     }
 
+    /// Story 5.3 (AD-15, AD-16): am-app's seat sheet editor, the one way
+    /// the UI-class edit, undo, redo and restore routes write a config
+    /// file, and the source of the sheet, History and outside-change reads.
+    /// Without one, every such route refuses in words.
+    pub fn config_editor(mut self, editor: Arc<dyn crate::config_edit::ConfigEditor>) -> Self {
+        self.config_editor = Some(editor);
+        self
+    }
+
     /// Allow another origin (the Tauri origin in desktop builds).
     pub fn allow_origin(mut self, origin: &str) -> Self {
         self.extra_origins.push(origin.to_string());
@@ -259,6 +271,7 @@ impl AppStateBuilder {
                 proposal_applier: Mutex::new(self.proposal_applier),
                 config_reloader: Mutex::new(self.config_reloader),
                 import_applier: Mutex::new(self.import_applier),
+                config_editor: Mutex::new(self.config_editor),
                 run_driver: Mutex::new(self.run_driver),
                 budget_source: self.budget_source,
                 source_status: self.source_status,
@@ -294,6 +307,7 @@ impl AppState {
             proposal_applier: None,
             config_reloader: None,
             import_applier: None,
+            config_editor: None,
             run_driver: None,
             budget_source: None,
             source_status: None,
@@ -459,6 +473,15 @@ impl AppState {
             .clone()
     }
 
+    /// Story 5.3: the seat sheet editor, if the server was given one.
+    pub(crate) fn config_editor(&self) -> Option<Arc<dyn crate::config_edit::ConfigEditor>> {
+        self.shared
+            .config_editor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Drops the server's handles on the open project's writer and its pin
     /// check (story 3.4), so that once `agentic serve` stops, dropping the
     /// open project releases the store's lock even while a clone of this
@@ -490,6 +513,12 @@ impl AppState {
         // Story 4.11b: so does the import applier.
         self.shared
             .import_applier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        // Story 5.3: so does the seat sheet editor.
+        self.shared
+            .config_editor
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
