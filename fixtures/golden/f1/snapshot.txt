@@ -58,9 +58,9 @@ validate: exit 0
 validate: agentic validate: <sample>: 0 errors, 0 warnings (snapshot <config>)
 run: exit 0
 run: asked local-lmstudio gpt-oss-20b 14
-run: out agentic: seat d2-head: D2-Head's fallback openai › gpt-6.1-terra is left out of this run: the seat `d2-head` runs on the Account `openai`, which is not one of this Mac's Accounts, so whether its calls cost money cannot be known and they cannot be reserved (AD-9); add the Account with `agentic accounts add`, or choose another Account in seats/d2-head.md
+run: out agentic: seat d2-head: D2-Head's fallback anthropic › claude-haiku-5-5 is left out of this run: the seat `d2-head` runs on the Account `anthropic`, which is not one of this Mac's Accounts, so whether its calls cost money cannot be known and they cannot be reserved (AD-9); add the Account with `agentic accounts add`, or choose another Account in seats/d2-head.md
 run: out agentic: seat d1-e1: D1-E1's fallback anthropic › claude-haiku-5-5 is left out of this run: the seat `d1-e1` runs on the Account `anthropic`, which is not one of this Mac's Accounts, so whether its calls cost money cannot be known and they cannot be reserved (AD-9); add the Account with `agentic accounts add`, or choose another Account in seats/d1-e1.md
-run: out agentic: seat d1-e3: D1-E3's fallback openai › gpt-6.1-terra is left out of this run: the seat `d1-e3` runs on the Account `openai`, which is not one of this Mac's Accounts, so whether its calls cost money cannot be known and they cannot be reserved (AD-9); add the Account with `agentic accounts add`, or choose another Account in seats/d1-e3.md
+run: out agentic: seat d1-e3: D1-E3's fallback anthropic › claude-haiku-5-5 is left out of this run: the seat `d1-e3` runs on the Account `anthropic`, which is not one of this Mac's Accounts, so whether its calls cost money cannot be known and they cannot be reserved (AD-9); add the Account with `agentic accounts add`, or choose another Account in seats/d1-e3.md
 run: out agentic: seat d1-head: D1-Head's fallback anthropic › claude-sonnet-5-5 is left out of this run: the seat `d1-head` runs on the Account `anthropic`, which is not one of this Mac's Accounts, so whether its calls cost money cannot be known and they cannot be reserved (AD-9); add the Account with `agentic accounts add`, or choose another Account in seats/d1-head.md
 run: out run <id-1> waiting_human
 run: out Review item <id-2> waits for you in the Inbox
@@ -85,7 +85,7 @@ step produce: prompt call 0 part 5 today instruction `Today` taint 0 bytes 46 sh
 step produce: prompt call 0 part 6 step instruction `Step instruction` taint 0 bytes 232 sha256 f987abcdcefa
 step produce: prompt call 0 part 7 step instruction `Fence line` taint 0 bytes 306 sha256 02ae03fc9134
 step produce: model call 1 <id-4> turn settled, tokens 1200/90
-step produce: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot aafa3a76b6c3
+step produce: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot f552381f9eed
 step produce: tool call (none)
 step produce: output Document A is written from the processed rows of Table T1, naming the item_id of each row it uses.
 step produce: item draft <id-5> open taint 0: Draft: document-a version 1
@@ -110,7 +110,7 @@ step branches: prompt call 0 part 6 step instruction `Step instruction` taint 0 
 step branches: prompt call 0 part 7 step instruction `Fence line` taint 0 bytes 306 sha256 02ae03fc9134
 step branches: prompt call 0 part 8 untrusted untrusted `handoff:d2/f1/produce@1` taint 1 bytes 0 sha256 -
 step branches: model call 1 <id-7> turn settled, tokens 800/60
-step branches: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot aafa3a76b6c3
+step branches: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot f552381f9eed
 step branches: tool call (none)
 step branches: output D1-E1's review: findings, risks, required actions and confidence, each citing its part of Document A.
 step branches: item (none)
@@ -154,7 +154,7 @@ step branches: prompt call 0 part 6 step instruction `Step instruction` taint 0 
 step branches: prompt call 0 part 7 step instruction `Fence line` taint 0 bytes 306 sha256 02ae03fc9134
 step branches: prompt call 0 part 8 untrusted untrusted `handoff:d2/f1/produce@1` taint 1 bytes 0 sha256 -
 step branches: model call 1 <id-9> turn settled, tokens 820/62
-step branches: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot aafa3a76b6c3
+step branches: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot f552381f9eed
 step branches: tool call (none)
 step branches: output D1-E2's review: every figure in Document A checked twice; findings, risks, required actions and confidence.
 step branches: item (none)
@@ -171,7 +171,7 @@ step branches: prompt call 0 part 6 step instruction `Step instruction` taint 0 
 step branches: prompt call 0 part 7 step instruction `Fence line` taint 0 bytes 306 sha256 02ae03fc9134
 step branches: prompt call 0 part 8 untrusted untrusted `handoff:d2/f1/produce@1` taint 1 bytes 0 sha256 -
 step branches: model call 1 <id-11> turn settled, tokens 810/58
-step branches: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot aafa3a76b6c3
+step branches: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot f552381f9eed
 step branches: tool call (none)
 step branches: output D1-E3's review: findings, risks, required actions and confidence, with the risks first.
 step branches: item (none)
@@ -191,7 +191,7 @@ step consolidate: prompt call 0 part 7 untrusted untrusted `branch:d1-e1` taint 
 step consolidate: prompt call 0 part 8 untrusted untrusted `branch:d1-e2` taint 1 bytes 0 sha256 -
 step consolidate: prompt call 0 part 9 untrusted untrusted `branch:d1-e3` taint 1 bytes 0 sha256 -
 step consolidate: model call 1 <id-13> turn settled, tokens 900/70
-step consolidate: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot aafa3a76b6c3
+step consolidate: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot f552381f9eed
 step consolidate: tool call (none)
 step consolidate: output D1's opinion has one labelled section per branch and says where the branches disagree.
 step consolidate: item draft <id-14> open taint 1: Draft: d1-opinion version 1
@@ -218,7 +218,7 @@ step report: prompt call 0 part 6 step instruction `Step instruction` taint 0 by
 step report: prompt call 0 part 7 step instruction `Fence line` taint 0 bytes 306 sha256 02ae03fc9134
 step report: prompt call 0 part 8 untrusted untrusted `handoff:d2/f1/consolidate@1` taint 1 bytes 0 sha256 -
 step report: model call 1 <id-16> turn settled, tokens 1100/110
-step report: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot aafa3a76b6c3
+step report: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot f552381f9eed
 step report: tool call (none)
 step report: output The draft of Report R1 leads with the decision the Owner needs, then lists each point with the document it comes from.
 step report: item (none)
@@ -255,7 +255,7 @@ step report.review: prompt call 0 part 7 step instruction `Fence line` taint 0 b
 step report.review: prompt call 0 part 8 untrusted untrusted `handoff:d2/f1/report@1` taint 1 bytes 0 sha256 -
 step report.review: prompt call 0 part 9 untrusted untrusted `input:handoff:d2/f1/consolidate@1` taint 1 bytes 0 sha256 -
 step report.review: model call 1 <id-18> turn settled, tokens 700/30
-step report.review: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot aafa3a76b6c3
+step report.review: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot f552381f9eed
 step report.review: tool call (none)
 step report.review: output {"verdict":"return","note":"Lead with the decision the Owner needs and cite each point's document."}
 step report.review: item (none)
@@ -294,7 +294,7 @@ step report: prompt call 0 part 7 step instruction `Fence line` taint 0 bytes 30
 step report: prompt call 0 part 8 untrusted untrusted `handoff:d2/f1/consolidate@1` taint 1 bytes 0 sha256 -
 step report: prompt call 0 part 9 untrusted untrusted `review-note:report@1` taint 1 bytes 0 sha256 -
 step report: model call 1 <id-20> turn settled, tokens 1150/105
-step report: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot aafa3a76b6c3
+step report: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot f552381f9eed
 step report: tool call (none)
 step report: output Report R1, second draft: the decision the Owner needs first, then each point citing Document A or D1's opinion.
 step report: item draft <id-21> open taint 1: Draft: report-r1 version 2
@@ -312,7 +312,7 @@ step report.review: prompt call 0 part 7 step instruction `Fence line` taint 0 b
 step report.review: prompt call 0 part 8 untrusted untrusted `handoff:d2/f1/report@2` taint 1 bytes 0 sha256 -
 step report.review: prompt call 0 part 9 untrusted untrusted `input:handoff:d2/f1/consolidate@1` taint 1 bytes 0 sha256 -
 step report.review: model call 1 <id-23> turn settled, tokens 720/12
-step report.review: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot aafa3a76b6c3
+step report.review: ledger call 1 local reserved INR 0 USD 0 settled INR 0 USD 0 settled, rate snapshot f552381f9eed
 step report.review: tool call (none)
 step report.review: output {"verdict":"approve"}
 step report.review: item (none)

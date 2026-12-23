@@ -97,6 +97,8 @@ fn shipped_capabilities_has_the_listed_facts() {
     let (_, found) = parse_capabilities(include_str!("../../../templates/capabilities.yaml"));
     assert!(found.is_empty(), "{found:#?}");
 
+    // A window is prompt and answer together. OpenAI's 1,050,000 is at most
+    // 922,000 of prompt and 128,000 of answer (its model pages, 2026-12-23).
     for (provider, model, window) in [
         ("lmstudio", "gpt-oss-20b", Some(131_072)),
         ("ollama", "qwen2.5:7b-instruct", Some(32_768)),

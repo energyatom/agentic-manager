@@ -29,6 +29,7 @@ pub mod journal;
 pub mod limits;
 pub mod lineage;
 mod parts;
+mod price_tier;
 pub mod probe;
 pub mod prompt;
 pub mod proposal_writer;

@@ -7,17 +7,18 @@
 # - anthropic: https://platform.claude.com/docs/en/about-claude/pricing
 #   claude-haiku-5-5 is at its base price, for prompts up to 100,000 tokens.
 #   A longer prompt costs 0.50 input and 2.50 output USD per million tokens;
-#   this file has one price per model, so such a call is under-stated
-#   (recorded in docs/deferred-register.md).
+#   this file has one price per model, so a run refuses such a call before it
+#   is sent (docs/deferred-register.md, DR-183 and DR-428).
 # - openai: https://developers.openai.com/api/docs/pricing (Standard tier)
-#   gpt-6.1-terra is at its base price, for prompts up to 272,000 tokens. A
-#   longer prompt costs 2.00 input and 7.50 output for the whole request.
-#   OpenAI caches prompts of 1,024 tokens or more by default and bills the
-#   tokens it stores at 1.25, not 1.00, and those it reads back at 0.05.
-#   Neither is priced here, so such a call can be under-stated or over-stated
-#   (both recorded in docs/deferred-register.md).
-# Not priced: cache reads and writes, batch, fast mode, priority and
-# US-only inference (v1 asks for none of them).
+#   gpt-6.1-terra's input is 1.25, its cache-write price, not its base 1.00
+#   (owner, 2026-12-23, DR-427): OpenAI stores prompts of 1,024 tokens or more
+#   by default and bills the stored tokens at 1.25, so 1.00 would under-state
+#   spend. Tokens that are not stored (1.00) or are read back (0.05) are
+#   over-stated. These prices are for prompts up to 272,000 tokens; a longer
+#   one costs 2.00 input and 7.50 output for the whole request, so a run
+#   refuses it as above.
+# Not priced: cache reads, batch, fast mode, priority and US-only inference
+# (v1 asks for none of them).
 #
 # No `rates:` here: the company currency is the owner's. The sample company's
 # INR rate, in templates/samples/company-a/models/prices.yaml, is 95.0 INR per
@@ -42,5 +43,5 @@ models:
     output_usd_per_mtok: 0.5
   - provider: openai
     model: gpt-6.1-terra
-    input_usd_per_mtok: 1.0
+    input_usd_per_mtok: 1.25
     output_usd_per_mtok: 5.0

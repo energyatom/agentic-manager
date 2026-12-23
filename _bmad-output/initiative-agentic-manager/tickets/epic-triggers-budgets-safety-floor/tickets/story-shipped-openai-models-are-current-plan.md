@@ -17,7 +17,7 @@ context:
   - '{project-root}/AGENTS.md'
 warnings: []
 deferred: []
-source_seal: e9fc8666b140a479b7cb2d8bb87d32a2a969addb090fde4ad0e7f3d76f7d6464
+source_seal: a1cd3b33f8db51eeadeb8d1df87216a4d021f91c975680ea5e6f8e5f3029649d
 ---
 
 # Plan: story 4.50, shipped OpenAI models are current
@@ -101,6 +101,29 @@ $ cargo nextest run --no-fail-fast -p am-config -p am-app -p am-e2e --test shipp
 
 `every_openai_model_in_use_has_a_price_and_an_entry` passed in the red run: the old files were consistent with each other. It guards the swap, so no red is claimed for it.
 
+### Red run 2, the owner's answers
+
+2026-12-23, with only the tests of the owner's answers written (`crates/am-engine/tests/price_tier.rs` and two tests in `shipped_models.rs`), before any file under `crates/*/src` or `templates/` changed for them:
+
+```
+$ cargo nextest run --no-fail-fast -p am-engine -p am-config --test price_tier --test shipped_models
+        FAIL [   0.014s] (1/8) am-config::shipped_models the_shipped_prices_are_the_owners_values
+    assertion `left == right` failed: prices.yaml: gpt-6.1-terra
+      left: [(1000000, 5000000)]
+     right: [(1250000, 5000000)]
+        FAIL [   0.044s] (3/8) am-config::shipped_models no_shipped_seat_with_tools_names_an_openai_model
+        FAIL [   0.309s] (6/8) am-engine::price_tier a_fallback_past_its_limit_is_refused_too
+      left: "succeeded"
+     right: "failed"
+        FAIL [   5.535s] (8/8) am-engine::price_tier a_prompt_past_the_limit_is_refused_before_it_is_reserved_or_sent
+    assertion `left == right` failed: claude-haiku-5-5 past its limit
+      left: "succeeded"
+     right: "failed"
+     Summary [   5.536s] 8 tests run: 4 passed, 4 failed, 0 skipped
+```
+
+`another_model_or_a_free_one_has_no_limit` passed in the red run, as nothing had a limit; it guards against refusing too much, so no red is claimed for it.
+
 ### Golden snapshot, a difference from the ticket's words
 
 The ticket expects the snapshot's diff to be the model name only. It is the model name on two lines and the rate snapshot id on nine: that id is the first 12 characters of the SHA-256 of the sample's `models/prices.yaml` (`1323f85eb009` before, `aafa3a76b6c3` after, both checked with `shasum`), so it moves with any change to that file. No amount, token count, prompt hash or output changed.
@@ -111,6 +134,19 @@ No review lens ran here: the coordinator that dispatched this build runs the rev
 
 ## Plan Change Log
 
+2026-12-23, the owner's answers to PR 257's questions, built on this branch as one more commit. They replace the intent's "data only" and the "not fixed here" list above:
+
+- **DR-427:** `gpt-6.1-terra`'s input price ships at 1.25, OpenAI's cache-write price, in both price files, with the reason in `templates/prices.yaml` (the sample's file can hold no comment). A test pins the values.
+- **DR-183:** base prices stay, and a call past the length they hold for is refused before it is sent. The guard is in 4.50, not a story of its own: it is one small check beside the engine's file check, and shipping the price without it would leave the under-statement open. It sits in `am-engine` (`price_tier.rs`, called from `try_chain`) because that is the one path of every call a run makes (turns, repairs, reviews, fallbacks, resumes), and it is before the reservation, so nothing is reserved. An adapter would refuse only after the reservation and the sent mark.
+  - It counts with the window check's count (25% margin), so an uncertain count refuses. A file part counts by its bytes, as its reservation does, so a file over about 240 KB is refused on `claude-haiku-5-5` whatever its real tokens (DR-180, DR-428).
+  - No fallback is tried after a refusal, as with a file the model cannot read: a long prompt does not move to a dearer model unasked.
+  - A call priced at 0 on this Mac is not limited. `accounts test`, the probe and the spike send short fixed prompts and are not guarded.
+- **DR-426:** the two sample seats with tools fall back to `claude-haiku-5-5`; the Responses API story comes after v0.1.
+- **Window wording:** 1,050,000 stays the context window, since the field means prompt and answer together and OpenAI publishes that figure; at most 922,000 of it is prompt. `templates/capabilities.yaml` may hold no comment, so the split is written in the test that pins the value.
+- `gpt-6-luna` still has no price, on purpose (Decisions, above).
+- **Tests changed with the sample:** `am-app`'s `routing_sample` checked the "Account is not on this Mac" words on the seats whose fallback named openai; none does now, so it checks the same words on those naming anthropic, with only OpenAI on this Mac. The golden snapshot is re-pinned again: the two fallback lines name `anthropic › claude-haiku-5-5`, and the rate snapshot id is `f552381f9eed` (the sample price file's `shasum`) on nine lines; nothing else in it changed.
+- **Hook refusals, not worked around:** the commit hook refused a `git merge-tree` check against `origin/main` and the gstack `verify` script; neither was run another way.
+
 ## Review Triage Log
 
 ## Auto Run Result
@@ -118,7 +154,8 @@ No review lens ran here: the coordinator that dispatched this build runs the rev
 - **Change:** the shipped capabilities, prices, two seat fallbacks, the golden snapshot and the owner packet name `gpt-6.1-terra` and `gpt-6-luna`; `o1`, `o3`, `o4-mini` and `gpt-5` are gone; a new test, `crates/am-config/tests/shipped_models.rs`, refuses a shut-down name.
 - **Tests:** `just golden` 17 of 17; the story's other tests with `prices` 40 of 40.
 - **Follow-up review:** not computed here, since no lens ran.
-- **Left open:** DR-426 (tool calls need the Responses API), DR-427 (cache writes), DR-183 (long prompts), and the owner's live check, DR-233. DR-423 closes at merge.
+- **After the owner's answers (2026-12-23):** `gpt-6.1-terra`'s input price is 1.25; a call past the length its price holds for is refused before it is sent; the two sample seats fall back to `claude-haiku-5-5`. Closed: DR-427, DR-183.
+- **Left open:** DR-426 (tool calls through the Responses API) and DR-428 (tiered prices), both after v0.1, and the owner's live check, DR-233. DR-423 closes at merge.
 
 ## Verification
 
@@ -130,3 +167,4 @@ No review lens ran here: the coordinator that dispatched this build runs the rev
 ## Finishes
 
 - finished 2026-12-22T19:09:07Z, source e9fc8666b140
+- finished 2026-12-23T02:53:35Z, source a1cd3b33f8db

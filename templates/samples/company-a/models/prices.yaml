@@ -11,7 +11,7 @@ models:
     output_usd_per_mtok: 0.5
   - provider: openai
     model: gpt-6.1-terra
-    input_usd_per_mtok: 1.0
+    input_usd_per_mtok: 1.25
     output_usd_per_mtok: 5.0
 rates:
   - currency: INR

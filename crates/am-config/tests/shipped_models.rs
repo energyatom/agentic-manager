@@ -98,15 +98,57 @@ fn no_shipped_openai_model_is_shut_down() {
     assert!(named.is_empty(), "{named:#?}");
 }
 
+/// Owner, 2026-12-23 (DR-427, DR-183): both shipped price files hold these
+/// values. `gpt-6.1-terra`'s input is OpenAI's cache-write price, 1.25 USD
+/// per million, not its 1.00 base, so spend is never under-stated;
+/// `claude-haiku-5-5` stays at its base price.
+#[test]
+fn the_shipped_prices_are_the_owners_values() {
+    let shipped: Vec<PathBuf> = files(&templates())
+        .into_iter()
+        .filter(|p| p.file_name().is_some_and(|n| n == "prices.yaml"))
+        .collect();
+    assert_eq!(
+        shipped.len(),
+        2,
+        "the defaults and the sample's: {shipped:?}"
+    );
+    for path in shipped {
+        let file = path.display();
+        let (prices, _) = parse_prices(&std::fs::read_to_string(&path).unwrap());
+        for (provider, model, input, output) in [
+            ("openai", "gpt-6.1-terra", 1_250_000, 5_000_000),
+            ("anthropic", "claude-haiku-5-5", 100_000, 500_000),
+        ] {
+            let found: Vec<(i64, i64)> = prices
+                .models
+                .iter()
+                .filter(|m| m.provider == provider && m.model == model)
+                .map(|m| (m.input_micros_per_mtok, m.output_micros_per_mtok))
+                .collect();
+            assert_eq!(found, vec![(input, output)], "{file}: {model}");
+        }
+    }
+}
+
+/// Owner, 2026-12-23 (DR-426): until an `openai` Account's tool requests go
+/// through the Responses API, no shipped seat with tools names an OpenAI
+/// model, as its own or as a fallback.
+#[test]
+fn no_shipped_seat_with_tools_names_an_openai_model() {
+    let on_seats: Vec<(String, String)> = openai_models_in_use()
+        .into_iter()
+        .filter(|(at, _)| at.contains(" seat "))
+        .collect();
+    assert!(on_seats.is_empty(), "{on_seats:#?}");
+}
+
 /// Every OpenAI model in use has a price in the shipped defaults and a
 /// capabilities entry.
 #[test]
 fn every_openai_model_in_use_has_a_price_and_an_entry() {
     let used = openai_models_in_use();
-    assert!(
-        used.iter().any(|(at, _)| at.contains(" seat ")),
-        "a shipped seat falls back to OpenAI: {used:?}"
-    );
+    assert!(!used.is_empty(), "a shipped price file prices OpenAI");
     let text = std::fs::read_to_string(templates().join("prices.yaml")).unwrap();
     let (defaults, _) = parse_prices(&text);
     let entries = shipped_capabilities();
