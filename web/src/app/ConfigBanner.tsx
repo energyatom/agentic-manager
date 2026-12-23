@@ -119,6 +119,14 @@ export function ConfigBanner({ outside, conflicts, busy, refusal, onReload }: Co
             </li>
           ))}
         </ul>
+        {conflicts.map((c) => (
+          <div key={`${c.file}:${c.label}`} className="conflict">
+            <p className="config-banner-conflict">
+              {`An edit of yours was not saved because of this: ${c.label} in ${c.file}. Its text is kept here, and nothing was written.`}
+            </p>
+            <pre className="conflict-text">{c.value}</pre>
+          </div>
+        ))}
       </section>
     );
   }

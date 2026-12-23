@@ -244,6 +244,50 @@ describe("saving", () => {
   });
 });
 
+describe("an unsaved draft", () => {
+  it("is kept when the config is read again (a Reload), and saves on the new hash when left", async () => {
+    let calls = 0;
+    const { edits, posts, setSheet } = rig({
+      post: () => {
+        calls += 1;
+        return calls === 1
+          ? { ok: false, error: { code: "config-changed", message: "Changed outside the app." } as never }
+          : { ok: true, status: 200, data: { entry: { id: "e1" }, sha256: "c3".repeat(32), label: "Instructions" } };
+      },
+    });
+    const sheet = await screen.findByRole("dialog");
+    const field = (await within(sheet).findByRole("textbox", { name: "Instructions" })) as HTMLTextAreaElement;
+    fireEvent.change(field, { target: { value: "My unsaved words." } });
+    fireEvent.blur(field);
+    await within(sheet).findByRole("alert");
+    // The outside change is taken in: the file now reads differently.
+    setSheet({ ok: true, status: 200, data: { ...SHEET, instructions: "Theirs.\n", sha256: SHA2 } });
+    act(() => {
+      edits.clearConflicts();
+      edits.bump();
+    });
+    await waitFor(() => expect(posts.length).toBe(1));
+    await act(async () => {});
+    expect((within(sheet).getByRole("textbox", { name: "Instructions" }) as HTMLTextAreaElement).value).toBe(
+      "My unsaved words.",
+    );
+    fireEvent.blur(within(sheet).getByRole("textbox", { name: "Instructions" }));
+    await waitFor(() => expect(posts).toHaveLength(2));
+    expect((posts[1]!.body as { beforeSha256: string }).beforeSha256).toBe(SHA2);
+  });
+
+  it("a field with no unsaved change takes the new text from the file", async () => {
+    const { edits, setSheet } = rig();
+    const sheet = await screen.findByRole("dialog");
+    await within(sheet).findByRole("textbox", { name: "Instructions" });
+    setSheet({ ok: true, status: 200, data: { ...SHEET, instructions: "Theirs.\n", sha256: SHA2 } });
+    act(() => edits.bump());
+    await waitFor(() =>
+      expect((within(sheet).getByRole("textbox", { name: "Instructions" }) as HTMLTextAreaElement).value).toBe("Theirs.\n"),
+    );
+  });
+});
+
 describe("closing", () => {
   it("Esc closes the sheet", async () => {
     const { onClose } = rig();
@@ -259,7 +303,35 @@ describe("closing", () => {
     fireEvent.change(field, { target: { value: "Quick." } });
     fireEvent.keyDown(field, { key: "Escape" });
     await waitFor(() => expect(posts).toHaveLength(1));
-    expect(onClose).toHaveBeenCalled();
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+  });
+
+  it("Esc with a refused save stays open and says why, so the words are never lost", async () => {
+    const { onClose } = rig({
+      post: () => ({
+        ok: false,
+        error: { code: "config-invalid", message: "That would leave the file invalid.", fix: "Change the text." } as never,
+      }),
+    });
+    const sheet = await screen.findByRole("dialog");
+    const field = (await within(sheet).findByRole("textbox", { name: "Instructions" })) as HTMLTextAreaElement;
+    fireEvent.change(field, { target: { value: "Refused words." } });
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect((await within(sheet).findByRole("alert")).textContent).toContain("That would leave the file invalid.");
+    expect(onClose).not.toHaveBeenCalled();
+    expect(field.value).toBe("Refused words.");
+  });
+
+  it("Close with a refused save stays open too", async () => {
+    const { onClose } = rig({
+      post: () => ({ ok: false, error: { code: "edit-failed", message: "The write failed." } as never }),
+    });
+    const sheet = await screen.findByRole("dialog");
+    const field = await within(sheet).findByRole("textbox", { name: "Instructions" });
+    fireEvent.change(field, { target: { value: "Unsaved." } });
+    fireEvent.click(within(sheet).getByRole("button", { name: "Close" }));
+    expect((await within(sheet).findByRole("alert")).textContent).toContain("The write failed.");
+    expect(onClose).not.toHaveBeenCalled();
   });
 
   it("has a Close button for a pointer", async () => {

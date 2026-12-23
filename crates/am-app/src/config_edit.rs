@@ -120,6 +120,33 @@ fn who(actor: &Actor) -> String {
     }
 }
 
+/// The project's identity (`project_id` in `company.yaml`, AD-32): the one
+/// identity key of a config file. The app mints it; a later open refuses a
+/// folder whose line was removed or changed, so no Undo, redo or Restore of
+/// this editor may change it.
+fn project_id_of(file: &str, bytes: &[u8]) -> Option<String> {
+    if file != "company.yaml" {
+        return None;
+    }
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .find_map(|l| l.strip_prefix("project_id:"))
+        .map(|v| v.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
+}
+
+/// True when going from `from` to `to` in `file` would add, remove or change
+/// the project's identity.
+fn changes_identity(file: &str, from: &[u8], to: &[u8]) -> bool {
+    project_id_of(file, from) != project_id_of(file, to)
+}
+
+fn identity_refusal() -> EditRefusal {
+    refuse(
+        EditRefusalKind::Refused,
+        "That change would remove or change this project's id (project_id in company.yaml), which the app never does. Nothing was written.",
+    )
+}
+
 const UNDOABLE: [HistoryKind; 4] = [
     HistoryKind::Edit,
     HistoryKind::Undo,
@@ -185,6 +212,24 @@ impl Editor {
     fn entries(&self) -> Result<Vec<HistoryEntry>, String> {
         let history = self.history.as_ref().map_err(Clone::clone)?;
         history.entries(None).map_err(|e| e.to_string())
+    }
+
+    /// Refuses an Undo (or redo) of `entry_id`, or a Restore to it when
+    /// `restore`, that would change the project's identity.
+    fn guard_identity(&self, entry_id: &str, restore: bool) -> Result<(), EditRefusal> {
+        let Ok(entries) = self.entries() else {
+            return Ok(()); // the writer reports an unreadable History itself
+        };
+        let Some(e) = entries.iter().find(|e| e.id == entry_id) else {
+            return Ok(());
+        };
+        let hit = if restore {
+            let now = std::fs::read(self.root.join(&e.file)).unwrap_or_default();
+            changes_identity(&e.file, &now, &e.after)
+        } else {
+            changes_identity(&e.file, &e.after, &e.before)
+        };
+        if hit { Err(identity_refusal()) } else { Ok(()) }
     }
 
     fn stacks(&self) -> std::sync::MutexGuard<'_, Stacks> {
@@ -384,6 +429,7 @@ impl ConfigEditor for Editor {
                     )
                 })?,
         };
+        self.guard_identity(&target, false)?;
         let entry = writer.undo(by, &target).map_err(refusal_of)?;
         let mut stacks = self.stacks();
         stacks.undo.retain(|d| d.entry != target);
@@ -416,6 +462,7 @@ impl ConfigEditor for Editor {
                     "There is nothing to put back.",
                 )
             })?;
+        self.guard_identity(&target, false)?;
         let entry = writer.undo(by, &target).map_err(refusal_of)?;
         let mut stacks = self.stacks();
         stacks.redo.retain(|d| d.entry != target);
@@ -437,6 +484,35 @@ impl ConfigEditor for Editor {
 
     fn restore(&self, by: Actor, entry_id: &str) -> Result<UndoneDto, EditRefusal> {
         let writer = self.writer()?;
+        self.guard_identity(entry_id, true)?;
+        // An outside change waits for Reload: a restore never writes over it.
+        let file = self
+            .entries()
+            .map_err(|why| {
+                refuse(
+                    EditRefusalKind::Failed,
+                    format!("History cannot be read: {why}. Nothing was written."),
+                )
+            })?
+            .into_iter()
+            .find(|e| e.id == entry_id)
+            .map(|e| e.file);
+        if let Some(file) = file {
+            let outside = self.changed().map_err(|why| {
+                refuse(
+                    EditRefusalKind::Failed,
+                    format!("History cannot be read: {why}. Nothing was written."),
+                )
+            })?;
+            if outside.iter().any(|(f, _, _)| *f == file) {
+                return Err(refuse(
+                    EditRefusalKind::Changed,
+                    format!(
+                        "{file} changed outside the app. Reload it first. Nothing was written."
+                    ),
+                ));
+            }
+        }
         let entry = writer.restore(by, entry_id).map_err(refusal_of)?;
         let mut stacks = self.stacks();
         let label = stacks
@@ -470,7 +546,12 @@ impl ConfigEditor for Editor {
             .map(|e| {
                 let is_latest = latest.get(e.file.as_str()) == Some(&e.seq);
                 let kind_ok = UNDOABLE.contains(&e.kind);
-                entry_dto(e, is_latest && kind_ok, !is_latest && kind_ok)
+                let now = std::fs::read(self.root.join(&e.file)).unwrap_or_default();
+                let can_undo =
+                    is_latest && kind_ok && !changes_identity(&e.file, &e.after, &e.before);
+                let can_restore =
+                    !is_latest && kind_ok && !changes_identity(&e.file, &now, &e.after);
+                entry_dto(e, can_undo, can_restore)
             })
             .collect();
         dtos.sort_by_key(|d| std::cmp::Reverse(d.seq));

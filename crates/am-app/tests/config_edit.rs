@@ -445,3 +445,93 @@ fn outside_says_clean_changed_or_invalid() {
     assert!(!problem.message.is_empty() && !problem.fix.is_empty());
     let _keep = &r.opened;
 }
+
+// ---- Round 1 review of PR 262 (2026-12-24)
+
+const COMPANY: &str = "company.yaml";
+
+fn writer_of(r: &Rig) -> am_config::ConfigWriter {
+    let history = am_store::StoreConfigHistory::new(&r.opened.store).unwrap();
+    am_config::ConfigWriter::open(&r.root, Arc::new(history)).unwrap()
+}
+
+#[test]
+fn the_identity_entry_is_never_undone_restored_or_offered_for_undo() {
+    let r = rig("valid");
+    assert!(read(&r.root, COMPANY).contains("project_id:"));
+    let history = r.ed.history().unwrap();
+    let mint = history
+        .entries
+        .iter()
+        .find(|e| e.file == COMPANY)
+        .expect("opening wrote the identity entry");
+    assert!(!mint.can_undo, "no Undo button for the identity entry");
+    assert!(!mint.can_restore);
+    let before = read(&r.root, COMPANY);
+    let refusal = r.ed.undo(owner(), Some(&mint.id)).unwrap_err();
+    assert_eq!(refusal.kind, EditRefusalKind::Refused);
+    assert!(refusal.words.contains("project_id"), "{}", refusal.words);
+    assert_eq!(read(&r.root, COMPANY), before, "nothing was written");
+    // Redo is an undo of the undo entry, so it is covered by the same check; a later
+    // edit of company.yaml by the writer leaves the line, and the entry still has no Undo.
+    assert!(read(&r.root, COMPANY).contains("project_id:"));
+}
+
+#[test]
+fn a_restore_over_an_outside_change_is_refused_as_changed() {
+    let r = rig("valid");
+    let sheet = r.ed.seat("alpha").unwrap().unwrap();
+    let first =
+        r.ed.edit(owner(), "alpha", "goal", "Mine.", &sheet.sha256)
+            .unwrap();
+    let theirs = read(&r.root, ALPHA).replace("Mine.", "Theirs.");
+    std::fs::write(r.root.join(ALPHA), &theirs).unwrap();
+    let refusal = r.ed.restore(owner(), &first.entry.id).unwrap_err();
+    assert_eq!(refusal.kind, EditRefusalKind::Changed);
+    assert_eq!(
+        read(&r.root, ALPHA),
+        theirs,
+        "the outside edit is untouched"
+    );
+}
+
+#[test]
+fn an_undo_or_restore_that_would_widen_is_refused_and_writes_nothing() {
+    let r = rig("valid");
+    let sheet = r.ed.seat("alpha").unwrap().unwrap();
+    // E1 by the editor (the file still names example.org), then E2 narrows it by the writer.
+    let e1 =
+        r.ed.edit(owner(), "alpha", "goal", "Keep.", &sheet.sha256)
+            .unwrap();
+    let w = writer_of(&r);
+    let e2 = w
+        .apply(
+            owner(),
+            am_config::ConfigEdit {
+                file: ALPHA.into(),
+                ops: vec![am_config::EditOp::Remove {
+                    path: vec!["allowed_hosts".into()],
+                }],
+                body: None,
+            },
+        )
+        .unwrap();
+    let narrowed = read(&r.root, ALPHA);
+    assert!(!narrowed.contains("example.org"));
+    // Undoing E2 would give the seat its host back.
+    let refusal = r.ed.undo(owner(), Some(&e2.id)).unwrap_err();
+    assert_eq!(refusal.kind, EditRefusalKind::Refused, "{}", refusal.words);
+    assert_eq!(read(&r.root, ALPHA), narrowed);
+    // Restoring E1 would too.
+    let refusal = r.ed.restore(owner(), &e1.entry.id).unwrap_err();
+    assert_eq!(refusal.kind, EditRefusalKind::Refused, "{}", refusal.words);
+    assert_eq!(read(&r.root, ALPHA), narrowed);
+    // And no field of the sheet writes a host.
+    let sha = am_config::sha256_hex(narrowed.as_bytes());
+    assert_eq!(
+        r.ed.edit(owner(), "alpha", "allowed_hosts", "evil.example", &sha)
+            .unwrap_err()
+            .kind,
+        EditRefusalKind::NotEditable
+    );
+}

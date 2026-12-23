@@ -103,4 +103,10 @@ describe("the banner for a file that is not valid", () => {
     expect(within(banner).queryByRole("button", { name: "Reload" })).toBeNull();
     expect(within(banner).getByRole("alert")).toBeTruthy();
   });
+
+  it("still says an unsaved edit was kept, so the conflict is not hidden", () => {
+    show(INVALID, { conflicts: [{ file: "seats/alpha.md", label: "Instructions", value: "Mine." }] });
+    const banner = screen.getByRole("region", { name: "Config changed on disk" });
+    expect(banner.textContent).toContain("An edit of yours was not saved because of this");
+  });
 });

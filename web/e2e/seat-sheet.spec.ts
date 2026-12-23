@@ -140,7 +140,13 @@ test("an edit made outside the app shows the banner; Show diff shows it and Relo
 
   await banner.getByRole("button", { name: "Reload" }).click();
   await expect(banner).toBeHidden();
-  await expect(sheet.getByRole("textbox", { name: "Instructions" })).toHaveValue("Theirs, from an editor.\n");
+  // Reload keeps what was typed (it is not thrown away); the file still holds theirs
+  // until the field is left, which then saves on the reloaded text.
+  await expect(sheet.getByRole("textbox", { name: "Instructions" })).toHaveValue("Mine, second.");
+  expect(text(served.project)).toContain("Theirs, from an editor.");
+  await sheet.getByRole("textbox", { name: "Instructions" }).focus();
+  await sheet.getByRole("heading", { name: "Scout" }).click();
+  await expect.poll(() => text(served.project)).toContain("Mine, second.");
 });
 
 test("an outside edit that breaks the file shows its file, line and fix", async ({ page, served }) => {

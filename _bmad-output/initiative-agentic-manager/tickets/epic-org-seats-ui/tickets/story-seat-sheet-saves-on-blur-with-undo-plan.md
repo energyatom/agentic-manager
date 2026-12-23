@@ -27,7 +27,7 @@ warnings:
   - 'The ticket is not hitl, but it changes what the owner sees: the PR stays unmerged with an owner-check note.'
   - 'Playwright WebKit, Firefox and Edge are not run on the builder''s Mac; they run in CI only.'
 deferred: []
-source_seal: 74ee300174d37adb52697259f3742b2804e3bd34287a811c8fa8fde6d53bac04
+source_seal: 5168bf48417a9ac7ea17193a708e6a2bb6620e2d9ab266b3dc7c20e8de1375bc
 ---
 
 <intent-contract>
@@ -136,7 +136,36 @@ Second hook refusal met: `Blocked: this command sets PATH, which makes git run a
 
 `web/e2e/seat-sheet.spec.ts`: not run before the build: claimed, never observed.
 
+### Red run (review round 1 fixes, 2026-12-24)
+
+Written and run before any `src/` file changed. `CARGO_TARGET_DIR=~/cargo-target/s53 cargo nextest run -p am-app --test config_edit`:
+
+```
+        FAIL a_restore_over_an_outside_change_is_refused_as_changed
+    thread 'a_restore_over_an_outside_change_is_refused_as_changed' panicked at crates/am-app/tests/config_edit.rs:490:58
+        FAIL the_identity_entry_is_never_undone_restored_or_offered_for_undo
+    thread 'the_identity_entry_is_never_undone_restored_or_offered_for_undo' panicked at crates/am-app/tests/config_edit.rs:468:5
+     Summary 18 tests run: 16 passed, 2 failed
+```
+
+(`an_undo_or_restore_that_would_widen_is_refused_and_writes_nothing` is the added missing test and already passes: the writer refuses widening on every path.) `npx vitest run src/sheet src/app/ConfigBanner.test.tsx`:
+
+```
+ FAIL  ConfigBanner.test.tsx > the banner for a file that is not valid > still says an unsaved edit was kept, so the conflict is not hidden
+AssertionError: expected 'A config file on disk does not load, …' to contain 'An edit of yours was not saved becaus…'
+ FAIL  SeatSheet.test.tsx > an unsaved draft > is kept when the config is read again (a Reload), and saves on the new hash when left
+AssertionError: expected 'Theirs.\n' to be 'My unsaved words.' // Object.is equality
+ FAIL  SeatSheet.test.tsx > closing > Esc with a refused save stays open and says why, so the words are never lost
+AssertionError: expected "vi.fn()" to not be called at all, but actually been called 1 times
+ FAIL  SeatSheet.test.tsx > closing > Close with a refused save stays open too
+TestingLibraryElementError: Unable to find role="alert"
+ Test Files  2 failed | 2 passed (4)
+      Tests  4 failed | 39 passed (43)
+```
+
 ## Plan Change Log
+
+- 2026-12-24: reopened (`status: in-review`) after the independent round-1 review of PR 262 (head 71308a5): (1) HIGH, an Undo on the project-identity entry removes `project_id` and the project then refuses to open: refuse any undo, redo or restore that changes `project_id`, and offer no Undo for that entry; (2) MEDIUM, Reload overwrote an unsaved draft: keep it; (3) MEDIUM, Esc and Close did not wait for the save, and a conflict was hidden while the banner was invalid: wait, stay open with the words, show conflicts in the invalid banner; (4) MEDIUM, a restore skipped the changed-outside check: refuse as Changed. Also: tests that an undo and a restore that would widen are refused through the editor. Only `project_id` is an identity key in company.yaml (checked against `Company` and the widening classifier).
 
 ## Review Triage Log
 
@@ -149,7 +178,17 @@ Round 1 (self-review of the whole diff; no medium or higher finding, so no round
 - Deviations for the owner: D5 polling, D6 Memory notes and More, D7 shortcuts, and "You" instead of "You (Owner)" in History.
 - Found by running it: the e2e project needed `folder_access` off on its seats, else the first-load hold made every Reload a two-step confirmation; opening a project writes its own `company.yaml` entry, so tests count only the seat file's entries.
 
+Round 1 (independent review of PR 262, 2026-12-24): one high and three medium, all fixed in the second commit.
+- High: the identity mint (`project_id`, kind Edit, actor System) offered Undo and an Undo removed the line, so the next `agentic serve` refused the project. Fixed in the editor: undo, redo and restore refuse any step that adds, removes or changes `project_id` in company.yaml (Refused, nothing written), and History offers no Undo or Restore for such an entry. Other identity or runtime keys: `Company` has only `project_id` as identity (the rest are settings that `is_widening` classifies), so none is left.
+- Medium: Reload overwrote an unsaved draft; a field with a draft now keeps it (it saves on the reloaded hash when it is left or the sheet is closed). Low, kept: it does not save by itself after Reload, because the person has not left the field again.
+- Medium: Esc and Close now wait for every unsaved field (and a save in flight); a refused save keeps the sheet open with the words and the text. The invalid banner shows each kept edit and its text.
+- Medium: restore now refuses as Changed when its file changed outside the app, as edit does.
+- Added: the test that an undo and a restore that would widen are refused through the editor (it passed at once: the writer refuses on every path).
+Round 2 is for the independent reviewer; verify-only after it.
+
 ## Verification Results
+
+Review-fix run 2026-12-24: vitest 20 files, 202 tests pass; `tsc --noEmit` clean; nextest am-app, am-server, am-config, am-api 1634 pass, 1 skipped; clippy workspace `-D warnings` clean; Playwright seat-sheet spec (8) and the whole suite pass in Chrome (the Reload spec now asserts the draft text survives).
 
 - `cd web && npx vitest run`: 20 files, 197 tests pass. `npx tsc --noEmit`: clean.
 - `cargo nextest run -p am-api -p am-server -p am-app -p am-config -p xtask`: 1896 pass, 3 skipped. `cargo clippy --workspace --all-targets -- -D warnings`: clean.
@@ -179,3 +218,4 @@ Round 1 (self-review of the whole diff; no medium or higher finding, so no round
 ## Finishes
 
 - finished 2026-12-23T20:23:34Z, source 74ee300174d3
+- finished 2026-12-23T20:47:21Z, source 5168bf48417a

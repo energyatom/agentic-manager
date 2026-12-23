@@ -73,6 +73,10 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
   const sha = useRef("");
   const file = useRef("");
   const saved = useRef<Record<Field, string>>({ ...drafts });
+  const draftsNow = useRef(drafts);
+  draftsNow.current = drafts;
+  // A save in flight per field, so a close right after a blur waits for it.
+  const inflight = useRef<Partial<Record<Field, Promise<boolean>>>>({});
   // The portal mounts after the first render, so focus is taken when the
   // element appears (a stable callback: it runs once, never on a re-render).
   const attach = useCallback((el: HTMLElement | null) => {
@@ -93,8 +97,15 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
       const sheet = answer.data;
       sha.current = sheet.sha256;
       file.current = sheet.file;
-      saved.current = valuesOf(sheet);
-      setDrafts(valuesOf(sheet));
+      // A field with an unsaved draft keeps it (a Reload never throws away
+      // what was typed); it saves on the new hash when it is left.
+      const fresh = valuesOf(sheet);
+      const oldSaved = saved.current;
+      const kept = draftsNow.current;
+      saved.current = fresh;
+      setDrafts(
+        Object.fromEntries(FIELDS.map((f) => [f, kept[f] !== oldSaved[f] ? kept[f] : fresh[f]])) as Record<Field, string>,
+      );
       setError(null);
       setLoad({ kind: "ready", sheet });
       for (const source of sheet.dropSources) {
@@ -110,8 +121,18 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
     };
   }, [api, seatId, snap.revision]);
 
-  const commit = async (field: Field, value: string): Promise<void> => {
-    if (value === saved.current[field]) return;
+  // True when the field is saved (or was never changed), false when refused.
+  const commit = (field: Field, value: string): Promise<boolean> => {
+    if (value === saved.current[field]) return inflight.current[field] ?? Promise.resolve(true);
+    const run = send(field, value);
+    inflight.current[field] = run;
+    void run.then(() => {
+      if (inflight.current[field] === run) delete inflight.current[field];
+    });
+    return run;
+  };
+
+  const send = async (field: Field, value: string): Promise<boolean> => {
     const body: ConfigEditBody = { seat: seatId, field, value, beforeSha256: sha.current };
     const previous = saved.current[field];
     saved.current[field] = value;
@@ -132,7 +153,7 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
         });
       }
       edits.saved(fieldLabel(field));
-      return;
+      return true;
     }
     saved.current[field] = previous;
     if (answer.error.code === "config-changed") {
@@ -140,6 +161,24 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
     }
     const { message, fix } = answer.error;
     setError(fix ? `${message} ${fix}` : message);
+    return false;
+  };
+
+  // Closes after every unsaved field is saved; a refused save keeps the
+  // sheet open with its words, so no edit is lost without a message.
+  const close = (typed?: { field: Field; value: string }) => {
+    const values = { ...draftsNow.current };
+    if (typed !== undefined) values[typed.field] = typed.value;
+    const saves = FIELDS.filter((f) => values[f] !== saved.current[f] || inflight.current[f] !== undefined).map((f) =>
+      commit(f, values[f]),
+    );
+    if (saves.length === 0) {
+      onClose();
+      return;
+    }
+    void Promise.all(saves).then((results) => {
+      if (results.every(Boolean)) onClose();
+    });
   };
 
   const onKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
@@ -147,10 +186,11 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
     event.stopPropagation();
     const target = event.target as HTMLElement;
     const field = target.getAttribute("data-field") as Field | null;
-    if (field !== null && FIELDS.includes(field)) {
-      void commit(field, (target as HTMLInputElement | HTMLTextAreaElement).value);
-    }
-    onClose();
+    close(
+      field !== null && FIELDS.includes(field)
+        ? { field, value: (target as HTMLInputElement | HTMLTextAreaElement).value }
+        : undefined,
+    );
   };
 
   const fieldKeys = (field: Field, multiline: boolean) => (event: React.KeyboardEvent<HTMLElement>) => {
@@ -222,7 +262,7 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
               </p>
             )}
           </div>
-          <button type="button" className="button-secondary" aria-label="Close" onClick={onClose}>
+          <button type="button" className="button-secondary" aria-label="Close" onClick={() => close()}>
             Close
           </button>
         </header>
