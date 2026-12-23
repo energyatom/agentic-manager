@@ -36,8 +36,9 @@ use am_testkit::{
 };
 
 const KEY: &str = "sk-proj-canary-9f8e7d6c5b4a-OAOA";
-/// The model the shipped file marks (the one the prices file names).
-const MARKED: &str = "gpt-5-mini";
+/// The models the shipped file marks; the prices file names the first.
+const ALL_MARKED: [&str; 2] = [MARKED, "gpt-6-luna"];
+const MARKED: &str = "gpt-6.1-terra";
 const UNMARKED: &str = "gpt-4o";
 const REMOTE_URL: &str = "https://openrouter.example/api/v1";
 
@@ -157,22 +158,25 @@ fn answered_line(ran: &Ran, model: &str) {
 
 /// Row "`accounts test`", marked model: `max_completion_tokens` with story
 /// 6's 64-token cloud limit, no `max_tokens`; the result line is unchanged;
-/// the key is never printed.
+/// the key is never printed. Story 4.50: every marked model, one call each.
 #[tokio::test]
 async fn test_of_a_marked_model_sends_max_completion_tokens() {
     let env = env();
     add(&env, "oa", "openai", None).await;
-    let egress = FakeEgress::new();
-    answering(&egress);
+    for model in ALL_MARKED {
+        let egress = FakeEgress::new();
+        answering(&egress);
 
-    let ran = test(&env, "oa", MARKED, &egress).await;
+        let ran = test(&env, "oa", model, &egress).await;
 
-    assert_eq!(ran.code, 0, "{}", ran.all());
-    assert_eq!(egress.requests().len(), 1);
-    let b = body(&egress, 0);
-    assert_limit(&b, "max_completion_tokens");
-    answered_line(&ran, MARKED);
-    assert!(!ran.all().contains(KEY));
+        assert_eq!(ran.code, 0, "{model}: {}", ran.all());
+        assert_eq!(egress.requests().len(), 1, "{model}");
+        let b = body(&egress, 0);
+        assert!(b.contains(&format!("\"model\":\"{model}\"")), "{b}");
+        assert_limit(&b, "max_completion_tokens");
+        answered_line(&ran, model);
+        assert!(!ran.all().contains(KEY));
+    }
 }
 
 /// An unmarked model keeps `max_tokens` (64), and nothing else changes.
@@ -284,11 +288,11 @@ fn the_policy_follows_the_providers_and_the_shipped_facts() {
 #[test]
 fn the_project_entry_overrides_the_shipped_one() {
     let project = project_caps(
-        "schema_version: 2\nmodels:\n  - provider: openai\n    model: gpt-5-mini\n    output_limit_field: max_tokens\n  - provider: openai\n    model: example-chat\n    output_limit_field: max_completion_tokens\n  - provider: openai-compatible\n    model: example-compat\n    output_limit_field: max_completion_tokens\n",
+        "schema_version: 2\nmodels:\n  - provider: openai\n    model: gpt-6.1-terra\n    output_limit_field: max_tokens\n  - provider: openai\n    model: example-chat\n    output_limit_field: max_completion_tokens\n  - provider: openai-compatible\n    model: example-compat\n    output_limit_field: max_completion_tokens\n",
     );
 
     let openai = output_limit_policy("openai", &project);
-    assert_eq!(openai.field_for("gpt-5-mini"), OutputLimitField::MaxTokens);
+    assert_eq!(openai.field_for(MARKED), OutputLimitField::MaxTokens);
     assert_eq!(
         openai.field_for("example-chat"),
         OutputLimitField::MaxCompletionTokens
@@ -313,10 +317,10 @@ fn the_project_entry_overrides_the_shipped_one() {
 #[test]
 fn a_project_entry_without_the_field_keeps_the_shipped_one() {
     let project = project_caps(
-        "schema_version: 2\nmodels:\n  - provider: openai\n    model: gpt-5-mini\n    context_window: 400000\n",
+        "schema_version: 2\nmodels:\n  - provider: openai\n    model: gpt-6.1-terra\n    context_window: 400000\n",
     );
     assert_eq!(
-        output_limit_policy("openai", &project).field_for("gpt-5-mini"),
+        output_limit_policy("openai", &project).field_for(MARKED),
         OutputLimitField::MaxCompletionTokens
     );
 }

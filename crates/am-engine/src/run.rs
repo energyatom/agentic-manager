@@ -4700,6 +4700,20 @@ impl Run<'_> {
                 let end = self.chain_failed(step, row, &turn, &chain, progress)?;
                 return Ok(Tried::Ended(end));
             }
+            // Story 4.50 (owner, 2026-12-23, DR-183): a prompt past the
+            // length its model's price holds for is refused like a file
+            // the link cannot read: nothing reserved, and no switch, so a
+            // long prompt never moves to a dearer model unasked.
+            if !local && let Some(happened) = crate::price_tier::refusal(&request) {
+                self.close_pending(&mut pending, "it was not tried again")?;
+                chain.trail.push(Trail {
+                    display: link.display.clone(),
+                    happened,
+                    class: Class::LongPrompt,
+                });
+                let end = self.chain_failed(step, row, &turn, &chain, progress)?;
+                return Ok(Tried::Ended(end));
+            }
             // Review R13: the breaker first, so a skipped link takes no
             // token and no slot.
             let Some(pass) = limits.admits(&link.account, local) else {
@@ -6182,6 +6196,8 @@ enum Class {
     Breaker,
     /// A file part the model cannot read.
     File,
+    /// A prompt past the length the model's price holds for (story 4.50).
+    LongPrompt,
 }
 
 /// Why a try (or a skipped link) was left.
@@ -6373,11 +6389,14 @@ fn provider_cap(chain: &Chain<'_>, spent: Spent) -> Cap {
         Class::Later | Class::Breaker => "Re-run step later".to_string(),
         Class::Account => "Check the Account in Accounts, then Re-run step".to_string(),
         Class::File => "Choose a model that reads this file type, then Re-run step".to_string(),
+        Class::LongPrompt => {
+            "Shorten the step's input or choose another model, then Re-run step".to_string()
+        }
         Class::Model | Class::Timeout | Class::Refusal => {
             "Choose another fallback, or Re-run step".to_string()
         }
     };
-    if chain.links.len() == 1 && class != Class::File {
+    if chain.links.len() == 1 && !matches!(class, Class::File | Class::LongPrompt) {
         next.push_str(", or add a fallback to the seat");
     }
     let mut money = format!("{} USD", micro_words(spent.usd));

@@ -50,7 +50,7 @@ use common::{copy_of, edit, snapshot};
 const FILE: &str = "models/capabilities.yaml";
 
 const ANTHROPIC: [&str; 3] = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"];
-const OPENAI: [&str; 6] = ["o1", "o3", "o4-mini", "gpt-5", "gpt-5-mini", "gpt-5-nano"];
+const OPENAI: [&str; 2] = ["gpt-6.1-terra", "gpt-6-luna"];
 
 fn shipped_entry(provider: &str, model: &str) -> ModelCapability {
     shipped_capabilities()
@@ -213,8 +213,10 @@ fn shipped_capabilities_has_the_file_facts() {
         );
         assert_eq!(m.file_max_bytes, Some(52_428_800), "{model}");
         assert_eq!(m.request_max_bytes, Some(52_428_800), "{model}");
-        assert_eq!(m.pdf_page_tokens, Some(3000), "{model}");
-        assert_eq!(m.image_token_pixels, Some(750), "{model}");
+        // Story 4.50: OpenAI publishes no per-page figure, and no image
+        // sizing for these two models, so neither estimate is shipped.
+        assert_eq!(m.pdf_page_tokens, None, "{model}");
+        assert_eq!(m.image_token_pixels, None, "{model}");
         assert_eq!(m.text_token_chars, Some(4), "{model}");
     }
     for (provider, model) in [
@@ -392,7 +394,7 @@ fn file_inputs_maps_every_model_of_the_provider() {
     assert_eq!(map["gpt-oss-20b"].estimate.text_token_chars, Some(4));
 
     let openai = file_inputs("openai", &Capabilities::default());
-    assert_eq!(openai.len(), 6);
+    assert_eq!(openai.len(), OPENAI.len());
     for model in OPENAI {
         let i = &openai[model];
         assert!(i.reads.reads_office && i.reads.reads_pdf && i.reads.reads_images);

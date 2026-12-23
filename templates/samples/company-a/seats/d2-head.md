@@ -13,8 +13,8 @@ model:
   account: local-lmstudio
   model: gpt-oss-20b
 fallback:
-  - account: openai
-    model: gpt-5-mini
+  - account: anthropic
+    model: claude-haiku-5-5
 capabilities:
   folder_access:
     on: true

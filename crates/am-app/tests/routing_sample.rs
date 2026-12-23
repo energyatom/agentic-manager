@@ -277,12 +277,13 @@ fn each_company_a_seat_resolves_with_its_warnings() {
         assert!(route.notes.is_empty(), "{:?}", route.notes);
     }
 
-    // Row 4: with only Anthropic on this Mac, each seat whose fallback
-    // names openai is told so, in AD-17's validate words; none is refused.
-    let only_anthropic = accounts_from(
-        "schema_version: 2\naccounts:\n  - id: anthropic\n    provider: anthropic\n    name: Anthropic\n    secret_ref: anthropic\n",
+    // Row 4: with only OpenAI on this Mac, each seat whose fallback names
+    // anthropic is told so, in AD-17's validate words; none is refused.
+    // (Story 4.50, DR-426: no seat of the sample names openai any more.)
+    let only_openai = accounts_from(
+        "schema_version: 2\naccounts:\n  - id: openai\n    provider: openai\n    name: OpenAI\n    secret_ref: openai\n",
     );
-    let routes = am_app::routing::resolve(&snapshot, &only_anthropic, None);
+    let routes = am_app::routing::resolve(&snapshot, &only_openai, None);
     let mut told = 0;
     for seat in &ai {
         let route = &routes[&seat.id];
@@ -293,18 +294,18 @@ fn each_company_a_seat_resolves_with_its_warnings() {
             seat.id
         );
         let shown = all_words(route);
-        let names_openai = seat.fallback.iter().any(|m| m.account == "openai");
+        let names_anthropic = seat.fallback.iter().any(|m| m.account == "anthropic");
         let words = format!(
-            "{}'s fallback names the Account openai, which is not on this Mac. Add that Account on this Mac: `agentic accounts add openai`.",
+            "{}'s fallback names the Account anthropic, which is not on this Mac. Add that Account on this Mac: `agentic accounts add anthropic`.",
             seat.name
         );
         assert_eq!(
             shown.contains(&words),
-            names_openai,
+            names_anthropic,
             "{}: {shown:#?}",
             seat.id
         );
-        told += usize::from(names_openai);
+        told += usize::from(names_anthropic);
         // No discovery (as in `agentic run`): nothing about servers, and
         // the first preference counts as on this Mac.
         assert!(
@@ -322,5 +323,8 @@ fn each_company_a_seat_resolves_with_its_warnings() {
             seat.id
         );
     }
-    assert!(told > 0, "the sample has seats whose fallback names openai");
+    assert!(
+        told > 0,
+        "the sample has seats whose fallback names anthropic"
+    );
 }
