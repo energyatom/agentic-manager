@@ -17,7 +17,7 @@ context:
   - '{project-root}/AGENTS.md'
 warnings: []
 deferred: []
-source_seal: a1cd3b33f8db51eeadeb8d1df87216a4d021f91c975680ea5e6f8e5f3029649d
+source_seal: 3c3754cef6faa376f79ad812bc0f0a525f85e4d6a74dffc11776c619c1cff9ae
 ---
 
 # Plan: story 4.50, shipped OpenAI models are current
@@ -124,6 +124,21 @@ $ cargo nextest run --no-fail-fast -p am-engine -p am-config --test price_tier -
 
 `another_model_or_a_free_one_has_no_limit` passed in the red run, as nothing had a limit; it guards against refusing too much, so no red is claimed for it.
 
+### Red run 3, review round 1
+
+2026-12-23, with only the three new tests of `price_tier.rs` written, before `crates/am-engine/src/price_tier.rs` changed for them:
+
+```
+$ cargo nextest run --no-fail-fast -p am-engine --test price_tier
+        FAIL [   0.316s] (1/6) am-engine::price_tier a_pdf_or_image_the_engine_cannot_count_is_refused
+    assertion `left == right` failed: claude-haiku-5-5 forty-pages.pdf: RunOutcome { .., status: "succeeded", reason: None, item: None }
+      left: "succeeded"
+     right: "failed"
+     Summary [   3.315s] 6 tests run: 5 passed, 1 failed, 0 skipped
+```
+
+The other two new tests passed: they state the plain-text threshold and guard against refusing too much, so no red is claimed for them.
+
 ### Golden snapshot, a difference from the ticket's words
 
 The ticket expects the snapshot's diff to be the model name only. It is the model name on two lines and the rate snapshot id on nine: that id is the first 12 characters of the SHA-256 of the sample's `models/prices.yaml` (`1323f85eb009` before, `aafa3a76b6c3` after, both checked with `shasum`), so it moves with any change to that file. No amount, token count, prompt hash or output changed.
@@ -145,9 +160,21 @@ No review lens ran here: the coordinator that dispatched this build runs the rev
 - **Window wording:** 1,050,000 stays the context window, since the field means prompt and answer together and OpenAI publishes that figure; at most 922,000 of it is prompt. `templates/capabilities.yaml` may hold no comment, so the split is written in the test that pins the value.
 - `gpt-6-luna` still has no price, on purpose (Decisions, above).
 - **Tests changed with the sample:** `am-app`'s `routing_sample` checked the "Account is not on this Mac" words on the seats whose fallback named openai; none does now, so it checks the same words on those naming anthropic, with only OpenAI on this Mac. The golden snapshot is re-pinned again: the two fallback lines name `anthropic › claude-haiku-5-5`, and the rate snapshot id is `f552381f9eed` (the sample price file's `shasum`) on nine lines; nothing else in it changed.
+- **2026-12-23, plan reopened for review round 1 of `06517ca`** (this replaces "A file part counts by its bytes" above). The review found that a 40-page PDF of 200 KB, about 120,000 tokens, counted as about 83,000 and was sent, and that a one-page PDF of many bytes was refused for its size. A call to either model that holds a PDF, image or other non-text file is now refused with a sentence of its own, whatever the file's size.
+  - Why not count pages and pixels: the engine has neither figure. Only the sandboxed `agentic-extract` child may open a hostile file (AD-13, AD-30), nothing hands its page count to a call, and scanning raw bytes for pages would guess low on a compressed PDF. The review's rule for a count that cannot be read is to refuse. So its case "a one-page PDF under the limit is not refused" is **not** met; it needs the per-type estimate of story 12.22 (DR-180) or the tiers of DR-428.
+  - What this costs today: nothing. In this version no run sends a file to a cloud model (`source_inputs` refuses a dropped file there until story 4.17), so the refusal cannot be reached from the app yet; the tests reach it with a plan built by hand.
+  - Text, and a text file, still counts by its bytes with the 25% margin: about 240,000 bytes for 100,000 tokens and 652,800 for 272,000. That is an estimate: text denser than 2.4 bytes a token could still pass a little over the limit. The module's comment now says so.
 - **Hook refusals, not worked around:** the commit hook refused a `git merge-tree` check against `origin/main` and the gstack `verify` script; neither was run another way.
 
 ## Review Triage Log
+
+Round 1 of `06517ca` (2026-12-23, run by the coordinator):
+
+| Finding | Severity | Outcome |
+|---|---|---|
+| A PDF of many pages and few bytes is under-counted and sent | medium-high | fixed: refused, as its tokens cannot be counted |
+| A one-page PDF or an image of many bytes is refused for its size | medium | not fixed as asked: refused for a true reason, until its pages or pixels can be read (12.22, DR-428) |
+| The comment says an uncertain count refuses, which was false | with the first | fixed |
 
 ## Auto Run Result
 
@@ -168,3 +195,4 @@ No review lens ran here: the coordinator that dispatched this build runs the rev
 
 - finished 2026-12-22T19:09:07Z, source e9fc8666b140
 - finished 2026-12-23T02:53:35Z, source a1cd3b33f8db
+- finished 2026-12-23T03:10:46Z, source 3c3754cef6fa
