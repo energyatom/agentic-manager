@@ -1443,6 +1443,9 @@ impl SecretStore for FakeSecretStore {
         self.items.lock().unwrap().remove(account);
         Ok(())
     }
+    fn list_names(&self) -> Result<Vec<String>, SecretError> {
+        Ok(self.items.lock().unwrap().keys().cloned().collect())
+    }
 }
 
 // ---------------------------------------------------------------- audit

@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use am_app::logging::{LOG_FILE, Logger};
-use am_domain::{EgressClient, LlmProvider, SecretString};
+use am_domain::{EgressClient, LlmProvider, SecretStore as _, SecretString};
 use am_providers::AnthropicProvider;
 use am_testkit::FakeSecretStore;
 use am_testkit::leak_scan::{FRAGMENT, Finding, Form, Needle, Report, Scanner};
@@ -408,6 +408,19 @@ async fn a_removed_accounts_key_is_nowhere_after_the_removal() {
         }
         assert_eq!(stored(&keychain, ACCOUNT_A).is_some(), keep);
     }
+
+    // Story 4.53: `list` flags the kept key by its entry's name, and an
+    // entry whose name is itself that key without repeating it.
+    keychain
+        .set(KEY_A, SecretString::new(KEY_A.to_string()))
+        .unwrap();
+    let kit = Kit::piped(&keychain);
+    let ran = kit.run(&env, &wire, &["list"]).await;
+    assert_eq!(ran.code, 0);
+    assert!(ran.out.contains(&format!("  '{ACCOUNT_A}'\n")));
+    assert_eq!(ran.out.matches("\n  '").count(), 2, "both are flagged");
+    assert_eq!(kit.store.calls(), Vec::<String>::new(), "no entry is read");
+    printed.push(ran.all());
 
     let scanner = Scanner::new(vec![Needle::new(KEY_A)]);
     let report = scanner

@@ -234,6 +234,26 @@ fn the_keychain_store_removes_a_key_by_exists_then_delete() {
     removed(&store, &ids[0], &ids[1]);
 }
 
+/// Story 4.53: `list_names` gives the names of the entries, each once and
+/// exactly as stored, until they are deleted, and no value. On the fake
+/// only: the Keychain's own is not tested here (the story plan says why).
+#[test]
+fn the_fake_store_lists_its_names() {
+    let store = FakeSecretStore::new();
+    let names = || {
+        let mut names = store.list_names().expect("the names");
+        names.sort();
+        names
+    };
+    assert_eq!(names(), Vec::<String>::new(), "an empty store");
+    store.set("listed-a", secret(VALUE)).expect("one key");
+    assert_eq!(names(), vec!["listed-a"]);
+    store.set("listed-b", secret(OTHER_VALUE)).expect("another");
+    assert_eq!(names(), vec!["listed-a", "listed-b"]);
+    store.delete("listed-a").expect("delete one");
+    assert_eq!(names(), vec!["listed-b"]);
+}
+
 /// Row 24, off macOS: every call of the Keychain store, `exists`
 /// included, answers "not supported on this platform yet".
 #[cfg(not(target_os = "macos"))]
@@ -247,6 +267,7 @@ fn every_keychain_call_is_not_supported_off_macos() {
         Err(SecretError::NotSupported)
     );
     assert_eq!(store.delete("x"), Err(SecretError::NotSupported));
+    assert_eq!(store.list_names(), Err(SecretError::NotSupported));
     assert_eq!(
         SecretError::NotSupported.to_string(),
         "the OS keychain is not supported on this platform yet"

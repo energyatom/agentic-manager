@@ -272,6 +272,10 @@ impl SecretStore for Counting {
     fn delete(&self, account: &str) -> Result<(), SecretError> {
         self.inner.delete(account)
     }
+    fn list_names(&self) -> Result<Vec<String>, SecretError> {
+        self.reads.lock().unwrap().push("list_names".into());
+        self.inner.list_names()
+    }
 }
 
 /// A keychain that refuses every read (DR-205).
@@ -288,6 +292,9 @@ impl SecretStore for Refusing {
         Err(SecretError::Store("the test keychain refuses".into()))
     }
     fn delete(&self, _account: &str) -> Result<(), SecretError> {
+        Err(SecretError::Store("the test keychain refuses".into()))
+    }
+    fn list_names(&self) -> Result<Vec<String>, SecretError> {
         Err(SecretError::Store("the test keychain refuses".into()))
     }
 }
@@ -380,6 +387,8 @@ async fn a_recorded_destination_lets_the_run_call_the_account_with_its_key_only(
                 .is_err()
         );
         assert!(store.delete("anthropic").is_err());
+        // Story 4.53 (AD-17): only `accounts list` lists the names.
+        assert!(store.list_names().is_err());
     }
 }
 

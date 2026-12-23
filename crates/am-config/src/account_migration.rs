@@ -272,6 +272,59 @@ impl LegacyAccounts {
     }
 }
 
+/// The Account ids of a project's old file (story 4.53).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LegacyIds {
+    /// Every id that could be read, in file order.
+    pub ids: Vec<String>,
+    /// False when the file, or the id of one of its entries, could not be.
+    pub whole: bool,
+}
+
+/// Reads only the ids of the old Accounts file of the project at
+/// `project_root` (AD-15 *Orphaned entries*); a project without one has
+/// none left. No id is ever used to send a key.
+pub fn legacy_account_ids(project_root: &Path) -> LegacyIds {
+    let path = project_root.join(LEGACY_ACCOUNTS_FILE);
+    let unread = LegacyIds::default();
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // A link to a folder that is not there hides the file.
+            let hidden = path
+                .parent()
+                .is_some_and(|folder| folder.is_symlink() && !folder.is_dir());
+            return LegacyIds {
+                whole: !hidden,
+                ..unread
+            };
+        }
+        // Only a file is opened: a pipe would never end.
+        Ok(_) if path.is_file() => {}
+        _ => return unread,
+    }
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return unread;
+    };
+    let Ok(doc) = canon::parse(FileKind::Accounts, &text) else {
+        return unread;
+    };
+    let empty = Vec::new();
+    let items = match crate::account_edit::at(&doc.tree, "accounts").map(|n| &n.kind) {
+        None | Some(Kind::Null) => &empty,
+        Some(Kind::Seq(items)) => items,
+        Some(_) => return unread,
+    };
+    let ids: Vec<String> = items
+        .iter()
+        .filter_map(|item| crate::account_edit::at(item, "id"))
+        .filter_map(crate::account_edit::text_of)
+        .collect();
+    LegacyIds {
+        whole: ids.len() == items.len(),
+        ids,
+    }
+}
+
 /// Reads the old per-project Accounts file's `bytes` (story 2.13).
 pub fn legacy_accounts(bytes: &[u8]) -> LegacyAccounts {
     let loaded = crate::user_accounts::load_bytes(LEGACY_ACCOUNTS_FILE, bytes);

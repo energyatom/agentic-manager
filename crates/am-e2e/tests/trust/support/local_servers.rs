@@ -366,6 +366,10 @@ impl SecretStore for Recording {
         self.calls.lock().unwrap().push(format!("delete:{account}"));
         self.inner.delete(account)
     }
+    /// Not recorded: `list`'s one search is of no Account (story 4.53).
+    fn list_names(&self) -> Result<Vec<String>, SecretError> {
+        self.inner.list_names()
+    }
 }
 
 // ------------------------------------------------------------------- home
