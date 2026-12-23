@@ -145,6 +145,11 @@ export class EditsStore {
     );
   }
 
+  /** Says in the notice line that something was refused (a sheet that closed with an unsaved edit). */
+  warn(text: string): void {
+    this.#say({ kind: "refused", text });
+  }
+
   /** Puts back what the last undo took away. */
   async redo(): Promise<void> {
     const answer = await this.#api.post<UndoneDto>(REDO_PATH, {});

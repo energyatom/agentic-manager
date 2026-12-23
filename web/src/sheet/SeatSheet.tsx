@@ -184,6 +184,7 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
       edits.keepConflict({ file: file.current, label: fieldLabel(field), value });
     }
     const { message, fix } = answer.error;
+    refusal.current[field] = fix ? `${message} ${fix}` : message;
     setErrors((now) => ({ ...now, [field]: fix ? `${message} ${fix}` : message }));
     return false;
   };
@@ -193,6 +194,7 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
     const text = differs[field];
     if (text === undefined) return;
     saved.current[field] = text;
+    skipped.current.delete(field);
     setDrafts((d) => ({ ...d, [field]: text }));
     setDiffers(({ [field]: _gone, ...rest }) => rest);
     setErrors(({ [field]: _refused, ...rest }) => rest);
@@ -201,6 +203,7 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
   // A refused edit is dropped: each refused field goes back to what is saved.
   const discard = () => {
     const back = Object.keys(errors) as Field[];
+    for (const f of back) skipped.current.delete(f);
     setDrafts((d) => ({ ...d, ...Object.fromEntries(back.map((f) => [f, saved.current[f]])) }));
     setDiffers((now) => Object.fromEntries(Object.entries(now).filter(([f]) => !back.includes(f as Field))));
     setErrors({});
@@ -208,14 +211,47 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
 
   // A button that keeps the field's focus on a press, so pressing it never
   // counts as leaving the field (which would save the draft first). By
-  // keyboard the same holds: a blur whose focus moves to one of these two
-  // buttons (marked data-keeps-draft) does not save.
+  // keyboard the same holds, but only for a button that acts on THAT field:
+  // "Use the file's text" of its own notice (data-keeps-draft is the field),
+  // or Discard while that field has a refusal (data-keeps-draft="discard").
+  // Any other field still saves. A skipped save is remembered, and the
+  // button saves it if focus leaves without a press.
   const keepFocus = (event: React.MouseEvent) => event.preventDefault();
+  const skipped = useRef<Set<Field>>(new Set());
   const leave = (field: Field) => (event: React.FocusEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     const to = event.relatedTarget as HTMLElement | null;
-    if (to?.hasAttribute("data-keeps-draft")) return;
+    const mark = to?.getAttribute("data-keeps-draft");
+    if (mark === field || (mark === "discard" && errors[field] !== undefined)) {
+      skipped.current.add(field);
+      return;
+    }
     void commit(field, event.target.value);
   };
+  // The button was left without a press: the drafts it held back are saved
+  // (unless focus went straight back to that field, which saves on its own blur).
+  const flushSkipped = (fields: Field[], to: HTMLElement | null) => {
+    for (const f of fields) {
+      if (!skipped.current.has(f)) continue;
+      skipped.current.delete(f);
+      if (to?.getAttribute("data-field") === f) continue;
+      void commit(f, draftsNow.current[f]);
+    }
+  };
+
+  // The sheet goes away (another seat, Back or Forward, another page): every
+  // unsaved field is saved, and a refused one is said in the notice line.
+  const refusal = useRef<Partial<Record<Field, string>>>({});
+  const flushAll = useRef<() => void>(() => {});
+  flushAll.current = () => {
+    for (const f of FIELDS) {
+      const value = draftsNow.current[f];
+      if (value === saved.current[f]) continue;
+      void commit(f, value).then((ok) => {
+        if (!ok) edits.warn(`Your edit to ${fieldLabel(f)} was not saved: ${refusal.current[f] ?? "it was refused."}`);
+      });
+    }
+  };
+  useEffect(() => () => flushAll.current(), []);
 
   const note = (field: Field) =>
     differs[field] === undefined ? null : (
@@ -224,8 +260,9 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
         <button
           type="button"
           className="button-secondary"
-          data-keeps-draft=""
+          data-keeps-draft={field}
           onMouseDown={keepFocus}
+          onBlur={(event) => flushSkipped([field], event.relatedTarget as HTMLElement | null)}
           onClick={() => useFileText(field)}
         >
           Use the file's text
@@ -426,8 +463,9 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
                 <button
                   type="button"
                   className="button-secondary"
-                  data-keeps-draft=""
+                  data-keeps-draft="discard"
                   onMouseDown={keepFocus}
+                  onBlur={(event) => flushSkipped(FIELDS, event.relatedTarget as HTMLElement | null)}
                   onClick={discard}
                 >
                   Discard

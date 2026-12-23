@@ -27,7 +27,7 @@ warnings:
   - 'The ticket is not hitl, but it changes what the owner sees: the PR stays unmerged with an owner-check note.'
   - 'Playwright WebKit, Firefox and Edge are not run on the builder''s Mac; they run in CI only.'
 deferred: []
-source_seal: f84b1ee1a6713606e4bbcc9f28dfe8fbefb6fb95a1465d311f4137a36c340838
+source_seal: cbc66aae010569a6f13f0491865f4294c1db85ff48a046cc4b5f47cbee7d4b1a
 ---
 
 <intent-contract>
@@ -201,6 +201,25 @@ TestingLibraryElementError: Unable to find an accessible element with the role "
       Tests  3 failed | 39 passed (42)
 ```
 
+### Red run (final verify-only fixes on b57dc74, 2026-12-24)
+
+Tests written and run before `web/src/` changed. `npx vitest run src/sheet`:
+
+```
+ FAIL  SeatSheet.test.tsx > a skipped blur save is never lost > another dirty field still saves when focus goes to a button that is not for it
+AssertionError: expected [ 'instructions', 'instructions' ] to include 'backstory'
+ FAIL  ... > a skipped draft saves when focus leaves the button without a press
+AssertionError: expected [ { …(2) } ] to have a length of 2 but got 1
+ FAIL  ... > a kept draft saves when focus leaves its notice button without a press
+AssertionError: expected [ { …(2) } ] to have a length of 2 but got 1
+ FAIL  ... > closing the sheet from outside (it unmounts) saves every unsaved field
+AssertionError: expected [] to have a length of 1 but got +0
+ FAIL  ... > an unmount whose save is refused says so in the notice line
+AssertionError: expected undefined to be 'refused' // Object.is equality
+ Test Files  1 failed | 2 passed (3)
+      Tests  5 failed | 42 passed (47)
+```
+
 ## Plan Change Log
 
 - 2026-12-24: reopened (`status: in-review`) after the independent round-1 review of PR 262 (head 71308a5): (1) HIGH, an Undo on the project-identity entry removes `project_id` and the project then refuses to open: refuse any undo, redo or restore that changes `project_id`, and offer no Undo for that entry; (2) MEDIUM, Reload overwrote an unsaved draft: keep it; (3) MEDIUM, Esc and Close did not wait for the save, and a conflict was hidden while the banner was invalid: wait, stay open with the words, show conflicts in the invalid banner; (4) MEDIUM, a restore skipped the changed-outside check: refuse as Changed. Also: tests that an undo and a restore that would widen are refused through the editor. Only `project_id` is an identity key in company.yaml (checked against `Company` and the widening classifier).
@@ -208,6 +227,8 @@ TestingLibraryElementError: Unable to find an accessible element with the role "
 - 2026-12-24 (later): reopened (`status: in-review`) after round 2 of the review of PR 262 (head c449639): (1) every save, from a blur or from Close, goes through one queue and reads the hash when it starts, so two dirty fields or a blur save in flight no longer meet a false config-changed; (2) a draft kept after Reload carries a notice ("The file now says something different; leaving this field replaces it") with a "Use the file's text" action; (3) a Discard for a refused edit so it cannot block Esc or Close; (4) the Show diff sentence says what happens now; (5) a test that redo of an identity change is refused. Files are changed with the Edit and Write tools only.
 
 - 2026-12-24 (verify-only on fcd3e93): reopened (`status: in-review`): (1) "Use the file's text" and Discard work by keyboard: a blur whose focus moves to one of these two buttons does not save the draft; (2) errors are kept per field, so a later successful save never hides an earlier refusal, and Discard stays until that field is discarded or saved. No new dependency: the focus-order tests move focus with `element.focus()` (there is no user-event package). Hook refusal met when the first test edit was tried on a finished plan, recorded in the report: "Blocked: story 5.3 has no open plan in tickets/epic-org-seats-ui/tickets; write and approve the plan, then log the red run, before any src/ edit." Cleared by reopening the plan, not worked around.
+
+- 2026-12-24 (final verify-only on b57dc74): reopened (`status: in-review`): (1) the blur save is skipped only when the button acts on THAT field (its own notice, or Discard while that field has a refusal), so another dirty field still saves; (2) both buttons commit a skipped draft on their own blur when they were not pressed; (3) when the sheet unmounts (another seat, Back/Forward, another page) every unsaved field is saved, and a refused one is said in the notice line, so no draft is lost silently. Files are changed with the Edit and Write tools only. This commit has tests but no further independent review (owner's coordinator, 2026-12-24).
 
 ## Review Triage Log
 
@@ -230,6 +251,7 @@ Round 2 (independent, c449639): two medium, fixed in the third commit.
 - Saves raced: Close started every dirty save at once on one hash, and a blur save in flight did the same. Every save now goes through one queue and reads the hash when it starts (tests: two dirty fields and Close; a blur save in flight and Close).
 - A draft kept after Reload replaced the file silently on leaving the field. The field now says "The file now says something different; leaving this field replaces it." with "Use the file's text" (writes nothing); the e2e asserts both. Low, kept: a keyboard user tabbing out of the field to that button leaves the field first, which saves; the notice is above and says so, and the Undo toast follows.
 - Added: Discard (a refused edit returns to what is saved, so it cannot block Esc or Close), the Show diff sentence updated, and a test that redo of an identity change is refused (passed at once: the guard already covered it).
+Final verify-only on b57dc74 (one medium, fixed in the fifth commit; tests but no further independent review): the blur save is skipped only for a button that acts on that field (its own notice, or Discard while that field has a refusal), so another dirty field still saves; each button saves what it held back if focus leaves without a press; an unmounting sheet saves every unsaved field and says in the notice line when one is refused (`EditsStore.warn`).
 Verify-only on fcd3e93: two medium, fixed in the fourth commit (no further full round).
 - Keyboard: a blur whose focus moves to "Use the file's text" or Discard (marked `data-keeps-draft`) no longer saves the draft, so the buttons can be reached by Tab and pressed (tests move focus with `focus()`; this supersedes the earlier "Low, kept" note on keyboard users).
 - Errors are kept per field: a later save of another field clears only its own; Discard stays until the refused fields are discarded, saved or take the file's text; Close stays open (test: A refused, B saved, Close).
@@ -269,3 +291,4 @@ Review-fix run 2026-12-24: vitest 20 files, 202 tests pass; `tsc --noEmit` clean
 - finished 2026-12-23T20:47:21Z, source 5168bf48417a
 - finished 2026-12-23T21:08:26Z, source 103cd1d426ba
 - finished 2026-12-23T21:26:18Z, source f84b1ee1a671
+- finished 2026-12-23T21:44:02Z, source cbc66aae0105

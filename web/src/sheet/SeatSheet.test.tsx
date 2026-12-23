@@ -456,6 +456,103 @@ describe("Discard by keyboard and with several fields", () => {
   });
 });
 
+describe("a skipped blur save is never lost", () => {
+  const refuseInstructions: Post = (_path, body) =>
+    (body as { field: string }).field === "instructions"
+      ? { ok: false, error: { code: "config-invalid", message: "That would leave the file invalid." } as never }
+      : { ok: true, status: 200, data: { entry: { id: "e2" }, sha256: SHA2, label: "Field" } };
+
+  it("another dirty field still saves when focus goes to a button that is not for it", async () => {
+    const { posts } = rig({ post: refuseInstructions });
+    const instructions = (await screen.findByRole("textbox", { name: "Instructions" })) as HTMLTextAreaElement;
+    fireEvent.click(within(sheetEl()).getByRole("button", { name: "More" }));
+    instructions.focus();
+    fireEvent.change(instructions, { target: { value: "Refused words." } });
+    fireEvent.blur(instructions);
+    await within(sheetEl()).findByRole("alert");
+    const backstory = box("Backstory");
+    backstory.focus();
+    fireEvent.change(backstory, { target: { value: "A backstory." } });
+    within(sheetEl()).getByRole("button", { name: "Discard" }).focus();
+    await act(async () => {});
+    const sent = posts.map((p) => (p.body as { field: string }).field);
+    expect(sent).toContain("backstory");
+    fireEvent.click(within(sheetEl()).getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(box("Instructions").value).toBe("Read the items added since the last run.\n"));
+    expect(box("Backstory").value).toBe("A backstory.");
+  });
+
+  it("a skipped draft saves when focus leaves the button without a press", async () => {
+    const { posts } = rig({
+      post: () => ({ ok: false, error: { code: "config-invalid", message: "That would leave the file invalid." } as never }),
+    });
+    const field = (await screen.findByRole("textbox", { name: "Instructions" })) as HTMLTextAreaElement;
+    field.focus();
+    fireEvent.change(field, { target: { value: "Refused words." } });
+    fireEvent.blur(field);
+    await within(sheetEl()).findByRole("alert");
+    expect(posts).toHaveLength(1);
+    field.focus();
+    const discard = within(sheetEl()).getByRole("button", { name: "Discard" });
+    discard.focus();
+    await act(async () => {});
+    expect(posts).toHaveLength(1);
+    sheetEl().focus();
+    await act(async () => {});
+    expect(posts).toHaveLength(2);
+  });
+
+  it("a kept draft saves when focus leaves its notice button without a press", async () => {
+    let calls = 0;
+    const { posts, edits, setSheet } = rig({
+      post: () => {
+        calls += 1;
+        return calls === 1
+          ? { ok: false, error: { code: "config-changed", message: "Changed outside the app." } as never }
+          : { ok: true, status: 200, data: { entry: { id: "e1" }, sha256: "c3".repeat(32), label: "Instructions" } };
+      },
+    });
+    const field = (await screen.findByRole("textbox", { name: "Instructions" })) as HTMLTextAreaElement;
+    fireEvent.change(field, { target: { value: "My unsaved words." } });
+    fireEvent.blur(field);
+    await within(sheetEl()).findByRole("alert");
+    setSheet({ ok: true, status: 200, data: { ...SHEET, instructions: "Theirs.\n", sha256: SHA2 } });
+    act(() => {
+      edits.clearConflicts();
+      edits.bump();
+    });
+    await screen.findByText(/The file now says something different/);
+    field.focus();
+    within(sheetEl()).getByRole("button", { name: "Use the file's text" }).focus();
+    await act(async () => {});
+    expect(posts).toHaveLength(1);
+    sheetEl().focus();
+    await waitFor(() => expect(posts).toHaveLength(2));
+    expect((posts[1]!.body as { value: string }).value).toBe("My unsaved words.");
+  });
+
+  it("closing the sheet from outside (it unmounts) saves every unsaved field", async () => {
+    const { posts, view } = rig();
+    const field = (await screen.findByRole("textbox", { name: "Instructions" })) as HTMLTextAreaElement;
+    fireEvent.change(field, { target: { value: "Typed, never left." } });
+    view.unmount();
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect((posts[0]!.body as { value: string }).value).toBe("Typed, never left.");
+  });
+
+  it("an unmount whose save is refused says so in the notice line", async () => {
+    const { edits, view } = rig({
+      post: () => ({ ok: false, error: { code: "config-invalid", message: "That would leave the file invalid." } as never }),
+    });
+    const field = (await screen.findByRole("textbox", { name: "Instructions" })) as HTMLTextAreaElement;
+    fireEvent.change(field, { target: { value: "Typed, never left." } });
+    view.unmount();
+    await waitFor(() => expect(edits.getSnapshot().notice?.kind).toBe("refused"));
+    expect(edits.getSnapshot().notice?.text).toContain("Instructions");
+    expect(edits.getSnapshot().notice?.text).toContain("not saved");
+  });
+});
+
 describe("closing", () => {
   it("Esc closes the sheet", async () => {
     const { onClose } = rig();
