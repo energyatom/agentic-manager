@@ -478,6 +478,34 @@ fn the_identity_entry_is_never_undone_restored_or_offered_for_undo() {
 }
 
 #[test]
+fn a_redo_that_would_change_the_identity_is_refused() {
+    let r = rig("valid");
+    let mint =
+        r.ed.history()
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|e| e.file == COMPANY)
+            .expect("opening wrote the identity entry");
+    // An older build's writer undid the mint: the line is gone, and an Undo entry records it.
+    let w = writer_of(&r);
+    let undone = w.undo(owner(), &mint.id).unwrap();
+    assert!(!read(&r.root, COMPANY).contains("project_id:"));
+    let after_undo = read(&r.root, COMPANY);
+    // Redoing it (an undo of that entry) would add the id back: the editor refuses, writes nothing.
+    let history = r.ed.history().unwrap();
+    let entry = history.entries.iter().find(|e| e.id == undone.id).unwrap();
+    assert!(
+        !entry.can_undo,
+        "no Undo for a step that changes the identity"
+    );
+    let refusal = r.ed.undo(owner(), Some(&undone.id)).unwrap_err();
+    assert_eq!(refusal.kind, EditRefusalKind::Refused);
+    assert!(refusal.words.contains("project_id"), "{}", refusal.words);
+    assert_eq!(read(&r.root, COMPANY), after_undo);
+}
+
+#[test]
 fn a_restore_over_an_outside_change_is_refused_as_changed() {
     let r = rig("valid");
     let sheet = r.ed.seat("alpha").unwrap().unwrap();

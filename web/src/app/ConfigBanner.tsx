@@ -88,7 +88,7 @@ function DiffDialog({
           <div key={`${c.file}:${c.label}`} className="conflict">
             <p className="conflict-title">{`Your unsaved edit to ${c.label} in ${c.file}`}</p>
             <pre className="conflict-text">{c.value}</pre>
-            <p className="conflict-note">It is kept here, and nothing was written. Reload, then make the edit again.</p>
+            <p className="conflict-note">It is kept here, and nothing was written. Reload keeps it in its field; leaving the field then replaces the file's text, and the field says so first.</p>
           </div>
         ))}
         <div className="widening-actions">

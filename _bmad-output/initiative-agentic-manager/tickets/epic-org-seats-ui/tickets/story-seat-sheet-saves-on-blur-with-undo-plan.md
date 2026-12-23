@@ -27,7 +27,7 @@ warnings:
   - 'The ticket is not hitl, but it changes what the owner sees: the PR stays unmerged with an owner-check note.'
   - 'Playwright WebKit, Firefox and Edge are not run on the builder''s Mac; they run in CI only.'
 deferred: []
-source_seal: 5168bf48417a9ac7ea17193a708e6a2bb6620e2d9ab266b3dc7c20e8de1375bc
+source_seal: 103cd1d426ba1010b554e28edf458cad10765b43869955c2856092aff0c7b7ed
 ---
 
 <intent-contract>
@@ -163,9 +163,34 @@ TestingLibraryElementError: Unable to find role="alert"
       Tests  4 failed | 39 passed (43)
 ```
 
+### Red run (review round 2 fixes, 2026-12-24)
+
+Tests written and run before `web/src/` changed. `npx vitest run src/sheet src/app/ConfigBanner.test.tsx`:
+
+```
+ FAIL  ConfigBanner.test.tsx > says what happens to a kept edit now, not 'make the edit again'
+AssertionError: expected 'What changed outside the app⚠ Untrust…' not to contain 'make the edit again'
+ FAIL  SeatSheet.test.tsx > saves are queued ... > two unsaved fields and Close save one after the other with no false conflict
+AssertionError: expected "vi.fn()" to be called 1 times, but got 0 times
+ FAIL  SeatSheet.test.tsx > saves are queued ... > a blur save in flight and another unsaved field and Close do not collide
+AssertionError: expected "vi.fn()" to be called 1 times, but got 0 times
+ FAIL  SeatSheet.test.tsx > a draft kept after Reload says the file differs > shows a notice and Use the file's text ...
+TestingLibraryElementError: Unable to find an element with the text: The file now says something different; leaving this field replaces it.
+ FAIL  SeatSheet.test.tsx > a draft kept after Reload says the file differs > the notice goes when the field is saved
+TestingLibraryElementError: Unable to find an element with the text: /The file now says something different/
+ FAIL  SeatSheet.test.tsx > Discard > a refused edit can be discarded, so it never blocks Esc or Close
+TestingLibraryElementError: Unable to find an accessible element with the role "button" and name "Discard"
+ Test Files  2 failed | 2 passed (4)
+      Tests  6 failed | 43 passed (49)
+```
+
+`cargo nextest run -p am-app --test config_edit a_redo`: passes at once (`a_redo_that_would_change_the_identity_is_refused`): the editor's identity check already covers redo, which is an undo of an Undo entry; the test now pins it.
+
 ## Plan Change Log
 
 - 2026-12-24: reopened (`status: in-review`) after the independent round-1 review of PR 262 (head 71308a5): (1) HIGH, an Undo on the project-identity entry removes `project_id` and the project then refuses to open: refuse any undo, redo or restore that changes `project_id`, and offer no Undo for that entry; (2) MEDIUM, Reload overwrote an unsaved draft: keep it; (3) MEDIUM, Esc and Close did not wait for the save, and a conflict was hidden while the banner was invalid: wait, stay open with the words, show conflicts in the invalid banner; (4) MEDIUM, a restore skipped the changed-outside check: refuse as Changed. Also: tests that an undo and a restore that would widen are refused through the editor. Only `project_id` is an identity key in company.yaml (checked against `Company` and the widening classifier).
+
+- 2026-12-24 (later): reopened (`status: in-review`) after round 2 of the review of PR 262 (head c449639): (1) every save, from a blur or from Close, goes through one queue and reads the hash when it starts, so two dirty fields or a blur save in flight no longer meet a false config-changed; (2) a draft kept after Reload carries a notice ("The file now says something different; leaving this field replaces it") with a "Use the file's text" action; (3) a Discard for a refused edit so it cannot block Esc or Close; (4) the Show diff sentence says what happens now; (5) a test that redo of an identity change is refused. Files are changed with the Edit and Write tools only.
 
 ## Review Triage Log
 
@@ -184,7 +209,11 @@ Round 1 (independent review of PR 262, 2026-12-24): one high and three medium, a
 - Medium: Esc and Close now wait for every unsaved field (and a save in flight); a refused save keeps the sheet open with the words and the text. The invalid banner shows each kept edit and its text.
 - Medium: restore now refuses as Changed when its file changed outside the app, as edit does.
 - Added: the test that an undo and a restore that would widen are refused through the editor (it passed at once: the writer refuses on every path).
-Round 2 is for the independent reviewer; verify-only after it.
+Round 2 (independent, c449639): two medium, fixed in the third commit.
+- Saves raced: Close started every dirty save at once on one hash, and a blur save in flight did the same. Every save now goes through one queue and reads the hash when it starts (tests: two dirty fields and Close; a blur save in flight and Close).
+- A draft kept after Reload replaced the file silently on leaving the field. The field now says "The file now says something different; leaving this field replaces it." with "Use the file's text" (writes nothing); the e2e asserts both. Low, kept: a keyboard user tabbing out of the field to that button leaves the field first, which saves; the notice is above and says so, and the Undo toast follows.
+- Added: Discard (a refused edit returns to what is saved, so it cannot block Esc or Close), the Show diff sentence updated, and a test that redo of an identity change is refused (passed at once: the guard already covered it).
+Round 3: verify-only.
 
 ## Verification Results
 
@@ -219,3 +248,4 @@ Review-fix run 2026-12-24: vitest 20 files, 202 tests pass; `tsc --noEmit` clean
 
 - finished 2026-12-23T20:23:34Z, source 74ee300174d3
 - finished 2026-12-23T20:47:21Z, source 5168bf48417a
+- finished 2026-12-23T21:08:26Z, source 103cd1d426ba

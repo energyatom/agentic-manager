@@ -75,8 +75,15 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
   const saved = useRef<Record<Field, string>>({ ...drafts });
   const draftsNow = useRef(drafts);
   draftsNow.current = drafts;
-  // A save in flight per field, so a close right after a blur waits for it.
-  const inflight = useRef<Partial<Record<Field, Promise<boolean>>>>({});
+  // Every save (a blur, Return or Close) waits its turn in one queue and reads
+  // the hash when it starts, so two saves never meet a false conflict.
+  const queue = useRef<Promise<unknown>>(Promise.resolve());
+  const pending = useRef<Partial<Record<Field, { value: string; run: Promise<boolean> }>>>({});
+  // A field whose kept draft differs from the file's (new) text after a
+  // Reload: the notice shows, and leaving the field replaces the file's text.
+  const [differs, setDiffers] = useState<Partial<Record<Field, string>>>({});
+  // Fields whose edit was refused and still holds its text: Discard reverts them.
+  const [failed, setFailed] = useState<Field[]>([]);
   // The portal mounts after the first render, so focus is taken when the
   // element appears (a stable callback: it runs once, never on a re-render).
   const attach = useCallback((el: HTMLElement | null) => {
@@ -103,8 +110,14 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
       const oldSaved = saved.current;
       const kept = draftsNow.current;
       saved.current = fresh;
+      const dirty = FIELDS.filter((f) => kept[f] !== oldSaved[f]);
       setDrafts(
-        Object.fromEntries(FIELDS.map((f) => [f, kept[f] !== oldSaved[f] ? kept[f] : fresh[f]])) as Record<Field, string>,
+        Object.fromEntries(FIELDS.map((f) => [f, dirty.includes(f) ? kept[f] : fresh[f]])) as Record<Field, string>,
+      );
+      setDiffers(
+        Object.fromEntries(dirty.filter((f) => kept[f] !== fresh[f]).map((f) => [f, fresh[f]])) as Partial<
+          Record<Field, string>
+        >,
       );
       setError(null);
       setLoad({ kind: "ready", sheet });
@@ -123,16 +136,26 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
 
   // True when the field is saved (or was never changed), false when refused.
   const commit = (field: Field, value: string): Promise<boolean> => {
-    if (value === saved.current[field]) return inflight.current[field] ?? Promise.resolve(true);
-    const run = send(field, value);
-    inflight.current[field] = run;
-    void run.then(() => {
-      if (inflight.current[field] === run) delete inflight.current[field];
-    });
+    const waiting = pending.current[field];
+    if (waiting !== undefined && waiting.value === value) return waiting.run;
+    if (waiting === undefined && value === saved.current[field]) return Promise.resolve(true);
+    const run = queue.current.then(() => send(field, value));
+    queue.current = run.catch(() => false);
+    const entry = { value, run };
+    pending.current[field] = entry;
+    void run.then(
+      () => {
+        if (pending.current[field] === entry) delete pending.current[field];
+      },
+      () => {
+        if (pending.current[field] === entry) delete pending.current[field];
+      },
+    );
     return run;
   };
 
   const send = async (field: Field, value: string): Promise<boolean> => {
+    if (value === saved.current[field]) return true;
     const body: ConfigEditBody = { seat: seatId, field, value, beforeSha256: sha.current };
     const previous = saved.current[field];
     saved.current[field] = value;
@@ -140,6 +163,8 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
     if (answer.ok) {
       sha.current = answer.data.sha256;
       setError(null);
+      setFailed((now) => now.filter((f) => f !== field));
+      setDiffers(({ [field]: _gone, ...rest }) => rest);
       // What the seat also receives follows its goal and backstory.
       if (field === "goal" || field === "backstory") {
         setLoad((now) => {
@@ -161,15 +186,48 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
     }
     const { message, fix } = answer.error;
     setError(fix ? `${message} ${fix}` : message);
+    setFailed((now) => (now.includes(field) ? now : [...now, field]));
     return false;
   };
+
+  // The file's text replaces the draft: nothing is written.
+  const useFileText = (field: Field) => {
+    const text = differs[field];
+    if (text === undefined) return;
+    saved.current[field] = text;
+    setDrafts((d) => ({ ...d, [field]: text }));
+    setDiffers(({ [field]: _gone, ...rest }) => rest);
+    setFailed((now) => now.filter((f) => f !== field));
+  };
+
+  // A refused edit is dropped: each refused field goes back to what is saved.
+  const discard = () => {
+    const back = failed;
+    setDrafts((d) => ({ ...d, ...Object.fromEntries(back.map((f) => [f, saved.current[f]])) }));
+    setFailed([]);
+    setError(null);
+  };
+
+  // A button that keeps the field's focus on a press, so pressing it never
+  // counts as leaving the field (which would save the draft first).
+  const keepFocus = (event: React.MouseEvent) => event.preventDefault();
+
+  const note = (field: Field) =>
+    differs[field] === undefined ? null : (
+      <p className="sheet-differs">
+        <span>The file now says something different; leaving this field replaces it.</span>
+        <button type="button" className="button-secondary" onMouseDown={keepFocus} onClick={() => useFileText(field)}>
+          Use the file's text
+        </button>
+      </p>
+    );
 
   // Closes after every unsaved field is saved; a refused save keeps the
   // sheet open with its words, so no edit is lost without a message.
   const close = (typed?: { field: Field; value: string }) => {
     const values = { ...draftsNow.current };
     if (typed !== undefined) values[typed.field] = typed.value;
-    const saves = FIELDS.filter((f) => values[f] !== saved.current[f] || inflight.current[f] !== undefined).map((f) =>
+    const saves = FIELDS.filter((f) => values[f] !== saved.current[f] || pending.current[f] !== undefined).map((f) =>
       commit(f, values[f]),
     );
     if (saves.length === 0) {
@@ -221,6 +279,7 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
         onBlur={(event) => void commit(field, event.target.value)}
         onKeyDown={fieldKeys(field, false)}
       />
+      {note(field)}
     </label>
   );
 
@@ -239,6 +298,7 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
         onBlur={(event) => void commit(field, event.target.value)}
         onKeyDown={fieldKeys(field, true)}
       />
+      {note(field)}
     </label>
   );
 
@@ -289,6 +349,7 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
                 onBlur={(event) => void commit("instructions", event.target.value)}
                 onKeyDown={fieldKeys("instructions", true)}
               />
+              {note("instructions")}
               <p className="sheet-hint">Saves when you leave the field. Cmd+Return saves now.</p>
             </section>
             {sheet.alsoReceives.length > 0 && (
@@ -349,9 +410,14 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
               )}
             </section>
             {error !== null && (
-              <p className="sheet-error" role="alert">
-                {error}
-              </p>
+              <div className="sheet-error sheet-error-row" role="alert">
+                <span>{error}</span>
+                {failed.length > 0 && (
+                  <button type="button" className="button-secondary" onMouseDown={keepFocus} onClick={discard}>
+                    Discard
+                  </button>
+                )}
+              </div>
             )}
           </div>
         )}

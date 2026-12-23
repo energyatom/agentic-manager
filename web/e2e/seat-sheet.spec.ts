@@ -144,6 +144,9 @@ test("an edit made outside the app shows the banner; Show diff shows it and Relo
   // until the field is left, which then saves on the reloaded text.
   await expect(sheet.getByRole("textbox", { name: "Instructions" })).toHaveValue("Mine, second.");
   expect(text(served.project)).toContain("Theirs, from an editor.");
+  // The field says the file now differs, and offers the file's text.
+  await expect(sheet.getByText("The file now says something different; leaving this field replaces it.")).toBeVisible();
+  await expect(sheet.getByRole("button", { name: "Use the file's text" })).toBeVisible();
   await sheet.getByRole("textbox", { name: "Instructions" }).focus();
   await sheet.getByRole("heading", { name: "Scout" }).click();
   await expect.poll(() => text(served.project)).toContain("Mine, second.");

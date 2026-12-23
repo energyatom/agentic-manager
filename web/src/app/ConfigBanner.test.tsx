@@ -72,6 +72,14 @@ describe("the banner for a file changed outside the app", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it("says what happens to a kept edit now, not 'make the edit again'", () => {
+    show(CHANGED, { conflicts: [{ file: "seats/alpha.md", label: "Instructions", value: "Mine." }] });
+    fireEvent.click(screen.getByRole("button", { name: "Show diff" }));
+    const dialog = screen.getByRole("dialog", { name: "What changed outside the app" });
+    expect(dialog.textContent).not.toContain("make the edit again");
+    expect(dialog.textContent).toContain("Reload keeps it in its field");
+  });
+
   it("keeps unsaved edits as a conflict and shows them beside the diff", () => {
     show(CHANGED, { conflicts: [{ file: "seats/alpha.md", label: "Instructions", value: "My unsaved words." }] });
     fireEvent.click(screen.getByRole("button", { name: "Show diff" }));

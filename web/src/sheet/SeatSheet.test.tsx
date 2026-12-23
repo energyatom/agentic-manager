@@ -288,6 +288,114 @@ describe("an unsaved draft", () => {
   });
 });
 
+// A post that behaves like the server: it takes an edit only on the hash the file
+// has now, and answers with the next one.
+function serverLike() {
+  let current = SHA;
+  let n = 0;
+  return (_path: string, body: unknown): Answer<unknown> => {
+    if ((body as { beforeSha256: string }).beforeSha256 !== current) {
+      return { ok: false, error: { code: "config-changed", message: "Changed outside the app." } as never };
+    }
+    n += 1;
+    current = `${n}`.padStart(2, "0").repeat(32);
+    return { ok: true, status: 200, data: { entry: { id: `e${n}` }, sha256: current, label: "Field" } };
+  };
+}
+
+describe("saves are queued, each on the hash it starts with", () => {
+  it("two unsaved fields and Close save one after the other with no false conflict", async () => {
+    const { posts, onClose } = rig({ post: serverLike() });
+    await screen.findByRole("dialog", { name: "Alpha seat sheet" });
+    await screen.findByRole("textbox", { name: "Instructions" });
+    fireEvent.click(within(sheetEl()).getByRole("button", { name: "More" }));
+    fireEvent.change(box("Instructions"), { target: { value: "New instructions." } });
+    fireEvent.change(box("Goal"), { target: { value: "New goal." } });
+    fireEvent.click(within(sheetEl()).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(posts).toHaveLength(2);
+    expect((posts[0]!.body as { beforeSha256: string }).beforeSha256).toBe(SHA);
+    expect((posts[1]!.body as { beforeSha256: string }).beforeSha256).toBe("01".repeat(32));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("a blur save in flight and another unsaved field and Close do not collide", async () => {
+    const { posts, onClose } = rig({ post: serverLike() });
+    await screen.findByRole("textbox", { name: "Instructions" });
+    fireEvent.click(within(sheetEl()).getByRole("button", { name: "More" }));
+    fireEvent.change(box("Instructions"), { target: { value: "New instructions." } });
+    fireEvent.blur(box("Instructions"));
+    fireEvent.change(box("Goal"), { target: { value: "New goal." } });
+    fireEvent.click(within(sheetEl()).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(posts).toHaveLength(2);
+    expect((posts[1]!.body as { beforeSha256: string }).beforeSha256).toBe("01".repeat(32));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+describe("a draft kept after Reload says the file differs", () => {
+  async function reloaded() {
+    let calls = 0;
+    const r = rig({
+      post: () => {
+        calls += 1;
+        return calls === 1
+          ? { ok: false, error: { code: "config-changed", message: "Changed outside the app." } as never }
+          : { ok: true, status: 200, data: { entry: { id: "e1" }, sha256: "c3".repeat(32), label: "Instructions" } };
+      },
+    });
+    const field = (await screen.findByRole("textbox", { name: "Instructions" })) as HTMLTextAreaElement;
+    fireEvent.change(field, { target: { value: "My unsaved words." } });
+    fireEvent.blur(field);
+    await within(sheetEl()).findByRole("alert");
+    r.setSheet({ ok: true, status: 200, data: { ...SHEET, instructions: "Theirs.\n", sha256: SHA2 } });
+    act(() => {
+      r.edits.clearConflicts();
+      r.edits.bump();
+    });
+    return r;
+  }
+
+  it("shows a notice and Use the file's text, which takes the file's text and writes nothing", async () => {
+    const { posts } = await reloaded();
+    const notice = await screen.findByText("The file now says something different; leaving this field replaces it.");
+    expect(notice).toBeTruthy();
+    expect(box("Instructions").value).toBe("My unsaved words.");
+    fireEvent.click(within(sheetEl()).getByRole("button", { name: "Use the file's text" }));
+    await waitFor(() => expect(box("Instructions").value).toBe("Theirs.\n"));
+    expect(screen.queryByText(/The file now says something different/)).toBeNull();
+    expect(posts).toHaveLength(1);
+  });
+
+  it("the notice goes when the field is saved", async () => {
+    const { posts } = await reloaded();
+    await screen.findByText(/The file now says something different/);
+    fireEvent.blur(box("Instructions"));
+    await waitFor(() => expect(posts).toHaveLength(2));
+    await waitFor(() => expect(screen.queryByText(/The file now says something different/)).toBeNull());
+  });
+});
+
+describe("Discard", () => {
+  it("a refused edit can be discarded, so it never blocks Esc or Close", async () => {
+    const { posts, onClose } = rig({
+      post: () => ({ ok: false, error: { code: "config-invalid", message: "That would leave the file invalid." } as never }),
+    });
+    const field = (await screen.findByRole("textbox", { name: "Instructions" })) as HTMLTextAreaElement;
+    fireEvent.change(field, { target: { value: "Refused words." } });
+    fireEvent.keyDown(field, { key: "Escape" });
+    await within(sheetEl()).findByRole("alert");
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.click(within(sheetEl()).getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(box("Instructions").value).toBe("Read the items added since the last run.\n"));
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.keyDown(box("Instructions"), { key: "Escape" });
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(posts).toHaveLength(1);
+  });
+});
+
 describe("closing", () => {
   it("Esc closes the sheet", async () => {
     const { onClose } = rig();

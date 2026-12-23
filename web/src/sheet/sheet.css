@@ -164,6 +164,28 @@ input.sheet-input {
   color: var(--err);
 }
 
+.sheet-error-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+/* A kept draft whose file now says something else (after a Reload). */
+.sheet-differs {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border: var(--line-width) solid var(--warn-dot);
+  border-radius: var(--radius-md);
+  background: var(--warn-fill);
+  color: var(--warn);
+}
+
 /* The Undo toast (EXPERIENCE.md): low, centred, six seconds. */
 .undo-toast {
   position: fixed;
