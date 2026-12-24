@@ -337,45 +337,106 @@ impl Scan {
         all.join(", ")
     }
 
-    /// The unreachable projects in words, joined: each by its path, but
-    /// (story 4.51) those that are gone (AD-32: the volume is mounted and
-    /// the folder is not on it) as one count. It asks the identity tools
-    /// about each missing folder, so it is never called under `user.lock`;
-    /// a volume that is not mounted, or whose tools fail, is asked about
-    /// once.
+    /// The unreachable projects in words ([`not_reached`]).
     pub fn unreachable_words(&self, identity: &dyn ProjectIdentity) -> String {
-        let mut named: BTreeSet<&Path> = BTreeSet::new();
-        let mut gone: BTreeSet<&Path> = BTreeSet::new();
-        let mut no_answer: BTreeSet<&str> = BTreeSet::new();
-        for root in &self.unreachable {
-            let volume = root.volume.as_str();
-            let is_gone = !root.path.exists()
-                && !no_answer.contains(volume)
-                && match identity.locate(root) {
-                    Ok(VolumeState::Mounted { root }) => root.is_none(),
-                    Ok(VolumeState::Unmounted) | Err(_) => {
-                        no_answer.insert(volume);
-                        false
-                    }
-                };
-            if is_gone { &mut gone } else { &mut named }.insert(&root.path);
-        }
-        let count = gone.difference(&named).count();
-        let mut all: Vec<String> = named
-            .iter()
-            .map(|p| shown(&p.display().to_string()))
-            .collect();
-        if count > 0 {
-            let and = if all.is_empty() { "" } else { "and " };
-            let whose = if count == 1 {
-                "whose folder no longer exists"
-            } else {
-                "whose folders no longer exist"
-            };
-            all.push(format!("{and}{count} {whose}"));
-        }
-        all.join(", ")
+        not_reached(Vec::new(), &self.unreachable, identity)
     }
+}
+
+/// Where a known project's folder is now (AD-32).
+pub(crate) enum Whereabouts {
+    /// There is a folder at its path.
+    There,
+    /// Its folder is somewhere else on its volume.
+    Moved,
+    /// Its volume is mounted and its folder is not on it.
+    Gone,
+    Unmounted,
+    /// The identity tools failed, in their words.
+    Unknown(String),
+}
+
+pub(crate) fn whereabouts(root: &RootIdentity, identity: &dyn ProjectIdentity) -> Whereabouts {
+    if root.path.exists() {
+        return Whereabouts::There;
+    }
+    match identity.locate(root) {
+        Ok(VolumeState::Mounted { root: Some(_) }) => Whereabouts::Moved,
+        Ok(VolumeState::Mounted { root: None }) => Whereabouts::Gone,
+        Ok(VolumeState::Unmounted) => Whereabouts::Unmounted,
+        Err(e) => Whereabouts::Unknown(e.to_string()),
+    }
+}
+
+/// `roots` parted into those that are gone and the others. It asks the
+/// identity tools about each missing folder, so no Account command calls it
+/// under `user.lock`; a volume that is not mounted, or whose tools fail, is asked
+/// about once.
+pub(crate) fn part_gone(
+    roots: &[RootIdentity],
+    identity: &dyn ProjectIdentity,
+) -> (Vec<RootIdentity>, Vec<RootIdentity>) {
+    let mut no_answer: BTreeSet<&str> = BTreeSet::new();
+    let (mut gone, mut others) = (Vec::new(), Vec::new());
+    for root in roots {
+        let volume = root.volume.as_str();
+        let now = (!no_answer.contains(volume)).then(|| whereabouts(root, identity));
+        if matches!(now, Some(Whereabouts::Gone)) {
+            gone.push(root.clone());
+            continue;
+        }
+        if matches!(now, Some(Whereabouts::Unmounted | Whereabouts::Unknown(_))) {
+            no_answer.insert(volume);
+        }
+        others.push(root.clone());
+    }
+    (gone, others)
+}
+
+/// The paths of `roots` as shown, sorted, each once.
+pub(crate) fn paths(roots: &[RootIdentity]) -> Vec<String> {
+    let all: BTreeSet<&Path> = roots.iter().map(|r| r.path.as_path()).collect();
+    all.iter()
+        .map(|p| shown(&p.display().to_string()))
+        .collect()
+}
+
+/// `names` joined; more than two as their count and the first two (owner,
+/// 2026-12-24).
+pub(crate) fn first_two(names: &[String]) -> String {
+    match names {
+        [first, second, _, ..] => {
+            format!("{} projects; first: {first}, {second}", names.len())
+        }
+        few => few.join(", "),
+    }
+}
+
+/// Projects that could not be reached, in words (story 4.51): `named` and
+/// those that may come back first, then those that are gone, and how many
+/// are, with the command that takes them off the list. Not under
+/// `user.lock` ([`part_gone`]).
+pub(crate) fn not_reached(
+    mut named: Vec<String>,
+    roots: &[RootIdentity],
+    identity: &dyn ProjectIdentity,
+) -> String {
+    let (gone, others) = part_gone(roots, identity);
+    named.extend(paths(&others));
+    let gone: Vec<String> = paths(&gone)
+        .into_iter()
+        .filter(|path| !named.contains(path))
+        .collect();
+    let (count, whose, them) = match gone.len() {
+        0 => return first_two(&named),
+        1 => (1, "whose folder no longer exists", "it"),
+        n => (n, "whose folders no longer exist", "them"),
+    };
+    named.extend(gone);
+    format!(
+        "{} ({count} {whose}: run `agentic projects forget` to take {them} off this Mac's list)",
+        first_two(&named)
+    )
 }
 
 /// Every project of the runtime base's root records whose root is

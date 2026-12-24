@@ -506,6 +506,31 @@ async fn a_project_that_cannot_be_checked_is_named_beside_the_entry() {
     }
 }
 
+/// Story 4.51 (owner, 2026-12-24): more than two projects that could not be
+/// checked are a count and the first two, those that may come back first.
+#[tokio::test]
+async fn many_projects_that_cannot_be_checked_are_a_count_and_two_names() {
+    let env = env();
+    let keychain = FakeSecretStore::new();
+    store(&keychain, "other");
+    let gone: Vec<PathBuf> = ["a", "b", "c"].map(|n| env.project(n, None)).into();
+    let unread = env.project("unread", None);
+    std::fs::write(unread.join("company.yaml"), "name: [\n").unwrap();
+    for root in &gone {
+        std::fs::rename(root, root.with_extension("aside")).unwrap();
+    }
+
+    let (_, ran) = list(&env, &keychain).await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    let line = format!(
+        "{NOT_CHECKED}4 projects; first: {}, {} (3 whose folders no longer exist: run `agentic projects forget` to take them off this Mac's list)\n",
+        unread.display(),
+        gone[0].display()
+    );
+    assert!(ran.out.contains(&line), "{}", ran.out);
+}
+
 /// Row 6: a removal that did not finish.
 #[tokio::test]
 async fn an_unfinished_removal_is_flagged_once_its_account_left_the_file() {

@@ -1083,9 +1083,11 @@ fn migrate(
         shown(&places.user.accounts_file().display().to_string()),
         shown(&places.user.accounts_migrate_backups(&opened.project_id).display().to_string()),
     ));
-    // The same projects for every id: a scan that saw others is refused
-    // under the lock ([`still_as_shown`]).
-    let checked = not_checked(&all.unreachable_words(ctx.identity.as_ref()));
+    // The same projects for every id, from the scan the recheck under the
+    // lock compares.
+    let checked = scans.get("").map_or_else(String::new, |scan| {
+        not_checked(&scan.unreachable_words(ctx.identity.as_ref()))
+    });
     for e in &entries {
         let scan = scans.get(&e.target).cloned().unwrap_or_default();
         let theirs = user_destination(&standing.file, &e.id).map(|(provider, dest)| match dest {

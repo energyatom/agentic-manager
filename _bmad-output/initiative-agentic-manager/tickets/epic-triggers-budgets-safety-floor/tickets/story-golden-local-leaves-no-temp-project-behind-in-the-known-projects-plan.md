@@ -16,7 +16,7 @@ followup_review_recommended: false
 context: []
 warnings: []
 deferred: []
-source_seal: 122146b833288a5e85a74c7be10fc50940c7771155d1a9957dcafde71fe88201
+source_seal: 9904e3624d878880330931c0275815ea35d841e78c698138a96c5408820107fc
 ---
 
 <intent-contract>
@@ -73,6 +73,43 @@ Two tests of `accounts_gone_projects` guard what must not change and passed alre
 
 The Ctrl-C test failed again once unregistering was in and the signal listener was not: its "in the run" case was correct except for one expectation of mine (an interrupted run stays `running` in the journal, resumable, story 3.11), which was corrected; its "before the run" case then failed on a scratch project still known (`golden_local.rs:2602`), and passes with the listener.
 
+### Red run, extension of 2026-12-24
+
+Before any source change for the extension below, on the merge of `origin/main` (story 4.53):
+
+`CARGO_TARGET_DIR=/Users/hiteshmamgain/cargo-target/s451 cargo nextest run -p am-app --no-fail-fast --test golden_local --test accounts_gone_projects --test accounts_migrate --test accounts_orphans`
+
+```
+FAIL [   1.277s] ( 1/97) am-app::accounts_gone_projects one_gone_project_alone_still_refuses_a_remove
+thread 'one_gone_project_alone_still_refuses_a_remove' (6258493) panicked at crates/am-app/tests/accounts_gone_projects.rs:207:5:
+FAIL [   6.517s] (49/97) am-app::accounts_migrate a_renamed_entry_shows_and_records_the_references_to_its_new_id
+thread 'a_renamed_entry_shows_and_records_the_references_to_its_new_id' (6258602) panicked at crates/am-app/tests/accounts_migrate.rs:2326:5:
+FAIL [   0.883s] (64/97) am-app::golden_local a_panic_leaves_no_scratch_project_known
+thread 'a_panic_leaves_no_scratch_project_known' (6259034) panicked at crates/am-app/tests/golden_local.rs:2436:5:
+FAIL [   2.690s] (80/97) am-app::accounts_orphans many_projects_that_cannot_be_checked_are_a_count_and_two_names
+thread 'many_projects_that_cannot_be_checked_are_a_count_and_two_names' (6259006) panicked at crates/am-app/tests/accounts_orphans.rs:531:5:
+FAIL [  16.126s] (96/97) am-app::accounts_gone_projects gone_projects_are_a_count_and_an_unmounted_one_is_named
+thread 'gone_projects_are_a_count_and_an_unmounted_one_is_named' (6258494) panicked at crates/am-app/tests/accounts_gone_projects.rs:150:5:
+Summary [  18.251s] 97 tests run: 92 passed, 5 failed, 0 skipped
+```
+
+`CARGO_TARGET_DIR=/Users/hiteshmamgain/cargo-target/s451 cargo nextest run -p am-app --test projects_forget`
+
+```
+error[E0432]: unresolved imports `am_app::cli::ProjectsContext`, `am_app::cli::projects`
+  --> crates/am-app/tests/projects_forget.rs:15:36
+error: could not compile `am-app` (test "projects_forget") due to 1 previous error
+```
+
+## Extension (owner, 2026-12-24)
+
+Asked for through the coordinator while PR 264 was open: the 23 stale records already on the owner's Mac fill the Account messages and made `accounts remove` refuse until `--force`.
+
+- **`agentic projects forget [--project <id|path>]`** (new; neither the architecture nor the register names a command for this, only a review note of 2026-11-22, L5, suggests one). Interactive terminal and a typed `yes`; it takes known projects whose folders no longer exist off the list by `runtime::unregister`, and deletes no runtime data. The lookup is made again under the base lock, right before each record goes, so a folder that came back meanwhile is kept. Each one is recorded first in this Mac's audit chain as the owner's (`project.forgotten`, the id only: AD-25 keeps paths out of the arguments).
+- **Lists.** More than two projects not reached are a count and the first two paths, those that may come back first, in `add`, `change`, `remove`, `migrate` and `list`. The projects that *name* an Account are still listed in full: the owner decides on them (AD-15 *Change*).
+- **Story 4.53 met.** Its orphan check named every runtime folder with no readable root record. One with neither a record nor an index line is off the list (AD-15 *Orphaned entries* speaks of the projects of the root index), so it is passed over; a damaged record keeps its index line and is still named.
+- **Review lows.** `migrate` builds its words from the scan its recheck compares; golden-local unregisters from a drop guard too, so a panic leaves nothing known; a test comment claimed a case that was not there.
+
 ## Plan Change Log
 
 - The golden-local tests went into the existing `golden_local.rs`, not a file of their own.
@@ -94,10 +131,15 @@ golden-local takes its scratch project off the known projects however it ends; `
 
 Review: none here; the orchestrator runs independent reviews.
 
-Verified: the command above, 234 passed, 0 failed, 1 skipped (Mac); clippy `-D warnings` on `am-app` and `cargo fmt --check` clean. `just check` runs in the commit. golden-local itself was not run.
+Extension (2026-12-24): `projects.rs` (new, `agentic projects forget`), `runtime.rs` (`unregister` asks under the lock, `off_the_list`), `user.rs` (`not_reached`, `part_gone`), `accounts/orphans.rs`, `golden_local.rs` (drop guard), `main.rs`, `cli.rs`, `lib.rs`; tests `projects_forget.rs` (new) and changes in `accounts_gone_projects.rs`, `accounts_orphans.rs`, `accounts_migrate.rs`, `golden_local.rs`. Verified: those test files with `accounts_remove`, `accounts_change`, `user_accounts` and `runtime_open`, 256 passed, 0 failed, 1 skipped; clippy and `cargo fmt --check` clean.
+
+Verified before the extension: the command above, 234 passed, 0 failed, 1 skipped (Mac); clippy `-D warnings` on `am-app` and `cargo fmt --check` clean. `just check` runs in the commit. golden-local itself was not run.
 
 Residual risk: SIGKILL or a power cut during golden-local still leaves its scratch project known, and from then on it is only counted once its folder is gone. The lookup of a missing folder runs one system tool per missing project before the prompt; its time on the owner's Mac was not measured.
 
 ## Finishes
 
 - finished 2026-12-24T08:40:19Z, source 122146b83328
+- finished 2026-12-24T12:05:09Z, source fdc6191e1f7e
+- finished 2026-12-24T12:12:59Z, source 82f3f1e18041
+- finished 2026-12-24T12:21:53Z, source 9904e3624d87

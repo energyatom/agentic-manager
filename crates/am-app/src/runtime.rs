@@ -507,33 +507,41 @@ fn record_root(base: &RuntimeBase, rec: &RootRecord) -> Result<(), Refusal> {
     refresh_index(base)
 }
 
-/// Story 4.51 (AD-32): takes project `id`, recorded at `root`, off the
-/// projects this Mac knows and leaves the rest of its runtime folder, so its
-/// journal is still read through the `project_id` in its `company.yaml`. An
-/// open of it later records it again, as it does after a restore.
+/// Story 4.51 (AD-32): takes project `id` off the projects this Mac knows
+/// and leaves the rest of its runtime folder, so its journal is still read
+/// through the `project_id` in its `company.yaml`. An open of it later
+/// records it again, as it does after a restore. `agree` sees the record
+/// under the base's lock and may refuse; false when there is no record.
 ///
 /// The index line goes first: cut short there, the record (authoritative)
 /// is whole and the next open rebuilds the index from it.
-pub(crate) fn unregister(base: &RuntimeBase, id: ProjectId, root: &Path) -> Result<(), Refusal> {
+pub(crate) fn unregister(
+    base: &RuntimeBase,
+    id: ProjectId,
+    agree: impl FnOnce(&RootRecord) -> Result<(), Refusal>,
+) -> Result<bool, Refusal> {
     let layout = base.project(&id);
-    if !layout.root_record().exists() {
-        return Ok(());
+    let file = layout.root_record();
+    if !file.exists() {
+        return Ok(false);
     }
     let _base_lock = take_base_lock(base)?;
-    if read_record(&layout).is_none_or(|r| r.project_id != id || r.root.path != root) {
-        return refuse(format!(
-            "{} does not record {}",
-            layout.root_record().display(),
-            root.display()
-        ));
-    }
+    let Some(record) = read_record(&layout).filter(|r| r.project_id == id) else {
+        return refuse(format!("{} cannot be read", file.display()));
+    };
+    agree(&record)?;
     write_index(base, Some(id))?;
-    std::fs::remove_file(layout.root_record()).map_err(|e| {
-        Refusal(format!(
-            "cannot remove {}: {e}",
-            layout.root_record().display()
-        ))
-    })
+    std::fs::remove_file(&file)
+        .map_err(|e| Refusal(format!("cannot remove {}: {e}", file.display())))?;
+    Ok(true)
+}
+
+/// Whether this Mac does not know project `id` although it has a runtime
+/// folder ([`unregister`], or a restored backup not yet opened): no root
+/// record and no index line. A record that was lost keeps its line.
+pub(crate) fn off_the_list(base: &RuntimeBase, id: &ProjectId) -> bool {
+    !base.project(id).root_record().exists()
+        && !index_lines(base).iter().any(|(_, _, known)| known == id)
 }
 
 // ---------------------------------------------------------------- marker

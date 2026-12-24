@@ -13,11 +13,9 @@
 //! after them, once no command holds the lock: one of the two reads holds an
 //! Account that is changing meanwhile.
 
-use std::path::PathBuf;
-
-use am_domain::ProjectId;
 use am_domain::runtime::RuntimeBase;
 use am_domain::secrets::is_app_entry;
+use am_domain::{ProjectId, RootIdentity};
 
 use super::*;
 use crate::user::shown;
@@ -26,8 +24,8 @@ use crate::user::shown;
 struct Orphans {
     /// The entries' names, sorted; never empty.
     names: Vec<String>,
-    /// The projects whose old Accounts file could not be read.
-    unchecked: Vec<String>,
+    /// The projects whose old Accounts file could not be read, in words.
+    unchecked: String,
 }
 
 /// Prints the entries no Account matches, `before` being the file as `list`
@@ -54,7 +52,7 @@ pub(super) fn show(ctx: &AccountsContext, before: &Standing, out: &mut dyn Write
         let _ = writeln!(
             out,
             "agentic: these projects this Mac knows could not be checked, so one of them may need a key listed here: {}",
-            found.unchecked.join(", ")
+            found.unchecked
         );
     }
 }
@@ -106,9 +104,9 @@ fn find(ctx: &AccountsContext, before: &Standing) -> Result<Option<Orphans>, Str
     }
     orphans.sort();
     orphans.dedup();
-    Ok((!orphans.is_empty()).then_some(Orphans {
+    Ok((!orphans.is_empty()).then(|| Orphans {
         names: orphans,
-        unchecked: old.unchecked,
+        unchecked: crate::user::not_reached(old.by_id, &old.unchecked, ctx.identity.as_ref()),
     }))
 }
 
@@ -126,14 +124,16 @@ pub(super) fn unread_file(problem: &str) -> String {
 #[derive(Default)]
 struct OldProjects {
     ids: Vec<String>,
-    /// The projects that could not be read whole, as shown: the root, or
-    /// the id of one whose folder is not known.
-    unchecked: Vec<String>,
+    /// The roots that could not be read whole.
+    unchecked: Vec<RootIdentity>,
+    /// The projects whose folder is not known, by their ids, as shown.
+    by_id: Vec<String>,
 }
 
 impl OldProjects {
     /// Unlike [`crate::runtime::records`], a runtime folder whose root
-    /// record cannot be read is not passed over.
+    /// record cannot be read is not passed over, unless the project is off
+    /// this Mac's list ([`crate::runtime::off_the_list`]).
     fn read(base: &RuntimeBase) -> Result<OldProjects, String> {
         let failed =
             |e: std::io::Error| format!("the projects this Mac knows cannot be read ({e})");
@@ -150,31 +150,32 @@ impl OldProjects {
             };
             let by_id = format!("the project with the id {id}");
             let Some(root) = root_of(base, &id) else {
-                out.unchecked.push(by_id);
+                if !crate::runtime::off_the_list(base, &id) {
+                    out.by_id.push(by_id);
+                }
                 continue;
             };
             // What is read there counts, whosever it is.
-            let old = am_config::legacy_account_ids(&root);
+            let old = am_config::legacy_account_ids(&root.path);
             out.ids.extend(old.ids);
-            match am_config::read_company(&root).map(|company| company.project_id) {
+            match am_config::read_company(&root.path).map(|company| company.project_id) {
                 Ok(Some(there)) if there == id => {
                     if !old.whole {
-                        out.unchecked.push(shown(&root.display().to_string()));
+                        out.unchecked.push(root);
                     }
                 }
                 // Another project has the folder: this one has moved.
-                Ok(Some(_)) => out.unchecked.push(by_id),
-                _ => out.unchecked.push(shown(&root.display().to_string())),
+                Ok(Some(_)) => out.by_id.push(by_id),
+                _ => out.unchecked.push(root),
             }
         }
-        out.unchecked.sort();
-        out.unchecked.dedup();
+        out.by_id.sort();
         Ok(out)
     }
 }
 
-fn root_of(base: &RuntimeBase, id: &ProjectId) -> Option<PathBuf> {
+fn root_of(base: &RuntimeBase, id: &ProjectId) -> Option<RootIdentity> {
     crate::runtime::read_record(&base.project(id))
         .filter(|record| record.project_id == *id)
-        .map(|record| record.root.path)
+        .map(|record| record.root)
 }

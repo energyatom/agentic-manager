@@ -2336,9 +2336,8 @@ impl am_app::runtime::Prompt for NoPrompt {
 }
 
 /// The projects this Mac knows are exactly those from before, byte for byte,
-/// after a run that succeeds, one whose model fails, one the owner
-/// interrupts at the gate and one refused after the scratch copy was opened;
-/// each run's journal opens at the printed path.
+/// after a run that succeeds, one whose model fails and one the owner
+/// interrupts at the gate; each run's journal opens at the printed path.
 #[tokio::test]
 async fn no_ending_leaves_the_scratch_project_known() {
     for (what, code, status) in [
@@ -2378,6 +2377,63 @@ async fn no_ending_leaves_the_scratch_project_known() {
         assert_eq!(run.status, status, "{what}: {}", ran.all());
         assert_eq!(env.known(), before, "{what}: `status` records nothing");
     }
+}
+
+/// Panics at the first look at a root once a project is known.
+struct PanickingIdentity {
+    inner: FakeProjectIdentity,
+    places: Places,
+}
+
+impl am_domain::ProjectIdentity for PanickingIdentity {
+    fn root(&self, root: &Path) -> Result<am_domain::RootIdentity, am_domain::IdentityError> {
+        assert!(
+            am_app::runtime::records(&self.places.base).is_empty(),
+            "a bug, with the scratch project known"
+        );
+        self.inner.root(root)
+    }
+    fn locate(
+        &self,
+        recorded: &am_domain::RootIdentity,
+    ) -> Result<am_domain::VolumeState, am_domain::IdentityError> {
+        self.inner.locate(recorded)
+    }
+    fn mac_name(&self) -> Result<String, am_domain::IdentityError> {
+        self.inner.mac_name()
+    }
+}
+
+/// A panic leaves no scratch project known either.
+#[test]
+fn a_panic_leaves_no_scratch_project_known() {
+    let env = env();
+    let model = Model::new();
+    let mut ctx = env.context(
+        &FakeTerminal::new(),
+        fixed(model.providers()),
+        ollama_up("ollama/tags.json"),
+        vars(&[]),
+    );
+    ctx.identity = Arc::new(PanickingIdentity {
+        inner: FakeProjectIdentity::new("Test Mac"),
+        places: env.places.clone(),
+    });
+    let seed = [
+        "--seed-rows".to_string(),
+        seed_fixture().to_string_lossy().into_owned(),
+    ];
+
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(env.golden_with(ctx, &seed))
+            .code
+    }));
+
+    assert!(ran.is_err(), "it panicked: {ran:?}");
+    assert!(scratch_project(&env.scratch).is_some());
+    assert_eq!(env.known(), (BTreeMap::new(), String::new()));
 }
 
 /// The commands golden-local prints still work on a run that waits: the gate

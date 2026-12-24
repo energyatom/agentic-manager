@@ -114,19 +114,50 @@ pub async fn golden_local(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    let base = ctx.places.base.clone();
-    let mut scratch = None;
-    let code = golden_run(args, ctx, out, err, &mut scratch).await;
+    let mut scratch = Scratch {
+        base: ctx.places.base.clone(),
+        made: None,
+    };
+    let code = golden_run(args, ctx, out, err, &mut scratch.made).await;
     // Story 4.51: however it ended, and with the project closed again.
-    if let Some((root, id)) = scratch
-        && let Err(why) = crate::runtime::unregister(&base, id, &root)
-    {
+    if let Err(why) = scratch.unregister() {
         let _ = writeln!(
             err,
             "agentic golden-local: warning: the scratch project stays among the projects this Mac knows: {why}"
         );
     }
     code
+}
+
+/// The scratch project once it is made, taken off the projects this Mac
+/// knows at the latest when this is dropped (a panic).
+struct Scratch {
+    base: am_domain::RuntimeBase,
+    made: Option<(PathBuf, ProjectId)>,
+}
+
+impl Scratch {
+    fn unregister(&mut self) -> Result<(), crate::runtime::Refusal> {
+        let Some((root, id)) = self.made.take() else {
+            return Ok(());
+        };
+        crate::runtime::unregister(&self.base, id, |record| {
+            if record.root.path == root {
+                return Ok(());
+            }
+            Err(crate::runtime::Refusal(format!(
+                "it is recorded at {}",
+                record.root.path.display()
+            )))
+        })
+        .map(|_| ())
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = self.unregister();
+    }
 }
 
 /// [`golden_local`] itself; `scratch` is set to the scratch project once it

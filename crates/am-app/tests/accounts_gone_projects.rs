@@ -1,6 +1,7 @@
-//! Story 4.51 (register DR-419; AD-15, AD-32): the Account commands give the
-//! known projects that no longer exist as one count, never as paths, and
-//! still name every other project they could not reach. `remove` refuses
+//! Story 4.51 (register DR-419; AD-15, AD-32; owner, 2026-12-24): the Account
+//! commands give more than two projects they could not reach as a count and
+//! the first two paths, those that may come back first, and count the ones
+//! whose folders no longer exist. `remove` refuses
 //! while any project could not be checked, until `--force`. (`migrate`'s
 //! sentence is in `accounts_migrate.rs`.) Fakes, a temporary HOME per test
 //! and a canary key only.
@@ -141,54 +142,51 @@ impl Mac {
     }
 }
 
-/// None of `dead`'s paths is in `said`, which counts them.
-fn counted(said: &str, dead: &[PathBuf], what: &str) {
-    for path in dead {
-        let path = format!("{}", path.display());
-        // `dead-1` is a prefix of `dead-10`; any of them is a failure.
-        assert!(!said.contains(&path), "{what} prints {path}: {said}");
-    }
-    let count = format!("{} whose folders no longer exist", dead.len());
-    assert!(said.contains(&count), "{what}: {said}");
+/// `said` gives the 24 projects `times` times as a count with two paths, the
+/// one that may come back first, and names the command that drops the 23
+/// that are gone.
+fn counted(said: &str, unplugged: &str, times: usize, what: &str) {
+    let list = format!("{} projects; first: {unplugged}, ", DEAD + 1);
+    assert_eq!(said.matches(&list).count(), times, "{what}: {said}");
+    assert_eq!(said.matches("/dead-").count(), times, "{what}: {said}");
+    let gone = format!(
+        "({DEAD} whose folders no longer exist: run `agentic projects forget` to take them off this Mac's list)"
+    );
+    assert_eq!(said.matches(&gone).count(), times, "{what}: {said}");
 }
 
 /// 23 known projects are gone and one is on an unmounted volume: `add`,
-/// `change --new-key` and `remove` say how many are gone, name the unmounted
-/// one and print none of the 23 paths; `remove` is refused without
-/// `--force`; no project's record changes.
+/// `change --new-key` and `remove` give a count and the first two paths, the
+/// unmounted one always among them; `remove` is refused without `--force`;
+/// no project's record changes.
 #[tokio::test]
 async fn gone_projects_are_a_count_and_an_unmounted_one_is_named() {
     let mac = mac();
-    let dead = mac.dead(DEAD);
+    mac.dead(DEAD);
     let unplugged = mac.unplugged().display().to_string();
     let known = am_app::runtime::records(&mac.places.base);
     assert_eq!(known.len(), DEAD + 1);
 
     let (code, said) = mac.add().await;
     assert_eq!(code, 0, "{said}");
-    counted(&said, &dead, "add");
-    assert!(said.contains(&unplugged) && said.contains("not checked"));
+    counted(&said, &unplugged, 1, "add");
+    assert!(said.contains("not checked"), "{said}");
 
     let change = ["change", "cloud", "--new-key"];
     let (code, said) = mac.run(&["cloud", "yes", ROTATED], &change).await;
     assert_eq!(code, 0, "{said}");
-    counted(&said, &dead, "change");
-    assert!(said.contains(&unplugged), "{said}");
+    counted(&said, &unplugged, 1, "change");
 
     let (code, said) = mac.run(&[], &["remove", "cloud"]).await;
     assert_eq!(code, 1, "{said}");
-    counted(&said, &dead, "remove, refused");
-    assert!(said.contains(&unplugged) && said.contains("--force"));
+    counted(&said, &unplugged, 1, "remove, refused");
+    assert!(said.contains("--force"), "{said}");
 
     let force = ["remove", "cloud", "--force"];
     let (code, said) = mac.run(&["cloud", "yes"], &force).await;
     assert_eq!(code, 0, "{said}");
-    counted(&said, &dead, "remove --force");
-    assert_eq!(
-        said.matches(&unplugged).count(),
-        2,
-        "in the sentence and in the result: {said}"
-    );
+    // In the sentence and in the result.
+    counted(&said, &unplugged, 2, "remove --force");
 
     assert_eq!(am_app::runtime::records(&mac.places.base), known);
 }
@@ -203,8 +201,11 @@ async fn one_gone_project_alone_still_refuses_a_remove() {
     let (code, said) = mac.run(&[], &["remove", "cloud"]).await;
 
     assert_eq!(code, 1, "{said}");
-    assert!(said.contains("1 whose folder no longer exists"), "{said}");
-    assert!(!said.contains(&dead[0].display().to_string()), "{said}");
+    let named = format!(
+        "{} (1 whose folder no longer exists: run `agentic projects forget` to take it off this Mac's list)",
+        dead[0].display()
+    );
+    assert!(said.contains(&named), "{said}");
     assert!(said.contains("--force"), "{said}");
 }
 
