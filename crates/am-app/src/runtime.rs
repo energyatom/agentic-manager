@@ -476,8 +476,18 @@ fn unreadable_indexed(base: &RuntimeBase, root: &RootIdentity) -> Option<Project
 /// stale. A line whose runtime folder still exists but whose record cannot
 /// be read is kept, so that root is never taken for a new one.
 fn refresh_index(base: &RuntimeBase) -> Result<(), Refusal> {
-    let mut want = index_text(&records(base));
+    write_index(base, None)
+}
+
+/// [`refresh_index`], leaving out the project `without`.
+fn write_index(base: &RuntimeBase, without: Option<ProjectId>) -> Result<(), Refusal> {
+    let mut known = records(base);
+    known.retain(|r| Some(r.project_id) != without);
+    let mut want = index_text(&known);
     for (volume, file_id, id) in index_lines(base) {
+        if Some(id) == without {
+            continue;
+        }
         let layout = base.project(&id);
         if layout.dir().is_dir() && read_record(&layout).is_none_or(|r| r.project_id != id) {
             want.push_str(&format!("{volume}\t{file_id}\t{id}\n"));
@@ -495,6 +505,35 @@ fn record_root(base: &RuntimeBase, rec: &RootRecord) -> Result<(), Refusal> {
     let layout = base.project(&rec.project_id);
     replace_file(&layout.root_record(), rec.to_text().as_bytes())?;
     refresh_index(base)
+}
+
+/// Story 4.51 (AD-32): takes project `id`, recorded at `root`, off the
+/// projects this Mac knows and leaves the rest of its runtime folder, so its
+/// journal is still read through the `project_id` in its `company.yaml`. An
+/// open of it later records it again, as it does after a restore.
+///
+/// The index line goes first: cut short there, the record (authoritative)
+/// is whole and the next open rebuilds the index from it.
+pub(crate) fn unregister(base: &RuntimeBase, id: ProjectId, root: &Path) -> Result<(), Refusal> {
+    let layout = base.project(&id);
+    if !layout.root_record().exists() {
+        return Ok(());
+    }
+    let _base_lock = take_base_lock(base)?;
+    if read_record(&layout).is_none_or(|r| r.project_id != id || r.root.path != root) {
+        return refuse(format!(
+            "{} does not record {}",
+            layout.root_record().display(),
+            root.display()
+        ));
+    }
+    write_index(base, Some(id))?;
+    std::fs::remove_file(layout.root_record()).map_err(|e| {
+        Refusal(format!(
+            "cannot remove {}: {e}",
+            layout.root_record().display()
+        ))
+    })
 }
 
 // ---------------------------------------------------------------- marker

@@ -10,6 +10,8 @@
 #[path = "support/widening.rs"]
 mod widening_confirm;
 use widening_confirm::ConfirmAll as _;
+#[path = "support/not_mounted.rs"]
+mod not_mounted;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -116,10 +118,11 @@ impl Env {
         root
     }
 
-    /// A project this Mac knows whose folder is gone.
+    /// A project this Mac knows on a volume that is not mounted.
     fn unreachable(&self, name: &str, account: &str) -> String {
         let gone = self.project(name, &[("seats/alpha.md", fallback_seat(account))]);
         let text = gone.display().to_string();
+        not_mounted::recorded_there(&self.places, &gone);
         std::fs::remove_dir_all(&gone).unwrap();
         text
     }
@@ -349,7 +352,7 @@ impl Kit {
         );
         let ctx = AccountsContext {
             places: env.places.clone(),
-            identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+            identity: not_mounted::identity(),
             terminal: Box::new(self.term.clone()),
             secrets: self.store.clone(),
             egress: factory,

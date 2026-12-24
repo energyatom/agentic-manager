@@ -20,13 +20,16 @@
 //!   exist ([`would_be_recovered`]); [`recovered`] reads the mark, or what
 //!   it would be, without the lock.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use am_config::{AccountUse, AccountsFile, USER_ACCOUNTS_FILE};
 use am_domain::runtime::AppDataLayout;
-use am_domain::{ConfigHistory, HistoryEntry, PendingIntent};
+use am_domain::{
+    ConfigHistory, HistoryEntry, PendingIntent, ProjectIdentity, RootIdentity, VolumeState,
+};
 use am_store::user::{UserReader, UserStore};
 
 use crate::runtime::Places;
@@ -325,7 +328,7 @@ pub struct Scan {
     /// Each place that names the id, with its project's root.
     pub uses: Vec<(PathBuf, AccountUse)>,
     /// Recorded projects whose root could not be reached (not checked).
-    pub unreachable: Vec<PathBuf>,
+    pub unreachable: Vec<RootIdentity>,
     /// Projects that enable a child that runs as the owner, with why (a
     /// stdio MCP server, a Source with `render: true`, a file with an error,
     /// or, since story 2.14, an MCP server over HTTP on this Mac).
@@ -346,13 +349,43 @@ impl Scan {
         all.join(", ")
     }
 
-    /// The unreachable projects in words, joined.
-    pub fn unreachable_words(&self) -> String {
-        let all: Vec<String> = self
-            .unreachable
+    /// The unreachable projects in words, joined: each by its path, but
+    /// (story 4.51) those that are gone (AD-32: the volume is mounted and
+    /// the folder is not on it) as one count. It asks the identity tools
+    /// about each missing folder, so it is never called under `user.lock`;
+    /// a volume that is not mounted, or whose tools fail, is asked about
+    /// once.
+    pub fn unreachable_words(&self, identity: &dyn ProjectIdentity) -> String {
+        let mut named: BTreeSet<&Path> = BTreeSet::new();
+        let mut gone: BTreeSet<&Path> = BTreeSet::new();
+        let mut no_answer: BTreeSet<&str> = BTreeSet::new();
+        for root in &self.unreachable {
+            let volume = root.volume.as_str();
+            let is_gone = !root.path.exists()
+                && !no_answer.contains(volume)
+                && match identity.locate(root) {
+                    Ok(VolumeState::Mounted { root }) => root.is_none(),
+                    Ok(VolumeState::Unmounted) | Err(_) => {
+                        no_answer.insert(volume);
+                        false
+                    }
+                };
+            if is_gone { &mut gone } else { &mut named }.insert(&root.path);
+        }
+        let count = gone.difference(&named).count();
+        let mut all: Vec<String> = named
             .iter()
             .map(|p| shown(&p.display().to_string()))
             .collect();
+        if count > 0 {
+            let and = if all.is_empty() { "" } else { "and " };
+            let whose = if count == 1 {
+                "whose folder no longer exists"
+            } else {
+                "whose folders no longer exist"
+            };
+            all.push(format!("{and}{count} {whose}"));
+        }
         all.join(", ")
     }
 }
@@ -363,17 +396,20 @@ impl Scan {
 /// not checked.
 pub fn scan(places: &Places, id: &str) -> Scan {
     let mut out = Scan::default();
-    let mut roots: Vec<PathBuf> = crate::runtime::records(&places.base)
+    let mut known: Vec<RootIdentity> = crate::runtime::records(&places.base)
         .into_iter()
-        .map(|r| r.root.path)
+        .map(|r| r.root)
         .collect();
-    roots.sort();
-    roots.dedup();
-    for root in roots {
-        if !reachable(&root) {
+    known.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for root in known {
+        if !reachable(&root.path) {
             out.unreachable.push(root);
-            continue;
+        } else if roots.last() != Some(&root.path) {
+            roots.push(root.path);
         }
+    }
+    for root in roots {
         for u in am_config::account_uses(&root, id) {
             out.uses.push((root.clone(), u));
         }

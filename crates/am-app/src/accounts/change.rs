@@ -491,6 +491,7 @@ pub(super) fn change(
             scan.uses_words()
         )
     };
+    let unchecked = not_checked(&scan.unreachable_words(ctx.identity.as_ref()));
     let sentence = if replace_key {
         let first = if live.is_some() {
             ""
@@ -506,16 +507,14 @@ pub(super) fn change(
             )
         };
         format!(
-            "Replacing the key of the Account '{id_shown}' on this Mac, for every project.\n  {} ({from})\nIts provider and its endpoint stay as they are.{first} After you confirm, you type a new key now, and the key stored under '{id_shown}' is deleted from this Mac's Keychain and not kept. The old key still works at the provider until you revoke it there. {named}{}\nTo confirm, type the Account's id ({id_shown}) within 2 minutes: ",
-            new_words(&new_provider, &endpoint),
-            not_checked(&scan)
+            "Replacing the key of the Account '{id_shown}' on this Mac, for every project.\n  {} ({from})\nIts provider and its endpoint stay as they are.{first} After you confirm, you type a new key now, and the key stored under '{id_shown}' is deleted from this Mac's Keychain and not kept. The old key still works at the provider until you revoke it there. {named}{unchecked}\nTo confirm, type the Account's id ({id_shown}) within 2 minutes: ",
+            new_words(&new_provider, &endpoint)
         )
     } else {
         format!(
-            "Changing the Account '{id_shown}' on this Mac, for every project.\n  from: {} ({from})\n  to:   {}\n{how} {named}{}\nTo confirm, type the Account's id ({id_shown}) within 2 minutes: ",
+            "Changing the Account '{id_shown}' on this Mac, for every project.\n  from: {} ({from})\n  to:   {}\n{how} {named}{unchecked}\nTo confirm, type the Account's id ({id_shown}) within 2 minutes: ",
             old.words(),
-            new_words(&new_provider, &endpoint),
-            not_checked(&scan)
+            new_words(&new_provider, &endpoint)
         )
     };
     // Owner answer (a), 2026-11-29 (AD-15): before any read, prompt or

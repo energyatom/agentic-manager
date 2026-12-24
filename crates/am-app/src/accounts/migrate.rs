@@ -625,8 +625,14 @@ fn named(scan: &Scan) -> String {
 }
 
 /// One entry's sentence (one line, the id and its outcome first).
-fn sentence(e: &Entry, scan: &Scan, renamed: &[RenamedFile], theirs: Option<&str>) -> String {
-    let checked = not_checked(scan);
+/// `checked` is what the projects not checked add to it.
+fn sentence(
+    e: &Entry,
+    scan: &Scan,
+    checked: &str,
+    renamed: &[RenamedFile],
+    theirs: Option<&str>,
+) -> String {
     match &e.outcome {
         Outcome::Present if e.renamed() => format!(
             "'{}' as '{}' (provider {}): present. This Mac's Accounts already hold '{}' at {}, added by an earlier run of this migrate (its manifest records the rename); nothing to add. Renamed in this project, each keeping its destination: {} (each now names '{}'). A template, another project or another Mac that names '{}' will reach the existing '{}' at its own destination, not this one, and this project's exports will carry '{}'. {}{checked}",
@@ -1077,6 +1083,9 @@ fn migrate(
         shown(&places.user.accounts_file().display().to_string()),
         shown(&places.user.accounts_migrate_backups(&opened.project_id).display().to_string()),
     ));
+    // The same projects for every id: a scan that saw others is refused
+    // under the lock ([`still_as_shown`]).
+    let checked = not_checked(&all.unreachable_words(ctx.identity.as_ref()));
     for e in &entries {
         let scan = scans.get(&e.target).cloned().unwrap_or_default();
         let theirs = user_destination(&standing.file, &e.id).map(|(provider, dest)| match dest {
@@ -1086,7 +1095,7 @@ fn migrate(
         let renamed = renamed_by.get(&e.id).cloned().unwrap_or_default();
         ctx.terminal.show(&format!(
             "{}\n",
-            sentence(e, &scan, &renamed, theirs.as_deref())
+            sentence(e, &scan, &checked, &renamed, theirs.as_deref())
         ));
         if e.is_new() || e.renamed() {
             ctx.terminal.show(&format!(

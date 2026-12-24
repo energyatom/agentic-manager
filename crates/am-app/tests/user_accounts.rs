@@ -18,6 +18,8 @@
 #[path = "support/widening.rs"]
 mod widening_confirm;
 use widening_confirm::ConfirmAll as _;
+#[path = "support/not_mounted.rs"]
+mod not_mounted;
 
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -262,7 +264,7 @@ impl Kit {
         );
         let ctx = AccountsContext {
             places: env.places.clone(),
-            identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+            identity: not_mounted::identity(),
             terminal: Box::new(self.term.clone()),
             secrets,
             egress: factory,
@@ -719,7 +721,8 @@ async fn a_removed_account_is_recorded_and_then_refused() {
     assert_eq!((gets, sent), (0, 0));
 }
 
-/// Unreachable project: a root record whose folder is gone. `add` says it
+/// Unreachable project: a root record on a volume that is not mounted (one
+/// whose folder is gone is only counted: story 4.51). `add` says it
 /// was not checked, naming it; `remove` is refused naming it until
 /// `--force`, which removes and names the project it skipped; `--force`
 /// never overrides a reference found in a reachable project.
@@ -728,6 +731,7 @@ async fn an_unreachable_project_is_named_and_only_force_lifts_its_refusal() {
     let env = env();
     let gone = env.naming("gone", "spare");
     let gone_text = gone.display().to_string();
+    not_mounted::recorded_there(&env.places, &gone);
     // Moved aside, not deleted: a deleted folder frees its inode, and on
     // Linux the next folder made often reuses it, so the fake identity (dev
     // + inode) would read a later project as the gone one ("project id

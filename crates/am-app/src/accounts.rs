@@ -881,14 +881,14 @@ fn interrupted(did_not: &str) -> Stop {
     Stop(EXIT_INTERRUPTED, format!("interrupted (Ctrl-C). {did_not}"))
 }
 
-/// The projects not checked, in words (empty when every one was).
-fn not_checked(scan: &Scan) -> String {
-    if scan.unreachable.is_empty() {
+/// The projects not checked ([`Scan::unreachable_words`]), as the sentence
+/// says them (empty when every one was).
+fn not_checked(unreached: &str) -> String {
+    if unreached.is_empty() {
         String::new()
     } else {
         format!(
-            " These projects this Mac knows could not be reached and were not checked: {}.",
-            scan.unreachable_words()
+            " These projects this Mac knows could not be reached and were not checked: {unreached}."
         )
     }
 }
@@ -1052,6 +1052,7 @@ fn add(
             .is_some_and(|d| d.names(provider, &endpoint) && d.key_state() == KeyState::Stored))
     };
     let confirmed = key_confirmed(NOT_ADDED)?;
+    let unreached = scan.unreachable_words(ctx.identity.as_ref());
     // The sentence, as it reads when the Keychain holds a key for this id
     // (`held`) or not.
     let sentence = |held: bool| -> Result<String, Stop> {
@@ -1082,7 +1083,7 @@ fn add(
         Ok(format!(
             "Adding the Account '{id}' (provider {provider}) on this Mac, for every project: its calls go to {}{carries} {named}{}\nTo confirm, type the Account's id ({id}) within 2 minutes: ",
             endpoint.goes_to(),
-            not_checked(&scan)
+            not_checked(&unreached)
         ))
     };
     // Owner answer (a), 2026-11-29 (AD-15): the owner confirms only what
@@ -1214,12 +1215,13 @@ fn add(
     // What the sentence said and what decided the stored-key prompt must
     // still hold: the projects not checked, and the confirmation.
     if scan.unreachable != before_unreachable {
+        drop(locked);
         return refuse(format!(
             "the projects this Mac could not reach changed while this command waited (now: {}). {NOT_ADDED_NOR_STORED}; run the command again",
             if scan.unreachable.is_empty() {
                 "none".to_string()
             } else {
-                scan.unreachable_words()
+                scan.unreachable_words(ctx.identity.as_ref())
             }
         ));
     }
