@@ -445,8 +445,11 @@ fn index_text(records: &[RootRecord]) -> String {
 
 /// The index's lines, as (volume, file id, project id).
 fn index_lines(base: &RuntimeBase) -> Vec<(String, u64, ProjectId)> {
-    std::fs::read_to_string(base.root_index())
-        .unwrap_or_default()
+    lines_of(&std::fs::read_to_string(base.root_index()).unwrap_or_default())
+}
+
+fn lines_of(index: &str) -> Vec<(String, u64, ProjectId)> {
+    index
         .lines()
         .filter_map(|l| {
             let mut f = l.split('\t');
@@ -522,7 +525,7 @@ pub(crate) fn unregister(
 ) -> Result<bool, Refusal> {
     let layout = base.project(&id);
     let file = layout.root_record();
-    if !file.exists() {
+    if is_absent(&file) {
         return Ok(false);
     }
     let _base_lock = take_base_lock(base)?;
@@ -538,10 +541,21 @@ pub(crate) fn unregister(
 
 /// Whether this Mac does not know project `id` although it has a runtime
 /// folder ([`unregister`], or a restored backup not yet opened): no root
-/// record and no index line. A record that was lost keeps its line.
+/// record and no index line. A record that was lost keeps its line. When
+/// either cannot be looked up (a permission error, say), it may be known.
 pub(crate) fn off_the_list(base: &RuntimeBase, id: &ProjectId) -> bool {
-    !base.project(id).root_record().exists()
-        && !index_lines(base).iter().any(|(_, _, known)| known == id)
+    let index = match std::fs::read_to_string(base.root_index()) {
+        Ok(index) => index,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return false,
+    };
+    is_absent(&base.project(id).root_record())
+        && !lines_of(&index).iter().any(|(_, _, known)| known == id)
+}
+
+/// Whether nothing is at `path`; false when that cannot be told.
+fn is_absent(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 // ---------------------------------------------------------------- marker

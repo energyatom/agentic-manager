@@ -9,7 +9,10 @@
 //! with that data. A folder that is there, one that moved, one on a volume
 //! that is not mounted and one the identity tools cannot place are never
 //! forgotten; each is looked up again right before its record goes. Each
-//! project is recorded in this Mac's audit chain first, as the owner's.
+//! project is recorded in this Mac's audit chain as the owner's: `started`
+//! before its record goes (AD-32: the entry first, then the effect), and
+//! `ok` or `failed` after, so an `ok` never stands for a project still
+//! listed and a crash in between leaves `started` alone.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -114,19 +117,23 @@ fn forget(
         return Ok(EXIT_OK);
     }
 
-    let (whose, data) = match gone.as_slice() {
+    let (which, whose, data) = match gone.as_slice() {
         [one] => (
-            "this project, whose folder no longer exists",
+            "this project",
+            "whose folder no longer exists",
             base.project(&one.project_id).dir().to_path_buf(),
         ),
         _ => (
-            "these projects, whose folders no longer exist",
+            "these projects",
+            "whose folders no longer exist",
             base.dir().to_path_buf(),
         ),
     };
     let roots: Vec<RootIdentity> = gone.iter().map(|r| r.root.clone()).collect();
+    // Only an answer typed after the sentence counts.
+    ctx.terminal.discard_typed_ahead();
     ctx.terminal.show(&format!(
-        "Taking {whose}, off the projects this Mac knows: {}.\nNothing is deleted: the runtime data (runs, journals, documents) stays in {}. If a folder comes back, opening the project puts it on the list again with that data.\nTo confirm, type yes within 2 minutes: ",
+        "Taking {which}, {whose}, off the projects this Mac knows: {}.\nFrom then on the Account commands no longer check {which} for the Accounts named there.\nNothing is deleted: the runtime data (runs, journals, documents) stays in {}. If a folder comes back, opening the project puts it on the list again with that data.\nTo confirm, type yes within 2 minutes: ",
         first_two(&paths(&roots)),
         shown(&data.display().to_string())
     ));
@@ -162,44 +169,72 @@ fn forget(
             })
             .map_err(|e| format!("it cannot be recorded in this Mac's audit ({e})"))
     };
-    let mut forgotten = 0;
-    let mut kept = false;
-    for shown_record in &gone {
+    let mut forgotten: Vec<String> = Vec::new();
+    let mut code = EXIT_OK;
+    for (turn, shown_record) in gone.iter().enumerate() {
+        if ctx.terminal.interrupted() {
+            if turn == 0 {
+                return Err((EXIT_INTERRUPTED, "interrupted (Ctrl-C)".into()));
+            }
+            let (left, stay) = match gone.len() - turn {
+                1 => ("1 project".to_string(), "stays"),
+                n => (format!("{n} projects"), "stay"),
+            };
+            let _ = writeln!(
+                err,
+                "agentic: interrupted (Ctrl-C); {left} {stay} among those this Mac knows"
+            );
+            code = EXIT_INTERRUPTED;
+            break;
+        }
         let id = shown_record.project_id;
+        let path = shown(&shown_record.root.path.display().to_string());
         let mut recorded = false;
         let done = crate::runtime::unregister(&base, id, |now| {
             if now != shown_record {
                 return Err(Refusal("its record changed meanwhile".into()));
             }
             still_gone(&now.root, ctx.identity.as_ref()).map_err(Refusal)?;
-            audit(id, "ok").map_err(Refusal)?;
+            audit(id, "started").map_err(Refusal)?;
             recorded = true;
             Ok(())
         });
         match done {
-            Ok(true) => forgotten += 1,
+            Ok(true) => {
+                if let Err(why) = audit(id, "ok") {
+                    code = EXIT_ERRORS;
+                    let _ = writeln!(
+                        err,
+                        "agentic: {path} was forgotten, but its end is not recorded: {why}"
+                    );
+                }
+                forgotten.push(path);
+            }
             // Another command took it off the list meanwhile.
             Ok(false) => {}
             Err(why) => {
-                kept = true;
+                code = EXIT_ERRORS;
                 if recorded {
                     let _ = audit(id, "failed");
                 }
-                let _ = writeln!(
-                    err,
-                    "agentic: {} was not forgotten: {why}",
-                    shown(&shown_record.root.path.display().to_string())
-                );
+                let _ = writeln!(err, "agentic: {path} was not forgotten: {why}");
             }
         }
     }
-    let s = if forgotten == 1 { "" } else { "s" };
+    // The sentence named two at most; this is the one place all are named.
+    let (count, s) = match forgotten.len() {
+        1 => (1, ""),
+        n => (n, "s"),
+    };
     let _ = writeln!(
         out,
-        "agentic: took {forgotten} project{s} off the projects this Mac knows; no runtime data was deleted ({})",
+        "agentic: took {count} project{s} off the projects this Mac knows; no runtime data was deleted ({})",
         shown(&data.display().to_string())
     );
-    Ok(if kept { EXIT_ERRORS } else { EXIT_OK })
+    for path in &forgotten {
+        let _ = writeln!(out, "  {path}");
+    }
+    Ok(code)
 }
 
 /// Why the project recorded at `root` is not one to forget.

@@ -234,6 +234,7 @@ pub(super) fn remove(
             "what was typed is not the Account's id '{id}'. {NOT_REMOVED}"
         ));
     }
+    ctx.terminal.discard_typed_ahead();
     ctx.terminal
         .show("Type yes to remove it (any other answer removes nothing): ");
     let answer = read_answer(&mut ctx, "yes", NOT_REMOVED)?;

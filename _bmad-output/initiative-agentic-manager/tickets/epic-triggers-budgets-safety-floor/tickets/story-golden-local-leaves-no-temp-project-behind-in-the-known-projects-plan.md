@@ -16,7 +16,7 @@ followup_review_recommended: false
 context: []
 warnings: []
 deferred: []
-source_seal: 9904e3624d878880330931c0275815ea35d841e78c698138a96c5408820107fc
+source_seal: 1917a53f1c4888425c3ae789c3b6c186fa52de3c72629ac1a4c68ecdd623a53c
 ---
 
 <intent-contract>
@@ -101,11 +101,41 @@ error[E0432]: unresolved imports `am_app::cli::ProjectsContext`, `am_app::cli::p
 error: could not compile `am-app` (test "projects_forget") due to 1 previous error
 ```
 
+### Red run, review lows of 2026-12-24
+
+Before any source change for the four lows below, on b297211:
+
+`CARGO_TARGET_DIR=/Users/hiteshmamgain/cargo-target/s451 cargo nextest run -p am-app --no-fail-fast --test projects_forget --test accounts_remove`
+
+```
+FAIL [   2.272s] (16/29) am-app::projects_forget a_project_whose_record_cannot_be_looked_up_is_named
+thread 'a_project_whose_record_cannot_be_looked_up_is_named' (6792896) panicked at crates/am-app/tests/projects_forget.rs:378:9:
+FAIL [   5.008s] (18/29) am-app::projects_forget a_folder_that_comes_back_meanwhile_is_kept
+thread 'a_folder_that_comes_back_meanwhile_is_kept' (6792808) panicked at crates/am-app/tests/projects_forget.rs:531:5:
+FAIL [   4.532s] (19/29) am-app::projects_forget a_removal_that_fails_is_not_recorded_as_done
+thread 'a_removal_that_fails_is_not_recorded_as_done' (6792907) panicked at crates/am-app/tests/projects_forget.rs:349:5:
+  left: ["ok", "failed"]
+ right: ["started", "failed"]
+FAIL [   3.833s] (22/29) am-app::projects_forget without_a_typed_yes_nothing_changes
+thread 'without_a_typed_yes_nothing_changes' (6793052) panicked at crates/am-app/tests/projects_forget.rs:414:9:
+assertion `left == right` failed: typed ahead: Taking these projects, whose folders no longer exist, ...
+FAIL [   8.088s] (23/29) am-app::accounts_remove without_the_id_and_yes_nothing_happens
+thread 'without_the_id_and_yes_nothing_happens' (6792788) panicked at crates/am-app/tests/accounts_remove.rs:651:5:
+not refused: [
+    "yes typed ahead [\"remove\", \"cloud\"]: exit 0",
+    "yes typed ahead [\"remove\", \"cloud\", \"--keep-key\"]: exit 0",
+FAIL [   5.755s] (24/29) am-app::projects_forget ctrl_c_between_removals_stops_there
+thread 'ctrl_c_between_removals_stops_there' (6792962) panicked at crates/am-app/tests/projects_forget.rs:321:5:
+FAIL [  43.253s] (29/29) am-app::projects_forget forgets_every_gone_project_and_deletes_no_data
+thread 'forgets_every_gone_project_and_deletes_no_data' (6793000) panicked at crates/am-app/tests/projects_forget.rs:272:9:
+Summary [  47.899s] 29 tests run: 22 passed, 7 failed, 0 skipped
+```
+
 ## Extension (owner, 2026-12-24)
 
 Asked for through the coordinator while PR 264 was open: the 23 stale records already on the owner's Mac fill the Account messages and made `accounts remove` refuse until `--force`.
 
-- **`agentic projects forget [--project <id|path>]`** (new; neither the architecture nor the register names a command for this, only a review note of 2026-11-22, L5, suggests one). Interactive terminal and a typed `yes`; it takes known projects whose folders no longer exist off the list by `runtime::unregister`, and deletes no runtime data. The lookup is made again under the base lock, right before each record goes, so a folder that came back meanwhile is kept. Each one is recorded first in this Mac's audit chain as the owner's (`project.forgotten`, the id only: AD-25 keeps paths out of the arguments).
+- **`agentic projects forget [--project <id|path>]`** (new; neither the architecture nor the register names a command for this, only a review note of 2026-11-22, L5, suggests one). Interactive terminal and a typed `yes`; it takes known projects whose folders no longer exist off the list by `runtime::unregister`, and deletes no runtime data. The lookup is made again under the base lock, right before each record goes, so a folder that came back meanwhile is kept. Each one is recorded in this Mac's audit chain as the owner's (`project.forgotten`, the id only: AD-25 keeps paths out of the arguments), `started` before its record goes and `ok` after (Review Triage Log, low 4).
 - **Lists.** More than two projects not reached are a count and the first two paths, those that may come back first, in `add`, `change`, `remove`, `migrate` and `list`. The projects that *name* an Account are still listed in full: the owner decides on them (AD-15 *Change*).
 - **Story 4.53 met.** Its orphan check named every runtime folder with no readable root record. One with neither a record nor an index line is off the list (AD-15 *Orphaned entries* speaks of the projects of the root index), so it is passed over; a damaged record keeps its index line and is still named.
 - **Review lows.** `migrate` builds its words from the scan its recheck compares; golden-local unregisters from a drop guard too, so a panic leaves nothing known; a test comment claimed a case that was not there.
@@ -116,6 +146,13 @@ Asked for through the coordinator while PR 264 was open: the 23 stale records al
 - The listener is `stop_watch::Watcher`, dropped just before the run installs its own (two would both answer a second Ctrl-C). A Ctrl-C in the instant between two listeners is not lost to the default action, but is not acted on either: it has to be pressed again.
 
 ## Review Triage Log
+
+Review of b297211: nothing medium or higher, four lows, all fixed.
+
+1. A `yes` typed ahead answered `projects forget`'s prompt, and `accounts remove`'s second one: both now discard what was typed ahead first.
+2. `forget` names every project it took off the list in its result; its sentence, which names two, says that the Account commands no longer check them.
+3. `off_the_list` took a permission error for "gone": only a record that is truly not there, with an index that could be read (or is not there either), counts as off the list.
+4. A Ctrl-C after `yes`, or between two removals, stops there. The audit has two entries per project: `started` before its record goes, then `ok`, or `failed`. AD-25 wants the entry in the same transaction as the change, which a file cannot join; AD-32's take-over commits its entry first and only then applies its effect. `started` keeps that order, so no removal goes unrecorded, and `ok` is written only once the project is off the list, so a crash in between leaves `started` alone.
 
 ## Verification
 
@@ -133,6 +170,8 @@ Review: none here; the orchestrator runs independent reviews.
 
 Extension (2026-12-24): `projects.rs` (new, `agentic projects forget`), `runtime.rs` (`unregister` asks under the lock, `off_the_list`), `user.rs` (`not_reached`, `part_gone`), `accounts/orphans.rs`, `golden_local.rs` (drop guard), `main.rs`, `cli.rs`, `lib.rs`; tests `projects_forget.rs` (new) and changes in `accounts_gone_projects.rs`, `accounts_orphans.rs`, `accounts_migrate.rs`, `golden_local.rs`. Verified: those test files with `accounts_remove`, `accounts_change`, `user_accounts` and `runtime_open`, 256 passed, 0 failed, 1 skipped; clippy and `cargo fmt --check` clean.
 
+Review lows (2026-12-24): `projects.rs`, `runtime.rs` (`off_the_list`, `unregister`), `accounts/remove.rs`; tests `projects_forget.rs`, `accounts_remove.rs`. Verified: the Account, golden-local, runtime-open and `projects_forget` test files with all of xtask, 713 passed, 0 failed, 3 skipped; clippy and `cargo fmt --check` clean.
+
 Verified before the extension: the command above, 234 passed, 0 failed, 1 skipped (Mac); clippy `-D warnings` on `am-app` and `cargo fmt --check` clean. `just check` runs in the commit. golden-local itself was not run.
 
 Residual risk: SIGKILL or a power cut during golden-local still leaves its scratch project known, and from then on it is only counted once its folder is gone. The lookup of a missing folder runs one system tool per missing project before the prompt; its time on the owner's Mac was not measured.
@@ -143,3 +182,4 @@ Residual risk: SIGKILL or a power cut during golden-local still leaves its scrat
 - finished 2026-12-24T12:05:09Z, source fdc6191e1f7e
 - finished 2026-12-24T12:12:59Z, source 82f3f1e18041
 - finished 2026-12-24T12:21:53Z, source 9904e3624d87
+- finished 2026-12-24T12:45:22Z, source 1917a53f1c48

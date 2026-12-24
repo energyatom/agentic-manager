@@ -145,6 +145,19 @@ impl Mac {
         out
     }
 
+    /// The outcomes recorded for `id`, in order.
+    fn outcomes(&self, id: &ProjectId) -> Vec<String> {
+        let id = id.to_string();
+        self.audit()
+            .iter()
+            .filter(|l| l.contains(&id))
+            .map(|l| {
+                let (_, rest) = l.split_once("\"outcome\":\"").expect("an outcome");
+                rest.split('"').next().unwrap().to_string()
+            })
+            .collect()
+    }
+
     fn audit(&self) -> Vec<String> {
         let reader = am_store::user::UserReader::open(&self.places.user).unwrap();
         let mut out = Vec::new();
@@ -224,11 +237,16 @@ impl Mac {
     }
 }
 
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
 /// With no argument: the gone ones as a count and two paths, one `yes`, and
 /// only their root records and index lines go. Every other file of the
 /// runtime base is byte-identical; a project that is there and one on an
-/// unmounted volume stay known; each one forgotten is audited as the
-/// owner's.
+/// unmounted volume stay known; each one forgotten is named in the result
+/// and audited as the owner's, before and after its record goes.
 #[test]
 fn forgets_every_gone_project_and_deletes_no_data() {
     let mac = mac();
@@ -248,8 +266,14 @@ fn forgets_every_gone_project_and_deletes_no_data() {
         dead[1].display()
     );
     assert!(ran.shown.contains(&list), "{}", ran.shown);
-    assert_eq!(ran.all().matches("/dead-").count(), 2, "{}", ran.all());
+    assert_eq!(ran.shown.matches("/dead-").count(), 2, "{}", ran.shown);
+    for root in &dead {
+        let line = format!("  {}", root.display());
+        assert!(ran.said.lines().any(|l| l == line), "{line}: {}", ran.said);
+    }
     assert!(ran.shown.contains("Nothing is deleted"), "{}", ran.shown);
+    let effect = "the Account commands no longer check these projects";
+    assert!(ran.shown.contains(effect), "{}", ran.shown);
     let base = mac.places.base.dir().display().to_string();
     assert!(ran.shown.contains(&base), "says where: {}", ran.shown);
     assert_eq!(mac.known(), [real, unplugged]);
@@ -260,8 +284,9 @@ fn forgets_every_gone_project_and_deletes_no_data() {
     let lines = String::from_utf8(after.remove(&index).unwrap()).unwrap();
     assert_eq!(lines.lines().count(), 2, "{lines}");
     let audit = mac.audit();
-    assert_eq!(audit.len(), DEAD);
+    assert_eq!(audit.len(), 2 * DEAD);
     for id in ids {
+        assert_eq!(mac.outcomes(&id), ["started", "ok"]);
         assert!(!lines.contains(&id.to_string()));
         assert!(
             before
@@ -280,7 +305,82 @@ fn forgets_every_gone_project_and_deletes_no_data() {
     assert_eq!((again.code, again.reads), (0, 0), "{}", again.all());
 }
 
-/// Anything but `yes`, and a stdin that is not a terminal, change nothing.
+/// Ctrl-C between two removals: what is done is named, the rest stays known
+/// and unrecorded.
+#[test]
+fn ctrl_c_between_removals_stops_there() {
+    let mac = mac();
+    let dead = mac.dead(3);
+    let ids: Vec<ProjectId> = dead.iter().map(|d| mac.id_of(d)).collect();
+    let term = FakeTerminal::new();
+    term.line("yes");
+    term.interrupt_on_check(2);
+
+    let ran = mac.forget_as(not_mounted::identity(), term, &[]);
+
+    assert_eq!(ran.code, 130, "{}", ran.all());
+    let known = mac.known();
+    assert_eq!(known.len(), 2, "{}", ran.all());
+    assert!(ran.said.contains("2 projects stay"), "{}", ran.said);
+    assert!(!ran.said.contains("Nothing was changed"), "{}", ran.said);
+    for (root, id) in dead.iter().zip(&ids) {
+        let listed = known.contains(root);
+        assert_eq!(ran.said.contains(&root.display().to_string()), !listed);
+        let recorded: &[&str] = if listed { &[] } else { &["started", "ok"] };
+        assert_eq!(mac.outcomes(id), recorded);
+    }
+}
+
+/// A removal that fails after it was recorded as started never leaves an
+/// `ok` for a project still listed.
+#[test]
+fn a_removal_that_fails_is_not_recorded_as_done() {
+    let mac = mac();
+    let dead = mac.dead(2);
+    let id = mac.id_of(&dead[0]);
+    let folder = mac.places.base.project(&id).dir().to_path_buf();
+    set_mode(&folder, 0o500);
+
+    let ran = mac.forget("yes", &[]);
+
+    set_mode(&folder, 0o700);
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    assert_eq!(mac.known(), dead[..1]);
+    assert_eq!(mac.outcomes(&id), ["started", "failed"]);
+    let not = format!("{} was not forgotten", dead[0].display());
+    assert!(ran.said.contains(&not), "{}", ran.said);
+}
+
+/// A permission error is not "gone": with its record or the root index
+/// unreadable, a project is still named as not checked.
+#[tokio::test]
+async fn a_project_whose_record_cannot_be_looked_up_is_named() {
+    for case in ["folder and index", "index alone"] {
+        let mac = mac();
+        let keychain = FakeSecretStore::new();
+        keychain
+            .set("stray", SecretString::new(CANARY.into()))
+            .unwrap();
+        let id = mac.id_of(&mac.project("p"));
+        let layout = mac.places.base.project(&id);
+        let index = mac.places.base.root_index();
+        match case {
+            "index alone" => std::fs::remove_file(layout.root_record()).unwrap(),
+            _ => set_mode(layout.dir(), 0o000),
+        }
+        set_mode(&index, 0o000);
+
+        let (code, said) = mac.accounts(&keychain, &[], &["list"]).await;
+
+        set_mode(layout.dir(), 0o700);
+        set_mode(&index, 0o600);
+        assert_eq!(code, 0, "{case}: {said}");
+        assert!(said.contains(&id.to_string()), "{case}: {said}");
+    }
+}
+
+/// Anything but a `yes` typed at the prompt, a Ctrl-C right after it, and a
+/// stdin that is not a terminal, change nothing.
 #[test]
 fn without_a_typed_yes_nothing_changes() {
     let mac = mac();
@@ -290,7 +390,9 @@ fn without_a_typed_yes_nothing_changes() {
         ("no", 1),
         ("", 1),
         ("time out", 1),
+        ("typed ahead", 1),
         ("ctrl-c", 130),
+        ("ctrl-c after yes", 130),
         ("piped", 1),
     ] {
         let term = match what {
@@ -299,7 +401,12 @@ fn without_a_typed_yes_nothing_changes() {
         };
         match what {
             "time out" => term.time_out(),
+            "typed ahead" => term.type_ahead("yes"),
             "ctrl-c" => term.interrupt(),
+            "ctrl-c after yes" => {
+                term.line("yes");
+                term.interrupt_on_check(1);
+            }
             "piped" => {}
             typed => term.line(typed),
         }
@@ -420,7 +527,8 @@ fn a_folder_that_comes_back_meanwhile_is_kept() {
         ran.all()
     );
     assert_eq!(mac.known(), dead[..1]);
-    assert_eq!(mac.audit().len(), 1);
+    assert_eq!(mac.outcomes(&mac.id_of(&dead[0])), [""; 0]);
+    assert_eq!(mac.audit().len(), 2);
 }
 
 /// What the owner met: after `forget`, `accounts remove` needs no `--force`
