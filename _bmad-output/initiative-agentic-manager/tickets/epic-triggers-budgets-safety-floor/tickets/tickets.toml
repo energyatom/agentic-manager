@@ -600,6 +600,29 @@ after = [52]
 hitl = false
 risk = "high"
 
+# 2026-12-24 owner decision (register DR-430 and DR-431; summary in Notes): two small wording fixes from the real-key check, at the front of the queue. Like 51, they do not block the gate (13).
+[[entry]]
+id = 54
+type = "story"
+title = "The missing-prices refusal names the file and where to copy it from"
+description = "(Owner, 2026-12-24; register DR-430.) A project written by hand with no `models/prices.yaml` has its first cloud run refused for no price, and the refusal does not say that the file is missing. After this story, when the project has no `models/prices.yaml`, the refusal says so, names `models/prices.yaml` and suggests copying `templates/prices.yaml` to it. The run start and the Account probe (am-app `prices.rs` and `accounts/probe.rs`) say the same. When the file is there and only lacks the model, today's words stay. What is refused does not change: no price is guessed, no file is written and nothing is sent. `docs/config-schema.md` says that a project written by hand needs this file to use a cloud model."
+verify = "Written first, failing: on a fixture project with a cloud seat and no `models/prices.yaml`, `agentic run` and the Account probe are each refused in words, pinned by a test, that name `models/prices.yaml` as missing and suggest copying `templates/prices.yaml`; with the file present but no price for the model, the refusal's words are unchanged; in both cases nothing is reserved, sent or written; after copying `templates/prices.yaml`, a model it prices is no longer refused for its price; a project with local models only still runs without the file."
+covers = ["R13"]
+after = ["2.7", "3.7"]
+hitl = false
+risk = "low"
+
+[[entry]]
+id = 55
+type = "story"
+title = "The CLI's hold message names the button to click"
+description = "(Owner, 2026-12-24; register DR-431; arch AD-16.) When a project is held, the CLI says 'Review it in the app (Reload) before anything runs' (am-app `grant_hold.rs`), and in the dialog Return keeps current access, so the owner missed the apply button once. After this story, a hold message that lists the N changes waiting adds \"click 'Yes, apply all N'\", with the number the dialog's button shows. For one change the button reads 'Yes, allow this access' (web `confirmLabel`), so the message names that. A message with no list of changes, such as an approved record that cannot be read, keeps today's words. Only the wording changes: Return still chooses Keep current access, and nothing about what is held or who may confirm it changes."
+verify = "Written first, failing: a project held for three changes gives a CLI message that contains \"Review it in the app\" and \"click 'Yes, apply all 3'\", and one held for a single change names 'Yes, allow this access'; the number and label equal the dialog's button for the same hold; a hold whose record cannot be read names no button; in the dialog, Return still keeps current access and the project stays held."
+covers = ["R18"]
+after = [39]
+hitl = false
+risk = "low"
+
 [[entry]]
 id = 13
 type = "story"
