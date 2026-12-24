@@ -49,6 +49,7 @@ pub mod logging;
 pub mod open_cli;
 pub mod org;
 mod prices;
+pub mod projects;
 pub mod proposal_apply;
 pub mod providers;
 pub mod raw_stream;

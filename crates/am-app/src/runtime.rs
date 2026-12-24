@@ -445,8 +445,11 @@ fn index_text(records: &[RootRecord]) -> String {
 
 /// The index's lines, as (volume, file id, project id).
 fn index_lines(base: &RuntimeBase) -> Vec<(String, u64, ProjectId)> {
-    std::fs::read_to_string(base.root_index())
-        .unwrap_or_default()
+    lines_of(&std::fs::read_to_string(base.root_index()).unwrap_or_default())
+}
+
+fn lines_of(index: &str) -> Vec<(String, u64, ProjectId)> {
+    index
         .lines()
         .filter_map(|l| {
             let mut f = l.split('\t');
@@ -476,8 +479,18 @@ fn unreadable_indexed(base: &RuntimeBase, root: &RootIdentity) -> Option<Project
 /// stale. A line whose runtime folder still exists but whose record cannot
 /// be read is kept, so that root is never taken for a new one.
 fn refresh_index(base: &RuntimeBase) -> Result<(), Refusal> {
-    let mut want = index_text(&records(base));
+    write_index(base, None)
+}
+
+/// [`refresh_index`], leaving out the project `without`.
+fn write_index(base: &RuntimeBase, without: Option<ProjectId>) -> Result<(), Refusal> {
+    let mut known = records(base);
+    known.retain(|r| Some(r.project_id) != without);
+    let mut want = index_text(&known);
     for (volume, file_id, id) in index_lines(base) {
+        if Some(id) == without {
+            continue;
+        }
         let layout = base.project(&id);
         if layout.dir().is_dir() && read_record(&layout).is_none_or(|r| r.project_id != id) {
             want.push_str(&format!("{volume}\t{file_id}\t{id}\n"));
@@ -495,6 +508,54 @@ fn record_root(base: &RuntimeBase, rec: &RootRecord) -> Result<(), Refusal> {
     let layout = base.project(&rec.project_id);
     replace_file(&layout.root_record(), rec.to_text().as_bytes())?;
     refresh_index(base)
+}
+
+/// Story 4.51 (AD-32): takes project `id` off the projects this Mac knows
+/// and leaves the rest of its runtime folder, so its journal is still read
+/// through the `project_id` in its `company.yaml`. An open of it later
+/// records it again, as it does after a restore. `agree` sees the record
+/// under the base's lock and may refuse; false when there is no record.
+///
+/// The index line goes first: cut short there, the record (authoritative)
+/// is whole and the next open rebuilds the index from it.
+pub(crate) fn unregister(
+    base: &RuntimeBase,
+    id: ProjectId,
+    agree: impl FnOnce(&RootRecord) -> Result<(), Refusal>,
+) -> Result<bool, Refusal> {
+    let layout = base.project(&id);
+    let file = layout.root_record();
+    if is_absent(&file) {
+        return Ok(false);
+    }
+    let _base_lock = take_base_lock(base)?;
+    let Some(record) = read_record(&layout).filter(|r| r.project_id == id) else {
+        return refuse(format!("{} cannot be read", file.display()));
+    };
+    agree(&record)?;
+    write_index(base, Some(id))?;
+    std::fs::remove_file(&file)
+        .map_err(|e| Refusal(format!("cannot remove {}: {e}", file.display())))?;
+    Ok(true)
+}
+
+/// Whether this Mac does not know project `id` although it has a runtime
+/// folder ([`unregister`], or a restored backup not yet opened): no root
+/// record and no index line. A record that was lost keeps its line. When
+/// either cannot be looked up (a permission error, say), it may be known.
+pub(crate) fn off_the_list(base: &RuntimeBase, id: &ProjectId) -> bool {
+    let index = match std::fs::read_to_string(base.root_index()) {
+        Ok(index) => index,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return false,
+    };
+    is_absent(&base.project(id).root_record())
+        && !lines_of(&index).iter().any(|(_, _, known)| known == id)
+}
+
+/// Whether nothing is at `path`; false when that cannot be told.
+fn is_absent(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 // ---------------------------------------------------------------- marker

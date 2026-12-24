@@ -2263,3 +2263,408 @@ async fn golden_locals_own_gate_goes_on_on_the_pinned_accounts_file() {
         .unwrap();
     assert_eq!(runs[0].status, "succeeded", "{all}");
 }
+
+// ------------------------------------------------------------------ story 4.51 (DR-419; AD-32)
+
+/// Every root record of the runtime base, by path, with its text, and the
+/// root index's text: the projects this Mac knows.
+type Known = (BTreeMap<PathBuf, String>, String);
+
+impl Env {
+    /// A project of the owner's, opened once on this Mac.
+    fn real_project(&self) {
+        let root = self.scratch.parent().unwrap().join("real");
+        am_config::create_project_from_template(&sample(), &root, &ProjectId::mint().to_string())
+            .unwrap();
+        am_app::runtime::open_project(
+            &self.places,
+            &FakeProjectIdentity::new("Test Mac"),
+            &am_app::runtime::OpenRequest {
+                root,
+                confirm_move: false,
+                take_over: false,
+            },
+            &mut NoPrompt,
+        )
+        .unwrap();
+    }
+
+    fn known(&self) -> Known {
+        let base = &self.places.base;
+        let records = am_app::runtime::records(base)
+            .into_iter()
+            .map(|r| {
+                let record = base.project(&r.project_id).root_record();
+                (r.root.path, std::fs::read_to_string(record).unwrap())
+            })
+            .collect();
+        let index = std::fs::read_to_string(base.root_index()).unwrap_or_default();
+        (records, index)
+    }
+
+    /// The flow's one run in the journal of the scratch project at `root`,
+    /// which `agentic status` also finds from the printed path.
+    fn journaled(&self, root: &Path) -> am_store::RunRow {
+        let mut runs = Reader::open(&self.layout(root).state_db())
+            .unwrap()
+            .runs()
+            .unwrap();
+        assert_eq!(runs.len(), 1, "{runs:#?}");
+        let run = runs.remove(0);
+        let args = ["--project".to_string(), root.display().to_string()];
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        am_app::cli::status(&args, &self.places, &mut out, &mut err);
+        let said = String::from_utf8_lossy(&out).into_owned();
+        assert!(
+            said.contains(&run.id),
+            "{said}{}",
+            String::from_utf8_lossy(&err)
+        );
+        run
+    }
+}
+
+struct NoPrompt;
+
+impl am_app::runtime::Prompt for NoPrompt {
+    fn interactive(&self) -> bool {
+        false
+    }
+    fn ask(&mut self, _question: &str) -> bool {
+        false
+    }
+}
+
+/// The projects this Mac knows are exactly those from before, byte for byte,
+/// after a run that succeeds, one whose model fails and one the owner
+/// interrupts at the gate; each run's journal opens at the printed path.
+#[tokio::test]
+async fn no_ending_leaves_the_scratch_project_known() {
+    for (what, code, status) in [
+        ("succeeds", 0, "succeeded"),
+        ("fails", 1, "failed"),
+        ("interrupted", 1, "running"),
+    ] {
+        let env = env();
+        env.real_project();
+        let before = env.known();
+        assert_eq!(before.0.len(), 1, "the owner's project");
+        let model = match what {
+            "fails" => Model::failing(),
+            _ => Model::new(),
+        };
+        let term = match what {
+            "interrupted" => {
+                let term = FakeTerminal::new();
+                term.interrupt();
+                term
+            }
+            _ => env.owner_at_the_gate(),
+        };
+        let ctx = env.context(
+            &term,
+            fixed(model.providers()),
+            ollama_up("ollama/tags.json"),
+            vars(&[]),
+        );
+
+        let ran = env.golden(ctx).await;
+
+        assert_eq!(ran.code, code, "{what}: {}", ran.all());
+        assert!(model.calls() > 0, "{what}: the run started");
+        assert_eq!(env.known(), before, "{what}: the known projects");
+        let run = env.journaled(&ran.scratch());
+        assert_eq!(run.status, status, "{what}: {}", ran.all());
+        assert_eq!(env.known(), before, "{what}: `status` records nothing");
+    }
+}
+
+/// Panics at the first look at a root once a project is known.
+struct PanickingIdentity {
+    inner: FakeProjectIdentity,
+    places: Places,
+}
+
+impl am_domain::ProjectIdentity for PanickingIdentity {
+    fn root(&self, root: &Path) -> Result<am_domain::RootIdentity, am_domain::IdentityError> {
+        assert!(
+            am_app::runtime::records(&self.places.base).is_empty(),
+            "a bug, with the scratch project known"
+        );
+        self.inner.root(root)
+    }
+    fn locate(
+        &self,
+        recorded: &am_domain::RootIdentity,
+    ) -> Result<am_domain::VolumeState, am_domain::IdentityError> {
+        self.inner.locate(recorded)
+    }
+    fn mac_name(&self) -> Result<String, am_domain::IdentityError> {
+        self.inner.mac_name()
+    }
+}
+
+/// A panic leaves no scratch project known either.
+#[test]
+fn a_panic_leaves_no_scratch_project_known() {
+    let env = env();
+    let model = Model::new();
+    let mut ctx = env.context(
+        &FakeTerminal::new(),
+        fixed(model.providers()),
+        ollama_up("ollama/tags.json"),
+        vars(&[]),
+    );
+    ctx.identity = Arc::new(PanickingIdentity {
+        inner: FakeProjectIdentity::new("Test Mac"),
+        places: env.places.clone(),
+    });
+    let seed = [
+        "--seed-rows".to_string(),
+        seed_fixture().to_string_lossy().into_owned(),
+    ];
+
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(env.golden_with(ctx, &seed))
+            .code
+    }));
+
+    assert!(ran.is_err(), "it panicked: {ran:?}");
+    assert!(scratch_project(&env.scratch).is_some());
+    assert_eq!(env.known(), (BTreeMap::new(), String::new()));
+}
+
+/// The commands golden-local prints still work on a run that waits: the gate
+/// opens the scratch project from its folder, with its journal, and the
+/// owner's answer is taken.
+#[tokio::test]
+async fn the_printed_gate_command_still_decides_what_waits() {
+    let env = env();
+    let model = Model::new();
+    let skipping = FakeTerminal::new();
+    for _ in 0..200 {
+        skipping.line("s");
+    }
+    let ctx = env.context(
+        &skipping,
+        fixed(model.providers()),
+        ollama_up("ollama/tags.json"),
+        vars(&[]),
+    );
+    let ran = env.golden(ctx).await;
+    let root = ran.scratch();
+    assert!(env.known().0.is_empty(), "{}", ran.all());
+    assert_eq!(env.journaled(&root).status, "running");
+
+    let gate = am_app::cli::GateContext {
+        places: env.places.clone(),
+        identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+        terminal: Box::new(env.owner_at_the_gate()),
+        providers: fixed(model.providers()),
+        clock: am_testkit::FakeClock::at(CLOCK),
+        limits: am_engine::limits::ExecLimits::new(),
+        raw_stream: None,
+    };
+    let args = ["--project".to_string(), root.display().to_string()];
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = am_app::cli::gate(&args, gate, &mut out, &mut err).await;
+
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out),
+        String::from_utf8_lossy(&err)
+    );
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(env.journaled(&root).status, "succeeded", "{said}");
+}
+
+impl Model {
+    /// A model whose every call fails for good.
+    fn failing() -> Arc<Model> {
+        let fails = || {
+            FakeLlm::new(vec![ScriptedTurn::fail(ProviderError::Http {
+                status: 400,
+                body: "bad request".into(),
+                retry_after_ms: None,
+            })])
+        };
+        Arc::new(Model {
+            work: fails(),
+            review: fails(),
+            asked: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+/// A real Ctrl-C (SIGINT, macOS, as the stop watcher), in a process of its
+/// own: a child re-executed from this test binary.
+#[cfg(target_os = "macos")]
+mod ctrl_c {
+    use super::*;
+    use am_testkit::crash::CrashChild;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    const DIR: &str = "AM_APP_GOLDEN_CHILD_DIR";
+    const AT: &str = "AM_APP_GOLDEN_CHILD_AT";
+    /// While a model call of the run streams.
+    const IN_THE_RUN: &str = "in the run";
+    /// While the scratch project is opened to record its files as made, with
+    /// the project already known and no run started.
+    const BEFORE_THE_RUN: &str = "before the run";
+
+    /// Sends this process one SIGINT and gives it time to arrive.
+    fn ctrl_c() {
+        let pid = std::process::id().to_string();
+        let sent = std::process::Command::new("/bin/kill")
+            .args(["-INT", &pid])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        std::thread::sleep(Duration::from_millis(300));
+    }
+
+    struct Interrupting {
+        model: FakeLlm,
+        sent: AtomicBool,
+    }
+
+    impl LlmProvider for Interrupting {
+        fn reports_off_this_mac(&self, _model: &str) -> bool {
+            false
+        }
+        fn account_id(&self) -> String {
+            OLLAMA.into()
+        }
+        fn capabilities(&self, _model: &str) -> ModelCapabilities {
+            ModelCapabilities::default()
+        }
+        fn check_file_parts(&self, _request: &ChatRequest) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn stream(
+            &self,
+            request: ChatRequest,
+            cancel: Arc<dyn CancelSignal>,
+            sink: Arc<dyn EventSink>,
+        ) -> BoxFuture<Result<ChatOutcome, ProviderError>> {
+            if !self.sent.swap(true, Ordering::SeqCst) {
+                ctrl_c();
+            }
+            self.model.stream(request, cancel, sink)
+        }
+    }
+
+    /// Presses Ctrl-C at the first look at a root once a project is known.
+    struct InterruptingIdentity {
+        inner: FakeProjectIdentity,
+        places: Places,
+        sent: AtomicBool,
+    }
+
+    impl am_domain::ProjectIdentity for InterruptingIdentity {
+        fn root(&self, root: &Path) -> Result<am_domain::RootIdentity, am_domain::IdentityError> {
+            if !am_app::runtime::records(&self.places.base).is_empty()
+                && !self.sent.swap(true, Ordering::SeqCst)
+            {
+                ctrl_c();
+            }
+            self.inner.root(root)
+        }
+        fn locate(
+            &self,
+            recorded: &am_domain::RootIdentity,
+        ) -> Result<am_domain::VolumeState, am_domain::IdentityError> {
+            self.inner.locate(recorded)
+        }
+        fn mac_name(&self) -> Result<String, am_domain::IdentityError> {
+            self.inner.mac_name()
+        }
+    }
+
+    fn env_in(dir: &Path) -> Env {
+        let home = dir.join("home");
+        Env {
+            _dir: tempfile::tempdir().unwrap(),
+            places: Places::under(&home.join("Library/Application Support"), &home),
+            scratch: dir.join("scratch"),
+        }
+    }
+
+    /// Not a test of its own: the child, when [`DIR`] is set.
+    #[test]
+    fn child_entry() {
+        let Ok(dir) = std::env::var(DIR) else {
+            return;
+        };
+        let env = env_in(Path::new(&dir));
+        let in_the_run = std::env::var(AT).unwrap() == IN_THE_RUN;
+        let model = Arc::new(Interrupting {
+            model: FakeLlm::new(vec![ScriptedTurn::hang()]),
+            sent: AtomicBool::new(!in_the_run),
+        });
+        let providers: am_app::cli::Providers =
+            Arc::new(move |_m: &ModelRef| Ok(model.clone() as Arc<dyn LlmProvider>));
+        let mut ctx = env.context(
+            &FakeTerminal::new(),
+            fixed(providers),
+            ollama_up("ollama/tags.json"),
+            vars(&[]),
+        );
+        ctx.identity = Arc::new(InterruptingIdentity {
+            inner: FakeProjectIdentity::new("Test Mac"),
+            places: env.places.clone(),
+            sent: AtomicBool::new(in_the_run),
+        });
+        let seed = [
+            "--seed-rows".to_string(),
+            seed_fixture().to_string_lossy().into_owned(),
+        ];
+        let ran = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(env.golden_with(ctx, &seed));
+        std::fs::write(
+            Path::new(&dir).join("done"),
+            format!("{}\n{}", ran.code, ran.all()),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn leaves_no_scratch_project_known_whenever_it_comes() {
+        for at in [IN_THE_RUN, BEFORE_THE_RUN] {
+            let dir = tempfile::tempdir().unwrap();
+            let env = env_in(dir.path());
+            std::fs::create_dir_all(dir.path().join("home")).unwrap();
+            std::fs::create_dir_all(&env.scratch).unwrap();
+
+            let mut child = CrashChild::spawn(
+                "ctrl_c::child_entry",
+                &[
+                    (DIR, dir.path().to_string_lossy().into_owned()),
+                    (AT, at.to_string()),
+                ],
+            );
+            let ended = child
+                .wait_exit(Duration::from_secs(60))
+                .expect("the child ends");
+
+            let root = scratch_project(&env.scratch).expect("the scratch project");
+            assert!(env.known().0.is_empty(), "{at}: {:?}", env.known());
+            assert_eq!(env.known().1, "", "{at}: the root index");
+            assert!(ended.success(), "{at}: {ended}: {}", child.output());
+            let done = std::fs::read_to_string(dir.path().join("done")).unwrap();
+            assert!(!done.starts_with("0\n"), "{at}: {done}");
+            assert!(done.contains("interrupted"), "{at}: {done}");
+            if at == IN_THE_RUN {
+                // Kept as it was, for `agentic resume` (story 3.11).
+                assert_eq!(env.journaled(&root).status, "running", "{done}");
+            } else {
+                let journal = Reader::open(&env.layout(&root).state_db()).unwrap();
+                assert!(journal.runs().unwrap().is_empty(), "no run starts: {done}");
+            }
+        }
+    }
+}

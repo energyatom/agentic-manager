@@ -20,13 +20,16 @@
 //!   exist ([`would_be_recovered`]); [`recovered`] reads the mark, or what
 //!   it would be, without the lock.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use am_config::{AccountUse, AccountsFile, USER_ACCOUNTS_FILE};
 use am_domain::runtime::AppDataLayout;
-use am_domain::{ConfigHistory, HistoryEntry, PendingIntent};
+use am_domain::{
+    ConfigHistory, HistoryEntry, PendingIntent, ProjectIdentity, RootIdentity, VolumeState,
+};
 use am_store::user::{UserReader, UserStore};
 
 use crate::runtime::Places;
@@ -313,7 +316,7 @@ pub struct Scan {
     /// Each place that names the id, with its project's root.
     pub uses: Vec<(PathBuf, AccountUse)>,
     /// Recorded projects whose root could not be reached (not checked).
-    pub unreachable: Vec<PathBuf>,
+    pub unreachable: Vec<RootIdentity>,
     /// Projects that enable a child that runs as the owner, with why (a
     /// stdio MCP server, a Source with `render: true`, a file with an error,
     /// or, since story 2.14, an MCP server over HTTP on this Mac).
@@ -334,15 +337,106 @@ impl Scan {
         all.join(", ")
     }
 
-    /// The unreachable projects in words, joined.
-    pub fn unreachable_words(&self) -> String {
-        let all: Vec<String> = self
-            .unreachable
-            .iter()
-            .map(|p| shown(&p.display().to_string()))
-            .collect();
-        all.join(", ")
+    /// The unreachable projects in words ([`not_reached`]).
+    pub fn unreachable_words(&self, identity: &dyn ProjectIdentity) -> String {
+        not_reached(Vec::new(), &self.unreachable, identity)
     }
+}
+
+/// Where a known project's folder is now (AD-32).
+pub(crate) enum Whereabouts {
+    /// There is a folder at its path.
+    There,
+    /// Its folder is somewhere else on its volume.
+    Moved,
+    /// Its volume is mounted and its folder is not on it.
+    Gone,
+    Unmounted,
+    /// The identity tools failed, in their words.
+    Unknown(String),
+}
+
+pub(crate) fn whereabouts(root: &RootIdentity, identity: &dyn ProjectIdentity) -> Whereabouts {
+    if root.path.exists() {
+        return Whereabouts::There;
+    }
+    match identity.locate(root) {
+        Ok(VolumeState::Mounted { root: Some(_) }) => Whereabouts::Moved,
+        Ok(VolumeState::Mounted { root: None }) => Whereabouts::Gone,
+        Ok(VolumeState::Unmounted) => Whereabouts::Unmounted,
+        Err(e) => Whereabouts::Unknown(e.to_string()),
+    }
+}
+
+/// `roots` parted into those that are gone and the others. It asks the
+/// identity tools about each missing folder, so no Account command calls it
+/// under `user.lock`; a volume that is not mounted, or whose tools fail, is asked
+/// about once.
+pub(crate) fn part_gone(
+    roots: &[RootIdentity],
+    identity: &dyn ProjectIdentity,
+) -> (Vec<RootIdentity>, Vec<RootIdentity>) {
+    let mut no_answer: BTreeSet<&str> = BTreeSet::new();
+    let (mut gone, mut others) = (Vec::new(), Vec::new());
+    for root in roots {
+        let volume = root.volume.as_str();
+        let now = (!no_answer.contains(volume)).then(|| whereabouts(root, identity));
+        if matches!(now, Some(Whereabouts::Gone)) {
+            gone.push(root.clone());
+            continue;
+        }
+        if matches!(now, Some(Whereabouts::Unmounted | Whereabouts::Unknown(_))) {
+            no_answer.insert(volume);
+        }
+        others.push(root.clone());
+    }
+    (gone, others)
+}
+
+/// The paths of `roots` as shown, sorted, each once.
+pub(crate) fn paths(roots: &[RootIdentity]) -> Vec<String> {
+    let all: BTreeSet<&Path> = roots.iter().map(|r| r.path.as_path()).collect();
+    all.iter()
+        .map(|p| shown(&p.display().to_string()))
+        .collect()
+}
+
+/// `names` joined; more than two as their count and the first two (owner,
+/// 2026-12-24).
+pub(crate) fn first_two(names: &[String]) -> String {
+    match names {
+        [first, second, _, ..] => {
+            format!("{} projects; first: {first}, {second}", names.len())
+        }
+        few => few.join(", "),
+    }
+}
+
+/// Projects that could not be reached, in words (story 4.51): `named` and
+/// those that may come back first, then those that are gone, and how many
+/// are, with the command that takes them off the list. Not under
+/// `user.lock` ([`part_gone`]).
+pub(crate) fn not_reached(
+    mut named: Vec<String>,
+    roots: &[RootIdentity],
+    identity: &dyn ProjectIdentity,
+) -> String {
+    let (gone, others) = part_gone(roots, identity);
+    named.extend(paths(&others));
+    let gone: Vec<String> = paths(&gone)
+        .into_iter()
+        .filter(|path| !named.contains(path))
+        .collect();
+    let (count, whose, them) = match gone.len() {
+        0 => return first_two(&named),
+        1 => (1, "whose folder no longer exists", "it"),
+        n => (n, "whose folders no longer exist", "them"),
+    };
+    named.extend(gone);
+    format!(
+        "{} ({count} {whose}: run `agentic projects forget` to take {them} off this Mac's list)",
+        first_two(&named)
+    )
 }
 
 /// Every project of the runtime base's root records whose root is
@@ -351,17 +445,20 @@ impl Scan {
 /// not checked.
 pub fn scan(places: &Places, id: &str) -> Scan {
     let mut out = Scan::default();
-    let mut roots: Vec<PathBuf> = crate::runtime::records(&places.base)
+    let mut known: Vec<RootIdentity> = crate::runtime::records(&places.base)
         .into_iter()
-        .map(|r| r.root.path)
+        .map(|r| r.root)
         .collect();
-    roots.sort();
-    roots.dedup();
-    for root in roots {
-        if !reachable(&root) {
+    known.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for root in known {
+        if !reachable(&root.path) {
             out.unreachable.push(root);
-            continue;
+        } else if roots.last() != Some(&root.path) {
+            roots.push(root.path);
         }
+    }
+    for root in roots {
         for u in am_config::account_uses(&root, id) {
             out.uses.push((root.clone(), u));
         }

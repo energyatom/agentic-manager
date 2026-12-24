@@ -50,6 +50,8 @@
 #[path = "support/widening.rs"]
 mod widening_confirm;
 use widening_confirm::ConfirmAll as _;
+#[path = "support/not_mounted.rs"]
+mod not_mounted;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -497,7 +499,7 @@ impl Kit {
         );
         let ctx = AccountsContext {
             places: env.places.clone(),
-            identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+            identity: not_mounted::identity(),
             terminal: Box::new(self.term.clone()),
             secrets: Arc::new(Recording {
                 inner: self.secrets.clone(),
@@ -2281,7 +2283,9 @@ const OLD_HOST_URL: &str = "https://old-host.example/v1";
 /// Quick 1: a renamed entry is a new id like any other: its sentence names
 /// the projects that already name `new` and the projects not checked, and
 /// its `account_listed` records the references to `new`, never those to
-/// `old` (another project naming `old` reaches the existing Account).
+/// `old` (another project naming `old` reaches the existing Account). Story
+/// 4.51: three projects not checked are a count and two paths, the one whose
+/// volume is not mounted first.
 #[tokio::test]
 async fn a_renamed_entry_shows_and_records_the_references_to_its_new_id() {
     let s = setup(true, true).await;
@@ -2289,7 +2293,12 @@ async fn a_renamed_entry_shows_and_records_the_references_to_its_new_id() {
     let names_new = s.env.naming("names-new", "clash-old-host");
     let gone = s.env.naming("gone", "clash-old-host");
     let gone_text = gone.display().to_string();
+    let dead = s.env.naming("dead", "clash-old-host");
+    let last = s.env.naming("last", "clash-old-host");
+    not_mounted::recorded_there(&s.env.places, &gone);
     std::fs::remove_dir_all(&gone).unwrap();
+    std::fs::remove_dir_all(&dead).unwrap();
+    std::fs::remove_dir_all(&last).unwrap();
 
     let (ran, _) = migrate(
         &s.env,
@@ -2309,6 +2318,16 @@ async fn a_renamed_entry_shows_and_records_the_references_to_its_new_id() {
     assert!(
         sentence.contains(&gone_text) && sentence.contains("not checked"),
         "names the project not checked: {sentence}"
+    );
+    let list = format!(
+        "3 projects; first: {gone_text}, {} (2 whose folders no longer exist",
+        dead.display()
+    );
+    assert!(sentence.contains(&list), "{sentence}");
+    assert!(
+        !ran.all().contains(&last.display().to_string()),
+        "never the third: {}",
+        ran.all()
     );
     let listed = records_of(&s.env.audit(), "account_listed", "clash-old-host");
     assert_eq!(listed.len(), 1);

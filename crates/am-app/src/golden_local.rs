@@ -37,6 +37,11 @@
 //! so no table or row noun lives here; every row is checked before any is
 //! written, and a scratch root or runtime store inside the repository or the
 //! template is refused. No other command seeds.
+//!
+//! Story 4.51 (DR-419; AD-32): when it ends, on success, failure and Ctrl-C
+//! alike, the scratch project is taken off the projects this Mac knows. Its
+//! folder and its runtime folder stay, so the commands it prints read the
+//! run's journal; `agentic gate` opens the project, which records it again.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -99,7 +104,8 @@ pub struct GoldenContext {
 
 /// `agentic golden-local <template folder> <workflow>`. Exit 0 when the run
 /// succeeded after the owner answered its gate; 1 when a server or model is
-/// missing, the copy could not be made or the run did not succeed; 2 when
+/// missing, the copy could not be made, the run did not succeed or Ctrl-C
+/// came first; 2 when
 /// it refuses (wrong arguments, an Account other than the reserved local
 /// ones, not a terminal, or `CI` set).
 pub async fn golden_local(
@@ -107,6 +113,61 @@ pub async fn golden_local(
     ctx: GoldenContext,
     out: &mut dyn Write,
     err: &mut dyn Write,
+) -> i32 {
+    let mut scratch = Scratch {
+        base: ctx.places.base.clone(),
+        made: None,
+    };
+    let code = golden_run(args, ctx, out, err, &mut scratch.made).await;
+    // Story 4.51: however it ended, and with the project closed again.
+    if let Err(why) = scratch.unregister() {
+        let _ = writeln!(
+            err,
+            "agentic golden-local: warning: the scratch project stays among the projects this Mac knows: {why}"
+        );
+    }
+    code
+}
+
+/// The scratch project once it is made, taken off the projects this Mac
+/// knows at the latest when this is dropped (a panic).
+struct Scratch {
+    base: am_domain::RuntimeBase,
+    made: Option<(PathBuf, ProjectId)>,
+}
+
+impl Scratch {
+    fn unregister(&mut self) -> Result<(), crate::runtime::Refusal> {
+        let Some((root, id)) = self.made.take() else {
+            return Ok(());
+        };
+        crate::runtime::unregister(&self.base, id, |record| {
+            if record.root.path == root {
+                return Ok(());
+            }
+            Err(crate::runtime::Refusal(format!(
+                "it is recorded at {}",
+                record.root.path.display()
+            )))
+        })
+        .map(|_| ())
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = self.unregister();
+    }
+}
+
+/// [`golden_local`] itself; `scratch` is set to the scratch project once it
+/// is made.
+async fn golden_run(
+    args: &[String],
+    ctx: GoldenContext,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    scratch: &mut Option<(PathBuf, ProjectId)>,
 ) -> i32 {
     let GoldenContext {
         places,
@@ -220,6 +281,9 @@ pub async fn golden_local(
         }
     }
     let reviewer = reviewer_model.as_deref().map(|m| (reviewing.as_slice(), m));
+    // Story 4.51: from here a Ctrl-C never ends the process with the scratch
+    // project still known. The run and the gate watch for their own.
+    let watcher = crate::stop_watch::Watcher::install();
     let (root, id) = match make_scratch(template, scratch_base, &account, &model, reviewer) {
         Ok(made) => made,
         Err(words) => {
@@ -227,6 +291,7 @@ pub async fn golden_local(
             return EXIT_ERRORS;
         }
     };
+    *scratch = Some((root.clone(), id));
     let _ = writeln!(
         out,
         "agentic golden-local: scratch project: {}",
@@ -260,6 +325,14 @@ pub async fn golden_local(
         let _ = writeln!(err, "agentic golden-local: {words}");
         return EXIT_ERRORS;
     }
+    if watcher.token().is_cancelled() {
+        let _ = writeln!(
+            err,
+            "agentic golden-local: interrupted before the run started; no run was made."
+        );
+        return EXIT_ERRORS;
+    }
+    drop(watcher);
     let layout = places.base.project(&id);
     let raw = (var(RAW_OPTION).as_deref() == Some("1"))
         .then(|| Arc::new(FileRawStream::for_project(layout.clone(), id)));

@@ -80,7 +80,7 @@ impl Known {
     }
 
     /// The one sentence the owner confirms.
-    fn sentence(&self, id: &str, keep_key: bool, scan: &Scan) -> String {
+    fn sentence(&self, id: &str, keep_key: bool, unreached: &str) -> String {
         let revoke = "it still works at the provider until you revoke it there";
         let kept = format!("(--keep-key), as the entry '{id}' of service agentic-manager");
         let key = match (self.keyless(), keep_key) {
@@ -109,7 +109,7 @@ impl Known {
         format!(
             "Removing the Account '{id}' ({}) from this Mac, for every project. {key}{other}{again}{}\nTo confirm, type the Account's id ({id}) within 2 minutes: ",
             self.destination(),
-            not_checked(scan)
+            not_checked(unreached)
         )
     }
 }
@@ -216,14 +216,14 @@ pub(super) fn remove(
             scan.uses_words()
         ));
     }
+    let unreached = scan.unreachable_words(ctx.identity.as_ref());
     if !scan.unreachable.is_empty() && !force {
         return refuse(format!(
-            "these projects this Mac knows could not be reached, and each might name the Account '{id}': {}. {NOT_REMOVED}; make them reachable and run the command again, or run `agentic accounts remove {id} --force` to remove it without checking them",
-            scan.unreachable_words()
+            "these projects this Mac knows could not be reached, and each might name the Account '{id}': {unreached}. {NOT_REMOVED}; make them reachable and run the command again, or run `agentic accounts remove {id} --force` to remove it without checking them"
         ));
     }
 
-    let sentence = known.sentence(id, keep_key, &scan);
+    let sentence = known.sentence(id, keep_key, &unreached);
     if !shown_whole(&sentence) {
         return refuse(not_shown_whole(NOT_REMOVED));
     }
@@ -234,6 +234,7 @@ pub(super) fn remove(
             "what was typed is not the Account's id '{id}'. {NOT_REMOVED}"
         ));
     }
+    ctx.terminal.discard_typed_ahead();
     ctx.terminal
         .show("Type yes to remove it (any other answer removes nothing): ");
     let answer = read_answer(&mut ctx, "yes", NOT_REMOVED)?;
@@ -249,12 +250,14 @@ pub(super) fn remove(
         standing: &standing,
         scan: &scan,
     };
-    let (now, scan) =
+    let (now, scan_now) =
         nothing_changed_since(&places, &locked, id, present, shown, "remove", NOT_REMOVED)?;
     let since = key_use::notes_after(&places, id, known.seq).map_err(stop(NOT_REMOVED))?;
     let known = Known::read(&places, &now, id).map_err(stop(NOT_REMOVED))?;
+    // The projects themselves: the sentence only counts those that are gone.
     if since.iter().any(|e| !locked.settled.contains(e))
-        || known.sentence(id, keep_key, &scan) != sentence
+        || scan_now.unreachable != scan.unreachable
+        || known.sentence(id, keep_key, &unreached) != sentence
     {
         return refuse(format!(
             "what this Mac holds of the Account '{id}', or which projects it could not reach, changed while this command waited at its prompt. {NOT_REMOVED}; run the command again"
@@ -408,12 +411,11 @@ pub(super) fn remove(
     } else {
         "Undo, in the app's History when the UI ships, brings no key back: the Account needs a new key."
     };
-    let skipped = if scan.unreachable.is_empty() {
+    let skipped = if unreached.is_empty() {
         String::new()
     } else {
         format!(
-            " With --force it did not check these projects, which could not be reached: {}.",
-            scan.unreachable_words()
+            " With --force it did not check these projects, which could not be reached: {unreached}."
         )
     };
     let _ = writeln!(

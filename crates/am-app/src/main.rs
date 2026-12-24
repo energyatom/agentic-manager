@@ -223,6 +223,12 @@ async fn app_main() {
             let code = service(&argv[1..]);
             std::process::exit(code);
         }
+        Some("projects") => {
+            // Story 4.51: the code is returned after the command dropped the
+            // user store: no `process::exit` in between.
+            let code = projects(&argv[1..]);
+            std::process::exit(code);
+        }
         Some("open") => {
             // Story 4.14: the running server opens the browser itself.
             let code = open_app(&argv[1..]);
@@ -250,7 +256,7 @@ async fn app_main() {
         Some("--version") => say(&format!("agentic {}", env!("CARGO_PKG_VERSION"))),
         _ => {
             warn(
-                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic resume | agentic status | agentic lineage <id> | agentic gate [<item id>] | agentic smoke-local | agentic golden-local <template> <workflow> | agentic stop [--release] | agentic schedules list|pause <id>|resume <id> | agentic sources load <id> | agentic export <team> --out <path> | agentic import <folder|file.zip> | agentic doctor --sandbox | agentic service install|uninstall|status | agentic open [--item <id>] | agentic spike c3|c7",
+                "usage: agentic serve [--project <path>] | agentic validate [<project>] | agentic audit export|verify | agentic accounts add|remove|list|test|migrate | agentic run <workflow> | agentic resume | agentic status | agentic lineage <id> | agentic gate [<item id>] | agentic smoke-local | agentic golden-local <template> <workflow> | agentic stop [--release] | agentic schedules list|pause <id>|resume <id> | agentic sources load <id> | agentic export <team> --out <path> | agentic import <folder|file.zip> | agentic doctor --sandbox | agentic service install|uninstall|status | agentic open [--item <id>] | agentic projects forget [--project <id|path>] | agentic spike c3|c7",
             );
             std::process::exit(2);
         }
@@ -355,6 +361,26 @@ fn owner_side() -> Result<am_app::cli::OwnerSide, i32> {
         identity: am_app::identity::system(),
         terminal: Box::new(am_app::terminal::OwnerTerminal::new()),
     })
+}
+
+/// `agentic projects forget [--project <id|path>]` (story 4.51): the command
+/// with the owner's side ([`owner_side`]).
+fn projects(args: &[String]) -> i32 {
+    use am_app::cli::{OwnerSide, ProjectsContext};
+    let OwnerSide {
+        places,
+        identity,
+        terminal,
+    } = match owner_side() {
+        Ok(owner) => owner,
+        Err(code) => return code,
+    };
+    let ctx = ProjectsContext {
+        places,
+        identity,
+        terminal,
+    };
+    am_app::cli::projects(args, ctx, &mut std::io::stdout(), &mut std::io::stderr())
 }
 
 /// `agentic accounts add|remove|list|test|migrate` (stories 2.1, 2.13; AD-15): the command

@@ -38,6 +38,25 @@ pub use crate::department::{DepartmentContext, EXPORT_USAGE, IMPORT_USAGE};
 /// `agentic golden-local` (epic 3 story 13); see [`crate::golden_local`].
 pub use crate::golden_local::{GoldenContext, golden_local, seed_test_rows};
 
+pub use crate::projects::ProjectsContext;
+
+/// `agentic projects forget` (epic 4 story 51; see [`crate::projects`]);
+/// `args` are the words after `projects`. Returns 0 (forgotten, or nothing
+/// to forget), 1 (refused, or something was kept), 2 (usage) or 130
+/// (Ctrl-C). `out`, `err` and the terminal pass through the redaction layer
+/// (AD-17).
+pub fn projects(
+    args: &[String],
+    mut ctx: ProjectsContext,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let mut out = crate::logging::Redacting::new(out);
+    let mut err = crate::logging::Redacting::new(err);
+    ctx.terminal = crate::gate::redacting_terminal(ctx.terminal);
+    crate::projects::projects_redacted(args, ctx, &mut out, &mut err)
+}
+
 /// `agentic smoke-local` (epic 3 story 26); see [`crate::smoke`].
 pub use crate::smoke::{SmokeContext, discovery_egress, smoke_local};
 
