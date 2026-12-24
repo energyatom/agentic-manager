@@ -27,7 +27,7 @@ warnings:
   - 'The ticket is not hitl, but it changes what the owner sees: the PR stays unmerged with an owner-check note.'
   - 'Playwright WebKit, Firefox and Edge are not run on the builder''s Mac; they run in CI only.'
 deferred: []
-source_seal: 3e0c98f1dc37c0f1c6e920f0c690bb0c115e83a5c5edec61e999d7a5ebad435e
+source_seal: 542034158a8b0174cd8f9b205837113947920257c03fafad690544c362c87c1a
 ---
 
 <intent-contract>
@@ -237,6 +237,24 @@ AssertionError: expected undefined to be 'refused' // Object.is equality
 
 The `AppSheet.test.tsx` race (a key, a popstate or a focus event sent before the App's listeners exist) was observed only in CI (head 8fd34ba, "undo and redo the last config edit…"); six local runs of the file passed, so it could not be made red here. Fixed by flushing effects first.
 
+### Red run (verify of a803683, 2026-12-24)
+
+Tests written and run before `web/src/sheet/SeatSheet.tsx` changed. `npx vitest run src/sheet`:
+
+```
+ FAIL  SeatSheet.test.tsx > ... > an unmount between the seat's answer and its render writes nothing (first open)
+AssertionError: expected [ { …(2) }, { …(2) }, { …(2) }, …(1) ] to have a length of +0 but got 4
+ FAIL  ... > an unmount between the answer and the render after a Reload does not write the old text over the file
+AssertionError: expected [ { …(2) } ] to have a length of +0 but got 1
+ FAIL  ... > a save whose answer cannot be read does not hide the other fields' refusals at unmount
+AssertionError: expected undefined to be 'refused' // Object.is equality
+ FAIL  ... > a Close that finishes after the sheet went away does not close whatever sheet is open now
+AssertionError: expected "vi.fn()" to not be called at all, but actually been called 1 times
+Unhandled Errors: Error: not JSON
+ Test Files  1 failed | 2 passed (3)
+      Tests  4 failed | 50 passed (54)
+```
+
 ## Plan Change Log
 
 - 2026-12-24: reopened (`status: in-review`) after the independent round-1 review of PR 262 (head 71308a5): (1) HIGH, an Undo on the project-identity entry removes `project_id` and the project then refuses to open: refuse any undo, redo or restore that changes `project_id`, and offer no Undo for that entry; (2) MEDIUM, Reload overwrote an unsaved draft: keep it; (3) MEDIUM, Esc and Close did not wait for the save, and a conflict was hidden while the banner was invalid: wait, stay open with the words, show conflicts in the invalid banner; (4) MEDIUM, a restore skipped the changed-outside check: refuse as Changed. Also: tests that an undo and a restore that would widen are refused through the editor. Only `project_id` is an identity key in company.yaml (checked against `Company` and the widening classifier).
@@ -250,6 +268,8 @@ The `AppSheet.test.tsx` race (a key, a popstate or a focus event sent before the
 - 2026-12-24 (CI): reopened (`status: in-progress`): the Web UI job failed `App.test.tsx` "asks for the pairing code when there is no launch code, then signs in": the test read the seen request paths before the Org page had fetched `/api/v1/budgets` and `/api/v1/runs`. Test-only fix: await the expected set with `waitFor`; no behaviour change. Red run: observed only in CI (the Web UI job on ba0ac41); locally 6 runs of the file passed, so it could not be made red here. The fix is the same assertion made to wait.
 
 - 2026-12-24 (review of 8fd34ba, CI): reopened (`status: in-review`): (1) MEDIUM, a sheet that unmounts while a blur save is in flight lost the refusal silently (the field already counted as saved): the unmount flush also covers fields with a save pending, waits for all of them, and says every refusal in one notice line (a later success no longer erases an earlier refusal, and a second refusal no longer replaces the first); (2) CI red on `AppSheet.test.tsx` undo/redo: the key was pressed before the App's key listener existed: effects are flushed (`await act(async () => {})`) before a key, a popstate or a focus event in the App tests. Test-only for (2).
+
+- 2026-12-24 (verify of a803683): reopened (`status: in-review`): (1) MEDIUM, when the seat GET answered, `saved` was set at once but the drafts only on the next render, so an unmount, Close or Esc in between saw every field as dirty and wrote "" (first open) or the old text over an outside edit (after Reload): the next drafts are computed once and set beside `saved`; (2) LOW, a save whose answer cannot be read made the unmount flush reject and swallow the other fields' refusals: the send reports it as a refusal instead; (3) LOW, a late `onClose` of a sheet that has already gone (Close with a save in flight, then another seat opened) closed the new sheet: the sheet no longer calls `onClose` after it unmounted. Open lows, listed in the PR body: a save that never settles blocks queued fields with no notice (the post has no timeout).
 
 ## Review Triage Log
 
@@ -315,3 +335,4 @@ Review-fix run 2026-12-24: vitest 20 files, 202 tests pass; `tsc --noEmit` clean
 - finished 2026-12-23T21:44:02Z, source cbc66aae0105
 - finished 2026-12-24T07:30:46Z, source 8f59217bbfb1
 - finished 2026-12-24T07:56:17Z, source 3e0c98f1dc37
+- finished 2026-12-24T08:14:01Z, source 542034158a8b

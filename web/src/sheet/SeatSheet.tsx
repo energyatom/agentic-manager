@@ -8,7 +8,7 @@
 // closes the sheet. Instructions are the seat's own text, so they are drawn
 // as plain text in the field and never as markup.
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import type { Api } from "../api/client";
+import type { Answer, Api } from "../api/client";
 import type { ConfigEditBody } from "../api/generated/ConfigEditBody";
 import type { EditedDto } from "../api/generated/EditedDto";
 import type { SeatSheetDto } from "../api/generated/SeatSheetDto";
@@ -111,9 +111,13 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
       const kept = draftsNow.current;
       saved.current = fresh;
       const dirty = FIELDS.filter((f) => kept[f] !== oldSaved[f]);
-      setDrafts(
-        Object.fromEntries(FIELDS.map((f) => [f, dirty.includes(f) ? kept[f] : fresh[f]])) as Record<Field, string>,
-      );
+      // The next drafts are set beside `saved` (not only on the next render),
+      // so an unmount or Close in between never sees every field as dirty.
+      const next = Object.fromEntries(
+        FIELDS.map((f) => [f, dirty.includes(f) ? kept[f] : fresh[f]]),
+      ) as Record<Field, string>;
+      draftsNow.current = next;
+      setDrafts(next);
       setDiffers(
         Object.fromEntries(dirty.filter((f) => kept[f] !== fresh[f]).map((f) => [f, fresh[f]])) as Partial<
           Record<Field, string>
@@ -159,7 +163,14 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
     const body: ConfigEditBody = { seat: seatId, field, value, beforeSha256: sha.current };
     const previous = saved.current[field];
     saved.current[field] = value;
-    const answer = await api.post<EditedDto>("/api/v1/config/edit", body);
+    // An answer that cannot be read is a refusal like any other, so the queue
+    // and the unmount flush always report every field.
+    const answer = await api.post<EditedDto>("/api/v1/config/edit", body).catch(
+      (): Answer<EditedDto> => ({
+        ok: false,
+        error: { code: "unreadable-answer", message: "The app's answer could not be read." } as never,
+      }),
+    );
     if (answer.ok) {
       sha.current = answer.data.sha256;
       setErrors(({ [field]: _refused, ...rest }) => rest);
@@ -260,7 +271,14 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
       );
     });
   };
-  useEffect(() => () => flushAll.current(), []);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      flushAll.current();
+    };
+  }, []);
 
   const note = (field: Field) =>
     differs[field] === undefined ? null : (
@@ -292,7 +310,9 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
       return;
     }
     void Promise.all(saves).then((results) => {
-      if (results.every(Boolean)) onClose();
+      // A sheet that has gone away (another seat opened meanwhile) never
+      // closes the sheet that is open now.
+      if (alive.current && results.every(Boolean)) onClose();
     });
   };
 

@@ -41,16 +41,31 @@ const STATUS = {
 
 type Post = (path: string, body: unknown) => Answer<unknown>;
 
-function rig(opts: { sheet?: Answer<unknown>; post?: Post; postLater?: (path: string, body: unknown) => Promise<Answer<unknown>> } = {}) {
+function rig(
+  opts: {
+    sheet?: Answer<unknown>;
+    post?: Post;
+    postLater?: (path: string, body: unknown) => Promise<Answer<unknown>>;
+    // Runs right after the sheet's own handler of a seat answer, before React renders it.
+    afterSeatGet?: () => void;
+  } = {},
+) {
   const posts: Array<{ path: string; body: unknown }> = [];
   let sheet: Answer<unknown> = opts.sheet ?? { ok: true, status: 200, data: SHEET };
   const gets: string[] = [];
   const api: Api = {
-    get: async <T,>(path: string) => {
+    get: <T,>(path: string): Promise<Answer<T>> => {
       gets.push(path);
-      if (path === "/api/v1/seats/alpha") return sheet as Answer<T>;
-      if (path === "/api/v1/sources/drops/status") return { ok: true, status: 200, data: STATUS } as Answer<T>;
-      return { ok: false, error: { code: "not-found", message: "no such route" } as never };
+      if (path === "/api/v1/seats/alpha") {
+        const answer = Promise.resolve(sheet as Answer<T>);
+        const hook = opts.afterSeatGet;
+        if (hook !== undefined) queueMicrotask(() => void answer.then(hook));
+        return answer;
+      }
+      if (path === "/api/v1/sources/drops/status") {
+        return Promise.resolve({ ok: true, status: 200, data: STATUS } as Answer<T>);
+      }
+      return Promise.resolve({ ok: false, error: { code: "not-found", message: "no such route" } as never });
     },
     post: async <T,>(path: string, body: unknown) => {
       posts.push({ path, body });
@@ -591,6 +606,71 @@ describe("a skipped blur save is never lost", () => {
     await act(async () => {});
     expect(edits.getSnapshot().notice?.kind).toBe("refused");
     expect(edits.getSnapshot().notice?.text).toContain("Instructions");
+  });
+
+  it("an unmount between the seat's answer and its render writes nothing (first open)", async () => {
+    let r: ReturnType<typeof rig> | undefined;
+    r = rig({ afterSeatGet: () => r?.view.unmount() });
+    await act(async () => {});
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(r.posts).toHaveLength(0);
+  });
+
+  it("an unmount between the answer and the render after a Reload does not write the old text over the file", async () => {
+    let armed = false;
+    let r: ReturnType<typeof rig> | undefined;
+    r = rig({
+      afterSeatGet: () => {
+        if (!armed) return;
+        armed = false;
+        r?.view.unmount();
+      },
+    });
+    await screen.findByRole("textbox", { name: "Instructions" });
+    r.setSheet({ ok: true, status: 200, data: { ...SHEET, instructions: "Theirs.\n", sha256: SHA2 } });
+    armed = true;
+    act(() => r?.edits.bump());
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(armed).toBe(false);
+    expect(r.posts).toHaveLength(0);
+  });
+
+  it("a save whose answer cannot be read does not hide the other fields' refusals at unmount", async () => {
+    const { edits, view } = rig({
+      postLater: (_path, body) =>
+        (body as { field: string }).field === "instructions"
+          ? Promise.reject(new Error("not JSON"))
+          : Promise.resolve({
+              ok: false,
+              error: { code: "config-invalid", message: "That would leave the file invalid." } as never,
+            }),
+    });
+    await screen.findByRole("textbox", { name: "Instructions" });
+    fireEvent.click(within(sheetEl()).getByRole("button", { name: "More" }));
+    fireEvent.change(box("Instructions"), { target: { value: "A words." } });
+    fireEvent.change(box("Goal"), { target: { value: "B words." } });
+    view.unmount();
+    await waitFor(() => expect(edits.getSnapshot().notice?.kind).toBe("refused"));
+    await act(async () => {});
+    const text = edits.getSnapshot().notice?.text ?? "";
+    expect(text).toContain("Instructions");
+    expect(text).toContain("Goal");
+  });
+
+  it("a Close that finishes after the sheet went away does not close whatever sheet is open now", async () => {
+    let release: (a: Answer<unknown>) => void = () => {};
+    const { posts, onClose, view } = rig({
+      postLater: () => new Promise<Answer<unknown>>((resolve) => (release = resolve)),
+    });
+    const field = (await screen.findByRole("textbox", { name: "Instructions" })) as HTMLTextAreaElement;
+    fireEvent.change(field, { target: { value: "Typed." } });
+    fireEvent.click(within(sheetEl()).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    view.unmount();
+    await act(async () => {
+      release({ ok: true, status: 200, data: { entry: { id: "e1" }, sha256: SHA2, label: "Instructions" } });
+    });
+    expect(onClose).not.toHaveBeenCalled();
   });
 
   it("an unmount whose save is refused says so in the notice line", async () => {
