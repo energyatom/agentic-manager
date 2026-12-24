@@ -379,6 +379,17 @@ hitl = false
 risk = "high"
 
 [[entry]]
+id = 56
+type = "story"
+title = "Outside edits and startup that widen wait for the two-step confirmation (part b: 4.18b)"
+description = "(4.18 part b, '4.18b'; entry 56 split from story 18 on 2026-12-24, tooling: two plans named story 18, so `tickets.py status` refused the tree; already built, no change of scope.) Story 18's part b, as in `story-outside-edits-and-startup-that-widen-wait-for-the-two-step-confirmation-part-b-plan.md`."
+verify = "As story 18's verify, for the part b items its plan lists; built under that plan."
+covers = ["R18"]
+after = [18]
+hitl = false
+risk = "high"
+
+[[entry]]
 id = 37
 type = "story"
 title = "Outside edits and startup that widen wait for the two-step confirmation (part c: 4.18c)"
