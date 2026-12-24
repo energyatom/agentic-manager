@@ -1,0 +1,309 @@
+//! The seat sheet's routes (story 5.3; R4; AD-15, AD-16).
+//!
+//! - `GET /api/v1/seats/{id}` (CLI class, a read): the sheet's contents and
+//!   the sha256 of the seat file they were read at.
+//! - `POST /api/v1/config/edit {seat, field, value, beforeSha256}`,
+//!   `POST /api/v1/config/undo {entryId?}`, `POST /api/v1/config/redo {}`
+//!   and `POST /api/v1/config/restore {entryId}` (UI class: a session, its
+//!   CSRF value and the served Origin; the CLI token is refused by the
+//!   guard, 403 `ui-class-only`). Each hands am-app's [`ConfigEditor`] the
+//!   owner as a person; the editor writes through the config writer, whose
+//!   History records it. An edit carries the hash it was read at: a file
+//!   changed since is refused as `config-changed` and nothing is written.
+//! - `GET /api/v1/config/history` and `GET /api/v1/config/outside` (CLI
+//!   class, reads): Settings › History, and whether a file changed outside
+//!   the app or does not load.
+//!
+//! No engine, Assistant, Proposal, import or CLI path reaches the editor's
+//! writes: only these UI-class handlers hold it, and they hand in the person
+//! (AD-15).
+
+use am_api::{
+    ConfigEditBody, EditedDto, HistoryDto, OutsideDto, RestoreBody, SeatSheetDto, UndoBody,
+    UndoneDto,
+};
+use am_domain::Actor;
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+
+use crate::envelope;
+use crate::redacted;
+use crate::state::AppState;
+
+/// Why the editor refused, as the route answers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditRefusalKind {
+    /// No such seat (an edit) or no such History entry (undo, restore).
+    NotFound,
+    /// A field the sheet does not edit.
+    NotEditable,
+    /// The file changed on disk since it was read (an outside edit waits
+    /// for Reload, or the hash is old).
+    Changed,
+    /// The change would leave the project invalid.
+    Invalid,
+    /// Refused on a rule: an agent, a widening, a secret-looking value.
+    Refused,
+    /// The value is what the file holds already.
+    NoChange,
+    NothingToUndo,
+    NothingToRedo,
+    /// Anything else, after which nothing is known to be written.
+    Failed,
+}
+
+/// A refusal of am-app's editor: its kind and its words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditRefusal {
+    pub kind: EditRefusalKind,
+    pub words: String,
+}
+
+/// Story 5.3: am-app's seat sheet editor. Its writes' only callers are this
+/// module's UI-class handlers, which hand in the person.
+pub trait ConfigEditor: Send + Sync {
+    /// The sheet of seat `id`, `Ok(None)` when there is none, or why the
+    /// config cannot be read. Writes nothing.
+    fn seat(&self, id: &str) -> Result<Option<SeatSheetDto>, String>;
+    /// Sets `field` of seat `seat` to `value`, built on the file whose bytes
+    /// hash to `before_sha256`.
+    fn edit(
+        &self,
+        by: Actor,
+        seat: &str,
+        field: &str,
+        value: &str,
+        before_sha256: &str,
+    ) -> Result<EditedDto, EditRefusal>;
+    /// Undoes `entry_id`, or (`None`) the last edit of this run of the app.
+    fn undo(&self, by: Actor, entry_id: Option<&str>) -> Result<UndoneDto, EditRefusal>;
+    /// Puts back what the last undo took away.
+    fn redo(&self, by: Actor) -> Result<UndoneDto, EditRefusal>;
+    /// Writes an older entry's bytes back, as a new entry.
+    fn restore(&self, by: Actor, entry_id: &str) -> Result<UndoneDto, EditRefusal>;
+    /// Every entry, newest first. Writes nothing.
+    fn history(&self) -> Result<HistoryDto, String>;
+    /// Whether a file changed outside the app or does not load. Writes
+    /// nothing.
+    fn outside(&self) -> Result<OutsideDto, String>;
+}
+
+/// The person who edits: the owner at the app's window (AD-15; the writer
+/// and the store refuse any other actor).
+fn owner() -> Actor {
+    Actor::Human {
+        person: "owner".into(),
+        hat: "Owner".into(),
+    }
+}
+
+fn unavailable() -> Response {
+    envelope::error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "no-config-editor",
+        "This server has no open project whose config the sheet can edit. Nothing was written.",
+        Some("Open a project with `agentic serve --project <folder>`."),
+    )
+}
+
+fn unreadable(why: &str) -> Response {
+    envelope::error(
+        StatusCode::CONFLICT,
+        "config-unreadable",
+        &format!(
+            "The config cannot be read: {}",
+            redacted::text(why)
+                .lines()
+                .next()
+                .unwrap_or("it does not load")
+        ),
+        Some("Fix the file the banner names, then try again."),
+    )
+}
+
+/// `refusal` as the route answers it; `entry` says whether the thing that
+/// was not found is a History entry (undo, restore) or a seat (edit).
+fn refusal_response(r: EditRefusal, entry: bool) -> Response {
+    let words = redacted::text(&r.words);
+    match r.kind {
+        EditRefusalKind::NotFound if entry => envelope::error(
+            StatusCode::NOT_FOUND,
+            "entry-not-found",
+            &words,
+            Some("Open Settings › History for the entries there are."),
+        ),
+        EditRefusalKind::NotFound => envelope::error(
+            StatusCode::NOT_FOUND,
+            "seat-not-found",
+            &words,
+            Some("Pick a seat from the org chart."),
+        ),
+        EditRefusalKind::NotEditable => envelope::error(
+            StatusCode::BAD_REQUEST,
+            "field-not-editable",
+            &words,
+            Some("The sheet edits name, description, goal, backstory and instructions."),
+        ),
+        EditRefusalKind::Changed => envelope::error(
+            StatusCode::CONFLICT,
+            "config-changed",
+            &words,
+            Some(
+                "Reload the change made outside the app, then edit again; your text is kept on screen.",
+            ),
+        ),
+        EditRefusalKind::Invalid => envelope::error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "config-invalid",
+            &words,
+            Some("Change the text so the file stays valid, then leave the field again."),
+        ),
+        EditRefusalKind::Refused => {
+            envelope::error(StatusCode::FORBIDDEN, "edit-refused", &words, None)
+        }
+        EditRefusalKind::NoChange => {
+            envelope::error(StatusCode::CONFLICT, "no-change", &words, None)
+        }
+        EditRefusalKind::NothingToUndo => envelope::error(
+            StatusCode::CONFLICT,
+            "nothing-to-undo",
+            &words,
+            Some("Settings › History lists older changes, each with Restore."),
+        ),
+        EditRefusalKind::NothingToRedo => {
+            envelope::error(StatusCode::CONFLICT, "nothing-to-redo", &words, None)
+        }
+        EditRefusalKind::Failed => envelope::error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "edit-failed",
+            &words,
+            Some("Run `agentic status` before trying again."),
+        ),
+    }
+}
+
+/// Runs `work` off the async runtime (the editor reads and writes files).
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    tokio::task::spawn_blocking(work).await.ok()
+}
+
+/// `GET /api/v1/seats/{id}`.
+pub(crate) async fn seat(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let Some(editor) = state.config_editor() else {
+        return unavailable();
+    };
+    match blocking(move || editor.seat(&id)).await {
+        Some(Ok(Some(sheet))) => redacted::json(StatusCode::OK, &sheet),
+        Some(Ok(None)) => envelope::error(
+            StatusCode::NOT_FOUND,
+            "seat-not-found",
+            "There is no seat with that id in this project.",
+            Some("Pick a seat from the org chart."),
+        ),
+        Some(Err(why)) => unreadable(&why),
+        None => envelope::internal(),
+    }
+}
+
+/// `GET /api/v1/config/history`.
+pub(crate) async fn history(State(state): State<AppState>) -> Response {
+    let Some(editor) = state.config_editor() else {
+        return unavailable();
+    };
+    match blocking(move || editor.history()).await {
+        Some(Ok(dto)) => redacted::json(StatusCode::OK, &dto),
+        Some(Err(why)) => envelope::error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "history-unreadable",
+            &redacted::text(&why),
+            Some("Run `agentic status` to see the store's own words."),
+        ),
+        None => envelope::internal(),
+    }
+}
+
+/// `GET /api/v1/config/outside`.
+pub(crate) async fn outside(State(state): State<AppState>) -> Response {
+    let Some(editor) = state.config_editor() else {
+        return unavailable();
+    };
+    match blocking(move || editor.outside()).await {
+        Some(Ok(dto)) => redacted::json(StatusCode::OK, &dto),
+        Some(Err(why)) => unreadable(&why),
+        None => envelope::internal(),
+    }
+}
+
+/// `POST /api/v1/config/edit`: the guard has checked the session, its CSRF
+/// value and the Origin (UI class).
+pub(crate) async fn edit(State(state): State<AppState>, body: Bytes) -> Response {
+    let Some(editor) = state.config_editor() else {
+        return unavailable();
+    };
+    let Ok(ConfigEditBody {
+        seat,
+        field,
+        value,
+        before_sha256,
+    }) = serde_json::from_slice::<ConfigEditBody>(&body)
+    else {
+        return envelope::bad_request(
+            "The body must be JSON {\"seat\": \"<id>\", \"field\": \"<field>\", \"value\": \"<text>\", \"beforeSha256\": \"<hash>\"}.",
+        );
+    };
+    let done = blocking(move || editor.edit(owner(), &seat, &field, &value, &before_sha256)).await;
+    match done {
+        Some(Ok(dto)) => redacted::json(StatusCode::OK, &dto),
+        Some(Err(r)) => refusal_response(r, false),
+        None => envelope::internal(),
+    }
+}
+
+fn answer(done: Option<Result<UndoneDto, EditRefusal>>) -> Response {
+    match done {
+        Some(Ok(dto)) => redacted::json(StatusCode::OK, &dto),
+        Some(Err(r)) => refusal_response(r, true),
+        None => envelope::internal(),
+    }
+}
+
+/// `POST /api/v1/config/undo`.
+pub(crate) async fn undo(State(state): State<AppState>, body: Bytes) -> Response {
+    let Some(editor) = state.config_editor() else {
+        return unavailable();
+    };
+    let parsed: UndoBody = if body.is_empty() {
+        UndoBody::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(b) => b,
+            Err(_) => {
+                return envelope::bad_request(
+                    "The body must be JSON {} or {\"entryId\": \"<History entry>\"}.",
+                );
+            }
+        }
+    };
+    answer(blocking(move || editor.undo(owner(), parsed.entry_id.as_deref())).await)
+}
+
+/// `POST /api/v1/config/redo`.
+pub(crate) async fn redo(State(state): State<AppState>) -> Response {
+    let Some(editor) = state.config_editor() else {
+        return unavailable();
+    };
+    answer(blocking(move || editor.redo(owner())).await)
+}
+
+/// `POST /api/v1/config/restore {entryId}`.
+pub(crate) async fn restore(State(state): State<AppState>, body: Bytes) -> Response {
+    let Some(editor) = state.config_editor() else {
+        return unavailable();
+    };
+    let Ok(RestoreBody { entry_id }) = serde_json::from_slice::<RestoreBody>(&body) else {
+        return envelope::bad_request("The body must be JSON {\"entryId\": \"<History entry>\"}.");
+    };
+    answer(blocking(move || editor.restore(owner(), &entry_id)).await)
+}

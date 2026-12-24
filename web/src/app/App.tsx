@@ -7,12 +7,33 @@
 // to it; the session's events WebSocket brings its confirm tokens, held in a
 // `TokenWaiter` in memory only. Moving between routes stays inside the page
 // (a page load would drop the in-memory sign-in).
-import { useEffect, useRef, useState } from "react";
+//
+// Story 5.3: the seat sheet (`#seat=<id>`, Esc closes), the Undo toast,
+// Cmd+Z and Shift+Cmd+Z, and the banner for a config file that changed
+// outside the app. The server has no push for it, so the page asks
+// `GET /api/v1/config/outside` at sign-in, every few seconds, when the window
+// regains focus and after an undo or a Reload.
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { type Api, createApi, getHold, getOrg } from "../api/client";
 import { connectEvents, EventBus, type EventSocket } from "../api/events";
 import type { OrgDto } from "../api/generated/OrgDto";
+import type { OutsideDto } from "../api/generated/OutsideDto";
 import { pairWithCode, type SignInEnv, type SignInResult, signInFromLocation } from "../api/session";
-import { landingPath, TokenWaiter } from "../confirm/confirm";
+import {
+  confirmReview,
+  keepCurrentAccess,
+  landingPath,
+  type Refusal as ConfirmRefusal,
+  reloadOutside,
+  TokenWaiter,
+} from "../confirm/confirm";
+import { WideningDialog } from "../confirm/WideningDialog";
+import type { UntrustedTextDto } from "../api/generated/UntrustedTextDto";
+import type { OpenTarget } from "../pages/OrgPage";
+import { EditsStore, inTextField, shortcutOf } from "../sheet/edits";
+import { SeatSheet } from "../sheet/SeatSheet";
+import { UndoToast } from "../sheet/UndoToast";
+import { ConfigBanner } from "./ConfigBanner";
 import { type HoldView, holdViewOf } from "./HoldBanner";
 import { PairingForm, type Refusal } from "./PairingForm";
 import { routeFor } from "./routes";
@@ -23,7 +44,211 @@ type State =
   | { kind: "needs-pairing"; refusal: Refusal | null }
   | { kind: "loading-org" }
   | { kind: "org-failed"; refusal: Refusal }
-  | { kind: "ready"; org: OrgDto; api: Api };
+  | { kind: "ready"; org: OrgDto; api: Api; edits: EditsStore; outside: OutsideDto | null };
+
+/** How often the page asks whether a config file changed outside the app. */
+export const OUTSIDE_POLL_MS = 4000;
+
+const SEAT_HASH = /^#seat=(.+)$/;
+
+function seatOfHash(hash: string): string | null {
+  const found = SEAT_HASH.exec(hash);
+  if (found === null || found[1] === undefined) return null;
+  try {
+    return decodeURIComponent(found[1]);
+  } catch {
+    return null;
+  }
+}
+
+/** What Reload is waiting on: a widening to confirm (the held page's dialog, reused). */
+interface Review {
+  requestId: string;
+  sentences: UntrustedTextDto[];
+  words: string;
+  sourceIdsToType: string[];
+}
+
+interface ReadyProps {
+  org: OrgDto;
+  api: Api;
+  edits: EditsStore;
+  initialOutside: OutsideDto | null;
+  hold: HoldView;
+  path: string;
+  navigate(path: string): void;
+  bus: EventBus;
+  waiter: TokenWaiter;
+  refreshHold(then?: string): void;
+}
+
+function Ready({ org, api, edits, initialOutside, hold, path, navigate, bus, waiter, refreshHold }: ReadyProps) {
+  const route = routeFor(path);
+  const snap = useSyncExternalStore(edits.subscribe, edits.getSnapshot);
+  const [outside, setOutside] = useState<OutsideDto | null>(initialOutside);
+  const [sheet, setSheet] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [refusal, setRefusal] = useState<string | null>(null);
+  const [review, setReview] = useState<Review | null>(null);
+  const [confirming, setConfirming] = useState(false);
+  const [dialogRefusal, setDialogRefusal] = useState<ConfirmRefusal | null>(null);
+  const lastRevision = useRef(snap.revision);
+
+  const readOutside = useCallback(async () => {
+    const answer = await api.get<OutsideDto>("/api/v1/config/outside");
+    setOutside(answer.ok ? answer.data : null);
+  }, [api]);
+
+  // The page asks again every few seconds and when the window is looked at.
+  useEffect(() => {
+    const timer = setInterval(() => void readOutside(), OUTSIDE_POLL_MS);
+    const onFocus = () => void readOutside();
+    window.addEventListener("focus", onFocus);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [readOutside]);
+
+  // An undo, a redo or a Reload moved the config: ask again.
+  useEffect(() => {
+    if (snap.revision === lastRevision.current) return;
+    lastRevision.current = snap.revision;
+    void readOutside();
+  }, [snap.revision, readOutside]);
+
+  // Cmd+Z and Shift+Cmd+Z act on the config from anywhere but a text field,
+  // which keeps its own undo.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const shortcut = shortcutOf(event);
+      if (shortcut === null) return;
+      if (inTextField(event.target as Element | null) || inTextField(document.activeElement)) return;
+      event.preventDefault();
+      void (shortcut === "undo" ? edits.undo() : edits.redo());
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [edits]);
+
+  // Back and Forward move the sheet with the address.
+  useEffect(() => {
+    const sync = () => setSheet(seatOfHash(window.location.hash));
+    window.addEventListener("popstate", sync);
+    window.addEventListener("hashchange", sync);
+    return () => {
+      window.removeEventListener("popstate", sync);
+      window.removeEventListener("hashchange", sync);
+    };
+  }, []);
+
+  const openSheet = (target: OpenTarget) => {
+    window.history.pushState(null, "", `#${target.kind}=${encodeURIComponent(target.id)}`);
+    if (target.kind === "seat") setSheet(target.id);
+  };
+
+  const closeSheet = () => {
+    const id = sheet;
+    window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    setSheet(null);
+    if (id !== null) {
+      const card = [...document.querySelectorAll<HTMLElement>("[data-node-id]")].find(
+        (el) => el.dataset.nodeId === `seat:${id}`,
+      );
+      card?.focus();
+    }
+  };
+
+  const finishReload = () => {
+    edits.clearConflicts();
+    edits.bump();
+    refreshHold();
+  };
+
+  const reload = async () => {
+    if (busy) return;
+    setBusy(true);
+    setRefusal(null);
+    const out = await reloadOutside(api, waiter);
+    setBusy(false);
+    if (out.kind === "taken-in") return finishReload();
+    if (out.kind === "refused") {
+      setRefusal(out.fix ? `${out.message} ${out.fix}` : out.message);
+      void readOutside();
+      return;
+    }
+    const { requestId, sentences, words, sourceIdsToType } = out;
+    setDialogRefusal(null);
+    setReview({ requestId, sentences, words, sourceIdsToType });
+  };
+
+  const confirm = async (typed: string[]) => {
+    if (review === null || confirming) return;
+    setConfirming(true);
+    const done = await confirmReview(api, waiter, review.requestId, typed);
+    setConfirming(false);
+    if (done.ok) {
+      setReview(null);
+      return finishReload();
+    }
+    setDialogRefusal(done.fix === undefined ? { message: done.message } : { message: done.message, fix: done.fix });
+    void readOutside();
+  };
+
+  const keep = () => {
+    keepCurrentAccess(waiter);
+    setReview(null);
+    setDialogRefusal(null);
+  };
+
+  const current = hold.kind === "held" ? hold.hold : null;
+  const showSheet = sheet !== null && route.path === "/";
+
+  return (
+    <Shell
+      org={org}
+      hold={hold}
+      route={route}
+      navigate={navigate}
+      banner={
+        <ConfigBanner
+          outside={outside}
+          conflicts={snap.conflicts}
+          busy={busy}
+          refusal={refusal}
+          onReload={() => void reload()}
+        />
+      }
+    >
+      {route.render({
+        org,
+        bus,
+        hold: current,
+        api,
+        waiter,
+        navigate,
+        refreshHold,
+        edits,
+        openSheet,
+      })}
+      {showSheet && <SeatSheet key={sheet} api={api} seatId={sheet} edits={edits} onClose={closeSheet} />}
+      <UndoToast edits={edits} />
+      {review !== null && (
+        <WideningDialog
+          open
+          sentences={review.sentences}
+          words={review.words}
+          sourceIdsToType={review.sourceIdsToType}
+          pageCount={review.sentences.length}
+          busy={confirming}
+          refusal={dialogRefusal}
+          onKeep={keep}
+          onConfirm={(typed) => void confirm(typed)}
+        />
+      )}
+    </Shell>
+  );
+}
 
 export function App({ env }: { env: SignInEnv }) {
   const [state, setState] = useState<State>({ kind: "signing-in" });
@@ -57,7 +282,11 @@ export function App({ env }: { env: SignInEnv }) {
     if (env.openSocket !== undefined && env.eventsUrl !== undefined && socket.current === null) {
       socket.current = connectEvents(env.openSocket, env.eventsUrl, result.csrf, waiter.current, bus.current);
     }
-    const [answer, read] = await Promise.all([getOrg(api), getHold(api)]);
+    const [answer, read, outside] = await Promise.all([
+      getOrg(api),
+      getHold(api),
+      api.get<OutsideDto>("/api/v1/config/outside"),
+    ]);
     if (!answer.ok) {
       const { message, fix } = answer.error;
       return setState({ kind: "org-failed", refusal: fix ? { message, fix } : { message } });
@@ -68,7 +297,13 @@ export function App({ env }: { env: SignInEnv }) {
     if (landing !== env.pathname) env.replaceUrl(landing);
     here.current = landing;
     setPath(landing);
-    setState({ kind: "ready", org: answer.data, api });
+    setState({
+      kind: "ready",
+      org: answer.data,
+      api,
+      edits: new EditsStore(api),
+      outside: outside.ok ? outside.data : null,
+    });
   };
 
   useEffect(() => {
@@ -115,18 +350,25 @@ export function App({ env }: { env: SignInEnv }) {
         </main>
       );
     case "ready": {
-      const route = routeFor(path);
       const refreshHold = (then?: string) => {
         void getHold(state.api).then((read) => {
           setHold(holdViewOf(read));
           if (then !== undefined) navigate(then);
         });
       };
-      const current = hold.kind === "held" ? hold.hold : null;
       return (
-        <Shell org={state.org} hold={hold} route={route} navigate={navigate}>
-          {route.render({ org: state.org, bus: bus.current, hold: current, api: state.api, waiter: waiter.current, navigate, refreshHold })}
-        </Shell>
+        <Ready
+          org={state.org}
+          api={state.api}
+          edits={state.edits}
+          initialOutside={state.outside}
+          hold={hold}
+          path={path}
+          navigate={navigate}
+          bus={bus.current}
+          waiter={waiter.current}
+          refreshHold={refreshHold}
+        />
       );
     }
   }

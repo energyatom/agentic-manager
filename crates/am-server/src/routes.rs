@@ -121,6 +121,8 @@ fn shipped() -> Vec<Route> {
         Route::read("/assets/{file}", Page, assets::asset),
         // Story 5.20: the held-project page (web/src/pages/HoldPage.tsx).
         Route::read("/hold", Page, assets::index),
+        // Story 5.3: Settings › History (web/src/pages/HistoryPage.tsx).
+        Route::read("/settings/history", Page, assets::index),
         Route::change("/api/v1/session", Exchange, session),
         Route::change("/api/v1/pair", Exchange, pair),
         Route::read("/api/v1/health", CliClass, health),
@@ -187,6 +189,27 @@ fn shipped() -> Vec<Route> {
         // the hold, a read.
         Route::change("/api/v1/config/reload", UiClass, crate::reload::reload),
         Route::read("/api/v1/config/hold", CliClass, crate::reload::hold),
+        // Story 5.3 (AD-15): the seat sheet. Reads are CLI class; every
+        // write (edit, undo, redo, restore) is UI class, the owner's.
+        Route::read("/api/v1/seats/{id}", CliClass, crate::config_edit::seat),
+        Route::read(
+            "/api/v1/config/history",
+            CliClass,
+            crate::config_edit::history,
+        ),
+        Route::read(
+            "/api/v1/config/outside",
+            CliClass,
+            crate::config_edit::outside,
+        ),
+        Route::change("/api/v1/config/edit", UiClass, crate::config_edit::edit),
+        Route::change("/api/v1/config/undo", UiClass, crate::config_edit::undo),
+        Route::change("/api/v1/config/redo", UiClass, crate::config_edit::redo),
+        Route::change(
+            "/api/v1/config/restore",
+            UiClass,
+            crate::config_edit::restore,
+        ),
         // Story 4.11b: import Proposals, applied from the UI class only.
         Route::read("/api/v1/imports", CliClass, crate::import::list),
         Route::change("/api/v1/imports/{id}/apply", UiClass, crate::import::apply),

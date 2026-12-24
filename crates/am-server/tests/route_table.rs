@@ -146,6 +146,17 @@ fn expected() -> Vec<RouteSpec> {
         ),
         // Story 4.14: `agentic open`, the CLI token only.
         spec("POST", "/api/v1/open", RouteClass::CliClass, true),
+        // Story 5.3 (R4, AD-15): the seat sheet and Settings › History.
+        // The sheet, History and the outside-change state are reads; every
+        // write is a person's, UI class, and changes state.
+        spec("GET", "/settings/history", RouteClass::Page, false),
+        spec("GET", "/api/v1/seats/{id}", RouteClass::CliClass, false),
+        spec("GET", "/api/v1/config/history", RouteClass::CliClass, false),
+        spec("GET", "/api/v1/config/outside", RouteClass::CliClass, false),
+        spec("POST", "/api/v1/config/edit", RouteClass::UiClass, true),
+        spec("POST", "/api/v1/config/undo", RouteClass::UiClass, true),
+        spec("POST", "/api/v1/config/redo", RouteClass::UiClass, true),
+        spec("POST", "/api/v1/config/restore", RouteClass::UiClass, true),
     ]
 }
 

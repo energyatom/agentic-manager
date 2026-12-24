@@ -101,6 +101,12 @@
   white-space: pre-wrap;
 }
 
+.untrusted-pre {
+  margin: 0;
+  font-size: var(--callout-size);
+  line-height: var(--callout-line);
+}
+
 .untrusted-text + .untrusted-text {
   margin-top: var(--space-2);
 }

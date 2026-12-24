@@ -949,6 +949,9 @@ async fn serve(args: &Args) -> i32 {
                 &o.store,
                 o.layout.knowledge_dir(),
             ))
+            // Story 5.3 (AD-15, AD-16): the seat sheet's edit, undo, redo
+            // and restore, through the UI-class routes only.
+            .config_editor(am_app::config_edit::editor(&PathBuf::from(p), &o.store))
             // Story 4.2 (AD-9): the caps the budgets route shows, from the
             // project's current config.
             .budget_source(Arc::new(am_app::budgets::ProjectBudgets::new(

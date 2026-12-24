@@ -7,20 +7,20 @@ import type { ConfigHoldDto } from "../api/generated/ConfigHoldDto";
 import type { OrgDto } from "../api/generated/OrgDto";
 import type { TokenWaiter } from "../confirm/confirm";
 import type { EventBus } from "../api/events";
+import { HistoryPage } from "../pages/HistoryPage";
 import { HoldPage } from "../pages/HoldPage";
 import type { OpenTarget } from "../pages/OrgPage";
 import { OrgRoute } from "../pages/OrgRoute";
-
-/**
- * Story 5.2 (plan D7): the seat and team sheets are later stories, so Return
- * on the chart sets the address fragment they will read (`#seat=<id>`,
- * `#team=<id>`), and Back undoes it. No server route is involved.
- */
-function openSheet(target: OpenTarget): void {
-  window.history.pushState(null, "", `#${target.kind}=${encodeURIComponent(target.id)}`);
-}
+import type { EditsStore } from "../sheet/edits";
 
 export interface RouteContext {
+  /** Story 5.3: the edit session the sheet, the toast and History share. */
+  edits: EditsStore;
+  /**
+   * Story 5.3: Return on the chart. A seat opens its sheet over the page
+   * (`#seat=<id>`; Back and Esc close it); a team's sheet is a later story.
+   */
+  openSheet(target: OpenTarget): void;
   org: OrgDto;
   /** Story 5.2: the events socket's frames other than confirm tokens. */
   bus: EventBus;
@@ -48,7 +48,13 @@ export const ROUTES: AppRoute[] = [
   {
     path: "/",
     label: "Org",
-    render: ({ org, api, bus }) => <OrgRoute org={org} api={api} bus={bus} onOpen={openSheet} />,
+    render: ({ org, api, bus, openSheet }) => <OrgRoute org={org} api={api} bus={bus} onOpen={openSheet} />,
+  },
+  // Story 5.3: Settings, whose first page is History (config changes, Undo, Restore).
+  {
+    path: "/settings/history",
+    label: "Settings",
+    render: ({ api, edits }) => <HistoryPage api={api} edits={edits} />,
   },
   // Story 5.20: the held-project page; reached from the hold, not the sidebar.
   {
@@ -89,5 +95,5 @@ export const NAV: NavEntry[] = [
   { label: "Connectors", glyph: "⇄" },
   { label: "Dashboards", glyph: "◫" },
   { label: "Models & Costs", glyph: "¤" },
-  { label: "Settings", glyph: "⚙" },
+  { label: "Settings", glyph: "⚙", path: "/settings/history" },
 ];

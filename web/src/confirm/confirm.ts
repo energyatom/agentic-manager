@@ -188,6 +188,49 @@ export async function confirmReview(
   return { ok: true };
 }
 
+/**
+ * Story 5.3 (AD-16): what the changed-on-disk banner's Reload came to. A
+ * change that widens nothing is taken in by the one call (200); one that
+ * widens answers 202 and goes on to the same two-step confirmation the held
+ * page uses (`confirmReview` with `requestId`).
+ */
+export type ReloadOutcome =
+  | { kind: "taken-in" }
+  | {
+      kind: "review";
+      requestId: string;
+      sentences: UntrustedTextDto[];
+      words: string;
+      sourceIdsToType: string[];
+    }
+  | { kind: "refused"; message: string; fix?: string };
+
+/** The banner's Reload: call 1 of the UI-class reload, waiting for the token when it widens. */
+export async function reloadOutside(api: Api, waiter: TokenWaiter, waitMs = TOKEN_WAIT_MS): Promise<ReloadOutcome> {
+  const answer = await api.post<ConfirmIssuedDto>(RELOAD_PATH, {});
+  if (!answer.ok) {
+    const { message, fix } = answer.error;
+    return fix ? { kind: "refused", message, fix } : { kind: "refused", message };
+  }
+  if (answer.status !== 202) return { kind: "taken-in" };
+  const issued = answer.data;
+  if (!(await waiter.wait(issued.requestId, waitMs))) {
+    waiter.clear();
+    return {
+      kind: "refused",
+      message: "The confirmation did not reach this window, so nothing can be confirmed here. Nothing was written.",
+      fix: "Reload this page, then try again.",
+    };
+  }
+  return {
+    kind: "review",
+    requestId: issued.requestId,
+    sentences: issued.preview?.widenings ?? [],
+    words: issued.words,
+    sourceIdsToType: issued.sourceIdsToType ?? [],
+  };
+}
+
 /** The words the untrusted well wears (DESIGN "Untrusted well"). */
 export const UNTRUSTED_LABEL = "⚠ Untrusted · from the project's files";
 

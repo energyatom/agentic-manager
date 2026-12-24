@@ -134,13 +134,18 @@ describe("the app shell", () => {
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
     await waitFor(() => expect(screen.getByText("Example Co")).toBeTruthy());
     // Story 5.2: the Org route also reads the budgets and the runs that are running.
-    expect(seen.map((s) => s.path).sort()).toEqual([
-      "/api/v1/budgets",
-      "/api/v1/config/hold",
-      "/api/v1/org",
-      "/api/v1/pair",
-      "/api/v1/runs",
-    ]);
+    // Story 5.3: and whether a config file changed outside the app.
+    // The Org page fetches them after it draws, so the set is awaited, not read at once.
+    await waitFor(() =>
+      expect(seen.map((s) => s.path).sort()).toEqual([
+        "/api/v1/budgets",
+        "/api/v1/config/hold",
+        "/api/v1/config/outside",
+        "/api/v1/org",
+        "/api/v1/pair",
+        "/api/v1/runs",
+      ]),
+    );
   });
 
   it("tells the owner what to do on the sign-in page: serve opens it, or type the pairing code from the terminal", async () => {
@@ -161,7 +166,8 @@ describe("the app shell", () => {
     render(<App env={env} />);
     await screen.findByText("Example Co", { selector: "[data-slot='company-name']" });
     const main = screen.getByRole("navigation", { name: "Main" });
-    const notBuilt = ["Inbox", "Runs", "Workflows", "Tables", "Connectors", "Dashboards", "Models & Costs", "Settings"];
+    // Story 5.3: Settings is built (its History page), so it is a link.
+    const notBuilt = ["Inbox", "Runs", "Workflows", "Tables", "Connectors", "Dashboards", "Models & Costs"];
     for (const label of notBuilt) {
       const item = within(main).getByText(label).closest("[aria-disabled='true']") as HTMLElement;
       expect(item, label).toBeTruthy();
@@ -176,7 +182,7 @@ describe("the app shell", () => {
     const org = within(main).getByText("Org").closest("a")!;
     expect(org.textContent).not.toContain("not built yet");
     expect(org.className).not.toContain("nav-item-disabled");
-    expect(within(main).getAllByRole("link")).toHaveLength(1);
+    expect(within(main).getAllByRole("link").map((a) => a.textContent)).toEqual([org.textContent, within(main).getByText("Settings").closest("a")!.textContent]);
   });
 
   it("says plainly that the project is held, and why, when it was opened from files for the first time", async () => {
