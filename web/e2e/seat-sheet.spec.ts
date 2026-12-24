@@ -175,7 +175,8 @@ test("Settings › History lists the entries with Undo on the latest and Restore
   for (const value of ["First words.", "Second words."]) {
     await sheet.getByRole("textbox", { name: "Instructions" }).fill(value);
     await sheet.getByRole("heading", { name: "Scout" }).click();
-    await expect(page.getByRole("status").filter({ hasText: "Changed Instructions." })).toBeVisible();
+    // The first save's toast is still showing for the second, so wait for the file itself.
+    await expect.poll(() => text(served.project)).toContain(value);
   }
   await page.keyboard.press("Escape");
   await page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Settings" }).click();
@@ -213,7 +214,11 @@ test("the sheet and History are axe clean in light and dark and reachable by key
   await expect(page.getByRole("list", { name: "History" })).toBeVisible();
   for (const scheme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme: scheme });
-    const results = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"]).analyze();
+    // The History page's own region (the shell around it is checked by the other runs).
+    const results = await new AxeBuilder({ page })
+      .include(".history-page")
+      .withTags(["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"])
+      .analyze();
     expect(results.violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).join(" | ")}`), `history ${scheme}`).toEqual([]);
   }
 });

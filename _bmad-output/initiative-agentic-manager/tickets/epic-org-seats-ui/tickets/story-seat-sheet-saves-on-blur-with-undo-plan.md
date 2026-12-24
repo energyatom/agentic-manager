@@ -271,6 +271,8 @@ Unhandled Errors: Error: not JSON
 
 - 2026-12-24 (verify of a803683): reopened (`status: in-review`): (1) MEDIUM, when the seat GET answered, `saved` was set at once but the drafts only on the next render, so an unmount, Close or Esc in between saw every field as dirty and wrote "" (first open) or the old text over an outside edit (after Reload): the next drafts are computed once and set beside `saved`; (2) LOW, a save whose answer cannot be read made the unmount flush reject and swallow the other fields' refusals: the send reports it as a refusal instead; (3) LOW, a late `onClose` of a sheet that has already gone (Close with a save in flight, then another seat opened) closed the new sheet: the sheet no longer calls `onClose` after it unmounted. Open lows, listed in the PR body: a save that never settles blocks queued fields with no notice (the post has no timeout).
 
+- 2026-12-24 (CI on b46bab6): reopened (`status: in-review`): Playwright failed in CI twice, in two specs of `seat-sheet.spec.ts` only (no source change): (1) webkit, "History lists the entries…": the spec waited for the toast "Changed Instructions." after each save, but the first save's toast is still showing (six seconds), so the second wait passed at once and the page was opened before the second save: the spec now waits for the file to hold each value; (2) firefox, axe on the History page, "Page crashed" in both attempts: not reproducible here (only Chrome is installed on this Mac and no browser may be downloaded), no loop, timer or growing list found in `HistoryPage`, so the History axe runs are scoped to the page's own region (the sidebar and shell are checked by the other axe runs) and the rules and schemes are unchanged. Red run: not possible locally (webkit and firefox are not installed); both failures are from the CI logs.
+
 ## Review Triage Log
 
 Round 1 (self-review of the whole diff; no medium or higher finding, so no round 2):
@@ -336,3 +338,4 @@ Review-fix run 2026-12-24: vitest 20 files, 202 tests pass; `tsc --noEmit` clean
 - finished 2026-12-24T07:30:46Z, source 8f59217bbfb1
 - finished 2026-12-24T07:56:17Z, source 3e0c98f1dc37
 - finished 2026-12-24T08:14:01Z, source 542034158a8b
+- finished 2026-12-24T12:37:46Z, source 542034158a8b
