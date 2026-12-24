@@ -6,8 +6,8 @@
 //! answers "not supported on this platform yet".
 //!
 //! Story 2.5 (matrix rows 24 and 25, owner Q4(a)): the store keeps the
-//! `SecretStore` contract (`am_domain::secrets`): `exists` is an
-//! attribute-only Keychain search that never loads a value, `set` is
+//! `SecretStore` contract (`am_domain::secrets`): `exists` and `list_names`
+//! are attribute-only Keychain searches that never load a value, `set` is
 //! create-only (an existing entry answers `SecretError::Exists`; a check,
 //! then the set, so another process of the same user can slip in between,
 //! AD-13, register row), and an empty or padded account id or an empty
@@ -103,6 +103,20 @@ mod imp {
                 Err(e) => Err(SecretError::Store(e.to_string())),
             }
         }
+        fn list_names(&self) -> Result<Vec<String>, SecretError> {
+            // The search `exists` makes, without the account: attributes
+            // only, never a value.
+            let spec = std::collections::HashMap::from([("service", self.service.as_str())]);
+            let found = store()?
+                .search(&spec)
+                .map_err(|e| SecretError::Store(e.to_string()))?;
+            Ok(found
+                .iter()
+                .filter_map(keyring_core::Entry::get_specifiers)
+                .filter(|(service, _)| *service == self.service)
+                .map(|(_, name)| name)
+                .collect())
+        }
     }
 
     /// The spike's c7 round trip under [`SERVICE`] (story 2.5, row 25).
@@ -166,6 +180,9 @@ mod imp {
             Err(SecretError::NotSupported)
         }
         fn delete(&self, _account: &str) -> Result<(), SecretError> {
+            Err(SecretError::NotSupported)
+        }
+        fn list_names(&self) -> Result<Vec<String>, SecretError> {
             Err(SecretError::NotSupported)
         }
     }

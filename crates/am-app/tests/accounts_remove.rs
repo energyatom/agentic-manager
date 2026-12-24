@@ -294,6 +294,10 @@ impl SecretStore for Recording {
         self.call("set", account);
         self.inner.set(account, secret)
     }
+    /// Not recorded: `list`'s one search is of no Account (story 4.53).
+    fn list_names(&self) -> Result<Vec<String>, SecretError> {
+        self.inner.list_names()
+    }
     fn delete(&self, account: &str) -> Result<(), SecretError> {
         self.call("delete", account);
         if self.refuse_delete.load(Ordering::SeqCst) {

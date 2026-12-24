@@ -3365,6 +3365,45 @@ fn expose_secret_outside_the_allowed_files_fails_check_deps() {
     }
 }
 
+/// Story 4.53 (AD-17): `SecretStore::list_names` is called only by
+/// `agentic accounts list`; a store's own definition of it is no call.
+#[test]
+fn list_names_outside_accounts_list_fails_check_deps() {
+    const CALL: &str = "pub fn names(s: &dyn SecretStore) -> usize {\n    s.list_names().map_or(0, |n| n.len())\n}\n";
+    const DEFINITION: &str = "impl SecretStore for Store {\n    fn list_names(&self) -> Result<Vec<String>, SecretError> {\n        Err(SecretError::NotSupported)\n    }\n}\n";
+    let tmp = expose_tree(&[
+        ("crates/am-app/src/accounts/orphans.rs", CALL),
+        ("crates/am-app/src/providers.rs", DEFINITION),
+        ("crates/am-secrets/src/lib.rs", DEFINITION),
+        ("crates/am-testkit/src/lib.rs", DEFINITION),
+        ("crates/am-app/tests/accounts_orphans.rs", CALL),
+        (
+            "crates/am-engine/src/run.rs",
+            "// A run never calls list_names (AD-17).\n",
+        ),
+    ]);
+    let out = deps_at(tmp.path());
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    for (file, source) in [
+        ("crates/am-app/src/accounts.rs", CALL),
+        ("crates/am-app/src/accounts/remove.rs", CALL),
+        ("crates/am-engine/src/run.rs", CALL),
+        (
+            "crates/am-server/src/lib.rs",
+            "use am_domain::SecretStore;\nconst NAMES: fn(&Store) -> Names = Store::list_names;\n",
+        ),
+    ] {
+        let tmp = expose_tree(&[(file, source)]);
+        let out = deps_at(tmp.path());
+        let err = stderr(&out);
+        assert!(!out.status.success(), "{file}: must fail");
+        assert!(err.contains(&format!("{file}:2")), "{file}: {err}");
+        assert!(err.contains("list_names"), "{file}: {err}");
+        assert!(err.contains("AD-17"), "{file}: {err}");
+    }
+}
+
 // ------------------------------------------------- story 2.5, review round 1
 //
 // I3 (manager's triage, 2026-11-26): `am_domain::redaction::settled` was a

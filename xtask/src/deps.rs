@@ -467,6 +467,33 @@ fn expose_findings(name: &str, code: &str) -> Vec<String> {
         .collect()
 }
 
+/// Story 4.53 (AD-17): the one file that calls `SecretStore::list_names`,
+/// `agentic accounts list`'s check for entries no Account matches.
+const LIST_NAMES_SITE: &str = "crates/am-app/src/accounts/orphans.rs";
+
+/// `list_names` named in shipped code outside [`LIST_NAMES_SITE`] and
+/// am-testkit, in any form but a store's (or the port's) definition of it.
+fn list_names_findings(name: &str, code: &str) -> Vec<String> {
+    if name == LIST_NAMES_SITE || name.starts_with(EXPOSE_TOOLING) {
+        return Vec::new();
+    }
+    token_offsets(code, "list_names")
+        .into_iter()
+        .filter(|at| {
+            !code[..*at]
+                .trim_end()
+                .strip_suffix("fn")
+                .is_some_and(|b| !b.chars().next_back().is_some_and(is_word))
+        })
+        .map(|at| {
+            format!(
+                "{name}:{}: names list_names, which lists this Mac's Keychain entries; only `agentic accounts list` calls it, in {LIST_NAMES_SITE} (story 4.53; AD-17)",
+                line_at(code, at)
+            )
+        })
+        .collect()
+}
+
 /// Story 2.5, review round 1, I3 (AD-17): the redaction layer's helpers
 /// stay inside am-domain. `settled` and `secret_spans` would tell how much
 /// of a registered value a text matches (a prefix oracle); `key_spans`
@@ -936,6 +963,7 @@ fn call_site_findings(root: &Path) -> Vec<String> {
         ));
         findings.extend(row_text_findings(&source.name, &code, &tests));
         findings.extend(expose_findings(&source.name, &code));
+        findings.extend(list_names_findings(&source.name, &code));
         findings.extend(redaction_findings(&source.name, &code));
         findings.extend(redaction_check_findings(&source.name, &code));
         findings.extend(route_redaction_findings(&source.name, &code, &tests));
@@ -2310,7 +2338,7 @@ pub fn run(metadata: Option<&Path>, root: &Path) -> Result<String, Failure> {
     let calls = call_site_findings(root);
     match check(&doc) {
         Ok(summary) if calls.is_empty() => Ok(format!(
-            "{summary}; only am-engine builds a TrustedInput, and Instruction::authored is called only at its listed sites (AD-10); only the two command handlers name the Inbox resolve and HumanActor outside am-domain and am-store (AD-15); only ToolGate calls the row-writer port and builds an engine result, only the engine's port implementation names the store's row command, only golden-local's test-row seeding names the store's import row command outside am-store, and its seeding function only there and in its re-export, and outside am-store only the engine's row_inputs module reads a row, through one row_snapshot call in read_rows, for the engine's driver's inputs_of and the review's shown_inputs alone, and what a review is shown is read only by shown_inputs for the review assembly and agentic gate (AD-10, AD-21, AD-42, AD-43); SecretString::expose_secret is named only in AD-17's files, the redaction layer's helpers only in am-domain, its checks only in their sink and check files, its writer and terminal only where they are used, with no alias or re-export, and SecretString::derived only in am-net (AD-17); am-engine parses JSON only at its listed sites, its reply sites through structured::read (AD-36); in am-engine's review_inputs module a part's text leaves its fence only in fn fenced_as (DR-292), and UntrustedData::row_text is built only in am-domain and the engine's two row-reading modules (DR-309)"
+            "{summary}; only am-engine builds a TrustedInput, and Instruction::authored is called only at its listed sites (AD-10); only the two command handlers name the Inbox resolve and HumanActor outside am-domain and am-store (AD-15); only ToolGate calls the row-writer port and builds an engine result, only the engine's port implementation names the store's row command, only golden-local's test-row seeding names the store's import row command outside am-store, and its seeding function only there and in its re-export, and outside am-store only the engine's row_inputs module reads a row, through one row_snapshot call in read_rows, for the engine's driver's inputs_of and the review's shown_inputs alone, and what a review is shown is read only by shown_inputs for the review assembly and agentic gate (AD-10, AD-21, AD-42, AD-43); SecretString::expose_secret is named only in AD-17's files, the redaction layer's helpers only in am-domain, its checks only in their sink and check files, its writer and terminal only where they are used, with no alias or re-export, SecretString::derived only in am-net, and SecretStore::list_names only in accounts list's check (AD-17); am-engine parses JSON only at its listed sites, its reply sites through structured::read (AD-36); in am-engine's review_inputs module a part's text leaves its fence only in fn fenced_as (DR-292), and UntrustedData::row_text is built only in am-domain and the engine's two row-reading modules (DR-309)"
         )),
         Ok(_) => Err(Failure::Findings(calls)),
         Err(Failure::Findings(mut findings)) => {

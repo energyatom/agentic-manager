@@ -1424,6 +1424,9 @@ mod tests {
         fn delete(&self, _: &str) -> Result<(), am_domain::SecretError> {
             Ok(())
         }
+        fn list_names(&self) -> Result<Vec<String>, am_domain::SecretError> {
+            Ok(Vec::new())
+        }
     }
 
     struct NoAudit;

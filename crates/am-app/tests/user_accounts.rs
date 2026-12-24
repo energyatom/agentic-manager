@@ -215,6 +215,9 @@ impl SecretStore for CountingStore {
     fn delete(&self, account: &str) -> Result<(), am_domain::SecretError> {
         self.inner.delete(account)
     }
+    fn list_names(&self) -> Result<Vec<String>, am_domain::SecretError> {
+        self.inner.list_names()
+    }
 }
 
 /// The fakes one command runs with; the Keychain is shared by every run of
@@ -1378,6 +1381,9 @@ impl SecretStore for ChangingStore {
     }
     fn delete(&self, account: &str) -> Result<(), am_domain::SecretError> {
         self.inner.delete(account)
+    }
+    fn list_names(&self) -> Result<Vec<String>, am_domain::SecretError> {
+        self.inner.list_names()
     }
 }
 

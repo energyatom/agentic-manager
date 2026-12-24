@@ -465,6 +465,10 @@ impl SecretStore for CountingKeychain {
     fn delete(&self, account: &str) -> Result<(), SecretError> {
         self.inner.delete(account)
     }
+    fn list_names(&self) -> Result<Vec<String>, SecretError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.list_names()
+    }
 }
 
 /// The fake keychain: one canary key per Account that has one.

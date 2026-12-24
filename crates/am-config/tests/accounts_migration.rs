@@ -865,6 +865,48 @@ impl ConfigHistory for DeletesAfterRemovalIntent {
     }
 }
 
+/// Story 4.53 (AD-15 *Orphaned entries*): the ids of a project's old file,
+/// and whether every one of them could be read; no other value is given.
+#[test]
+fn the_old_files_ids_are_read_alone() {
+    let dir = copy_of("legacy-accounts");
+    let root = dir.path();
+    let read = am_config::legacy_account_ids(root);
+    assert!(read.whole);
+    assert_eq!(read.ids, vec!["cloud", "spare", "same", "clash"]);
+
+    // An entry with an error still names its id; one without an id is not
+    // read, and neither is a file that is no list of Accounts.
+    let entry =
+        "schema_version: 2\naccounts:\n  - id: cloud\n    provider: nobody\n    surprise: 1\n";
+    for (what, text, ids, whole) in [
+        ("an error", entry.to_string(), vec!["cloud"], true),
+        (
+            "no id",
+            format!("{entry}  - provider: anthropic\n"),
+            vec!["cloud"],
+            false,
+        ),
+        ("no accounts", "schema_version: 2\n".into(), vec![], true),
+        ("empty", "accounts:\n".into(), vec![], true),
+        ("an empty list", "accounts: []\n".into(), vec![], true),
+        ("not a list", "accounts: 5\n".into(), vec![], false),
+        ("not YAML", "accounts: [\n".into(), vec![], false),
+    ] {
+        std::fs::write(root.join(LEGACY_FILE), text).unwrap();
+        let read = am_config::legacy_account_ids(root);
+        assert_eq!(read.ids, ids, "{what}");
+        assert_eq!(read.whole, whole, "{what}");
+    }
+    std::fs::write(root.join(LEGACY_FILE), [0xff, 0xfe]).unwrap();
+    assert!(!am_config::legacy_account_ids(root).whole, "not UTF-8");
+
+    // No old file: nothing is left to migrate.
+    std::fs::remove_file(root.join(LEGACY_FILE)).unwrap();
+    let read = am_config::legacy_account_ids(root);
+    assert!(read.whole && read.ids.is_empty());
+}
+
 /// Follow-up 4: a removal whose re-read fails (the old file is gone after
 /// the intent was committed) is refused and leaves no pending intent.
 #[test]

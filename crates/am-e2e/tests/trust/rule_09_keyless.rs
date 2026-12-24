@@ -125,6 +125,10 @@ impl SecretStore for Recording {
         self.record(format!("delete:{account}"));
         self.inner.delete(account)
     }
+    fn list_names(&self) -> Result<Vec<String>, SecretError> {
+        self.record("list_names".into());
+        self.inner.list_names()
+    }
 }
 
 /// The client under test over `LLAMA` as a keyless Account, with the

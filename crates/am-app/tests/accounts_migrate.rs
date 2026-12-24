@@ -453,6 +453,10 @@ impl SecretStore for Recording {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.delete(account)
     }
+    fn list_names(&self) -> Result<Vec<String>, am_domain::SecretError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.list_names()
+    }
 }
 
 /// The fakes one command runs with, on this Mac's Keychain `secrets`.
@@ -906,6 +910,39 @@ async fn migrate_carries_over_a_matching_confirmation() {
     assert_eq!(gets, 0);
     assert_eq!(sent, 1, "sent to its endpoint");
     assert_no_key_leaked(env, &[]);
+}
+
+/// Story 4.53 (AD-15 *Orphaned entries*): an entry only this project's old
+/// file names is not flagged by `list`, since migrate may carry its key
+/// over; after it did, the entry still is not flagged and the key is used.
+#[tokio::test]
+async fn a_key_an_old_project_names_is_not_flagged_and_works_after_migrate() {
+    let s = setup(false, false).await;
+    for name in ["cloud", "stray"] {
+        s.keychain
+            .set(name, am_domain::SecretString::new(CANARY.into()))
+            .unwrap();
+    }
+    let flags = async || {
+        let kit = Kit::new(FakeTerminal::piped(), &s.keychain);
+        let ran = kit.run(&s.env, &["list"]).await;
+        assert_eq!(ran.code, 0, "{}", ran.all());
+        assert!(!ran.out.contains("could not be checked"), "{}", ran.out);
+        assert!(ran.out.contains("  'stray'\n"), "{}", ran.out);
+        assert!(!ran.out.contains("'cloud'"), "{}", ran.out);
+        assert_no_key_leaked(&s.env, &[]);
+    };
+    flags().await;
+
+    let (ran, _) = migrate(&s.env, &s.keychain, &s.root, &["cloud", "spare"], &[]).await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    flags().await;
+    let kit = Kit::new(FakeTerminal::piped(), &s.keychain);
+    kit.egress
+        .replay("api.anthropic.com", "anthropic/c1_count_stream.sse");
+    let ran = kit.run(&s.env, &["test", "cloud"]).await;
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert_eq!(kit.egress.requests().len(), 1, "sent to its endpoint");
 }
 
 /// Unconfirmed: `spare` (no project record) is added with History and an

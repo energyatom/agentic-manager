@@ -395,6 +395,10 @@ impl SecretStore for Recording {
         self.calls.lock().unwrap().push(format!("delete:{account}"));
         self.inner.delete(account)
     }
+    fn list_names(&self) -> Result<Vec<String>, SecretError> {
+        self.calls.lock().unwrap().push("list_names".into());
+        self.inner.list_names()
+    }
 }
 
 /// What the factory handed the maker: each store (wrapped) and each audit
