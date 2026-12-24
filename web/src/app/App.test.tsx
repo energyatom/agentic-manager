@@ -135,14 +135,17 @@ describe("the app shell", () => {
     await waitFor(() => expect(screen.getByText("Example Co")).toBeTruthy());
     // Story 5.2: the Org route also reads the budgets and the runs that are running.
     // Story 5.3: and whether a config file changed outside the app.
-    expect(seen.map((s) => s.path).sort()).toEqual([
-      "/api/v1/budgets",
-      "/api/v1/config/hold",
-      "/api/v1/config/outside",
-      "/api/v1/org",
-      "/api/v1/pair",
-      "/api/v1/runs",
-    ]);
+    // The Org page fetches them after it draws, so the set is awaited, not read at once.
+    await waitFor(() =>
+      expect(seen.map((s) => s.path).sort()).toEqual([
+        "/api/v1/budgets",
+        "/api/v1/config/hold",
+        "/api/v1/config/outside",
+        "/api/v1/org",
+        "/api/v1/pair",
+        "/api/v1/runs",
+      ]),
+    );
   });
 
   it("tells the owner what to do on the sign-in page: serve opens it, or type the pairing code from the terminal", async () => {

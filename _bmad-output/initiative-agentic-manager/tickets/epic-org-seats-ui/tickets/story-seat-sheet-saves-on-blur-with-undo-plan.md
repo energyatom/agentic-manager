@@ -27,7 +27,7 @@ warnings:
   - 'The ticket is not hitl, but it changes what the owner sees: the PR stays unmerged with an owner-check note.'
   - 'Playwright WebKit, Firefox and Edge are not run on the builder''s Mac; they run in CI only.'
 deferred: []
-source_seal: cbc66aae010569a6f13f0491865f4294c1db85ff48a046cc4b5f47cbee7d4b1a
+source_seal: 8f59217bbfb1262dbda9fdec021c3b12e7a75200828ca24095c662b4af7d68b9
 ---
 
 <intent-contract>
@@ -230,6 +230,8 @@ AssertionError: expected undefined to be 'refused' // Object.is equality
 
 - 2026-12-24 (final verify-only on b57dc74): reopened (`status: in-review`): (1) the blur save is skipped only when the button acts on THAT field (its own notice, or Discard while that field has a refusal), so another dirty field still saves; (2) both buttons commit a skipped draft on their own blur when they were not pressed; (3) when the sheet unmounts (another seat, Back/Forward, another page) every unsaved field is saved, and a refused one is said in the notice line, so no draft is lost silently. Files are changed with the Edit and Write tools only. This commit has tests but no further independent review (owner's coordinator, 2026-12-24).
 
+- 2026-12-24 (CI): reopened (`status: in-progress`): the Web UI job failed `App.test.tsx` "asks for the pairing code when there is no launch code, then signs in": the test read the seen request paths before the Org page had fetched `/api/v1/budgets` and `/api/v1/runs`. Test-only fix: await the expected set with `waitFor`; no behaviour change. Red run: observed only in CI (the Web UI job on ba0ac41); locally 6 runs of the file passed, so it could not be made red here. The fix is the same assertion made to wait.
+
 ## Review Triage Log
 
 Round 1 (self-review of the whole diff; no medium or higher finding, so no round 2):
@@ -292,3 +294,4 @@ Review-fix run 2026-12-24: vitest 20 files, 202 tests pass; `tsc --noEmit` clean
 - finished 2026-12-23T21:08:26Z, source 103cd1d426ba
 - finished 2026-12-23T21:26:18Z, source f84b1ee1a671
 - finished 2026-12-23T21:44:02Z, source cbc66aae0105
+- finished 2026-12-24T07:30:46Z, source 8f59217bbfb1
