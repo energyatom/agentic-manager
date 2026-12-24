@@ -289,8 +289,9 @@ fn remove(
             )?;
             binding
         }
-        // Confirmed before a crash: one call ends it and nothing is asked.
-        RemovePlanned::Finish => String::new(),
+        // Confirmed before a crash: nothing is typed again, and the page's
+        // button sends the token alone.
+        RemovePlanned::Finish { binding, .. } => binding,
     };
     Ok(told(desk.remove(person(), ask(), binding)?))
 }

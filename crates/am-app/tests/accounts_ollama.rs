@@ -158,7 +158,7 @@ async fn an_ollama_account_is_added_keyless_on_this_mac_with_only_the_id_typed()
         ("host", "127.0.0.1"),
         ("port", "11500"),
         ("key", "none"),
-        ("confirmation", "confirm_token"),
+        ("confirmation", "typed_id"),
     ] {
         assert!(
             added[0].contains(&format!("\"{key}\":\"{value}\"")),

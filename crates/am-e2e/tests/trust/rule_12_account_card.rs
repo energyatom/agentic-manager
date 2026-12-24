@@ -188,7 +188,7 @@ async fn the_check_is_one_get_to_the_confirmed_endpoint() {
     assert!(away(&wire).is_empty(), "nothing before the confirmation");
     let second = with(
         anthropic(ACCOUNT_A),
-        json!({ "confirmToken": token, "key": KEY_A, "checkKey": true }),
+        json!({ "confirmToken": token, "typedId": ACCOUNT_A, "key": KEY_A, "checkKey": true }),
     );
     let r = app.post(&me, ADD, &second).await;
     assert_eq!(r.status, 200, "{}", r.body);

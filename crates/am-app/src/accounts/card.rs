@@ -385,8 +385,9 @@ fn read_page(desk: &Desk) -> AccountsDto {
     }
 }
 
-/// The user file's Accounts in file order, then a removal that did not
-/// finish of one that has left the file.
+/// The user file's Accounts in file order, then those that have left it: a
+/// removal that did not finish, and one whose record is still live (AD-15
+/// *Retirement*).
 fn account_cards(
     desk: &Desk,
     snapshot: Option<&ConfigSnapshot>,
@@ -428,6 +429,15 @@ fn account_cards(
             .filter(|id| !standing.file.has(id))
             .map(|id| unfinished_card(id, None)),
     );
+    for (id, live) in key_use::live_records(places).map_err(failed)? {
+        if !standing.file.has(&id) && !unfinished.contains(&id) {
+            let used_by = used_by(&crate::user::scan(places, &id));
+            cards.push(AccountCardDto {
+                used_by,
+                ..left_file_card(&id, &live)
+            });
+        }
+    }
     Ok(cards)
 }
 
@@ -477,6 +487,28 @@ fn unfinished_card(id: &str, account: Option<&Account>) -> AccountCardDto {
         ),
         action: Some("Finish removing".to_string()),
         ..blank_card(id, account)
+    }
+}
+
+/// An Account the file lost with no removal of it confirmed (a hand edit):
+/// where its record says its calls went. The page's Remove is the whole flow.
+fn left_file_card(id: &str, live: &key_use::Destination) -> AccountCardDto {
+    // An endpoint is http only when it is on this Mac (`compatible_endpoint`).
+    let on_this_mac = live.scheme == "http";
+    let host = if on_this_mac {
+        format!("{}:{}", live.host, live.port)
+    } else {
+        live.host.clone()
+    };
+    AccountCardDto {
+        provider: live.provider.clone(),
+        on_this_mac,
+        host,
+        state: "not-in-file".to_string(),
+        words: Some(format!(
+            "It is no longer in {USER_ACCOUNTS_FILE}, so nothing can call it. Remove it to end its record; a key it left in this Mac's Keychain goes too, unless you keep it."
+        )),
+        ..blank_card(id, None)
     }
 }
 

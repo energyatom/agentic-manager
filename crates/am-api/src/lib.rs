@@ -1003,7 +1003,8 @@ pub struct AccountsDto {
 /// One Account card. `key` is the masked key only (never more than its last
 /// four characters); `host` the host its calls go to; `state` one of
 /// `ready`, `no-model`, `not-running`, `key-missing`, `key-refused`,
-/// `unfinished` and `unknown`, with `words` when there is something to say
+/// `unfinished`, `not-in-file` (its record is live and the Accounts file no
+/// longer holds it) and `unknown`, with `words` when there is something to say
 /// and `action` what the card's button does about it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -1054,7 +1055,12 @@ pub struct AddAccountBody {
     #[serde(default)]
     #[ts(optional)]
     pub key: Option<String>,
+    /// The Account's id, typed by the person beside the token.
+    #[serde(default)]
+    #[ts(optional)]
+    pub typed_id: Option<String>,
     /// Whether the key is checked with the provider first (yes when absent).
+    /// The token confirms it too: both calls say the same.
     #[serde(default)]
     #[ts(optional)]
     pub check_key: Option<bool>,
@@ -1088,7 +1094,8 @@ pub struct RemoveAccountBody {
 /// was written, and the confirm token was sent on the asking session's
 /// socket. `sentence` is what the person confirms. An add also says where
 /// its calls go (`hostWords`) and which key it asks for (`key`: `new`,
-/// `same-as-stored`, `reused` or `none`).
+/// `same-as-stored`, `reused` or `none`). `finish` is there, and true, when
+/// a removal confirmed before is only ended: the token alone does it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -1096,6 +1103,9 @@ pub struct AccountIssuedDto {
     pub request_id: String,
     pub expires_at: String,
     pub sentence: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub finish: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub host_words: Option<String>,

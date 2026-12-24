@@ -15,14 +15,14 @@
 //! - A key is accepted only with a token. It is text only in [`add`], which
 //!   makes it a `SecretString` before anything else; no answer holds it, and
 //!   a body that cannot be read is refused without the reader's own words.
-//! - A removal also needs the Account's id typed and an explicit yes, both
+//! - Both also need the Account's id typed, and a removal an explicit yes,
 //!   checked after the token is taken and before the desk is asked. One a
-//!   person confirmed before it was cut short is finished by one call.
+//!   person confirmed before it was cut short, whose Account has left the
+//!   file, takes the token alone. An add's token is bound to whether the key
+//!   is checked.
 //!
 //! No engine, Assistant, Proposal, import or CLI path reaches the desk's
 //! writes: only these UI-class handlers call them, with the person.
-
-use std::sync::Arc;
 
 use am_api::{AccountDoneDto, AccountIssuedDto, AccountsDto, AddAccountBody, RemoveAccountBody};
 use am_domain::{Actor, BoxFuture, SecretString};
@@ -105,8 +105,9 @@ pub enum RemovePlanned {
     /// The person confirms `sentence`; `binding` as [`AddPlanned`]'s.
     Confirm { sentence: String, binding: String },
     /// A person confirmed this removal before it was cut short: only its
-    /// record is left to write, and nothing is asked or deleted.
-    Finish,
+    /// record is left to write, and nothing is typed or deleted. `sentence`
+    /// says so; `binding` as above.
+    Finish { sentence: String, binding: String },
 }
 
 /// Why the desk refused, as the routes answer it.
@@ -275,7 +276,7 @@ pub(crate) async fn add(
     let Ok(mut body) = serde_json::from_slice::<AddAccountBody>(&body) else {
         crate::guard::burn_in(&state, &body);
         return envelope::bad_request(
-            "The body must be JSON {\"id\", \"provider\", \"noKey\"} with an optional \"name\" and \"baseUrl\"; the second call adds \"confirmToken\" and \"key\".",
+            "The body must be JSON {\"id\", \"provider\", \"noKey\"} with an optional \"name\", \"baseUrl\" and \"checkKey\"; the second call adds \"confirmToken\", \"typedId\" and \"key\".",
         );
     };
     let key = body.key.take().map(SecretString::new);
@@ -309,8 +310,9 @@ pub(crate) async fn add(
             return envelope::internal();
         }
     };
+    let check = body.check_key.unwrap_or(true);
     let decision = format!(
-        "add#{}#{}#{}#{}",
+        "add#{}#check={check}#{}#{}#{}",
         planned.binding,
         planned.key.word(),
         planned.host_words,
@@ -333,6 +335,7 @@ pub(crate) async fn add(
                     sentence: planned.sentence,
                     host_words: Some(planned.host_words),
                     key: Some(planned.key.word().to_string()),
+                    finish: None,
                 },
             ),
             None => envelope::websocket_required_for("Adding an Account"),
@@ -341,9 +344,14 @@ pub(crate) async fn add(
     if !state.confirm().take(&token, &req, state.now()) {
         return token_invalid();
     }
+    if body.typed_id.as_deref() != Some(ask.id.as_str()) {
+        return envelope::bad_request(
+            "An Account is added only with its id typed exactly. The confirmation is used up and the key was dropped; nothing was added.",
+        );
+    }
     let new_key = NewKey {
         key,
-        check: body.check_key.unwrap_or(true),
+        check,
         looks_wrong_ok: body.key_looks_wrong_ok.unwrap_or(false),
     };
     // In a task of its own: a window closed now does not cut it in two.
@@ -389,16 +397,11 @@ pub(crate) async fn remove(
             return envelope::internal();
         }
     };
-    let (sentence, binding) = match planned {
-        RemovePlanned::Confirm { sentence, binding } => (sentence, binding),
-        // A token was sent for a removal that needed one; this is not it.
-        RemovePlanned::Finish if token.is_some() => {
-            burn(&state, &token);
-            return token_invalid();
-        }
-        RemovePlanned::Finish => return removed(desk, ask, String::new()).await,
+    let (finish, sentence, binding) = match planned {
+        RemovePlanned::Confirm { sentence, binding } => (false, sentence, binding),
+        RemovePlanned::Finish { sentence, binding } => (true, sentence, binding),
     };
-    let decision = format!("remove#{binding}#{sentence}");
+    let decision = format!("remove#finish={finish}#{binding}#{sentence}");
     let req = crate::confirm::Request {
         sid: &sid,
         item_id: ITEM,
@@ -416,6 +419,7 @@ pub(crate) async fn remove(
                     sentence,
                     host_words: None,
                     key: None,
+                    finish: finish.then_some(true),
                 },
             ),
             None => envelope::websocket_required_for("Removing an Account"),
@@ -424,16 +428,12 @@ pub(crate) async fn remove(
     if !state.confirm().take(&token, &req, state.now()) {
         return token_invalid();
     }
-    if body.typed_id.as_deref() != Some(ask.id.as_str()) || body.yes != Some(true) {
+    let typed = body.typed_id.as_deref() == Some(ask.id.as_str()) && body.yes == Some(true);
+    if !finish && !typed {
         return envelope::bad_request(
             "An Account is removed only with its id typed exactly and a yes. The confirmation is used up; nothing was removed.",
         );
     }
-    removed(desk, ask, binding).await
-}
-
-/// The desk's removal off the async runtime.
-async fn removed(desk: Arc<dyn AccountsDesk>, ask: RemoveAsk, binding: String) -> Response {
     match tokio::task::spawn_blocking(move || desk.remove(owner(), ask, binding)).await {
         Ok(result) => done(result),
         Err(_) => envelope::internal(),

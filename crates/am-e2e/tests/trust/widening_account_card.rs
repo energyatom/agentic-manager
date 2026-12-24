@@ -4,8 +4,9 @@
 //! sentence and what was read. Through the real routes and the real desk:
 //! without that token, with another session's, an expired, used or
 //! mismatched one, or after the state changed, nothing is added, removed
-//! or read from the Keychain. The CLI token never adds or removes. Each
-//! change is recorded as before, now `confirm_token`. Written first.
+//! or read from the Keychain. The Account's id is typed beside the token,
+//! and the token is bound to whether the key is checked. The CLI token never
+//! adds or removes. Each change is recorded as before. Written first.
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
@@ -69,7 +70,7 @@ async fn an_add_is_recorded_as_widened_and_a_remove_as_narrowed() {
     let widened = notes(&env, "account_added");
     assert_eq!(widened.len(), 1, "{widened:?}");
     assert!(widened[0].contains("config.widened"), "{}", widened[0]);
-    assert!(widened[0].contains(r#""confirmation":"confirm_token""#));
+    assert!(widened[0].contains(r#""confirmation":"typed_id""#));
 
     let (first, _) = app.ask(&mut me, REMOVE, &removal(ACCOUNT_A)).await;
     assert!(
@@ -102,8 +103,13 @@ async fn no_add_without_its_own_fresh_token() {
     let mut me = app.browser().await;
     let mut other = app.browser().await;
     let before = state(&env);
-    let ask = anthropic(ACCOUNT_A);
-    let send = |token: &str| with(with(ask.clone(), key_a()), json!({ "confirmToken": token }));
+    let ask = with(anthropic(ACCOUNT_A), json!({ "checkKey": false }));
+    let send = |token: &str| {
+        with(
+            with(ask.clone(), key_a()),
+            json!({ "confirmToken": token, "typedId": ACCOUNT_A }),
+        )
+    };
 
     // Never issued; another session's; expired; for another request.
     let r = app.post(&me, ADD, &send("made-up")).await;
@@ -115,15 +121,26 @@ async fn no_add_without_its_own_fresh_token() {
     app.clock.advance(secs(121));
     let r = app.post(&me, ADD, &send(&token)).await;
     assert_eq!(r.status, 403, "expired: {}", r.body);
-    let (_, token) = app
-        .ask(&mut me, ADD, &compatible(ACCOUNT_C, COMPAT_URL))
-        .await;
+    let unchecked = |url: &str| with(compatible(ACCOUNT_C, url), json!({ "checkKey": false }));
+    let (_, token) = app.ask(&mut me, ADD, &unchecked(COMPAT_URL)).await;
     let elsewhere = with(
-        compatible(ACCOUNT_C, COMPAT_URL_2),
-        json!({ "key": KEY_C, "checkKey": false, "confirmToken": token }),
+        unchecked(COMPAT_URL_2),
+        json!({ "key": KEY_C, "typedId": ACCOUNT_C, "confirmToken": token }),
     );
     let r = app.post(&me, ADD, &elsewhere).await;
     assert_eq!(r.status, 403, "another endpoint: {}", r.body);
+
+    // For a checked key, sent with the check skipped; and without the id.
+    let (_, token) = app.ask(&mut me, ADD, &anthropic(ACCOUNT_A)).await;
+    let r = app.post(&me, ADD, &send(&token)).await;
+    assert_eq!(r.status, 403, "the check skipped after: {}", r.body);
+    for typed in [json!(null), json!("anthropic")] {
+        let (_, token) = app.ask(&mut me, ADD, &ask).await;
+        let r = app
+            .post(&me, ADD, &with(send(&token), json!({ "typedId": typed })))
+            .await;
+        assert_eq!(r.status, 400, "{typed}: {}", r.body);
+    }
 
     assert_eq!(state(&env), before);
     assert_eq!(app.store.count("set") + app.store.count("get"), 0);
@@ -181,14 +198,16 @@ async fn a_change_between_the_calls_stops_both() {
     let mut me = app.browser().await;
     let mut other = app.browser().await;
 
-    let (_, token) = app
-        .ask(&mut me, ADD, &compatible(ACCOUNT_C, COMPAT_URL))
-        .await;
+    let ask = with(
+        compatible(ACCOUNT_C, COMPAT_URL),
+        json!({ "checkKey": false }),
+    );
+    let (_, token) = app.ask(&mut me, ADD, &ask).await;
     added(&app, &mut other).await;
     let before = state(&env);
     let late = with(
-        compatible(ACCOUNT_C, COMPAT_URL),
-        json!({ "key": KEY_C, "checkKey": false, "confirmToken": token }),
+        ask,
+        json!({ "key": KEY_C, "typedId": ACCOUNT_C, "confirmToken": token }),
     );
     let r = app.post(&me, ADD, &late).await;
     assert!([403, 409].contains(&r.status), "{}", r.body);

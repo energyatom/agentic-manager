@@ -610,7 +610,7 @@ async fn add_creates_the_file_stores_the_key_and_records_history_and_audit() {
         "{line}"
     );
     assert!(has(line, "key", "stored"), "{line}");
-    assert!(has(line, "confirmation", "confirm_token"), "{line}");
+    assert!(has(line, "confirmation", "typed_id"), "{line}");
     assert!(
         line.contains("alpha") && line.contains("beta"),
         "references: {line}"
@@ -2190,7 +2190,7 @@ fn assert_added_audit(
         "port {port}: {line}"
     );
     assert!(has(line, "key", "stored"), "{line}");
-    assert!(has(line, "confirmation", "confirm_token"), "{line}");
+    assert!(has(line, "confirmation", "typed_id"), "{line}");
 }
 
 /// Add OpenAI: the sentence names the Account, its provider and

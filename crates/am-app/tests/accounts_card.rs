@@ -288,8 +288,9 @@ impl Env {
     fn remove(&self, ask: impl Fn() -> RemoveAsk) -> Result<AccountDoneDto, String> {
         let desk = self.desk();
         let binding = match desk.plan_remove(ask()).map_err(told)? {
-            RemovePlanned::Confirm { binding, .. } => binding,
-            RemovePlanned::Finish => String::new(),
+            RemovePlanned::Confirm { binding, .. } | RemovePlanned::Finish { binding, .. } => {
+                binding
+            }
         };
         desk.remove(person(), ask(), binding).map_err(told)
     }
@@ -355,7 +356,7 @@ fn gone(id: &str, keep_key: bool) -> RemoveAsk {
 fn sentence_of(planned: Result<RemovePlanned, AccountRefusal>) -> String {
     match planned.map_err(told).unwrap() {
         RemovePlanned::Confirm { sentence, .. } => sentence,
-        RemovePlanned::Finish => panic!("nothing was confirmed yet"),
+        RemovePlanned::Finish { .. } => panic!("nothing was confirmed yet"),
     }
 }
 
@@ -424,7 +425,7 @@ async fn a_checked_key_is_stored_and_recorded_with_its_status() {
     let added = env.notes("account_added", "", "cloud");
     assert_eq!(added.len(), 1, "{added:?}");
     assert!(
-        added[0].contains(r#""confirmation":"confirm_token""#),
+        added[0].contains(r#""confirmation":"typed_id""#),
         "{}",
         added[0]
     );
@@ -690,7 +691,17 @@ async fn a_key_the_keychain_already_holds_must_be_typed_the_same() {
     assert_eq!(env.stored("cloud").as_deref(), Some(EARLIER), "unchanged");
     assert!(env.check.requests().is_empty(), "a wrong key is not sent");
 
-    env.add(cloud, checked(EARLIER)).await.unwrap();
+    // AD-15 New-key check: an add that reuses an entry makes no request.
+    let done = env.add(cloud, checked(EARLIER)).await.unwrap();
+    assert!(env.checks.lock().unwrap().is_empty(), "no client is built");
+    assert!(env.check.requests().is_empty(), "a stored key is not sent");
+    assert_eq!(done.key_check.as_deref(), Some("skipped"));
+    let added = env.notes("account_added", "", "cloud");
+    assert!(
+        added[0].contains(r#""key_check":"skipped""#),
+        "{}",
+        added[0]
+    );
     assert!(env.has("cloud"));
     assert_eq!(env.stored("cloud").as_deref(), Some(EARLIER));
     assert!(
@@ -884,6 +895,10 @@ async fn removing_a_keyed_account_deletes_its_entry_unread() {
     let removed = env.notes("account_removed", "removed", "cloud");
     assert_eq!(removed.len(), 1);
     assert!(removed[0].contains(r#""keychain_entry":"deleted""#));
+    // AD-15 Record gives a start no `confirmation`: as before this card.
+    let started = env.notes("account_removed", "remove_started", "cloud");
+    assert_eq!(started.len(), 1);
+    assert!(!started[0].contains("confirmation"), "{}", started[0]);
     no_canary("the audit", &env.audit());
 }
 
@@ -916,20 +931,7 @@ async fn keeping_the_key_is_said_and_recorded() {
 async fn a_confirmed_key_is_reused_after_another_key_was_refused_there() {
     let env = env();
     env.cloud().await;
-    let writer = || {
-        let guard = UserStore::locked(&env.places.user, Duration::from_secs(10)).unwrap();
-        am_config::ConfigWriter::for_user_accounts(env.places.user.dir(), Arc::new(guard)).unwrap()
-    };
-    std::fs::write(
-        env.places.user.accounts_file(),
-        "schema_version: 2\naccounts: []\n",
-    )
-    .unwrap();
-    let sha = am_config::accounts_file(env.places.user.dir()).sha256;
-    writer()
-        .take_in_outside_edit(person(), &sha.unwrap())
-        .unwrap()
-        .expect("the hand edit is a change");
+    edited_by_hand(&env, "schema_version: 2\naccounts: []\n");
     env.calls();
     let desk = env.desk();
     env.check.respond(
@@ -1246,7 +1248,16 @@ async fn a_removal_cut_after_the_file_is_finished_by_one_call() {
     env.calls();
 
     let planned = env.desk().plan_remove(gone("cloud", false));
-    assert!(matches!(planned, Ok(RemovePlanned::Finish)));
+    assert!(matches!(planned, Ok(RemovePlanned::Finish { .. })));
+    // Only what the token was shown for ends it (AD-15 Retirement).
+    let desk = env.desk();
+    for binding in ["", "of something else"] {
+        let refused = desk
+            .remove(person(), gone("cloud", false), binding.into())
+            .expect_err("not what was confirmed");
+        assert!(refused.kind == AccountRefusalKind::Changed);
+    }
+    assert!(env.notes("account_removed", "removed", "cloud").is_empty());
     env.remove(|| gone("cloud", false)).unwrap();
 
     assert_eq!(env.notes("account_removed", "removed", "cloud").len(), 1);
@@ -1309,15 +1320,7 @@ async fn a_removal_the_cli_left_is_shown_and_finished_once() {
         if !in_file {
             // The write a crash cut, settled since: the file and its History
             // agree that the Account is out, and no end is recorded.
-            std::fs::write(env.places.user.accounts_file(), &without).unwrap();
-            let guard = UserStore::locked(&env.places.user, Duration::from_secs(10)).unwrap();
-            let dir = env.places.user.dir();
-            let sha = am_config::accounts_file(dir).sha256.unwrap();
-            am_config::ConfigWriter::for_user_accounts(dir, Arc::new(guard))
-                .unwrap()
-                .take_in_outside_edit(person(), &sha)
-                .unwrap()
-                .expect("the file changed");
+            edited_by_hand(&env, &without);
         }
 
         let all = cards(&env.desk()).await;
@@ -1372,23 +1375,86 @@ fn started_by_the_cli(env: &Env, id: &str) {
         .unwrap();
 }
 
-/// REMOVE_UNFINISHED's other side: an Account whose record is live and
-/// whose removal never started gets the whole flow, though the file lost
-/// it to a hand edit.
+/// The Accounts file as `text`, edited by hand and taken in, as a Reload
+/// takes it in: History and the file agree again.
+fn edited_by_hand(env: &Env, text: &str) {
+    std::fs::write(env.places.user.accounts_file(), text).unwrap();
+    let guard = UserStore::locked(&env.places.user, Duration::from_secs(10)).unwrap();
+    let dir = env.places.user.dir();
+    let sha = am_config::accounts_file(dir).sha256.unwrap();
+    am_config::ConfigWriter::for_user_accounts(dir, Arc::new(guard))
+        .unwrap()
+        .take_in_outside_edit(person(), &sha)
+        .unwrap()
+        .expect("the file changed");
+}
+
+/// AD-15 Retirement: an Account whose record is live and whose removal never
+/// started, though the file lost it to a hand edit, has a card too. No key
+/// is read for it, the card says where its calls went and what names it, and
+/// its Remove is the whole flow with its refusals, which deletes the key.
 #[tokio::test]
-async fn an_account_only_missing_from_the_file_is_not_finished_silently() {
+async fn an_account_that_only_left_the_file_is_shown_and_removed_by_the_whole_flow() {
+    let env = env();
+    env.add(|| compatible("llama", LOOP, true), no_key(false))
+        .await
+        .unwrap();
+    let without = env.text();
+    env.cloud().await;
+    let root = env.project("p", &[("alpha.md", seat("Alpha", "cloud"))]);
+    edited_by_hand(&env, &without);
+    assert!(!env.has("cloud") && env.has("llama"));
+    env.calls();
+
+    let all = cards(&env.desk()).await;
+    let left = card(&all, "cloud");
+    assert_eq!(left.state, "not-in-file");
+    assert_eq!(left.action, None, "the page's own Remove");
+    assert_eq!(left.provider, "anthropic");
+    assert_eq!(left.host, "api.anthropic.com");
+    assert!(!left.on_this_mac && left.key.is_none());
+    let words = left.words.as_deref().unwrap_or_default();
+    assert!(words.contains("no longer in accounts.yaml"), "{words}");
+    assert_eq!(left.used_by.len(), 1, "{:?}", left.used_by);
+    assert_eq!(all.cards.iter().filter(|c| c.id == "llama").count(), 1);
+    assert_ne!(card(&all, "llama").state, "not-in-file");
+    assert!(!env.calls().iter().any(|c| c == "get:cloud"));
+
+    let blocked = env.remove(|| gone("cloud", false)).unwrap_err();
+    assert!(blocked.contains("Change Alpha's model"), "{blocked}");
+    std::fs::write(root.join("seats/alpha.md"), seat("Alpha", "llama")).unwrap();
+
+    let sentence = sentence_of(env.desk().plan_remove(gone("cloud", false)));
+    assert!(sentence.contains(WILL_DELETE), "{sentence}");
+    assert!(sentence.contains("api.anthropic.com"), "{sentence}");
+    assert_eq!(env.stored("cloud").as_deref(), Some(KEY), "only planned");
+    env.remove(|| gone("cloud", false)).unwrap();
+
+    assert_eq!(env.stored("cloud"), None);
+    assert_eq!(env.notes("account_removed", "removed", "cloud").len(), 1);
+    let all = cards(&env.desk()).await;
+    assert!(!all.cards.iter().any(|c| c.id == "cloud"), "it is gone");
+    assert!(env.has("llama"));
+}
+
+/// The same card for a server on this Mac says so, with its port.
+#[tokio::test]
+async fn a_server_on_this_mac_that_left_the_file_keeps_its_address() {
     let env = env();
     env.cloud().await;
-    std::fs::write(
-        env.places.user.accounts_file(),
-        "schema_version: 2\naccounts: []\n",
-    )
-    .unwrap();
-    env.calls();
-    let planned = env.desk().plan_remove(gone("cloud", false));
-    assert!(!matches!(planned, Ok(RemovePlanned::Finish)));
-    assert!(env.calls().is_empty());
-    assert_eq!(env.stored("cloud").as_deref(), Some(KEY));
+    let without = env.text();
+    env.add(|| compatible("llama", LOOP, true), no_key(false))
+        .await
+        .unwrap();
+    edited_by_hand(&env, &without);
+
+    let all = cards(&env.desk()).await;
+    let left = card(&all, "llama");
+    assert_eq!(left.state, "not-in-file");
+    assert_eq!(left.provider, "openai-compatible");
+    assert!(left.on_this_mac);
+    assert!(left.host.starts_with("127.0.0.1:"), "{}", left.host);
+    assert!(LOOP.contains(&left.host), "{}", left.host);
 }
 
 /// An id nobody has: refused as not found, no Keychain call.

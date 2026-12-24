@@ -5,6 +5,7 @@
  * was written, and the confirm token was sent on the asking session's
  * socket. `sentence` is what the person confirms. An add also says where
  * its calls go (`hostWords`) and which key it asks for (`key`: `new`,
- * `same-as-stored`, `reused` or `none`).
+ * `same-as-stored`, `reused` or `none`). `finish` is there, and true, when
+ * a removal confirmed before is only ended: the token alone does it.
  */
-export type AccountIssuedDto = { requestId: string, expiresAt: string, sentence: string, hostWords?: string, key?: string, };
+export type AccountIssuedDto = { requestId: string, expiresAt: string, sentence: string, finish?: boolean, hostWords?: string, key?: string, };

@@ -607,6 +607,23 @@ pub(crate) fn unfinished_removals(places: &Places) -> Result<Vec<String>, String
     Ok(ids)
 }
 
+/// Story 5.5a: every id with a live record ([`live_record`]) and what it
+/// confirms, whether or not the file holds the Account.
+pub(crate) fn live_records(places: &Places) -> Result<Vec<(String, Destination)>, String> {
+    let reader = crate::user::reader(places)?;
+    let mut ids = std::collections::BTreeSet::new();
+    for action in ["config.widened", "config.narrowed"] {
+        ids.extend(reader.audit_targets(action).map_err(|e| e.to_string())?);
+    }
+    let mut live = Vec::new();
+    for id in ids {
+        if let Some((destination, _)) = live_record(places, &id)? {
+            live.push((id, destination));
+        }
+    }
+    Ok(live)
+}
+
 /// Story 5.5a: when the key of `id` was last confirmed or typed (UTC RFC
 /// 3339 with ms): a refusal from before that is of another key.
 pub(crate) fn confirmed_at(places: &Places, id: &str) -> Result<Option<String>, String> {

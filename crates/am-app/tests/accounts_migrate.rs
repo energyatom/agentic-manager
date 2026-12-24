@@ -1088,11 +1088,7 @@ async fn an_id_the_user_store_already_knows_is_never_carried() {
     let audit = env.audit();
     let added = records_of(&audit, "account_added", "cloud");
     assert_eq!(added.len(), 1, "only the first add's record: {audit}");
-    assert!(
-        has(&added[0], "confirmation", "confirm_token"),
-        "{}",
-        added[0]
-    );
+    assert!(has(&added[0], "confirmation", "typed_id"), "{}", added[0]);
     assert_eq!(records_of(&audit, "account_listed", "cloud").len(), 1);
     assert!(
         lines_naming(&ran.all(), "cloud")

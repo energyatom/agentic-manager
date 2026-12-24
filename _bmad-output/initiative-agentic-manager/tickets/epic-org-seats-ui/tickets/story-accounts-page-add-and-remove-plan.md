@@ -27,7 +27,7 @@ warnings:
   - oversized
   - 'Planned from the launch brief while tickets.py find 5.5 failed and PRs 268 and 269 were open; both are merged and the code was read against them on 2026-12-25.'
 deferred: []
-source_seal: 447e17b9962943aa6965cb5c3b644b158d89a431957ea4071edd700c03905aea
+source_seal: 1199336d3ccaca08c2972dd83db208677875f601b4e104ad2e564ab867db0b4e
 ---
 
 <intent-contract>
@@ -42,7 +42,7 @@ source_seal: 447e17b9962943aa6965cb5c3b644b158d89a431957ea4071edd700c03905aea
 
 **Always:**
 - A key is text only inside the one am-server add handler, which makes it a `SecretString` at once. It is never returned, logged, audited, put in a URL, kept in browser storage or shown unmasked. Every Accounts response has `Cache-Control: no-store`. The web key field is a password input, emptied on send, on close and on an error.
-- Add and remove are UI class, two calls, with the single-use confirm token sent on the session's socket and bound to the exact request, the sentence shown and what was read (a hash). The `config.widened` / `config.narrowed` notes, History entries, `user.lock`, the checks again under the lock, create-only key storage and the key undo stay as they are; only `confirmation` becomes `confirm_token`.
+- Add and remove are UI class, two calls, with the single-use confirm token sent on the session's socket and bound to the exact request, the sentence shown and what was read (a hash). The `config.widened` / `config.narrowed` notes, History entries, `user.lock`, the checks again under the lock, create-only key storage and the key undo stay as they are, `confirmation: typed_id` included. The id is typed for both, and a yes for a removal; the server checks them.
 - The new-key check: after the token is taken and before the key is stored, one GET of the endpoint's model list, only to the confirmed endpoint, through `am-net`'s client with an in-memory one-key store and a directory that answers that one Account and endpoint (plus the app's own ports). No redirect to another host is followed. Only the status is recorded (`key_check` in the audit note: the HTTP status, `no_answer` or `skipped`). An error body reaches the person only through `accounts/error_words.rs`. The person can skip it; then no request is sent.
 - Remove: the typed id, an explicit yes and the token are all valid before any Keychain call. It never reads the key. "Keep the key" is off by default and is recorded in History. It refuses while a reference names the Account, or while any known project could not be checked.
 - Discovery of local servers runs only when the page is opened and on Check again.
@@ -55,12 +55,12 @@ source_seal: 447e17b9962943aa6965cb5c3b644b158d89a431957ea4071edd700c03905aea
 
 | Scenario | Input / State | Expected Output / Behavior | Error Handling |
 |----------|--------------|---------------------------|----------------|
-| ADD_KEY | Anthropic, key, token | 202 with sentence and host; then stored, in the file, one `account_added` (`confirm_token`, `key_check: 200`); card masked | n/a |
+| ADD_KEY | Anthropic, key, typed id, token | 202 with sentence and host; then stored, in the file, one `account_added` (`typed_id`, `key_check: 200`); card masked | id missing or wrong: 400, token used up |
 | KEY_REFUSED | list answers 401 or 403 | "That key was refused by Anthropic. Check it and try again." | nothing stored or written; the body's echo of the key never shown |
 | CHECK_UNPROVEN | 404, 429, 5xx, no answer, redirect to another host | Added; the words hold "couldn't check this key" and why (status only) | the other host receives nothing |
-| CHECK_SKIPPED | `checkKey: false` | Added, no request at all, `key_check: skipped` | n/a |
+| CHECK_SKIPPED | `checkKey: false` on both calls | Added, no request at all, `key_check: skipped` | the calls differ: 403, token used up |
 | KEY_SHAPE | space, quote, control character, empty; wrong prefix | Refused, not repeated; a wrong prefix needs `keyLooksWrongOk: true` | nothing stored |
-| STORED_KEY | Keychain already holds the id, not confirmed for this destination | The sentence says so; the typed key must equal the entry; never overwritten | unequal: refused, entry unchanged |
+| STORED_KEY | Keychain already holds the id, not confirmed for this destination | The sentence says so; the typed key must equal the entry; never overwritten; no request, `key_check: skipped` | unequal: refused, entry unchanged |
 | COMPATIBLE_URL | https host, or `http://127.0.0.1:<port>` with no key | "Calls will go to openrouter.ai" / "On this Mac · 127.0.0.1:8080" before Add; after Add, the models it reports | LAN address or the app's own port: "Agentic Manager only calls servers on this Mac or on the internet, not on your local network." (own port also says why) |
 | REMOVE_KEYED | id typed, yes, token | "The key will be deleted from this Mac's Keychain"; entry deleted, no `get`; History says so | wrong id, no yes, no token: nothing removed, no Keychain call |
 | REMOVE_KEEP | switch on | entry stays; History says kept | n/a |
@@ -68,7 +68,7 @@ source_seal: 447e17b9962943aa6965cb5c3b644b158d89a431957ea4071edd700c03905aea
 | REMOVE_BLOCKED | two seats name it | both listed, each with "Change <seat>'s model, then remove"; never "fall back" | no Keychain call, no token issued |
 | REMOVE_UNREACHABLE | a known project not reachable, its folder gone | refused, each such project listed, `agentic projects forget` named | no Keychain call, no way to force |
 | REMOVE_UNMOUNTED | a known project on a disk that is not connected | refused; "connect the disk that holds <project>"; for that project forget is not suggested | no Keychain call, no way to force |
-| REMOVE_UNFINISHED | cut after the key delete, or after the file write, by the card or by the retired CLI | card "Removal unfinished", action Finish removing; one `reason: removed` | live record without a started removal: the whole flow |
+| REMOVE_UNFINISHED | cut after the key delete, or after the file write, by the card or by the retired CLI | card "Removal unfinished", action Finish removing; one `reason: removed`; out of the file: the token alone, on a button | live record without a started removal: a card "Not in the Accounts file", and Remove's whole flow |
 | STALE | file, references, unreachable projects or key entry changed between the calls | 403 or 409, nothing written | token used up |
 | CLI_TOKEN | CLI token on add or remove | 403 `ui-class-only` | nothing written |
 | LOCAL_NO_MODEL | LM Studio or Ollama up, no model | amber dot and the exact EXPERIENCE sentence; Check again picks up a model | never an error |
@@ -259,6 +259,59 @@ FAIL AccountsPage.test.tsx > needs a new yes when what is confirmed changes
 FAIL AccountsPage.test.tsx > needs a new yes when the sentence changed on the way
 ```
 
+**9. Five departures from AD-15 found by the check of PR 272 (2026-12-25), before their code.** `cargo nextest run -p am-app -p am-server -p am-e2e` over the eight test files that changed: 210 run, 179 passed, 31 failed. One failure for each point, then the rest by cause:
+
+```text
+FAIL am-app::accounts_card an_account_that_only_left_the_file_is_shown_and_removed_by_the_whole_flow
+    accounts_card.rs:370: no card for cloud
+FAIL am-server::accounts_api an_add_needs_the_id_typed_exactly
+    accounts_api.rs:584: null: {"code":"bad-request","message":"The body must be JSON {\"id\", \"provider\", \"noKey\"} ...
+FAIL am-server::accounts_api a_confirmed_removal_is_finished_with_the_token_alone
+    accounts_api.rs:836: assertion `left == right` failed: {"entryId":"e1","id":"cloud", ... "words":"The Account 'cloud' was removed."}
+FAIL am-app::accounts_card a_removal_cut_after_the_file_is_finished_by_one_call
+    accounts_card.rs:1256: not what was confirmed: AccountDoneDto { id: "cloud", words: "The removal of the Account 'cloud' is finished ...
+FAIL am-server::accounts_api a_token_for_a_checked_key_does_not_skip_the_check
+    accounts_api.rs:560: assertion `left == right` failed: {}: {"code":"bad-request", ...
+FAIL am-app::accounts_card a_key_the_keychain_already_holds_must_be_typed_the_same
+    accounts_card.rs:695: no client is built
+FAIL am-app::accounts_card removing_a_keyed_account_deletes_its_entry_unread
+    accounts_card.rs:900: {"action":"config.narrowed", ... "confirmation":"confirm_token", ... "reason":"remove_started"
+FAIL (8: accounts_card, accounts_cli x4, accounts_keyless, accounts_migrate, accounts_ollama) "confirmation":"confirm_token" where "typed_id" is expected
+FAIL (the other 16: accounts_api, rule_12_account_card, widening_account_card) an add that sends "typedId" is a bad request
+     Summary [  24.977s] 210 tests run: 179 passed, 31 failed, 0 skipped
+```
+
+`just web-check`, before any `web/src` change: 249 run, 234 passed, 15 failed, all in `AccountsPage.test.tsx`:
+
+```text
+FAIL finish an interrupted removal only when it is pressed in the dialog, with nothing to type
+    Found multiple elements with the role "textbox"
+FAIL offer Remove, in words, on an Account that only left the file
+    expected 'cloudnot-in-fileCalls go to api.anthr…' to contain 'Not in the Accounts file'
+FAIL chooses no provider for the person, and sends no key with the first call
+    expected { id: 'cloud', …(2) } to deeply equal { id: 'cloud', …(3) }
+FAIL needs the id typed exactly
+    expected false to be true
+FAIL offers no check of a key the Keychain already holds
+    expected <input type="checkbox" checked></input> to be null
+FAIL asks for a checked key after a skipped one is refused because another was
+    expected [ { …(2) } ] to have a length of 2 but got 1
+FAIL (the other 9) no textbox named /^Type .* to confirm$/ in the Add dialog, or no checkKey in call 1
+      Tests  15 failed | 234 passed (249)
+```
+
+"ask for the id and a yes when the file still holds the Account whose removal is finished" passed at once: it guards what was already right. The three axe tests in `accounts.spec.ts` are the old one split; they check no new behaviour.
+
+The commit gate then refused the new card's own list of loopback hosts, and the plan was reopened for it (the coordinator's yes). The card now goes by the record's scheme, which is `http` only on this Mac:
+
+```text
+FAIL xtask::fixed_hosts the_repository_names_only_listed_hosts
+    crates/am-app/src/accounts/card.rs:496: the fixed host ::1 is not on the list of hosts the app may name (AD-12: no telemetry)
+     Summary [ 720.040s] 4879 tests run: 4878 passed (5 slow), 1 failed, 8 skipped
+```
+
+`a_server_on_this_mac_that_left_the_file_keeps_its_address` was added before that fix. It passes with the old list too: it guards the change.
+
 ### Contracts the tests pin where the plan was silent
 
 The test files are the reference; the main ones: `AccountRefusalKind` and its status and code (accounts_api.rs), the DTO fields and card states (accounts_card.rs, accounts_api.rs), the retired words "the Account card in Models & Costs", the test server's marker (am-app `tests/support/test_server_marker.rs`), answers file and log, the CI step that scans `agentic-e2e` (am-e2e `no_test_server.rs`), "connect the disk that holds <the project's folder path>", and the page's accessible names (accounts.spec.ts).
@@ -268,8 +321,18 @@ The test files are the reference; the main ones: `AccountRefusalKind` and its st
 - 2026-12-24, before any source change: owner decisions relayed by the manager. The test server is its own am-e2e binary (it was a feature of am-app); a project on a disconnected disk says to connect the disk, not to forget; an unfinished CLI removal shows as "Removal unfinished"; an unproven check says "couldn't check this key". Confirmed as planned: 401 and 403 are not saved, skipping is chosen before the check runs, the check is a step inside the confirmed add call, and the card carries no MCP or rendering refusal. The matrix was changed on that instruction. PR 269 merges before this story's PR.
 - 2026-12-25: PRs 268 and 269 are merged and the branch is on them. Added from their text: the page shows the company default model and the price file's date; the test server runs only on a home folder in the temporary folder and has no fake terminal (it takes the real one, which `serve` never asks anything). A user Accounts file that cannot be read is said beside the local servers' cards instead of in their place (RULE-20).
 - 2026-12-25, owner answers relayed by the manager: finish at about 3,620 net code lines; `ci.yml` may change in the `web` job only, with no new action, secret or permission; the first version of `AccountsPage.test.tsx` without a red run is accepted; story 5.21's key replacement on the card will run the new-key check too, while the CLI's `--new-key` stays unchecked.
+- 2026-12-25, after the check of PR 272 against AD-15 as merged (PRs 269 and 271): the plan had departed from it in five places, and the code follows AD-15 now. The records keep `confirmation: typed_id` for an add and none for `remove_started` (the plan said `confirm_token`); add asks for the typed id; finishing a removal whose Account left the file takes a token (the plan said one call); the token is bound to `checkKey`; a retyped stored key is not sent. An Account with a live record that left the file gets a card. A keyless add still asks its server for the model list with no credential, as the ticket says; Winston corrects AD-15 for that.
 
 ## Review Triage Log
+
+### 2026-12-25 — Verify-only pass on PR 272
+- verdicts: 5 findings — high 0, medium 3, low 2, all patched, tests first (Red run 9)
+  - `[medium]` `[patch]` an Account with a live record that left the file is never shown — state `not-in-file`, with Remove.
+  - `[medium]` `[patch]` add does not ask for the typed id — asked in the dialog, checked by the server.
+  - `[medium]` `[patch]` opening "Finish removing" commits it — call 1 issues a token, and a button sends it.
+  - `[low]` `[patch]` the token is not bound to a skipped check — `checkKey` is part of the decision; turning the check on or off asks again.
+  - `[low]` `[patch]` a retyped stored key is sent to the provider — no request; the dialog offers no check for it.
+- also: the axe test that crashed Firefox in CI is three tests, each on its own page; the dialogs' passes read the dialog only.
 
 ### 2026-12-25 — Review pass (round 2, the last)
 - verdicts: 14 findings — high 0, medium 3, low 11, false 0, maybe-false 0
@@ -319,9 +382,9 @@ pub trait AccountsDesk: Send + Sync {
     fn remove(&self, by: Actor, ask: RemoveAsk, binding: String) -> Result<AccountDoneDto, AccountRefusal>;
 }
 ```
-`AddAsk { id, provider, name, base_url, no_key }`. `AddPlanned { sentence, host_words, key: KeyStep, binding }`, `KeyStep::{New, SameAsStored, Reused, None}`. `NewKey { key: Option<SecretString>, check: bool, looks_wrong_ok: bool }` (no Debug). `RemoveAsk { id, keep_key }`. `RemovePlanned::{Confirm { sentence, binding }, Finish}`: `Finish` is an Account already out of the file whose removal was confirmed; one call ends it, asks nothing and deletes nothing. `AccountRefusal { kind, words, fix, details }`. `binding` is a SHA-256 over the request, the sentence and the state read; the commit computes it again before and under `user.lock`.
+`AddAsk { id, provider, name, base_url, no_key }`. `AddPlanned { sentence, host_words, key: KeyStep, binding }`, `KeyStep::{New, SameAsStored, Reused, None}`. `NewKey { key: Option<SecretString>, check: bool, looks_wrong_ok: bool }` (no Debug). `RemoveAsk { id, keep_key }`. `RemovePlanned::{Confirm { sentence, binding }, Finish { sentence, binding }}`: `Finish` is an Account already out of the file whose removal was confirmed; the token alone ends it, nothing is typed and nothing deleted. `AccountRefusal { kind, words, fix, details }`. `binding` is a SHA-256 over the request, the sentence and the state read; the commit computes it again before and under `user.lock`.
 
-**Routes:** `GET /api/v1/accounts`; `POST /api/v1/accounts/add` `{id, provider, name?, baseUrl?, noKey, confirmToken?, key?, checkKey?, keyLooksWrongOk?}`; `POST /api/v1/accounts/remove` `{id, keepKey, confirmToken?, typedId?, yes?}`. A key sent on call 1 is refused and dropped. The read is UI class if the table allows a UI-class read, else CLI class with the masked key left out for the CLI token. The handler checks `typedId` and `yes` after taking the token and before the desk.
+**Routes:** `GET /api/v1/accounts`; `POST /api/v1/accounts/add` `{id, provider, name?, baseUrl?, noKey, checkKey?, confirmToken?, typedId?, key?, keyLooksWrongOk?}` (`checkKey` the same on both calls); `POST /api/v1/accounts/remove` `{id, keepKey, confirmToken?, typedId?, yes?}`. A key sent on call 1 is refused and dropped. The read is UI class if the table allows a UI-class read, else CLI class with the masked key left out for the CLI token. The handler checks `typedId` and `yes` after taking the token and before the desk.
 
 **Decisions:**
 - The refusal over a child that runs as the owner stays CLI-only: AD-15 gives it for the CLI class ("a program that runs as you could type here"), and the UI class has the session, CSRF and socket token.
@@ -361,10 +424,12 @@ pub trait AccountsDesk: Send + Sync {
 
 **Review:** round 1: 8 findings, all patched. Round 2: 14 findings, 9 patched (3 medium), 4 left for the PR, 1 rejected (a plan task that was never needed). No further round is recommended: the owner's limit is two, and round 2 patched no high.
 
-**Verification (2026-12-25):** the wide nextest set (eight crates, without the `pty` tests): 4,292 run, 4,290 passed; the 2 failures were tests that still held the old words and pass now. After round 2's fixes: the 503 account, widening and trust tests, clippy with `-D warnings`, the 7 marker tests with the feature on, `just web-check` (243 tests), `gen-types --check`, and Playwright on Chrome (47 of 47); web-check and Playwright again after the last fix. The commit's own `just check` runs the whole suite.
+**Verification (2026-12-25):** the wide nextest set (eight crates, without the `pty` tests): 4,292 run, 4,290 passed; the 2 failures were tests that still held the old words and pass now. After round 2's fixes: the 503 account, widening and trust tests, clippy with `-D warnings`, the 7 marker tests with the feature on, `just web-check` (243 tests), `gen-types --check`, and Playwright on Chrome (47 of 47); web-check and Playwright again after the last fix. The commit's own `just check` runs the whole suite. After the AD-15 fixes: am-api, am-server, am-app and am-e2e with nextest, `just web-check` (249 tests), clippy, the scans, the marker tests and Playwright on Chrome again.
 
 **Residual risks:** WebKit, Firefox and Edge run only in CI. No real provider and no real Keychain were used. A keyless server's card says "Ready" without asking the server.
 
 ## Finishes
 
 - finished 2026-12-24T19:29:37Z, source 447e17b99629
+- finished 2026-12-24T20:20:55Z, source dd5f0fb781bf
+- finished 2026-12-24T20:37:41Z, source 1199336d3cca

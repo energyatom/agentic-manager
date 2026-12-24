@@ -943,7 +943,7 @@ async fn a_keyless_add_on_this_mac_writes_no_secret_ref_and_records_key_none() {
         ("host", "127.0.0.1"),
         ("port", "8080"),
         ("key", "none"),
-        ("confirmation", "confirm_token"),
+        ("confirmation", "typed_id"),
     ] {
         assert!(has(&added[0], key, value), "{key}={value}: {}", added[0]);
     }

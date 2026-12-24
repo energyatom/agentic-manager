@@ -197,11 +197,19 @@ impl Card {
         (r, token)
     }
 
-    /// Both calls: `more` goes with the second.
+    /// Both calls: `more` goes with the second, but for the choice about the
+    /// check, which the token is bound to. An add is sent with its id typed.
     pub async fn confirm(&self, by: &mut Browser, path: &str, body: &Value, more: Value) -> Resp {
-        let (_, token) = self.ask(by, path, body).await;
-        let second = with(with(body.clone(), more), json!({ "confirmToken": token }));
-        self.post(by, path, &second).await
+        let mut first = body.clone();
+        if let Some(check) = more.get("checkKey") {
+            first["checkKey"] = check.clone();
+        }
+        let (_, token) = self.ask(by, path, &first).await;
+        let mut second = with(first, json!({ "confirmToken": token }));
+        if path == ADD {
+            second["typedId"] = body["id"].clone();
+        }
+        self.post(by, path, &with(second, more)).await
     }
 }
 

@@ -62,7 +62,8 @@
 }
 
 .account-dot[data-state="no-model"],
-.account-dot[data-state="unfinished"] {
+.account-dot[data-state="unfinished"],
+.account-dot[data-state="not-in-file"] {
   background: var(--warn-dot);
 }
 
@@ -97,7 +98,8 @@
 }
 
 .account-words[data-state="no-model"],
-.account-words[data-state="unfinished"] {
+.account-words[data-state="unfinished"],
+.account-words[data-state="not-in-file"] {
   color: var(--warn);
 }
 

@@ -2,16 +2,17 @@
 // what it is; the server answers with where its calls go and the sentence to
 // confirm. Then its key, typed into a password field that React never holds:
 // it is read once when Add is pressed and emptied at once, so it is in no
-// state, no error and no closed dialog. No provider is chosen for the person
-// (RULE-20).
-import { type FormEvent, useEffect, useId, useRef, useState } from "react";
+// state, no error and no closed dialog. The Account's id is typed to confirm.
+// The token is also for whether a new key is checked, so turning the check on
+// or off asks again. No provider is chosen for the person (RULE-20).
+import { type FormEvent, type RefObject, useEffect, useId, useRef, useState } from "react";
 import type { Api } from "../api/client";
 import type { AccountDoneDto } from "../api/generated/AccountDoneDto";
 import type { AccountIssuedDto } from "../api/generated/AccountIssuedDto";
 import type { AddAccountBody } from "../api/generated/AddAccountBody";
 import type { TokenWaiter } from "../confirm/confirm";
 import { AccountDialog } from "./AccountDialog";
-import { ADD_PATH, ask, CHANGED, confirm, errorWords } from "./calls";
+import { ADD_PATH, ask, CHANGED, confirm, errorWords, same } from "./calls";
 
 const COMPATIBLE = "openai-compatible";
 const OLLAMA = "ollama";
@@ -45,7 +46,13 @@ export function AddDialog({ api, waiter, onClose, onDone }: AddDialogProps) {
   const [unusual, setUnusual] = useState<"unasked" | "asked" | "yes">("unasked");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  /** A call 1 is on its way: there is no token to confirm with yet. */
+  const [asking, setAsking] = useState(false);
+  const [typedId, setTypedId] = useState("");
+  /** The latest call 1; an older one's answer is dropped. */
+  const latest = useRef(0);
   const key = useRef<HTMLInputElement>(null);
+  const typed = useRef<HTMLInputElement>(null);
   const add = useRef<HTMLButtonElement>(null);
   const live = useRef(true);
   useEffect(() => {
@@ -58,72 +65,81 @@ export function AddDialog({ api, waiter, onClose, onDone }: AddDialogProps) {
 
   const second = shown !== null;
   const [tries, setTries] = useState(0);
-  // The second step starts at the key, or at Add when there is none to type;
-  // so does each next try, once Add is enabled again.
+  // The second step starts at the key, or with none to type at the id, or at
+  // Add once that is typed; so does each next try, when Add is enabled again.
   useEffect(() => {
-    if (second) (key.current ?? add.current)?.focus();
+    if (second) (key.current ?? (add.current?.disabled ? typed.current : add.current))?.focus();
   }, [second, tries]);
 
   const compatible = provider === COMPATIBLE;
   const takesUrl = compatible || provider === OLLAMA;
   const takesKey = shown?.key === "new" || shown?.key === "same-as-stored";
+  const ready = !busy && !asking && typedId === id;
 
-  const body = (): AddAccountBody => ({
+  const body = (checkKey: boolean): AddAccountBody => ({
     id,
     provider,
+    checkKey,
     noKey: provider === OLLAMA || (compatible && noKey),
     ...(name.trim() === "" ? {} : { name: name.trim() }),
     ...(takesUrl ? { baseUrl: url.trim() } : {}),
   });
 
-  /** Call 1; its refusal is shown only when there is nothing else to say. */
-  const describe = async (keepError: boolean) => {
-    const answer = await ask(api, waiter, ADD_PATH, body());
-    if (!live.current) return;
-    if (answer.kind === "asked") setShown(answer.issued);
-    else if (answer.kind === "done") onDone(answer.done);
-    else {
-      setShown(null);
-      // Another provider may come next; the server still knows who refused.
-      setMustCheck(false);
-      if (!keepError) setError(errorWords(answer.error));
-    }
+  const show = (issued: AccountIssuedDto) => {
+    // An id is typed under one sentence, never for the next one.
+    if (shown === null || !same(issued, shown)) setTypedId("");
+    setShown(issued);
   };
 
-  const next = async (event: FormEvent) => {
+  /** Call 1; its refusal is shown only when there is nothing else to say. */
+  const describe = async (checkKey: boolean, keepError: boolean) => {
+    latest.current += 1;
+    const mine = latest.current;
+    setAsking(true);
+    if (!keepError) setError(null);
+    const answer = await ask(api, waiter, ADD_PATH, body(checkKey));
+    if (!live.current || mine !== latest.current) return;
+    setAsking(false);
+    if (answer.kind === "asked") return show(answer.issued);
+    setShown(null);
+    // Another provider may come next; the server still knows who refused.
+    setMustCheck(false);
+    setCheck(true);
+    if (!keepError) setError(errorWords(answer.error));
+  };
+
+  const next = (event: FormEvent) => {
     event.preventDefault();
-    if (busy) return;
-    setBusy(true);
-    setError(null);
-    await describe(false);
-    if (live.current) setBusy(false);
+    if (!asking) void describe(check, false);
   };
 
   const send = async (event: FormEvent) => {
     event.preventDefault();
-    if (busy || shown === null) return;
-    const typed = key.current?.value;
+    if (!ready || shown === null) return;
+    const value = key.current?.value;
     if (key.current) key.current.value = "";
     setBusy(true);
     setError(null);
-    const extra = takesKey
-      ? { key: typed ?? "", checkKey: check || mustCheck, ...(unusual === "yes" ? { keyLooksWrongOk: true } : {}) }
-      : {};
+    const extra = takesKey ? { key: value ?? "", ...(unusual === "yes" ? { keyLooksWrongOk: true } : {}) } : {};
     // The yes was to this key alone; the next one is asked about again.
     setUnusual("unasked");
-    const answer = await confirm(api, waiter, ADD_PATH, body(), shown, extra);
+    const answer = await confirm(api, waiter, ADD_PATH, body(check), shown, { typedId, ...extra });
     // Done even when the dialog was closed meanwhile: the page says so.
     if (answer.kind === "done") return onDone(answer.done);
     if (!live.current) return;
     if (answer.kind === "changed") {
-      setShown(answer.issued);
+      show(answer.issued);
       setError(CHANGED);
     } else {
       setError(errorWords(answer.error));
-      if (answer.error.code === "key-refused") setMustCheck(true);
+      const refused = answer.error.code === "key-refused";
+      if (refused) {
+        setMustCheck(true);
+        setCheck(true);
+      }
       if (answer.error.code === "key-looks-wrong") setUnusual("asked");
       // The token is used up: ask again, for the next try.
-      await describe(true);
+      await describe(check || refused, true);
     }
     if (live.current) {
       setBusy(false);
@@ -141,11 +157,18 @@ export function AddDialog({ api, waiter, onClose, onDone }: AddDialogProps) {
       Cancel
     </button>
   );
-  const text = (label: string, field: string, value: string, set: (value: string) => void) => (
+  const text = (
+    label: string,
+    field: string,
+    value: string,
+    set: (value: string) => void,
+    ref?: RefObject<HTMLInputElement | null>,
+  ) => (
     <div className="widening-type">
       <label htmlFor={`${base}-${field}`}>{label}</label>
       <input
         id={`${base}-${field}`}
+        ref={ref}
         className="field"
         type="text"
         value={value}
@@ -161,7 +184,7 @@ export function AddDialog({ api, waiter, onClose, onDone }: AddDialogProps) {
   return (
     <AccountDialog title="Add an Account" onClose={onClose}>
       {shown === null ? (
-        <form onSubmit={(event) => void next(event)}>
+        <form onSubmit={next}>
           <p className="widening-lead">
             An Account is optional: everything works with a model on this Mac. Its key goes to this Mac's Keychain.
           </p>
@@ -195,7 +218,7 @@ export function AddDialog({ api, waiter, onClose, onDone }: AddDialogProps) {
           {refusal}
           <div className="widening-actions">
             {cancel}
-            <button type="submit" className="button-primary" disabled={busy || provider === "" || id === ""}>
+            <button type="submit" className="button-primary" disabled={asking || provider === "" || id === ""}>
               Continue
             </button>
           </div>
@@ -210,15 +233,21 @@ export function AddDialog({ api, waiter, onClose, onDone }: AddDialogProps) {
                 <label htmlFor={`${base}-key`}>Key</label>
                 <input id={`${base}-key`} ref={key} className="field" type="password" autoComplete="off" spellCheck={false} />
               </div>
-              <label className="account-check">
-                <input
-                  type="checkbox"
-                  checked={check || mustCheck}
-                  disabled={mustCheck}
-                  onChange={(event) => setCheck(event.target.checked)}
-                />
-                Check the key with the provider
-              </label>
+              {/* A key the Keychain already holds is compared, never sent. */}
+              {shown.key === "new" && (
+                <label className="account-check">
+                  <input
+                    type="checkbox"
+                    checked={check}
+                    disabled={mustCheck || busy}
+                    onChange={(event) => {
+                      setCheck(event.target.checked);
+                      void describe(event.target.checked, false);
+                    }}
+                  />
+                  Check the key with the provider
+                </label>
+              )}
               {unusual !== "unasked" && (
                 <label className="account-check">
                   <input
@@ -231,10 +260,11 @@ export function AddDialog({ api, waiter, onClose, onDone }: AddDialogProps) {
               )}
             </>
           )}
+          {text(`Type ${id} to confirm`, "typed", typedId, setTypedId, typed)}
           {refusal}
           <div className="widening-actions">
             {cancel}
-            <button ref={add} type="submit" className="button-primary" disabled={busy}>
+            <button ref={add} type="submit" className="button-primary" disabled={!ready}>
               Add
             </button>
           </div>

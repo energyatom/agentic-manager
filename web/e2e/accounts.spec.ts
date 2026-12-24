@@ -60,19 +60,23 @@ async function describe(page: Page, id: string, provider: string, url?: string) 
 }
 
 const keyField = (dialog: Locator) => dialog.getByLabel("Key", { exact: true });
+const typeId = (dialog: Locator, id: string) => dialog.getByRole("textbox", { name: `Type ${id} to confirm` }).fill(id);
 
 async function addCloud(page: Page) {
   const dialog = await describe(page, "cloud", "Anthropic");
   await dialog.getByRole("button", { name: "Continue" }).click();
   await keyField(dialog).fill(CANARY);
+  await typeId(dialog, "cloud");
   await dialog.getByRole("button", { name: "Add", exact: true }).click();
   await expect(dialog).toBeHidden();
 }
 
-async function axeClean(page: Page, what: string) {
+/** `scope` is the part of the page that is read; all of it without one. */
+async function axeClean(page: Page, what: string, scope?: string) {
   for (const scheme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme: scheme });
-    const seen = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"]).analyze();
+    const axe = new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"]);
+    const seen = await (scope === undefined ? axe : axe.include(scope)).analyze();
     expect(
       seen.violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).join(" | ")}`),
       `${what} ${scheme}`,
@@ -107,6 +111,8 @@ test("a cloud Account is added with its key checked once, and the key is nowhere
   expect(keychain(served.log(), "set"), "nothing is stored before Add").toEqual([]);
 
   await keyField(dialog).fill(CANARY);
+  await expect(dialog.getByRole("button", { name: "Add", exact: true })).toBeDisabled();
+  await typeId(dialog, "cloud");
   await dialog.getByRole("button", { name: "Add", exact: true }).click();
   await expect(dialog).toBeHidden();
 
@@ -150,6 +156,7 @@ test.describe("a refused key", () => {
     const dialog = await describe(page, "cloud", "Anthropic");
     await dialog.getByRole("button", { name: "Continue" }).click();
     await keyField(dialog).fill(CANARY);
+    await typeId(dialog, "cloud");
     await dialog.getByRole("button", { name: "Add", exact: true }).click();
     await expect(dialog.getByRole("alert")).toContainText(
       "That key was refused by Anthropic. Check it and try again.",
@@ -170,6 +177,7 @@ test.describe("a refused key", () => {
     await dialog.getByRole("button", { name: "Continue" }).click();
     await dialog.getByRole("checkbox", { name: "Check the key with the provider" }).uncheck();
     await keyField(dialog).fill(CANARY);
+    await typeId(dialog, "cloud");
     await dialog.getByRole("button", { name: "Add", exact: true }).click();
     await expect(dialog).toBeHidden();
     await expect(card(page, "cloud")).toContainText(MASKED);
@@ -223,6 +231,7 @@ test.describe("an OpenAI-compatible server", () => {
     await local.getByRole("button", { name: "Continue" }).click();
     await expect(local).toContainText("On this Mac · 127.0.0.1:8080");
     await expect(keyField(local)).toHaveCount(0);
+    await typeId(local, "bench");
     await local.getByRole("button", { name: "Add", exact: true }).click();
     await expect(local).toBeHidden();
     await expect(card(page, "bench")).toContainText("On this Mac");
@@ -345,6 +354,8 @@ test("adding and removing need no mouse, and focus returns to where each was ope
   await expect(keyField(add)).toBeVisible();
   await tabTo(keyField(add));
   await page.keyboard.type(CANARY);
+  await tabTo(add.getByRole("textbox", { name: "Type cloud to confirm" }));
+  await page.keyboard.type("cloud");
   await tabTo(add.getByRole("button", { name: "Add", exact: true }));
   await page.keyboard.press("Enter");
   await expect(add).toBeHidden();
@@ -372,16 +383,26 @@ test("adding and removing need no mouse, and focus returns to where each was ope
   await expect(addButton(page)).toBeFocused();
 });
 
-test("the page and both dialogs are axe clean in light and dark", async ({ page, served }) => {
+// One part of the page for each test, on a page of its own: axe over the page
+// and both dialogs in one page crashed Firefox in CI.
+test("the page is axe clean in light and dark", async ({ page, served }) => {
   await openAccounts(page, served.origin, served.pairingCode);
   await addCloud(page);
   await axeClean(page, "accounts");
+});
+
+test("the Add dialog is axe clean in light and dark", async ({ page, served }) => {
+  await openAccounts(page, served.origin, served.pairingCode);
   const dialog = await describe(page, "other", "Anthropic");
   await dialog.getByRole("button", { name: "Continue" }).click();
   await expect(keyField(dialog)).toBeVisible();
-  await axeClean(page, "add");
-  await page.keyboard.press("Escape");
+  await axeClean(page, "add", "dialog");
+});
+
+test("the Remove dialog is axe clean in light and dark", async ({ page, served }) => {
+  await openAccounts(page, served.origin, served.pairingCode);
+  await addCloud(page);
   await card(page, "cloud").getByRole("button", { name: "Remove" }).click();
-  await expect(removeDialog(page, "cloud")).toBeVisible();
-  await axeClean(page, "remove");
+  await expect(removeDialog(page, "cloud")).toContainText("The key will be deleted from this Mac's Keychain");
+  await axeClean(page, "remove", "dialog");
 });

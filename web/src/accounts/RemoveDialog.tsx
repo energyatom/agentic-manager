@@ -2,7 +2,9 @@
 // The server says what goes, the key included, and asks for the Account's id
 // and a yes, both typed. While anything names the Account the dialog lists
 // each place with its fix and has no Remove button. "Keep the key" is off
-// until the person turns it on, which asks again: the sentence changes.
+// until the person turns it on, which asks again: the sentence changes. A
+// removal confirmed before whose Account has left the file has nothing to
+// type: its sentence, and one button that ends it.
 import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { Api } from "../api/client";
 import type { AccountCardDto } from "../api/generated/AccountCardDto";
@@ -31,10 +33,17 @@ export function RemoveDialog({ api, waiter, card, onClose, onDone }: RemoveDialo
   const [typedId, setTypedId] = useState("");
   const [yes, setYes] = useState("");
   const [busy, setBusy] = useState(false);
+  /** Nothing to type; null until the server said so of a removal cut short. */
+  const [finish, setFinish] = useState<boolean | null>(card.state === "unfinished" ? null : false);
   /** The latest call 1; an older one's answer is dropped. */
   const latest = useRef(0);
-  const finished = useRef(onDone);
-  finished.current = onDone;
+
+  const show = useCallback((issued: AccountIssuedDto) => {
+    setShown(issued);
+    setFinish(issued.finish === true);
+    // A yes typed while this was on its way is not to it.
+    setYes("");
+  }, []);
 
   const describe = useCallback(
     async (keep: boolean, keepError: boolean) => {
@@ -45,19 +54,14 @@ export function RemoveDialog({ api, waiter, card, onClose, onDone }: RemoveDialo
       setYes("");
       if (!keepError) setError(null);
       const answer = await ask(api, waiter, REMOVE_PATH, { id, keepKey: keep });
-      // Nothing was left to confirm: it is removed, whatever is open now.
-      if (answer.kind === "done") return finished.current(answer.done);
       if (mine !== latest.current) return;
-      if (answer.kind === "asked") {
-        setShown(answer.issued);
-        // Nor is one typed while it was on its way.
-        setYes("");
-      } else {
+      if (answer.kind === "asked") show(answer.issued);
+      else {
         setUses(usesIn(answer.error));
         if (!keepError) setError(errorWords(answer.error));
       }
     },
-    [api, waiter, id],
+    [api, waiter, id, show],
   );
 
   useEffect(() => {
@@ -68,7 +72,7 @@ export function RemoveDialog({ api, waiter, card, onClose, onDone }: RemoveDialo
     };
   }, [describe, waiter]);
 
-  const ready = shown !== null && !busy && typedId === id && yes === "yes";
+  const ready = shown !== null && !busy && (finish === true || (typedId === id && yes === "yes"));
 
   const send = async (event: FormEvent) => {
     event.preventDefault();
@@ -76,12 +80,12 @@ export function RemoveDialog({ api, waiter, card, onClose, onDone }: RemoveDialo
     const mine = latest.current;
     setBusy(true);
     setError(null);
-    const answer = await confirm(api, waiter, REMOVE_PATH, { id, keepKey }, shown, { typedId, yes: true });
+    const typed = finish === true ? {} : { typedId, yes: true };
+    const answer = await confirm(api, waiter, REMOVE_PATH, { id, keepKey }, shown, typed);
     if (answer.kind === "done") return onDone(answer.done);
     if (mine !== latest.current) return;
     if (answer.kind === "changed") {
-      setShown(answer.issued);
-      setYes("");
+      show(answer.issued);
       setError(CHANGED);
     } else {
       setError(errorWords(answer.error));
@@ -121,7 +125,7 @@ export function RemoveDialog({ api, waiter, card, onClose, onDone }: RemoveDialo
             {error}
           </p>
         )}
-        {uses.length > 0 ? (
+        {uses.length > 0 && (
           <ul className="hold-list" aria-label="What to change first">
             {uses.map((use) => (
               <li key={`${use.place} ${use.fix}`} className="hold-item">
@@ -129,7 +133,8 @@ export function RemoveDialog({ api, waiter, card, onClose, onDone }: RemoveDialo
               </li>
             ))}
           </ul>
-        ) : (
+        )}
+        {uses.length === 0 && finish === false && (
           <>
             {/* Also for a keyless Account: an earlier setup may have left a key. */}
             <label className="account-check">
@@ -155,7 +160,7 @@ export function RemoveDialog({ api, waiter, card, onClose, onDone }: RemoveDialo
           </button>
           {uses.length === 0 && (
             <button type="submit" className="account-danger" disabled={!ready}>
-              Remove
+              {finish === false ? "Remove" : "Finish removing"}
             </button>
           )}
         </div>

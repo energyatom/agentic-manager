@@ -19,25 +19,24 @@ export const REMOVE_PATH = "/api/v1/accounts/remove";
 
 type Body = AddAccountBody | RemoveAccountBody;
 
-export type Asked =
-  | { kind: "asked"; issued: AccountIssuedDto }
-  | { kind: "done"; done: AccountDoneDto }
-  | { kind: "refused"; error: ApiError };
+export type Asked = { kind: "asked"; issued: AccountIssuedDto } | { kind: "refused"; error: ApiError };
 
-export type Sent = Exclude<Asked, { kind: "asked" }> | { kind: "changed"; issued: AccountIssuedDto };
+export type Sent =
+  | { kind: "done"; done: AccountDoneDto }
+  | { kind: "changed"; issued: AccountIssuedDto }
+  | { kind: "refused"; error: ApiError };
 
 const refused = (message: string, fix: string): { kind: "refused"; error: ApiError } => ({
   kind: "refused",
   error: { code: "not-confirmed", message, fix },
 });
 
-/** Call 1. `done` when nothing was left to confirm (a removal cut short). */
+/** Call 1: it writes nothing. */
 export async function ask(api: Api, waiter: TokenWaiter, path: string, body: Body): Promise<Asked> {
   waiter.clear();
-  const answer = await api.post<AccountIssuedDto | AccountDoneDto>(path, body);
+  const answer = await api.post<AccountIssuedDto>(path, body);
   if (!answer.ok) return { kind: "refused", error: answer.error };
-  if (answer.status !== 202) return { kind: "done", done: answer.data as AccountDoneDto };
-  const issued = answer.data as AccountIssuedDto;
+  const issued = answer.data;
   if (!(await waiter.wait(issued.requestId, TOKEN_WAIT_MS))) {
     return refused(
       "The confirmation did not reach this window, so nothing can be confirmed here. Nothing was written.",
@@ -50,8 +49,9 @@ export async function ask(api: Api, waiter: TokenWaiter, path: string, body: Bod
 /** A token is not used this close to its end (it lives two minutes). */
 const NEARLY_OVER_MS = 5_000;
 
-const same = (a: AccountIssuedDto, b: AccountIssuedDto) =>
-  a.sentence === b.sentence && a.hostWords === b.hostWords && a.key === b.key;
+/** Whether both say the same to the person. */
+export const same = (a: AccountIssuedDto, b: AccountIssuedDto) =>
+  a.sentence === b.sentence && a.hostWords === b.hostWords && a.key === b.key && a.finish === b.finish;
 
 /**
  * Call 2 for what `shown` said, with what only it carries. A token that ran

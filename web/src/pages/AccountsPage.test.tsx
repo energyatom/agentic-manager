@@ -98,8 +98,12 @@ async function toKey() {
   return { dialog, key };
 }
 
+const typeId = (dialog: HTMLElement, id = "cloud") =>
+  fireEvent.change(within(dialog).getByRole("textbox", { name: /^Type .* to confirm$/ }), { target: { value: id } });
+
 async function send(dialog: HTMLElement, key: HTMLInputElement) {
   fireEvent.change(key, { target: { value: CANARY } });
+  typeId(dialog);
   await act(async () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Add" }));
   });
@@ -145,17 +149,43 @@ describe("the Account cards", () => {
     expect((await screen.findByRole("status")).textContent).toContain("agentic accounts change cloud --new-key");
   });
 
-  it("finish an interrupted removal by one call, with nothing to type", async () => {
+  it("finish an interrupted removal only when it is pressed in the dialog, with nothing to type", async () => {
     const { posts } = rig({
       cards: [card({ state: "unfinished", key: null, words: "Removal unfinished.", action: "Finish removing" })],
-      first: () => done("Removed cloud."),
+      first: () => ({ sentence: "Finishing the removal of cloud.", finish: true }),
+      confirmed: () => done("Removed cloud."),
     });
-    const finish = await screen.findByRole("button", { name: "Finish removing" });
+    await screen.findByRole("button", { name: "Finish removing" });
     expect(screen.queryByRole("button", { name: "Remove" })).toBeNull();
-    fireEvent.click(finish);
-    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("Removed cloud."));
-    expect(posts).toHaveLength(1);
-    expect(screen.queryByRole("dialog")).toBeNull();
+    const dialog = await openRemove("Finish removing");
+    await waitFor(() => expect(dialog.textContent).toContain("Finishing the removal of cloud."));
+    expect(posts, "opening it is not the commit").toHaveLength(1);
+    expect(posts[0]!.body).toEqual({ id: "cloud", keepKey: false });
+    expect(within(dialog).queryByRole("textbox")).toBeNull();
+    expect(within(dialog).queryByRole("switch")).toBeNull();
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Finish removing" }));
+    });
+    expect(posts.at(-1)!.body).toEqual({ id: "cloud", keepKey: false, confirmToken: TOKEN });
+    expect(posts).toHaveLength(2);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.getByRole("status").textContent).toContain("Removed cloud.");
+  });
+
+  it("ask for the id and a yes when the file still holds the Account whose removal is finished", async () => {
+    rig({ cards: [card({ state: "unfinished", key: null, action: "Finish removing" })] });
+    const dialog = await openRemove("Finish removing");
+    expect(await within(dialog).findByRole("textbox", { name: "Type cloud to confirm" })).toBeTruthy();
+    expect(within(dialog).getByRole("textbox", { name: "Type yes to remove it" })).toBeTruthy();
+    expect((within(dialog).getByRole("button", { name: "Remove" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("offer Remove, in words, on an Account that only left the file", async () => {
+    rig({ cards: [card({ state: "not-in-file", key: null, words: "It is no longer in accounts.yaml." })] });
+    const item = within(await screen.findByRole("list", { name: "Accounts" })).getByRole("listitem");
+    expect(item.textContent).toContain("Not in the Accounts file");
+    const dialog = await openRemove();
+    expect(within(dialog).getByRole("textbox", { name: "Type cloud to confirm" })).toBeTruthy();
   });
 });
 
@@ -168,14 +198,50 @@ describe("adding an Account", () => {
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
 
     const { dialog, key } = await toKey();
-    expect(posts[0]!.body).toEqual({ id: "cloud", provider: "anthropic", noKey: false });
+    expect(posts[0]!.body).toEqual({ id: "cloud", provider: "anthropic", noKey: false, checkKey: true });
     expect(key.type).toBe("password");
     await send(dialog, key);
-    expect(posts[1]!.body).toMatchObject({ confirmToken: TOKEN, key: CANARY, checkKey: true });
+    expect(posts[1]!.body).toEqual({ ...posts[0]!.body, confirmToken: TOKEN, typedId: "cloud", key: CANARY });
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     const said = screen.getByRole("status").textContent;
     expect(said).toContain("Added cloud.");
     expect(said).toContain("model-a, model-b");
+  });
+
+  it("needs the id typed exactly", async () => {
+    const { posts } = rig({ confirmed: () => done("Added cloud.") });
+    const { dialog, key } = await toKey();
+    fireEvent.change(key, { target: { value: CANARY } });
+    const add = within(dialog).getByRole("button", { name: "Add" }) as HTMLButtonElement;
+    expect(add.disabled).toBe(true);
+    typeId(dialog, "clou");
+    expect(add.disabled).toBe(true);
+    fireEvent.submit(add.closest("form")!);
+    expect(posts).toHaveLength(1);
+    typeId(dialog);
+    expect(add.disabled).toBe(false);
+  });
+
+  it("asks again when the check is turned off, and keeps what was typed", async () => {
+    const { posts } = rig({ confirmed: () => done("Added cloud.") });
+    const { dialog, key } = await toKey();
+    fireEvent.change(key, { target: { value: CANARY } });
+    typeId(dialog);
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: "Check the key with the provider" }));
+    const add = within(dialog).getByRole("button", { name: "Add" }) as HTMLButtonElement;
+    expect(add.disabled, "the token on hand is for a checked key").toBe(true);
+    await waitFor(() => expect(add.disabled).toBe(false));
+    expect(posts[1]!.body).toEqual({ id: "cloud", provider: "anthropic", noKey: false, checkKey: false });
+    await act(async () => {
+      fireEvent.click(add);
+    });
+    expect(posts[2]!.body).toEqual({ ...posts[1]!.body, confirmToken: TOKEN, typedId: "cloud", key: CANARY });
+  });
+
+  it("offers no check of a key the Keychain already holds", async () => {
+    rig({ first: () => ({ key: "same-as-stored" }) });
+    const { dialog } = await toKey();
+    expect(within(dialog).queryByRole("checkbox")).toBeNull();
   });
 
   it("adds an Ollama server on another port by its URL, with no key asked for", async () => {
@@ -188,12 +254,16 @@ describe("adding an Account", () => {
     expect(within(dialog).queryByRole("checkbox")).toBeNull();
     fireEvent.click(within(dialog).getByRole("button", { name: "Continue" }));
     await waitFor(() => expect(dialog.textContent).toContain("On this Mac · 127.0.0.1:11500"));
-    expect(posts[0]!.body).toEqual({ id: "ollama-two", provider: "ollama", noKey: true, baseUrl: "http://127.0.0.1:11500" });
+    const asked = { id: "ollama-two", provider: "ollama", noKey: true, baseUrl: "http://127.0.0.1:11500", checkKey: true };
+    expect(posts[0]!.body).toEqual(asked);
     expect(within(dialog).queryByLabelText("Key")).toBeNull();
+    const id = within(dialog).getByRole("textbox", { name: "Type ollama-two to confirm" });
+    expect(document.activeElement).toBe(id);
+    typeId(dialog, "ollama-two");
     await act(async () => {
       fireEvent.click(within(dialog).getByRole("button", { name: "Add" }));
     });
-    expect(posts[1]!.body).toEqual({ ...posts[0]!.body, confirmToken: TOKEN });
+    expect(posts[1]!.body).toEqual({ ...asked, confirmToken: TOKEN, typedId: "ollama-two" });
     expect(screen.getByRole("status").textContent).toContain("Added ollama-two.");
   });
 
@@ -205,6 +275,7 @@ describe("adding an Account", () => {
     fireEvent.change(within(dialog).getByRole("textbox", { name: "Id" }), { target: { value: "cloud" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Continue" }));
     const add = await within(dialog).findByRole("button", { name: "Add" });
+    typeId(dialog);
     // A browser takes the focus from a button that turns disabled.
     add.blur();
     await act(async () => {
@@ -259,7 +330,19 @@ describe("adding an Account", () => {
     expect(document.body.innerHTML).not.toContain(CANARY);
     // A token confirms once: a new first call was made for the next try.
     await waitFor(() => expect(posts).toHaveLength(3));
-    expect(posts[2]!.body).toEqual({ id: "cloud", provider: "anthropic", noKey: false });
+    expect(posts[2]!.body).toEqual({ id: "cloud", provider: "anthropic", noKey: false, checkKey: true });
+  });
+
+  it("asks for a checked key after a skipped one is refused because another was", async () => {
+    const { posts } = rig({ confirmed: () => refusal("key-refused", "Anthropic refused a key typed here before.") });
+    const { dialog, key } = await toKey();
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: "Check the key with the provider" }));
+    await waitFor(() => expect(posts).toHaveLength(2));
+    await waitFor(() => expect((within(dialog).getByRole("button", { name: "Add" }) as HTMLButtonElement).disabled).toBe(true));
+    await act(async () => {});
+    await send(dialog, key);
+    await waitFor(() => expect(posts).toHaveLength(4));
+    expect(posts.map((p) => p.body.checkKey)).toEqual([true, false, false, true]);
   });
 
   it("takes an unusual-looking key only after a yes to it", async () => {
@@ -286,6 +369,8 @@ describe("adding an Account", () => {
     await waitFor(() => expect(dialog.textContent).toContain("Calls will go to elsewhere.example"));
     expect(posts.filter((p) => p.body.confirmToken !== undefined)).toEqual([]);
     expect(within(dialog).getByRole("alert").textContent).toContain("changed");
+    // The id was typed under what was shown before.
+    expect((within(dialog).getByRole("textbox", { name: "Type cloud to confirm" }) as HTMLInputElement).value).toBe("");
   });
 });
 

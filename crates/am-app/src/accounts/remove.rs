@@ -23,8 +23,9 @@
 //! A removal cut short is finished the same way, with no second start
 //! unless what `exists` says is not recorded yet. When the Account has left
 //! the file meanwhile (a write that a crash cut, settled by the lock, or
-//! another way), the person has already confirmed: [`finish_left`] asks
-//! nothing, deletes nothing and records the end. When the file lost the
+//! another way), the person has already typed the id and the yes: only a
+//! token for one sentence is asked for, and [`finish_left`] deletes nothing
+//! and records the end. When the file lost the
 //! Account and no removal of it was confirmed, the whole flow runs on its
 //! live record.
 
@@ -175,9 +176,6 @@ fn removal(id: &str, reason: &str, entry: &str, said: Option<String>) -> AuditNo
         ("reason", reason.to_string()),
         (key_use::KEYCHAIN_ENTRY, entry.to_string()),
     ];
-    if reason == key_use::REMOVE_STARTED {
-        args.push(("confirmation", "confirm_token".to_string()));
-    }
     args.extend(said.map(|words| (SAID, words)));
     note("config.narrowed", id, args)
 }
@@ -245,7 +243,26 @@ impl Whole {
 enum Planned {
     Whole(Box<Whole>),
     /// The person confirmed this removal and the Account has left the file.
-    Finish,
+    Finish {
+        sentence: String,
+        binding: String,
+    },
+}
+
+/// The end of a removal that was confirmed before: what the token is for.
+fn finish(ask: &RemoveAsk, standing: &Standing, known: &Known) -> Planned {
+    let sentence = format!(
+        "Finishing the removal of the Account '{}', which was confirmed before it was interrupted. It is no longer in {USER_ACCOUNTS_FILE}: this records the end in History, and no key is deleted now.",
+        ask.id
+    );
+    let binding = digest(&[
+        "finish",
+        &format!("{ask:?}"),
+        &sentence,
+        &format!("{:?}", standing.file.sha256),
+        &known.seq.to_string(),
+    ]);
+    Planned::Finish { sentence, binding }
 }
 
 fn planned(desk: &Desk, ask: &RemoveAsk) -> Result<Planned, AccountRefusal> {
@@ -268,7 +285,7 @@ fn planned(desk: &Desk, ask: &RemoveAsk) -> Result<Planned, AccountRefusal> {
     let known = Known::read(places, &standing, id).map_err(failed)?;
     if !standing.file.has(id) {
         if known.unfinished.is_some() {
-            return Ok(Planned::Finish);
+            return Ok(finish(ask, &standing, &known));
         }
         if known.live.is_none() {
             return Err(no_account());
@@ -332,7 +349,7 @@ fn blocked(desk: &Desk, id: &str, whole: &Whole) -> Result<(), AccountRefusal> {
 
 pub(super) fn plan(desk: &Desk, ask: &RemoveAsk) -> Result<RemovePlanned, AccountRefusal> {
     match planned(desk, ask)? {
-        Planned::Finish => Ok(RemovePlanned::Finish),
+        Planned::Finish { sentence, binding } => Ok(RemovePlanned::Finish { sentence, binding }),
         Planned::Whole(whole) => {
             blocked(desk, &ask.id, &whole)?;
             Ok(RemovePlanned::Confirm {
@@ -353,8 +370,9 @@ pub(super) fn remove(
     person_only(by)?;
     let (places, id, keep_key) = (&desk.places, ask.id.as_str(), ask.keep_key);
     let whole = match planned(desk, ask)? {
-        // Nobody confirms the end of a removal twice.
-        Planned::Finish if binding.is_empty() => return finish_left(desk, id, keep_key),
+        Planned::Finish { binding: now, .. } if now == binding => {
+            return finish_left(desk, id, keep_key);
+        }
         Planned::Whole(whole) if whole.binding(ask) == binding => whole,
         _ => return Err(changed(id)),
     };
@@ -542,7 +560,7 @@ fn done(id: &str, words: String, entry_id: Option<String>) -> AccountDoneDto {
 }
 
 /// The end of a removal the person confirmed whose Account has left the
-/// file: nothing is asked and nothing deleted. The lock settles the cut
+/// file: nothing is typed again and nothing deleted. The lock settles the cut
 /// write, which commits its `removed`; with none, the end is recorded here
 /// with a History entry that changes nothing.
 fn finish_left(desk: &Desk, id: &str, keep_key: bool) -> Result<AccountDoneDto, AccountRefusal> {

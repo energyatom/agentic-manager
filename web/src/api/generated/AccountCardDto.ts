@@ -5,7 +5,8 @@ import type { AccountUseDto } from "./AccountUseDto";
  * One Account card. `key` is the masked key only (never more than its last
  * four characters); `host` the host its calls go to; `state` one of
  * `ready`, `no-model`, `not-running`, `key-missing`, `key-refused`,
- * `unfinished` and `unknown`, with `words` when there is something to say
+ * `unfinished`, `not-in-file` (its record is live and the Accounts file no
+ * longer holds it) and `unknown`, with `words` when there is something to say
  * and `action` what the card's button does about it.
  */
 export type AccountCardDto = { id: string, provider: string, name: string, onThisMac: boolean, host: string, key: string | null, state: string, words: string | null, models: Array<string>, usedBy: Array<AccountUseDto>, action: string | null, };

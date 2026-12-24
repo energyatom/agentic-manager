@@ -27,6 +27,7 @@ const STATE_WORDS: Record<string, string> = {
   "key-missing": "Key missing",
   "key-refused": "Key refused",
   unfinished: "Removal unfinished",
+  "not-in-file": "Not in the Accounts file",
   unknown: "Not known",
 };
 

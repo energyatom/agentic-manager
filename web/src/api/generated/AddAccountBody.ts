@@ -7,7 +7,12 @@
  */
 export type AddAccountBody = { id: string, provider: string, name?: string, baseUrl?: string, noKey: boolean, confirmToken?: string, key?: string, 
 /**
+ * The Account's id, typed by the person beside the token.
+ */
+typedId?: string, 
+/**
  * Whether the key is checked with the provider first (yes when absent).
+ * The token confirms it too: both calls say the same.
  */
 checkKey?: boolean, 
 /**

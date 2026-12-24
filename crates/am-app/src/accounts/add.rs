@@ -8,8 +8,8 @@
 //! [`add`] is the confirmed second call. In order, and the first that fails
 //! ends it with nothing written: a person asks; the same plan still gives
 //! the same binding; the key can be a key (or is the one the Keychain
-//! holds); the provider is asked about it ([`super::key_check`]), unless the
-//! person chose not to before any refusal; then, under `user.lock`, what was
+//! holds); the provider is asked about a new one ([`super::key_check`]),
+//! unless the person chose not to before any refusal; then, under `user.lock`, what was
 //! read is read again, the key is stored (create-only), and the file, its
 //! History entry and the `account_added` record commit together. When that
 //! write fails, the key this add stored is deleted again.
@@ -402,15 +402,16 @@ pub(super) async fn add(
     })
     .await?;
 
-    // Only a key the person typed now is checked: a reused one is the
-    // Keychain's, which nothing reads before the Account is confirmed.
+    // Only a new key is checked, and a keyless server asked: an add that
+    // reuses a Keychain entry makes no request, though its key was typed
+    // again to show whose it is (AD-15 *New-key check*).
     let endpoint = &plan.target.endpoint;
     let who = provider_name(&ask.provider, endpoint);
     let at = endpoint.to_domain().to_string();
     let no_key = plan.target.no_key;
     let mut models = Vec::new();
     let mut said = None;
-    let key_check = if wanted && plan.key != KeyStep::Reused {
+    let key_check = if wanted && matches!(plan.key, KeyStep::New | KeyStep::None) {
         let answer = check(
             &desk.check_egress,
             &desk.places,
@@ -438,7 +439,7 @@ pub(super) async fn add(
                 "no_answer".to_string()
             }
         }
-    } else if !no_key && plan.key != KeyStep::Reused && desk.refused().contains(&at) {
+    } else if plan.key == KeyStep::New && desk.refused().contains(&at) {
         // Owner, 2026-12-24: skipping is chosen before the check, never
         // after a refusal. A reused key is not one that was refused here.
         return Err(no(
@@ -544,7 +545,7 @@ fn commit(
             ("port", endpoint.port.to_string()),
             ("references", references.join(", ")),
             ("key", key_state.recorded().to_string()),
-            ("confirmation", "confirm_token".to_string()),
+            ("confirmation", "typed_id".to_string()),
             ("key_check", key_check.to_string()),
         ],
     );

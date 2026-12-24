@@ -29,6 +29,7 @@ const REMOVE: &str = "/api/v1/accounts/remove";
 const LIST: &str = "/api/v1/accounts";
 const ADD_SENTENCE: &str = "Adding the Account 'cloud' on this Mac, for every project.";
 const REMOVE_SENTENCE: &str = "Removing the Account 'cloud' from this Mac.";
+const FINISH_SENTENCE: &str = "Finishing the removal of the Account 'cloud'.";
 
 // ------------------------------------------------------------ the fake desk
 
@@ -191,7 +192,10 @@ impl AccountsDesk for Fake {
             return Err(refusal(kind));
         }
         if *self.finish.lock().unwrap() {
-            return Ok(RemovePlanned::Finish);
+            return Ok(RemovePlanned::Finish {
+                sentence: FINISH_SENTENCE.into(),
+                binding: self.binding(&what),
+            });
         }
         Ok(RemovePlanned::Confirm {
             sentence: REMOVE_SENTENCE.into(),
@@ -435,6 +439,11 @@ fn add_body() -> Value {
     json!({ "id": "cloud", "provider": "anthropic", "noKey": false })
 }
 
+/// What a person sends with the token to add `cloud`.
+fn add_with(token: &str) -> Value {
+    json!({ "confirmToken": token, "typedId": "cloud", "key": KEY })
+}
+
 fn remove_body() -> Value {
     json!({ "id": "cloud", "keepKey": false })
 }
@@ -489,7 +498,7 @@ async fn an_add_is_two_calls_and_the_key_comes_only_with_the_token() {
             ADD,
             &with(
                 add_body(),
-                json!({ "confirmToken": token, "key": KEY, "checkKey": true }),
+                json!({ "confirmToken": token, "typedId": "cloud", "key": KEY, "checkKey": true }),
             ),
         )
         .await;
@@ -514,27 +523,75 @@ async fn the_skip_and_the_wrong_prefix_yes_reach_the_desk_as_sent() {
     let s = serve(true).await;
     let session = s.session().await;
     let mut socket = session.connect().await;
-    for (more, want) in [
-        (json!({}), "check=true looks_wrong_ok=false"),
+    let skip = || json!({ "checkKey": false });
+    for (first, more, want) in [
+        (json!({}), json!({}), "check=true looks_wrong_ok=false"),
+        (skip(), json!({}), "check=false looks_wrong_ok=false"),
         (
-            json!({ "checkKey": false }),
-            "check=false looks_wrong_ok=false",
-        ),
-        (
-            json!({ "checkKey": false, "keyLooksWrongOk": true }),
+            skip(),
+            json!({ "keyLooksWrongOk": true }),
             "check=false looks_wrong_ok=true",
         ),
     ] {
-        let token = session.token_for(&mut socket, ADD, &add_body()).await;
-        let body = with(
-            with(add_body(), json!({ "confirmToken": token, "key": KEY })),
-            more,
-        );
+        let first = with(add_body(), first);
+        let token = session.token_for(&mut socket, ADD, &first).await;
+        let body = with(with(first, add_with(&token)), more);
         let r = session.post(ADD, &body).await;
         assert_eq!(r.status, 200, "{}", r.body);
         let last = s.fake.commits().pop().unwrap();
         assert!(last.ends_with(want), "{last}");
     }
+}
+
+/// AD-15 New-key check: the token is bound to whether the check is skipped.
+/// One issued for a checked key does not confirm an unchecked one, nor the
+/// other way round, and it is used up.
+#[tokio::test]
+async fn a_token_for_a_checked_key_does_not_skip_the_check() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+    for (first, second) in [
+        (json!({}), json!({ "checkKey": false })),
+        (json!({ "checkKey": true }), json!({ "checkKey": false })),
+        (json!({ "checkKey": false }), json!({ "checkKey": true })),
+    ] {
+        let asked = with(add_body(), first.clone());
+        let token = session.token_for(&mut socket, ADD, &asked).await;
+        let sent = with(with(asked.clone(), add_with(&token)), second);
+        let r = session.post(ADD, &sent).await;
+        assert_eq!(r.status, 403, "{first}: {}", r.body);
+        assert_eq!(r.code(), "confirm-token-invalid");
+        let r = session.post(ADD, &with(asked, add_with(&token))).await;
+        assert_eq!(r.status, 403, "{first}: used up: {}", r.body);
+    }
+    assert!(s.fake.commits().is_empty(), "{:?}", s.fake.commits());
+}
+
+/// AD-15 Retirement: the card's add asks for the typed id beside the token,
+/// and the server checks it. Missing or not exact: nothing reaches the desk,
+/// the key is not repeated, the token is used up.
+#[tokio::test]
+async fn an_add_needs_the_id_typed_exactly() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+    for typed in [Value::Null, json!(""), json!("clou"), json!("Cloud")] {
+        let token = session.token_for(&mut socket, ADD, &add_body()).await;
+        let body = with(
+            with(add_body(), add_with(&token)),
+            json!({ "typedId": typed }),
+        );
+        let r = session.post(ADD, &body).await;
+        assert_eq!(r.status, 400, "{typed}: {}", r.body);
+        assert!(r.body.contains("id typed exactly"), "{typed}: {}", r.body);
+        assert!(!r.body.contains(KEY));
+        no_store(&r, "a wrong id");
+        let right = with(add_body(), add_with(&token));
+        let r = session.post(ADD, &right).await;
+        assert_eq!(r.status, 403, "{typed}: used up: {}", r.body);
+    }
+    assert!(s.fake.commits().is_empty(), "{:?}", s.fake.commits());
 }
 
 /// A key on call 1 is refused and dropped: nothing is planned with it, no
@@ -609,7 +666,10 @@ async fn a_token_is_good_for_its_own_request_once() {
     ];
     for change in changed {
         let token = session.token_for(&mut socket, ADD, &add_body()).await;
-        let mut body = with(add_body(), json!({ "confirmToken": token }));
+        let mut body = with(
+            add_body(),
+            json!({ "confirmToken": token, "typedId": "cloud" }),
+        );
         if change.get("noKey").is_none() {
             body["key"] = json!(KEY);
         }
@@ -640,17 +700,17 @@ async fn a_token_is_good_for_its_own_request_once() {
     let token = session.token_for(&mut socket, ADD, &add_body()).await;
     let other = s.session().await;
     let _other_socket = other.connect().await;
-    let body = with(add_body(), json!({ "confirmToken": token, "key": KEY }));
+    let body = with(add_body(), add_with(&token));
     assert_eq!(other.post(ADD, &body).await.status, 403);
 
     // A token never issued.
-    let body = with(add_body(), json!({ "confirmToken": "made-up", "key": KEY }));
+    let body = with(add_body(), add_with("made-up"));
     assert_eq!(session.post(ADD, &body).await.status, 403);
     assert!(s.fake.commits().is_empty(), "{:?}", s.fake.commits());
 
     // One use.
     let token = session.token_for(&mut socket, ADD, &add_body()).await;
-    let body = with(add_body(), json!({ "confirmToken": token, "key": KEY }));
+    let body = with(add_body(), add_with(&token));
     assert_eq!(session.post(ADD, &body).await.status, 200);
     assert_eq!(session.post(ADD, &body).await.status, 403);
     assert_eq!(s.fake.commits().len(), 1);
@@ -666,7 +726,7 @@ async fn a_changed_state_between_the_calls_is_refused() {
     let mut socket = session.connect().await;
     let confirmed = json!({ "typedId": "cloud", "yes": true });
     for (path, first, more) in [
-        (ADD, add_body(), json!({ "key": KEY })),
+        (ADD, add_body(), json!({ "typedId": "cloud", "key": KEY })),
         (REMOVE, remove_body(), confirmed),
     ] {
         let token = session.token_for(&mut socket, path, &first).await;
@@ -761,21 +821,54 @@ async fn a_wrong_id_or_no_yes_removes_nothing_and_uses_the_token_up() {
     assert!(s.fake.commits().is_empty(), "{:?}", s.fake.commits());
 }
 
-/// REMOVE_UNFINISHED: a removal confirmed before a crash is ended by one
-/// call that asks for nothing and issues no token.
+/// REMOVE_UNFINISHED (AD-15 Retirement): finishing a removal whose Account
+/// has left the file takes the token alone. Call 1 commits nothing and says
+/// that nothing is typed; call 2 needs the token, once, and no id or yes.
 #[tokio::test]
-async fn a_confirmed_removal_is_finished_by_one_call() {
+async fn a_confirmed_removal_is_finished_with_the_token_alone() {
     let s = serve(true).await;
     *s.fake.finish.lock().unwrap() = true;
     let session = s.session().await;
     let mut socket = session.connect().await;
 
-    let r = session.post(REMOVE, &remove_body()).await;
+    let first = session.post(REMOVE, &remove_body()).await;
+    assert_eq!(first.status, 202, "{}", first.body);
+    assert_eq!(first.json()["sentence"], FINISH_SENTENCE);
+    assert_eq!(first.json()["finish"], true, "{}", first.body);
+    no_store(&first, "call 1");
+    assert!(s.fake.commits().is_empty(), "call 1 is not the commit");
+    let frame = socket.token(Duration::from_secs(5)).await.expect("a token");
 
+    let made_up = with(remove_body(), json!({ "confirmToken": "made-up" }));
+    let r = session.post(REMOVE, &made_up).await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert!(s.fake.commits().is_empty(), "{:?}", s.fake.commits());
+
+    let body = with(remove_body(), json!({ "confirmToken": frame["token"] }));
+    let r = session.post(REMOVE, &body).await;
     assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        s.fake.commits(),
+        ["remove by owner/Owner cloud keep=false bound=true"]
+    );
+    assert_eq!(session.post(REMOVE, &body).await.status, 403, "one use");
     assert_eq!(s.fake.commits().len(), 1);
-    assert!(s.fake.commits()[0].starts_with("remove by owner/Owner cloud"));
-    assert!(socket.token(Duration::from_millis(300)).await.is_none());
+}
+
+/// A token for finishing a removal confirms no whole removal, though the
+/// rest is complete: the Account came back between the calls.
+#[tokio::test]
+async fn a_finishing_token_removes_no_account_that_came_back() {
+    let s = serve(true).await;
+    *s.fake.finish.lock().unwrap() = true;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+    let token = session.token_for(&mut socket, REMOVE, &remove_body()).await;
+    *s.fake.finish.lock().unwrap() = false;
+    let whole = json!({ "confirmToken": token, "typedId": "cloud", "yes": true });
+    let r = session.post(REMOVE, &with(remove_body(), whole)).await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert!(s.fake.commits().is_empty(), "{:?}", s.fake.commits());
 }
 
 /// REMOVE_BLOCKED, REMOVE_UNREACHABLE and every refused plan: the desk's
@@ -823,12 +916,7 @@ async fn a_refused_commit_keeps_its_words_and_its_status() {
     ] {
         let token = session.token_for(&mut socket, ADD, &add_body()).await;
         *s.fake.refuse_commit.lock().unwrap() = Some(kind);
-        let r = session
-            .post(
-                ADD,
-                &with(add_body(), json!({ "confirmToken": token, "key": KEY })),
-            )
-            .await;
+        let r = session.post(ADD, &with(add_body(), add_with(&token))).await;
         *s.fake.refuse_commit.lock().unwrap() = None;
         assert_eq!(r.status, status, "{code}: {}", r.body);
         assert_eq!(r.code(), code);
