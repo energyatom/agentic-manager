@@ -1,7 +1,7 @@
 ---
 title: 'Outside edits and startup that widen wait for the two-step confirmation (part b: Account destinations, cloud runs behind them, the last document owner, the user Accounts Reload)'
 type: feature
-ticket: '18'
+ticket: '56'
 created: '2026-12-17'
 status: built
 baseline_revision: '66f7c42847190746954fcc3c6fffe780da300201'
