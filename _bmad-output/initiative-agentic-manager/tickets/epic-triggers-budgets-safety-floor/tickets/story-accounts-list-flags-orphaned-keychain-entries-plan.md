@@ -70,7 +70,7 @@ source_seal: ca48ad60aa730a20c76ee9c070d47e509aa580550455349205df9a13f6d6fbf4
 
 ## Tasks & Acceptance
 
-- [x] Tests of the matrix, failing first (row 13's macOS half is not tested, see Implementation Notes).
+- [x] Tests of the matrix, failing first (row 13's macOS half was added after the build and was not seen red, see Implementation Notes).
 - [x] `am-domain`, `am-secrets`, `am-testkit`, `providers.rs` -- `list_names`, the app's own entries.
 - [x] `am-config` -- the old file's ids.
 - [x] `accounts/orphans.rs`, `accounts.rs` -- the check and its words.
@@ -81,7 +81,9 @@ source_seal: ca48ad60aa730a20c76ee9c070d47e509aa580550455349205df9a13f6d6fbf4
 - The workflow's two implementing subagents are not used: here a subagent can only run detached, which the workflow forbids (as in story 4.52). The phases are kept in order in one session (tests, red run logged, then source).
 - `tickets.py find` cannot resolve the ticket (no active initiative is set in this worktree), so the entry was read from `tickets.toml` directly.
 
-- **Not tested: the macOS Keychain's own `list_names`** (row 13). The ticket asks for a port contract test that lists the names of the test service on the macOS runner. The edit that added it was refused by the session's permission check (auto mode), because the test writes entries to the real Keychain; it was not made another way. Only the fake store and the "not supported" answer off macOS are covered. It is an owner question in the PR.
+- **The macOS Keychain's own `list_names`** (row 13). In the first build the session's permission check (auto mode) refused the edit that added its contract test, because the test writes entries to the real Keychain; it was not made another way and became an owner question in the PR.
+- 2026-12-24, reopened: the owner approved that test, CI-only. `the_keychain_store_lists_its_names_in_ci` (`rule_12_secret_store.rs`, beside the port's other Keychain tests) runs only on macOS with `CI=true` and returns before it builds a store otherwise. It uses a fresh service `agentic-manager-test-<uuid>`, never `agentic-manager`, and canary values; it asserts exactly the names it made and no value, and a guard deletes its entries even on a panic. The fake store now runs the same shared case. No file under a `src/` folder changed.
+- **No red run for that test.** `list_names` already existed when it was written, and it must not run on this Mac, so it was never seen failing. Seen here without `CI`: it compiles, clippy is clean, and it prints `skipped: the Keychain's list_names is tested only with CI=true`. Its first real run is the PR's macOS job.
 
 ### Red run
 
@@ -172,8 +174,9 @@ Each test stops at its first failure, so its later cases were not seen red one b
 - **Review:** two rounds, 5 findings: 3 medium patched (each first seen red), 2 low rejected with their reasons in the triage log, none deferred.
 - **Follow-up review recommended:** false (no high; the owner's rule is at most two rounds, then checks only).
 - **Verification on the final source:** the command above without the tests that use the real Keychain: 3413 passed, 6 skipped; `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check` and `cargo xtask check-deps` clean. The commit gate runs everything.
-- **Residual risk:** `KeychainStore::list_names` has no test of its own on macOS (Implementation Notes); a project this Mac never opened cannot be named as not checked, which is why the words always say an older project may need the key.
+- **Residual risk:** `KeychainStore::list_names` is tested only on the macOS CI runner (Implementation Notes); a project this Mac never opened cannot be named as not checked, which is why the words always say an older project may need the key.
 
 ## Finishes
 
 - finished 2026-12-23T19:30:49Z, source ca48ad60aa73
+- finished 2026-12-24T07:32:08Z, source ca48ad60aa73

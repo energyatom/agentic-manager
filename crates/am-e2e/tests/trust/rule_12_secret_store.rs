@@ -22,7 +22,9 @@
 //! have made, even on a panic. Off macOS every Keychain call answers
 //! `NotSupported`. The real-Keychain half runs in `just check` on this Mac
 //! and on the macOS CI runner (it reads only entries it created a moment
-//! before, so no dialog is expected).
+//! before, so no dialog is expected). The one exception is the Keychain's
+//! `list_names` (story 4.53): it runs only with `CI=true`, under its own
+//! throwaway service `agentic-manager-test-<uuid>`.
 //!
 //! Red before the story: `exists`, `SecretError::Exists` and
 //! `SecretError::Invalid` do not exist, and `set` overwrites. Written
@@ -235,23 +237,53 @@ fn the_keychain_store_removes_a_key_by_exists_then_delete() {
 }
 
 /// Story 4.53: `list_names` gives the names of the entries, each once and
-/// exactly as stored, until they are deleted, and no value. On the fake
-/// only: the Keychain's own is not tested here (the story plan says why).
-#[test]
-fn the_fake_store_lists_its_names() {
-    let store = FakeSecretStore::new();
+/// exactly as stored, until they are deleted, and no value. `store` must
+/// hold no entry at the start.
+fn listed(store: &dyn SecretStore, a: &str, b: &str) {
     let names = || {
         let mut names = store.list_names().expect("the names");
         names.sort();
+        for name in &names {
+            for value in [VALUE, OTHER_VALUE] {
+                assert!(!name.contains(value), "a listed name holds a value");
+            }
+        }
         names
     };
     assert_eq!(names(), Vec::<String>::new(), "an empty store");
-    store.set("listed-a", secret(VALUE)).expect("one key");
-    assert_eq!(names(), vec!["listed-a"]);
-    store.set("listed-b", secret(OTHER_VALUE)).expect("another");
-    assert_eq!(names(), vec!["listed-a", "listed-b"]);
-    store.delete("listed-a").expect("delete one");
-    assert_eq!(names(), vec!["listed-b"]);
+    store.set(a, secret(VALUE)).expect("one key");
+    assert_eq!(names(), vec![a]);
+    store.set(b, secret(OTHER_VALUE)).expect("another");
+    assert_eq!(names(), vec![a, b]);
+    store.delete(a).expect("delete one");
+    assert_eq!(names(), vec![b]);
+    store.delete(b).expect("delete the other");
+    assert_eq!(names(), Vec::<String>::new(), "nothing is left");
+}
+
+#[test]
+fn the_fake_store_lists_its_names() {
+    listed(FakeSecretStore::new().as_ref(), "listed-a", "listed-b");
+}
+
+/// The same on the real Keychain, in CI only (owner, 2026-12-24): without
+/// `CI=true` it returns before it builds a store. Its service is a fresh
+/// throwaway name, never `agentic-manager`, so it lists only what it made.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_keychain_store_lists_its_names_in_ci() {
+    if std::env::var("CI").as_deref() != Ok("true") {
+        eprintln!("skipped: the Keychain's list_names is tested only with CI=true");
+        return;
+    }
+    let service = format!("agentic-manager-test-{}", uuid::Uuid::new_v4());
+    let store = am_secrets::KeychainStore::with_service(&service);
+    let ids = [unique("listed-a"), unique("listed-b")];
+    let _cleanup = Cleanup {
+        store: &store,
+        ids: ids.to_vec(),
+    };
+    listed(&store, &ids[0], &ids[1]);
 }
 
 /// Row 24, off macOS: every call of the Keychain store, `exists`
