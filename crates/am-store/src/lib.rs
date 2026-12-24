@@ -198,7 +198,7 @@ pub use stop_flag::{GlobalStop, HeldFire, PAUSED_STOP};
 pub use stop_request::{
     StopRequest, take_serve_stop_request, take_stop_request, write_stop_request,
 };
-pub use tries::{Left, LeftReason, TryKind};
+pub use tries::{LastCall, Left, LeftReason, TryKind};
 
 /// The project store's `application_id` (story 2.12, AD-7): stamped on
 /// every project database, so this Mac's user store

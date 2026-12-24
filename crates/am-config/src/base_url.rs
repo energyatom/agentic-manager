@@ -168,7 +168,7 @@ pub fn compatible_base_url(text: &str) -> Result<CompatibleBaseUrl, String> {
 
 /// Story 4.43 (verify round, 2026-12-21): true when `text` is
 /// `http://127.0.0.1:<port>` followed by nothing or a single `/`: the one
-/// rule `agentic accounts add` and the loader both apply to an `ollama`
+/// rule an add and the loader both apply to an `ollama`
 /// Account's `base_url` (Ollama's API is at the server's root), so `//` and
 /// `///` are refused by both.
 pub fn ollama_base_url_is_root(text: &str) -> bool {

@@ -16,6 +16,24 @@ workspace = true
 name = "extract_child"
 path = "src/bin/extract_child.rs"
 
+# Story 5.5a: the browser tests' server, `agentic serve` with a Keychain in
+# memory and answers from a file. Never default, turned on by no crate, and
+# refused by the compiler without debug assertions (`no_test_server`).
+[[bin]]
+name = "agentic-e2e"
+path = "src/bin/agentic-e2e.rs"
+required-features = ["e2e-server"]
+
+[features]
+e2e-server = [
+    "dep:am-app",
+    "dep:am-domain",
+    "dep:am-net",
+    "dep:am-testkit",
+    "dep:serde_json",
+    "dep:tokio",
+]
+
 [[test]]
 name = "spike"
 path = "tests/spike/main.rs"
@@ -496,6 +514,20 @@ path = "tests/trust/rule_12_cli.rs"
 [[test]]
 name = "rule_12_leak_scan"
 path = "tests/trust/rule_12_leak_scan.rs"
+
+# Story 5.5a: a key typed on the Account card, and the card's two calls.
+[[test]]
+name = "rule_12_account_card"
+path = "tests/trust/rule_12_account_card.rs"
+
+[[test]]
+name = "widening_account_card"
+path = "tests/trust/widening_account_card.rs"
+
+# Story 5.5a: the browser tests' server is built only with its feature.
+[[test]]
+name = "no_test_server"
+path = "tests/no_test_server.rs"
 
 # Story 2.5, review round 1, I3: the streaming redactor's hold-back does
 # not depend on a registered value's content.
@@ -1165,6 +1197,13 @@ path = "tests/trust/widening_reload_source_accounts.rs"
 # Story 4.6: the extract child binary (src/bin/extract_child.rs).
 [dependencies]
 am-extract.workspace = true
+# Story 5.5a: only for `agentic-e2e` (the feature `e2e-server`, above).
+am-app = { workspace = true, optional = true }
+am-domain = { workspace = true, optional = true }
+am-net = { workspace = true, optional = true }
+am-testkit = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
 # Story 4.6: zip and xlsx inputs for the rule_14 tests are built in the

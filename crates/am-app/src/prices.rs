@@ -116,7 +116,7 @@ pub(crate) fn locality(
     }
     let Some(a) = loaded.accounts.get(account) else {
         return Err(format!(
-            "the seat `{seat}` runs on the Account `{account}`, which is not one of this Mac's Accounts, so whether its calls cost money cannot be known and they cannot be reserved (AD-9); add the Account with `agentic accounts add`, or choose another Account in seats/{seat}.md. {not_done}"
+            "the seat `{seat}` runs on the Account `{account}`, which is not one of this Mac's Accounts, so whether its calls cost money cannot be known and they cannot be reserved (AD-9); add the Account on the Account card in Models & Costs, or choose another Account in seats/{seat}.md. {not_done}"
         ));
     };
     let endpoint = crate::accounts::endpoint_of(&a.provider, a.base_url.as_deref(), "base_url")

@@ -708,12 +708,15 @@ async fn list_shows_the_local_accounts_with_no_user_accounts_or_an_unreadable_fi
         assert_eq!(ran.row("local-ollama")[0], OLL_HEALTHY, "{}", ran.all());
     }
     let last = ran_empty.out.lines().last().unwrap_or_default().to_string();
-    assert_eq!(
-        last,
-        "agentic: no Accounts on this Mac yet; add one with `agentic accounts add <id>` and `--provider anthropic`, `--provider openai` or `--provider openai-compatible`",
-        "the rows show the local Accounts, so the sentence drops its clause: {}",
-        ran_empty.all()
-    );
+    // The rows show the local Accounts, so the sentence names only what is
+    // missing and where it is added (story 5.5a: the card).
+    for part in [
+        "agentic: no Accounts on this Mac yet",
+        "the Account card in Models & Costs",
+    ] {
+        assert!(last.contains(part), "{part}: {}", ran_empty.all());
+    }
+    assert!(!last.contains("accounts add"), "{last}");
 }
 
 /// Row 18: nothing discovered is kept. After `list` on rows 1, 4 and 8's

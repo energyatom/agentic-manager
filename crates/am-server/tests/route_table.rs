@@ -157,7 +157,27 @@ fn expected() -> Vec<RouteSpec> {
         spec("POST", "/api/v1/config/undo", RouteClass::UiClass, true),
         spec("POST", "/api/v1/config/redo", RouteClass::UiClass, true),
         spec("POST", "/api/v1/config/restore", RouteClass::UiClass, true),
+        // Story 5.5a (AD-15, AD-17): Models & Costs and its Accounts. The
+        // read's class is the builder's to settle (UI class if the table
+        // takes a UI-class read, else CLI class with the masked key left
+        // out; accounts_api.rs holds both to that).
+        spec("GET", "/models", RouteClass::Page, false),
+        spec("GET", "/api/v1/accounts", accounts_read_class(), false),
+        spec("POST", "/api/v1/accounts/add", RouteClass::UiClass, true),
+        spec("POST", "/api/v1/accounts/remove", RouteClass::UiClass, true),
     ]
+}
+
+/// The class the table gives the Accounts read: UI or CLI, nothing else.
+fn accounts_read_class() -> RouteClass {
+    let declared = route_table()
+        .into_iter()
+        .find(|s| s.method == "GET" && s.path == "/api/v1/accounts")
+        .map(|s| s.class);
+    match declared {
+        Some(RouteClass::CliClass) => RouteClass::CliClass,
+        _ => RouteClass::UiClass,
+    }
 }
 
 fn key(s: &RouteSpec) -> (String, String) {

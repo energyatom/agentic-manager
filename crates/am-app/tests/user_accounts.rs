@@ -28,7 +28,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, mpsc};
 use std::time::{Duration, Instant};
 
-use am_app::cli::{AccountsContext, accounts};
+#[path = "support/account_desk.rs"]
+mod account_desk;
+use account_desk::accounts;
+use am_app::cli::AccountsContext;
 use am_app::runtime::{OpenRequest, Places, Prompt, open_project};
 use am_domain::net::{EgressDirectory, Endpoint};
 use am_domain::runtime::RUNTIME_BASE_NAME;
@@ -726,11 +729,12 @@ async fn a_removed_account_is_recorded_and_then_refused() {
 
 /// Unreachable project: a root record on a volume that is not mounted (one
 /// whose folder is gone is only counted: story 4.51). `add` says it
-/// was not checked, naming it; `remove` is refused naming it until
-/// `--force`, which removes and names the project it skipped; `--force`
-/// never overrides a reference found in a reachable project.
+/// was not checked, naming it; `remove` is refused and says to connect the
+/// disk that holds it, never to forget it, and nothing forces it (story 5.5a;
+/// owner, 2026-12-24). A reference found in a reachable project is refused
+/// naming its file.
 #[tokio::test]
-async fn an_unreachable_project_is_named_and_only_force_lifts_its_refusal() {
+async fn an_unreachable_project_is_named_and_refuses_a_remove() {
     let env = env();
     let gone = env.naming("gone", "spare");
     let gone_text = gone.display().to_string();
@@ -752,23 +756,15 @@ async fn an_unreachable_project_is_named_and_only_force_lifts_its_refusal() {
     let kit = Kit::with_secrets(FakeTerminal::new(), keychain.clone());
     let ran = kit.run(&env, &["remove", "spare"]).await;
     assert_ne!(ran.code, 0, "{}", ran.all());
-    assert!(ran.all().contains(&gone_text), "{}", ran.all());
-    assert!(ran.all().contains("--force"), "says how: {}", ran.all());
+    let connect = format!("connect the disk that holds {gone_text}");
+    assert!(ran.all().contains(&connect), "says how: {}", ran.all());
+    assert!(!ran.all().contains("projects forget"), "{}", ran.all());
+    assert!(!ran.all().contains("--force"), "{}", ran.all());
     assert_eq!(env.history().len(), 1, "nothing removed");
+    assert!(env.user_text().unwrap().contains("id: spare"));
+    assert!(audit_lines(&env.audit(), "account_removed").is_empty());
 
-    kit.term.line("spare");
-    kit.term.line("yes");
-    let ran = kit.run(&env, &["remove", "spare", "--force"]).await;
-    assert_eq!(ran.code, 0, "{}", ran.all());
-    assert!(
-        ran.all().contains(&gone_text),
-        "names what it skipped: {}",
-        ran.all()
-    );
-    assert!(!env.user_text().unwrap().contains("spare"));
-    assert_eq!(audit_lines(&env.audit(), "account_removed").len(), 2);
-
-    // A reference found in a reachable project is never forced.
+    // A reference found in a reachable project.
     let here = env.naming("here", "cloud");
     assert_ne!(
         FakeProjectIdentity::identity_of(&here).unwrap().file_id,
@@ -777,16 +773,18 @@ async fn an_unreachable_project_is_named_and_only_force_lifts_its_refusal() {
     );
     let ran = add(&env, &keychain, "cloud", "anthropic", None, CANARY).await;
     assert_eq!(ran.code, 0, "{}", ran.all());
-    let ran = kit.run(&env, &["remove", "cloud", "--force"]).await;
+    let ran = kit.run(&env, &["remove", "cloud"]).await;
     assert_ne!(ran.code, 0, "{}", ran.all());
     assert!(ran.all().contains("seats/alpha.md"), "{}", ran.all());
     assert!(env.user_text().unwrap().contains("id: cloud"));
 }
 
 /// Child of the owner: a reachable project enables a stdio MCP server, so
-/// `add` and `remove` are refused naming that project; `test` still runs.
+/// `change` is refused naming that project; `test` still runs. Story 5.5a:
+/// `add` and `remove` are the card's and are not refused over it
+/// (accounts_change.rs, accounts_cli.rs).
 #[tokio::test]
-async fn a_project_with_an_owner_child_refuses_add_and_remove_but_not_test() {
+async fn a_project_with_an_owner_child_refuses_change_but_not_test() {
     let env = env();
     let keychain = FakeSecretStore::new();
     let ran = add(&env, &keychain, "cloud", "anthropic", None, CANARY).await;
@@ -799,27 +797,20 @@ async fn a_project_with_an_owner_child_refuses_add_and_remove_but_not_test() {
         ],
     );
 
-    for args in [
-        vec!["add", "cloud2", "--provider", "anthropic"],
-        vec!["remove", "cloud"],
-    ] {
-        let kit = Kit::with_secrets(FakeTerminal::new(), keychain.clone());
-        kit.term.line("cloud2");
-        kit.term.line(CANARY);
-        let ran = kit.run(&env, &args).await;
-        assert_ne!(ran.code, 0, "{args:?}: {}", ran.all());
-        assert!(
-            ran.all().contains("stdio MCP server"),
-            "{args:?}: {}",
-            ran.all()
-        );
-        assert!(
-            ran.all().contains(&child.display().to_string()),
-            "{args:?}: names the project: {}",
-            ran.all()
-        );
-        assert_eq!(kit.term.reads(), 0, "{args:?}");
-    }
+    let kit = Kit::with_secrets(FakeTerminal::new(), keychain.clone());
+    kit.term.line("cloud");
+    kit.term.line(CANARY);
+    let ran = kit
+        .run(&env, &["change", "cloud", "--provider", "openai"])
+        .await;
+    assert_ne!(ran.code, 0, "{}", ran.all());
+    assert!(ran.all().contains("stdio MCP server"), "{}", ran.all());
+    assert!(
+        ran.all().contains(&child.display().to_string()),
+        "names the project: {}",
+        ran.all()
+    );
+    assert_eq!(kit.term.reads(), 0);
     assert_eq!(env.history().len(), 1);
 
     let (ran, _, sent, _) = test_counting(&env, "cloud", CANARY, &[]).await;
@@ -1148,19 +1139,19 @@ async fn a_missing_id_is_a_validate_warning_and_a_key_path_refusal() {
     let (code, out) = empty.validate(&[root.to_str().unwrap()]);
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("seats/alpha.md:10: warning:"), "{out}");
-    assert!(out.contains("agentic accounts add anthropic"), "{out}");
+    assert!(out.contains("the Account card in Models & Costs"), "{out}");
 
     let with = Home::new(Some(&accounts_fixture("sample")));
     let (code, out) = with.validate(&[root.to_str().unwrap()]);
     assert_eq!(code, 0, "{out}");
-    assert!(!out.contains("agentic accounts add"), "{out}");
+    assert!(!out.contains("the Account card"), "{out}");
 
     let env = env();
     let project = env.naming("p", "anthropic");
     let directory = am_app::egress::ProjectDirectory::open(&project, &env.places).unwrap();
     assert_eq!(directory.account_endpoint("anthropic"), None);
     let why = directory.account_refusal("anthropic").expect("a reason");
-    assert!(why.contains("agentic accounts add anthropic"), "{why}");
+    assert!(why.contains("the Account card in Models & Costs"), "{why}");
 }
 
 /// Old project file: `agentic validate` on a project holding
@@ -1231,7 +1222,7 @@ fn templates_and_fixtures_validate_with_their_accounts_variant() {
         let copy = copy_of(project);
         let (code, out) = home.validate(&[copy.path().to_str().unwrap()]);
         assert_eq!(code, 0, "{project}: {out}");
-        assert!(!out.contains("agentic accounts add"), "{project}: {out}");
+        assert!(!out.contains("the Account card"), "{project}: {out}");
     }
 
     let home = Home::new(Some(&accounts_fixture("anatomy")));
@@ -1864,8 +1855,10 @@ async fn an_interrupted_write_is_named_as_one_and_not_as_an_outside_edit() {
     assert_eq!((gets, sent), (0, 0));
     let words = ran.all();
     assert!(words.contains("interrupted"), "{words}");
-    assert!(words.contains("agentic accounts add"), "{words}");
-    assert!(words.contains("remove"), "{words}");
+    assert!(
+        words.contains("the Account card in Models & Costs"),
+        "{words}"
+    );
     assert!(
         !words.contains("outside the app"),
         "not an outside edit: {words}"

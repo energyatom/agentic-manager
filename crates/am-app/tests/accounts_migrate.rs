@@ -60,7 +60,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use am_app::cli::{AccountsContext, accounts};
+#[path = "support/account_desk.rs"]
+mod account_desk;
+use account_desk::accounts;
+use am_app::cli::AccountsContext;
 use am_app::runtime::{OpenRequest, Places, Prompt, open_project};
 use am_domain::net::EgressDirectory;
 use am_domain::runtime::ProjectId;
@@ -1085,7 +1088,11 @@ async fn an_id_the_user_store_already_knows_is_never_carried() {
     let audit = env.audit();
     let added = records_of(&audit, "account_added", "cloud");
     assert_eq!(added.len(), 1, "only the first add's record: {audit}");
-    assert!(has(&added[0], "confirmation", "typed_id"), "{}", added[0]);
+    assert!(
+        has(&added[0], "confirmation", "confirm_token"),
+        "{}",
+        added[0]
+    );
     assert_eq!(records_of(&audit, "account_listed", "cloud").len(), 1);
     assert!(
         lines_naming(&ran.all(), "cloud")
@@ -2185,13 +2192,15 @@ async fn validate_after_migrate_has_no_legacy_error() {
     assert!(!text.contains(LEGACY_FILE), "{text}");
     assert!(text.contains("0 errors"), "{text}");
     assert!(text.contains("seats/beta.md"), "{text}");
-    assert!(text.contains("agentic accounts add clash"), "{text}");
-    for id in ["cloud", "spare", "same"] {
-        assert!(
-            !text.contains(&format!("agentic accounts add {id}")),
-            "{id} is on this Mac: {text}"
-        );
-    }
+    // Story 5.5a: the fix is the card; only `clash`'s findings (the message,
+    // then its `fix:` line) name it.
+    let lines: Vec<&str> = text.lines().collect();
+    let fixes: Vec<String> = (0..lines.len())
+        .filter(|&i| lines[i].contains("Account card in Models & Costs"))
+        .map(|i| lines[i.saturating_sub(1)..=i].join("\n"))
+        .collect();
+    assert!(!fixes.is_empty(), "{text}");
+    assert!(fixes.iter().all(|f| f.contains("clash")), "{text}");
 }
 
 // ============================================================================

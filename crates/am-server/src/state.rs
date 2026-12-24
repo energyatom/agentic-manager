@@ -64,6 +64,8 @@ struct Shared {
     import_applier: Mutex<Option<Arc<dyn crate::import::ImportApplier>>>,
     /// Story 5.3: am-app's seat sheet editor, released with the writer.
     config_editor: Mutex<Option<Arc<dyn crate::config_edit::ConfigEditor>>>,
+    /// Story 5.5a: am-app's Accounts desk, released with the writer.
+    accounts_desk: Mutex<Option<Arc<dyn crate::accounts::AccountsDesk>>>,
     run_driver: Mutex<Option<Arc<dyn am_domain::RunDriver>>>,
     budget_source: Option<Arc<dyn BudgetSource>>,
     source_status: Option<Arc<dyn SourceStatus>>,
@@ -109,6 +111,7 @@ pub struct AppStateBuilder {
     config_reloader: Option<Arc<dyn crate::reload::ConfigReloader>>,
     import_applier: Option<Arc<dyn crate::import::ImportApplier>>,
     config_editor: Option<Arc<dyn crate::config_edit::ConfigEditor>>,
+    accounts_desk: Option<Arc<dyn crate::accounts::AccountsDesk>>,
     run_driver: Option<Arc<dyn am_domain::RunDriver>>,
     budget_source: Option<Arc<dyn BudgetSource>>,
     source_status: Option<Arc<dyn SourceStatus>>,
@@ -246,6 +249,14 @@ impl AppStateBuilder {
         self
     }
 
+    /// Story 5.5a (AD-15, AD-17): am-app's Accounts desk, the one way the
+    /// UI-class Accounts routes read, add and remove this Mac's Accounts.
+    /// It needs no open project. Without one, every such route refuses.
+    pub fn accounts_desk(mut self, desk: Arc<dyn crate::accounts::AccountsDesk>) -> Self {
+        self.accounts_desk = Some(desk);
+        self
+    }
+
     /// Allow another origin (the Tauri origin in desktop builds).
     pub fn allow_origin(mut self, origin: &str) -> Self {
         self.extra_origins.push(origin.to_string());
@@ -272,6 +283,7 @@ impl AppStateBuilder {
                 config_reloader: Mutex::new(self.config_reloader),
                 import_applier: Mutex::new(self.import_applier),
                 config_editor: Mutex::new(self.config_editor),
+                accounts_desk: Mutex::new(self.accounts_desk),
                 run_driver: Mutex::new(self.run_driver),
                 budget_source: self.budget_source,
                 source_status: self.source_status,
@@ -308,6 +320,7 @@ impl AppState {
             config_reloader: None,
             import_applier: None,
             config_editor: None,
+            accounts_desk: None,
             run_driver: None,
             budget_source: None,
             source_status: None,
@@ -482,6 +495,15 @@ impl AppState {
             .clone()
     }
 
+    /// Story 5.5a: the Accounts desk, if the server was given one.
+    pub(crate) fn accounts_desk(&self) -> Option<Arc<dyn crate::accounts::AccountsDesk>> {
+        self.shared
+            .accounts_desk
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Drops the server's handles on the open project's writer and its pin
     /// check (story 3.4), so that once `agentic serve` stops, dropping the
     /// open project releases the store's lock even while a clone of this
@@ -519,6 +541,12 @@ impl AppState {
         // Story 5.3: so does the seat sheet editor.
         self.shared
             .config_editor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        // Story 5.5a: so does the Accounts desk (it reads the project).
+        self.shared
+            .accounts_desk
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();

@@ -44,11 +44,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+#[path = "support/account_desk.rs"]
+mod account_desk;
 #[path = "support/first_load.rs"]
 mod first_load;
-use am_app::cli::{
-    AccountsContext, GateContext, RunContext, accounts, fixed, gate, wired_providers,
-};
+use account_desk::accounts;
+use am_app::cli::{AccountsContext, GateContext, RunContext, fixed, gate, wired_providers};
 use am_app::runtime::Places;
 use am_app::smoke::{SMOKE_PROJECT_ID, SmokeContext, smoke_local};
 use am_config::ModelRef;

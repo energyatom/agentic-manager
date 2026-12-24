@@ -678,7 +678,10 @@ fn an_id_missing_on_this_mac_is_a_warning_at_each_line_naming_it() {
     let f = common::at(&found, "seats/writer.md", 10, "anthropic");
     assert_eq!(f.severity, Severity::Warning, "{f:?}");
     assert!(f.fix.contains("add that Account on this Mac"), "{f:?}");
-    assert!(f.fix.contains("agentic accounts add anthropic"), "{f:?}");
+    assert!(
+        f.fix.contains("the Account card in Models & Costs"),
+        "{f:?}"
+    );
     assert!(errors(&found).is_empty(), "{found:#?}");
     assert!(
         load_in(root, with_list(Some(UserAccounts::default())))
@@ -722,7 +725,10 @@ fn a_source_and_a_capability_naming_a_missing_id_are_warned() {
     let found = findings_with(&fixture("sources-ok"), "valid");
     for f in found.iter().filter(|f| f.message.contains("crawly")) {
         assert_eq!(f.severity, Severity::Warning, "{f:?}");
-        assert!(f.fix.contains("agentic accounts add crawly"), "{f:?}");
+        assert!(
+            f.fix.contains("the Account card in Models & Costs"),
+            "{f:?}"
+        );
     }
     assert!(
         found
@@ -830,7 +836,7 @@ fn templates_and_fixtures_validate_with_their_accounts_variant() {
             !loaded
                 .findings
                 .iter()
-                .any(|f| f.fix.contains("agentic accounts add")),
+                .any(|f| f.fix.contains("add that Account on this Mac")),
             "{}: every id it names is in its variant: {:#?}",
             root.display(),
             loaded.findings
@@ -916,7 +922,7 @@ fn the_secret_value_fix_names_this_macs_accounts_not_the_old_project_file() {
             "{what}: the fix names the old project file: {f:?}"
         );
         assert!(
-            f.fix.contains("agentic accounts add"),
+            f.fix.contains("the Account card in Models & Costs"),
             "{what}: the fix names how to add an Account on this Mac: {f:?}"
         );
         assert!(
@@ -1130,12 +1136,16 @@ fn undo_or_restore_that_adds_or_drops_an_account_is_refused() {
         common::confirmed::restore(&w, owner(), &e2.id),
         "a Restore that re-adds router elsewhere",
     );
-    // Undo of the remove would re-add router: refused naming `add`.
+    // Undo of the remove would re-add router: refused naming the card.
     let err = refused(
         common::confirmed::undo(&w, owner(), &dropped.id),
         "an Undo of a remove",
     );
-    assert!(err.to_string().contains("agentic accounts add"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("the Account card in Models & Costs"),
+        "{err}"
+    );
 
     // A name-only edit: its Undo applies.
     let named = common::confirmed::apply(

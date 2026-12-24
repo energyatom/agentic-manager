@@ -20,7 +20,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use am_app::cli::{AccountsContext, accounts};
+#[path = "support/account_desk.rs"]
+mod account_desk;
+use account_desk::accounts;
+use am_app::cli::AccountsContext;
 use am_app::runtime::{OpenRequest, Places, Prompt, open_project};
 use am_domain::net::EgressDirectory;
 use am_domain::{AuditSink, EgressClient, SecretError, SecretStore, SecretString};

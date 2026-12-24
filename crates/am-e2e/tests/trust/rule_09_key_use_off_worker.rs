@@ -37,9 +37,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
+#[path = "../../../am-app/tests/support/account_desk.rs"]
+mod account_desk;
 #[path = "support/first_load.rs"]
 mod first_load;
-use am_app::cli::{AccountsContext, accounts};
+use account_desk::accounts;
+use am_app::cli::AccountsContext;
 use am_app::egress::ProjectDirectory;
 use am_app::runtime::Places;
 use am_domain::net::EgressDirectory;

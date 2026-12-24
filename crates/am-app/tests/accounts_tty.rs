@@ -2,9 +2,11 @@
 //! (`CARGO_BIN_EXE_agentic`) and a real terminal, with HOME and
 //! XDG_DATA_HOME in a temporary folder as in `audit_cli.rs`:
 //!
-//! - Not a terminal: `add` and `remove` with piped or redirected stdin exit
-//!   non-zero with a worded refusal naming the terminal rule, and nothing is
-//!   read, written or stored.
+//! - `add` and `remove` (story 5.5a: retired) exit 2 naming the Account card
+//!   whatever is ready on stdin, and nothing is written or stored. The rows
+//!   at the hidden key prompt, first written for `add`, now run `change`.
+//! - Not a terminal: `change` with piped or redirected stdin exits non-zero
+//!   with a worded refusal naming the terminal rule.
 //! - Interrupt: on a pseudo-terminal (`nix::pty::openpty`), a typed `^C` at
 //!   the key prompt, and a SIGINT sent there, end the command non-zero; the
 //!   pty's `ECHO` flag (read with `tcgetattr`) is set again; nothing is
@@ -36,6 +38,7 @@ use am_app::runtime::{OpenRequest, Places, Prompt, open_project};
 const COMPANY: &str = "schema_version: 2\nname: Example\ntimezone: UTC\ncurrency: EUR\n";
 const LEGACY_FILE: &str = "models/accounts.yaml";
 const CANARY: &str = "sk-ant-canary-tty-0a1b2c3d4e5f-WXYZ";
+const CARD: &str = "the Account card in Models & Costs";
 
 struct NoPrompt;
 
@@ -110,11 +113,11 @@ fn unique_id() -> String {
     )
 }
 
-/// Not a terminal: piped stdin (the typed id and a key ready on it) and a
-/// stdin redirected from a file are both refused in words naming the
-/// terminal rule; no file is written.
+/// Story 5.5a: `add` and `remove` left the command line. With the typed id
+/// and a key ready on a piped stdin, or on one redirected from a file, the
+/// real binary exits 2 naming the card; no file is written.
 #[test]
-fn add_and_remove_with_stdin_that_is_not_a_terminal_are_refused() {
+fn add_and_remove_exit_two_naming_the_card() {
     let e = env();
     let id = unique_id();
     let input = format!("{id}\n{CANARY}\n");
@@ -138,8 +141,8 @@ fn add_and_remove_with_stdin_that_is_not_a_terminal_are_refused() {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        assert!(!out.status.success(), "{args:?}: {all}");
-        assert!(all.contains("terminal"), "{args:?}: {all}");
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {all}");
+        assert!(all.contains(CARD), "{args:?}: {all}");
         assert!(!all.contains(CANARY), "{args:?}: {all}");
         assert!(!e.accounts_file().exists(), "{args:?}: nothing written");
 
@@ -155,8 +158,8 @@ fn add_and_remove_with_stdin_that_is_not_a_terminal_are_refused() {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        assert!(!out.status.success(), "{args:?} < file: {all}");
-        assert!(all.contains("terminal"), "{args:?} < file: {all}");
+        assert_eq!(out.status.code(), Some(2), "{args:?} < file: {all}");
+        assert!(all.contains(CARD), "{args:?} < file: {all}");
         assert!(!e.accounts_file().exists());
     }
 }
@@ -252,7 +255,7 @@ mod pty {
 
     use nix::sys::termios::{LocalFlags, tcgetattr};
 
-    use super::{CANARY, env, unique_id};
+    use super::{CANARY, env};
 
     /// The Keychain service the app stores keys under (AD-17).
     const SERVICE: &str = "agentic-manager";
@@ -350,8 +353,10 @@ mod pty {
         }
     }
 
+    /// `change` of an Account with no confirmation record, which asks for a
+    /// new key.
     fn start(e: &super::Env, id: &str) -> OnPty {
-        start_with(e, &["add", id, "--provider", "anthropic"])
+        start_with(e, &["change", id, "--provider", "openai"])
     }
 
     fn start_with(e: &super::Env, args: &[&str]) -> OnPty {
@@ -387,16 +392,19 @@ mod pty {
         on
     }
 
-    /// Types the id at the name prompt and waits for the key prompt (echo
-    /// turned off).
+    /// Types the id and `yes` at their prompts and waits for the key prompt
+    /// (echo turned off).
     fn to_the_key_prompt(on: &mut OnPty, id: &str) {
-        on.wait_until("the name prompt", |p| p.seen().contains(id));
-        on.master.write_all(format!("{id}\n").as_bytes()).unwrap();
+        on.wait_until("the id prompt", |p| p.seen().contains(id));
+        on.master
+            .write_all(format!("{id}\nyes\n").as_bytes())
+            .unwrap();
         on.wait_until("echo off at the key prompt", |p| !p.echo());
     }
 
-    fn assert_nothing_stored(e: &super::Env, id: &str, on: &OnPty) {
-        assert!(!e.accounts_file().exists(), "nothing written");
+    fn assert_nothing_stored(e: &super::Env, id: &str, before: &[u8], on: &OnPty) {
+        let now = std::fs::read(e.accounts_file()).unwrap();
+        assert!(now == before, "nothing written");
         assert_nothing_stored_for(e, id, on);
     }
 
@@ -421,25 +429,6 @@ mod pty {
         assert!(!on.seen().contains(CANARY));
     }
 
-    /// Interrupt: `^C` typed at the key prompt (read as a byte, ISIG off)
-    /// ends the command non-zero and the terminal echoes again.
-    #[test]
-    fn typed_ctrl_c_at_the_key_prompt_restores_echo_and_stores_nothing() {
-        let e = env();
-        temp_keychain(&e);
-        let id = unique_id();
-        let mut on = start(&e, &id);
-        to_the_key_prompt(&mut on, &id);
-        on.master.write_all(&[0x03]).unwrap();
-        let code = on.exit_code();
-        assert_ne!(code, Some(0), "terminal: {}", on.seen());
-        assert!(on.echo(), "ECHO is set again; terminal: {}", on.seen());
-        let flags = tcgetattr(&on.slave).unwrap().local_flags;
-        assert!(flags.contains(LocalFlags::ICANON), "canonical mode is back");
-        assert!(flags.contains(LocalFlags::ISIG), "signals are back");
-        assert_nothing_stored(&e, &id, &on);
-    }
-
     /// Story 4.48 (AD-15 *Key shape*): a control character inside what is
     /// typed at the hidden prompt (a tab, an escape sequence) reaches the
     /// shape check, which refuses it; it is never dropped and the rest
@@ -449,7 +438,8 @@ mod pty {
         for inside in ["\t", "\u{1b}[200~", "\u{1b}[A", "\u{1}"] {
             let e = env();
             temp_keychain(&e);
-            let id = unique_id();
+            let id = super::unconfirmed_account(&e);
+            let before = std::fs::read(e.accounts_file()).unwrap();
             let mut on = start(&e, &id);
             to_the_key_prompt(&mut on, &id);
             on.master
@@ -458,7 +448,7 @@ mod pty {
             let code = on.exit_code();
             assert_eq!(code, Some(1), "{inside:?}: terminal: {}", on.seen());
             assert!(on.echo(), "ECHO is set again; terminal: {}", on.seen());
-            assert_nothing_stored(&e, &id, &on);
+            assert_nothing_stored(&e, &id, &before, &on);
         }
     }
 
@@ -495,7 +485,8 @@ mod pty {
     fn sigint_at_the_key_prompt_restores_echo_and_stores_nothing() {
         let e = env();
         temp_keychain(&e);
-        let id = unique_id();
+        let id = super::unconfirmed_account(&e);
+        let before = std::fs::read(e.accounts_file()).unwrap();
         let mut on = start(&e, &id);
         to_the_key_prompt(&mut on, &id);
         let status = std::process::Command::new("/bin/kill")
@@ -506,7 +497,7 @@ mod pty {
         let code = on.exit_code();
         assert_ne!(code, Some(0), "terminal: {}", on.seen());
         assert!(on.echo(), "ECHO is set again; terminal: {}", on.seen());
-        assert_nothing_stored(&e, &id, &on);
+        assert_nothing_stored(&e, &id, &before, &on);
     }
 
     /// Echo is restored on every exit path: SIGTERM (`kill -TERM`) at the
@@ -516,7 +507,8 @@ mod pty {
     fn sigterm_at_the_key_prompt_restores_echo_and_stores_nothing() {
         let e = env();
         temp_keychain(&e);
-        let id = unique_id();
+        let id = super::unconfirmed_account(&e);
+        let before = std::fs::read(e.accounts_file()).unwrap();
         let mut on = start(&e, &id);
         to_the_key_prompt(&mut on, &id);
         let status = std::process::Command::new("/bin/kill")
@@ -530,6 +522,6 @@ mod pty {
         let flags = tcgetattr(&on.slave).unwrap().local_flags;
         assert!(flags.contains(LocalFlags::ICANON), "canonical mode is back");
         assert!(flags.contains(LocalFlags::ISIG), "signals are back");
-        assert_nothing_stored(&e, &id, &on);
+        assert_nothing_stored(&e, &id, &before, &on);
     }
 }

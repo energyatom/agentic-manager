@@ -1,0 +1,198 @@
+//! Story 5.5a (AD-12, AD-15, AD-17): the one request that asks a provider
+//! about a new key, before the key is stored.
+//!
+//! It is one GET of the confirmed endpoint's model list through am-net's
+//! client. The client is built for this request alone: its directory
+//! answers one Account at its one endpoint, with the app's own ports, and
+//! its key store is this one key in memory, so no Keychain entry is made or
+//! read. am-net follows no redirect to another host. The caller learns the
+//! status and the model ids of a 200; an error's body is never read.
+
+use std::time::Duration;
+
+use am_domain::net::AccountStamp;
+use am_domain::{
+    AuthRef, AuthScheme, BodyChunks, Caller, HostPattern, HttpRequest, SecretError, SecretString,
+};
+use am_providers::local::{ID_PUNCTUATION, Limits};
+
+use super::card::KeyedEgressFactory;
+use super::*;
+
+/// How long the whole answer may take.
+const WITHIN: Duration = Duration::from_secs(15);
+
+/// How the check ended.
+pub(super) enum Checked {
+    /// The provider answered this HTTP status, with these models on a 200.
+    Status(u16, Vec<String>),
+    /// No answer came, it was a redirect the app does not follow, or the
+    /// app's network check stopped the request.
+    NoAnswer,
+}
+
+/// The Account being added, at the endpoint the person confirmed.
+struct OneAccount {
+    id: String,
+    endpoint: Endpoint,
+    keyed: bool,
+    own_ports: Vec<u16>,
+}
+
+impl EgressDirectory for OneAccount {
+    fn seat_hosts(&self, _seat: &str) -> Option<Vec<HostPattern>> {
+        None
+    }
+    fn account_endpoint(&self, account: &str) -> Option<Endpoint> {
+        (account == self.id).then(|| self.endpoint.clone())
+    }
+    fn mcp_endpoint(&self, _server: &str) -> Option<Endpoint> {
+        None
+    }
+    fn account_stamp(&self, account: &str) -> Option<AccountStamp> {
+        self.account_endpoint(account).map(|endpoint| AccountStamp {
+            endpoint,
+            version: String::new(),
+            keyed: self.keyed,
+        })
+    }
+    fn own_ports(&self) -> Vec<u16> {
+        self.own_ports.clone()
+    }
+}
+
+/// The new key, in memory only. It is read and never written.
+struct OneKey {
+    id: String,
+    key: Option<SecretString>,
+}
+
+impl OneKey {
+    fn read_only() -> SecretError {
+        SecretError::Store("the key check stores nothing".into())
+    }
+}
+
+impl SecretStore for OneKey {
+    fn exists(&self, account: &str) -> Result<bool, SecretError> {
+        Ok(account == self.id && self.key.is_some())
+    }
+    fn get(&self, account: &str) -> Result<Option<SecretString>, SecretError> {
+        Ok(self
+            .key
+            .as_ref()
+            .filter(|_| account == self.id)
+            .and_then(trimmed))
+    }
+    fn set(&self, _account: &str, _secret: SecretString) -> Result<(), SecretError> {
+        Err(OneKey::read_only())
+    }
+    fn delete(&self, _account: &str) -> Result<(), SecretError> {
+        Err(OneKey::read_only())
+    }
+    fn list_names(&self) -> Result<Vec<String>, SecretError> {
+        Err(OneKey::read_only())
+    }
+}
+
+/// Asks `endpoint` for its models as the Account `id` of `provider`, with
+/// `key` (none for a keyless server on this Mac).
+pub(super) async fn check(
+    egress: &KeyedEgressFactory,
+    places: &Places,
+    id: &str,
+    provider: &str,
+    endpoint: &AccountEndpoint,
+    key: Option<&SecretString>,
+) -> Checked {
+    let directory = OneAccount {
+        id: id.to_string(),
+        endpoint: endpoint.to_domain(),
+        keyed: key.is_some(),
+        own_ports: crate::egress::ProjectDirectory::for_accounts(places).own_ports(),
+    };
+    let secrets = OneKey {
+        id: id.to_string(),
+        key: key.and_then(trimmed),
+    };
+    let client = egress(
+        Arc::new(directory),
+        Arc::new(secrets),
+        Arc::new(Blocks::default()),
+    );
+    // Anthropic's and Ollama's base URLs are the server's root; the others
+    // hold the API's path.
+    let path = match provider {
+        ANTHROPIC | OLLAMA => "/v1/models",
+        _ => "/models",
+    };
+    let scheme = if provider == ANTHROPIC {
+        AuthScheme::XApiKey
+    } else {
+        AuthScheme::Bearer
+    };
+    let mut request = HttpRequest::get(format!("{}{path}", endpoint.call_base()));
+    if provider == ANTHROPIC {
+        let version = am_providers::anthropic::ANTHROPIC_VERSION;
+        request
+            .headers
+            .push(("anthropic-version".into(), version.into()));
+    }
+    request.auth = key.map(|_| AuthRef {
+        scheme,
+        account_id: id.to_string(),
+    });
+    request.caller = Some(Caller::Account {
+        account: id.to_string(),
+        seat: None,
+    });
+    let limits = Limits::default();
+    let answer = async {
+        let response = client.send(request).await.ok()?;
+        if response.status != 200 {
+            return Some(Checked::Status(response.status, Vec::new()));
+        }
+        let body = read(response.body.as_ref(), limits.max_body).await;
+        Some(Checked::Status(200, models(&body, limits)))
+    };
+    match tokio::time::timeout(WITHIN, answer).await {
+        Ok(Some(checked)) => checked,
+        Ok(None) | Err(_) => Checked::NoAnswer,
+    }
+}
+
+/// The body up to `max` bytes; empty when it is longer or cut short (the
+/// status alone is what the check is for).
+async fn read(body: &dyn BodyChunks, max: usize) -> Vec<u8> {
+    let mut all = Vec::new();
+    while let Some(chunk) = body.next().await {
+        match chunk {
+            Ok(chunk) if chunk.len() <= max - all.len() => all.extend_from_slice(&chunk),
+            _ => return Vec::new(),
+        }
+    }
+    all
+}
+
+/// The ids of a model list, `{"data": [{"id": …}]}`, held to discovery's
+/// rules for what a server sends: at most so many, so long, and of plain
+/// characters.
+fn models(body: &[u8], limits: Limits) -> Vec<String> {
+    let list: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let plain = |id: &&str| {
+        !id.is_empty()
+            && id.chars().count() <= limits.max_id
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ID_PUNCTUATION.contains(c))
+    };
+    list["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["id"].as_str())
+        .filter(plain)
+        .take(limits.max_models)
+        .map(str::to_string)
+        .collect()
+}

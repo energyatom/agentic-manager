@@ -699,6 +699,19 @@ impl UserReader {
         }
     }
 
+    /// Story 5.5a: every target that has an entry of `action`, once each, in
+    /// name order (the ids whose [`UserReader::config_note_args`] are read).
+    pub fn audit_targets(&self, action: &str) -> Result<Vec<String>, StoreError> {
+        let Some(db) = &self.db else {
+            return Ok(Vec::new());
+        };
+        let mut st = db
+            .conn
+            .prepare("SELECT DISTINCT target FROM audit_log WHERE action = ?1 ORDER BY target")?;
+        let rows = st.query_map([action], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Story 12's scan, kept for a v2 store and for the differential test
     /// against the indexed read (story 2.6).
     #[doc(hidden)]

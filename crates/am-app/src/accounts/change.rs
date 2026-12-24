@@ -60,7 +60,9 @@
 //!   than the file ([`moved_words`]), it is refused before any prompt, and
 //!   again under the lock.
 //!
-//! Every new key, `add`'s too, is read and checked in [`read_new_key`].
+//! Every new key typed here is read and checked in [`read_new_key`]; the
+//! Account card's (story 5.5a) by the same [`has_key_characters`] and
+//! [`missing_prefix`].
 //!
 //! The sentence shows the old values (the live record's; for a first
 //! confirmation, the file's) beside the new, and every reference found,
@@ -82,7 +84,7 @@ use super::{
     reserved, stand, write_words, written_pending,
 };
 use crate::cli::EXIT_ERRORS;
-use crate::key_use::{self, Destination};
+use crate::key_use::{self, CARD, Destination};
 use crate::runtime::owner;
 use crate::user::shown;
 
@@ -171,6 +173,11 @@ pub(super) fn shown_whole(sentence: &str) -> bool {
     am_domain::redaction::redact(sentence) == sentence
 }
 
+/// True when an address looks like it holds a key.
+pub(super) fn holds_a_key(url: &str) -> bool {
+    am_config::looks_like_a_secret(url)
+}
+
 /// The refusal of a sentence [`shown_whole`] would not show whole: never
 /// the value, and what to do.
 pub(super) fn not_shown_whole(did_not: &str) -> String {
@@ -257,7 +264,7 @@ pub(super) fn change(
     // Story 4.43 (DR-274): not into an Ollama Account in this version.
     if provider_flag == Some(super::OLLAMA_PROVIDER) {
         return refuse(format!(
-            "an Account is not changed into an ollama Account from the command line in this version; add a new one with `agentic accounts add <id> --provider ollama --base-url http://127.0.0.1:<port>`. {NOT_CHANGED}"
+            "an Account is not changed into an ollama Account from the command line in this version; add a new one on {CARD}. {NOT_CHANGED}"
         ));
     }
     let places = ctx.places.clone();
@@ -296,7 +303,7 @@ pub(super) fn change(
             ));
         }
         return refuse(format!(
-            "the Account '{id_shown}' is an Ollama Account, which is not changed from the command line in this version; remove it with `agentic accounts remove {id_shown}` and add it again at its new address. {NOT_CHANGED}"
+            "the Account '{id_shown}' is an Ollama Account, which is not changed from the command line in this version; remove it and add it again at its new address on {CARD}. {NOT_CHANGED}"
         ));
     }
     if current.secret_ref.as_deref().is_some_and(|e| e != id) {
@@ -306,12 +313,12 @@ pub(super) fn change(
     }
     if standing.last.is_none() {
         return refuse(format!(
-            "the app has never written {USER_ACCOUNTS_FILE} on this Mac, so it has nothing to confirm against; add the Account with `agentic accounts add`. {NOT_CHANGED}"
+            "the app has never written {USER_ACCOUNTS_FILE} on this Mac, so it has nothing to confirm against; add the Account on {CARD}. {NOT_CHANGED}"
         ));
     }
     // A key pasted into the address is never shown, recorded or written
     // (review follow-up): refused before anything else reads it.
-    if base_url_flag.is_some_and(am_config::looks_like_a_secret) {
+    if base_url_flag.is_some_and(holds_a_key) {
         return refuse(format!(
             "the `--base-url` given holds a secret-looking value (a key prefix such as `sk-`); a key is never part of an address, it is typed at the hidden key prompt. {NOT_CHANGED}"
         ));
@@ -373,7 +380,7 @@ pub(super) fn change(
         }
         if am_config::key_state(&current) == KeyState::None {
             return refuse(format!(
-                "the Account '{id_shown}' has no key to replace: its calls stay on this Mac and carry no credential. To give it a key, remove it (`agentic accounts remove {id_shown}`) and add it again without `--no-key`. {NOT_CHANGED}"
+                "the Account '{id_shown}' has no key to replace: its calls stay on this Mac and carry no credential. To give it a key, remove it and add it again with one on {CARD}. {NOT_CHANGED}"
             ));
         }
     }
@@ -392,7 +399,7 @@ pub(super) fn change(
         }
         if address && old.key == KeyState::Stored {
             return refuse(format!(
-                "`--no-key` is not accepted for a new address of '{id_shown}': an address change keeps the key state, and '{id_shown}' has a key. {NOT_CHANGED}; to drop its key, remove the Account (`agentic accounts remove {id_shown}`) and add it again with `--no-key`"
+                "`--no-key` is not accepted for a new address of '{id_shown}': an address change keeps the key state, and '{id_shown}' has a key. {NOT_CHANGED}; to drop its key, remove the Account and add it again with no key on {CARD}"
             ));
         }
     }
@@ -945,7 +952,7 @@ pub(super) fn read_new_key(
 /// False when `key` holds whitespace, a control character, a character
 /// nobody can see (zero-width, bidi, format; `am_domain::text::is_hidden`,
 /// review round 1) or a quote (straight, a backtick, or typographic).
-fn has_key_characters(key: &str) -> bool {
+pub(super) fn has_key_characters(key: &str) -> bool {
     const QUOTES: [char; 9] = [
         '"', '\'', '`', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}', '\u{ab}', '\u{bb}',
     ];
@@ -956,7 +963,7 @@ fn has_key_characters(key: &str) -> bool {
 
 /// How a key of `provider` starts, when `key` does not start so; `None`
 /// when it does, or for a provider with no known prefix.
-fn missing_prefix(provider: &str, key: &str) -> Option<&'static str> {
+pub(super) fn missing_prefix(provider: &str, key: &str) -> Option<&'static str> {
     let anthropic = key.starts_with("sk-ant-");
     match provider {
         super::ANTHROPIC if !anthropic => Some("starts with `sk-ant-`"),

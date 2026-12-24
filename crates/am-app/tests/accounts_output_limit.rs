@@ -26,7 +26,10 @@
 
 use std::sync::Arc;
 
-use am_app::cli::{AccountsContext, accounts};
+#[path = "support/account_desk.rs"]
+mod account_desk;
+use account_desk::accounts;
+use am_app::cli::AccountsContext;
 use am_app::providers::output_limit_policy;
 use am_app::runtime::Places;
 use am_config::{parse_capabilities, shipped_capabilities};

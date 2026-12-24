@@ -1,0 +1,923 @@
+//! Story 5.5a (AD-15, AD-17): the Accounts routes, over a fake desk that
+//! records what reached it. Adding and removing are UI class and two calls:
+//! call 1 answers 202 with what is about to happen and sends a single-use
+//! token on the session's own socket; call 2 repeats the request with it.
+//! What does not match never reaches the desk's commit, and the token is
+//! used up. A key is accepted only with a token, is handed on as a
+//! `SecretString` and is in no answer. Written first.
+#![forbid(unsafe_code)]
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use am_api::{AccountCardDto, AccountDoneDto, AccountUseDto, AccountsDto};
+use am_domain::{Actor, BoxFuture};
+use am_server::{
+    AccountRefusal, AccountRefusalKind, AccountsDesk, AddAsk, AddPlanned, AppState, KeyStep,
+    NewKey, RemoveAsk, RemovePlanned, bind, router, serve_router,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::Instant;
+
+/// A canary, never a real key.
+const KEY: &str = "sk-ant-api03-c55aCanary-0123456789abcdef";
+const MASKED: &str = "sk-a…cdef";
+const ADD: &str = "/api/v1/accounts/add";
+const REMOVE: &str = "/api/v1/accounts/remove";
+const LIST: &str = "/api/v1/accounts";
+const ADD_SENTENCE: &str = "Adding the Account 'cloud' on this Mac, for every project.";
+const REMOVE_SENTENCE: &str = "Removing the Account 'cloud' from this Mac.";
+
+// ------------------------------------------------------------ the fake desk
+
+struct Fake {
+    calls: Mutex<Vec<String>>,
+    /// The state the plans read: part of every binding, changed by a test
+    /// to make the second call stale.
+    state: Mutex<String>,
+    /// Whether `plan_remove` says the removal was already confirmed.
+    finish: Mutex<bool>,
+    /// A refusal the plans give.
+    refuse_plan: Mutex<Option<AccountRefusalKind>>,
+    /// A refusal the commits give.
+    refuse_commit: Mutex<Option<AccountRefusalKind>>,
+}
+
+fn who(a: &Actor) -> String {
+    match a {
+        Actor::Human { person, hat } => format!("{person}/{hat}"),
+        other => format!("{other:?}"),
+    }
+}
+
+fn refusal(kind: AccountRefusalKind) -> AccountRefusal {
+    AccountRefusal {
+        kind,
+        words: "Words from the desk.".into(),
+        fix: Some("A fix from the desk.".into()),
+        details: Some(json!({ "usedBy": ["scout"] })),
+    }
+}
+
+fn done(words: &str) -> AccountDoneDto {
+    AccountDoneDto {
+        id: "cloud".into(),
+        words: words.into(),
+        entry_id: Some("e1".into()),
+        models: vec!["example-model".into()],
+        key_check: Some("200".into()),
+    }
+}
+
+impl Fake {
+    fn new() -> Arc<Fake> {
+        Arc::new(Fake {
+            calls: Mutex::new(Vec::new()),
+            state: Mutex::new("s0".into()),
+            finish: Mutex::new(false),
+            refuse_plan: Mutex::new(None),
+            refuse_commit: Mutex::new(None),
+        })
+    }
+
+    fn note(&self, call: String) {
+        self.calls.lock().unwrap().push(call);
+    }
+
+    /// The commits (`add …`, `remove …`) that reached the desk.
+    fn commits(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.starts_with("add ") || c.starts_with("remove "))
+            .cloned()
+            .collect()
+    }
+
+    fn binding(&self, what: &str) -> String {
+        format!("{what}@{}", self.state.lock().unwrap())
+    }
+}
+
+fn add_words(ask: &AddAsk) -> String {
+    format!(
+        "{} {} {:?} {:?} no_key={}",
+        ask.id, ask.provider, ask.name, ask.base_url, ask.no_key
+    )
+}
+
+impl AccountsDesk for Fake {
+    fn cards(&self) -> BoxFuture<Result<AccountsDto, AccountRefusal>> {
+        self.note("cards".into());
+        Box::pin(async {
+            Ok(AccountsDto {
+                cards: vec![AccountCardDto {
+                    id: "cloud".into(),
+                    provider: "anthropic".into(),
+                    // A key pasted by hand into the file's `name`.
+                    name: format!("Cloud {KEY}"),
+                    on_this_mac: false,
+                    host: "api.anthropic.com".into(),
+                    key: Some(MASKED.into()),
+                    state: "ready".into(),
+                    words: None,
+                    models: vec!["example-model".into()],
+                    used_by: vec![AccountUseDto {
+                        place: "Scout".into(),
+                        fix: "Change Scout's model, then remove".into(),
+                    }],
+                    action: None,
+                }],
+                default_model: None,
+                prices_updated: None,
+                problem: None,
+            })
+        })
+    }
+
+    fn plan_add(&self, ask: AddAsk) -> Result<AddPlanned, AccountRefusal> {
+        self.note(format!("plan_add {}", add_words(&ask)));
+        if let Some(kind) = *self.refuse_plan.lock().unwrap() {
+            return Err(refusal(kind));
+        }
+        Ok(AddPlanned {
+            sentence: ADD_SENTENCE.into(),
+            host_words: "Calls will go to api.anthropic.com".into(),
+            key: if ask.no_key {
+                KeyStep::None
+            } else {
+                KeyStep::New
+            },
+            binding: self.binding(&add_words(&ask)),
+        })
+    }
+
+    fn add(
+        &self,
+        by: Actor,
+        ask: AddAsk,
+        binding: String,
+        key: NewKey,
+    ) -> BoxFuture<Result<AccountDoneDto, AccountRefusal>> {
+        let same = binding == self.binding(&add_words(&ask));
+        let key_words = match &key.key {
+            Some(k) if k.expose_secret() == KEY => "the key".to_string(),
+            Some(_) => "another key".to_string(),
+            None => "no key".to_string(),
+        };
+        self.note(format!(
+            "add by {} {} bound={same} with {key_words} check={} looks_wrong_ok={}",
+            who(&by),
+            add_words(&ask),
+            key.check,
+            key.looks_wrong_ok
+        ));
+        let refuse = *self.refuse_commit.lock().unwrap();
+        Box::pin(async move {
+            match refuse {
+                Some(kind) => Err(refusal(kind)),
+                None => Ok(done("The Account 'cloud' was added.")),
+            }
+        })
+    }
+
+    fn plan_remove(&self, ask: RemoveAsk) -> Result<RemovePlanned, AccountRefusal> {
+        let what = format!("{} keep={}", ask.id, ask.keep_key);
+        self.note(format!("plan_remove {what}"));
+        if let Some(kind) = *self.refuse_plan.lock().unwrap() {
+            return Err(refusal(kind));
+        }
+        if *self.finish.lock().unwrap() {
+            return Ok(RemovePlanned::Finish);
+        }
+        Ok(RemovePlanned::Confirm {
+            sentence: REMOVE_SENTENCE.into(),
+            binding: self.binding(&what),
+        })
+    }
+
+    fn remove(
+        &self,
+        by: Actor,
+        ask: RemoveAsk,
+        binding: String,
+    ) -> Result<AccountDoneDto, AccountRefusal> {
+        let what = format!("{} keep={}", ask.id, ask.keep_key);
+        let same = binding == self.binding(&what);
+        self.note(format!("remove by {} {what} bound={same}", who(&by)));
+        match *self.refuse_commit.lock().unwrap() {
+            Some(kind) => Err(refusal(kind)),
+            None => Ok(done("The Account 'cloud' was removed.")),
+        }
+    }
+}
+
+// --------------------------------------------------------------- the client
+
+struct Resp {
+    status: u16,
+    head: String,
+    body: String,
+}
+
+impl Resp {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap_or(Value::Null)
+    }
+    fn code(&self) -> String {
+        self.json()["code"].as_str().unwrap_or_default().to_string()
+    }
+}
+
+fn parse(text: &str) -> Resp {
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text, ""));
+    Resp {
+        status: head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0),
+        head: head.to_string(),
+        body: body.to_string(),
+    }
+}
+
+type Headers = Vec<(&'static str, String)>;
+
+async fn send(port: u16, method: &str, path: &str, extra: &Headers, body: &str) -> Resp {
+    let mut s =
+        format!("{method} {path} HTTP/1.1\r\nConnection: close\r\nHost: 127.0.0.1:{port}\r\n");
+    for (k, v) in extra {
+        s.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if method == "POST" {
+        s.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        ));
+    }
+    s.push_str("\r\n");
+    s.push_str(body);
+    let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    c.write_all(s.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut buf)).await;
+    parse(&String::from_utf8_lossy(&buf))
+}
+
+/// One browser session and, when connected, its socket.
+struct Session {
+    port: u16,
+    headers: Headers,
+}
+
+/// The session's event stream; the server's frames are not masked.
+struct Socket {
+    stream: TcpStream,
+    buf: Vec<u8>,
+}
+
+impl Socket {
+    async fn fill(&mut self, n: usize, deadline: Instant) -> bool {
+        let mut tmp = [0u8; 4096];
+        while self.buf.len() < n {
+            match tokio::time::timeout_at(deadline, self.stream.read(&mut tmp)).await {
+                Ok(Ok(got)) if got > 0 => self.buf.extend_from_slice(&tmp[..got]),
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// The next `confirm.token` frame's data, if one comes within `wait`.
+    async fn token(&mut self, wait: Duration) -> Option<Value> {
+        let deadline = Instant::now() + wait;
+        loop {
+            if !self.fill(2, deadline).await {
+                return None;
+            }
+            let (len, off) = match self.buf[1] & 0x7f {
+                126 => {
+                    if !self.fill(4, deadline).await {
+                        return None;
+                    }
+                    (u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize, 4)
+                }
+                127 => panic!("no frame here is over 64 KiB"),
+                n => (n as usize, 2),
+            };
+            if !self.fill(off + len, deadline).await {
+                return None;
+            }
+            let payload: Vec<u8> = self.buf.drain(..off + len).skip(off).collect();
+            let frame: Value = serde_json::from_slice(&payload).unwrap_or(Value::Null);
+            if frame["kind"] == "confirm.token" {
+                return Some(frame["data"].clone());
+            }
+        }
+    }
+}
+
+impl Session {
+    async fn post(&self, path: &str, body: &Value) -> Resp {
+        send(self.port, "POST", path, &self.headers, &body.to_string()).await
+    }
+
+    fn header(&self, name: &str) -> String {
+        self.headers
+            .iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v.clone())
+            .unwrap()
+    }
+
+    async fn connect(&self) -> Socket {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
+        let request = format!(
+            "GET /api/v1/events HTTP/1.1\r\nConnection: Upgrade\r\nHost: 127.0.0.1:{}\r\nOrigin: {}\r\nCookie: {}\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: am.csrf.{}\r\n\r\n",
+            self.port,
+            self.header("Origin"),
+            self.header("Cookie"),
+            self.header("X-AM-CSRF"),
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut socket = Socket {
+            stream,
+            buf: Vec::new(),
+        };
+        let end = loop {
+            if let Some(i) = socket.buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+            let more = socket.buf.len() + 1;
+            assert!(socket.fill(more, deadline).await, "no answer to an upgrade");
+        };
+        let head = String::from_utf8_lossy(&socket.buf[..end]).to_string();
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        socket.buf.drain(..end);
+        socket
+    }
+
+    /// Call 1 of `body` and the token its socket got.
+    async fn token_for(&self, socket: &mut Socket, path: &str, body: &Value) -> String {
+        let r = self.post(path, body).await;
+        assert_eq!(r.status, 202, "{path}: {}\n{}", r.head, r.body);
+        let frame = socket
+            .token(Duration::from_secs(5))
+            .await
+            .expect("a confirm.token frame");
+        assert_eq!(frame["requestId"], r.json()["requestId"]);
+        frame["token"].as_str().unwrap().to_string()
+    }
+}
+
+struct Served {
+    port: u16,
+    state: AppState,
+    fake: Arc<Fake>,
+}
+
+async fn serve(with_desk: bool) -> Served {
+    let (listener, port) = bind(0).await.unwrap();
+    let fake = Fake::new();
+    let mut builder = AppState::builder(port);
+    if with_desk {
+        builder = builder.accounts_desk(fake.clone());
+    }
+    let state = builder.build();
+    let app = router(state.clone());
+    tokio::spawn(async move {
+        let _ = serve_router(listener, app, std::future::pending()).await;
+    });
+    Served { port, state, fake }
+}
+
+impl Served {
+    async fn session(&self) -> Session {
+        let origin = format!("http://127.0.0.1:{}", self.port);
+        let code = self.state.issue_launch_code();
+        let r = send(
+            self.port,
+            "POST",
+            "/api/v1/session",
+            &vec![("Origin", origin.clone())],
+            &json!({ "code": code }).to_string(),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        let cookie = r
+            .head
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .and_then(|l| l.split_once(':'))
+            .map(|(_, v)| v.split(';').next().unwrap().trim().to_string())
+            .expect("a cookie");
+        let csrf = r.json()["csrf"].as_str().unwrap().to_string();
+        Session {
+            port: self.port,
+            headers: vec![("Cookie", cookie), ("X-AM-CSRF", csrf), ("Origin", origin)],
+        }
+    }
+
+    fn cli(&self) -> Headers {
+        vec![(
+            "X-AM-CLI-Token",
+            self.state.cli_token().expose().to_string(),
+        )]
+    }
+}
+
+fn add_body() -> Value {
+    json!({ "id": "cloud", "provider": "anthropic", "noKey": false })
+}
+
+fn remove_body() -> Value {
+    json!({ "id": "cloud", "keepKey": false })
+}
+
+fn with(mut body: Value, more: Value) -> Value {
+    for (k, v) in more.as_object().unwrap() {
+        body[k] = v.clone();
+    }
+    body
+}
+
+fn no_store(r: &Resp, what: &str) {
+    assert!(
+        r.head
+            .to_ascii_lowercase()
+            .lines()
+            .any(|l| l.starts_with("cache-control:") && l.contains("no-store")),
+        "{what}: every Accounts answer is no-store:\n{}",
+        r.head
+    );
+}
+
+// --------------------------------------------------------------------- add
+
+/// ADD_KEY: call 1 answers 202 with the sentence, the host and which key to
+/// ask for, and not the token; call 2 hands the desk the owner, the same
+/// request, its binding and the key, and answers what was done.
+#[tokio::test]
+async fn an_add_is_two_calls_and_the_key_comes_only_with_the_token() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+
+    let first = session.post(ADD, &add_body()).await;
+    assert_eq!(first.status, 202, "{}", first.body);
+    no_store(&first, "call 1");
+    let v = first.json();
+    assert_eq!(v["sentence"], ADD_SENTENCE);
+    assert_eq!(v["hostWords"], "Calls will go to api.anthropic.com");
+    assert_eq!(v["key"], "new");
+    assert!(v["expiresAt"].as_str().is_some(), "{v}");
+    let frame = socket.token(Duration::from_secs(5)).await.expect("a token");
+    let token = frame["token"].as_str().unwrap();
+    assert!(
+        !first.body.contains(token),
+        "the token goes on the socket only"
+    );
+    assert!(s.fake.commits().is_empty(), "nothing is added by call 1");
+
+    let second = session
+        .post(
+            ADD,
+            &with(
+                add_body(),
+                json!({ "confirmToken": token, "key": KEY, "checkKey": true }),
+            ),
+        )
+        .await;
+    assert_eq!(second.status, 200, "{}", second.body);
+    no_store(&second, "call 2");
+    assert_eq!(second.json()["words"], "The Account 'cloud' was added.");
+    assert_eq!(second.json()["entryId"], "e1");
+    assert_eq!(second.json()["keyCheck"], "200");
+    assert!(!second.body.contains(KEY));
+    assert_eq!(
+        s.fake.commits(),
+        [
+            "add by owner/Owner cloud anthropic None None no_key=false bound=true with the key check=true looks_wrong_ok=false"
+        ]
+    );
+}
+
+/// CHECK_SKIPPED and KEY_SHAPE's yes reach the desk as they were sent, and
+/// a call that names neither asks for the check.
+#[tokio::test]
+async fn the_skip_and_the_wrong_prefix_yes_reach_the_desk_as_sent() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+    for (more, want) in [
+        (json!({}), "check=true looks_wrong_ok=false"),
+        (
+            json!({ "checkKey": false }),
+            "check=false looks_wrong_ok=false",
+        ),
+        (
+            json!({ "checkKey": false, "keyLooksWrongOk": true }),
+            "check=false looks_wrong_ok=true",
+        ),
+    ] {
+        let token = session.token_for(&mut socket, ADD, &add_body()).await;
+        let body = with(
+            with(add_body(), json!({ "confirmToken": token, "key": KEY })),
+            more,
+        );
+        let r = session.post(ADD, &body).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        let last = s.fake.commits().pop().unwrap();
+        assert!(last.ends_with(want), "{last}");
+    }
+}
+
+/// A key on call 1 is refused and dropped: nothing is planned with it, no
+/// token is issued, and the answer does not repeat it.
+#[tokio::test]
+async fn a_key_on_the_first_call_is_refused_and_not_repeated() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+
+    let r = session
+        .post(ADD, &with(add_body(), json!({ "key": KEY })))
+        .await;
+
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(!r.body.contains(KEY) && !r.head.contains(KEY));
+    no_store(&r, "a refused key");
+    assert!(socket.token(Duration::from_millis(300)).await.is_none());
+    assert!(s.fake.commits().is_empty());
+}
+
+/// Bodies that are not the command are refused before the desk, and a key
+/// in one is not repeated by the reader's own words.
+#[tokio::test]
+async fn a_body_that_is_not_the_command_is_refused_and_not_repeated() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let unknown = with(add_body(), json!({ "apiKey": KEY })).to_string();
+    let not_text = with(add_body(), json!({ "key": [KEY] })).to_string();
+    let as_bool = with(add_body(), json!({ "noKey": KEY })).to_string();
+    let cut = format!(r#"{{"id":"cloud","key":"{KEY}"#);
+    let bodies = ["", "{}", &unknown, &not_text, &as_bool, &cut];
+    for body in bodies {
+        for path in [ADD, REMOVE] {
+            let r = send(s.port, "POST", path, &session.headers, body).await;
+            assert_eq!(r.status, 400, "{path}: {}", r.body);
+            assert!(!r.body.contains(KEY), "{path} repeats the key");
+            no_store(&r, path);
+        }
+    }
+    assert!(s.fake.calls.lock().unwrap().is_empty());
+}
+
+/// No live socket: 409 `websocket-required`, for both.
+#[tokio::test]
+async fn without_a_live_socket_no_token_is_issued() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    for (path, body) in [(ADD, add_body()), (REMOVE, remove_body())] {
+        let r = session.post(path, &body).await;
+        assert_eq!(r.status, 409, "{path}: {}", r.body);
+        assert_eq!(r.code(), "websocket-required", "{path}");
+        no_store(&r, path);
+    }
+    assert!(s.fake.commits().is_empty());
+}
+
+/// The token is bound to the exact request: any other field, the other
+/// verb, another session or a second use is 403, reaches no commit, and
+/// uses the token up.
+#[tokio::test]
+async fn a_token_is_good_for_its_own_request_once() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+    let changed = [
+        json!({ "id": "other" }),
+        json!({ "provider": "openai" }),
+        json!({ "name": "Another" }),
+        json!({ "baseUrl": "https://elsewhere.example/v1" }),
+        json!({ "noKey": true }),
+    ];
+    for change in changed {
+        let token = session.token_for(&mut socket, ADD, &add_body()).await;
+        let mut body = with(add_body(), json!({ "confirmToken": token }));
+        if change.get("noKey").is_none() {
+            body["key"] = json!(KEY);
+        }
+        let r = session.post(ADD, &with(body.clone(), change.clone())).await;
+        assert_eq!(r.status, 403, "{change}: {}", r.body);
+        assert_eq!(r.code(), "confirm-token-invalid", "{change}");
+        assert!(!r.body.contains(KEY));
+        // Used up: the right request with it is refused too.
+        body["key"] = json!(KEY);
+        let r = session.post(ADD, &body).await;
+        assert_eq!(r.status, 403, "{change}: {}", r.body);
+    }
+
+    // The other verb.
+    let token = session.token_for(&mut socket, ADD, &add_body()).await;
+    let r = session
+        .post(
+            REMOVE,
+            &with(
+                remove_body(),
+                json!({ "confirmToken": token, "typedId": "cloud", "yes": true }),
+            ),
+        )
+        .await;
+    assert_eq!(r.status, 403, "{}", r.body);
+
+    // Another session.
+    let token = session.token_for(&mut socket, ADD, &add_body()).await;
+    let other = s.session().await;
+    let _other_socket = other.connect().await;
+    let body = with(add_body(), json!({ "confirmToken": token, "key": KEY }));
+    assert_eq!(other.post(ADD, &body).await.status, 403);
+
+    // A token never issued.
+    let body = with(add_body(), json!({ "confirmToken": "made-up", "key": KEY }));
+    assert_eq!(session.post(ADD, &body).await.status, 403);
+    assert!(s.fake.commits().is_empty(), "{:?}", s.fake.commits());
+
+    // One use.
+    let token = session.token_for(&mut socket, ADD, &add_body()).await;
+    let body = with(add_body(), json!({ "confirmToken": token, "key": KEY }));
+    assert_eq!(session.post(ADD, &body).await.status, 200);
+    assert_eq!(session.post(ADD, &body).await.status, 403);
+    assert_eq!(s.fake.commits().len(), 1);
+}
+
+/// STALE: what the plan read changed between the calls. The commit is
+/// refused (403 by the handler, or 409 when the desk finds it), never done
+/// with the new state, and the token is used up.
+#[tokio::test]
+async fn a_changed_state_between_the_calls_is_refused() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+    let confirmed = json!({ "typedId": "cloud", "yes": true });
+    for (path, first, more) in [
+        (ADD, add_body(), json!({ "key": KEY })),
+        (REMOVE, remove_body(), confirmed),
+    ] {
+        let token = session.token_for(&mut socket, path, &first).await;
+        *s.fake.state.lock().unwrap() = format!("changed before {path}");
+        *s.fake.refuse_commit.lock().unwrap() = Some(AccountRefusalKind::Changed);
+        let second = with(with(first, more), json!({ "confirmToken": token }));
+        let r = session.post(path, &second).await;
+        assert!([403, 409].contains(&r.status), "{path}: {}", r.body);
+        assert!(
+            !s.fake.commits().iter().any(|c| c.contains("bound=true")),
+            "{path}: {:?}",
+            s.fake.commits()
+        );
+        *s.fake.refuse_commit.lock().unwrap() = None;
+        let r = session.post(path, &second).await;
+        assert_eq!(r.status, 403, "{path}: the token is used up: {}", r.body);
+    }
+}
+
+// ------------------------------------------------------------------ remove
+
+/// REMOVE_KEYED: the typed id, a yes and the token, then the desk once,
+/// with the owner.
+#[tokio::test]
+async fn a_remove_needs_the_id_a_yes_and_the_token() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+
+    let first = session.post(REMOVE, &remove_body()).await;
+    assert_eq!(first.status, 202, "{}", first.body);
+    assert_eq!(first.json()["sentence"], REMOVE_SENTENCE);
+    no_store(&first, "call 1");
+    let frame = socket.token(Duration::from_secs(5)).await.expect("a token");
+    let r = session
+        .post(
+            REMOVE,
+            &with(
+                remove_body(),
+                json!({ "confirmToken": frame["token"], "typedId": "cloud", "yes": true }),
+            ),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["words"], "The Account 'cloud' was removed.");
+    no_store(&r, "call 2");
+    assert_eq!(
+        s.fake.commits(),
+        ["remove by owner/Owner cloud keep=false bound=true"]
+    );
+}
+
+/// A wrong or missing id, a missing yes or a `false` one, with a valid
+/// token: refused, the desk's commit not reached, the token used up. And
+/// `keepKey` is part of what the token confirms.
+#[tokio::test]
+async fn a_wrong_id_or_no_yes_removes_nothing_and_uses_the_token_up() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+    for more in [
+        json!({}),
+        json!({ "yes": true }),
+        json!({ "typedId": "cloud" }),
+        json!({ "typedId": "cloud", "yes": false }),
+        json!({ "typedId": "clou", "yes": true }),
+        json!({ "typedId": "Cloud", "yes": true }),
+        json!({ "typedId": "cloud", "yes": true, "keepKey": true }),
+    ] {
+        let token = session.token_for(&mut socket, REMOVE, &remove_body()).await;
+        let body = with(
+            with(remove_body(), json!({ "confirmToken": token })),
+            more.clone(),
+        );
+        let r = session.post(REMOVE, &body).await;
+        assert!([400, 403].contains(&r.status), "{more}: {}", r.body);
+        let right = with(
+            remove_body(),
+            json!({ "confirmToken": token, "typedId": "cloud", "yes": true }),
+        );
+        let r = session.post(REMOVE, &right).await;
+        assert_eq!(r.status, 403, "{more}: used up: {}", r.body);
+    }
+    // No token at all, however complete the rest: call 1 again, not a remove.
+    let r = session
+        .post(
+            REMOVE,
+            &with(remove_body(), json!({ "typedId": "cloud", "yes": true })),
+        )
+        .await;
+    assert_ne!(r.status, 200, "{}", r.body);
+    assert!(s.fake.commits().is_empty(), "{:?}", s.fake.commits());
+}
+
+/// REMOVE_UNFINISHED: a removal confirmed before a crash is ended by one
+/// call that asks for nothing and issues no token.
+#[tokio::test]
+async fn a_confirmed_removal_is_finished_by_one_call() {
+    let s = serve(true).await;
+    *s.fake.finish.lock().unwrap() = true;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+
+    let r = session.post(REMOVE, &remove_body()).await;
+
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(s.fake.commits().len(), 1);
+    assert!(s.fake.commits()[0].starts_with("remove by owner/Owner cloud"));
+    assert!(socket.token(Duration::from_millis(300)).await.is_none());
+}
+
+/// REMOVE_BLOCKED, REMOVE_UNREACHABLE and every refused plan: the desk's
+/// words, fix and details as they are, and no token.
+#[tokio::test]
+async fn a_refused_plan_keeps_its_words_and_issues_no_token() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+    for (kind, status, code) in [
+        (AccountRefusalKind::InUse, 409, "account-in-use"),
+        (AccountRefusalKind::Unreachable, 409, "projects-unreachable"),
+        (AccountRefusalKind::NotFound, 404, "account-not-found"),
+        (AccountRefusalKind::Invalid, 400, "account-invalid"),
+    ] {
+        *s.fake.refuse_plan.lock().unwrap() = Some(kind);
+        for (path, body) in [(ADD, add_body()), (REMOVE, remove_body())] {
+            let r = session.post(path, &body).await;
+            assert_eq!(r.status, status, "{path} {code}: {}", r.body);
+            let v = r.json();
+            assert_eq!(v["code"], code);
+            assert_eq!(v["message"], "Words from the desk.");
+            assert_eq!(v["fix"], "A fix from the desk.");
+            assert_eq!(v["details"], json!({ "usedBy": ["scout"] }));
+            no_store(&r, code);
+        }
+    }
+    assert!(socket.token(Duration::from_millis(300)).await.is_none());
+    assert!(s.fake.commits().is_empty());
+}
+
+/// Every refusal of a commit keeps its words under its own code.
+#[tokio::test]
+async fn a_refused_commit_keeps_its_words_and_its_status() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+    for (kind, status, code) in [
+        (AccountRefusalKind::Changed, 409, "account-changed"),
+        (AccountRefusalKind::KeyShape, 422, "key-not-usable"),
+        (AccountRefusalKind::KeyLooksWrong, 422, "key-looks-wrong"),
+        (AccountRefusalKind::KeyMismatch, 409, "key-mismatch"),
+        (AccountRefusalKind::KeyRefused, 422, "key-refused"),
+        (AccountRefusalKind::Failed, 500, "account-failed"),
+    ] {
+        let token = session.token_for(&mut socket, ADD, &add_body()).await;
+        *s.fake.refuse_commit.lock().unwrap() = Some(kind);
+        let r = session
+            .post(
+                ADD,
+                &with(add_body(), json!({ "confirmToken": token, "key": KEY })),
+            )
+            .await;
+        *s.fake.refuse_commit.lock().unwrap() = None;
+        assert_eq!(r.status, status, "{code}: {}", r.body);
+        assert_eq!(r.code(), code);
+        assert_eq!(r.json()["message"], "Words from the desk.");
+        assert!(!r.body.contains(KEY));
+        no_store(&r, code);
+    }
+}
+
+// ------------------------------------------------------- who may ask, reads
+
+/// CLI_TOKEN: the CLI token is refused on both writes, with or without a
+/// token in the body, and nothing reaches the desk.
+#[tokio::test]
+async fn the_cli_token_adds_and_removes_nothing() {
+    let s = serve(true).await;
+    for (path, body) in [
+        (ADD, add_body()),
+        (
+            ADD,
+            with(add_body(), json!({ "confirmToken": "t", "key": KEY })),
+        ),
+        (REMOVE, remove_body()),
+        (
+            REMOVE,
+            with(
+                remove_body(),
+                json!({ "confirmToken": "t", "typedId": "cloud", "yes": true }),
+            ),
+        ),
+    ] {
+        let r = send(s.port, "POST", path, &s.cli(), &body.to_string()).await;
+        assert_eq!(r.status, 403, "{path}: {}", r.body);
+        assert_eq!(r.code(), "ui-class-only", "{path}");
+        assert!(!r.body.contains(KEY));
+        no_store(&r, path);
+    }
+    assert!(s.fake.calls.lock().unwrap().is_empty());
+}
+
+/// The read answers the page its cards; whatever its class, the CLI token
+/// never gets the masked key.
+#[tokio::test]
+async fn the_cards_are_read_and_the_cli_never_gets_the_masked_key() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let r = send(s.port, "GET", LIST, &session.headers, "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    no_store(&r, "the read");
+    let v = r.json();
+    let card = &v["cards"][0];
+    assert_eq!(card["id"], "cloud");
+    assert_eq!(card["host"], "api.anthropic.com");
+    assert_eq!(card["onThisMac"], false);
+    assert_eq!(card["key"], MASKED);
+    assert!(card["name"].as_str().unwrap().starts_with("Cloud "));
+    assert!(!r.body.contains(KEY), "all else is redacted: {}", r.body);
+    assert_eq!(card["usedBy"][0]["place"], "Scout");
+
+    let r = send(s.port, "GET", LIST, &s.cli(), "").await;
+    assert!([200, 403].contains(&r.status), "{}", r.body);
+    assert!(!r.body.contains(MASKED), "{}", r.body);
+    no_store(&r, "the CLI's read");
+
+    let r = send(s.port, "GET", LIST, &Vec::new(), "").await;
+    assert!([401, 403].contains(&r.status), "{}", r.body);
+    no_store(&r, "an unknown caller's read");
+}
+
+#[tokio::test]
+async fn without_a_desk_every_route_says_so_in_words() {
+    let s = serve(false).await;
+    let session = s.session().await;
+    for (method, path, body) in [
+        ("GET", LIST, String::new()),
+        ("POST", ADD, add_body().to_string()),
+        ("POST", REMOVE, remove_body().to_string()),
+    ] {
+        let r = send(s.port, method, path, &session.headers, &body).await;
+        assert_eq!(r.status, 503, "{path}: {}", r.body);
+        assert_eq!(r.code(), "no-accounts-desk");
+        no_store(&r, path);
+    }
+}
+
+/// A reload at `/models` gets the app's page, as `/settings/history` does.
+#[tokio::test]
+async fn models_and_costs_is_served_as_the_app_page() {
+    let s = serve(false).await;
+    let r = send(s.port, "GET", "/models", &Vec::new(), "").await;
+    assert!(r.status == 200 || r.status == 503, "{}", r.status);
+}

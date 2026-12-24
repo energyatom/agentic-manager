@@ -7,6 +7,16 @@
 // the default grants nothing, so it opens with no hold), and the helper reads
 // the per-launch CLI token from the scratch HOME's run file, so a test can
 // ask the API as the CLI does (a read, or a refused confirm).
+//
+// Story 5.5a: a test that gives `answers` runs the test server `agentic-e2e`
+// (am-e2e's own program, behind its feature `e2e-server`), which
+// AGENTIC_E2E_BIN names (default: in the build dir, beside `agentic`). It
+// listens and guards as `agentic serve` does, but its Keychain is in memory and every request is answered from a JSON file, so no network,
+// Keychain or provider is reached. AGENTIC_E2E_ANSWERS names that file; the
+// server reads it again for each request (a test may change an answer) and
+// keeps a log beside it, `<file>.log`, one line for each request
+// (`request GET <url>`) and each Keychain call (`keychain set <id>`), never a
+// value.
 import { test as base } from "@playwright/test";
 import { type ChildProcess, spawn } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -15,19 +25,44 @@ import { join, resolve } from "node:path";
 
 const ROOT = resolve(import.meta.dirname, "../..");
 
+/** What the test server answers, by `<METHOD> <url>`; anything else cannot be reached. */
+export type Answers = Record<string, { status: number; body: string }>;
+
 export interface Served {
   origin: string;
   pairingCode: string;
   /** The scratch copy of the fixture project the server opened. */
   project: string;
+  /** The scratch HOME, under which this launch keeps everything it writes. */
+  home: string;
   /** This launch's CLI token, read from its run file. */
   cliToken(): string;
+  /** Changes the test server's answers (only with `answers`). */
+  answer(next: Answers): void;
+  /** The test server's log, one entry a line (only with `answers`). */
+  log(): string[];
+}
+
+/** The line the test server prints when it starts; `agentic` does not hold it. */
+const E2E_MARKER = "AGENTIC E2E TEST SERVER: keys in memory, answers from a file";
+
+function built(name: string): string {
+  const target = process.env.CARGO_TARGET_DIR ?? join(ROOT, "target");
+  return join(resolve(ROOT, target), "debug", name);
 }
 
 function binary(): string {
-  if (process.env.AGENTIC_BIN) return process.env.AGENTIC_BIN;
-  const target = process.env.CARGO_TARGET_DIR ?? join(ROOT, "target");
-  return join(resolve(ROOT, target), "debug", "agentic");
+  return process.env.AGENTIC_BIN || built("agentic");
+}
+
+function testBinary(): string {
+  const path = process.env.AGENTIC_E2E_BIN || built("agentic-e2e");
+  if (!existsSync(path)) {
+    throw new Error(
+      `no test server at ${path}: build it with \`cargo build -p am-e2e --bin agentic-e2e --features e2e-server\`, or name it in AGENTIC_E2E_BIN`,
+    );
+  }
+  return path;
 }
 
 /** `thirty-seats` (story 5.2): the project with nothing granted, plus a human seat over three teams of ten AI seats. */
@@ -106,22 +141,51 @@ function seedSheetSeats(project: string): void {
   );
 }
 
-/** A folder name under `fixtures/projects/`, a path from the repo root (`templates/samples/company-a`), `thirty-seats` or `sheet-seats`. */
+/** `account-seats` (story 5.5a): `sheet-seats`, with both seats on an Account `cloud` that this Mac lacks at first. */
+const ACCOUNT_SEATS = "account-seats";
+
+function seedAccountSeats(project: string): void {
+  seedSheetSeats(project);
+  for (const seat of ["lead", "scout"]) {
+    const file = join(project, "seats", `${seat}.md`);
+    const model = "team: desk\nmodel:\n  account: cloud\n  model: example-large\n";
+    writeFileSync(file, readFileSync(file, "utf8").replace("team: desk\n", model));
+  }
+}
+
+/** A folder name under `fixtures/projects/`, a path from the repo root (`templates/samples/company-a`), `thirty-seats`, `sheet-seats` or `account-seats`. */
 function projectSource(fixture: string): string {
-  if (fixture === THIRTY || fixture === SHEET) return join(ROOT, "fixtures/projects/valid-ui-unheld");
+  if ([THIRTY, SHEET, ACCOUNT_SEATS].includes(fixture)) return join(ROOT, "fixtures/projects/valid-ui-unheld");
   return fixture.includes("/") ? join(ROOT, fixture) : join(ROOT, "fixtures/projects", fixture);
 }
 
-async function start(fixture: string): Promise<{ served: Served; stop: () => void }> {
+async function start(fixture: string, answers: Answers | null): Promise<{ served: Served; stop: () => void }> {
+  const program = answers === null ? binary() : testBinary();
   const scratch = mkdtempSync(join(tmpdir(), "am-e2e-"));
   const project = join(scratch, "project");
   cpSync(projectSource(fixture), project, { recursive: true });
   if (fixture === THIRTY) seedThirtySeats(project);
   if (fixture === SHEET) seedSheetSeats(project);
+  if (fixture === ACCOUNT_SEATS) seedAccountSeats(project);
   const home = join(scratch, "home");
   const dataHome = join(home, "data");
-  const child: ChildProcess = spawn(binary(), ["serve", "--no-browser", "--port", "0", "--project", project], {
-    env: { ...process.env, HOME: home, XDG_DATA_HOME: dataHome, XDG_CONFIG_HOME: join(home, "config") },
+  const answersFile = join(scratch, "answers.json");
+  const answer = (next: Answers) => writeFileSync(answersFile, JSON.stringify(next));
+  if (answers !== null) answer(answers);
+  const log = () =>
+    existsSync(`${answersFile}.log`)
+      ? readFileSync(`${answersFile}.log`, "utf8")
+          .split("\n")
+          .filter((line) => line !== "")
+      : [];
+  const child: ChildProcess = spawn(program, ["serve", "--no-browser", "--port", "0", "--project", project], {
+    env: {
+      ...process.env,
+      HOME: home,
+      XDG_DATA_HOME: dataHome,
+      XDG_CONFIG_HOME: join(home, "config"),
+      ...(answers === null ? {} : { AGENTIC_E2E_ANSWERS: answersFile }),
+    },
     stdio: ["ignore", "pipe", "pipe"],
   });
   // The run file's folder (am-app Places: macOS app support, else XDG_DATA_HOME).
@@ -152,20 +216,24 @@ async function start(fixture: string): Promise<{ served: Served; stop: () => voi
     child.stderr?.on("data", look);
     child.on("exit", (status) => fail(new Error(`agentic serve exited (${status}):\n${seen}`)));
   });
-  return {
-    served: { ...ready, project, cliToken },
-    stop: () => {
-      child.removeAllListeners("exit");
-      child.kill("SIGTERM");
-      rmSync(scratch, { recursive: true, force: true });
-    },
+  const stop = () => {
+    child.removeAllListeners("exit");
+    child.kill("SIGTERM");
+    rmSync(scratch, { recursive: true, force: true });
   };
+  // A plain `agentic` named by mistake would use the real Keychain.
+  if (answers !== null && !seen.includes(E2E_MARKER)) {
+    stop();
+    throw new Error(`${program} is not the test server agentic-e2e: it did not print its marker line`);
+  }
+  return { served: { ...ready, project, home, cliToken, answer, log }, stop };
 }
 
-export const test = base.extend<{ project: string; served: Served }>({
+export const test = base.extend<{ project: string; answers: Answers | null; served: Served }>({
   project: ["valid-ui-unheld", { option: true }],
-  served: async ({ project }, use) => {
-    const { served, stop } = await start(project);
+  answers: [null, { option: true }],
+  served: async ({ project, answers }, use) => {
+    const { served, stop } = await start(project, answers);
     try {
       await use(served);
     } finally {

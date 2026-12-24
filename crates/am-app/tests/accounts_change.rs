@@ -52,7 +52,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use am_app::cli::{AccountsContext, accounts};
+#[path = "support/account_desk.rs"]
+mod account_desk;
+use account_desk::accounts;
+use am_app::cli::AccountsContext;
 use am_app::runtime::{OpenRequest, Places, Prompt, open_project};
 use am_domain::net::EgressDirectory;
 use am_domain::{
@@ -1635,9 +1638,11 @@ async fn change_is_in_the_usage_and_takes_no_force() {
 
 /// Loopback-HTTP MCP: a reachable project enables a `transport: http` MCP
 /// server on this Mac (`http://127.0.0.1:<port>`, `https://localhost`,
-/// `https://[::1]`): `add`, `remove` and `change` are each refused before
-/// any prompt, naming the project and the server, with nothing written and
-/// no Keychain call; `test` still runs.
+/// `https://[::1]`): `change` is refused before any prompt, naming the
+/// project and the server, with nothing written and no Keychain call;
+/// `test` still runs. Story 5.5a: the refusal stays with the command line;
+/// an add and a remove on the card, which has the session and the token,
+/// are made.
 #[tokio::test]
 async fn a_loopback_http_mcp_server_refuses_the_account_commands() {
     for url in [
@@ -1656,30 +1661,31 @@ async fn a_loopback_http_mcp_server_refuses_the_account_commands() {
             ],
         );
         let before = env.state();
-        for args in [
-            vec!["add", "cloud2", "--provider", "anthropic"],
-            vec!["remove", "cloud"],
-            vec!["change", "cloud", "--provider", "openai"],
-        ] {
-            let kit = Kit::typing(&keychain, &[args[1], YES, NEW_CANARY]);
-            let ran = kit.run(&env, &args).await;
-            assert_eq!(ran.code, 1, "{url} {args:?}: {}", ran.all());
-            assert!(
-                ran.err.contains(&child.display().to_string()),
-                "{url} {args:?}: names the project: {}",
-                ran.all()
-            );
-            assert!(
-                ran.err.contains("loop-notes"),
-                "{url} {args:?}: names the server: {}",
-                ran.all()
-            );
-            assert_eq!(kit.term.reads(), 0, "{url} {args:?}");
-            assert!(kit.calls().is_empty(), "{url} {args:?}");
-            assert_eq!(env.state(), before, "{url} {args:?}");
-        }
+        let kit = Kit::typing(&keychain, &["cloud", YES, NEW_CANARY]);
+        let ran = kit
+            .run(&env, &["change", "cloud", "--provider", "openai"])
+            .await;
+        assert_eq!(ran.code, 1, "{url}: {}", ran.all());
+        assert!(
+            ran.err.contains(&child.display().to_string()),
+            "{url}: names the project: {}",
+            ran.all()
+        );
+        assert!(
+            ran.err.contains("loop-notes"),
+            "{url}: names the server: {}",
+            ran.all()
+        );
+        assert_eq!(kit.term.reads(), 0, "{url}");
+        assert!(kit.calls().is_empty(), "{url}");
+        assert_eq!(env.state(), before, "{url}");
         let sent = test_on_wire(&env, &keychain, "cloud", &[]).await;
         assert_eq!(sent.code, 0, "{url}: test still runs: {}", sent.all);
+
+        add(&env, &keychain, "cloud2", "anthropic", None, ROTATED).await;
+        let kit = Kit::typing(&keychain, &["cloud", YES]);
+        let ran = kit.run(&env, &["remove", "cloud"]).await;
+        assert_eq!(ran.code, 0, "{url}: {}", ran.all());
     }
 }
 
@@ -2022,7 +2028,7 @@ async fn a_failed_delete_leaves_the_held_key_named_for_its_old_destination() {
         "the old key stays"
     );
 
-    // Story 4.52: only `--keep-key` leaves the held key there.
+    // Story 4.52: only a removal that keeps the key leaves it there.
     let kit = Kit::typing(&keychain, &["cloud", YES]);
     let ran = kit.run(&env, &["remove", "cloud", "--keep-key"]).await;
     assert_eq!(ran.code, 0, "{}", ran.all());
@@ -2041,10 +2047,11 @@ async fn a_failed_delete_leaves_the_held_key_named_for_its_old_destination() {
 
 /// Adversarial 5: an http MCP server reaching this Mac by any form the
 /// loader accepts (unspecified addresses, IPv4-mapped, another 127/8
-/// address, `localhost.` and `*.localhost`) makes `add` refuse, naming the
-/// server, with nothing written.
+/// address, `localhost.` and `*.localhost`) makes `change` refuse, naming
+/// the server, with nothing written. (On `add` until story 5.5a took it off
+/// the command line.)
 #[tokio::test]
-async fn every_form_of_a_loopback_http_mcp_server_refuses_add() {
+async fn every_form_of_a_loopback_http_mcp_server_refuses_change() {
     for url in [
         "https://0.0.0.0/mcp",
         "https://[::]/mcp",
@@ -2062,9 +2069,11 @@ async fn every_form_of_a_loopback_http_mcp_server_refuses_add() {
                 ("tools.yaml", http_tools("loop-notes", url)),
             ],
         );
-        let kit = Kit::typing(&keychain, &["cloud", CANARY]);
+        cloud(&env, &keychain).await;
+        let before = env.state();
+        let kit = Kit::typing(&keychain, &["cloud", YES, NEW_CANARY]);
         let ran = kit
-            .run(&env, &["add", "cloud", "--provider", "anthropic"])
+            .run(&env, &["change", "cloud", "--provider", "openai"])
             .await;
         assert_eq!(ran.code, 1, "{url}: {}", ran.all());
         assert!(ran.err.contains("loop-notes"), "{url}: {}", ran.all());
@@ -2074,7 +2083,7 @@ async fn every_form_of_a_loopback_http_mcp_server_refuses_add() {
             ran.all()
         );
         assert_eq!(kit.term.reads(), 0, "{url}");
-        assert!(env.user_text().is_none(), "{url}: nothing written");
+        assert_eq!(env.state(), before, "{url}: nothing written");
     }
 }
 

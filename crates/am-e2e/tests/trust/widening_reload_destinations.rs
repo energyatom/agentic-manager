@@ -36,7 +36,10 @@ mod grant;
 
 use std::sync::Arc;
 
-use am_app::cli::{AccountsContext, accounts};
+#[path = "../../../am-app/tests/support/account_desk.rs"]
+mod account_desk;
+use account_desk::accounts;
+use am_app::cli::AccountsContext;
 use am_domain::net::EgressDirectory;
 use am_domain::{AuditSink, EgressClient, HistoryKind};
 use am_store::{ApprovedDestination, GrantReason, Reader, Store};

@@ -194,6 +194,12 @@ jobs:
         run: cargo xtask gen-types --check
       - name: Build the agentic binary (embeds web/dist)
         run: cargo build -p am-app --bin agentic
+      # Story 5.5a (AD-15 *Test server*): the browser tests' own server, with
+      # its Keychain in memory, and the scan that finds its marker there.
+      - name: Build the browser tests' server
+        run: cargo build -p am-e2e --bin agentic-e2e --features e2e-server
+      - name: The test server is only the test server
+        run: cargo test -p am-e2e --features e2e-server --test no_test_server
       - name: Install the four browsers
         working-directory: web
         run: bash ../.github/retry.sh npx playwright install --with-deps chromium webkit firefox msedge
@@ -201,6 +207,7 @@ jobs:
         working-directory: web
         env:
           AGENTIC_BIN: ${{ github.workspace }}/target/debug/agentic
+          AGENTIC_E2E_BIN: ${{ github.workspace }}/target/debug/agentic-e2e
         run: npx playwright test
       - name: Keep the Playwright report on failure
         if: failure()

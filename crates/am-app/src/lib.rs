@@ -4,8 +4,9 @@
 //! 2, and the `spike` subcommands for the owner's live runs. Since story
 //! 1.13 it resolves each project's runtime folder outside the project
 //! ([`runtime`]) through the OS identity adapters ([`identity`]). Story 2.1
-//! adds `agentic accounts add|list|test|remove` ([`accounts`]), AD-15's
-//! interim CLI Account edit, and the owner's real terminal ([`terminal`]).
+//! adds `agentic accounts` ([`accounts`]; since story 5.5a an Account is
+//! added and removed on its card in the app, over [`accounts::card`]) and
+//! the owner's real terminal ([`terminal`]).
 //! Epic 3 story 1 adds `agentic run <workflow>` and `agentic status`
 //! ([`run`]): a configured workflow's run on am-engine's driver. Story 2.2
 //! wires the egress client ([`egress`]): the project's egress directory and
@@ -60,6 +61,7 @@ pub mod run;
 pub mod runtime;
 pub mod sample_seed;
 pub mod schedules;
+pub mod serve;
 pub mod serve_driver;
 pub mod service;
 pub mod serving;

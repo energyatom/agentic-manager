@@ -41,6 +41,8 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[path = "support/account_desk.rs"]
+mod account_desk;
 #[path = "support/first_load.rs"]
 mod first_load;
 use am_app::cli::{RunContext, StopContext, status, stop};
@@ -990,7 +992,8 @@ async fn a_committed_table_write_is_not_repeated() {
 /// written. Exit 1.
 #[tokio::test]
 async fn a_changed_accounts_file_holds_the_run() {
-    use am_app::cli::{AccountsContext, RunEgress, accounts};
+    use account_desk::accounts;
+    use am_app::cli::{AccountsContext, RunEgress};
     use am_domain::net::EgressDirectory;
     use am_domain::{AuditSink, EgressClient, SecretStore};
     use am_testkit::{FakeEgress, FakeResponse, FakeSecretStore};
@@ -1135,7 +1138,8 @@ async fn a_changed_accounts_file_holds_the_run() {
 /// first, in those words.
 #[tokio::test]
 async fn an_edited_call_timeouts_holds_the_interrupted_run() {
-    use am_app::cli::{AccountsContext, RunEgress, accounts};
+    use account_desk::accounts;
+    use am_app::cli::{AccountsContext, RunEgress};
     use am_domain::net::EgressDirectory;
     use am_domain::{AuditSink, EgressClient, SecretStore};
     use am_testkit::{FakeEgress, FakeResponse, FakeSecretStore};

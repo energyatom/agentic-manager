@@ -85,6 +85,14 @@ fn an_unknown_option_is_never_repeated_by_any_command() {
             args.extend(typed.iter().map(String::as_str));
             let text = never_repeated(dir.path(), &args);
             assert!(!text.contains("newkey"), "{args:?}: {text}");
+            // Story 5.5a: `add` and `remove` left the command line; whatever
+            // follows them, the answer is the card.
+            if matches!(command[1..], ["add" | "remove", ..]) {
+                assert!(
+                    text.contains("the Account card in Models & Costs"),
+                    "{args:?}: {text}"
+                );
+            }
         }
     }
 }
@@ -95,8 +103,8 @@ fn a_known_option_written_with_an_equals_sign_is_named_without_its_value() {
     let dir = tempfile::tempdir().unwrap();
     for (command, option) in [
         (&["accounts", "test", "co"][..], "--model"),
-        (&["accounts", "add", "co"], "--provider"),
         (&["accounts", "change", "co"], "--base-url"),
+        (&["accounts", "change", "co"], "--provider"),
         (&["accounts", "migrate"], "--project"),
         (&["run", "w"], "--project"),
         (&["export", "t"], "--out"),

@@ -1,0 +1,542 @@
+//! The Account card's desk (story 5.5a; AD-12, AD-15, AD-17, AD-25): the
+//! `am_server::AccountsDesk` behind Models & Costs › Accounts.
+//!
+//! - The cards: the two local servers first, asked only when the page asks
+//!   (opening it, or Check again), then this Mac's Accounts from the user
+//!   file and its records. A key is read only to show its last four
+//!   characters, and no provider is called: that a key was refused is read
+//!   from the open project's journal.
+//! - [`super::add`] and [`super::remove`] plan and commit the two changes.
+//!   A commit takes only a person's Actor.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use am_api::{AccountCardDto, AccountDoneDto, AccountUseDto, AccountsDto};
+use am_config::{Account, ConfigSnapshot};
+use am_domain::{Actor, BoxFuture, RuntimeLayout};
+use am_server::{
+    AccountRefusal, AccountRefusalKind as Kind, AccountsDesk, AddAsk, AddPlanned, NewKey,
+    RemoveAsk, RemovePlanned,
+};
+
+use super::*;
+
+/// Builds the key check's client over a directory, a key store and a sink
+/// for its blocks: for one request with one key, never the Keychain.
+pub type KeyedEgressFactory = Arc<
+    dyn Fn(
+            Arc<dyn EgressDirectory>,
+            Arc<dyn SecretStore>,
+            Arc<dyn AuditSink>,
+        ) -> Arc<dyn EgressClient>
+        + Send
+        + Sync,
+>;
+
+/// The open project, as the cards read it.
+pub struct ProjectReads {
+    pub root: PathBuf,
+    pub layout: RuntimeLayout,
+}
+
+/// What the desk works with.
+pub struct CardParts {
+    pub places: Places,
+    pub identity: Arc<dyn ProjectIdentity>,
+    pub secrets: Arc<dyn SecretStore>,
+    /// The client that asks this Mac's local servers.
+    pub egress: EgressFactory,
+    /// The client of the new-key check.
+    pub check_egress: KeyedEgressFactory,
+    /// `None` when `agentic serve` has no project open.
+    pub project: Option<ProjectReads>,
+}
+
+/// The desk over `parts`. Building it asks nobody anything.
+pub fn desk(parts: CardParts) -> Arc<dyn AccountsDesk> {
+    Arc::new(CardDesk(Arc::new(Desk {
+        places: parts.places,
+        identity: parts.identity,
+        secrets: parts.secrets,
+        egress: parts.egress,
+        check_egress: parts.check_egress,
+        project: parts.project,
+        refused: Mutex::default(),
+    })))
+}
+
+pub(super) struct Desk {
+    pub(super) places: Places,
+    pub(super) identity: Arc<dyn ProjectIdentity>,
+    pub(super) secrets: Arc<dyn SecretStore>,
+    egress: EgressFactory,
+    pub(super) check_egress: KeyedEgressFactory,
+    project: Option<ProjectReads>,
+    refused: Mutex<HashSet<String>>,
+}
+
+impl Desk {
+    /// The endpoints that refused a key in this launch: no key is added
+    /// there unchecked until one is checked and not refused.
+    pub(super) fn refused(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.refused.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+struct CardDesk(Arc<Desk>);
+
+impl AccountsDesk for CardDesk {
+    fn cards(&self) -> BoxFuture<Result<AccountsDto, AccountRefusal>> {
+        let desk = self.0.clone();
+        Box::pin(async move {
+            let mut cards = local_cards(&desk).await;
+            blocking(move || {
+                for card in &mut cards {
+                    card.used_by = used_by(&crate::user::scan(&desk.places, &card.id));
+                }
+                let rest = read_page(&desk);
+                cards.extend(rest.cards);
+                Ok(AccountsDto { cards, ..rest })
+            })
+            .await
+        })
+    }
+
+    fn plan_add(&self, ask: AddAsk) -> Result<AddPlanned, AccountRefusal> {
+        let plan = add::plan(&self.0, &ask)?;
+        Ok(AddPlanned {
+            sentence: plan.sentence,
+            host_words: plan.host_words,
+            key: plan.key,
+            binding: plan.binding,
+        })
+    }
+
+    fn add(
+        &self,
+        by: Actor,
+        ask: AddAsk,
+        binding: String,
+        key: NewKey,
+    ) -> BoxFuture<Result<AccountDoneDto, AccountRefusal>> {
+        Box::pin(add::add(self.0.clone(), by, ask, binding, key))
+    }
+
+    fn plan_remove(&self, ask: RemoveAsk) -> Result<RemovePlanned, AccountRefusal> {
+        remove::plan(&self.0, &ask)
+    }
+
+    fn remove(
+        &self,
+        by: Actor,
+        ask: RemoveAsk,
+        binding: String,
+    ) -> Result<AccountDoneDto, AccountRefusal> {
+        remove::remove(&self.0, &by, &ask, &binding)
+    }
+}
+
+// ------------------------------------------------------- shared by the edits
+
+/// `work` off the async runtime; a panic in it goes on.
+pub(super) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, AccountRefusal> + Send + 'static,
+) -> Result<T, AccountRefusal> {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(done) => done,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(_) => Err(no(Kind::Failed, "the app is closing; nothing was done")),
+    }
+}
+
+/// A refusal in the card's words: the shared checks speak to a person at a
+/// terminal, and here there is no command to run again.
+pub(super) fn no(kind: Kind, words: impl Into<String>) -> AccountRefusal {
+    AccountRefusal {
+        kind,
+        words: sentence_case(&words.into()),
+        fix: None,
+        details: None,
+    }
+}
+
+/// `words` as a sentence of the page: a capital first, a full stop last.
+fn sentence_case(words: &str) -> String {
+    let words = words
+        .replace("run the command again", "try again")
+        .replace("run this command again", "try again");
+    let first = words.split(' ').next().unwrap_or_default();
+    let mut out = if first.chars().all(|c| c.is_ascii_lowercase()) {
+        let (head, rest) = words.split_at(first.len().min(1));
+        format!("{}{rest}", head.to_ascii_uppercase())
+    } else {
+        words
+    };
+    if !out.ends_with(['.', '…']) {
+        out.push('.');
+    }
+    out
+}
+
+/// A shared check's refusal, as one of `kind`.
+pub(super) fn stopped(kind: Kind) -> impl Fn(Stop) -> AccountRefusal {
+    move |Stop(_, words)| no(kind, words)
+}
+
+/// Only a person changes this Mac's Accounts (AD-15).
+pub(super) fn person_only(by: &Actor) -> Result<(), AccountRefusal> {
+    match by {
+        Actor::Human { .. } => Ok(()),
+        _ => Err(no(
+            Kind::Failed,
+            "only a person adds or removes an Account; nothing was read or changed",
+        )),
+    }
+}
+
+/// A SHA-256 over `parts`, each with its length, so no two lists of parts
+/// read the same.
+pub(super) fn digest(parts: &[&str]) -> String {
+    let mut all = String::new();
+    for part in parts {
+        all.push_str(&format!("{}:{part}", part.len()));
+    }
+    am_config::sha256_hex(all.as_bytes())
+}
+
+/// `user.lock`, with the writes a crash interrupted settled.
+pub(super) fn lock(places: &Places, did_not: &str) -> Result<Locked, AccountRefusal> {
+    Locked::take(places).map_err(|why| no(Kind::Failed, format!("{why}. {did_not}")))
+}
+
+/// What taking the lock settled, to say after a finished change; empty when
+/// nothing was.
+pub(super) fn settled(locked: &Locked) -> String {
+    if locked.lines.is_empty() {
+        return String::new();
+    }
+    format!(" It also {}.", locked.lines.join(", and "))
+}
+
+/// Every place that names the Account, with what to do there first. A seat
+/// is one place, by its name, however often it names it.
+pub(super) fn used_by(scan: &Scan) -> Vec<AccountUseDto> {
+    let mut names: BTreeMap<&Path, BTreeMap<String, String>> = BTreeMap::new();
+    let mut found: Vec<AccountUseDto> = Vec::new();
+    for (root, used) in &scan.uses {
+        let seats = names.entry(root).or_insert_with(|| seat_names(root));
+        let seat = used
+            .file
+            .strip_prefix("seats/")
+            .and_then(|f| f.strip_suffix(".md"))
+            .map(|id| seats.get(id).cloned().unwrap_or_else(|| id.to_string()));
+        let project = root.file_name().map_or_else(
+            || root.display().to_string(),
+            |n| n.to_string_lossy().into(),
+        );
+        let (place, fix) = match seat {
+            Some(name) if used.what.starts_with("a seat's") => (
+                format!("{name} ({project})"),
+                format!("Change {name}'s model, then remove"),
+            ),
+            Some(name) => (
+                format!("{name}, {} ({project})", used.what),
+                format!("Change {name}'s {}, then remove", used.what),
+            ),
+            None => (
+                format!("{} in {} ({project})", used.what, used.file),
+                format!("Change {} in {}, then remove", used.what, used.file),
+            ),
+        };
+        let place = AccountUseDto {
+            place: crate::user::shown(&place),
+            fix: crate::user::shown(&fix),
+        };
+        if !found.contains(&place) {
+            found.push(place);
+        }
+    }
+    found
+}
+
+/// Each seat's name in the project at `root`, by its id.
+fn seat_names(root: &Path) -> BTreeMap<String, String> {
+    let snapshot = am_config::load(root).ok().and_then(|l| l.snapshot);
+    snapshot
+        .iter()
+        .flat_map(|s| s.seats())
+        .map(|(id, seat)| (id.clone(), seat.name.clone()))
+        .collect()
+}
+
+// ----------------------------------------------------------------- the cards
+
+const CHECK_AGAIN: &str = "Check again";
+
+/// LM Studio's and Ollama's cards, both asked at once ([`local::discover`]).
+async fn local_cards(desk: &Desk) -> Vec<AccountCardDto> {
+    let directory = crate::egress::LocalAccountsOnly::for_this_mac(&desk.places);
+    let egress = (desk.egress)(Arc::new(directory), Arc::new(Blocks::default()));
+    let limits = local::Limits::default();
+    let (lm_studio, ollama) = tokio::join!(
+        local::discover(egress.clone(), LOCAL_LMSTUDIO, limits),
+        local::discover(egress, LOCAL_OLLAMA, limits),
+    );
+    [(LOCAL_LMSTUDIO, lm_studio), (LOCAL_OLLAMA, ollama)]
+        .into_iter()
+        .filter_map(|(id, health)| Some(local_card(id, &reserved_local_account(id)?, &health)))
+        .collect()
+}
+
+fn local_card(id: &str, endpoint: &Endpoint, health: &LocalHealth) -> AccountCardDto {
+    let server = local_server(id, endpoint);
+    let name = server.name;
+    let at = format!("{}:{}", endpoint.host, endpoint.port);
+    let (state, words, models) = match health {
+        LocalHealth::Unhealthy { why } if why.starts_with(local::NOT_ANSWERING) => (
+            "not-running",
+            Some(format!(
+                "{name} is not answering on this Mac. Start {}, then {CHECK_AGAIN}.",
+                server.start
+            )),
+            Vec::new(),
+        ),
+        LocalHealth::Unhealthy { why } => {
+            ("unknown", Some(sentence_case(&one_line(why))), Vec::new())
+        }
+        LocalHealth::Healthy { models, more, .. } => {
+            let chat: Vec<&LocalModel> = models
+                .iter()
+                .filter(|m| m.kind == LocalModelKind::Chat)
+                .collect();
+            // Ollama loads a pulled model on its first call; LM Studio
+            // needs one loaded.
+            let none = if id == LOCAL_LMSTUDIO {
+                !chat.iter().any(|m| m.is_loaded())
+            } else {
+                chat.is_empty()
+            };
+            let ids = chat.iter().map(|m| one_line(&m.id)).collect();
+            if !none || *more > 0 {
+                ("ready", None, ids)
+            } else if id == LOCAL_OLLAMA {
+                let words = "Ollama is running, but no model is pulled. Run ollama pull <model>, then Check again.";
+                ("no-model", Some(words.to_string()), Vec::new())
+            } else {
+                let chat = if models.iter().any(LocalModel::is_loaded) {
+                    "chat model"
+                } else {
+                    "model"
+                };
+                let words = format!(
+                    "LM Studio is running, but no {chat} is loaded. Load one in LM Studio, then Check again."
+                );
+                ("no-model", Some(words), Vec::new())
+            }
+        }
+    };
+    AccountCardDto {
+        id: id.to_string(),
+        provider: name.to_string(),
+        name: name.to_string(),
+        on_this_mac: true,
+        host: at,
+        key: None,
+        state: state.to_string(),
+        words,
+        models,
+        used_by: Vec::new(),
+        action: Some(CHECK_AGAIN.to_string()),
+    }
+}
+
+/// All of the page but the local servers' cards, which need no Account and
+/// stay when this Mac's Accounts cannot be read (RULE-20).
+fn read_page(desk: &Desk) -> AccountsDto {
+    let snapshot = desk
+        .project
+        .as_ref()
+        .and_then(|p| am_config::load(&p.root).ok())
+        .and_then(|l| l.snapshot);
+    let (cards, problem) = match account_cards(desk, snapshot.as_ref()) {
+        Ok(cards) => (cards, None),
+        Err(refused) => (Vec::new(), Some(refused.words)),
+    };
+    let default = snapshot
+        .as_ref()
+        .and_then(|s| s.company().default_model.as_ref());
+    AccountsDto {
+        default_model: default.map(|model| {
+            let id = &model.account;
+            let name = match reserved_local_account(id) {
+                Some(endpoint) => local_server(id, &endpoint).name.to_string(),
+                None => cards
+                    .iter()
+                    .find(|c| c.id == *id)
+                    .map_or_else(|| id.clone(), |c| c.name.clone()),
+            };
+            crate::user::shown(&format!("{name} › {}", model.model))
+        }),
+        prices_updated: snapshot.as_ref().and_then(|s| s.prices().updated.clone()),
+        cards,
+        problem,
+    }
+}
+
+/// The user file's Accounts in file order, then a removal that did not
+/// finish of one that has left the file.
+fn account_cards(
+    desk: &Desk,
+    snapshot: Option<&ConfigSnapshot>,
+) -> Result<Vec<AccountCardDto>, AccountRefusal> {
+    let places = &desk.places;
+    let failed = |why: String| no(Kind::Failed, why);
+    let standing = Standing::read(places).map_err(failed)?;
+    if let Some(problem) = &standing.file.problem {
+        return Err(failed(format!(
+            "{USER_ACCOUNTS_FILE} ({}) cannot be read as Accounts because {problem}",
+            places.user.accounts_file().display()
+        )));
+    }
+    let unfinished = key_use::unfinished_removals(places).map_err(failed)?;
+    let models = project_models(snapshot);
+    let mut cards: Vec<AccountCardDto> = standing
+        .file
+        .accounts
+        .iter()
+        .map(|account| {
+            let mut card = if unfinished.contains(&account.id) {
+                unfinished_card(&account.id, Some(account))
+            } else {
+                account_card(desk, account)
+            };
+            card.used_by = used_by(&crate::user::scan(places, &account.id));
+            card.models = models
+                .get(&account.id)
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect();
+            card
+        })
+        .collect();
+    cards.extend(
+        unfinished
+            .iter()
+            .filter(|id| !standing.file.has(id))
+            .map(|id| unfinished_card(id, None)),
+    );
+    Ok(cards)
+}
+
+/// The models the open project's seats and company default name on each
+/// Account.
+fn project_models(snapshot: Option<&ConfigSnapshot>) -> BTreeMap<String, BTreeSet<String>> {
+    let mut models: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let seats = snapshot.iter().flat_map(|s| s.seats().values());
+    let named = seats.flat_map(|seat| seat.model.iter().chain(&seat.fallback));
+    let default = snapshot.and_then(|s| s.company().default_model.as_ref());
+    for named in named.chain(default) {
+        models
+            .entry(named.account.clone())
+            .or_default()
+            .insert(named.model.clone());
+    }
+    models
+}
+
+fn blank_card(id: &str, account: Option<&Account>) -> AccountCardDto {
+    let endpoint =
+        account.and_then(|a| endpoint_of(&a.provider, a.base_url.as_deref(), "base_url").ok());
+    AccountCardDto {
+        id: id.to_string(),
+        provider: account.map(|a| a.provider.clone()).unwrap_or_default(),
+        name: account
+            .and_then(|a| a.name.as_deref().map(crate::user::shown))
+            .unwrap_or_else(|| id.to_string()),
+        on_this_mac: endpoint.is_some_and(|e| e.loopback),
+        host: account.map(host_of).unwrap_or_default(),
+        key: None,
+        state: "unknown".to_string(),
+        words: None,
+        models: Vec::new(),
+        used_by: Vec::new(),
+        action: None,
+    }
+}
+
+/// A removal that was cut short: no key is used or shown for it.
+fn unfinished_card(id: &str, account: Option<&Account>) -> AccountCardDto {
+    AccountCardDto {
+        state: "unfinished".to_string(),
+        words: Some(
+            "Removal unfinished. It was interrupted, and no key is used for this Account until it is finished."
+                .to_string(),
+        ),
+        action: Some("Finish removing".to_string()),
+        ..blank_card(id, account)
+    }
+}
+
+fn account_card(desk: &Desk, account: &Account) -> AccountCardDto {
+    let mut card = blank_card(&account.id, Some(account));
+    let id = &account.id;
+    let confirmed = match key_use::check(&desk.places, id) {
+        Ok(confirmed) => confirmed,
+        Err(refused) => {
+            card.words = Some(sentence_case(&refused.words(id)));
+            return card;
+        }
+    };
+    if confirmed.key == KeyState::None {
+        card.state = "ready".to_string();
+        return card;
+    }
+    let replace = || Some("Replace key…".to_string());
+    match desk.secrets.get(id) {
+        Ok(Some(key)) => card.key = Some(masked_key(&key)),
+        Ok(None) => {
+            card.state = "key-missing".to_string();
+            card.words = Some("Its key is not in this Mac's Keychain. Replace key…".to_string());
+            card.action = replace();
+            return card;
+        }
+        Err(e) => {
+            card.words = Some(format!("The Keychain cannot be read: {e}."));
+            return card;
+        }
+    }
+    if key_was_refused(desk, id) {
+        card.state = "key-refused".to_string();
+        card.words = Some(format!(
+            "{} refused this key. Seats using it are on their fallback. Replace key…",
+            provider_name(&account.provider, &confirmed.endpoint)
+        ));
+        card.action = replace();
+    } else {
+        card.state = "ready".to_string();
+    }
+    card
+}
+
+/// Whether the last call of `id` in the open project was answered 401 with
+/// the key it has now. Read from the journal; what cannot be read is no.
+fn key_was_refused(desk: &Desk, id: &str) -> bool {
+    let last = || {
+        let db = desk.project.as_ref()?.layout.state_db();
+        am_store::Reader::open(&db).ok()?.last_call_of(id).ok()?
+    };
+    let Some(call) = last() else {
+        return false;
+    };
+    // The engine's words for an HTTP error (am-engine's `Failed`).
+    call.left_words
+        .as_ref()
+        .is_some_and(|w| am_store::person_words(w).contains(" failed (HTTP 401)"))
+        && key_use::confirmed_at(&desk.places, id)
+            .ok()
+            .flatten()
+            .is_some_and(|at| call.settled_at > at)
+}

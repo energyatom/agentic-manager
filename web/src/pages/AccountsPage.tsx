@@ -1,0 +1,187 @@
+// Story 5.5a (mockups/key-models-doctor-history.html §1; EXPERIENCE "Account
+// card", "Local server: no model loaded"): Models & Costs › Accounts. One card
+// for each Account and for each model server this Mac may run: its state,
+// where its calls go, its masked key, its models and who uses it. The servers
+// are asked when the page opens, when Check again is pressed and after a
+// change, never on a timer.
+import { useCallback, useEffect, useRef, useState } from "react";
+import { AddDialog } from "../accounts/AddDialog";
+import { ACCOUNTS_PATH, errorWords } from "../accounts/calls";
+import { RemoveDialog } from "../accounts/RemoveDialog";
+import type { Api } from "../api/client";
+import type { AccountCardDto } from "../api/generated/AccountCardDto";
+import type { AccountDoneDto } from "../api/generated/AccountDoneDto";
+import type { AccountsDto } from "../api/generated/AccountsDto";
+import type { TokenWaiter } from "../confirm/confirm";
+import "../accounts/accounts.css";
+import "../confirm/confirm.css";
+
+/** The card's buttons, as the server names them (`AccountCardDto.action`). */
+const CHECK_AGAIN = "Check again";
+const FINISH = "Finish removing";
+
+const STATE_WORDS: Record<string, string> = {
+  ready: "Ready",
+  "no-model": "No model",
+  "not-running": "Not running",
+  "key-missing": "Key missing",
+  "key-refused": "Key refused",
+  unfinished: "Removal unfinished",
+  unknown: "Not known",
+};
+
+type Open = { kind: "add" } | { kind: "remove"; card: AccountCardDto };
+
+function AccountCard({ card, onAction, onRemove }: { card: AccountCardDto; onAction(): void; onRemove(): void }) {
+  // A server this Mac runs is not in the Accounts file: nothing to remove.
+  const removable = card.action !== CHECK_AGAIN && card.action !== FINISH;
+  return (
+    <li className="account-card">
+      <div className="account-line">
+        <span className="account-dot" data-state={card.state} aria-hidden="true" />
+        <span className="account-name">{card.name}</span>
+        {card.name !== card.id && card.action !== CHECK_AGAIN && <code>{card.id}</code>}
+        {card.onThisMac && <span className="account-badge">On this Mac</span>}
+        <span className="account-fact">{STATE_WORDS[card.state] ?? card.state}</span>
+      </div>
+      {card.host !== "" && <p className="account-fact">Calls go to {card.host}</p>}
+      {card.key !== null && (
+        <p className="account-fact">
+          Key <span className="account-key">{card.key}</span>
+        </p>
+      )}
+      {card.words !== null && (
+        <p className="account-words" data-state={card.state}>
+          {card.words}
+        </p>
+      )}
+      {card.models.length > 0 && <p className="account-fact">Models: {card.models.join(", ")}</p>}
+      {card.usedBy.length > 0 && (
+        <p className="account-fact">Used by {card.usedBy.map((use) => use.place).join(", ")}</p>
+      )}
+      <div className="account-actions">
+        {card.action !== null && (
+          <button type="button" className="button-secondary" onClick={onAction}>
+            {card.action}
+          </button>
+        )}
+        {removable && (
+          <button type="button" className="button-secondary" onClick={onRemove}>
+            Remove
+          </button>
+        )}
+      </div>
+    </li>
+  );
+}
+
+export function AccountsPage({ api, waiter }: { api: Api; waiter: TokenWaiter }) {
+  const [page, setPage] = useState<AccountsDto | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState("");
+  const [open, setOpen] = useState<Open | null>(null);
+  const showing = useRef(open);
+  showing.current = open;
+  const add = useRef<HTMLButtonElement>(null);
+  /** A finished removal took its card's button away: focus goes to Add. */
+  const toAdd = useRef(false);
+  const latest = useRef(0);
+
+  const read = useCallback(async () => {
+    latest.current += 1;
+    const mine = latest.current;
+    const answer = await api.get<AccountsDto>(ACCOUNTS_PATH);
+    if (mine !== latest.current) return;
+    setError(answer.ok ? answer.data.problem : errorWords(answer.error));
+    if (answer.ok) setPage(answer.data);
+  }, [api]);
+
+  useEffect(() => {
+    void read();
+    return () => {
+      latest.current += 1;
+    };
+  }, [read]);
+
+  // After the dialog's own clean-up, which gives focus to its opener.
+  useEffect(() => {
+    if (open !== null || !toAdd.current) return;
+    toAdd.current = false;
+    add.current?.focus();
+  }, [open]);
+
+  const close = useCallback(() => setOpen(null), []);
+  /** `from` is the dialog that asked: another one opened since stays. */
+  const done = (from: Open) => (answer: AccountDoneDto) => {
+    if (showing.current === from) toAdd.current = true;
+    setOpen((now) => (now === from ? null : now));
+    setNote(answer.models.length > 0 ? `${answer.words} Models: ${answer.models.join(", ")}.` : answer.words);
+    void read();
+  };
+
+  const act = (card: AccountCardDto) => {
+    if (card.action === CHECK_AGAIN) void read();
+    else if (card.action === FINISH) setOpen({ kind: "remove", card });
+    else {
+      setNote(
+        `To replace the key of ${card.id}, run agentic accounts change ${card.id} --new-key in Terminal, then open this page again.`,
+      );
+    }
+  };
+
+  return (
+    <section aria-labelledby="models-title">
+      <h1 id="models-title" className="page-title">
+        Models &amp; Costs
+      </h1>
+      <div className="accounts-head">
+        <h2 id="accounts-heading" className="accounts-heading">
+          Accounts
+        </h2>
+        <button
+          ref={add}
+          type="button"
+          className="button-secondary"
+          onClick={() => {
+            setNote("");
+            setOpen({ kind: "add" });
+          }}
+        >
+          Add Account
+        </button>
+      </div>
+      <p className="hold-note" role="status">
+        {note}
+      </p>
+      {error !== null && (
+        <p className="widening-refusal" role="alert">
+          {error}
+        </p>
+      )}
+      {page === null && error === null && <p className="hold-note">Reading this Mac's Accounts…</p>}
+      {page !== null && (
+        <ul className="accounts-list" aria-labelledby="accounts-heading">
+          {page.cards.map((card) => (
+            <AccountCard
+              key={card.id}
+              card={card}
+              onAction={() => act(card)}
+              onRemove={() => {
+                setNote("");
+                setOpen({ kind: "remove", card });
+              }}
+            />
+          ))}
+        </ul>
+      )}
+      <div className="accounts-facts">
+        {page?.pricesUpdated && <p className="account-fact">Prices from prices.yaml, updated {page.pricesUpdated}</p>}
+        {page?.defaultModel && <p className="account-fact">Company default model: {page.defaultModel}</p>}
+      </div>
+      {open?.kind === "add" && <AddDialog api={api} waiter={waiter} onClose={close} onDone={done(open)} />}
+      {open?.kind === "remove" && (
+        <RemoveDialog api={api} waiter={waiter} card={open.card} onClose={close} onDone={done(open)} />
+      )}
+    </section>
+  );
+}

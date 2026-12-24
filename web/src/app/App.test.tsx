@@ -166,8 +166,9 @@ describe("the app shell", () => {
     render(<App env={env} />);
     await screen.findByText("Example Co", { selector: "[data-slot='company-name']" });
     const main = screen.getByRole("navigation", { name: "Main" });
-    // Story 5.3: Settings is built (its History page), so it is a link.
-    const notBuilt = ["Inbox", "Runs", "Workflows", "Tables", "Connectors", "Dashboards", "Models & Costs"];
+    // Story 5.3: Settings is built (its History page), so it is a link; story
+    // 5.5a: so is Models & Costs (its Accounts).
+    const notBuilt = ["Inbox", "Runs", "Workflows", "Tables", "Connectors", "Dashboards"];
     for (const label of notBuilt) {
       const item = within(main).getByText(label).closest("[aria-disabled='true']") as HTMLElement;
       expect(item, label).toBeTruthy();
@@ -182,7 +183,11 @@ describe("the app shell", () => {
     const org = within(main).getByText("Org").closest("a")!;
     expect(org.textContent).not.toContain("not built yet");
     expect(org.className).not.toContain("nav-item-disabled");
-    expect(within(main).getAllByRole("link").map((a) => a.textContent)).toEqual([org.textContent, within(main).getByText("Settings").closest("a")!.textContent]);
+    expect(within(main).getAllByRole("link").map((a) => a.textContent)).toEqual([
+      org.textContent,
+      within(main).getByText("Models & Costs").closest("a")!.textContent,
+      within(main).getByText("Settings").closest("a")!.textContent,
+    ]);
   });
 
   it("says plainly that the project is held, and why, when it was opened from files for the first time", async () => {
