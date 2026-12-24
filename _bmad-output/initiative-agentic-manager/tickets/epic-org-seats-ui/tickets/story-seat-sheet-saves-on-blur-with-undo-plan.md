@@ -27,7 +27,7 @@ warnings:
   - 'The ticket is not hitl, but it changes what the owner sees: the PR stays unmerged with an owner-check note.'
   - 'Playwright WebKit, Firefox and Edge are not run on the builder''s Mac; they run in CI only.'
 deferred: []
-source_seal: 8f59217bbfb1262dbda9fdec021c3b12e7a75200828ca24095c662b4af7d68b9
+source_seal: 3e0c98f1dc37c0f1c6e920f0c690bb0c115e83a5c5edec61e999d7a5ebad435e
 ---
 
 <intent-contract>
@@ -220,6 +220,23 @@ AssertionError: expected undefined to be 'refused' // Object.is equality
       Tests  5 failed | 42 passed (47)
 ```
 
+### Red run (review of 8fd34ba, 2026-12-24)
+
+Tests written and run before `web/src/sheet/SeatSheet.tsx` changed. `npx vitest run src/sheet`:
+
+```
+ FAIL  SeatSheet.test.tsx > a skipped blur save is never lost > a sheet that unmounts while a blur save is in flight still says so when the save is refused
+AssertionError: expected undefined to be 'refused' // Object.is equality
+ FAIL  ... > two refused fields at unmount are both said
+AssertionError: expected 'Your edit to Goal was not saved: That…' to contain 'Instructions'
+ FAIL  ... > a refusal at unmount is not erased by another field's save
+AssertionError: expected undefined to be 'refused' // Object.is equality
+ Test Files  1 failed | 2 passed (3)
+      Tests  3 failed | 47 passed (50)
+```
+
+The `AppSheet.test.tsx` race (a key, a popstate or a focus event sent before the App's listeners exist) was observed only in CI (head 8fd34ba, "undo and redo the last config edit…"); six local runs of the file passed, so it could not be made red here. Fixed by flushing effects first.
+
 ## Plan Change Log
 
 - 2026-12-24: reopened (`status: in-review`) after the independent round-1 review of PR 262 (head 71308a5): (1) HIGH, an Undo on the project-identity entry removes `project_id` and the project then refuses to open: refuse any undo, redo or restore that changes `project_id`, and offer no Undo for that entry; (2) MEDIUM, Reload overwrote an unsaved draft: keep it; (3) MEDIUM, Esc and Close did not wait for the save, and a conflict was hidden while the banner was invalid: wait, stay open with the words, show conflicts in the invalid banner; (4) MEDIUM, a restore skipped the changed-outside check: refuse as Changed. Also: tests that an undo and a restore that would widen are refused through the editor. Only `project_id` is an identity key in company.yaml (checked against `Company` and the widening classifier).
@@ -231,6 +248,8 @@ AssertionError: expected undefined to be 'refused' // Object.is equality
 - 2026-12-24 (final verify-only on b57dc74): reopened (`status: in-review`): (1) the blur save is skipped only when the button acts on THAT field (its own notice, or Discard while that field has a refusal), so another dirty field still saves; (2) both buttons commit a skipped draft on their own blur when they were not pressed; (3) when the sheet unmounts (another seat, Back/Forward, another page) every unsaved field is saved, and a refused one is said in the notice line, so no draft is lost silently. Files are changed with the Edit and Write tools only. This commit has tests but no further independent review (owner's coordinator, 2026-12-24).
 
 - 2026-12-24 (CI): reopened (`status: in-progress`): the Web UI job failed `App.test.tsx` "asks for the pairing code when there is no launch code, then signs in": the test read the seen request paths before the Org page had fetched `/api/v1/budgets` and `/api/v1/runs`. Test-only fix: await the expected set with `waitFor`; no behaviour change. Red run: observed only in CI (the Web UI job on ba0ac41); locally 6 runs of the file passed, so it could not be made red here. The fix is the same assertion made to wait.
+
+- 2026-12-24 (review of 8fd34ba, CI): reopened (`status: in-review`): (1) MEDIUM, a sheet that unmounts while a blur save is in flight lost the refusal silently (the field already counted as saved): the unmount flush also covers fields with a save pending, waits for all of them, and says every refusal in one notice line (a later success no longer erases an earlier refusal, and a second refusal no longer replaces the first); (2) CI red on `AppSheet.test.tsx` undo/redo: the key was pressed before the App's key listener existed: effects are flushed (`await act(async () => {})`) before a key, a popstate or a focus event in the App tests. Test-only for (2).
 
 ## Review Triage Log
 
@@ -295,3 +314,4 @@ Review-fix run 2026-12-24: vitest 20 files, 202 tests pass; `tsc --noEmit` clean
 - finished 2026-12-23T21:26:18Z, source f84b1ee1a671
 - finished 2026-12-23T21:44:02Z, source cbc66aae0105
 - finished 2026-12-24T07:30:46Z, source 8f59217bbfb1
+- finished 2026-12-24T07:56:17Z, source 3e0c98f1dc37

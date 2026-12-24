@@ -100,7 +100,9 @@ function rig(outside: () => unknown = () => CLEAN) {
   return { env, posts, gets, pushed };
 }
 
-const openSeat = () => {
+// Effects of the App (its listeners) are flushed first, so an event sent now is heard.
+const openSeat = async () => {
+  await act(async () => {});
   act(() => {
     window.history.pushState(null, "", "#seat=alpha");
     window.dispatchEvent(new PopStateEvent("popstate"));
@@ -116,7 +118,7 @@ describe("the sheet in the app", () => {
     render(<App env={env} />);
     await screen.findByRole("tree", { name: "Org chart" });
     expect(screen.queryByRole("dialog", { name: "Alpha seat sheet" })).toBeNull();
-    openSeat();
+    await openSeat();
     const sheet = await screen.findByRole("dialog", { name: "Alpha seat sheet" });
     expect(await within(sheet).findByRole("textbox", { name: "Instructions" })).toBeTruthy();
     fireEvent.keyDown(sheet, { key: "Escape" });
@@ -141,6 +143,7 @@ describe("⌘Z and ⇧⌘Z", () => {
     const { env, posts } = rig();
     render(<App env={env} />);
     await screen.findByRole("tree", { name: "Org chart" });
+    await act(async () => {}); // the App's key listener is in place before the key is pressed
     fireEvent.keyDown(document.body, { key: "z", metaKey: true });
     await waitFor(() => expect(posts.map((p) => p.path)).toEqual(["/api/v1/config/undo"]));
     fireEvent.keyDown(document.body, { key: "Z", metaKey: true, shiftKey: true });
@@ -151,7 +154,7 @@ describe("⌘Z and ⇧⌘Z", () => {
     const { env, posts } = rig();
     render(<App env={env} />);
     await screen.findByRole("tree", { name: "Org chart" });
-    openSeat();
+    await openSeat();
     const field = await screen.findByRole("textbox", { name: "Instructions" });
     field.focus();
     const event = new KeyboardEvent("keydown", { key: "z", metaKey: true, bubbles: true, cancelable: true });
@@ -182,6 +185,7 @@ describe("the banner in the app", () => {
     await screen.findByRole("tree", { name: "Org chart" });
     expect(screen.queryByRole("region", { name: "Config changed on disk" })).toBeNull();
     state = CHANGED;
+    await act(async () => {}); // the App's focus listener is in place before the event
     act(() => {
       window.dispatchEvent(new Event("focus"));
     });

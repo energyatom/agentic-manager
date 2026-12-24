@@ -243,13 +243,22 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
   const refusal = useRef<Partial<Record<Field, string>>>({});
   const flushAll = useRef<() => void>(() => {});
   flushAll.current = () => {
-    for (const f of FIELDS) {
-      const value = draftsNow.current[f];
-      if (value === saved.current[f]) continue;
-      void commit(f, value).then((ok) => {
-        if (!ok) edits.warn(`Your edit to ${fieldLabel(f)} was not saved: ${refusal.current[f] ?? "it was refused."}`);
-      });
-    }
+    // A field whose save is still in flight counts too (it already reads as
+    // saved). All of them are awaited, and every refusal is said in one line
+    // after the last one finished, so no later success erases an earlier one.
+    const runs = FIELDS.filter((f) => draftsNow.current[f] !== saved.current[f] || pending.current[f] !== undefined).map(
+      (f) => commit(f, draftsNow.current[f]).then((ok) => ({ f, ok })),
+    );
+    if (runs.length === 0) return;
+    void Promise.all(runs).then((results) => {
+      const refused = results.filter((r) => !r.ok);
+      if (refused.length === 0) return;
+      edits.warn(
+        refused
+          .map((r) => `Your edit to ${fieldLabel(r.f)} was not saved: ${refusal.current[r.f] ?? "it was refused."}`)
+          .join(" "),
+      );
+    });
   };
   useEffect(() => () => flushAll.current(), []);
 

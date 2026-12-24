@@ -41,7 +41,7 @@ const STATUS = {
 
 type Post = (path: string, body: unknown) => Answer<unknown>;
 
-function rig(opts: { sheet?: Answer<unknown>; post?: Post } = {}) {
+function rig(opts: { sheet?: Answer<unknown>; post?: Post; postLater?: (path: string, body: unknown) => Promise<Answer<unknown>> } = {}) {
   const posts: Array<{ path: string; body: unknown }> = [];
   let sheet: Answer<unknown> = opts.sheet ?? { ok: true, status: 200, data: SHEET };
   const gets: string[] = [];
@@ -54,6 +54,7 @@ function rig(opts: { sheet?: Answer<unknown>; post?: Post } = {}) {
     },
     post: async <T,>(path: string, body: unknown) => {
       posts.push({ path, body });
+      if (opts.postLater !== undefined) return (await opts.postLater(path, body)) as Answer<T>;
       const answer = opts.post?.(path, body) ?? {
         ok: true,
         status: 200,
@@ -538,6 +539,58 @@ describe("a skipped blur save is never lost", () => {
     view.unmount();
     await waitFor(() => expect(posts).toHaveLength(1));
     expect((posts[0]!.body as { value: string }).value).toBe("Typed, never left.");
+  });
+
+  it("a sheet that unmounts while a blur save is in flight still says so when the save is refused", async () => {
+    let refuse: (a: Answer<unknown>) => void = () => {};
+    const { posts, edits, view } = rig({
+      postLater: () => new Promise<Answer<unknown>>((resolve) => (refuse = resolve)),
+    });
+    const field = (await screen.findByRole("textbox", { name: "Instructions" })) as HTMLTextAreaElement;
+    fireEvent.change(field, { target: { value: "Typed, then left." } });
+    fireEvent.blur(field);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    view.unmount();
+    await act(async () => {
+      refuse({ ok: false, error: { code: "config-invalid", message: "That would leave the file invalid." } as never });
+    });
+    await waitFor(() => expect(edits.getSnapshot().notice?.kind).toBe("refused"));
+    expect(edits.getSnapshot().notice?.text).toContain("Instructions");
+    expect(edits.getSnapshot().notice?.text).toContain("not saved");
+  });
+
+  it("two refused fields at unmount are both said", async () => {
+    const { edits, view } = rig({
+      post: () => ({ ok: false, error: { code: "config-invalid", message: "That would leave the file invalid." } as never }),
+    });
+    await screen.findByRole("textbox", { name: "Instructions" });
+    fireEvent.click(within(sheetEl()).getByRole("button", { name: "More" }));
+    fireEvent.change(box("Instructions"), { target: { value: "A words." } });
+    fireEvent.change(box("Goal"), { target: { value: "B words." } });
+    view.unmount();
+    await waitFor(() => expect(edits.getSnapshot().notice?.kind).toBe("refused"));
+    await act(async () => {});
+    const text = edits.getSnapshot().notice?.text ?? "";
+    expect(text).toContain("Instructions");
+    expect(text).toContain("Goal");
+  });
+
+  it("a refusal at unmount is not erased by another field's save", async () => {
+    const { edits, view, posts } = rig({
+      post: (_path, body) =>
+        (body as { field: string }).field === "instructions"
+          ? { ok: false, error: { code: "config-invalid", message: "That would leave the file invalid." } as never }
+          : { ok: true, status: 200, data: { entry: { id: "e2" }, sha256: SHA2, label: "Goal" } },
+    });
+    await screen.findByRole("textbox", { name: "Instructions" });
+    fireEvent.click(within(sheetEl()).getByRole("button", { name: "More" }));
+    fireEvent.change(box("Instructions"), { target: { value: "A words." } });
+    fireEvent.change(box("Goal"), { target: { value: "B words." } });
+    view.unmount();
+    await waitFor(() => expect(posts).toHaveLength(2));
+    await act(async () => {});
+    expect(edits.getSnapshot().notice?.kind).toBe("refused");
+    expect(edits.getSnapshot().notice?.text).toContain("Instructions");
   });
 
   it("an unmount whose save is refused says so in the notice line", async () => {
