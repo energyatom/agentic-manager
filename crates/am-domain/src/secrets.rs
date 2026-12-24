@@ -14,6 +14,7 @@
 //! - `set` is create-only: on an existing entry it answers
 //!   [`SecretError::Exists`] and leaves the entry as it is (an entry is
 //!   otherwise never overwritten; AD-15 *Change* deletes, then sets);
+//! - [`SecretStore::list_names`] answers names only, never reading a value;
 //! - deleting a missing entry is `Ok`;
 //! - an empty account id, or one with whitespace at either end (the
 //!   Keychain reads an empty attribute as a wildcard), is refused by every
@@ -140,6 +141,20 @@ pub trait SecretStore: Send + Sync {
     /// Creates the entry; an existing one answers [`SecretError::Exists`].
     fn set(&self, account: &str, secret: SecretString) -> Result<(), SecretError>;
     fn delete(&self, account: &str) -> Result<(), SecretError>;
+    /// The names of this service's entries, in no set order, without
+    /// reading any value (story 4.53). Only `agentic accounts list` calls
+    /// it (`cargo xtask check-deps`).
+    fn list_names(&self) -> Result<Vec<String>, SecretError>;
+}
+
+/// The app's own entries that are no Account's, by the start of their name
+/// (AD-17): a project's backup key (AD-32). A story that adds such an entry
+/// adds it here, so `accounts list` never flags it as nobody's.
+const APP_ENTRIES: [&str; 1] = ["backup-key:"];
+
+/// Whether `name` is one of the app's own entries.
+pub fn is_app_entry(name: &str) -> bool {
+    APP_ENTRIES.iter().any(|own| name.starts_with(own))
 }
 
 /// The contract's id check, for every store: an empty account id, or one

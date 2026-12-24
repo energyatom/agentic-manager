@@ -294,26 +294,14 @@ impl Locked {
 // ---------------------------------------------------------------- the scan
 
 /// `text` as the terminal may show it: every control character escaped
-/// (`\u{1b}`, `\r`, …), and every bidirectional override or isolate,
-/// zero-width or invisible format character, line or paragraph separator
-/// and byte order mark too, so no name or path can move the cursor, erase
-/// a line, reorder what is shown or hide where a key goes.
+/// (`\u{1b}`, `\r`, …), and every other hidden one
+/// ([`am_domain::text::is_hidden`]: bidirectional, zero-width, invisible)
+/// too, so no name or path can move the cursor, erase a line, reorder what
+/// is shown or hide where a key goes.
 pub fn shown(text: &str) -> String {
-    let hidden = |c: char| {
-        c.is_control()
-            || matches!(
-                c,
-                '\u{200B}'..='\u{200F}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{2060}'..='\u{206F}'
-                    | '\u{2028}'
-                    | '\u{2029}'
-                    | '\u{FEFF}'
-            )
-    };
     text.chars()
         .map(|c| {
-            if hidden(c) {
+            if c.is_control() || am_domain::text::is_hidden(c) {
                 c.escape_default().to_string()
             } else {
                 c.to_string()

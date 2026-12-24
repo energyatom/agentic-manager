@@ -243,12 +243,17 @@ pub fn check(places: &Places, id: &str) -> Result<Confirmed, Refused> {
     }
 }
 
-/// Waits while another process holds `user.lock`, at most [`LOCK_WAIT`].
-fn wait_for_lock(places: &Places) {
+/// Waits while another process holds `user.lock`, at most [`LOCK_WAIT`];
+/// false when it still does.
+pub(crate) fn wait_for_lock(places: &Places) -> bool {
     let started = Instant::now();
-    while am_store::user::user_lock_is_held(&places.user) && started.elapsed() < LOCK_WAIT {
+    while am_store::user::user_lock_is_held(&places.user) {
+        if started.elapsed() >= LOCK_WAIT {
+            return false;
+        }
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
+    true
 }
 
 /// The owner's confirmation records of `id` on the user file, oldest first:

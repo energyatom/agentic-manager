@@ -347,6 +347,11 @@ impl SecretStore for ApprovedKeys {
             "a run never deletes a key; nothing was deleted".into(),
         ))
     }
+    fn list_names(&self) -> Result<Vec<String>, SecretError> {
+        Err(SecretError::Store(
+            "a run never lists the Keychain's entries; nothing was read".into(),
+        ))
+    }
 }
 
 /// The `SecretStore` a run's egress client holds (owner Q2(a)): every call
@@ -371,6 +376,9 @@ impl SecretStore for NoKeyInRuns {
         Err(no_key())
     }
     fn delete(&self, _account: &str) -> Result<(), SecretError> {
+        Err(no_key())
+    }
+    fn list_names(&self) -> Result<Vec<String>, SecretError> {
         Err(no_key())
     }
 }

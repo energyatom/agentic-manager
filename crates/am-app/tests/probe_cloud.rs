@@ -86,6 +86,10 @@ impl SecretStore for Counting {
     fn delete(&self, account: &str) -> Result<(), SecretError> {
         self.inner.delete(account)
     }
+    fn list_names(&self) -> Result<Vec<String>, SecretError> {
+        self.reads.lock().unwrap().push("list_names".into());
+        self.inner.list_names()
+    }
 }
 
 fn env() -> Env {

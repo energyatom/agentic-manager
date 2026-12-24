@@ -123,7 +123,7 @@ pub(crate) fn lines_of(node: &Node) -> (u32, u32) {
     span
 }
 
-fn text_of(node: &Node) -> Option<String> {
+pub(crate) fn text_of(node: &Node) -> Option<String> {
     match &node.kind {
         Kind::Str(s) => Some(s.clone()),
         Kind::Int(_) | Kind::Float(_) | Kind::Bool(_) => node.raw.clone(),
@@ -131,7 +131,7 @@ fn text_of(node: &Node) -> Option<String> {
     }
 }
 
-fn at<'n>(node: &'n Node, key: &str) -> Option<&'n Node> {
+pub(crate) fn at<'n>(node: &'n Node, key: &str) -> Option<&'n Node> {
     node.as_map()?
         .iter()
         .find(|(k, _)| k.name == key)

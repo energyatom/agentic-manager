@@ -1521,6 +1521,9 @@ impl SecretStore for CountingStore {
     fn delete(&self, account: &str) -> Result<(), am_domain::SecretError> {
         self.inner.delete(account)
     }
+    fn list_names(&self) -> Result<Vec<String>, am_domain::SecretError> {
+        self.inner.list_names()
+    }
 }
 
 /// The file changes while the add waits at its prompt (another program
@@ -1762,6 +1765,9 @@ impl SecretStore for BeforeSet {
     }
     fn delete(&self, account: &str) -> Result<(), am_domain::SecretError> {
         self.inner.delete(account)
+    }
+    fn list_names(&self) -> Result<Vec<String>, am_domain::SecretError> {
+        self.inner.list_names()
     }
 }
 

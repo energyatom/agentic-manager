@@ -58,8 +58,9 @@
 //! entry in place.
 //!
 //! `list` and `test` make no config edit, take no lock and run with any
-//! stdin. `test` calls only an Account [`crate::key_use`] passes (or a
-//! reserved local Account, story 2.4), reads its
+//! stdin. `list` ends with the Keychain entries that no Account matches, by
+//! name only (story 4.53, [`orphans`]). `test` calls only an Account
+//! [`crate::key_use`] passes (or a reserved local Account, story 2.4), reads its
 //! key, compares the user store's stamp again before anything is sent (a
 //! record that moved drops the key unsent and the check runs again), and
 //! streams one short reply through an egress client over a directory that
@@ -69,8 +70,9 @@
 //! `change --no-key` take an `openai-compatible` Account at
 //! `http://127.0.0.1:<port>` only (refused in words before any prompt for
 //! every other endpoint) and write no `secret_ref`; a keyless Account's
-//! add, `test`, `list` line and change make no Keychain call of any kind,
-//! and `test` sends no credential. Its `remove` makes one `exists` and
+//! add, `test`, `list` line and change make no Keychain call of any kind
+//! (`list`'s one search for names is not the Account's), and `test` sends
+//! no credential. Its `remove` makes one `exists` and
 //! deletes the key an earlier setup of the id left (story 4.52). `add` also
 //! refuses, before any prompt, an endpoint on this Mac at a reserved local
 //! Account's port or at one of the app's own ports.
@@ -120,6 +122,7 @@ use tokio_util::sync::CancellationToken;
 mod change;
 mod error_words;
 mod migrate;
+mod orphans;
 mod probe;
 mod probe_files;
 mod remove;
@@ -159,7 +162,7 @@ const PROVIDERS: &str = "`--provider anthropic`, `--provider openai`, `--provide
 pub(crate) const FIRST_PROVIDERS: &str =
     "`--provider anthropic`, `--provider openai` or `--provider openai-compatible`";
 
-const USAGE: &str = "usage: agentic accounts add <id> --provider anthropic|openai|openai-compatible|ollama [--base-url <url>] [--name <text>] [--no-key]\n       agentic accounts change <id> [--provider anthropic|openai|openai-compatible] [--base-url <url>] [--no-key]\n       agentic accounts change <id> --new-key\n       agentic accounts remove <id> [--force] [--keep-key]\n       agentic accounts list\n       agentic accounts test <id> [--model <model>] [--show-thinking]\n       agentic accounts migrate --project <path> [--as <old>=<new>]... [--dry-run | --rollback]\n       agentic accounts probe <account> <model> [--project <folder>]\n       agentic accounts chips [--project <folder>]\n       (Accounts belong to this Mac: no command but migrate, probe and chips take a project;\n        probe tests one model on an Account on this Mac with one tool call and one JSON reply, and stores the result in the project (--project, default the current folder); a cloud Account is probed only where the project's record holds where it sends its calls, with the model priced in models/prices.yaml, each call reserved toward the company week before it is sent, and no file sent off this Mac;\n        chips shows the Tools, Structured output, Context and Cost chips of every model the project names, known from the shipped model list or models/capabilities.yaml, or tested by a passing probe;\n        migrate moves a project's old models/accounts.yaml to this Mac's Accounts, --as names a clashing id anew, --dry-run only shows what it would do, --rollback puts the file back from its backup;\n        --base-url is for openai-compatible: https://<host>[/path], or http://127.0.0.1:<port>[/path] for a server on this Mac; and for ollama: http://127.0.0.1:<port> only, an Ollama server on this Mac, always keyless (its calls carry no credential, and change, migrate and probe do not take it yet);\n        change confirms an Account again: a new address of the same provider keeps its key, a new provider (or an Account with no confirmation) asks for a new key and deletes the old one;\n        --new-key replaces an Account's key (wrong, expired or leaked) and changes nothing else: the new key is typed at a hidden prompt, and the old one is deleted from this Mac but works at the provider until you revoke it there;\n        --no-key adds or confirms an openai-compatible Account at http://127.0.0.1:<port> with no key: its calls stay on this Mac and carry no credential;\n        list shows the local Accounts local-lmstudio (LM Studio, 127.0.0.1:1234) and local-ollama (Ollama, 127.0.0.1:11434) first, with their health, models and loaded context windows, asking only those two servers;\n        test calls them too, with no key, and without --model uses the one model the server has loaded;\n        --model is required for an openai or openai-compatible Account;\n        a local Account (local-lmstudio, local-ollama, or a keyless one at http://127.0.0.1:<port>) gets 2048 output tokens, any other 64; a model's thinking is kept apart from its reply, and --show-thinking prints it on stderr;\n        remove takes the Account off this Mac and deletes its key from the Keychain, after you type its id and yes (the key works at the provider until you revoke it there); --keep-key leaves the key in the Keychain;\n        --force removes even while a project this Mac knows cannot be reached, never while a reference names the Account)";
+const USAGE: &str = "usage: agentic accounts add <id> --provider anthropic|openai|openai-compatible|ollama [--base-url <url>] [--name <text>] [--no-key]\n       agentic accounts change <id> [--provider anthropic|openai|openai-compatible] [--base-url <url>] [--no-key]\n       agentic accounts change <id> --new-key\n       agentic accounts remove <id> [--force] [--keep-key]\n       agentic accounts list\n       agentic accounts test <id> [--model <model>] [--show-thinking]\n       agentic accounts migrate --project <path> [--as <old>=<new>]... [--dry-run | --rollback]\n       agentic accounts probe <account> <model> [--project <folder>]\n       agentic accounts chips [--project <folder>]\n       (Accounts belong to this Mac: no command but migrate, probe and chips take a project;\n        probe tests one model on an Account on this Mac with one tool call and one JSON reply, and stores the result in the project (--project, default the current folder); a cloud Account is probed only where the project's record holds where it sends its calls, with the model priced in models/prices.yaml, each call reserved toward the company week before it is sent, and no file sent off this Mac;\n        chips shows the Tools, Structured output, Context and Cost chips of every model the project names, known from the shipped model list or models/capabilities.yaml, or tested by a passing probe;\n        migrate moves a project's old models/accounts.yaml to this Mac's Accounts, --as names a clashing id anew, --dry-run only shows what it would do, --rollback puts the file back from its backup;\n        --base-url is for openai-compatible: https://<host>[/path], or http://127.0.0.1:<port>[/path] for a server on this Mac; and for ollama: http://127.0.0.1:<port> only, an Ollama server on this Mac, always keyless (its calls carry no credential, and change, migrate and probe do not take it yet);\n        change confirms an Account again: a new address of the same provider keeps its key, a new provider (or an Account with no confirmation) asks for a new key and deletes the old one;\n        --new-key replaces an Account's key (wrong, expired or leaked) and changes nothing else: the new key is typed at a hidden prompt, and the old one is deleted from this Mac but works at the provider until you revoke it there;\n        --no-key adds or confirms an openai-compatible Account at http://127.0.0.1:<port> with no key: its calls stay on this Mac and carry no credential;\n        list shows the local Accounts local-lmstudio (LM Studio, 127.0.0.1:1234) and local-ollama (Ollama, 127.0.0.1:11434) first, with their health, models and loaded context windows, asking only those two servers, and last the names of the keys in the Keychain that no Account uses;\n        test calls them too, with no key, and without --model uses the one model the server has loaded;\n        --model is required for an openai or openai-compatible Account;\n        a local Account (local-lmstudio, local-ollama, or a keyless one at http://127.0.0.1:<port>) gets 2048 output tokens, any other 64; a model's thinking is kept apart from its reply, and --show-thinking prints it on stderr;\n        remove takes the Account off this Mac and deletes its key from the Keychain, after you type its id and yes (the key works at the provider until you revoke it there); --keep-key leaves the key in the Keychain;\n        --force removes even while a project this Mac knows cannot be reached, never while a reference names the Account)";
 
 /// Builds the egress client over a directory, reporting blocks to a sink.
 pub type EgressFactory = Arc<
@@ -1456,20 +1459,36 @@ async fn list(ctx: &AccountsContext, out: &mut dyn Write) -> Result<(), Stop> {
     // file's part refuses.
     local_rows(ctx, out).await;
     let places = &ctx.places;
-    let standing = Standing::read(places).map_err(|why| Stop(EXIT_ERRORS, why))?;
-    let file = &standing.file;
-    if let Some(problem) = &file.problem {
+    let standing = match Standing::read(places) {
+        Ok(standing) => standing,
+        Err(why) => {
+            orphans::not_made(&orphans::unread_records(&why), out);
+            return Err(Stop(EXIT_ERRORS, why));
+        }
+    };
+    if let Some(problem) = &standing.file.problem {
+        orphans::not_made(&orphans::unread_file(problem), out);
         return refuse(format!(
             "{USER_ACCOUNTS_FILE} ({}) cannot be read as Accounts because {problem} (`agentic validate` names the line)",
             places.user.accounts_file().display()
         ));
     }
+    account_rows(ctx, &standing, out);
+    // Story 4.53: last, the Keychain entries no Account matches.
+    orphans::show(ctx, &standing, out);
+    Ok(())
+}
+
+/// The rows of `list` for the Accounts of the user file.
+fn account_rows(ctx: &AccountsContext, standing: &Standing, out: &mut dyn Write) {
+    let places = &ctx.places;
+    let file = &standing.file;
     if file.ids.is_empty() {
         let _ = writeln!(
             out,
             "agentic: no Accounts on this Mac yet; add one with `agentic accounts add <id>` and {FIRST_PROVIDERS}"
         );
-        return Ok(());
+        return;
     }
     // An outside change: each Account's confirmed values are shown beside
     // the file's, so the owner can put the file back by hand.
@@ -1596,7 +1615,6 @@ async fn list(ctx: &AccountsContext, out: &mut dyn Write) -> Result<(), Stop> {
             account.id, account.provider
         );
     }
-    Ok(())
 }
 
 /// One streamed piece of a reply: answer text, or the model's thinking

@@ -92,8 +92,8 @@ pub use account_edit::{
     is_config_id, new_accounts_file, outside_changes, remove_account_edit, reserved_account_ids,
 };
 pub use account_migration::{
-    ConfigMigration, LegacyAccounts, LegacyEntry, MigrationStep, RenamedFile, account_renames,
-    legacy_accounts,
+    ConfigMigration, LegacyAccounts, LegacyEntry, LegacyIds, MigrationStep, RenamedFile,
+    account_renames, legacy_account_ids, legacy_accounts,
 };
 pub use base_url::{
     COMPATIBLE_BASE_URL_FORMS, CompatibleBaseUrl, base_url_path_is_plain, compatible_base_url,
