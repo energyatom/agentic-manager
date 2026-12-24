@@ -3,9 +3,10 @@ title: 'Local Repository core: drop folders loaded once, archived after the load
 type: feature
 ticket: '7'
 created: '2026-12-14'
-status: review
+status: built
 baseline_revision: 'fa798db'
 route: full
+source_seal: eb044a0eeb68d5a04d51461644459a0f19cda58d6e8b1d381c2bacc82c390320
 ---
 
 # Plan: story 4.7 (4.7a), Local Repository core
@@ -96,3 +97,7 @@ Before any `src/` change: `two_files_with_the_same_bytes_are_each_held_after_thr
 ## Red run (owner's verify check, finding 3 wording, 2026-12-14)
 
 `a_parser_that_fails_to_start_three_times_is_not_retried_again` fails on the new assertions: the title and body named "parser failed to start 3 times", and the body said a move out and back does not change the hold (false through another disk) and that the file stays in the drop folder (false once the content loads from another file). The tests-only changes pass before and after: the unmarked refusal is `NotStarted { launched: false }`, and `a_parser_that_cannot_be_spawned_is_never_counted` is restored.
+
+## Finishes
+
+- finished 2026-12-24T18:56:56Z, source eb044a0eeb68
