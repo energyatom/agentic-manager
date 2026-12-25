@@ -71,7 +71,7 @@ use tokio::net::TcpListener;
 
 pub use accounts::{
     AccountRefusal, AccountRefusalKind, AccountsDesk, AddAsk, AddPlanned, KeyStep, NewKey,
-    RemoveAsk, RemovePlanned,
+    RemoveAsk, RemovePlanned, ReplaceAsk, ReplacePlanned,
 };
 pub use config_edit::{ConfigEditor, EditRefusal, EditRefusalKind};
 pub use events::{EventLog, watch_runs};

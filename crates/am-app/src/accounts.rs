@@ -1,9 +1,11 @@
 //! This Mac's Accounts. Since story 5.5a (AD-15) they are added and removed
 //! on the Account card in Models & Costs only: [`card`] is its desk, behind
-//! am-server's UI-class routes, with [`add`], [`key_check`] and [`remove`].
+//! am-server's UI-class routes, with [`add`], [`key_check`], [`remove`]
+//! and [`replace_key`] (story 5.21).
 //! `agentic accounts change|list|test|migrate|probe|chips` stay (story 2.1;
-//! `migrate`, story 2.13, is in [`migrate`]; `change`, story 2.14, the only
-//! way to re-confirm an Account, is in [`change`]). Story 2.3 adds the
+//! `migrate`, story 2.13, is in [`migrate`]; `change`, story 2.14, which
+//! re-confirms an Account, is in [`change`]; the card's Replace key…
+//! confirms one too, at the destination in the file). Story 2.3 adds the
 //! providers `openai` and `openai-compatible`; one function,
 //! [`endpoint_of`], derives an Account's endpoint (scheme, host, port, base
 //! URL) for every one of them.
@@ -88,6 +90,7 @@ mod orphans;
 mod probe;
 mod probe_files;
 mod remove;
+mod replace_key;
 
 use crate::cli::{EXIT_ERRORS, EXIT_OK, EXIT_USAGE};
 use crate::key_use::{self, CARD, Refused};

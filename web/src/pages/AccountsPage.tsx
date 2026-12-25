@@ -3,11 +3,12 @@
 // for each Account and for each model server this Mac may run: its state,
 // where its calls go, its masked key, its models and who uses it. The servers
 // are asked when the page opens, when Check again is pressed and after a
-// change, never on a timer.
+// change or a refused key replacement, never on a timer.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AddDialog } from "../accounts/AddDialog";
 import { ACCOUNTS_PATH, errorWords } from "../accounts/calls";
 import { RemoveDialog } from "../accounts/RemoveDialog";
+import { ReplaceDialog } from "../accounts/ReplaceDialog";
 import type { Api } from "../api/client";
 import type { AccountCardDto } from "../api/generated/AccountCardDto";
 import type { AccountDoneDto } from "../api/generated/AccountDoneDto";
@@ -31,7 +32,7 @@ const STATE_WORDS: Record<string, string> = {
   unknown: "Not known",
 };
 
-type Open = { kind: "add" } | { kind: "remove"; card: AccountCardDto };
+type Open = { kind: "add" } | { kind: "remove" | "replace"; card: AccountCardDto };
 
 function AccountCard({ card, onAction, onRemove }: { card: AccountCardDto; onAction(): void; onRemove(): void }) {
   // A server this Mac runs is not in the Accounts file: nothing to remove.
@@ -114,9 +115,15 @@ export function AccountsPage({ api, waiter }: { api: Api; waiter: TokenWaiter })
   const close = useCallback(() => setOpen(null), []);
   /** `from` is the dialog that asked: another one opened since stays. */
   const done = (from: Open) => (answer: AccountDoneDto) => {
-    if (showing.current === from) toAdd.current = true;
+    // After a replacement the card's button is still there, and gets it.
+    if (showing.current === from && from.kind !== "replace") toAdd.current = true;
     setOpen((now) => (now === from ? null : now));
     setNote(answer.models.length > 0 ? `${answer.words} Models: ${answer.models.join(", ")}.` : answer.words);
+    void read();
+  };
+  /** One cut short changed the card. The page says why once `from` is closed. */
+  const refused = (from: Open) => (words: string) => {
+    if (showing.current !== from) setNote(words);
     void read();
   };
 
@@ -124,9 +131,8 @@ export function AccountsPage({ api, waiter }: { api: Api; waiter: TokenWaiter })
     if (card.action === CHECK_AGAIN) void read();
     else if (card.action === FINISH) setOpen({ kind: "remove", card });
     else {
-      setNote(
-        `To replace the key of ${card.id}, run agentic accounts change ${card.id} --new-key in Terminal, then open this page again.`,
-      );
+      setNote("");
+      setOpen({ kind: "replace", card });
     }
   };
 
@@ -182,6 +188,16 @@ export function AccountsPage({ api, waiter }: { api: Api; waiter: TokenWaiter })
       {open?.kind === "add" && <AddDialog api={api} waiter={waiter} onClose={close} onDone={done(open)} />}
       {open?.kind === "remove" && (
         <RemoveDialog api={api} waiter={waiter} card={open.card} onClose={close} onDone={done(open)} />
+      )}
+      {open?.kind === "replace" && (
+        <ReplaceDialog
+          api={api}
+          waiter={waiter}
+          card={open.card}
+          onClose={close}
+          onDone={done(open)}
+          onRefused={refused(open)}
+        />
       )}
     </section>
   );

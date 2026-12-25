@@ -14,7 +14,7 @@ use am_api::{AccountCardDto, AccountDoneDto, AccountUseDto, AccountsDto};
 use am_domain::{Actor, BoxFuture};
 use am_server::{
     AccountRefusal, AccountRefusalKind, AccountsDesk, AddAsk, AddPlanned, AppState, KeyStep,
-    NewKey, RemoveAsk, RemovePlanned, bind, router, serve_router,
+    NewKey, RemoveAsk, RemovePlanned, ReplaceAsk, ReplacePlanned, bind, router, serve_router,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -26,7 +26,10 @@ const KEY: &str = "sk-ant-api03-c55aCanary-0123456789abcdef";
 const MASKED: &str = "sk-a…cdef";
 const ADD: &str = "/api/v1/accounts/add";
 const REMOVE: &str = "/api/v1/accounts/remove";
+/// Story 5.21.
+const REPLACE: &str = "/api/v1/accounts/replace-key";
 const LIST: &str = "/api/v1/accounts";
+const REPLACE_SENTENCE: &str = "Replacing the key of the Account 'cloud' on this Mac.";
 const ADD_SENTENCE: &str = "Adding the Account 'cloud' on this Mac, for every project.";
 const REMOVE_SENTENCE: &str = "Removing the Account 'cloud' from this Mac.";
 const FINISH_SENTENCE: &str = "Finishing the removal of the Account 'cloud'.";
@@ -87,13 +90,14 @@ impl Fake {
         self.calls.lock().unwrap().push(call);
     }
 
-    /// The commits (`add …`, `remove …`) that reached the desk.
+    /// The commits (`add …`, `remove …`, `replace …`) that reached the desk.
     fn commits(&self) -> Vec<String> {
+        let commits = ["add ", "remove ", "replace "];
         self.calls
             .lock()
             .unwrap()
             .iter()
-            .filter(|c| c.starts_with("add ") || c.starts_with("remove "))
+            .filter(|c| commits.iter().any(|verb| c.starts_with(verb)))
             .cloned()
             .collect()
     }
@@ -216,6 +220,47 @@ impl AccountsDesk for Fake {
             Some(kind) => Err(refusal(kind)),
             None => Ok(done("The Account 'cloud' was removed.")),
         }
+    }
+
+    fn plan_replace(&self, ask: ReplaceAsk) -> Result<ReplacePlanned, AccountRefusal> {
+        self.note(format!("plan_replace {}", ask.id));
+        if let Some(kind) = *self.refuse_plan.lock().unwrap() {
+            return Err(refusal(kind));
+        }
+        Ok(ReplacePlanned {
+            sentence: REPLACE_SENTENCE.into(),
+            host_words: "Calls will go to api.anthropic.com".into(),
+            binding: self.binding(&ask.id),
+        })
+    }
+
+    fn replace_key(
+        &self,
+        by: Actor,
+        ask: ReplaceAsk,
+        binding: String,
+        key: NewKey,
+    ) -> BoxFuture<Result<AccountDoneDto, AccountRefusal>> {
+        let same = binding == self.binding(&ask.id);
+        let key_words = match &key.key {
+            Some(k) if k.expose_secret() == KEY => "the key",
+            Some(_) => "another key",
+            None => "no key",
+        };
+        self.note(format!(
+            "replace by {} {} bound={same} with {key_words} check={} looks_wrong_ok={}",
+            who(&by),
+            ask.id,
+            key.check,
+            key.looks_wrong_ok
+        ));
+        let refuse = *self.refuse_commit.lock().unwrap();
+        Box::pin(async move {
+            match refuse {
+                Some(kind) => Err(refusal(kind)),
+                None => Ok(done("The key of 'cloud' was replaced.")),
+            }
+        })
     }
 }
 
@@ -920,6 +965,238 @@ async fn a_refused_commit_keeps_its_words_and_its_status() {
         *s.fake.refuse_commit.lock().unwrap() = None;
         assert_eq!(r.status, status, "{code}: {}", r.body);
         assert_eq!(r.code(), code);
+        assert_eq!(r.json()["message"], "Words from the desk.");
+        assert!(!r.body.contains(KEY));
+        no_store(&r, code);
+    }
+}
+
+// ------------------------------------------------- replace a key (story 5.21)
+
+fn replace_body() -> Value {
+    json!({ "id": "cloud" })
+}
+
+/// What a person sends with the token to replace the key of `cloud`.
+fn replace_with(token: &str) -> Value {
+    json!({ "confirmToken": token, "typedId": "cloud", "yes": true, "key": KEY })
+}
+
+/// Call 1 answers 202 with the sentence and the host, and not the token;
+/// call 2 hands the desk the owner, the same Account, its binding and the
+/// key, checked unless it is said otherwise.
+#[tokio::test]
+async fn a_replacement_is_two_calls_and_the_key_comes_only_with_the_token() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+
+    let first = session.post(REPLACE, &replace_body()).await;
+    assert_eq!(first.status, 202, "{}", first.body);
+    no_store(&first, "call 1");
+    let v = first.json();
+    assert_eq!(v["sentence"], REPLACE_SENTENCE);
+    assert_eq!(v["hostWords"], "Calls will go to api.anthropic.com");
+    let frame = socket.token(Duration::from_secs(5)).await.expect("a token");
+    let token = frame["token"].as_str().unwrap();
+    assert!(!first.body.contains(token), "it goes on the socket only");
+    assert!(s.fake.commits().is_empty(), "call 1 replaces nothing");
+
+    let body = with(replace_body(), replace_with(token));
+    let second = session.post(REPLACE, &body).await;
+    assert_eq!(second.status, 200, "{}", second.body);
+    no_store(&second, "call 2");
+    assert_eq!(second.json()["words"], "The key of 'cloud' was replaced.");
+    assert_eq!(second.json()["keyCheck"], "200");
+    assert!(!second.body.contains(KEY));
+    assert_eq!(
+        s.fake.commits(),
+        ["replace by owner/Owner cloud bound=true with the key check=true looks_wrong_ok=false"]
+    );
+    assert_eq!(session.post(REPLACE, &body).await.status, 403, "one use");
+    assert_eq!(s.fake.commits().len(), 1);
+}
+
+/// The choice about the check and the yes to an unusual key reach the desk
+/// as sent; a token for one choice does not confirm the other.
+#[tokio::test]
+async fn a_replacements_token_is_bound_to_the_choice_about_the_check() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+    let skip = with(replace_body(), json!({ "checkKey": false }));
+    let token = session.token_for(&mut socket, REPLACE, &skip).await;
+    let sure = with(replace_with(&token), json!({ "keyLooksWrongOk": true }));
+    let r = session.post(REPLACE, &with(skip.clone(), sure)).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let last = s.fake.commits().pop().unwrap();
+    assert!(last.ends_with("check=false looks_wrong_ok=true"), "{last}");
+
+    let checked = with(replace_body(), json!({ "checkKey": true }));
+    for (first, second) in [
+        (&skip, &checked),
+        (&checked, &skip),
+        (&replace_body(), &skip),
+    ] {
+        let token = session.token_for(&mut socket, REPLACE, first).await;
+        for sent in [second, first] {
+            let body = with(sent.clone(), replace_with(&token));
+            let r = session.post(REPLACE, &body).await;
+            assert_eq!(r.status, 403, "{first}, {sent}: {}", r.body);
+            assert_eq!(r.code(), "confirm-token-invalid");
+        }
+    }
+    assert_eq!(s.fake.commits().len(), 1);
+}
+
+/// AD-15 Key replacement: the id typed exactly and a yes, beside the token,
+/// which is used up either way.
+#[tokio::test]
+async fn a_replacement_needs_the_id_typed_exactly_and_a_yes() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+    for wrong in [
+        json!({ "typedId": null }),
+        json!({ "typedId": "clou" }),
+        json!({ "typedId": "Cloud" }),
+        json!({ "yes": null }),
+        json!({ "yes": false }),
+    ] {
+        let token = session
+            .token_for(&mut socket, REPLACE, &replace_body())
+            .await;
+        let whole = with(replace_body(), replace_with(&token));
+        let r = session
+            .post(REPLACE, &with(whole.clone(), wrong.clone()))
+            .await;
+        assert_eq!(r.status, 400, "{wrong}: {}", r.body);
+        assert!(r.body.contains("id typed exactly and a yes"), "{}", r.body);
+        assert!(!r.body.contains(KEY));
+        no_store(&r, "a wrong id or yes");
+        let r = session.post(REPLACE, &whole).await;
+        assert_eq!(r.status, 403, "{wrong}: used up: {}", r.body);
+    }
+    assert!(s.fake.commits().is_empty(), "{:?}", s.fake.commits());
+}
+
+/// A key on call 1, and bodies that are not the command: refused before the
+/// desk plans anything, with the key not repeated and no token sent.
+#[tokio::test]
+async fn a_replacement_that_cannot_be_read_is_refused_and_not_repeated() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+    let early = with(replace_body(), json!({ "key": KEY })).to_string();
+    let unknown = with(replace_body(), json!({ "apiKey": KEY })).to_string();
+    let not_text = with(replace_body(), json!({ "key": [KEY] })).to_string();
+    let as_bool = with(replace_body(), json!({ "yes": KEY })).to_string();
+    let cut = format!(r#"{{"id":"cloud","key":"{KEY}"#);
+    for body in ["", "{}", &early, &unknown, &not_text, &as_bool, &cut] {
+        let r = send(s.port, "POST", REPLACE, &session.headers, body).await;
+        assert_eq!(r.status, 400, "{}", r.body);
+        assert!(!r.body.contains(KEY) && !r.head.contains(KEY));
+        no_store(&r, "a refused body");
+    }
+    assert!(socket.token(Duration::from_millis(300)).await.is_none());
+    assert!(s.fake.calls.lock().unwrap().is_empty());
+}
+
+/// A token of another Account, another verb, another session, a changed
+/// state or nobody: 403, and no commit.
+#[tokio::test]
+async fn a_replacement_takes_only_its_own_token() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+    let mut tokens = vec!["made-up".to_string()];
+    for (path, first) in [
+        (REPLACE, json!({ "id": "other" })),
+        (ADD, add_body()),
+        (REMOVE, remove_body()),
+    ] {
+        tokens.push(session.token_for(&mut socket, path, &first).await);
+    }
+    let other = s.session().await;
+    let mut other_socket = other.connect().await;
+    tokens.push(
+        other
+            .token_for(&mut other_socket, REPLACE, &replace_body())
+            .await,
+    );
+    for token in &tokens {
+        let body = with(replace_body(), replace_with(token));
+        let r = session.post(REPLACE, &body).await;
+        assert_eq!(r.status, 403, "{}", r.body);
+        assert_eq!(r.code(), "confirm-token-invalid");
+    }
+    let token = session
+        .token_for(&mut socket, REPLACE, &replace_body())
+        .await;
+    *s.fake.state.lock().unwrap() = "changed".into();
+    let body = with(replace_body(), replace_with(&token));
+    assert_eq!(session.post(REPLACE, &body).await.status, 403);
+    assert!(s.fake.commits().is_empty(), "{:?}", s.fake.commits());
+}
+
+/// The CLI token, a session with no socket, and a server with no desk.
+#[tokio::test]
+async fn a_replacement_is_refused_to_the_cli_without_a_socket_and_without_a_desk() {
+    let s = serve(true).await;
+    for body in [
+        replace_body(),
+        with(replace_body(), replace_with("made-up")),
+    ] {
+        let r = send(s.port, "POST", REPLACE, &s.cli(), &body.to_string()).await;
+        assert_eq!(r.status, 403, "{}", r.body);
+        assert_eq!(r.code(), "ui-class-only");
+        assert!(!r.body.contains(KEY));
+    }
+    assert!(s.fake.calls.lock().unwrap().is_empty());
+    let r = s.session().await.post(REPLACE, &replace_body()).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(r.code(), "websocket-required");
+    assert!(s.fake.commits().is_empty());
+
+    let none = serve(false).await;
+    let r = none.session().await.post(REPLACE, &replace_body()).await;
+    assert_eq!(r.status, 503, "{}", r.body);
+    assert_eq!(r.code(), "no-accounts-desk");
+}
+
+/// The desk's refusals keep their words and status, of a plan and of a
+/// commit.
+#[tokio::test]
+async fn a_refused_replacement_keeps_the_desks_words() {
+    let s = serve(true).await;
+    let session = s.session().await;
+    let mut socket = session.connect().await;
+    for (kind, status, code) in [
+        (AccountRefusalKind::NotFound, 404, "account-not-found"),
+        (AccountRefusalKind::Invalid, 400, "account-invalid"),
+    ] {
+        *s.fake.refuse_plan.lock().unwrap() = Some(kind);
+        let r = session.post(REPLACE, &replace_body()).await;
+        assert_eq!((r.status, r.code().as_str()), (status, code));
+        assert_eq!(r.json()["message"], "Words from the desk.");
+    }
+    assert!(socket.token(Duration::from_millis(300)).await.is_none());
+    *s.fake.refuse_plan.lock().unwrap() = None;
+    for (kind, status, code) in [
+        (AccountRefusalKind::Changed, 409, "account-changed"),
+        (AccountRefusalKind::KeyShape, 422, "key-not-usable"),
+        (AccountRefusalKind::KeyLooksWrong, 422, "key-looks-wrong"),
+        (AccountRefusalKind::KeyRefused, 422, "key-refused"),
+        (AccountRefusalKind::Failed, 500, "account-failed"),
+    ] {
+        let token = session
+            .token_for(&mut socket, REPLACE, &replace_body())
+            .await;
+        *s.fake.refuse_commit.lock().unwrap() = Some(kind);
+        let body = with(replace_body(), replace_with(&token));
+        let r = session.post(REPLACE, &body).await;
+        *s.fake.refuse_commit.lock().unwrap() = None;
+        assert_eq!((r.status, r.code().as_str()), (status, code));
         assert_eq!(r.json()["message"], "Words from the desk.");
         assert!(!r.body.contains(KEY));
         no_store(&r, code);

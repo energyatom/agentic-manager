@@ -332,11 +332,20 @@ impl SeenHop {
 pub struct ScriptedTransport {
     replies: Mutex<HashMap<String, Reply>>,
     hops: Mutex<Vec<SeenHop>>,
+    held: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
 }
 
 impl ScriptedTransport {
     pub fn new() -> Arc<ScriptedTransport> {
         Arc::new(ScriptedTransport::default())
+    }
+
+    /// The next answer of `url` waits until `notify_one` on what this gives
+    /// (story 5.21): what happens meanwhile needs no guess at a time.
+    pub fn hold(&self, url: &str) -> Arc<tokio::sync::Notify> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        self.held.lock().unwrap().insert(url.into(), gate.clone());
+        gate
     }
 
     pub fn on(&self, url: &str, reply: Reply) {
@@ -379,7 +388,11 @@ impl Transport for ScriptedTransport {
             .get(&hop.url)
             .cloned()
             .unwrap_or_else(|| Reply::ok("ok"));
+        let held = self.held.lock().unwrap().remove(&hop.url);
         Box::pin(async move {
+            if let Some(gate) = held {
+                gate.notified().await;
+            }
             if !reply.head_delay.is_zero() {
                 tokio::time::sleep(reply.head_delay).await;
             }

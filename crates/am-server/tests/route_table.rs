@@ -165,6 +165,14 @@ fn expected() -> Vec<RouteSpec> {
         spec("GET", "/api/v1/accounts", accounts_read_class(), false),
         spec("POST", "/api/v1/accounts/add", RouteClass::UiClass, true),
         spec("POST", "/api/v1/accounts/remove", RouteClass::UiClass, true),
+        // Story 5.21 (AD-15 *Key replacement*): a person replaces an
+        // Account's key from its card.
+        spec(
+            "POST",
+            "/api/v1/accounts/replace-key",
+            RouteClass::UiClass,
+            true,
+        ),
     ]
 }
 

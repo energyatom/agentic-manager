@@ -15,15 +15,17 @@ use am_domain::{
     AuthRef, AuthScheme, BodyChunks, Caller, HostPattern, HttpRequest, SecretError, SecretString,
 };
 use am_providers::local::{ID_PUNCTUATION, Limits};
+use am_server::{AccountRefusal, AccountRefusalKind as Kind};
 
-use super::card::KeyedEgressFactory;
+use super::card::{Desk, KeyedEgressFactory, no};
+use super::error_words::{key_not_checked, key_refused};
 use super::*;
 
 /// How long the whole answer may take.
 const WITHIN: Duration = Duration::from_secs(15);
 
 /// How the check ended.
-pub(super) enum Checked {
+enum Checked {
     /// The provider answered this HTTP status, with these models on a 200.
     Status(u16, Vec<String>),
     /// No answer came, it was a redirect the app does not follow, or the
@@ -31,7 +33,84 @@ pub(super) enum Checked {
     NoAnswer,
 }
 
-/// The Account being added, at the endpoint the person confirmed.
+/// What a new key's check came to, once nothing stands in the way of saving
+/// it.
+pub(super) struct Outcome {
+    /// As `account_added` records it: the status, `no_answer` or `skipped`.
+    pub(super) recorded: String,
+    /// What the person is told when the check proved nothing.
+    pub(super) said: Option<String>,
+    /// The models of a 200.
+    pub(super) models: Vec<String>,
+}
+
+impl Outcome {
+    pub(super) fn skipped() -> Outcome {
+        Outcome {
+            recorded: "skipped".to_string(),
+            said: None,
+            models: Vec::new(),
+        }
+    }
+}
+
+/// The check of a new key (none for a keyless server on this Mac), for an
+/// add and for a key replacement: made when `wanted`. Refused when the
+/// provider refuses the key, and when the check is skipped for an endpoint
+/// that refused a key in this launch.
+pub(super) async fn check_new(
+    desk: &Desk,
+    id: &str,
+    provider: &str,
+    endpoint: &AccountEndpoint,
+    key: Option<&SecretString>,
+    wanted: bool,
+) -> Result<Outcome, AccountRefusal> {
+    let who = provider_name(provider, endpoint);
+    let at = endpoint.to_domain().to_string();
+    if !wanted {
+        // Owner, 2026-12-24: skipping is chosen before the check, never
+        // after a refusal.
+        if key.is_some() && desk.refused().contains(&at) {
+            return Err(no(
+                Kind::KeyRefused,
+                format!(
+                    "{who} refused a key typed here before, so a key for it is stored only once it is checked. This one was not sent"
+                ),
+            ));
+        }
+        return Ok(Outcome::skipped());
+    }
+    let (egress, places) = (&desk.check_egress, &desk.places);
+    let answer = check(egress, places, id, provider, endpoint, key).await;
+    let (recorded, why, models) = match answer {
+        Checked::Status(401 | 403, _) if key.is_some() => {
+            desk.refused().insert(at);
+            return Err(no(Kind::KeyRefused, key_refused(&who)));
+        }
+        Checked::Status(status, found) => {
+            desk.refused().remove(&at);
+            let why = (status != 200).then(|| format!("{who} answered HTTP {status}"));
+            (status.to_string(), why, found)
+        }
+        Checked::NoAnswer => (
+            "no_answer".to_string(),
+            Some(format!("no answer from {who} could be used")),
+            Vec::new(),
+        ),
+    };
+    let said = why.map(|why| match key {
+        Some(_) => key_not_checked(&why),
+        None => format!("Agentic Manager couldn't read its models: {why}."),
+    });
+    Ok(Outcome {
+        recorded,
+        said,
+        models,
+    })
+}
+
+/// The Account whose key is asked about, at the endpoint the person confirmed.
 struct OneAccount {
     id: String,
     endpoint: Endpoint,
@@ -97,7 +176,7 @@ impl SecretStore for OneKey {
 
 /// Asks `endpoint` for its models as the Account `id` of `provider`, with
 /// `key` (none for a keyless server on this Mac).
-pub(super) async fn check(
+async fn check(
     egress: &KeyedEgressFactory,
     places: &Places,
     id: &str,

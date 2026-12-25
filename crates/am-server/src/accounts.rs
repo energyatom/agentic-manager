@@ -1,10 +1,10 @@
 //! Models & Costs › Accounts (epic 5 story 5, '5.5a'; AD-12, AD-15, AD-17):
-//! the cards, and adding and removing an Account.
+//! the cards, adding and removing an Account, and replacing its key (5.21).
 //!
 //! - `GET /api/v1/accounts` (UI class: the masked key is for the window
 //!   only): the cards.
-//! - `POST /api/v1/accounts/add` and `/remove` (UI class; the guard refuses
-//!   the CLI token, 403 `ui-class-only`). Call 1 names the Account and what
+//! - `POST /api/v1/accounts/add`, `/remove` and `/replace-key` (UI class; the
+//!   guard refuses the CLI token, 403 `ui-class-only`). Call 1 names the Account and what
 //!   to do; am-app's [`AccountsDesk`] plans it and writes nothing. The
 //!   answer is 202 with the sentence to confirm, and a single-use confirm
 //!   token goes to the asking session's live socket only (none: 409
@@ -12,19 +12,23 @@
 //!   planned again, and the token is taken only for the same request, the
 //!   same sentence and the same state read (the desk's binding); anything
 //!   else is 403 `confirm-token-invalid`, nothing done, the token used up.
-//! - A key is accepted only with a token. It is text only in [`add`], which
-//!   makes it a `SecretString` before anything else; no answer holds it, and
-//!   a body that cannot be read is refused without the reader's own words.
-//! - Both also need the Account's id typed, and a removal an explicit yes,
-//!   checked after the token is taken and before the desk is asked. One a
-//!   person confirmed before it was cut short, whose Account has left the
-//!   file, takes the token alone. An add's token is bound to whether the key
-//!   is checked.
+//! - A key is accepted only with a token. It is text only in [`add`] and
+//!   [`replace_key`], which make it a `SecretString` before anything else; no
+//!   answer holds it, and a body that cannot be read is refused without the
+//!   reader's own words.
+//! - All three also need the Account's id typed, and a removal and a
+//!   replacement an explicit yes, checked after the token is taken and before
+//!   the desk is asked. A removal a person confirmed before it was cut short,
+//!   whose Account has left the file, takes the token alone. The token of an
+//!   add or a replacement is bound to whether the key is checked.
 //!
 //! No engine, Assistant, Proposal, import or CLI path reaches the desk's
 //! writes: only these UI-class handlers call them, with the person.
 
-use am_api::{AccountDoneDto, AccountIssuedDto, AccountsDto, AddAccountBody, RemoveAccountBody};
+use am_api::{
+    AccountDoneDto, AccountIssuedDto, AccountsDto, AddAccountBody, RemoveAccountBody,
+    ReplaceKeyBody,
+};
 use am_domain::{Actor, BoxFuture, SecretString};
 use axum::Extension;
 use axum::body::Bytes;
@@ -84,7 +88,7 @@ pub struct AddPlanned {
     pub binding: String,
 }
 
-/// The key that came with the confirmed add. No `Debug`.
+/// The key that came with the confirmed add or replacement. No `Debug`.
 pub struct NewKey {
     pub key: Option<SecretString>,
     /// Whether the provider is asked about the key first.
@@ -108,6 +112,19 @@ pub enum RemovePlanned {
     /// record is left to write, and nothing is typed or deleted. `sentence`
     /// says so; `binding` as above.
     Finish { sentence: String, binding: String },
+}
+
+/// The Account whose key a person asks to replace. It holds no key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplaceAsk {
+    pub id: String,
+}
+
+/// What a key replacement would do; `binding` as [`AddPlanned`]'s.
+pub struct ReplacePlanned {
+    pub sentence: String,
+    pub host_words: String,
+    pub binding: String,
 }
 
 /// Why the desk refused, as the routes answer it.
@@ -163,7 +180,7 @@ pub struct AccountRefusal {
     pub details: Option<serde_json::Value>,
 }
 
-/// am-app's Accounts desk (AD-15): plans write nothing; `add` and `remove`
+/// am-app's Accounts desk (AD-15): plans write nothing; the three changes
 /// refuse any actor but a person, and anything whose `binding` is not what
 /// the same plan gives now.
 pub trait AccountsDesk: Send + Sync {
@@ -184,6 +201,16 @@ pub trait AccountsDesk: Send + Sync {
         ask: RemoveAsk,
         binding: String,
     ) -> Result<AccountDoneDto, AccountRefusal>;
+    /// Story 5.21 (AD-15 *Key replacement*): makes no Keychain call and
+    /// sends nothing.
+    fn plan_replace(&self, ask: ReplaceAsk) -> Result<ReplacePlanned, AccountRefusal>;
+    fn replace_key(
+        &self,
+        by: Actor,
+        ask: ReplaceAsk,
+        binding: String,
+        key: NewKey,
+    ) -> BoxFuture<Result<AccountDoneDto, AccountRefusal>>;
 }
 
 /// The person who confirms: the owner at the app's window (AD-15).
@@ -435,6 +462,93 @@ pub(crate) async fn remove(
         );
     }
     match tokio::task::spawn_blocking(move || desk.remove(owner(), ask, binding)).await {
+        Ok(result) => done(result),
+        Err(_) => envelope::internal(),
+    }
+}
+
+/// `POST /api/v1/accounts/replace-key`: the guard has checked the session,
+/// its CSRF value and the Origin.
+pub(crate) async fn replace_key(
+    State(state): State<AppState>,
+    authed: Option<Extension<Authed>>,
+    body: Bytes,
+) -> Response {
+    let Ok(mut body) = serde_json::from_slice::<ReplaceKeyBody>(&body) else {
+        crate::guard::burn_in(&state, &body);
+        return envelope::bad_request(
+            "The body must be JSON {\"id\"} with an optional \"checkKey\"; the second call adds \"confirmToken\", \"typedId\", \"yes\" and \"key\".",
+        );
+    };
+    let key = body.key.take().map(SecretString::new);
+    let token = body.confirm_token;
+    let Some(sid) = session(authed) else {
+        burn(&state, &token);
+        return envelope::session_required();
+    };
+    let Some(desk) = state.accounts_desk() else {
+        burn(&state, &token);
+        return no_desk();
+    };
+    if token.is_none() && key.is_some() {
+        return envelope::bad_request(
+            "A key is taken only with the confirmation, on the second call. It was dropped; nothing was written.",
+        );
+    }
+    let ask = ReplaceAsk { id: body.id };
+    let (planner, asked) = (desk.clone(), ask.clone());
+    let planned = match tokio::task::spawn_blocking(move || planner.plan_replace(asked)).await {
+        Ok(Ok(p)) => p,
+        Ok(Err(r)) => return refused_plan(&state, &token, r),
+        Err(_) => {
+            burn(&state, &token);
+            return envelope::internal();
+        }
+    };
+    let check = body.check_key.unwrap_or(true);
+    let decision = format!(
+        "replace-key#{}#check={check}#{}#{}",
+        planned.binding, planned.host_words, planned.sentence
+    );
+    let req = crate::confirm::Request {
+        sid: &sid,
+        item_id: ITEM,
+        decision: &decision,
+        amount: 0,
+    };
+    let Some(token) = token else {
+        let issued = state.confirm().issue(&req, state.now());
+        return match issued {
+            Some(i) => redacted::json(
+                StatusCode::ACCEPTED,
+                &AccountIssuedDto {
+                    request_id: i.request_id,
+                    expires_at: i.expires_at,
+                    sentence: planned.sentence,
+                    host_words: Some(planned.host_words),
+                    key: None,
+                    finish: None,
+                },
+            ),
+            None => envelope::websocket_required_for("Replacing a key"),
+        };
+    };
+    if !state.confirm().take(&token, &req, state.now()) {
+        return token_invalid();
+    }
+    if body.typed_id.as_deref() != Some(ask.id.as_str()) || body.yes != Some(true) {
+        return envelope::bad_request(
+            "A key is replaced only with the Account's id typed exactly and a yes. The confirmation is used up and the new key was dropped; nothing was replaced.",
+        );
+    }
+    let new_key = NewKey {
+        key,
+        check,
+        looks_wrong_ok: body.key_looks_wrong_ok.unwrap_or(false),
+    };
+    // In a task of its own: a window closed now does not cut it in two.
+    let work = desk.replace_key(owner(), ask, planned.binding, new_key);
+    match tokio::spawn(work).await {
         Ok(result) => done(result),
         Err(_) => envelope::internal(),
     }

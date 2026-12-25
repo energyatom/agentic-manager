@@ -6,6 +6,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Answer, Api } from "../api/client";
+import { UNREACHABLE } from "../api/session";
 import type { AccountCardDto } from "../api/generated/AccountCardDto";
 import type { AccountsDto } from "../api/generated/AccountsDto";
 import { DialogRoot } from "../app/DialogRoot";
@@ -64,9 +65,9 @@ function rig(options: {
       posts.push({ path, body: { ...body } });
       if (body.confirmToken !== undefined) return (await options.confirmed!(body)) as Answer<T>;
       asked += 1;
-      const answer = options.first?.(body, asked) ?? {};
-      if ("ok" in answer) return answer as Answer<T>;
       const requestId = `r${asked}`;
+      const answer = (await options.first?.(body, asked)) ?? {};
+      if ("ok" in answer) return answer as Answer<T>;
       waiter.receive({ requestId, token: TOKEN });
       const data = {
         requestId,
@@ -143,10 +144,11 @@ describe("the Account cards", () => {
     await waitFor(() => expect(state.reads).toBe(2));
   });
 
-  it("say how a refused key is replaced", async () => {
+  it("open the dialog that replaces a refused key, and name no command", async () => {
     rig({ cards: [card({ state: "key-refused", words: "Anthropic refused this key.", action: "Replace key…" })] });
     fireEvent.click(await screen.findByRole("button", { name: "Replace key…" }));
-    expect((await screen.findByRole("status")).textContent).toContain("agentic accounts change cloud --new-key");
+    expect(await screen.findByRole("dialog", { name: "Replace the key of cloud" })).toBeTruthy();
+    expect(document.body.textContent).not.toContain("agentic accounts change");
   });
 
   it("finish an interrupted removal only when it is pressed in the dialog, with nothing to type", async () => {
@@ -371,6 +373,248 @@ describe("adding an Account", () => {
     expect(within(dialog).getByRole("alert").textContent).toContain("changed");
     // The id was typed under what was shown before.
     expect((within(dialog).getByRole("textbox", { name: "Type cloud to confirm" }) as HTMLInputElement).value).toBe("");
+  });
+});
+
+// Story 5.21: the key of a card's Account, replaced in one dialog.
+describe("replacing a key", () => {
+  type Rig = Parameters<typeof rig>[0];
+  const replaceRig = (options: Rig = {}) =>
+    rig({
+      cards: [card({ action: "Replace key…" })],
+      first: () => ({ sentence: "Replacing the key of cloud.", key: undefined }),
+      ...options,
+    });
+  const cutShort = card({ state: "unknown", key: null, words: "A replacement of its key did not finish.", action: "Replace key…" });
+  const button = (dialog: HTMLElement) => within(dialog).getByRole("button", { name: "Replace key" }) as HTMLButtonElement;
+  const keyOf = (dialog: HTMLElement) => within(dialog).getByLabelText("New key") as HTMLInputElement;
+  const checkOf = (dialog: HTMLElement) =>
+    within(dialog).getByRole("checkbox", { name: "Check the key with the provider" }) as HTMLInputElement;
+  const yesOf = (dialog: HTMLElement) => within(dialog).getByRole("textbox", { name: "Type yes to replace it" }) as HTMLInputElement;
+  const typeYes = (dialog: HTMLElement, value = "yes") => fireEvent.change(yesOf(dialog), { target: { value } });
+
+  async function openReplace() {
+    fireEvent.click(await screen.findByRole("button", { name: "Replace key…" }));
+    const dialog = await screen.findByRole("dialog", { name: "Replace the key of cloud" });
+    await waitFor(() => expect(dialog.textContent).toContain("Replacing the key of cloud."));
+    return dialog;
+  }
+
+  async function sendNew(dialog: HTMLElement) {
+    fireEvent.change(keyOf(dialog), { target: { value: CANARY } });
+    typeId(dialog);
+    typeYes(dialog);
+    await waitFor(() => expect(button(dialog).disabled).toBe(false));
+    await act(async () => {
+      fireEvent.click(button(dialog));
+    });
+  }
+
+  it("says what is done, needs the id and a yes, and gives the focus back to the card's button", async () => {
+    const { posts, waiter } = replaceRig({ confirmed: () => done("Replaced the key of cloud.") });
+    const opener = await screen.findByRole("button", { name: "Replace key…" });
+    opener.focus();
+    const dialog = await openReplace();
+    expect(dialog.textContent).toContain("Calls will go to api.anthropic.com");
+    expect(posts.map((p) => [p.path, p.body])).toEqual([["/api/v1/accounts/replace-key", { id: "cloud", checkKey: true }]]);
+    expect([keyOf(dialog).type, checkOf(dialog).checked]).toEqual(["password", true]);
+
+    fireEvent.change(keyOf(dialog), { target: { value: CANARY } });
+    typeId(dialog);
+    expect(button(dialog).disabled, "no yes").toBe(true);
+    typeYes(dialog);
+    typeId(dialog, "clout");
+    expect(button(dialog).disabled, "another id").toBe(true);
+    fireEvent.submit(button(dialog).closest("form")!);
+    expect(posts).toHaveLength(1);
+    await sendNew(dialog);
+    expect(posts[1]!.body).toEqual({ id: "cloud", checkKey: true, confirmToken: TOKEN, typedId: "cloud", yes: true, key: CANARY });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.getByRole("status").textContent).toContain("Replaced the key of cloud.");
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Replace key…" }));
+    expect(waiter.size).toBe(0);
+  });
+
+  it("empties the field on a refused key, asks for a new yes, and the check cannot be turned off", async () => {
+    const { posts } = replaceRig({ confirmed: () => refusal("key-refused", "That key was refused by Anthropic.") });
+    const dialog = await openReplace();
+    await sendNew(dialog);
+    expect((await within(dialog).findByRole("alert")).textContent).toContain("That key was refused by Anthropic.");
+    await waitFor(() => expect(posts).toHaveLength(3));
+    expect(posts[2]!.body).toEqual({ id: "cloud", checkKey: true });
+    expect([keyOf(dialog).value, yesOf(dialog).value]).toEqual(["", ""]);
+    expect([checkOf(dialog).checked, checkOf(dialog).disabled]).toEqual([true, true]);
+    expect(document.body.innerHTML).not.toContain(CANARY);
+    await waitFor(() => expect(document.activeElement).toBe(keyOf(dialog)));
+  });
+
+  it("asks again when the check is turned off, and keeps what was typed", async () => {
+    const { posts } = replaceRig({ confirmed: () => done("Replaced the key of cloud.") });
+    const dialog = await openReplace();
+    fireEvent.change(keyOf(dialog), { target: { value: CANARY } });
+    typeId(dialog);
+    typeYes(dialog);
+    fireEvent.click(checkOf(dialog));
+    expect(button(dialog).disabled, "the token on hand is for a checked key").toBe(true);
+    await waitFor(() => expect(button(dialog).disabled).toBe(false));
+    await act(async () => {
+      fireEvent.click(button(dialog));
+    });
+    expect(posts.map((p) => p.body.checkKey)).toEqual([true, false, false]);
+    expect(posts[2]!.body.key).toBe(CANARY);
+  });
+
+  it("takes an unusual-looking key only after a yes to it, and asks about the next one again", async () => {
+    const { posts } = replaceRig({
+      confirmed: (body) =>
+        body.keyLooksWrongOk === true ? refusal("key-refused", "That key was refused.") : refusal("key-looks-wrong", "It does not look like a key."),
+    });
+    const dialog = await openReplace();
+    expect(within(dialog).queryByRole("checkbox", { name: /looks unusual/ })).toBeNull();
+    await sendNew(dialog);
+    fireEvent.click(await within(dialog).findByRole("checkbox", { name: /looks unusual/ }));
+    await sendNew(dialog);
+    await waitFor(() => expect(posts).toHaveLength(5));
+    await sendNew(dialog);
+    const sent = posts.filter((p) => p.body.confirmToken !== undefined).map((p) => p.body.keyLooksWrongOk);
+    expect(sent).toEqual([undefined, true, undefined]);
+  });
+
+  it("forgets a key that was typed and not sent when it is closed", async () => {
+    const { posts, waiter } = replaceRig();
+    const dialog = await openReplace();
+    const field = keyOf(dialog);
+    fireEvent.change(field, { target: { value: CANARY } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(field.value).toBe("");
+    expect(waiter.size).toBe(0);
+    expect(keyOf(await openReplace()).value).toBe("");
+    expect(JSON.stringify(posts)).not.toContain(CANARY);
+  });
+
+  it("shows a changed sentence instead of confirming it, and asks for the id and the yes again", async () => {
+    const { posts } = replaceRig({
+      first: (_, nth) =>
+        nth === 1
+          ? { sentence: "Replacing the key of cloud.", expiresAt: new Date(Date.now() - 1000).toISOString() }
+          : { sentence: "Another sentence." },
+    });
+    const dialog = await openReplace();
+    await sendNew(dialog);
+    await waitFor(() => expect(dialog.textContent).toContain("Another sentence."));
+    expect(within(dialog).getByRole("alert").textContent).toContain("changed");
+    expect(posts.filter((p) => p.body.confirmToken !== undefined)).toEqual([]);
+    const id = within(dialog).getByRole("textbox", { name: "Type cloud to confirm" }) as HTMLInputElement;
+    expect([id.value, yesOf(dialog).value, keyOf(dialog).value]).toEqual(["", "", ""]);
+  });
+
+  it("shows the card as it is now when a replacement cut short is closed", async () => {
+    const { state } = replaceRig({
+      confirmed: () => {
+        state.cards = [cutShort];
+        return refusal("account-failed", "The old key was deleted; the new one was not stored.");
+      },
+    });
+    const dialog = await openReplace();
+    await sendNew(dialog);
+    expect((await within(dialog).findByRole("alert")).textContent).toContain("The old key was deleted");
+    expect(screen.getByRole("status").textContent, "the dialog says it").toBe("");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    const list = screen.getByRole("list", { name: "Accounts" });
+    await waitFor(() => expect(list.textContent).toContain("did not finish"));
+    expect(list.textContent).not.toContain("••••••••QRST");
+  });
+
+  it("says on the page why it was refused after the dialog was closed, and leaves another dialog alone", async () => {
+    let answer: (refused: Answer<unknown>) => void = () => {};
+    const { state } = replaceRig({ confirmed: () => new Promise<Answer<unknown>>((resolve) => (answer = resolve)) });
+    const dialog = await openReplace();
+    await sendNew(dialog);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    const other = await openRemove();
+    await waitFor(() => expect(other.textContent).toContain("Replacing the key of cloud."));
+    typeId(other);
+    fireEvent.change(within(other).getByRole("textbox", { name: "Type yes to remove it" }), { target: { value: "yes" } });
+    state.cards = [cutShort];
+    await act(async () => answer(refusal("account-failed", "The old key was deleted; the new one was not stored.")));
+    expect(screen.getByRole("status").textContent).toContain("The old key was deleted");
+    const list = screen.getByRole("list", { name: "Accounts" });
+    await waitFor(() => expect(list.textContent).toContain("did not finish"));
+    expect(list.textContent).not.toContain("••••••••QRST");
+    expect(screen.getByRole("dialog", { name: "Remove cloud" })).toBe(other);
+    expect((within(other).getByRole("button", { name: "Remove" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("says also why it cannot be tried again, when the next first call is refused", async () => {
+    replaceRig({
+      first: (_, nth) =>
+        nth === 1
+          ? { sentence: "Replacing the key of cloud.", key: undefined }
+          : refusal("account-invalid", "The key of 'cloud' is not replaced: it moved."),
+      confirmed: () => refusal("account-changed", "This Mac's Accounts changed."),
+    });
+    const dialog = await openReplace();
+    await sendNew(dialog);
+    const alert = within(dialog).getByRole("alert");
+    await waitFor(() => expect(alert.textContent).toBe("This Mac's Accounts changed. The key of 'cloud' is not replaced: it moved."));
+    expect(button(dialog).disabled).toBe(true);
+  });
+
+  it("says on the page that something changed, only when the dialog was closed meanwhile", async () => {
+    let answer: (issued: object) => void = () => {};
+    const { posts } = replaceRig({
+      first: (_, nth) =>
+        nth === 1
+          ? { sentence: "Replacing the key of cloud.", expiresAt: new Date(Date.now() - 1000).toISOString() }
+          : new Promise<object>((resolve) => (answer = resolve)),
+    });
+    const dialog = await openReplace();
+    await sendNew(dialog);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await act(async () => answer({ sentence: "Another sentence." }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("Something changed since this was shown."));
+    expect(posts.filter((p) => p.body.confirmToken !== undefined)).toEqual([]);
+  });
+
+  it("says the key may be replaced all the same when the connection is lost, in the dialog and on the page", async () => {
+    const lost = "may already have been replaced";
+    let answer: (refused: Answer<unknown>) => void = () => {};
+    replaceRig({ confirmed: () => new Promise<Answer<unknown>>((resolve) => (answer = resolve)) });
+    const dialog = await openReplace();
+    await sendNew(dialog);
+    await act(async () => answer({ ok: false, error: UNREACHABLE }));
+    expect((await within(dialog).findByRole("alert")).textContent).toContain(lost);
+    expect(screen.getByRole("status").textContent, "the dialog says it").toBe("");
+    await sendNew(dialog);
+    await act(async () => answer(refusal("account-changed", "This Mac's Accounts changed.")));
+    expect(within(dialog).getByRole("alert").textContent, "only for a lost connection").not.toContain(lost);
+    await sendNew(dialog);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await act(async () => answer({ ok: false, error: UNREACHABLE }));
+    expect(screen.getByRole("status").textContent).toContain(lost);
+  });
+
+  it("reads nothing again when it is cancelled with nothing sent", async () => {
+    const { state } = replaceRig();
+    const dialog = await openReplace();
+    expect(state.reads).toBe(1);
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(state.reads).toBe(1);
+  });
+
+  it("says why a key cannot be replaced here, and replaces nothing", async () => {
+    const { posts } = replaceRig({ first: () => refusal("account-invalid", "The key of 'cloud' is not replaced: it moved.") });
+    fireEvent.click(await screen.findByRole("button", { name: "Replace key…" }));
+    const dialog = await screen.findByRole("dialog", { name: "Replace the key of cloud" });
+    expect((await within(dialog).findByRole("alert")).textContent).toContain("it moved");
+    typeId(dialog);
+    typeYes(dialog);
+    expect(button(dialog).disabled).toBe(true);
+    expect(posts).toHaveLength(1);
   });
 });
 

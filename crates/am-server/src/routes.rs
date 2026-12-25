@@ -223,6 +223,12 @@ fn shipped() -> Vec<Route> {
         Route::read("/api/v1/accounts", UiClass, crate::accounts::list),
         Route::change("/api/v1/accounts/add", UiClass, crate::accounts::add),
         Route::change("/api/v1/accounts/remove", UiClass, crate::accounts::remove),
+        // Story 5.21 (AD-15 Key replacement).
+        Route::change(
+            "/api/v1/accounts/replace-key",
+            UiClass,
+            crate::accounts::replace_key,
+        ),
     ]
 }
 

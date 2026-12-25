@@ -1090,10 +1090,43 @@ pub struct RemoveAccountBody {
     pub yes: Option<bool>,
 }
 
-/// Story 5.5a: the first call of an add or a remove was accepted: nothing
-/// was written, and the confirm token was sent on the asking session's
-/// socket. `sentence` is what the person confirms. An add also says where
-/// its calls go (`hostWords`) and which key it asks for (`key`: `new`,
+/// Story 5.21: `POST /api/v1/accounts/replace-key`'s body: the Account whose
+/// key is replaced, then the same with the confirm token, the typed id, an
+/// explicit yes and the new key. No `Debug`: it holds the key and the token.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct ReplaceKeyBody {
+    pub id: String,
+    /// Whether the key is checked with the provider first (yes when absent).
+    /// The token confirms it too: both calls say the same.
+    #[serde(default)]
+    #[ts(optional)]
+    pub check_key: Option<bool>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub confirm_token: Option<String>,
+    /// The Account's id, typed by the person beside the token.
+    #[serde(default)]
+    #[ts(optional)]
+    pub typed_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub yes: Option<bool>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub key: Option<String>,
+    /// The person's yes to a key without its provider's usual beginning.
+    #[serde(default)]
+    #[ts(optional)]
+    pub key_looks_wrong_ok: Option<bool>,
+}
+
+/// Story 5.5a: the first call of an add, a remove or a key replacement was
+/// accepted: nothing was written, and the confirm token was sent on the
+/// asking session's socket. `sentence` is what the person confirms. An add
+/// and a replacement also say where the Account's calls go (`hostWords`), and
+/// an add which key it asks for (`key`: `new`,
 /// `same-as-stored`, `reused` or `none`). `finish` is there, and true, when
 /// a removal confirmed before is only ended: the token alone does it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1114,7 +1147,8 @@ pub struct AccountIssuedDto {
     pub key: Option<String>,
 }
 
-/// Story 5.5a: an Account was added or removed: what was done, its History
+/// Story 5.5a: an Account was added or removed, or its key replaced (story
+/// 5.21): what was done, its History
 /// entry, the models its server listed when the key was checked, and how
 /// that check ended (an HTTP status, `no_answer` or `skipped`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

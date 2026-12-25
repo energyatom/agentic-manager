@@ -23,6 +23,10 @@ use crate::server::{Resp, SESSION, Session, T0, Ws, raw, req, upgrade, ws_header
 pub const LIST: &str = "/api/v1/accounts";
 pub const ADD: &str = "/api/v1/accounts/add";
 pub const REMOVE: &str = "/api/v1/accounts/remove";
+/// Story 5.21: replace an Account's key from its card.
+pub const REPLACE: &str = "/api/v1/accounts/replace-key";
+/// The button that opens the replacement, as the card names it.
+pub const REPLACE_ACTION: &str = "Replace key…";
 /// The one request of an Anthropic key check, without its query.
 pub const ANTHROPIC_MODELS: &str = "https://api.anthropic.com/v1/models";
 
@@ -120,7 +124,8 @@ impl Card {
         r
     }
 
-    pub async fn browser(&self) -> Browser {
+    /// A signed-in session with no socket open.
+    pub async fn sign_in(&self) -> Session {
         let code = self.state.issue_launch_code();
         let origin = [("Origin", self.origin())];
         let body = json!({ "code": code }).to_string();
@@ -132,11 +137,15 @@ impl Card {
             .unwrap()
             .to_string();
         let csrf: Value = serde_json::from_str(&r.body).unwrap();
-        let session = Session {
+        Session {
             sid: cookie.split_once('=').unwrap().1.to_string(),
             cookie,
             csrf: csrf["csrf"].as_str().unwrap().to_string(),
-        };
+        }
+    }
+
+    pub async fn browser(&self) -> Browser {
+        let session = self.sign_in().await;
         let headers = ws_headers(
             &self.host(),
             Some(&self.origin()),
@@ -156,9 +165,26 @@ impl Card {
     }
 
     pub async fn post(&self, by: &Browser, path: &str, body: &Value) -> Resp {
-        let mut headers = by.session.auth();
+        self.post_as(&by.session, path, body).await
+    }
+
+    pub async fn post_as(&self, by: &Session, path: &str, body: &Value) -> Resp {
+        let mut headers = by.auth();
         headers.push(("Origin", self.origin()));
         self.send("POST", path, &headers, &body.to_string()).await
+    }
+
+    /// The page's card of the Account `id`.
+    pub async fn card_of(&self, by: &Browser, id: &str) -> Value {
+        let r = self.get(by, LIST).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        let page: Value = serde_json::from_str(&r.body).unwrap();
+        let cards = page["cards"].as_array().expect("the cards");
+        cards
+            .iter()
+            .find(|c| c["id"] == id)
+            .unwrap_or_else(|| panic!("no card of {id}: {}", r.body))
+            .clone()
     }
 
     /// The same request with the CLI token and no session.
@@ -231,6 +257,16 @@ pub fn compatible(id: &str, url: &str) -> Value {
 
 pub fn removal(id: &str) -> Value {
     json!({ "id": id, "keepKey": false })
+}
+
+/// Story 5.21: the first call of a key replacement; the key is checked.
+pub fn replacement(id: &str) -> Value {
+    json!({ "id": id, "checkKey": true })
+}
+
+/// What a person sends with the token to replace the key of `id`.
+pub fn new_key(id: &str, key: &str) -> Value {
+    with(typed(id), json!({ "key": key }))
 }
 
 /// What a person sends with the token to remove `id`.
