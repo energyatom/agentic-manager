@@ -218,7 +218,20 @@ jobs:
           # Playwright deletes the profile at close, so keep any crash dump text.
           (while true; do find /tmp "$HOME/.mozilla" "$HOME/.cache" -name '*.extra' -exec cp -n {} "$RUNNER_TEMP/ff/dumps/" \; 2>/dev/null; sleep 0.3; done) &
           copier=$!
-          npx playwright test e2e/seat-sheet.spec.ts:201 --project=firefox --repeat-each=40 2>&1 | tee "$RUNNER_TEMP/ff/text/run.log" || true
+          # Round 2: the same test, with axe's steps written to stdout as it goes
+          # (AXT lines). For each crash, print the last ones before it.
+          for level in rules all; do
+            AXT=$level npx playwright test e2e/seat-sheet.spec.ts -g "are axe clean" --project=firefox --repeat-each=30 > "$RUNNER_TEMP/ff/$level.log" 2>&1 || true
+            echo "==== level $level: $(grep -c 'exited on signal' "$RUNNER_TEMP/ff/$level.log") crashes, $(grep -c 'AXT ' "$RUNNER_TEMP/ff/$level.log") AXT lines"
+            grep -E '✓|✘|passed|failed' "$RUNNER_TEMP/ff/$level.log" | cut -c1-120 || true
+            awk -v keep=25 '
+              function show(   i) { if (crashed) { print "---- crash " ++shown; for (i = n - keep + 1; i <= n; i++) if (i > 0) print substr(ring[i % keep], 1, 600) } crashed = 0; n = 0 }
+              /<launching>/ { show() }
+              /AXT / { n++; ring[n % keep] = $0 }
+              /exited on signal/ { crashed = 1 }
+              END { show() }' "$RUNNER_TEMP/ff/$level.log" | tee "$RUNNER_TEMP/ff/text/last-$level.log"
+            grep 'AXT start' "$RUNNER_TEMP/ff/$level.log" | sort | uniq -c | sort -rn | head -5 || true
+          done
           kill "$copier" || true
           echo "==== kernel"; sudo dmesg | grep -iE 'segfault|traps|firefox|general protection|oom' | tee "$RUNNER_TEMP/ff/text/dmesg.log" || true
           echo "==== crash annotations"; for f in "$RUNNER_TEMP"/ff/dumps/*.extra; do [ -e "$f" ] || continue; echo "-- $f"; cp "$f" "$RUNNER_TEMP/ff/text/"; cat "$f"; echo; done

@@ -10,6 +10,10 @@ import type { APIRequestContext, Page } from "@playwright/test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "./server";
+import { tracedAxe } from "./trace-axe";
+
+// THROWAWAY (story 5.23): lets the page's `dump()` reach stdout on Firefox.
+test.use({ launchOptions: { firefoxUserPrefs: { "browser.dom.window.dump.enabled": true } } });
 
 const MOD = process.platform === "darwin" ? "Meta" : "Control";
 const SEAT_FILE = "seats/scout.md";
@@ -215,7 +219,7 @@ test("the sheet and History are axe clean in light and dark and reachable by key
   for (const scheme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme: scheme });
     // The History page's own region (the shell around it is checked by the other runs).
-    const results = await new AxeBuilder({ page })
+    const results = await new AxeBuilder({ page, axeSource: tracedAxe(process.env.AXT === "all" ? "all" : "rules") })
       .include(".history-page")
       .withTags(["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"])
       .analyze();
