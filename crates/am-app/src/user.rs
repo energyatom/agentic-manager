@@ -199,7 +199,7 @@ impl Standing {
 /// The words of an outside change of the user file.
 pub fn outside_words(places: &Places, did_not: &str) -> String {
     format!(
-        "{USER_ACCOUNTS_FILE} ({}) changed on disk outside the app since the app last wrote it, so nothing is written over that change. {did_not}. Put the file back as the app last wrote it (undo your change), then run this command again; Reload, which takes such a change in, arrives with the app's UI",
+        "{USER_ACCOUNTS_FILE} ({}) changed on disk outside the app since the app last wrote it, so nothing is written over that change. {did_not}. Put the file back as the app last wrote it (undo your change), or choose Reload in the app, which takes the change in; then run this command again",
         places.user.accounts_file().display()
     )
 }

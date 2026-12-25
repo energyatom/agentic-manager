@@ -236,6 +236,7 @@ function Ready({ org, api, edits, initialOutside, hold, path, navigate, bus, wai
         navigate,
         refreshHold,
         edits,
+        outside,
         openSheet,
       })}
       {showSheet && (

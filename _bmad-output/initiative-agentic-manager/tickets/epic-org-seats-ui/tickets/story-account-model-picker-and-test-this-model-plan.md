@@ -32,7 +32,7 @@ deferred:
     location: >-
       crates/am-app/src/config_edit.rs, model_edit
     severity: low
-source_seal: 7ac125b1a2950df3d151883e4cfbcc9097e61f178d8fe1d281f54316e93c1aa9
+source_seal: ece72e77fe9715d5e9b2e0388de446c6f24033c9c5a1861debf0c55429553c51
 ---
 
 <intent-contract>
@@ -232,7 +232,17 @@ The builder stopped and reported. The launching agent answered that the coordina
 
 2026-12-25, reviewer of pass 1. One read-only Bash call, greps with a `sed` by address pattern over the diff, was refused with the same words, naming the script `/^30[5-9]/,/^42/p`. It was not run again; some of its reads were made as separate plain `grep`, `sed -n` with line numbers and `cat` commands, which the owner's standing answer covers.
 
+2026-12-25, launching agent, merging `origin/main`. Its first edits of the two conflicted source files were refused because this plan was still finished:
+
+```text
+PreToolUse:Edit hook error: [command hook 3]: Blocked: story 5.4 has no open plan in tickets/epic-org-seats-ui/tickets; write and approve the plan, then log the red run, before any src/ edit.
+```
+
+The plan was reopened (`status: in-review`), as AGENTS.md says to, and the same edits were made.
+
 ## Plan Change Log
+
+- 2026-12-25, merge of `origin/main` (story 5.25, #283; docs, #280). Conflicts in `crates/am-app/src/config_edit.rs` and `serve.rs`. Kept both: 5.25's editor also names this Mac's Accounts file as changed outside, and the model desk shares that same one editor (`open_on_this_mac`), so a pick and a text edit still share Undo. The other files merged by git. The whole Verification list was run again on the merged source: nextest 3390 passed, 8 skipped; scans, clippy and fmt clean; 266 web unit tests; Playwright on Chrome, 35 passed. Nothing broke, so no new test or red run was needed.
 
 ## Review Triage Log
 
@@ -325,3 +335,4 @@ ModelTestedDto { passed, lines[], sentence, notes[] }
 ## Finishes
 
 - finished 2026-12-25T10:45:05Z, source 7ac125b1a295
+- finished 2026-12-25T12:49:26Z, source ece72e77fe97

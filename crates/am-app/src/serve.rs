@@ -230,7 +230,7 @@ pub async fn serve(args: &[String], parts: ServeParts) -> i32 {
         // Story 5.3 (AD-15, AD-16): the seat sheet's edit, undo, redo and
         // restore, and story 5.4's (R4, AD-31) model picker, pick and test
         // over the same editor; through the UI-class routes only.
-        let editor = crate::config_edit::open(&root, &o.store);
+        let editor = crate::config_edit::open_on_this_mac(&places, &root, &o.store);
         let (make, keychain) = (make_egress.clone(), secrets.clone());
         builder = builder
             .config_editor(editor.clone())

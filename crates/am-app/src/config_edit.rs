@@ -17,7 +17,8 @@
 //!
 //! "Changed outside the app" is a file whose bytes on disk differ from what
 //! the app last knew: its newest History entry's bytes, or the bytes it held
-//! when this editor was made when it has no entry.
+//! when this editor was made when it has no entry. The read also names this
+//! Mac's Accounts file (story 5.25); the writes look at the project alone.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -27,11 +28,14 @@ use am_api::{
     DropSourceDto, EditedDto, HistoryDto, HistoryEntryDto, OutsideDto, ProblemDto, ReceivedDto,
     SeatSheetDto, UndoneDto, UntrustedTextDto,
 };
-use am_config::{ConfigEdit, ConfigWriter, EditOp, Severity, WriteError};
+use am_config::{ConfigEdit, ConfigWriter, EditOp, Severity, USER_ACCOUNTS_FILE, WriteError};
 use am_domain::widening::{Widening, WideningConsent};
 use am_domain::{Actor, ConfigHistory, HistoryEntry, HistoryKind};
 use am_server::{ConfigEditor, EditRefusal, EditRefusalKind, ModelSlot, SetModelAsk};
 use am_store::{Store, StoreConfigHistory};
+
+use crate::runtime::Places;
+use crate::user::Standing;
 
 /// The editor of the project at `root`, writing through its own config
 /// writer over the project's History.
@@ -39,9 +43,24 @@ pub fn editor(root: &Path, store: &Store) -> Arc<dyn ConfigEditor> {
     open(root, store)
 }
 
+/// [`editor`], whose outside-change read also names this Mac's Accounts file
+/// (AD-16; story 5.25): a Reload takes that file in too.
+pub fn editor_on_this_mac(places: &Places, root: &Path, store: &Store) -> Arc<dyn ConfigEditor> {
+    open_on_this_mac(places, root, store)
+}
+
 /// [`editor`] as itself. Story 5.4: the model desk writes a pick through the
 /// same one, so a pick and a text edit share Undo and the outside check.
 pub fn open(root: &Path, store: &Store) -> Arc<Editor> {
+    Arc::new(open_editor(root, store, None))
+}
+
+/// [`editor_on_this_mac`] as itself, for the model desk ([`open`]).
+pub fn open_on_this_mac(places: &Places, root: &Path, store: &Store) -> Arc<Editor> {
+    Arc::new(open_editor(root, store, Some(places.clone())))
+}
+
+fn open_editor(root: &Path, store: &Store, places: Option<Places>) -> Editor {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let history = StoreConfigHistory::new(store)
         .map(Arc::new)
@@ -57,13 +76,14 @@ pub fn open(root: &Path, store: &Store) -> Arc<Editor> {
             (file, bytes)
         })
         .collect();
-    Arc::new(Editor {
+    Editor {
         root,
         history,
         writer,
         baseline,
         stacks: Mutex::new(Stacks::default()),
-    })
+        places,
+    }
 }
 
 /// A file whose bytes on disk are not what the app last knew: its path, what
@@ -97,6 +117,8 @@ pub struct Editor {
     /// The bytes of every config file when the editor was made.
     baseline: BTreeMap<String, Vec<u8>>,
     stacks: Mutex<Stacks>,
+    /// Where this Mac's Accounts file is, when the banner names it too.
+    places: Option<Places>,
 }
 
 fn refuse(kind: EditRefusalKind, words: impl Into<String>) -> EditRefusal {
@@ -486,6 +508,16 @@ impl Editor {
             },
         ))
     }
+
+    /// Whether this Mac's Accounts file changed outside the app. Records
+    /// that cannot be read are the Accounts page's and Reload's to say.
+    fn accounts_changed(&self) -> bool {
+        // Read twice: the app's own write may finish during one read.
+        let changed = |p| Standing::read(p).is_ok_and(|s| s.outside_change());
+        self.places
+            .as_ref()
+            .is_some_and(|p| changed(p) && changed(p))
+    }
 }
 
 impl ConfigEditor for Editor {
@@ -780,16 +812,24 @@ impl ConfigEditor for Editor {
             .iter()
             .map(|(f, _, a)| (f.clone(), a.clone()))
             .collect();
-        let diff_text: Vec<String> = am_config::file_changes(&before, &after)
+        let mut diff_text: Vec<String> = am_config::file_changes(&before, &after)
             .into_iter()
             .map(|c| c.diff)
             .collect();
+        let mut files: Vec<String> = changed.iter().map(|(f, _, _)| f.clone()).collect();
+        // Reload waits for a project that loads, so this waits too.
+        if problems.is_empty() && self.accounts_changed() {
+            files.push(USER_ACCOUNTS_FILE.to_string());
+            // AD-17: nothing in that file is repeated.
+            diff_text.push(format!(
+                "{USER_ACCOUNTS_FILE}: its lines are not shown here, because a key may have been typed into it. Open the file to see them."
+            ));
+        }
         let diff = (!diff_text.is_empty()).then(|| UntrustedTextDto {
             text: diff_text.join("\n"),
             label: "config:outside:diff".into(),
             untrusted: true,
         });
-        let mut files: Vec<String> = changed.iter().map(|(f, _, _)| f.clone()).collect();
         let state = if !problems.is_empty() {
             if files.is_empty() {
                 files = problems.iter().map(|p| p.file.clone()).collect();
