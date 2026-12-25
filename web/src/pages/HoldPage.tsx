@@ -1,7 +1,8 @@
 // Story 5.20 (AD-16; EXPERIENCE State Patterns "Changed on disk · widens
 // access"): the held-project page. While `GET /api/v1/config/hold` says the
-// project is held, the shell opens here first. It lists every widening by
-// its sentence (text only; an untrusted one in the untrusted well, security
+// project is held, the shell opens here first. It lists everything the
+// confirmation dialog lists (each widening and, story 5.28, each Account
+// destination that waits) by its sentence (text only; an untrusted one in the untrusted well, security
 // review round 1), and one "Review N changes…" opens the one
 // confirmation dialog. Confirming is the UI-class Reload with the confirm
 // token; nothing else on this page writes anything.
@@ -124,9 +125,11 @@ export function HoldPage({ hold, api, waiter, onConfirmed, onRefresh, navigate }
         This project is held
       </h1>
       <p className="hold-lead">
-        {hold.firstLoad
-          ? "This project has not been confirmed on this Mac yet. Nothing runs on its own or by hand until you review what it grants."
-          : "Its config on disk grants more than you approved on this Mac. Nothing runs on its own or by hand until you review it."}
+        {count === 0
+          ? "Nothing runs on its own or by hand until this is settled."
+          : hold.firstLoad
+            ? "This project has not been confirmed on this Mac yet. Nothing runs on its own or by hand until you review what it grants."
+            : "What it may do now goes beyond what you approved on this Mac. Nothing runs on its own or by hand until you review it."}
       </p>
       {count > 0 ? (
         <SentenceList

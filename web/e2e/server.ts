@@ -187,9 +187,29 @@ function seedModelSeats(project: string): void {
   );
 }
 
-/** A folder name under `fixtures/projects/`, a path from the repo root (`templates/samples/company-a`), `thirty-seats`, `sheet-seats`, `account-seats` or `model-seats`. */
+/**
+ * `destination-seats` (story 5.28): `account-seats` with a workflow on a third
+ * seat, whose model runs on this Mac, so only the project's hold keeps its run
+ * from starting.
+ */
+const DESTINATION_SEATS = "destination-seats";
+
+function seedDestinationSeats(project: string): void {
+  seedAccountSeats(project);
+  writeFileSync(
+    join(project, "seats", "local.md"),
+    "---\nschema_version: 2\nname: Local\nrole: Analyst\nteam: desk\nreports_to: lead\nmodel:\n  account: local-lmstudio\n  model: example-small\n---\nSay hello.\n",
+  );
+  mkdirSync(join(project, "workflows"), { recursive: true });
+  writeFileSync(
+    join(project, "workflows", "hello.yaml"),
+    "schema_version: 2\nname: Hello\nteam: desk\nsteps:\n  - id: only\n    seat: local\n    instruction: Say hello.\n",
+  );
+}
+
+/** A folder name under `fixtures/projects/`, a path from the repo root (`templates/samples/company-a`), `thirty-seats`, `sheet-seats`, `account-seats`, `model-seats` or `destination-seats`. */
 function projectSource(fixture: string): string {
-  if ([THIRTY, SHEET, ACCOUNT_SEATS, MODEL_SEATS].includes(fixture)) return join(ROOT, "fixtures/projects/valid-ui-unheld");
+  if ([THIRTY, SHEET, ACCOUNT_SEATS, MODEL_SEATS, DESTINATION_SEATS].includes(fixture)) return join(ROOT, "fixtures/projects/valid-ui-unheld");
   return fixture.includes("/") ? join(ROOT, fixture) : join(ROOT, "fixtures/projects", fixture);
 }
 
@@ -202,6 +222,7 @@ async function start(fixture: string, answers: Answers | null): Promise<{ served
   if (fixture === SHEET) seedSheetSeats(project);
   if (fixture === ACCOUNT_SEATS) seedAccountSeats(project);
   if (fixture === MODEL_SEATS) seedModelSeats(project);
+  if (fixture === DESTINATION_SEATS) seedDestinationSeats(project);
   const home = join(scratch, "home");
   const dataHome = join(home, "data");
   const answersFile = join(scratch, "answers.json");

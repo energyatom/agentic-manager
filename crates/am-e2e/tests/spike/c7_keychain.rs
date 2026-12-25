@@ -1,6 +1,12 @@
 //! Criterion 7: store, read and delete a key through `SecretStore` in the
-//! macOS Keychain (service `agentic-manager`), with a canary value. Off macOS
-//! the store compiles and answers "not supported on this platform yet".
+//! macOS Keychain, with a canary value. Off macOS the store compiles and
+//! answers "not supported on this platform yet".
+//!
+//! Story 5.26 (owner, 2026-12-25): the tests on the real Keychain run only
+//! with `CI=true`, each on its own throwaway service that a guard empties
+//! (`trust/support/real_keychain.rs`), never on the app's service
+//! `agentic-manager`. Without it each prints why it was skipped and returns
+//! before a store is built.
 //!
 //! Story 2.5 (matrix rows 24 and 25, owner Q4(a)): `set` is create-only, so
 //! the spike's "overwrite keeps one entry" step is superseded by "a second
@@ -9,8 +15,14 @@
 //! (`am_secrets::self_test`), so am-app opens no Keychain value. Written
 //! first (tester, 2026-11-25).
 
-use am_domain::{SecretError, SecretStore, SecretString};
-use am_secrets::{KeychainStore, SERVICE};
+use am_domain::SecretError;
+#[cfg(target_os = "macos")]
+use am_domain::SecretString;
+use am_secrets::SERVICE;
+
+#[cfg(target_os = "macos")]
+#[path = "../trust/support/real_keychain.rs"]
+mod real_keychain;
 
 #[test]
 fn service_name_is_agentic_manager() {
@@ -20,7 +32,10 @@ fn service_name_is_agentic_manager() {
 #[cfg(target_os = "macos")]
 #[test]
 fn keychain_store_read_delete_with_canary() {
-    let store = KeychainStore::new();
+    let Some(real) = real_keychain::throwaway() else {
+        return;
+    };
+    let store = real.store();
     let account = format!(
         "spike-test-canary-{}-{}",
         std::process::id(),
@@ -37,6 +52,7 @@ fn keychain_store_read_delete_with_canary() {
     assert!(store.get(&account).unwrap().is_none());
     // Deleting an absent key is not an error.
     store.delete(&account).unwrap();
+    real.assert_nothing_left();
 }
 
 /// Story 2.5 (supersedes the spike's overwrite step): a second `set` on
@@ -45,16 +61,15 @@ fn keychain_store_read_delete_with_canary() {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_second_set_is_refused_and_the_value_kept() {
-    let store = KeychainStore::new();
+    let Some(real) = real_keychain::throwaway() else {
+        return;
+    };
+    let store = real.store();
     let account = format!(
         "spike-test-canary-{}-{}-second",
         std::process::id(),
         jiff::Timestamp::now().as_millisecond()
     );
-    let _cleanup = Cleanup {
-        store: &store,
-        account: account.clone(),
-    };
     let canary = "am-canary-c7-5d2a8c";
     store
         .set(&account, SecretString::new(canary.into()))
@@ -69,6 +84,8 @@ fn a_second_set_is_refused_and_the_value_kept() {
         canary,
         "the entry keeps its first value"
     );
+    store.delete(&account).unwrap();
+    real.assert_nothing_left();
 }
 
 /// Story 2.5 (row 25): `agentic spike c7`'s round trip, inside am-secrets:
@@ -77,30 +94,24 @@ fn a_second_set_is_refused_and_the_value_kept() {
 #[cfg(target_os = "macos")]
 #[test]
 fn the_self_test_round_trips_a_fresh_canary() {
-    assert_eq!(am_secrets::self_test(), Ok(()));
-}
-
-/// Deletes the test's entry, even when the test panics.
-#[cfg(target_os = "macos")]
-struct Cleanup<'a> {
-    store: &'a KeychainStore,
-    account: String,
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for Cleanup<'_> {
-    fn drop(&mut self) {
-        let _ = self.store.delete(&self.account);
-    }
+    let Some(real) = real_keychain::throwaway() else {
+        return;
+    };
+    assert_eq!(am_secrets::self_test(real.service()), Ok(()));
+    real.assert_nothing_left();
 }
 
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn keychain_is_not_supported_off_macos() {
-    let store = KeychainStore::new();
+    use am_domain::SecretStore;
+    let store = am_secrets::KeychainStore::new();
     assert_eq!(store.get("x").err(), Some(SecretError::NotSupported));
     assert_eq!(store.exists("x"), Err(SecretError::NotSupported));
-    assert_eq!(am_secrets::self_test(), Err(SecretError::NotSupported));
+    assert_eq!(
+        am_secrets::self_test(SERVICE),
+        Err(SecretError::NotSupported)
+    );
     assert_eq!(
         SecretError::NotSupported.to_string(),
         "the OS keychain is not supported on this platform yet"

@@ -42,8 +42,12 @@ export function HoldBanner({ hold, navigate }: { hold: HoldView; navigate(path: 
         <strong>This project is held.</strong>{" "}
         {hold.hold.firstLoad
           ? "It was opened from its files for the first time on this Mac."
-          : "Its files changed outside the app and give more access than you last approved on this Mac."}{" "}
-        Nothing runs until it is confirmed.{" "}
+          : hold.hold.changedFiles.length > 0
+            ? "Its files changed outside the app since you last approved them on this Mac."
+            : count > 0
+              ? "What it may do now goes beyond what you last approved on this Mac."
+              : ""}{" "}
+        {count === 0 ? "Nothing runs until this is settled." : "Nothing runs until it is confirmed."}{" "}
         <a
           className="hold-banner-link"
           href={HOLD_PATH}
