@@ -12,7 +12,7 @@ import type { AccountDoneDto } from "../api/generated/AccountDoneDto";
 import type { AccountIssuedDto } from "../api/generated/AccountIssuedDto";
 import type { AccountUseDto } from "../api/generated/AccountUseDto";
 import type { TokenWaiter } from "../confirm/confirm";
-import { AccountDialog } from "./AccountDialog";
+import { AccountDialog, useClosed } from "./AccountDialog";
 import { ask, CHANGED, confirm, errorWords, REMOVE_PATH, usesIn } from "./calls";
 import { TypedField } from "./KeyFields";
 
@@ -38,6 +38,7 @@ export function RemoveDialog({ api, waiter, card, onClose, onDone }: RemoveDialo
   const [finish, setFinish] = useState<boolean | null>(card.state === "unfinished" ? null : false);
   /** The latest call 1; an older one's answer is dropped. */
   const latest = useRef(0);
+  const closed = useClosed();
 
   const show = useCallback((issued: AccountIssuedDto) => {
     setShown(issued);
@@ -54,7 +55,7 @@ export function RemoveDialog({ api, waiter, card, onClose, onDone }: RemoveDialo
       // A yes is to the sentence it was typed under, never to the next one.
       setYes("");
       if (!keepError) setError(null);
-      const answer = await ask(api, waiter, REMOVE_PATH, { id, keepKey: keep });
+      const answer = await ask(api, waiter, REMOVE_PATH, { id, keepKey: keep }, closed);
       if (mine !== latest.current) return;
       if (answer.kind === "asked") show(answer.issued);
       else {
@@ -62,7 +63,7 @@ export function RemoveDialog({ api, waiter, card, onClose, onDone }: RemoveDialo
         if (!keepError) setError(errorWords(answer.error));
       }
     },
-    [api, waiter, id, show],
+    [api, waiter, id, show, closed],
   );
 
   useEffect(() => {
@@ -82,9 +83,9 @@ export function RemoveDialog({ api, waiter, card, onClose, onDone }: RemoveDialo
     setBusy(true);
     setError(null);
     const typed = finish === true ? {} : { typedId, yes: true };
-    const answer = await confirm(api, waiter, REMOVE_PATH, { id, keepKey }, shown, typed);
+    const answer = await confirm(api, waiter, REMOVE_PATH, { id, keepKey }, shown, typed, closed);
     if (answer.kind === "done") return onDone(answer.done);
-    if (mine !== latest.current) return;
+    if (mine !== latest.current || answer.kind === "closed") return;
     if (answer.kind === "changed") {
       show(answer.issued);
       setError(CHANGED);
