@@ -25,8 +25,19 @@ import { join, resolve } from "node:path";
 
 const ROOT = resolve(import.meta.dirname, "../..");
 
-/** What the test server answers, by `<METHOD> <url>`; anything else cannot be reached. */
-export type Answers = Record<string, { status: number; body: string }>;
+/** One answer. `type` is its content type, `application/json` without one. */
+export interface Answer {
+  status: number;
+  body: string;
+  type?: string;
+}
+
+/**
+ * What the test server answers, by `<METHOD> <url>`; anything else cannot be
+ * reached. In a list (story 5.4) the first answer whose `has` is in the
+ * request's body, or that has none, is given.
+ */
+export type Answers = Record<string, Answer | Array<Answer & { has?: string }>>;
 
 export interface Served {
   origin: string;
@@ -153,9 +164,32 @@ function seedAccountSeats(project: string): void {
   }
 }
 
-/** A folder name under `fixtures/projects/`, a path from the repo root (`templates/samples/company-a`), `thirty-seats`, `sheet-seats` or `account-seats`. */
+/**
+ * `model-seats` (story 5.4): `sheet-seats` with a company default model on
+ * LM Studio, Scout using one capability (so a tool warning shows, and the
+ * project opens held) and a capabilities file that says the default model,
+ * which the recorded LM Studio list holds, reads images.
+ */
+const MODEL_SEATS = "model-seats";
+
+function seedModelSeats(project: string): void {
+  seedSheetSeats(project);
+  const company = join(project, "company.yaml");
+  const model = "default_model:\n  account: local-lmstudio\n  model: google/gemma-4-e4b\nteams:\n";
+  writeFileSync(company, readFileSync(company, "utf8").replace("teams:\n", model));
+  const scout = join(project, "seats", "scout.md");
+  const uses = "  folder_access:\n    on: false\n  tables:\n    on: true\n";
+  writeFileSync(scout, readFileSync(scout, "utf8").replace("  folder_access:\n    on: false\n", uses));
+  mkdirSync(join(project, "models"), { recursive: true });
+  writeFileSync(
+    join(project, "models", "capabilities.yaml"),
+    "schema_version: 2\nmodels:\n  - provider: lmstudio\n    model: google/gemma-4-e4b\n    reads_images: true\n",
+  );
+}
+
+/** A folder name under `fixtures/projects/`, a path from the repo root (`templates/samples/company-a`), `thirty-seats`, `sheet-seats`, `account-seats` or `model-seats`. */
 function projectSource(fixture: string): string {
-  if ([THIRTY, SHEET, ACCOUNT_SEATS].includes(fixture)) return join(ROOT, "fixtures/projects/valid-ui-unheld");
+  if ([THIRTY, SHEET, ACCOUNT_SEATS, MODEL_SEATS].includes(fixture)) return join(ROOT, "fixtures/projects/valid-ui-unheld");
   return fixture.includes("/") ? join(ROOT, fixture) : join(ROOT, "fixtures/projects", fixture);
 }
 
@@ -167,6 +201,7 @@ async function start(fixture: string, answers: Answers | null): Promise<{ served
   if (fixture === THIRTY) seedThirtySeats(project);
   if (fixture === SHEET) seedSheetSeats(project);
   if (fixture === ACCOUNT_SEATS) seedAccountSeats(project);
+  if (fixture === MODEL_SEATS) seedModelSeats(project);
   const home = join(scratch, "home");
   const dataHome = join(home, "data");
   const answersFile = join(scratch, "answers.json");

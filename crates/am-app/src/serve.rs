@@ -17,6 +17,7 @@ use am_store::Store;
 
 use crate::accounts::card;
 use crate::cli::{OwnerSide, RunContext, RunEgress};
+use crate::model_desk;
 use crate::runtime::{OpenRequest, Opened, Places, Refusal, TerminalPrompt, open_project};
 
 /// What `serve` takes from the program that runs it.
@@ -226,6 +227,21 @@ pub async fn serve(args: &[String], parts: ServeParts) -> i32 {
     if let (Some(o), Some(p)) = (&opened, &project) {
         let root = canonical(p);
         let store = Arc::new(o.store.handle());
+        // Story 5.3 (AD-15, AD-16): the seat sheet's edit, undo, redo and
+        // restore, and story 5.4's (R4, AD-31) model picker, pick and test
+        // over the same editor; through the UI-class routes only.
+        let editor = crate::config_edit::open(&root, &o.store);
+        let (make, keychain) = (make_egress.clone(), secrets.clone());
+        builder = builder
+            .config_editor(editor.clone())
+            .model_desk(model_desk::desk(model_desk::ModelDeskParts {
+                places: places.clone(),
+                root: root.clone(),
+                store: store.clone(),
+                secrets: secrets.clone(),
+                egress: Arc::new(move |directory, audit| make(directory, keychain.clone(), audit)),
+                editor,
+            }));
         let clock = crate::cli::system_clock();
         // The owner's side as every command takes it; the driver never asks
         // its terminal anything.
@@ -306,9 +322,6 @@ pub async fn serve(args: &[String], parts: ServeParts) -> i32 {
                 &o.store,
                 o.layout.knowledge_dir(),
             ))
-            // Story 5.3 (AD-15, AD-16): the seat sheet's edit, undo, redo
-            // and restore, through the UI-class routes only.
-            .config_editor(crate::config_edit::editor(&PathBuf::from(p), &o.store))
             // Story 4.2 (AD-9): the caps the budgets route shows, from the
             // project's current config.
             .budget_source(Arc::new(crate::budgets::ProjectBudgets::new(

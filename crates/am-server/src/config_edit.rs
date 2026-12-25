@@ -92,14 +92,14 @@ pub trait ConfigEditor: Send + Sync {
 
 /// The person who edits: the owner at the app's window (AD-15; the writer
 /// and the store refuse any other actor).
-fn owner() -> Actor {
+pub(crate) fn owner() -> Actor {
     Actor::Human {
         person: "owner".into(),
         hat: "Owner".into(),
     }
 }
 
-fn unavailable() -> Response {
+pub(crate) fn unavailable() -> Response {
     envelope::error(
         StatusCode::SERVICE_UNAVAILABLE,
         "no-config-editor",
@@ -108,7 +108,7 @@ fn unavailable() -> Response {
     )
 }
 
-fn unreadable(why: &str) -> Response {
+pub(crate) fn unreadable(why: &str) -> Response {
     envelope::error(
         StatusCode::CONFLICT,
         "config-unreadable",
@@ -125,7 +125,7 @@ fn unreadable(why: &str) -> Response {
 
 /// `refusal` as the route answers it; `entry` says whether the thing that
 /// was not found is a History entry (undo, restore) or a seat (edit).
-fn refusal_response(r: EditRefusal, entry: bool) -> Response {
+pub(crate) fn refusal_response(r: EditRefusal, entry: bool) -> Response {
     let words = redacted::text(&r.words);
     match r.kind {
         EditRefusalKind::NotFound if entry => envelope::error(
