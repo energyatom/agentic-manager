@@ -152,7 +152,14 @@ Budget ask.
 
 `templates/prices.yaml` is the shipped starting copy (the providers'
 published prices, with its `updated:` date and its sources in comments); it
-is never read under a project's own file. The sample company's
+is never read under a project's own file. A project written by hand needs its
+own `models/prices.yaml` to use a cloud model: copy `templates/prices.yaml` to
+it, check that it prices the model, and add a `rates` entry when the company
+currency is not USD (the shipped file has none). In a project already confirmed
+on this Mac, the added prices wait for a Reload like any other outside change.
+Without the file, a run or an Account probe on a cloud model is refused, saying
+that the file is missing; a project that uses only models on this Mac needs
+none. The sample company's
 `models/prices.yaml` prices its cloud fallback models and carries its INR
 rate.
 

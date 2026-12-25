@@ -5,10 +5,10 @@
 // bytes back, an edit made outside the app shows the banner (Show diff,
 // Reload), an invalid one shows its file:line fix, Esc returns focus to the
 // seat card, and Settings › History lists the entries with Undo and Restore.
-import AxeBuilder from "@axe-core/playwright";
 import type { APIRequestContext, Page } from "@playwright/test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { axeFor } from "./axe";
 import { expect, test } from "./server";
 
 const MOD = process.platform === "darwin" ? "Meta" : "Control";
@@ -206,7 +206,7 @@ test("the sheet and History are axe clean in light and dark and reachable by key
   await expect(page.getByRole("status").filter({ hasText: "Changed Instructions." })).toBeVisible();
   for (const scheme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme: scheme });
-    const open = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"]).analyze();
+    const open = await (await axeFor(page)).withTags(["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"]).analyze();
     expect(open.violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).join(" | ")}`), `sheet ${scheme}`).toEqual([]);
   }
   await page.keyboard.press("Escape");
@@ -215,7 +215,7 @@ test("the sheet and History are axe clean in light and dark and reachable by key
   for (const scheme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme: scheme });
     // The History page's own region (the shell around it is checked by the other runs).
-    const results = await new AxeBuilder({ page })
+    const results = await (await axeFor(page))
       .include(".history-page")
       .withTags(["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"])
       .analyze();
