@@ -529,6 +529,64 @@ async fn no_account_without_a_live_confirmation_gets_a_new_key() {
     }
 }
 
+/// CUT_SHORT, of a first confirmation begun in a terminal with `--new-key`
+/// (owner, 2026-12-26): the card and the sentence say plainly that it is
+/// finished here, and for where, also when the card's own try was cut short
+/// too. Nothing finishes it but the confirmed second call.
+#[tokio::test]
+async fn a_confirmation_begun_in_the_terminal_is_finished_only_in_plain_words() {
+    let says = "Finish the confirmation you started in the terminal for anthropic-canary → https://api.anthropic.com.";
+    for case in ["never confirmed", "listed unconfirmed", "tried twice"] {
+        let env = rule12::env();
+        let keychain = FakeSecretStore::new();
+        let wire = wire();
+        add_compat(&env, &keychain, &wire).await;
+        if case == "listed unconfirmed" {
+            listed(&env, None).unwrap();
+        } else {
+            write_unrecorded(&env, ACCOUNT_A, keyed_a);
+        }
+        change_cut_short(&env, &keychain, &wire, &["--new-key"]).await;
+        let app = serve(&env, &keychain, &wire, None).await;
+        let mut me = app.browser().await;
+        let ask = unchecked(ACCOUNT_A);
+        if case == "tried twice" {
+            app.store.refuse_set.store(true, Ordering::SeqCst);
+            let r = app
+                .confirm(&mut me, REPLACE, &ask, new_key(ACCOUNT_A, KEY_A2))
+                .await;
+            assert_eq!(r.status, 500, "{case}: {}", r.body);
+            app.store.refuse_set.store(false, Ordering::SeqCst);
+        }
+        let before = state(&env);
+        app.store.clear();
+
+        let card = app.card_of(&me, ACCOUNT_A).await;
+        let words = card["words"].as_str().unwrap_or_default();
+        assert!(words.starts_with(says), "{case}: {card}");
+        assert_eq!(card["action"], REPLACE_ACTION, "{case}: {card}");
+        let (first, token) = app.ask(&mut me, REPLACE, &ask).await;
+        let asked = json_of(&first.body);
+        let sentence = asked["sentence"].as_str().unwrap();
+        assert!(sentence.starts_with(says), "{case}: {sentence}");
+        let no_yes = with(second(&ask, &token), json!({ "yes": null }));
+        let r = app.post(&me, REPLACE, &no_yes).await;
+        assert_eq!(r.status, 400, "{case}: {}", r.body);
+        assert_eq!(state(&env), before, "{case}: nothing finished yet");
+        assert!(away(&wire).is_empty(), "{case}: no request");
+        // The list reads the other Account's key for its own card.
+        let calls = app.store.calls();
+        assert!(!calls.iter().any(|c| c.ends_with(ACCOUNT_A)), "{calls:?}");
+
+        let r = app
+            .confirm(&mut me, REPLACE, &ask, new_key(ACCOUNT_A, KEY_A2))
+            .await;
+        assert_eq!(r.status, 200, "{case}: {}", r.body);
+        let card = app.card_of(&me, ACCOUNT_A).await;
+        assert_eq!(card["state"], "ready", "{case}: {card}");
+    }
+}
+
 /// CUT_SHORT, in its last step: the record of the new key is not settled. It
 /// is finished from the same button, whose first call still writes nothing;
 /// another Account's button waits until it is settled.
@@ -554,6 +612,8 @@ async fn a_replacement_cut_short_in_its_last_step_is_finished_from_its_button() 
         assert_eq!(card["action"], REPLACE_ACTION, "{point:?}: {card}");
         let words = card["words"].as_str().unwrap_or_default();
         assert!(words.contains("did not finish"), "{point:?}: {card}");
+        // It had its confirmation: none was begun in a terminal.
+        assert!(!words.contains("you started"), "{point:?}: {card}");
         let before = state(&env);
         app.store.clear();
 

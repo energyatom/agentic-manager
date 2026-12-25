@@ -577,8 +577,12 @@ fn account_card(desk: &Desk, account: &Account) -> AccountCardDto {
         Ok(confirmed) => confirmed,
         // Finished from the card's own button, or with the command.
         Err(Refused::KeyNotReplaced) => {
+            let why = match replace_key::begun_in_terminal(&desk.places, account) {
+                Some(begun) => format!("{begun} No"),
+                None => "A replacement of its key did not finish, so no".to_string(),
+            };
             card.words = Some(format!(
-                "A replacement of its key did not finish, so no key is used for this Account until you finish it: {REPLACE}, or `{}` in a terminal, typing the new key again.",
+                "{why} key is used for this Account until you finish it: {REPLACE}, or `{}` in a terminal, typing the new key again.",
                 key_use::change_command(&desk.places, id)
             ));
             return card;

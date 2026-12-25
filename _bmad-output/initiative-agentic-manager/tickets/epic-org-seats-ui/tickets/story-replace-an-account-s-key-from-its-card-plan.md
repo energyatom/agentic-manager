@@ -32,7 +32,7 @@ deferred:
     location: >-
       web/src/accounts/calls.ts, confirm
     severity: medium
-source_seal: d5ec5580cb3d8f4595ff2f864c0486659098be868c817cef50b9fdac95a7dd10
+source_seal: bb3ba4e3e3f478c510a84496254bf87aba5f911c21af3645e41baa461236a228
 ---
 
 <intent-contract>
@@ -76,6 +76,7 @@ source_seal: d5ec5580cb3d8f4595ff2f864c0486659098be868c817cef50b9fdac95a7dd10
 | CHANGED | file or record changed between the calls | nothing written, no Keychain call | 403 or 409 |
 | CUT_SHORT | Keychain refuses the delete or the set | no key used; words name the card and the CLI command; the card keeps the button; a second try finishes | 500 `account-failed` |
 | MOVED | the record names another destination than the file | refused in call 1 | 400 |
+| BEGUN_IN_TERMINAL (owner, 2026-12-26) | CUT_SHORT, of an Account with no live confirmation before it: only `change <id> --new-key` in a terminal begins one | the card's words and the dialog's sentence start with "Finish the confirmation you started in the terminal for <Account> → <destination>."; finished only by Replace key with the id and yes | as CUT_SHORT |
 | UNCONFIRMED (owner, 2026-12-25) | in the file, keyed, no confirmation on this Mac, no key replacement cut short | refused in call 1, no token, no request, no Keychain call; words name `agentic accounts change <id>` | 400 |
 | INTERRUPTED | a write of the Accounts file was cut short and is not settled, other than this Account's own replacement in its last step (that is CUT_SHORT) | refused in call 1, no token, no request; words say what settles it | 400 |
 | UNCONFIRMED_LATE | the confirmation is lost after the token, or while the provider is asked | nothing written of this replacement, no Keychain call | 403 or 409 |
@@ -213,6 +214,19 @@ assertion `left == right` failed: HTTP/1.1 400 Bad Request
 ```
 
 The failing call is the first call of the second try, which must give a token (202).
+
+### Red run, a confirmation begun in the terminal (2026-12-26, the owner's condition on F2, before the `src/` change)
+
+`cargo nextest run --no-fail-fast -p am-e2e --test widening_account_key_replace`
+
+```
+     Summary [   3.483s] 15 tests run: 14 passed, 1 failed, 0 skipped
+        FAIL am-e2e::widening_account_key_replace a_confirmation_begun_in_the_terminal_is_finished_only_in_plain_words
+thread 'a_confirmation_begun_in_the_terminal_is_finished_only_in_plain_words' panicked at crates/am-e2e/tests/trust/widening_account_key_replace.rs:566:9:
+never confirmed: {"action":"Replace key…",...,"state":"unknown","usedBy":[],"words":"A replacement of its key did not finish, so no key is used for this Account until you finish it: Replace key…, or `agentic accounts change anthropic-canary --new-key` in a terminal, typing the new key again."}
+```
+
+It stopped at the card's words, so the sentence's were not seen red by themselves. The page test (`AccountsPage.test.tsx`, "says plainly that a confirmation begun in the terminal is finished here, and only Replace key finishes it") passed at once, 40 of 40: the click was already needed, and the page shows the server's words. It pins both.
 
 ### Red run, browser spec (2026-12-25, after stage A, before any `web/src` change)
 
@@ -382,7 +396,7 @@ Not written: the rewrites of `crates/am-app/tests/accounts_card.rs`, `crates/am-
 - findings:
   - `[low]` `[patch]` F1: the refusal was checked only before the token and the key check; a write settled under the lock (`accounts migrate` cut short) could end the confirmation and the replacement then gave a new one. Real, seen red. Fixed: under the lock the live record, or the key replacement cut short that this one finishes, is asked for again; and the first call refuses while a write of the file is not settled, so no key is sent either. The review proposed carrying `finishes` from the plan; it is read again instead, since the settled write can end that too (the test's second case).
   - `[low]` `[patch]` F3: no card test for an Account listed unconfirmed, a change cut short at the same destination, or a confirmation lost after the token. Added.
-  - `[low]` `[owner]` F2: a first confirmation begun in a terminal with `--new-key` and cut short can be finished on the card. Not changed; asked in the PR, accepting it is recommended.
+  - `[low]` `[owner]` F2: a first confirmation begun in a terminal with `--new-key` and cut short can be finished on the card. Asked in the PR. Owner, 2026-12-26: accepted as built, on condition that the card says plainly "Finish the confirmation you started in the terminal for <Account> → <destination>" and needs a click. The click was already needed; the words are new (matrix BEGUN_IN_TERMINAL).
 
 ### 2026-12-25 — Security review of the fix (84d1cb4)
 - verdicts: 1 finding, low; no security defect
@@ -396,6 +410,7 @@ Not written: the rewrites of `crates/am-app/tests/accounts_card.rs`, `crates/am-
 - **Review:** two rounds, 10 findings: 9 patched (medium 4, low 5), 1 low rejected (reason in the log). One older gap deferred (frontmatter). No follow-up review recommended: no patched finding was high.
 - **Verification (last run, after the round 2 patches):** `am-api`, `am-app`, `am-server`, `am-e2e`: 2646 of 2647 passed, 6 skipped. The failure was our own `a_change_while_the_key_is_checked_stops_it`, which relied on a 4 s reply delay on a loaded machine; the reply is now held until the change is done, and the two new trust files pass (19). Clippy, fmt, check-deps and `gen-types --check` clean. Web: 262 unit tests, 23 of 23 browser tests in Chrome (DR-442's test failed in the three valid runs before that one). Not run in WebKit, Firefox or Edge: CI does.
 - **After the owner's answers (2026-12-25):** the card refuses an Account with no confirmation (`accounts/replace_key.rs`, one comment and a visibility in `change.rs`, the module doc in `accounts.rs`, one trust test replaced). A security review followed; its F1 and F3 are fixed (log above).
+- **After the owner's condition on F2 (2026-12-26):** words only, on the card and in the dialog's sentence (`key_use.rs`, `accounts/{replace_key,card}.rs`), one trust test and one page test added, one assertion added to an existing trust test. No route, API type, permission or command-line change. The four card trust files pass (34 tests) and the page's 40. The first gate failed on check-deps (4 tests): `replace_key.rs` named a redaction check itself; it now uses `change::holds_a_key`, and the check's file list is unchanged. No separate review of it yet.
 - **Merge of `origin/main` (0a15e42; stories 5.4 and 5.25):** conflicts only in `am-server/src/routes.rs` and `am-server/tests/route_table.rs`, where both sides added routes at the same place; both kept. On the merged tree: clippy, fmt, check-deps and `gen-types --check` clean, 279 web unit tests, 36 of 36 browser tests in Chrome (`accounts`, `replace-key`, `model-picker`), DR-442's test included; the commit gate runs every Rust test.
 - **Residual risks:** A connection lost while an expiring token is renewed also says that the key may have been replaced, though it was not sent.
 
@@ -420,3 +435,5 @@ Not written: the rewrites of `crates/am-app/tests/accounts_card.rs`, `crates/am-
 - finished 2026-12-25T15:45:44Z, source 9fd5b1fd9514
 - finished 2026-12-25T15:46:14Z, source bbe1867f872a
 - finished 2026-12-25T16:08:08Z, source d5ec5580cb3d
+- finished 2026-12-25T19:46:29Z, source d77589387cee
+- finished 2026-12-25T20:02:38Z, source bb3ba4e3e3f4

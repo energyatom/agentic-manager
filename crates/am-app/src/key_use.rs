@@ -688,6 +688,11 @@ pub(crate) struct Unfinished {
     pub key_replaced: bool,
     /// The Keychain entry holds the key typed for `dest`.
     pub key_set: bool,
+    /// No confirmation was live when it began (nor before an earlier try of
+    /// it), so it is the first one of `dest`. Only `change <id> --new-key` in
+    /// a terminal begins such a key replacement: the card refuses to (story
+    /// 5.21).
+    pub first: bool,
 }
 
 /// The replacement of `id`'s key that did not finish, if any (see
@@ -705,8 +710,15 @@ pub(crate) fn unfinished(places: &Places, id: &str) -> Result<Option<Unfinished>
     if !is(removed, "account_removed") || !matches!(reason, Some(PROVIDER_CHANGE | KEY_REPLACED)) {
         return Ok(None);
     }
+    let a_try = |n: &ConfigNote| is(n, "account_key_set") || self::reason(n) == Some(KEY_REPLACED);
+    let first = !all
+        .iter()
+        .rev()
+        .find(|n| !a_try(n))
+        .is_some_and(|n| is(n, "account_added") || is(n, "account_changed"));
     Ok(
         Destination::key_for(set.unwrap_or(removed)).map(|dest| Unfinished {
+            first,
             dest,
             base_url: set.and_then(|n| n.args.get("key_for_base_url").cloned()),
             key_replaced: reason == Some(KEY_REPLACED),

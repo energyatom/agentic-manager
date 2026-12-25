@@ -435,6 +435,28 @@ describe("replacing a key", () => {
     expect(waiter.size).toBe(0);
   });
 
+  it("says plainly that a confirmation begun in the terminal is finished here, and only Replace key finishes it", async () => {
+    const says = "Finish the confirmation you started in the terminal for cloud → https://api.anthropic.com.";
+    const { posts } = replaceRig({
+      cards: [card({ state: "unknown", key: null, words: `${says} No key is used.`, action: "Replace key…" })],
+      first: () => ({ sentence: `${says} Replacing the key of cloud.`, key: undefined }),
+      confirmed: () => done("Replaced the key of cloud."),
+    });
+    await screen.findByText(new RegExp("^Finish the confirmation you started in the terminal for cloud → "));
+    expect(posts, "nothing on its own").toEqual([]);
+    const dialog = await openReplace();
+    expect(dialog.textContent).toContain(says);
+    fireEvent.change(keyOf(dialog), { target: { value: CANARY } });
+    typeId(dialog);
+    typeYes(dialog);
+    await waitFor(() => expect(button(dialog).disabled).toBe(false));
+    expect(posts.filter((p) => p.body.confirmToken !== undefined), "not before the click").toEqual([]);
+    await act(async () => {
+      fireEvent.click(button(dialog));
+    });
+    expect(posts.filter((p) => p.body.confirmToken !== undefined)).toHaveLength(1);
+  });
+
   it("empties the field on a refused key, asks for a new yes, and the check cannot be turned off", async () => {
     const { posts } = replaceRig({ confirmed: () => refusal("key-refused", "That key was refused by Anthropic.") });
     const dialog = await openReplace();

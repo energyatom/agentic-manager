@@ -47,20 +47,61 @@ fn failed(why: String) -> AccountRefusal {
     no(Kind::Failed, format!("{why}. {NOT_CHANGED}"))
 }
 
+/// What a new key on the card finishes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Finishes {
+    Nothing,
+    /// A replacement cut short, of an Account that was confirmed.
+    Replacement,
+    /// A first confirmation begun in a terminal with `--new-key`.
+    TerminalConfirmation,
+}
+
+/// Owner, 2026-12-26: a confirmation begun in a terminal is finished on the
+/// card only in these words, and by the person's own click.
+fn finish_words(id: &str, endpoint: &AccountEndpoint) -> String {
+    format!(
+        "Finish the confirmation you started in the terminal for {id} → {}.",
+        endpoint.base_url
+    )
+}
+
+/// [`finish_words`] for the card of `account`, when a new key there finishes
+/// such a confirmation: never for another endpoint than the one it was begun
+/// for, which the replacement refuses.
+pub(super) fn begun_in_terminal(places: &Places, account: &Account) -> Option<String> {
+    let url = account.base_url.as_deref();
+    let endpoint = endpoint_of(&account.provider, url, "base_url").ok()?;
+    let begun = key_use::unfinished(places, &account.id).ok()??;
+    let same_url = begun
+        .base_url
+        .as_deref()
+        .is_none_or(|url| Some(url) == endpoint.written());
+    (begun.key_replaced
+        && begun.first
+        && begun.dest.names(&account.provider, &endpoint)
+        && same_url
+        && !change::holds_a_key(&endpoint.base_url))
+    .then(|| finish_words(&account.id, &endpoint))
+}
+
 /// The sentence the person confirms. Whether a key is stored is not known
 /// (the Keychain is not read), so it says "any key".
 fn sentence(
     desk: &Desk,
     current: &Account,
     endpoint: &AccountEndpoint,
-    finishes: bool,
+    finishes: Finishes,
     scan: &Scan,
 ) -> String {
     let id = &current.id;
-    let again = if finishes {
-        " An earlier replacement of it did not finish; this finishes it."
-    } else {
-        ""
+    let (begun, again) = match finishes {
+        Finishes::Nothing => (String::new(), ""),
+        Finishes::Replacement => (
+            String::new(),
+            " An earlier replacement of it did not finish; this finishes it.",
+        ),
+        Finishes::TerminalConfirmation => (format!("{} ", finish_words(id, endpoint)), ""),
     };
     let named = if scan.uses.is_empty() {
         "Nothing in the projects this Mac knows names it.".to_string()
@@ -71,23 +112,33 @@ fn sentence(
         )
     };
     format!(
-        "Replacing the key of the Account '{id}' (provider {}) on this Mac, for every project: its calls go to {}, and its provider and its endpoint stay as they are.{again} Any key stored under '{id}' is deleted from this Mac's Keychain and not kept, and the key you type now takes its place. An old key still works at the provider until you revoke it there. {named}{}",
+        "{begun}Replacing the key of the Account '{id}' (provider {}) on this Mac, for every project: its calls go to {}, and its provider and its endpoint stay as they are.{again} Any key stored under '{id}' is deleted from this Mac's Keychain and not kept, and the key you type now takes its place. An old key still works at the provider until you revoke it there. {named}{}",
         current.provider,
         endpoint.goes_to(),
         not_checked(&scan.unreachable_words(desk.identity.as_ref()))
     )
 }
 
-/// Whether a new key finishes a replacement of `id`'s key that was cut
-/// short, or `None` when it may not be taken: owner, 2026-12-25, a new key on
-/// the card never gives an Account its first confirmation, as the command's
-/// does; the change flow (story 5.22) will. `live`: it has a live record.
-fn confirmed_or_finishes(places: &Places, id: &str, live: bool) -> Result<Option<bool>, String> {
+/// What a new key finishes, or `None` when it may not be taken: owner,
+/// 2026-12-25, a new key on the card never begins an Account's first
+/// confirmation, as the command's does; the change flow (story 5.22) will.
+/// `live`: it has a live record.
+fn confirmed_or_finishes(
+    places: &Places,
+    id: &str,
+    live: bool,
+) -> Result<Option<Finishes>, String> {
     if live {
-        return Ok(Some(false));
+        return Ok(Some(Finishes::Nothing));
     }
-    let unfinished = key_use::unfinished(places, id)?;
-    Ok(unfinished.is_some_and(|u| u.key_replaced).then_some(true))
+    let unfinished = key_use::unfinished(places, id)?.filter(|u| u.key_replaced);
+    Ok(unfinished.map(|u| {
+        if u.first {
+            Finishes::TerminalConfirmation
+        } else {
+            Finishes::Replacement
+        }
+    }))
 }
 
 /// Whether each unsettled write of the file is the last step of a
