@@ -1,0 +1,1364 @@
+//! Story 5.4 (R4; AD-15, AD-31; DR-181, DR-278, DR-279, DR-288): the seat
+//! sheet's model desk, `am_app::model_desk`, called as am-server's routes
+//! call it: the grouped picker, a pick on the Model or the Fallback slot
+//! through the config writer, and "Test this model" on epic 2's probe. Each
+//! test names its rows of the plan's I/O matrix.
+//!
+//! In process, over a synthetic project opened as the app opens it, with
+//! am-e2e's scripted wire for this Mac's servers and `FakeEgress` for a
+//! cloud Account. No network, no real server, canary keys only. Written
+//! before the desk exists.
+#![forbid(unsafe_code)]
+#![cfg(unix)]
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use am_api::{ModelGroupDto, ModelPickerDto, ModelRefDto, ModelRowDto};
+use am_app::accounts::EgressFactory;
+use am_app::config_edit::{self, Editor};
+use am_app::model_desk::{ModelDeskParts, desk};
+use am_app::runtime::{OpenRequest, Opened, Prompt, open_project};
+use am_domain::net::EgressDirectory;
+use am_domain::widening::WideningConsent;
+use am_domain::{Actor, AuditSink, BoxFuture, EgressClient, EgressError, HttpResponse};
+use am_net::{Hop, NetEgress, Seams, Transport};
+use am_server::{
+    ConfigEditor, EditRefusalKind, ModelDesk, ModelSlot, SetModelAsk, TestModelAsk, TestRefusalKind,
+};
+use am_store::{ApprovedDestination, GrantApproval, GrantReason, Store};
+use am_testkit::{FakeEgress, FakeProjectIdentity, FakeSecretStore};
+use tokio::sync::Semaphore;
+
+#[path = "../../am-e2e/tests/trust/support/local_servers.rs"]
+mod local_servers;
+
+use local_servers::{
+    Answer, Home, LMS_CHAT, LMS_LOADED, LMS_MODELS, LocalWire, Lookups, Recording, add_keyed,
+    add_keyless, home,
+};
+
+const LMSTUDIO: &str = "local-lmstudio";
+const OLLAMA: &str = "local-ollama";
+/// Loaded at 32,768 in the recorded LM Studio list, which says it reads
+/// images; in no capabilities file.
+const LOADED: &str = "google/gemma-4-e4b";
+/// In the same list, not loaded.
+const RESTING: &str = "qwen/qwen3.5-9b";
+const FREE: &str = "Free (local)";
+const SHIPPED: &str = "Known from the shipped model list";
+const HAIKU: &str = "claude-haiku-5-5";
+const MESSAGES: &str = "https://api.anthropic.com/v1/messages";
+const KEY: &str = "canary-model-desk-cloud-4f1a";
+const LOOPBACK: &str = "http://127.0.0.1:8080/v1";
+const SCOUT: &str = "seats/scout.md";
+const GOOD_JSON: &str = r#"{"colour":"blue","count":3}"#;
+const PROSE: &str = "The total is five. PROSE-CANARY-54aa";
+
+// ------------------------------------------------------------- the project
+
+/// company.yaml in `currency`, with the default model `default` if any.
+fn company(currency: &str, default: Option<(&str, &str)>) -> String {
+    let default = default.map_or(String::new(), |(account, model)| {
+        format!("default_model:\n  account: {account}\n  model: {model}\n")
+    });
+    format!(
+        "schema_version: 2\nname: Example\ntimezone: UTC\ncurrency: {currency}\n{default}teams:\n  - id: core\n    name: Core team\n"
+    )
+}
+
+/// A seat file; `more` is its other front matter lines.
+fn seat(name: &str, role: &str, more: &str) -> String {
+    format!(
+        "---\nschema_version: 2\nname: {name}\nrole: {role}\nteam: core\n{more}---\nDo the work.\n"
+    )
+}
+
+fn model(account: &str, model: &str) -> String {
+    format!("model:\n  account: {account}\n  model: {model}\n")
+}
+
+const USES: &str = "capabilities:\n  tables:\n    on: true\n";
+
+struct Rig {
+    home: Home,
+    root: PathBuf,
+    opened: Opened,
+    editor: Arc<Editor>,
+    desk: Arc<dyn ModelDesk>,
+    secrets: Arc<Recording>,
+}
+
+/// The desk over `files`, opened, with `egress` built from the Keychain the
+/// desk is given.
+fn rig(
+    home: Home,
+    keychain: &Arc<FakeSecretStore>,
+    files: &[(&str, String)],
+    egress: impl FnOnce(Arc<Recording>) -> EgressFactory,
+) -> Rig {
+    let root = home.dir.path().join("project");
+    for (file, text) in files {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let root = root.canonicalize().unwrap();
+    let opened = open_project(
+        &home.places,
+        &FakeProjectIdentity::new("Test Mac"),
+        &OpenRequest {
+            root: root.clone(),
+            confirm_move: false,
+            take_over: false,
+        },
+        &mut Quiet,
+    )
+    .unwrap_or_else(|_| panic!("the project opens"));
+    let store: Arc<Store> = Arc::new(opened.store.handle());
+    let editor = config_edit::open(&root, &opened.store);
+    let secrets = Recording::new(keychain);
+    let desk = desk(ModelDeskParts {
+        places: home.places.clone(),
+        root: root.clone(),
+        store,
+        secrets: secrets.clone(),
+        egress: egress(secrets.clone()),
+        editor: editor.clone(),
+    });
+    Rig {
+        home,
+        root,
+        opened,
+        editor,
+        desk,
+        secrets,
+    }
+}
+
+struct Quiet;
+
+impl Prompt for Quiet {
+    fn interactive(&self) -> bool {
+        false
+    }
+    fn ask(&mut self, _question: &str) -> bool {
+        false
+    }
+}
+
+/// The real egress client over a scripted wire.
+fn over(transport: Arc<dyn Transport>) -> impl FnOnce(Arc<Recording>) -> EgressFactory {
+    move |secrets| {
+        Arc::new(
+            move |directory: Arc<dyn EgressDirectory>, audit: Arc<dyn AuditSink>| {
+                Arc::new(NetEgress::with_seams(
+                    directory,
+                    secrets.clone(),
+                    audit,
+                    Seams {
+                        resolver: Arc::new(Lookups::default()),
+                        transport: transport.clone(),
+                        limits: am_net::Limits::default(),
+                    },
+                )) as Arc<dyn EgressClient>
+            },
+        )
+    }
+}
+
+fn faked(fake: &Arc<FakeEgress>) -> impl FnOnce(Arc<Recording>) -> EgressFactory {
+    let fake = fake.clone();
+    move |_| {
+        Arc::new(move |_: Arc<dyn EgressDirectory>, _: Arc<dyn AuditSink>| {
+            fake.clone() as Arc<dyn EgressClient>
+        })
+    }
+}
+
+/// A project of one seat, `scout`, over this Mac's servers.
+fn local_rig(wire: &Arc<LocalWire>, scout: String, more: &[(&str, String)]) -> Rig {
+    let mut files = vec![("company.yaml", company("EUR", None)), (SCOUT, scout)];
+    for (file, text) in more {
+        files.retain(|(f, _)| f != file);
+        files.push((file, text.clone()));
+    }
+    rig(home(), &FakeSecretStore::new(), &files, over(wire.clone()))
+}
+
+/// The day the tests test on, in the words the picker shows.
+fn on_4_december() {
+    let at: jiff::Timestamp = "2026-12-04T10:00:00Z".parse().unwrap();
+    am_store::testing::set_writer_clock(Some(Box::new(move || at)));
+    am_app::runtime::testing::display_zone(Some("UTC"));
+}
+
+fn owner() -> Actor {
+    Actor::Human {
+        person: "owner".into(),
+        hat: "Owner".into(),
+    }
+}
+
+fn agent() -> Actor {
+    Actor::Seat {
+        seat: "scout".into(),
+        step: "s1".into(),
+        run: uuid::Uuid::nil(),
+    }
+}
+
+impl Rig {
+    async fn picker(&self, seat: &str) -> ModelPickerDto {
+        self.desk
+            .models(seat)
+            .await
+            .expect("the picker reads")
+            .expect("the seat is there")
+    }
+
+    fn text(&self, file: &str) -> String {
+        std::fs::read_to_string(self.root.join(file)).unwrap()
+    }
+
+    fn sha(&self, file: &str) -> String {
+        am_config::sha256_hex(&std::fs::read(self.root.join(file)).unwrap())
+    }
+
+    fn ask(&self, slot: ModelSlot, choice: Option<(&str, &str)>) -> SetModelAsk {
+        SetModelAsk {
+            seat: "scout".into(),
+            slot,
+            choice: choice.map(|(account, model)| ModelRefDto {
+                account: account.into(),
+                model: model.into(),
+            }),
+            before_sha256: self.sha(SCOUT),
+        }
+    }
+
+    /// History's entries of the seat's file, newest first: (who, kind).
+    fn history(&self) -> Vec<(String, String)> {
+        let all = self.editor.history().unwrap().entries;
+        all.into_iter()
+            .filter(|e| e.file == SCOUT)
+            .map(|e| (e.who, e.kind))
+            .collect()
+    }
+
+    fn probes(&self) -> usize {
+        let reader = self.opened.store.reader().unwrap();
+        reader.latest_probes().unwrap().len()
+    }
+
+    /// The owner approves the project's files and `destinations`.
+    fn approve(&self, destinations: Vec<ApprovedDestination>) {
+        self.opened
+            .store
+            .writer()
+            .approve_grant_set_with_destinations(
+                am_domain::HumanActor::new("owner", "Owner").into(),
+                GrantApproval {
+                    reason: GrantReason::FirstLoad,
+                    files: am_config::grant_files(&self.root),
+                    outside_edits: Vec::new(),
+                    widened: Vec::new(),
+                },
+                destinations,
+            )
+            .expect("the owner approves");
+    }
+}
+
+fn test_ask(account: &str, model: &str, cost: &str) -> TestModelAsk {
+    TestModelAsk {
+        seat: "scout".into(),
+        account: account.into(),
+        model: model.into(),
+        cost: cost.into(),
+    }
+}
+
+fn group<'a>(p: &'a ModelPickerDto, account: &str) -> &'a ModelGroupDto {
+    p.groups
+        .iter()
+        .find(|g| g.account == account)
+        .unwrap_or_else(|| panic!("no group {account}: {:?}", p.groups))
+}
+
+fn row<'a>(p: &'a ModelPickerDto, account: &str, model: &str) -> &'a ModelRowDto {
+    let g = group(p, account);
+    g.rows
+        .iter()
+        .find(|r| r.model == model)
+        .unwrap_or_else(|| panic!("no row {account} › {model}: {:?}", g.rows))
+}
+
+/// `(mark, source)` of the chip whose words begin with `label`.
+fn chip(row: &ModelRowDto, label: &str) -> Option<(String, String)> {
+    row.chips
+        .iter()
+        .find(|c| c.words.starts_with(label))
+        .map(|c| (c.mark.clone(), c.source.clone()))
+}
+
+fn known(source: &str) -> Option<(String, String)> {
+    Some(("known".into(), source.into()))
+}
+
+fn struggles(row: &ModelRowDto) -> bool {
+    row.warnings
+        .iter()
+        .any(|w| w.starts_with("May struggle with tool calls"))
+}
+
+fn capabilities(provider: &str, model: &str, facts: &str) -> (&'static str, String) {
+    (
+        "models/capabilities.yaml",
+        format!(
+            "schema_version: 2\nmodels:\n  - provider: {provider}\n    model: {model}\n{facts}"
+        ),
+    )
+}
+
+// ------------------------------------------------------- scripted answers
+
+fn json_string(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn chunk(delta: &str, finish: Option<&str>) -> String {
+    let finish = finish.map_or("null".to_string(), |f| format!("\"{f}\""));
+    format!(
+        "data: {{\"id\":\"chatcmpl-probe\",\"object\":\"chat.completion.chunk\",\"created\":1795000000,\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{delta},\"finish_reason\":{finish}}}]}}\n\n"
+    )
+}
+
+fn sse(chunks: &[String]) -> Answer {
+    let body = format!("{}data: [DONE]\n\n", chunks.concat());
+    Answer::body(200, "text/event-stream", body.as_bytes())
+}
+
+fn tool_call() -> Answer {
+    let args = json_string(r#"{"total":5}"#);
+    sse(&[
+        chunk(
+            "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"index\":0,\"id\":\"call_probe_1\",\"type\":\"function\",\"function\":{\"name\":\"report_total\",\"arguments\":\"\"}}]}",
+            None,
+        ),
+        chunk(
+            &format!("{{\"tool_calls\":[{{\"index\":0,\"function\":{{\"arguments\":{args}}}}}]}}"),
+            None,
+        ),
+        chunk("{}", Some("tool_calls")),
+    ])
+}
+
+fn says(text: &str) -> Answer {
+    sse(&[
+        chunk(
+            &format!(
+                "{{\"role\":\"assistant\",\"content\":{}}}",
+                json_string(text)
+            ),
+            None,
+        ),
+        chunk("{}", Some("stop")),
+    ])
+}
+
+/// How many chat calls LM Studio got.
+fn chats(wire: &LocalWire) -> usize {
+    wire.hops().iter().filter(|h| h.url == LMS_CHAT).count()
+}
+
+// ------------------------------------------------------------- the picker
+
+/// Row "Local first": both of this Mac's servers, a keyless loopback
+/// Account `zed`, then the cloud Account `abc`. An OpenAI-compatible group
+/// takes a typed model; Anthropic's does not.
+#[tokio::test]
+async fn accounts_on_this_mac_come_first() {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    add_keyed(&home, &keychain, "abc", "anthropic", None, KEY).await;
+    add_keyless(&home, &keychain, "zed", LOOPBACK).await;
+    let files = [
+        ("company.yaml", company("EUR", None)),
+        (SCOUT, seat("Scout", "Analyst", "")),
+    ];
+    let r = rig(home, &keychain, &files, over(LocalWire::both_running()));
+    let p = r.picker("scout").await;
+    let got: Vec<(&str, bool, bool)> = p
+        .groups
+        .iter()
+        .map(|g| (g.account.as_str(), g.on_this_mac, g.typed))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (LMSTUDIO, true, false),
+            (OLLAMA, true, false),
+            ("zed", true, true),
+            ("abc", false, false),
+        ]
+    );
+    assert_eq!(group(&p, LMSTUDIO).label, "LM Studio");
+    assert_eq!(group(&p, LMSTUDIO).words, None);
+    let listed: Vec<&str> = group(&p, LMSTUDIO)
+        .rows
+        .iter()
+        .map(|r| r.model.as_str())
+        .collect();
+    assert!(listed.contains(&LOADED) && listed.contains(&RESTING));
+    assert!(
+        !listed.iter().any(|m| m.contains("embedding")),
+        "{listed:?}"
+    );
+    assert_eq!(row(&p, LMSTUDIO, LOADED).cost, FREE);
+    assert_eq!(p.before_sha256, r.sha(SCOUT));
+    assert_eq!((p.seat_name.as_str(), p.human), ("Scout", false));
+}
+
+/// Row "Local first", its error: a server that does not answer keeps its
+/// group, with no rows and words that say so; nothing else is lost.
+#[tokio::test]
+async fn a_server_that_is_down_keeps_its_group() {
+    let wire = LocalWire::new();
+    wire.on(LMS_MODELS, Answer::fixture(LMS_LOADED));
+    let r = local_rig(&wire, seat("Scout", "Analyst", ""), &[]);
+    let p = r.picker("scout").await;
+    let down = group(&p, OLLAMA);
+    assert!(down.rows.is_empty(), "{:?}", down.rows);
+    assert!(down.words.as_deref().is_some_and(|w| !w.is_empty()));
+    assert!(!group(&p, LMSTUDIO).rows.is_empty());
+}
+
+/// Row "Known facts" (DR-278, DR-279): a model that no seat names and no
+/// price holds is a row of each Account of its provider, with the shipped
+/// list's facts and no guessed Context.
+#[tokio::test]
+async fn shipped_facts_reach_each_account_of_the_provider() {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    add_keyed(&home, &keychain, "first", "anthropic", None, KEY).await;
+    add_keyed(&home, &keychain, "second", "anthropic", None, KEY).await;
+    let files = [
+        ("company.yaml", company("EUR", None)),
+        (SCOUT, seat("Scout", "Analyst", "")),
+    ];
+    let r = rig(home, &keychain, &files, over(LocalWire::new()));
+    let p = r.picker("scout").await;
+    for account in ["first", "second"] {
+        let row = row(&p, account, HAIKU);
+        for label in ["Tools", "Structured output", "Reads PDF", "Reads images"] {
+            assert_eq!(chip(row, label), known(SHIPPED), "{account} {label}");
+        }
+        assert_eq!(chip(row, "Context"), None, "no window is guessed");
+        assert_eq!(row.files, None, "it reads files");
+    }
+}
+
+/// The project's own capabilities file wins, and its facts say so.
+#[tokio::test]
+async fn the_projects_facts_win_over_the_shipped_ones() {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    add_keyed(&home, &keychain, "first", "anthropic", None, KEY).await;
+    let files = [
+        ("company.yaml", company("EUR", None)),
+        (SCOUT, seat("Scout", "Analyst", "")),
+        capabilities(
+            "anthropic",
+            HAIKU,
+            "    context_window: 65536\n    reads_images: false\n",
+        ),
+    ];
+    let r = rig(home, &keychain, &files, over(LocalWire::new()));
+    let p = r.picker("scout").await;
+    let row = row(&p, "first", HAIKU);
+    assert_eq!(
+        chip(row, "Context 65,536"),
+        known("Known from models/capabilities.yaml")
+    );
+    assert_eq!(chip(row, "Reads images"), None, "a no is not a chip");
+    assert_eq!(chip(row, "Reads PDF"), known(SHIPPED));
+}
+
+/// Rows "Loaded context" and "Text-only model": LM Studio's own list gives
+/// the loaded window; its word that a model reads images is no file chip.
+#[tokio::test]
+async fn the_loaded_window_is_a_chip_and_a_servers_vision_is_not() {
+    let r = local_rig(
+        &LocalWire::both_running(),
+        seat("Scout", "Analyst", ""),
+        &[],
+    );
+    let p = r.picker("scout").await;
+    let loaded = row(&p, LMSTUDIO, LOADED);
+    let words: Vec<&str> = loaded.chips.iter().map(|c| c.words.as_str()).collect();
+    assert!(words.contains(&"Context 32,768 (loaded)"), "{words:?}");
+    assert_eq!(
+        chip(loaded, "Context"),
+        known("Known from LM Studio's own list")
+    );
+    assert!(!words.iter().any(|w| w.starts_with("Reads")), "{words:?}");
+    assert_eq!(loaded.files.as_deref(), Some("Files: text only"));
+
+    let resting = row(&p, LMSTUDIO, RESTING);
+    assert!(
+        !resting.chips.iter().any(|c| c.words.contains("loaded")),
+        "{:?}",
+        resting.chips
+    );
+}
+
+/// Row "Tool warning": a seat that uses a capability is warned about a local
+/// model whose tool calls are not tested here, or are known not to work;
+/// a seat that uses none is not.
+#[tokio::test]
+async fn an_untested_local_model_warns_a_seat_that_uses_tools() {
+    // Folder access is on by default (AD-46), so a seat without any says so.
+    let none = "capabilities:\n  folder_access:\n    on: false\n";
+    let r = local_rig(
+        &LocalWire::both_running(),
+        seat("Scout", "Analyst", USES),
+        &[
+            ("seats/plain.md", seat("Plain", "Analyst", none)),
+            capabilities("lmstudio", RESTING, "    tools: false\n"),
+        ],
+    );
+    let p = r.picker("scout").await;
+    assert!(struggles(row(&p, LMSTUDIO, LOADED)), "not tested here");
+    assert!(struggles(row(&p, LMSTUDIO, RESTING)), "known not to work");
+    let warned = &row(&p, LMSTUDIO, LOADED).warnings;
+    assert!(warned.iter().any(|w| w.contains("Scout")), "{warned:?}");
+    let plain = r.picker("plain").await;
+    assert!(!struggles(row(&plain, LMSTUDIO, LOADED)));
+    assert!(!struggles(row(&plain, LMSTUDIO, RESTING)));
+}
+
+/// Row "Unpriced cloud" (DR-181): the row says so and why a run refuses it,
+/// has no test cost and says why it cannot be tested. It is still a row.
+#[tokio::test]
+async fn a_cloud_model_with_no_price_says_so() {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    add_keyed(&home, &keychain, "cloud", "anthropic", None, KEY).await;
+    let files = [
+        ("company.yaml", company("USD", None)),
+        (SCOUT, seat("Scout", "Analyst", "")),
+    ];
+    let r = rig(home, &keychain, &files, over(LocalWire::new()));
+    let p = r.picker("scout").await;
+    let row = row(&p, "cloud", HAIKU);
+    assert_eq!(row.cost, "No price known");
+    assert!(
+        row.warnings
+            .iter()
+            .any(|w| w.contains("models/prices.yaml")),
+        "{:?}",
+        row.warnings
+    );
+    assert_eq!(row.test_cost, None);
+    assert!(row.test_blocked.as_deref().is_some_and(|w| !w.is_empty()));
+}
+
+/// Row "Company default": a seat with no model shows the default, named as
+/// such, and nothing is written.
+#[tokio::test]
+async fn a_seat_with_no_model_shows_the_company_default() {
+    let r = local_rig(
+        &LocalWire::both_running(),
+        seat("Scout", "Analyst", ""),
+        &[("company.yaml", company("EUR", Some((LMSTUDIO, LOADED))))],
+    );
+    let before = r.text(SCOUT);
+    let p = r.picker("scout").await;
+    assert_eq!(p.source.as_deref(), Some("company-default"));
+    let current = p.current.as_ref().expect("the default");
+    assert_eq!(
+        (current.account.as_str(), current.model.as_str()),
+        (LMSTUDIO, LOADED)
+    );
+    let label = p.current_label.as_deref().unwrap();
+    assert!(
+        label.contains("LM Studio") && label.contains(LOADED),
+        "{label}"
+    );
+    assert_eq!(r.text(SCOUT), before, "reading writes nothing");
+    assert!(r.history().is_empty());
+}
+
+/// Row "Company default", its error: with no default either, there is no
+/// current model and resolution's warning says what to do.
+#[tokio::test]
+async fn a_seat_with_no_model_and_no_default_is_told() {
+    let r = local_rig(
+        &LocalWire::both_running(),
+        seat("Scout", "Analyst", ""),
+        &[],
+    );
+    let p = r.picker("scout").await;
+    assert_eq!(p.current, None);
+    assert_eq!(p.current_label, None);
+    assert_eq!(p.source, None);
+    let want = "Scout has no model and the company has no default model; choose one for it.";
+    assert!(p.warnings.iter().any(|w| w == want), "{:?}", p.warnings);
+}
+
+/// A seat's own model is `seat`, and its fallbacks are named in order.
+#[tokio::test]
+async fn a_seats_own_model_and_fallbacks_are_shown() {
+    let own = format!(
+        "{}fallback:\n  - account: {OLLAMA}\n    model: qwen3.5:4b\n",
+        model(LMSTUDIO, LOADED)
+    );
+    let r = local_rig(
+        &LocalWire::both_running(),
+        seat("Scout", "Analyst", &own),
+        &[],
+    );
+    let p = r.picker("scout").await;
+    assert_eq!(p.source.as_deref(), Some("seat"));
+    assert_eq!(p.current.as_ref().unwrap().model, LOADED);
+    assert_eq!(p.fallback.len(), 1);
+    assert_eq!(p.fallback[0].model, "qwen3.5:4b");
+    assert!(p.fallback[0].label.contains("Ollama"));
+    assert_eq!(p.review, None, "a model on this Mac needs no approval");
+}
+
+/// Row "Human seat": no groups and no model. A seat there is not is `None`.
+#[tokio::test]
+async fn a_human_seat_has_no_models() {
+    let r = local_rig(
+        &LocalWire::both_running(),
+        seat("Scout", "Human seat", ""),
+        &[],
+    );
+    let p = r.picker("scout").await;
+    assert!(p.human);
+    assert!(p.groups.is_empty(), "{:?}", p.groups);
+    assert_eq!(p.current, None);
+    assert!(r.desk.models("nobody").await.unwrap().is_none());
+}
+
+/// RULE-20: with an empty Keychain and only this Mac's servers, the picker,
+/// a pick and a test all work, and the Keychain is never asked.
+#[tokio::test]
+async fn this_macs_models_need_no_keychain() {
+    let wire = LocalWire::both_running();
+    wire.on_each(LMS_CHAT, vec![tool_call(), says(GOOD_JSON)]);
+    let r = local_rig(&wire, seat("Scout", "Analyst", ""), &[]);
+    r.picker("scout").await;
+    let ask = r.ask(ModelSlot::Model, Some((LMSTUDIO, LOADED)));
+    r.desk.set(owner(), ask, None).unwrap();
+    let done = r
+        .desk
+        .test(owner(), test_ask(LMSTUDIO, LOADED, FREE))
+        .await
+        .unwrap();
+    assert!(done.passed, "{:?}", done.lines);
+    assert!(r.secrets.calls().is_empty(), "{:?}", r.secrets.calls());
+}
+
+// --------------------------------------------------------------- the pick
+
+/// Row "Pick local" (acceptance 1): a warned row can be picked; the file
+/// changes, History reads You, and Undo gives the old bytes.
+#[tokio::test]
+async fn a_warned_local_pick_is_saved_and_undone() {
+    let r = local_rig(
+        &LocalWire::both_running(),
+        seat("Scout", "Analyst", USES),
+        &[],
+    );
+    let before = r.text(SCOUT);
+    assert!(struggles(row(&r.picker("scout").await, LMSTUDIO, LOADED)));
+    let ask = r.ask(ModelSlot::Model, Some((LMSTUDIO, LOADED)));
+    let plan = r.desk.plan_set(&ask).unwrap();
+    assert!(plan.widenings.is_empty(), "{:?}", plan.widenings);
+    assert_eq!(r.text(SCOUT), before, "a plan writes nothing");
+
+    let done = r.desk.set(owner(), ask, None).unwrap();
+    assert_eq!(done.review, None);
+    assert_eq!(done.edited.sha256, r.sha(SCOUT));
+    assert!(r.text(SCOUT).contains(&model(LMSTUDIO, LOADED)));
+    assert_eq!(r.history(), [("You".to_string(), "edit".to_string())]);
+    let p = r.picker("scout").await;
+    assert_eq!(p.source.as_deref(), Some("seat"));
+
+    r.editor.undo(owner(), None).unwrap();
+    assert_eq!(r.text(SCOUT), before, "the old bytes");
+}
+
+/// Row "Pick local", its error: an old hash, or a file changed outside the
+/// app, is `Changed`, and nothing is written.
+#[tokio::test]
+async fn a_pick_on_a_changed_file_is_refused() {
+    let r = local_rig(
+        &LocalWire::both_running(),
+        seat("Scout", "Analyst", ""),
+        &[],
+    );
+    let mut old = r.ask(ModelSlot::Model, Some((LMSTUDIO, LOADED)));
+    old.before_sha256 = "0".repeat(64);
+    let e = r.desk.set(owner(), old, None).unwrap_err();
+    assert_eq!(e.kind, EditRefusalKind::Changed, "{}", e.words);
+
+    let read = r.ask(ModelSlot::Model, Some((LMSTUDIO, LOADED)));
+    let theirs = r.text(SCOUT).replace("Do the work.", "Do other work.");
+    std::fs::write(r.root.join(SCOUT), &theirs).unwrap();
+    let e = r.desk.set(owner(), read, None).unwrap_err();
+    assert_eq!(e.kind, EditRefusalKind::Changed, "{}", e.words);
+    // Even at the new bytes' hash: the outside change waits for Reload.
+    let now = r.ask(ModelSlot::Model, Some((LMSTUDIO, LOADED)));
+    let e = r.desk.set(owner(), now, None).unwrap_err();
+    assert_eq!(e.kind, EditRefusalKind::Changed, "{}", e.words);
+    assert_eq!(r.text(SCOUT), theirs, "never overwritten");
+}
+
+/// Acceptance 6: an instruction edit and a pick one after the other each
+/// build on the hash the last one gave; neither meets a false change.
+#[tokio::test]
+async fn an_instruction_edit_and_a_pick_follow_each_other() {
+    let r = local_rig(
+        &LocalWire::both_running(),
+        seat("Scout", "Analyst", ""),
+        &[],
+    );
+    let edit = |text: &str, sha: &str| {
+        r.editor
+            .edit(owner(), "scout", "instructions", text, sha)
+            .unwrap_or_else(|e| panic!("{}", e.words))
+            .sha256
+    };
+    let sha = edit("First words.", &r.sha(SCOUT));
+    let mut ask = r.ask(ModelSlot::Model, Some((LMSTUDIO, LOADED)));
+    ask.before_sha256 = sha;
+    let done = r
+        .desk
+        .set(owner(), ask, None)
+        .unwrap_or_else(|e| panic!("{}", e.words));
+    edit("Second words.", &done.edited.sha256);
+    let text = r.text(SCOUT);
+    assert!(text.contains("Second words.") && text.contains(LOADED));
+}
+
+/// Rows "Pick cloud" and "Unrecorded destination": the plan holds the
+/// writer's sentence; without a consent to that list nothing is written;
+/// with it the pick applies, and the picker says the Account's destination
+/// was never reviewed.
+#[tokio::test]
+async fn a_cloud_pick_needs_the_consent_to_its_widening() {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    add_keyed(&home, &keychain, "cloud", "anthropic", None, KEY).await;
+    let files = [
+        ("company.yaml", company("EUR", None)),
+        (SCOUT, seat("Scout", "Analyst", "")),
+    ];
+    let r = rig(home, &keychain, &files, over(LocalWire::both_running()));
+    let before = r.text(SCOUT);
+    let ask = r.ask(ModelSlot::Model, Some(("cloud", HAIKU)));
+    let plan = r.desk.plan_set(&ask).unwrap();
+    let sentences: Vec<&str> = plan.widenings.iter().map(|w| w.sentence.as_str()).collect();
+    assert_eq!(sentences, ["Lets seat scout call the Account cloud."]);
+    assert!(plan.diff.contains("cloud"), "{}", plan.diff);
+
+    for consent in [None, Some(WideningConsent::listed(&[]))] {
+        let e = r.desk.set(owner(), ask.clone(), consent).unwrap_err();
+        assert_eq!(e.kind, EditRefusalKind::Refused, "{}", e.words);
+    }
+    assert_eq!(r.text(SCOUT), before);
+    assert!(r.history().is_empty());
+
+    let consent = WideningConsent::listed(&plan.widenings);
+    let done = r.desk.set(owner(), ask, Some(consent)).unwrap();
+    assert!(r.text(SCOUT).contains(&model("cloud", HAIKU)));
+    let review = done.review.expect("its destination is not recorded");
+    assert!(!review.is_empty() && !review.contains(KEY));
+    assert!(r.picker("scout").await.review.is_some());
+}
+
+/// Row "Fallback": a pick replaces the first of two and keeps the second;
+/// an empty choice removes the first; the model slot cannot be emptied.
+#[tokio::test]
+async fn the_fallback_slot_changes_the_first_only() {
+    let two = format!(
+        "{}fallback:\n  - account: {OLLAMA}\n    model: qwen3.5:4b\n  - account: {OLLAMA}\n    model: qwen3.8:27b\n",
+        model(LMSTUDIO, LOADED)
+    );
+    let r = local_rig(
+        &LocalWire::both_running(),
+        seat("Scout", "Analyst", &two),
+        &[],
+    );
+    let pick = r.ask(ModelSlot::Fallback, Some((LMSTUDIO, RESTING)));
+    r.desk.set(owner(), pick, None).unwrap();
+    let p = r.picker("scout").await;
+    let named: Vec<&str> = p.fallback.iter().map(|f| f.model.as_str()).collect();
+    assert_eq!(named, [RESTING, "qwen3.8:27b"]);
+
+    r.desk
+        .set(owner(), r.ask(ModelSlot::Fallback, None), None)
+        .unwrap();
+    let p = r.picker("scout").await;
+    let named: Vec<&str> = p.fallback.iter().map(|f| f.model.as_str()).collect();
+    assert_eq!(named, ["qwen3.8:27b"]);
+    assert_eq!(p.current.unwrap().model, LOADED, "the model is untouched");
+
+    let before = r.text(SCOUT);
+    assert!(
+        r.desk
+            .set(owner(), r.ask(ModelSlot::Model, None), None)
+            .is_err()
+    );
+    assert_eq!(r.text(SCOUT), before);
+}
+
+const PLAIN: &str = "seats/plain.md";
+
+/// Scout and Plain with the cloud Account on this Mac; Scout's front matter
+/// holds `more`.
+async fn clouded(more: &str) -> Rig {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    add_keyed(&home, &keychain, "cloud", "anthropic", None, KEY).await;
+    let files = [
+        ("company.yaml", company("EUR", None)),
+        (SCOUT, seat("Scout", "Analyst", more)),
+        (PLAIN, seat("Plain", "Analyst", "")),
+    ];
+    rig(home, &keychain, &files, over(LocalWire::both_running()))
+}
+
+impl Rig {
+    fn write(&self, seat: &str, text: &str) {
+        let sha = self.sha(&format!("seats/{seat}.md"));
+        self.editor
+            .edit(owner(), seat, "instructions", text, &sha)
+            .unwrap_or_else(|e| panic!("{}", e.words));
+    }
+
+    /// The pick, confirmed when it widens.
+    fn pick(&self, slot: ModelSlot, choice: Option<(&str, &str)>) {
+        let ask = self.ask(slot, choice);
+        let plan = self.desk.plan_set(&ask).unwrap();
+        let consent =
+            (!plan.widenings.is_empty()).then(|| WideningConsent::listed(&plan.widenings));
+        self.desk
+            .set(owner(), ask, consent)
+            .unwrap_or_else(|e| panic!("{}", e.words));
+    }
+}
+
+/// The refusal of a pick in `slot` put back; `dropped`: older edits of its
+/// file left Undo with it, and it says so.
+fn choose_again(e: &am_server::EditRefusal, slot: ModelSlot, dropped: bool) {
+    assert_eq!(e.kind, EditRefusalKind::Refused, "{}", e.words);
+    let choose = match slot {
+        ModelSlot::Model => "Choose the model again on the seat's sheet.",
+        ModelSlot::Fallback => {
+            "Choose the fallback again on the seat's sheet; it takes the place of the first one, if there is one."
+        }
+    };
+    for part in [
+        "widens what the seat can call",
+        "needs a confirmation",
+        choose,
+        "Nothing was written",
+    ] {
+        assert!(e.words.contains(part), "{part}: {}", e.words);
+    }
+    let lost = "Some earlier changes to this file can no longer be undone here either; Settings › History lists them.";
+    assert_eq!(e.words.contains(lost), dropped, "{}", e.words);
+}
+
+/// An Undo that would name a cloud Account again is refused, and does not
+/// block the older edits: of another file, past an older edit of the same
+/// file that can no longer be undone.
+#[tokio::test]
+async fn a_refused_undo_does_not_block_the_older_ones() {
+    let fallback = "fallback:\n  - account: cloud\n    model: claude-haiku-5-5\n";
+    for (more, slot, choice) in [
+        (
+            model("cloud", HAIKU),
+            ModelSlot::Model,
+            Some((LMSTUDIO, LOADED)),
+        ),
+        (fallback.to_string(), ModelSlot::Fallback, None),
+    ] {
+        let r = clouded(&more).await;
+        let plain = r.text(PLAIN);
+        r.write("plain", "Other words.");
+        r.write("scout", "New words.");
+        r.pick(slot, choice);
+        let picked = r.text(SCOUT);
+
+        choose_again(&r.editor.undo(owner(), None).unwrap_err(), slot, true);
+        assert_eq!(r.text(SCOUT), picked, "nothing is written");
+        assert_ne!(r.text(PLAIN), plain);
+
+        let next = r.editor.undo(owner(), None);
+        next.unwrap_or_else(|e| panic!("{}", e.words));
+        assert_eq!(r.text(PLAIN), plain, "the older edit is undone");
+        assert_eq!(r.text(SCOUT), picked);
+    }
+}
+
+/// With no older edit of its file, a refused Undo says nothing of any.
+#[tokio::test]
+async fn a_refused_undo_that_drops_nothing_else_says_nothing_else() {
+    let r = clouded(&model("cloud", HAIKU)).await;
+    r.write("plain", "Other words.");
+    r.pick(ModelSlot::Model, Some((LMSTUDIO, LOADED)));
+    let e = r.editor.undo(owner(), None).unwrap_err();
+    choose_again(&e, ModelSlot::Model, false);
+}
+
+/// When the picks after an edit ended at the bytes that edit wrote, a
+/// refused Undo leaves that edit's own Undo in reach.
+#[tokio::test]
+async fn a_refused_undo_keeps_an_edit_the_file_is_back_at() {
+    let r = clouded(&model(LMSTUDIO, LOADED)).await;
+    let before = r.text(SCOUT);
+    r.write("scout", "New words.");
+    let written = r.text(SCOUT);
+    r.pick(ModelSlot::Model, Some(("cloud", HAIKU)));
+    r.pick(ModelSlot::Model, Some((LMSTUDIO, LOADED)));
+    assert_eq!(r.text(SCOUT), written);
+
+    // The confirmed cloud pick between the two is dropped, and said.
+    let e = r.editor.undo(owner(), None).unwrap_err();
+    choose_again(&e, ModelSlot::Model, true);
+    r.editor
+        .undo(owner(), None)
+        .unwrap_or_else(|e| panic!("{}", e.words));
+    assert_eq!(r.text(SCOUT), before);
+}
+
+/// The same for a redo of a confirmed cloud pick that was undone.
+#[tokio::test]
+async fn a_refused_redo_does_not_block_the_older_ones() {
+    let r = clouded("").await;
+    let scout = r.text(SCOUT);
+    r.pick(ModelSlot::Model, Some(("cloud", HAIKU)));
+    r.write("plain", "Other words.");
+    let plain = r.text(PLAIN);
+    r.editor.undo(owner(), None).unwrap();
+    r.editor.undo(owner(), None).unwrap();
+    assert_eq!(r.text(SCOUT), scout);
+    // The pick was undone last, so Redo meets it first.
+    let e = r.editor.redo(owner()).unwrap_err();
+    choose_again(&e, ModelSlot::Model, false);
+    assert_eq!(r.text(SCOUT), scout, "nothing is written");
+
+    r.editor
+        .redo(owner())
+        .unwrap_or_else(|e| panic!("{}", e.words));
+    assert_eq!(r.text(PLAIN), plain, "the other edit is put back");
+}
+
+/// Only a person sets or tests: an agent is refused, nothing is written and
+/// nothing is sent.
+#[tokio::test]
+async fn an_agent_neither_sets_nor_tests() {
+    let wire = LocalWire::both_running();
+    let r = local_rig(&wire, seat("Scout", "Analyst", ""), &[]);
+    let before = r.text(SCOUT);
+    let ask = r.ask(ModelSlot::Model, Some((LMSTUDIO, LOADED)));
+    let e = r.desk.set(agent(), ask, None).unwrap_err();
+    assert_eq!(e.kind, EditRefusalKind::Refused, "{}", e.words);
+    let e = r
+        .desk
+        .test(agent(), test_ask(LMSTUDIO, LOADED, FREE))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind, TestRefusalKind::Refused, "{}", e.words);
+    assert_eq!(r.text(SCOUT), before);
+    assert_eq!(chats(&wire), 0);
+}
+
+// --------------------------------------------------------------- the test
+
+/// Row "Test passes" (acceptance 2): both calls and the claimed image
+/// fixture pass; the three chips are tested with the date, for that Account
+/// and model only, and the tool warning goes.
+#[tokio::test]
+async fn a_passing_test_marks_that_pair_tested() {
+    on_4_december();
+    let wire = LocalWire::both_running();
+    wire.on_each(
+        LMS_CHAT,
+        vec![tool_call(), says(GOOD_JSON), says("LANTERN")],
+    );
+    let r = local_rig(
+        &wire,
+        seat("Scout", "Analyst", USES),
+        &[capabilities("lmstudio", LOADED, "    reads_images: true\n")],
+    );
+    let before = r.picker("scout").await;
+    let claimed = row(&before, LMSTUDIO, LOADED);
+    assert_eq!(
+        chip(claimed, "Reads images"),
+        known("Known from models/capabilities.yaml")
+    );
+    assert_eq!(claimed.test_cost.as_deref(), Some(FREE));
+
+    let done = r
+        .desk
+        .test(owner(), test_ask(LMSTUDIO, LOADED, FREE))
+        .await
+        .unwrap();
+    assert!(done.passed, "{:?}", done.lines);
+    assert_eq!(done.lines.len(), 3, "one line a part: {:?}", done.lines);
+    assert!(done.lines[0].starts_with("Tool call passed"));
+    assert!(done.lines[1].starts_with("Schema output passed"));
+    assert!(done.lines[2].starts_with("Reads images passed"));
+    assert_eq!(chats(&wire), 3);
+
+    let after = r.picker("scout").await;
+    let tested = row(&after, LMSTUDIO, LOADED);
+    let want = Some((
+        "tested".to_string(),
+        "Tested on this Mac, 4 Dec 2026".to_string(),
+    ));
+    for label in ["Tools", "Structured output", "Reads images"] {
+        assert_eq!(chip(tested, label), want, "{label}");
+    }
+    assert!(!struggles(tested), "{:?}", tested.warnings);
+    for g in &after.groups {
+        for other in g.rows.iter().filter(|r| r.model != LOADED) {
+            assert!(
+                other.chips.iter().all(|c| c.mark == "known"),
+                "{} › {}: {:?}",
+                g.account,
+                other.model,
+                other.chips
+            );
+        }
+    }
+}
+
+/// Acceptance 2: the image chip needs its own pass. Both calls pass and the
+/// image fixture's word is not named: Reads images stays known.
+#[tokio::test]
+async fn a_failed_image_fixture_leaves_its_chip_known() {
+    on_4_december();
+    let wire = LocalWire::both_running();
+    wire.on_each(
+        LMS_CHAT,
+        vec![tool_call(), says(GOOD_JSON), says("A kettle.")],
+    );
+    let r = local_rig(
+        &wire,
+        seat("Scout", "Analyst", ""),
+        &[capabilities("lmstudio", LOADED, "    reads_images: true\n")],
+    );
+    let done = r
+        .desk
+        .test(owner(), test_ask(LMSTUDIO, LOADED, FREE))
+        .await
+        .unwrap();
+    assert!(
+        done.lines
+            .iter()
+            .any(|l| l.starts_with("Reads images failed")),
+        "{:?}",
+        done.lines
+    );
+    let p = r.picker("scout").await;
+    assert_eq!(
+        chip(row(&p, LMSTUDIO, LOADED), "Reads images"),
+        known("Known from models/capabilities.yaml")
+    );
+}
+
+/// Row "Test fails": prose for the tool call. The sentence says so, the
+/// model's own text is nowhere, and no chip turns tested.
+#[tokio::test]
+async fn a_failing_test_leaves_the_chips_known() {
+    let wire = LocalWire::both_running();
+    wire.on_each(LMS_CHAT, vec![says(PROSE), says(GOOD_JSON)]);
+    let r = local_rig(&wire, seat("Scout", "Analyst", USES), &[]);
+    let done = r
+        .desk
+        .test(owner(), test_ask(LMSTUDIO, LOADED, FREE))
+        .await
+        .unwrap();
+    assert!(!done.passed);
+    assert!(
+        done.sentence
+            .starts_with("Tool call failed: the model answered in prose."),
+        "{}",
+        done.sentence
+    );
+    assert!(!format!("{done:?}").contains("PROSE-CANARY"));
+    let p = r.picker("scout").await;
+    let tried = row(&p, LMSTUDIO, LOADED);
+    assert!(
+        tried.chips.iter().all(|c| c.mark == "known"),
+        "{:?}",
+        tried.chips
+    );
+    assert!(struggles(tried));
+}
+
+/// The latest test decides: one that fails after a pass turns the chips back
+/// to known, and its sentence does not say they stayed.
+#[tokio::test]
+async fn a_failed_test_after_a_pass_turns_the_chips_back() {
+    let wire = LocalWire::both_running();
+    wire.on_each(
+        LMS_CHAT,
+        vec![tool_call(), says(GOOD_JSON), says(PROSE), says(GOOD_JSON)],
+    );
+    let r = local_rig(&wire, seat("Scout", "Analyst", USES), &[]);
+    let ask = || test_ask(LMSTUDIO, LOADED, FREE);
+    assert!(r.desk.test(owner(), ask()).await.unwrap().passed);
+    let mark = |p: &ModelPickerDto| chip(row(p, LMSTUDIO, LOADED), "Tools").map(|(mark, _)| mark);
+    assert_eq!(mark(&r.picker("scout").await).as_deref(), Some("tested"));
+
+    let done = r.desk.test(owner(), ask()).await.unwrap();
+    assert!(!done.passed);
+    assert_ne!(mark(&r.picker("scout").await).as_deref(), Some("tested"));
+    assert!(
+        done.sentence
+            .ends_with("Its Tools and Structured output chips do not read tested."),
+        "{}",
+        done.sentence
+    );
+    assert!(!done.sentence.contains("as before"), "{}", done.sentence);
+}
+
+/// A model the files say calls no tools passed its test here: the seat is no
+/// longer warned, as its row is not. Its other warnings stay.
+#[tokio::test]
+async fn a_passed_test_ends_the_seats_tool_warning() {
+    let wire = LocalWire::both_running();
+    wire.on_each(LMS_CHAT, vec![tool_call(), says(GOOD_JSON)]);
+    let own = format!(
+        "{USES}{}fallback:\n  - account: gone\n    model: m\n",
+        model(LMSTUDIO, LOADED)
+    );
+    let r = local_rig(
+        &wire,
+        seat("Scout", "Analyst", &own),
+        &[capabilities("lmstudio", LOADED, "    tools: false\n")],
+    );
+    let told = |p: &ModelPickerDto, words: &str| p.warnings.iter().any(|w| w.contains(words));
+    let p = r.picker("scout").await;
+    assert!(told(&p, "May struggle") && told(&p, "the Account gone"));
+
+    let ask = test_ask(LMSTUDIO, LOADED, FREE);
+    assert!(r.desk.test(owner(), ask).await.unwrap().passed);
+    let p = r.picker("scout").await;
+    assert!(!told(&p, "May struggle"), "{:?}", p.warnings);
+    assert!(told(&p, "the Account gone"), "{:?}", p.warnings);
+}
+
+/// Row "Not judged": the server is down. The probe's own words, and nothing
+/// stored.
+#[tokio::test]
+async fn a_test_with_no_answer_is_refused_and_not_stored() {
+    let r = local_rig(&LocalWire::new(), seat("Scout", "Analyst", ""), &[]);
+    let e = r
+        .desk
+        .test(owner(), test_ask(LMSTUDIO, LOADED, FREE))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind, TestRefusalKind::Refused);
+    assert!(e.words.contains("not answering"), "{}", e.words);
+    assert_eq!(r.probes(), 0);
+}
+
+/// Row "Cost shown": the words in the body are not the cost now, so nothing
+/// is sent.
+#[tokio::test]
+async fn a_test_at_another_cost_sends_nothing() {
+    let wire = LocalWire::both_running();
+    wire.on_each(LMS_CHAT, vec![tool_call(), says(GOOD_JSON)]);
+    let r = local_rig(&wire, seat("Scout", "Analyst", ""), &[]);
+    for cost in ["Up to 0.04 EUR", ""] {
+        let e = r
+            .desk
+            .test(owner(), test_ask(LMSTUDIO, LOADED, cost))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, TestRefusalKind::CostChanged, "{}", e.words);
+    }
+    assert_eq!(chats(&wire), 0);
+    assert_eq!(r.probes(), 0);
+}
+
+/// A wire whose chat answers wait until the test lets them go.
+struct Gated {
+    wire: Arc<LocalWire>,
+    asked: Semaphore,
+    go: Arc<Semaphore>,
+}
+
+impl Transport for Gated {
+    fn send(&self, hop: Hop) -> BoxFuture<Result<HttpResponse, EgressError>> {
+        let waits = hop.url == LMS_CHAT;
+        let answer = self.wire.send(hop);
+        if !waits {
+            return answer;
+        }
+        self.asked.add_permits(1);
+        let go = self.go.clone();
+        Box::pin(async move {
+            let _open = go.acquire().await;
+            answer.await
+        })
+    }
+}
+
+/// Row "Second test": while one runs, another is refused and sends nothing;
+/// when it ends, a test runs again.
+#[tokio::test]
+async fn a_second_test_waits_its_turn() {
+    let wire = LocalWire::both_running();
+    let pass = || vec![tool_call(), says(GOOD_JSON)];
+    wire.on_each(LMS_CHAT, [pass(), pass()].concat());
+    let gated = Arc::new(Gated {
+        wire: wire.clone(),
+        asked: Semaphore::new(0),
+        go: Arc::new(Semaphore::new(0)),
+    });
+    let files = [
+        ("company.yaml", company("EUR", None)),
+        (SCOUT, seat("Scout", "Analyst", "")),
+    ];
+    let r = rig(home(), &FakeSecretStore::new(), &files, over(gated.clone()));
+    let ask = || test_ask(LMSTUDIO, LOADED, FREE);
+    let first = tokio::spawn(r.desk.test(owner(), ask()));
+    gated.asked.acquire().await.unwrap().forget();
+
+    let e = r.desk.test(owner(), ask()).await.unwrap_err();
+    assert_eq!(e.kind, TestRefusalKind::Running, "{}", e.words);
+    assert_eq!(chats(&wire), 1, "only the first test's call");
+
+    gated.go.add_permits(1);
+    assert!(first.await.unwrap().unwrap().passed);
+    assert!(r.desk.test(owner(), ask()).await.unwrap().passed);
+}
+
+// ------------------------------------------------------------ a cloud test
+
+/// A priced cloud Account, its price high enough to show in cents.
+async fn priced(fake: &Arc<FakeEgress>) -> Rig {
+    let home = home();
+    let keychain = FakeSecretStore::new();
+    add_keyed(&home, &keychain, "cloud", "anthropic", None, KEY).await;
+    let prices = format!(
+        "schema_version: 2\nupdated: 2026-11-25\nmodels:\n  - provider: anthropic\n    model: {HAIKU}\n    input_usd_per_mtok: 7.0\n    output_usd_per_mtok: 33.0\n"
+    );
+    let files = [
+        ("company.yaml", company("USD", None)),
+        (SCOUT, seat("Scout", "Analyst", &model("cloud", HAIKU))),
+        ("models/prices.yaml", prices),
+    ];
+    rig(home, &keychain, &files, faked(fake))
+}
+
+fn replaying() -> Arc<FakeEgress> {
+    let fake = FakeEgress::new();
+    fake.replay(MESSAGES, "anthropic/c4_notes_txt.sse");
+    fake
+}
+
+/// The chat calls a cloud test sent.
+fn sent(fake: &FakeEgress) -> Vec<String> {
+    fake.requests()
+        .into_iter()
+        .filter(|r| r.url == MESSAGES)
+        .map(|r| String::from_utf8_lossy(&r.body).to_string())
+        .collect()
+}
+
+/// Cost of a test: "Up to N.NN USD" is the two calls' reservations rounded
+/// up to a cent. The test runs through the ledger and sends no file (the
+/// model claims images and PDF; DR-288).
+#[tokio::test]
+async fn a_cloud_test_costs_at_most_what_was_shown() {
+    let fake = replaying();
+    let r = priced(&fake).await;
+    r.approve(vec![ApprovedDestination {
+        account_id: "cloud".into(),
+        provider: "anthropic".into(),
+        scheme: "https".into(),
+        host: "api.anthropic.com".into(),
+        port: 443,
+        path: String::new(),
+    }]);
+    let p = r.picker("scout").await;
+    assert_eq!(p.review, None, "its destination is recorded");
+    let shown = row(&p, "cloud", HAIKU).test_cost.clone().expect("a cost");
+    assert!(sent(&fake).is_empty(), "reading the cost sends nothing");
+    let cents: i64 = shown
+        .strip_prefix("Up to ")
+        .and_then(|s| s.strip_suffix(" USD"))
+        .and_then(|s| s.split_once('.'))
+        .filter(|(_, c)| c.len() == 2)
+        .map(|(u, c)| u.parse::<i64>().unwrap() * 100 + c.parse::<i64>().unwrap())
+        .unwrap_or_else(|| panic!("{shown}"));
+
+    let done = r
+        .desk
+        .test(owner(), test_ask("cloud", HAIKU, &shown))
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.words));
+    assert!(!done.passed, "the recorded reply is prose");
+    let bodies = sent(&fake);
+    assert_eq!(bodies.len(), 2);
+    for body in &bodies {
+        assert!(!body.contains("\"image\"") && !body.contains("\"document\""));
+    }
+
+    let id = am_config::read_company(&r.root)
+        .unwrap()
+        .project_id
+        .unwrap();
+    let db = r.home.places.base.project(&id).state_db();
+    let (calls, reserved): (i64, i64) =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row(
+                "SELECT count(*), sum(reserved_micro_company) FROM probe_spend",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+    assert_eq!(calls, 2, "one reservation a call");
+    let bound = cents * 10_000;
+    assert!(
+        reserved <= bound && bound - reserved < 10_000,
+        "{shown} for {reserved} micro-units reserved"
+    );
+}
+
+/// Row "Unrecorded destination": the picker says so, and a test is refused
+/// before a key is read or anything is sent.
+#[tokio::test]
+async fn an_unreviewed_cloud_account_is_not_tested() {
+    let fake = replaying();
+    let r = priced(&fake).await;
+    let p = r.picker("scout").await;
+    assert!(p.review.as_deref().is_some_and(|w| !w.is_empty()));
+    let cost = row(&p, "cloud", HAIKU)
+        .test_cost
+        .clone()
+        .unwrap_or_default();
+    let e = r
+        .desk
+        .test(owner(), test_ask("cloud", HAIKU, &cost))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind, TestRefusalKind::Refused, "{}", e.words);
+    assert!(sent(&fake).is_empty());
+    assert_eq!(r.probes(), 0);
+    let read = r.secrets.calls();
+    assert!(!read.iter().any(|c| c.starts_with("get:")), "{read:?}");
+}

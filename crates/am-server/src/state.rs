@@ -66,6 +66,8 @@ struct Shared {
     config_editor: Mutex<Option<Arc<dyn crate::config_edit::ConfigEditor>>>,
     /// Story 5.5a: am-app's Accounts desk, released with the writer.
     accounts_desk: Mutex<Option<Arc<dyn crate::accounts::AccountsDesk>>>,
+    /// Story 5.4: am-app's model desk, released with the writer.
+    model_desk: Mutex<Option<Arc<dyn crate::models::ModelDesk>>>,
     run_driver: Mutex<Option<Arc<dyn am_domain::RunDriver>>>,
     budget_source: Option<Arc<dyn BudgetSource>>,
     source_status: Option<Arc<dyn SourceStatus>>,
@@ -112,6 +114,7 @@ pub struct AppStateBuilder {
     import_applier: Option<Arc<dyn crate::import::ImportApplier>>,
     config_editor: Option<Arc<dyn crate::config_edit::ConfigEditor>>,
     accounts_desk: Option<Arc<dyn crate::accounts::AccountsDesk>>,
+    model_desk: Option<Arc<dyn crate::models::ModelDesk>>,
     run_driver: Option<Arc<dyn am_domain::RunDriver>>,
     budget_source: Option<Arc<dyn BudgetSource>>,
     source_status: Option<Arc<dyn SourceStatus>>,
@@ -257,6 +260,14 @@ impl AppStateBuilder {
         self
     }
 
+    /// Story 5.4 (AD-15, AD-31): am-app's model desk, the one way the
+    /// UI-class routes of a seat's model read, set and test it. Without one,
+    /// every such route refuses.
+    pub fn model_desk(mut self, desk: Arc<dyn crate::models::ModelDesk>) -> Self {
+        self.model_desk = Some(desk);
+        self
+    }
+
     /// Allow another origin (the Tauri origin in desktop builds).
     pub fn allow_origin(mut self, origin: &str) -> Self {
         self.extra_origins.push(origin.to_string());
@@ -284,6 +295,7 @@ impl AppStateBuilder {
                 import_applier: Mutex::new(self.import_applier),
                 config_editor: Mutex::new(self.config_editor),
                 accounts_desk: Mutex::new(self.accounts_desk),
+                model_desk: Mutex::new(self.model_desk),
                 run_driver: Mutex::new(self.run_driver),
                 budget_source: self.budget_source,
                 source_status: self.source_status,
@@ -321,6 +333,7 @@ impl AppState {
             import_applier: None,
             config_editor: None,
             accounts_desk: None,
+            model_desk: None,
             run_driver: None,
             budget_source: None,
             source_status: None,
@@ -504,6 +517,15 @@ impl AppState {
             .clone()
     }
 
+    /// Story 5.4: the model desk, if the server was given one.
+    pub(crate) fn model_desk(&self) -> Option<Arc<dyn crate::models::ModelDesk>> {
+        self.shared
+            .model_desk
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Drops the server's handles on the open project's writer and its pin
     /// check (story 3.4), so that once `agentic serve` stops, dropping the
     /// open project releases the store's lock even while a clone of this
@@ -547,6 +569,12 @@ impl AppState {
         // Story 5.5a: so does the Accounts desk (it reads the project).
         self.shared
             .accounts_desk
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        // Story 5.4: so does the model desk.
+        self.shared
+            .model_desk
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();

@@ -17,7 +17,8 @@
 //!
 //! "Changed outside the app" is a file whose bytes on disk differ from what
 //! the app last knew: its newest History entry's bytes, or the bytes it held
-//! when this editor was made when it has no entry.
+//! when this editor was made when it has no entry. The read also names this
+//! Mac's Accounts file (story 5.25); the writes look at the project alone.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -27,14 +28,39 @@ use am_api::{
     DropSourceDto, EditedDto, HistoryDto, HistoryEntryDto, OutsideDto, ProblemDto, ReceivedDto,
     SeatSheetDto, UndoneDto, UntrustedTextDto,
 };
-use am_config::{ConfigEdit, ConfigWriter, EditOp, Severity, WriteError};
+use am_config::{ConfigEdit, ConfigWriter, EditOp, Severity, USER_ACCOUNTS_FILE, WriteError};
+use am_domain::widening::{Widening, WideningConsent};
 use am_domain::{Actor, ConfigHistory, HistoryEntry, HistoryKind};
-use am_server::{ConfigEditor, EditRefusal, EditRefusalKind};
+use am_server::{ConfigEditor, EditRefusal, EditRefusalKind, ModelSlot, SetModelAsk};
 use am_store::{Store, StoreConfigHistory};
+
+use crate::runtime::Places;
+use crate::user::Standing;
 
 /// The editor of the project at `root`, writing through its own config
 /// writer over the project's History.
 pub fn editor(root: &Path, store: &Store) -> Arc<dyn ConfigEditor> {
+    open(root, store)
+}
+
+/// [`editor`], whose outside-change read also names this Mac's Accounts file
+/// (AD-16; story 5.25): a Reload takes that file in too.
+pub fn editor_on_this_mac(places: &Places, root: &Path, store: &Store) -> Arc<dyn ConfigEditor> {
+    open_on_this_mac(places, root, store)
+}
+
+/// [`editor`] as itself. Story 5.4: the model desk writes a pick through the
+/// same one, so a pick and a text edit share Undo and the outside check.
+pub fn open(root: &Path, store: &Store) -> Arc<Editor> {
+    Arc::new(open_editor(root, store, None))
+}
+
+/// [`editor_on_this_mac`] as itself, for the model desk ([`open`]).
+pub fn open_on_this_mac(places: &Places, root: &Path, store: &Store) -> Arc<Editor> {
+    Arc::new(open_editor(root, store, Some(places.clone())))
+}
+
+fn open_editor(root: &Path, store: &Store, places: Option<Places>) -> Editor {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let history = StoreConfigHistory::new(store)
         .map(Arc::new)
@@ -50,18 +76,23 @@ pub fn editor(root: &Path, store: &Store) -> Arc<dyn ConfigEditor> {
             (file, bytes)
         })
         .collect();
-    Arc::new(Editor {
+    Editor {
         root,
         history,
         writer,
         baseline,
         stacks: Mutex::new(Stacks::default()),
-    })
+        places,
+    }
 }
 
 /// A file whose bytes on disk are not what the app last knew: its path, what
 /// it knew and what is there now.
 type Changed = (String, Vec<u8>, Vec<u8>);
+
+/// The labels of a pick (story 5.4), for the toast's words.
+const MODEL: &str = "Model";
+const FALLBACK: &str = "Fallback";
 
 /// One edit this run made, as an undo or a redo names it.
 #[derive(Debug, Clone)]
@@ -78,13 +109,16 @@ struct Stacks {
     labels: BTreeMap<String, String>,
 }
 
-struct Editor {
+/// The project's one editor of this launch; made by [`open`].
+pub struct Editor {
     root: PathBuf,
     history: Result<Arc<StoreConfigHistory>, String>,
     writer: Result<ConfigWriter, String>,
     /// The bytes of every config file when the editor was made.
     baseline: BTreeMap<String, Vec<u8>>,
     stacks: Mutex<Stacks>,
+    /// Where this Mac's Accounts file is, when the banner names it too.
+    places: Option<Places>,
 }
 
 fn refuse(kind: EditRefusalKind, words: impl Into<String>) -> EditRefusal {
@@ -95,7 +129,7 @@ fn refuse(kind: EditRefusalKind, words: impl Into<String>) -> EditRefusal {
 }
 
 /// A seat id that is a plain file name, never a path.
-fn plain_id(id: &str) -> bool {
+pub(crate) fn plain_id(id: &str) -> bool {
     !id.is_empty()
         && id
             .chars()
@@ -199,6 +233,33 @@ fn refusal_of(e: WriteError) -> EditRefusal {
     refuse(kind, words)
 }
 
+/// Takes `target` off `stack`, with the entries of its file that cannot be
+/// undone while it stands: the writer undoes an entry only from the bytes it
+/// wrote, so those down to the first that wrote what the file holds now.
+fn give_up(stack: &mut Vec<Done>, target: &str, entries: &[HistoryEntry]) {
+    let find = |id: &str| entries.iter().find(|e| e.id == id);
+    let refused = find(target);
+    let mut blocked = true;
+    let mut kept: Vec<Done> = Vec::new();
+    for done in stack.drain(..).rev() {
+        if done.entry == target {
+            continue;
+        }
+        if let (Some(e), Some(refused)) = (find(&done.entry), refused)
+            && e.file == refused.file
+            && blocked
+        {
+            if e.after_sha256 != refused.after_sha256 {
+                continue;
+            }
+            blocked = false;
+        }
+        kept.push(done);
+    }
+    kept.reverse();
+    *stack = kept;
+}
+
 impl Editor {
     fn writer(&self) -> Result<&ConfigWriter, EditRefusal> {
         self.writer.as_ref().map_err(|why| {
@@ -256,6 +317,206 @@ impl Editor {
             }
         }
         Ok(out)
+    }
+
+    /// The writer and the file of seat `seat`, refused when there is no such
+    /// seat or its file changed outside the app: such a change waits for
+    /// Reload and is never written over.
+    fn editable(&self, seat: &str) -> Result<(&ConfigWriter, String), EditRefusal> {
+        let file = format!("seats/{seat}.md");
+        if !plain_id(seat) || !self.root.join(&file).is_file() {
+            return Err(refuse(
+                EditRefusalKind::NotFound,
+                format!("There is no seat {seat} in this project. Nothing was written."),
+            ));
+        }
+        let writer = self.writer()?;
+        let outside = self.changed().map_err(|why| {
+            refuse(
+                EditRefusalKind::Failed,
+                format!("History cannot be read: {why}. Nothing was written."),
+            )
+        })?;
+        if outside.iter().any(|(f, _, _)| *f == file) {
+            return Err(refuse(
+                EditRefusalKind::Changed,
+                format!("{file} changed outside the app. Reload it first. Nothing was written."),
+            ));
+        }
+        Ok((writer, file))
+    }
+
+    /// `entry`, just written, as the next thing Undo takes back.
+    fn edited(&self, entry: &HistoryEntry, label: &str) -> EditedDto {
+        let mut stacks = self.stacks();
+        stacks.undo.push(Done {
+            entry: entry.id.clone(),
+        });
+        stacks.redo.clear();
+        stacks.labels.insert(entry.id.clone(), label.to_string());
+        drop(stacks);
+        EditedDto {
+            entry: entry_dto(entry, false, false),
+            sha256: entry.after_sha256.clone(),
+            label: label.to_string(),
+        }
+    }
+
+    /// The refusal of an Undo or a redo of `target`. One that would widen is
+    /// never written; it leaves its stack, so it does not block the older
+    /// ones.
+    fn not_put_back(&self, e: WriteError, target: &str) -> EditRefusal {
+        if !matches!(e, WriteError::Widening { .. }) {
+            return refusal_of(e);
+        }
+        let entries = self.entries().unwrap_or_default();
+        let mut stacks = self.stacks();
+        let Stacks { undo, redo, labels } = &mut *stacks;
+        let mut lost = false;
+        if undo.iter().any(|d| d.entry == target) {
+            let before = undo.len();
+            give_up(undo, target, &entries);
+            lost = before - undo.len() > 1;
+        }
+        if redo.iter().any(|d| d.entry == target) {
+            give_up(redo, target, &entries);
+        }
+        let choose = match labels.get(target).map(String::as_str) {
+            Some(MODEL) => Some("Choose the model again on the seat's sheet."),
+            Some(FALLBACK) => Some(
+                "Choose the fallback again on the seat's sheet; it takes the place of the first one, if there is one.",
+            ),
+            _ => None,
+        };
+        let mut refusal = match choose {
+            Some(choose) => refuse(
+                EditRefusalKind::Refused,
+                format!(
+                    "Putting this back widens what the seat can call, so it needs a confirmation. {choose} Nothing was written."
+                ),
+            ),
+            None => refusal_of(e),
+        };
+        if lost {
+            refusal.words.push_str(" Some earlier changes to this file can no longer be undone here either; Settings › History lists them.");
+        }
+        refusal
+    }
+
+    /// The edit a pick makes in `file`: its model, or its first fallback
+    /// (the others stay; no choice removes it).
+    fn model_edit(&self, file: String, ask: &SetModelAsk) -> Result<ConfigEdit, EditRefusal> {
+        let value = ask
+            .choice
+            .as_ref()
+            .map(|c| serde_json::json!({ "account": c.account, "model": c.model }));
+        let key = |parts: &[&str]| parts.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let op = match (ask.slot, value) {
+            (ModelSlot::Model, Some(value)) => EditOp::Set {
+                path: key(&["model"]),
+                value,
+            },
+            (ModelSlot::Model, None) => {
+                return Err(refuse(
+                    EditRefusalKind::Invalid,
+                    "A seat's model is changed, not removed. Nothing was written.",
+                ));
+            }
+            (ModelSlot::Fallback, value) => {
+                // Counted on the bytes the edit is built on: the writer
+                // refuses it on any others.
+                let loaded = am_config::load(&self.root)
+                    .map_err(|e| refuse(EditRefusalKind::Failed, e.to_string()))?;
+                let count = loaded
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.seats().get(&ask.seat))
+                    .map(|s| s.fallback.len())
+                    .ok_or_else(|| {
+                        refuse(
+                            EditRefusalKind::Invalid,
+                            "The project's config does not load. Nothing was written.",
+                        )
+                    })?;
+                match (value, count) {
+                    (Some(value), 0) => EditOp::Set {
+                        path: key(&["fallback"]),
+                        value: serde_json::Value::Array(vec![value]),
+                    },
+                    (Some(value), _) => EditOp::Set {
+                        path: key(&["fallback", "0"]),
+                        value,
+                    },
+                    (None, 0) => {
+                        return Err(refuse(
+                            EditRefusalKind::NoChange,
+                            "This seat has no fallback. Nothing was written.",
+                        ));
+                    }
+                    (None, 1) => EditOp::Remove {
+                        path: key(&["fallback"]),
+                    },
+                    (None, _) => EditOp::Remove {
+                        path: key(&["fallback", "0"]),
+                    },
+                }
+            }
+        };
+        Ok(ConfigEdit {
+            file,
+            ops: vec![op],
+            body: None,
+        })
+    }
+
+    /// Story 5.4: every check of a pick, its diff and what it widens, as the
+    /// writer decides it. Writes nothing.
+    pub(crate) fn plan_model(
+        &self,
+        ask: &SetModelAsk,
+    ) -> Result<(String, Vec<Widening>), EditRefusal> {
+        let (writer, file) = self.editable(&ask.seat)?;
+        let edit = self.model_edit(file, ask)?;
+        let diff = writer
+            .preview_edit(edit.clone(), &ask.before_sha256)
+            .map_err(refusal_of)?;
+        let widenings = writer.classify_edit(&edit).map_err(refusal_of)?;
+        Ok((diff, widenings))
+    }
+
+    /// Story 5.4: the pick, written by `by`; one that widens is refused by
+    /// the writer unless `consent` covers exactly what it widens now.
+    pub(crate) fn set_model(
+        &self,
+        by: Actor,
+        ask: &SetModelAsk,
+        consent: Option<&WideningConsent>,
+    ) -> Result<EditedDto, EditRefusal> {
+        let (writer, file) = self.editable(&ask.seat)?;
+        let edit = self.model_edit(file, ask)?;
+        let sha = &ask.before_sha256;
+        let entry = match consent {
+            Some(consent) => writer.apply_with_audit_confirmed(by, edit, sha, Vec::new(), consent),
+            None => writer.apply_with_audit(by, edit, sha, Vec::new()),
+        }
+        .map_err(refusal_of)?;
+        Ok(self.edited(
+            &entry,
+            match ask.slot {
+                ModelSlot::Model => MODEL,
+                ModelSlot::Fallback => FALLBACK,
+            },
+        ))
+    }
+
+    /// Whether this Mac's Accounts file changed outside the app. Records
+    /// that cannot be read are the Accounts page's and Reload's to say.
+    fn accounts_changed(&self) -> bool {
+        // Read twice: the app's own write may finish during one read.
+        let changed = |p| Standing::read(p).is_ok_and(|s| s.outside_change());
+        self.places
+            .as_ref()
+            .is_some_and(|p| changed(p) && changed(p))
     }
 }
 
@@ -349,27 +610,7 @@ impl ConfigEditor for Editor {
                 ),
             ));
         }
-        let file = format!("seats/{seat}.md");
-        if !plain_id(seat) || !self.root.join(&file).is_file() {
-            return Err(refuse(
-                EditRefusalKind::NotFound,
-                format!("There is no seat {seat} in this project. Nothing was written."),
-            ));
-        }
-        let writer = self.writer()?;
-        // An outside change waits for Reload: never written over.
-        let outside = self.changed().map_err(|why| {
-            refuse(
-                EditRefusalKind::Failed,
-                format!("History cannot be read: {why}. Nothing was written."),
-            )
-        })?;
-        if outside.iter().any(|(f, _, _)| *f == file) {
-            return Err(refuse(
-                EditRefusalKind::Changed,
-                format!("{file} changed outside the app. Reload it first. Nothing was written."),
-            ));
-        }
+        let (writer, file) = self.editable(seat)?;
         let edit = if field == "instructions" {
             let mut body = value.trim_end_matches('\n').to_string();
             body.push('\n');
@@ -397,20 +638,7 @@ impl ConfigEditor for Editor {
         let entry = writer
             .apply_with_audit(by, edit, before_sha256, Vec::new())
             .map_err(refusal_of)?;
-        let label = label_of(field).to_string();
-        {
-            let mut stacks = self.stacks();
-            stacks.undo.push(Done {
-                entry: entry.id.clone(),
-            });
-            stacks.redo.clear();
-            stacks.labels.insert(entry.id.clone(), label.clone());
-        }
-        Ok(EditedDto {
-            entry: entry_dto(&entry, false, false),
-            sha256: entry.after_sha256.clone(),
-            label,
-        })
+        Ok(self.edited(&entry, label_of(field)))
     }
 
     fn undo(&self, by: Actor, entry_id: Option<&str>) -> Result<UndoneDto, EditRefusal> {
@@ -430,7 +658,9 @@ impl ConfigEditor for Editor {
                 })?,
         };
         self.guard_identity(&target, false)?;
-        let entry = writer.undo(by, &target).map_err(refusal_of)?;
+        let entry = writer
+            .undo(by, &target)
+            .map_err(|e| self.not_put_back(e, &target))?;
         let mut stacks = self.stacks();
         stacks.undo.retain(|d| d.entry != target);
         let label = stacks
@@ -463,7 +693,9 @@ impl ConfigEditor for Editor {
                 )
             })?;
         self.guard_identity(&target, false)?;
-        let entry = writer.undo(by, &target).map_err(refusal_of)?;
+        let entry = writer
+            .undo(by, &target)
+            .map_err(|e| self.not_put_back(e, &target))?;
         let mut stacks = self.stacks();
         stacks.redo.retain(|d| d.entry != target);
         let label = stacks
@@ -580,16 +812,24 @@ impl ConfigEditor for Editor {
             .iter()
             .map(|(f, _, a)| (f.clone(), a.clone()))
             .collect();
-        let diff_text: Vec<String> = am_config::file_changes(&before, &after)
+        let mut diff_text: Vec<String> = am_config::file_changes(&before, &after)
             .into_iter()
             .map(|c| c.diff)
             .collect();
+        let mut files: Vec<String> = changed.iter().map(|(f, _, _)| f.clone()).collect();
+        // Reload waits for a project that loads, so this waits too.
+        if problems.is_empty() && self.accounts_changed() {
+            files.push(USER_ACCOUNTS_FILE.to_string());
+            // AD-17: nothing in that file is repeated.
+            diff_text.push(format!(
+                "{USER_ACCOUNTS_FILE}: its lines are not shown here, because a key may have been typed into it. Open the file to see them."
+            ));
+        }
         let diff = (!diff_text.is_empty()).then(|| UntrustedTextDto {
             text: diff_text.join("\n"),
             label: "config:outside:diff".into(),
             untrusted: true,
         });
-        let mut files: Vec<String> = changed.iter().map(|(f, _, _)| f.clone()).collect();
         let state = if !problems.is_empty() {
             if files.is_empty() {
                 files = problems.iter().map(|p| p.file.clone()).collect();

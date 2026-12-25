@@ -87,7 +87,7 @@ mod error_words;
 mod key_check;
 mod migrate;
 mod orphans;
-mod probe;
+pub(crate) mod probe;
 mod probe_files;
 mod remove;
 mod replace_key;
@@ -1572,14 +1572,14 @@ fn tokens_words(reply: &ChatOutcome) -> String {
 // ------------------------------------------------ the local Accounts
 
 /// A reserved local Account's server, as the words name it.
-struct LocalServer {
+pub(crate) struct LocalServer {
     /// `LM Studio` or `Ollama`: the provider column of its row.
-    name: &'static str,
+    pub(crate) name: &'static str,
     /// What to start when it is not answering.
-    start: String,
+    pub(crate) start: String,
 }
 
-fn local_server(id: &str, endpoint: &Endpoint) -> LocalServer {
+pub(crate) fn local_server(id: &str, endpoint: &Endpoint) -> LocalServer {
     if id == LOCAL_LMSTUDIO {
         LocalServer {
             name: "LM Studio",
@@ -1972,7 +1972,7 @@ fn printable(text: &str) -> String {
 /// connection's cause, a block's words) as one line (story 2.4, DR-194):
 /// [`printable`], and a newline written as `\u{000A}`, so a server cannot
 /// add a forged `agentic:` line to a refusal.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     printable(text).replace('\n', "\\u{000A}")
 }
 
@@ -1986,7 +1986,7 @@ fn network_error() -> String {
 /// discovery: printed, because neither command opens a store to audit them
 /// in.
 #[derive(Default)]
-struct Blocks(std::sync::Mutex<Vec<AuditEvent>>);
+pub(crate) struct Blocks(std::sync::Mutex<Vec<AuditEvent>>);
 
 impl AuditSink for Blocks {
     fn record(&self, event: AuditEvent) {

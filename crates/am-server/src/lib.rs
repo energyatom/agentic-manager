@@ -33,6 +33,9 @@
 //! - story 5.5a: `/api/v1/accounts` (UI class), this Mac's Accounts through
 //!   am-app's [`AccountsDesk`]; an add and a remove take two calls and a
 //!   confirm token.
+//! - story 5.4: a seat's models, its pick and "Test this model" (UI class),
+//!   through am-app's [`ModelDesk`]; a pick that widens takes two calls and
+//!   a confirm token.
 //!
 //! Session ids, CSRF values, launch and pairing codes and the CLI token are
 //! held in memory only, compared in constant time, and never logged.
@@ -50,6 +53,7 @@ mod guard;
 mod import;
 mod inbox;
 mod lineage;
+mod models;
 mod open;
 mod org;
 mod pairing;
@@ -78,6 +82,9 @@ pub use events::{EventLog, watch_runs};
 pub use fixture::*;
 pub use import::{ImportApplier, ImportApplyRefusal, ImportPreview, ImportRefusalKind};
 pub use inbox::PinCheck;
+pub use models::{
+    ModelDesk, ModelSlot, SetModelAsk, SetModelPlan, TestModelAsk, TestRefusal, TestRefusalKind,
+};
 pub use open::{BrowserLauncher, OPEN_INTERVAL};
 pub use pairing::{PairingCode, PairingLocked, pairing_terminal, print_pairing_code};
 pub use proposal::{ApplyPreview, ApplyRefusal, ApplyRefusalKind, ProposalApplier};

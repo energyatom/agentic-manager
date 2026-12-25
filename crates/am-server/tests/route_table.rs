@@ -173,6 +173,27 @@ fn expected() -> Vec<RouteSpec> {
             RouteClass::UiClass,
             true,
         ),
+        // Story 5.4: the seat's Model picker, its change (a widening pick
+        // takes a second, confirmed call) and "Test this model". The read
+        // asks local servers and shows Accounts, so it is UI class too.
+        spec(
+            "GET",
+            "/api/v1/seats/{id}/models",
+            RouteClass::UiClass,
+            false,
+        ),
+        spec(
+            "POST",
+            "/api/v1/seats/{id}/model",
+            RouteClass::UiClass,
+            true,
+        ),
+        spec(
+            "POST",
+            "/api/v1/seats/{id}/test-model",
+            RouteClass::UiClass,
+            true,
+        ),
     ]
 }
 

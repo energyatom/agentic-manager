@@ -220,6 +220,8 @@ const CONSENT_SITES: [(&str, &[&str]); 2] = [
             "crates/am-server/src/proposal.rs",
             // Story 4.11b: the import apply route, after its confirm token.
             "crates/am-server/src/import.rs",
+            // Story 5.4: the seat's model route, after its confirm token.
+            "crates/am-server/src/models.rs",
         ],
     ),
     (

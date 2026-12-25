@@ -3,10 +3,12 @@
 //! a network that is a file, so no test reaches a real key or provider.
 //!
 //! `AGENTIC_E2E_ANSWERS` names a JSON file, `{"<METHOD> <url>": {"status":
-//! 200, "body": "…"}}`, read again for each request; any other request
-//! cannot be reached. Beside it, `<file>.log` gets one line for each request
-//! (`request GET <url>`) and each Keychain call (`keychain set <id>`), never
-//! a value.
+//! 200, "body": "…", "type": "…"}}`, read again for each request; any other
+//! request cannot be reached. `type` is the content type, `application/json`
+//! without one. In place of one answer a list may stand (story 5.4): the
+//! first whose `has` is in the request's body, or that has none, answers.
+//! Beside it, `<file>.log` gets one line for each request (`request GET
+//! <url>`) and each Keychain call (`keychain set <id>`), never a value.
 //!
 //! It runs only on a home folder in the temporary folder, so never on the
 //! owner's own. It is built only with am-e2e's feature `e2e-server`, never in a release,
@@ -56,14 +58,34 @@ impl Answers {
         writeln!(file, "{line}").expect("the log is written");
     }
 
-    /// The status and body for `asked`, if the file has them now.
-    fn to(&self, asked: &str) -> Option<(u16, String)> {
+    /// The answer to `asked` with the body `sent`, if the file has one now.
+    fn to(&self, asked: &str, sent: &[u8]) -> Option<Answer> {
         let text = std::fs::read(&self.0).ok()?;
         let all: serde_json::Value = serde_json::from_slice(&text).ok()?;
-        let answer = all.get(asked)?;
-        let status = u16::try_from(answer["status"].as_u64()?).ok()?;
-        Some((status, answer["body"].as_str()?.to_string()))
+        let answer = match all.get(asked)? {
+            serde_json::Value::Array(list) => {
+                let sent = String::from_utf8_lossy(sent);
+                list.iter()
+                    .find(|a| a["has"].as_str().is_none_or(|has| sent.contains(has)))?
+            }
+            one => one,
+        };
+        Some(Answer {
+            status: u16::try_from(answer["status"].as_u64()?).ok()?,
+            body: answer["body"].as_str()?.to_string(),
+            kind: answer["type"]
+                .as_str()
+                .unwrap_or("application/json")
+                .to_string(),
+        })
     }
+}
+
+/// One answer of the file; `kind` is its content type.
+struct Answer {
+    status: u16,
+    body: String,
+    kind: String,
 }
 
 /// The network: the answers file.
@@ -78,16 +100,16 @@ impl EgressClient for FileNetwork {
         };
         let asked = format!("{method} {}", request.url);
         self.0.log(&format!("request {asked}"));
-        let answer = self.0.to(&asked);
+        let answer = self.0.to(&asked, &request.body);
         Box::pin(async move {
-            let Some((status, body)) = answer else {
+            let Some(Answer { status, body, kind }) = answer else {
                 return Err(EgressError::Network("no answer in the file".into()));
             };
             let (send, chunks) = tokio::sync::mpsc::channel(1);
             let _ = send.send(Ok(body.into_bytes())).await;
             Ok(HttpResponse {
                 status,
-                headers: vec![("content-type".into(), "application/json".into())],
+                headers: vec![("content-type".into(), kind)],
                 body: am_net::channel_body(chunks),
             })
         })

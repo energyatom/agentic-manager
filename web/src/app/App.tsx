@@ -165,21 +165,28 @@ function Ready({ org, api, edits, initialOutside, hold, path, navigate, bus, wai
     refreshHold();
   };
 
-  const reload = async () => {
-    if (busy) return;
+  // Answers why nothing was taken in or is to be confirmed, or null: the
+  // banner shows it only while a file changed, and the seat sheet asks too.
+  const reload = async (): Promise<string | null> => {
+    if (busy) return null;
     setBusy(true);
     setRefusal(null);
     const out = await reloadOutside(api, waiter);
     setBusy(false);
-    if (out.kind === "taken-in") return finishReload();
+    if (out.kind === "taken-in") {
+      finishReload();
+      return null;
+    }
     if (out.kind === "refused") {
-      setRefusal(out.fix ? `${out.message} ${out.fix}` : out.message);
+      const words = out.fix ? `${out.message} ${out.fix}` : out.message;
+      setRefusal(words);
       void readOutside();
-      return;
+      return words;
     }
     const { requestId, sentences, words, sourceIdsToType } = out;
     setDialogRefusal(null);
     setReview({ requestId, sentences, words, sourceIdsToType });
+    return null;
   };
 
   const confirm = async (typed: string[]) => {
@@ -229,9 +236,19 @@ function Ready({ org, api, edits, initialOutside, hold, path, navigate, bus, wai
         navigate,
         refreshHold,
         edits,
+        outside,
         openSheet,
       })}
-      {showSheet && <SeatSheet key={sheet} api={api} seatId={sheet} edits={edits} onClose={closeSheet} />}
+      {showSheet && (
+        <SeatSheet
+          key={sheet}
+          api={api}
+          seatId={sheet}
+          edits={edits}
+          onClose={closeSheet}
+          brain={{ waiter, onReview: reload, onManageAccounts: () => navigate("/models") }}
+        />
+      )}
       <UndoToast edits={edits} />
       {review !== null && (
         <WideningDialog

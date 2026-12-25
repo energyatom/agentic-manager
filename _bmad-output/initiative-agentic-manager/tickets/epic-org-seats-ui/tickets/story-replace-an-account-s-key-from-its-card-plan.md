@@ -3,7 +3,7 @@ title: "Replace an Account's key from its card (5.21)"
 type: feature
 ticket: 21
 created: '2026-12-25'
-status: in-review
+status: built
 baseline_revision: 'abb3eb1879e1bcb2a10f27cb67686221ba4ec5f5'
 route: full
 route_source: auto
@@ -32,7 +32,7 @@ deferred:
     location: >-
       web/src/accounts/calls.ts, confirm
     severity: medium
-source_seal: 7dd005d72df75661abd791c35eba9f5dbab86cef51d86fd225a78be58087aa90
+source_seal: f68cef4b5de2b635f97d4cace1ff59c04c97c26eb37f15e698830f1aa2f22806
 ---
 
 <intent-contract>
@@ -345,7 +345,9 @@ Not written: the rewrites of `crates/am-app/tests/accounts_card.rs`, `crates/am-
 - **Files:** `am-api` (`ReplaceKeyBody`), `am-server` (route, handler, desk trait), `am-app` (`accounts/{change,add,key_check,card,replace_key}.rs`), `web/src/accounts/{ReplaceDialog,KeyFields,AddDialog,RemoveDialog}.tsx`, `calls.ts`, `AccountsPage.tsx`, generated types, tests.
 - **Review:** two rounds, 10 findings: 9 patched (medium 4, low 5), 1 low rejected (reason in the log). One older gap deferred (frontmatter). No follow-up review recommended: no patched finding was high.
 - **Verification (last run, after the round 2 patches):** `am-api`, `am-app`, `am-server`, `am-e2e`: 2646 of 2647 passed, 6 skipped. The failure was our own `a_change_while_the_key_is_checked_stops_it`, which relied on a 4 s reply delay on a loaded machine; the reply is now held until the change is done, and the two new trust files pass (19). Clippy, fmt, check-deps and `gen-types --check` clean. Web: 262 unit tests, 23 of 23 browser tests in Chrome (DR-442's test failed in the three valid runs before that one). Not run in WebKit, Firefox or Edge: CI does.
-- **Residual risks:** two AD-15 readings wait for the owner before the merge (projects with an owner-run child; an Account never confirmed). A connection lost while an expiring token is renewed also says that the key may have been replaced, though it was not sent.
+- **After the owner's answers (2026-12-25):** the card refuses an Account with no confirmation (`accounts/replace_key.rs`, one comment and a visibility in `change.rs`, the module doc in `accounts.rs`, one trust test replaced). Not reviewed again by a separate reviewer.
+- **Merge of `origin/main` (0a15e42; stories 5.4 and 5.25):** conflicts only in `am-server/src/routes.rs` and `am-server/tests/route_table.rs`, where both sides added routes at the same place; both kept. On the merged tree: clippy, fmt, check-deps and `gen-types --check` clean, 279 web unit tests, 36 of 36 browser tests in Chrome (`accounts`, `replace-key`, `model-picker`), DR-442's test included; the commit gate runs every Rust test.
+- **Residual risks:** A connection lost while an expiring token is renewed also says that the key may have been replaced, though it was not sent.
 
 ## Design Notes
 
@@ -363,3 +365,4 @@ Not written: the rewrites of `crates/am-app/tests/accounts_card.rs`, `crates/am-
 ## Finishes
 
 - finished 2026-12-25T11:03:52Z, source 7dd005d72df7
+- finished 2026-12-25T14:41:39Z, source f68cef4b5de2

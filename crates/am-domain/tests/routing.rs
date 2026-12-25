@@ -641,15 +641,16 @@ fn the_model_list_groups_by_account_with_local_first() {
     let ids: Vec<&str> = groups.iter().map(|g| g.account.as_str()).collect();
     assert_eq!(
         ids,
-        vec![LMSTUDIO, OLLAMA, "aaa-cloud", "anthropic", "bench"]
+        vec![LMSTUDIO, OLLAMA, "bench", "aaa-cloud", "anthropic"],
+        "every Account on this Mac before every cloud one (story 5.4)"
     );
     let labels: Vec<&str> = groups.iter().map(|g| g.label.as_str()).collect();
     assert_eq!(
         labels,
-        vec!["LM Studio", "Ollama", "Early", "Anthropic", "bench"]
+        vec!["LM Studio", "Ollama", "bench", "Early", "Anthropic"]
     );
     let local: Vec<bool> = groups.iter().map(|g| g.local).collect();
-    assert_eq!(local, vec![true, true, false, false, true]);
+    assert_eq!(local, vec![true, true, true, false, false]);
 
     let group = |id: &str| groups.iter().find(|g| g.account == id).unwrap();
     let names = |id: &str| -> BTreeSet<String> {

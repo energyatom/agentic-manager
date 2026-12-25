@@ -5,6 +5,7 @@ import type { ReactNode } from "react";
 import type { Api } from "../api/client";
 import type { ConfigHoldDto } from "../api/generated/ConfigHoldDto";
 import type { OrgDto } from "../api/generated/OrgDto";
+import type { OutsideDto } from "../api/generated/OutsideDto";
 import type { TokenWaiter } from "../confirm/confirm";
 import type { EventBus } from "../api/events";
 import { AccountsPage } from "../pages/AccountsPage";
@@ -15,6 +16,8 @@ import { OrgRoute } from "../pages/OrgRoute";
 import type { EditsStore } from "../sheet/edits";
 
 export interface RouteContext {
+  /** Story 5.25: what the banner shows (null when it could not be read). */
+  outside: OutsideDto | null;
   /** Story 5.3: the edit session the sheet, the toast and History share. */
   edits: EditsStore;
   /**
@@ -55,7 +58,14 @@ export const ROUTES: AppRoute[] = [
   {
     path: "/models",
     label: "Models & Costs",
-    render: ({ api, waiter }) => <AccountsPage api={api} waiter={waiter} />,
+    // Read again after a Reload, and when a file changed or was put back.
+    render: ({ api, waiter, edits, outside }) => (
+      <AccountsPage
+        api={api}
+        waiter={waiter}
+        revision={`${edits.getSnapshot().revision} ${outside?.files.join() ?? ""}`}
+      />
+    ),
   },
   // Story 5.3: Settings, whose first page is History (config changes, Undo, Restore).
   {

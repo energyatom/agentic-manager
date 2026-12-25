@@ -284,6 +284,15 @@ fn and_list(items: &[String]) -> String {
     }
 }
 
+/// The warning of a seat whose tool grants its model may not serve.
+pub fn struggles(seat: &SeatInput) -> String {
+    format!(
+        "May struggle with tool calls — {} uses {}.",
+        seat.name,
+        and_list(&seat.uses)
+    )
+}
+
 /// Resolve one seat. Never fails.
 pub fn resolve_seat(seat: &SeatInput, facts: &RouteFacts) -> SeatRoute {
     let mut route = SeatRoute {
@@ -368,10 +377,7 @@ pub fn resolve_seat(seat: &SeatInput, facts: &RouteFacts) -> SeatRoute {
         }
         let fact = fact_of(&m, facts);
         if fact.tools == Some(false) && !seat.uses.is_empty() {
-            route.warnings.push(format!(
-                "May struggle with tool calls — {name} uses {}.",
-                and_list(&seat.uses)
-            ));
+            route.warnings.push(struggles(seat));
         }
         if fact.thinks == Some(true) {
             route.notes.push(format!(
@@ -405,8 +411,34 @@ pub fn cost_of(choice: &ModelChoice, facts: &RouteFacts) -> Cost {
         .unwrap_or(Cost::Unpriced)
 }
 
+/// What a person should know before choosing `choice` for `seat` (story
+/// 5.4), in words; the row stays selectable. `tools` is what is known of its
+/// tool calls, and `tested` whether a passed probe says they work here.
+pub fn row_warnings(
+    seat: &SeatInput,
+    choice: &ModelChoice,
+    tools: Option<bool>,
+    tested: bool,
+    facts: &RouteFacts,
+) -> Vec<String> {
+    let cost = cost_of(choice, facts);
+    let mut warnings = Vec::new();
+    // A model on this Mac is trusted with tools only once it passed here.
+    let unproven = tools == Some(false) || cost == Cost::Local;
+    if !seat.uses.is_empty() && !tested && unproven {
+        warnings.push(struggles(seat));
+    }
+    // DR-181: a run reserves each cloud call at its price.
+    if cost == Cost::Unpriced && on_this_mac(&choice.account, facts) {
+        warnings.push("Runs refuse this model until models/prices.yaml has a price for it.".into());
+    }
+    warnings
+}
+
 /// The picker's list: one group per Account, the reserved two first, then
-/// this Mac's Accounts by id.
+/// this Mac's other local Accounts by id, then the cloud ones by id (story
+/// 5.4). A listed Account's rows are the models a seat, the company default
+/// or a price names, and those `facts.models` knows for it.
 pub fn model_list(seats: &[SeatInput], facts: &RouteFacts) -> Vec<AccountGroup> {
     // Each role's Recommended choice, for the marks.
     let mut marks: BTreeMap<ModelChoice, BTreeSet<String>> = BTreeMap::new();
@@ -445,7 +477,7 @@ pub fn model_list(seats: &[SeatInput], facts: &RouteFacts) -> Vec<AccountGroup> 
 
     let mut accounts: Vec<&AccountFact> =
         facts.accounts.iter().filter(|a| !reserved(&a.id)).collect();
-    accounts.sort_by(|a, b| a.id.cmp(&b.id));
+    accounts.sort_by(|a, b| (!a.local, &a.id).cmp(&(!b.local, &b.id)));
     for account in accounts {
         let mut names: BTreeSet<String> = BTreeSet::new();
         for seat in seats {
@@ -460,6 +492,13 @@ pub fn model_list(seats: &[SeatInput], facts: &RouteFacts) -> Vec<AccountGroup> 
         {
             names.insert(d.model.clone());
         }
+        names.extend(
+            facts
+                .models
+                .keys()
+                .filter(|c| c.account == account.id)
+                .map(|c| c.model.clone()),
+        );
         if !account.local {
             for p in &facts.prices {
                 if p.provider == account.provider {

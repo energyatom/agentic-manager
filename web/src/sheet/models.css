@@ -1,0 +1,157 @@
+/* Story 5.4: the seat sheet's Brain section and its Account › Model picker
+   (key-seat-sheet.html §3). DESIGN.md tokens only. */
+
+.model-slot {
+  position: relative;
+}
+
+.model-button {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: var(--control-height);
+  padding: var(--space-1) var(--space-3);
+  border: var(--line-width) solid var(--control);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink);
+  font: var(--weight-regular) var(--body-size) / var(--body-line) var(--font-text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.model-button .model-name {
+  flex: 1;
+}
+
+.model-alone {
+  align-self: flex-start;
+}
+
+.model-picker {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  left: 0;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-1);
+  padding: var(--space-3);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-floating);
+}
+
+.model-list {
+  max-height: calc(var(--hit-target-min) * 16);
+  overflow-y: auto;
+}
+
+.model-group + .model-group {
+  margin-top: var(--space-3);
+}
+
+.model-group-head,
+.model-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+}
+
+.model-group-name {
+  color: var(--ink-2);
+  font-weight: var(--weight-semibold);
+}
+
+.model-option {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-height: var(--hit-target-min);
+  padding: var(--space-2);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+}
+
+.model-option[data-active="true"] {
+  background: var(--surface-2);
+  outline: var(--focus-ring-width) solid var(--accent);
+  outline-offset: calc(var(--focus-ring-width) * -1);
+}
+
+.model-name {
+  font-weight: var(--weight-medium);
+  overflow-wrap: anywhere;
+}
+
+.model-badge {
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-full);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font: var(--weight-medium) var(--caption-size) / var(--caption-line) var(--font-text);
+}
+
+.model-current {
+  margin-left: auto;
+  color: var(--ink-2);
+}
+
+.model-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.model-chip {
+  padding: 0 var(--space-2);
+  border: var(--hairline-width) solid var(--control);
+  border-radius: var(--radius-full);
+  color: var(--ink-2);
+  font: var(--weight-regular) var(--caption-size) / var(--caption-line) var(--font-text);
+}
+
+.model-chip[data-mark="tested"] {
+  color: var(--ok);
+}
+
+.model-cost {
+  color: var(--ink-2);
+  font-size: var(--callout-size);
+  line-height: var(--callout-line);
+}
+
+.model-warning {
+  margin: 0;
+  color: var(--warn);
+  font-size: var(--callout-size);
+  line-height: var(--callout-line);
+  overflow-wrap: anywhere;
+}
+
+.model-review {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.model-result p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.model-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.model-dialogs {
+  display: contents;
+}

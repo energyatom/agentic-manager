@@ -90,6 +90,8 @@ pub enum Known {
     Prices,
     /// A model on this Mac, free.
     Local,
+    /// What a local server's own model list says (story 5.4).
+    LocalList,
 }
 
 impl Known {
@@ -99,6 +101,7 @@ impl Known {
             Known::Project => "models/capabilities.yaml",
             Known::Prices => "models/prices.yaml",
             Known::Local => "local",
+            Known::LocalList => "local server's own list",
         }
     }
 }
@@ -310,7 +313,7 @@ pub fn chips(
 }
 
 /// `131072` as `131,072`.
-fn thousands(n: u64) -> String {
+pub fn thousands(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
