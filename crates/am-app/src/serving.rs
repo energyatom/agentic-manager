@@ -55,8 +55,11 @@ pub(crate) fn current_snapshot(
         Ok(snapshot) => snapshot,
         Err(words) => return Err(outside.err().unwrap_or(words)),
     };
-    let held = crate::grant_hold::check_reader(grants, root, &snapshot, not_done)
-        .and_then(|()| crate::grant_hold::check_destinations(grants, places, &snapshot, not_done));
+    let button = || crate::grant_hold::dialog_button(places, root, grants, history);
+    let held = crate::grant_hold::check_reader(grants, root, &snapshot, &button, not_done)
+        .and_then(|()| {
+            crate::grant_hold::check_destinations(grants, places, &snapshot, &button, not_done)
+        });
     if let Err(held) = held {
         return Err(match outside {
             Err(changed) => format!("{held}\n{changed}"),

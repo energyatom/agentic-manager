@@ -42,7 +42,7 @@ async function hold(request: APIRequestContext, served: Served) {
     headers: { "x-am-cli-token": served.cliToken() },
   });
   expect(r.status()).toBe(200);
-  return (await r.json()) as { held: boolean; firstLoad: boolean; widenings: Array<{ text: string }> };
+  return (await r.json()) as { held: boolean; firstLoad: boolean; widenings: Array<{ text: string }>; words: string };
 }
 
 /** The runs the server knows, as the CLI asks them. */
@@ -83,6 +83,8 @@ test.describe("a project held for a widening seat file", () => {
     const before = await hold(request, served);
     expect(before.held).toBe(true);
     expect(before.widenings).toHaveLength(3);
+    // Story 4.55: the hold's words name the button the dialog shows below.
+    expect(before.words).toContain("Review it in the app (Reload) before anything runs: click 'Yes, apply all 3'");
 
     await signIn(page, served);
 

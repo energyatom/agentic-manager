@@ -44,6 +44,9 @@ use am_testkit::{FakeLlm, FakeProjectIdentity, FakeTerminal, ScriptedTurn};
 const CLOCK: &str = "2026-12-17T09:00:00Z";
 /// The words every hold refusal carries (`am_app::grant_hold::HOLD_FIX`).
 const HOLD: &str = "Review it in the app (Reload)";
+/// Story 4.55 (DR-431): the dialog's button for the three changes [`WIDENED`]
+/// makes (the host, the capability and the tool it gives).
+const BUTTON: &str = "before anything runs: click 'Yes, apply all 3'";
 /// The publish step's seat, widened by hand: a host and a capability.
 const SEAT: &str = "seats/second.md";
 const PLAIN: &str = "---\n";
@@ -276,6 +279,7 @@ fn assert_held(ran: &Ran) {
     assert_ne!(ran.code, 0, "{}", ran.all());
     assert!(ran.all().contains(HOLD), "the hold's words: {}", ran.all());
     assert!(ran.all().contains(HOST_SENTENCE), "{}", ran.all());
+    assert!(ran.all().contains(BUTTON), "{}", ran.all());
 }
 
 /// (a) `agentic resume` of the run whose approve was recorded (as the API's
@@ -357,4 +361,5 @@ async fn the_servers_pin_check_is_held() {
     let words = checked.expect_err("the pin check passes a held project");
     assert!(words.contains(HOLD), "{words}");
     assert!(words.contains(HOST_SENTENCE), "{words}");
+    assert!(words.contains(BUTTON), "{words}");
 }

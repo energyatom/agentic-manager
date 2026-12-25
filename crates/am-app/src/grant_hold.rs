@@ -57,14 +57,6 @@ use crate::runtime::Places;
 /// What every hold refusal asks of the person.
 pub const HOLD_FIX: &str = "Review it in the app (Reload) before anything runs";
 
-/// The approved set, or why it cannot be trusted.
-fn approved_of(store: &Store) -> Result<Option<ApprovedGrantSet>, String> {
-    store
-        .reader()
-        .and_then(|r| r.approved_grant_set())
-        .map_err(|e| e.to_string())
-}
-
 /// Story 4.18c (ticket 18: the Inbox says why; AD-16, AD-28): raises one
 /// `config_held` notice for a hold, its `words` stored as untrusted detail.
 /// The store checks and writes in one transaction: while one is open, its
@@ -113,9 +105,62 @@ pub fn announce_hold(reloader: &dyn ConfigReloader, store: &Store, say: &mut dyn
     }
 }
 
-/// The words of a hold: why, each widening's sentence, the fix and
-/// `not_done`.
-pub fn hold_words(first_load: bool, widenings: &[Widening], not_done: &str) -> String {
+/// The fix of a hold that lists its changes. Story 4.55 (DR-431; AD-16):
+/// with the dialog's button to click, since Return in that dialog keeps
+/// current access.
+fn listed_fix(button: Option<String>) -> String {
+    match button {
+        Some(label) => format!("{HOLD_FIX}: click '{label}'"),
+        None => HOLD_FIX.to_string(),
+    }
+}
+
+/// Story 4.55: the confirmation dialog's button for `count` changes, as the
+/// web's `confirmLabel` names it (`web/src/confirm/confirm.ts`); none for no
+/// change.
+fn confirm_label(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("Yes, allow this access".to_string()),
+        n => Some(format!("Yes, apply all {n}")),
+    }
+}
+
+/// Story 4.55: the button the dialog shows for the project at `root` as it
+/// is on disk now, counted on the preview the dialog itself lists; none
+/// when the Reload would be refused, so no dialog opens. That includes a
+/// `project_id` changed on disk: the id counts only when this Mac's record
+/// of it names this folder.
+pub(crate) fn dialog_button(
+    places: &Places,
+    root: &Path,
+    reader: &am_store::Reader,
+    history: &dyn ConfigHistory,
+) -> Option<String> {
+    let id = am_config::read_company(root).ok()?.project_id?;
+    let record = crate::runtime::read_record(&places.base.project(&id))?;
+    if record.root.path != root.canonicalize().ok()? {
+        return None;
+    }
+    let project_id = id.to_string();
+    let view = View {
+        places,
+        root,
+        project_id: &project_id,
+        reader,
+        history,
+    };
+    view.button(&view.look().ok()?)
+}
+
+/// The words of a hold: why, each widening's sentence, the fix (with the
+/// dialog's `button`, when there is one) and `not_done`.
+fn hold_words(
+    first_load: bool,
+    widenings: &[Widening],
+    button: Option<String>,
+    not_done: &str,
+) -> String {
     let why = if first_load {
         "this project has not been confirmed on this Mac yet, and its config grants"
     } else {
@@ -125,7 +170,7 @@ pub fn hold_words(first_load: bool, widenings: &[Widening], not_done: &str) -> S
         .iter()
         .map(|w| format!("- {}", w.sentence))
         .collect();
-    let mut words = format!("{why}:\n{}\n{HOLD_FIX}", list.join("\n"));
+    let mut words = format!("{why}:\n{}\n{}", list.join("\n"), listed_fix(button));
     if !not_done.is_empty() {
         words.push_str(&format!(". {not_done}"));
     }
@@ -135,7 +180,9 @@ pub fn hold_words(first_load: bool, widenings: &[Widening], not_done: &str) -> S
 /// Story 4.18a: refuses a start on `snapshot` (the project at `root`, as
 /// the start is about to use it) while it widens anything beyond the
 /// store's approved grant set, or while that set cannot be read (fail
-/// closed); `not_done` ends the words.
+/// closed); `not_done` ends the words. It has no places, so it names no
+/// button (story 4.55); every start goes through [`check_all`] or
+/// `serving::current_snapshot`, which do.
 pub fn check(
     store: &Store,
     root: &Path,
@@ -147,15 +194,17 @@ pub fn check(
             "the record of what a person approved for this project cannot be read ({e}), so nothing it approves is used. {HOLD_FIX}. {not_done}"
         )
     })?;
-    check_reader(&reader, root, snapshot, not_done)
+    check_reader(&reader, root, snapshot, &|| None, not_done)
 }
 
 /// [`check`] reading the approved set through `reader` (a read connection
-/// of the project's store, as the server's pin check keeps one).
+/// of the project's store, as the server's pin check keeps one). `button`
+/// is asked only when it holds: the dialog's button ([`dialog_button`]).
 pub(crate) fn check_reader(
     reader: &am_store::Reader,
     root: &Path,
     snapshot: &ConfigSnapshot,
+    button: &dyn Fn() -> Option<String>,
     not_done: &str,
 ) -> Result<(), String> {
     let approved = reader.approved_grant_set().map_err(|e| e.to_string());
@@ -181,7 +230,7 @@ pub(crate) fn check_reader(
     if found.is_empty() {
         return Ok(());
     }
-    Err(hold_words(approved.is_none(), &found, not_done))
+    Err(hold_words(approved.is_none(), &found, button(), not_done))
 }
 
 /// Story 4.18b (PR 211 question 3): for each document id `current`
@@ -317,7 +366,8 @@ fn recorded_of(reader: &am_store::Reader) -> Recorded {
 }
 
 /// Story 4.18b and review round 1 of PR 217 (item 9): the words of the
-/// destination hold, ending with [`HOLD_FIX`], or none: a record that
+/// destination hold, ending with [`HOLD_FIX`] (and the dialog's `button`
+/// when it lists changes, story 4.55), or none: a record that
 /// cannot be trusted; a latest version with no record while the project
 /// uses an Account a run may call only through one; a used Account whose
 /// recorded destination is not the one it has now.
@@ -325,6 +375,7 @@ fn destination_hold(
     recorded: &Recorded,
     now: &BTreeMap<String, ApprovedDestination>,
     needing: &[ApprovedDestination],
+    button: &dyn Fn() -> Option<String>,
 ) -> Option<String> {
     match recorded {
         Err(e) => Some(format!(
@@ -343,16 +394,18 @@ fn destination_hold(
                 })
                 .collect();
             Some(format!(
-                "this project's approved record was made before the app recorded where its Accounts send their calls, and its config uses Accounts that are called only where a person approved:\n{}\n{HOLD_FIX}",
-                list.join("\n")
+                "this project's approved record was made before the app recorded where its Accounts send their calls, and its config uses Accounts that are called only where a person approved:\n{}\n{}",
+                list.join("\n"),
+                listed_fix(button())
             ))
         }
         Ok(Some(map)) => {
             let moved = moved_words(map, now);
             (!moved.is_empty()).then(|| {
                 format!(
-                    "this Mac's Accounts changed where this project's calls go:\n{}\n{HOLD_FIX}",
-                    moved.join("\n")
+                    "this Mac's Accounts changed where this project's calls go:\n{}\n{}",
+                    moved.join("\n"),
+                    listed_fix(button())
                 )
             })
         }
@@ -386,6 +439,7 @@ pub(crate) fn check_destinations(
     reader: &am_store::Reader,
     places: &Places,
     snapshot: &ConfigSnapshot,
+    button: &dyn Fn() -> Option<String>,
     not_done: &str,
 ) -> Result<(), String> {
     let recorded = recorded_of(reader);
@@ -394,7 +448,7 @@ pub(crate) fn check_destinations(
         .iter()
         .map(|(id, (d, _))| (id.clone(), d.clone()))
         .collect();
-    let Some(mut words) = destination_hold(&recorded, &now, &needing_record(&used)) else {
+    let Some(mut words) = destination_hold(&recorded, &now, &needing_record(&used), button) else {
         return Ok(());
     };
     if !not_done.is_empty() {
@@ -411,13 +465,17 @@ pub(crate) fn check_all(
     snapshot: &ConfigSnapshot,
     not_done: &str,
 ) -> Result<(), String> {
-    check(store, root, snapshot, not_done)?;
     let reader = store.reader().map_err(|e| {
         format!(
-            "the record of what a person approved for this project cannot be read ({e}). {HOLD_FIX}. {not_done}"
+            "the record of what a person approved for this project cannot be read ({e}), so nothing it approves is used. {HOLD_FIX}. {not_done}"
         )
     })?;
-    check_destinations(&reader, places, snapshot, not_done)
+    let button = || {
+        let history = StoreConfigHistory::new(store).ok()?;
+        dialog_button(places, root, &reader, &history)
+    };
+    check_reader(&reader, root, snapshot, &button, not_done)?;
+    check_destinations(&reader, places, snapshot, &button, not_done)
 }
 
 /// The server's config reloader over the project at `root` (its id
@@ -503,12 +561,53 @@ impl Reloader {
         StoreConfigHistory::new(&self.store).map_err(failed)
     }
 
-    fn look(&self) -> Result<Looked, ReloadRefusal> {
-        let files = am_config::grant_files(&self.root);
-        let approved = approved_of(&self.store);
+    /// Runs `f` on a view of the project now.
+    fn viewed<T>(
+        &self,
+        f: impl FnOnce(&View<'_>) -> Result<T, ReloadRefusal>,
+    ) -> Result<T, ReloadRefusal> {
         let history = self.history()?;
-        let outside = am_config::outside_changes(&self.root, &history).map_err(failed)?;
-        let snapshot = match am_config::snapshot_of_files(&self.root, files.clone()) {
+        let reader = self.store.reader().map_err(failed)?;
+        f(&View {
+            places: &self.places,
+            root: &self.root,
+            project_id: &self.project_id,
+            reader: &reader,
+            history: &history,
+        })
+    }
+
+    fn look(&self) -> Result<Looked, ReloadRefusal> {
+        self.viewed(|v| v.look())
+    }
+
+    fn preview(&self, looked: &Looked) -> Result<ReloadPreview, ReloadRefusal> {
+        self.viewed(|v| v.preview(looked))
+    }
+}
+
+/// What a look at the project, and the preview the dialog lists, read: the
+/// server's Reload and (story 4.55) a refused start's words use the same.
+struct View<'a> {
+    places: &'a Places,
+    root: &'a Path,
+    project_id: &'a str,
+    reader: &'a am_store::Reader,
+    history: &'a dyn ConfigHistory,
+}
+
+impl View<'_> {
+    /// Story 4.55: the button the dialog shows for `looked`; none when its
+    /// Reload would be refused.
+    fn button(&self, looked: &Looked) -> Option<String> {
+        confirm_label(self.preview(looked).ok()?.widenings.len())
+    }
+
+    fn look(&self) -> Result<Looked, ReloadRefusal> {
+        let files = am_config::grant_files(self.root);
+        let approved = self.reader.approved_grant_set().map_err(|e| e.to_string());
+        let outside = am_config::outside_changes(self.root, self.history).map_err(failed)?;
+        let snapshot = match am_config::snapshot_of_files(self.root, files.clone()) {
             Ok(loaded) => match loaded.snapshot {
                 Some(s) => Ok(s),
                 None => {
@@ -523,10 +622,9 @@ impl Reloader {
             },
             Err(e) => Err(e.to_string()),
         };
-        let reader = self.store.reader().map_err(failed)?;
-        let recorded = recorded_of(&reader);
+        let recorded = recorded_of(self.reader);
         let used = match &snapshot {
-            Ok(snap) => used_now(&self.places, snap),
+            Ok(snap) => used_now(self.places, snap),
             Err(_) => BTreeMap::new(),
         };
         let needing = needing_record(&used);
@@ -552,7 +650,7 @@ impl Reloader {
         // no History entry (`UserReader::open`), so `outside_change` is
         // false; any error is a store that cannot be read, never "no
         // change", and the Reload is refused.
-        let standing = crate::user::Standing::read(&self.places).map_err(|e| {
+        let standing = crate::user::Standing::read(self.places).map_err(|e| {
             failed(format!(
                 "this Mac's Accounts records cannot be read ({e}), so whether its Accounts file changed outside the app cannot be told"
             ))
@@ -592,16 +690,16 @@ impl Reloader {
         }))
     }
 
-    fn widenings_of(&self, looked: &Looked, reader: &am_store::Reader) -> Vec<Widening> {
+    fn widenings_of(&self, looked: &Looked) -> Vec<Widening> {
         let Ok(snap) = &looked.snapshot else {
             return Vec::new();
         };
         let owners = match &looked.approved {
-            Ok(Some(set)) => last_owners(reader, &self.root, set, snap).unwrap_or_default(),
+            Ok(Some(set)) => last_owners(self.reader, self.root, set, snap).unwrap_or_default(),
             _ => BTreeMap::new(),
         };
         am_config::held_widenings_with(
-            &self.root,
+            self.root,
             looked.approved_files(),
             snap,
             &Patch::plain().with_last_owners(owners),
@@ -663,11 +761,11 @@ impl Reloader {
                 "Nothing to reload: the config files on disk are what a person approved on this Mac, and no change made outside the app waits. Nothing was written.",
             ));
         }
-        let on_disk = am_config::read_company(&self.root)
+        let on_disk = am_config::read_company(self.root)
             .ok()
             .and_then(|c| c.project_id)
             .map(|id| id.to_string());
-        if on_disk.as_deref() != Some(self.project_id.as_str()) {
+        if on_disk.as_deref() != Some(self.project_id) {
             return Err(refuse(
                 ReloadRefusalKind::IdentityChange,
                 format!(
@@ -702,8 +800,7 @@ impl Reloader {
             ));
         }
         let diff: Vec<String> = changes.iter().map(|c| c.diff.clone()).collect();
-        let reader = self.store.reader().map_err(failed)?;
-        let mut widenings = self.widenings_of(looked, &reader);
+        let mut widenings = self.widenings_of(looked);
         if let Some(user) = &looked.user {
             widenings.extend(user.widenings.iter().cloned());
         }
@@ -729,7 +826,9 @@ impl Reloader {
             files_hash,
         })
     }
+}
 
+impl Reloader {
     /// The `outside_edit` History entries of the files changed outside the
     /// app since its last write of each.
     fn outside_edits(
@@ -993,7 +1092,8 @@ impl Reloader {
                 looked.outside.join(", ")
             )
         });
-        let destination = destination_hold(&looked.recorded, &looked.now, &looked.needing);
+        let button = || self.viewed(|v| Ok(v.button(&looked))).ok().flatten();
+        let destination = destination_hold(&looked.recorded, &looked.now, &looked.needing, &button);
         let (held, widenings, words) = match (&looked.approved, &looked.snapshot) {
             (Err(e), _) => (
                 true,
@@ -1029,8 +1129,9 @@ impl Reloader {
                 format!("{}.", destination.clone().unwrap_or_default()),
             ),
             (Ok(_), Ok(_)) => {
-                let reader = self.store.reader().map_err(|e| e.to_string())?;
-                let found = self.widenings_of(&looked, &reader);
+                let found = self
+                    .viewed(|v| Ok(v.widenings_of(&looked)))
+                    .map_err(|e| e.words)?;
                 match (found.is_empty(), outside_words) {
                     (true, None) => (
                         false,
@@ -1039,7 +1140,7 @@ impl Reloader {
                     ),
                     (true, Some(outside)) => (true, Vec::new(), outside),
                     (false, outside) => {
-                        let mut words = hold_words(first_load, &found, "");
+                        let mut words = hold_words(first_load, &found, button(), "");
                         if let Some(outside) = outside {
                             words.push('\n');
                             words.push_str(&outside);
