@@ -229,6 +229,7 @@ function Ready({ org, api, edits, initialOutside, hold, path, navigate, bus, wai
         navigate,
         refreshHold,
         edits,
+        outside,
         openSheet,
       })}
       {showSheet && <SeatSheet key={sheet} api={api} seatId={sheet} edits={edits} onClose={closeSheet} />}
