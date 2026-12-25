@@ -32,7 +32,7 @@ deferred:
     location: >-
       web/src/accounts/calls.ts, confirm
     severity: medium
-source_seal: bbe1867f872a79ccf5f3310f5d5575f2e4187aa78241ec52b17aa2e626304300
+source_seal: d5ec5580cb3d8f4595ff2f864c0486659098be868c817cef50b9fdac95a7dd10
 ---
 
 <intent-contract>
@@ -77,7 +77,7 @@ source_seal: bbe1867f872a79ccf5f3310f5d5575f2e4187aa78241ec52b17aa2e626304300
 | CUT_SHORT | Keychain refuses the delete or the set | no key used; words name the card and the CLI command; the card keeps the button; a second try finishes | 500 `account-failed` |
 | MOVED | the record names another destination than the file | refused in call 1 | 400 |
 | UNCONFIRMED (owner, 2026-12-25) | in the file, keyed, no confirmation on this Mac, no key replacement cut short | refused in call 1, no token, no request, no Keychain call; words name `agentic accounts change <id>` | 400 |
-| INTERRUPTED | a write of the Accounts file was cut short and is not settled | refused in call 1, no token, no request; words say what settles it | 400 |
+| INTERRUPTED | a write of the Accounts file was cut short and is not settled, other than this Account's own replacement in its last step (that is CUT_SHORT) | refused in call 1, no token, no request; words say what settles it | 400 |
 | UNCONFIRMED_LATE | the confirmation is lost after the token, or while the provider is asked | nothing written of this replacement, no Keychain call | 403 or 409 |
 | NO_KEY | reserved, keyless, Ollama, unknown id | refused in call 1; no button | 400 / 404 |
 | LOOPBACK_KEYED | keyed `http://127.0.0.1:8080/v1` | button; checked at that address; replaced | none |
@@ -200,6 +200,19 @@ assertion `left == right` failed: a write cut short: {...,"hostWords":"Calls wil
 ```
 
 A run just before it, with the first test's loop the other way round, failed the same way for its other case (`false: ... left: 200, right: 409`). The cases "listed unconfirmed" and "a change cut short" were already refused: they close the test gap F3 and were never red.
+
+### Red run, a replacement cut short in its last step (2026-12-25, second security review, before the `src/` change)
+
+`cargo nextest run --no-fail-fast -p am-e2e --test widening_account_key_replace`
+
+```
+     Summary [   3.001s] 14 tests run: 13 passed, 1 failed, 0 skipped
+        FAIL am-e2e::widening_account_key_replace a_replacement_cut_short_in_its_last_step_is_finished_from_its_button
+thread 'a_replacement_cut_short_in_its_last_step_is_finished_from_its_button' panicked at crates/am-e2e/tests/trust/support/account_card.rs:218:9:
+assertion `left == right` failed: HTTP/1.1 400 Bad Request
+```
+
+The failing call is the first call of the second try, which must give a token (202).
 
 ### Red run, browser spec (2026-12-25, after stage A, before any `web/src` change)
 
@@ -371,6 +384,11 @@ Not written: the rewrites of `crates/am-app/tests/accounts_card.rs`, `crates/am-
   - `[low]` `[patch]` F3: no card test for an Account listed unconfirmed, a change cut short at the same destination, or a confirmation lost after the token. Added.
   - `[low]` `[owner]` F2: a first confirmation begun in a terminal with `--new-key` and cut short can be finished on the card. Not changed; asked in the PR, accepting it is recommended.
 
+### 2026-12-25 — Security review of the fix (84d1cb4)
+- verdicts: 1 finding, low; no security defect
+- findings:
+  - `[low]` `[patch]` A replacement cut short in its last step leaves its own write unsettled, so the first call refused it, though the card says to finish it there. Real, seen red. Fixed: the first call goes on when every unsettled write only records the new key of this same Account (the pending write carries that record), and the second call's lock settles it, as before F1's fix. Not settled in the first call, which writes nothing (AD-15, the matrix's ASK).
+
 ## Auto Run Result
 
 - **Summary:** every keyed Account's card has "Replace key…": one dialog, the new key checked first, then the command line's own three steps, now shared.
@@ -401,3 +419,4 @@ Not written: the rewrites of `crates/am-app/tests/accounts_card.rs`, `crates/am-
 - finished 2026-12-25T15:33:54Z, source 9fd5b1fd9514
 - finished 2026-12-25T15:45:44Z, source 9fd5b1fd9514
 - finished 2026-12-25T15:46:14Z, source bbe1867f872a
+- finished 2026-12-25T16:08:08Z, source d5ec5580cb3d

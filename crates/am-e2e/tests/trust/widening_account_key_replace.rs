@@ -529,6 +529,55 @@ async fn no_account_without_a_live_confirmation_gets_a_new_key() {
     }
 }
 
+/// CUT_SHORT, in its last step: the record of the new key is not settled. It
+/// is finished from the same button, whose first call still writes nothing;
+/// another Account's button waits until it is settled.
+#[tokio::test]
+async fn a_replacement_cut_short_in_its_last_step_is_finished_from_its_button() {
+    for point in [FailPoint::BeforeRename, FailPoint::AfterRename] {
+        let env = rule12::env();
+        let keychain = FakeSecretStore::new();
+        let wire = wire();
+        add_compat(&env, &keychain, &wire).await;
+        add_anthropic(&env, &keychain, &wire).await;
+        let app = serve(&env, &keychain, &wire, None).await;
+        let mut me = app.browser().await;
+        let ask = unchecked(ACCOUNT_A);
+        let dir = env.places.user.dir();
+        am_app::runtime::testing::fail_writer_at(dir, Some(point));
+        let r = app
+            .confirm(&mut me, REPLACE, &ask, new_key(ACCOUNT_A, KEY_A2))
+            .await;
+        am_app::runtime::testing::fail_writer_at(dir, None);
+        assert_eq!(r.status, 500, "{point:?}: {}", r.body);
+        let card = app.card_of(&me, ACCOUNT_A).await;
+        assert_eq!(card["action"], REPLACE_ACTION, "{point:?}: {card}");
+        let words = card["words"].as_str().unwrap_or_default();
+        assert!(words.contains("did not finish"), "{point:?}: {card}");
+        let before = state(&env);
+        app.store.clear();
+
+        let r = app.post(&me, REPLACE, &replacement(ACCOUNT_C)).await;
+        assert_eq!(r.status, 400, "{point:?}: {}", r.body);
+        assert!(r.body.contains("was interrupted"), "{point:?}: {}", r.body);
+
+        let (first, token) = app.ask(&mut me, REPLACE, &ask).await;
+        let sentence = json_of(&first.body)["sentence"].to_string();
+        let says = "An earlier replacement of it did not finish; this finishes it.";
+        assert!(sentence.contains(says), "{point:?}: {sentence}");
+        assert_eq!(state(&env), before, "{point:?}: nothing written yet");
+        assert!(app.store.calls().is_empty(), "{point:?}: no Keychain call");
+
+        let whole = with(second(&ask, &token), json!({ "key": KEY_A3 }));
+        let r = app.post(&me, REPLACE, &whole).await;
+        assert_eq!(r.status, 200, "{point:?}: {}", r.body);
+        assert_eq!(stored(&keychain, ACCOUNT_A).as_deref(), Some(KEY_A3));
+        let card = app.card_of(&me, ACCOUNT_A).await;
+        assert_eq!(card["state"], "ready", "{point:?}: {card}");
+        app.ask(&mut me, REPLACE, &replacement(ACCOUNT_C)).await;
+    }
+}
+
 /// UNCONFIRMED, after the token was sent: the second call does nothing.
 #[tokio::test]
 async fn a_confirmation_lost_after_the_token_stops_the_replacement() {

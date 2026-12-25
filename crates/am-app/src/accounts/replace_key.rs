@@ -90,6 +90,27 @@ fn confirmed_or_finishes(places: &Places, id: &str, live: bool) -> Result<Option
     Ok(unfinished.is_some_and(|u| u.key_replaced).then_some(true))
 }
 
+/// Whether each unsettled write of the file is the last step of a
+/// replacement of `id`'s key ([`change::replace_entry`]): the file as it was,
+/// with the one record of the new key.
+fn only_records_its_key(standing: &Standing, id: &str) -> bool {
+    standing
+        .pending
+        .iter()
+        .map(|p| &p.intent)
+        .filter(|i| i.file == USER_ACCOUNTS_FILE)
+        .all(|i| {
+            let [note] = i.audit.as_slice() else {
+                return false;
+            };
+            let is = |key: &str, value: &str| note.args.get(key).is_some_and(|v| v == value);
+            i.before_sha256 == i.after_sha256
+                && note.target == id
+                && is("kind", "account_added")
+                && is("confirmation", "typed_id_yes_new_key")
+        })
+}
+
 fn unconfirmed(places: &Places, id: &str, did_not: &str) -> String {
     format!(
         "The Account '{id}' has no confirmation on this Mac (it was never confirmed, was moved here unconfirmed, was removed, or an earlier change did not finish), and replacing a key here never confirms an Account. First confirm where its calls go by changing the Account, with `{}` in a terminal. {did_not}",
@@ -111,8 +132,9 @@ pub(super) fn plan(desk: &Desk, ask: &ReplaceAsk) -> Result<Plan, AccountRefusal
         ));
     }
     // What such a write records of this Account is not known until the lock
-    // settles it, and it may end its confirmation: nothing is asked before.
-    if standing.pending_holds() {
+    // settles it, and it may end its confirmation: nothing is asked before,
+    // unless it is this Account's own replacement, finished here.
+    if standing.pending_holds() && !only_records_its_key(&standing, id) {
         let why = key_use::interrupted_words();
         return Err(no(Kind::Invalid, format!("{why}. {NOT_CHANGED}")));
     }
