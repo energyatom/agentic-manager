@@ -20,6 +20,7 @@
 //! to `agentic status` (`spend`). Story 2.5 adds [`logging`]: the
 //! redacting log sink, the panic hook and the CLI's redacting writers.
 //! Story 4.11 adds [`department`]: `agentic export` and `agentic import`.
+//! Story 5.4 adds [`model_desk`]: the seat sheet's model picker and test.
 #![forbid(unsafe_code)]
 
 // The composition root depends on every adapter (Design Paradigm table); the
@@ -48,6 +49,7 @@ pub mod import_apply;
 pub mod key_use;
 pub mod lineage;
 pub mod logging;
+pub mod model_desk;
 pub mod open_cli;
 pub mod org;
 mod prices;

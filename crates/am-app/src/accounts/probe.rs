@@ -85,6 +85,79 @@ fn part_lines(outcome: &ProbeOutcome) -> Vec<String> {
     .collect()
 }
 
+const NOT_DONE: &str = "Nothing was sent and nothing was stored";
+
+/// What a probe calls, once [`target`]'s checks passed.
+struct Target {
+    id: String,
+    model: String,
+    loaded: LoadedAccounts,
+    reserved: Option<am_domain::Endpoint>,
+    confirmed: Option<crate::key_use::Confirmed>,
+    /// A cloud (or keyed) Account: probed only as a run may call it.
+    cloud: bool,
+}
+
+/// What a probe runs over: an open project's store, and this Mac's adapters.
+pub(crate) struct Over<'a> {
+    pub(crate) places: &'a crate::runtime::Places,
+    pub(crate) secrets: &'a Arc<dyn am_domain::SecretStore>,
+    pub(crate) egress: &'a super::EgressFactory,
+    pub(crate) store: &'a am_store::Store,
+    pub(crate) root: &'a Path,
+    pub(crate) snapshot: &'a am_config::ConfigSnapshot,
+}
+
+/// A judged probe, stored. No text of the model's is in it.
+pub(crate) struct Found {
+    /// `Tool call …` and `Schema output …`, then one a file chip probed.
+    pub(crate) lines: Vec<String>,
+    /// What was not probed, and why.
+    pub(crate) not_probed: Vec<String>,
+    /// The chips that read tested now, and those that stay as they were.
+    pub(crate) tested: Vec<&'static str>,
+    pub(crate) known: Vec<&'static str>,
+    /// Both calls passed.
+    pub(crate) passed: bool,
+    /// The network check's blocks, in words (empty: none).
+    pub(crate) blocks: String,
+}
+
+/// How a probe ended: what is said whatever came of it (a capped window, a
+/// call not settled), and what it found or why nothing was judged.
+struct Ran {
+    said: Vec<String>,
+    found: Result<Found, Stop>,
+}
+
+impl From<Stop> for Ran {
+    fn from(stop: Stop) -> Ran {
+        Ran {
+            said: Vec::new(),
+            found: Err(stop),
+        }
+    }
+}
+
+/// Story 5.4: "Test this model" on a project the app has open: `accounts
+/// probe`'s checks and probe, in its words, with nothing printed.
+pub(crate) async fn probe_open(
+    over: &Over<'_>,
+    id: &str,
+    model: &str,
+) -> (Vec<String>, Result<Found, String>) {
+    let ran = match target(over.places, id, model, over.root) {
+        Ok(target) => run(over, target).await,
+        Err(stop) => stop.into(),
+    };
+    let found = ran
+        .found
+        .map_err(|stop| stop.without_key_as_model(Some(model)).1);
+    (ran.said, found)
+}
+
+/// `agentic accounts probe`: the checks, the project opened, the probe, and
+/// its result printed.
 pub(super) async fn probe(
     ctx: &super::AccountsContext,
     id: &str,
@@ -93,6 +166,91 @@ pub(super) async fn probe(
     out: &mut dyn Write,
 ) -> Result<(), Stop> {
     let places = &ctx.places;
+    let target = target(places, id, model, project)?;
+    // A project waiting for a config migration, or with invalid config, is
+    // refused before it is opened too (review C7).
+    let root = project
+        .canonicalize()
+        .unwrap_or_else(|_| project.to_path_buf());
+    let snapshot = crate::run::snapshot_of(places, &root, project, NOT_DONE)
+        .map_err(|e| Stop(crate::cli::EXIT_ERRORS, e))?;
+    // The project's database holds the result (AD-35): opened as `agentic
+    // stop` opens it, before anything is sent.
+    let req = OpenRequest {
+        root: project.to_path_buf(),
+        confirm_move: false,
+        take_over: false,
+    };
+    let opened = crate::runtime::open_project(
+        places,
+        ctx.identity.as_ref(),
+        &req,
+        &mut crate::run::NoQuestion,
+    )
+    .map_err(|e| {
+        Stop(
+            crate::cli::EXIT_ERRORS,
+            format!(
+                "cannot open the project {}: {e}. {NOT_DONE}",
+                project.display()
+            ),
+        )
+    })?;
+    let over = Over {
+        places,
+        secrets: &ctx.secrets,
+        egress: &ctx.egress,
+        store: &opened.store,
+        root: &root,
+        snapshot: &snapshot,
+    };
+    let ran = run(&over, target).await;
+    for said in &ran.said {
+        let _ = writeln!(out, "agentic: {said}");
+    }
+    let found = ran.found?;
+    for line in found.lines.iter().chain(&found.not_probed) {
+        let _ = writeln!(out, "{line}");
+    }
+    let shown = one_line(model);
+    if found.known.is_empty() {
+        let _ = writeln!(
+            out,
+            "agentic: {id} › {shown} passed the probe; its {} read tested{}",
+            chip_names(&found.tested),
+            found.blocks
+        );
+        Ok(())
+    } else {
+        let also = if found.tested.is_empty() {
+            String::new()
+        } else {
+            format!("; its {} read tested", chip_names(&found.tested))
+        };
+        Err(Stop(
+            crate::cli::EXIT_ERRORS,
+            format!(
+                "{id} › {shown} did not pass the probe; its {} {} known (or not known), as before{also}{}",
+                chip_names(&found.known),
+                if found.known.len() == 1 {
+                    "stays"
+                } else {
+                    "stay"
+                },
+                found.blocks
+            ),
+        ))
+    }
+}
+
+/// Every check of a probe of `model` on the Account `id` made before the
+/// project at `project` is opened; each refuses with nothing sent.
+fn target(
+    places: &crate::runtime::Places,
+    id: &str,
+    model: &str,
+    project: &Path,
+) -> Result<Target, Stop> {
     let (loaded, _) = crate::prices::this_macs_accounts(places);
     let reserved = reserved_local_account(id);
     // Story 4.18d (PR 219 question 1 (a); DR-276, DR-285): a cloud or keyed
@@ -104,7 +262,7 @@ pub(super) async fn probe(
             .accounts
             .get(id)
             .is_some_and(|account| !crate::routing::keyless_loopback(account));
-    let not_done = "Nothing was sent and nothing was stored";
+    let not_done = NOT_DONE;
     // Story 4.43 (DR-274): a listed Ollama Account is not probed in this
     // version (its window and native API are wired for `test` and runs
     // only); refused before the project is opened or anything is sent.
@@ -163,51 +321,47 @@ pub(super) async fn probe(
             ));
         }
     }
-    // A project waiting for a config migration, or with invalid config, is
-    // refused before it is opened too (review C7).
-    let root = project
-        .canonicalize()
-        .unwrap_or_else(|_| project.to_path_buf());
-    let snapshot = crate::run::snapshot_of(places, &root, project, not_done)
-        .map_err(|e| Stop(crate::cli::EXIT_ERRORS, e))?;
-    // The project's database holds the result (AD-35): opened as `agentic
-    // stop` opens it, before anything is sent.
-    let req = OpenRequest {
-        root: project.to_path_buf(),
-        confirm_move: false,
-        take_over: false,
-    };
-    let opened = crate::runtime::open_project(
-        places,
-        ctx.identity.as_ref(),
-        &req,
-        &mut crate::run::NoQuestion,
-    )
-    .map_err(|e| {
-        Stop(
-            crate::cli::EXIT_ERRORS,
-            format!(
-                "cannot open the project {}: {e}. {not_done}",
-                project.display()
-            ),
-        )
-    })?;
-    // Blocks are kept for the words and written to the project's audit log.
-    let blocks = Arc::new(Blocks::default());
-    let sink: Arc<dyn AuditSink> = Arc::new(Both(
-        blocks.clone(),
-        crate::egress::StoreAuditSink::new(opened.store.writer()),
-    ));
+    Ok(Target {
+        id: id.to_string(),
+        model: model.to_string(),
+        loaded,
+        reserved,
+        confirmed,
+        cloud,
+    })
+}
+
+/// The adapter a probe's calls go through.
+struct Wired {
+    provider: Box<dyn LlmProvider>,
+    windows: Option<crate::providers::LocalWindows>,
+    destination: String,
+    /// What a cloud probe's calls are reserved in.
+    ledger: Option<Arc<ProbeLedger>>,
+}
+
+/// [`Wired`] for `target`; a cloud one only after [`cloud_ledger`]'s checks.
+fn wired(over: &Over<'_>, target: &Target, sink: Arc<dyn AuditSink>) -> Result<Wired, Stop> {
+    let Over {
+        places, snapshot, ..
+    } = over;
+    let Target {
+        id,
+        model,
+        loaded,
+        cloud,
+        ..
+    } = target;
     let mut probe_ledger: Option<Arc<ProbeLedger>> = None;
     let (provider, windows, destination): (
         Box<dyn LlmProvider>,
         Option<crate::providers::LocalWindows>,
         String,
-    ) = match (&reserved, confirmed) {
+    ) = match (&target.reserved, &target.confirmed) {
         (Some(_), _) => {
             let directory = crate::egress::LocalAccountsOnly::for_this_mac(places);
-            let egress = (ctx.egress)(Arc::new(directory), sink);
-            let destination = destination(id, &loaded).unwrap_or_default();
+            let egress = (over.egress)(Arc::new(directory), sink);
+            let destination = destination(id, loaded).unwrap_or_default();
             if id == LOCAL_OLLAMA {
                 let windows =
                     crate::providers::LocalWindows::new(egress.clone(), snapshot.capabilities())
@@ -228,18 +382,11 @@ pub(super) async fn probe(
                 )
             }
         }
-        (None, Some(confirmed)) if cloud => {
-            let ledger = Arc::new(cloud_ledger(
-                ctx,
-                &opened.store,
-                &root,
-                &snapshot,
-                &confirmed,
-                model,
-            )?);
+        (None, Some(confirmed)) if *cloud => {
+            let ledger = Arc::new(cloud_ledger(over, confirmed, model)?);
             probe_ledger = Some(ledger.clone());
             let directory = crate::egress::ProjectDirectory::for_accounts(places);
-            let egress = (ctx.egress)(Arc::new(directory), sink);
+            let egress = (over.egress)(Arc::new(directory), sink);
             let account = &confirmed.account;
             let files =
                 crate::providers::file_inputs_policy(&account.provider, snapshot.capabilities());
@@ -273,7 +420,7 @@ pub(super) async fn probe(
         }
         (None, Some(confirmed)) => {
             let directory = crate::egress::ProjectDirectory::for_accounts(places);
-            let egress = (ctx.egress)(Arc::new(directory), sink);
+            let egress = (over.egress)(Arc::new(directory), sink);
             let policy = crate::providers::output_limit_policy(
                 &confirmed.account.provider,
                 snapshot.capabilities(),
@@ -295,8 +442,58 @@ pub(super) async fn probe(
                 ),
             )
         }
-        (None, None) => return refuse(format!("the Account '{id}' cannot be probed. {not_done}")),
+        (None, None) => return refuse(format!("the Account '{id}' cannot be probed. {NOT_DONE}")),
     };
+    Ok(Wired {
+        provider,
+        windows,
+        destination,
+        ledger: probe_ledger,
+    })
+}
+
+/// The probe of `target`: its two calls, one more per file chip the model's
+/// facts claim, and the result stored.
+async fn run(over: &Over<'_>, target: Target) -> Ran {
+    // Blocks are kept for the words and written to the project's audit log.
+    let blocks = Arc::new(Blocks::default());
+    let sink: Arc<dyn AuditSink> = Arc::new(Both(
+        blocks.clone(),
+        crate::egress::StoreAuditSink::new(over.store.writer()),
+    ));
+    match wired(over, &target, sink) {
+        Ok(wired) => {
+            let mut said = Vec::new();
+            let found = judge(over, &target, wired, &blocks, &mut said).await;
+            Ran { said, found }
+        }
+        Err(stop) => stop.into(),
+    }
+}
+
+/// [`run`]'s calls through `wired`; `said` takes what is said whatever comes
+/// of them.
+async fn judge(
+    over: &Over<'_>,
+    target: &Target,
+    wired: Wired,
+    blocks: &Blocks,
+    said: &mut Vec<String>,
+) -> Result<Found, Stop> {
+    let snapshot = over.snapshot;
+    let (id, model) = (target.id.as_str(), target.model.as_str());
+    let Target {
+        loaded,
+        reserved,
+        cloud,
+        ..
+    } = target;
+    let Wired {
+        provider,
+        windows,
+        destination,
+        ledger: probe_ledger,
+    } = wired;
     let outcome = am_engine::probe::probe(
         provider.as_ref(),
         model,
@@ -311,14 +508,15 @@ pub(super) async fn probe(
         Ok(outcome) => &outcome.warnings,
         Err(e) => &e.warnings,
     };
+    said.extend(warnings.iter().map(|w| one_line(w)));
     // Story 2.9: the file chips the model's merged facts claim.
-    let claimed = crate::routing::provider_of(id, &loaded)
+    let claimed = crate::routing::provider_of(id, loaded)
         .and_then(|p| am_config::merged_file_inputs(p, model, snapshot.capabilities()))
         .map(|m| m.file_facts())
         .unwrap_or_default();
     let claims = |chip: FileChip| claimed.of(chip).is_some_and(|f| f.value);
     let mut files: Vec<(FileChip, Part)> = Vec::new();
-    let mut not_sent: Vec<&str> = Vec::new();
+    let mut not_probed: Vec<String> = Vec::new();
     for fixture in &super::probe_files::PROBE_FILES {
         if !claims(fixture.chip) {
             continue;
@@ -326,8 +524,11 @@ pub(super) async fn probe(
         // Story 4.18d (DR-288): no file part goes to a model off this Mac
         // until the two-step folder confirmation, the app's own fixture
         // included; the chip stays as it was.
-        if cloud {
-            not_sent.push(fixture.chip.label());
+        if *cloud {
+            not_probed.push(format!(
+                "{} not probed: the app sends no file to a model off this Mac until the two-step folder confirmation (DR-288); its chip stays as it was.",
+                fixture.chip.label()
+            ));
             continue;
         }
         let part = am_engine::probe::file_probe(
@@ -344,28 +545,18 @@ pub(super) async fn probe(
         match part {
             Ok(part) => files.push((fixture.chip, part)),
             // Nothing judged on any call: nothing is stored (2.7).
-            Err(e) => {
-                // The text probe's warnings are still said (review round 2).
-                for warning in warnings {
-                    let _ = writeln!(out, "agentic: {}", one_line(warning));
-                }
-                return refuse(not_judged(id, model, &reserved, &e, &blocks));
-            }
+            Err(e) => return refuse(not_judged(id, model, reserved, &e, blocks)),
         }
-    }
-    for warning in warnings {
-        let _ = writeln!(out, "agentic: {}", one_line(warning));
     }
     for e in probe_ledger
         .as_ref()
         .map(|l| l.settle_errors())
         .unwrap_or_default()
     {
-        let _ = writeln!(
-            out,
-            "agentic: a probe call was not settled ({}); it counts at its full reservation toward the company week.",
+        said.push(format!(
+            "a probe call was not settled ({}); it counts at its full reservation toward the company week.",
             one_line(&e)
-        );
+        ));
     }
     // Story 4.49: a wrong key, no such model or no credit says nothing about
     // the model's chips, so nothing is stored.
@@ -374,9 +565,9 @@ pub(super) async fn probe(
     }
     let outcome = match outcome {
         Ok(outcome) => outcome,
-        Err(e) => return refuse(not_judged(id, model, &reserved, &e.error, &blocks)),
+        Err(e) => return refuse(not_judged(id, model, reserved, &e.error, blocks)),
     };
-    let lines = part_lines(&outcome);
+    let mut lines = part_lines(&outcome);
     let why = (!outcome.passed()).then(|| {
         lines
             .iter()
@@ -398,8 +589,7 @@ pub(super) async fn probe(
             why: (*part != Part::Passed).then(|| line.clone()),
         })
         .collect();
-    opened
-        .store
+    over.store
         .writer()
         .exec(
             owner(),
@@ -419,21 +609,12 @@ pub(super) async fn probe(
                 format!("the probe's result could not be stored: {e}"),
             )
         })?;
-    for line in lines.iter().chain(&file_lines) {
-        let _ = writeln!(out, "{line}");
-    }
-    for label in &not_sent {
-        let _ = writeln!(
-            out,
-            "{label} not probed: the app sends no file to a model off this Mac until the two-step folder confirmation (DR-288); its chip stays as it was."
-        );
-    }
+    lines.extend(file_lines);
     if claims(FileChip::Audio) {
-        let _ = writeln!(out, "{AUDIO_NOT_PROBED}.");
+        not_probed.push(format!("{AUDIO_NOT_PROBED}."));
     }
-    let shown = one_line(model);
-    let mut tested: Vec<&str> = Vec::new();
-    let mut known: Vec<&str> = Vec::new();
+    let mut tested: Vec<&'static str> = Vec::new();
+    let mut known: Vec<&'static str> = Vec::new();
     for name in ["Tools", "Structured output"] {
         if outcome.passed() {
             tested.push(name);
@@ -448,30 +629,14 @@ pub(super) async fn probe(
             known.push(chip.label());
         }
     }
-    if known.is_empty() {
-        let _ = writeln!(
-            out,
-            "agentic: {id} › {shown} passed the probe; its {} read tested{}",
-            chip_names(&tested),
-            block_words(&blocks)
-        );
-        Ok(())
-    } else {
-        let also = if tested.is_empty() {
-            String::new()
-        } else {
-            format!("; its {} read tested", chip_names(&tested))
-        };
-        Err(Stop(
-            crate::cli::EXIT_ERRORS,
-            format!(
-                "{id} › {shown} did not pass the probe; its {} {} known (or not known), as before{also}{}",
-                chip_names(&known),
-                if known.len() == 1 { "stays" } else { "stay" },
-                block_words(&blocks)
-            ),
-        ))
-    }
+    Ok(Found {
+        lines,
+        not_probed,
+        tested,
+        known,
+        passed: outcome.passed(),
+        blocks: block_words(blocks),
+    })
 }
 
 /// Story 4.18d: the terms each call of a cloud probe is reserved at.
@@ -517,14 +682,17 @@ impl ProbeLedger {
 /// currency has a rate; a keyed Account's key is in the Keychain (its
 /// presence only, as `test` reads it).
 fn cloud_ledger(
-    ctx: &super::AccountsContext,
-    store: &am_store::Store,
-    root: &Path,
-    snapshot: &am_config::ConfigSnapshot,
+    over: &Over<'_>,
     confirmed: &crate::key_use::Confirmed,
     model: &str,
 ) -> Result<ProbeLedger, Stop> {
-    let places = &ctx.places;
+    let Over {
+        places,
+        store,
+        root,
+        snapshot,
+        ..
+    } = over;
     let id = confirmed.account.id.as_str();
     let not_done = "No key was read, nothing was sent and nothing was stored";
     let stop = |words: String| Stop(crate::cli::EXIT_ERRORS, words);
@@ -570,32 +738,18 @@ fn cloud_ledger(
         }
     }
     let provider = confirmed.account.provider.as_str();
-    let price = snapshot
-        .prices()
-        .models
-        .iter()
-        .find(|p| p.provider == provider && p.model == model)
-        .map(|p| am_domain::money::CallPrice {
-            input_micro_usd_per_mtok: p.input_micros_per_mtok,
-            output_micro_usd_per_mtok: p.output_micros_per_mtok,
-            local: false,
-        })
-        .ok_or_else(|| {
-            let model = one_line(model);
-            let (why, fix) = crate::prices::no_price(snapshot, provider, &model);
-            stop(format!(
-                "the probe of the model `{model}` on the cloud Account '{id}' (provider `{provider}`) cannot be reserved (AD-9): {why}; {fix}. {not_done}"
-            ))
-        })?;
-    let money = crate::prices::run_money(snapshot, None, not_done).map_err(stop)?;
-    if money.rate.company_micro_per_usd.is_none() {
-        let currency = &money.rate.currency;
-        return Err(stop(format!(
-            "the probe on the cloud Account '{id}' cannot be priced in {currency} (AD-9): models/prices.yaml has no `rates` entry for it; add `rates:` with `- currency: {currency}` and `per_usd:`. {not_done}"
-        )));
-    }
+    let (price, money) = terms(snapshot, provider, model, not_done).map_err(|why| match why {
+        NoTerms::Price { why, fix } => stop(format!(
+            "the probe of the model `{}` on the cloud Account '{id}' (provider `{provider}`) cannot be reserved (AD-9): {why}; {fix}. {not_done}",
+            one_line(model)
+        )),
+        NoTerms::Money(words) => stop(words),
+        NoTerms::Rate { currency, fix } => stop(format!(
+            "the probe on the cloud Account '{id}' cannot be priced in {currency} (AD-9): {fix}. {not_done}"
+        )),
+    })?;
     if confirmed.key != am_config::KeyState::None {
-        match ctx.secrets.exists(id) {
+        match over.secrets.exists(id) {
             Ok(true) => {}
             Ok(false) => {
                 return Err(stop(format!(
@@ -622,6 +776,90 @@ fn cloud_ledger(
         provider: provider.to_string(),
         refused: std::sync::OnceLock::new(),
     })
+}
+
+/// Why a cloud probe's calls cannot be reserved.
+enum NoTerms {
+    Price {
+        why: String,
+        fix: String,
+    },
+    /// The company's timezone or week cannot be used.
+    Money(String),
+    Rate {
+        currency: String,
+        fix: String,
+    },
+}
+
+/// The price and the money each call of a cloud probe is reserved at.
+fn terms(
+    snapshot: &am_config::ConfigSnapshot,
+    provider: &str,
+    model: &str,
+    not_done: &str,
+) -> Result<(am_domain::money::CallPrice, am_engine::run::RunMoney), NoTerms> {
+    let price = snapshot
+        .prices()
+        .models
+        .iter()
+        .find(|p| p.provider == provider && p.model == model)
+        .map(|p| am_domain::money::CallPrice {
+            input_micro_usd_per_mtok: p.input_micros_per_mtok,
+            output_micro_usd_per_mtok: p.output_micros_per_mtok,
+            local: false,
+        })
+        .ok_or_else(|| {
+            let (why, fix) = crate::prices::no_price(snapshot, provider, &one_line(model));
+            NoTerms::Price { why, fix }
+        })?;
+    let money = crate::prices::run_money(snapshot, None, not_done).map_err(NoTerms::Money)?;
+    if money.rate.company_micro_per_usd.is_none() {
+        let currency = money.rate.currency;
+        return Err(NoTerms::Rate {
+            fix: format!(
+                "models/prices.yaml has no `rates` entry for it; add `rates:` with `- currency: {currency}` and `per_usd:`"
+            ),
+            currency,
+        });
+    }
+    Ok((price, money))
+}
+
+/// Story 5.4: what "Test this model" costs at most on a cloud Account of
+/// `provider`, in words: both calls at what [`Ledgered`] reserves for them,
+/// rounded up to 0.01 (a bound, never an estimate); or why it cannot be
+/// tested.
+pub(crate) fn most_words(
+    snapshot: &am_config::ConfigSnapshot,
+    provider: &str,
+    model: &str,
+) -> Result<String, String> {
+    let (price, money) = terms(snapshot, provider, model, "").map_err(|why| {
+        let words = match why {
+            NoTerms::Price { why, fix } => format!("{why}; {fix}"),
+            NoTerms::Money(words) => words,
+            NoTerms::Rate { currency, fix } => format!("it has no price in {currency}: {fix}"),
+        };
+        format!(
+            "This model cannot be tested: {}.",
+            words.trim_end_matches(['.', ' '])
+        )
+    })?;
+    let mut micro: i64 = 0;
+    for input in am_engine::probe::counted_input_tokens(model, LOCAL_TEST_TOKENS, &probe_prompts())
+    {
+        let call = am_domain::money::cost(&price, &money.rate, input, u64::from(LOCAL_TEST_TOKENS))
+            .map_err(|e| format!("This model cannot be tested: {e}."))?;
+        micro = micro.saturating_add(call.company_micro);
+    }
+    let cents = micro.div_euclid(10_000) + i64::from(micro.rem_euclid(10_000) != 0);
+    Ok(format!(
+        "Up to {}.{:02} {}",
+        cents / 100,
+        cents % 100,
+        money.rate.currency
+    ))
 }
 
 /// Review round 1 (low 5): `adapter` (where the probe's calls would go) is
@@ -737,7 +975,7 @@ fn part_line(what: &str, part: &Part) -> String {
 }
 
 /// `Tools and Structured output chips`, `Reads images chip`.
-fn chip_names(names: &[&str]) -> String {
+pub(crate) fn chip_names(names: &[&str]) -> String {
     let joined = match names {
         [] => String::new(),
         [one] => (*one).to_string(),
@@ -927,7 +1165,7 @@ pub(super) fn chips(
 
 /// The zone dates are shown in: this Mac's system zone, as the owner reads
 /// the day (a test may fix it).
-fn display_zone() -> jiff::tz::TimeZone {
+pub(crate) fn display_zone() -> jiff::tz::TimeZone {
     #[cfg(feature = "test-support")]
     if let Some(zone) = crate::runtime::testing::display_zone_override() {
         return zone;
@@ -937,7 +1175,7 @@ fn display_zone() -> jiff::tz::TimeZone {
 
 /// A stored UTC time's date in `zone`; the stored text's date if it does
 /// not parse.
-fn local_date(at: &str, zone: &jiff::tz::TimeZone) -> String {
+pub(crate) fn local_date(at: &str, zone: &jiff::tz::TimeZone) -> String {
     at.parse::<jiff::Timestamp>()
         .map(|t| t.to_zoned_datetime(zone.clone()).date().to_string())
         .unwrap_or_else(|_| at.chars().take(10).collect())

@@ -14,6 +14,7 @@ import type { EditedDto } from "../api/generated/EditedDto";
 import type { SeatSheetDto } from "../api/generated/SeatSheetDto";
 import { DialogPortal } from "../app/DialogRoot";
 import { type EditsStore, fieldLabel } from "./edits";
+import { type BrainProps, type Change, ModelSection } from "./ModelSection";
 import "./sheet.css";
 
 type Field = "instructions" | "goal" | "backstory" | "description" | "name";
@@ -55,9 +56,11 @@ export interface SeatSheetProps {
   seatId: string;
   edits: EditsStore;
   onClose(): void;
+  /** Story 5.4: what the Brain section needs of the app; none, no section. */
+  brain?: BrainProps;
 }
 
-export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
+export function SeatSheet({ api, seatId, edits, onClose, brain }: SeatSheetProps) {
   const snap = useSyncExternalStore(edits.subscribe, edits.getSnapshot);
   const [load, setLoad] = useState<Load>({ kind: "loading" });
   const [drafts, setDrafts] = useState<Record<Field, string>>({
@@ -155,6 +158,18 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
         if (pending.current[field] === entry) delete pending.current[field];
       },
     );
+    return run;
+  };
+
+  // Story 5.4: a pick of a model waits its turn in the same queue and leaves
+  // the hash the next save is made on.
+  const change: Change = (work) => {
+    const run = queue.current.then(async () => {
+      const { value, sha: next } = await work(sha.current);
+      if (next !== undefined) sha.current = next;
+      return value;
+    });
+    queue.current = run.catch(() => undefined);
     return run;
   };
 
@@ -441,6 +456,9 @@ export function SeatSheet({ api, seatId, edits, onClose }: SeatSheetProps) {
                   ))}
                 </ul>
               </section>
+            )}
+            {brain !== undefined && (
+              <ModelSection api={api} seatId={seatId} edits={edits} change={change} {...brain} />
             )}
             <section className="sheet-section">
               <h3 className="sheet-heading">Drop folder</h3>

@@ -1,8 +1,9 @@
 //! Story 4.17 (AD-15; DR-375; part a), T7: `cargo xtask check-deps` allows
 //! the two constructors of a `WideningConsent` only where the person's
 //! confirmation is taken: `WideningConsent::listed` in am-domain's own
-//! module and the API's Proposal routes (`crates/am-server/src/proposal.rs`,
-//! right after the confirm token is taken), and
+//! module and the API's Proposal routes (`crates/am-server/src/proposal.rs`)
+//! and model routes (`crates/am-server/src/models.rs`, story 5.4), each right
+//! after the confirm token is taken, and
 //! `WideningConsent::typed_account_ids` in am-domain and the CLI Account
 //! commands (`crates/am-app/src/accounts.rs`, `crates/am-app/src/accounts/`,
 //! after the typed id). A call anywhere else in shipped code fails, naming
@@ -36,6 +37,10 @@ fn allowed() -> Vec<(&'static str, &'static str)> {
         ),
         (
             "crates/am-server/src/proposal.rs",
+            "fn after_token(w: &[Widening]) -> WideningConsent {\n    WideningConsent::listed(w)\n}\n",
+        ),
+        (
+            "crates/am-server/src/models.rs",
             "fn after_token(w: &[Widening]) -> WideningConsent {\n    WideningConsent::listed(w)\n}\n",
         ),
         (
@@ -120,6 +125,20 @@ fn a_consent_built_elsewhere_is_a_finding() {
             "fn sneak() {\n    let _ = < am_domain::widening::WideningConsent >\n        ::typed_account_ids(vec![]);\n}\n",
             "typed_account_ids",
             3,
+        ),
+        (
+            "the model desk (story 5.4)",
+            "crates/am-app/src/model_desk.rs",
+            "fn sneak(w: &[Widening]) {\n    let _ = WideningConsent::listed(w);\n}\n",
+            "listed",
+            2,
+        ),
+        (
+            "typed ids in the model routes (story 5.4)",
+            "crates/am-server/src/models.rs",
+            "fn sneak() {\n    let _ = WideningConsent::typed_account_ids(vec![]);\n}\n",
+            "typed_account_ids",
+            2,
         ),
         (
             "listed from the CLI",

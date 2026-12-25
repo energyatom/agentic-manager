@@ -1128,6 +1128,159 @@ pub struct AccountDoneDto {
     pub key_check: Option<String>,
 }
 
+/// Story 5.4 (EXPERIENCE "Account › Model picker"): `GET
+/// /api/v1/seats/{id}/models`, the seat sheet's Brain section: the model the
+/// seat runs on (`source`: `seat`, `company-default` or none), its fallbacks,
+/// what resolution warns about, the words of an Account whose destination
+/// nobody has approved (`review`), and every model of every Account on this
+/// Mac. A Human seat has no groups. `beforeSha256` is the seat file's hash,
+/// which a pick carries back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ModelPickerDto {
+    pub seat: String,
+    pub seat_name: String,
+    pub role: String,
+    pub human: bool,
+    pub before_sha256: String,
+    pub current: Option<ModelRowDto>,
+    pub current_label: Option<String>,
+    pub source: Option<String>,
+    pub fallback: Vec<FallbackDto>,
+    pub warnings: Vec<String>,
+    pub notes: Vec<String>,
+    pub review: Option<String>,
+    pub groups: Vec<ModelGroupDto>,
+}
+
+/// One fallback of a seat, in order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct FallbackDto {
+    pub account: String,
+    pub model: String,
+    pub label: String,
+}
+
+/// One Account's models in the picker. `words` says why there is no row;
+/// `typed`: a model id may be typed here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ModelGroupDto {
+    pub account: String,
+    pub label: String,
+    pub on_this_mac: bool,
+    pub words: Option<String>,
+    pub typed: bool,
+    pub rows: Vec<ModelRowDto>,
+}
+
+/// One model of the picker; never disabled, its `warnings` say what to
+/// know. `testCost` is what "Test this model" costs at most, in words, or
+/// `testBlocked` says why it cannot be tested.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ModelRowDto {
+    pub account: String,
+    pub model: String,
+    pub recommended: Option<String>,
+    pub cost: String,
+    pub chips: Vec<ModelChipDto>,
+    pub files: Option<String>,
+    pub warnings: Vec<String>,
+    pub test_cost: Option<String>,
+    pub test_blocked: Option<String>,
+}
+
+/// One capability that holds: `mark` is `known`, or `tested` only from a
+/// passed probe; `source` says where it comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ModelChipDto {
+    pub kind: String,
+    pub words: String,
+    pub mark: String,
+    pub source: String,
+}
+
+/// One Account › Model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct ModelRefDto {
+    pub account: String,
+    pub model: String,
+}
+
+/// Story 5.4: `POST /api/v1/seats/{id}/model`'s body: the slot (`model` or
+/// `fallback`), the choice (`null` removes the first fallback; the route
+/// refuses a body without it), the seat file's hash as it was read and, only
+/// on the second call of a pick that widens, the confirm token. `Debug`
+/// never shows the token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct SetModelBody {
+    pub slot: String,
+    pub choice: Option<ModelRefDto>,
+    pub before_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub confirm_token: Option<String>,
+}
+
+impl std::fmt::Debug for SetModelBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetModelBody")
+            .field("slot", &self.slot)
+            .field("choice", &self.choice)
+            .field("before_sha256", &self.before_sha256)
+            .field(
+                "confirm_token",
+                &self.confirm_token.as_ref().map(|_| "<token>"),
+            )
+            .finish()
+    }
+}
+
+/// A pick that was saved, and the words of an Account whose destination
+/// nobody has approved yet, if the seat now uses one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ModelSetDto {
+    pub edited: EditedDto,
+    pub review: Option<String>,
+}
+
+/// Story 5.4: `POST /api/v1/seats/{id}/test-model`'s body: the model and the
+/// cost the person was shown, word for word; another cost now is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct TestModelBody {
+    pub account: String,
+    pub model: String,
+    pub cost: String,
+}
+
+/// What "Test this model" found: a line for each part, one sentence, and
+/// what else to say. Never the model's own text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ModelTestedDto {
+    pub passed: bool,
+    pub lines: Vec<String>,
+    pub sentence: String,
+    pub notes: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

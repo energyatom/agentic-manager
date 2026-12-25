@@ -1,14 +1,15 @@
 //! Seat resolution's facts (story 2.6, R3; AD-19, AD-31): what
 //! `am_domain::routing` reads, gathered from the config snapshot, this
-//! Mac's Accounts, optional discovery results, `models/capabilities.yaml`
-//! and the embedded role templates. The policy and its words are
+//! Mac's Accounts, optional discovery results, the shipped model list under
+//! the project's `models/capabilities.yaml` (story 5.4, DR-278), and the
+//! embedded role templates. The policy and its words are
 //! `am_domain::routing`'s; this module only reads.
 //!
 //! `agentic run` resolves with no discovery (owner Q6(a)): nothing about a
 //! server's health or list is said there. `agentic accounts list` and the
 //! picker (epic 5) pass discovery's answer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use am_config::user_accounts::LoadedAccounts;
 use am_config::{ConfigSnapshot, KeyState, ModelRef, Seat};
@@ -103,9 +104,19 @@ pub(crate) fn facts(
         .map(|(role, prefs)| (role, prefs.iter().map(choice).collect()))
         .collect();
     let default_model = snapshot.company().default_model.as_ref().map(choice);
-    // `models/capabilities.yaml`'s facts for every model a seat, the
-    // default or a role names, by its Account's provider.
-    let mut named: Vec<ModelChoice> = Vec::new();
+    // The known facts (the shipped list under the project's
+    // `models/capabilities.yaml`, DR-278) of every model a seat, the default
+    // or a role names, and of every known model of a listed Account's
+    // provider (story 5.4: each is a row of the picker).
+    let mut named: BTreeSet<ModelChoice> = BTreeSet::new();
+    let shipped = am_config::shipped_capabilities();
+    for account in &account_facts {
+        for known in shipped.models.iter().chain(&snapshot.capabilities().models) {
+            if known.provider == account.provider {
+                named.insert(ModelChoice::new(&account.id, &known.model));
+            }
+        }
+    }
     for seat in snapshot.seats().values() {
         named.extend(seat.model.iter().map(choice));
         named.extend(seat.fallback.iter().map(choice));
@@ -117,18 +128,14 @@ pub(crate) fn facts(
         let Some(provider) = provider_of(&c.account, accounts) else {
             continue;
         };
-        if let Some(cap) = snapshot
-            .capabilities()
-            .models
-            .iter()
-            .find(|m| m.provider == provider && m.model == c.model)
+        if let Some(cap) = am_config::merged_capability(provider, &c.model, snapshot.capabilities())
         {
             models.insert(
                 c,
                 ModelFact {
-                    tools: cap.tools,
+                    tools: cap.tools.map(|f| f.value),
                     thinks: None,
-                    context: cap.context_window.and_then(|w| u32::try_from(w).ok()),
+                    context: cap.context_window.and_then(|f| u32::try_from(f.value).ok()),
                 },
             );
         }

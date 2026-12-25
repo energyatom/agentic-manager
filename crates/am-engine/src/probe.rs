@@ -90,6 +90,25 @@ impl EventSink for NullSink {
     fn on_event(&self, _event: StreamEvent) {}
 }
 
+/// The probe's two calls, in order: the tool call, then the schema output.
+fn requests(model: &str, limit: u32, prompts: &ProbePrompts) -> [ChatRequest; 2] {
+    let tool = ToolSpec {
+        name: TOOL_NAME.to_string(),
+        description: "Reports the total.".to_string(),
+        input_schema_json: TOOL_SCHEMA.to_string(),
+    };
+    [
+        request(model, limit, prompts, &prompts.tool_call, vec![tool]),
+        request(model, limit, prompts, &prompts.schema_output, Vec::new()),
+    ]
+}
+
+/// The counted input tokens of each of the two calls, as their reservations
+/// count them (story 5.4: what a test costs at most, shown before it).
+pub fn counted_input_tokens(model: &str, limit: u32, prompts: &ProbePrompts) -> [u64; 2] {
+    requests(model, limit, prompts).map(|r| crate::count::prompt_tokens(&r))
+}
+
 /// Runs the two calls to `model`, each with the reply budget `limit`. With
 /// `windows`, each request is checked against the window read now first
 /// ([`crate::window::checked_request`]); a refused window is
@@ -102,13 +121,8 @@ pub async fn probe(
     prompts: &ProbePrompts,
     windows: Option<&dyn ContextWindows>,
 ) -> Result<ProbeOutcome, NotJudged> {
-    let tool = ToolSpec {
-        name: TOOL_NAME.to_string(),
-        description: "Reports the total.".to_string(),
-        input_schema_json: TOOL_SCHEMA.to_string(),
-    };
+    let [first, second] = requests(model, limit, prompts);
     let mut warnings = Vec::new();
-    let first = request(model, limit, prompts, &prompts.tool_call, vec![tool]);
     let not_judged = |error, warnings: &mut Vec<String>| NotJudged {
         error,
         warnings: std::mem::take(warnings),
@@ -122,7 +136,6 @@ pub async fn probe(
             Part::Failed(format!("the server refused the tool call (HTTP {status})"))
         }
     };
-    let second = request(model, limit, prompts, &prompts.schema_output, Vec::new());
     let schema_output = match send(provider, second, windows, &mut warnings)
         .await
         .map_err(|e| not_judged(e, &mut warnings))?
