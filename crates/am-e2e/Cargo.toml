@@ -503,6 +503,11 @@ path = "tests/trust/rule_12_secret_string.rs"
 name = "rule_12_secret_store"
 path = "tests/trust/rule_12_secret_store.rs"
 
+# Story 5.26: no test uses the real Keychain without CI=true.
+[[test]]
+name = "rule_12_real_keychain"
+path = "tests/trust/rule_12_real_keychain.rs"
+
 [[test]]
 name = "rule_12_redaction"
 path = "tests/trust/rule_12_redaction.rs"

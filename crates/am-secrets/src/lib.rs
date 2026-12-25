@@ -33,8 +33,9 @@ impl KeychainStore {
         }
     }
 
-    /// A store under another service name: the contract tests use
-    /// `agentic-manager-test`, so they never touch an entry of `SERVICE`.
+    /// A store under another service name, in the same (login) Keychain.
+    /// Tests use it only with `CI=true`, so never in the commit gate, each
+    /// on its own service `agentic-manager-test-<uuid>` (story 5.26).
     pub fn with_service(service: &str) -> Self {
         KeychainStore {
             service: service.to_string(),
@@ -119,8 +120,8 @@ mod imp {
         }
     }
 
-    /// The spike's c7 round trip under [`SERVICE`] (story 2.5, row 25).
-    pub fn self_test() -> Result<(), SecretError> {
+    /// The spike's c7 round trip under `service` (story 2.5, row 25).
+    pub fn self_test(service: &str) -> Result<(), SecretError> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let nanos = std::time::SystemTime::now()
@@ -133,7 +134,7 @@ mod imp {
             NEXT.fetch_add(1, Ordering::SeqCst)
         );
         let canary = format!("am-canary-c7-{nanos:x}");
-        let store = KeychainStore::new();
+        let store = KeychainStore::with_service(service);
         let steps = || -> Result<(), SecretError> {
             store.set(&account, SecretString::new(canary.clone()))?;
             let got = store.get(&account)?;
@@ -187,16 +188,16 @@ mod imp {
         }
     }
 
-    pub fn self_test() -> Result<(), SecretError> {
+    pub fn self_test(_service: &str) -> Result<(), SecretError> {
         Err(SecretError::NotSupported)
     }
 }
 
 /// `agentic spike c7` (story 2.5, row 25): a fresh canary stored under
-/// [`SERVICE`], read back and compared, a second set refused as an existing
-/// entry, then deleted, all inside this crate, so no value reaches the
-/// caller; the entry is deleted whatever happens. Off macOS it answers
-/// `NotSupported`.
-pub fn self_test() -> Result<(), SecretError> {
-    imp::self_test()
+/// `service` (the command passes [`SERVICE`]), read back and compared, a
+/// second set refused as an existing entry, then deleted, all inside this
+/// crate, so no value reaches the caller; the entry is deleted whatever
+/// happens. Off macOS it answers `NotSupported`.
+pub fn self_test(service: &str) -> Result<(), SecretError> {
+    imp::self_test(service)
 }

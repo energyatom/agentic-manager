@@ -16,15 +16,16 @@
 //! - No error's words hold a value.
 //!
 //! `FakeSecretStore` keeps it on every platform (the Linux job included);
-//! `KeychainStore` keeps it on macOS under the separate service
-//! `agentic-manager-test`, with account names made from the process id,
-//! the time and a counter, and a guard that deletes every entry it may
-//! have made, even on a panic. Off macOS every Keychain call answers
-//! `NotSupported`. The real-Keychain half runs in `just check` on this Mac
-//! and on the macOS CI runner (it reads only entries it created a moment
-//! before, so no dialog is expected). The one exception is the Keychain's
-//! `list_names` (story 4.53): it runs only with `CI=true`, under its own
-//! throwaway service `agentic-manager-test-<uuid>`.
+//! `KeychainStore` keeps it on macOS. Off macOS every Keychain call answers
+//! `NotSupported`.
+//!
+//! The real-Keychain tests run only with `CI=true`, on the macOS CI runner
+//! (story 5.26; owner, 2026-12-25): without it each prints why it was
+//! skipped and returns before a store is built, so the commit gate never
+//! touches the login Keychain. With it each has its own throwaway service
+//! `agentic-manager-test-<uuid>`, which a guard empties, even on a panic
+//! (`support/real_keychain.rs`). `rule_12_real_keychain.rs` scans for a test
+//! that breaks this rule.
 //!
 //! Red before the story: `exists`, `SecretError::Exists` and
 //! `SecretError::Invalid` do not exist, and `set` overwrites. Written
@@ -33,6 +34,9 @@
 
 use am_domain::{SecretError, SecretStore, SecretString};
 use am_testkit::FakeSecretStore;
+
+#[path = "support/real_keychain.rs"]
+mod real_keychain;
 
 /// Test values only (never real keys).
 const VALUE: &str = "c25contract-value-canary-0f1e2d3c";
@@ -151,18 +155,43 @@ fn the_fake_store_keeps_the_port_contract() {
     );
 }
 
-/// Row 24, macOS: the Keychain store keeps the same contract under the
-/// service `agentic-manager-test`, never `agentic-manager`.
+/// Story 5.26: only `CI=true` lets a test use the real Keychain.
+#[test]
+fn only_ci_true_lets_a_test_use_the_real_keychain() {
+    for skips in [
+        None,
+        Some(""),
+        Some("false"),
+        Some("1"),
+        Some("TRUE"),
+        Some("true "),
+    ] {
+        assert!(!real_keychain::runs(skips), "{skips:?}");
+    }
+    assert!(real_keychain::runs(Some("true")));
+}
+
+/// Story 5.26: the guard follows that decision, so without `CI=true` a test
+/// gets no store.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_guard_gives_no_store_without_ci_true() {
+    let ci = std::env::var("CI").ok();
+    assert_eq!(
+        real_keychain::throwaway().is_some(),
+        real_keychain::runs(ci.as_deref())
+    );
+}
+
+/// Row 24, macOS, in CI only: the Keychain store keeps the same contract.
 #[cfg(target_os = "macos")]
 #[test]
 fn the_keychain_store_keeps_the_port_contract() {
-    let store = am_secrets::KeychainStore::with_service("agentic-manager-test");
-    let ids = [unique("a"), unique("b"), unique("c")];
-    let _cleanup = Cleanup {
-        store: &store,
-        ids: ids.to_vec(),
+    let Some(real) = real_keychain::throwaway() else {
+        return;
     };
-    contract(&store, &ids);
+    contract(real.store(), &[unique("a"), unique("b"), unique("c")]);
+    real.assert_nothing_left();
 }
 
 /// Story 4.48: a key replacement on `store`, as `accounts change` makes it:
@@ -184,18 +213,15 @@ fn the_fake_store_replaces_a_key_by_delete_then_set() {
     replaced(FakeSecretStore::new().as_ref(), "contract-replaced");
 }
 
-/// The same on the real Keychain, on a test entry of the service
-/// `agentic-manager-test`.
+/// The same on the real Keychain, in CI only.
 #[cfg(target_os = "macos")]
 #[test]
 fn the_keychain_store_replaces_a_key_by_delete_then_set() {
-    let store = am_secrets::KeychainStore::with_service("agentic-manager-test");
-    let id = unique("replaced");
-    let _cleanup = Cleanup {
-        store: &store,
-        ids: vec![id.clone()],
+    let Some(real) = real_keychain::throwaway() else {
+        return;
     };
-    replaced(&store, &id);
+    replaced(real.store(), &unique("replaced"));
+    real.assert_nothing_left();
 }
 
 /// Story 4.52: a removal on `store`, as `accounts remove` makes it: `exists`
@@ -222,18 +248,15 @@ fn the_fake_store_removes_a_key_by_exists_then_delete() {
     );
 }
 
-/// The same on the real Keychain, on test entries of the service
-/// `agentic-manager-test`.
+/// The same on the real Keychain, in CI only.
 #[cfg(target_os = "macos")]
 #[test]
 fn the_keychain_store_removes_a_key_by_exists_then_delete() {
-    let store = am_secrets::KeychainStore::with_service("agentic-manager-test");
-    let ids = [unique("removed"), unique("stays")];
-    let _cleanup = Cleanup {
-        store: &store,
-        ids: ids.to_vec(),
+    let Some(real) = real_keychain::throwaway() else {
+        return;
     };
-    removed(&store, &ids[0], &ids[1]);
+    removed(real.store(), &unique("removed"), &unique("stays"));
+    real.assert_nothing_left();
 }
 
 /// Story 4.53: `list_names` gives the names of the entries, each once and
@@ -266,24 +289,16 @@ fn the_fake_store_lists_its_names() {
     listed(FakeSecretStore::new().as_ref(), "listed-a", "listed-b");
 }
 
-/// The same on the real Keychain, in CI only (owner, 2026-12-24): without
-/// `CI=true` it returns before it builds a store. Its service is a fresh
-/// throwaway name, never `agentic-manager`, so it lists only what it made.
+/// The same on the real Keychain, in CI only (owner, 2026-12-24). Its
+/// service is its own, so it lists only what it made.
 #[cfg(target_os = "macos")]
 #[test]
 fn the_keychain_store_lists_its_names_in_ci() {
-    if std::env::var("CI").as_deref() != Ok("true") {
-        eprintln!("skipped: the Keychain's list_names is tested only with CI=true");
+    let Some(real) = real_keychain::throwaway() else {
         return;
-    }
-    let service = format!("agentic-manager-test-{}", uuid::Uuid::new_v4());
-    let store = am_secrets::KeychainStore::with_service(&service);
-    let ids = [unique("listed-a"), unique("listed-b")];
-    let _cleanup = Cleanup {
-        store: &store,
-        ids: ids.to_vec(),
     };
-    listed(&store, &ids[0], &ids[1]);
+    listed(real.store(), &unique("listed-a"), &unique("listed-b"));
+    real.assert_nothing_left();
 }
 
 /// Row 24, off macOS: every call of the Keychain store, `exists`
@@ -318,20 +333,4 @@ fn unique(tag: &str) -> String {
         jiff::Timestamp::now().as_millisecond(),
         NEXT.fetch_add(1, Ordering::SeqCst)
     )
-}
-
-/// Deletes every entry the test may have made, even when it panics.
-#[cfg(target_os = "macos")]
-struct Cleanup<'a> {
-    store: &'a dyn SecretStore,
-    ids: Vec<String>,
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for Cleanup<'_> {
-    fn drop(&mut self) {
-        for id in &self.ids {
-            let _ = self.store.delete(id);
-        }
-    }
 }
