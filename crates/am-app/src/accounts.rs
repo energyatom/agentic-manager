@@ -4,8 +4,8 @@
 //! and [`replace_key`] (story 5.21).
 //! `agentic accounts change|list|test|migrate|probe|chips` stay (story 2.1;
 //! `migrate`, story 2.13, is in [`migrate`]; `change`, story 2.14, which
-//! re-confirms an Account, is in [`change`]; the card's Replace key…
-//! confirms one too, at the destination in the file). Story 2.3 adds the
+//! confirms an Account, is in [`change`]; the card's Replace key… never
+//! gives one its first confirmation). Story 2.3 adds the
 //! providers `openai` and `openai-compatible`; one function,
 //! [`endpoint_of`], derives an Account's endpoint (scheme, host, port, base
 //! URL) for every one of them.

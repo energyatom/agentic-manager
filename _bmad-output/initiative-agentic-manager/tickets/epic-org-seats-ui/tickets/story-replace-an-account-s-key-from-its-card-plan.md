@@ -3,7 +3,7 @@ title: "Replace an Account's key from its card (5.21)"
 type: feature
 ticket: 21
 created: '2026-12-25'
-status: built
+status: in-review
 baseline_revision: 'abb3eb1879e1bcb2a10f27cb67686221ba4ec5f5'
 route: full
 route_source: auto
@@ -55,7 +55,7 @@ source_seal: 7dd005d72df75661abd791c35eba9f5dbab86cef51d86fd225a78be58087aa90
 - The key is in no answer, log, journal, History, audit, URL or browser storage; the field is uncontrolled, emptied on send and on close.
 
 **Never:**
-- No change to what the CLI's `change` says, checks, records or sends; its existing tests stay as they are. No provider or address change and no confirmation of a moved destination on the card (5.5b).
+- No change to what the CLI's `change` says, checks, records or sends; its existing tests stay as they are. No provider or address change and no confirmation of a moved destination on the card (5.5b), and no first confirmation of an Account by a new key there (owner, 2026-12-25; story 5.22).
 - No edit of the PRD, architecture, UX or ticket files, no new crate or package, no new axe use but `axeFor` from `web/e2e/axe.ts`. Leave the seat sheet's files alone (story 5.4 is being built now).
 - No real key, Keychain or provider: FakeSecretStore, `agentic-e2e`, canary values. No download or browser install, no `cargo clean`, no golden-local.
 - Working rules: build only with `export CARGO_TARGET_DIR=~/cargo-target/s521` first in the command. Change files only with Edit/Write (the one exception: `cargo xtask gen-types` writes `web/src/api/generated/`). If a hook refuses a command, stop, report its exact text and do not get the same result another way. Do not commit.
@@ -76,6 +76,7 @@ source_seal: 7dd005d72df75661abd791c35eba9f5dbab86cef51d86fd225a78be58087aa90
 | CHANGED | file or record changed between the calls | nothing written, no Keychain call | 403 or 409 |
 | CUT_SHORT | Keychain refuses the delete or the set | no key used; words name the card and the CLI command; the card keeps the button; a second try finishes | 500 `account-failed` |
 | MOVED | the record names another destination than the file | refused in call 1 | 400 |
+| UNCONFIRMED (owner, 2026-12-25) | in the file, keyed, no confirmation on this Mac, no key replacement cut short | refused in call 1, no token, no request, no Keychain call; words name `agentic accounts change <id>` | 400 |
 | NO_KEY | reserved, keyless, Ollama, unknown id | refused in call 1; no button | 400 / 404 |
 | LOOPBACK_KEYED | keyed `http://127.0.0.1:8080/v1` | button; checked at that address; replaced | none |
 | REVOKED | last journaled call 401 | card says refused; replacing it makes the card Ready | none |
@@ -158,6 +159,23 @@ AssertionError: expected 'Could not reach the local server. Che…' to contain '
   `cargo nextest run --no-fail-fast -p am-e2e --test widening_account_key_replace`: 9 passed, 1 failed, `an_account_never_confirmed_here_is_confirmed_by_its_new_key`, at the new pin of "Any key stored under 'anthropic-canary' is deleted from this Mac's Keychain" (it stopped there, so the pin of the success words was not seen red by itself). After the fixes: 39 page tests, 19 in the two trust files and 38 in `accounts_card` pass. The new replacement in `card.rs`'s `sentence_case` has no test of its own.
 - 2026-12-25: the first `npm ci` here ran without `--ignore-scripts`, which the gate's recipe has; any later one uses it.
 
+- 2026-12-25, **the owner's two answers on PR #282** (relayed by the coordinator): (4) Replace key… on projects with an enabled stdio or loopback MCP server or a `render: true` Source: yes, as built. (5) An Account never confirmed on this Mac: the card refuses the replacement, in words, with no request and no token; first confirmation stays in the change flow of story 5.22. The plan was reopened for (5); the matrix has a new row, UNCONFIRMED. "Never confirmed" is taken as "no live confirmation record": listed unconfirmed by `accounts migrate`, or a provider change cut short, are refused too. A key replacement cut short is still finished from the button (reading 3). The card keeps its button (every keyed Account), and its own words already say to confirm in a terminal.
+
+### Red run, the refusal of an Account with no confirmation (2026-12-25, before the `src/` change)
+
+`cargo nextest run --no-fail-fast -p am-e2e --test widening_account_key_replace`
+
+```
+     Summary [   1.455s] 10 tests run: 9 passed, 1 failed, 0 skipped
+        FAIL am-e2e::widening_account_key_replace an_account_never_confirmed_here_is_not_confirmed_by_a_new_key
+thread 'an_account_never_confirmed_here_is_not_confirmed_by_a_new_key' panicked at crates/am-e2e/tests/trust/widening_account_key_replace.rs:442:9:
+assertion `left == right` failed: {"expiresAt":...,"hostWords":"Calls will go to api.anthropic.com",...,"sentence":"Replacing the key of the Account 'anthropic-canary' (provider anthropic) on this Mac, ...
+  left: 202
+ right: 400
+```
+
+A second new test, for a provider change cut short, failed only on its wording: that case was already refused as a moved destination. It was dropped.
+
 ### Red run, browser spec (2026-12-25, after stage A, before any `web/src` change)
 
 Before it: `npm ci`, `npm run build` in `web/` and `cargo build -p am-e2e --bin agentic-e2e --features e2e-server`. A first run, without `npm run build`, failed 9 of 9 at the pairing field, because no UI was embedded; it proves nothing and is not this red run.
@@ -192,6 +210,8 @@ One, in `web/src/pages/AccountsPage.test.tsx`, "the Account cards":
 - Reason: the plan replaces the note that names the command with the dialog.
 
 In `crates/am-server/tests/accounts_api.rs` the fake desk got the two new trait methods and its `commits()` helper also lists `replace …` lines; no existing assertion changed. In `crates/am-app/tests/accounts_card.rs` one test was added and none changed. No existing assertion pinned the two reworded sentences ("only a person changes this Mac's Accounts…", "…is stored only once it is checked").
+
+After the owner's answer (5), in this story's own `widening_account_key_replace.rs`: `an_account_never_confirmed_here_is_confirmed_by_its_new_key` (202, a sentence saying it also confirms, then 200) is replaced by `an_account_never_confirmed_here_is_not_confirmed_by_a_new_key` (400, no token). Its two pins of wording, "Any key stored under…" and "no older one is left there", moved to the ASK and NOT_CONFIRMED tests.
 
 ### Red run, stage B tests (2026-12-25, before the route, the API type and any `web/src` change but the test file)
 

@@ -5,8 +5,10 @@
 //!
 //! [`plan`] writes nothing, makes no Keychain call and sends nothing. It
 //! makes the command's checks of the Account ([`change::target`],
-//! [`change::key_is_replaceable`]) and gives the sentence the person confirms
-//! with a hash of everything it read (the binding).
+//! [`change::key_is_replaceable`]), refuses an Account with no confirmation
+//! on this Mac (which the command would also confirm), and gives the
+//! sentence the person confirms with a hash of everything it read (the
+//! binding).
 //!
 //! [`replace`] is the confirmed second call. In order, and the first that
 //! fails ends it with nothing written: a person asks; the same plan still
@@ -50,15 +52,14 @@ fn sentence(
     desk: &Desk,
     current: &Account,
     endpoint: &AccountEndpoint,
-    live: bool,
+    finishes: bool,
     scan: &Scan,
-) -> Result<String, AccountRefusal> {
+) -> String {
     let id = &current.id;
-    let unfinished = key_use::unfinished(&desk.places, id).map_err(failed)?;
-    let again = if unfinished.is_some_and(|u| u.key_replaced) {
+    let again = if finishes {
         " An earlier replacement of it did not finish; this finishes it."
     } else {
-        change::also_confirms(live)
+        ""
     };
     let named = if scan.uses.is_empty() {
         "Nothing in the projects this Mac knows names it.".to_string()
@@ -68,12 +69,12 @@ fn sentence(
             scan.uses_words()
         )
     };
-    Ok(format!(
+    format!(
         "Replacing the key of the Account '{id}' (provider {}) on this Mac, for every project: its calls go to {}, and its provider and its endpoint stay as they are.{again} Any key stored under '{id}' is deleted from this Mac's Keychain and not kept, and the key you type now takes its place. An old key still works at the provider until you revoke it there. {named}{}",
         current.provider,
         endpoint.goes_to(),
         not_checked(&scan.unreachable_words(desk.identity.as_ref()))
-    ))
+    )
 }
 
 pub(super) fn plan(desk: &Desk, ask: &ReplaceAsk) -> Result<Plan, AccountRefusal> {
@@ -97,8 +98,24 @@ pub(super) fn plan(desk: &Desk, ask: &ReplaceAsk) -> Result<Plan, AccountRefusal
     let (live, record_seq) = key_use::record_state(places, id).map_err(failed)?;
     change::key_is_replaceable(places, &current, &endpoint, live.as_ref().map(|(d, _)| d))
         .map_err(&invalid)?;
+    let finishes = live.is_none()
+        && key_use::unfinished(places, id)
+            .map_err(failed)?
+            .is_some_and(|u| u.key_replaced);
+    // Owner, 2026-12-25: a new key on the card never gives an Account its
+    // first confirmation, as the command's does; the change flow (story
+    // 5.22) will.
+    if live.is_none() && !finishes {
+        return Err(no(
+            Kind::Invalid,
+            format!(
+                "The Account '{id}' has no confirmation on this Mac (it was never confirmed, was moved here unconfirmed, was removed, or an earlier change did not finish), and replacing a key here never confirms an Account. First confirm where its calls go by changing the Account, with `{}` in a terminal. {NOT_CHANGED}",
+                key_use::change_command(places, id)
+            ),
+        ));
+    }
     let scan = crate::user::scan(places, id);
-    let sentence = sentence(desk, &current, &endpoint, live.is_some(), &scan)?;
+    let sentence = sentence(desk, &current, &endpoint, finishes, &scan);
     // Owner answer (a), 2026-11-29 (AD-15): a person confirms only what they
     // can read whole.
     if !change::shown_whole(&sentence) {

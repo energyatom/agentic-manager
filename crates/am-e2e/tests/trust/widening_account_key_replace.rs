@@ -5,8 +5,9 @@
 //! Through the real routes and the real desk: without all of them, or after
 //! the file or the record changed, nothing is written, sent or asked of the
 //! Keychain. The CLI token never replaces a key. A replacement never confirms
-//! a moved destination, and one cut short is finished from the same button,
-//! which every keyed Account of the file has. Written first.
+//! a moved destination or an Account with no confirmation on this Mac, and
+//! one cut short is finished from the same button, which every keyed Account
+//! of the file has. Written first.
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
@@ -123,7 +124,8 @@ async fn the_first_call_says_everything_and_does_nothing() {
         "anthropic",
         "api.anthropic.com",
         "seats/alpha.md",
-        "deleted from this Mac's Keychain",
+        // It may hold no key: that is never read, so it is not said.
+        "Any key stored under 'anthropic-canary' is deleted from this Mac's Keychain",
         "old key still works",
         "revoke",
     ] {
@@ -226,6 +228,10 @@ async fn no_replacement_without_its_token_the_id_and_the_yes() {
     let whole = second(&ask, &token);
     let r = app.post(&me, REPLACE, &whole).await;
     assert_eq!(r.status, 200, "{}", r.body);
+    let did = json_of(&r.body);
+    let words = did["words"].as_str().unwrap();
+    let kept = "the new key is in this Mac's Keychain, and no older one is left there";
+    assert!(words.contains(kept), "{words}");
     assert_eq!(stored(&keychain, ACCOUNT_A).as_deref(), Some(KEY_A2));
     let after = state(&env);
     assert_eq!(app.post(&me, REPLACE, &whole).await.status, 403, "used");
@@ -411,11 +417,11 @@ fn write_unrecorded(env: &Env, id: &str, edit: impl FnOnce(&AccountsFile) -> Con
         .unwrap();
 }
 
-/// A keyed Account of the file that was never confirmed on this Mac: its
-/// first key from the card also confirms it, the sentence says so, and only
-/// the token, the id and the yes do it.
+/// UNCONFIRMED (owner, 2026-12-25): a keyed Account of the file that was
+/// never confirmed on this Mac. Replacing its key never confirms it: it is
+/// refused before a token is sent.
 #[tokio::test]
-async fn an_account_never_confirmed_here_is_confirmed_by_its_new_key() {
+async fn an_account_never_confirmed_here_is_not_confirmed_by_a_new_key() {
     let env = rule12::env();
     let keychain = FakeSecretStore::new();
     let wire = wire();
@@ -423,7 +429,6 @@ async fn an_account_never_confirmed_here_is_confirmed_by_its_new_key() {
     write_unrecorded(&env, ACCOUNT_A, |now| {
         am_config::add_account_edit(now, ACCOUNT_A, "anthropic", None, None, KeyState::Stored)
     });
-    let file = env.user_text();
     let app = serve(&env, &keychain, &wire, None).await;
     let mut me = app.browser().await;
     let card = app.card_of(&me, ACCOUNT_A).await;
@@ -431,48 +436,34 @@ async fn an_account_never_confirmed_here_is_confirmed_by_its_new_key() {
     assert_eq!(card["action"], REPLACE_ACTION, "{card}");
     let before = state(&env);
     app.store.clear();
-    let ask = unchecked(ACCOUNT_A);
 
-    let (first, token) = app.ask(&mut me, REPLACE, &ask).await;
-    let asked = json_of(&first.body);
-    let sentence = asked["sentence"].as_str().unwrap();
-    for part in [
-        "api.anthropic.com",
-        "has no confirmation on this Mac",
-        "this also confirms it for that destination",
-        // It may hold no key: that is never read, so it is not said.
-        "Any key stored under 'anthropic-canary' is deleted from this Mac's Keychain",
-    ] {
-        assert!(sentence.contains(part), "{part}: {sentence}");
+    for ask in [replacement(ACCOUNT_A), unchecked(ACCOUNT_A)] {
+        let r = app.post(&me, REPLACE, &ask).await;
+        assert_eq!(r.status, 400, "{}", r.body);
+        let refused = json_of(&r.body);
+        assert_eq!(refused["code"], "account-invalid");
+        let words = refused["message"].as_str().unwrap();
+        for part in [
+            "has no confirmation on this Mac",
+            "never confirms an Account",
+            "`agentic accounts change anthropic-canary`",
+            "The Account was not changed and no key was read or stored",
+        ] {
+            assert!(words.contains(part), "{part}: {words}");
+        }
+        let r = app.post(&me, REPLACE, &second(&ask, "made-up")).await;
+        assert_eq!(r.status, 403, "{}", r.body);
+        assert_free_of("the refusal", &r.body, &KEYS);
     }
+    let sent = app.token(&mut me, Duration::from_millis(300)).await;
+    assert!(sent.is_none(), "no token for it");
 
-    let whole = second(&ask, &token);
-    for (what, wrong, status) in [
-        ("no token", json!({ "confirmToken": "made-up" }), 403),
-        ("another id", json!({ "typedId": "anthropic" }), 400),
-        ("no yes", json!({ "yes": null }), 400),
-    ] {
-        // Each wrong id or yes with a token of its own.
-        let (_, token) = app.ask(&mut me, REPLACE, &ask).await;
-        let body = with(second(&ask, &token), wrong);
-        let r = app.post(&me, REPLACE, &body).await;
-        assert_eq!(r.status, status, "{what}: {}", r.body);
-        assert_eq!(state(&env), before, "{what}: nothing written");
-        assert!(app.store.calls().is_empty(), "{what}: no Keychain call");
-        assert_eq!(stored(&keychain, ACCOUNT_A), None, "{what}");
-    }
-
-    let r = app.post(&me, REPLACE, &whole).await;
-    assert_eq!(r.status, 200, "{}", r.body);
-    let did = json_of(&r.body);
-    let words = did["words"].as_str().unwrap();
-    let kept = "the new key is in this Mac's Keychain, and no older one is left there";
-    assert!(words.contains(kept), "{words}");
-    assert_eq!(stored(&keychain, ACCOUNT_A).as_deref(), Some(KEY_A2));
-    assert_eq!(env.user_text(), file, "the file is as it was");
+    assert_eq!(state(&env), before, "nothing was written");
+    assert!(app.store.calls().is_empty(), "{:?}", app.store.calls());
+    assert!(away(&wire).is_empty(), "nothing was sent");
+    assert_eq!(stored(&keychain, ACCOUNT_A), None);
     let card = app.card_of(&me, ACCOUNT_A).await;
-    assert_eq!(card["state"], "ready", "{card}");
-    assert_eq!(card["action"], REPLACE_ACTION, "{card}");
+    assert_ne!(card["state"], "ready", "{card}");
 }
 
 /// MOVED: the file sends the Account elsewhere than its record says. A new

@@ -323,9 +323,9 @@ pub(super) fn key_is_replaceable(
     Ok(())
 }
 
-/// What a key replacement's sentence adds for an Account with no live
-/// record: it is also its confirmation.
-pub(super) fn also_confirms(live: bool) -> &'static str {
+/// What `--new-key`'s sentence adds for an Account with no live record: it
+/// is also its confirmation (never on the card, story 5.21).
+fn also_confirms(live: bool) -> &'static str {
     if live {
         ""
     } else {
