@@ -674,6 +674,66 @@ async fn an_unpriced_cloud_model_is_refused_before_any_row() {
     }
 }
 
+/// Story 4.54 (DR-430): with no `models/prices.yaml` in the project, a
+/// cloud seat's run is refused in words that say the file is missing and
+/// suggest copying `templates/prices.yaml` to it; with the file there but no
+/// price for the model, the words are as before. Either way no model is
+/// called, no run row is made and no price file is written. With the
+/// shipped file copied in, a model it prices runs.
+#[tokio::test]
+async fn a_missing_price_file_is_named_with_where_to_copy_it_from() {
+    let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates/prices.yaml");
+    let missing = "the seat `writer` runs the model `claude-haiku-5-5` on the cloud Account `cloud` (provider `anthropic`), and models/prices.yaml is missing from this project, so its calls cannot be reserved (AD-9); copy templates/prices.yaml to models/prices.yaml and check that it prices the model (`provider: anthropic`, `model: claude-haiku-5-5`, `input_usd_per_mtok` and `output_usd_per_mtok`, from the provider's price page). No run was started";
+    let unpriced = "the seat `writer` runs the model `claude-haiku-5-5` on the cloud Account `cloud` (provider `anthropic`), and models/prices.yaml has no price for it, so its calls cannot be reserved (AD-9); add it to models/prices.yaml (`provider: anthropic`, `model: claude-haiku-5-5`, `input_usd_per_mtok` and `output_usd_per_mtok`, from the provider's price page). No run was started";
+    for (case, file, refused) in [
+        ("no file", None, Some(missing)),
+        ("no price in the file", Some(false), Some(unpriced)),
+        ("the shipped file copied in", Some(true), None),
+    ] {
+        let env = env();
+        let root = env.fixture();
+        edit(&root, "company.yaml", "currency: EUR", "currency: USD");
+        edit(
+            &root,
+            "seats/writer.md",
+            "model: example-large",
+            "model: claude-haiku-5-5",
+        );
+        match file {
+            None => std::fs::remove_file(root.join(PRICES)).unwrap(),
+            Some(true) => {
+                std::fs::write(root.join(PRICES), std::fs::read(&shipped).unwrap()).unwrap()
+            }
+            Some(false) => edit(
+                &root,
+                PRICES,
+                "rates:\n  - currency: EUR\n    per_usd: 0.92\n",
+                "",
+            ),
+        }
+        let before = std::fs::read(root.join(PRICES)).ok();
+        let (cloud, local) = (model(1_200, 90, 0), model(900, 70, 0));
+
+        let ran = env
+            .run_pair(&root, IN_W48, cloud.clone(), local.clone())
+            .await;
+
+        assert_eq!(std::fs::read(root.join(PRICES)).ok(), before, "{case}");
+        let Some(words) = refused else {
+            assert_eq!(ran.code, 0, "{case}: {}", ran.all());
+            assert_eq!((cloud.calls(), local.calls()), (1, 1), "{case}");
+            continue;
+        };
+        assert_eq!(ran.code, 1, "{case}: {}", ran.all());
+        assert!(ran.err.contains(words), "{case}: {}", ran.all());
+        assert_eq!((cloud.calls(), local.calls()), (0, 0), "{case}");
+        assert!(
+            env.reader(&root).runs().unwrap().is_empty(),
+            "{case}: no run row"
+        );
+    }
+}
+
 /// Row 14 (owner Q6): a cloud call in a company currency other than USD
 /// with no `rates:` entry for it refuses the run before any row, naming the
 /// currency and the fix; the same project with only seats on this Mac runs

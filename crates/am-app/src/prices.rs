@@ -161,11 +161,35 @@ pub(crate) fn price_at(
             local: false,
         })
         .ok_or_else(|| {
+            let (why, fix) = no_price(snapshot, provider, &model.model);
             format!(
-                "the seat `{seat}` runs the model `{}` on the cloud Account `{account}` (provider `{provider}`), and {PRICES_FILE} has no price for it, so its calls cannot be reserved (AD-9); add it to {PRICES_FILE} (`provider: {provider}`, `model: {}`, `input_usd_per_mtok` and `output_usd_per_mtok`, from the provider's price page). {not_done}",
-                model.model, model.model
+                "the seat `{seat}` runs the model `{}` on the cloud Account `{account}` (provider `{provider}`), and {why}, so its calls cannot be reserved (AD-9); {fix}. {not_done}",
+                model.model
             )
         })
+}
+
+/// Why `snapshot` has no price for (`provider`, `model`), and the fix, for
+/// a run's refusal and the Account probe's. Story 4.54 (DR-430): a project
+/// with no price file (it has no sha256) is told so, and where to copy one
+/// from.
+pub(crate) fn no_price(snapshot: &ConfigSnapshot, provider: &str, model: &str) -> (String, String) {
+    let entry = format!(
+        "(`provider: {provider}`, `model: {model}`, `input_usd_per_mtok` and `output_usd_per_mtok`, from the provider's price page)"
+    );
+    if snapshot.prices().sha256.is_none() {
+        (
+            format!("{PRICES_FILE} is missing from this project"),
+            format!(
+                "copy templates/prices.yaml to {PRICES_FILE} and check that it prices the model {entry}"
+            ),
+        )
+    } else {
+        (
+            format!("{PRICES_FILE} has no price for it"),
+            format!("add it to {PRICES_FILE} {entry}"),
+        )
+    }
 }
 
 /// The run's money from `snapshot` (owner Q6, Q11): the company currency's
