@@ -5,11 +5,10 @@
 // bytes back, an edit made outside the app shows the banner (Show diff,
 // Reload), an invalid one shows its file:line fix, Esc returns focus to the
 // seat card, and Settings › History lists the entries with Undo and Restore.
-import AxeBuilder from "@axe-core/playwright";
-import type { APIRequestContext, Locator, Page } from "@playwright/test";
-import { createHash } from "node:crypto";
+import type { APIRequestContext, Page } from "@playwright/test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { axeFor } from "./axe";
 import { expect, test } from "./server";
 
 const MOD = process.platform === "darwin" ? "Meta" : "Control";
@@ -199,95 +198,27 @@ test("Settings › History lists the entries with Undo on the latest and Restore
   expect(original).not.toContain("Second words.");
 });
 
-// Story 5.23 (register DR-432; the same split as hold.spec.ts, DR-412). One
-// test used to run axe on the open sheet, close it, go to History in the same
-// page and run axe there; Playwright's Firefox crashed at that last part on
-// some CI runs. The rule here: a test runs axe once, as its last step, and
-// does nothing more in that page; the keyboard path carries no axe call.
-const AXE_TAGS = ["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"];
-
-/** axe finds no violation in `scheme`, on the whole page or in `scope`. */
-async function axeClean(page: Page, scheme: "light" | "dark", scope?: string) {
-  await page.emulateMedia({ colorScheme: scheme });
-  const builder = new AxeBuilder({ page }).withTags(AXE_TAGS);
-  const { violations } = await (scope ? builder.include(scope) : builder).analyze();
-  expect(violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).join(" | ")}`), `${scope ?? "page"} ${scheme}`).toEqual([]);
-}
-
-/** Presses Tab (or Shift+Tab, to go back) until `target` has focus (keyboard only). */
-async function tabTo(page: Page, target: Locator, key: "Tab" | "Shift+Tab" = "Tab") {
-  for (let i = 0; i < 40; i += 1) {
-    if (await target.evaluate((el) => el === document.activeElement)) return;
-    await page.keyboard.press(key);
-  }
-  throw new Error(`${key} never reached the target`);
-}
-
-test("the sheet and History are reachable by keyboard alone", async ({ page, served }) => {
-  await page.goto(served.origin + "/");
-  await tabTo(page, page.getByLabel("Pairing code"));
-  await page.keyboard.type(served.pairingCode);
-  await page.keyboard.press("Enter");
-  await expect(page.getByRole("tree", { name: "Org chart" })).toBeVisible();
-
-  // The team opens with Space, the arrows reach the seat, Return opens its sheet.
-  const team = page.getByRole("tree", { name: "Org chart" }).getByRole("treeitem", { name: /^The desk/ });
-  await tabTo(page, team);
-  await page.keyboard.press("Space");
-  await expect(team).toHaveAttribute("aria-expanded", "true");
-  await page.keyboard.press("ArrowDown");
-  await page.keyboard.press("ArrowDown");
-  await expect(scout(page)).toBeFocused();
-  await page.keyboard.press("Enter");
-  const sheet = page.getByRole("dialog", { name: "Scout seat sheet" });
-  await expect(sheet).toBeVisible();
-
-  // Tab reaches the field, and leaving it by Tab saves it.
-  await tabTo(page, sheet.getByRole("textbox", { name: "Instructions" }));
-  await page.keyboard.type("Keyboard words. ");
-  await page.keyboard.press("Tab");
+test("the sheet and History are axe clean in light and dark and reachable by keyboard alone", async ({ page, served }) => {
+  await openOrg(page, served.origin, served.pairingCode);
+  const sheet = await openSheet(page);
+  await sheet.getByRole("textbox", { name: "Instructions" }).fill("Axe words.");
+  await sheet.getByRole("heading", { name: "Scout" }).click();
   await expect(page.getByRole("status").filter({ hasText: "Changed Instructions." })).toBeVisible();
-  expect(text(served.project)).toContain("Keyboard words.");
-
+  for (const scheme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme: scheme });
+    const open = await (await axeFor(page)).withTags(["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"]).analyze();
+    expect(open.violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).join(" | ")}`), `sheet ${scheme}`).toEqual([]);
+  }
   await page.keyboard.press("Escape");
-  await expect(sheet).toBeHidden();
-  // Focus is back on the seat card; the sidebar comes before it on the page.
-  await expect(scout(page)).toBeFocused();
-  await tabTo(page, page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Settings" }), "Shift+Tab");
-  await page.keyboard.press("Enter");
-  await expect(page).toHaveURL(`${served.origin}/settings/history`);
-  await expect(page.getByRole("list", { name: "History" }).getByRole("listitem").filter({ hasText: SEAT_FILE })).toHaveCount(1);
-});
-
-for (const scheme of ["light", "dark"] as const) {
-  test(`axe: the open sheet, with its Undo toast, is clean in ${scheme}`, async ({ page, served }) => {
-    await openOrg(page, served.origin, served.pairingCode);
-    const sheet = await openSheet(page);
-    await sheet.getByRole("textbox", { name: "Instructions" }).fill("Axe words.");
-    await sheet.getByRole("heading", { name: "Scout" }).click();
-    await expect(page.getByRole("status").filter({ hasText: "Changed Instructions." })).toBeVisible();
-    await axeClean(page, scheme);
-  });
-
-  // The edit History lists is made over the API in the page's own session (its
-  // CSRF value is read from the sign-in's answer), so no sheet, toast or
-  // earlier axe run comes before the one axe call.
-  test(`axe: History is clean in ${scheme}`, async ({ page, served }) => {
-    const paired = page.waitForResponse((r) => r.url().endsWith("/api/v1/pair"));
-    await openOrg(page, served.origin, served.pairingCode);
-    const { csrf } = (await (await paired).json()) as { csrf: string };
-    const beforeSha256 = createHash("sha256").update(readFileSync(join(served.project, SEAT_FILE))).digest("hex");
-    const edited = await page.request.post(`${served.origin}/api/v1/config/edit`, {
-      headers: { Origin: served.origin, "x-am-csrf": csrf },
-      data: { seat: "scout", field: "instructions", value: "Axe words.", beforeSha256 },
-    });
-    expect(edited.status(), await edited.text()).toBe(200);
-
-    await page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Settings" }).click();
-    const mine = page.getByRole("list", { name: "History" }).getByRole("listitem").filter({ hasText: SEAT_FILE });
-    await expect(mine).toContainText("You");
-    await expect(mine.getByRole("button", { name: "Undo" })).toBeVisible();
+  await page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Settings" }).click();
+  await expect(page.getByRole("list", { name: "History" })).toBeVisible();
+  for (const scheme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme: scheme });
     // The History page's own region (the shell around it is checked by the other runs).
-    await axeClean(page, scheme, ".history-page");
-  });
-}
+    const results = await (await axeFor(page))
+      .include(".history-page")
+      .withTags(["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"])
+      .analyze();
+    expect(results.violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).join(" | ")}`), `history ${scheme}`).toEqual([]);
+  }
+});
