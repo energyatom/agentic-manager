@@ -1215,6 +1215,148 @@ async fn a_hold_that_lists_its_changes_names_the_dialogs_button() {
     }
 }
 
+/// The project's latest approved version as an older app wrote it: the same
+/// files, no destination record (`destinations_sha256` NULL).
+fn drop_destination_record(db: &Path) {
+    let c = rusqlite::Connection::open(db).unwrap();
+    for sql in [
+        "INSERT INTO approved_grant_sets (version, approved_at, actor, reason, hash, destinations_sha256) SELECT 2, approved_at, actor, reason, hash, NULL FROM approved_grant_sets WHERE version = 1",
+        "INSERT INTO approved_grant_files (version, path, bytes) SELECT 2, path, bytes FROM approved_grant_files WHERE version = 1",
+    ] {
+        c.execute(sql, []).unwrap();
+    }
+}
+
+/// Story 5.28 (DR-440; AD-16): a hold lists exactly what the confirmation
+/// dialog lists for the same files, a waiting Account destination included,
+/// so the hold page can offer Review with the dialog's number.
+#[tokio::test]
+async fn a_hold_lists_what_the_dialog_lists() {
+    const ONE_HOST: &str = "allowed_hosts:\n  - a.example.org\n";
+    let moved = ApprovedDestination {
+        host: "old.example.com".into(),
+        ..anthropic_at_443()
+    };
+    for (name, recorded, no_record, lines, count) in [
+        ("not-recorded", vec![anthropic_at_443()], true, "", 1),
+        ("moved", vec![moved.clone()], false, "", 1),
+        ("moved-and-host", vec![moved], false, ONE_HOST, 2),
+        ("host-and-unrecorded", Vec::new(), false, ONE_HOST, 2),
+    ] {
+        let env = env();
+        env.add_anthropic().await;
+        let root = env.project(name);
+        env.approve(&root, recorded);
+        if no_record {
+            drop_destination_record(&env.db(&root));
+        }
+        widen_beta(&root, lines);
+
+        let reloader = env.reloader(&root);
+        let dialog = reloader.check().unwrap_or_else(|r| panic!("{}", r.words));
+        let hold = reloader.hold().unwrap();
+
+        assert!(hold.held && !hold.first_load, "{name}: {hold:?}");
+        let asked: Vec<&str> = dialog
+            .widenings
+            .iter()
+            .map(|w| w.sentence.as_str())
+            .collect();
+        let listed: Vec<&str> = hold.widenings.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(listed, asked, "{name}");
+        assert_eq!(listed.len(), count, "{name}: {listed:?}");
+        assert!(
+            listed
+                .iter()
+                .any(|t| t.contains("Account anthropic") && t.contains("api.anthropic.com")),
+            "{name}: {listed:?}"
+        );
+        assert!(hold.widenings.iter().all(|w| w.untrusted), "{name}");
+    }
+}
+
+/// Story 5.28 (its review): an outside change that widens nothing holds the
+/// project by itself; when an unrecorded destination waits beside it, the
+/// hold lists it, as the dialog does.
+#[tokio::test]
+async fn an_outside_change_beside_an_unrecorded_destination_lists_it() {
+    let env = env();
+    env.add_anthropic().await;
+    let root = env.project("outside");
+    env.approve(&root, Vec::new());
+    let store = am_store::Store::open(&env.db(&root)).unwrap();
+    let history = Arc::new(am_store::StoreConfigHistory::new(&store).unwrap());
+    am_config::ConfigWriter::open(&root, history)
+        .unwrap()
+        .apply(
+            am_domain::HumanActor::new("owner", "Owner").into(),
+            am_config::ConfigEdit {
+                file: "seats/beta.md".into(),
+                ops: vec![am_config::EditOp::Set {
+                    path: vec!["description".into()],
+                    value: serde_json::json!("Answers in one line"),
+                }],
+                body: None,
+            },
+        )
+        .expect("the app's own edit");
+    let reloader = env.reloader(&root);
+    assert!(!reloader.hold().unwrap().held, "nothing holds yet");
+    let seat = root.join("seats/beta.md");
+    let text = std::fs::read_to_string(&seat).unwrap();
+    std::fs::write(&seat, text.replace("in one line", "briefly")).unwrap();
+
+    let hold = reloader.hold().unwrap();
+
+    assert!(hold.held, "{hold:?}");
+    assert!(
+        hold.words.contains("changed on disk outside the app"),
+        "{}",
+        hold.words
+    );
+    let dialog = reloader.check().unwrap_or_else(|r| panic!("{}", r.words));
+    assert_eq!(dialog.widenings.len(), 1, "{:?}", dialog.widenings);
+    let listed: Vec<&str> = hold.widenings.iter().map(|w| w.text.as_str()).collect();
+    assert_eq!(listed, [dialog.widenings[0].sentence.as_str()]);
+}
+
+/// Story 5.28: a hold whose destination record cannot be trusted, or whose
+/// Reload is refused (here a `project_id` changed on disk), lists no
+/// destination, because no confirmation clears it.
+#[tokio::test]
+async fn a_destination_hold_no_confirmation_clears_lists_nothing() {
+    for name in ["spoiled", "other-id"] {
+        let env = env();
+        env.add_anthropic().await;
+        let root = env.project(name);
+        env.approve(&root, vec![anthropic_at_443()]);
+        let reloader = env.reloader(&root);
+        let db = env.db(&root);
+        if name == "spoiled" {
+            let c = rusqlite::Connection::open(&db).unwrap();
+            c.execute(
+                "INSERT INTO approved_destinations (version, account_id, provider, scheme, host, port, path) VALUES (1, 'extra', 'openai-compatible', 'https', 'api.example.net', 443, '')",
+                [],
+            )
+            .unwrap();
+        } else {
+            let id = am_config::read_company(&root).unwrap().project_id.unwrap();
+            let company = root.join("company.yaml");
+            let text = std::fs::read_to_string(&company).unwrap();
+            let other = "019a0000-0000-7000-8000-000000000001";
+            std::fs::write(&company, text.replace(&id.to_string(), other)).unwrap();
+            drop_destination_record(&db);
+            assert!(reloader.check().is_err(), "the Reload is refused");
+        }
+
+        let hold = reloader.hold().unwrap();
+
+        assert!(hold.held, "{name}: {hold:?}");
+        assert!(hold.widenings.is_empty(), "{name}: {hold:?}");
+        assert!(!hold.words.contains("click"), "{name}: {}", hold.words);
+    }
+}
+
 /// Story 4.55: a first load that waits (the owner's own check) names the
 /// button too.
 #[tokio::test]
@@ -1279,6 +1421,8 @@ async fn a_hold_whose_record_cannot_be_read_names_no_button() {
     let hold = env.reloader(&root).hold().unwrap();
     assert!(hold.held, "{hold:?}");
     assert!(hold.words.contains(HOLD_LINE), "{}", hold.words);
+    // Story 5.28: with no approved files to compare with, no file is named.
+    assert!(hold.changed_files.is_empty(), "{hold:?}");
     for words in [&said, &hold.words] {
         assert!(
             !words.contains("click") && !words.contains("Yes, "),
@@ -1311,9 +1455,23 @@ async fn a_hold_whose_reload_is_refused_names_no_button() {
     let hold = reloader.hold().unwrap();
 
     assert!(hold.held, "{hold:?}");
+    assert!(pinned.contains(HOLD_LINE), "{pinned}");
     for words in [&pinned, &hold.words] {
-        assert!(words.contains(HOLD_LINE), "{words}");
         assert!(!words.contains("click"), "{words}");
+    }
+    // Story 5.28: no confirmation clears it, so the page gets nothing to
+    // review. The words say why the Reload is refused, do not send the
+    // person to it, and repeat no sentence of the project's files (the page
+    // shows those only in its untrusted list).
+    assert!(hold.widenings.is_empty(), "{hold:?}");
+    assert!(
+        hold.words.contains("company.yaml's project_id on disk")
+            && hold.words.contains("Put that right by hand first"),
+        "{}",
+        hold.words
+    );
+    for not in [HOLD_LINE, "a.example.org", "takes it in with Reload"] {
+        assert!(!hold.words.contains(not), "{not}: {}", hold.words);
     }
 }
 

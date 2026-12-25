@@ -1075,10 +1075,15 @@ impl Reloader {
         };
         let first_load = matches!(looked.approved, Ok(None));
         let base: BTreeMap<String, Vec<u8>> = looked.approved_files().cloned().unwrap_or_default();
-        let changed_files: Vec<String> = am_config::file_changes(&base, &looked.files)
-            .into_iter()
-            .map(|c| c.file)
-            .collect();
+        // Story 5.28: an approved record that cannot be read leaves nothing
+        // to compare with, so no file is named as changed.
+        let changed_files: Vec<String> = match &looked.approved {
+            Err(_) => Vec::new(),
+            Ok(_) => am_config::file_changes(&base, &looked.files)
+                .into_iter()
+                .map(|c| c.file)
+                .collect(),
+        };
         // Review round 2 of PR 213 (L5): a waiting migration, and an outside
         // change waiting for Reload, refuse every start, so the hold says
         // held for them too.
@@ -1092,7 +1097,22 @@ impl Reloader {
                 looked.outside.join(", ")
             )
         });
-        let button = || self.viewed(|v| Ok(v.button(&looked))).ok().flatten();
+        // Story 5.28 (DR-440): what the dialog lists for these files, so the
+        // hold page offers Review with the dialog's number. When the Reload
+        // would be refused no confirmation clears the hold: it lists
+        // nothing, and its words say why instead of sending the person to
+        // the Reload.
+        let (dialog, refused) = match self.preview(&looked) {
+            Ok(preview) => (preview.widenings, None),
+            Err(refusal) => (
+                Vec::new(),
+                Some(format!(
+                    "What waits here cannot be confirmed yet. {} Put that right by hand first.",
+                    refusal.words
+                )),
+            ),
+        };
+        let button = || confirm_label(dialog.len());
         let destination = destination_hold(&looked.recorded, &looked.now, &looked.needing, &button);
         let (held, widenings, words) = match (&looked.approved, &looked.snapshot) {
             (Err(e), _) => (
@@ -1122,11 +1142,19 @@ impl Reloader {
             // Story 4.18b: a destination record that cannot be trusted, a
             // used Account that moved, or (review round 1 of PR 217) a
             // version with no record while the project uses an Account
-            // called only through one, holds every start.
+            // called only through one, holds every start. Story 5.28: it
+            // lists what the dialog lists, unless the record cannot be
+            // trusted.
             (Ok(_), Ok(_)) if destination.is_some() => (
                 true,
-                Vec::new(),
-                format!("{}.", destination.clone().unwrap_or_default()),
+                match &looked.recorded {
+                    Ok(_) => dialog.clone(),
+                    Err(_) => Vec::new(),
+                },
+                match &refused {
+                    Some(why) if looked.recorded.is_ok() => why.clone(),
+                    _ => format!("{}.", destination.clone().unwrap_or_default()),
+                },
             ),
             (Ok(_), Ok(_)) => {
                 let found = self
@@ -1138,14 +1166,14 @@ impl Reloader {
                         Vec::new(),
                         "Nothing is held: the config on disk grants nothing beyond what a person approved on this Mac.".to_string(),
                     ),
-                    (true, Some(outside)) => (true, Vec::new(), outside),
+                    (true, Some(outside)) => (true, dialog.clone(), refused.unwrap_or(outside)),
                     (false, outside) => {
                         let mut words = hold_words(first_load, &found, button(), "");
                         if let Some(outside) = outside {
                             words.push('\n');
                             words.push_str(&outside);
                         }
-                        (true, found, words)
+                        (true, dialog.clone(), refused.unwrap_or(words))
                     }
                 }
             }
