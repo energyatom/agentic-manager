@@ -823,7 +823,7 @@ async fn c3(args: &Args) {
 /// row 25): the round trip runs inside am-secrets, so this binary opens no
 /// Keychain value.
 fn c7() {
-    match am_secrets::self_test() {
+    match am_secrets::self_test(am_secrets::SERVICE) {
         Ok(()) => say(&format!(
             "C7: PASS (stored, read, refused an overwrite of and deleted a fresh canary under service {})",
             am_secrets::SERVICE
