@@ -18,9 +18,8 @@ use am_api::AccountDoneDto;
 use am_domain::Actor;
 use am_server::{AccountRefusal, AccountRefusalKind as Kind, AddAsk, KeyStep, NewKey};
 
-use super::card::{Desk, blocking, digest, no, person_only, stopped};
-use super::error_words::{key_not_checked, key_refused};
-use super::key_check::{Checked, check};
+use super::card::{Desk, blocking, digest, host_words, no, person_only, stopped};
+use super::key_check::{Outcome, check_new};
 use super::*;
 
 const NOT_ADDED: &str = "No Account was added and no key was read or stored";
@@ -257,11 +256,7 @@ pub(super) fn plan(desk: &Desk, ask: &AddAsk) -> Result<Plan, AccountRefusal> {
             }
         },
     };
-    let host_words = if target.endpoint.loopback {
-        format!("On this Mac · {}", target.endpoint.host_shown())
-    } else {
-        format!("Calls will go to {}", target.endpoint.host)
-    };
+    let host_words = host_words(&target.endpoint);
     let binding = digest(&[
         &format!("{ask:?}"),
         &sentence,
@@ -298,20 +293,7 @@ fn typed_key(
             )),
         };
     }
-    let Some(key) = typed.as_ref().and_then(trimmed) else {
-        return Err(no(
-            Kind::KeyShape,
-            format!("the key field was empty: no key was typed. {NOT_ADDED_NOR_STORED}"),
-        ));
-    };
-    if !is_key_text(&key) {
-        return Err(no(
-            Kind::KeyShape,
-            format!(
-                "what was typed is not a key: it holds a space, a quote, or a control or invisible character, which no key does. It is not shown here. {NOT_ADDED_NOR_STORED}; copy the key again"
-            ),
-        ));
-    }
+    let key = key_text(typed, NOT_ADDED_NOR_STORED)?;
     if step == KeyStep::SameAsStored {
         return match desk.secrets.get(id) {
             Ok(Some(stored)) if same_key(&stored, &key) => Ok(Some(key)),
@@ -328,18 +310,51 @@ fn typed_key(
             )),
         };
     }
-    if let Some(starts) = odd_start(&ask.provider, &key)
-        && !looks_wrong_ok
-    {
+    usual_start(&ask.provider, &key, looks_wrong_ok, NOT_ADDED_NOR_STORED)?;
+    Ok(Some(key))
+}
+
+/// The key as typed on a card, trimmed, once it can be a key at all (AD-15
+/// *Key shape*). Never repeated; `did_not` is what a refusal says was not
+/// done.
+pub(super) fn key_text(
+    typed: Option<SecretString>,
+    did_not: &str,
+) -> Result<SecretString, AccountRefusal> {
+    let Some(key) = typed.as_ref().and_then(trimmed) else {
         return Err(no(
-            Kind::KeyLooksWrong,
+            Kind::KeyShape,
+            format!("the key field was empty: no key was typed. {did_not}"),
+        ));
+    };
+    if !is_key_text(&key) {
+        return Err(no(
+            Kind::KeyShape,
             format!(
-                "what you typed does not look like an {} key, which {starts}. It is not shown here. {NOT_ADDED_NOR_STORED}",
-                ask.provider
+                "what was typed is not a key: it holds a space, a quote, or a control or invisible character, which no key does. It is not shown here. {did_not}; copy the key again"
             ),
         ));
     }
-    Ok(Some(key))
+    Ok(key)
+}
+
+/// Refuses a new key without its provider's usual beginning, unless the
+/// person said that it is right.
+pub(super) fn usual_start(
+    provider: &str,
+    key: &SecretString,
+    looks_wrong_ok: bool,
+    did_not: &str,
+) -> Result<(), AccountRefusal> {
+    match odd_start(provider, key) {
+        Some(starts) if !looks_wrong_ok => Err(no(
+            Kind::KeyLooksWrong,
+            format!(
+                "what you typed does not look like an {provider} key, which {starts}. It is not shown here. {did_not}"
+            ),
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn entry_changed(id: &str) -> AccountRefusal {
@@ -361,9 +376,9 @@ fn changed(now: &Scan) -> AccountRefusal {
     )
 }
 
-/// A planned add that no longer passes its own checks: what it was planned
-/// on changed.
-fn again(refusal: AccountRefusal) -> AccountRefusal {
+/// A planned add or key replacement that no longer passes its own checks:
+/// what it was planned on changed.
+pub(super) fn again(refusal: AccountRefusal) -> AccountRefusal {
     if refusal.kind != Kind::Invalid {
         return refusal;
     }
@@ -406,58 +421,24 @@ pub(super) async fn add(
     // reuses a Keychain entry makes no request, though its key was typed
     // again to show whose it is (AD-15 *New-key check*).
     let endpoint = &plan.target.endpoint;
-    let who = provider_name(&ask.provider, endpoint);
-    let at = endpoint.to_domain().to_string();
-    let no_key = plan.target.no_key;
-    let mut models = Vec::new();
-    let mut said = None;
-    let key_check = if wanted && matches!(plan.key, KeyStep::New | KeyStep::None) {
-        let answer = check(
-            &desk.check_egress,
-            &desk.places,
-            &ask.id,
-            &ask.provider,
-            endpoint,
-            key.as_ref(),
-        )
-        .await;
-        match answer {
-            Checked::Status(401 | 403, _) if !no_key => {
-                desk.refused().insert(at);
-                return Err(no(Kind::KeyRefused, key_refused(&who)));
-            }
-            Checked::Status(status, found) => {
-                desk.refused().remove(&at);
-                if status != 200 {
-                    said = Some(format!("{who} answered HTTP {status}"));
-                }
-                models = found;
-                status.to_string()
-            }
-            Checked::NoAnswer => {
-                said = Some(format!("no answer from {who} could be used"));
-                "no_answer".to_string()
-            }
+    let Outcome {
+        recorded: key_check,
+        said,
+        models,
+    } = match plan.key {
+        KeyStep::New | KeyStep::None => {
+            check_new(
+                &desk,
+                &ask.id,
+                &ask.provider,
+                endpoint,
+                key.as_ref(),
+                wanted,
+            )
+            .await?
         }
-    } else if plan.key == KeyStep::New && desk.refused().contains(&at) {
-        // Owner, 2026-12-24: skipping is chosen before the check, never
-        // after a refusal. A reused key is not one that was refused here.
-        return Err(no(
-            Kind::KeyRefused,
-            format!(
-                "{who} refused a key typed here before, so a key for it is added only once it is checked. This one was not sent"
-            ),
-        ));
-    } else {
-        "skipped".to_string()
+        KeyStep::SameAsStored | KeyStep::Reused => Outcome::skipped(),
     };
-    let said = said.map(|why| {
-        if no_key {
-            format!("Agentic Manager couldn't read its models: {why}.")
-        } else {
-            key_not_checked(&why)
-        }
-    });
 
     blocking(move || {
         let key = key.filter(|_| plan.key == KeyStep::New);

@@ -1,4 +1,4 @@
-// Story 5.5a: the frame the Add and Remove dialogs share: a native <dialog>
+// Story 5.5a: the frame the Account dialogs share: a native <dialog>
 // opened as a modal when it mounts (the browser keeps focus inside and the
 // page inert). Escape closes it, and focus goes back to what opened it.
 import { type ReactNode, useCallback, useEffect, useId, useRef } from "react";

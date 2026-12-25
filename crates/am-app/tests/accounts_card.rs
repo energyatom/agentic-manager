@@ -870,6 +870,33 @@ async fn only_a_person_adds_or_removes() {
     assert_eq!(env.state(), before);
 }
 
+/// Story 5.21: only a person replaces a key, too.
+#[tokio::test]
+async fn only_a_person_replaces_a_key() {
+    let env = env();
+    env.cloud().await;
+    let before = env.state();
+    env.calls();
+    let engine = Actor::System {
+        component: "engine".into(),
+    };
+    let assistant = Actor::Assistant {
+        proposal: uuid::Uuid::now_v7(),
+    };
+    for by in [engine, assistant] {
+        let desk = env.desk();
+        let ask = || am_server::ReplaceAsk { id: "cloud".into() };
+        let planned = desk.plan_replace(ask()).map_err(told).unwrap();
+        let refused = desk
+            .replace_key(by, ask(), planned.binding, unchecked(EARLIER))
+            .await
+            .expect_err("refused");
+        assert!(refused.words.starts_with("Only a person"), "{refused:?}");
+        assert!(env.calls().is_empty(), "no Keychain call");
+    }
+    assert_eq!(env.state(), before);
+}
+
 // -------------------------------------------------------------------- remove
 
 /// REMOVE_KEYED: the sentence says the key goes; planning touches no

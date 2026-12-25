@@ -60,6 +60,10 @@
 //!   than the file ([`moved_words`]), it is refused before any prompt, and
 //!   again under the lock.
 //!
+//! The card's *Replace key…* ([`super::replace_key`], story 5.21) runs the
+//! same [`target`], [`key_is_replaceable`], [`read_again`] and
+//! [`replace_entry`] as `--new-key`, after its own check of the new key.
+//!
 //! Every new key typed here is read and checked in [`read_new_key`]; the
 //! Account card's (story 5.5a) by the same [`has_key_characters`] and
 //! [`missing_prefix`].
@@ -74,9 +78,9 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 
-use am_config::{AccountsFile, KeyState, USER_ACCOUNTS_FILE};
+use am_config::{Account, AccountsFile, ConfigEdit, KeyState, USER_ACCOUNTS_FILE};
 use am_domain::widening::WideningConsent;
-use am_domain::{AuditNote, SecretString, TerminalError};
+use am_domain::{AuditNote, HistoryEntry, SecretStore, SecretString, TerminalError};
 
 use super::{
     AccountEndpoint, AccountsContext, CONFIRM_WITHIN, Stop, endpoint_of, interrupted,
@@ -85,16 +89,16 @@ use super::{
 };
 use crate::cli::EXIT_ERRORS;
 use crate::key_use::{self, CARD, Destination};
-use crate::runtime::owner;
-use crate::user::shown;
+use crate::runtime::{Places, owner};
+use crate::user::{Locked, Scan, Standing, shown};
 
 /// The providers `change` takes (story 4.43: not `ollama` yet).
 const CHANGE_PROVIDERS: &str = super::FIRST_PROVIDERS;
 
 /// What a refused `change` did not do, while no key has been read yet.
-const NOT_CHANGED: &str = "The Account was not changed and no key was read or stored";
+pub(super) const NOT_CHANGED: &str = "The Account was not changed and no key was read or stored";
 /// What a refused `change` did not do, once a new key was typed.
-const NOT_CHANGED_NOR_STORED: &str = "The Account was not changed and no key was stored";
+pub(super) const NOT_CHANGED_NOR_STORED: &str = "The Account was not changed and no key was stored";
 
 /// Where the Account's calls go before the change: provider, scheme, host
 /// and port, and its key state.
@@ -243,32 +247,11 @@ fn moved_words(
     )))
 }
 
-/// `change`. `replace_key` is story 4.48's `--new-key`, which the command
-/// line accepts with no other flag only.
-pub(super) fn change(
-    mut ctx: AccountsContext,
-    id: &str,
-    provider_flag: Option<&str>,
-    base_url_flag: Option<&str>,
-    no_key: bool,
-    replace_key: bool,
-    out: &mut dyn Write,
-) -> Result<(), Stop> {
-    super::require_terminal(&ctx, "change", NOT_CHANGED)?;
-    // A refused provider is not repeated: it is never echoed.
-    if provider_flag.is_some_and(|p| !is_model_provider(p)) {
-        return refuse(format!(
-            "the `--provider` given is not a model provider; an Account is changed from the command line to {CHANGE_PROVIDERS} only. {NOT_CHANGED}"
-        ));
-    }
-    // Story 4.43 (DR-274): not into an Ollama Account in this version.
-    if provider_flag == Some(super::OLLAMA_PROVIDER) {
-        return refuse(format!(
-            "an Account is not changed into an ollama Account from the command line in this version; add a new one on {CARD}. {NOT_CHANGED}"
-        ));
-    }
-    let places = ctx.places.clone();
-    let standing = stand(&places, NOT_CHANGED)?;
+/// The entry of the Account `id` that a change starts from, or why there is
+/// none: a reserved id, one the file lacks, an entry with an error, another
+/// kind of Account, or a file the app never wrote. `replace_key` is a
+/// replacement of its key alone, here or on its card (story 5.21).
+pub(super) fn target(standing: &Standing, id: &str, replace_key: bool) -> Result<Account, Stop> {
     let id_shown = shown(id);
     if reserved(id) {
         return refuse(format!(
@@ -316,6 +299,348 @@ pub(super) fn change(
             "the app has never written {USER_ACCOUNTS_FILE} on this Mac, so it has nothing to confirm against; add the Account on {CARD}. {NOT_CHANGED}"
         ));
     }
+    Ok(current)
+}
+
+/// Whether the key of `current`, whose calls go to `endpoint` by the file,
+/// may be replaced: never at a moved destination ([`moved_words`]), and
+/// only when it has one.
+pub(super) fn key_is_replaceable(
+    places: &Places,
+    current: &Account,
+    endpoint: &AccountEndpoint,
+    live: Option<&Destination>,
+) -> Result<(), Stop> {
+    if let Some(why) = moved_words(places, current, endpoint, live).map_err(stop(NOT_CHANGED))? {
+        return refuse(format!("{why}. {NOT_CHANGED}"));
+    }
+    if am_config::key_state(current) == KeyState::None {
+        return refuse(format!(
+            "the Account '{}' has no key to replace: its calls stay on this Mac and carry no credential. To give it a key, remove it and add it again with one on {CARD}. {NOT_CHANGED}",
+            shown(&current.id)
+        ));
+    }
+    Ok(())
+}
+
+/// What `--new-key`'s sentence adds for an Account with no live record: it
+/// is also its confirmation (never on the card, story 5.21).
+fn also_confirms(live: bool) -> &'static str {
+    if live {
+        ""
+    } else {
+        " It has no confirmation on this Mac (it was never confirmed, was moved here unconfirmed, was removed, or an earlier change did not finish), so this also confirms it for that destination."
+    }
+}
+
+/// Which change of an Account is made.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    /// The same provider and key at another address: it stands on the very
+    /// record the person was shown.
+    Address,
+    /// Another provider, or a first confirmation.
+    Provider,
+    /// Only the key is replaced.
+    Key,
+}
+
+/// What a change was confirmed on, as read before the person was asked.
+pub(super) struct Before<'a> {
+    pub(super) kind: Kind,
+    /// Typed at the command line, where a program that runs as the owner
+    /// could type too ([`no_owner_child`]).
+    pub(super) command_line: bool,
+    pub(super) standing: &'a Standing,
+    pub(super) current: &'a Account,
+    /// Where the calls go after the change.
+    pub(super) endpoint: &'a AccountEndpoint,
+    pub(super) live: &'a Option<(Destination, i64)>,
+    pub(super) record_seq: i64,
+    pub(super) scan: &'a Scan,
+}
+
+/// The same, read again under the lock.
+pub(super) struct Again {
+    pub(super) file: AccountsFile,
+    /// The hash of the file's bytes.
+    pub(super) built_on: String,
+    pub(super) live: Option<(Destination, i64)>,
+    /// What names the Account, as its record holds it.
+    pub(super) references: String,
+}
+
+/// Under `user.lock`: the file, the Account's records and the scan again;
+/// anything that changed since `before` refuses the change.
+pub(super) fn read_again(
+    places: &Places,
+    locked: &Locked,
+    before: &Before,
+    did_not: &str,
+) -> Result<Again, Stop> {
+    let id = before.current.id.as_str();
+    let id_shown = shown(id);
+    let again = format!("{did_not}; run the command again");
+    let now = locked.standing(places).map_err(stop(did_not))?;
+    if now.outside_change() {
+        return refuse(crate::user::outside_words(places, did_not));
+    }
+    if now.file.problem.is_some() || now.file.sha256 != before.standing.file.sha256 {
+        return refuse(format!(
+            "{USER_ACCOUNTS_FILE} changed while this command waited at its prompt, so the change was built on what the file no longer holds. {again}"
+        ));
+    }
+    // A record written since is a change, unless it is a note of the write
+    // this lock just settled (its bytes are what the sentence was built on).
+    let since = key_use::notes_after(places, id, before.record_seq).map_err(stop(did_not))?;
+    if since.iter().any(|e| !locked.settled.contains(e)) {
+        return refuse(format!(
+            "this Mac's confirmation of '{id_shown}' changed while this command waited. {again}"
+        ));
+    }
+    // Review fix Adversarial 6: the app's own ports (and the reserved
+    // local Accounts'), again.
+    not_a_taken_port(places, before.endpoint, did_not)?;
+    // The address path stands on the live record the sentence showed: the
+    // same record (sequence and destination) under the lock (review
+    // follow-up).
+    let (live, _) = key_use::record_state(places, id).map_err(stop(did_not))?;
+    let same = |a: &Option<(Destination, i64)>, b: &Option<(Destination, i64)>| match (a, b) {
+        (Some((x, i)), Some((y, j))) => i == j && x.replaces() == y.replaces() && x.key == y.key,
+        (None, None) => true,
+        _ => false,
+    };
+    if before.kind == Kind::Address && !same(before.live, &live) {
+        return refuse(format!(
+            "this Mac's confirmation of '{id_shown}' changed while this command waited. {again}"
+        ));
+    }
+    // Story 4.48: a write this lock settled may have moved the record.
+    if before.kind == Kind::Key {
+        let live = live.as_ref().map(|(d, _)| d);
+        if let Some(why) =
+            moved_words(places, before.current, before.endpoint, live).map_err(stop(did_not))?
+        {
+            return refuse(format!("{why}. {did_not}"));
+        }
+    }
+    let scan = crate::user::scan(places, id);
+    if before.command_line {
+        no_owner_child(&scan, "change", did_not)?;
+    }
+    if scan.uses != before.scan.uses || scan.unreachable != before.scan.unreachable {
+        return refuse(format!(
+            "what names the Account '{id_shown}', or which projects this Mac could not reach, changed while this command waited (now named by {}). {again}",
+            scan.uses_words()
+        ));
+    }
+    let Some(built_on) = now.file.sha256.clone() else {
+        return refuse(format!("{USER_ACCOUNTS_FILE} is gone. {again}"));
+    };
+    let references: Vec<String> = scan
+        .uses
+        .iter()
+        .map(|(root, u)| format!("{}:{u}", root.display()))
+        .collect();
+    Ok(Again {
+        file: now.file,
+        built_on,
+        live,
+        references: references.join(", "),
+    })
+}
+
+/// A confirmed change that replaces the key: a provider change, a first
+/// confirmation or a key replacement.
+pub(super) struct NewEntry<'a> {
+    pub(super) kind: Kind,
+    pub(super) id: &'a str,
+    pub(super) provider: &'a str,
+    pub(super) endpoint: &'a AccountEndpoint,
+    pub(super) again: &'a Again,
+    /// What the file changes by; `None` when it already holds it all.
+    pub(super) edit: Option<ConfigEdit>,
+    /// Where a change cut short is finished: "until you finish …".
+    pub(super) finish: &'a str,
+    /// What the new-key check said, when there was one to make (story 5.21:
+    /// the card's; the command makes none).
+    pub(super) key_check: Option<&'a str>,
+}
+
+/// The three steps that replace a key, under `user.lock`: the old
+/// confirmation ends; the Keychain entry is deleted and set, never read, and
+/// what the new key is for is recorded; the file, its History entry (given
+/// back) and the new confirmation commit together. The words of a failure
+/// say what was done and where to finish.
+pub(super) fn replace_entry(
+    places: &Places,
+    locked: &Locked,
+    secrets: &dyn SecretStore,
+    new: NewEntry,
+    key: SecretString,
+) -> Result<HistoryEntry, Stop> {
+    let NewEntry {
+        kind,
+        id,
+        provider,
+        endpoint,
+        again,
+        edit,
+        finish,
+        key_check,
+    } = new;
+    let id_shown = shown(id);
+    let built_on = &again.built_on;
+    // `replaces` is the live record now (a write this lock settled may have
+    // committed one).
+    let replaces = again
+        .live
+        .as_ref()
+        .map_or_else(|| "none".to_string(), |(d, _)| d.replaces());
+    let destination = [
+        ("key_for_provider", provider.to_string()),
+        ("key_for_scheme", endpoint.scheme.to_string()),
+        ("key_for_host", endpoint.host.clone()),
+        ("key_for_port", endpoint.port.to_string()),
+    ];
+    // (1) The removal on its own.
+    let reason = if kind == Kind::Key {
+        key_use::KEY_REPLACED
+    } else {
+        key_use::PROVIDER_CHANGE
+    };
+    let mut args = vec![
+        ("kind", "account_removed".to_string()),
+        ("reason", reason.to_string()),
+    ];
+    args.extend(destination.iter().cloned());
+    let removed = note("config.narrowed", id, args);
+    if let Err(e) =
+        locked
+            .history
+            .record_config_notes(&owner(), USER_ACCOUNTS_FILE, built_on, &[removed])
+    {
+        drop(key);
+        return refuse(format!(
+            "the old confirmation of '{id_shown}' could not be ended ({e}). {NOT_CHANGED_NOR_STORED}; run the command again"
+        ));
+    }
+    let ended = format!(
+        "Its old confirmation has ended, so no key is used for '{id_shown}' until you finish {finish} (typing a new key again)"
+    );
+    // (2) The Keychain entry replaced: deleted, then set; never read.
+    if let Err(e) = secrets.delete(id) {
+        drop(key);
+        return refuse(format!(
+            "the old key of '{id_shown}' could not be deleted from the Keychain ({e}), so the Keychain entry was not replaced and the new key was not stored. {ended}"
+        ));
+    }
+    if let Err(e) = secrets.set(id, key) {
+        return refuse(format!(
+            "the new key of '{id_shown}' could not be stored in the Keychain ({e}); the old key was deleted. {ended}"
+        ));
+    }
+    // From here the Keychain entry holds the new key: every refusal says so.
+    let replaced = format!(
+        "The Keychain entry for '{id_shown}' was replaced: it holds the new key you typed (the old key was deleted). {ended}"
+    );
+    // The key now held, and for where (review fix G-keyfor): grants nothing.
+    let mut args = vec![("kind", "account_key_set".to_string())];
+    args.extend(destination.iter().cloned());
+    if let Some(url) = endpoint
+        .written()
+        .filter(|u| !am_config::looks_like_a_secret(u))
+    {
+        args.push(("key_for_base_url", url.to_string()));
+    }
+    let key_set = note("config.narrowed", id, args);
+    if let Err(e) =
+        locked
+            .history
+            .record_config_notes(&owner(), USER_ACCOUNTS_FILE, built_on, &[key_set])
+    {
+        return refuse(format!(
+            "what the new key of '{id_shown}' is for could not be recorded ({e}). {replaced}"
+        ));
+    }
+    // (3) The file with its History entry and, in its transaction, the new
+    // confirmation (review fix G-record; an entry whose before equals its
+    // after when the file already holds the values).
+    let mut args = vec![
+        ("kind", "account_added".to_string()),
+        ("provider", provider.to_string()),
+        ("scheme", endpoint.scheme.to_string()),
+        ("host", endpoint.host.clone()),
+        ("port", endpoint.port.to_string()),
+        ("references", again.references.clone()),
+        ("key", "stored".to_string()),
+        ("replaces", replaces),
+        ("confirmation", "typed_id_yes_new_key".to_string()),
+    ];
+    args.extend(key_check.map(|said| ("key_check", said.to_string())));
+    let added = note("config.widened", id, args);
+    let written = match edit {
+        None => locked
+            .writer
+            .apply_unchanged_with_audit(owner(), built_on, vec![added]),
+        Some(edit) => locked.writer.apply_with_audit_confirmed(
+            owner(),
+            edit,
+            built_on,
+            vec![added],
+            &WideningConsent::typed_account_ids([id.to_string()]),
+        ),
+    };
+    written.or_else(|e| {
+        let why = write_words(&e);
+        if kind == Kind::Key {
+            // The file holds the same bytes either way.
+            return refuse(format!(
+                "the replacement of the key of '{id_shown}' did not finish: {why}. {USER_ACCOUNTS_FILE} is as it was. {replaced}"
+            ));
+        }
+        refuse(match written_pending(places, locked.history.as_ref()) {
+            Some(true) => format!(
+                "the new values of '{id_shown}' were written to {USER_ACCOUNTS_FILE}, but the write did not finish: {why}. Its History entry and confirmation are recorded the next time an Account command takes this Mac's Accounts lock. The Keychain entry for '{id_shown}' was replaced: it holds the new key you typed (the old key was deleted)"
+            ),
+            Some(false) => format!(
+                "the new values of '{id_shown}' were not written: {why}. This command did not change {USER_ACCOUNTS_FILE}. {replaced}"
+            ),
+            None => format!(
+                "the write of '{id_shown}' stopped ({why}), and this Mac's user store could not be read to tell whether {USER_ACCOUNTS_FILE} was written. {replaced}"
+            ),
+        })
+    })
+}
+
+/// `change`. `replace_key` is story 4.48's `--new-key`, which the command
+/// line accepts with no other flag only.
+pub(super) fn change(
+    mut ctx: AccountsContext,
+    id: &str,
+    provider_flag: Option<&str>,
+    base_url_flag: Option<&str>,
+    no_key: bool,
+    replace_key: bool,
+    out: &mut dyn Write,
+) -> Result<(), Stop> {
+    super::require_terminal(&ctx, "change", NOT_CHANGED)?;
+    // A refused provider is not repeated: it is never echoed.
+    if provider_flag.is_some_and(|p| !is_model_provider(p)) {
+        return refuse(format!(
+            "the `--provider` given is not a model provider; an Account is changed from the command line to {CHANGE_PROVIDERS} only. {NOT_CHANGED}"
+        ));
+    }
+    // Story 4.43 (DR-274): not into an Ollama Account in this version.
+    if provider_flag == Some(super::OLLAMA_PROVIDER) {
+        return refuse(format!(
+            "an Account is not changed into an ollama Account from the command line in this version; add a new one on {CARD}. {NOT_CHANGED}"
+        ));
+    }
+    let places = ctx.places.clone();
+    let standing = stand(&places, NOT_CHANGED)?;
+    let id_shown = shown(id);
+    let current = target(&standing, id, replace_key)?;
     // A key pasted into the address is never shown, recorded or written
     // (review follow-up): refused before anything else reads it.
     if base_url_flag.is_some_and(holds_a_key) {
@@ -372,17 +697,7 @@ pub(super) fn change(
             .as_ref()
             .is_some_and(|(d, _)| d.provider == new_provider);
     if replace_key {
-        let live = live.as_ref().map(|(d, _)| d);
-        if let Some(why) =
-            moved_words(&places, &current, &endpoint, live).map_err(stop(NOT_CHANGED))?
-        {
-            return refuse(format!("{why}. {NOT_CHANGED}"));
-        }
-        if am_config::key_state(&current) == KeyState::None {
-            return refuse(format!(
-                "the Account '{id_shown}' has no key to replace: its calls stay on this Mac and carry no credential. To give it a key, remove it and add it again with one on {CARD}. {NOT_CHANGED}"
-            ));
-        }
+        key_is_replaceable(&places, &current, &endpoint, live.as_ref().map(|(d, _)| d))?;
     }
     // A confirmed keyless Account (story 2.10) never becomes remote.
     if live.is_some() && old.key == KeyState::None && !endpoint.loopback {
@@ -500,11 +815,7 @@ pub(super) fn change(
     };
     let unchecked = not_checked(&scan.unreachable_words(ctx.identity.as_ref()));
     let sentence = if replace_key {
-        let first = if live.is_some() {
-            ""
-        } else {
-            " It has no confirmation on this Mac (it was never confirmed, was moved here unconfirmed, was removed, or an earlier change did not finish), so this also confirms it for that destination."
-        };
+        let first = also_confirms(live.is_some());
         let named = if scan.uses.is_empty() {
             named
         } else {
@@ -564,67 +875,26 @@ pub(super) fn change(
     };
     let locked = lock(&places, did_not, out)?;
     let again = format!("{did_not}; run the command again");
-    let now = locked.standing(&places).map_err(stop(did_not))?;
-    if now.outside_change() {
-        return refuse(crate::user::outside_words(&places, did_not));
-    }
-    if now.file.problem.is_some() || now.file.sha256 != standing.file.sha256 {
-        return refuse(format!(
-            "{USER_ACCOUNTS_FILE} changed while this command waited at its prompt, so the change was built on what the file no longer holds. {again}"
-        ));
-    }
-    // A record written since is a change, unless it is a note of the write
-    // this lock just settled (its bytes are what the sentence was built on).
-    let since = key_use::notes_after(&places, id, record_seq).map_err(stop(did_not))?;
-    if since.iter().any(|e| !locked.settled.contains(e)) {
-        return refuse(format!(
-            "this Mac's confirmation of '{id_shown}' changed while this command waited. {again}"
-        ));
-    }
-    // Review fix Adversarial 6: the app's own ports (and the reserved
-    // local Accounts'), again.
-    not_a_taken_port(&places, &endpoint, did_not)?;
-    // The address path stands on the live record the sentence showed: the
-    // same record (sequence and destination) under the lock (review
-    // follow-up).
-    let (live_now, _) = key_use::record_state(&places, id).map_err(stop(did_not))?;
-    let same = |a: &Option<(Destination, i64)>, b: &Option<(Destination, i64)>| match (a, b) {
-        (Some((x, i)), Some((y, j))) => i == j && x.replaces() == y.replaces() && x.key == y.key,
-        (None, None) => true,
-        _ => false,
+    let kind = match (replace_key, address) {
+        (true, _) => Kind::Key,
+        (false, true) => Kind::Address,
+        (false, false) => Kind::Provider,
     };
-    if address && !same(&live, &live_now) {
-        return refuse(format!(
-            "this Mac's confirmation of '{id_shown}' changed while this command waited. {again}"
-        ));
-    }
-    // Story 4.48: a write this lock settled may have moved the record.
-    if replace_key {
-        let live = live_now.as_ref().map(|(d, _)| d);
-        if let Some(why) = moved_words(&places, &current, &endpoint, live).map_err(stop(did_not))? {
-            return refuse(format!("{why}. {did_not}"));
-        }
-    }
-    let scan_now = crate::user::scan(&places, id);
-    no_owner_child(&scan_now, "change", did_not)?;
-    if scan_now.uses != scan.uses || scan_now.unreachable != scan.unreachable {
-        return refuse(format!(
-            "what names the Account '{id_shown}', or which projects this Mac could not reach, changed while this command waited (now named by {}). {again}",
-            scan_now.uses_words()
-        ));
-    }
+    let before = Before {
+        kind,
+        command_line: true,
+        standing: &standing,
+        current: &current,
+        endpoint: &endpoint,
+        live: &live,
+        record_seq,
+        scan: &scan,
+    };
+    let now = read_again(&places, &locked, &before, did_not)?;
     if ctx.terminal.interrupted() {
         return Err(interrupted(did_not));
     }
-    let Some(built_on) = now.file.sha256.clone() else {
-        return refuse(format!("{USER_ACCOUNTS_FILE} is gone. {again}"));
-    };
-    let references: Vec<String> = scan_now
-        .uses
-        .iter()
-        .map(|(root, u)| format!("{}:{u}", root.display()))
-        .collect();
-    let references = references.join(", ");
+    let built_on = now.built_on.clone();
     // Built before any Keychain call, so no refusal after it is about the
     // edit.
     let edit = if file_holds {
@@ -672,7 +942,7 @@ pub(super) fn change(
                 ("new_scheme", endpoint.scheme.to_string()),
                 ("new_host", endpoint.host.clone()),
                 ("new_port", endpoint.port.to_string()),
-                ("references", references),
+                ("references", now.references),
                 ("key", old.key.recorded().to_string()),
                 ("confirmation", "typed_id_yes".to_string()),
             ];
@@ -685,7 +955,8 @@ pub(super) fn change(
                 ("kind", "account_removed".to_string()),
                 ("reason", "provider_change".to_string()),
             ];
-            let replaces = live_now
+            let replaces = now
+                .live
                 .as_ref()
                 .map_or_else(|| "none".to_string(), |(d, _)| d.replaces());
             let added = vec![
@@ -694,7 +965,7 @@ pub(super) fn change(
                 ("scheme", endpoint.scheme.to_string()),
                 ("host", endpoint.host.clone()),
                 ("port", endpoint.port.to_string()),
-                ("references", references),
+                ("references", now.references),
                 ("key", KeyState::None.recorded().to_string()),
                 ("replaces", replaces),
                 ("confirmation", "typed_id_yes_new_key".to_string()),
@@ -758,10 +1029,7 @@ pub(super) fn change(
         return Ok(());
     };
 
-    // Provider change, first confirmation or key replacement. `replaces` is
-    // the live record now (a write this lock settled may have committed
-    // one).
-    let replaces = live_now.map_or_else(|| "none".to_string(), |(d, _)| d.replaces());
+    // Provider change, first confirmation or key replacement.
     let finish = match endpoint.written() {
         _ if replace_key => format!("agentic accounts change {id_shown} --new-key"),
         Some(url) => {
@@ -769,119 +1037,17 @@ pub(super) fn change(
         }
         None => format!("agentic accounts change {id_shown} --provider {new_provider}"),
     };
-    let destination = [
-        ("key_for_provider", new_provider.clone()),
-        ("key_for_scheme", endpoint.scheme.to_string()),
-        ("key_for_host", endpoint.host.clone()),
-        ("key_for_port", endpoint.port.to_string()),
-    ];
-    // (1) The removal on its own.
-    let reason = if replace_key {
-        key_use::KEY_REPLACED
-    } else {
-        key_use::PROVIDER_CHANGE
+    let new = NewEntry {
+        kind,
+        id,
+        provider: &new_provider,
+        endpoint: &endpoint,
+        again: &now,
+        edit,
+        finish: &format!("with `{finish}`"),
+        key_check: None,
     };
-    let mut args = vec![
-        ("kind", "account_removed".to_string()),
-        ("reason", reason.to_string()),
-    ];
-    args.extend(destination.iter().cloned());
-    let removed = note("config.narrowed", id, args);
-    if let Err(e) =
-        locked
-            .history
-            .record_config_notes(&owner(), USER_ACCOUNTS_FILE, &built_on, &[removed])
-    {
-        drop(key);
-        return refuse(format!(
-            "the old confirmation of '{id_shown}' could not be ended ({e}). {again}"
-        ));
-    }
-    let ended = format!(
-        "Its old confirmation has ended, so no key is used for '{id_shown}' until you finish with `{finish}` (typing a new key again)"
-    );
-    // (2) The Keychain entry replaced: deleted, then set; never read.
-    if let Err(e) = ctx.secrets.delete(id) {
-        drop(key);
-        return refuse(format!(
-            "the old key of '{id_shown}' could not be deleted from the Keychain ({e}), so the Keychain entry was not replaced and the new key was not stored. {ended}"
-        ));
-    }
-    if let Err(e) = ctx.secrets.set(id, key) {
-        return refuse(format!(
-            "the new key of '{id_shown}' could not be stored in the Keychain ({e}); the old key was deleted. {ended}"
-        ));
-    }
-    // From here the Keychain entry holds the new key: every refusal says so.
-    let replaced = format!(
-        "The Keychain entry for '{id_shown}' was replaced: it holds the new key you typed (the old key was deleted). {ended}"
-    );
-    // The key now held, and for where (review fix G-keyfor): grants nothing.
-    let mut args = vec![("kind", "account_key_set".to_string())];
-    args.extend(destination.iter().cloned());
-    if let Some(url) = endpoint
-        .written()
-        .filter(|u| !am_config::looks_like_a_secret(u))
-    {
-        args.push(("key_for_base_url", url.to_string()));
-    }
-    let key_set = note("config.narrowed", id, args);
-    if let Err(e) =
-        locked
-            .history
-            .record_config_notes(&owner(), USER_ACCOUNTS_FILE, &built_on, &[key_set])
-    {
-        return refuse(format!(
-            "what the new key of '{id_shown}' is for could not be recorded ({e}). {replaced}"
-        ));
-    }
-    // (3) The file with its History entry and, in its transaction, the new
-    // confirmation (review fix G-record; an entry whose before equals its
-    // after when the file already holds the values).
-    let args = vec![
-        ("kind", "account_added".to_string()),
-        ("provider", new_provider.clone()),
-        ("scheme", endpoint.scheme.to_string()),
-        ("host", endpoint.host.clone()),
-        ("port", endpoint.port.to_string()),
-        ("references", references),
-        ("key", "stored".to_string()),
-        ("replaces", replaces),
-        ("confirmation", "typed_id_yes_new_key".to_string()),
-    ];
-    let added = note("config.widened", id, args);
-    let written = match edit {
-        None => locked
-            .writer
-            .apply_unchanged_with_audit(owner(), &built_on, vec![added]),
-        Some(edit) => locked.writer.apply_with_audit_confirmed(
-            owner(),
-            edit,
-            &built_on,
-            vec![added],
-            &WideningConsent::typed_account_ids([id.to_string()]),
-        ),
-    };
-    if let Err(e) = written {
-        let why = write_words(&e);
-        if replace_key {
-            // The file holds the same bytes either way.
-            return refuse(format!(
-                "the replacement of the key of '{id_shown}' did not finish: {why}. {USER_ACCOUNTS_FILE} is as it was. {replaced}"
-            ));
-        }
-        return refuse(match written_pending(&places, locked.history.as_ref()) {
-            Some(true) => format!(
-                "the new values of '{id_shown}' were written to {USER_ACCOUNTS_FILE}, but the write did not finish: {why}. Its History entry and confirmation are recorded the next time an Account command takes this Mac's Accounts lock. The Keychain entry for '{id_shown}' was replaced: it holds the new key you typed (the old key was deleted)"
-            ),
-            Some(false) => format!(
-                "the new values of '{id_shown}' were not written: {why}. This command did not change {USER_ACCOUNTS_FILE}. {replaced}"
-            ),
-            None => format!(
-                "the write of '{id_shown}' stopped ({why}), and this Mac's user store could not be read to tell whether {USER_ACCOUNTS_FILE} was written. {replaced}"
-            ),
-        });
-    }
+    replace_entry(&places, &locked, ctx.secrets.as_ref(), new, key)?;
     if replace_key {
         let _ = writeln!(
             out,

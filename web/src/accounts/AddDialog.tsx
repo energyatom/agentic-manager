@@ -13,6 +13,7 @@ import type { AddAccountBody } from "../api/generated/AddAccountBody";
 import type { TokenWaiter } from "../confirm/confirm";
 import { AccountDialog } from "./AccountDialog";
 import { ADD_PATH, ask, CHANGED, confirm, errorWords, same } from "./calls";
+import { KeyFields, type Unusual } from "./KeyFields";
 
 const COMPATIBLE = "openai-compatible";
 const OLLAMA = "ollama";
@@ -43,7 +44,7 @@ export function AddDialog({ api, waiter, onClose, onDone }: AddDialogProps) {
   const [check, setCheck] = useState(true);
   /** The provider refused a key here: the check is no longer a choice. */
   const [mustCheck, setMustCheck] = useState(false);
-  const [unusual, setUnusual] = useState<"unasked" | "asked" | "yes">("unasked");
+  const [unusual, setUnusual] = useState<Unusual>("unasked");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   /** A call 1 is on its way: there is no token to confirm with yet. */
@@ -228,37 +229,26 @@ export function AddDialog({ api, waiter, onClose, onDone }: AddDialogProps) {
           <p className="account-host">{shown.hostWords}</p>
           <p className="widening-words">{shown.sentence}</p>
           {takesKey && (
-            <>
-              <div className="widening-type">
-                <label htmlFor={`${base}-key`}>Key</label>
-                <input id={`${base}-key`} ref={key} className="field" type="password" autoComplete="off" spellCheck={false} />
-              </div>
-              {/* A key the Keychain already holds is compared, never sent. */}
-              {shown.key === "new" && (
-                <label className="account-check">
-                  <input
-                    type="checkbox"
-                    checked={check}
-                    disabled={mustCheck || busy}
-                    onChange={(event) => {
-                      setCheck(event.target.checked);
-                      void describe(event.target.checked, false);
-                    }}
-                  />
-                  Check the key with the provider
-                </label>
-              )}
-              {unusual !== "unasked" && (
-                <label className="account-check">
-                  <input
-                    type="checkbox"
-                    checked={unusual === "yes"}
-                    onChange={(event) => setUnusual(event.target.checked ? "yes" : "asked")}
-                  />
-                  This key is right, although it looks unusual
-                </label>
-              )}
-            </>
+            <KeyFields
+              id={`${base}-key`}
+              label="Key"
+              field={key}
+              // A key the Keychain already holds is compared, never sent.
+              check={
+                shown.key !== "new"
+                  ? null
+                  : {
+                      on: check,
+                      disabled: mustCheck || busy,
+                      set: (on) => {
+                        setCheck(on);
+                        void describe(on, false);
+                      },
+                    }
+              }
+              unusual={unusual}
+              setUnusual={setUnusual}
+            />
           )}
           {text(`Type ${id} to confirm`, "typed", typedId, setTypedId, typed)}
           {refusal}

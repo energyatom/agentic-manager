@@ -14,6 +14,7 @@ import type { AccountUseDto } from "../api/generated/AccountUseDto";
 import type { TokenWaiter } from "../confirm/confirm";
 import { AccountDialog } from "./AccountDialog";
 import { ask, CHANGED, confirm, errorWords, REMOVE_PATH, usesIn } from "./calls";
+import { TypedField } from "./KeyFields";
 
 export interface RemoveDialogProps {
   api: Api;
@@ -95,23 +96,6 @@ export function RemoveDialog({ api, waiter, card, onClose, onDone }: RemoveDialo
     setBusy(false);
   };
 
-  const typed = (label: string, field: string, value: string, set: (value: string) => void) => (
-    <div className="widening-type">
-      <label htmlFor={`${base}-${field}`}>{label}</label>
-      <input
-        id={`${base}-${field}`}
-        className="field"
-        type="text"
-        value={value}
-        autoComplete="off"
-        autoCapitalize="off"
-        autoCorrect="off"
-        spellCheck={false}
-        onChange={(event) => set(event.target.value)}
-      />
-    </div>
-  );
-
   return (
     <AccountDialog title={`Remove ${id}`} onClose={onClose}>
       <form onSubmit={(event) => void send(event)}>
@@ -150,8 +134,8 @@ export function RemoveDialog({ api, waiter, card, onClose, onDone }: RemoveDialo
               />
               Keep the key in the Keychain
             </label>
-            {typed(`Type ${id} to confirm`, "id", typedId, setTypedId)}
-            {typed("Type yes to remove it", "yes", yes, setYes)}
+            <TypedField id={`${base}-id`} label={`Type ${id} to confirm`} value={typedId} set={setTypedId} />
+            <TypedField id={`${base}-yes`} label="Type yes to remove it" value={yes} set={setYes} />
           </>
         )}
         <div className="widening-actions">

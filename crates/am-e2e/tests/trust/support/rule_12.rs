@@ -213,13 +213,15 @@ pub const DENIED: &str = "the user did not allow access (test double)";
 
 /// A Keychain that records every call (`exists:<id>`, `get:<id>`,
 /// `set:<id>`, `delete:<id>`, in order) over a `FakeSecretStore`, and,
-/// when told, refuses every `get` (never `exists`) or runs something once
-/// right before a `set` reaches the store (another process acting in that
-/// gap).
+/// when told, refuses every `get` (never `exists`), `delete` or `set`, or
+/// runs something once right before a `set` reaches the store (another
+/// process acting in that gap).
 pub struct Recording {
     pub inner: Arc<FakeSecretStore>,
     calls: Mutex<Vec<String>>,
     pub refuse_get: AtomicBool,
+    pub refuse_delete: AtomicBool,
+    pub refuse_set: AtomicBool,
     before_set: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -229,6 +231,8 @@ impl Recording {
             inner: inner.clone(),
             calls: Mutex::new(Vec::new()),
             refuse_get: AtomicBool::new(false),
+            refuse_delete: AtomicBool::new(false),
+            refuse_set: AtomicBool::new(false),
             before_set: Mutex::new(None),
         })
     }
@@ -274,6 +278,9 @@ impl SecretStore for Recording {
     }
     fn set(&self, account: &str, secret: SecretString) -> Result<(), SecretError> {
         self.record(format!("set:{account}"));
+        if self.refuse_set.load(Ordering::SeqCst) {
+            return Err(SecretError::Store(DENIED.into()));
+        }
         let meanwhile = self.before_set.lock().unwrap().take();
         if let Some(meanwhile) = meanwhile {
             meanwhile();
@@ -282,6 +289,9 @@ impl SecretStore for Recording {
     }
     fn delete(&self, account: &str) -> Result<(), SecretError> {
         self.record(format!("delete:{account}"));
+        if self.refuse_delete.load(Ordering::SeqCst) {
+            return Err(SecretError::Store(DENIED.into()));
+        }
         self.inner.delete(account)
     }
     /// Not recorded: `list`'s one search is of no Account (story 4.53).

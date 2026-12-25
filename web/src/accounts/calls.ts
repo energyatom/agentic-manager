@@ -1,5 +1,5 @@
-// Story 5.5a (AD-15): the two calls that add or remove an Account, with no
-// screen. Call 1 says what would be done and is answered with the sentence to
+// Story 5.5a (AD-15): the two calls that add or remove an Account, or replace
+// its key (5.21), with no screen. Call 1 says what would be done and is answered with the sentence to
 // confirm, while a single-use token arrives on this session's socket
 // (`TokenWaiter`, in memory only). Call 2 repeats the request with the token.
 // A key travels only in call 2's body, from the caller's hand to `fetch`:
@@ -11,13 +11,15 @@ import type { AccountUseDto } from "../api/generated/AccountUseDto";
 import type { AddAccountBody } from "../api/generated/AddAccountBody";
 import type { ApiError } from "../api/generated/ApiError";
 import type { RemoveAccountBody } from "../api/generated/RemoveAccountBody";
+import type { ReplaceKeyBody } from "../api/generated/ReplaceKeyBody";
 import { TOKEN_WAIT_MS, type TokenWaiter } from "../confirm/confirm";
 
 export const ACCOUNTS_PATH = "/api/v1/accounts";
 export const ADD_PATH = "/api/v1/accounts/add";
 export const REMOVE_PATH = "/api/v1/accounts/remove";
+export const REPLACE_PATH = "/api/v1/accounts/replace-key";
 
-type Body = AddAccountBody | RemoveAccountBody;
+type Body = AddAccountBody | RemoveAccountBody | ReplaceKeyBody;
 
 export type Asked = { kind: "asked"; issued: AccountIssuedDto } | { kind: "refused"; error: ApiError };
 
@@ -64,7 +66,7 @@ export async function confirm(
   path: string,
   body: Body,
   shown: AccountIssuedDto,
-  extra: Partial<AddAccountBody & RemoveAccountBody>,
+  extra: Partial<AddAccountBody & RemoveAccountBody & ReplaceKeyBody>,
 ): Promise<Sent> {
   let issued = shown;
   if (Date.parse(shown.expiresAt) - Date.now() < NEARLY_OVER_MS) {

@@ -6,8 +6,8 @@
 //!   file and its records. A key is read only to show its last four
 //!   characters, and no provider is called: that a key was refused is read
 //!   from the open project's journal.
-//! - [`super::add`] and [`super::remove`] plan and commit the two changes.
-//!   A commit takes only a person's Actor.
+//! - [`super::add`], [`super::remove`] and [`super::replace_key`] (story
+//!   5.21) plan and commit the three changes. A commit takes only a person's Actor.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ use am_config::{Account, ConfigSnapshot};
 use am_domain::{Actor, BoxFuture, RuntimeLayout};
 use am_server::{
     AccountRefusal, AccountRefusalKind as Kind, AccountsDesk, AddAsk, AddPlanned, NewKey,
-    RemoveAsk, RemovePlanned,
+    RemoveAsk, RemovePlanned, ReplaceAsk, ReplacePlanned,
 };
 
 use super::*;
@@ -136,6 +136,25 @@ impl AccountsDesk for CardDesk {
     ) -> Result<AccountDoneDto, AccountRefusal> {
         remove::remove(&self.0, &by, &ask, &binding)
     }
+
+    fn plan_replace(&self, ask: ReplaceAsk) -> Result<ReplacePlanned, AccountRefusal> {
+        let plan = replace_key::plan(&self.0, &ask)?;
+        Ok(ReplacePlanned {
+            sentence: plan.sentence,
+            host_words: plan.host_words,
+            binding: plan.binding,
+        })
+    }
+
+    fn replace_key(
+        &self,
+        by: Actor,
+        ask: ReplaceAsk,
+        binding: String,
+        key: NewKey,
+    ) -> BoxFuture<Result<AccountDoneDto, AccountRefusal>> {
+        Box::pin(replace_key::replace(self.0.clone(), by, ask, binding, key))
+    }
 }
 
 // ------------------------------------------------------- shared by the edits
@@ -166,7 +185,16 @@ pub(super) fn no(kind: Kind, words: impl Into<String>) -> AccountRefusal {
 fn sentence_case(words: &str) -> String {
     let words = words
         .replace("run the command again", "try again")
-        .replace("run this command again", "try again");
+        .replace("run this command again", "try again")
+        .replace(
+            "while this command waited at its prompt",
+            "since you were shown this",
+        )
+        .replace("while this command waited", "since you were shown this")
+        .replace(
+            "after this command last checked it",
+            "after it was last checked",
+        );
     let first = words.split(' ').next().unwrap_or_default();
     let mut out = if first.chars().all(|c| c.is_ascii_lowercase()) {
         let (head, rest) = words.split_at(first.len().min(1));
@@ -191,8 +219,17 @@ pub(super) fn person_only(by: &Actor) -> Result<(), AccountRefusal> {
         Actor::Human { .. } => Ok(()),
         _ => Err(no(
             Kind::Failed,
-            "only a person adds or removes an Account; nothing was read or changed",
+            "only a person changes this Mac's Accounts; nothing was read or changed",
         )),
+    }
+}
+
+/// Where the calls go, in a few words for the head of a dialog.
+pub(super) fn host_words(endpoint: &AccountEndpoint) -> String {
+    if endpoint.loopback {
+        format!("On this Mac · {}", endpoint.host_shown())
+    } else {
+        format!("Calls will go to {}", endpoint.host)
     }
 }
 
@@ -274,6 +311,8 @@ fn seat_names(root: &Path) -> BTreeMap<String, String> {
 // ----------------------------------------------------------------- the cards
 
 const CHECK_AGAIN: &str = "Check again";
+/// Story 5.21: the button of every Account with a key to replace.
+pub(super) const REPLACE: &str = "Replace key…";
 
 /// LM Studio's and Ollama's cards, both asked at once ([`local::discover`]).
 async fn local_cards(desk: &Desk) -> Vec<AccountCardDto> {
@@ -519,11 +558,35 @@ fn left_file_card(id: &str, live: &key_use::Destination, outside: bool) -> Accou
     }
 }
 
+/// Whether the file holds `account` as one with a key a person can replace,
+/// whatever state it is in.
+fn has_replaceable_key(account: &Account) -> bool {
+    matches!(
+        account.provider.as_str(),
+        ANTHROPIC | OPENAI | OPENAI_COMPATIBLE
+    ) && am_config::key_state(account) == KeyState::Stored
+}
+
 fn account_card(desk: &Desk, account: &Account) -> AccountCardDto {
-    let mut card = blank_card(&account.id, Some(account));
     let id = &account.id;
+    let mut card = AccountCardDto {
+        action: has_replaceable_key(account).then(|| REPLACE.to_string()),
+        ..blank_card(id, Some(account))
+    };
     let confirmed = match key_use::check(&desk.places, id) {
         Ok(confirmed) => confirmed,
+        // Finished from the card's own button, or with the command.
+        Err(Refused::KeyNotReplaced) => {
+            let why = match replace_key::begun_in_terminal(&desk.places, account) {
+                Some(begun) => format!("{begun} No"),
+                None => "A replacement of its key did not finish, so no".to_string(),
+            };
+            card.words = Some(format!(
+                "{why} key is used for this Account until you finish it: {REPLACE}, or `{}` in a terminal, typing the new key again.",
+                key_use::change_command(&desk.places, id)
+            ));
+            return card;
+        }
         Err(refused) => {
             card.words = Some(sentence_case(&refused.words(id)));
             return card;
@@ -533,13 +596,11 @@ fn account_card(desk: &Desk, account: &Account) -> AccountCardDto {
         card.state = "ready".to_string();
         return card;
     }
-    let replace = || Some("Replace key…".to_string());
     match desk.secrets.get(id) {
         Ok(Some(key)) => card.key = Some(masked_key(&key)),
         Ok(None) => {
             card.state = "key-missing".to_string();
-            card.words = Some("Its key is not in this Mac's Keychain. Replace key…".to_string());
-            card.action = replace();
+            card.words = Some(format!("Its key is not in this Mac's Keychain. {REPLACE}"));
             return card;
         }
         Err(e) => {
@@ -550,10 +611,9 @@ fn account_card(desk: &Desk, account: &Account) -> AccountCardDto {
     if key_was_refused(desk, id) {
         card.state = "key-refused".to_string();
         card.words = Some(format!(
-            "{} refused this key. Seats using it are on their fallback. Replace key…",
+            "{} refused this key. Seats using it are on their fallback. {REPLACE}",
             provider_name(&account.provider, &confirmed.endpoint)
         ));
-        card.action = replace();
     } else {
         card.state = "ready".to_string();
     }
