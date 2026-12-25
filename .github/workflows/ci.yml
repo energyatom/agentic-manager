@@ -194,20 +194,49 @@ jobs:
         run: cargo xtask gen-types --check
       - name: Build the agentic binary (embeds web/dist)
         run: cargo build -p am-app --bin agentic
-      - name: Install the four browsers
+      - name: Install Firefox and gdb
         working-directory: web
-        run: bash ../.github/retry.sh npx playwright install --with-deps chromium webkit firefox msedge
-      - name: Playwright
+        run: |
+          bash ../.github/retry.sh npx playwright install --with-deps firefox
+          sudo apt-get install -y gdb
+      # THROWAWAY (story 5.23): never merged. Repeats the one crashing test on
+      # Firefox and prints what the browser and the kernel say about the crash.
+      - name: Repeat the crashing test on Firefox with its own output
         working-directory: web
         env:
           AGENTIC_BIN: ${{ github.workspace }}/target/debug/agentic
-        run: npx playwright test
-      - name: Keep the Playwright report on failure
-        if: failure()
+          DEBUG: "pw:browser*"
+          MOZ_CRASHREPORTER: "1"
+          MOZ_CRASHREPORTER_NO_REPORT: "1"
+          RUST_BACKTRACE: "1"
+        run: |
+          mkdir -p "$RUNNER_TEMP/ff/cores" "$RUNNER_TEMP/ff/dumps" "$RUNNER_TEMP/ff/text"
+          chmod 777 "$RUNNER_TEMP/ff/cores"
+          sudo sysctl -w kernel.core_pattern="$RUNNER_TEMP/ff/cores/core.%e.%p.%s"
+          sudo sysctl -w fs.suid_dumpable=1
+          ulimit -c unlimited
+          # Playwright deletes the profile at close, so keep any crash dump text.
+          (while true; do find /tmp "$HOME/.mozilla" "$HOME/.cache" -name '*.extra' -exec cp -n {} "$RUNNER_TEMP/ff/dumps/" \; 2>/dev/null; sleep 0.3; done) &
+          copier=$!
+          npx playwright test e2e/seat-sheet.spec.ts:201 --project=firefox --repeat-each=40 2>&1 | tee "$RUNNER_TEMP/ff/text/run.log" || true
+          kill "$copier" || true
+          echo "==== kernel"; sudo dmesg | grep -iE 'segfault|traps|firefox|general protection|oom' | tee "$RUNNER_TEMP/ff/text/dmesg.log" || true
+          echo "==== crash annotations"; for f in "$RUNNER_TEMP"/ff/dumps/*.extra; do [ -e "$f" ] || continue; echo "-- $f"; cp "$f" "$RUNNER_TEMP/ff/text/"; cat "$f"; echo; done
+          echo "==== cores"; ls -la "$RUNNER_TEMP/ff/cores"
+          bin="$(ls -d "$HOME"/.cache/ms-playwright/firefox-*/firefox/firefox)"
+          n=0
+          for core in "$RUNNER_TEMP"/ff/cores/core.*; do
+            [ -e "$core" ] || continue
+            n=$((n + 1)); [ "$n" -gt 4 ] && break
+            echo "==== $core"
+            sudo timeout 300 gdb -batch -nx -ex 'set pagination off' -ex 'info signal' -ex 'p $_siginfo' -ex 'x/s *(char**)&gMozCrashReason' -ex 'info registers' -ex 'x/6i $pc' -ex 'bt 60' "$bin" "$core" 2>&1 | grep -v '^\[New LWP' | tee "$RUNNER_TEMP/ff/text/gdb-$n.log" || true
+          done
+      - name: Keep the text logs (no core files)
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: playwright-report
-          path: web/test-results
+          name: firefox-crash-text
+          path: ${{ runner.temp }}/ff/text
           if-no-files-found: ignore
           retention-days: 7
 
