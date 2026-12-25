@@ -11,7 +11,7 @@ import type { AccountDoneDto } from "../api/generated/AccountDoneDto";
 import type { AccountIssuedDto } from "../api/generated/AccountIssuedDto";
 import type { AddAccountBody } from "../api/generated/AddAccountBody";
 import type { TokenWaiter } from "../confirm/confirm";
-import { AccountDialog } from "./AccountDialog";
+import { AccountDialog, useClosed } from "./AccountDialog";
 import { ADD_PATH, ask, CHANGED, confirm, errorWords, same } from "./calls";
 import { KeyFields, type Unusual } from "./KeyFields";
 
@@ -55,14 +55,8 @@ export function AddDialog({ api, waiter, onClose, onDone }: AddDialogProps) {
   const key = useRef<HTMLInputElement>(null);
   const typed = useRef<HTMLInputElement>(null);
   const add = useRef<HTMLButtonElement>(null);
-  const live = useRef(true);
-  useEffect(() => {
-    live.current = true;
-    return () => {
-      live.current = false;
-      waiter.clear();
-    };
-  }, [waiter]);
+  const closed = useClosed();
+  useEffect(() => () => waiter.clear(), [waiter]);
 
   const second = shown !== null;
   const [tries, setTries] = useState(0);
@@ -98,8 +92,8 @@ export function AddDialog({ api, waiter, onClose, onDone }: AddDialogProps) {
     const mine = latest.current;
     setAsking(true);
     if (!keepError) setError(null);
-    const answer = await ask(api, waiter, ADD_PATH, body(checkKey));
-    if (!live.current || mine !== latest.current) return;
+    const answer = await ask(api, waiter, ADD_PATH, body(checkKey), closed);
+    if (closed.aborted || mine !== latest.current) return;
     setAsking(false);
     if (answer.kind === "asked") return show(answer.issued);
     setShown(null);
@@ -117,17 +111,18 @@ export function AddDialog({ api, waiter, onClose, onDone }: AddDialogProps) {
   const send = async (event: FormEvent) => {
     event.preventDefault();
     if (!ready || shown === null) return;
-    const value = key.current?.value;
+    const extra: Partial<AddAccountBody> = { typedId };
+    if (takesKey) extra.key = key.current?.value ?? "";
+    if (takesKey && unusual === "yes") extra.keyLooksWrongOk = true;
     if (key.current) key.current.value = "";
     setBusy(true);
     setError(null);
-    const extra = takesKey ? { key: value ?? "", ...(unusual === "yes" ? { keyLooksWrongOk: true } : {}) } : {};
     // The yes was to this key alone; the next one is asked about again.
     setUnusual("unasked");
-    const answer = await confirm(api, waiter, ADD_PATH, body(check), shown, { typedId, ...extra });
+    const answer = await confirm(api, waiter, ADD_PATH, body(check), shown, extra, closed);
     // Done even when the dialog was closed meanwhile: the page says so.
     if (answer.kind === "done") return onDone(answer.done);
-    if (!live.current) return;
+    if (closed.aborted || answer.kind === "closed") return;
     if (answer.kind === "changed") {
       show(answer.issued);
       setError(CHANGED);
@@ -142,7 +137,7 @@ export function AddDialog({ api, waiter, onClose, onDone }: AddDialogProps) {
       // The token is used up: ask again, for the next try.
       await describe(check || refused, true);
     }
-    if (live.current) {
+    if (!closed.aborted) {
       setBusy(false);
       setTries((n) => n + 1);
     }

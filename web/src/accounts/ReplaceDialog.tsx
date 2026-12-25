@@ -11,7 +11,7 @@ import type { AccountDoneDto } from "../api/generated/AccountDoneDto";
 import type { AccountIssuedDto } from "../api/generated/AccountIssuedDto";
 import { UNREACHABLE } from "../api/session";
 import type { TokenWaiter } from "../confirm/confirm";
-import { AccountDialog } from "./AccountDialog";
+import { AccountDialog, useClosed } from "./AccountDialog";
 import { ask, CHANGED, confirm, errorWords, REPLACE_PATH, same } from "./calls";
 import { KeyFields, TypedField, type Unusual } from "./KeyFields";
 
@@ -49,6 +49,7 @@ export function ReplaceDialog({ api, waiter, card, onClose, onDone, onRefused }:
   const [tries, setTries] = useState(0);
   /** The latest call 1; an older one's answer is dropped. */
   const latest = useRef(0);
+  const closed = useClosed();
   /** What the id and the yes were typed under. */
   const read = useRef<AccountIssuedDto | null>(null);
   const key = useRef<HTMLInputElement>(null);
@@ -70,7 +71,7 @@ export function ReplaceDialog({ api, waiter, card, onClose, onDone, onRefused }:
       const mine = latest.current;
       setAsking(true);
       if (!keepError) setError(null);
-      const answer = await ask(api, waiter, REPLACE_PATH, { id, checkKey });
+      const answer = await ask(api, waiter, REPLACE_PATH, { id, checkKey }, closed);
       if (mine !== latest.current) return;
       setAsking(false);
       if (answer.kind === "asked") return show(answer.issued);
@@ -82,7 +83,7 @@ export function ReplaceDialog({ api, waiter, card, onClose, onDone, onRefused }:
         return said.includes(words) ? said : `${said} ${words}`;
       });
     },
-    [api, waiter, id, show],
+    [api, waiter, id, show, closed],
   );
 
   useEffect(() => {
@@ -105,29 +106,27 @@ export function ReplaceDialog({ api, waiter, card, onClose, onDone, onRefused }:
   const send = async (event: FormEvent) => {
     event.preventDefault();
     if (!ready || shown === null) return;
-    const mine = latest.current;
-    const value = key.current?.value ?? "";
+    const sure = unusual === "yes" ? { keyLooksWrongOk: true } : {};
+    const extra = { typedId, yes: true, key: key.current?.value ?? "", ...sure };
     if (key.current) key.current.value = "";
     setBusy(true);
     setError(null);
-    const sure = unusual === "yes" ? { keyLooksWrongOk: true } : {};
     // Both were to this key alone; the next one is asked about again.
     setUnusual("unasked");
     setYes("");
-    const extra = { typedId, yes: true, key: value, ...sure };
-    const answer = await confirm(api, waiter, REPLACE_PATH, { id, checkKey: check }, shown, extra);
+    const answer = await confirm(api, waiter, REPLACE_PATH, { id, checkKey: check }, shown, extra, closed);
     // Done even when the dialog was closed meanwhile: the page says so.
     if (answer.kind === "done") return onDone(answer.done);
-    const closed = mine !== latest.current;
+    if (answer.kind === "closed") return;
     if (answer.kind === "changed") {
-      if (closed) return onRefused(CHANGED);
+      if (closed.aborted) return onRefused(CHANGED);
       show(answer.issued);
       setError(CHANGED);
     } else {
       const lost = answer.error.code === UNREACHABLE.code;
       const words = lost ? `${errorWords(answer.error)} ${MAYBE_DONE}` : errorWords(answer.error);
       onRefused(words);
-      if (closed) return;
+      if (closed.aborted) return;
       setError(words);
       const refused = answer.error.code === "key-refused";
       if (refused) {

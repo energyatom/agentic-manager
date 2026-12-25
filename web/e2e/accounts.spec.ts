@@ -290,6 +290,50 @@ test("an Account is removed with its id and a yes, and the key goes with it unle
   expect(keychain(served.log(), "get").length, "a removal never reads the key").toBe(before);
 });
 
+// Story 5.27 (DR-443). The server's own answers, but the first one says its
+// token is nearly over, so Remove asks for another, which is held back.
+test("closing Remove while its confirmation is renewed removes nothing", async ({ page, served }) => {
+  await openAccounts(page, served.origin, served.pairingCode);
+  await addCloud(page);
+  await expect(card(page, "cloud")).toContainText(MASKED);
+
+  const sent: string[] = [];
+  let release = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.route("**/api/v1/accounts/remove", async (route) => {
+    sent.push(route.request().postData() ?? "");
+    const nth = sent.length;
+    // Held before the server sees it: its token too comes after the close.
+    if (nth === 2) await held;
+    const response = await route.fetch();
+    if (nth !== 1) return route.fulfill({ response });
+    const issued = (await response.json()) as object;
+    return route.fulfill({ response, json: { ...issued, expiresAt: new Date(Date.now() + 1000).toISOString() } });
+  });
+
+  await card(page, "cloud").getByRole("button", { name: "Remove" }).click();
+  const dialog = removeDialog(page, "cloud");
+  await expect(dialog).toContainText("The key will be deleted from this Mac's Keychain");
+  await typeId(dialog, "cloud");
+  await dialog.getByRole("textbox", { name: "Type yes to remove it" }).fill("yes");
+  await dialog.getByRole("button", { name: "Remove", exact: true }).click();
+  await expect.poll(() => sent.length, "the renewal is on its way").toBe(2);
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog).toBeHidden();
+
+  const answered = page.waitForResponse("**/api/v1/accounts/remove");
+  release();
+  await (await answered).finished();
+  // Long enough for a confirmed call to be sent and to remove the Account.
+  await page.waitForTimeout(1000);
+  expect(sent).toHaveLength(2);
+  expect(sent.join()).not.toContain("confirmToken");
+  expect(keychain(served.log(), "delete")).toEqual([]);
+  await page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Settings" }).click();
+  await page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Models & Costs" }).click();
+  await expect(card(page, "cloud")).toContainText(MASKED);
+});
+
 test("an Account a hand edit took out says to Reload first; after the banner's Reload it can be removed", async ({
   page,
   served,

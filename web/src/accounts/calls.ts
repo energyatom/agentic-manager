@@ -26,6 +26,8 @@ export type Asked = { kind: "asked"; issued: AccountIssuedDto } | { kind: "refus
 export type Sent =
   | { kind: "done"; done: AccountDoneDto }
   | { kind: "changed"; issued: AccountIssuedDto }
+  /** The dialog closed first: nothing was sent. */
+  | { kind: "closed" }
   | { kind: "refused"; error: ApiError };
 
 const refused = (message: string, fix: string): { kind: "refused"; error: ApiError } => ({
@@ -33,13 +35,25 @@ const refused = (message: string, fix: string): { kind: "refused"; error: ApiErr
   error: { code: "not-confirmed", message, fix },
 });
 
-/** Call 1: it writes nothing. */
-export async function ask(api: Api, waiter: TokenWaiter, path: string, body: Body): Promise<Asked> {
+/**
+ * Call 1: it writes nothing. `closed` is aborted once its dialog has closed:
+ * from then on the waiter may hold a newer dialog's token, so a late answer
+ * forgets its own token and touches no other.
+ */
+export async function ask(
+  api: Api,
+  waiter: TokenWaiter,
+  path: string,
+  body: Body,
+  closed: AbortSignal,
+): Promise<Asked> {
   waiter.clear();
   const answer = await api.post<AccountIssuedDto>(path, body);
   if (!answer.ok) return { kind: "refused", error: answer.error };
   const issued = answer.data;
-  if (!(await waiter.wait(issued.requestId, TOKEN_WAIT_MS))) {
+  const came = await waiter.wait(issued.requestId, TOKEN_WAIT_MS);
+  if (closed.aborted) waiter.take(issued.requestId);
+  if (!came) {
     return refused(
       "The confirmation did not reach this window, so nothing can be confirmed here. Nothing was written.",
       "Reload this page, then try again.",
@@ -59,6 +73,9 @@ export const same = (a: AccountIssuedDto, b: AccountIssuedDto) =>
  * Call 2 for what `shown` said, with what only it carries. A token that ran
  * out while the person read or typed is asked for again; when the answer is
  * no longer what they were shown, nothing is confirmed and it is `changed`.
+ * Once `closed` is aborted nothing more is sent; a call sent before is not
+ * taken back. A key in `extra` is then taken out of it at once, so give it
+ * the only copy.
  */
 export async function confirm(
   api: Api,
@@ -67,12 +84,19 @@ export async function confirm(
   body: Body,
   shown: AccountIssuedDto,
   extra: Partial<AddAccountBody & RemoveAccountBody & ReplaceKeyBody>,
+  closed: AbortSignal,
 ): Promise<Sent> {
   let issued = shown;
   if (Date.parse(shown.expiresAt) - Date.now() < NEARLY_OVER_MS) {
-    const again = await ask(api, waiter, path, body);
+    // The answer may take long: a closed dialog's key does not wait for it.
+    const forget = () => delete extra.key;
+    closed.addEventListener("abort", forget);
+    const again = await ask(api, waiter, path, body, closed).finally(() =>
+      closed.removeEventListener("abort", forget),
+    );
+    if (again.kind === "asked" && !same(again.issued, shown)) return { kind: "changed", issued: again.issued };
+    if (closed.aborted) return { kind: "closed" };
     if (again.kind !== "asked") return again;
-    if (!same(again.issued, shown)) return { kind: "changed", issued: again.issued };
     issued = again.issued;
   }
   const confirmToken = waiter.take(issued.requestId);

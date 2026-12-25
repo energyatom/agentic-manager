@@ -1,10 +1,21 @@
 // Story 5.5a: the frame the Account dialogs share: a native <dialog>
 // opened as a modal when it mounts (the browser keeps focus inside and the
 // page inert). Escape closes it, and focus goes back to what opened it.
-import { type ReactNode, useCallback, useEffect, useId, useRef } from "react";
+import { type ReactNode, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { DialogPortal } from "../app/DialogRoot";
 import "../confirm/confirm.css";
 import "./accounts.css";
+
+/**
+ * Aborted as soon as the dialog has closed (story 5.27), for the calls in
+ * calls.ts: what was not sent by then is not sent.
+ */
+export function useClosed(): AbortSignal {
+  const [controller] = useState(() => new AbortController());
+  // A layout effect ends with the dialog, before anything else can run.
+  useLayoutEffect(() => () => controller.abort(), [controller]);
+  return controller.signal;
+}
 
 export interface AccountDialogProps {
   title: string;
