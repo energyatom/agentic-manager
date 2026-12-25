@@ -308,7 +308,11 @@ pub async fn serve(args: &[String], parts: ServeParts) -> i32 {
             ))
             // Story 5.3 (AD-15, AD-16): the seat sheet's edit, undo, redo
             // and restore, through the UI-class routes only.
-            .config_editor(crate::config_edit::editor(&PathBuf::from(p), &o.store))
+            .config_editor(crate::config_edit::editor_on_this_mac(
+                &places,
+                &PathBuf::from(p),
+                &o.store,
+            ))
             // Story 4.2 (AD-9): the caps the budgets route shows, from the
             // project's current config.
             .budget_source(Arc::new(crate::budgets::ProjectBudgets::new(

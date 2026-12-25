@@ -14,7 +14,7 @@
 // second known project).
 import AxeBuilder from "@axe-core/playwright";
 import type { Locator, Page, Response } from "@playwright/test";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Answers, expect, test } from "./server";
 
@@ -290,6 +290,48 @@ test("an Account is removed with its id and a yes, and the key goes with it unle
   expect(keychain(served.log(), "get").length, "a removal never reads the key").toBe(before);
 });
 
+test("an Account a hand edit took out says to Reload first; after the banner's Reload it can be removed", async ({
+  page,
+  served,
+}) => {
+  await openAccounts(page, served.origin, served.pairingCode);
+  await addCloud(page);
+  const file = holding(served.home, "id: cloud").find((path) => path.endsWith("/accounts.yaml"))!;
+  const text = readFileSync(file, "utf8");
+  const without = `${text.slice(0, text.indexOf("accounts:"))}accounts: []\n`;
+  const banner = page.getByRole("region", { name: "Config changed on disk" });
+  const left = card(page, "cloud");
+  // The open page asks every few seconds; the cards follow the banner.
+  const edited = async () => {
+    writeFileSync(file, without);
+    await expect(banner).toContainText("accounts.yaml changed outside the app.", { timeout: 15_000 });
+    await expect(left).toContainText("Not in the Accounts file");
+    await expect(left).toContainText("choose Reload");
+    await expect(left).not.toContainText("Remove it");
+  };
+  await expect(left).toContainText("Ready");
+  await edited();
+  writeFileSync(file, text);
+  await expect(banner).toBeHidden({ timeout: 15_000 });
+  await expect(left).toContainText("Ready");
+  await expect(left).not.toContainText("Reload");
+
+  await edited();
+  await banner.getByRole("button", { name: "Reload" }).click();
+  await expect(banner).toBeHidden();
+  await expect(left).toContainText("Remove it to end its record");
+
+  await left.getByRole("button", { name: "Remove" }).click();
+  const dialog = removeDialog(page, "cloud");
+  await expect(dialog).toContainText("The key will be deleted from this Mac's Keychain");
+  await typeId(dialog, "cloud");
+  await dialog.getByRole("textbox", { name: "Type yes to remove it" }).fill("yes");
+  await dialog.getByRole("button", { name: "Remove", exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await expect(left).toHaveCount(0);
+  expect(keychain(served.log(), "delete")).toEqual(["keychain delete cloud"]);
+});
+
 test.describe("an Account that seats name", () => {
   test.use({ project: "account-seats" });
 
@@ -370,7 +412,18 @@ test("adding and removing need no mouse, and focus returns to where each was ope
   await expect(remove).toBeHidden();
   await expect(open).toBeFocused();
 
+  // The removal's sentence comes late (DR-442), whatever the machine's speed.
+  await page.route(
+    "**/api/v1/accounts/remove",
+    async (route) => {
+      await new Promise((later) => setTimeout(later, 1000));
+      await route.continue();
+    },
+    { times: 1 },
+  );
   await page.keyboard.press("Enter");
+  // A yes typed before the sentence is there is emptied when it comes.
+  await expect(remove).toContainText("The key will be deleted from this Mac's Keychain");
   await tabTo(remove.getByRole("textbox", { name: "Type cloud to confirm" }));
   await page.keyboard.type("cloud");
   await tabTo(remove.getByRole("textbox", { name: "Type yes to remove it" }));

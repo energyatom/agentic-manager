@@ -77,7 +77,8 @@ function AccountCard({ card, onAction, onRemove }: { card: AccountCardDto; onAct
   );
 }
 
-export function AccountsPage({ api, waiter }: { api: Api; waiter: TokenWaiter }) {
+/** The cards are read again when `revision` moves: the config did. */
+export function AccountsPage({ api, waiter, revision = "" }: { api: Api; waiter: TokenWaiter; revision?: string }) {
   const [page, setPage] = useState<AccountsDto | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState("");
@@ -103,7 +104,7 @@ export function AccountsPage({ api, waiter }: { api: Api; waiter: TokenWaiter })
     return () => {
       latest.current += 1;
     };
-  }, [read]);
+  }, [read, revision]);
 
   // After the dialog's own clean-up, which gives focus to its opener.
   useEffect(() => {

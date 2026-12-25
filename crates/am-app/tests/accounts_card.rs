@@ -1254,10 +1254,10 @@ async fn a_removal_planned_on_an_older_state_is_refused() {
 }
 
 /// REMOVE_UNFINISHED, cut after the file was written: the card says so and
-/// offers to finish it; one call that asks nothing records the one removal
-/// and touches no key.
+/// offers to finish it; its plan's token, with nothing typed, records the one
+/// removal and touches no key.
 #[tokio::test]
-async fn a_removal_cut_after_the_file_is_finished_by_one_call() {
+async fn a_removal_cut_after_the_file_is_finished_with_its_token_alone() {
     let env = env();
     env.cloud().await;
     let point = Some(am_config::FailPoint::AfterRename);
@@ -1462,6 +1462,86 @@ async fn an_account_that_only_left_the_file_is_shown_and_removed_by_the_whole_fl
     let all = cards(&env.desk()).await;
     assert!(!all.cards.iter().any(|c| c.id == "cloud"), "it is gone");
     assert!(env.has("llama"));
+}
+
+/// Story 5.25 (DR-435): while the hand edit that took the Account out is not
+/// taken in, Remove refuses, so the card says to Reload or to put the file
+/// back first, and the refusal names Reload and no command. Once the change
+/// is taken in, the card says to remove it, and that works.
+#[tokio::test]
+async fn an_edit_not_taken_in_yet_says_to_reload_before_anything_else() {
+    let env = env();
+    env.add(|| compatible("llama", LOOP, true), no_key(false))
+        .await
+        .unwrap();
+    let without = env.text();
+    env.cloud().await;
+    let with = env.text();
+    std::fs::write(env.places.user.accounts_file(), &without).unwrap();
+
+    let all = cards(&env.desk()).await;
+    let left = card(&all, "cloud");
+    assert_eq!(left.state, "not-in-file");
+    let words = left.words.clone().unwrap_or_default();
+    assert!(words.contains("no longer in accounts.yaml"), "{words}");
+    assert!(words.contains("choose Reload"), "{words}");
+    assert!(words.contains("put the file back"), "{words}");
+    assert!(!words.to_lowercase().contains("remove"), "{words}");
+
+    let before = env.state();
+    env.calls();
+    let refused = env.remove(|| gone("cloud", false)).unwrap_err();
+    assert!(refused.contains("choose Reload"), "{refused}");
+    assert!(!refused.contains("command"), "{refused}");
+    assert!(!refused.contains("arrives with"), "{refused}");
+    assert!(env.calls().is_empty(), "no Keychain call");
+    assert_eq!(env.state(), before, "nothing written");
+    assert_eq!(env.stored("cloud").as_deref(), Some(KEY));
+
+    // The file put back: the Account's normal card.
+    std::fs::write(env.places.user.accounts_file(), &with).unwrap();
+    let all = cards(&env.desk()).await;
+    let back = card(&all, "cloud");
+    assert_eq!(back.state, "ready");
+    assert_eq!(back.words, None);
+
+    // Taken in: today's words, and they work.
+    edited_by_hand(&env, &without);
+    let all = cards(&env.desk()).await;
+    let words = card(&all, "cloud").words.clone().unwrap_or_default();
+    assert!(words.contains("Remove it to end its record"), "{words}");
+    assert!(!words.contains("Reload"), "{words}");
+    env.remove(|| gone("cloud", false)).unwrap();
+    assert_eq!(env.stored("cloud"), None);
+}
+
+/// Story 5.25: the banner with the Reload the card names also shows for a
+/// hand edit of accounts.yaml alone, until it is put back or taken in. Its
+/// lines are never shown: a key of any shape may have been typed into it.
+#[tokio::test]
+async fn the_reload_banner_names_an_accounts_file_edited_by_hand() {
+    let env = env();
+    let root = env.project("p", &[("alpha.md", seat("Alpha", "local-lmstudio"))]);
+    env.cloud().await;
+    let with = env.text();
+    let opened = env.open(&root);
+    let editor = am_app::config_edit::editor_on_this_mac(&env.places, &root, &opened.store);
+    assert_eq!(editor.outside().unwrap().state, "clean");
+
+    let file = env.places.user.accounts_file();
+    std::fs::write(&file, format!("{with}# canary-of-no-known-shape\n")).unwrap();
+    let outside = editor.outside().unwrap();
+    assert_eq!(outside.state, "changed");
+    assert_eq!(outside.files, ["accounts.yaml"]);
+    assert_eq!(outside.words, "accounts.yaml changed outside the app.");
+    let diff = outside.diff.expect("it says why there are no lines").text;
+    assert!(diff.contains("accounts.yaml: its lines"), "{diff}");
+    assert!(!diff.contains("canary"), "{diff}");
+
+    std::fs::write(&file, &with).unwrap();
+    assert_eq!(editor.outside().unwrap().state, "clean", "put back");
+    edited_by_hand(&env, &with.replace("anthropic", "openai"));
+    assert_eq!(editor.outside().unwrap().state, "clean", "taken in");
 }
 
 /// The same card for a server on this Mac says so, with its port.
