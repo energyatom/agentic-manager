@@ -449,6 +449,14 @@ async fn a_moved_recorded_destination_holds_the_run() {
         assert!(all.contains(word), "{word}: {all}");
     }
     assert!(fake.requests().is_empty(), "nothing sent");
+    // Story 4.55: this list names the dialog's button too.
+    let reloader = env.reloader(&root);
+    let dialog = reloader.check().unwrap_or_else(|r| panic!("{}", r.words));
+    assert_eq!(dialog.widenings.len(), 1, "{:?}", dialog.widenings);
+    let line = format!("{HOLD_LINE}: click 'Yes, allow this access'");
+    assert!(all.contains(&line), "{all}");
+    let hold = reloader.hold().unwrap();
+    assert!(hold.words.contains(&line), "{}", hold.words);
 }
 
 /// DR-236: a seat whose model runs on this Mac never falls back to one off
@@ -738,6 +746,14 @@ async fn a_version_with_no_destination_record_holds_a_start_on_a_cloud_account()
     assert!(
         !all.contains("has not approved that destination"),
         "held at the start, not refused per step: {all}"
+    );
+    // Story 4.55: this list names the dialog's button too.
+    let reloader = env.reloader(&root);
+    let dialog = reloader.check().unwrap_or_else(|r| panic!("{}", r.words));
+    assert_eq!(dialog.widenings.len(), 1, "{:?}", dialog.widenings);
+    assert!(
+        all.contains(&format!("{HOLD_LINE}: click 'Yes, allow this access'")),
+        "{all}"
     );
     assert!(fake.requests().is_empty(), "nothing sent");
     assert!(
@@ -1120,6 +1136,209 @@ fn an_edit_between_the_check_and_the_close_leaves_the_notice_open() {
         matches!(open[0].detail.content(), am_domain::UntrustedContent::Text(t) if t.contains("an edit landed")),
         "{:?}",
         open[0].detail
+    );
+}
+
+const HOLD_LINE: &str = "Review it in the app (Reload) before anything runs";
+
+impl Env {
+    /// The app's reloader over the project: what `agentic serve` says at
+    /// startup, and what the confirmation dialog lists.
+    fn reloader(&self, root: &Path) -> Arc<dyn am_server::ConfigReloader> {
+        let id = am_config::read_company(root).unwrap().project_id.unwrap();
+        let store = Arc::new(am_store::Store::open(&self.db(root)).unwrap());
+        am_app::grant_hold::reloader(&self.places, root, store, &id)
+    }
+
+    /// `agentic run cloud`, its words.
+    async fn held_run(&self, root: &Path) -> String {
+        let handed = Arc::new(Handed::default());
+        let ran = self
+            .run(root, "cloud", maker(FakeEgress::new(), &handed))
+            .await;
+        assert_ne!(ran.code, 0, "{}", ran.all());
+        assert_eq!(ran.status(), None, "no run: {}", ran.all());
+        ran.err
+    }
+}
+
+/// Seat `beta` given `lines` at the top of its front matter by hand.
+fn widen_beta(root: &Path, lines: &str) {
+    let seat = root.join("seats/beta.md");
+    let text = std::fs::read_to_string(&seat).unwrap();
+    std::fs::write(&seat, text.replacen("---\n", &format!("---\n{lines}"), 1)).unwrap();
+}
+
+/// Story 4.55 (DR-431; AD-16): a hold that lists its changes names the
+/// dialog's button, with the number the dialog shows for the same hold
+/// (the web's `confirmLabel`), in `agentic run`'s refusal and in the hold
+/// `agentic serve` prints. The dialog also lists an Account destination
+/// not recorded yet, which the hold's own list does not, so its number
+/// decides.
+#[tokio::test]
+async fn a_hold_that_lists_its_changes_names_the_dialogs_button() {
+    const ONE_HOST: &str = "allowed_hosts:\n  - a.example.org\n";
+    const THREE_HOSTS: &str =
+        "allowed_hosts:\n  - a.example.org\n  - b.example.org\n  - c.example.org\n";
+    for (name, recorded, lines, count, button) in [
+        ("three", true, THREE_HOSTS, 3, "Yes, apply all 3"),
+        ("one", true, ONE_HOST, 1, "Yes, allow this access"),
+        ("unrecorded", false, ONE_HOST, 2, "Yes, apply all 2"),
+    ] {
+        let env = env();
+        env.add_anthropic().await;
+        let root = env.project(name);
+        let destinations = if recorded {
+            vec![anthropic_at_443()]
+        } else {
+            Vec::new()
+        };
+        env.approve(&root, destinations);
+        widen_beta(&root, lines);
+
+        let said = env.held_run(&root).await;
+
+        let reloader = env.reloader(&root);
+        let dialog = reloader.check().unwrap_or_else(|r| panic!("{}", r.words));
+        assert_eq!(dialog.widenings.len(), count, "{name}: the dialog's list");
+        let line = format!("{HOLD_LINE}: click '{button}'");
+        assert!(
+            said.contains(&format!("{line}. No run was started")),
+            "{name}: {said}"
+        );
+        let hold = reloader.hold().unwrap();
+        assert!(hold.held, "{name}: {hold:?}");
+        assert!(hold.words.contains(&line), "{name}: {}", hold.words);
+    }
+}
+
+/// Story 4.55: a first load that waits (the owner's own check) names the
+/// button too.
+#[tokio::test]
+async fn a_first_load_names_the_dialogs_button() {
+    let env = env();
+    env.add_anthropic().await;
+    let root = env.project("first");
+    let req = OpenRequest {
+        root: root.clone(),
+        confirm_move: false,
+        take_over: false,
+    };
+    drop(
+        open_project(
+            &env.places,
+            &FakeProjectIdentity::new("Test Mac"),
+            &req,
+            &mut No,
+        )
+        .expect("the copy opens"),
+    );
+
+    let reloader = env.reloader(&root);
+    let dialog = reloader.check().unwrap_or_else(|r| panic!("{}", r.words));
+    let count = dialog.widenings.len();
+    assert!(count > 1, "{:?}", dialog.widenings);
+    let hold = reloader.hold().unwrap();
+    assert!(hold.held && hold.first_load, "{hold:?}");
+    assert!(
+        hold.words
+            .contains(&format!("{HOLD_LINE}: click 'Yes, apply all {count}'")),
+        "{}",
+        hold.words
+    );
+}
+
+/// Story 4.55: a hold whose record cannot be read lists no change, so its
+/// words are as before and name no button.
+#[tokio::test]
+async fn a_hold_whose_record_cannot_be_read_names_no_button() {
+    let env = env();
+    env.add_anthropic().await;
+    let root = env.project("unreadable");
+    env.approve(&root, vec![anthropic_at_443()]);
+    widen_beta(&root, "allowed_hosts:\n  - a.example.org\n");
+    let c = rusqlite::Connection::open(env.db(&root)).unwrap();
+    // The table is append-only: a next version whose hash is not its files'.
+    c.execute(
+        "INSERT INTO approved_grant_sets (version, approved_at, actor, reason, hash, destinations_sha256) SELECT 2, approved_at, actor, reason, printf('%064d', 0), destinations_sha256 FROM approved_grant_sets WHERE version = 1",
+        [],
+    )
+    .unwrap();
+    drop(c);
+
+    let said = env.held_run(&root).await;
+
+    assert!(said.contains("cannot be trusted"), "{said}");
+    assert!(
+        said.contains(&format!("{HOLD_LINE}. No run was started")),
+        "{said}"
+    );
+    let hold = env.reloader(&root).hold().unwrap();
+    assert!(hold.held, "{hold:?}");
+    assert!(hold.words.contains(HOLD_LINE), "{}", hold.words);
+    for words in [&said, &hold.words] {
+        assert!(
+            !words.contains("click") && !words.contains("Yes, "),
+            "{words}"
+        );
+    }
+}
+
+/// Story 4.55 (its review, finding 1): the Reload refuses a project whose
+/// `project_id` changed on disk, so no dialog opens; the Inbox's pin check
+/// and the startup line name no button for it.
+#[tokio::test]
+async fn a_hold_whose_reload_is_refused_names_no_button() {
+    let env = env();
+    env.add_anthropic().await;
+    let root = env.project("other-id");
+    env.approve(&root, vec![anthropic_at_443()]);
+    let id = am_config::read_company(&root).unwrap().project_id.unwrap();
+    let reloader = env.reloader(&root);
+    let store = am_store::Store::open(&env.db(&root)).unwrap();
+    let pin = am_app::serving::pin_check(&env.places, &root, &store);
+    widen_beta(&root, "allowed_hosts:\n  - a.example.org\n");
+    let company = root.join("company.yaml");
+    let text = std::fs::read_to_string(&company).unwrap();
+    let other = "019a0000-0000-7000-8000-000000000001";
+    std::fs::write(&company, text.replace(&id.to_string(), other)).unwrap();
+    assert!(reloader.check().is_err(), "the Reload is refused");
+
+    let pinned = pin.current_snapshot().expect_err("held");
+    let hold = reloader.hold().unwrap();
+
+    assert!(hold.held, "{hold:?}");
+    for words in [&pinned, &hold.words] {
+        assert!(words.contains(HOLD_LINE), "{words}");
+        assert!(!words.contains("click"), "{words}");
+    }
+}
+
+/// Story 4.55: the dialog also lists what an outside change of this Mac's
+/// Accounts file widens, so the button's number counts it.
+#[tokio::test]
+async fn the_button_counts_the_accounts_files_outside_change() {
+    let env = env();
+    env.add_anthropic().await;
+    let root = env.project("accounts-too");
+    env.approve(&root, vec![anthropic_at_443()]);
+    widen_beta(&root, "allowed_hosts:\n  - a.example.org\n");
+    let file = env.places.user.accounts_file();
+    let text = std::fs::read_to_string(&file).unwrap();
+    let more = "  - id: by-hand\n    provider: openai-compatible\n    base_url: http://127.0.0.1:8099/v1\n";
+    std::fs::write(&file, format!("{}\n{more}", text.trim_end())).unwrap();
+
+    let said = env.held_run(&root).await;
+
+    let dialog = env.reloader(&root).check();
+    let count = dialog
+        .unwrap_or_else(|r| panic!("{}", r.words))
+        .widenings
+        .len();
+    assert!(count > 1, "the host and the Account: {count}");
+    assert!(
+        said.contains(&format!("{HOLD_LINE}: click 'Yes, apply all {count}'")),
+        "{said}"
     );
 }
 
