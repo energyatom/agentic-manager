@@ -467,7 +467,10 @@ fn references_are_checked_across_files() {
     at(&found, "seats/beta.md", 5, "unknown team 'nowhere'");
     let f = at(&found, "seats/beta.md", 11, "'missing'");
     assert_eq!(f.severity, Severity::Warning, "{f:?}");
-    assert!(f.fix.contains("agentic accounts add missing"), "{f:?}");
+    assert!(
+        f.fix.contains("the Account card in Models & Costs"),
+        "{f:?}"
+    );
     at(
         &found,
         "workflows/digest.yaml",
@@ -765,7 +768,7 @@ fn company_default_model_is_read_and_warns_when_not_on_this_mac() {
     );
     assert_eq!(f.severity, Severity::Warning, "{f:?}");
     assert_eq!(
-        f.fix, "add that Account on this Mac: `agentic accounts add openai`",
+        f.fix, "add that Account on this Mac: the Account card in Models & Costs",
         "{f:?}"
     );
     // Without this Mac's list (validate --template), no Account is judged.

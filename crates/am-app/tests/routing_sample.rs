@@ -296,7 +296,7 @@ fn each_company_a_seat_resolves_with_its_warnings() {
         let shown = all_words(route);
         let names_anthropic = seat.fallback.iter().any(|m| m.account == "anthropic");
         let words = format!(
-            "{}'s fallback names the Account anthropic, which is not on this Mac. Add that Account on this Mac: `agentic accounts add anthropic`.",
+            "{}'s fallback names the Account anthropic, which is not on this Mac. Add that Account on this Mac: the Account card in Models & Costs.",
             seat.name
         );
         assert_eq!(

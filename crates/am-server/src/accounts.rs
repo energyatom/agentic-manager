@@ -1,0 +1,451 @@
+//! Models & Costs › Accounts (epic 5 story 5, '5.5a'; AD-12, AD-15, AD-17):
+//! the cards, and adding and removing an Account.
+//!
+//! - `GET /api/v1/accounts` (UI class: the masked key is for the window
+//!   only): the cards.
+//! - `POST /api/v1/accounts/add` and `/remove` (UI class; the guard refuses
+//!   the CLI token, 403 `ui-class-only`). Call 1 names the Account and what
+//!   to do; am-app's [`AccountsDesk`] plans it and writes nothing. The
+//!   answer is 202 with the sentence to confirm, and a single-use confirm
+//!   token goes to the asking session's live socket only (none: 409
+//!   `websocket-required`). Call 2 repeats the request with the token: it is
+//!   planned again, and the token is taken only for the same request, the
+//!   same sentence and the same state read (the desk's binding); anything
+//!   else is 403 `confirm-token-invalid`, nothing done, the token used up.
+//! - A key is accepted only with a token. It is text only in [`add`], which
+//!   makes it a `SecretString` before anything else; no answer holds it, and
+//!   a body that cannot be read is refused without the reader's own words.
+//! - Both also need the Account's id typed, and a removal an explicit yes,
+//!   checked after the token is taken and before the desk is asked. One a
+//!   person confirmed before it was cut short, whose Account has left the
+//!   file, takes the token alone. An add's token is bound to whether the key
+//!   is checked.
+//!
+//! No engine, Assistant, Proposal, import or CLI path reaches the desk's
+//! writes: only these UI-class handlers call them, with the person.
+
+use am_api::{AccountDoneDto, AccountIssuedDto, AccountsDto, AddAccountBody, RemoveAccountBody};
+use am_domain::{Actor, BoxFuture, SecretString};
+use axum::Extension;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::Response;
+
+use crate::envelope;
+use crate::guard::Authed;
+use crate::redacted;
+use crate::state::AppState;
+
+/// The confirm token's item: this Mac's Accounts file as a whole.
+const ITEM: &str = "accounts";
+
+/// The Account a person asks to add. It holds no key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddAsk {
+    pub id: String,
+    pub provider: String,
+    pub name: Option<String>,
+    pub base_url: Option<String>,
+    pub no_key: bool,
+}
+
+/// Which key an add asks the person for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyStep {
+    /// A new key, stored once it is accepted.
+    New,
+    /// The Keychain holds a key under this id whose destination nobody
+    /// confirmed: the same key is typed again.
+    SameAsStored,
+    /// The Keychain holds a key confirmed for this very destination.
+    Reused,
+    /// The server needs no key.
+    None,
+}
+
+impl KeyStep {
+    fn word(self) -> &'static str {
+        match self {
+            KeyStep::New => "new",
+            KeyStep::SameAsStored => "same-as-stored",
+            KeyStep::Reused => "reused",
+            KeyStep::None => "none",
+        }
+    }
+}
+
+/// What an add would do, for the person to confirm. `binding` is a hash of
+/// the request, the sentence and everything the plan read.
+pub struct AddPlanned {
+    pub sentence: String,
+    pub host_words: String,
+    pub key: KeyStep,
+    pub binding: String,
+}
+
+/// The key that came with the confirmed add. No `Debug`.
+pub struct NewKey {
+    pub key: Option<SecretString>,
+    /// Whether the provider is asked about the key first.
+    pub check: bool,
+    /// The person's yes to a key without its provider's usual beginning.
+    pub looks_wrong_ok: bool,
+}
+
+/// The Account a person asks to remove, and whether its key stays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoveAsk {
+    pub id: String,
+    pub keep_key: bool,
+}
+
+/// What a removal needs.
+pub enum RemovePlanned {
+    /// The person confirms `sentence`; `binding` as [`AddPlanned`]'s.
+    Confirm { sentence: String, binding: String },
+    /// A person confirmed this removal before it was cut short: only its
+    /// record is left to write, and nothing is typed or deleted. `sentence`
+    /// says so; `binding` as above.
+    Finish { sentence: String, binding: String },
+}
+
+/// Why the desk refused, as the routes answer it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountRefusalKind {
+    /// A seat, a workflow step or a Source names the Account.
+    InUse,
+    /// A known project could not be checked for uses of it.
+    Unreachable,
+    NotFound,
+    /// The request is not one the app takes (an id, a provider, a URL).
+    Invalid,
+    /// What was read changed since the person was shown it.
+    Changed,
+    /// The key cannot be a key (empty, spaces, quotes, hidden characters).
+    KeyShape,
+    /// The key lacks its provider's usual beginning.
+    KeyLooksWrong,
+    /// The typed key is not the one the Keychain holds.
+    KeyMismatch,
+    /// The provider refused the key.
+    KeyRefused,
+    /// Anything else, in words.
+    Failed,
+}
+
+impl AccountRefusalKind {
+    fn answer(self) -> (StatusCode, &'static str) {
+        match self {
+            AccountRefusalKind::InUse => (StatusCode::CONFLICT, "account-in-use"),
+            AccountRefusalKind::Unreachable => (StatusCode::CONFLICT, "projects-unreachable"),
+            AccountRefusalKind::NotFound => (StatusCode::NOT_FOUND, "account-not-found"),
+            AccountRefusalKind::Invalid => (StatusCode::BAD_REQUEST, "account-invalid"),
+            AccountRefusalKind::Changed => (StatusCode::CONFLICT, "account-changed"),
+            AccountRefusalKind::KeyShape => (StatusCode::UNPROCESSABLE_ENTITY, "key-not-usable"),
+            AccountRefusalKind::KeyLooksWrong => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "key-looks-wrong")
+            }
+            AccountRefusalKind::KeyMismatch => (StatusCode::CONFLICT, "key-mismatch"),
+            AccountRefusalKind::KeyRefused => (StatusCode::UNPROCESSABLE_ENTITY, "key-refused"),
+            AccountRefusalKind::Failed => (StatusCode::INTERNAL_SERVER_ERROR, "account-failed"),
+        }
+    }
+}
+
+/// A refusal of the desk: its kind, its words, what to do, and structured
+/// context (the places that name an Account). Never key text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccountRefusal {
+    pub kind: AccountRefusalKind,
+    pub words: String,
+    pub fix: Option<String>,
+    pub details: Option<serde_json::Value>,
+}
+
+/// am-app's Accounts desk (AD-15): plans write nothing; `add` and `remove`
+/// refuse any actor but a person, and anything whose `binding` is not what
+/// the same plan gives now.
+pub trait AccountsDesk: Send + Sync {
+    /// The page's cards. The only call that asks this Mac's local servers.
+    fn cards(&self) -> BoxFuture<Result<AccountsDto, AccountRefusal>>;
+    fn plan_add(&self, ask: AddAsk) -> Result<AddPlanned, AccountRefusal>;
+    fn add(
+        &self,
+        by: Actor,
+        ask: AddAsk,
+        binding: String,
+        key: NewKey,
+    ) -> BoxFuture<Result<AccountDoneDto, AccountRefusal>>;
+    fn plan_remove(&self, ask: RemoveAsk) -> Result<RemovePlanned, AccountRefusal>;
+    fn remove(
+        &self,
+        by: Actor,
+        ask: RemoveAsk,
+        binding: String,
+    ) -> Result<AccountDoneDto, AccountRefusal>;
+}
+
+/// The person who confirms: the owner at the app's window (AD-15).
+fn owner() -> Actor {
+    Actor::Human {
+        person: "owner".into(),
+        hat: "Owner".into(),
+    }
+}
+
+fn refused(r: AccountRefusal) -> Response {
+    let (status, code) = r.kind.answer();
+    let words = redacted::text(&r.words);
+    let fix = r.fix.as_deref().map(redacted::text);
+    match r.details {
+        Some(d) => {
+            envelope::error_with_details(status, code, &words, fix.as_deref(), redacted::value(&d))
+        }
+        None => envelope::error(status, code, &words, fix.as_deref()),
+    }
+}
+
+fn no_desk() -> Response {
+    envelope::error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "no-accounts-desk",
+        "This server was started without this Mac's Accounts, so it shows and changes none. Nothing was written.",
+        Some("Open the app with `agentic serve`."),
+    )
+}
+
+fn token_invalid() -> Response {
+    envelope::error(
+        StatusCode::FORBIDDEN,
+        "confirm-token-invalid",
+        "This confirmation is not valid for this request: it was used already, it is older than two minutes, it was sent for another request, session or window, something it was shown for changed since, or its window's connection closed. It is used up now. Nothing was written.",
+        Some("Start again to see how things are now."),
+    )
+}
+
+fn done(result: Result<AccountDoneDto, AccountRefusal>) -> Response {
+    match result {
+        Ok(dto) => redacted::json(StatusCode::OK, &dto),
+        Err(r) => refused(r),
+    }
+}
+
+/// The session's id, for its tokens.
+fn session(authed: Option<Extension<Authed>>) -> Option<String> {
+    match authed.as_deref() {
+        Some(Authed::Session { sid, .. }) => Some(sid.clone()),
+        _ => None,
+    }
+}
+
+fn burn(state: &AppState, token: &Option<String>) {
+    if let Some(t) = token {
+        state.confirm().burn(t);
+    }
+}
+
+/// `GET /api/v1/accounts`.
+pub(crate) async fn list(State(state): State<AppState>) -> Response {
+    let Some(desk) = state.accounts_desk() else {
+        return no_desk();
+    };
+    match desk.cards().await {
+        Ok(dto) => {
+            let Ok(mut page) = serde_json::to_value(&dto).map(|v| redacted::value(&v)) else {
+                return envelope::internal();
+            };
+            // The masked key alone goes round the redaction layer, which
+            // would take it for a piece of a key.
+            for (at, card) in dto.cards.iter().enumerate() {
+                page["cards"][at]["key"] = card.key.clone().into();
+            }
+            envelope::json(StatusCode::OK, &page)
+        }
+        Err(r) => refused(r),
+    }
+}
+
+/// `POST /api/v1/accounts/add`: the guard has checked the session, its CSRF
+/// value and the Origin.
+pub(crate) async fn add(
+    State(state): State<AppState>,
+    authed: Option<Extension<Authed>>,
+    body: Bytes,
+) -> Response {
+    let Ok(mut body) = serde_json::from_slice::<AddAccountBody>(&body) else {
+        crate::guard::burn_in(&state, &body);
+        return envelope::bad_request(
+            "The body must be JSON {\"id\", \"provider\", \"noKey\"} with an optional \"name\", \"baseUrl\" and \"checkKey\"; the second call adds \"confirmToken\", \"typedId\" and \"key\".",
+        );
+    };
+    let key = body.key.take().map(SecretString::new);
+    let token = body.confirm_token;
+    let Some(sid) = session(authed) else {
+        burn(&state, &token);
+        return envelope::session_required();
+    };
+    let Some(desk) = state.accounts_desk() else {
+        burn(&state, &token);
+        return no_desk();
+    };
+    if token.is_none() && key.is_some() {
+        return envelope::bad_request(
+            "A key is taken only with the confirmation, on the second call. It was dropped; nothing was written.",
+        );
+    }
+    let ask = AddAsk {
+        id: body.id,
+        provider: body.provider,
+        name: body.name,
+        base_url: body.base_url,
+        no_key: body.no_key,
+    };
+    let (planner, asked) = (desk.clone(), ask.clone());
+    let planned = match tokio::task::spawn_blocking(move || planner.plan_add(asked)).await {
+        Ok(Ok(p)) => p,
+        Ok(Err(r)) => return refused_plan(&state, &token, r),
+        Err(_) => {
+            burn(&state, &token);
+            return envelope::internal();
+        }
+    };
+    let check = body.check_key.unwrap_or(true);
+    let decision = format!(
+        "add#{}#check={check}#{}#{}#{}",
+        planned.binding,
+        planned.key.word(),
+        planned.host_words,
+        planned.sentence
+    );
+    let req = crate::confirm::Request {
+        sid: &sid,
+        item_id: ITEM,
+        decision: &decision,
+        amount: 0,
+    };
+    let Some(token) = token else {
+        let issued = state.confirm().issue(&req, state.now());
+        return match issued {
+            Some(i) => redacted::json(
+                StatusCode::ACCEPTED,
+                &AccountIssuedDto {
+                    request_id: i.request_id,
+                    expires_at: i.expires_at,
+                    sentence: planned.sentence,
+                    host_words: Some(planned.host_words),
+                    key: Some(planned.key.word().to_string()),
+                    finish: None,
+                },
+            ),
+            None => envelope::websocket_required_for("Adding an Account"),
+        };
+    };
+    if !state.confirm().take(&token, &req, state.now()) {
+        return token_invalid();
+    }
+    if body.typed_id.as_deref() != Some(ask.id.as_str()) {
+        return envelope::bad_request(
+            "An Account is added only with its id typed exactly. The confirmation is used up and the key was dropped; nothing was added.",
+        );
+    }
+    let new_key = NewKey {
+        key,
+        check,
+        looks_wrong_ok: body.key_looks_wrong_ok.unwrap_or(false),
+    };
+    // In a task of its own: a window closed now does not cut it in two.
+    let work = desk.add(owner(), ask, planned.binding, new_key);
+    match tokio::spawn(work).await {
+        Ok(result) => done(result),
+        Err(_) => envelope::internal(),
+    }
+}
+
+/// `POST /api/v1/accounts/remove`: the guard has checked the session, its
+/// CSRF value and the Origin.
+pub(crate) async fn remove(
+    State(state): State<AppState>,
+    authed: Option<Extension<Authed>>,
+    body: Bytes,
+) -> Response {
+    let Ok(body) = serde_json::from_slice::<RemoveAccountBody>(&body) else {
+        crate::guard::burn_in(&state, &body);
+        return envelope::bad_request(
+            "The body must be JSON {\"id\", \"keepKey\"}; the second call adds \"confirmToken\", \"typedId\" and \"yes\".",
+        );
+    };
+    let token = body.confirm_token;
+    let Some(sid) = session(authed) else {
+        burn(&state, &token);
+        return envelope::session_required();
+    };
+    let Some(desk) = state.accounts_desk() else {
+        burn(&state, &token);
+        return no_desk();
+    };
+    let ask = RemoveAsk {
+        id: body.id,
+        keep_key: body.keep_key,
+    };
+    let (planner, asked) = (desk.clone(), ask.clone());
+    let planned = match tokio::task::spawn_blocking(move || planner.plan_remove(asked)).await {
+        Ok(Ok(p)) => p,
+        Ok(Err(r)) => return refused_plan(&state, &token, r),
+        Err(_) => {
+            burn(&state, &token);
+            return envelope::internal();
+        }
+    };
+    let (finish, sentence, binding) = match planned {
+        RemovePlanned::Confirm { sentence, binding } => (false, sentence, binding),
+        RemovePlanned::Finish { sentence, binding } => (true, sentence, binding),
+    };
+    let decision = format!("remove#finish={finish}#{binding}#{sentence}");
+    let req = crate::confirm::Request {
+        sid: &sid,
+        item_id: ITEM,
+        decision: &decision,
+        amount: 0,
+    };
+    let Some(token) = token else {
+        let issued = state.confirm().issue(&req, state.now());
+        return match issued {
+            Some(i) => redacted::json(
+                StatusCode::ACCEPTED,
+                &AccountIssuedDto {
+                    request_id: i.request_id,
+                    expires_at: i.expires_at,
+                    sentence,
+                    host_words: None,
+                    key: None,
+                    finish: finish.then_some(true),
+                },
+            ),
+            None => envelope::websocket_required_for("Removing an Account"),
+        };
+    };
+    if !state.confirm().take(&token, &req, state.now()) {
+        return token_invalid();
+    }
+    let typed = body.typed_id.as_deref() == Some(ask.id.as_str()) && body.yes == Some(true);
+    if !finish && !typed {
+        return envelope::bad_request(
+            "An Account is removed only with its id typed exactly and a yes. The confirmation is used up; nothing was removed.",
+        );
+    }
+    match tokio::task::spawn_blocking(move || desk.remove(owner(), ask, binding)).await {
+        Ok(result) => done(result),
+        Err(_) => envelope::internal(),
+    }
+}
+
+/// A refused plan. A token confirms only what it was shown for: with the
+/// request now refused, it confirms nothing.
+fn refused_plan(state: &AppState, token: &Option<String>, r: AccountRefusal) -> Response {
+    if token.is_some() {
+        burn(state, token);
+        return token_invalid();
+    }
+    refused(r)
+}

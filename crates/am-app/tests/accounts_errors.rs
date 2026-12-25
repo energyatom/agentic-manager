@@ -11,7 +11,10 @@
 
 use std::sync::Arc;
 
-use am_app::cli::{AccountsContext, accounts};
+#[path = "support/account_desk.rs"]
+mod account_desk;
+use account_desk::accounts;
+use am_app::cli::AccountsContext;
 use am_app::runtime::Places;
 use am_domain::{AuditSink, EgressClient, EgressDirectory, SecretStore};
 use am_testkit::{FakeEgress, FakeProjectIdentity, FakeResponse, FakeSecretStore, FakeTerminal};
@@ -369,11 +372,11 @@ async fn a_key_in_the_place_of_an_id_a_model_or_a_url_is_never_repeated() {
                 "--base-url",
                 KEBAB,
             ],
-            "the `--base-url` given is not accepted",
+            "is not accepted",
         ),
         (
             vec!["add", "c2", "--provider", "ollama", "--base-url", KEBAB],
-            "the `--base-url` given is not accepted",
+            "is not accepted",
         ),
         (
             vec!["change", "co", "--base-url", KEBAB],
@@ -392,7 +395,7 @@ async fn a_key_in_the_place_of_an_id_a_model_or_a_url_is_never_repeated() {
             "there is no Account with the id given",
         ),
         (
-            vec!["remove", MIXED, "--force"],
+            vec!["remove", MIXED, "--keep-key"],
             "there is no Account with the id given",
         ),
         (vec!["test", KEBAB], "there is no Account with the id given"),

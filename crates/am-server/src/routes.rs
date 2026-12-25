@@ -123,6 +123,8 @@ fn shipped() -> Vec<Route> {
         Route::read("/hold", Page, assets::index),
         // Story 5.3: Settings › History (web/src/pages/HistoryPage.tsx).
         Route::read("/settings/history", Page, assets::index),
+        // Story 5.5a: Models & Costs.
+        Route::read("/models", Page, assets::index),
         Route::change("/api/v1/session", Exchange, session),
         Route::change("/api/v1/pair", Exchange, pair),
         Route::read("/api/v1/health", CliClass, health),
@@ -216,6 +218,11 @@ fn shipped() -> Vec<Route> {
         // Story 4.14 (AD-13): `agentic open`, the CLI token only (a session
         // is refused in the handler); the server opens the browser itself.
         Route::change("/api/v1/open", CliClass, crate::open::open),
+        // Story 5.5a (AD-15, AD-17): this Mac's Accounts. The read is UI
+        // class too: a card holds the masked key.
+        Route::read("/api/v1/accounts", UiClass, crate::accounts::list),
+        Route::change("/api/v1/accounts/add", UiClass, crate::accounts::add),
+        Route::change("/api/v1/accounts/remove", UiClass, crate::accounts::remove),
     ]
 }
 

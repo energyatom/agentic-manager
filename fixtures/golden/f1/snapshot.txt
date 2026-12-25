@@ -53,15 +53,19 @@
 # approves." (one space and 98 bytes), from 916 bytes (a9798d7f7d31) to 1015 bytes (598afa006d51)
 # in its prompt part and in both requests. Nothing else moved: FakeLlm's scripted replies, verdicts,
 # deliveries, taint, tokens, ledger and offered tools are unchanged.
+#
+# Story 5.5a (owner 2026-12-24): `agentic accounts add` left the command line, so the four lines on
+# a fallback that is left out say "add the Account on the Account card in Models & Costs". Changed by
+# hand; nothing else moved.
 
 validate: exit 0
 validate: agentic validate: <sample>: 0 errors, 0 warnings (snapshot <config>)
 run: exit 0
 run: asked local-lmstudio gpt-oss-20b 14
-run: out agentic: seat d2-head: D2-Head's fallback anthropic › claude-haiku-5-5 is left out of this run: the seat `d2-head` runs on the Account `anthropic`, which is not one of this Mac's Accounts, so whether its calls cost money cannot be known and they cannot be reserved (AD-9); add the Account with `agentic accounts add`, or choose another Account in seats/d2-head.md
-run: out agentic: seat d1-e1: D1-E1's fallback anthropic › claude-haiku-5-5 is left out of this run: the seat `d1-e1` runs on the Account `anthropic`, which is not one of this Mac's Accounts, so whether its calls cost money cannot be known and they cannot be reserved (AD-9); add the Account with `agentic accounts add`, or choose another Account in seats/d1-e1.md
-run: out agentic: seat d1-e3: D1-E3's fallback anthropic › claude-haiku-5-5 is left out of this run: the seat `d1-e3` runs on the Account `anthropic`, which is not one of this Mac's Accounts, so whether its calls cost money cannot be known and they cannot be reserved (AD-9); add the Account with `agentic accounts add`, or choose another Account in seats/d1-e3.md
-run: out agentic: seat d1-head: D1-Head's fallback anthropic › claude-sonnet-5-5 is left out of this run: the seat `d1-head` runs on the Account `anthropic`, which is not one of this Mac's Accounts, so whether its calls cost money cannot be known and they cannot be reserved (AD-9); add the Account with `agentic accounts add`, or choose another Account in seats/d1-head.md
+run: out agentic: seat d2-head: D2-Head's fallback anthropic › claude-haiku-5-5 is left out of this run: the seat `d2-head` runs on the Account `anthropic`, which is not one of this Mac's Accounts, so whether its calls cost money cannot be known and they cannot be reserved (AD-9); add the Account on the Account card in Models & Costs, or choose another Account in seats/d2-head.md
+run: out agentic: seat d1-e1: D1-E1's fallback anthropic › claude-haiku-5-5 is left out of this run: the seat `d1-e1` runs on the Account `anthropic`, which is not one of this Mac's Accounts, so whether its calls cost money cannot be known and they cannot be reserved (AD-9); add the Account on the Account card in Models & Costs, or choose another Account in seats/d1-e1.md
+run: out agentic: seat d1-e3: D1-E3's fallback anthropic › claude-haiku-5-5 is left out of this run: the seat `d1-e3` runs on the Account `anthropic`, which is not one of this Mac's Accounts, so whether its calls cost money cannot be known and they cannot be reserved (AD-9); add the Account on the Account card in Models & Costs, or choose another Account in seats/d1-e3.md
+run: out agentic: seat d1-head: D1-Head's fallback anthropic › claude-sonnet-5-5 is left out of this run: the seat `d1-head` runs on the Account `anthropic`, which is not one of this Mac's Accounts, so whether its calls cost money cannot be known and they cannot be reserved (AD-9); add the Account on the Account card in Models & Costs, or choose another Account in seats/d1-head.md
 run: out run <id-1> waiting_human
 run: out Review item <id-2> waits for you in the Inbox
 run: out Decide it on this terminal with `agentic gate <id-2>` (add `--project <folder>` outside the project's folder)

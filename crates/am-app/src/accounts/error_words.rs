@@ -38,6 +38,19 @@ pub(super) fn known_words(
     })
 }
 
+/// Story 5.5a: what the Account card says when the provider refused a new
+/// key; `who` is its name, or the host of a compatible server. Nothing of
+/// the answer, which may repeat the key.
+pub(super) fn key_refused(who: &str) -> String {
+    format!("That key was refused by {who}. Check it and try again.")
+}
+
+/// Story 5.5a: what the card says when the check proved nothing about the
+/// key: `why` is the status, or that there was no answer.
+pub(super) fn key_not_checked(why: &str) -> String {
+    format!("Agentic Manager couldn't check this key: {why}.")
+}
+
 /// Any error in words: an HTTP one by its status and readable message.
 pub(super) fn readable(e: &ProviderError) -> String {
     match e {

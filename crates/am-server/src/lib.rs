@@ -30,11 +30,15 @@
 //!   open` calls: the server opens the browser itself through its
 //!   [`BrowserLauncher`] with a fresh launch code, never returned to the
 //!   caller; one per 10 s, each audited.
+//! - story 5.5a: `/api/v1/accounts` (UI class), this Mac's Accounts through
+//!   am-app's [`AccountsDesk`]; an add and a remove take two calls and a
+//!   confirm token.
 //!
 //! Session ids, CSRF values, launch and pairing codes and the CLI token are
 //! held in memory only, compared in constant time, and never logged.
 #![forbid(unsafe_code)]
 
+mod accounts;
 mod approval;
 mod assets;
 mod config_edit;
@@ -65,6 +69,10 @@ use std::time::Duration;
 use axum::Router;
 use tokio::net::TcpListener;
 
+pub use accounts::{
+    AccountRefusal, AccountRefusalKind, AccountsDesk, AddAsk, AddPlanned, KeyStep, NewKey,
+    RemoveAsk, RemovePlanned,
+};
 pub use config_edit::{ConfigEditor, EditRefusal, EditRefusalKind};
 pub use events::{EventLog, watch_runs};
 pub use fixture::*;

@@ -30,6 +30,7 @@ use am_testkit::FakeSecretStore;
 
 #[path = "../../am-e2e/tests/trust/support/local_servers.rs"]
 mod local_servers;
+use local_servers::account_desk;
 
 use local_servers::*;
 
@@ -104,7 +105,7 @@ async fn an_ollama_account_is_added_keyless_on_this_mac_with_only_the_id_typed()
         .map(|s| s.to_string())
         .collect();
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = am_app::cli::accounts(&argv, ctx, &mut out, &mut err).await;
+    let code = account_desk::accounts(&argv, ctx, &mut out, &mut err).await;
     let (out, err, shown) = (
         String::from_utf8_lossy(&out).into_owned(),
         String::from_utf8_lossy(&err).into_owned(),

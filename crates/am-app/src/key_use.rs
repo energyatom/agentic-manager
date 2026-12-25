@@ -9,7 +9,7 @@
 //! 1. the app data dir is owner-only and the user store is this Mac's (not a
 //!    project's, not a newer app's);
 //! 2. the Account is in the user Accounts file, its entry has no error, it
-//!    is a model Account with an endpoint `agentic accounts add` accepts,
+//!    is a model Account with an endpoint an add accepts,
 //!    and its key is read only from the entry named by its own id
 //!    (`am_config::key_ref`; story 2.10: an entry with no `secret_ref` is
 //!    keyless, `am_config::key_state`);
@@ -26,7 +26,7 @@
 //!    `accounts migrate`) is refused naming `agentic accounts change <id>`,
 //!    one whose key replacement did not finish (story 4.48) naming
 //!    `agentic accounts change <id> --new-key`, and one whose removal did
-//!    not finish (story 4.52) naming `agentic accounts remove <id>`.
+//!    not finish (story 4.52) naming the Account card (story 5.5a).
 //!
 //! A hash that fails while another process holds `user.lock`, or after
 //! which the file or its History moved (a write that finished between the
@@ -46,6 +46,10 @@ use am_store::ConfigNote;
 use crate::accounts::{self, AccountEndpoint};
 use crate::runtime::Places;
 use crate::user::{LOCK_WAIT, Standing};
+
+/// Where a person adds or removes an Account (story 5.5a), as every refusal
+/// names it.
+pub(crate) const CARD: &str = "the Account card in Models & Costs";
 
 /// Why a key may not be read for an Account.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,14 +137,14 @@ pub fn keyed_without_line_words(id: &str) -> String {
 /// a key is given only by removing it and adding it again.
 pub fn keyless_with_line_words(id: &str) -> String {
     format!(
-        "it was confirmed with no key, but its entry in {USER_ACCOUNTS_FILE} has a `secret_ref`, so nothing is read or sent for it; run `agentic accounts change {id}` in a terminal: it confirms it keyless again and removes its `secret_ref` line. To give it a key instead, remove it with `agentic accounts remove {id}` and add it again without `--no-key`"
+        "it was confirmed with no key, but its entry in {USER_ACCOUNTS_FILE} has a `secret_ref`, so nothing is read or sent for it; run `agentic accounts change {id}` in a terminal: it confirms it keyless again and removes its `secret_ref` line. To give it a key instead, remove it and add it again with one, on {CARD}"
     )
 }
 
 /// The words for a write of the user file that was interrupted.
 pub fn interrupted_words() -> String {
     format!(
-        "a write of this Mac's {USER_ACCOUNTS_FILE} was interrupted before its History entry was recorded, so no key is read until it is settled; the next `agentic accounts add`, `change` or `remove` settles it, then run this command again"
+        "a write of this Mac's {USER_ACCOUNTS_FILE} was interrupted before its History entry was recorded, so no key is read until it is settled; the next `agentic accounts change`, or an add or a removal on {CARD}, settles it, then run this command again"
     )
 }
 
@@ -168,16 +172,13 @@ pub fn removal_unfinished_words(id: &str, instead: Option<&str>) -> String {
         format!(", or keep the Account and confirm it again with `{command}`")
     });
     format!(
-        "the removal of '{id}' did not finish, so no key is used for it; finish it with `{}` in a terminal{instead}",
-        remove_command(id)
+        "the removal of '{id}' did not finish, so no key is used for it; finish it on {CARD}{instead}"
     )
 }
 
 /// The words for an id this Mac's list lacks.
 pub fn no_account_words(id: &str) -> String {
-    format!(
-        "the Account '{id}' is not on this Mac; add that Account on this Mac: `agentic accounts add {id}`"
-    )
+    format!("the Account '{id}' is not on this Mac; add that Account on this Mac: {CARD}")
 }
 
 /// Where things stood for one Account when the check passed: the user
@@ -591,6 +592,60 @@ pub(crate) fn unfinished_removal(
     Ok(Some(removal))
 }
 
+/// Story 5.5a: every id with a removal that did not finish, also one whose
+/// Account has left the file.
+pub(crate) fn unfinished_removals(places: &Places) -> Result<Vec<String>, String> {
+    let removed = crate::user::reader(places)?
+        .audit_targets("config.narrowed")
+        .map_err(|e| e.to_string())?;
+    let mut ids = Vec::new();
+    for id in removed {
+        if unfinished_removal(places, &id)?.is_some() {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+/// Story 5.5a: every id with a live record ([`live_record`]) and what it
+/// confirms, whether or not the file holds the Account.
+pub(crate) fn live_records(places: &Places) -> Result<Vec<(String, Destination)>, String> {
+    let reader = crate::user::reader(places)?;
+    let mut ids = std::collections::BTreeSet::new();
+    for action in ["config.widened", "config.narrowed"] {
+        ids.extend(reader.audit_targets(action).map_err(|e| e.to_string())?);
+    }
+    let mut live = Vec::new();
+    for id in ids {
+        if let Some((destination, _)) = live_record(places, &id)? {
+            live.push((id, destination));
+        }
+    }
+    Ok(live)
+}
+
+/// Story 5.5a: when the key of `id` was last confirmed or typed (UTC RFC
+/// 3339 with ms): a refusal from before that is of another key.
+pub(crate) fn confirmed_at(places: &Places, id: &str) -> Result<Option<String>, String> {
+    let reader = crate::user::reader(places)?;
+    let notes = all_notes(&reader, id)?;
+    let Some(note) = notes.iter().rev().find(|n| {
+        matches!(
+            n.args.get("kind").map(String::as_str),
+            Some("account_added" | "account_changed" | "account_key_set")
+        )
+    }) else {
+        return Ok(None);
+    };
+    let history = reader
+        .config_history(Some(USER_ACCOUNTS_FILE))
+        .map_err(|e| e.to_string())?;
+    Ok(history
+        .into_iter()
+        .find(|e| e.id == note.entry_id)
+        .map(|e| e.at))
+}
+
 /// What the latest finished removal of `id` said in History, when that is
 /// its latest record.
 pub(crate) fn finished_removal(places: &Places, id: &str) -> Result<Option<String>, String> {
@@ -617,11 +672,6 @@ pub(crate) fn confirm_instead(account: &Account) -> Option<String> {
         }
         KeyState::None => None,
     }
-}
-
-/// `agentic accounts remove <id>`.
-fn remove_command(id: &str) -> String {
-    format!("agentic accounts remove {id}")
 }
 
 /// A replacement of `id`'s key that did not finish (story 2.14, review fix
@@ -682,12 +732,8 @@ pub(crate) fn pending_change(places: &Places, id: &str) -> Result<Option<Unfinis
 /// The command that confirms `id`: `agentic accounts change <id>`, with
 /// `--new-key` for an interrupted key replacement (story 4.48) and the
 /// exact flags, `--provider P[ --base-url U]`, of an interrupted provider
-/// change. For a removal that did not finish (story 4.52) it is the one that
-/// finishes it, `agentic accounts remove <id>`.
+/// change.
 pub(crate) fn change_command(places: &Places, id: &str) -> String {
-    if let Ok(Some(_)) = unfinished_removal(places, id) {
-        return remove_command(id);
-    }
     if let Ok(Some(Unfinished {
         key_replaced: true, ..
     })) = unfinished(places, id)
@@ -781,7 +827,7 @@ fn once(places: &Places, id: &str) -> Once {
     }
     let Some(latest) = records.last() else {
         return done(Err(Refused::NotConfirmed(format!(
-            "no `agentic accounts add` of '{id}' is recorded on this Mac"
+            "no confirmed add of '{id}' is recorded on this Mac"
         ))));
     };
     let Some(confirmed) = Destination::of(latest) else {
@@ -799,7 +845,7 @@ fn once(places: &Places, id: &str) -> Once {
                 change_command(places, id)
             )
         } else {
-            format!("'{id}' was removed with `agentic accounts remove` after it was last added")
+            format!("'{id}' was removed after it was last added")
         };
         return done(Err(Refused::NotConfirmed(why)));
     };

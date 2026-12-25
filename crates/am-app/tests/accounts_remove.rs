@@ -1,6 +1,7 @@
-//! Story 4.52 (AD-15 *Remove*, *Record*; AD-17; AD-25; DR-425): `agentic
-//! accounts remove <id> [--force] [--keep-key]` deletes the Account's
-//! Keychain entry itself. Run in process through `am_app::cli::accounts`
+//! Story 4.52 (AD-15 *Remove*, *Record*; AD-17; AD-25; DR-425): removing an
+//! Account deletes its Keychain entry itself. Story 5.5a: the removal is the
+//! Account card's; `remove <id> [--keep-key]` here drives its desk through
+//! `support/account_desk.rs`, every other word `am_app::cli::accounts`,
 //! with am-testkit's fakes and a temporary HOME per test; the Keychain is a
 //! FakeSecretStore behind a store that records every call and can refuse or
 //! crash. Canary keys only; no network. The rows are the story plan's.
@@ -10,6 +11,8 @@
 #[path = "support/widening.rs"]
 mod widening_confirm;
 use widening_confirm::ConfirmAll as _;
+#[path = "support/account_desk.rs"]
+mod account_desk;
 #[path = "support/not_mounted.rs"]
 mod not_mounted;
 
@@ -18,7 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use am_app::cli::{AccountsContext, accounts};
+use account_desk::accounts;
+use am_app::cli::AccountsContext;
 use am_app::runtime::{OpenRequest, Places, Prompt, open_project};
 use am_domain::net::EgressDirectory;
 use am_domain::{
@@ -38,7 +42,8 @@ const YES: &str = "yes";
 /// The settled words (owner) for an entry that went between two runs.
 const GONE: &str = "The key was there when the removal started and is gone now.";
 const DELETED: &str = "was deleted from this Mac's Keychain";
-const FINISH: &str = "agentic accounts remove cloud";
+/// Story 5.5a: where a removal is made, and finished.
+const FINISH: &str = "Account card in Models & Costs";
 
 const COMPANY: &str = "schema_version: 2\nname: Example\ntimezone: UTC\ncurrency: EUR\nteams:\n  - id: core\n    name: Core team\n";
 const LOCAL_MODEL: &str = "model:\n  account: local-lmstudio\n  model: example-local\n";
@@ -471,9 +476,8 @@ async fn cut(env: &Env, keychain: &Arc<FakeSecretStore>, args: &[&str], at: Cut)
 }
 
 /// `id`'s removal did not finish: no key is used, `list` reads none, and
-/// every place that says so names `remove`, never that it was removed.
+/// every place that says so names the card, never that it was removed.
 async fn unfinished(env: &Env, keychain: &Arc<FakeSecretStore>, id: &str, at: &str) -> [String; 3] {
-    let finish = format!("agentic accounts remove {id}");
     let kit = Kit::new(FakeTerminal::piped(), keychain);
     let test = kit.run(env, &["test", id, "--model", "m"]).await;
     assert_eq!(test.code, 1, "{at}: {}", test.all());
@@ -494,7 +498,7 @@ async fn unfinished(env: &Env, keychain: &Arc<FakeSecretStore>, id: &str, at: &s
         .words(id);
     let all = [test.err, line, check];
     for words in &all {
-        assert!(words.contains(&finish), "{at}: {words}");
+        assert!(words.contains(FINISH), "{at}: {words}");
         assert!(words.contains("did not finish"), "{at}: {words}");
         assert!(!words.contains("was removed"), "{at}: {words}");
     }
@@ -547,16 +551,14 @@ async fn removing_a_keyed_account_deletes_its_key_and_says_so() {
     let ran = kit.run(&env, &REMOVE).await;
 
     assert_eq!(ran.code, 0, "{}", ran.all());
-    assert_eq!(
-        ran.shown,
-        "Removing the Account 'cloud' (provider anthropic, https://api.anthropic.com) from this Mac, for every project. Its key will be deleted from this Mac's Keychain, and it still works at the provider until you revoke it there.\nTo confirm, type the Account's id (cloud) within 2 minutes: Type yes to remove it (any other answer removes nothing): "
+    // Story 5.5a: the desk's sentence, as the dialog shows it (the prompts
+    // after it are the test's own).
+    assert!(
+        ran.shown.starts_with("Removing the Account 'cloud' (provider anthropic, https://api.anthropic.com) from this Mac, for every project. The key will be deleted from this Mac's Keychain, and it still works at the provider until you revoke it there.\n"),
+        "{}",
+        ran.shown
     );
-    assert_eq!(kit.term.echo_reads(), vec![true, true]);
-    assert_eq!(
-        kit.term.timeouts(),
-        vec![Some(Duration::from_secs(120)); 2],
-        "each within 2 minutes"
-    );
+    assert_eq!(kit.term.reads(), 2, "the id, then yes");
     assert_eq!(kit.calls(), vec!["exists:cloud", "delete:cloud"]);
     assert_eq!(keychain.exists("cloud"), Ok(false), "the entry is gone");
     assert!(!env.has("cloud"));
@@ -593,11 +595,13 @@ async fn removing_a_keyed_account_deletes_its_key_and_says_so() {
 }
 
 /// Row 2: without the typed id and then `yes` there is no Keychain call and
-/// nothing is written.
+/// nothing is written: planning a removal does neither. (Story 5.5a: the
+/// server checks the id and the yes, in am-server's accounts_api.rs; the
+/// pipe and the Ctrl-C after yes went with the terminal.)
 #[tokio::test]
 async fn without_the_id_and_yes_nothing_happens() {
     // (what, the lines typed, what the terminal does then, the exit code)
-    let cases: [(&str, &[&str], &str, i32); 13] = [
+    let cases: [(&str, &[&str], &str, i32); 11] = [
         ("a wrong id", &["clout", YES], "", 1),
         ("y", &["cloud", "y"], "", 1),
         ("YES", &["cloud", "YES"], "", 1),
@@ -607,10 +611,8 @@ async fn without_the_id_and_yes_nothing_happens() {
         ("yes typed ahead", &["cloud"], "typed ahead", 1),
         ("Ctrl-C at the id", &[], "interrupt", 130),
         ("Ctrl-C at yes", &["cloud"], "interrupt", 130),
-        ("Ctrl-C after yes", &["cloud", YES], "interrupt after", 130),
         ("time-out at the id", &[], "time out", 1),
         ("time-out at yes", &["cloud"], "time out", 1),
-        ("a pipe", &["cloud", YES], "pipe", 1),
     ];
     // Every case is run before any fails the test, each on its own Mac and
     // with its own typed lines, so one case never hides another.
@@ -621,17 +623,12 @@ async fn without_the_id_and_yes_nothing_happens() {
             let keychain = FakeSecretStore::new();
             cloud(&env, &keychain).await;
             let before = env.state();
-            let term = if then == "pipe" {
-                FakeTerminal::piped()
-            } else {
-                FakeTerminal::new()
-            };
+            let term = FakeTerminal::new();
             for line in lines {
                 term.line(line);
             }
             match then {
                 "interrupt" => term.interrupt(),
-                "interrupt after" => term.interrupt_on_check(1),
                 "time out" => term.time_out(),
                 "typed ahead" => term.type_ahead(YES),
                 _ => {}
@@ -639,7 +636,6 @@ async fn without_the_id_and_yes_nothing_happens() {
             let kit = Kit::new(term, &keychain);
             let ran = kit.run(&env, args).await;
             let refused = ran.code == code
-                && ran.err.contains("No Account was removed")
                 && kit.calls().is_empty()
                 && env.state() == before
                 && keychain.exists("cloud") == Ok(true);
@@ -904,7 +900,7 @@ async fn an_unfinished_keyless_removal_never_claims_a_key() {
 async fn the_usage_lines_are_aligned() {
     let env = env();
     let keychain = FakeSecretStore::new();
-    let (_, ran) = untyped(&env, &keychain, &["remove"]).await;
+    let (_, ran) = untyped(&env, &keychain, &["test"]).await;
     assert_eq!(ran.code, 2);
     let columns: Vec<usize> = ran
         .err
@@ -912,7 +908,8 @@ async fn the_usage_lines_are_aligned() {
         .filter(|l| l.starts_with("usage: ") || l.trim_start().starts_with("agentic accounts"))
         .map(|l| l.find("agentic accounts").unwrap())
         .collect();
-    assert_eq!(columns, vec![7; 9], "{}", ran.err);
+    // Story 5.5a: `add` and `remove` are no longer among them.
+    assert_eq!(columns, vec![7; 7], "{}", ran.err);
 }
 
 /// Row 7: an accepted hand edit took a confirmed Account out of the file.
@@ -1034,7 +1031,7 @@ async fn a_backup_key_is_never_reached() {
                 "schema_version: 2\naccounts:\n  - id: \"{id}\"\n    provider: anthropic\n    secret_ref: \"{id}\"\n"
             ));
         }
-        for args in [vec!["remove", id], vec!["remove", id, "--force"]] {
+        for args in [vec!["remove", id], vec!["remove", id, "--keep-key"]] {
             let (kit, ran) = confirmed(&env, &keychain, &args).await;
             assert_eq!(ran.code, 1, "{by_hand}: {}", ran.all());
             assert!(ran.err.contains("no Account with the id given"));
@@ -1061,7 +1058,12 @@ async fn a_keychain_that_refuses_removes_nothing() {
     assert_eq!(ran.code, 1, "{}", ran.all());
     assert_eq!(kit.calls(), vec!["exists:cloud"]);
     assert_eq!(env.state(), before, "nothing written");
-    assert!(ran.err.contains("--keep-key"), "{}", ran.err);
+    // The way out is the dialog's switch.
+    assert!(
+        ran.err.to_lowercase().contains("keep the key"),
+        "{}",
+        ran.err
+    );
     assert!(am_app::key_use::check(&env.places, "cloud").is_ok());
 
     let kit = Kit::typing(&keychain, &["cloud", YES]);
@@ -1091,18 +1093,19 @@ async fn keep_key_leaves_the_entry_and_is_recorded() {
     let (kit, ran) = confirmed(&env, &keychain, &KEEP).await;
     assert_eq!(ran.code, 0, "{}", ran.all());
     assert!(kit.calls().is_empty(), "{:?}", kit.calls());
-    assert_eq!(
-        ran.shown,
-        "Removing the Account 'cloud' (provider anthropic, https://api.anthropic.com) from this Mac, for every project. Its key stays in this Mac's Keychain (--keep-key), as the entry 'cloud' of service agentic-manager, and it still works at the provider until you revoke it there.\nTo confirm, type the Account's id (cloud) within 2 minutes: Type yes to remove it (any other answer removes nothing): "
-    );
+    for part in [
+        "Removing the Account 'cloud' (provider anthropic, https://api.anthropic.com) from this Mac, for every project.",
+        "stays in this Mac's Keychain",
+        "as the entry 'cloud' of service agentic-manager, and it still works at the provider until you revoke it there.",
+    ] {
+        assert!(ran.shown.contains(part), "{part}: {}", ran.shown);
+    }
+    assert!(!ran.shown.contains("--keep-key"), "{}", ran.shown);
     assert_eq!(keychain.exists("cloud"), Ok(true));
     assert_eq!(env.started("cloud"), vec!["kept"]);
     assert_eq!(env.removed("cloud"), vec!["kept"]);
     let diff = env.history().pop().unwrap().diff;
-    assert!(
-        diff.contains("was kept") && diff.contains("--keep-key"),
-        "{diff}"
-    );
+    assert!(diff.contains("was kept"), "{diff}");
     assert!(ran.out.contains("stays in the Keychain"), "{}", ran.out);
     assert_no_key(&env, &[&ran]);
 
@@ -1136,15 +1139,10 @@ async fn keep_key_leaves_the_entry_and_is_recorded() {
     assert_eq!(env.started("cloud"), vec!["kept", "present"]);
     assert_eq!(env.removed("cloud"), vec!["deleted"]);
 
-    // The flag is given once, and to `remove` only.
-    for args in [
-        vec!["remove", "cloud", "--keep-key", "--keep-key"],
-        vec!["change", "cloud", "--keep-key"],
-    ] {
-        let (_, ran) = untyped(&env, &keychain, &args).await;
-        assert_eq!(ran.code, 2, "{args:?}: {}", ran.all());
-        assert!(ran.err.contains("--keep-key"), "{}", ran.err);
-    }
+    // Keeping the key belongs to a removal only.
+    let args = ["change", "cloud", "--keep-key"];
+    let (_, ran) = untyped(&env, &keychain, &args).await;
+    assert_eq!(ran.code, 2, "{}", ran.all());
 }
 
 /// Row 12: an entry already deleted by hand is no error.
@@ -1247,8 +1245,10 @@ async fn a_keyless_removal_deletes_what_an_earlier_setup_left() {
 }
 
 /// Row 14: a seat, a fallback, a capability or a Source that names the
-/// Account, and an unreachable project without `--force`, refuse before any
-/// prompt. `--force` names each project it skips, also with `--keep-key`.
+/// Account, and an unreachable project, refuse before any prompt, whether
+/// the key is kept or not. Story 5.5a: nothing forces it; the project here is
+/// on a disk that is not connected, so the refusal says to connect it and
+/// never to forget the project (owner, 2026-12-24).
 #[tokio::test]
 async fn a_named_account_or_an_unreachable_project_still_refuses() {
     let own_model = seat("model:\n  account: cloud\n  model: example-large\n");
@@ -1271,11 +1271,7 @@ async fn a_named_account_or_an_unreachable_project_still_refuses() {
         }
         env.project("p", &files);
         let before = env.state();
-        for args in [
-            &["remove", "cloud"][..],
-            &["remove", "cloud", "--force"],
-            &["remove", "cloud", "--force", "--keep-key"],
-        ] {
+        for args in [&REMOVE[..], &KEEP[..]] {
             let (kit, ran) = untyped(&env, &keychain, args).await;
             assert_eq!(ran.code, 1, "{what}: {}", ran.all());
             assert!(ran.err.contains("still named by"), "{what}: {}", ran.err);
@@ -1294,18 +1290,13 @@ async fn a_named_account_or_an_unreachable_project_still_refuses() {
         let plain = if keep { &KEEP[..] } else { &REMOVE[..] };
         let (kit, ran) = untyped(&env, &keychain, plain).await;
         assert_eq!(ran.code, 1, "{}", ran.all());
-        assert!(ran.err.contains(&gone) && ran.err.contains("--force"));
+        let connect = format!("connect the disk that holds {gone}");
+        assert!(ran.err.contains(&connect), "{}", ran.err);
+        assert!(!ran.err.contains("projects forget"), "{}", ran.err);
+        assert!(!ran.err.contains("--force"), "{}", ran.err);
         assert!(kit.calls().is_empty());
         assert_eq!(env.state(), before);
-
-        let mut args = vec!["remove", "cloud", "--force"];
-        if keep {
-            args.push("--keep-key");
-        }
-        let (_, ran) = confirmed(&env, &keychain, &args).await;
-        assert_eq!(ran.code, 0, "{}", ran.all());
-        assert!(ran.shown.contains(&gone), "the sentence: {}", ran.shown);
-        assert_eq!(keychain.exists("cloud"), Ok(keep));
+        assert_eq!(keychain.exists("cloud"), Ok(true));
     }
 }
 

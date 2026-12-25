@@ -50,7 +50,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use am_app::cli::{AccountsContext, accounts};
+#[path = "support/account_desk.rs"]
+mod account_desk;
+use account_desk::accounts;
+use am_app::cli::AccountsContext;
 use am_app::runtime::{OpenRequest, Places, Prompt, open_project};
 use am_domain::net::{Caller, EgressDirectory, Endpoint, reserved_local_account};
 use am_domain::runtime::{legacy_dir, open_marker};
@@ -679,27 +682,42 @@ async fn add_to_an_existing_file_appends_the_account_as_an_edit() {
     assert_no_key_leaked(&env, &root, &ran);
 }
 
-/// Not a terminal (in process): stdin that is not a terminal is refused in
-/// words naming the terminal rule, before anything is read, written or
-/// stored; `remove` likewise.
+/// Story 5.5a (in place of the terminal rule of `add` and `remove`): the
+/// two verbs left the command line. The command itself, with a person at the
+/// terminal or not, exits 2 naming the card, before anything is read,
+/// written or stored.
 #[tokio::test]
-async fn add_and_remove_refuse_when_stdin_is_not_a_terminal() {
+async fn the_command_itself_adds_and_removes_nothing_and_names_the_card() {
     let env = env();
     let root = env.usual(&[]);
     env.write_user_file(&accounts_yaml(&["cloud2", "spare"]));
     let before = env.user_text();
+    // Word lists that support/account_desk.rs hands to the command itself;
+    // retired_account_words.rs gives it the complete ones.
     for args in [
-        vec!["add", "cloud3", "--provider", "anthropic"],
-        vec!["remove", "spare"],
+        vec!["add", "cloud3", "--force"],
+        vec!["add", "cloud3"],
+        vec!["remove", "spare", "--force"],
     ] {
-        let kit = Kit::new(FakeTerminal::piped());
-        kit.term.line("cloud3");
-        kit.term.line(CANARY);
-        let ran = kit.run(&env, &root, &args).await;
-        assert_ne!(ran.code, 0, "{args:?}: {}", ran.all());
-        assert!(ran.all().contains("terminal"), "{args:?}: {}", ran.all());
-        assert_eq!(kit.term.reads(), 0, "{args:?}: nothing is read");
-        assert_eq!(kit.key("cloud3"), None);
+        for piped in [false, true] {
+            let term = if piped {
+                FakeTerminal::piped()
+            } else {
+                FakeTerminal::new()
+            };
+            let kit = Kit::new(term);
+            kit.term.line(args[1]);
+            kit.term.line(CANARY);
+            let ran = kit.run(&env, &root, &args).await;
+            let said = ran.all();
+            assert_eq!(ran.code, 2, "{args:?}: {said}");
+            assert!(
+                said.contains("the Account card in Models & Costs"),
+                "{args:?}: {said}"
+            );
+            assert_eq!(kit.term.reads(), 0, "{args:?}: nothing is read");
+            assert_eq!(kit.key("cloud3"), None);
+        }
     }
     assert_eq!(env.user_text(), before);
     assert!(env.history().is_empty());
@@ -1210,9 +1228,8 @@ async fn remove_of_an_unreferenced_account_has_history_and_undo() {
     assert_eq!(ids, vec!["cloud".to_string()]);
     assert_eq!(kit.key("spare"), None, "the key is deleted");
     assert!(ran.out.contains("was deleted"), "it says so: {}", ran.all());
-    // True today: the change is recorded in History; Undo comes with the UI.
-    assert!(ran.all().contains("recorded in History"), "{}", ran.all());
-    assert!(ran.all().contains("when the UI ships"), "{}", ran.all());
+    // Story 5.5a: the answer carries the History entry the page links to.
+    assert!(ran.out.contains("(entry "), "{}", ran.all());
     let history = env.history();
     assert_eq!(history.len(), 2);
     assert_eq!(history[0].before, history[0].after, "the adoption");
@@ -1230,13 +1247,16 @@ async fn remove_of_an_unreferenced_account_has_history_and_undo() {
 
     // Story 2.14 (AD-15: "Undoing a remove re-adds an Account, which is
     // widening"; coordinator decision 2026-11-23): an Undo of the remove
-    // through the user file's writer is refused, naming `agentic accounts
-    // add`, and writes nothing; the Account is added again only by `add`.
+    // through the user file's writer is refused, naming the Account card, and
+    // writes nothing; the Account is added again only there.
     let text = env.user_text();
     let writer = env.user_writer();
     let err = writer.undo_any(owner(), &history[1].id).unwrap_err();
     drop(writer);
-    assert!(err.to_string().contains("agentic accounts add"), "{err}");
+    assert!(
+        err.to_string().contains("Account card in Models & Costs"),
+        "{err}"
+    );
     assert_eq!(env.user_text(), text, "nothing written");
     assert_eq!(env.history().len(), 2);
     let ids: Vec<String> = loaded_accounts(&env).into_iter().map(|a| a.0).collect();
@@ -1377,9 +1397,11 @@ async fn an_outside_change_waiting_for_reload_refuses_naming_the_file() {
 }
 
 /// While config enables a stdio MCP server (a child that runs as the owner)
-/// the add is refused in words, before anything is read.
+/// the add is made all the same: that refusal stays with the command line
+/// (story 5.5a), where the child could type; the card has the session, the
+/// CSRF check and the socket's token.
 #[tokio::test]
-async fn add_is_refused_while_a_stdio_mcp_server_is_enabled() {
+async fn add_is_not_refused_while_a_stdio_mcp_server_is_enabled() {
     let env = env();
     let root = env.usual(&[("tools.yaml", STDIO_TOOLS.to_string())]);
     let kit = Kit::new(FakeTerminal::new());
@@ -1390,16 +1412,9 @@ async fn add_is_refused_while_a_stdio_mcp_server_is_enabled() {
         .run(&env, &root, &["add", "cloud2", "--provider", "anthropic"])
         .await;
 
-    assert_ne!(ran.code, 0, "{}", ran.all());
-    assert!(ran.all().contains("stdio MCP server"), "{}", ran.all());
-    assert!(
-        ran.all().contains(&root.display().to_string()),
-        "names the project: {}",
-        ran.all()
-    );
-    assert_eq!(kit.term.reads(), 0);
-    assert_eq!(kit.key("cloud2"), None);
-    assert!(!env.accounts_path().exists());
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert_eq!(kit.key("cloud2").as_deref(), Some(CANARY));
+    assert!(env.accounts_path().exists());
 }
 
 /// Story 2.12: the commands open no project, so none is resolved: a folder
@@ -1461,22 +1476,10 @@ async fn bad_usage_exits_two() {
     for args in [
         vec![],
         vec!["frobnicate"],
-        vec!["add"],
-        vec!["add", "cloud2", "--provider"],
-        vec!["remove"],
         vec!["test"],
         vec!["list", "extra"],
         // Story 2.12: no command takes a project.
         vec!["list", "--project", "/tmp"],
-        vec![
-            "add",
-            "cloud2",
-            "--provider",
-            "anthropic",
-            "--project",
-            "/tmp",
-        ],
-        vec!["remove", "cloud2", "--project", "/tmp"],
         vec!["test", "cloud2", "--project", "/tmp"],
     ] {
         let kit = Kit::new(FakeTerminal::new());
@@ -1784,10 +1787,7 @@ async fn a_keychain_entry_that_changes_while_a_prompt_waits_refuses_the_add() {
     const THEIRS: &str = "sk-ant-stored-by-another-process-7777";
     let refused = |ran: &Ran, when: &str| {
         assert_ne!(ran.code, 0, "{when}: {}", ran.all());
-        for words in [
-            "the Keychain entry for 'cloud2' changed while you typed",
-            "run the command again",
-        ] {
+        for words in ["cloud2", "changed", "again"] {
             assert!(
                 ran.all().contains(words),
                 "{when}: it says \"{words}\": {}",
@@ -1809,7 +1809,8 @@ async fn a_keychain_entry_that_changes_while_a_prompt_waits_refuses_the_add() {
     let args = ["add", "cloud2", "--provider", "anthropic"];
 
     // An entry appears while the id prompt waits: the sentence said no key
-    // was held, so the entry is not reused and no key is asked for.
+    // was held, so the entry is not reused (story 5.5a: the page asks for
+    // the key in the same dialog; what is typed there is never stored).
     let env = env();
     let root = env.usual(&[]);
     let kit = Kit::new(FakeTerminal::new());
@@ -1827,7 +1828,6 @@ async fn a_keychain_entry_that_changes_while_a_prompt_waits_refuses_the_add() {
         "the sentence said no key was held: {}",
         ran.shown
     );
-    assert_eq!(kit.term.reads(), 1, "the key is not asked for");
     assert_eq!(
         kit.key("cloud2").as_deref(),
         Some(THEIRS),
@@ -1921,29 +1921,6 @@ async fn the_same_id_added_from_outside_before_the_write_is_not_taken_for_this_w
     );
     assert!(env.history().is_empty());
     assert!(audit_line_of_kind(&env.audit(), "account_added").is_empty());
-}
-
-/// Ctrl-C between the store and the write (the second check): the key this
-/// add just stored is deleted and no Account is written; exit 130.
-#[tokio::test]
-async fn ctrl_c_between_the_store_and_the_write_leaves_no_key_and_no_account() {
-    let env = env();
-    let root = env.usual(&[]);
-    let kit = Kit::new(FakeTerminal::new());
-    kit.term.line("cloud2");
-    kit.term.line(CANARY);
-    kit.term.interrupt_on_check(2);
-
-    let ran = kit
-        .run(&env, &root, &["add", "cloud2", "--provider", "anthropic"])
-        .await;
-
-    assert_eq!(ran.code, 130, "{}", ran.all());
-    assert_eq!(kit.term.reads(), 2, "the id and the key were read");
-    assert_eq!(kit.key("cloud2"), None, "the key it stored is deleted");
-    assert!(!env.accounts_path().exists(), "no Account written");
-    assert!(env.history().is_empty());
-    assert_no_key_leaked(&env, &root, &ran);
 }
 
 /// A remove whose write fails after the file was replaced (the folder
@@ -2121,16 +2098,20 @@ async fn refused_test(env: &Env, root: &Path, id: &str) -> Ran {
     ran
 }
 
-/// What the refusal of an Account that `agentic accounts add` did not
-/// confirm says: that, that no key was read or sent, and what to do.
+/// What the refusal of an Account that was not confirmed on this Mac says:
+/// that, that no key was read or sent, and what to do (on its card).
 fn assert_says_not_confirmed(ran: &Ran, id: &str) {
     let said = ran.all();
     for words in [
-        "not confirmed by `agentic accounts add` on this Mac",
+        "not confirmed",
+        "on this Mac",
         "No key was read or sent",
-        "agentic accounts remove",
+        "Account card in Models & Costs",
     ] {
         assert!(said.contains(words), "{id}: it says \"{words}\": {said}");
+    }
+    for retired in ["accounts add", "accounts remove"] {
+        assert!(!said.contains(retired), "{id}: \"{retired}\": {said}");
     }
     assert!(said.contains(id), "{id}: {said}");
 }
@@ -2468,9 +2449,8 @@ async fn add_a_compatible_account_on_this_mac_says_its_calls_stay_here() {
 /// Refused URLs: a compatible Account without `--base-url`, a `--base-url`
 /// outside the two accepted forms (`https://<DNS name>[/path]` on port 443,
 /// `http://127.0.0.1:<port>[/path]`), and a `--base-url` for a provider
-/// with one fixed endpoint. Each is refused in words that name `--base-url`
-/// and the reason, before any prompt: nothing is shown on the terminal,
-/// read, written or stored.
+/// with one fixed endpoint. Each is refused in words that give the reason,
+/// before any prompt: nothing is shown, read, written or stored.
 #[tokio::test]
 async fn add_refuses_a_base_url_outside_the_two_accepted_forms() {
     const COMPATIBLE: &str = "openai-compatible";
@@ -2551,16 +2531,6 @@ async fn add_refuses_a_base_url_outside_the_two_accepted_forms() {
 
         let case = format!("{provider} {base_url:?}");
         assert_ne!(ran.code, 0, "{case}: {}", ran.all());
-        assert!(
-            !ran.all().contains("unknown option"),
-            "{case}: `--base-url` is an option of `accounts add`: {}",
-            ran.all()
-        );
-        assert!(
-            ran.all().contains("--base-url"),
-            "{case}: the refusal names --base-url: {}",
-            ran.all()
-        );
         let said = ran.all().to_lowercase();
         assert!(
             reasons.iter().any(|word| said.contains(word)),
@@ -2580,69 +2550,36 @@ async fn add_refuses_a_base_url_outside_the_two_accepted_forms() {
     assert!(audit_line_of_kind(&env.audit(), "account_added").is_empty());
 }
 
-/// The 2.1 terminal rule holds for the new providers: with a stdin that is
-/// not a terminal an OpenAI or compatible add is refused naming the rule,
-/// and nothing is read, written or stored.
-#[tokio::test]
-async fn add_of_an_openai_or_compatible_account_needs_a_terminal() {
-    let env = env();
-    let root = env.usual(&[]);
-    for args in [
-        vec!["add", "cloud2", "--provider", "openai"],
-        vec![
-            "add",
-            "cloud2",
-            "--provider",
-            "openai-compatible",
-            "--base-url",
-            LOOPBACK_URL,
-        ],
-    ] {
-        let kit = Kit::new(FakeTerminal::piped());
-        kit.term.line("cloud2");
-        kit.term.line(CANARY);
-        let ran = kit.run(&env, &root, &args).await;
-        assert_ne!(ran.code, 0, "{args:?}: {}", ran.all());
-        assert!(ran.all().contains("terminal"), "{args:?}: {}", ran.all());
-        assert_eq!(kit.term.reads(), 0, "{args:?}: nothing is read");
-        assert_eq!(kit.key("cloud2"), None);
-    }
-    assert!(!env.accounts_path().exists());
-    assert!(env.history().is_empty());
-}
-
-/// The usage text names the three providers and `--base-url`; a
-/// `--base-url` with no value is bad usage (exit 2), not an unknown option.
+/// The usage text names the three providers and `--base-url` (of `change`),
+/// and neither retired verb nor its flags (story 5.5a); a `--base-url` with
+/// no value is bad usage (exit 2), not an unknown option.
 #[tokio::test]
 async fn usage_names_the_three_providers_and_the_base_url() {
     let env = env();
     let root = env.usual(&[]);
     let kit = Kit::new(FakeTerminal::new());
 
-    let ran = kit.run(&env, &root, &["add"]).await;
+    let ran = kit.run(&env, &root, &["frobnicate"]).await;
     assert_eq!(ran.code, 2, "{}", ran.all());
     for word in ["anthropic", "openai", "openai-compatible", "--base-url"] {
         assert!(ran.err.contains(word), "usage names {word}: {}", ran.err);
     }
+    for retired in ["accounts add", "accounts remove", "--force", "--keep-key"] {
+        assert!(
+            !ran.err.contains(retired),
+            "usage names {retired}: {}",
+            ran.err
+        );
+    }
 
     let ran = kit
-        .run(
-            &env,
-            &root,
-            &[
-                "add",
-                "cloud2",
-                "--provider",
-                "openai-compatible",
-                "--base-url",
-            ],
-        )
+        .run(&env, &root, &["change", "cloud2", "--base-url"])
         .await;
     assert_eq!(ran.code, 2, "{}", ran.all());
     assert!(ran.err.contains("usage: agentic accounts"), "{}", ran.err);
     assert!(
         !ran.err.contains("unknown option"),
-        "`--base-url` is an option of `accounts add`: {}",
+        "`--base-url` is an option of `accounts change`: {}",
         ran.err
     );
     assert_eq!(kit.term.reads(), 0);

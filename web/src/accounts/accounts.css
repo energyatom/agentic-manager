@@ -1,0 +1,151 @@
+/* Story 5.5a: Models & Costs › Accounts (DESIGN.md `account-card`; tokens
+   only). The dialogs wear confirm.css's own classes. */
+
+.accounts-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-bottom: var(--space-3);
+}
+
+.accounts-heading {
+  margin: 0;
+  font: var(--weight-semibold) var(--title-size) / var(--title-line) var(--font-display);
+}
+
+.accounts-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(calc(var(--seat-card-width) * 1.5), 1fr));
+  gap: var(--space-3);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.accounts-facts {
+  margin-top: var(--space-3);
+}
+
+.account-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-3) var(--space-4);
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-lg);
+  background: var(--surface-2);
+}
+
+.account-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.account-name {
+  font-weight: var(--weight-semibold);
+  overflow-wrap: anywhere;
+}
+
+.account-dot {
+  width: var(--dot-size);
+  height: var(--dot-size);
+  border-radius: var(--radius-full);
+  background: var(--control);
+}
+
+.account-dot[data-state="ready"] {
+  background: var(--ok);
+}
+
+.account-dot[data-state="no-model"],
+.account-dot[data-state="unfinished"],
+.account-dot[data-state="not-in-file"] {
+  background: var(--warn-dot);
+}
+
+.account-dot[data-state="key-missing"],
+.account-dot[data-state="key-refused"] {
+  background: var(--err);
+}
+
+.account-badge {
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-full);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font: var(--weight-medium) var(--caption-size) / var(--caption-line) var(--font-text);
+}
+
+.account-fact {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: var(--callout-size);
+  line-height: var(--callout-line);
+  overflow-wrap: anywhere;
+}
+
+.account-key {
+  font-family: var(--font-mono);
+}
+
+.account-words {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.account-words[data-state="no-model"],
+.account-words[data-state="unfinished"],
+.account-words[data-state="not-in-file"] {
+  color: var(--warn);
+}
+
+.account-words[data-state="key-missing"],
+.account-words[data-state="key-refused"] {
+  color: var(--err);
+}
+
+.account-actions {
+  display: flex;
+  gap: var(--space-2);
+  margin-top: auto;
+}
+
+.account-check {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--hit-target-min);
+  margin-top: var(--space-2);
+}
+
+.account-host {
+  margin: var(--space-2) 0 0;
+  font-weight: var(--weight-semibold);
+  overflow-wrap: anywhere;
+}
+
+.account-place {
+  display: block;
+  color: var(--ink-2);
+}
+
+.account-danger {
+  height: var(--control-height);
+  padding: 0 var(--space-3);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: var(--err);
+  color: var(--on-err);
+  font: var(--weight-medium) var(--body-size) / var(--body-line) var(--font-text);
+  cursor: pointer;
+}
+
+.account-dialog button:disabled {
+  background: var(--surface-2);
+  color: var(--ink-3);
+  cursor: not-allowed;
+}

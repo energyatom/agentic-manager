@@ -535,7 +535,7 @@ fn missing_account(rep: &mut Report, line: u32, id: &str) {
     rep.warning(
         line,
         format!("the Account '{id}' is not on this Mac"),
-        format!("add that Account on this Mac: `agentic accounts add {id}`"),
+        "add that Account on this Mac: the Account card in Models & Costs".to_string(),
     );
 }
 

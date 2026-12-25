@@ -7,6 +7,7 @@ import type { ConfigHoldDto } from "../api/generated/ConfigHoldDto";
 import type { OrgDto } from "../api/generated/OrgDto";
 import type { TokenWaiter } from "../confirm/confirm";
 import type { EventBus } from "../api/events";
+import { AccountsPage } from "../pages/AccountsPage";
 import { HistoryPage } from "../pages/HistoryPage";
 import { HoldPage } from "../pages/HoldPage";
 import type { OpenTarget } from "../pages/OrgPage";
@@ -49,6 +50,12 @@ export const ROUTES: AppRoute[] = [
     path: "/",
     label: "Org",
     render: ({ org, api, bus, openSheet }) => <OrgRoute org={org} api={api} bus={bus} onOpen={openSheet} />,
+  },
+  // Story 5.5a: Models & Costs, whose first section is Accounts.
+  {
+    path: "/models",
+    label: "Models & Costs",
+    render: ({ api, waiter }) => <AccountsPage api={api} waiter={waiter} />,
   },
   // Story 5.3: Settings, whose first page is History (config changes, Undo, Restore).
   {
@@ -94,6 +101,6 @@ export const NAV: NavEntry[] = [
   { label: "Tables", glyph: "▦" },
   { label: "Connectors", glyph: "⇄" },
   { label: "Dashboards", glyph: "◫" },
-  { label: "Models & Costs", glyph: "¤" },
+  { label: "Models & Costs", glyph: "¤", path: "/models" },
   { label: "Settings", glyph: "⚙", path: "/settings/history" },
 ];

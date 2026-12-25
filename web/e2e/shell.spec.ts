@@ -220,8 +220,10 @@ test("pages that are not built yet look disabled, say so on screen and are skipp
   await signIn(page, served.origin, served.pairingCode);
   const main = page.getByRole("navigation", { name: "Main" });
   const org = main.getByRole("link", { name: "Org" });
-  // Story 5.3: Settings is built (its History page), so it is a link.
-  for (const label of ["Inbox", "Runs", "Workflows", "Tables", "Connectors", "Dashboards", "Models & Costs"]) {
+  // Settings (story 5.3, its History page) and Models & Costs (story 5.5a,
+  // its Accounts) are built, so they are links.
+  for (const label of ["Settings", "Models & Costs"]) await expect(main.getByRole("link", { name: label })).toBeVisible();
+  for (const label of ["Inbox", "Runs", "Workflows", "Tables", "Connectors", "Dashboards"]) {
     const item = main.locator("[aria-disabled='true']", { hasText: label });
     await expect(item, label).toBeVisible();
     await expect(item.locator("[data-slot='not-built']"), label).toBeVisible();

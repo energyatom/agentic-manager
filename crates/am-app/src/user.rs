@@ -341,6 +341,14 @@ impl Scan {
     pub fn unreachable_words(&self, identity: &dyn ProjectIdentity) -> String {
         not_reached(Vec::new(), &self.unreachable, identity)
     }
+
+    /// The same with every project named, as the Account card lists them
+    /// (AD-15 *Remove*, owner, 2026-12-24).
+    pub(crate) fn all_unreachable_words(&self, identity: &dyn ProjectIdentity) -> String {
+        reached_in(Vec::new(), &self.unreachable, identity, |all| {
+            all.join(", ")
+        })
+    }
 }
 
 /// Where a known project's folder is now (AD-32).
@@ -417,9 +425,19 @@ pub(crate) fn first_two(names: &[String]) -> String {
 /// are, with the command that takes them off the list. Not under
 /// `user.lock` ([`part_gone`]).
 pub(crate) fn not_reached(
+    named: Vec<String>,
+    roots: &[RootIdentity],
+    identity: &dyn ProjectIdentity,
+) -> String {
+    reached_in(named, roots, identity, first_two)
+}
+
+/// [`not_reached`], the names joined by `join`.
+fn reached_in(
     mut named: Vec<String>,
     roots: &[RootIdentity],
     identity: &dyn ProjectIdentity,
+    join: fn(&[String]) -> String,
 ) -> String {
     let (gone, others) = part_gone(roots, identity);
     named.extend(paths(&others));
@@ -428,14 +446,14 @@ pub(crate) fn not_reached(
         .filter(|path| !named.contains(path))
         .collect();
     let (count, whose, them) = match gone.len() {
-        0 => return first_two(&named),
+        0 => return join(&named),
         1 => (1, "whose folder no longer exists", "it"),
         n => (n, "whose folders no longer exist", "them"),
     };
     named.extend(gone);
     format!(
         "{} ({count} {whose}: run `agentic projects forget` to take {them} off this Mac's list)",
-        first_two(&named)
+        join(&named)
     )
 }
 

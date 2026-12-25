@@ -1,0 +1,97 @@
+// Story 5.5a (AD-15): the two calls that add or remove an Account, with no
+// screen. Call 1 says what would be done and is answered with the sentence to
+// confirm, while a single-use token arrives on this session's socket
+// (`TokenWaiter`, in memory only). Call 2 repeats the request with the token.
+// A key travels only in call 2's body, from the caller's hand to `fetch`:
+// nothing here keeps, logs or returns it.
+import type { Api } from "../api/client";
+import type { AccountDoneDto } from "../api/generated/AccountDoneDto";
+import type { AccountIssuedDto } from "../api/generated/AccountIssuedDto";
+import type { AccountUseDto } from "../api/generated/AccountUseDto";
+import type { AddAccountBody } from "../api/generated/AddAccountBody";
+import type { ApiError } from "../api/generated/ApiError";
+import type { RemoveAccountBody } from "../api/generated/RemoveAccountBody";
+import { TOKEN_WAIT_MS, type TokenWaiter } from "../confirm/confirm";
+
+export const ACCOUNTS_PATH = "/api/v1/accounts";
+export const ADD_PATH = "/api/v1/accounts/add";
+export const REMOVE_PATH = "/api/v1/accounts/remove";
+
+type Body = AddAccountBody | RemoveAccountBody;
+
+export type Asked = { kind: "asked"; issued: AccountIssuedDto } | { kind: "refused"; error: ApiError };
+
+export type Sent =
+  | { kind: "done"; done: AccountDoneDto }
+  | { kind: "changed"; issued: AccountIssuedDto }
+  | { kind: "refused"; error: ApiError };
+
+const refused = (message: string, fix: string): { kind: "refused"; error: ApiError } => ({
+  kind: "refused",
+  error: { code: "not-confirmed", message, fix },
+});
+
+/** Call 1: it writes nothing. */
+export async function ask(api: Api, waiter: TokenWaiter, path: string, body: Body): Promise<Asked> {
+  waiter.clear();
+  const answer = await api.post<AccountIssuedDto>(path, body);
+  if (!answer.ok) return { kind: "refused", error: answer.error };
+  const issued = answer.data;
+  if (!(await waiter.wait(issued.requestId, TOKEN_WAIT_MS))) {
+    return refused(
+      "The confirmation did not reach this window, so nothing can be confirmed here. Nothing was written.",
+      "Reload this page, then try again.",
+    );
+  }
+  return { kind: "asked", issued };
+}
+
+/** A token is not used this close to its end (it lives two minutes). */
+const NEARLY_OVER_MS = 5_000;
+
+/** Whether both say the same to the person. */
+export const same = (a: AccountIssuedDto, b: AccountIssuedDto) =>
+  a.sentence === b.sentence && a.hostWords === b.hostWords && a.key === b.key && a.finish === b.finish;
+
+/**
+ * Call 2 for what `shown` said, with what only it carries. A token that ran
+ * out while the person read or typed is asked for again; when the answer is
+ * no longer what they were shown, nothing is confirmed and it is `changed`.
+ */
+export async function confirm(
+  api: Api,
+  waiter: TokenWaiter,
+  path: string,
+  body: Body,
+  shown: AccountIssuedDto,
+  extra: Partial<AddAccountBody & RemoveAccountBody>,
+): Promise<Sent> {
+  let issued = shown;
+  if (Date.parse(shown.expiresAt) - Date.now() < NEARLY_OVER_MS) {
+    const again = await ask(api, waiter, path, body);
+    if (again.kind !== "asked") return again;
+    if (!same(again.issued, shown)) return { kind: "changed", issued: again.issued };
+    issued = again.issued;
+  }
+  const confirmToken = waiter.take(issued.requestId);
+  waiter.clear();
+  if (confirmToken === null) {
+    return refused("This confirmation is no longer held by this window. Nothing was written.", "Try again.");
+  }
+  const answer = await api.post<AccountDoneDto>(path, { ...body, ...extra, confirmToken });
+  return answer.ok ? { kind: "done", done: answer.data } : { kind: "refused", error: answer.error };
+}
+
+/** What a `changed` answer says above the new sentence. */
+export const CHANGED = "Something changed since this was shown. Read it again before you confirm. Nothing was written.";
+
+export function errorWords(error: ApiError): string {
+  return error.fix ? `${error.message} ${error.fix}` : error.message;
+}
+
+/** The places a refusal says name the Account. */
+export function usesIn(error: ApiError): AccountUseDto[] {
+  const details: unknown = error.details;
+  const { usedBy } = (details ?? {}) as { usedBy?: AccountUseDto[] };
+  return Array.isArray(usedBy) ? usedBy : [];
+}

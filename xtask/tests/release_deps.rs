@@ -91,13 +91,39 @@ fn non_dev(kind: Option<&str>) -> bool {
     kind != Some("dev")
 }
 
+/// The crates of test doubles and test servers: never in `agentic`. Story
+/// 5.5a added am-e2e, which holds the browser tests' server.
+const TEST_CRATES: [&str; 2] = ["am-testkit", "am-e2e"];
+
 /// The test crates the `agentic` binary would link (am-app's normal and
 /// build edges, optional ones included).
 fn release_offenders(meta: &Value) -> Vec<String> {
     reached(meta, "am-app", &non_dev)
         .into_iter()
-        .filter(|n| n == "am-testkit")
+        .filter(|n| TEST_CRATES.contains(&n.as_str()))
         .collect()
+}
+
+/// The features, of am-app and every crate it links, that turn a test crate
+/// on, as `<crate>/<feature> enables <what>`.
+fn feature_offenders(meta: &Value) -> Vec<String> {
+    let linked = reached(meta, "am-app", &non_dev);
+    let mut found = Vec::new();
+    for p in meta["packages"].as_array().unwrap() {
+        let name = p["name"].as_str().unwrap();
+        if name != "am-app" && !linked.contains(name) {
+            continue;
+        }
+        for (feature, enables) in p["features"].as_object().into_iter().flatten() {
+            for e in enables.as_array().unwrap() {
+                let e = e.as_str().unwrap();
+                if TEST_CRATES.iter().any(|t| e.contains(t)) {
+                    found.push(format!("{name}/{feature} enables {e}"));
+                }
+            }
+        }
+    }
+    found
 }
 
 #[test]
@@ -115,7 +141,7 @@ fn am_testkit_is_never_a_non_dev_dependency_of_the_agentic_binary() {
     assert_eq!(
         release_offenders(&meta),
         Vec::<String>::new(),
-        "am-testkit (and its FakeTerminal) reaches the agentic binary"
+        "a test crate (am-testkit's FakeTerminal, am-e2e's server) reaches the agentic binary"
     );
     // The walk looks at the right graph: with dev edges, am-app reaches it.
     assert!(
@@ -123,25 +149,66 @@ fn am_testkit_is_never_a_non_dev_dependency_of_the_agentic_binary() {
         "am-testkit is am-app's dev-dependency"
     );
     // No feature of any crate the binary links turns a test crate on.
-    let linked = reached(&meta, "am-app", &non_dev);
-    for name in linked.iter().chain(std::iter::once(&"am-app".to_string())) {
-        let Some(p) = meta["packages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["name"] == name.as_str())
-        else {
-            continue;
-        };
-        for (feature, enables) in p["features"].as_object().into_iter().flatten() {
-            for e in enables.as_array().unwrap() {
-                let e = e.as_str().unwrap();
-                assert!(
-                    !e.contains("am-testkit"),
-                    "{name} feature `{feature}` enables `{e}`"
-                );
+    assert_eq!(feature_offenders(&meta), Vec::<String>::new());
+}
+
+/// Story 5.5a: no way of linking a test crate that is off by default gets
+/// past the guard. On made-up metadata, for am-testkit and for am-e2e: an
+/// optional dependency of am-app with no feature naming it, one renamed, one
+/// for a single platform, one behind a crate am-app links, one behind an
+/// optional crate, and a feature that turns one on. A dev-dependency, and a
+/// test crate's own link to am-app, are fine.
+#[test]
+fn an_optional_link_to_a_test_crate_is_refused() {
+    let dep = |name: &str, kind: Value, optional: bool| json!({ "name": name, "kind": kind, "optional": optional, "rename": null, "target": null });
+    let graph = |app: Value, app_features: Value, config: Value, config_features: Value| {
+        json!({ "packages": [
+            { "name": "am-app", "dependencies": app, "features": app_features },
+            { "name": "am-config", "dependencies": config, "features": config_features },
+            { "name": "am-testkit", "dependencies": [], "features": {} },
+            { "name": "am-e2e", "dependencies": [dep("am-app", Value::Null, true)],
+              "features": { "e2e-server": ["dep:am-app"] } }
+        ]})
+    };
+    for test in TEST_CRATES {
+        let optional = dep(test, Value::Null, true);
+        let mut renamed = optional.clone();
+        renamed["rename"] = json!("helpers");
+        let mut one_platform = optional.clone();
+        one_platform["target"] = json!("cfg(target_os = \"macos\")");
+        for (what, link) in [
+            ("optional", optional.clone()),
+            ("renamed", renamed),
+            ("for one platform", one_platform),
+            ("a build dependency", dep(test, json!("build"), true)),
+        ] {
+            let found = |meta: &Value| release_offenders(meta).contains(&test.to_string());
+            let direct = graph(json!([link]), json!({}), json!([]), json!({}));
+            assert!(found(&direct), "{test}: {what}");
+            for through_optional in [false, true] {
+                let config = json!([dep("am-config", Value::Null, through_optional)]);
+                let behind = graph(config, json!({}), json!([link]), json!({}));
+                assert!(found(&behind), "{test}: {what}, one crate on");
             }
         }
+
+        let on = json!({ "server": [format!("dep:{test}")] });
+        let by_app = graph(json!([]), on.clone(), json!([]), json!({}));
+        assert_eq!(
+            feature_offenders(&by_app),
+            [format!("am-app/server enables dep:{test}")]
+        );
+        let config = json!([dep("am-config", Value::Null, false)]);
+        let by_config = graph(config, json!({}), json!([]), on);
+        assert_eq!(
+            feature_offenders(&by_config),
+            [format!("am-config/server enables dep:{test}")]
+        );
+
+        let dev = json!([dep(test, json!("dev"), false)]);
+        let fine = graph(dev, json!({ "server": [] }), json!([]), json!({}));
+        assert!(release_offenders(&fine).is_empty(), "a dev-dependency");
+        assert!(feature_offenders(&fine).is_empty(), "am-e2e's own feature");
     }
 }
 

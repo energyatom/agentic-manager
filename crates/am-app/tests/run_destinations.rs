@@ -31,9 +31,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+#[path = "support/account_desk.rs"]
+mod account_desk;
 #[path = "support/first_load.rs"]
 mod first_load;
-use am_app::cli::{AccountsContext, RunContext, RunEgress, accounts};
+use account_desk::accounts;
+use am_app::cli::{AccountsContext, RunContext, RunEgress};
 use am_app::runtime::{OpenRequest, Places, Prompt, open_project};
 use am_domain::net::EgressDirectory;
 use am_domain::{

@@ -73,7 +73,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use am_app::cli::{AccountsContext, accounts};
+#[path = "support/account_desk.rs"]
+mod account_desk;
+use account_desk::accounts;
+use am_app::cli::AccountsContext;
 use am_app::egress::ProjectDirectory;
 use am_app::runtime::{OpenRequest, Places, Prompt, open_project};
 use am_config::{ConfigEdit, EditOp, KeyState};
@@ -960,35 +963,24 @@ async fn a_keyless_add_is_refused_for_a_remote_endpoint_before_any_prompt() {
     router(&env, &keychain).await;
     let before = env.state();
 
-    for (args, names) in [
-        (
-            vec![
-                "add",
-                "remote",
-                "--provider",
-                "openai-compatible",
-                "--base-url",
-                "https://models.example/v1",
-                "--no-key",
-            ],
-            None,
-        ),
-        (
-            vec!["add", "remote", "--provider", "anthropic", "--no-key"],
-            Some("https://api.anthropic.com"),
-        ),
-        (
-            vec!["add", "remote", "--provider", "openai", "--no-key"],
-            Some("https://api.openai.com/v1"),
-        ),
+    for args in [
+        vec![
+            "add",
+            "remote",
+            "--provider",
+            "openai-compatible",
+            "--base-url",
+            "https://models.example/v1",
+            "--no-key",
+        ],
+        vec!["add", "remote", "--provider", "anthropic", "--no-key"],
+        vec!["add", "remote", "--provider", "openai", "--no-key"],
     ] {
         let kit = Kit::typing(&keychain, &["remote", ROUTER_CANARY]);
         let ran = kit.run(&env, &args).await;
         assert_eq!(ran.code, 1, "{args:?}: a worded refusal: {}", ran.all());
-        assert!(ran.err.contains("--no-key"), "{args:?}: {}", ran.all());
-        if let Some(endpoint) = names {
-            assert!(ran.err.contains(endpoint), "{args:?}: {}", ran.all());
-        }
+        let why = "can go without a key: a remote one always needs one";
+        assert!(ran.err.contains(why), "{args:?}: {}", ran.all());
         assert_eq!(ran.shown, "", "{args:?}: nothing shown on the terminal");
         assert_eq!(kit.term.reads(), 0, "{args:?}");
         assert!(kit.calls().is_empty(), "{args:?}: {:?}", kit.calls());
@@ -1124,13 +1116,12 @@ async fn a_keyless_add_cancelled_or_mistyped_writes_nothing() {
     }
 }
 
-/// Rows 7 and 8: a keyless add from a pipe is refused by the terminal rule;
-/// on a terminal, a reserved or existing id, an outside change of the user
-/// file, and a reachable project enabling a stdio or a loopback-HTTP MCP
-/// server are each refused as for a keyed add. All before any prompt, with
-/// nothing written and no Keychain call.
+/// Row 8: a reserved or existing id and an outside change of the user file
+/// are each refused as for a keyed add, before any prompt, with nothing
+/// written and no Keychain call. Story 5.5a: a reachable project enabling a
+/// stdio or a loopback-HTTP MCP server refuses the commands, not the card.
 #[tokio::test]
-async fn a_keyless_add_is_refused_from_a_pipe_and_while_an_owner_child_is_enabled() {
+async fn a_keyless_add_is_refused_for_a_taken_id_but_not_over_an_owner_child() {
     let keyless = |id: &'static str| {
         vec![
             "add",
@@ -1143,19 +1134,11 @@ async fn a_keyless_add_is_refused_from_a_pipe_and_while_an_owner_child_is_enable
         ]
     };
 
-    // Row 7: a pipe.
+    // Row 7 (a pipe) went with the terminal: story 5.5a.
     let env = env();
     let keychain = FakeSecretStore::new();
     router(&env, &keychain).await;
     let before = env.state();
-    let kit = Kit::piped(&keychain, &["llama"]);
-    let ran = kit.run(&env, &keyless("llama")).await;
-    assert_eq!(ran.code, 1, "{}", ran.all());
-    assert!(ran.err.contains("interactive terminal"), "{}", ran.all());
-    assert!(ran.err.contains("accounts add"), "{}", ran.all());
-    assert_eq!(kit.term.reads(), 0);
-    assert!(kit.calls().is_empty(), "{:?}", kit.calls());
-    assert_eq!(env.state(), before);
 
     // Row 8: a reserved id, an existing id.
     for (id, words) in [
@@ -1184,32 +1167,23 @@ async fn a_keyless_add_is_refused_from_a_pipe_and_while_an_owner_child_is_enable
     std::fs::write(env.accounts_path(), &written).unwrap();
 
     // Row 8: a reachable project enabling a child that runs as the owner.
-    for (name, tools, server) in [
-        ("stdio", STDIO_TOOLS.to_string(), "notes"),
+    for (name, tools) in [
+        ("stdio", STDIO_TOOLS.to_string()),
         (
             "loopback-http",
             http_tools("loop-notes", "http://127.0.0.1:3001/mcp"),
-            "loop-notes",
         ),
     ] {
         let env = self::env();
         let keychain = FakeSecretStore::new();
-        let child = env.project(
+        env.project(
             name,
             &[("company.yaml", COMPANY.to_string()), ("tools.yaml", tools)],
         );
         let kit = Kit::typing(&keychain, &["llama"]);
         let ran = kit.run(&env, &keyless("llama")).await;
-        assert_eq!(ran.code, 1, "{name}: {}", ran.all());
-        assert!(
-            ran.err.contains(&child.display().to_string()),
-            "{name}: names the project: {}",
-            ran.all()
-        );
-        assert!(ran.err.contains(server), "{name}: {}", ran.all());
-        assert_eq!(kit.term.reads(), 0, "{name}");
-        assert!(kit.calls().is_empty(), "{name}: {:?}", kit.calls());
-        assert!(env.user_text().is_none(), "{name}: nothing written");
+        assert_eq!(ran.code, 0, "{name}: {}", ran.all());
+        assert!(env.user_text().unwrap().contains("id: llama"), "{name}");
     }
 }
 
@@ -2238,8 +2212,8 @@ async fn row_16s_words_say_change_confirms_it_keyless_and_how_to_give_it_a_key()
         for part in [
             "agentic accounts change llama",
             "keyless",
-            "agentic accounts remove llama",
-            "without `--no-key`",
+            "Account card in Models & Costs",
+            "remove",
         ] {
             assert!(words.contains(part), "{what}: says {part}: {words}");
         }
@@ -2628,7 +2602,8 @@ async fn remove_describes_an_entry_by_its_records_key_state() {
         vec!["exists:keyed-local", "delete:keyed-local"]
     );
     assert!(
-        ran.shown.contains("Its key will be deleted"),
+        ran.shown
+            .contains("The key will be deleted from this Mac's Keychain"),
         "keyed: {}",
         ran.all()
     );

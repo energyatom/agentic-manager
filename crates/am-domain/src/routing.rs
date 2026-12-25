@@ -320,7 +320,7 @@ pub fn resolve_seat(seat: &SeatInput, facts: &RouteFacts) -> SeatRoute {
 
     let missing = |what: &str, account: &str| {
         format!(
-            "{name}'s {what} names the Account {account}, which is not on this Mac. Add that Account on this Mac: `agentic accounts add {account}`."
+            "{name}'s {what} names the Account {account}, which is not on this Mac. Add that Account on this Mac: the Account card in Models & Costs."
         )
     };
     if let Some(m) = &route.model

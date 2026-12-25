@@ -366,7 +366,7 @@ fn plan(inputs: &Inputs<'_>, did_not: &str) -> Result<Vec<Entry>, Stop> {
             continue;
         }
         // Story 4.43: an `ollama` entry does not move in this version (add it
-        // with `agentic accounts add`), as before.
+        // on the Account card), as before.
         if !is_model_provider(&account.provider) || account.provider == super::OLLAMA_PROVIDER {
             return refuse(format!(
                 "the entry '{id}' of {LEGACY_ACCOUNTS_FILE} is a {} Account, and only model Accounts (anthropic, openai or openai-compatible) move from the command line. {did_not}",

@@ -986,6 +986,148 @@ pub struct ProblemDto {
     pub fix: String,
 }
 
+/// Story 5.5a: `GET /api/v1/accounts`, the Models & Costs › Accounts page.
+/// `defaultModel` (`<Account's name> › <model>`) and `pricesUpdated` (the
+/// price file's own date) are the open project's; `problem` says why this
+/// Mac's Accounts cannot be shown beside the local servers' cards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AccountsDto {
+    pub cards: Vec<AccountCardDto>,
+    pub default_model: Option<String>,
+    pub prices_updated: Option<String>,
+    pub problem: Option<String>,
+}
+
+/// One Account card. `key` is the masked key only (never more than its last
+/// four characters); `host` the host its calls go to; `state` one of
+/// `ready`, `no-model`, `not-running`, `key-missing`, `key-refused`,
+/// `unfinished`, `not-in-file` (its record is live and the Accounts file no
+/// longer holds it) and `unknown`, with `words` when there is something to say
+/// and `action` what the card's button does about it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AccountCardDto {
+    pub id: String,
+    pub provider: String,
+    pub name: String,
+    pub on_this_mac: bool,
+    pub host: String,
+    pub key: Option<String>,
+    pub state: String,
+    pub words: Option<String>,
+    pub models: Vec<String>,
+    pub used_by: Vec<AccountUseDto>,
+    pub action: Option<String>,
+}
+
+/// One place that names an Account, and what to do there before the
+/// Account can be removed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AccountUseDto {
+    pub place: String,
+    pub fix: String,
+}
+
+/// Story 5.5a: `POST /api/v1/accounts/add`'s body. The first call describes
+/// the Account and holds no key; the second repeats it with the confirm
+/// token and the key. No `Debug`: it holds the key and the token.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct AddAccountBody {
+    pub id: String,
+    pub provider: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub name: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub base_url: Option<String>,
+    pub no_key: bool,
+    #[serde(default)]
+    #[ts(optional)]
+    pub confirm_token: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub key: Option<String>,
+    /// The Account's id, typed by the person beside the token.
+    #[serde(default)]
+    #[ts(optional)]
+    pub typed_id: Option<String>,
+    /// Whether the key is checked with the provider first (yes when absent).
+    /// The token confirms it too: both calls say the same.
+    #[serde(default)]
+    #[ts(optional)]
+    pub check_key: Option<bool>,
+    /// The person's yes to a key without its provider's usual beginning.
+    #[serde(default)]
+    #[ts(optional)]
+    pub key_looks_wrong_ok: Option<bool>,
+}
+
+/// Story 5.5a: `POST /api/v1/accounts/remove`'s body: the Account and
+/// whether its key stays, then the same with the confirm token, the typed
+/// id and an explicit yes. No `Debug`: it holds the token.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct RemoveAccountBody {
+    pub id: String,
+    pub keep_key: bool,
+    #[serde(default)]
+    #[ts(optional)]
+    pub confirm_token: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub typed_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub yes: Option<bool>,
+}
+
+/// Story 5.5a: the first call of an add or a remove was accepted: nothing
+/// was written, and the confirm token was sent on the asking session's
+/// socket. `sentence` is what the person confirms. An add also says where
+/// its calls go (`hostWords`) and which key it asks for (`key`: `new`,
+/// `same-as-stored`, `reused` or `none`). `finish` is there, and true, when
+/// a removal confirmed before is only ended: the token alone does it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AccountIssuedDto {
+    pub request_id: String,
+    pub expires_at: String,
+    pub sentence: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub finish: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub host_words: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub key: Option<String>,
+}
+
+/// Story 5.5a: an Account was added or removed: what was done, its History
+/// entry, the models its server listed when the key was checked, and how
+/// that check ended (an HTTP status, `no_answer` or `skipped`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AccountDoneDto {
+    pub id: String,
+    pub words: String,
+    pub entry_id: Option<String>,
+    pub models: Vec<String>,
+    pub key_check: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

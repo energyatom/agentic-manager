@@ -210,6 +210,40 @@ pub(crate) fn left_words(
     ))
 }
 
+/// Story 5.5a: how the latest settled call of an Account ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastCall {
+    /// UTC RFC 3339 with ms and `Z`.
+    pub settled_at: String,
+    /// Why the try was left, with its run-log words ([`crate::person_words`]);
+    /// `None` for a call that served.
+    pub left_words: Option<am_domain::UntrustedData>,
+}
+
+impl crate::Reader {
+    /// The latest settled call of `account` in this project's journal: what
+    /// the provider last said to it. A call with no known answer (`lost`)
+    /// says nothing and is not one.
+    pub fn last_call_of(&self, account: &str) -> Result<Option<LastCall>, StoreError> {
+        let mut st = self.conn.prepare(
+            "SELECT id, settled_at, left_words FROM model_calls \
+             WHERE account = ?1 AND settled <> 0 AND settled_at IS NOT NULL AND status <> 'lost' \
+             ORDER BY settled_at DESC, id DESC LIMIT 1",
+        )?;
+        let mut rows = st.query(params![account])?;
+        let Some(r) = rows.next()? else {
+            return Ok(None);
+        };
+        let call: String = r.get(0)?;
+        Ok(Some(LastCall {
+            settled_at: r.get(1)?,
+            left_words: r
+                .get::<_, Option<String>>(2)?
+                .map(|w| am_domain::UntrustedData::text(format!("model_call:{call}"), w)),
+        }))
+    }
+}
+
 /// [`crate::WriteCommand::QueueRun`]: the run `queued`, with no steps and no
 /// snapshot.
 pub(crate) fn queue_run(

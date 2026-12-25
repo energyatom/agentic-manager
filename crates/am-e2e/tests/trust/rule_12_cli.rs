@@ -291,11 +291,7 @@ async fn an_entry_stored_before_the_add_writes_is_never_overwritten() {
         .await;
 
     assert_eq!(ran.code, 1, "refused: {}", ran.all());
-    for words in [
-        &format!("the Keychain entry for '{ACCOUNT_A}' changed"),
-        "discarded",
-        "run the command again",
-    ] {
+    for words in [ACCOUNT_A, "changed", "again"] {
         assert!(ran.err.contains(words), "says {words:?}: {}", ran.all());
     }
     assert_eq!(

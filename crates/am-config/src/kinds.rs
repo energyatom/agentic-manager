@@ -363,14 +363,14 @@ fn mcp_url(rep: &mut Report, t: &Text) -> bool {
 /// The provider whose Account names its own endpoint.
 const OPENAI_COMPATIBLE: &str = "openai-compatible";
 /// Story 4.43: a user-added Ollama server, whose `base_url` is the one form
-/// `agentic accounts add` accepts for it ([`ollama_url`]).
+/// an add accepts for it ([`ollama_url`]).
 const OLLAMA: &str = "ollama";
 
 /// The one form of an `ollama` `base_url`, as a fix gives it.
 const OLLAMA_FIX: &str = "http://127.0.0.1:<port> (an Ollama server on this Mac: an explicit port, no path, and not 11434 or 1234, the ports of the reserved local Accounts local-ollama and local-lmstudio)";
 
 /// Story 4.43, review round 1 (L1): an `ollama` Account's `base_url`, read
-/// as `agentic accounts add` reads it: the compatible rule's
+/// as an add reads it: the compatible rule's
 /// `http://127.0.0.1:<port>` form only, with no path and neither reserved
 /// local port. The error does not repeat the URL.
 fn ollama_url(rep: &mut Report, t: &Text) -> bool {
@@ -391,7 +391,7 @@ fn ollama_url(rep: &mut Report, t: &Text) -> bool {
             ))
         }
         // After `http://127.0.0.1:<port>`, at most one `/` (the rule
-        // `agentic accounts add` applies too).
+        // an add applies too).
         Ok(_) => (!crate::ollama_base_url_is_root(&t.value))
             .then(|| "it has a path; Ollama's API is at the server's root".to_string()),
     };
@@ -778,7 +778,7 @@ pub(crate) fn accounts(rep: &mut Report, root: &Node) -> Vec<Account> {
             );
         }
         // An openai-compatible Account's endpoint follows its own, stricter
-        // rule (story 2.3): the one `agentic accounts add` applies.
+        // rule (story 2.3): the one an add applies.
         // Story 4.43 (DR-274): an `ollama` Account's endpoint is read by the
         // same rule (the app calls it only at http://127.0.0.1:<port>).
         let compatible = provider

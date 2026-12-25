@@ -1125,7 +1125,7 @@ impl ConfigWriter {
     /// over `current` while it adds, removes or moves (another provider or
     /// `base_url`) any Account: "Undo of a user-file change goes through the
     /// same confirming handler", so an Account is added again only by
-    /// `agentic accounts add`, removed by `remove` and moved by `change`.
+    /// the Account card, which removes one too, and moved by `change`.
     /// Story 2.10 (owner Q6, 2026-11-25): one that adds or removes an
     /// Account's `secret_ref` (its key state, either way) is refused too,
     /// naming `change`. Only a change that leaves every Account where it is
@@ -1195,13 +1195,13 @@ impl ConfigWriter {
         let mut why = Vec::new();
         if !added.is_empty() {
             why.push(format!(
-                "add the Account {} again, which only `agentic accounts add` does (it asks for the typed id and the key)",
+                "add the Account {} again, which only the Account card in Models & Costs does (it asks for your confirmation and the key)",
                 named(added)
             ));
         }
         if !removed.is_empty() {
             why.push(format!(
-                "remove the Account {}, which only `agentic accounts remove` does",
+                "remove the Account {}, which only the Account card in Models & Costs does",
                 named(removed)
             ));
         }
@@ -1297,7 +1297,7 @@ impl ConfigWriter {
         // has the record of a removal that left the file as it was (4.52).
         if self.user && entry.before == entry.after {
             return Err(WriteError::BadEdit(format!(
-                "{}: entry {} is a confirmation that changed nothing in the file (a replaced key, an Account confirmed again, or a step of a removal), and a replaced or deleted key is not kept, so it cannot be undone; use `agentic accounts change <id>` in a terminal (with `--new-key` to type another key), or `agentic accounts add` for an Account that was removed",
+                "{}: entry {} is a confirmation that changed nothing in the file (a replaced key, an Account confirmed again, or a step of a removal), and a replaced or deleted key is not kept, so it cannot be undone; use `agentic accounts change <id>` in a terminal (with `--new-key` to type another key), or add an Account that was removed again on the Account card in Models & Costs",
                 entry.file, entry.id
             )));
         }

@@ -366,7 +366,7 @@ fn warnings_name_the_gap_and_never_refuse() {
     assert!(
         has(
             &route,
-            "Delta's fallback names the Account openai, which is not on this Mac. Add that Account on this Mac: `agentic accounts add openai`."
+            "Delta's fallback names the Account openai, which is not on this Mac. Add that Account on this Mac: the Account card in Models & Costs."
         ),
         "{route:?}"
     );
@@ -381,7 +381,7 @@ fn warnings_name_the_gap_and_never_refuse() {
     assert!(
         has(
             &route,
-            "Epsilon's model names the Account openai, which is not on this Mac. Add that Account on this Mac: `agentic accounts add openai`."
+            "Epsilon's model names the Account openai, which is not on this Mac. Add that Account on this Mac: the Account card in Models & Costs."
         ),
         "{route:?}"
     );
