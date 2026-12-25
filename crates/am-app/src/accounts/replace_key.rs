@@ -15,9 +15,10 @@
 //! gives the same binding; the key can be a key; the provider is asked about
 //! it ([`super::key_check`]), with no lock held, unless the person chose not
 //! to before any refusal; then, under `user.lock`, what was read is read
-//! again ([`change::read_again`]). Only then come the command's three steps
-//! ([`change::replace_entry`]). One cut short after its first step is
-//! finished by a new replacement, here or with the command.
+//! again ([`change::read_again`]), the confirmation too. Only then come the
+//! command's three steps ([`change::replace_entry`]). One cut short after
+//! its first step is finished by a new replacement, here or with the
+//! command.
 
 use am_api::AccountDoneDto;
 use am_config::Account;
@@ -77,6 +78,25 @@ fn sentence(
     )
 }
 
+/// Whether a new key finishes a replacement of `id`'s key that was cut
+/// short, or `None` when it may not be taken: owner, 2026-12-25, a new key on
+/// the card never gives an Account its first confirmation, as the command's
+/// does; the change flow (story 5.22) will. `live`: it has a live record.
+fn confirmed_or_finishes(places: &Places, id: &str, live: bool) -> Result<Option<bool>, String> {
+    if live {
+        return Ok(Some(false));
+    }
+    let unfinished = key_use::unfinished(places, id)?;
+    Ok(unfinished.is_some_and(|u| u.key_replaced).then_some(true))
+}
+
+fn unconfirmed(places: &Places, id: &str, did_not: &str) -> String {
+    format!(
+        "The Account '{id}' has no confirmation on this Mac (it was never confirmed, was moved here unconfirmed, was removed, or an earlier change did not finish), and replacing a key here never confirms an Account. First confirm where its calls go by changing the Account, with `{}` in a terminal. {did_not}",
+        key_use::change_command(places, id)
+    )
+}
+
 pub(super) fn plan(desk: &Desk, ask: &ReplaceAsk) -> Result<Plan, AccountRefusal> {
     let (places, id) = (&desk.places, ask.id.as_str());
     let standing = stand(places, NOT_CHANGED).map_err(stopped(Kind::Failed))?;
@@ -90,6 +110,12 @@ pub(super) fn plan(desk: &Desk, ask: &ReplaceAsk) -> Result<Plan, AccountRefusal
             format!("on this Mac {}", no_such_account(NOT_CHANGED)),
         ));
     }
+    // What such a write records of this Account is not known until the lock
+    // settles it, and it may end its confirmation: nothing is asked before.
+    if standing.pending_holds() {
+        let why = key_use::interrupted_words();
+        return Err(no(Kind::Invalid, format!("{why}. {NOT_CHANGED}")));
+    }
     let invalid = stopped(Kind::Invalid);
     let current = change::target(&standing, id, true).map_err(&invalid)?;
     let endpoint = endpoint_of(&current.provider, current.base_url.as_deref(), "base_url")
@@ -98,22 +124,9 @@ pub(super) fn plan(desk: &Desk, ask: &ReplaceAsk) -> Result<Plan, AccountRefusal
     let (live, record_seq) = key_use::record_state(places, id).map_err(failed)?;
     change::key_is_replaceable(places, &current, &endpoint, live.as_ref().map(|(d, _)| d))
         .map_err(&invalid)?;
-    let finishes = live.is_none()
-        && key_use::unfinished(places, id)
-            .map_err(failed)?
-            .is_some_and(|u| u.key_replaced);
-    // Owner, 2026-12-25: a new key on the card never gives an Account its
-    // first confirmation, as the command's does; the change flow (story
-    // 5.22) will.
-    if live.is_none() && !finishes {
-        return Err(no(
-            Kind::Invalid,
-            format!(
-                "The Account '{id}' has no confirmation on this Mac (it was never confirmed, was moved here unconfirmed, was removed, or an earlier change did not finish), and replacing a key here never confirms an Account. First confirm where its calls go by changing the Account, with `{}` in a terminal. {NOT_CHANGED}",
-                key_use::change_command(places, id)
-            ),
-        ));
-    }
+    let finishes = confirmed_or_finishes(places, id, live.is_some())
+        .map_err(failed)?
+        .ok_or_else(|| no(Kind::Invalid, unconfirmed(places, id, NOT_CHANGED)))?;
     let scan = crate::user::scan(places, id);
     let sentence = sentence(desk, &current, &endpoint, finishes, &scan);
     // Owner answer (a), 2026-11-29 (AD-15): a person confirms only what they
@@ -204,6 +217,15 @@ fn commit(
     };
     let again = change::read_again(places, &locked, &before, NOT_CHANGED_NOR_STORED)
         .map_err(stopped(Kind::Changed))?;
+    // The lock may have settled a write that ended the confirmation, or the
+    // replacement this one finishes: asked again, of the records as they are
+    // now.
+    confirmed_or_finishes(places, id, again.live.is_some())
+        .map_err(|why| no(Kind::Failed, format!("{why}. {NOT_CHANGED_NOR_STORED}")))?
+        .ok_or_else(|| {
+            let words = unconfirmed(places, id, NOT_CHANGED_NOR_STORED);
+            no(Kind::Changed, words)
+        })?;
     let new = NewEntry {
         kind: change::Kind::Key,
         id,

@@ -32,7 +32,7 @@ deferred:
     location: >-
       web/src/accounts/calls.ts, confirm
     severity: medium
-source_seal: f68cef4b5de2b635f97d4cace1ff59c04c97c26eb37f15e698830f1aa2f22806
+source_seal: bbe1867f872a79ccf5f3310f5d5575f2e4187aa78241ec52b17aa2e626304300
 ---
 
 <intent-contract>
@@ -77,6 +77,8 @@ source_seal: f68cef4b5de2b635f97d4cace1ff59c04c97c26eb37f15e698830f1aa2f22806
 | CUT_SHORT | Keychain refuses the delete or the set | no key used; words name the card and the CLI command; the card keeps the button; a second try finishes | 500 `account-failed` |
 | MOVED | the record names another destination than the file | refused in call 1 | 400 |
 | UNCONFIRMED (owner, 2026-12-25) | in the file, keyed, no confirmation on this Mac, no key replacement cut short | refused in call 1, no token, no request, no Keychain call; words name `agentic accounts change <id>` | 400 |
+| INTERRUPTED | a write of the Accounts file was cut short and is not settled | refused in call 1, no token, no request; words say what settles it | 400 |
+| UNCONFIRMED_LATE | the confirmation is lost after the token, or while the provider is asked | nothing written of this replacement, no Keychain call | 403 or 409 |
 | NO_KEY | reserved, keyless, Ollama, unknown id | refused in call 1; no button | 400 / 404 |
 | LOOPBACK_KEYED | keyed `http://127.0.0.1:8080/v1` | button; checked at that address; replaced | none |
 | REVOKED | last journaled call 401 | card says refused; replacing it makes the card Ready | none |
@@ -175,6 +177,29 @@ assertion `left == right` failed: {"expiresAt":...,"hostWords":"Calls will go to
 ```
 
 A second new test, for a provider change cut short, failed only on its wording: that case was already refused as a moved destination. It was dropped.
+
+### Red run, the security review's F1 and F3 (2026-12-25, before the `src/` change)
+
+`cargo nextest run --no-fail-fast -p am-e2e --test widening_account_key_replace`
+
+```
+     Summary [   2.442s] 13 tests run: 10 passed, 3 failed, 0 skipped
+        FAIL am-e2e::widening_account_key_replace a_confirmation_lost_while_the_key_is_checked_stops_the_replacement
+        FAIL am-e2e::widening_account_key_replace a_confirmation_lost_after_the_token_stops_the_replacement
+        FAIL am-e2e::widening_account_key_replace no_account_without_a_live_confirmation_gets_a_new_key
+thread 'a_confirmation_lost_while_the_key_is_checked_stops_the_replacement' panicked at crates/am-e2e/tests/trust/widening_account_key_replace.rs:607:9:
+assertion `left == right` failed: true: {"entryId":...,"keyCheck":"200","models":[],"words":"Replaced the key of the Account 'anthropic-canary' ...
+  left: 200
+ right: 409
+thread 'a_confirmation_lost_after_the_token_stops_the_replacement' panicked at crates/am-e2e/tests/trust/widening_account_key_replace.rs:556:9:
+a write cut short: {"entryId":...,"keyCheck":"200",...,"words":"Replaced the key of the Account 'anthropic-canary' ...
+thread 'no_account_without_a_live_confirmation_gets_a_new_key' panicked at crates/am-e2e/tests/trust/widening_account_key_replace.rs:513:9:
+assertion `left == right` failed: a write cut short: {...,"hostWords":"Calls will go to api.anthropic.com",...
+  left: 202
+ right: 400
+```
+
+A run just before it, with the first test's loop the other way round, failed the same way for its other case (`false: ... left: 200, right: 409`). The cases "listed unconfirmed" and "a change cut short" were already refused: they close the test gap F3 and were never red.
 
 ### Red run, browser spec (2026-12-25, after stage A, before any `web/src` change)
 
@@ -339,13 +364,20 @@ Not written: the rewrites of `crates/am-app/tests/accounts_card.rs`, `crates/am-
 - noted by the reviewer, no finding: the card does not carry the CLI's refusal for projects with an owner-run child; AD-15 says so for the card's add and remove, with a reason that holds here too. Named in the PR for the owner.
 - owner's check of the older test files: every changed or removed existing assertion is listed above, and the reasons hold.
 
+### 2026-12-25 — Security review of the refusal and the merges (separate reviewer, relayed by the coordinator)
+- verdicts: 3 findings, all low; the merges 9ff37bb and 85fa324 are clean
+- findings:
+  - `[low]` `[patch]` F1: the refusal was checked only before the token and the key check; a write settled under the lock (`accounts migrate` cut short) could end the confirmation and the replacement then gave a new one. Real, seen red. Fixed: under the lock the live record, or the key replacement cut short that this one finishes, is asked for again; and the first call refuses while a write of the file is not settled, so no key is sent either. The review proposed carrying `finishes` from the plan; it is read again instead, since the settled write can end that too (the test's second case).
+  - `[low]` `[patch]` F3: no card test for an Account listed unconfirmed, a change cut short at the same destination, or a confirmation lost after the token. Added.
+  - `[low]` `[owner]` F2: a first confirmation begun in a terminal with `--new-key` and cut short can be finished on the card. Not changed; asked in the PR, accepting it is recommended.
+
 ## Auto Run Result
 
 - **Summary:** every keyed Account's card has "Replace key…": one dialog, the new key checked first, then the command line's own three steps, now shared.
 - **Files:** `am-api` (`ReplaceKeyBody`), `am-server` (route, handler, desk trait), `am-app` (`accounts/{change,add,key_check,card,replace_key}.rs`), `web/src/accounts/{ReplaceDialog,KeyFields,AddDialog,RemoveDialog}.tsx`, `calls.ts`, `AccountsPage.tsx`, generated types, tests.
 - **Review:** two rounds, 10 findings: 9 patched (medium 4, low 5), 1 low rejected (reason in the log). One older gap deferred (frontmatter). No follow-up review recommended: no patched finding was high.
 - **Verification (last run, after the round 2 patches):** `am-api`, `am-app`, `am-server`, `am-e2e`: 2646 of 2647 passed, 6 skipped. The failure was our own `a_change_while_the_key_is_checked_stops_it`, which relied on a 4 s reply delay on a loaded machine; the reply is now held until the change is done, and the two new trust files pass (19). Clippy, fmt, check-deps and `gen-types --check` clean. Web: 262 unit tests, 23 of 23 browser tests in Chrome (DR-442's test failed in the three valid runs before that one). Not run in WebKit, Firefox or Edge: CI does.
-- **After the owner's answers (2026-12-25):** the card refuses an Account with no confirmation (`accounts/replace_key.rs`, one comment and a visibility in `change.rs`, the module doc in `accounts.rs`, one trust test replaced). Not reviewed again by a separate reviewer.
+- **After the owner's answers (2026-12-25):** the card refuses an Account with no confirmation (`accounts/replace_key.rs`, one comment and a visibility in `change.rs`, the module doc in `accounts.rs`, one trust test replaced). A security review followed; its F1 and F3 are fixed (log above).
 - **Merge of `origin/main` (0a15e42; stories 5.4 and 5.25):** conflicts only in `am-server/src/routes.rs` and `am-server/tests/route_table.rs`, where both sides added routes at the same place; both kept. On the merged tree: clippy, fmt, check-deps and `gen-types --check` clean, 279 web unit tests, 36 of 36 browser tests in Chrome (`accounts`, `replace-key`, `model-picker`), DR-442's test included; the commit gate runs every Rust test.
 - **Residual risks:** A connection lost while an expiring token is renewed also says that the key may have been replaced, though it was not sent.
 
@@ -366,3 +398,6 @@ Not written: the rewrites of `crates/am-app/tests/accounts_card.rs`, `crates/am-
 
 - finished 2026-12-25T11:03:52Z, source 7dd005d72df7
 - finished 2026-12-25T14:41:39Z, source f68cef4b5de2
+- finished 2026-12-25T15:33:54Z, source 9fd5b1fd9514
+- finished 2026-12-25T15:45:44Z, source 9fd5b1fd9514
+- finished 2026-12-25T15:46:14Z, source bbe1867f872a

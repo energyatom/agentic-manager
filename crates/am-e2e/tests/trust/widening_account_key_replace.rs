@@ -24,9 +24,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use am_config::{AccountsFile, ConfigEdit, KeyState};
-use am_domain::Actor;
+use am_config::{AccountsFile, ConfigEdit, FailPoint, KeyState, WriteError};
 use am_domain::widening::WideningConsent;
+use am_domain::{Actor, AuditNote};
 use am_store::user::UserStore;
 use am_testkit::FakeSecretStore;
 use card::*;
@@ -398,6 +398,17 @@ async fn a_replacement_cut_short_is_finished_from_the_same_button() {
 /// Writes `edit` of the Account `id` to the Accounts file as the app does,
 /// but with no record of the Account's destination.
 fn write_unrecorded(env: &Env, id: &str, edit: impl FnOnce(&AccountsFile) -> ConfigEdit) {
+    write(env, id, Vec::new(), None, edit).unwrap();
+}
+
+/// Writes `edit` with `notes` about `id`, stopped at `point` as by a crash.
+fn write(
+    env: &Env,
+    id: &str,
+    notes: Vec<AuditNote>,
+    point: Option<FailPoint>,
+    edit: impl FnOnce(&AccountsFile) -> ConfigEdit,
+) -> Result<(), WriteError> {
     let store = UserStore::locked(&env.places.user, Duration::from_secs(10)).unwrap();
     let writer =
         am_config::ConfigWriter::for_user_accounts(env.places.user.dir(), Arc::new(store)).unwrap();
@@ -406,15 +417,207 @@ fn write_unrecorded(env: &Env, id: &str, edit: impl FnOnce(&AccountsFile) -> Con
         person: "owner".into(),
         hat: "Owner".into(),
     };
+    writer.fail_at(point);
     writer
         .apply_with_audit_confirmed(
             owner,
             edit(&now),
             now.sha256.as_deref().unwrap(),
-            Vec::new(),
+            notes,
             &WideningConsent::typed_account_ids([id.to_string()]),
         )
-        .unwrap();
+        .map(|_| ())
+}
+
+fn keyed_a(now: &AccountsFile) -> ConfigEdit {
+    am_config::add_account_edit(now, ACCOUNT_A, "anthropic", None, None, KeyState::Stored)
+}
+
+/// `ACCOUNT_A` put in the file as `accounts migrate` lists an Account it
+/// could not confirm, stopped at `point`.
+fn listed(env: &Env, point: Option<FailPoint>) -> Result<(), WriteError> {
+    let args = [
+        ("kind", "account_listed"),
+        ("file", "accounts.yaml"),
+        ("account", ACCOUNT_A),
+        ("provider", "anthropic"),
+        ("scheme", "https"),
+        ("host", "api.anthropic.com"),
+        ("port", "443"),
+        ("references", ""),
+        ("confirmation", "none"),
+    ];
+    let note = AuditNote {
+        action: "config.widened".into(),
+        target: ACCOUNT_A.into(),
+        args: args.map(|(k, v)| (k.into(), v.into())).into(),
+    };
+    write(env, ACCOUNT_A, vec![note], point, keyed_a)
+}
+
+/// `ACCOUNT_A` leaves the file, its confirmation still standing (a hand edit
+/// taken in), and `accounts migrate` lists it again and crashes before that
+/// is recorded. The file has the bytes it had.
+fn left_and_listed_by_a_crash(env: &Env) {
+    let file = env.user_text();
+    write_unrecorded(env, ACCOUNT_A, |now| {
+        am_config::remove_account_edit(now, ACCOUNT_A).unwrap()
+    });
+    assert_ne!(env.user_text(), file);
+    listed(env, Some(FailPoint::AfterRename)).unwrap_err();
+    assert_eq!(env.user_text(), file);
+}
+
+/// A first confirmation of `ACCOUNT_A` in a terminal, the Keychain refusing
+/// the new key: what it had is ended, at the destination of the file.
+async fn change_cut_short(env: &Env, keychain: &Arc<FakeSecretStore>, wire: &Wire, args: &[&str]) {
+    let kit = Kit::typing(keychain, &[ACCOUNT_A, "yes", KEY_A3]);
+    kit.store.refuse_set.store(true, Ordering::SeqCst);
+    let args = [&["change", ACCOUNT_A], args].concat();
+    let ran = kit.run(env, wire, &args).await;
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    assert!(ran.all().contains("could not be stored"), "{}", ran.all());
+}
+
+/// UNCONFIRMED, each way an Account of the file comes to have no live
+/// confirmation here: refused at the first call, with no token and no effect.
+#[tokio::test]
+async fn no_account_without_a_live_confirmation_gets_a_new_key() {
+    for case in [
+        "listed unconfirmed",
+        "a change cut short",
+        "a write cut short",
+    ] {
+        let env = rule12::env();
+        let keychain = FakeSecretStore::new();
+        let wire = wire();
+        add_compat(&env, &keychain, &wire).await;
+        let says = match case {
+            "listed unconfirmed" => {
+                listed(&env, None).unwrap();
+                "has no confirmation on this Mac"
+            }
+            "a change cut short" => {
+                write_unrecorded(&env, ACCOUNT_A, keyed_a);
+                change_cut_short(&env, &keychain, &wire, &[]).await;
+                "has no confirmation on this Mac"
+            }
+            _ => {
+                add_anthropic(&env, &keychain, &wire).await;
+                left_and_listed_by_a_crash(&env);
+                "was interrupted"
+            }
+        };
+        let app = serve(&env, &keychain, &wire, None).await;
+        let mut me = app.browser().await;
+        let (before, held) = (state(&env), stored(&keychain, ACCOUNT_A));
+
+        let r = app.post(&me, REPLACE, &replacement(ACCOUNT_A)).await;
+
+        assert_eq!(r.status, 400, "{case}: {}", r.body);
+        let refused = json_of(&r.body);
+        assert_eq!(refused["code"], "account-invalid", "{case}");
+        let words = refused["message"].as_str().unwrap();
+        assert!(words.contains(says), "{case}: {words}");
+        assert!(words.contains("agentic accounts change"), "{case}: {words}");
+        let sent = app.token(&mut me, Duration::from_millis(300)).await;
+        assert!(sent.is_none(), "{case}: no token for it");
+        assert_eq!(state(&env), before, "{case}: nothing written");
+        assert!(app.store.calls().is_empty(), "{case}: no Keychain call");
+        assert!(wire.transport.hops().is_empty(), "{case}: nothing sent");
+        assert_eq!(stored(&keychain, ACCOUNT_A), held, "{case}");
+    }
+}
+
+/// UNCONFIRMED, after the token was sent: the second call does nothing.
+#[tokio::test]
+async fn a_confirmation_lost_after_the_token_stops_the_replacement() {
+    for case in ["a change cut short", "a write cut short"] {
+        let env = rule12::env();
+        let keychain = FakeSecretStore::new();
+        let wire = wire();
+        add_compat(&env, &keychain, &wire).await;
+        add_anthropic(&env, &keychain, &wire).await;
+        let app = serve(&env, &keychain, &wire, None).await;
+        let mut me = app.browser().await;
+        let ask = replacement(ACCOUNT_A);
+        let (_, token) = app.ask(&mut me, REPLACE, &ask).await;
+        if case == "a change cut short" {
+            let args = [
+                "--provider",
+                "openai-compatible",
+                "--base-url",
+                COMPAT_URL_2,
+            ];
+            change_cut_short(&env, &keychain, &wire, &args).await;
+        } else {
+            left_and_listed_by_a_crash(&env);
+        }
+        let (before, held) = (state(&env), stored(&keychain, ACCOUNT_A));
+
+        let r = app.post(&me, REPLACE, &second(&ask, &token)).await;
+
+        assert!([403, 409].contains(&r.status), "{case}: {}", r.body);
+        assert_free_of("the refusal", &r.body, &KEYS);
+        assert_eq!(state(&env), before, "{case}: nothing written");
+        assert!(app.store.calls().is_empty(), "{case}: no Keychain call");
+        assert!(wire.transport.hops().is_empty(), "{case}: nothing sent");
+        assert_eq!(stored(&keychain, ACCOUNT_A), held, "{case}");
+    }
+}
+
+/// UNCONFIRMED, while the provider is asked: the confirmation (or the
+/// replacement cut short that this one finishes) is gone once the lock has
+/// settled the interrupted write, so the key is not stored and the Account
+/// not confirmed. Only that write's own record is added.
+#[tokio::test]
+async fn a_confirmation_lost_while_the_key_is_checked_stops_the_replacement() {
+    for finishing in [true, false] {
+        let env = rule12::env();
+        let keychain = FakeSecretStore::new();
+        let wire = wire();
+        add_compat(&env, &keychain, &wire).await;
+        add_anthropic(&env, &keychain, &wire).await;
+        if finishing {
+            change_cut_short(&env, &keychain, &wire, &["--new-key"]).await;
+        }
+        wire.transport
+            .on(ANTHROPIC_MODELS, Reply::ok(r#"{"data":[]}"#));
+        let answer = wire.transport.hold(ANTHROPIC_MODELS);
+        let app = serve(&env, &keychain, &wire, None).await;
+        let mut me = app.browser().await;
+        let ask = replacement(ACCOUNT_A);
+        let (_, token) = app.ask(&mut me, REPLACE, &ask).await;
+        let whole = second(&ask, &token);
+        let held = stored(&keychain, ACCOUNT_A);
+        let records = |kind: &str| env.user_audit().matches(kind).count();
+        let kinds = ["account_added", "account_removed", "account_key_set"];
+        let before = kinds.map(records);
+
+        let meanwhile = async {
+            let asked = async {
+                while away(&wire).is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), asked)
+                .await
+                .expect("the provider is asked about the key");
+            left_and_listed_by_a_crash(&env);
+            answer.notify_one();
+        };
+        let (r, ()) = tokio::join!(app.post(&me, REPLACE, &whole), meanwhile);
+
+        assert_eq!(r.status, 409, "{finishing}: {}", r.body);
+        assert_free_of("the refusal", &r.body, &KEYS);
+        let words = json_of(&r.body)["message"].to_string();
+        let says = "has no confirmation on this Mac";
+        assert!(words.contains(says), "{finishing}: {words}");
+        assert_eq!(kinds.map(records), before, "{finishing}: no record");
+        assert_eq!(records("account_listed"), 1, "{finishing}: settled");
+        assert!(app.store.calls().is_empty(), "{:?}", app.store.calls());
+        assert_eq!(stored(&keychain, ACCOUNT_A), held, "{finishing}");
+    }
 }
 
 /// UNCONFIRMED (owner, 2026-12-25): a keyed Account of the file that was
@@ -426,9 +629,7 @@ async fn an_account_never_confirmed_here_is_not_confirmed_by_a_new_key() {
     let keychain = FakeSecretStore::new();
     let wire = wire();
     add_compat(&env, &keychain, &wire).await;
-    write_unrecorded(&env, ACCOUNT_A, |now| {
-        am_config::add_account_edit(now, ACCOUNT_A, "anthropic", None, None, KeyState::Stored)
-    });
+    write_unrecorded(&env, ACCOUNT_A, keyed_a);
     let app = serve(&env, &keychain, &wire, None).await;
     let mut me = app.browser().await;
     let card = app.card_of(&me, ACCOUNT_A).await;
