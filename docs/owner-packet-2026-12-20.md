@@ -3,7 +3,7 @@
 Two parts, both for the owner to run by hand on their Mac. Nothing here was run by the agent that wrote it; everything was read from the repo at main `4ddc07c` (Story 4.12, #230).
 
 - Part A: the hooks-off commands for the #207 follow-up (branch `story/ref-env`) and the #220 Q5 justfile line. An agent may not run these; the commit hooks refuse them.
-- Part B: the real-key checks DR-215, DR-067, DR-233 and DR-203. **An agent must never enter, see or store a key.** The key goes into the OS keychain only through `agentic accounts add`'s hidden prompt, typed or pasted by you; never into a file, a command line, an environment variable, chat or a screenshot.
+- Part B: the real-key checks DR-215, DR-067, DR-233 and DR-203. **An agent must never enter, see or store a key.** The key goes into the OS keychain only through the Key field of **Add an Account** on the app's Accounts page, typed or pasted by you; never into a file, a command line, an environment variable, chat or a screenshot.
 
 Shorthand used below (set in each Terminal tab you use; nothing here needs it exported to other tools):
 
@@ -211,7 +211,7 @@ Success: checks all `pass`; `Merged pull request`. Then pull main and, because t
 
 Common rules for all four:
 
-- **Key:** a real, valid key with a little credit. Keep it in your password manager. You type or paste it yourself at the hidden prompt of `agentic accounts add`; it is stored in the macOS login Keychain only (service `agentic-manager`). Never put it in a file, a command line, an environment variable, a screenshot or a message to an agent.
+- **Key:** a real, valid key with a little credit. Keep it in your password manager. You type or paste it yourself in the **Key** field on the app's Accounts page ("Accounts on the page" below); it is stored in the macOS login Keychain only (service `agentic-manager`). Never put it in a file, a command line, an environment variable, a screenshot or a message to an agent.
 - **An agent must never enter the key,** run these steps, or read a Keychain dialog's password prompt. If an agent is helping, it only reads what you paste back (the outcome lines named under "Record").
 - **Keychain dialogs:** if macOS asks whether `agentic` or `security` may use the item, enter your login password and click **Allow**, never **Always Allow**.
 - **Build once, and do not rebuild between add and test** (a rebuild changes the binary and makes macOS ask again, which is harmless but noisy). The binary is `"$CARGO_TARGET_DIR/debug/agentic"`; below it is `$AGENTIC`.
@@ -220,27 +220,28 @@ Common rules for all four:
 Setup (once):
 
 ```bash
-cd /Users/hiteshmamgain/Developer/agentic-manager && cargo build -q -p am-app --bin agentic && export AGENTIC="${CARGO_TARGET_DIR:-$PWD/target}/debug/agentic" && "$AGENTIC" accounts list
+cd /Users/hiteshmamgain/Developer/agentic-manager && just web-build && cargo build -q -p am-app --bin agentic && export AGENTIC="${CARGO_TARGET_DIR:-$PWD/target}/debug/agentic" && "$AGENTIC" accounts list
 ```
 
-Success: the build finishes and `accounts list` prints the local Accounts (`local-lmstudio`, `local-ollama`) with their health; no error. (If your target dir is elsewhere, set `AGENTIC` to the path `cargo` printed.)
+Success: the build finishes and `accounts list` prints the local Accounts (`local-lmstudio`, `local-ollama`) with their health; no error. (If your target dir is elsewhere, set `AGENTIC` to the path `cargo` printed.) `just web-build` comes first because the binary holds the web pages.
+
+**Accounts on the page** (changed 2026-12-25). Story 5.5a (PR #272) takes `agentic accounts add` and `accounts remove` out of the CLI, so adding and removing an Account is done on the app's Accounts page. These steps need a build of main with #272 merged. `accounts list` and `accounts test` stay in the CLI.
+
+- **Open the page:** in a second Terminal tab (set `AGENTIC` there too), run `"$AGENTIC" serve --project <one of your project folders>`. The app opens in your browser; go to **Models & Costs**, which shows **Accounts**. Press Ctrl-C in that tab when you are done.
+- **Add:** click **Add Account**, choose the provider, type the id, click **Continue**. Read where calls will go. Paste the key in **Key**, leave **Check the key with the provider** on, type the id again to confirm, click **Add**. The check is one request for the model list, to that provider only; it uses no tokens. If the provider refuses the key (401 or 403), nothing is saved. If the check fails for another reason, the key is saved and the page says "couldn't check this key".
+- **Clear the clipboard** straight after: `pbcopy < /dev/null`.
+- **Remove:** click **Remove** on the Account's card, leave **Keep the key in the Keychain** off, type the id, type `yes`, click **Remove**. It is refused while a seat still names the Account; the page lists what to change first.
 
 Where the existing procedure lives: the 2.5 plan's "What the owner must do (hitl)" table, steps R1 to R8, in `_bmad-output/initiative-agentic-manager/tickets/epic-accounts-model-routing/tickets/story-keys-never-leave-the-keychain-plan.md`. DR-215 and DR-067 use it; DR-233 and DR-203 have **no written procedure** beyond their rows, so theirs are marked proposed.
 
 ### B1. DR-215: "The owner's real-key review of story 2.5 on their Mac" (deferred, target 4.13, must close: yes, open)
 
-Row text: build the branch's `agentic`, run `agentic accounts add anthropic` with the real key, then `accounts list` and `accounts test anthropic`, then `just leak-scan` over the logs, journal and config, and record the summary lines. Also (owner, 2026-12-01): with `anthropic` added, run a project step on it and check live that the refusal names epic 4 story 18, with no Keychain dialog. Procedure exists: the 2.5 plan's R1 to R8 (first part). The second part ("run a project step") has no written steps; the one below is **proposed**. Note: 4.18a to 4.18d are merged now, so the refusal wording may have changed from "epic 4 story 18"; record what you actually see.
+Row text: build the branch's `agentic`, run `agentic accounts add anthropic` with the real key, then `accounts list` and `accounts test anthropic`, then `just leak-scan` over the logs, journal and config, and record the summary lines. Also (owner, 2026-12-01): with `anthropic` added, run a project step on it and check live that the refusal names epic 4 story 18, with no Keychain dialog. Procedure exists: the 2.5 plan's R1 to R8 (first part). The second part ("run a project step") has no written steps; the one below is **proposed**. Note: 4.18a to 4.18d are merged now, so the refusal wording may have changed from "epic 4 story 18"; record what you actually see. The row was written before story 5.5a: `agentic accounts add` is now the Accounts page, as in step 2.
 
 Key: your real Anthropic API key (with a little credit). Cost: `accounts test` with the default model is about US$0.002; with `--model claude-haiku-5-5` about US$0.0001. Under one US cent in total.
 
-1. Stop any running `agentic serve`. Confirm no Account named `anthropic` exists yet: `"$AGENTIC" accounts list`.
-2. Add the Account. You type the key yourself at the hidden prompt (nothing is shown):
-
-   ```bash
-   "$AGENTIC" accounts add anthropic --provider anthropic
-   ```
-
-   Read the sentence (calls go to `https://api.anthropic.com`, key kept only in this Mac's Keychain), type `anthropic` to confirm, paste the key, press Return. Expected: added, no Keychain dialog. Then clear the clipboard:
+1. Stop any `agentic serve` started from an older build. Confirm no Account named `anthropic` exists yet: `"$AGENTIC" accounts list`.
+2. Open the Accounts page and add the Account ("Accounts on the page" above): provider **Anthropic**, id `anthropic`. The page must say that calls go to `api.anthropic.com`. You paste the key yourself in **Key** (it shows as dots). Expected: a new card `anthropic` with the key masked, no Keychain dialog. Then clear the clipboard and stop `serve` with Ctrl-C:
 
    ```bash
    pbcopy < /dev/null
@@ -264,7 +265,7 @@ Key: your real Anthropic API key (with a little credit). Cost: `accounts test` w
 
    Expected: the run is refused, with no Keychain dialog, in words that name the destination approval (before 4.18 the wording said epic 4 story 18; check what it says now). If the run is held for a destination approval, that is also the expected 4.18 behaviour; do not approve a cloud destination here unless you mean to send a real call (that is B4).
 8. **Record:** paste into the register row's closing PR or `docs/owner-checks/` note only: step 4's outcome (did the reply stream, first words), the scan's summary lines, step 7's exact refusal sentence. Never the key.
-9. **If it fails:** a Keychain dialog at step 2 or 3 (should not appear, the binary created the entry) means a bug: click **Deny**, record the text, stop. A scan finding means stop: do not merge or release; record the path, offset and form it printed (it prints no value) and treat the key as exposed (revoke it in the Anthropic console and make a new one). To undo: `"$AGENTIC" accounts remove anthropic` (type the id to confirm).
+9. **If it fails:** a Keychain dialog at step 2 or 3 (should not appear, the binary created the entry) means a bug: click **Deny**, record the text, stop. A scan finding means stop: do not merge or release; record the path, offset and form it printed (it prints no value) and treat the key as exposed (revoke it in the Anthropic console and make a new one). To undo: point any seat that names `anthropic` at another Account, then **Remove** on its card ("Accounts on the page" above).
 
 ### B2. DR-067: "2.1, Anthropic plan residuals" (deferred, target 4.13, must close: yes (assumed), open)
 
@@ -295,13 +296,7 @@ Row text: the owner's real-key check of ticket 11: after story 5's redaction lay
 
 Key: your real OpenAI API key with a little credit. Cost: one `accounts test` of a few tokens on `gpt-6.1-terra`, well under one US cent. The model name needs your account to have access to it; if `gpt-6.1-terra` is refused, use another model of yours that takes `max_completion_tokens` and record which.
 
-1. **(Proposed)** Add the Account; you type the key at the hidden prompt:
-
-   ```bash
-   "$AGENTIC" accounts add openai --provider openai
-   ```
-
-   Type `openai` to confirm, paste the key, Return. Expected: added, no dialog. Clear the clipboard: `pbcopy < /dev/null`.
+1. **(Proposed)** Open the Accounts page and add the Account ("Accounts on the page" above): provider **OpenAI**, id `openai`. If an OpenAI Account of yours is already there (DR-233 names `openai-main`), do not add another: use its id in place of `openai` in the steps below. The page must say that calls go to `api.openai.com`; paste the key in **Key** yourself. Expected: a new card with the key masked, no Keychain dialog. Clear the clipboard (`pbcopy < /dev/null`) and stop `serve` with Ctrl-C.
 2. **(Proposed)** `"$AGENTIC" accounts list`. Expected: `openai` with dots and the last four characters.
 3. **(Proposed)** One real call (`--model` is required for an OpenAI Account):
 
@@ -318,7 +313,7 @@ Key: your real OpenAI API key with a little credit. Cost: one `accounts test` of
 
    Expected: `needle (from stdin): 0 findings; key shapes: 0 findings; masked fragments: 0 findings`. (If the Keychain account name differs, `security find-generic-password -s agentic-manager` alone, without `-w`, lists the entries' names; never print a value.)
 5. **Record:** whether the reply streamed, the model used, whether a limit-parameter error appeared, and the scan's summary lines; into the DR-233 (and DR-083) closing note. Never the key.
-6. **If it fails:** an error naming `max_tokens` or an unsupported parameter is the finding DR-233 exists to catch: record the exact error text (it contains no key) and stop; it goes to Sofia as a bug against 2.11's marked-model list ("the marked-model list is from docs, not a live call"). A scan finding: as B1 step 9. Undo: `"$AGENTIC" accounts remove openai`.
+6. **If it fails:** an error naming `max_tokens` or an unsupported parameter is the finding DR-233 exists to catch: record the exact error text (it contains no key) and stop; it goes to Sofia as a bug against 2.11's marked-model list ("the marked-model list is from docs, not a live call"). A scan finding: as B1 step 9. Undo: **Remove** on the Account's card ("Accounts on the page" above).
 
 ### B4. DR-203: "2.5, plan Deferred (hitl, Conflicts 5)" (deferred, target unassigned, must close: yes, open)
 
