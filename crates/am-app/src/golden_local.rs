@@ -42,6 +42,11 @@
 //! alike, the scratch project is taken off the projects this Mac knows. Its
 //! folder and its runtime folder stay, so the commands it prints read the
 //! run's journal; `agentic gate` opens the project, which records it again.
+//!
+//! Story 4.57 (DR-451): its prompts have no time limit, and the terminal bell
+//! rings once per item, before its first prompt. A wait ended by Ctrl-C, a
+//! signal or the end of input writes nothing and exits 1, and the last line
+//! says the run is waiting and names the `agentic gate` command.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -365,6 +370,8 @@ async fn golden_run(
     };
     // The owner's gate, asked again while a step of the run waits for a
     // person (each gate continues the run to its next wait or its end).
+    // Story 4.57 (DR-451): it waits with no time limit, and rings.
+    let mut waiting = crate::gate::Waiting::default();
     let mut asked = 0;
     while code == EXIT_OK && asked < MAX_GATES {
         match newest_run(&layout, workflow) {
@@ -373,7 +380,7 @@ async fn golden_run(
         }
         asked += 1;
         let args = ["--project".to_string(), project.clone()];
-        code = crate::gate::gate_by_ref(&args, &mut gate_ctx, out, err).await;
+        code = crate::gate::gate_by_ref(&args, &mut gate_ctx, &mut waiting, out, err).await;
     }
     let finished = code == EXIT_OK
         && newest_run(&layout, workflow).is_some_and(|(_, status, _)| status == "succeeded");
@@ -411,6 +418,14 @@ async fn golden_run(
             root.display()
         );
         return EXIT_OK;
+    }
+    // Story 4.57 (DR-451): a wait the owner ended is not a failed run.
+    if let Some(words) = waiting
+        .ended_at
+        .and_then(|item| ended_wait(&layout, workflow, &item, &root))
+    {
+        let _ = writeln!(err, "agentic golden-local: {words}");
+        return EXIT_ERRORS;
     }
     let _ = writeln!(
         err,
@@ -629,6 +644,50 @@ fn waiting_review_item(layout: &am_domain::RuntimeLayout, workflow: &str) -> Opt
                 .is_some_and(|s| reader.review_escalated(&run, &s.step_key).unwrap_or(false))
         })
         .map(|i| i.id)
+}
+
+/// Story 4.57 (DR-451): the last words when the wait at `item` was ended with
+/// nothing written: the newest run of `workflow` waits for the person at that
+/// item, or at the open one that holds it (a Draft, say, holds no run), or it
+/// succeeded and `item` alone is still open. `None` for any other run.
+fn ended_wait(
+    layout: &am_domain::RuntimeLayout,
+    workflow: &str,
+    item: &str,
+    root: &Path,
+) -> Option<String> {
+    use am_domain::InboxKind::{Draft, Failure, Proposal};
+    let (run, status, _) = newest_run(layout, workflow)?;
+    let mut open = am_store::Reader::open(&layout.state_db())
+        .ok()?
+        .open_items()
+        .ok()?;
+    // The item asked last comes first.
+    open.sort_by_key(|i| i.id != item);
+    let command = |id: &str| format!("agentic gate {id}{}", crate::gate::project_flag(root));
+    match status.as_str() {
+        "running" => {
+            let at = open
+                .iter()
+                .find(|i| i.run_id == run && !matches!(i.kind, Draft | Failure | Proposal))?;
+            Some(format!(
+                "the run is waiting for you at {} item {}; answer it with `{}`.",
+                at.kind.title(),
+                at.id,
+                command(&at.id)
+            ))
+        }
+        "succeeded" => {
+            let at = open.iter().find(|i| i.id == item)?;
+            Some(format!(
+                "the run succeeded, and {} item {} still waits for you; answer it with `{}`.",
+                at.kind.title(),
+                at.id,
+                command(&at.id)
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// What the owner checks (docs/3.13-golden-local-checklist.md), with the
