@@ -581,10 +581,10 @@ fn cloud_ledger(
             local: false,
         })
         .ok_or_else(|| {
+            let model = one_line(model);
+            let (why, fix) = crate::prices::no_price(snapshot, provider, &model);
             stop(format!(
-                "the probe of the model `{}` on the cloud Account '{id}' (provider `{provider}`) cannot be reserved (AD-9): models/prices.yaml has no price for it; add it to models/prices.yaml (`provider: {provider}`, `model: {}`, `input_usd_per_mtok` and `output_usd_per_mtok`, from the provider's price page). {not_done}",
-                one_line(model),
-                one_line(model)
+                "the probe of the model `{model}` on the cloud Account '{id}' (provider `{provider}`) cannot be reserved (AD-9): {why}; {fix}. {not_done}"
             ))
         })?;
     let money = crate::prices::run_money(snapshot, None, not_done).map_err(stop)?;

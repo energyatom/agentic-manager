@@ -437,19 +437,64 @@ async fn a_held_project_is_not_probed_on_a_cloud_account() {
     refused_with_nothing(&env, &root, &ran, &fake, &keys);
 }
 
-/// A model `models/prices.yaml` does not price cannot be reserved: refused.
+/// A model with no price cannot be reserved: refused. Story 4.54 (DR-430):
+/// with no `models/prices.yaml` the words say the file is missing and
+/// suggest copying `templates/prices.yaml` to it; with the file there but no
+/// price for the model they are as before. No price file is written.
 #[tokio::test]
 async fn an_unpriced_cloud_model_is_not_probed() {
+    for (name, file, words) in [
+        (
+            "no-file",
+            None,
+            "cannot be reserved (AD-9): models/prices.yaml is missing from this project; copy templates/prices.yaml to models/prices.yaml and check that it prices the model (`provider: anthropic`, `model: claude-haiku-5-5`, `input_usd_per_mtok` and `output_usd_per_mtok`, from the provider's price page). No key was read",
+        ),
+        (
+            "unpriced",
+            Some(PRICES.replace(MODEL, "example-other")),
+            "cannot be reserved (AD-9): models/prices.yaml has no price for it; add it to models/prices.yaml (`provider: anthropic`, `model: claude-haiku-5-5`, `input_usd_per_mtok` and `output_usd_per_mtok`, from the provider's price page). No key was read",
+        ),
+    ] {
+        let env = env();
+        env.add_anthropic().await;
+        let root = env.project(name, false, "");
+        let prices = root.join("models/prices.yaml");
+        if let Some(text) = &file {
+            std::fs::create_dir_all(root.join("models")).unwrap();
+            std::fs::write(&prices, text).unwrap();
+        }
+        env.approve(&root, vec![anthropic_at_443()]);
+        let fake = replaying();
+
+        let (ran, keys) = env.probe(&root, &fake).await;
+
+        refused_with_nothing(&env, &root, &ran, &fake, &keys);
+        assert!(ran.all().contains(words), "{name}: {}", ran.all());
+        assert_eq!(std::fs::read_to_string(&prices).ok(), file, "{name}");
+    }
+}
+
+/// Story 4.54: the shipped `templates/prices.yaml` copied into the project
+/// prices the model, so the probe reserves and sends its calls.
+#[tokio::test]
+async fn the_shipped_price_file_copied_in_prices_the_probe() {
     let env = env();
     env.add_anthropic().await;
-    let root = env.project("unpriced", false, "");
+    let root = env.project("copied", false, "");
+    std::fs::create_dir_all(root.join("models")).unwrap();
+    let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates/prices.yaml");
+    std::fs::write(
+        root.join("models/prices.yaml"),
+        std::fs::read(shipped).unwrap(),
+    )
+    .unwrap();
     env.approve(&root, vec![anthropic_at_443()]);
     let fake = replaying();
 
-    let (ran, keys) = env.probe(&root, &fake).await;
+    let (ran, _keys) = env.probe(&root, &fake).await;
 
-    refused_with_nothing(&env, &root, &ran, &fake, &keys);
-    assert!(ran.all().contains("models/prices.yaml"), "{}", ran.all());
+    assert_eq!(fake.requests().len(), 2, "{}", ran.all());
+    assert_eq!(env.spend(&root).len(), 2, "{}", ran.all());
 }
 
 /// Review round 1 (low 3): while Stop everything holds, a person's probe of
