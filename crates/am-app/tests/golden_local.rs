@@ -2480,7 +2480,364 @@ async fn the_printed_gate_command_still_decides_what_waits() {
     assert_eq!(env.journaled(&root).status, "succeeded", "{said}");
 }
 
+// ------------------------------------------------------------------ story 4.57 (DR-451)
+
+const BELL: char = '\u{7}';
+/// What golden-local shows with the bell, just before a gate's first prompt.
+const WAITS: &str = "golden-local waits for your answer with no time limit; Ctrl-C ends it.\n";
+const FAILED: &str = "the run did not succeed";
+
+impl Env {
+    /// golden-local on the shipped `gated` workflow: a draft, a person's
+    /// gate, then a step that runs only once the gate is answered.
+    async fn gated(&self, ctx: GoldenContext) -> Ran {
+        let template = am_testkit::fixture("projects/hand-offs");
+        let args = vec![template.to_string_lossy().into_owned(), "gated".to_string()];
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = golden_local(&args, ctx, &mut out, &mut err).await;
+        Ran {
+            code,
+            out: String::from_utf8(out).unwrap(),
+            err: String::from_utf8(err).unwrap(),
+        }
+    }
+
+    fn on_fakes(&self, term: &FakeTerminal, model: &Arc<Model>) -> GoldenContext {
+        self.context(
+            term,
+            fixed(model.providers()),
+            ollama_up("ollama/tags.json"),
+            vars(&[]),
+        )
+    }
+
+    /// `agentic gate` on its own, with the words after `gate`.
+    async fn plain_gate(&self, args: &[String], term: &FakeTerminal, model: &Arc<Model>) -> Ran {
+        let ctx = am_app::cli::GateContext {
+            places: self.places.clone(),
+            identity: Arc::new(FakeProjectIdentity::new("Test Mac")),
+            terminal: Box::new(term.clone()),
+            providers: fixed(model.providers()),
+            clock: am_testkit::FakeClock::at(CLOCK),
+            limits: am_engine::limits::ExecLimits::new(),
+            raw_stream: None,
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = am_app::cli::gate(args, ctx, &mut out, &mut err).await;
+        Ran {
+            code,
+            out: String::from_utf8(out).unwrap(),
+            err: String::from_utf8(err).unwrap(),
+        }
+    }
+
+    /// The open items of `kind` in the scratch project at `root`.
+    fn open(&self, root: &Path, kind: &str) -> Vec<String> {
+        Reader::open(&self.layout(root).state_db())
+            .unwrap()
+            .open_items()
+            .unwrap()
+            .into_iter()
+            .filter(|i| i.kind.as_str() == kind)
+            .map(|i| i.id)
+            .collect()
+    }
+
+    /// The one open Review item of the scratch project at `root`.
+    fn open_review(&self, root: &Path) -> String {
+        let mut items = self.open(root, "review");
+        assert_eq!(items.len(), 1, "{items:#?}");
+        items.remove(0)
+    }
+}
+
+fn no_limit(term: &FakeTerminal) {
+    let limits = term.timeouts();
+    assert!(!limits.is_empty(), "a prompt was shown");
+    assert!(limits.iter().all(Option::is_none), "{limits:?}");
+}
+
+fn bells(term: &FakeTerminal) -> usize {
+    term.shown().matches(BELL).count()
+}
+
+/// Every prompt of golden-local's gate has no time limit: the choice (asked
+/// again after an empty line), a note, and the gate that opens again after
+/// the return. The bell rings once per opened gate, just before its first
+/// prompt, and a bell in the model's text rings nothing. An answer given
+/// three hours later is recorded and the run goes on to its end.
+#[tokio::test]
+async fn golden_locals_gate_waits_without_a_limit_and_rings_once_per_opened_gate() {
+    let env = env();
+    let model = Model::saying(&format!("ding{BELL}"));
+    let clock = am_testkit::FakeClock::at(CLOCK);
+    let term = FakeTerminal::new();
+    term.line(""); // answers nothing: the choice is asked again
+    term.line("");
+    term.line("r");
+    term.line("Shorter, please.");
+    term.line("");
+    let later = clock.clone();
+    term.line_and("a", move || {
+        later.advance(jiff::SignedDuration::from_hours(3))
+    });
+    let mut ctx = env.on_fakes(&term, &model);
+    ctx.clock = clock;
+
+    let ran = env.gated(ctx).await;
+
+    assert_eq!(ran.code, 0, "{}\n{}", ran.all(), term.shown());
+    assert_eq!(env.journaled(&ran.scratch()).status, "succeeded");
+    assert!(ran.out.contains("owner's checklist"), "{}", ran.out);
+    assert_eq!(term.reads(), 6, "{}", term.shown());
+    no_limit(&term);
+    let shown = term.shown();
+    assert_eq!(bells(&term), 2, "{shown}");
+    for opened in shown.split(BELL).skip(1) {
+        let prompt = opened.strip_prefix(WAITS).unwrap_or_else(|| {
+            panic!("the bell comes with the waiting line: {opened}");
+        });
+        assert!(
+            prompt.starts_with("Type a to approve, "),
+            "then the first prompt: {prompt}"
+        );
+    }
+    assert!(shown.contains("ding\\u{0007}"), "{shown}");
+    assert!(!ran.all().contains(BELL), "{}", ran.all());
+    assert!(env.known().0.is_empty(), "{:?}", env.known());
+}
+
+/// On the sample's own flow, whose gate also asks for the item's id typed
+/// back, no prompt has a limit; the bell rings once for each item asked (the
+/// Review, then the run's Drafts), and not again for the typed id.
+#[tokio::test]
+async fn the_samples_gate_has_no_limit_on_the_typed_id_either() {
+    let env = env();
+    let model = Model::new();
+    let term = env.owner_at_the_gate();
+
+    let ran = env.golden(env.on_fakes(&term, &model)).await;
+
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    assert!(
+        term.shown().contains("Type the item id "),
+        "{}",
+        term.shown()
+    );
+    no_limit(&term);
+    let drafts = env.open(&ran.scratch(), "draft").len();
+    assert!(drafts > 0, "the run wrote documents");
+    assert_eq!(bells(&term), 1 + drafts, "{}", term.shown());
+}
+
+/// Ctrl-C at the prompt, Ctrl-C after the answer and before it is written,
+/// and the end of input each write nothing and leave the run waiting; the
+/// last line says so and names the command, which then decides the item.
+/// That command alone keeps its 10 minutes and does not ring.
+#[tokio::test]
+async fn ending_the_wait_leaves_the_run_waiting_and_names_the_command() {
+    for what in ["Ctrl-C", "Ctrl-C before the write", "the end of input"] {
+        let env = env();
+        let model = Model::new();
+        let term = FakeTerminal::new();
+        match what {
+            "Ctrl-C" => term.interrupt(),
+            "Ctrl-C before the write" => {
+                term.line("a");
+                term.interrupt();
+            }
+            _ => {}
+        }
+
+        let ran = env.gated(env.on_fakes(&term, &model)).await;
+
+        let said = ran.all();
+        assert_eq!(ran.code, 1, "{what}: {said}");
+        assert!(!said.contains(FAILED), "{what}: {said}");
+        assert_eq!(bells(&term), 1, "{what}");
+        no_limit(&term);
+        let root = ran.scratch();
+        assert!(env.known().0.is_empty(), "{what}: {:?}", env.known());
+        assert_eq!(env.journaled(&root).status, "running", "{what}");
+        let item = env.open_review(&root);
+        let last = ran.err.lines().last().unwrap_or_default();
+        assert!(
+            last.contains(&format!("the run is waiting for you at Review item {item}")),
+            "{what}: {last}"
+        );
+        let command = last
+            .split('`')
+            .find_map(|c| c.strip_prefix("agentic gate "))
+            .unwrap_or_else(|| panic!("{what}: no command: {last}"));
+        let args: Vec<String> = command.split(' ').map(str::to_string).collect();
+        assert_eq!(args[0], item, "{what}: {last}");
+
+        let idle = FakeTerminal::new();
+        idle.time_out();
+        let timed_out = env.plain_gate(&args, &idle, &model).await;
+        assert_eq!(timed_out.code, 1, "{what}: {}", timed_out.all());
+        assert!(
+            timed_out
+                .err
+                .contains("nothing was typed within 10 minutes; nothing was written"),
+            "{what}: {}",
+            timed_out.err
+        );
+        assert_eq!(
+            idle.timeouts(),
+            [Some(std::time::Duration::from_secs(600))],
+            "{what}"
+        );
+        assert_eq!(bells(&idle), 0, "{what}: {}", idle.shown());
+        assert!(!idle.shown().contains(WAITS), "{what}");
+
+        let answer = FakeTerminal::new();
+        answer.line("a");
+        let answered = env.plain_gate(&args, &answer, &model).await;
+        assert_eq!(answered.code, 0, "{what}: {}", answered.all());
+        assert_eq!(env.journaled(&root).status, "succeeded", "{what}");
+    }
+}
+
+/// A long held version is shown in pages: the pause is the gate's first
+/// prompt, so the bell comes just before it, and it has no limit either.
+#[tokio::test]
+async fn a_page_pause_has_no_limit_and_rings_as_the_first_prompt() {
+    let env = env();
+    let mut model = Arc::into_inner(Model::returning()).unwrap();
+    model.work = FakeLlm::new(
+        (0..40)
+            .map(|_| ScriptedTurn::text("a line\n".repeat(60)).usage(400, 20))
+            .collect(),
+    );
+    let term = FakeTerminal::new();
+    term.line(""); // the next page
+    term.interrupt();
+
+    let ran = env.golden(env.on_fakes(&term, &Arc::new(model))).await;
+
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    assert_eq!(term.reads(), 2);
+    no_limit(&term);
+    let shown = term.shown();
+    assert_eq!(bells(&term), 1, "{shown}");
+    let opened = shown.split_once(WAITS).unwrap().1;
+    assert!(opened.starts_with("  -- 40 of "), "{opened}");
+}
+
+/// Ctrl-C at an escalated Review item also exits 1 with the waiting words,
+/// not with those of an item skipped until the answer loop ended. After the
+/// Review was skipped, Ctrl-C at a Draft still names the Review: the run
+/// waits at that one.
+#[tokio::test]
+async fn ctrl_c_names_the_review_the_run_waits_at() {
+    for (what, skipped) in [("at the Review", false), ("at a Draft", true)] {
+        let env = env();
+        let model = if skipped {
+            Model::new()
+        } else {
+            Model::returning()
+        };
+        let term = FakeTerminal::new();
+        if skipped {
+            term.line("s");
+        }
+        term.interrupt();
+
+        let ran = env.golden(env.on_fakes(&term, &model)).await;
+
+        let said = ran.all();
+        assert_eq!(ran.code, 1, "{what}: {said}");
+        let item = env.open_review(&ran.scratch());
+        assert!(
+            said.contains(&format!("the run is waiting for you at Review item {item}")),
+            "{what}: {said}"
+        );
+        assert!(!said.contains(FAILED), "{what}: {said}");
+        assert!(!said.contains("answer loop"), "{what}: {said}");
+    }
+}
+
+/// The wait ended at a Draft, once the answered gate let the run finish: the
+/// exit code stays 1, and the last line says the run succeeded and which
+/// item still waits.
+#[tokio::test]
+async fn a_wait_ended_at_a_draft_of_a_finished_run_says_the_run_succeeded() {
+    let env = env();
+    let model = Model::new();
+    let term = FakeTerminal::new();
+    let later = term.clone();
+    let (scratch, places) = (env.scratch.clone(), env.places.clone());
+    term.line_and("a", move || {
+        let root = scratch_project(&scratch).unwrap();
+        let db = places.base.project(&project_id(&root)).state_db();
+        let items = Reader::open(&db).unwrap().open_items().unwrap();
+        let review = items.iter().find(|i| i.kind.as_str() == "review").unwrap();
+        // Then the end of input, at the first Draft.
+        later.line(&review.id);
+    });
+
+    let ran = env.golden(env.on_fakes(&term, &model)).await;
+
+    assert_eq!(ran.code, 1, "{}", ran.all());
+    let root = ran.scratch();
+    let last = ran.err.lines().last().unwrap_or_default();
+    assert!(last.contains("the run succeeded"), "{}", ran.all());
+    assert!(
+        env.open(&root, "draft").iter().any(|id| last
+            .contains(&format!("Draft item {id} still waits for you"))
+            && last.contains(&format!("`agentic gate {id} --project "))),
+        "{last}"
+    );
+    assert!(!ran.all().contains(FAILED), "{}", ran.all());
+}
+
+/// A run that failed, at a model step or by the owner's reject, keeps
+/// today's words and exit 1; so does a gate that was only skipped, which
+/// rings once although golden-local asks it again.
+#[tokio::test]
+async fn a_failed_run_or_a_skipped_gate_keeps_todays_words() {
+    for (what, model, lines, rung) in [
+        ("a failed step", Model::failing(), vec![], 0),
+        ("a reject", Model::new(), vec!["j", "reject"], 1),
+        ("a skip", Model::new(), vec!["s"; 20], 1),
+    ] {
+        let env = env();
+        let term = FakeTerminal::new();
+        for line in lines {
+            term.line(line);
+        }
+
+        let ran = env.gated(env.on_fakes(&term, &model)).await;
+
+        assert_eq!(ran.code, 1, "{what}: {}", ran.all());
+        assert!(ran.err.contains(FAILED), "{what}: {}", ran.err);
+        assert!(
+            !ran.all().contains("the run is waiting for you"),
+            "{what}: {}",
+            ran.all()
+        );
+        assert_eq!(bells(&term), rung, "{what}: {}", term.shown());
+    }
+}
+
 impl Model {
+    /// A model that answers every step with `text`.
+    fn saying(text: &str) -> Arc<Model> {
+        let says = || {
+            FakeLlm::new(
+                (0..10)
+                    .map(|_| ScriptedTurn::text(text).usage(400, 20))
+                    .collect(),
+            )
+        };
+        Arc::new(Model {
+            work: says(),
+            review: says(),
+            asked: Mutex::new(Vec::new()),
+        })
+    }
+
     /// A model whose every call fails for good.
     fn failing() -> Arc<Model> {
         let fails = || {

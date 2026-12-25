@@ -42,7 +42,8 @@
 //! resolve it until the Inbox UI arrives, story 6.7, which turns
 //! [`cli_may_resolve`] into a refusal).
 //!
-//! Every answer is typed, read with a 10-minute limit, after whatever was
+//! Every answer is typed, read with a 10-minute limit (none when
+//! golden-local asks, story 4.57), after whatever was
 //! typed ahead of the prompt is dropped (review R9); only a line ended by
 //! Return answers (R11): `a` approve, `r`
 //! return (past `max_returns` a warning first, confirmed by `y`; then the
@@ -67,7 +68,7 @@
 //! owner's reject; 1 on a refusal, an interrupt, a time-out or a continued
 //! run that failed otherwise (past `max_returns` included); 2 for usage.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -88,8 +89,25 @@ use crate::runtime::{OpenRequest, Opened, Places};
 const GATE_USAGE: &str = "usage: agentic gate [<item id>] [--project <folder>]  (--project defaults to the current folder; you type every decision on this terminal, and no option decides one)";
 
 /// Every prompt's idle limit (Decision 5): a forgotten terminal does not
-/// hold the project's lock.
+/// hold the project's lock. golden-local's prompts have none ([`Waiting`]).
 const IDLE: Duration = Duration::from_secs(600);
+
+/// Story 4.57: the terminal bell and the line golden-local shows just before
+/// a gate's first prompt. The bell is the app's own: model text is shown
+/// with its control characters escaped.
+const WAITS: &str = "\u{7}golden-local waits for your answer with no time limit; Ctrl-C ends it.\n";
+
+/// Story 4.57 (DR-451): how `agentic golden-local` asks, kept across its
+/// [`gate_by_ref`] calls. A session that has it reads every prompt with no
+/// time limit and shows [`WAITS`] once per item; it holds only a scratch
+/// copy, so nobody else waits for its lock.
+#[derive(Default)]
+pub(crate) struct Waiting {
+    /// The items the bell rang for.
+    rung: BTreeSet<String>,
+    /// The item whose wait was ended with nothing written.
+    pub(crate) ended_at: Option<String>,
+}
 
 /// What a refused check left as it was.
 const KEPT: &str = "Nothing was written, and the item stays open";
@@ -209,7 +227,7 @@ pub async fn gate(
     let mut out = crate::logging::Redacting::new(out);
     let mut err = crate::logging::Redacting::new(err);
     ctx.terminal = Box::new(crate::logging::RedactingTerminal::new(ctx.terminal));
-    gate_redacted(args, &mut ctx, &mut out, &mut err).await
+    gate_redacted(args, &mut ctx, None, &mut out, &mut err).await
 }
 
 /// Story 3.13: `terminal` wrapped as [`gate`] wraps its own, for a caller
@@ -221,21 +239,24 @@ pub(crate) fn redacting_terminal(terminal: Box<dyn Terminal>) -> Box<dyn Termina
 /// Story 3.13: `agentic gate` on a context the caller keeps, so
 /// `agentic golden-local` asks again on the same terminal while a step of
 /// its run waits for a person. The caller wraps the terminal once with
-/// [`redacting_terminal`], as [`gate`] does.
+/// [`redacting_terminal`], as [`gate`] does. Story 4.57: it asks as
+/// [`Waiting`] says.
 pub(crate) async fn gate_by_ref(
     args: &[String],
     ctx: &mut GateContext,
+    waiting: &mut Waiting,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
     let mut out = crate::logging::Redacting::new(out);
     let mut err = crate::logging::Redacting::new(err);
-    gate_redacted(args, ctx, &mut out, &mut err).await
+    gate_redacted(args, ctx, Some(waiting), &mut out, &mut err).await
 }
 
 async fn gate_redacted(
     args: &[String],
     ctx: &mut GateContext,
+    waiting: Option<&mut Waiting>,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
@@ -247,7 +268,7 @@ async fn gate_redacted(
         },
         Err(why) => return usage(err, GATE_USAGE, &why),
     };
-    match session(only.as_deref(), &project, ctx, out, err).await {
+    match session(only.as_deref(), &project, ctx, waiting, out, err).await {
         Ok(code) => code,
         Err(words) => {
             let _ = writeln!(err, "agentic: {words}");
@@ -262,6 +283,7 @@ async fn session(
     only: Option<&str>,
     project: &Path,
     ctx: &mut GateContext,
+    waiting: Option<&mut Waiting>,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<i32, String> {
@@ -336,6 +358,7 @@ async fn session(
     }
     let mut gate = Gate {
         ctx,
+        waiting,
         opened: &opened,
         root: &root,
         project,
@@ -622,6 +645,20 @@ fn later_story(kind: InboxKind) -> Option<&'static str> {
     }
 }
 
+/// ` --project <folder>` for a printed command, quoted when the folder holds
+/// a space or a shell character, so the command pastes as is.
+pub(crate) fn project_flag(folder: &Path) -> String {
+    let folder = folder.display().to_string();
+    if folder
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-+@:,".contains(c))
+    {
+        format!(" --project {folder}")
+    } else {
+        format!(" --project '{}'", folder.replace('\'', "'\\''"))
+    }
+}
+
 /// How one item ended.
 enum Next {
     /// Go on with the next item.
@@ -634,6 +671,8 @@ enum Next {
 /// One `agentic gate` session on an open project.
 struct Gate<'a> {
     ctx: &'a mut GateContext,
+    /// Story 4.57: given by golden-local alone.
+    waiting: Option<&'a mut Waiting>,
     opened: &'a Opened,
     root: &'a Path,
     project: &'a Path,
@@ -702,7 +741,16 @@ impl Gate<'_> {
         }
     }
 
-    /// One typed line, within the idle limit; `Err` is the code the command
+    /// Story 4.57: golden-local's wait at the current item ends with nothing
+    /// written.
+    fn wait_ended(&mut self) {
+        if let Some(waiting) = self.waiting.as_deref_mut() {
+            waiting.ended_at = Some(self.current.clone());
+        }
+    }
+
+    /// One typed line, within the idle limit (golden-local has none, and
+    /// rings before an item's first prompt); `Err` is the code the command
     /// ends with, after saying why. What was typed ahead of the prompt is
     /// dropped first (review R9), and only a line ended by Return answers
     /// (R11: a partial line then the end of input is `Closed`).
@@ -715,13 +763,24 @@ impl Gate<'_> {
                 "agentic: gate: stopped ({}); nothing was written for this item",
                 self.stop_cause().as_str()
             );
+            self.wait_ended();
             return Err(EXIT_ERRORS);
         }
         self.ctx.terminal.discard_typed_ahead();
+        let limit = match self.waiting.as_deref_mut() {
+            Some(waiting) => {
+                if waiting.rung.insert(self.current.clone()) {
+                    self.ctx.terminal.show(WAITS);
+                }
+                None
+            }
+            None => Some(IDLE),
+        };
         self.show(prompt);
-        match self.ctx.terminal.read_line(Some(IDLE)) {
+        match self.ctx.terminal.read_line(limit) {
             Ok(line) => Ok(line),
             Err(e) => {
+                self.wait_ended();
                 let timed_out = matches!(e, TerminalError::TimedOut);
                 let why = match e {
                     TerminalError::Interrupted => "interrupted (Ctrl-C)".to_string(),
@@ -739,17 +798,7 @@ impl Gate<'_> {
                     let flag = if self.project == Path::new(".") {
                         String::new()
                     } else {
-                        // Quoted when the folder holds a space or a shell
-                        // character, so the command pastes as is.
-                        let folder = self.root.display().to_string();
-                        if folder
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || "/._-+@:,".contains(c))
-                        {
-                            format!(" --project {folder}")
-                        } else {
-                            format!(" --project '{}'", folder.replace('\'', "'\\''"))
-                        }
+                        project_flag(self.root)
                     };
                     let _ = writeln!(
                         self.err,
@@ -786,6 +835,7 @@ impl Gate<'_> {
                 self.err,
                 "agentic: gate: interrupted (Ctrl-C); nothing was written for this item"
             );
+            self.wait_ended();
             return true;
         }
         false
